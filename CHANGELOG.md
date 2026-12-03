@@ -6,10 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- Coverage in the verification gate (`scripts/verify.py`): per-package minimum of 90 %
-  lines and branches for gated packages, a combined floor for the rest, a Markdown
-  `--report`, `make verify` and a `verify` CI job. A tool crash, a shallow clone or a
-  pytest run with failures can no longer pass.
+- Fail-closed verification gate (`scripts/verify.py`, `make verify` and a `verify` CI job):
+  ruff, mypy, pytest, coverage, bandit, pip-audit and a secrets scan. A tool that does not
+  run counts as a failure. Gated packages need 90 % of lines and of branches; the rest of
+  the code has a combined floor. `--report` writes the results as a Markdown table.
 - Pull request gates: DCO sign-off check in CI; CodeQL (Python and Actions,
   `security-extended`); dependency review and secret scanning (TruffleHog);
   advisory Claude code review on every pull request; Dependabot for pip and
