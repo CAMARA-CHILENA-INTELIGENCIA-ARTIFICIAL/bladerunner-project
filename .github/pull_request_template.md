@@ -32,8 +32,10 @@ See [DEFINITION_OF_DONE.md](../DEFINITION_OF_DONE.md) for the full criteria.
 - [ ] `CHANGELOG.md` updated under `[Unreleased]`.
 - [ ] `TASKS.md` updated (task moved to "✅ Completed").
 - [ ] Documentation updated (`docs/*.md`, `README.md`, etc.) if applicable.
-- [ ] No secrets, `.env`, `.ai/`, or personal data in the diff.
+- [ ] No secrets, `.env`, `.ai/`, `CLAUDE.local.md`, or personal data in the diff.
 - [ ] No new dependencies without justification.
+- [ ] Every commit signed off (`git commit -s`).
+- [ ] All required checks green; Claude review read and Critical findings addressed.
 
 ## How to test
 

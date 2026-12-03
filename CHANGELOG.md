@@ -6,6 +6,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Pull request gates: DCO sign-off check in CI; CodeQL (Python and Actions,
+  `security-extended`); dependency review and secret scanning (TruffleHog);
+  advisory Claude code review on every pull request; Dependabot for pip and
+  GitHub Actions; `CODEOWNERS`. All actions pinned to commit SHAs.
+- Phase-based contribution flow for agents and humans (`AGENTS.md`,
+  `docs/agent_workflow.md`, `DEFINITION_OF_DONE.md`, `CONTRIBUTING.md`,
+  `MASTER_WORKFLOW.md`, pull request template): approved design first, one
+  task per pull request, independent reviews and phase verification.
 - Base project structure.
 - ProcessSensor, RuleBasedDetector, AnomalyDetector.
 - LogOnlyActuator, ProcessKillerActuator.
@@ -46,6 +54,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - `README.md`: project status note marking v0.1 as legacy.
 
 ### Fixed
+- Release workflow: image name lowercased, required by ghcr.io now that the
+  repository lives under `CAMARA-CHILENA-INTELIGENCIA-ARTIFICIAL`.
+- Repository URLs updated after the move to the CCHIA organization
+  (`README.md` badge, `CITATION.cff`, `MASTER_WORKFLOW.md`, `docs/deployment.md`).
 - `BaseSensor.stream()` is no longer declared `async def` (mypy inferred it
   as `Coroutine` instead of `AsyncIterator`, breaking `ruff`/`mypy`).
 - `tests/e2e/test_demo.py` now uses `asyncio.create_subprocess_exec` instead

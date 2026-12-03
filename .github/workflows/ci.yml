@@ -5,14 +5,50 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: pytest -v
+
+  dco:
+    # Every non-merge commit in a pull request must carry a Signed-off-by line
+    # whose email matches the commit author's email (see CONTRIBUTING.md).
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check Signed-off-by on every commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          fail=0
+          for c in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
+            email="$(git log -1 --format='%ae' "$c")"
+            if git log -1 --format='%B' "$c" | grep -i '^Signed-off-by:' | grep -qiF "<$email>"; then
+              echo "ok   $c  <$email>"
+            else
+              echo "::error::Commit $c has no Signed-off-by line for its author <$email>. Use git commit -s with the same identity (see CONTRIBUTING.md)."
+              fail=1
+            fi
+          done
+          exit $fail

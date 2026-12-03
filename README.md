@@ -1,6 +1,6 @@
 # Bladerunner — Open Source Agent Hunter
 
-[![CI](https://github.com/W4llker/bladerunner-project/actions/workflows/ci.yml/badge.svg)](https://github.com/W4llker/bladerunner-project/actions/workflows/ci.yml)
+[![CI](https://github.com/CAMARA-CHILENA-INTELIGENCIA-ARTIFICIAL/bladerunner-project/actions/workflows/ci.yml/badge.svg)](https://github.com/CAMARA-CHILENA-INTELIGENCIA-ARTIFICIAL/bladerunner-project/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-261230.svg)](https://github.com/astral-sh/ruff)

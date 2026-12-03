@@ -6,7 +6,7 @@ authors:
   - given-names: Marcelo
     family-names: Báez Cerda
     email: m.baez.c94@gmail.com
-repository-code: "https://github.com/W4llker/bladerunner-project"
+repository-code: "https://github.com/CAMARA-CHILENA-INTELIGENCIA-ARTIFICIAL/bladerunner-project"
 abstract: >-
   Open source framework to detect, contain and neutralize rogue autonomous
   agents (LLM agents, automation bots, RL agents) by observing their external
