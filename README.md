@@ -9,6 +9,8 @@
 
 > ⚠️ **Bladerunner is defensive by design.** It only acts within infrastructure you control, and it never performs offensive actions against third parties.
 
+> 🧭 **Project status.** The code in this repository is the v0.1 host-level MVP: it watches one process and maps severity to actions automatically. The target design is different — an on-demand incident-response kit for agents on Kubernetes, where a model only proposes, a deterministic policy decides, and **a human signs anything irreversible** ([ADR-007](docs/decisions.md), accepted). The sections below describe v0.1; see the [roadmap](docs/roadmap.md) and [TASKS.md](TASKS.md) for what is being built. Do not run v0.1 in `enforce` mode outside a test environment.
+
 ---
 
 ## Why Bladerunner
