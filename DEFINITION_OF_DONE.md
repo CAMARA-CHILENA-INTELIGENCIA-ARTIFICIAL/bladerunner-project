@@ -83,12 +83,14 @@
 ## Cross-cutting criteria (apply to EVERY type)
 
 - [ ] Branch with the correct name (`feat/`, `fix/`, `docs/`, etc.).
-- [ ] Commits using Conventional Commits.
+- [ ] Commits using Conventional Commits, each signed off (`git commit -s`).
 - [ ] PR opened with the full template filled in.
-- [ ] CI (GitHub Actions) passes green.
+- [ ] All required checks green: `test`, `DCO`, `codeql (python)`,
+      `codeql (actions)`, `dependency-review`, `secrets`.
+- [ ] Automated Claude review read; Critical findings fixed or answered.
 - [ ] At least one reviewer assigned (or self-review with the checklist checked).
 - [ ] No `TODO` without an associated issue.
-- [ ] No secrets, `.env`, `.ai/`, or personal data in the diff.
+- [ ] No secrets, `.env`, `.ai/`, `CLAUDE.local.md`, or personal data in the diff.
 - [ ] No code commented out "just in case".
 - [ ] No new dependencies without justification in the PR.
 
@@ -102,10 +104,19 @@
 - ❌ Global coverage drops.
 - ❌ Code is commented out without a tracking issue.
 - ❌ `git push --force` is done to `main`.
-- ❌ It is merged without green CI.
+- ❌ It is merged without every required check green.
+- ❌ It is declared done without the command output that proves it.
 - ❌ It is merged without updating `CHANGELOG.md`.
 - ❌ It is merged without updating `TASKS.md`.
-- ❌ `enforce` mode is left as the default.
+- ❌ `enforce` mode is left as the default (`observe` is the default).
+
+## Phase completion
+
+A phase (see "Working in phases" in `AGENTS.md`) is done only when every task
+in it is done **and** the phase verification passed: code review, QA and
+vulnerability review by someone who did not write the code, with no open
+Critical findings. A verification tool that did not run counts as a
+failure.
 
 ---
 

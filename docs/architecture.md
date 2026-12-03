@@ -1,5 +1,11 @@
 # Bladerunner Architecture
 
+> **This document describes the v0.1 host-level MVP (legacy).** The target
+> architecture — control plane, hunt sessions, policy engine, signed
+> approvals, evidence manifest — is defined in ADR-007
+> (`docs/decisions.md`) and will replace this document task by task,
+> starting with TASK-011.
+
 ## Overview
 
 Four decoupled layers connected by an event bus:

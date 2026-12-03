@@ -43,27 +43,37 @@ rogue autonomous agents without inspecting their internal code.
 6. Write tests following docs/testing.md.
 7. Add an entry to CHANGELOG.md [Unreleased].
 8. Run `ruff check . && pytest -v`.
-9. Commit using Conventional Commits, push, open a PR.
-10. Review by a maintainer, merge to main.
+9. Commit using Conventional Commits with sign-off (`git commit -s`), push
+   your branch, open a PR.
+10. Required checks green, automated Claude review addressed, review by a
+    maintainer, merge to main. `main` is protected: no direct pushes.
 
 ## 4. AI agent workflow
+
+Agents work in short, verified phases (see "Working in phases" in
+AGENTS.md): approved design and plan first, one task per branch and PR,
+test-first, independent reviews, and a phase verification of code, QA and
+vulnerabilities before anything is declared done.
 
 1. Read AGENTS.md first.
 2. Check docs/decisions.md before structural changes.
 3. Follow docs/testing.md and docs/plugins.md.
 4. Update CHANGELOG.md on every PR.
 5. Run `ruff check . && pytest -v` before declaring success.
-6. Never `git push` without authorization.
+6. Sign off every commit (`-s`). Never `git push` without authorization.
 7. Never offensive actions outside the perimeter.
 
 ## 5. Project phases
 
-- ✅ Phase 0 — Bootstrap (completed).
-- 🟡 Phase 1 — Stable MVP (current).
-- 🔵 Phase 2 — ML-based detection.
-- 🟣 Phase 3 — Adaptive policies (RL).
-- 🟢 Phase 4 — Integrations.
-- 🔴 Phase 5 — Production.
+- ✅ v0.1 — host-level MVP (completed, legacy).
+- 🟡 M1 / Phase 1 — Safety core (current): session, evidence, signature,
+  policy engine, reversible containment, minimal arena.
+- 🔵 M2 / Phase 2 — Hunter and containment: inference, irreversible
+  rungs, tripwires, full arena, fine-tuning.
+- 🟢 M3 / Phase 3 — Validation and release.
+
+See [docs/roadmap.md](docs/roadmap.md) and ADR-007 in
+[docs/decisions.md](docs/decisions.md).
 
 ## 6. Conventions
 
@@ -91,7 +101,7 @@ src/bladerunner/
 ## 8. Getting started
 
 ```bash
-git clone git@github.com:W4llker/bladerunner-project.git
+git clone https://github.com/CAMARA-CHILENA-INTELIGENCIA-ARTIFICIAL/bladerunner-project.git
 cd bladerunner-project
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"

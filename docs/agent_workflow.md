@@ -28,6 +28,9 @@ At the start of EVERY session:
 5. If the task involves a new component, read `docs/plugins.md`.
 6. If the task involves tests, read `docs/testing.md`.
 7. If the task involves an architectural decision, read `docs/decisions.md`.
+8. If the task belongs to an open phase, read the phase design and plan the
+   maintainer approved (see "Working in phases" in `AGENTS.md`) and continue
+   from the next unchecked step.
 
 **Expected outcome:** you know exactly which task you're working on and
 what its acceptance criteria are.
@@ -50,6 +53,7 @@ git checkout -b feat/task-NNN-short-description
 
 ## Step 3 — Implementation
 
+0. Work test-first: write the failing test, make it pass, then refactor.
 1. If the task requires an architectural decision:
    - Add an ADR to `docs/decisions.md` with status `proposed`.
 2. Implement the code following the conventions in `AGENTS.md`.
@@ -91,8 +95,8 @@ If something fails, **fix it before continuing**. Do not accumulate errors.
 ## Step 6 — Commit
 
 ```bash
-git add .
-git commit -m "feat(task-NNN): short description
+git add <the files you changed>
+git commit -s -m "feat(task-NNN): short description
 
 - First point of the change
 - Second point of the change
@@ -101,6 +105,8 @@ Closes #NNN"
 ```
 
 **Rules:**
+- Sign off with `-s` (DCO). The `DCO` check rejects commits whose
+  `Signed-off-by` email does not match the author's email.
 - Use Conventional Commits.
 - A subject line under 72 characters.
 - A body with details if needed.
@@ -117,10 +123,16 @@ again.
 git push origin feat/task-NNN-short-description
 ```
 
-Open a PR on GitHub **using the template** (it loads automatically).
-Fill in every field.
+Push only with the user's authorization. Open a PR on GitHub **using the
+template** (it loads automatically). Fill in every field.
 
-**Wait for CI to pass.** If it fails, fix it and push again.
+**Wait for all required checks to pass** (`test`, `DCO`, `codeql`,
+`dependency-review`, `secrets`; see "Review process" in `CONTRIBUTING.md`).
+If one fails, fix it and push again.
+
+**Read the automated Claude review** posted on the PR. Fix Critical
+findings or answer them with a justification before asking for merge.
+Merging is done by a maintainer; `main` does not accept direct pushes.
 
 ---
 
@@ -202,8 +214,11 @@ Questions / blockers:
 - ❌ Silence errors with `try/except: pass`.
 - ❌ Lower test coverage.
 - ❌ Add dependencies without justification.
-- ❌ Run `git push --force` on `main`.
-- ❌ Modify `.ai/` or `.env`.
+- ❌ Push to `main` or run `git push --force` on it (it is protected).
+- ❌ Commit without `-s` (DCO sign-off).
+- ❌ Declare a task done without the command output that proves it.
+- ❌ Commit `.ai/`, `CLAUDE.local.md` or `.env`, or modify `.ai/` beyond
+  what the maintainer allows.
 - ❌ Default to `enforce` mode.
 - ❌ Execute offensive actions outside the perimeter.
 - ❌ Improvise when there is ambiguity.
@@ -230,10 +245,10 @@ Questions / blockers:
 │    mark completed, promote the next one              │
 ├──────────────────────────────────────────────────────┤
 │ 6. Commit                                            │
-│    git commit -m "feat(task-NNN): ..."               │
+│    git commit -s -m "feat(task-NNN): ..."            │
 ├──────────────────────────────────────────────────────┤
-│ 7. Push and PR                                       │
-│    git push → open PR with the template               │
+│ 7. Push and PR (with authorization)                  │
+│    required checks green + Claude review addressed   │
 ├──────────────────────────────────────────────────────┤
 │ 8. Report                                            │
 │    summary for the user                              │

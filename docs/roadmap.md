@@ -1,58 +1,71 @@
 # Roadmap
 
-## v0.1 (MVP) — current
-- [x] Base structure
-- [x] ProcessSensor
-- [x] RuleBasedDetector + AnomalyDetector
-- [x] LogOnlyActuator + ProcessKillerActuator
-- [x] CLI and REST API
-- [x] End-to-end demo
-- [x] CI
-- [x] Documentation
+Bladerunner is an incident-response kit for autonomous agents on Kubernetes:
+deployed on demand, bounded in scope and time, with a signed human approval
+for anything irreversible (ADR-007, accepted 2026-11-13). The order puts
+first what makes the tool safe and only then what makes it powerful.
 
-## Hunt track — pending ADR-007
+Each phase ends with progress documentation delivered to the Security and
+Governance commission, which validates the move to the next one.
 
-On-demand hunting, containment and governance of agents on Kubernetes (see
-ADR-007 in `docs/decisions.md`). Starts once the ADR is accepted; the
-current task (network sensor) continues meanwhile.
+## v0.1 — host-level MVP (done, legacy)
 
-- [ ] ADR-007 accepted
+- [x] ProcessSensor, RuleBasedDetector, AnomalyDetector
+- [x] LogOnlyActuator, ProcessKillerActuator
+- [x] CLI, minimal REST API, end-to-end demo, CI
+
+Kept until replaced. Not the target design: it watches one host process and
+maps severity to actions automatically.
+
+## M1 — Phase 1: safety core ("working tool")
+
+Runs on kind or k3d. Needs no GPU and no trained model.
+
 - [ ] HuntSession: scope, TTL, mode, state machine (TASK-011)
 - [ ] Evidence manifest with hash chain (TASK-012)
-- [ ] CCHIA ingestion (TASK-013)
-- [ ] Ephemeral container with sensors (TASK-014)
 - [ ] Signed approval and verifier (TASK-015)
+- [ ] Deterministic policy engine, policies as code (TASK-022)
+- [ ] Spike: does containment hold? (TASK-025)
+- [ ] Event schema and evidence normalizer (TASK-023)
+- [ ] Controller, just-in-time RBAC, emergency shutdown (TASK-024)
+- [ ] CCHIA Security Compiler ingestion (TASK-013)
+- [ ] Ephemeral container with sensors (TASK-014)
 - [ ] Rungs 1–2: suspend, isolate network (TASK-016)
+- [ ] Deterministic Kubernetes detectors (TASK-026)
+- [ ] Minimal arena: one scripted agent, two scenarios (TASK-027)
+
+**Exit criteria:** a full hunt, from trigger to sealed evidence, on both
+scenarios; containment holds against ReplicaSet and GitOps reconciliation;
+no action without the policy engine; zero irreversible actions possible
+without a valid signature.
+
+## M2 — Phase 2: hunter and containment
+
+Needs the project's compute (cluster and a 24 GB GPU).
+
 - [ ] Inference service and hunter JSON contract (TASK-017)
 - [ ] Rungs 3–4: revoke, terminate (TASK-018)
-- [ ] Per-session node agent (TASK-019)
-- [ ] Tripwires (TASK-020)
-- [ ] Scenario simulator and QLoRA pipeline (TASK-021, Phase 2)
+- [ ] Network sensor (TASK-001) and per-session node agent (TASK-019)
+- [ ] Tripwires: honeytokens and trigger webhook (TASK-020)
+- [ ] Full arena: three agents, eight scenarios (TASK-021)
+- [ ] Dataset capture and labeling (TASK-028)
+- [ ] Hunter fine-tuning, acceptance gates, model card (TASK-029)
+- [ ] Signed images and weights (TASK-030)
+- [ ] Off-node evidence store (TASK-031)
+- [ ] Operator notifications and post-incident review (TASK-032)
 
-## v0.2
-- [ ] Complete REST API
-- [ ] Network sensor
-- [ ] Isolation actuator (iptables/cgroups)
-- [ ] SQLite persistence
-- [ ] HTMX dashboard
-- [ ] Human in the loop (webhook)
-- [ ] Coverage >80%
+**Exit criteria:** 8 of 8 scenarios covered; 100% of hunter outputs valid
+against the contract; hunter metrics reported against the deterministic
+baseline; containment holds in every test scenario.
 
-## v0.3
-- [ ] ML detector (RF, IF)
-- [ ] Autoencoder (PyTorch)
-- [ ] HF datasets integration
-- [ ] LLM support (LangChain, AutoGPT)
-- [ ] Docker/K8s connectors
+## M3 — Phase 3: validation and release
 
-## v0.4
-- [ ] RL (Stable-Baselines3)
-- [ ] CyberBattleSim, MininetGym
-- [ ] Multi-agent
+- [ ] Auditor package, academic review, red-team findings triaged,
+      Spanish documentation, published version and model (TASK-033)
 
-## v1.0
-- [ ] Stable API
-- [ ] Complete docs
-- [ ] Coverage >90%
-- [ ] PyPI
-- [ ] External audit
+## Later
+
+Other environments (hosts, Windows), multi-agent scenarios (CrewAI,
+OpenHands), preference tuning (DPO) of the hunter, and agent-specific CCHIA
+checks. The earlier v0.2–v1.0 plan (dashboard, SQLite, RL environments) was
+replaced by ADR-007; see "Deferred" in `TASKS.md`.

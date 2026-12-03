@@ -1,0 +1,8 @@
+# Code owners are requested automatically as reviewers on every pull request.
+# Add maintainers of the Commission of R&D+i here as they join.
+*                       @W4llker
+
+# Security-sensitive paths: CI, governance and security policy.
+/.github/               @W4llker
+/SECURITY.md            @W4llker
+/GOVERNANCE.md          @W4llker
