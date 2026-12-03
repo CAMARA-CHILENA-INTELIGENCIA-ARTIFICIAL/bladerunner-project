@@ -27,6 +27,8 @@ jobs:
       - run: pytest -v
 
   dco:
+    # Check name must stay "DCO": it is the required status check on main.
+    name: DCO
     # Every non-merge commit in a pull request must carry a Signed-off-by line
     # whose email matches the commit author's email (see CONTRIBUTING.md).
     if: github.event_name == 'pull_request'
