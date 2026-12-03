@@ -50,6 +50,7 @@ class MyDetector(BaseDetector):
 from bladerunner.core.actuator import BaseActuator
 from bladerunner.core.events import Action
 
+
 class MyActuator(BaseActuator):
     name = "my_actuator"
 
