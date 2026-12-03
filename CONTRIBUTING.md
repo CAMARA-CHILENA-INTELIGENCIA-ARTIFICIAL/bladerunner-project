@@ -66,7 +66,7 @@ coverage, bandit, pip-audit and a secrets scan, and CI runs it as the `verify` j
 fail-closed: a check passes only with proof that the tool did its work, and a tool that
 is missing, crashes, times out or scans nothing is reported as `NOT RUN`, which fails the
 gate just like a finding. Pass `--report <path.md>` to also write the results as a
-Markdown table. The secrets scan needs the full git history (`fetch-depth: 0`).
+Markdown table. The secrets scan refuses shallow clones (use `fetch-depth: 0` in CI).
 
 ## Review process
 
