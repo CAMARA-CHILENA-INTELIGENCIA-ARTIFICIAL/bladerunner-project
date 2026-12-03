@@ -59,6 +59,15 @@ copyright on your own contributions.
 
 PRs that lower coverage will be rejected.
 
+### Verification gate
+
+`python scripts/verify.py` (or `make verify`) runs ruff, ruff format, mypy, pytest with
+coverage, bandit, pip-audit and a secrets scan, and CI runs it as the `verify` job. It is
+fail-closed: a check passes only with proof that the tool did its work, and a tool that
+is missing, crashes, times out or scans nothing is reported as `NOT RUN`, which fails the
+gate just like a finding. Pass `--report <path.md>` to also write the results as a
+Markdown table. The secrets scan needs the full git history (`fetch-depth: 0`).
+
 ## Review process
 
 `main` is protected: changes only land through a pull request, never by a

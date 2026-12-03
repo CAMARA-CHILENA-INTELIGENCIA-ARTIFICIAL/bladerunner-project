@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -181,3 +182,111 @@ def test_exit_code_requires_every_pass() -> None:
 def test_root_does_not_depend_on_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     assert (v.ROOT / "pyproject.toml").is_file()
+
+
+def test_pytest_failures_fail_even_with_exit_zero() -> None:
+    assert v.judge_pytest(proc(0), junit(4, failures=1)).status is Status.FAIL
+
+
+def test_tool_traceback_is_not_run() -> None:
+    crash = "Traceback (most recent call last):\n  File x\nValueError: boom"
+    assert v.judge_exit("mypy", proc(1, "", crash)).status is Status.NOT_RUN
+    assert v.judge_exit("mypy", proc(1, "", "src/a.py:1: error: bad")).status is Status.FAIL
+    assert v.judge_pytest(proc(1, "", crash), junit(4, failures=1)).status is Status.NOT_RUN
+
+
+def test_timeout_is_effective_with_a_surviving_grandchild() -> None:
+    grandchild = "import time as t; e = t.monotonic() + 20; exec('while t.monotonic() < e: pass')"
+    code = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {grandchild!r}]); "
+    code += "exec('while 1: pass')"
+    started = time.monotonic()
+    result = v._run([sys.executable, "-c", code], timeout=1)
+    assert result.returncode is None
+    assert time.monotonic() - started < 15
+
+
+def test_gitleaks_failure_is_not_run_and_never_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(argv: list[str], timeout: float) -> object:
+        if argv[:2] == ["git", "rev-parse"]:
+            return proc(0, "false\n")
+        return proc(2, "", "ERR could not open the repository")
+
+    def forbidden(*args: object, **kwargs: object) -> object:
+        raise AssertionError("detect-secrets must not run when gitleaks is installed")
+
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    monkeypatch.setattr(v, "_run", fake_run)
+    monkeypatch.setattr(v, "run_module", forbidden)
+    assert v._secrets_check().status is Status.NOT_RUN
+
+
+def test_shallow_clone_does_not_pass_the_secrets_check() -> None:
+    assert v.judge_shallow(proc(0, "true\n")).status is Status.NOT_RUN
+    assert v.judge_shallow(proc(0, "")).status is Status.NOT_RUN
+    assert v.judge_shallow(proc(128, "", "fatal: not a git repository")).status is Status.NOT_RUN
+    assert v.judge_shallow(proc(0, "false\n")) is None
+
+
+def test_shallow_clone_stops_before_any_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(v, "_run", lambda argv, timeout: proc(0, "true\n"))
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    assert v._secrets_check().status is Status.NOT_RUN
+
+
+def _cov(files: dict[str, tuple[int, int, int, int]]) -> dict[str, object]:
+    """path -> (statements, covered lines, branches, covered branches)."""
+    keys = ("num_statements", "covered_lines", "num_branches", "covered_branches")
+    return {"files": {p: {"summary": dict(zip(keys, n, strict=True))} for p, n in files.items()}}
+
+
+HUNT = "src/bladerunner/hunt"
+
+
+def _hunt(report: dict[str, object]) -> object:
+    return v.judge_coverage(report, [HUNT], 0)[0]
+
+
+@pytest.mark.parametrize("sep", ["/", "\\"])
+def test_package_coverage_thresholds(sep: str) -> None:
+    def path(name: str) -> str:
+        return sep.join(["src", "bladerunner", "hunt", name])
+
+    assert _hunt(_cov({path("a.py"): (1000, 899, 100, 100)})).status is Status.FAIL
+    assert _hunt(_cov({path("a.py"): (1000, 950, 1000, 899)})).status is Status.FAIL
+    assert _hunt(_cov({path("a.py"): (1000, 900, 1000, 900)})).status is Status.PASS
+    assert _hunt(_cov({path("a.py"): (10, 10, 0, 0)})).status is Status.PASS
+
+
+def test_listed_package_missing_or_empty_is_not_run() -> None:
+    other = _cov({"src/bladerunner/cli.py": (10, 10, 0, 0)})
+    assert _hunt(other).status is Status.NOT_RUN
+    empty = _cov({HUNT + "/a.py": (0, 0, 0, 0), "src/bladerunner/cli.py": (10, 10, 0, 0)})
+    assert _hunt(empty).status is Status.NOT_RUN
+    assert v.judge_coverage({}, [HUNT], 0)[0].status is Status.NOT_RUN
+    assert v.judge_coverage({"files": {}}, [], 0)[0].status is Status.NOT_RUN
+
+
+def test_unlisted_code_is_held_to_the_floor() -> None:
+    report = _cov({r"src\bladerunner\cli.py": (80, 60, 20, 10)})  # 70 of 100 combined
+    assert v.judge_coverage(report, [], 71)[0].status is Status.FAIL
+    assert v.judge_coverage(report, [], 70)[0].status is Status.PASS
+
+
+def test_coverage_detail_reports_the_global_figure() -> None:
+    report = _cov({HUNT + "/a.py": (10, 10, 0, 0), "src/bladerunner/cli.py": (10, 0, 0, 0)})
+    results = v.judge_coverage(report, [HUNT], 0)
+    assert [r.name for r in results] == [f"coverage: {HUNT}", "coverage: other code"]
+    assert all("overall 50.0%" in r.detail for r in results)
+
+
+def test_report_has_one_row_per_result_and_creates_the_folder(tmp_path: Path) -> None:
+    results = [
+        v.Result("ruff", Status.PASS, "exit 0"),
+        v.Result("pytest", Status.NOT_RUN, "a | b"),
+    ]
+    target = tmp_path / "new" / "dir" / "report.md"
+    v.write_report(target, results)
+    raw = target.read_bytes()
+    assert b"\r" not in raw
+    lines = raw.decode("utf-8").splitlines()
+    assert lines[2:] == ["| ruff | PASS | exit 0 |", r"| pytest | NOT RUN | a \| b |"]

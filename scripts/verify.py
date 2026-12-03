@@ -12,6 +12,7 @@ the gate: the absence of data is never read as "clean".
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
@@ -21,7 +22,7 @@ import subprocess  # nosec B404 - fixed argv lists, never a shell
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -30,6 +31,15 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT_DIST = "bladerunner-agent-hunter"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_TRACEBACK = "Traceback (most recent call last)"
+
+# Packages held to the strict bar: >= 90 % of lines and of branches each. The hunt
+# package is added here when it lands.
+GATED_PACKAGES: tuple[str, ...] = ()
+PACKAGE_MINIMUM = 90
+# Combined (lines + branches) percentage of all code not listed above. Provisional:
+# the measurement taken in CI replaces it. It only goes up.
+LEGACY_COVERAGE_FLOOR = 65
 
 
 class Status(str, Enum):
@@ -62,22 +72,32 @@ def _text(data: str | bytes | None) -> str:
     return data
 
 
+def _read(handle: Any) -> str:
+    handle.seek(0)
+    return _text(handle.read())
+
+
 def _run(argv: Sequence[str], timeout: float) -> Proc:
+    # Output goes to temporary files, not pipes: after a timeout a surviving grandchild
+    # can hold a pipe open and make subprocess.run wait on it without limit (Windows).
     env = {**os.environ, "PYTHONUTF8": "1"}
-    try:
-        done = subprocess.run(  # nosec B603 - argv is built here, no shell
-            list(argv),
-            cwd=ROOT,
-            env=env,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        return Proc(None, _text(exc.stdout), _text(exc.stderr) + "\ntimed out")
-    except OSError as exc:
-        return Proc(None, "", f"could not start: {exc}")
-    return Proc(done.returncode, _text(done.stdout), _text(done.stderr))
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            done = subprocess.run(  # nosec B603 - argv is built here, no shell
+                list(argv),
+                cwd=ROOT,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return Proc(None, _read(out), _read(err) + "\ntimed out")
+        except OSError as exc:
+            return Proc(None, "", f"could not start: {exc}")
+        return Proc(done.returncode, _read(out), _read(err))
 
 
 def run_module(module: str, *args: str, timeout: float = 900) -> Proc:
@@ -103,6 +123,8 @@ def _last_line(proc: Proc) -> str:
 def _no_start(name: str, proc: Proc) -> Result | None:
     if proc.returncode is None:
         return _not_run(name, f"did not run: {_last_line(proc)}")
+    if proc.returncode != 0 and _TRACEBACK in proc.stderr:
+        return _not_run(name, "the tool crashed with a Python traceback")
     return None
 
 
@@ -143,7 +165,7 @@ def judge_pytest(proc: Proc, junit_xml: str) -> Result:
     skipped = sum(int(s.get("skipped", "0")) for s in suites)
     failed = sum(int(s.get("failures", "0")) + int(s.get("errors", "0")) for s in suites)
     executed = total - skipped
-    if proc.returncode == 1:
+    if proc.returncode == 1 or failed:
         return Result(name, Status.FAIL, f"{failed} failed of {total}")
     if executed <= 0:
         return _not_run(name, f"no tests executed ({total} collected, {skipped} skipped)")
@@ -239,12 +261,95 @@ def judge_detect_secrets(proc: Proc, tracked_files: int) -> Result:
     return Result(name, Status.PASS, f"{tracked_files} tracked files scanned, no secrets")
 
 
+def _percent(covered: int, total: int) -> float:
+    return 100.0 * covered / total if total else 0.0
+
+
+def _sum(summaries: Sequence[Mapping[str, Any]]) -> tuple[int, int, int, int]:
+    """(statements, covered lines, branches, covered branches)."""
+    keys = ("num_statements", "covered_lines", "num_branches", "covered_branches")
+    a, b, c, d = (sum(int(s.get(k, 0)) for s in summaries) for k in keys)
+    return a, b, c, d
+
+
+def judge_coverage(report: Mapping[str, Any], packages: Sequence[str], floor: int) -> list[Result]:
+    """Gate each listed package at 90 % lines and branches; the rest at a combined floor."""
+    files = report.get("files")
+    if not isinstance(files, dict) or not files:
+        return [_not_run("coverage", "no files in the coverage report")]
+    prefixes = {pkg: pkg.replace("\\", "/").rstrip("/") + "/" for pkg in packages}
+    by_package: dict[str, list[Mapping[str, Any]]] = {pkg: [] for pkg in packages}
+    rest: list[Mapping[str, Any]] = []
+    for path, data in files.items():
+        summary = data.get("summary") or {}
+        norm = str(path).replace("\\", "/")
+        owner = next((pkg for pkg, pre in prefixes.items() if norm.startswith(pre)), None)
+        (by_package[owner] if owner else rest).append(summary)
+    _, c, _, cb = _sum([s for group in by_package.values() for s in group] + rest)
+    total_s, _, total_b, _ = _sum([s for group in by_package.values() for s in group] + rest)
+    overall = f"overall {_percent(c + cb, total_s + total_b):.1f}%"
+    results: list[Result] = []
+    for pkg in packages:
+        name = f"coverage: {pkg}"
+        stmts, covered, branches, covered_br = _sum(by_package[pkg])
+        if stmts == 0:
+            results.append(_not_run(name, f"no statements measured under {pkg}"))
+            continue
+        lines_ok = covered * 100 >= PACKAGE_MINIMUM * stmts
+        branches_ok = covered_br * 100 >= PACKAGE_MINIMUM * branches
+        branch_pct = _percent(covered_br, branches) if branches else 100.0
+        detail = (
+            f"lines {_percent(covered, stmts):.1f}%, branches {branch_pct:.1f}% "
+            f"(minimum {PACKAGE_MINIMUM}%); {overall}"
+        )
+        status = Status.PASS if lines_ok and branches_ok else Status.FAIL
+        results.append(Result(name, status, detail))
+    name = "coverage: other code"
+    stmts, covered, branches, covered_br = _sum(rest)
+    if stmts == 0:
+        results.append(_not_run(name, "no statements measured outside the gated packages"))
+    else:
+        got = covered + covered_br
+        total = stmts + branches
+        detail = f"{_percent(got, total):.1f}% combined (floor {floor}%); {overall}"
+        results.append(
+            Result(name, Status.PASS if got * 100 >= floor * total else Status.FAIL, detail)
+        )
+    return results
+
+
+def render_report(results: Sequence[Result]) -> str:
+    """Markdown table, one row per result."""
+    rows = ["| Check | Result | Detail |", "|---|---|---|"]
+    for r in results:
+        detail = r.detail.replace("|", r"\|").replace("\n", " ")
+        rows.append(f"| {r.name} | {r.status.value} | {detail} |")
+    return "\n".join(rows) + "\n"
+
+
+def write_report(path: Path, results: Sequence[Result]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(render_report(results))
+
+
 def exit_code(results: Sequence[Result]) -> int:
     """0 only when there are results and every one of them passed."""
     return 0 if results and all(r.status is Status.PASS for r in results) else 1
 
 
+def judge_shallow(proc: Proc) -> Result | None:
+    """None when the clone is complete; otherwise the NOT RUN that stops the secrets check."""
+    name = "secrets"
+    if proc.returncode != 0 or proc.stdout.strip() != "false":
+        return _not_run(name, f"could not confirm a full git history: {_last_line(proc)}")
+    return None
+
+
 def _secrets_check() -> Result:
+    shallow = judge_shallow(_run(["git", "rev-parse", "--is-shallow-repository"], 60))
+    if shallow:
+        return shallow
     gitleaks = shutil.which("gitleaks")
     if gitleaks:
         argv = [gitleaks, "git", "--no-banner", "--no-color", "--redact", "--exit-code", "10"]
@@ -254,6 +359,30 @@ def _secrets_check() -> Result:
     return judge_detect_secrets(run_module("detect_secrets", "scan"), tracked)
 
 
+def _pytest_and_coverage() -> list[Result]:
+    with tempfile.TemporaryDirectory() as tmp:
+        junit = Path(tmp) / "junit.xml"
+        cov_json = Path(tmp) / "coverage.json"
+        proc = run_module(
+            "pytest",
+            "-q",
+            "--cov=bladerunner",
+            "--cov-branch",
+            f"--cov-report=json:{cov_json}",
+            "--cov-report=html",
+            "--cov-report=xml",
+            f"--junitxml={junit}",
+        )
+        xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
+        results = [judge_pytest(proc, xml_text)]
+        report = _json(cov_json.read_text(encoding="utf-8")) if cov_json.is_file() else None
+    if isinstance(report, dict):
+        results += judge_coverage(report, GATED_PACKAGES, LEGACY_COVERAGE_FLOOR)
+    else:
+        results.append(_not_run("coverage", "no coverage report was produced"))
+    return results
+
+
 def _table(results: Sequence[Result]) -> str:
     width = max((len(r.name) for r in results), default=4)
     rows = [f"{'Check'.ljust(width)}  {'Result':<8}  Detail", f"{'-' * width}  {'-' * 8}  ------"]
@@ -261,17 +390,16 @@ def _table(results: Sequence[Result]) -> str:
     return "\n".join(rows).encode("ascii", errors="replace").decode("ascii")
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the fail-closed verification gate.")
+    parser.add_argument("--report", type=Path, help="write the results as a Markdown table")
+    args = parser.parse_args(argv)
     results = [
         judge_exit("ruff", run_module("ruff", "check", ".")),
         judge_exit("ruff format", run_module("ruff", "format", "--check", ".")),
         judge_exit("mypy", run_module("mypy", "src")),
     ]
-    with tempfile.TemporaryDirectory() as tmp:
-        report = Path(tmp) / "junit.xml"
-        proc = run_module("pytest", "-q", f"--junitxml={report}")
-        xml_text = report.read_text(encoding="utf-8") if report.is_file() else ""
-        results.append(judge_pytest(proc, xml_text))
+    results += _pytest_and_coverage()
     results.append(judge_bandit(run_module("bandit", "-r", "src", "-ll", "-f", "json")))
     results.append(
         judge_pip_audit(
@@ -282,6 +410,8 @@ def main() -> int:
     print(_table(results))
     code = exit_code(results)
     print(f"\nGate: {'PASS' if code == 0 else 'FAIL (NOT RUN counts as failure)'}")
+    if args.report:
+        write_report(args.report, results)
     return code
 
 
