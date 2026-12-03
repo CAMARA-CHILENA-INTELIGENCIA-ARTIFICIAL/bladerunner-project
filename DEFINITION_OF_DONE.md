@@ -85,7 +85,7 @@
 - [ ] Branch with the correct name (`feat/`, `fix/`, `docs/`, etc.).
 - [ ] Commits using Conventional Commits, each signed off (`git commit -s`).
 - [ ] PR opened with the full template filled in.
-- [ ] All required checks green: `test`, `dco`, `codeql (python)`,
+- [ ] All required checks green: `test`, `DCO`, `codeql (python)`,
       `codeql (actions)`, `dependency-review`, `secrets`.
 - [ ] Automated Claude review read; Critical findings fixed or answered.
 - [ ] At least one reviewer assigned (or self-review with the checklist checked).

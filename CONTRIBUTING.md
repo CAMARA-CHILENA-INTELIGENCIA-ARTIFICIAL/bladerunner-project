@@ -69,7 +69,7 @@ direct push.
    | Check | Workflow | What it verifies |
    |---|---|---|
    | `test` | CI | `ruff check` and the test suite |
-   | `dco` | CI | Every commit has a `Signed-off-by` line for its author's email |
+   | `DCO` | CI | Every commit has a `Signed-off-by` line for its author's email |
    | `codeql (python)`, `codeql (actions)` | CodeQL | Static security analysis of the code and the workflows |
    | `dependency-review` | Security | No new dependency with a known vulnerability (moderate or higher) |
    | `secrets` | Security | No leaked credentials in the pushed commits |

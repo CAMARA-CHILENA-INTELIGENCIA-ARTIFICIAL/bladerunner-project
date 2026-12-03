@@ -105,7 +105,7 @@ Closes #NNN"
 ```
 
 **Rules:**
-- Sign off with `-s` (DCO). The `dco` check rejects commits whose
+- Sign off with `-s` (DCO). The `DCO` check rejects commits whose
   `Signed-off-by` email does not match the author's email.
 - Use Conventional Commits.
 - A subject line under 72 characters.
@@ -126,7 +126,7 @@ git push origin feat/task-NNN-short-description
 Push only with the user's authorization. Open a PR on GitHub **using the
 template** (it loads automatically). Fill in every field.
 
-**Wait for all required checks to pass** (`test`, `dco`, `codeql`,
+**Wait for all required checks to pass** (`test`, `DCO`, `codeql`,
 `dependency-review`, `secrets`; see "Review process" in `CONTRIBUTING.md`).
 If one fails, fix it and push again.
 
