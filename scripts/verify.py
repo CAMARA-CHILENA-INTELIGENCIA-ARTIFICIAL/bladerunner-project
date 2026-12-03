@@ -23,7 +23,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,14 @@ ROOT = Path(__file__).resolve().parent.parent
 PROJECT_DIST = "bladerunner-agent-hunter"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _TRACEBACK = "Traceback (most recent call last)"
+# Tracked files that are not text; every other tracked file must be readable as UTF-8,
+# or detect-secrets may have skipped it without saying so.
+_BINARY_SUFFIXES = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".pdf", ".zip", ".gz"}
+    | {".whl", ".woff", ".woff2", ".ttf", ".eot", ".pyc", ".so", ".dll", ".exe"}
+)
+_TAIL_LINES = 40
+_MAX_FINDINGS = 50
 
 # Packages held to the strict bar: >= 90 % of lines and of branches each. The hunt
 # package is added here when it lands.
@@ -53,6 +61,7 @@ class Result:
     name: str
     status: Status
     detail: str
+    extra: str = ""  # what is needed to diagnose a result that is not PASS
 
 
 @dataclass(frozen=True)
@@ -77,16 +86,16 @@ def _read(handle: Any) -> str:
     return _text(handle.read())
 
 
-def _run(argv: Sequence[str], timeout: float) -> Proc:
+def _run(argv: Sequence[str], timeout: float, env: Mapping[str, str] | None = None) -> Proc:
     # Output goes to temporary files, not pipes: after a timeout a surviving grandchild
     # can hold a pipe open and make subprocess.run wait on it without limit (Windows).
-    env = {**os.environ, "PYTHONUTF8": "1"}
+    full_env = {**os.environ, "PYTHONUTF8": "1", **(env or {})}
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
             done = subprocess.run(  # nosec B603 - argv is built here, no shell
                 list(argv),
                 cwd=ROOT,
-                env=env,
+                env=full_env,
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=err,
@@ -100,7 +109,9 @@ def _run(argv: Sequence[str], timeout: float) -> Proc:
         return Proc(done.returncode, _read(out), _read(err))
 
 
-def run_module(module: str, *args: str, timeout: float = 900) -> Proc:
+def run_module(
+    module: str, *args: str, timeout: float = 900, env: Mapping[str, str] | None = None
+) -> Proc:
     """Run ``python -m module``; a missing module is NOT RUN, not a finding."""
     try:
         found = importlib.util.find_spec(module) is not None
@@ -108,7 +119,7 @@ def run_module(module: str, *args: str, timeout: float = 900) -> Proc:
         found = False
     if not found:
         return Proc(None, "", f"module not installed: {module}")
-    return _run([sys.executable, "-m", module, *args], timeout)
+    return _run([sys.executable, "-m", module, *args], timeout, env)
 
 
 def _not_run(name: str, why: str) -> Result:
@@ -133,6 +144,27 @@ def _json(text: str) -> Any:
         return json.loads(text)
     except ValueError:
         return None
+
+
+def _tail(text: str) -> str:
+    lines = [_ANSI.sub("", ln).rstrip()[:200] for ln in text.splitlines() if ln.strip()]
+    return "\n".join(lines[-_TAIL_LINES:])
+
+
+def _with_output(result: Result, proc: Proc, *, stdout: bool = True) -> Result:
+    """Attach a bounded tail of the tool's output to a result that is not PASS."""
+    if result.status is Status.PASS or result.extra:
+        return result
+    parts = [("stdout", _tail(proc.stdout) if stdout else ""), ("stderr", _tail(proc.stderr))]
+    text = "\n".join(f"[{label}]\n{body}" for label, body in parts if body)
+    return replace(result, extra=text or "the tool printed no output")
+
+
+def _bounded(lines: Sequence[str]) -> str:
+    shown = list(lines[:_MAX_FINDINGS])
+    if len(lines) > _MAX_FINDINGS:
+        shown.append(f"... and {len(lines) - _MAX_FINDINGS} more")
+    return "\n".join(shown)
 
 
 def judge_exit(name: str, proc: Proc) -> Result:
@@ -190,7 +222,13 @@ def judge_bandit(proc: Proc) -> Result:
         return _not_run(name, "0 lines scanned")
     findings = data.get("results") or []
     if findings:
-        return Result(name, Status.FAIL, f"{len(findings)} finding(s), {loc} lines scanned")
+        where = [
+            f"{f.get('filename')}:{f.get('line_number')} {f.get('test_id')}"
+            for f in findings
+            if isinstance(f, dict)
+        ]
+        detail = f"{len(findings)} finding(s), {loc} lines scanned"
+        return Result(name, Status.FAIL, detail, _bounded(where))
     if proc.returncode != 0:
         return _not_run(name, f"exit {proc.returncode} without a clean report")
     return Result(name, Status.PASS, f"{loc} lines scanned, no findings")
@@ -212,7 +250,12 @@ def judge_pip_audit(proc: Proc) -> Result:
     vulnerable = [d for d in audited if d.get("vulns")]
     if vulnerable:
         names = ", ".join(str(d.get("name")) for d in vulnerable)
-        return Result(name, Status.FAIL, f"known vulnerabilities in: {names}")
+        advisories = [
+            f"{d.get('name')} {d.get('version')}: "
+            + ", ".join(str(x.get("id")) for x in d["vulns"] if isinstance(x, dict))
+            for d in vulnerable
+        ]
+        return Result(name, Status.FAIL, f"known vulnerabilities in: {names}", _bounded(advisories))
     if skipped:
         return _not_run(name, f"unaudited dependencies: {', '.join(map(str, skipped))}")
     if not audited:
@@ -222,7 +265,21 @@ def judge_pip_audit(proc: Proc) -> Result:
     return Result(name, Status.PASS, f"{len(audited)} dependencies audited, none vulnerable")
 
 
-def judge_gitleaks(proc: Proc) -> Result:
+def _gitleaks_findings(report: str) -> str:
+    """File, line, rule and commit of each finding; the secret itself is never printed."""
+    data = _json(report) if report.strip() else None
+    if not isinstance(data, list):
+        return ""
+    where = [
+        f"{f.get('File')}:{f.get('StartLine')} {f.get('RuleID')} "
+        f"(commit {str(f.get('Commit'))[:12]})"
+        for f in data
+        if isinstance(f, dict)
+    ]
+    return _bounded(where)
+
+
+def judge_gitleaks(proc: Proc, report: str = "") -> Result:
     name = "secrets (gitleaks)"
     early = _no_start(name, proc)
     if early:
@@ -237,7 +294,8 @@ def judge_gitleaks(proc: Proc) -> Result:
     if commits == 0:
         return _not_run(name, "0 commits scanned")
     if proc.returncode == 10:
-        return Result(name, Status.FAIL, f"leaks found in {commits} commits scanned")
+        detail = f"leaks found in {commits} commits scanned"
+        return Result(name, Status.FAIL, detail, _gitleaks_findings(report))
     return Result(name, Status.PASS, f"{commits} commits scanned, no leaks")
 
 
@@ -257,7 +315,14 @@ def judge_detect_secrets(proc: Proc, tracked_files: int) -> Result:
         return _not_run(name, "scan report without plugins or results")
     if results:
         count = sum(len(items) for items in results.values())
-        return Result(name, Status.FAIL, f"{count} potential secret(s) in {len(results)} file(s)")
+        where = [
+            f"{path}:{item.get('line_number')} {item.get('type')}"
+            for path, items in results.items()
+            for item in items
+            if isinstance(item, dict)
+        ]
+        detail = f"{count} potential secret(s) in {len(results)} file(s)"
+        return Result(name, Status.FAIL, detail, _bounded(where))
     return Result(name, Status.PASS, f"{tracked_files} tracked files scanned, no secrets")
 
 
@@ -300,12 +365,11 @@ def judge_coverage(report: Mapping[str, Any], packages: Sequence[str], floor: in
     by_package: dict[str, list[Mapping[str, Any]]] = {pkg: [] for pkg in packages}
     rest: list[Mapping[str, Any]] = []
     for path, data in files.items():
-        summary = data.get("summary") or {}
+        summary = data["summary"]
         norm = str(path).replace("\\", "/")
         owner = next((pkg for pkg, pre in prefixes.items() if norm.startswith(pre)), None)
         (by_package[owner] if owner else rest).append(summary)
-    _, c, _, cb = _sum([s for group in by_package.values() for s in group] + rest)
-    total_s, _, total_b, _ = _sum([s for group in by_package.values() for s in group] + rest)
+    total_s, c, total_b, cb = _sum([s for group in by_package.values() for s in group] + rest)
     overall = f"overall {_percent(c + cb, total_s + total_b):.1f}%"
     results: list[Result] = []
     for pkg in packages:
@@ -365,17 +429,64 @@ def judge_shallow(proc: Proc) -> Result | None:
     return None
 
 
+def _unreadable(names: Sequence[str]) -> list[str]:
+    """Tracked text files that are not valid UTF-8 (or hold NUL bytes) or cannot be read.
+
+    A file deleted from the working tree is skipped: there is nothing left to scan.
+    """
+    bad = []
+    for name in names:
+        path = ROOT / name
+        if Path(name).suffix.lower() in _BINARY_SUFFIXES or not os.path.lexists(path):
+            continue
+        if path.is_dir():  # a submodule or other gitlink
+            continue
+        try:
+            data = path.read_bytes()
+            data.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            bad.append(name)
+        else:
+            if b"\x00" in data:
+                bad.append(name)
+    return bad
+
+
+def _detect_secrets_check() -> Result:
+    listing = _run(["git", "ls-files", "-z"], 60)
+    names = [n for n in listing.stdout.split("\0") if n] if listing.returncode == 0 else []
+    # With the default quoting, git prints non-ASCII names escaped and detect-secrets
+    # never matches them to a file, so it scans nothing and still reports clean.
+    quote_off = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.quotepath",
+        "GIT_CONFIG_VALUE_0": "off",
+    }
+    proc = run_module("detect_secrets", "scan", env=quote_off)
+    result = judge_detect_secrets(proc, len(names))
+    if result.status is Status.PASS:
+        bad = _unreadable(names)
+        if bad:
+            shown = ", ".join(bad[:5]) + (f" and {len(bad) - 5} more" if len(bad) > 5 else "")
+            why = f"{len(bad)} tracked file(s) are not UTF-8 text, so the scan cannot be trusted"
+            return Result(result.name, Status.NOT_RUN, f"{why}: {shown}", _bounded(bad))
+    return _with_output(result, proc, stdout=False)
+
+
 def _secrets_check() -> Result:
     shallow = judge_shallow(_run(["git", "rev-parse", "--is-shallow-repository"], 60))
     if shallow:
         return shallow
     gitleaks = shutil.which("gitleaks")
-    if gitleaks:
+    if not gitleaks:
+        return _detect_secrets_check()
+    with tempfile.TemporaryDirectory() as tmp:
+        report_path = Path(tmp) / "gitleaks.json"
         argv = [gitleaks, "git", "--no-banner", "--no-color", "--redact", "--exit-code", "10"]
-        return judge_gitleaks(_run([*argv, str(ROOT)], 900))
-    listing = _run(["git", "ls-files"], 60)
-    tracked = len(listing.stdout.splitlines()) if listing.returncode == 0 else 0
-    return judge_detect_secrets(run_module("detect_secrets", "scan"), tracked)
+        argv += ["--report-format", "json", "--report-path", str(report_path)]
+        proc = _run([*argv, str(ROOT)], 900)
+        report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
+    return _with_output(judge_gitleaks(proc, report), proc, stdout=False)
 
 
 def _pytest_and_coverage() -> list[Result]:
@@ -393,7 +504,7 @@ def _pytest_and_coverage() -> list[Result]:
             f"--junitxml={junit}",
         )
         xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
-        results = [judge_pytest(proc, xml_text)]
+        results = [_with_output(judge_pytest(proc, xml_text), proc)]
         report = _json(cov_json.read_text(encoding="utf-8")) if cov_json.is_file() else None
     if isinstance(report, dict):
         results += judge_coverage(report, GATED_PACKAGES, LEGACY_COVERAGE_FLOOR)
@@ -402,11 +513,34 @@ def _pytest_and_coverage() -> list[Result]:
     return results
 
 
+def _ascii(text: str) -> str:
+    return text.encode("ascii", errors="replace").decode("ascii")
+
+
 def _table(results: Sequence[Result]) -> str:
     width = max((len(r.name) for r in results), default=4)
     rows = [f"{'Check'.ljust(width)}  {'Result':<8}  Detail", f"{'-' * width}  {'-' * 8}  ------"]
     rows += [f"{r.name.ljust(width)}  {r.status.value:<8}  {r.detail}" for r in results]
-    return "\n".join(rows).encode("ascii", errors="replace").decode("ascii")
+    return _ascii("\n".join(rows))
+
+
+def _diagnostics(results: Sequence[Result]) -> str:
+    blocks = [
+        f"--- {r.name}: {r.status.value} ---\n{r.extra}"
+        for r in results
+        if r.status is not Status.PASS and r.extra
+    ]
+    return _ascii("\n\n".join(blocks))
+
+
+def _step(name: str) -> None:
+    print(_ascii(f"[verify] running {name} ..."), flush=True)
+
+
+def _tool(name: str, module: str, *args: str) -> Result:
+    _step(name)
+    proc = run_module(module, *args)
+    return _with_output(judge_exit(name, proc), proc)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -414,19 +548,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--report", type=Path, help="write the results as a Markdown table")
     args = parser.parse_args(argv)
     results = [
-        judge_exit("ruff", run_module("ruff", "check", ".")),
-        judge_exit("ruff format", run_module("ruff", "format", "--check", ".")),
-        judge_exit("mypy", run_module("mypy", "src")),
+        _tool("ruff", "ruff", "check", "."),
+        _tool("ruff format", "ruff", "format", "--check", "."),
+        _tool("mypy", "mypy", "src"),
     ]
+    _step("pytest and coverage")
     results += _pytest_and_coverage()
-    results.append(judge_bandit(run_module("bandit", "-r", "src", "-ll", "-f", "json")))
-    results.append(
-        judge_pip_audit(
-            run_module("pip_audit", "--skip-editable", "-f", "json", "--progress-spinner", "off")
-        )
-    )
+    _step("bandit")
+    proc = run_module("bandit", "-r", "src", "-ll", "-f", "json")
+    results.append(_with_output(judge_bandit(proc), proc, stdout=False))
+    _step("pip-audit")
+    proc = run_module("pip_audit", "--skip-editable", "-f", "json", "--progress-spinner", "off")
+    results.append(_with_output(judge_pip_audit(proc), proc, stdout=False))
+    _step("secrets")
     results.append(_secrets_check())
+    print()
     print(_table(results))
+    notes = _diagnostics(results)
+    if notes:
+        print("\n" + notes)
     code = exit_code(results)
     print(f"\nGate: {'PASS' if code == 0 else 'FAIL (NOT RUN counts as failure)'}")
     if args.report:
