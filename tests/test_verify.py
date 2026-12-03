@@ -228,7 +228,12 @@ def test_shallow_clone_does_not_pass_the_secrets_check() -> None:
 
 
 def test_shallow_clone_stops_before_any_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(v, "_run", lambda argv, timeout: proc(0, "true\n"))
+    def fake_run(argv: list[str], timeout: float) -> object:
+        if argv[:2] == ["git", "rev-parse"]:
+            return proc(0, "true\n")
+        return proc(0, "", "INF 5 commits scanned.")  # a scanner that would say "clean"
+
+    monkeypatch.setattr(v, "_run", fake_run)
     monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
     assert v._secrets_check().status is Status.NOT_RUN
 
@@ -236,7 +241,10 @@ def test_shallow_clone_stops_before_any_scanner(monkeypatch: pytest.MonkeyPatch)
 def _cov(files: dict[str, tuple[int, int, int, int]]) -> dict[str, object]:
     """path -> (statements, covered lines, branches, covered branches)."""
     keys = ("num_statements", "covered_lines", "num_branches", "covered_branches")
-    return {"files": {p: {"summary": dict(zip(keys, n, strict=True))} for p, n in files.items()}}
+    return {
+        "meta": {"branch_coverage": True},
+        "files": {p: {"summary": dict(zip(keys, n, strict=True))} for p, n in files.items()},
+    }
 
 
 HUNT = "src/bladerunner/hunt"
@@ -290,3 +298,23 @@ def test_report_has_one_row_per_result_and_creates_the_folder(tmp_path: Path) ->
     assert b"\r" not in raw
     lines = raw.decode("utf-8").splitlines()
     assert lines[2:] == ["| ruff | PASS | exit 0 |", r"| pytest | NOT RUN | a \| b |"]
+
+
+def test_coverage_without_branch_data_is_not_run() -> None:
+    path = HUNT + "/a.py"
+    no_branch_fields = {"meta": {"branch_coverage": True}, "files": {}}
+    no_branch_fields["files"] = {path: {"summary": {"num_statements": 10, "covered_lines": 10}}}
+    assert v.judge_coverage(no_branch_fields, [HUNT], 0)[0].status is Status.NOT_RUN
+    report = _cov({path: (10, 10, 0, 0)})
+    report["meta"] = {"branch_coverage": False}
+    assert all(r.status is Status.NOT_RUN for r in v.judge_coverage(report, [HUNT], 0))
+    del report["meta"]
+    assert all(r.status is Status.NOT_RUN for r in v.judge_coverage(report, [HUNT], 0))
+
+
+def test_coverage_file_without_summary_is_not_run() -> None:
+    good = _cov({HUNT + "/a.py": (10, 10, 0, 0)})["files"]
+    assert isinstance(good, dict)
+    report = {"meta": {"branch_coverage": True}, "files": {**good, "src/bladerunner/cli.py": {}}}
+    results = v.judge_coverage(report, [HUNT], 0)
+    assert all(r.status is Status.NOT_RUN for r in results)
