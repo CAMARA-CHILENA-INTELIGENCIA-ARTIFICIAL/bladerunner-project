@@ -1,6 +1,6 @@
 # Bladerunner — Open Source Agent Hunter
 
-[![CI](https://github.com/W4llker/bladerunner-project/actions/workflows/ci.yml/badge.svg)](https://github.com/W4llker/bladerunner-project/actions/workflows/ci.yml)
+[![CI](https://github.com/CAMARA-CHILENA-INTELIGENCIA-ARTIFICIAL/bladerunner-project/actions/workflows/ci.yml/badge.svg)](https://github.com/CAMARA-CHILENA-INTELIGENCIA-ARTIFICIAL/bladerunner-project/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-261230.svg)](https://github.com/astral-sh/ruff)
@@ -8,6 +8,8 @@
 **Bladerunner** is an open source framework to **detect, contain, and neutralize rogue autonomous agents** — LLM agents, automation bots, RL agents — without needing to inspect their internal code. It works as an "agent hunter": it observes external behavior, judges whether it is anomalous, and applies graduated countermeasures, up to termination.
 
 > ⚠️ **Bladerunner is defensive by design.** It only acts within infrastructure you control, and it never performs offensive actions against third parties.
+
+> 🧭 **Project status.** The code in this repository is the v0.1 host-level MVP: it watches one process and maps severity to actions automatically. The target design is different — an on-demand incident-response kit for agents on Kubernetes, where a model only proposes, a deterministic policy decides, and **a human signs anything irreversible** ([ADR-007](docs/decisions.md), accepted). The sections below describe v0.1; see the [roadmap](docs/roadmap.md) and [TASKS.md](TASKS.md) for what is being built. Do not run v0.1 in `enforce` mode outside a test environment.
 
 ---
 

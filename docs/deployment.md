@@ -30,8 +30,8 @@ Manifests in `deploy/k8s/`: deployment, service, secret.
 ## Build & push
 
 ```bash
-docker build -t ghcr.io/W4llker/bladerunner:0.1.0 .
-docker push ghcr.io/W4llker/bladerunner:0.1.0
+docker build -t ghcr.io/camara-chilena-inteligencia-artificial/bladerunner-project:0.1.0 .
+docker push ghcr.io/camara-chilena-inteligencia-artificial/bladerunner-project:0.1.0
 ```
 
 Automated in `.github/workflows/release.yml`.

@@ -10,7 +10,7 @@ Thanks for your interest!
 4. Implement following docs/plugins.md.
 5. Write tests following docs/testing.md.
 6. Add an entry to CHANGELOG.md under [Unreleased].
-7. Run `ruff check . && pytest -v`.
+7. Run `ruff check . && pytest -v` (the same checks CI runs).
 8. Commit using Conventional Commits, signing off every commit (`git commit -s`, see below).
 9. Push to your fork and open a Pull Request.
 
@@ -61,10 +61,38 @@ PRs that lower coverage will be rejected.
 
 ## Review process
 
-- A maintainer reviews the PR.
-- Comments are resolved.
-- CI must pass.
-- Merge to main.
+`main` is protected: changes only land through a pull request, never by a
+direct push.
+
+1. **Required checks** (all must pass before merging):
+
+   | Check | Workflow | What it verifies |
+   |---|---|---|
+   | `test` | CI | `ruff check` and the test suite |
+   | `DCO` | CI | Every commit has a `Signed-off-by` line for its author's email |
+   | `codeql (python)`, `codeql (actions)` | CodeQL | Static security analysis of the code and the workflows |
+   | `dependency-review` | Security | No new dependency with a known vulnerability (moderate or higher) |
+   | `secrets` | Security | No leaked credentials in the pushed commits |
+
+2. **Claude review** (advisory): an automated review comments on every
+   pull request against the project principles, security and the task's
+   acceptance criteria. It never approves or blocks; Critical findings must
+   be fixed or answered before merging.
+3. **Maintainer review:** the code owners in `.github/CODEOWNERS` are
+   requested automatically. All review conversations must be resolved.
+4. **Merge** by a maintainer once every check is green.
+
+Dependabot opens weekly pull requests for Python dependencies and GitHub
+Actions, which are pinned to commit SHAs.
+
+## Working with AI agents
+
+AI-assisted contributions are welcome and follow the same rules. Agents
+read [AGENTS.md](AGENTS.md) and [docs/agent_workflow.md](docs/agent_workflow.md):
+work in short phases with an approved design, one task per pull request,
+test-first, independent reviews and verifiable evidence before anything is
+declared done. Local agent context (`.ai/`, `CLAUDE.local.md`) is private
+and gitignored; never commit it.
 
 ## Code of conduct
 

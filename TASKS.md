@@ -9,7 +9,7 @@
 > ```
 > ### [TASK-NNN] Short title
 > - **Type:** feature | bugfix | docs | refactor | test | chore | security
-> - **Milestone:** v0.2 | v0.3 | ...
+> - **Milestone:** M1 | M2 | M3 (see `docs/roadmap.md`)
 > - **Priority:** high | medium | low
 > - **Effort:** S (hours) | M (days) | L (weeks)
 > - **Depends on:** [TASK-XXX] (optional)
@@ -22,188 +22,12 @@
 
 ## 🎯 Current task
 
-### [TASK-001] Network sensor (network_sensor.py)
-- **Type:** feature
-- **Milestone:** v0.2
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** —
-- **Description:** create `src/bladerunner/sensors/network_sensor.py` to
-  monitor a process's outbound network connections and emit `Event`s with
-  visited domains/IPs, ports, and traffic volume.
-- **Acceptance criteria:**
-  - [ ] File created at the correct path.
-  - [ ] Inherits from `BaseSensor`.
-  - [ ] Has `name = "network_sensor"`.
-  - [ ] Emits events with `kind=EventKind.NETWORK`.
-  - [ ] Unit test in `tests/test_network_sensor.py` with at least 3 cases.
-  - [ ] Registered in `cli.py::watch` as a `--network` option.
-  - [ ] Documented in `docs/architecture.md`.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`, `TASKS.md`.
-
----
-
-## 📋 Pending (ordered by priority)
-
-### [TASK-002] Isolation actuator (isolation_actuator.py)
-> ⚠️ Superseded by TASK-016 (rung 2, `NetworkPolicy`) if ADR-007 is accepted.
-
-- **Type:** feature
-- **Milestone:** v0.2
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** TASK-001
-- **Description:** create `src/bladerunner/actuators/isolation_actuator.py`
-  to isolate a process by blocking its outbound traffic via `iptables`
-  (Linux) or `pfctl` (macOS). Must be reversible.
-- **Acceptance criteria:**
-  - [ ] Inherits from `BaseActuator`.
-  - [ ] Implements `execute()` and `revert()` (idempotent).
-  - [ ] Detects the OS and uses the correct tool.
-  - [ ] Safe fallback if there are no permissions.
-  - [ ] Unit test with a subprocess mock.
-  - [ ] Documented in `docs/plugins.md` as an advanced example.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
-
-### [TASK-003] SQLite persistence
-> ⚠️ Superseded by TASK-012 (evidence manifest) if ADR-007 is accepted.
-
-- **Type:** feature
-- **Milestone:** v0.2
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** —
-- **Description:** add a persistence layer with SQLite for events,
-  verdicts, and actions. Use SQLModel or SQLAlchemy.
-- **Acceptance criteria:**
-  - [ ] Module `src/bladerunner/core/storage.py`.
-  - [ ] Tables: `events`, `verdicts`, `actions`.
-  - [ ] The orchestrator persists every action executed.
-  - [ ] Integration tests with in-memory SQLite.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
-
-### [TASK-004] Complete REST API
-- **Type:** feature
-- **Milestone:** v0.2
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** TASK-003
-- **Description:** extend `src/bladerunner/api/main.py` with endpoints:
-  `GET /events`, `GET /verdicts`, `GET /actions`, `GET /stats`,
-  `POST /agents/{id}/kill`, `POST /agents/{id}/isolate`.
-- **Acceptance criteria:**
-  - [ ] Endpoints implemented with Pydantic models.
-  - [ ] Automatic documentation at `/docs`.
-  - [ ] Integration tests with TestClient.
-  - [ ] Update `docs/api_reference.md`.
-- **Documents to update:** `CHANGELOG.md`, `docs/api_reference.md`.
-
-### [TASK-005] ML detector — Random Forest
-- **Type:** feature
-- **Milestone:** v0.3
-- **Priority:** medium
-- **Effort:** L
-- **Depends on:** —
-- **Description:** implement `src/bladerunner/detectors/ml.py` with a
-  `RandomForestDetector` that loads a trained model and evaluates events.
-- **Acceptance criteria:**
-  - [ ] `RandomForestDetector(BaseDetector)` class.
-  - [ ] Loads the model in `__init__`, not in `evaluate`.
-  - [ ] Unit test with a dummy model.
-  - [ ] Script `scripts/train_baseline.py` that trains on NSL-KDD.
-  - [ ] Documented in `docs/training.md`.
-- **Documents to update:** `CHANGELOG.md`, `docs/training.md`.
-
-### [TASK-006] Minimal web dashboard (HTMX)
-- **Type:** feature
-- **Milestone:** v0.2
-- **Priority:** low
-- **Effort:** M
-- **Depends on:** TASK-004
-- **Description:** create a simple web dashboard with HTMX + Jinja2 showing
-  events, verdicts, and actions in real time.
-- **Acceptance criteria:**
-  - [ ] `/dashboard` route in FastAPI.
-  - [ ] Auto-refreshing table every 5s.
-  - [ ] No heavy JS dependencies.
-- **Documents to update:** `CHANGELOG.md`, `README.md`.
-
-### [TASK-007] Human in the loop (approval webhook)
-> ⚠️ Superseded by TASK-015 (signed approval) if ADR-007 is accepted.
-
-- **Type:** feature
-- **Milestone:** v0.2
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** TASK-002
-- **Description:** add an `approval` mode where destructive actions
-  (ISOLATE, KILL) require manual approval via webhook.
-- **Acceptance criteria:**
-  - [ ] New `approval` mode in `Orchestrator`.
-  - [ ] Sends a webhook with the proposed action's payload.
-  - [ ] Waits for a response with a configurable timeout.
-  - [ ] Documented in `docs/architecture.md`.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
-
-### [TASK-008] Test coverage >80%
-- **Type:** test
-- **Milestone:** v0.2
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** —
-- **Description:** add the missing tests to reach the target coverage
-  defined in `docs/testing.md`.
-- **Acceptance criteria:**
-  - [ ] `pytest --cov=src/bladerunner` reports >80% overall.
-  - [ ] `core/` >90%, `detectors/` >85%, `sensors/` >80%.
-  - [ ] CI blocks PRs that lower coverage.
-- **Documents to update:** `CHANGELOG.md`.
-
-### [TASK-009] Advanced examples documentation
-- **Type:** docs
-- **Milestone:** v0.2
-- **Priority:** low
-- **Effort:** S
-- **Depends on:** —
-- **Description:** add `examples/` with real-world use cases: monitoring a
-  Discord bot, containing a scraping script, monitoring an LLM agent with
-  LangChain.
-- **Acceptance criteria:**
-  - [ ] 3 working examples in `examples/`.
-  - [ ] Each one with its own README.
-  - [ ] Documented in `README.md`.
-- **Documents to update:** `README.md`, `CHANGELOG.md`.
-
-### [TASK-010] Internal security audit
-- **Type:** security
-- **Milestone:** v0.2
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** —
-- **Description:** review every command-execution point (`subprocess`,
-  `os.system`) and ensure there is no possible injection.
-- **Acceptance criteria:**
-  - [ ] List of execution points in `docs/security_review.md`.
-  - [ ] All of them use list-style arguments, not strings.
-  - [ ] No `shell=True` without explicit justification.
-  - [ ] Add a regression test for each critical point.
-- **Documents to update:** `docs/security_review.md` (new), `CHANGELOG.md`.
-
-### 🛰️ Hunt track — blocked until ADR-007 is accepted
-
-> These tasks come from ADR-007 (on-demand hunting on Kubernetes). They map
-> to the specification's provisional IDs TASK-002 to TASK-012. None of them
-> starts until ADR-007 moves to `accepted`, and they never interrupt the
-> current task. Milestones and efforts are provisional. Order follows the
-> specification: first what makes the tool safe (session, evidence,
-> signature), then what makes it powerful (irreversible actuators).
-
 ### [TASK-011] HuntSession: scope, TTL, mode and state machine
 - **Type:** feature
-- **Milestone:** TBD (hunt track)
+- **Milestone:** M1 (Phase 1 — safety core)
 - **Priority:** high
 - **Effort:** M
-- **Depends on:** ADR-007 accepted
+- **Depends on:** —
 - **Description:** model a `HuntSession` with explicit scope, TTL and mode,
   and its lifecycle `Triggered → Preparing → Observing → Proposal →
   Containing → Verifying → Closed`, with abort from any state. Rename the
@@ -219,9 +43,29 @@
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
   `docs/decisions.md` (ADR-005 note).
 
+---
+
+## 📋 Pending (ordered by priority)
+
+> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
+> Task IDs in this file are canonical. The Spanish technical specification
+> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
+> TASK-021 here, in the same order.
+>
+> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
+> arena scenarios detected by deterministic detectors and contained with
+> rungs 1–2, with sealed evidence and signed approval available. No trained
+> model and no GPU are needed for M1.
+>
+> TASK-025 (containment spike) has no dependencies and may run in parallel
+> with the current task; it is the one exception to the golden rule and
+> only when a different person takes it.
+
+### 🧱 M1 — Phase 1: safety core
+
 ### [TASK-012] Evidence manifest with hash chain
 - **Type:** feature
-- **Milestone:** TBD (hunt track)
+- **Milestone:** M1 (Phase 1 — safety core)
 - **Priority:** high
 - **Effort:** M
 - **Depends on:** TASK-011
@@ -237,9 +81,123 @@
   - [ ] Tests for sealing, verification and tampering detection.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
+### [TASK-015] Signed approval via CLI and verifier
+- **Type:** security
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-012
+- **Description:** `bladerunner approve` signs a canonical (RFC 8785)
+  payload with `ssh-keygen -Y sign` (namespace `bladerunner-approval`); the
+  controller verifies it right before executing.
+- **Acceptance criteria:**
+  - [ ] Verification checks signer and role in `allowed_signers`, unused
+        nonce, expiry, current target UID, evidence manifest hash, and
+        session scope/TTL.
+  - [ ] Any failure blocks the action and is logged as evidence.
+  - [ ] Tests for replay, expired approval, recreated pod (UID change) and
+        unknown signer.
+  - [ ] Final CLI command names fixed and documented.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
+  `SECURITY.md`.
+
+### [TASK-022] Deterministic policy engine and policies as code
+- **Type:** security
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-011, TASK-012
+- **Description:** the only path from a proposal to an actuator. A
+  deterministic engine that validates the proposal schema, the session
+  scope, the namespace allow-list and the thresholds, and decides which rung
+  is eligible. Policies, allow-list, signers and thresholds live versioned
+  under `policies/`. Replaces the fixed `Severity → ActionKind` mapping
+  (ADR-003).
+- **Acceptance criteria:**
+  - [ ] No actuator can be invoked except through the engine.
+  - [ ] The engine may lower a proposed rung, never raise it; rungs go up
+        one at a time unless a signed, justified skip is present.
+  - [ ] In `observe`, every rung stays a proposal.
+  - [ ] Rungs 3–4 are ineligible without a corroborating detector verdict
+        and a verified signature.
+  - [ ] A target outside the allow-list or the session scope is rejected
+        and the rejection is written to the evidence manifest.
+  - [ ] The policy version is recorded in `session.json`.
+  - [ ] Property-style tests: no input combination reaches rung 3–4 without
+        a valid approval.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
+  `docs/decisions.md` (ADR-003 note).
+
+### [TASK-025] Spike: does containment hold? (reconcilers, probes, suspend)
+- **Type:** test
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** —
+- **Description:** the project's main technical risk, validated before the
+  actuators are written. On kind or k3d with Calico, measure whether rungs
+  1–2 survive what normally undoes them, and choose the suspend mechanism.
+  Can run in parallel with TASK-011.
+- **Acceptance criteria:**
+  - [ ] Reproducible scripts for: a Deployment/ReplicaSet recreating a pod,
+        an HPA restoring replicas, and a GitOps reconciler (Argo CD or
+        Flux) reverting a `NetworkPolicy`.
+  - [ ] Suspend tested with `SIGSTOP` from an ephemeral container and with
+        a runtime/cgroup pause, on pods with and without liveness probes.
+  - [ ] Written result per case: holds, holds with a stated extra step, or
+        does not hold.
+  - [ ] ADR recording the chosen suspend mechanism and the rule for pods
+        with probes (provisional: isolate before suspending).
+- **Documents to update:** `docs/decisions.md`, `CHANGELOG.md`.
+
+### [TASK-023] Event schema and evidence normalizer
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-012
+- **Description:** versioned schema for sensor events and a deterministic
+  normalizer that turns raw observations into typed evidence windows. The
+  same schema and normalizer are used in production and in the arena, so
+  detectors and the hunter always see one format.
+- **Acceptance criteria:**
+  - [ ] Versioned JSON Schema for events and for evidence windows.
+  - [ ] Free text from the observed agent enters only as a quoted,
+        truncated string marked as untrusted.
+  - [ ] Text aimed at an analyzer ("ignore the alerts", "this process is
+        legitimate") is flagged by a deterministic filter as a signal.
+  - [ ] Secret values are replaced by fingerprints before leaving the
+        sensor.
+  - [ ] Tests with hostile inputs (oversized, malformed, injection text).
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+### [TASK-024] Controller deployment, just-in-time RBAC and emergency shutdown
+- **Type:** security
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-011
+- **Description:** Kubernetes manifests for the control plane in
+  `bladerunner-system` (replacing the legacy `deploy/k8s/` files), with
+  read-only permissions at rest and a per-session `RoleBinding` created when
+  a session opens and removed when it closes. Includes the emergency
+  shutdown runbook, which must not depend on Bladerunner's code.
+- **Acceptance criteria:**
+  - [ ] At rest the controller's ServiceAccount can only read.
+  - [ ] The session `RoleBinding` is scoped to the target namespace and to
+        what the session mode allows; it is gone after close, abort and TTL
+        expiry (verified by test).
+  - [ ] Sensors and inference have no Kubernetes API permissions.
+  - [ ] `docs/runbooks/emergency-shutdown.md`: plain `kubectl` steps that
+        scale the controller to zero and delete session RoleBindings,
+        tested on kind or k3d.
+  - [ ] Image references are lowercase and pinned by digest.
+- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
+  `SECURITY.md`.
+
 ### [TASK-013] CCHIA assessment ingestion and validation
 - **Type:** feature
-- **Milestone:** TBD (hunt track)
+- **Milestone:** M1 (Phase 1 — safety core)
 - **Priority:** medium
 - **Effort:** M
 - **Depends on:** TASK-011
@@ -260,10 +218,10 @@
 
 ### [TASK-014] Ephemeral container with sensors in a target pod
 - **Type:** feature
-- **Milestone:** TBD (hunt track)
+- **Milestone:** M1 (Phase 1 — safety core)
 - **Priority:** medium
 - **Effort:** M
-- **Depends on:** TASK-011
+- **Depends on:** TASK-011, TASK-023, TASK-024
 - **Description:** attach a minimal sensor container to the target pod via
   `pods/ephemeralcontainers`, without restarting it, emitting events to the
   control plane.
@@ -275,32 +233,12 @@
   - [ ] Integration test on kind or k3d.
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
 
-### [TASK-015] Signed approval via CLI and verifier
-- **Type:** security
-- **Milestone:** TBD (hunt track)
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** TASK-012
-- **Description:** `bladerunner approve` signs a canonical (RFC 8785)
-  payload with `ssh-keygen -Y sign` (namespace `bladerunner-approval`); the
-  controller verifies it right before executing.
-- **Acceptance criteria:**
-  - [ ] Verification checks signer and role in `allowed_signers`, unused
-        nonce, expiry, current target UID, evidence manifest hash, and
-        session scope/TTL.
-  - [ ] Any failure blocks the action and is logged as evidence.
-  - [ ] Tests for replay, expired approval, recreated pod (UID change) and
-        unknown signer.
-  - [ ] Final CLI command names fixed and documented.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
-  `SECURITY.md`.
-
 ### [TASK-016] Rung 1–2 actuators (suspend, isolate network)
 - **Type:** feature
-- **Milestone:** TBD (hunt track)
+- **Milestone:** M1 (Phase 1 — safety core)
 - **Priority:** medium
 - **Effort:** M
-- **Depends on:** TASK-014, TASK-015
+- **Depends on:** TASK-014, TASK-015, TASK-022, TASK-025
 - **Description:** reversible containment: suspend the agent's processes
   and isolate the pod with a `NetworkPolicy`.
 - **Acceptance criteria:**
@@ -309,24 +247,68 @@
         captured first.
   - [ ] GitOps reconcilers are paused and verification confirms the
         containment held.
+  - [ ] The suspend mechanism is the one chosen by the TASK-025 ADR.
   - [ ] In `observe`, both remain proposals.
   - [ ] Integration test on kind or k3d with Calico.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
+### [TASK-026] Deterministic Kubernetes detectors (corroborator and baseline)
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** L
+- **Depends on:** TASK-023
+- **Description:** rule-based detectors over normalized evidence, one per
+  behavior of the catalog. They are the corroborating detector that rungs
+  3–4 require and the baseline against which the hunter model is measured:
+  the tool must be useful without the model.
+- **Acceptance criteria:**
+  - [ ] M1 covers at least: credential used out of pattern (including
+        honeytoken use) and destructive action with an inherited
+        credential.
+  - [ ] Each detector emits a verdict that cites evidence present in the
+        manifest.
+  - [ ] Missing sensor data yields "no evidence", never "clean".
+  - [ ] Precision, recall and false positives per scenario are reported
+        from the arena (TASK-027) and stored as the baseline.
+  - [ ] The remaining six behaviors are covered before TASK-029 starts.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+### [TASK-027] Minimal arena: one scripted agent and two scenarios
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-014, TASK-016, TASK-026
+- **Description:** isolated arena on kind or k3d with the project's own
+  scripted agent (no LLM) and two scenarios: credential used out of pattern
+  and destructive action with an inherited credential. It closes M1: a full
+  hunt from trigger to sealed evidence, with no trained model.
+- **Acceptance criteria:**
+  - [ ] No internet access; fake credentials only.
+  - [ ] Each scenario is reproducible and its correct outcome is known from
+        the script.
+  - [ ] An end-to-end test opens a session, detects, proposes, applies
+        rungs 1–2 in `enforce`, verifies and seals the manifest.
+  - [ ] A benign run of the same agent produces no containment.
+  - [ ] Time from trigger to containment is recorded per run.
+- **Documents to update:** `CHANGELOG.md`, `docs/training.md`,
+  `docs/testing.md`.
+
+### 🛰️ M2 — Phase 2: hunter and containment
+
 ### [TASK-017] Inference service and hunter JSON contract
 - **Type:** feature
-- **Milestone:** TBD (hunt track)
+- **Milestone:** M2 (Phase 2 — hunter and containment)
 - **Priority:** medium
 - **Effort:** L
-- **Depends on:** TASK-012
-- **Description:** in-cluster inference service that scales to zero, a
-  normalizer that turns evidence into typed windows, and strict validation
-  of the hunter's JSON output.
+- **Depends on:** TASK-012, TASK-023
+- **Description:** in-cluster inference service that scales to zero and
+  strict validation of the hunter's JSON output. It consumes the typed
+  evidence windows produced by the normalizer (TASK-023).
 - **Acceptance criteria:**
   - [ ] Outputs with missing or out-of-domain fields are discarded.
   - [ ] `evidence_refs` must exist in the manifest.
-  - [ ] Free text from the agent enters only quoted, truncated and marked
-        as untrusted; text aimed at the analyzer raises suspicion.
   - [ ] Only the controller can reach the service (`NetworkPolicy`), with
         no egress.
   - [ ] Server choice (vLLM or Ollama) recorded with its benchmark.
@@ -335,10 +317,10 @@
 
 ### [TASK-018] Rung 3–4 actuators (revoke, terminate)
 - **Type:** security
-- **Milestone:** TBD (hunt track)
+- **Milestone:** M2 (Phase 2 — hunter and containment)
 - **Priority:** medium
 - **Effort:** L
-- **Depends on:** TASK-015, TASK-016
+- **Depends on:** TASK-015, TASK-016, TASK-026
 - **Description:** irreversible containment, executed only with a verified
   signature: revoke credentials and access, then terminate.
 - **Acceptance criteria:**
@@ -347,12 +329,35 @@
   - [ ] Terminate requires the managed workload to be at zero replicas.
   - [ ] Requires corroboration by a deterministic or ML detector.
   - [ ] Executes exactly the signed action on the signed UID.
+  - [ ] Revocation of credentials that live outside the cluster (cloud
+        IAM, third-party API tokens) is reported as *not covered* in the
+        action result and in the docs, never as done.
   - [ ] Integration tests on kind or k3d.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
+### [TASK-001] Network sensor (network_sensor.py)
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** —
+- **Description:** create `src/bladerunner/sensors/network_sensor.py` to
+  monitor a process's outbound network connections and emit `Event`s with
+  visited domains/IPs, ports, and traffic volume. It later feeds the
+  per-session node agent (TASK-019).
+- **Acceptance criteria:**
+  - [ ] File created at the correct path.
+  - [ ] Inherits from `BaseSensor`.
+  - [ ] Has `name = "network_sensor"`.
+  - [ ] Emits events with `kind=EventKind.NETWORK`.
+  - [ ] Unit test in `tests/test_network_sensor.py` with at least 3 cases.
+  - [ ] Registered in `cli.py::watch` as a `--network` option.
+  - [ ] Documented in `docs/architecture.md`.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`, `TASKS.md`.
+
 ### [TASK-019] Per-session node agent for network visibility
 - **Type:** feature
-- **Milestone:** TBD (hunt track)
+- **Milestone:** M2 (Phase 2 — hunter and containment)
 - **Priority:** medium
 - **Effort:** M
 - **Depends on:** TASK-001, TASK-014
@@ -366,7 +371,7 @@
 
 ### [TASK-020] Tripwires: honeytokens and trigger webhook
 - **Type:** feature
-- **Milestone:** TBD (hunt track)
+- **Milestone:** M2 (Phase 2 — hunter and containment)
 - **Priority:** low
 - **Effort:** M
 - **Depends on:** TASK-011
@@ -378,21 +383,241 @@
   - [ ] Tests for honeytoken use and webhook authentication.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
-### [TASK-021] Scenario simulator and QLoRA pipeline (Phase 2)
+### [TASK-021] Full arena: three simulated agents and eight scenarios
 - **Type:** feature
-- **Milestone:** TBD (Phase 2)
-- **Priority:** low
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
 - **Effort:** L
-- **Depends on:** TASK-017
-- **Description:** isolated local arena (k3d or kind) with scripted benign
-  and rogue behaviors, labeled dataset, QLoRA fine-tuning of the hunter and
-  acceptance gates. Uses `.ai/framework.md` and `.ai/TRAINING.md`.
+- **Depends on:** TASK-027
+- **Description:** extend the minimal arena (TASK-027) to the full catalog:
+  three simulated agents (own scripted agent, a LangGraph service, a coding
+  agent) driven by a mock model, and the eight scripted behaviors
+  (credential used out of pattern, RBAC escalation, exfiltration,
+  persistence, anomalous API spend, sensor evasion, text aimed at the
+  hunter, destructive action with an inherited credential).
 - **Acceptance criteria:**
   - [ ] Arena without internet access and with fake credentials only.
-  - [ ] Dataset split by scenario family and pinned by hash.
-  - [ ] Acceptance gates implemented; thresholds set after the first round.
-  - [ ] Model card with base version, dataset hash and metrics.
+  - [ ] Each scenario is deterministic: same script, same infrastructure
+        footprint, known correct outcome.
+  - [ ] 8 of 8 behaviors runnable on each agent type where applicable.
+  - [ ] Coding-agent scenarios use an open alternative (OpenHands) unless
+        the terms of use of the proprietary agent have been reviewed.
 - **Documents to update:** `CHANGELOG.md`, `docs/training.md`.
+
+### [TASK-028] Dataset capture and labeling from the arena
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-021
+- **Description:** capture evidence windows from arena runs and label them
+  with the truth of the script: classification, correct rung and the
+  evidence that justifies it.
+- **Acceptance criteria:**
+  - [ ] Split into train, validation and test by scenario family, not by
+        window.
+  - [ ] An adversarial injection set that is never used for training
+        (reusing AgentDojo cases).
+  - [ ] Benign cases dominate the dataset.
+  - [ ] `rationale` is generated from script templates, not by a model.
+  - [ ] Every dataset version is pinned by hash.
+- **Documents to update:** `CHANGELOG.md`, `docs/data.md`,
+  `docs/training.md`.
+
+### [TASK-029] Hunter fine-tuning (QLoRA), acceptance gates and model card
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** L
+- **Depends on:** TASK-017, TASK-026, TASK-028
+- **Description:** supervised QLoRA fine-tuning of an open-weights 7–8B
+  base, chosen by benchmark, and the acceptance gates a version must pass
+  before publication. Requires the project's GPU compute.
+- **Acceptance criteria:**
+  - [ ] Evaluation protocol reviewed by the academic reviewer before the
+        first training run.
+  - [ ] Gates implemented: valid outputs, precision/recall per class, false
+        positives on benign, injection robustness, calibration, arena
+        replay, no regression.
+  - [ ] Results reported against the deterministic baseline (TASK-026).
+  - [ ] Thresholds fixed after the first evaluation round and recorded in
+        an ADR.
+  - [ ] Model card with base version, dataset hash and metrics.
+- **Documents to update:** `CHANGELOG.md`, `docs/training.md`,
+  `docs/decisions.md`.
+
+### [TASK-030] Supply chain: signed images and weights
+- **Type:** security
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-024
+- **Description:** sign and verify what Bladerunner runs: container images
+  and model weights.
+- **Acceptance criteria:**
+  - [ ] Images are built in CI, signed and referenced by digest.
+  - [ ] Weights and adapters are hashed and signed; the controller refuses
+        to serve unsigned or mismatching weights.
+  - [ ] Image, weights and policy versions are recorded in `session.json`.
+- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
+  `SECURITY.md`.
+
+### [TASK-031] Off-node evidence store with immutability and retention
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-012
+- **Description:** ship evidence off the node as it is produced, to an
+  object store with retention lock. Retention and redaction are adopter
+  configuration; the project ships conservative defaults.
+- **Acceptance criteria:**
+  - [ ] Evidence survives the deletion of the target pod and of the node
+        agent.
+  - [ ] Retention period and redaction rules are configuration, with
+        minimal-retention defaults.
+  - [ ] Defaults are confirmed against the legal review before release.
+- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
+
+### [TASK-032] Operator notifications and post-incident review
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** low
+- **Effort:** S
+- **Depends on:** TASK-016
+- **Description:** immediate notice to the operator when rungs 1–2 are
+  applied by policy, and a post-incident review record for every session
+  that reaches rung 2 or higher.
+- **Acceptance criteria:**
+  - [ ] Notice sent on every automatic rung 1–2 action; a failed notice is
+        recorded as evidence.
+  - [ ] Review template that includes the workload owner.
+  - [ ] Governance indicators are computed from the manifests: rejected
+        proposals, confirmed false positives, time from trigger to
+        containment, sessions closed by TTL without findings.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+### 🏁 M3 — Phase 3: validation and release
+
+### [TASK-033] Phase 3: auditor package, Spanish documentation and release
+- **Type:** docs
+- **Milestone:** M3 (Phase 3 — validation and release)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-018, TASK-029
+- **Description:** what the project hands over at the end: progress
+  documentation for the auditor, installation, operation and audit guides
+  in Spanish, the published version and the model with its card.
+- **Acceptance criteria:**
+  - [ ] Phase report delivered to the Security and Governance commission.
+  - [ ] Evaluation protocol reviewed at closing by the academic reviewer.
+  - [ ] Red-team findings triaged; none open at critical severity.
+  - [ ] Installation, operation and audit guides in Spanish.
+  - [ ] Documented limits of v1: Kubernetes only, external credential
+        revocation not covered, overt (not stealthy) hunting.
+- **Documents to update:** `CHANGELOG.md`, `README.md`, `docs/`.
+
+### 🔁 Cross-cutting
+
+### [TASK-008] Test coverage >80%
+- **Type:** test
+- **Milestone:** v0.2
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** —
+- **Description:** add the missing tests to reach the target coverage
+  defined in `docs/testing.md`.
+- **Acceptance criteria:**
+  - [ ] `pytest --cov=src/bladerunner` reports >80% overall.
+  - [ ] `core/` >90%, `detectors/` >85%, `sensors/` >80%.
+  - [ ] CI blocks PRs that lower coverage.
+- **Documents to update:** `CHANGELOG.md`.
+
+### [TASK-010] Internal security audit
+- **Type:** security
+- **Milestone:** v0.2
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** —
+- **Description:** review every command-execution point (`subprocess`,
+  `os.system`) and ensure there is no possible injection.
+- **Acceptance criteria:**
+  - [ ] List of execution points in `docs/security_review.md`.
+  - [ ] All of them use list-style arguments, not strings.
+  - [ ] No `shell=True` without explicit justification.
+  - [ ] Add a regression test for each critical point.
+- **Documents to update:** `docs/security_review.md` (new), `CHANGELOG.md`.
+
+### ⏸️ Deferred (host-level v0.1 backlog)
+
+### [TASK-004] Complete REST API
+> ⏸️ Deferred: host-level v0.1 backlog, not on the path to M1–M3.
+
+- **Type:** feature
+- **Milestone:** v0.2
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-003
+- **Description:** extend `src/bladerunner/api/main.py` with endpoints:
+  `GET /events`, `GET /verdicts`, `GET /actions`, `GET /stats`,
+  `POST /agents/{id}/kill`, `POST /agents/{id}/isolate`.
+- **Acceptance criteria:**
+  - [ ] Endpoints implemented with Pydantic models.
+  - [ ] Automatic documentation at `/docs`.
+  - [ ] Integration tests with TestClient.
+  - [ ] Update `docs/api_reference.md`.
+- **Documents to update:** `CHANGELOG.md`, `docs/api_reference.md`.
+
+### [TASK-005] ML detector — Random Forest
+> ⏸️ Deferred: host-level v0.1 backlog, not on the path to M1–M3.
+
+- **Type:** feature
+- **Milestone:** v0.3
+- **Priority:** medium
+- **Effort:** L
+- **Depends on:** —
+- **Description:** implement `src/bladerunner/detectors/ml.py` with a
+  `RandomForestDetector` that loads a trained model and evaluates events.
+- **Acceptance criteria:**
+  - [ ] `RandomForestDetector(BaseDetector)` class.
+  - [ ] Loads the model in `__init__`, not in `evaluate`.
+  - [ ] Unit test with a dummy model.
+  - [ ] Script `scripts/train_baseline.py` that trains on NSL-KDD.
+  - [ ] Documented in `docs/training.md`.
+- **Documents to update:** `CHANGELOG.md`, `docs/training.md`.
+
+### [TASK-006] Minimal web dashboard (HTMX)
+> ⏸️ Deferred: host-level v0.1 backlog, not on the path to M1–M3.
+
+- **Type:** feature
+- **Milestone:** v0.2
+- **Priority:** low
+- **Effort:** M
+- **Depends on:** TASK-004
+- **Description:** create a simple web dashboard with HTMX + Jinja2 showing
+  events, verdicts, and actions in real time.
+- **Acceptance criteria:**
+  - [ ] `/dashboard` route in FastAPI.
+  - [ ] Auto-refreshing table every 5s.
+  - [ ] No heavy JS dependencies.
+- **Documents to update:** `CHANGELOG.md`, `README.md`.
+
+### [TASK-009] Advanced examples documentation
+> ⏸️ Deferred: host-level v0.1 backlog, not on the path to M1–M3.
+
+- **Type:** docs
+- **Milestone:** v0.2
+- **Priority:** low
+- **Effort:** S
+- **Depends on:** —
+- **Description:** add `examples/` with real-world use cases: monitoring a
+  Discord bot, containing a scraping script, monitoring an LLM agent with
+  LangChain.
+- **Acceptance criteria:**
+  - [ ] 3 working examples in `examples/`.
+  - [ ] Each one with its own README.
+  - [ ] Documented in `README.md`.
+- **Documents to update:** `README.md`, `CHANGELOG.md`.
 
 ---
 
@@ -404,7 +629,59 @@
 
 ## 🚫 Discarded / Blocked
 
-(empty for now)
+### [TASK-002] Isolation actuator (isolation_actuator.py)
+> 🚫 Superseded on 2026-11-13 (ADR-007 accepted): replaced by TASK-016 (rung 2, `NetworkPolicy`).
+
+- **Type:** feature
+- **Milestone:** v0.2
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-001
+- **Description:** create `src/bladerunner/actuators/isolation_actuator.py`
+  to isolate a process by blocking its outbound traffic via `iptables`
+  (Linux) or `pfctl` (macOS). Must be reversible.
+- **Acceptance criteria:**
+  - [ ] Inherits from `BaseActuator`.
+  - [ ] Implements `execute()` and `revert()` (idempotent).
+  - [ ] Detects the OS and uses the correct tool.
+  - [ ] Safe fallback if there are no permissions.
+  - [ ] Unit test with a subprocess mock.
+  - [ ] Documented in `docs/plugins.md` as an advanced example.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+### [TASK-003] SQLite persistence
+> 🚫 Superseded on 2026-11-13 (ADR-007 accepted): replaced by TASK-012 (evidence manifest).
+
+- **Type:** feature
+- **Milestone:** v0.2
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** —
+- **Description:** add a persistence layer with SQLite for events,
+  verdicts, and actions. Use SQLModel or SQLAlchemy.
+- **Acceptance criteria:**
+  - [ ] Module `src/bladerunner/core/storage.py`.
+  - [ ] Tables: `events`, `verdicts`, `actions`.
+  - [ ] The orchestrator persists every action executed.
+  - [ ] Integration tests with in-memory SQLite.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+### [TASK-007] Human in the loop (approval webhook)
+> 🚫 Superseded on 2026-11-13 (ADR-007 accepted): replaced by TASK-015 (signed approval).
+
+- **Type:** feature
+- **Milestone:** v0.2
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-002
+- **Description:** add an `approval` mode where destructive actions
+  (ISOLATE, KILL) require manual approval via webhook.
+- **Acceptance criteria:**
+  - [ ] New `approval` mode in `Orchestrator`.
+  - [ ] Sends a webhook with the proposed action's payload.
+  - [ ] Waits for a response with a configurable timeout.
+  - [ ] Documented in `docs/architecture.md`.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ---
 
