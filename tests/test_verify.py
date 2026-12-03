@@ -139,11 +139,35 @@ def test_gitleaks_pass_and_leak() -> None:
 def test_detect_secrets_findings_fail() -> None:
     found = json.dumps({"plugins_used": [{"name": "A"}], "results": {"a.py": [{"type": "x"}]}})
     clean = json.dumps({"plugins_used": [{"name": "A"}], "results": {}})
-    assert v.judge_detect_secrets(proc(0, found)).status is Status.FAIL
-    assert v.judge_detect_secrets(proc(0, clean)).status is Status.PASS
-    assert v.judge_detect_secrets(proc(0, "")).status is Status.NOT_RUN
-    assert v.judge_detect_secrets(proc(0, "{}")).status is Status.NOT_RUN
-    assert v.judge_detect_secrets(proc(2, clean)).status is Status.NOT_RUN
+    assert v.judge_detect_secrets(proc(0, found), 5).status is Status.FAIL
+    assert v.judge_detect_secrets(proc(0, clean), 5).status is Status.PASS
+    assert v.judge_detect_secrets(proc(0, ""), 5).status is Status.NOT_RUN
+    assert v.judge_detect_secrets(proc(0, "{}"), 5).status is Status.NOT_RUN
+    assert v.judge_detect_secrets(proc(2, clean), 5).status is Status.NOT_RUN
+
+
+def test_detect_secrets_without_scanned_files_is_not_run() -> None:
+    clean = json.dumps({"plugins_used": [{"name": "A"}], "results": {}})
+    assert v.judge_detect_secrets(proc(0, clean), 0).status is Status.NOT_RUN
+    git_failed = proc(0, clean, "fatal: not a git repository (or any of the parent directories)")
+    assert v.judge_detect_secrets(git_failed, 5).status is Status.NOT_RUN
+
+
+def test_ruff_with_no_python_files_is_not_run() -> None:
+    warning = "warning: No Python files found under the given path(s)"
+    nothing = proc(0, "All checks passed!", warning)
+    assert v.judge_exit("ruff", nothing).status is Status.NOT_RUN
+    assert v.judge_exit("ruff format", nothing).status is Status.NOT_RUN
+
+
+def test_bandit_internal_errors_are_not_run() -> None:
+    report = _bandit([], 100, [])
+    crashed = "Bandit internal error running: B101 on file x.py at line 3: boom"
+    assert v.judge_bandit(proc(0, report, crashed)).status is Status.NOT_RUN
+    logged = "[tester]	ERROR	something broke"
+    assert v.judge_bandit(proc(0, report, logged)).status is Status.NOT_RUN
+    info = "[main]	INFO	profile include tests: None"
+    assert v.judge_bandit(proc(0, report, info)).status is Status.PASS
 
 
 def test_exit_code_requires_every_pass() -> None:
