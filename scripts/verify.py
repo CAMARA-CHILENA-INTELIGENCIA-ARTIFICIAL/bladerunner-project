@@ -265,10 +265,26 @@ def _percent(covered: int, total: int) -> float:
     return 100.0 * covered / total if total else 0.0
 
 
+_COVERAGE_FIELDS = ("num_statements", "covered_lines", "num_branches", "covered_branches")
+
+
+def _incomplete(report: Mapping[str, Any], files: Mapping[str, Any]) -> str | None:
+    """Why the report cannot be trusted, or None. A missing field is never read as zero."""
+    meta = report.get("meta")
+    if not isinstance(meta, dict) or meta.get("branch_coverage") is not True:
+        return "the report was not measured with branch coverage"
+    for path, data in files.items():
+        summary = data.get("summary") if isinstance(data, dict) else None
+        if not isinstance(summary, dict) or any(
+            not isinstance(summary.get(k), int) for k in _COVERAGE_FIELDS
+        ):
+            return f"incomplete coverage data for {path}"
+    return None
+
+
 def _sum(summaries: Sequence[Mapping[str, Any]]) -> tuple[int, int, int, int]:
     """(statements, covered lines, branches, covered branches)."""
-    keys = ("num_statements", "covered_lines", "num_branches", "covered_branches")
-    a, b, c, d = (sum(int(s.get(k, 0)) for s in summaries) for k in keys)
+    a, b, c, d = (sum(int(s[k]) for s in summaries) for k in _COVERAGE_FIELDS)
     return a, b, c, d
 
 
@@ -277,6 +293,9 @@ def judge_coverage(report: Mapping[str, Any], packages: Sequence[str], floor: in
     files = report.get("files")
     if not isinstance(files, dict) or not files:
         return [_not_run("coverage", "no files in the coverage report")]
+    problem = _incomplete(report, files)
+    if problem:
+        return [_not_run("coverage", problem)]
     prefixes = {pkg: pkg.replace("\\", "/").rstrip("/") + "/" for pkg in packages}
     by_package: dict[str, list[Mapping[str, Any]]] = {pkg: [] for pkg in packages}
     rest: list[Mapping[str, Any]] = []
