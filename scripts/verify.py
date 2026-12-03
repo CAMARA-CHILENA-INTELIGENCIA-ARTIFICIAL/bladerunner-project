@@ -119,6 +119,8 @@ def judge_exit(name: str, proc: Proc) -> Result:
     if early:
         return early
     if proc.returncode == 0:
+        if "No Python files found" in proc.stderr:
+            return _not_run(name, "no Python files were checked")
         return Result(name, Status.PASS, "exit 0")
     if proc.returncode == 1:
         return Result(name, Status.FAIL, "findings reported (exit 1)")
@@ -156,6 +158,8 @@ def judge_bandit(proc: Proc) -> Result:
     data = _json(proc.stdout)
     if not isinstance(data, dict):
         return _not_run(name, f"no JSON report (exit {proc.returncode})")
+    if re.search(r"Bandit internal error|\[tester\]\s+ERROR", proc.stderr):
+        return _not_run(name, "bandit reported an internal error while testing")
     errors = data.get("errors") or []
     if errors:
         return _not_run(name, f"{len(errors)} file(s) skipped or unparsed")
@@ -215,7 +219,8 @@ def judge_gitleaks(proc: Proc) -> Result:
     return Result(name, Status.PASS, f"{commits} commits scanned, no leaks")
 
 
-def judge_detect_secrets(proc: Proc) -> Result:
+def judge_detect_secrets(proc: Proc, tracked_files: int) -> Result:
+    """tracked_files: count from a successful ``git ls-files``; the tool scans only those."""
     name = "secrets (detect-secrets)"
     early = _no_start(name, proc)
     if early:
@@ -223,13 +228,15 @@ def judge_detect_secrets(proc: Proc) -> Result:
     data = _json(proc.stdout)
     if proc.returncode != 0 or not isinstance(data, dict):
         return _not_run(name, f"no scan report (exit {proc.returncode})")
+    if tracked_files <= 0 or re.search(r"^(fatal|error):", proc.stderr, re.MULTILINE):
+        return _not_run(name, "no tracked files were scanned (git failed or listed none)")
     results = data.get("results")
     if not isinstance(results, dict) or not data.get("plugins_used"):
         return _not_run(name, "scan report without plugins or results")
     if results:
         count = sum(len(items) for items in results.values())
         return Result(name, Status.FAIL, f"{count} potential secret(s) in {len(results)} file(s)")
-    return Result(name, Status.PASS, "no potential secrets")
+    return Result(name, Status.PASS, f"{tracked_files} tracked files scanned, no secrets")
 
 
 def exit_code(results: Sequence[Result]) -> int:
@@ -242,7 +249,9 @@ def _secrets_check() -> Result:
     if gitleaks:
         argv = [gitleaks, "git", "--no-banner", "--no-color", "--redact", "--exit-code", "10"]
         return judge_gitleaks(_run([*argv, str(ROOT)], 900))
-    return judge_detect_secrets(run_module("detect_secrets", "scan"))
+    listing = _run(["git", "ls-files"], 60)
+    tracked = len(listing.stdout.splitlines()) if listing.returncode == 0 else 0
+    return judge_detect_secrets(run_module("detect_secrets", "scan"), tracked)
 
 
 def _table(results: Sequence[Result]) -> str:
