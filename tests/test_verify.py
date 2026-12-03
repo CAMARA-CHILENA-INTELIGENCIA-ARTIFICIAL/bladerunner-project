@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -196,9 +197,13 @@ def test_tool_traceback_is_not_run() -> None:
 
 
 def test_timeout_is_effective_with_a_surviving_grandchild() -> None:
-    grandchild = "import time as t; e = t.monotonic() + 20; exec('while t.monotonic() < e: pass')"
-    code = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {grandchild!r}]); "
-    code += "exec('while 1: pass')"
+    # Both processes idle (no CPU burn); the grandchild outlives the timeout and would
+    # hold a captured pipe open, so the test still fails if output goes through pipes.
+    grandchild = "import time; time.sleep(20)"
+    code = (
+        f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {grandchild!r}]); "
+    )
+    code += "time.sleep(60)"
     started = time.monotonic()
     result = v._run([sys.executable, "-c", code], timeout=1)
     assert result.returncode is None
@@ -318,3 +323,179 @@ def test_coverage_file_without_summary_is_not_run() -> None:
     report = {"meta": {"branch_coverage": True}, "files": {**good, "src/bladerunner/cli.py": {}}}
     results = v.judge_coverage(report, [HUNT], 0)
     assert all(r.status is Status.NOT_RUN for r in results)
+
+
+def test_pytest_and_coverage_without_a_coverage_report_is_not_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(v, "run_module", lambda module, *args, **kwargs: proc(0, "1 passed"))
+    results = v._pytest_and_coverage()
+    assert [r.name for r in results] == ["pytest", "coverage"]
+    assert all(r.status is Status.NOT_RUN for r in results)
+    assert "no coverage report" in results[1].detail
+
+
+# --- detect-secrets must never PASS on files it did not read ---------------------------
+
+# Built by concatenation so that secret scanners ignore this test file.
+FAKE_KEY = "AKIA" + "QYLPMN5HHHFPZAM1"
+_LINE = f'aws_access_key_id = "{FAKE_KEY}"\n'
+
+
+def _repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    git("add", "-A")
+    monkeypatch.setattr(v, "ROOT", tmp_path)
+    monkeypatch.setattr(v.shutil, "which", lambda name: None)
+
+
+def _check() -> object:
+    return v._secrets_check()
+
+
+def test_detect_secrets_clean_repository_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"a.py": b"x = 1\n", "b.txt": "caf\u00e9\n".encode()})
+    result = _check()
+    assert result.status is Status.PASS, result
+
+
+def test_detect_secrets_finds_a_key_in_an_accented_file_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"configuraci\u00f3n.py": _LINE.encode()})
+    result = _check()
+    assert result.status is Status.FAIL, result
+    assert FAKE_KEY not in result.detail + result.extra
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"# caf\xe9\n" + _LINE.encode(), _LINE.encode("utf-16")],
+    ids=["latin-1", "utf-16"],
+)
+def test_detect_secrets_unreadable_encoding_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1\n", "config.py": data})
+    result = _check()
+    assert result.status is Status.NOT_RUN, result
+    assert "config.py" in result.detail
+
+
+def test_detect_secrets_utf16_without_bom_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1\n", "c.py": _LINE.encode("utf-16-le")})
+    assert _check().status is Status.NOT_RUN
+
+
+def test_detect_secrets_findings_win_over_unreadable_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"a.py": _LINE.encode(), "b.py": b"# caf\xe9\n"})
+    assert _check().status is Status.FAIL
+
+
+def test_detect_secrets_ignores_known_binary_types_and_deleted_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"ok.py": b"x = 1\n", "logo.png": b"\x89PNG\xff\x00\x01", "gone.py": b"y = 2\n"}
+    _repo(tmp_path, monkeypatch, files)
+    (tmp_path / "gone.py").unlink()
+    result = _check()
+    assert result.status is Status.PASS, result
+
+
+def test_detect_secrets_unreadable_tracked_file_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1\n", "locked.py": b"z = 3\n"})
+    real = Path.read_bytes
+
+    def read_bytes(self: Path) -> bytes:
+        if self.name == "locked.py":
+            raise PermissionError("denied")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    result = _check()
+    assert result.status is Status.NOT_RUN, result
+    assert "locked.py" in result.detail
+
+
+# --- failures must say what failed ------------------------------------------------------
+
+
+def test_bandit_failure_lists_file_line_and_rule() -> None:
+    finding = {"filename": "src/a.py", "line_number": 7, "test_id": "B602", "issue_text": "x"}
+    result = v.judge_bandit(proc(1, _bandit([], 100, [finding])))
+    assert "src/a.py:7 B602" in result.extra
+
+
+def test_pip_audit_failure_lists_package_version_and_advisory() -> None:
+    dep = {"name": "requests", "version": "2.0", "vulns": [{"id": "PYSEC-1"}, {"id": "CVE-2"}]}
+    result = v.judge_pip_audit(proc(1, _audit([dep])))
+    assert "requests 2.0" in result.extra
+    assert "PYSEC-1" in result.extra and "CVE-2" in result.extra
+
+
+def test_detect_secrets_failure_lists_file_line_and_type_only() -> None:
+    item = {"type": "AWS Access Key", "line_number": 3, "hashed_value": "deadbeef"}
+    found = json.dumps({"plugins_used": [{"name": "A"}], "results": {"a.py": [item]}})
+    result = v.judge_detect_secrets(proc(0, found), 5)
+    assert "a.py:3 AWS Access Key" in result.extra
+    assert "deadbeef" not in result.extra
+
+
+def test_gitleaks_failure_lists_file_line_rule_and_commit() -> None:
+    report = json.dumps(
+        [
+            {
+                "RuleID": "aws-access-token",
+                "File": "a.py",
+                "StartLine": 4,
+                "Commit": "0123456789abcdef",
+                "Match": "REDACTED",
+            }
+        ]
+    )
+    result = v.judge_gitleaks(proc(10, "", "INF 14 commits scanned."), report)
+    assert result.status is Status.FAIL
+    assert "a.py:4 aws-access-token (commit 0123456789ab)" in result.extra
+
+
+def test_main_prints_why_a_tool_failed_in_ascii(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fake_module(module: str, *args: str, **kwargs: object) -> object:
+        if module == "mypy":
+            return proc(1, "src/a.py:1: error: caf\u00e9 \u2713 wrong type\nFound 1 error", "")
+        return proc(0, "All checks passed!")
+
+    monkeypatch.setattr(v, "run_module", fake_module)
+    monkeypatch.setattr(v, "_secrets_check", lambda: v.Result("secrets", Status.PASS, "ok"))
+    assert v.main([]) == 1
+    out = capsys.readouterr().out
+    out.encode("ascii")
+    assert "src/a.py:1: error: caf" in out and "wrong type" in out
+    assert "running mypy" in out
+
+
+def test_main_output_never_contains_a_secret_value(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(v, "run_module", lambda module, *args, **kwargs: proc(0, "ok"))
+    monkeypatch.setattr(v, "_pytest_and_coverage", list)
+    item = {"type": "AWS Access Key", "line_number": 3, "hashed_value": "x"}
+    found = json.dumps({"plugins_used": [{"name": "A"}], "results": {"a.py": [item]}})
+    leaked = v.judge_detect_secrets(proc(0, found, f"note {FAKE_KEY}"), 5)
+    monkeypatch.setattr(v, "_secrets_check", lambda: leaked)
+    v.main([])
+    assert FAKE_KEY not in capsys.readouterr().out
