@@ -58,12 +58,15 @@ rogue autonomous agents without inspecting their internal code.
 
 ## 5. Project phases
 
-- ✅ Phase 0 — Bootstrap (completed).
-- 🟡 Phase 1 — Stable MVP (current).
-- 🔵 Phase 2 — ML-based detection.
-- 🟣 Phase 3 — Adaptive policies (RL).
-- 🟢 Phase 4 — Integrations.
-- 🔴 Phase 5 — Production.
+- ✅ v0.1 — host-level MVP (completed, legacy).
+- 🟡 M1 / Phase 1 — Safety core (current): session, evidence, signature,
+  policy engine, reversible containment, minimal arena.
+- 🔵 M2 / Phase 2 — Hunter and containment: inference, irreversible
+  rungs, tripwires, full arena, fine-tuning.
+- 🟢 M3 / Phase 3 — Validation and release.
+
+See [docs/roadmap.md](docs/roadmap.md) and ADR-007 in
+[docs/decisions.md](docs/decisions.md).
 
 ## 6. Conventions
 

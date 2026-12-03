@@ -31,11 +31,19 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - `README.md`: new "Author and citation" section.
 - SPDX license and copyright headers on all Python source files.
 - `GOVERNANCE.md`: founder listed by full name.
-- ADR-007 (`proposed`): pivot to on-demand hunting, containment and
-  governance of autonomous agents on Kubernetes.
-- Hunt track registered in `TASKS.md` (TASK-011 to TASK-021, blocked until
-  ADR-007 is accepted) and in `docs/roadmap.md`; TASK-002, TASK-003 and
-  TASK-007 flagged as superseded if the ADR is accepted.
+- ADR-007 **accepted** and aligned with specification v2: platform-agnostic
+  Kubernetes, arena with three agents and eight scenarios, closed and open
+  decisions, project governance by commissions.
+- `TASKS.md` reorganized around the hunt track with milestones M1–M3:
+  TASK-011 is the current task; TASK-022 to TASK-033 added (policy engine,
+  event schema, controller and emergency shutdown, containment spike,
+  deterministic detectors, minimal arena, dataset, fine-tuning, supply
+  chain, evidence store, notifications, release); TASK-021 split;
+  TASK-002, TASK-003 and TASK-007 discarded; TASK-004, 005, 006 and 009
+  deferred.
+- `docs/roadmap.md` rewritten by phase, with exit criteria.
+- `GOVERNANCE.md`: commission roles and decision matrix.
+- `README.md`: project status note marking v0.1 as legacy.
 
 ### Fixed
 - `BaseSensor.stream()` is no longer declared `async def` (mypy inferred it
@@ -43,7 +51,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - `tests/e2e/test_demo.py` now uses `asyncio.create_subprocess_exec` instead
   of `subprocess.Popen` (ASYNC220).
 
-## [0.1.0] — 2024-XX-XX
+## [0.1.0] — 2026-09-21
 
 First MVP release.
 
