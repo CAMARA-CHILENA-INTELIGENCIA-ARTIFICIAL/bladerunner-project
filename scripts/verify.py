@@ -206,6 +206,27 @@ def judge_pytest(proc: Proc, junit_xml: str) -> Result:
     return Result(name, Status.PASS, f"{executed} passed, {skipped} skipped")
 
 
+_PROPERTY_MODULE = re.compile(r"(^|\.)\w*_properties(\.|$)")
+
+
+def judge_properties(junit_xml: str) -> Result:
+    """Property-based test cases are those of the ``*_properties`` modules in the pytest report."""
+    name = "hypothesis"
+    try:
+        root = ET.fromstring(junit_xml)  # nosec B314 - file written by our own pytest run
+    except ET.ParseError:
+        return _not_run(name, "no readable JUnit report")
+    cases = [c for c in root.iter("testcase") if _PROPERTY_MODULE.search(c.get("classname", ""))]
+    skipped = [c for c in cases if c.find("skipped") is not None]
+    failed = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+    executed = len(cases) - len(skipped)
+    if failed:
+        return Result(name, Status.FAIL, f"{len(failed)} of {len(cases)} property case(s) failed")
+    if executed <= 0:
+        return _not_run(name, "no property tests were executed")
+    return Result(name, Status.PASS, f"{executed} property test(s) passed, no counterexamples")
+
+
 def judge_bandit(proc: Proc) -> Result:
     name = "bandit"
     early = _no_start(name, proc)
@@ -535,7 +556,7 @@ def _pytest_and_coverage() -> list[Result]:
             f"--junitxml={junit}",
         )
         xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
-        results = [_with_output(judge_pytest(proc, xml_text), proc)]
+        results = [_with_output(judge_pytest(proc, xml_text), proc), judge_properties(xml_text)]
         report = _json(cov_json.read_text(encoding="utf-8")) if cov_json.is_file() else None
     if isinstance(report, dict):
         results += judge_coverage(report, GATED_PACKAGES, LEGACY_COVERAGE_FLOOR)
