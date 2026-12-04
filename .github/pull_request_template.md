@@ -12,13 +12,13 @@ Closes #<!-- issue number -->
 
 <!-- Check with [x] whatever applies. -->
 
-- [ ] 🟢 Feature (new functionality)
-- [ ] 🔴 Bugfix (bug fix)
-- [ ] 📚 Docs (documentation only)
-- [ ] ♻️ Refactor (no functional change)
-- [ ] 🧪 Test (tests only)
-- [ ] 🔧 Chore (maintenance)
-- [ ] 🔒 Security (security patch)
+- [ ] Feature (new functionality)
+- [ ] Bugfix (bug fix)
+- [ ] Docs (documentation only)
+- [ ] Refactor (no functional change)
+- [ ] Test (tests only)
+- [ ] Chore (maintenance)
+- [ ] Security (security patch)
 
 ## Checklist (Definition of Done)
 
@@ -30,7 +30,7 @@ See [DEFINITION_OF_DONE.md](../DEFINITION_OF_DONE.md) for the full criteria.
 - [ ] `pytest -v` passes.
 - [ ] Global coverage does not drop.
 - [ ] `CHANGELOG.md` updated under `[Unreleased]`.
-- [ ] `TASKS.md` updated (task moved to "✅ Completed").
+- [ ] `TASKS.md` updated (task moved to "Completed").
 - [ ] Documentation updated (`docs/*.md`, `README.md`, etc.) if applicable.
 - [ ] No secrets, `.env`, `.ai/`, `CLAUDE.local.md`, or personal data in the diff.
 - [ ] No new dependencies without justification.

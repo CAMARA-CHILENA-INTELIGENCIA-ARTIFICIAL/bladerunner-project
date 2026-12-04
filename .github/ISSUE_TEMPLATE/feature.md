@@ -1,5 +1,5 @@
 ---
-name: 🟢 Feature request
+name: Feature request
 about: Propose new functionality
 title: "[FEAT] "
 labels: ["enhancement", "triage"]

@@ -65,12 +65,12 @@ vulnerabilities before anything is declared done.
 
 ## 5. Project phases
 
-- ✅ v0.1 — host-level MVP (completed, legacy).
-- 🟡 M1 / Phase 1 — Safety core (current): session, evidence, signature,
+- v0.1 — host-level MVP (completed, legacy).
+- M1 / Phase 1 — Safety core (current): session, evidence, signature,
   policy engine, reversible containment, minimal arena.
-- 🔵 M2 / Phase 2 — Hunter and containment: inference, irreversible
+- M2 / Phase 2 — Hunter and containment: inference, irreversible
   rungs, tripwires, full arena, fine-tuning.
-- 🟢 M3 / Phase 3 — Validation and release.
+- M3 / Phase 3 — Validation and release.
 
 See [docs/roadmap.md](docs/roadmap.md) and ADR-007 in
 [docs/decisions.md](docs/decisions.md).
