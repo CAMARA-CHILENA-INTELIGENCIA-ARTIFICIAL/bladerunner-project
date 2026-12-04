@@ -614,7 +614,7 @@ def test_main_output_never_contains_a_secret_value(
         "Match": f'aws_access_key_id = "{FAKE_KEY}"',
     }
 
-    def fake_run(argv: list[str], timeout: float, env: object = None) -> object:
+    def fake_run(argv: list[str], timeout: float, env: object = None, cwd: object = None) -> object:
         if argv[0] == "gitleaks":
             Path(argv[argv.index("--report-path") + 1]).write_text(json.dumps([leak]))
             return proc(10, "", "INF 1 commits scanned.")
@@ -662,3 +662,52 @@ def test_detect_secrets_does_not_skip_files_by_extension(
 ) -> None:
     _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1", name: _LINE.encode()})
     assert _check().status is Status.FAIL
+
+
+# --- the demo row ----------------------------------------------------------------------
+
+DEMO_OUT = "Result: INTACT\nchanged on purpose\nResult: TAMPERED\n"
+
+
+def test_demo_passes_with_exit_zero_and_both_results_in_order() -> None:
+    result = v.judge_demo(proc(0, DEMO_OUT))
+    assert result.name == "demo" and result.status is Status.PASS
+
+
+def test_demo_that_ran_and_failed_fails() -> None:
+    failed = proc(1, "Result: INTACT\n", "Traceback (most recent call last)\nboom")
+    result = v._with_output(v.judge_demo(failed), failed)
+    assert result.status is Status.FAIL
+    assert "boom" in result.extra
+
+
+@pytest.mark.parametrize(
+    "out",
+    ["", "Result: INTACT\n", "Result: TAMPERED\nResult: INTACT\n", "Result: TAMPERED\n"],
+    ids=["silent", "no-tamper-result", "wrong-order", "no-intact-result"],
+)
+def test_demo_without_proof_of_its_work_is_not_run(out: str) -> None:
+    assert v.judge_demo(proc(0, out)).status is Status.NOT_RUN
+
+
+@pytest.mark.parametrize("code", [None])
+def test_demo_that_could_not_start_is_not_run(code: None) -> None:
+    result = v.judge_demo(proc(code, "", "could not start: boom"))
+    assert result.status is Status.NOT_RUN
+
+
+def test_demo_check_leaves_no_evidence_in_the_repository(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[Path] = []
+
+    def fake_run(
+        argv: list[str], timeout: float, env: object = None, cwd: Path | None = None
+    ) -> object:
+        assert cwd is not None
+        seen.append(cwd)
+        return proc(0, DEMO_OUT)
+
+    monkeypatch.setattr(v, "_run", fake_run)
+    assert v._demo_check().status is Status.PASS
+    assert seen and seen[0] != v.ROOT and v.ROOT not in seen[0].parents

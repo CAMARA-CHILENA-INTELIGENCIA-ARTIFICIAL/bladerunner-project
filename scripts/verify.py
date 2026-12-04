@@ -86,7 +86,12 @@ def _read(handle: Any) -> str:
     return _text(handle.read())
 
 
-def _run(argv: Sequence[str], timeout: float, env: Mapping[str, str] | None = None) -> Proc:
+def _run(
+    argv: Sequence[str],
+    timeout: float,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> Proc:
     # Output goes to temporary files, not pipes: after a timeout a surviving grandchild
     # can hold a pipe open and make subprocess.run wait on it without limit (Windows).
     full_env = {**os.environ, "PYTHONUTF8": "1", **(env or {})}
@@ -94,7 +99,7 @@ def _run(argv: Sequence[str], timeout: float, env: Mapping[str, str] | None = No
         try:
             done = subprocess.run(  # nosec B603 - argv is built here, no shell
                 list(argv),
-                cwd=ROOT,
+                cwd=cwd or ROOT,
                 env=full_env,
                 stdin=subprocess.DEVNULL,
                 stdout=out,
@@ -223,6 +228,24 @@ def judge_properties(junit_xml: str) -> Result:
     if executed <= 0:
         return _not_run(name, "no property tests were executed")
     return Result(name, Status.PASS, f"{executed} property test(s) passed, no counterexamples")
+
+
+_DEMO_PROOF = ("Result: INTACT", "Result: TAMPERED")
+
+
+def judge_demo(proc: Proc) -> Result:
+    """PASS needs exit 0 and the demo's two results, in order: its output is the proof of work."""
+    name = "demo"
+    if proc.returncode is None:
+        return _not_run(name, f"did not run: {_last_line(proc)}")
+    if proc.returncode != 0:
+        return Result(name, Status.FAIL, f"the demo failed (exit {proc.returncode})")
+    first, second = (proc.stdout.find(marker) for marker in _DEMO_PROOF)
+    if first < 0 or second < first:
+        return _not_run(name, "exit 0, but the output does not show the checks the demo makes")
+    return Result(
+        name, Status.PASS, "ran to the end; the evidence was intact, then detected as changed"
+    )
 
 
 def judge_bandit(proc: Proc) -> Result:
@@ -535,6 +558,15 @@ def _detect_secrets_check() -> Result:
     return _with_output(result, proc, stdout=False)
 
 
+def _demo_check() -> Result:
+    # In a temporary folder: the demo writes its evidence to ``evidence/`` in its working directory.
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = _run(
+            [sys.executable, str(ROOT / "examples" / "hunt_session_demo.py")], 300, cwd=Path(tmp)
+        )
+    return _with_output(judge_demo(proc), proc)
+
+
 def _secrets_check() -> Result:
     shallow = judge_shallow(_run(["git", "rev-parse", "--is-shallow-repository"], 60))
     if shallow:
@@ -624,6 +656,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     results.append(_with_output(judge_pip_audit(proc), proc, stdout=False))
     _step("secrets")
     results.append(_secrets_check())
+    _step("demo")
+    results.append(_demo_check())
     print()
     print(_table(results))
     notes = _diagnostics(results)

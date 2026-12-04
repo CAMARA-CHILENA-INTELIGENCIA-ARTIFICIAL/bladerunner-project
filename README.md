@@ -70,6 +70,16 @@ Spins up a simulated rogue agent and watches Bladerunner detect and kill it end 
 python examples/run_demo.py
 ```
 
+### Run the hunt session demo
+
+Opens a hunt session in observe mode, closes it by TTL (on a manual clock, so it finishes at
+once), then verifies the evidence it wrote and shows that a changed copy is detected. It needs no
+cluster. Evidence goes to `evidence/` in the current directory.
+
+```bash
+python examples/hunt_session_demo.py
+```
+
 ### Watch a real process
 
 ```bash

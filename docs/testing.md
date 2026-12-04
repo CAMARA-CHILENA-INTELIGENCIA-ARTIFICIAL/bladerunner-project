@@ -50,6 +50,7 @@ that CI runs as the `verify` job. Pytest runs once, with `--cov=bladerunner --co
 | pytest | at least one test executed, none failed |
 | coverage | each package in `GATED_PACKAGES` has >= 90 % of lines and of branches; all other code is at or above `LEGACY_COVERAGE_FLOOR` (combined lines and branches), which only goes up |
 | hypothesis | at least one property test (`*_properties` modules) executed, none failed |
+| demo | `examples/hunt_session_demo.py` exits 0 in a temporary folder and prints its two results, `INTACT` and then `TAMPERED`; it exits 1 if it fails, and it leaves nothing in the repository |
 | bandit, pip-audit | a complete report with no findings |
 | secrets | gitleaks scanned the full git history with no leaks; gitleaks scans commits, so uncommitted changes are not covered until committed; where gitleaks is not installed, detect-secrets scanned the tracked files (not the history), and a tracked text file that is not valid UTF-8 or cannot be read makes the check NOT RUN. A shallow clone never passes |
 

@@ -59,6 +59,55 @@ Rules for code that acts on a session:
 - Evidence can show an authorization or an extension whose caller was told it was rejected,
   when an abort arrived during the write. It does not prove that an action ran.
 
+## Hunt session evidence
+
+`EvidenceStore` (`src/bladerunner/hunt/evidence.py`) is the only writer of a session's evidence:
+
+```
+evidence/hs-<16 hex>/
+  session.json          scope, TTL, mode, trigger and who opened it; written once
+  events/000001.json    one file per event: seq, source, type, payload, prev_hash
+  manifest.json         written only when the session closes
+```
+
+Each event carries the SHA-256 of the previous file in `prev_hash`; the first one carries that of
+`session.json`, which ties the chain to its session. `manifest.json` lists the hash of every file
+and the head of the chain. `HuntSession.manifest_sha256` is the hash of the manifest itself: keep a
+copy outside the evidence directory.
+
+What `verify_evidence` detects:
+
+| Change | Sealed session | Sealed, with the manifest hash kept elsewhere | Open session |
+|---|---|---|---|
+| Altering, deleting, inserting or reordering events in the middle | yes | yes | yes |
+| Altering or truncating the end, or appending to it | yes | yes | no |
+| Extra files, symbolic links, a folder swapped for another session's | yes | yes | yes |
+| Changing the evidence and rewriting `manifest.json` | no | yes | not applicable |
+| Deleting the manifest | reported as not sealed, never as intact | same | not applicable |
+| Deleting the whole folder | no | yes (it does not exist) | no |
+
+It detects partial changes. It does not make the evidence tamper-proof: signing (TASK-015) and an
+external store (TASK-031) cover the rest.
+
+Secrets are replaced by a fingerprint before anything is written: pydantic `SecretStr` values,
+values under sensitive keys (`password`, `token`, `api_key`, `authorization`, and the `name` and
+`value` pairs of Kubernetes environment variables) and known patterns in free text (PEM keys, AWS
+keys, GitHub tokens, JWTs, `Bearer` tokens, `password=` and credentials in URLs). Data that cannot
+be serialized becomes an `unserializable` event without its content.
+
+Known limits:
+
+- A secret with no recognizable name or shape in free text is not detected.
+- A hostile agent can hide its own text by placing it after a sensitive name, so detectors must
+  read events before redaction, and sensors should record the executable, process id and
+  destination as separate fields.
+- Files are not synced to disk: a power cut can lose the last events.
+- Data in NTFS alternate streams is not detected.
+- A signal handler that raises during `append` can turn an event into `unserializable`.
+- A session without `manifest_sha256` has no confirmed seal.
+
+`python examples/hunt_session_demo.py` shows the whole cycle, including a changed copy being caught.
+
 ## Overview
 
 Four decoupled layers connected by an event bus:
