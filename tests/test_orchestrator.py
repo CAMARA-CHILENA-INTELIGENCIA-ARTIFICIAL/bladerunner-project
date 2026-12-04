@@ -2,9 +2,12 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 
 import asyncio
+import inspect
 
-from bladerunner.actuators.log_only import LogOnlyActuator
-from bladerunner.core.events import ActionKind, Event, EventKind, Severity, Verdict
+import pytest
+
+from bladerunner.cli import watch
+from bladerunner.core.events import Action, ActionKind, Event, EventKind, Severity, Verdict
 from bladerunner.core.orchestrator import Orchestrator
 
 
@@ -34,12 +37,48 @@ class FakeSensor:
         yield Event(kind=EventKind.CUSTOM, source=self.name, agent_id="a1", data={})
 
 
-def test_orchestrator_downgrades_in_monitor_mode() -> None:
-    sensor = FakeSensor()
+class SpyActuator:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.calls: list[Action] = []
+
+    def execute(self, action: Action) -> Action:
+        self.calls.append(action)
+        action.executed = True
+        return action
+
+
+@pytest.mark.parametrize("mode", ["observe", "monitor", "typo"])
+def test_orchestrator_only_observes_unless_enforce(mode: str) -> None:
+    kill = SpyActuator("kill")
+    alert = SpyActuator("alert")
     orch = Orchestrator(
-        sensors=[sensor],
+        sensors=[FakeSensor()],
         detectors=[AlwaysAnomalousDetector()],
-        actuators={ActionKind.ALERT: LogOnlyActuator()},
-        mode="monitor",
+        actuators={ActionKind.KILL: kill, ActionKind.ALERT: alert},
+        mode=mode,
     )
     asyncio.run(orch.run())
+    assert kill.calls == []
+    assert [a.kind for a in alert.calls] == [ActionKind.ALERT]
+
+
+def test_orchestrator_enforce_reaches_the_kill_actuator() -> None:
+    kill = SpyActuator("kill")
+    orch = Orchestrator(
+        sensors=[FakeSensor()],
+        detectors=[AlwaysAnomalousDetector()],
+        actuators={ActionKind.KILL: kill},
+        mode="enforce",
+    )
+    asyncio.run(orch.run())
+    assert [a.kind for a in kill.calls] == [ActionKind.KILL]
+
+
+def test_orchestrator_defaults_to_observe() -> None:
+    assert Orchestrator(sensors=[], detectors=[], actuators={}).mode == "observe"
+
+
+def test_cli_watch_defaults_to_observe() -> None:
+    default = inspect.signature(watch).parameters["mode"].default
+    assert default.default == "observe"

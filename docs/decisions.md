@@ -27,7 +27,8 @@ Alternatives: eBPF, APM, instrumentation.
 ## ADR-005: `monitor` mode by default
 
 Accepted. Secure by default. Refined by ADR-007: the mode is renamed
-`observe` in TASK-011.
+`observe` in TASK-011. Any mode other than `enforce` now only observes, so a
+leftover `monitor` value stays safe.
 Alternatives: enforce by default.
 
 ## ADR-006: Apache 2.0

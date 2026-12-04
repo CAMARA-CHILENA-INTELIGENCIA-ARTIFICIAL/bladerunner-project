@@ -15,5 +15,5 @@ It must not be used to attack third-party systems.
 ## Rules
 
 - Never offensive actions outside the perimeter.
-- `monitor` mode by default.
+- `observe` mode by default.
 - Mandatory auditing of actions.
