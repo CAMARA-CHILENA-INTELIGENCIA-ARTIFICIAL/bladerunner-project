@@ -24,7 +24,7 @@ from bladerunner.hunt.session import (
 from tests.hunt_fakes import FakeRecorder
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
-TTL = timedelta(days=1)
+TTL = timedelta(hours=4)
 SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
 ACTION_STATES = (State.CONTAINING, State.VERIFYING)  # the clock waits for these to finish
 
@@ -84,7 +84,7 @@ class HuntMachine(RuleBasedStateMachine):
         if state in forward:
             self.apply(forward[state])
 
-    @rule(seconds=st.sampled_from([0, 1, 60, 3600, 43200]))
+    @rule(seconds=st.sampled_from([0, 1, 60, 600, 7200]))
     def advance(self, seconds: int) -> None:
         self.clock.advance(timedelta(seconds=seconds))
 

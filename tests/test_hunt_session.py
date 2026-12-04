@@ -37,6 +37,7 @@ from tests.hunt_fakes import FakeRecorder
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
+MICROSECOND = timedelta(microseconds=1)
 SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
 NON_FINAL = [s for s in State if s is not State.CLOSED]
 
@@ -147,6 +148,22 @@ def test_tripwire_can_observe() -> None:
 def test_invalid_ttl(ttl: timedelta) -> None:
     with pytest.raises(ValueError, match="ttl"):
         open_session(ttl=ttl)
+
+
+def test_the_ttl_has_a_maximum() -> None:
+    longest = timedelta(hours=4)
+    info = open_session(ttl=longest).info
+    assert info.expires_at - info.created_at == longest
+    with pytest.raises(ValueError, match="ttl"):
+        open_session(ttl=longest + MICROSECOND)
+
+
+def test_the_maximum_ttl_can_only_be_lowered() -> None:
+    open_session(ttl=TTL, max_ttl=TTL)
+    with pytest.raises(ValueError, match="ttl"):
+        open_session(ttl=TTL + MICROSECOND, max_ttl=TTL)
+    with pytest.raises(ValueError, match="ttl"):
+        open_session(ttl=timedelta(hours=4) + MICROSECOND, max_ttl=timedelta(days=1))
 
 
 @pytest.mark.parametrize("field", ["namespace", "kind", "name"])
@@ -371,7 +388,61 @@ def test_unverified_extension_is_rejected_and_recorded(options: dict[str, Any]) 
     assert hunt.session.state is State.CLOSED
 
 
-@pytest.mark.parametrize("extra", [timedelta(0), timedelta(seconds=-1), timedelta.max])
+@pytest.mark.parametrize(
+    ("options", "longest"),
+    [
+        ({}, timedelta(hours=1)),
+        ({"max_extension": timedelta(minutes=5)}, timedelta(minutes=5)),
+        ({"max_extension": timedelta(days=1)}, timedelta(hours=1)),
+    ],
+    ids=["default", "lowered", "not raised"],
+)
+def test_an_extension_has_a_maximum(options: dict[str, Any], longest: timedelta) -> None:
+    calls: list[object] = []
+    hunt = Hunt(verify_extension=lambda *args: calls.append(args) is None, **options)
+    with pytest.raises(ExtensionRejected):
+        hunt.extend(longest + MICROSECOND)
+    assert calls == []
+    assert len(hunt.recorder.of_type("extension_rejected")) == 1
+    assert hunt.session.expires_at == START + TTL
+    hunt.extend(longest)
+    assert hunt.session.expires_at == START + TTL + longest
+
+
+def test_a_failed_verifier_is_logged_without_its_message(caplog: pytest.LogCaptureFixture) -> None:
+    def verify(info: SessionInfo, expires_at: datetime, actor: str, signature: bytes) -> bool:
+        raise RuntimeError(f"bad signature {signature!r}")
+
+    hunt = Hunt(verify_extension=verify)
+    with pytest.raises(ExtensionRejected):
+        hunt.extend()
+    assert "RuntimeError" in caplog.text
+    assert "bad signature" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert [record.levelname for record in caplog.records] == ["ERROR"]
+
+
+def test_a_long_actor_is_cut_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    hunt = Hunt(State.OBSERVING)
+
+    def handler(operation: str) -> None:
+        hunt.recorder.on_write = lambda operation: None
+        hunt.session.apply(Event.ABORT, actor="x" * 10_000)
+
+    hunt.recorder.on_write = handler
+    with pytest.raises(TransitionRejected):
+        hunt.apply(Event.PROPOSE)
+    with pytest.raises(TransitionRejected):
+        hunt.session.apply(Event.PREPARE, actor="x" * 10_000)
+    assert len(caplog.records) == 2
+    for record in caplog.records:
+        assert "x" * 200 in record.getMessage()
+        assert "x" * 201 not in record.getMessage()
+
+
+@pytest.mark.parametrize(
+    "extra", [timedelta(0), timedelta(seconds=-1), timedelta.min, timedelta.max]
+)
 def test_invalid_extension(extra: timedelta) -> None:
     hunt = Hunt(verify_extension=lambda *args: True)
     with pytest.raises(ExtensionRejected):
