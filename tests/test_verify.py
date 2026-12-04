@@ -489,13 +489,52 @@ def test_main_prints_why_a_tool_failed_in_ascii(
 
 
 def test_main_output_never_contains_a_secret_value(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(v, "run_module", lambda module, *args, **kwargs: proc(0, "ok"))
+    # A real detect-secrets run over a repository that holds the key, driven through main().
+    _repo(tmp_path, monkeypatch, {"leak.py": _LINE.encode()})
+    real = v.run_module
+    fake = proc(0, "ok", "")
+
+    def module(name: str, *args: str, **kwargs: object) -> object:
+        return real(name, *args, **kwargs) if name == "detect_secrets" else fake
+
+    monkeypatch.setattr(v, "run_module", module)
     monkeypatch.setattr(v, "_pytest_and_coverage", list)
-    item = {"type": "AWS Access Key", "line_number": 3, "hashed_value": "x"}
-    found = json.dumps({"plugins_used": [{"name": "A"}], "results": {"a.py": [item]}})
-    leaked = v.judge_detect_secrets(proc(0, found, f"note {FAKE_KEY}"), 5)
-    monkeypatch.setattr(v, "_secrets_check", lambda: leaked)
-    v.main([])
-    assert FAKE_KEY not in capsys.readouterr().out
+    assert v.main([]) == 1
+    out = capsys.readouterr().out
+    assert "leak.py:1" in out
+    assert FAKE_KEY not in out
+
+
+@pytest.mark.parametrize(
+    "name", ["we" + chr(34) + "ird.py", "back" + chr(92) + "slash.py", "tab" + chr(9) + ".py"]
+)
+def test_detect_secrets_with_a_name_git_still_quotes_is_not_run(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    clean = json.dumps({"plugins_used": [{"name": "A"}], "results": {}})
+
+    def fake_run(argv: list[str], timeout: float, env: object = None) -> object:
+        return proc(0, "ok.py" + chr(0) + name + chr(0))
+
+    monkeypatch.setattr(v, "_run", fake_run)
+    monkeypatch.setattr(v, "run_module", lambda *args, **kwargs: proc(0, clean))
+    result = v._detect_secrets_check()
+    assert result.status is Status.NOT_RUN
+    assert "quot" in result.detail
+
+
+def test_bandit_skipped_files_are_named_with_their_reason() -> None:
+    errors = [{"filename": "src/x.py", "reason": "syntax error while parsing AST"}]
+    result = v.judge_bandit(proc(0, _bandit(errors, 100, [])))
+    assert result.status is Status.NOT_RUN
+    assert "src/x.py: syntax error while parsing AST" in result.extra
+
+
+@pytest.mark.parametrize("name", ["site.css", "deps.lock", "go.sum", "icon.svg", "app.js.map"])
+def test_detect_secrets_does_not_skip_files_by_extension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1", name: _LINE.encode()})
+    assert _check().status is Status.FAIL
