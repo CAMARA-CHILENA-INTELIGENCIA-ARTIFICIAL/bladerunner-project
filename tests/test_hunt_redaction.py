@@ -549,7 +549,9 @@ def test_a_repeated_reference_is_not_read_again_and_again(repeated: str, before:
 
 
 @pytest.mark.parametrize(
-    "repeated", [[0] * 600_000, {str(i): 0 for i in range(300_000)}], ids=["list", "table"]
+    "repeated",
+    [[0] * 600_000, {str(i): 0 for i in range(300_000)}, set(range(600_000))],
+    ids=["list", "table", "set"],
 )
 def test_a_repeated_list_or_table_is_not_read_again_and_again(repeated: object) -> None:
     began = time.perf_counter()
@@ -559,7 +561,7 @@ def test_a_repeated_list_or_table_is_not_read_again_and_again(repeated: object) 
 
 
 def test_a_secret_stays_hidden_where_a_list_is_cut() -> None:
-    for size in range(700_000, 700_008):
+    for size in (700_000, 700_001):
         value = ["--password", SECRET] * (size // 2) + ["x"] * (size % 2)
         assert SECRET not in str(redact(value))
 

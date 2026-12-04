@@ -249,6 +249,7 @@ class HuntSession:
     def apply(self, event: Event, *, actor: str, detail: str = "") -> State:
         """Take a transition, or raise ``TransitionRejected``. An abort never waits for another call.
 
+        Only a log handler that hangs can delay its return, with the session already closed.
         A signal handler should abort and return. If it raises during a write, the session
         closes but its evidence stays unsealed.
         """
@@ -519,7 +520,7 @@ class HuntSession:
 
     def _record_rejection(self, type: str, reason: str, actor: str, detail: str = "") -> None:
         if self._current() is State.CLOSED:
-            # The evidence is sealed, or waits only for what it accepted. The detail stays out of the log: it is not redacted.
+            # The evidence takes no more. The detail is not redacted, so it stays out of the log.
             shown = actor[:_MAX_LOGGED_ACTOR]
             logger.warning("%s: %s by %r: %s", self._info.session_id, type, shown, reason)
             return

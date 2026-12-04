@@ -42,7 +42,7 @@ _REDACTING = threading.RLock()
 
 _UNSERIALIZABLE = "unserializable"
 # What redaction and serialization raise for data they refuse, or that changes meanwhile.
-_REFUSED = (TypeError, ValueError, LookupError, RuntimeError)
+_REFUSED = (TypeError, ValueError, LookupError, RuntimeError, ArithmeticError)
 
 # Limit for an event or session.json, in bytes. The two million characters that redaction accepts
 # take up to 24 MB as JSON.

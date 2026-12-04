@@ -50,6 +50,7 @@ Known limits:
 - `abort` never waits for another call. It closes the session at once, and the operations in
   progress record it and seal the evidence when they end, so `manifest_sha256` can still be `None`
   when it returns. Stop the sensors and wait for their calls before you read it or exit.
+- A log handler that hangs can delay the return of `abort`, but the session is already closed.
 - A close also waits, to be recorded, for the observations that the session had already accepted.
   Many large and hostile ones can delay the seal, but not the close.
 - If writing evidence fails or is interrupted, the session closes from any state and its
