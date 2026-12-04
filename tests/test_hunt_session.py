@@ -466,14 +466,66 @@ def test_record_returns_the_citation() -> None:
     ]
 
 
-@pytest.mark.parametrize("source", ["session", "Session", " session "])
-def test_sensors_cannot_forge_session_events(source: str) -> None:
+@pytest.mark.parametrize(
+    "source",
+    [
+        "session",
+        "Session",
+        " session ",
+        "session\n",
+        "session\u200b",  # zero-width space
+        "\u0455ession",  # Cyrillic letter that looks like an s
+        "Falco",
+        "net flow",
+        "7net",
+        "x" * 64,
+        None,
+    ],
+)
+def test_sensors_cannot_pass_as_the_session(source: Any) -> None:
     hunt = Hunt()
-    with pytest.raises(ValueError, match="reserved"):
-        hunt.session.record(source, "transition", {"to": "closed"})
-    with pytest.raises(ValueError, match="reserved"):
+    with pytest.raises(ValueError, match="source"):
+        hunt.session.record(source, "log", {})
+    with pytest.raises(ValueError, match="source"):
         hunt.session.record_unavailable(source, "down")
     assert hunt.recorder.events == []
+
+
+@pytest.mark.parametrize("source", ["x", "x" * 63, "cilium.hubble-2_a"])
+def test_ordinary_source_names_are_accepted(source: str) -> None:
+    hunt = Hunt()
+    hunt.session.record(source, "log", {})
+    assert hunt.recorder.events == [(source, "log", {})]
+
+
+@pytest.mark.parametrize(
+    "type",
+    [
+        "transition",
+        "transition_rejected",
+        "ttl_extended",
+        "extension_rejected",
+        "record_rejected",
+    ],
+)
+def test_sensors_cannot_use_the_types_of_the_session(type: str) -> None:
+    hunt = Hunt()
+    with pytest.raises(ValueError, match="type"):
+        hunt.session.record("falco", type, {"from": "proposal", "to": "containing"})
+    assert hunt.recorder.events == []
+
+
+def test_every_type_that_the_session_writes_is_reserved() -> None:
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: True)
+    hunt.extend()
+    for operation in (lambda: hunt.extend(timedelta(0)), lambda: hunt.apply(Event.PREPARE)):
+        with pytest.raises((ExtensionRejected, TransitionRejected)):
+            operation()
+    written = {type for source, type, _ in hunt.recorder.events if source == "session"}
+    assert len(written) == 4
+    for type in written:
+        with pytest.raises(ValueError, match="type"):
+            hunt.session.record("falco", type, {})
 
 
 def test_reading_state_at_expiry_reports_an_evidence_failure_once() -> None:

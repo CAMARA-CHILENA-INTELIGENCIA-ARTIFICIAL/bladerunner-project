@@ -169,8 +169,8 @@ def test_a_hunt_session_leaves_verifiable_evidence_without_secrets(tmp_path: Pat
         opened_by=f"ana password={SECRET}",
         open_recorder=lambda info: EvidenceStore(tmp_path, info),
     )
-    session.record(f"token={SECRET}", f"password={SECRET}", {"password": SECRET})
-    session.record(f"token={SECRET}", f"password={SECRET}", {"x": float("nan"), "y": SECRET})
+    session.record("process", f"password={SECRET}", {"password": SECRET})
+    session.record("process", f"password={SECRET}", {"x": float("nan"), "y": SECRET})
     session.apply(Event.ABORT, actor="ana", detail=f"password={SECRET}")
 
     folder = tmp_path / session.info.session_id
@@ -482,11 +482,10 @@ def test_an_odd_detail_does_not_erase_a_rejection(tmp_path: Path, text: Any, sto
 @pytest.mark.parametrize(("text", "stored"), ODD_TEXT)
 def test_unavailable_is_always_recorded(tmp_path: Path, text: Any, stored: str) -> None:
     session = open_hunt(tmp_path)
-    for sensor, source in (("process", "process"), (text, stored)):
-        session.record_unavailable(sensor, text)
-        event = last_event(tmp_path, session)
-        assert (event["source"], event["type"]) == (source, "sensor_status")
-        assert event["payload"] == {"status": "UNAVAILABLE", "reason": stored}
+    session.record_unavailable("process", text)
+    event = last_event(tmp_path, session)
+    assert (event["source"], event["type"]) == ("process", "sensor_status")
+    assert event["payload"] == {"status": "UNAVAILABLE", "reason": stored}
 
 
 @pytest.mark.parametrize("accepted", [True, False])
