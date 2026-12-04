@@ -436,7 +436,7 @@ def render_report(results: Sequence[Result]) -> str:
 
 def write_report(path: Path, results: Sequence[Result]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="\n") as handle:
+    with path.open("w", encoding="utf-8", errors="backslashreplace", newline="\n") as handle:
         handle.write(render_report(results))
 
 
@@ -478,6 +478,7 @@ class Swallowed(logging.Handler):
 
 
 log.addHandler(Swallowed())
+log.setLevel(logging.WARNING)
 listing = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
 names = [os.fsdecode(n) for n in listing.split(b"\0") if n]
 scanned = 0
