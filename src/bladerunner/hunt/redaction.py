@@ -5,6 +5,7 @@
 A secret is recognized by its type, by its shape or by the name before it. In text, these are
 not detected: a secret with no name or known shape, the value of a short option such as ``-p``,
 and Kubernetes ``name``/``value`` pairs. In doubt, text is hidden.
+A hostile agent can use this to hide its own text, so detectors must read events before redaction.
 
 The input is hostile: reading it must take linear time.
 """
@@ -63,11 +64,14 @@ _NAMED = re.compile(
 )
 _BEFORE_VALUE = re.compile(r"\s*(?:(?:bearer|basic)\s+)?", re.IGNORECASE)
 _WORD = re.compile(r"(?:\S*[^\s\"'])?")
-# The first quote is already read. Two more make a triple quote.
+# A quote can be tripled or, inside other quotes, doubled. An empty value also has two quotes.
+_QUOTE = re.compile(r"""(["'])(?:\1\1|\1(?=[^\s"',;}\])]))?""")
 _UNTIL_QUOTE = {
-    '"': re.compile(r'(?:"")?(?:[^"\\]+|\\.)*', re.DOTALL),
-    "'": re.compile(r"(?:'')?(?:[^'\\]+|\\.)*", re.DOTALL),
+    '"': re.compile(r'(?:[^"\\]+|\\.)*', re.DOTALL),
+    "'": re.compile(r"(?:[^'\\]+|\\.)*", re.DOTALL),
 }
+# JSON values that are not secrets.
+_LITERAL = re.compile(r"(?:null|true|false)(?=\s*[,}\]])")
 _OPENING = "{[(\\"
 _LINE = re.compile(r"[^\n]*")
 _INDENTATION = re.compile(r"[ \t-]*")
@@ -192,13 +196,15 @@ def _is_count(name: str, text: str, start: int) -> bool:
 
 
 def _find_value(text: str, match: re.Match[str], is_argument: bool) -> tuple[int, int]:
-    """Where the value of a sensitive name starts and ends. The value of a count is empty."""
+    """Where the value of a sensitive name starts and ends. Empty if there is nothing to hide."""
     name = match["name"] or match["option"]
     start = _skip(_BEFORE_VALUE, text, match.end())
     is_word = match["option"] is not None or (match["is"] == "=" and start == match.end())
+    if match["closed"] and match["is"] == ":" and _LITERAL.match(text, start):
+        return start, start
     quote = text[start : start + 1]
     if quote in _UNTIL_QUOTE:
-        start += 1
+        start = _skip(_QUOTE, text, start)
     elif not (match["closed"] or match["option_closed"]):
         # In `'password=x y'` the quote opens before the name.
         quote = text[max(match.start() - 1, 0) : match.start()]

@@ -104,6 +104,12 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("Popen(['mysql', '--password', '{}'])", SECRET),
         ("run '--password=correct {}'", SECRET),
         ("password=a;{}", SECRET),
+        ('curl.exe -d "{{""password"":""{}""}}" https://h/', SECRET),
+        ('1,"{{""password"": ""{}""}}",x', SECRET),
+        ('login --password ""{}""', SECRET),
+        ("ALTER USER bob SET password=''{}''", SECRET),
+        ('{{"password":"null,{}"}}', SECRET),
+        ('{{"password":null{}}}', SECRET),
         ('password="""{}"""', SECRET),
         ("run\0--password\0{}\0db", SECRET),
         ("run\0--password=correct {}\0db", SECRET),
@@ -170,6 +176,8 @@ def test_a_private_key_without_its_end_is_hidden_to_the_end() -> None:
         "the password was changed - token expired, re-auth needed",
         "run --max-tokens 5000 --user bob",
         ["run", "--max-tokens", "5000", "--user", "bob", "--password"],
+        '{"password":null,"cmd":"curl"}',
+        '{"has_password": true, "cmd": "curl", "auth": false}',
         "-----BEGIN CERTIFICATE-----",
         [1, 2.5, None, True, "", "\ud800"],
     ],
@@ -183,6 +191,7 @@ def test_a_fingerprint_depends_on_the_secret_and_on_the_key() -> None:
     assert re.fullmatch(PRINT, first)
     assert redact({"password": SECRET}) == {"password": first}
     assert redact(f"password={SECRET}") == f"password={first}"
+    assert redact(f"password=''{SECRET}''") == f"password=''{first}''"
     assert redact(SecretStr("other")) != first
     assert redact(SecretStr(SECRET), b"another key") != first
 
