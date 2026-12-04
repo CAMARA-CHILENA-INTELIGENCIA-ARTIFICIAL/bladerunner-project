@@ -548,6 +548,22 @@ def test_a_repeated_reference_is_not_read_again_and_again(repeated: str, before:
     assert time.perf_counter() - began < 5
 
 
+@pytest.mark.parametrize(
+    "repeated", [[0] * 600_000, {str(i): 0 for i in range(300_000)}], ids=["list", "table"]
+)
+def test_a_repeated_list_or_table_is_not_read_again_and_again(repeated: object) -> None:
+    began = time.perf_counter()
+    stored = str(redact({"a": [repeated] * 200}))
+    assert time.perf_counter() - began < 12
+    assert "evidence lost" in stored
+
+
+def test_a_secret_stays_hidden_where_a_list_is_cut() -> None:
+    for size in range(700_000, 700_008):
+        value = ["--password", SECRET] * (size // 2) + ["x"] * (size % 2)
+        assert SECRET not in str(redact(value))
+
+
 @pytest.mark.parametrize("spaces", [0, 40_000, 90_000])
 def test_spaces_before_a_name_do_not_uncover_its_block(spaces: int) -> None:
     for shift in range(0, 16_384, 4_096):
