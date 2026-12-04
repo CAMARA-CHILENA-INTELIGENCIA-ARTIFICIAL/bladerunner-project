@@ -23,7 +23,7 @@ class Orchestrator:
         sensors: Iterable[BaseSensor],
         detectors: Iterable[BaseDetector],
         actuators: dict[ActionKind, BaseActuator],
-        mode: str = "monitor",
+        mode: str = "observe",
     ) -> None:
         self.sensors = list(sensors)
         self.detectors = list(detectors)
@@ -47,9 +47,9 @@ class Orchestrator:
         }
         kind = mapping[top.severity]
 
-        if self.mode == "monitor" and kind in (ActionKind.ISOLATE, ActionKind.KILL):
+        if self.mode != "enforce" and kind in (ActionKind.ISOLATE, ActionKind.KILL):
             logger.warning(
-                "Modo monitor: acción %s degradada a ALERT para agente %s",
+                "Modo observe: acción %s degradada a ALERT para agente %s",
                 kind.value,
                 top.event.agent_id,
             )

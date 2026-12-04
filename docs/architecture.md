@@ -65,7 +65,7 @@ Four decoupled layers connected by an event bus:
 
 - External observation: does not require access to the agent's code.
 - Graduated countermeasures: log → alert → restrict → isolate → kill.
-- Optional human in the loop: `monitor` vs. `enforce`.
+- Optional human in the loop: `observe` vs. `enforce`.
 - Extensible: plugins for sensors/detectors/actuators.
 - Defensive by design.
 - Auditable.
@@ -94,4 +94,4 @@ Four decoupled layers connected by an event bus:
 | HIGH | ISOLATE |
 | CRITICAL | KILL |
 
-In `monitor` mode, ISOLATE and KILL are downgraded to ALERT.
+In `observe` mode, ISOLATE and KILL are downgraded to ALERT.

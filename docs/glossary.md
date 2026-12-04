@@ -12,7 +12,7 @@
 | Verdict | A detector's output. |
 | Action | A decision: LOG, ALERT, RESTRICT, ISOLATE, KILL. |
 | Severity | INFO, LOW, MEDIUM, HIGH, CRITICAL. |
-| monitor | Log/alert only. |
+| observe | Log/alert only. Any mode other than `enforce` behaves this way. |
 | enforce | Allows ISOLATE and KILL. |
 | ADR | Architecture Decision Record. |
 | Sandbox | An isolated environment. |
