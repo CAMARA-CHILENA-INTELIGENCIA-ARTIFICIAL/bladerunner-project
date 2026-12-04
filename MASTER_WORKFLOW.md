@@ -45,7 +45,7 @@ rogue autonomous agents without inspecting their internal code.
 8. Run `ruff check . && pytest -v`.
 9. Commit using Conventional Commits with sign-off (`git commit -s`), push
    your branch, open a PR.
-10. Required checks green, automated Claude review addressed, review by a
+10. Required checks green, Claude review addressed when requested, review by a
     maintainer, merge to main. `main` is protected: no direct pushes.
 
 ## 4. AI agent workflow
