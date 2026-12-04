@@ -4,7 +4,11 @@
 
 Verification detects partial changes; the evidence is not tamper-proof. Whoever can write in the
 directory can rewrite the end of an open session, or all the files and the manifest. Only a copy
-of the manifest hash, kept elsewhere, reveals the latter.
+of the manifest hash, kept elsewhere, reveals the latter. NTFS alternate streams are not checked.
+
+A session without ``manifest_sha256`` has no confirmed seal. Files are not synced to disk: a power
+cut can lose the last events. If a signal handler raises while an event is being redacted, the
+event can lose its content and become ``unserializable``.
 """
 
 from __future__ import annotations
@@ -16,7 +20,6 @@ import re
 import secrets
 import threading
 from collections.abc import Mapping
-from contextlib import suppress
 from datetime import timezone
 from pathlib import Path
 
@@ -27,14 +30,19 @@ from bladerunner.hunt.session import EvidenceError, SessionInfo
 _VERSION = 1
 _SESSION = "session.json"
 _MANIFEST = "manifest.json"
+_PARTIAL_MANIFEST = "manifest.partial"
 _EVENTS = "events"
 
 _SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")
 _EVENT_FILE = re.compile(rf"{_EVENTS}/([0-9]{{6}}|[1-9][0-9]{{6,}})\.json")
 
 _UNSERIALIZABLE = "unserializable"
-# What redaction and serialization raise for data they refuse.
-_REFUSED = (TypeError, ValueError, RecursionError)
+# What redaction and serialization raise for data they refuse, or that changes meanwhile.
+_REFUSED = (TypeError, ValueError, LookupError, RuntimeError)
+
+# Limit for an event or session.json, in bytes. The two million characters that redaction accepts
+# take up to 24 MB as JSON.
+_MAX_SIZE = 32 * 1024 * 1024
 
 
 class EvidenceStore:
@@ -45,7 +53,7 @@ class EvidenceStore:
         if not _SESSION_ID.fullmatch(info.session_id):
             raise ValueError("invalid session_id")
         self._session_id = info.session_id
-        self._path = root / info.session_id
+        self._path = Path(os.path.abspath(root)) / info.session_id
         self._clock = clock or SystemClock()
         self._redactor = Redactor(secrets.token_bytes(32))
         self._lock = threading.RLock()
@@ -54,7 +62,7 @@ class EvidenceStore:
 
         session = _encode(self._redactor.redact(info.model_dump(mode="json")))
         try:
-            root.mkdir(parents=True, exist_ok=True)
+            self._path.parent.mkdir(parents=True, exist_ok=True)
             self._path.mkdir()  # fails if the session already has a writer
             (self._path / _EVENTS).mkdir()
         except OSError as exc:
@@ -83,6 +91,8 @@ class EvidenceStore:
                 event["type"] = self._redactor.redact(type)
                 event["payload"] = self._redactor.redact(payload)
                 data = _encode(event)
+                if len(data) > _MAX_SIZE:
+                    raise ValueError("the event is too large")
             except _REFUSED:
                 event["source"] = self._redact_label(source)
                 event["type"] = _UNSERIALIZABLE
@@ -97,13 +107,15 @@ class EvidenceStore:
         with self._lock:
             self._begin()
             manifest = _manifest(self._session_id, self._head, self._hashes)
+            digest = self._write(_PARTIAL_MANIFEST, _encode(manifest))
+            # Renaming is the last step, so an interrupted seal never looks like a finished one.
             try:
-                return self._write(_MANIFEST, _encode(manifest))
-            except BaseException:
-                # The caller never got the hash, so this must not look like a finished seal.
-                with suppress(OSError):
-                    (self._path / _MANIFEST).unlink()
-                raise
+                if os.path.lexists(self._path / _MANIFEST):
+                    raise FileExistsError(_MANIFEST)
+                os.rename(self._path / _PARTIAL_MANIFEST, self._path / _MANIFEST)
+            except OSError as exc:
+                raise EvidenceError(f"cannot write {_MANIFEST}") from exc
+            return digest
 
     def _begin(self) -> None:
         """Accept nothing more until the operation ends, which it may never do.
@@ -119,7 +131,7 @@ class EvidenceStore:
             redacted = self._redactor.redact(label)
         except _REFUSED:
             redacted = None
-        return redacted if isinstance(redacted, str) else _UNSERIALIZABLE
+        return redacted[:1000] if isinstance(redacted, str) else _UNSERIALIZABLE
 
     def _write(self, name: str, data: bytes) -> str:
         try:
@@ -172,13 +184,13 @@ def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> N
     else:
         problems.append(f"{_SESSION}: missing")
 
+    previous = 0
     for name in sorted(found - {_SESSION, _MANIFEST}, key=lambda name: (len(name), name)):
-        link = {
-            "v": _VERSION,
-            "seq": int(Path(name).stem),
-            "session_id": session_id,
-            "prev_hash": head,
-        }
+        seq = int(Path(name).stem)
+        if seq != previous + 1:
+            problems.append(f"{name}: its number does not follow the previous one")
+        previous = seq
+        link = {"v": _VERSION, "seq": seq, "session_id": session_id, "prev_hash": head}
         head, event = _read(path / name)
         hashes[name] = head
         if any(event.get(field) != value for field, value in link.items()):
@@ -187,16 +199,13 @@ def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> N
     if _MANIFEST not in found:
         problems.append(f"{_MANIFEST}: missing, the session is not sealed")
         return
-    manifest_hash, manifest = _read(path / _MANIFEST)
-    if expected_manifest is not None and manifest_hash != expected_manifest:
-        problems.append(f"{_MANIFEST}: does not have the expected hash")
-    if manifest != _manifest(session_id, head, hashes):
+    # Its only valid content is known, so it is compared and never parsed.
+    valid = _encode(_manifest(session_id, head, hashes))
+    manifest = _read_up_to(len(valid), path / _MANIFEST)
+    if manifest != valid:
         problems.append(f"{_MANIFEST}: damaged, or does not match the files")
-        listed = manifest.get("files")
-        if isinstance(listed, dict):
-            for name in sorted(listed.keys() | hashes.keys()):
-                if listed.get(name) != hashes.get(name):
-                    problems.append(f"{name!r}: does not match the manifest")
+    if expected_manifest not in (None, hashlib.sha256(manifest).hexdigest()):
+        problems.append(f"{_MANIFEST}: does not have the expected hash")
 
 
 def _manifest(session_id: str, head: str, hashes: dict[str, str]) -> dict[str, object]:
@@ -209,13 +218,20 @@ def _encode(content: object) -> bytes:
 
 
 def _read(path: Path) -> tuple[str, dict[str, object]]:
-    """The SHA-256 of a file and its content, which is empty if it is not a JSON object."""
-    data = path.read_bytes()
+    """The SHA-256 of a file and its content, which is empty if it is not valid."""
+    data = _read_up_to(_MAX_SIZE, path)
     try:
-        content = json.loads(data)
+        content = json.loads(data) if len(data) <= _MAX_SIZE else None
     except (ValueError, RecursionError):
         content = None
     return hashlib.sha256(data).hexdigest(), content if isinstance(content, dict) else {}
+
+
+def _read_up_to(size: int, path: Path) -> bytes:
+    """Read a file, or one byte more than ``size`` if it is larger."""
+    with open(path, "rb") as file:
+        # Python reserves all the memory it is asked for, so do not ask for more than there is.
+        return file.read(min(size, path.stat().st_size) + 1)
 
 
 def _is_link(path: Path) -> bool:

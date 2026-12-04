@@ -3,12 +3,14 @@
 """Evidence store: what reaches the disk, and what its verification does and does not detect."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
 import sys
 import threading
-from collections.abc import Callable
+from collections import UserDict
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -199,22 +201,62 @@ def test_after_half_a_write_nothing_else_is_accepted(
     assert any(damaged in problem for problem in problems)
 
 
-def test_a_seal_interrupted_after_writing_does_not_count(
+def test_an_interrupted_seal_does_not_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = open_store(tmp_path, events=1)
 
-    def interrupt(data: bytes) -> None:
-        assert (tmp_path / ID / "manifest.json").read_bytes() == data
+    def interrupt(*paths: object) -> None:
         raise KeyboardInterrupt
 
+    # Nothing can be renamed or deleted: what is on disk at that point stays there.
     with monkeypatch.context() as patch:
-        patch.setattr(evidence.hashlib, "sha256", interrupt)
+        patch.setattr(os, "rename", interrupt)
+        patch.setattr(os, "unlink", interrupt)
         with pytest.raises(KeyboardInterrupt):
             store.seal()
     with pytest.raises(EvidenceError):
         store.seal()
-    assert verify_evidence(tmp_path / ID) == UNSEALED
+    assert verify_evidence(tmp_path / ID) == ["'manifest.partial': unexpected", *UNSEALED]
+
+
+def test_a_seal_that_cannot_finish_is_an_evidence_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = open_store(tmp_path, events=1)
+
+    def fail(*paths: object) -> None:
+        raise PermissionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", fail)
+        with pytest.raises(EvidenceError):
+            store.seal()
+    assert verify_evidence(tmp_path / ID)
+
+
+def test_seal_keeps_a_manifest_that_it_did_not_write(tmp_path: Path) -> None:
+    other = open_store(tmp_path / "other", events=1)
+    other.seal()
+    planted = (tmp_path / "other" / ID / "manifest.json").read_bytes()
+    store = open_store(tmp_path, events=1)
+    (tmp_path / ID / "manifest.json").write_bytes(planted)  # it matches the files
+    with pytest.raises(EvidenceError):
+        store.seal()
+    assert (tmp_path / ID / "manifest.json").read_bytes() == planted
+    assert verify_evidence(tmp_path / ID)
+
+
+def test_a_relative_root_survives_a_change_of_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path)
+    store = open_store(Path("root"))
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    store.append("sensor", "log", {})
+    store.seal()
+    assert verify_evidence(tmp_path / "root" / ID) == []
 
 
 def test_a_call_in_the_middle_of_a_write_is_rejected(tmp_path: Path) -> None:
@@ -249,6 +291,21 @@ def cyclic() -> object:
     return value
 
 
+class Growing(UserDict[str, int]):
+    """A table that a sensor thread adds to while it is being redacted."""
+
+    def __getitem__(self, key: str) -> int:
+        self.data[f"{key}+"] = 0
+        return 0
+
+
+class Shrinking(UserDict[str, int]):
+    """A table that loses an entry while it is being redacted."""
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(["gone"])
+
+
 def test_a_lone_surrogate_is_stored(tmp_path: Path) -> None:
     store = open_store(tmp_path)
     store.append("\udc80", "\udc80", {"\udc80": "\ud800"})
@@ -265,8 +322,10 @@ def test_a_lone_surrogate_is_stored(tmp_path: Path) -> None:
         lambda: {"x": nested(100_000)},
         lambda: {"x": cyclic()},
         lambda: {"x": object()},
+        lambda: Growing(a=0),
+        lambda: Shrinking(),
     ],
-    ids=["nan", "mixed keys", "equal keys", "deep", "cyclic", "object"],
+    ids=["nan", "mixed keys", "equal keys", "deep", "cyclic", "object", "growing", "shrinking"],
 )
 def test_unserializable_data_does_not_stop_the_store(
     tmp_path: Path, make_payload: Callable[[], Any]
@@ -293,6 +352,28 @@ def test_an_unserializable_source_or_type_does_not_stop_the_store(
     assert event["payload"] == {"type": "unserializable"}
 
 
+def test_an_event_over_the_size_limit_is_unserializable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(evidence, "_MAX_SIZE", 20_000, raising=False)
+    store = open_store(tmp_path)
+    store.append("sensor", "log", {"x": "x" * 20_000})
+    store.append("s" * 20_000, "t" * 20_000, {})
+    store.seal()
+    for seq in (1, 2):
+        assert read(event_path(tmp_path / ID, seq))["type"] == "unserializable"
+    assert verify_evidence(tmp_path / ID) == []
+
+
+def test_the_longest_text_that_redaction_accepts_is_stored(tmp_path: Path) -> None:
+    text = "\U0001f600" * 1_999_000  # twelve bytes each, once escaped
+    store = open_store(tmp_path)
+    store.append("sensor", "log", {"x": text})
+    store.seal()
+    assert read(event_path(tmp_path / ID, 1))["payload"] == {"x": text}
+    assert verify_evidence(tmp_path / ID) == []
+
+
 def test_the_deepest_payload_that_is_stored_can_be_verified(tmp_path: Path) -> None:
     store = open_store(tmp_path)
     for levels in range(100, 1200, 20):
@@ -315,7 +396,8 @@ def make_evidence(root: Path, case: str) -> tuple[Path, str | None]:
 
 
 def edit(path: Path, **changes: object) -> None:
-    path.write_text(json.dumps({**read(path), **changes}))
+    content = {**read(path), **changes}
+    path.write_text(json.dumps(content, sort_keys=True, separators=(",", ":")))
 
 
 def forge_event(folder: Path, seq: int) -> None:
@@ -369,6 +451,24 @@ def add_directory(folder: Path) -> None:
     (folder / "events" / "000005.json").mkdir()
 
 
+def relink_after_a_gap(folder: Path) -> None:
+    event_path(folder, 2).unlink()
+    event_path(folder, 3).unlink()
+    edit(event_path(folder, 4), prev_hash=sha256(event_path(folder, 1)))
+    if (folder / "manifest.json").exists():
+        head = sha256(event_path(folder, 4))
+        files = {
+            name: sha256(folder / name)
+            for name in ("session.json", "events/000001.json", "events/000004.json")
+        }
+        edit(folder / "manifest.json", chain_head=head, files=files)
+
+
+def add_event_zero(folder: Path) -> None:
+    event_path(folder, 0).write_bytes(event_path(folder, 1).read_bytes())
+    edit(event_path(folder, 0), seq=0)
+
+
 def swap_folder(folder: Path) -> None:
     sealed = (folder / "manifest.json").exists()
     store = open_store(folder.parent, OTHER_ID, events=4)
@@ -396,6 +496,8 @@ def test_untouched_evidence(tmp_path: Path, case: str) -> None:
         add_file,
         add_event_like_file,
         add_directory,
+        relink_after_a_gap,
+        add_event_zero,
         swap_folder,
     ],
 )
@@ -517,18 +619,15 @@ def test_paths_in_the_manifest_are_not_opened(
     outside = tmp_path / "outside.json"
     outside.write_text("{}")
     files = read(folder / "manifest.json")["files"]
-    edit(
-        folder / "manifest.json",
-        files={**files, "../outside.json\n": "", "../outside.json": sha256(outside)},
-    )
+    edit(folder / "manifest.json", files={**files, "../outside.json": sha256(outside)})
     opened: list[str] = []
-    read_bytes = Path.read_bytes
-    monkeypatch.setattr(
-        Path, "read_bytes", lambda path: opened.append(path.name) or read_bytes(path)
-    )
-    problems = verify_evidence(folder)
-    assert "'../outside.json': does not match the manifest" in problems
-    assert not any("\n" in problem for problem in problems)
+
+    def spy(path: Path, mode: str) -> Any:
+        opened.append(path.name)
+        return open(path, mode)
+
+    monkeypatch.setattr(evidence, "open", spy, raising=False)
+    assert verify_evidence(folder) == ["manifest.json: damaged, or does not match the files"]
     assert "manifest.json" in opened and "outside.json" not in opened
 
 
@@ -537,11 +636,38 @@ def test_a_file_that_cannot_be_read_is_a_problem(
 ) -> None:
     folder, _ = make_evidence(tmp_path, SEALED)
 
-    def deny(path: Path) -> bytes:
+    def deny(path: Path, mode: str) -> None:
         raise PermissionError("denied")
 
-    monkeypatch.setattr(Path, "read_bytes", deny)
+    monkeypatch.setattr(evidence, "open", deny, raising=False)
     assert verify_evidence(folder) == ["verification stopped: PermissionError: denied"]
+
+
+def test_a_file_over_the_size_limit_is_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder, _ = make_evidence(tmp_path, OPEN)
+    monkeypatch.setattr(evidence, "_MAX_SIZE", 1000, raising=False)
+    with event_path(folder, 4).open("ab") as file:
+        file.write(b" " * 1000)  # still valid JSON
+    assert any("events/000004.json" in problem for problem in verify_evidence(folder))
+
+
+def test_an_endless_file_is_not_read_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder, _ = make_evidence(tmp_path, SEALED)
+    sizes: list[int | None] = []
+
+    class Endless(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            sizes.append(size)
+            return b" " * 2000 if size is None or size < 0 else b" " * size
+
+    monkeypatch.setattr(evidence, "_MAX_SIZE", 1000, raising=False)
+    monkeypatch.setattr(evidence, "open", lambda path, mode: Endless(), raising=False)
+    problems = verify_evidence(folder)
+    assert [problem for problem in problems if "damaged" in problem] == problems
+    assert len(problems) == len(sizes) == 6
+    assert all(size is not None and 0 < size < 2000 for size in sizes)
 
 
 def test_a_relative_path_is_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
