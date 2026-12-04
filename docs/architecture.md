@@ -43,6 +43,8 @@ stateDiagram-v2
 Known limits:
 
 - The TTL is evaluated when the session is used, so its owner must poll `state`.
+- A session lasts 4 hours at most, and each extension adds 1 hour at most. Both values are
+  provisional until TASK-027 measures them. The number of extensions is not limited.
 - An expired session waits for an action or verification in progress. If that hangs, only
   `abort` closes the session.
 - Evidence is written under the session lock: a disk write that hangs also blocks `abort`.
@@ -53,6 +55,8 @@ Known limits:
 
 Rules for code that acts on a session:
 
+- Tell the session's own events by their source, `session`. Sensors can use neither that
+  source nor the types of those events.
 - Check `expires_at` just before acting: the TTL can run out while `authorize` is recorded.
 - If `authorize` raises anything other than `TransitionRejected`, do not act, and abort the
   session: it may be left in `containing`, which the TTL does not close.
@@ -95,14 +99,15 @@ external store (TASK-031) cover the rest.
 
 Secrets are replaced by a fingerprint before anything is written: pydantic `SecretStr` values,
 values under sensitive keys (`password`, `token`, `api_key`, `authorization`, and the `name` and
-`value` pairs of Kubernetes environment variables) and known patterns in free text (PEM keys, AWS
-keys, GitHub tokens, JWTs, `Bearer` tokens, `password=` and credentials in URLs). Data that cannot
-be serialized becomes an `unserializable` event without its content.
+`value` pairs of Kubernetes environment variables) and known patterns in free text: PEM keys, JWTs,
+`Bearer` tokens, the tokens of common services (AWS, GitHub, GitLab, Slack, Stripe, Google, OpenAI
+and others), `password=`, XML tags, `.netrc` files, and credentials in URLs and in `curl -u`. Data
+that cannot be serialized becomes an `unserializable` event without its content.
 
 Known limits:
 
 - A secret with no recognizable name or shape in free text, or the value of a short option
-  such as `-p`, is not detected. Neither are Kubernetes `name` and `value` pairs written as text,
+  such as `-p`, is not detected. The docstring of `redaction.py` has more cases. Neither are Kubernetes `name` and `value` pairs written as text,
   nor a private key split into a list of lines.
 - An identity that looks like a secret is hidden for good, because the fingerprint key is never
   saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded

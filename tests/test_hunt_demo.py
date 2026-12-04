@@ -132,6 +132,22 @@ def _load_demo() -> ModuleType:
     return module
 
 
+def test_the_timeline_does_not_show_a_sensor_event_as_a_transition(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clock = _clock()
+    session = _open(tmp_path, clock)
+    session.apply(Event.PREPARE, actor="tester")
+    path = tmp_path / session.info.session_id
+    forged = json.loads((path / "events" / "000001.json").read_text())
+    forged.update(seq=2, source="falco")
+    (path / "events" / "000002.json").write_text(json.dumps(forged))
+    _load_demo()._timeline(path)
+    out = capsys.readouterr().out
+    assert out.count("triggered -> preparing") == 1
+    assert "falco: transition" in out
+
+
 def test_the_demo_fails_when_a_change_goes_unnoticed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -30,7 +30,7 @@ def _timeline(path: Path) -> None:
     for name in sorted((path / "events").iterdir()):
         event = json.loads(name.read_text(encoding="ascii"))
         payload = event["payload"]
-        if event["type"] == "transition":
+        if event["source"] == "session" and event["type"] == "transition":
             what = (
                 f"{payload['from']} -> {payload['to']}  ({payload['event']}, by {payload['actor']})"
             )

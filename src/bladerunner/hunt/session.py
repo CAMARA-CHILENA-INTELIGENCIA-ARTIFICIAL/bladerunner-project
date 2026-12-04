@@ -14,6 +14,7 @@ for that case.
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 import threading
 from collections.abc import Callable, Mapping
@@ -31,11 +32,27 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-# Source of the events the session writes about itself. Sensors cannot use it.
+# Source and types of the events the session writes about itself. Sensors cannot use them.
 _SESSION = "session"
+_SESSION_TYPES = (
+    "transition",
+    "transition_rejected",
+    "ttl_extended",
+    "extension_rejected",
+    "record_rejected",
+)
+
+# Only ASCII, so that no sensor can have a name that looks like another.
+_SOURCE = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
 
 # Longest text that the session accepts in those events, in characters.
 _MAX_TEXT = 10_000
+
+_MAX_LOGGED_ACTOR = 200
+
+# Provisional: TASK-027 will measure what a hunt needs.
+MAX_TTL = timedelta(hours=4)
+MAX_EXTENSION = timedelta(hours=1)
 
 _LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
 
@@ -128,9 +145,13 @@ class HuntSession:
         mode: Mode = Mode.OBSERVE,
         clock: Clock | None = None,
         verify_extension: ExtensionVerifier = deny_extension,
+        max_ttl: timedelta = MAX_TTL,
+        max_extension: timedelta = MAX_EXTENSION,
     ) -> None:
+        """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them."""
         self._clock = clock or SystemClock()
         self._verify_extension = verify_extension
+        self._max_extension = min(max_extension, MAX_EXTENSION)
         self._lock = threading.RLock()
         self._busy = False
         # The session is closed if either of these says so, and neither can be undone:
@@ -144,10 +165,9 @@ class HuntSession:
         created_at = self._clock.now()
         if ttl <= timedelta(0):
             raise ValueError("ttl must be positive")
-        try:
-            self._expires_at = created_at + ttl
-        except OverflowError as exc:
-            raise ValueError("ttl is too long") from exc
+        if ttl > min(max_ttl, MAX_TTL):
+            raise ValueError("ttl is too long")
+        self._expires_at = created_at + ttl
         self._deadline = self._clock.monotonic() + ttl.total_seconds()
         self._overdue = False
 
@@ -208,7 +228,8 @@ class HuntSession:
             if self._busy and event is Event.ABORT and self._current() is not State.CLOSED:
                 # Closed from here on. The interrupted operation records it when it ends.
                 self._abort_request = (actor, detail)
-                logger.warning("%s: aborted by %r mid-operation", self._info.session_id, actor)
+                shown = actor[:_MAX_LOGGED_ACTOR]
+                logger.warning("%s: aborted by %r mid-operation", self._info.session_id, shown)
                 return State.CLOSED
             reached = self._run(lambda: self._transition(event, actor, detail), TransitionRejected)
             if reached is not State.CLOSED and self._current() is State.CLOSED:
@@ -216,16 +237,20 @@ class HuntSession:
             return reached
 
     def record(self, source: str, type: str, payload: Mapping[str, object]) -> str:
-        """Store an observation and return its citation."""
-        _require_text("source", source)
-        if source.strip().lower() == _SESSION:
-            raise ValueError(f"source {_SESSION!r} is reserved")
+        """Store an observation and return its citation.
+
+        Readers must tell the events of the session by their source, not only by their type.
+        """
+        if not isinstance(source, str) or not _SOURCE.fullmatch(source) or source == _SESSION:
+            raise ValueError(f"source must match {_SOURCE.pattern} and not be {_SESSION!r}")
+        if type in _SESSION_TYPES:
+            raise ValueError(f"type {type!r} is reserved for the session")
         return self._run(lambda: self._observe(source, type, payload), EvidenceError)
 
     def record_unavailable(self, sensor: str, reason: str) -> str:
         """Record that a sensor gave no data, which is never the same as no activity."""
         payload = {"status": "UNAVAILABLE", "reason": _recordable(reason)}
-        return self.record(_recordable(sensor), "sensor_status", payload)
+        return self.record(sensor, "sensor_status", payload)
 
     def extend_ttl(self, extra: timedelta, *, actor: str, signature: bytes) -> None:
         _require_text("actor", actor)
@@ -236,8 +261,10 @@ class HuntSession:
         # Outside the lock: a slow or hung verifier must never block an abort.
         try:
             accepted = self._verify_extension(self._info, proposed, actor, signature)
-        except Exception:
-            logger.exception("%s: the extension verifier failed", self._info.session_id)
+        except Exception as exc:  # noqa: BLE001 - whatever it is, the extension is rejected
+            # Only its type: the message or the traceback could hold the signature.
+            name = type(exc).__name__
+            logger.error("%s: the extension verifier failed: %s", self._info.session_id, name)
             accepted = False
         with self._lock:
             self._run(
@@ -317,13 +344,11 @@ class HuntSession:
     def _propose_extension(self, extra: timedelta, actor: str) -> tuple[datetime, datetime]:
         current = self._expires_at
         self._check_extendable(current, actor)
-        try:
-            proposed = current + extra
-        except OverflowError:
-            self._reject_extension("the extension is too long", actor)
-        if proposed <= current:
+        if extra <= timedelta(0):
             self._reject_extension("the extension must be positive", actor)
-        return current, proposed
+        if extra > self._max_extension:
+            self._reject_extension("the extension is too long", actor)
+        return current, current + extra
 
     def _extend(self, current: datetime, proposed: datetime, actor: str, accepted: bool) -> None:
         self._check_extendable(current, actor)
@@ -396,6 +421,7 @@ class HuntSession:
     def _record_rejection(self, type: str, reason: str, actor: str, detail: str = "") -> None:
         if self._current() is State.CLOSED:
             # The evidence is sealed. The detail stays out of the log: it is not redacted.
-            logger.warning("%s: %s by %r: %s", self._info.session_id, type, actor, reason)
+            shown = actor[:_MAX_LOGGED_ACTOR]
+            logger.warning("%s: %s by %r: %s", self._info.session_id, type, shown, reason)
             return
         self._write(_SESSION, type, {"reason": reason, "actor": actor, "detail": detail})

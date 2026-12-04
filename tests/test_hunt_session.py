@@ -37,6 +37,7 @@ from tests.hunt_fakes import FakeRecorder
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
+MICROSECOND = timedelta(microseconds=1)
 SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
 NON_FINAL = [s for s in State if s is not State.CLOSED]
 
@@ -147,6 +148,22 @@ def test_tripwire_can_observe() -> None:
 def test_invalid_ttl(ttl: timedelta) -> None:
     with pytest.raises(ValueError, match="ttl"):
         open_session(ttl=ttl)
+
+
+def test_the_ttl_has_a_maximum() -> None:
+    longest = timedelta(hours=4)
+    info = open_session(ttl=longest).info
+    assert info.expires_at - info.created_at == longest
+    with pytest.raises(ValueError, match="ttl"):
+        open_session(ttl=longest + MICROSECOND)
+
+
+def test_the_maximum_ttl_can_only_be_lowered() -> None:
+    open_session(ttl=TTL, max_ttl=TTL)
+    with pytest.raises(ValueError, match="ttl"):
+        open_session(ttl=TTL + MICROSECOND, max_ttl=TTL)
+    with pytest.raises(ValueError, match="ttl"):
+        open_session(ttl=timedelta(hours=4) + MICROSECOND, max_ttl=timedelta(days=1))
 
 
 @pytest.mark.parametrize("field", ["namespace", "kind", "name"])
@@ -371,7 +388,61 @@ def test_unverified_extension_is_rejected_and_recorded(options: dict[str, Any]) 
     assert hunt.session.state is State.CLOSED
 
 
-@pytest.mark.parametrize("extra", [timedelta(0), timedelta(seconds=-1), timedelta.max])
+@pytest.mark.parametrize(
+    ("options", "longest"),
+    [
+        ({}, timedelta(hours=1)),
+        ({"max_extension": timedelta(minutes=5)}, timedelta(minutes=5)),
+        ({"max_extension": timedelta(days=1)}, timedelta(hours=1)),
+    ],
+    ids=["default", "lowered", "not raised"],
+)
+def test_an_extension_has_a_maximum(options: dict[str, Any], longest: timedelta) -> None:
+    calls: list[object] = []
+    hunt = Hunt(verify_extension=lambda *args: calls.append(args) is None, **options)
+    with pytest.raises(ExtensionRejected):
+        hunt.extend(longest + MICROSECOND)
+    assert calls == []
+    assert len(hunt.recorder.of_type("extension_rejected")) == 1
+    assert hunt.session.expires_at == START + TTL
+    hunt.extend(longest)
+    assert hunt.session.expires_at == START + TTL + longest
+
+
+def test_a_failed_verifier_is_logged_without_its_message(caplog: pytest.LogCaptureFixture) -> None:
+    def verify(info: SessionInfo, expires_at: datetime, actor: str, signature: bytes) -> bool:
+        raise RuntimeError(f"bad signature {signature!r}")
+
+    hunt = Hunt(verify_extension=verify)
+    with pytest.raises(ExtensionRejected):
+        hunt.extend()
+    assert "RuntimeError" in caplog.text
+    assert "bad signature" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert [record.levelname for record in caplog.records] == ["ERROR"]
+
+
+def test_a_long_actor_is_cut_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    hunt = Hunt(State.OBSERVING)
+
+    def handler(operation: str) -> None:
+        hunt.recorder.on_write = lambda operation: None
+        hunt.session.apply(Event.ABORT, actor="x" * 10_000)
+
+    hunt.recorder.on_write = handler
+    with pytest.raises(TransitionRejected):
+        hunt.apply(Event.PROPOSE)
+    with pytest.raises(TransitionRejected):
+        hunt.session.apply(Event.PREPARE, actor="x" * 10_000)
+    assert len(caplog.records) == 2
+    for record in caplog.records:
+        assert "x" * 200 in record.getMessage()
+        assert "x" * 201 not in record.getMessage()
+
+
+@pytest.mark.parametrize(
+    "extra", [timedelta(0), timedelta(seconds=-1), timedelta.min, timedelta.max]
+)
 def test_invalid_extension(extra: timedelta) -> None:
     hunt = Hunt(verify_extension=lambda *args: True)
     with pytest.raises(ExtensionRejected):
@@ -466,14 +537,66 @@ def test_record_returns_the_citation() -> None:
     ]
 
 
-@pytest.mark.parametrize("source", ["session", "Session", " session "])
-def test_sensors_cannot_forge_session_events(source: str) -> None:
+@pytest.mark.parametrize(
+    "source",
+    [
+        "session",
+        "Session",
+        " session ",
+        "session\n",
+        "session\u200b",  # zero-width space
+        "\u0455ession",  # Cyrillic letter that looks like an s
+        "Falco",
+        "net flow",
+        "7net",
+        "x" * 64,
+        None,
+    ],
+)
+def test_sensors_cannot_pass_as_the_session(source: Any) -> None:
     hunt = Hunt()
-    with pytest.raises(ValueError, match="reserved"):
-        hunt.session.record(source, "transition", {"to": "closed"})
-    with pytest.raises(ValueError, match="reserved"):
+    with pytest.raises(ValueError, match="source"):
+        hunt.session.record(source, "log", {})
+    with pytest.raises(ValueError, match="source"):
         hunt.session.record_unavailable(source, "down")
     assert hunt.recorder.events == []
+
+
+@pytest.mark.parametrize("source", ["x", "x" * 63, "cilium.hubble-2_a"])
+def test_ordinary_source_names_are_accepted(source: str) -> None:
+    hunt = Hunt()
+    hunt.session.record(source, "log", {})
+    assert hunt.recorder.events == [(source, "log", {})]
+
+
+@pytest.mark.parametrize(
+    "type",
+    [
+        "transition",
+        "transition_rejected",
+        "ttl_extended",
+        "extension_rejected",
+        "record_rejected",
+    ],
+)
+def test_sensors_cannot_use_the_types_of_the_session(type: str) -> None:
+    hunt = Hunt()
+    with pytest.raises(ValueError, match="type"):
+        hunt.session.record("falco", type, {"from": "proposal", "to": "containing"})
+    assert hunt.recorder.events == []
+
+
+def test_every_type_that_the_session_writes_is_reserved() -> None:
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: True)
+    hunt.extend()
+    for operation in (lambda: hunt.extend(timedelta(0)), lambda: hunt.apply(Event.PREPARE)):
+        with pytest.raises((ExtensionRejected, TransitionRejected)):
+            operation()
+    written = {type for source, type, _ in hunt.recorder.events if source == "session"}
+    assert len(written) == 4
+    for type in written:
+        with pytest.raises(ValueError, match="type"):
+            hunt.session.record("falco", type, {})
 
 
 def test_reading_state_at_expiry_reports_an_evidence_failure_once() -> None:
