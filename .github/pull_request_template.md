@@ -26,8 +26,7 @@ See [DEFINITION_OF_DONE.md](../DEFINITION_OF_DONE.md) for the full criteria.
 
 - [ ] Code implemented in the correct path.
 - [ ] Tests added or updated.
-- [ ] `ruff check .` passes.
-- [ ] `pytest -v` passes.
+- [ ] `python scripts/verify.py` passes.
 - [ ] Global coverage does not drop.
 - [ ] `CHANGELOG.md` updated under `[Unreleased]`.
 - [ ] `TASKS.md` updated (task moved to "Completed").

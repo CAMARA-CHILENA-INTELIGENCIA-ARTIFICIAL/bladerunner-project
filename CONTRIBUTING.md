@@ -10,7 +10,7 @@ Thanks for your interest!
 4. Implement following docs/plugins.md.
 5. Write tests following docs/testing.md.
 6. Add an entry to CHANGELOG.md under [Unreleased].
-7. Run `ruff check . && pytest -v` (the same checks CI runs).
+7. Run `python scripts/verify.py` (the same checks CI runs).
 8. Commit using Conventional Commits, signing off every commit (`git commit -s`, see below).
 9. Push to your fork and open a Pull Request.
 
@@ -86,6 +86,7 @@ direct push.
    | `codeql (python)`, `codeql (actions)` | CodeQL | Static security analysis of the code and the workflows |
    | `dependency-review` | Security | No new dependency with a known vulnerability (moderate or higher) |
    | `secrets` | Security | No leaked credentials in the pushed commits |
+   | `verify` | CI | The verification gate (`scripts/verify.py`) |
 
 2. **Claude review** (advisory, on demand): a maintainer adds the label
    `claude-review` to a pull request when an automated review is worth it

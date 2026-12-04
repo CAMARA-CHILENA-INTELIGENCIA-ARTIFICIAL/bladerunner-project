@@ -42,7 +42,7 @@ rogue autonomous agents without inspecting their internal code.
 5. Implement following docs/plugins.md.
 6. Write tests following docs/testing.md.
 7. Add an entry to CHANGELOG.md [Unreleased].
-8. Run `ruff check . && pytest -v`.
+8. Run `python scripts/verify.py`.
 9. Commit using Conventional Commits with sign-off (`git commit -s`), push
    your branch, open a PR.
 10. Required checks green, Claude review addressed when requested, review by a
@@ -59,7 +59,7 @@ vulnerabilities before anything is declared done.
 2. Check docs/decisions.md before structural changes.
 3. Follow docs/testing.md and docs/plugins.md.
 4. Update CHANGELOG.md on every PR.
-5. Run `ruff check . && pytest -v` before declaring success.
+5. Run `python scripts/verify.py` before declaring success.
 6. Sign off every commit (`-s`). Never `git push` without authorization.
 7. Never offensive actions outside the perimeter.
 
@@ -105,6 +105,6 @@ git clone https://github.com/CAMARA-CHILENA-INTELIGENCIA-ARTIFICIAL/bladerunner-
 cd bladerunner-project
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-ruff check . && pytest -v
+python scripts/verify.py
 python examples/run_demo.py
 ```

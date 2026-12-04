@@ -66,18 +66,16 @@ git checkout -b feat/task-NNN-short-description
 
 ## Step 4 — Local verification
 
-Run, in order:
+Run the verification gate (see "Verification gate" in `CONTRIBUTING.md`):
 
 ```bash
-make lint         # ruff check
-make test-cov     # pytest with coverage
-make demo         # end-to-end demo (optional but recommended)
+python scripts/verify.py   # or: make verify
+make demo                  # only if the task affects the v0.1 flow
 ```
 
 **Pass criteria:**
-- [ ] `make lint` passes with no errors.
-- [ ] `make test-cov` passes and coverage did not drop.
-- [ ] `make demo` works if the task affects the main flow.
+- [ ] The gate ends with `Gate: PASS`. A check in `NOT RUN` fails the gate.
+- [ ] `make demo` works if the task affects the v0.1 flow.
 
 If something fails, **fix it before continuing**. Do not accumulate errors.
 
@@ -127,7 +125,7 @@ Push only with the user's authorization. Open a PR on GitHub **using the
 template** (it loads automatically). Fill in every field.
 
 **Wait for all required checks to pass** (`test`, `DCO`, `codeql`,
-`dependency-review`, `secrets`; see "Review process" in `CONTRIBUTING.md`).
+`dependency-review`, `verify`, `secrets`; see "Review process" in `CONTRIBUTING.md`).
 If one fails, fix it and push again.
 
 **If a Claude review was requested** (label `claude-review`, added by a
@@ -154,9 +152,8 @@ Changes:
   - Coverage: X% (before Y%)
 
 Verification:
-  - make lint: PASS
-  - make test-cov: PASS
-  - make demo: PASS
+  - python scripts/verify.py: PASS
+  - make demo: PASS (if it applies)
 
 Next task: [TASK-NNN+1] Title
 
@@ -240,7 +237,7 @@ Questions / blockers:
 │    code + tests + CHANGELOG + docs                   │
 ├──────────────────────────────────────────────────────┤
 │ 4. Verification                                      │
-│    make lint && make test-cov && make demo           │
+│    python scripts/verify.py                          │
 ├──────────────────────────────────────────────────────┤
 │ 5. Update TASKS.md                                   │
 │    mark completed, promote the next one              │

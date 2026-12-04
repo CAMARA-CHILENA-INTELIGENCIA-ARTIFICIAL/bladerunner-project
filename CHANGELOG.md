@@ -58,7 +58,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   Kubernetes, arena with three agents and eight scenarios, closed and open
   decisions, project governance by commissions.
 - `TASKS.md` reorganized around the hunt track with milestones M1–M3:
-  TASK-011 is the current task; TASK-022 to TASK-033 added (policy engine,
+  TASK-022 to TASK-033 added (policy engine,
   event schema, controller and emergency shutdown, containment spike,
   deterministic detectors, minimal arena, dataset, fine-tuning, supply
   chain, evidence store, notifications, release); TASK-021 split;

@@ -19,8 +19,7 @@
 - [ ] Registered in `cli.py` if it should be used by default.
 - [ ] Documented in `docs/architecture.md` or `docs/plugins.md`.
 - [ ] Entry in `CHANGELOG.md` under `[Unreleased] / Added`.
-- [ ] `ruff check .` passes.
-- [ ] `pytest -v` passes.
+- [ ] `python scripts/verify.py` (the verification gate) passes.
 - [ ] Global coverage does not drop.
 - [ ] Task moved to "Completed" in `TASKS.md`.
 
@@ -32,7 +31,7 @@
 - [ ] No other tests are broken.
 - [ ] Root cause documented in the PR.
 - [ ] Entry in `CHANGELOG.md` under `[Unreleased] / Fixed`.
-- [ ] `ruff check .` and `pytest -v` pass.
+- [ ] `python scripts/verify.py` (the verification gate) passes.
 - [ ] Task moved to "Completed" in `TASKS.md`.
 
 ### Docs (documentation only)
@@ -51,7 +50,7 @@
 - [ ] Test coverage does not drop.
 - [ ] Documentation updated if applicable.
 - [ ] Entry in `CHANGELOG.md` under `[Unreleased] / Changed`.
-- [ ] `ruff check .` and `pytest -v` pass.
+- [ ] `python scripts/verify.py` (the verification gate) passes.
 - [ ] Task moved to "Completed" in `TASKS.md`.
 
 ### Test (tests only)
@@ -66,7 +65,7 @@
 ### Chore (maintenance)
 
 - [ ] Minimal, localized change.
-- [ ] Does not break the build, lint, or tests.
+- [ ] Does not break the build or the verification gate.
 - [ ] Documented in the PR if it affects other contributors.
 - [ ] Task moved to "Completed" in `TASKS.md`.
 
@@ -86,7 +85,7 @@
 - [ ] Commits using Conventional Commits, each signed off (`git commit -s`).
 - [ ] PR opened with the full template filled in.
 - [ ] All required checks green: `test`, `DCO`, `codeql (python)`,
-      `codeql (actions)`, `dependency-review`, `secrets`.
+      `codeql (actions)`, `dependency-review`, `secrets`, `verify`.
 - [ ] If a Claude review was requested (label `claude-review`): Critical
       findings fixed or answered.
 - [ ] At least one reviewer assigned (or self-review with the checklist checked).
@@ -116,8 +115,8 @@
 A phase (see "Working in phases" in `AGENTS.md`) is done only when every task
 in it is done **and** the phase verification passed: code review, QA and
 vulnerability review by someone who did not write the code, with no open
-Critical findings. A verification tool that did not run counts as a
-failure.
+Critical findings, and `python scripts/verify.py` in PASS. A verification
+tool that did not run (`NOT RUN`) counts as a failure.
 
 ---
 
