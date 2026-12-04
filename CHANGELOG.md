@@ -6,8 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
-- Sensors can no longer record events that look like those of the hunt session: source names
-  are strict ASCII, and the session's event types are reserved (TASK-011).
+- Sensors can no longer record events as if they were the hunt session: source names are
+  strict ASCII, and the session's event types are reserved (TASK-011).
 - A hunt session lasts 4 hours at most, and each extension adds 1 hour at most. Both limits are
   provisional (TASK-011).
 - Evidence hides more secrets: the tokens of common services, and passwords in XML tags,

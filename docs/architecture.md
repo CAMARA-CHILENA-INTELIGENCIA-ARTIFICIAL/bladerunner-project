@@ -107,7 +107,7 @@ that cannot be serialized becomes an `unserializable` event without its content.
 Known limits:
 
 - A secret with no recognizable name or shape in free text, or the value of a short option
-  such as `-p`, is not detected. The docstring of `redaction.py` has the full list. Neither are Kubernetes `name` and `value` pairs written as text,
+  such as `-p`, is not detected. The docstring of `redaction.py` has more cases. Neither are Kubernetes `name` and `value` pairs written as text,
   nor a private key split into a list of lines.
 - An identity that looks like a secret is hidden for good, because the fingerprint key is never
   saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded
