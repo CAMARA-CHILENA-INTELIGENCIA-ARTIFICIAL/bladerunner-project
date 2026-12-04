@@ -184,7 +184,7 @@ class HuntSession:
         closes but its evidence stays unsealed.
         """
         event = Event(event)
-        if event is Event.ABORT and (not actor or not actor.strip()):
+        if event is Event.ABORT and not (isinstance(actor, str) and actor.strip()):
             actor = "unknown"  # an abort is never refused for this
         _require_text("actor", actor)
         with self._lock:
