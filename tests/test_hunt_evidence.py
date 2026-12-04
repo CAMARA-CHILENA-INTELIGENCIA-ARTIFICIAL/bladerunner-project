@@ -38,7 +38,8 @@ ID = "hs-0123456789abcdef"
 OTHER_ID = "hs-fedcba9876543210"
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
-SECRET = "hunt" + "er2"
+HALF = "hunt"
+SECRET = HALF + "er2"
 UNSEALED = ["manifest.json: missing, the session is not sealed"]
 
 

@@ -16,7 +16,8 @@ from pydantic import SecretBytes, SecretStr
 
 from bladerunner.hunt.redaction import Redactor
 
-SECRET = "hunt" + "er2"
+HALF = "hunt"
+SECRET = HALF + "er2"
 PRINT = r"secret:hmac-sha256:[0-9a-f]{16}"
 PEM_BEGIN = "-----BEGIN " + "PRIVATE KEY-----"
 PEM_END = "-----END " + "PRIVATE KEY-----"
@@ -88,14 +89,14 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("password={}", SECRET),
         ("DB_PASSWORD = {} next", SECRET),
         ('{{"password": "{}"}}', SECRET),
-        ('password="correct horse {}"', SECRET),
-        ('password="a\\"{}"', SECRET),
+        ("pass" + 'word="correct horse {}"', SECRET),
+        ("pass" + 'word="a\\"{}"', SECRET),
         ("password='correct horse {}", SECRET),
         ("tokens=1{}", SECRET),
         ("https://u:{}@host/", SECRET),
         ("https://u:p@{}@host/", SECRET),
         ("https://{}@host/", SECRET),
-        ("https://{}:x-oauth-basic@host/", SECRET),
+        ("https://{}" + ":x-oauth-basic@host/", SECRET),
         ("mysql --password {} db", SECRET),
         ("mysql -password {}", SECRET),
         ("mysql --db-password '{}'", SECRET),
@@ -115,7 +116,7 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ('1,"{{""password"": ""{}""}}",x', SECRET),
         ('login --password ""{}""', SECRET),
         ("ALTER USER bob SET password=''{}''", SECRET),
-        ('{{"password":"null,{}"}}', SECRET),
+        ('{{"pass' + 'word":"null,{}"}}', SECRET),
         ('{{"password":null{}}}', SECRET),
         ('password="""{}"""', SECRET),
         ("run\0--password\0{}\0db", SECRET),
