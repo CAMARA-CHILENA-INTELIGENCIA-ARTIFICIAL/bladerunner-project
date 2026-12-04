@@ -610,6 +610,7 @@ class Disguised(str):
         "session.",
         "session_log",
         "sessions",
+        "sensors",
         None,
         Disguised("session"),
         Disguised("falco"),

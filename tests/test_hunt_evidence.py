@@ -549,6 +549,18 @@ def test_unavailable_is_always_recorded(tmp_path: Path, text: Any, stored: str) 
         assert event["payload"] == {"sensor": name, "status": "UNAVAILABLE", "reason": stored}
 
 
+class Broken(str):
+    def __len__(self) -> int:
+        raise OSError
+
+
+def test_unavailable_is_recorded_even_if_the_name_is_broken(tmp_path: Path) -> None:
+    session = open_hunt(tmp_path)
+    session.record_unavailable(Broken("falco"), Broken("timeout"))
+    payload = last_event(tmp_path, session)["payload"]
+    assert payload == {"sensor": "falco", "status": "UNAVAILABLE", "reason": "timeout"}
+
+
 @pytest.mark.parametrize("sensor", ["Falco", "eBPF-exec", "net/flows", "k8s audit", "session", ""])
 def test_unavailable_is_recorded_whatever_the_sensor_is_called(tmp_path: Path, sensor: str) -> None:
     session = open_hunt(tmp_path)
