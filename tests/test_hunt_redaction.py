@@ -312,20 +312,22 @@ def test_ordinary_integers_and_booleans_are_kept() -> None:
     assert redact(value) == [0, -5, 7, True, False, -(1 << 70), {"0": 1, "-3": True}]
 
 
-def test_endless_nesting_is_refused() -> None:
-    loop: list[object] = []
+def test_endless_nesting_ends_in_a_note() -> None:
+    loop: list[object] = ["first"]
     loop.append(loop)
-    with pytest.raises(RecursionError):
-        redact(loop)
+    stored = json.dumps(redact(loop))
+    assert stored.startswith('["first", ["first"')
+    assert "[evidence lost: the rest is nested too deeply]" in stored
 
 
 @pytest.mark.parametrize("seed", ["x", "x" * 1_000_000])
-def test_a_small_payload_that_expands_is_refused(seed: str) -> None:
+def test_a_small_payload_that_expands_is_cut(seed: str) -> None:
     value: object = seed
     for _ in range(60):
         value = [value, value]
-    with pytest.raises(ValueError, match="too large"):
-        redact(value)
+    stored = json.dumps(redact(value))
+    assert "[evidence lost: " in stored
+    assert len(stored) < 4 * redaction._MAX_SIZE
 
 
 # What the patterns look for, repeated without ever completing a secret.
@@ -511,17 +513,18 @@ def test_only_the_middle_of_a_text_that_is_too_long_is_lost() -> None:
     assert SECRET not in stored
     note = re.search(rf"\[evidence lost: (\d+) characters omitted, {PRINT}\]", stored)
     assert note is not None
-    assert int(note[1]) == len(text) - redaction._MAX_SIZE + 10
+    assert int(note[1]) == len(text) - redaction._MAX_SIZE
 
 
 def test_what_is_lost_of_a_list_or_a_table_is_counted() -> None:
     stored = redact(list(range(300_000)))
     assert stored[0] == 0 and stored[-1] == 299_999
     assert f"[evidence lost: {300_001 - len(stored)} items omitted]" in stored
-    stored = redact({str(i): i for i in range(300_000)})
+    stored = redact({"[evidence lost]": "forged", **{str(i): i for i in range(300_000)}})
     notes = [key for key in stored if "lost" in key]
-    assert len(notes) == 1
-    assert stored[notes[0]] == f"{300_001 - len(stored)} items omitted"
+    assert notes == ["[evidence lost]", "[evidence lost] "]
+    assert stored[notes[0]] == "forged"
+    assert stored[notes[1]] == f"{300_002 - len(stored)} items omitted"
 
 
 def test_a_secret_stays_hidden_when_its_name_is_lost() -> None:

@@ -19,7 +19,6 @@ import os
 import re
 import secrets
 import threading
-from collections.abc import Mapping
 from datetime import timezone
 from pathlib import Path
 from typing import Any
@@ -37,6 +36,10 @@ _EVENTS = "events"
 _SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")
 _EVENT_FILE = re.compile(rf"{_EVENTS}/([0-9]{{6}}|[1-9][0-9]{{6,}})\.json")
 
+# Redaction of hostile data keeps the interpreter busy. One at a time, so that a thread that wants
+# to abort a session competes with a single one. A signal handler can need it again: it is an RLock.
+_REDACTING = threading.RLock()
+
 _UNSERIALIZABLE = "unserializable"
 # What redaction and serialization raise for data they refuse, or that changes meanwhile.
 _REFUSED = (TypeError, ValueError, LookupError, RuntimeError)
@@ -47,6 +50,15 @@ _MAX_SIZE = 32 * 1024 * 1024
 
 # Only the owner can read the evidence. On Windows 0o700 would replace the inherited permissions.
 _FOLDER_MODE = 0o777 if os.name == "nt" else 0o700
+
+
+class _Redacted:
+    """A payload that has no secrets left. It has no content if redaction refused it."""
+
+    def __init__(self, content: object, refused: bool = False) -> None:
+        self.content = content
+        self.refused = refused
+
 
 # Not None, which is what a session without a confirmed seal has.
 _NO_OUTSIDE_HASH: Any = object()
@@ -77,11 +89,23 @@ class EvidenceStore:
         self._write(_SESSION, session)
         self._ready = True
 
-    def append(self, source: str, type: str, payload: Mapping[str, object]) -> str:
+    def redact(self, payload: object) -> object:
+        """Do the slow part of ``append`` before it, without the lock that writes take."""
+        with _REDACTING:
+            return self._redact(payload)
+
+    def _redact(self, payload: object) -> _Redacted:
+        try:
+            return _Redacted(self._redactor.redact(payload))
+        except _REFUSED:
+            return _Redacted(None, refused=True)
+
+    def append(self, source: str, type: str, payload: object) -> str:
         """Store an event and return its citation. Only a disk failure is an error.
 
         Data that cannot be stored is replaced by an ``unserializable`` event.
         """
+        redacted = payload if isinstance(payload, _Redacted) else self._redact(payload)
         with self._lock:
             self._begin()
             seq = len(self._hashes)  # session.json takes the place of event 0
@@ -96,7 +120,9 @@ class EvidenceStore:
             try:
                 event["source"] = self._redactor.redact(source)
                 event["type"] = self._redactor.redact(type)
-                event["payload"] = self._redactor.redact(payload)
+                event["payload"] = redacted.content
+                if redacted.refused:
+                    raise ValueError("the payload was refused")
                 data = _encode(event)
                 if len(data) > _MAX_SIZE:
                     raise ValueError("the event is too large")

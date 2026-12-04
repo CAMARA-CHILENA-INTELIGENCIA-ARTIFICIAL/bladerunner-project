@@ -733,11 +733,11 @@ def assert_valid_path(hunt: Hunt) -> State:
 
 @pytest.mark.parametrize("write", ["append", "seal"])
 def test_evidence_is_written_before_the_state_changes(write: str) -> None:
-    hunt = Hunt(State.PROPOSAL)
+    hunt = Hunt(State.VERIFYING)
     seen: list[tuple[str, State]] = []
     hunt.recorder.on_write = lambda operation: seen.append((operation, hunt.session.state))
-    hunt.apply(Event.ABORT)
-    assert (write, State.PROPOSAL) in seen
+    hunt.apply(Event.CONTAINMENT_HELD)
+    assert (write, State.VERIFYING) in seen
     assert len(seen) == 2
 
 
@@ -1051,6 +1051,27 @@ def test_closing_keeps_the_observations_in_progress(
     assert [type for _, type, _ in hunt.recorder.events[-2:]] == ["exec", "transition"]
     assert hunt.transitions()[-1] == (state.value, event, "closed")
     assert hunt.recorder.sealed
+
+
+@pytest.mark.parametrize("error", [None, KeyboardInterrupt])
+def test_an_observation_is_refused_if_the_evidence_fails_meanwhile(
+    error: type[BaseException] | None,
+) -> None:
+    hunt = Hunt(State.OBSERVING)
+
+    def fail() -> None:
+        hunt.recorder.fail = True
+        with pytest.raises(EvidenceError):
+            hunt.apply(Event.PROPOSE)
+        hunt.recorder.fail = False
+        if error:
+            raise error
+
+    hunt.recorder.on_redact = fail
+    with pytest.raises(error or EvidenceError):
+        hunt.session.record("falco", "exec", {})
+    assert hunt.session.state is State.CLOSED
+    assert [type for _, type, _ in hunt.recorder.events] == ["transition"] * 2
 
 
 @pytest.mark.parametrize("aborted", [False, True])
