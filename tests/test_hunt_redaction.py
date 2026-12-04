@@ -434,7 +434,7 @@ def compiled_patterns() -> Iterator[Any]:
                 yield pytest.param(name, pattern, id=f"{name} {pattern.pattern[:12]!a}")
 
 
-@pytest.mark.parametrize(("name", "pattern"), compiled_patterns())
+@pytest.mark.parametrize(("name", "pattern"), list(compiled_patterns()))
 def test_every_pattern_takes_linear_time(name: str, pattern: "re.Pattern[str]") -> None:
     def read(text: str) -> None:
         if name in AT_ONE_POSITION:

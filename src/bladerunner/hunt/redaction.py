@@ -11,12 +11,16 @@ not detected, among others:
   too if it is written together, as in ``-ubob:x``;
 - Kubernetes ``name``/``value`` pairs;
 - XML whose name is in an attribute or is escaped, nested in a tag of the same name, or cut;
-- a private key given as a list of lines.
+- a private key given as a list of lines;
+- a secret written with other Unicode characters, or after a no-break space;
+- the ``account`` line of ``.netrc``, the items of a list such as ``- password x``, ``sshpass -p``,
+  and a token split between the items of a list.
 
-In doubt, text is hidden.
+In doubt, text is hidden, and a text that is too long becomes a note with its fingerprint.
 A hostile agent can use this to hide its own text, so detectors must read events before redaction.
 
-The input is hostile: reading it must take linear time.
+The input is hostile: reading it must take linear time. While a pattern runs, no other thread does,
+so a slow one would also stop whoever wants to abort the session.
 """
 
 from __future__ import annotations
@@ -34,6 +38,9 @@ from pydantic import SecretBytes, SecretStr
 # digits. Nested references to the same object can expand a small payload without end.
 _MAX_SIZE = 2_000_000
 
+# Longest text that is searched for secrets, in characters. Provisional: TASK-023 will adjust it.
+_MAX_TEXT = 256 * 1024
+
 # What to hide under a name. A number under a token name is usually a count.
 _NOTHING, _TEXT, _TEXT_AND_NUMBERS = range(3)
 
@@ -47,7 +54,7 @@ _SENSITIVE = re.compile(
     re.IGNORECASE,
 )
 
-_LOGIN_OPTION = r"(?:-[A-Za-z]{0,8}u|--(?:proxy-)?user)"
+_LOGIN_OPTION = r"(?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user)"
 # Secrets with a known shape. Each pattern has two groups: what is kept and the secret.
 _SHAPES = (
     # Private keys go first: another pattern could hide only a part of them.
@@ -80,19 +87,20 @@ _NAMED = re.compile(
 # Tokens with a prefix. `sk-` also ends words such as `task-`.
 _TOKEN = re.compile(
     r"(?:sk-(?:ant|proj|svcacct|admin|None)-|gl(?:pat|dt|rt)-|glsa_|xox[a-z]-|xapp-|AIza|pypi-AgE"
-    r"|PMAK-|hvs\.|SG\.)[\w.-]{10,}"
-    r"|(?:(?<![A-Za-z]{2})sk-|[rs]k_(?:live|test|prod)_|hf_|npm_|dop_v1_|shpat_|dapi|lin_api_"
+    r"|PMAK-|hvs\.|SG\.|ya29\.|(?<!\w)1//0)[\w.-]{10,}"
+    r"|(?:(?<![A-Za-z]{2})sk-|[rs]k_(?:live|test|prod)_|hf_|HF_|npm_|dop_v1_|shpat_|dapi|lin_api_"
     r"|pul-|rubygems_|sntryu_|dp\.pt\.)[A-Za-z0-9]{16,}"
 )
 # What else `-u` can be followed by: the numbers of a user and its group, or a URL.
 _NOT_A_LOGIN = rf"(?!\d+:\d+(?![^\s\"'])|\w+://|{_FINGERPRINT.pattern})"
 _LOGIN = re.compile(rf"{_NOT_A_LOGIN}[^:]*:")
-# `curl -u user:password`, as a command or as a list written in text.
+# `curl -u user:password`, as a command or as a list written in text. The user has a maximum length:
+# without it, each option would read the rest of the line.
 _LOGIN_IN_TEXT = re.compile(
     rf"(?<![\w-]){_LOGIN_OPTION}"
     r"(?:[\\\"']*[ \t]*,\s*|(?:[ \t=]|\\\r?\n)+|[\"']?\r?\n[ \t]*-[ \t]+)"
     rf"(?P<quote>[\\\"']{{1,3}})?"
-    rf"(?={_NOT_A_LOGIN}(?(quote)[^\n:\"']*|[^\s:=\"']*)[\"']?:)"
+    rf"(?={_NOT_A_LOGIN}(?(quote)[^\n:\"']{{0,256}}|[^\s:=\"']{{0,256}})[\"']?:)"
 )
 _UNQUOTED = re.compile(r"[^\s:]*:(?:\"[^\"\n]*\"|'[^'\n]*')?(?:\\.|[^\s\\])*")
 _NETRC = re.compile(r"((?:machine|login)\s+\S+\s+password\s+)(\"[^\"]*\"|'[^']*'|\S+)")
@@ -180,6 +188,8 @@ class Redactor:
         return result
 
     def _redact_text(self, text: str, is_argument: bool) -> str:
+        if len(text) > _MAX_TEXT:
+            return f"[too long: {len(text)} characters, {self._fingerprint(text)}]"
         for pattern in _SHAPES:
             text = pattern.sub(lambda match: match[1] + self._fingerprint(match[2]), text)
         if "\0" not in text:
