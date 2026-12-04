@@ -528,40 +528,42 @@ def test_main_prints_why_a_tool_failed_in_ascii(
 
 
 def test_main_output_never_contains_a_secret_value(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # A real detect-secrets run over a repository that holds the key, driven through main().
-    _repo(tmp_path, monkeypatch, {"leak.py": _LINE.encode()})
-    real = v.run_module
-    fake = proc(0, "ok", "")
+    # gitleaks reports the value in Secret and Match; main() must print neither.
+    leak = {
+        "RuleID": "aws-access-token",
+        "File": "leak.py",
+        "StartLine": 1,
+        "Commit": "0123456789abcdef",
+        "Secret": FAKE_KEY,
+        "Match": f'aws_access_key_id = "{FAKE_KEY}"',
+    }
 
-    def module(name: str, *args: str, **kwargs: object) -> object:
-        return real(name, *args, **kwargs) if name == "detect_secrets" else fake
+    def fake_run(argv: list[str], timeout: float, env: object = None) -> object:
+        if argv[0] == "gitleaks":
+            Path(argv[argv.index("--report-path") + 1]).write_text(json.dumps([leak]))
+            return proc(10, "", "INF 1 commits scanned.")
+        return proc(0, "false")
 
-    monkeypatch.setattr(v, "run_module", module)
+    monkeypatch.setattr(v, "_run", fake_run)
+    monkeypatch.setattr(v.shutil, "which", lambda name: "gitleaks")
+    monkeypatch.setattr(v, "run_module", lambda *args, **kwargs: proc(0, "ok"))
     monkeypatch.setattr(v, "_pytest_and_coverage", list)
     assert v.main([]) == 1
     out = capsys.readouterr().out
-    assert "leak.py:1" in out
+    assert "leak.py:1 aws-access-token" in out
     assert FAKE_KEY not in out
 
 
-@pytest.mark.parametrize(
-    "name", ["we" + chr(34) + "ird.py", "back" + chr(92) + "slash.py", "tab" + chr(9) + ".py"]
-)
-def test_detect_secrets_with_a_name_git_still_quotes_is_not_run(
-    monkeypatch: pytest.MonkeyPatch, name: str
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot hold a quote")
+def test_detect_secrets_scans_a_name_that_git_would_quote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    clean = json.dumps({"plugins_used": [{"name": "A"}], "results": {}})
-
-    def fake_run(argv: list[str], timeout: float, env: object = None) -> object:
-        return proc(0, "ok.py" + chr(0) + name + chr(0))
-
-    monkeypatch.setattr(v, "_run", fake_run)
-    monkeypatch.setattr(v, "run_module", lambda *args, **kwargs: proc(0, clean))
-    result = v._detect_secrets_check()
-    assert result.status is Status.NOT_RUN
-    assert "quot" in result.detail
+    _repo(tmp_path, monkeypatch, {'we"ird.py': _LINE.encode()})
+    result = _check()
+    assert result.status is Status.FAIL, result
+    assert FAKE_KEY not in result.detail + result.extra
 
 
 def test_bandit_skipped_files_are_named_with_their_reason() -> None:

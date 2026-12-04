@@ -477,46 +477,33 @@ def _unreadable(names: Sequence[str]) -> list[str]:
     return bad
 
 
-def _filter_skipped(names: Sequence[str]) -> list[str]:
-    """Tracked files that detect-secrets' extension and name filters would skip."""
-    from detect_secrets.filters import heuristic
+# Runs in a child process: it takes the names from ``git ls-files -z``, which never quotes
+# them, and scans each file in-process, so no worker can miss the filters that are off.
+_SCAN_CHILD = r"""
+import json, os, subprocess, sys
+from detect_secrets import SecretsCollection
+from detect_secrets.settings import default_settings
 
-    skippers = [getattr(heuristic, name) for name in _SKIP_FILTERS]
-    return [
-        n
-        for n in names
-        if Path(n).suffix.lower() not in _BINARY_SUFFIXES and any(f(n) for f in skippers)
-    ]
+listing = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
+names = [os.fsdecode(n) for n in listing.split(b"\0") if n]
+with default_settings() as settings:
+    settings.disable_filters(*sys.argv[1:])
+    secrets = SecretsCollection()
+    for name in names:
+        if os.path.isfile(name):
+            secrets.scan_file(name)
+    report = {"plugins_used": settings.json()["plugins_used"], "results": secrets.json()}
+print(json.dumps(report))
+"""
 
 
 def _detect_secrets_check() -> Result:
     listing = _run(["git", "ls-files", "-z"], 60)
     names = [n for n in listing.stdout.split("\0") if n] if listing.returncode == 0 else []
-    # With the default quoting, git prints non-ASCII names escaped and detect-secrets
-    # never matches them to a file, so it scans nothing and still reports clean.
-    quote_off = {
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "core.quotepath",
-        "GIT_CONFIG_VALUE_0": "off",
-    }
-    scan = ["scan"]
-    for name in _SKIP_FILTERS:
-        scan += ["--disable-filter", f"detect_secrets.filters.heuristic.{name}"]
-    proc = run_module("detect_secrets", *scan, env=quote_off)
+    skip = [f"detect_secrets.filters.heuristic.{name}" for name in _SKIP_FILTERS]
+    proc = _run([sys.executable, "-c", _SCAN_CHILD, *skip], 900)
     result = judge_detect_secrets(proc, len(names))
     if result.status is Status.PASS:
-        # The scan can run in worker processes that do not inherit --disable-filter
-        # (Windows). Scan each file those filters would skip on its own, in-process.
-        for name in _filter_skipped(names):
-            alone = run_module("detect_secrets", *scan, name, env=quote_off)
-            checked = judge_detect_secrets(alone, 1)
-            if checked.status is not Status.PASS:
-                return _with_output(checked, alone, stdout=False)
-        # git still quotes names holding a quote, a backslash or a control character.
-        quoted = [n for n in names if _QUOTED.search(n)]
-        if quoted:
-            why = f"{len(quoted)} tracked file name(s) are quoted by git, so they were not scanned"
-            return Result(result.name, Status.NOT_RUN, why, _bounded([repr(n) for n in quoted]))
         bad = _unreadable(names)
         if bad:
             shown = ", ".join(bad[:5]) + (f" and {len(bad) - 5} more" if len(bad) > 5 else "")
