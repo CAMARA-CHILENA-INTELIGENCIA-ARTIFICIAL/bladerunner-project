@@ -126,6 +126,9 @@ class Redactor:
             name = value.get("name") if key == "value" else key
             redacted = self._redact(item, max(hide, _hidden_under(name)), left)
             if key is None or isinstance(key, (int, float)):
+                # Check the size of an integer key before it becomes text.
+                if left[0] < _length(key):
+                    raise ValueError("the payload is too large")
                 key = json.dumps(key)
             new_key = self._redact(key, hide, left)
             if not isinstance(new_key, str):

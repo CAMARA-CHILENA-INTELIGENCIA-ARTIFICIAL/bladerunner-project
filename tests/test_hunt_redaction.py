@@ -234,10 +234,18 @@ def test_an_argument_is_not_expanded_to_decide_if_it_is_a_count() -> None:
 
 
 @pytest.mark.parametrize("hidden", [False, True])
-def test_a_huge_integer_counts_as_its_digits(hidden: bool) -> None:
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("where", ["value", "key"])
+def test_a_huge_integer_counts_as_its_digits(where: str, sign: int, hidden: bool) -> None:
     """An integer of 2.4 million digits is refused, and without writing any of them."""
-    huge = 1 << 8_000_000
-    value: object = {"password": huge} if hidden else [huge]
+    huge = sign * (1 << 8_000_000)
+    value: object
+    if where == "key":
+        value = {huge: 1}
+    else:
+        value = [huge]
+    if hidden:
+        value = {"password": value}
     tracemalloc.start()
     try:
         with pytest.raises(ValueError, match="too large"):
@@ -246,6 +254,11 @@ def test_a_huge_integer_counts_as_its_digits(hidden: bool) -> None:
     finally:
         tracemalloc.stop()
     assert peak < 1_000_000
+
+
+def test_ordinary_integers_and_booleans_are_kept() -> None:
+    value = [0, -5, 7, True, False, -(1 << 70), {0: 1, -3: True}]
+    assert redact(value) == [0, -5, 7, True, False, -(1 << 70), {"0": 1, "-3": True}]
 
 
 def test_endless_nesting_is_refused() -> None:
