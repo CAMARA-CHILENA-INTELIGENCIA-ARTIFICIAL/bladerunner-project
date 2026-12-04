@@ -306,6 +306,13 @@ def test_report_has_one_row_per_result_and_creates_the_folder(tmp_path: Path) ->
     assert lines[2:] == ["| ruff | PASS | exit 0 |", r"| pytest | NOT RUN | a \| b |"]
 
 
+def test_report_survives_a_name_that_is_not_valid_utf8(tmp_path: Path) -> None:
+    name = "caf" + chr(0xDCE9) + ".py"  # what os.fsdecode gives for the byte 0xE9
+    target = tmp_path / "report.md"
+    v.write_report(target, [v.Result("secrets", Status.NOT_RUN, f"unread: {name}")])
+    assert "caf" + chr(92) + "udce9.py" in target.read_text(encoding="utf-8")
+
+
 def test_coverage_without_branch_data_is_not_run() -> None:
     path = HUNT + "/a.py"
     no_branch_fields = {"meta": {"branch_coverage": True}, "files": {}}
@@ -476,6 +483,31 @@ def test_detect_secrets_findings_win_over_files_the_child_could_not_read(
     item = {"type": "AWS Access Key", "line_number": 1}
     _child(monkeypatch, {"unread": ["b.py"], "results": {"a.py": [item]}})
     assert v._detect_secrets_check().status is Status.FAIL
+
+
+_LIBRARY_CANNOT_OPEN = """
+import builtins
+import detect_secrets.core.scan as _scan
+
+
+def _failing_open(name, *args, **kwargs):
+    if str(name).endswith("target.py"):
+        raise OSError("injected")
+    return builtins.open(name, *args, **kwargs)
+
+
+_scan.open = _failing_open
+"""
+
+
+def test_detect_secrets_file_the_library_could_not_open_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"target.py": _LINE.encode(), "ok.py": b"x = 1\n"})
+    monkeypatch.setattr(v, "_SCAN_CHILD", _LIBRARY_CANNOT_OPEN + v._SCAN_CHILD)
+    result = _check()
+    assert result.status is Status.NOT_RUN, result
+    assert "target.py" in result.detail
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX names and permissions")
