@@ -69,6 +69,7 @@ def redact(value: object, key: bytes = b"k") -> Any:
         ([f"DB_PASSWORD=a;{SECRET}"], SECRET),
         (["run", "--password", f"-pass-{SECRET}"], SECRET),
         (["run", "--tokens", f"5 {SECRET}"], SECRET),
+        (["curl", f"--user=bob:correct {SECRET}"], SECRET),
     ],
 )
 def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> None:
@@ -137,6 +138,20 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("jwt {} end", JWT),
         ("key:\n{}\nend", PEM),
         ("private_key: {}", PEM),
+        # What looks like a tag, a login or a .netrc file must not hide the name of a secret.
+        ('API_TOKEN="<token>"\nDB_PASSWORD="{}"', SECRET),
+        ("password='<password>'\nsecret='{}'", SECRET),
+        ("sec" + 'ret="machine h login b password x"\npassword="{}"', SECRET),
+        ("cat f | sort -u\npassword: {}", SECRET),
+        ("run -u password: {}", SECRET),
+        ('{{"cmd":"curl -u \\"bob:{}\\" http://h"}}', SECRET),
+        ("args:\n- -u\n- bob:{}", SECRET),
+        ('["-u" , "bob:{}"]', SECRET),
+        ("curl -u bob:a\\ {}", SECRET),
+        ("['curl', '--user=bob:a {}']", SECRET),
+        ("<cfg>\n <password>\n  {}\n </pa", SECRET),
+        ("<password>\n{}\n</password >", SECRET),
+        ("<password>\n{}", SECRET),
     ],
 )
 def test_a_secret_is_found_in_free_text(template: str, secret: str) -> None:
@@ -349,6 +364,10 @@ def test_a_small_payload_that_expands_is_refused(seed: str) -> None:
         "-u a:",
         "-u=",
         "--user=",
+        "-u\n- ",
+        '-u\\"a:',
+        "'-u a:",
+        "<password>\n ",
         '-u "',
         "-u",
         "login ",
