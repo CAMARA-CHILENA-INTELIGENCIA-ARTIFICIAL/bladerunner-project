@@ -130,8 +130,9 @@ template** (it loads automatically). Fill in every field.
 `dependency-review`, `secrets`; see "Review process" in `CONTRIBUTING.md`).
 If one fails, fix it and push again.
 
-**Read the automated Claude review** posted on the PR. Fix Critical
-findings or answer them with a justification before asking for merge.
+**If a Claude review was requested** (label `claude-review`, added by a
+maintainer), read it. Fix Critical findings or answer them with a
+justification before asking for merge.
 Merging is done by a maintainer; `main` does not accept direct pushes.
 
 ---
@@ -248,7 +249,7 @@ Questions / blockers:
 │    git commit -s -m "feat(task-NNN): ..."            │
 ├──────────────────────────────────────────────────────┤
 │ 7. Push and PR (with authorization)                  │
-│    required checks green + Claude review addressed   │
+│    required checks green (+ Claude review if run)    │
 ├──────────────────────────────────────────────────────┤
 │ 8. Report                                            │
 │    summary for the user                              │

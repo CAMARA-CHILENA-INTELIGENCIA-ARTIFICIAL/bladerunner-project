@@ -12,7 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   the code has a combined floor. `--report` writes the results as a Markdown table.
 - Pull request gates: DCO sign-off check in CI; CodeQL (Python and Actions,
   `security-extended`); dependency review and secret scanning (TruffleHog);
-  advisory Claude code review on every pull request; Dependabot for pip and
+  advisory Claude code review; Dependabot for pip and
   GitHub Actions; `CODEOWNERS`. All actions pinned to commit SHAs.
 - Phase-based contribution flow for agents and humans (`AGENTS.md`,
   `docs/agent_workflow.md`, `DEFINITION_OF_DONE.md`, `CONTRIBUTING.md`,
@@ -37,6 +37,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `CONTRIBUTING.md`.
 
 ### Changed
+- Claude code review runs on demand only (label `claude-review`), with a turn
+  limit, instead of on every pull request.
 - `LICENSE` now contains the full Apache 2.0 text, with copyright
   "Marcelo Báez Cerda and Bladerunner Contributors".
 - `pyproject.toml`: author and maintainer set to Marcelo Báez Cerda.

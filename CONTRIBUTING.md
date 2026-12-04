@@ -86,10 +86,12 @@ direct push.
    | `dependency-review` | Security | No new dependency with a known vulnerability (moderate or higher) |
    | `secrets` | Security | No leaked credentials in the pushed commits |
 
-2. **Claude review** (advisory): an automated review comments on every
-   pull request against the project principles, security and the task's
-   acceptance criteria. It never approves or blocks; Critical findings must
-   be fixed or answered before merging.
+2. **Claude review** (advisory, on demand): a maintainer adds the label
+   `claude-review` to a pull request when an automated review is worth it
+   (security-sensitive code, a task closing a phase). It comments against the
+   project principles, security and the task's acceptance criteria. It never
+   approves or blocks; when it runs, Critical findings must be fixed or
+   answered before merging.
 3. **Maintainer review:** the code owners in `.github/CODEOWNERS` are
    requested automatically. All review conversations must be resolved.
 4. **Merge** by a maintainer once every check is green.
