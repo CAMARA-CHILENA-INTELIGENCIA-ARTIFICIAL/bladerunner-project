@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""In-memory stand-ins for the hunt session's collaborators."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+
+
+class FakeRecorder:
+    """Keeps events in memory. With ``fail`` set it behaves like a broken disk.
+
+    ``on_write`` runs inside every write, after the data is stored: the place where a
+    signal handler would interrupt it.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str, dict[str, object]]] = []
+        self.sealed = False
+        self.fail = False
+        self.reentered = False
+        self.on_write: Callable[[str], object] = lambda operation: None
+        self._writing = False
+
+    def append(self, source: str, type: str, payload: Mapping[str, object]) -> str:
+        with self._write("append"):
+            self.events.append((source, type, dict(payload)))
+        return f"events/{len(self.events):06d}"
+
+    def seal(self) -> str:
+        with self._write("seal"):
+            self.sealed = True
+        return "f" * 64
+
+    @contextmanager
+    def _write(self, operation: str) -> Iterator[None]:
+        self.reentered = self.reentered or self._writing
+        if self.fail:
+            raise OSError("disk full")
+        if self.sealed:
+            raise RuntimeError("already sealed")
+        self._writing = True
+        try:
+            yield
+            self.on_write(operation)
+        finally:
+            self._writing = False
+
+    def of_type(self, type: str) -> list[dict[str, object]]:
+        return [payload for _, event_type, payload in self.events if event_type == type]

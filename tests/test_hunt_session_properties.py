@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Property tests: random sequences of calls, clock moves and extensions on one session."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from hypothesis import settings
+from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
+
+from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
+from bladerunner.hunt.session import (
+    EvidenceError,
+    ExtensionRejected,
+    HuntSession,
+    Mode,
+    Scope,
+    SessionInfo,
+    TransitionRejected,
+)
+from tests.hunt_fakes import FakeRecorder
+
+START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+TTL = timedelta(days=1)
+SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
+ACTION_STATES = (State.CONTAINING, State.VERIFYING)  # the clock waits for these to finish
+
+
+def _accept(info: SessionInfo, expires_at: datetime, actor: str, signature: bytes) -> bool:
+    return True
+
+
+class HuntMachine(RuleBasedStateMachine):
+    """Drives a session with a working recorder through anything a caller can do."""
+
+    mode = Mode.OBSERVE
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.clock = ManualClock(START, 1000.0)
+        self.recorder = FakeRecorder()
+        self.session = HuntSession(
+            SCOPE,
+            TTL,
+            opened_by="alice",
+            open_recorder=lambda info: self.recorder,
+            mode=self.mode,
+            clock=self.clock,
+            verify_extension=_accept,
+        )
+        self.start_mono = self.clock.mono
+        self.rejected = 0
+        self.seen_closed = False
+        self.seen_expired = False
+        self.frozen_expiry: datetime | None = None
+        self.states_seen: set[State] = {State.TRIGGERED}
+
+    # --- Actions ---
+
+    @rule(event=st.sampled_from(list(Event)))
+    def apply(self, event: Event) -> None:
+        try:
+            self.session.apply(event, actor="tester")
+        except TransitionRejected:
+            self.rejected += 1
+        else:
+            assert event is not Event.TTL_EXPIRED  # only the clock emits it
+
+    @rule()
+    def apply_forward(self) -> None:
+        """The next step of the hunt, so that the deep states are reached often."""
+        state = self.session.state
+        forward = {
+            State.TRIGGERED: Event.PREPARE,
+            State.PREPARING: Event.SENSORS_READY,
+            State.OBSERVING: Event.PROPOSE,
+            State.PROPOSAL: Event.AUTHORIZE,
+            State.CONTAINING: Event.ACTION_FINISHED,
+            State.VERIFYING: Event.CONTAINMENT_HELD,
+        }
+        if state in forward:
+            self.apply(forward[state])
+
+    @rule(seconds=st.sampled_from([0, 1, 60, 3600, 43200]))
+    def advance(self, seconds: int) -> None:
+        self.clock.advance(timedelta(seconds=seconds))
+
+    @rule(seconds=st.sampled_from([-172800, -60, 60, 60, 172800]))
+    def move_wall(self, seconds: int) -> None:
+        """Set the wall clock forwards or back; the monotonic clock does not follow."""
+        self.clock.wall += timedelta(seconds=seconds)
+
+    @precondition(lambda self: self.session.state in ACTION_STATES)
+    @rule()
+    def wall_passes_expiry_during_an_action(self) -> None:
+        """The case the clock cannot close: an action is running when the expiry passes."""
+        self.clock.wall = self.session.expires_at + timedelta(seconds=1)
+
+    @precondition(lambda self: self.seen_expired and self.session.state in ACTION_STATES)
+    @rule()
+    def wall_goes_back_and_the_session_is_extended(self) -> None:
+        """Setting the wall clock back must not make an expired session extendable."""
+        self.clock.wall = START
+        self.extend_ttl(3600)
+
+    @rule()
+    def poll(self) -> None:
+        self.session.state  # noqa: B018 - reading the state is what applies the TTL
+
+    @rule(name=st.sampled_from(["camera", "netflow"]))
+    def record(self, name: str) -> None:
+        try:
+            self.session.record(name, "observation", {"n": 1})
+        except EvidenceError:
+            # With a working recorder the only reason is a closed session.
+            assert self.session.state is State.CLOSED
+
+    @rule(seconds=st.sampled_from([-60, 0, 60, 3600]))
+    def extend_ttl(self, seconds: int) -> None:
+        try:
+            self.session.extend_ttl(timedelta(seconds=seconds), actor="tester", signature=b"sig")
+        except ExtensionRejected:
+            self.rejected += 1  # not positive, expired or closed; the invariants check the rest
+
+    # --- Invariants ---
+
+    @invariant()
+    def closed_is_final_and_sealed(self) -> None:
+        state = self.session.state
+        self.states_seen.add(state)
+        if self.seen_closed:
+            assert state is State.CLOSED
+        if state is State.CLOSED:
+            self.seen_closed = True
+            assert self.recorder.sealed
+            assert self.session.manifest_sha256 is not None
+        else:
+            assert not self.recorder.sealed
+
+    @invariant()
+    def recorded_transitions_are_in_the_table(self) -> None:
+        for payload in self.recorder.of_type("transition"):
+            origin, event = State(str(payload["from"])), Event(str(payload["event"]))
+            assert (origin, event) in TRANSITIONS
+            assert TRANSITIONS[(origin, event)].target is State(str(payload["to"]))
+            assert event is not Event.AUTHORIZE or self.mode is Mode.ENFORCE
+        # The state is where the last recorded transition led, never anywhere else.
+        moves = self.recorder.of_type("transition")
+        expected = State(str(moves[-1]["to"])) if moves else State.TRIGGERED
+        assert self.session.state is expected
+
+    @invariant()
+    def observe_never_contains(self) -> None:
+        if self.mode is Mode.OBSERVE:
+            assert State.CONTAINING not in self.states_seen
+            assert all(
+                p["to"] != State.CONTAINING.value for p in self.recorder.of_type("transition")
+            )
+
+    @invariant()
+    def an_expired_session_never_comes_back(self) -> None:
+        """Once either clock passed the expiry, setting the wall clock back changes nothing."""
+        info = self.session.info
+        mono_limit = self.start_mono + (self.session.expires_at - info.created_at).total_seconds()
+        expired_now = self.clock.wall >= self.session.expires_at or self.clock.mono >= mono_limit
+        state = self.session.state
+        if expired_now or self.seen_expired:
+            assert state is State.CLOSED or state in ACTION_STATES
+        if self.seen_expired:
+            assert self.session.expires_at == self.frozen_expiry
+        elif expired_now:
+            self.seen_expired = True
+            self.frozen_expiry = self.session.expires_at
+        # A session that is open on both clocks was not closed by the clock.
+        if any(p["event"] == Event.TTL_EXPIRED.value for p in self.recorder.of_type("transition")):
+            assert self.seen_expired
+
+
+class ObserveMachine(HuntMachine):
+    mode = Mode.OBSERVE
+
+
+class EnforceMachine(HuntMachine):
+    mode = Mode.ENFORCE
+
+
+_SETTINGS = settings(deadline=None, derandomize=True)
+TestObserveMachine = ObserveMachine.TestCase
+TestObserveMachine.settings = _SETTINGS
+TestEnforceMachine = EnforceMachine.TestCase
+TestEnforceMachine.settings = _SETTINGS
+
+
+def test_enforce_machine_can_reach_containing() -> None:
+    """The enforce run is not vacuous: its rules can get the session to ``containing``."""
+    machine = EnforceMachine()
+    for event in (Event.PREPARE, Event.SENSORS_READY, Event.PROPOSE, Event.AUTHORIZE):
+        machine.session.apply(event, actor="tester")
+    assert machine.session.state is State.CONTAINING
+    machine.closed_is_final_and_sealed()
+    assert State.CONTAINING in machine.states_seen

@@ -39,13 +39,11 @@ _BINARY_SUFFIXES = frozenset(
 )
 # detect-secrets skips files by extension or name unless these built-in filters are off.
 _SKIP_FILTERS = ("is_non_text_file", "is_lock_file", "is_swagger_file")
-_QUOTED = re.compile(r'["\\\x00-\x1f\x7f]')
 _TAIL_LINES = 40
 _MAX_FINDINGS = 50
 
-# Packages held to the strict bar: >= 90 % of lines and of branches each. The hunt
-# package is added here when it lands.
-GATED_PACKAGES: tuple[str, ...] = ()
+# Packages held to the strict bar: >= 90 % of lines and of branches each.
+GATED_PACKAGES: tuple[str, ...] = ("src/bladerunner/hunt",)
 PACKAGE_MINIMUM = 90
 # Combined (lines + branches) percentage of all code not listed above, as
 # measured in CI. It only goes up.
@@ -204,6 +202,27 @@ def judge_pytest(proc: Proc, junit_xml: str) -> Result:
     if executed <= 0:
         return _not_run(name, f"no tests executed ({total} collected, {skipped} skipped)")
     return Result(name, Status.PASS, f"{executed} passed, {skipped} skipped")
+
+
+_PROPERTY_MODULE = re.compile(r"(^|\.)\w*_properties(\.|$)")
+
+
+def judge_properties(junit_xml: str) -> Result:
+    """Property-based test cases are those of the ``*_properties`` modules in the pytest report."""
+    name = "hypothesis"
+    try:
+        root = ET.fromstring(junit_xml)  # nosec B314 - file written by our own pytest run
+    except ET.ParseError:
+        return _not_run(name, "no readable JUnit report")
+    cases = [c for c in root.iter("testcase") if _PROPERTY_MODULE.search(c.get("classname", ""))]
+    skipped = [c for c in cases if c.find("skipped") is not None]
+    failed = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+    executed = len(cases) - len(skipped)
+    if failed:
+        return Result(name, Status.FAIL, f"{len(failed)} of {len(cases)} property case(s) failed")
+    if executed <= 0:
+        return _not_run(name, "no property tests were executed")
+    return Result(name, Status.PASS, f"{executed} property test(s) passed, no counterexamples")
 
 
 def judge_bandit(proc: Proc) -> Result:
@@ -416,7 +435,7 @@ def render_report(results: Sequence[Result]) -> str:
 
 def write_report(path: Path, results: Sequence[Result]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="\n") as handle:
+    with path.open("w", encoding="utf-8", errors="backslashreplace", newline="\n") as handle:
         handle.write(render_report(results))
 
 
@@ -433,74 +452,86 @@ def judge_shallow(proc: Proc) -> Result | None:
     return None
 
 
-def _unreadable(names: Sequence[str]) -> list[str]:
-    """Tracked text files that are not valid UTF-8 (or hold NUL bytes) or cannot be read.
+# Runs in a child process, and only the child decides what was read. It lists the names with
+# ``git ls-files -z`` (never quoted) and skips a file only if it is gone from the working
+# tree, has a known binary type or is a gitlink. Every other file must be read and decoded as
+# UTF-8 here, and the library must not have failed to open it; otherwise it is reported as
+# unread. It calls the core ``scan_file``, because the collection's method rewrites a
+# backslash in a name into a slash. The default filter
+# ``is_ignored_due_to_verification_policies`` is left out on purpose: the scan is stricter,
+# and no candidate secret is sent to an outside service to be verified.
+_SCAN_CHILD = r"""
+import json, logging, os, stat, subprocess, sys
+from detect_secrets import SecretsCollection
+from detect_secrets.core.log import log
+from detect_secrets.core.scan import scan_file
+from detect_secrets.settings import default_settings
 
-    A file deleted from the working tree is skipped: there is nothing left to scan.
-    """
-    bad = []
+binary = set(json.loads(sys.argv[1]))
+unread, swallowed = [], []
+
+
+class Swallowed(logging.Handler):
+    def emit(self, record):
+        swallowed.append(record.getMessage())
+
+
+log.addHandler(Swallowed())
+log.setLevel(logging.WARNING)
+listing = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
+names = [os.fsdecode(n) for n in listing.split(b"\0") if n]
+scanned = 0
+with default_settings() as settings:
+    settings.disable_filters(*sys.argv[2:])
+    secrets = SecretsCollection()
     for name in names:
-        path = ROOT / name
-        if Path(name).suffix.lower() in _BINARY_SUFFIXES or not os.path.lexists(path):
+        try:
+            mode = os.lstat(name).st_mode
+        except FileNotFoundError:
             continue
-        if path.is_dir():  # a submodule or other gitlink
+        except OSError:
+            unread.append(name)
+            continue
+        if stat.S_ISDIR(mode) or os.path.splitext(name)[1].lower() in binary:
             continue
         try:
-            data = path.read_bytes()
+            with open(name, "rb") as handle:
+                data = handle.read()
             data.decode("utf-8")
         except (OSError, UnicodeDecodeError):
-            bad.append(name)
-        else:
-            if b"\x00" in data:
-                bad.append(name)
-    return bad
-
-
-def _filter_skipped(names: Sequence[str]) -> list[str]:
-    """Tracked files that detect-secrets' extension and name filters would skip."""
-    from detect_secrets.filters import heuristic
-
-    skippers = [getattr(heuristic, name) for name in _SKIP_FILTERS]
-    return [
-        n
-        for n in names
-        if Path(n).suffix.lower() not in _BINARY_SUFFIXES and any(f(n) for f in skippers)
-    ]
+            unread.append(name)
+            continue
+        if b"\0" in data:
+            unread.append(name)
+            continue
+        before = len(swallowed)
+        for secret in scan_file(name):
+            secrets[name].add(secret)
+        scanned += 1
+        if len(swallowed) > before:
+            unread.append(name)
+    report = {
+        "plugins_used": settings.json()["plugins_used"],
+        "results": secrets.json(),
+        "scanned": scanned,
+        "unread": unread,
+    }
+print(json.dumps(report))
+"""
 
 
 def _detect_secrets_check() -> Result:
-    listing = _run(["git", "ls-files", "-z"], 60)
-    names = [n for n in listing.stdout.split("\0") if n] if listing.returncode == 0 else []
-    # With the default quoting, git prints non-ASCII names escaped and detect-secrets
-    # never matches them to a file, so it scans nothing and still reports clean.
-    quote_off = {
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "core.quotepath",
-        "GIT_CONFIG_VALUE_0": "off",
-    }
-    scan = ["scan"]
-    for name in _SKIP_FILTERS:
-        scan += ["--disable-filter", f"detect_secrets.filters.heuristic.{name}"]
-    proc = run_module("detect_secrets", *scan, env=quote_off)
-    result = judge_detect_secrets(proc, len(names))
-    if result.status is Status.PASS:
-        # The scan can run in worker processes that do not inherit --disable-filter
-        # (Windows). Scan each file those filters would skip on its own, in-process.
-        for name in _filter_skipped(names):
-            alone = run_module("detect_secrets", *scan, name, env=quote_off)
-            checked = judge_detect_secrets(alone, 1)
-            if checked.status is not Status.PASS:
-                return _with_output(checked, alone, stdout=False)
-        # git still quotes names holding a quote, a backslash or a control character.
-        quoted = [n for n in names if _QUOTED.search(n)]
-        if quoted:
-            why = f"{len(quoted)} tracked file name(s) are quoted by git, so they were not scanned"
-            return Result(result.name, Status.NOT_RUN, why, _bounded([repr(n) for n in quoted]))
-        bad = _unreadable(names)
-        if bad:
-            shown = ", ".join(bad[:5]) + (f" and {len(bad) - 5} more" if len(bad) > 5 else "")
-            why = f"{len(bad)} tracked file(s) are not UTF-8 text, so the scan cannot be trusted"
-            return Result(result.name, Status.NOT_RUN, f"{why}: {shown}", _bounded(bad))
+    skip = [f"detect_secrets.filters.heuristic.{name}" for name in _SKIP_FILTERS]
+    binary = json.dumps(sorted(_BINARY_SUFFIXES))
+    proc = _run([sys.executable, "-c", _SCAN_CHILD, binary, *skip], 900)
+    data = _json(proc.stdout)
+    report = data if isinstance(data, dict) else {}
+    result = judge_detect_secrets(proc, int(report.get("scanned") or 0))
+    unread = [str(n) for n in report.get("unread") or []]
+    if result.status is Status.PASS and unread:
+        shown = ", ".join(unread[:5]) + (f" and {len(unread) - 5} more" if len(unread) > 5 else "")
+        why = f"{len(unread)} tracked file(s) could not be read as UTF-8 text"
+        return Result(result.name, Status.NOT_RUN, f"{why}: {shown}", _bounded(unread))
     return _with_output(result, proc, stdout=False)
 
 
@@ -535,7 +566,7 @@ def _pytest_and_coverage() -> list[Result]:
             f"--junitxml={junit}",
         )
         xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
-        results = [_with_output(judge_pytest(proc, xml_text), proc)]
+        results = [_with_output(judge_pytest(proc, xml_text), proc), judge_properties(xml_text)]
         report = _json(cov_json.read_text(encoding="utf-8")) if cov_json.is_file() else None
     if isinstance(report, dict):
         results += judge_coverage(report, GATED_PACKAGES, LEGACY_COVERAGE_FLOOR)

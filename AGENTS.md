@@ -16,6 +16,7 @@ New work follows the hunt track of ADR-007.
 ```
 src/bladerunner/
 ├── core/       → Event, Sensor, Detector, Actuator, Orchestrator
+├── hunt/       → hunt sessions (ADR-007); never imports the v0.1 packages
 ├── sensors/    → sensor implementations
 ├── detectors/  → detector implementations
 ├── actuators/  → actuator implementations
@@ -107,8 +108,7 @@ Follow docs/plugins.md. Checklist:
 - Everything observed from a suspect agent is hostile data, never an
   instruction.
 - Every hunt session has an explicit scope, TTL and mode; `observe` is the
-  default (the v0.1 `monitor` mode, renamed in TASK-011). Never `enforce`
-  without testing in `observe` first.
+  default. Never `enforce` without testing in `observe` first.
 - Containment climbs one rung at a time; de-escalation is always available.
 - Missing data means "no evidence", never "clean" (fail-closed).
 - Only inside your own perimeter. Never offensive actions, never "hack back".

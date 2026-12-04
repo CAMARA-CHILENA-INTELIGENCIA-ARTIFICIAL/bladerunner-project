@@ -331,9 +331,9 @@ Sigue docs/plugins.md. Checklist:
 ## 6. Reglas de seguridad (no negociables)
 
 - Nunca acciones ofensivas fuera del perímetro.
-- Nunca `enforce` sin probar en `monitor`.
+- Nunca `enforce` sin probar en `observe`.
 - Nunca commitear secretos.
-- Nunca deshabilitar `monitor` por defecto.
+- Nunca deshabilitar `observe` por defecto.
 - Nunca "hackback".
 - Preferir reversibles sobre destructivas.
 - Auditar toda acción ejecutada.
@@ -427,7 +427,7 @@ No debe usarse para atacar sistemas de terceros.
 ## Reglas
 
 - Nunca acciones ofensivas fuera del perímetro.
-- Modo `monitor` por defecto.
+- Modo `observe` por defecto.
 - Auditoría obligatoria de acciones.
 ```
 
@@ -558,7 +558,7 @@ CLAUDE.local.md
 
 ```bash
 BLADERUNNER_LOG_LEVEL=INFO
-BLADERUNNER_MODE=monitor
+BLADERUNNER_MODE=observe
 BLADERUNNER_API_HOST=0.0.0.0
 BLADERUNNER_API_PORT=8000
 BLADERUNNER_MAX_API_CALLS_PER_MIN=60
@@ -757,7 +757,7 @@ Cuatro capas desacopladas comunicadas por un bus de eventos:
 
 - Observación externa: no requiere acceso al código del agente.
 - Contramedidas graduadas: log → alert → restrict → isolate → kill.
-- Humano en el circuito opcional: `monitor` vs `enforce`.
+- Humano en el circuito opcional: `observe` vs `enforce`.
 - Extensible: plugins para sensores/detectores/actuadores.
 - Defensivo por diseño.
 - Auditable.
@@ -786,7 +786,7 @@ Cuatro capas desacopladas comunicadas por un bus de eventos:
 | HIGH | ISOLATE |
 | CRITICAL | KILL |
 
-En modo `monitor`, ISOLATE y KILL se degradan a ALERT.
+En modo `observe`, ISOLATE y KILL se degradan a ALERT.
 ```
 
 ### Archivo: `docs/roadmap.md`
@@ -1025,7 +1025,7 @@ Alternativas: políticas configurables, RL.
 Aceptada. Funciona con caja negra.
 Alternativas: eBPF, APM, instrumentación.
 
-## ADR-005: Modo `monitor` por defecto
+## ADR-005: Modo `observe` por defecto
 
 Aceptada. Seguridad por defecto.
 Alternativas: enforce por defecto.
@@ -1158,7 +1158,7 @@ Detectores basados en ML que generalicen a ataques desconocidos.
 | Verdict | Resultado de un detector. |
 | Action | Decisión: LOG, ALERT, RESTRICT, ISOLATE, KILL. |
 | Severidad | INFO, LOW, MEDIUM, HIGH, CRITICAL. |
-| monitor | Solo log/alerta. |
+| observe | Solo log/alerta. |
 | enforce | Permite ISOLATE y KILL. |
 | ADR | Architecture Decision Record. |
 | Sandbox | Entorno aislado. |
@@ -1413,7 +1413,7 @@ class Orchestrator:
         sensors: Iterable[BaseSensor],
         detectors: Iterable[BaseDetector],
         actuators: dict[ActionKind, BaseActuator],
-        mode: str = "monitor",
+        mode: str = "observe",
     ) -> None:
         self.sensors = list(sensors)
         self.detectors = list(detectors)
@@ -1438,9 +1438,9 @@ class Orchestrator:
         }
         kind = mapping[top.severity]
 
-        if self.mode == "monitor" and kind in (ActionKind.ISOLATE, ActionKind.KILL):
+        if self.mode != "enforce" and kind in (ActionKind.ISOLATE, ActionKind.KILL):
             logger.warning(
-                "Modo monitor: acción %s degradada a ALERT para agente %s",
+                "Modo observe: acción %s degradada a ALERT para agente %s",
                 kind.value, top.event.agent_id,
             )
             kind = ActionKind.ALERT
@@ -1758,7 +1758,7 @@ console = Console()
 def watch(
     pid: int = typer.Argument(..., help="PID del agente a vigilar"),
     agent_id: str = typer.Option("agent-1", help="Identificador lógico del agente"),
-    mode: str = typer.Option("monitor", help="monitor | enforce"),
+    mode: str = typer.Option("observe", help="observe | enforce"),
     interval: float = typer.Option(1.0, help="Segundos entre muestras"),
 ) -> None:
     """Vigila un proceso y aplica contramedidas si se descontrola."""
@@ -1956,7 +1956,7 @@ def test_orchestrator_downgrades_in_monitor_mode() -> None:
     orch = Orchestrator(sensors=[sensor],
                         detectors=[AlwaysAnomalousDetector()],
                         actuators={ActionKind.ALERT: LogOnlyActuator()},
-                        mode="monitor")
+                        mode="observe")
     asyncio.run(orch.run())
 ```
 
@@ -2075,7 +2075,7 @@ metadata:
   name: bladerunner-secrets
 type: Opaque
 stringData:
-  BLADERUNNER_MODE: monitor
+  BLADERUNNER_MODE: observe
   BLADERUNNER_LOG_LEVEL: INFO
 ```
 

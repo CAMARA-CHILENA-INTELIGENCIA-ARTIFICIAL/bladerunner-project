@@ -27,7 +27,7 @@ console = Console()
 def watch(
     pid: int = typer.Argument(..., help="PID del agente a vigilar"),
     agent_id: str = typer.Option("agent-1", help="Identificador lógico del agente"),
-    mode: str = typer.Option("monitor", help="monitor | enforce"),
+    mode: str = typer.Option("observe", help="observe | enforce"),
     interval: float = typer.Option(1.0, help="Segundos entre muestras"),
 ) -> None:
     """Vigila un proceso y aplica contramedidas si se descontrola."""

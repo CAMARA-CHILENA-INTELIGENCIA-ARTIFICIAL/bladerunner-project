@@ -22,8 +22,8 @@ As autonomous agents proliferate — LLMs with tool access, automation bots, rei
 - **Black-box observation** — monitors process-level signals (CPU, open connections, file handles) without requiring access to the agent's source code or model weights.
 - **Pluggable detection** — rule-based thresholds and statistical anomaly detection (z-score) out of the box; both a `Sensor` and `Detector` are extension points.
 - **Graduated response** — actions escalate from `LOG` → `ALERT` → `RESTRICT` → `ISOLATE` → `KILL` based on severity, never jumping straight to termination unless warranted.
-- **Monitor vs. enforce modes** — run in observe-only mode during rollout, then switch to `enforce` once you trust the detection rules.
-- **Human-in-the-loop optional** — `monitor` mode downgrades destructive actions to alerts, keeping a human in control until you're ready to automate.
+- **Observe vs. enforce modes** — run in observe-only mode during rollout, then switch to `enforce` once you trust the detection rules.
+- **Human-in-the-loop optional** — `observe` mode downgrades destructive actions to alerts, keeping a human in control until you're ready to automate.
 - **Auditable by default** — every event, verdict, and action is logged for after-the-fact review.
 
 ## Architecture
@@ -52,7 +52,7 @@ Four decoupled layers connected by an event stream:
 | HIGH | ISOLATE |
 | CRITICAL | KILL |
 
-In `monitor` mode, `ISOLATE` and `KILL` are downgraded to `ALERT` so nothing destructive happens without explicit opt-in.
+In `observe` mode, `ISOLATE` and `KILL` are downgraded to `ALERT` so nothing destructive happens without explicit opt-in.
 
 ## Quickstart
 
@@ -76,7 +76,7 @@ python examples/run_demo.py
 python -m bladerunner.cli watch <PID> --agent-id my-agent --mode enforce --interval 1.0
 ```
 
-- `--mode monitor` (default) only logs and alerts.
+- `--mode observe` (default) only logs and alerts.
 - `--mode enforce` allows Bladerunner to isolate or kill the process once severity reaches `HIGH`/`CRITICAL`.
 
 ## Documentation
@@ -111,6 +111,7 @@ make help                 # See all available commands
 ```
 src/bladerunner/
 ├── core/       → base classes, event bus, orchestrator
+├── hunt/       → hunt sessions (ADR-007)
 ├── sensors/    → telemetry sensors (process, …)
 ├── detectors/  → rule-based and anomaly detectors
 ├── actuators/  → response actions (log, kill, …)

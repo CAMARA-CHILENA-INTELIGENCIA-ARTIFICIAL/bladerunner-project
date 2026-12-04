@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import time
@@ -305,6 +306,13 @@ def test_report_has_one_row_per_result_and_creates_the_folder(tmp_path: Path) ->
     assert lines[2:] == ["| ruff | PASS | exit 0 |", r"| pytest | NOT RUN | a \| b |"]
 
 
+def test_report_survives_a_name_that_is_not_valid_utf8(tmp_path: Path) -> None:
+    name = "caf" + chr(0xDCE9) + ".py"  # what os.fsdecode gives for the byte 0xE9
+    target = tmp_path / "report.md"
+    v.write_report(target, [v.Result("secrets", Status.NOT_RUN, f"unread: {name}")])
+    assert "caf" + chr(92) + "udce9.py" in target.read_text(encoding="utf-8")
+
+
 def test_coverage_without_branch_data_is_not_run() -> None:
     path = HUNT + "/a.py"
     no_branch_fields = {"meta": {"branch_coverage": True}, "files": {}}
@@ -330,9 +338,48 @@ def test_pytest_and_coverage_without_a_coverage_report_is_not_run(
 ) -> None:
     monkeypatch.setattr(v, "run_module", lambda module, *args, **kwargs: proc(0, "1 passed"))
     results = v._pytest_and_coverage()
-    assert [r.name for r in results] == ["pytest", "coverage"]
+    assert [r.name for r in results] == ["pytest", "hypothesis", "coverage"]
     assert all(r.status is Status.NOT_RUN for r in results)
-    assert "no coverage report" in results[1].detail
+    assert "no coverage report" in results[2].detail
+
+
+def _cases(*cases: tuple[str, str]) -> str:
+    """JUnit report with (classname, outcome) cases; outcome is pass, fail, error or skip."""
+    body = ""
+    for name, outcome in cases:
+        child = {"pass": "", "fail": "<failure/>", "error": "<error/>", "skip": "<skipped/>"}[
+            outcome
+        ]
+        body += f'<testcase classname="{name}" name="runTest">{child}</testcase>'
+    return f'<testsuites><testsuite name="pytest">{body}</testsuite></testsuites>'
+
+
+PROP = "tests.test_hunt_session_properties.TestObserveMachine"
+
+
+def test_hypothesis_row_passes_with_executed_property_cases() -> None:
+    result = v.judge_properties(_cases((PROP, "pass"), ("tests.test_a.TestA", "fail")))
+    assert result.name == "hypothesis" and result.status is Status.PASS
+
+
+@pytest.mark.parametrize("outcome", ["fail", "error"])
+def test_hypothesis_row_fails_on_a_failed_property_case(outcome: str) -> None:
+    result = v.judge_properties(_cases((PROP, "pass"), (PROP, outcome)))
+    assert result.status is Status.FAIL
+
+
+@pytest.mark.parametrize(
+    "xml",
+    [
+        "not xml",
+        _cases(("tests.test_a.TestA", "pass")),
+        _cases((PROP, "skip")),
+        _cases(("tests.test_a_properties_extra.TestA", "pass")),
+    ],
+    ids=["unreadable", "no-property-module", "all-skipped", "name-only-contains-it"],
+)
+def test_hypothesis_row_without_executed_cases_is_not_run(xml: str) -> None:
+    assert v.judge_properties(xml).status is Status.NOT_RUN
 
 
 # --- detect-secrets must never PASS on files it did not read ---------------------------
@@ -348,6 +395,7 @@ def _repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, byte
 
     git("init", "-q")
     for name, data in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes(data)
     git("add", "-A")
     monkeypatch.setattr(v, "ROOT", tmp_path)
@@ -413,21 +461,86 @@ def test_detect_secrets_ignores_known_binary_types_and_deleted_files(
     assert result.status is Status.PASS, result
 
 
-def test_detect_secrets_unreadable_tracked_file_is_not_run(
+def _child(monkeypatch: pytest.MonkeyPatch, report: dict[str, object]) -> None:
+    """Make the child process report ``report``; git lists nothing of its own."""
+    base: dict[str, object] = {"plugins_used": [{"name": "A"}], "results": {}, "scanned": 3}
+    out = json.dumps({**base, **report})
+    monkeypatch.setattr(v, "_run", lambda argv, timeout, env=None: proc(0, out))
+
+
+def test_detect_secrets_files_the_child_could_not_read_are_not_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _child(monkeypatch, {"unread": ["locked.py"]})
+    result = v._detect_secrets_check()
+    assert result.status is Status.NOT_RUN, result
+    assert "could not be read as UTF-8 text" in result.detail and "locked.py" in result.detail
+
+
+def test_detect_secrets_findings_win_over_files_the_child_could_not_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = {"type": "AWS Access Key", "line_number": 1}
+    _child(monkeypatch, {"unread": ["b.py"], "results": {"a.py": [item]}})
+    assert v._detect_secrets_check().status is Status.FAIL
+
+
+_LIBRARY_CANNOT_OPEN = """
+import builtins
+import detect_secrets.core.scan as _scan
+
+
+def _failing_open(name, *args, **kwargs):
+    if str(name).endswith("target.py"):
+        raise OSError("injected")
+    return builtins.open(name, *args, **kwargs)
+
+
+_scan.open = _failing_open
+"""
+
+
+def test_detect_secrets_file_the_library_could_not_open_is_not_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1\n", "locked.py": b"z = 3\n"})
-    real = Path.read_bytes
-
-    def read_bytes(self: Path) -> bytes:
-        if self.name == "locked.py":
-            raise PermissionError("denied")
-        return real(self)
-
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    _repo(tmp_path, monkeypatch, {"target.py": _LINE.encode(), "ok.py": b"x = 1\n"})
+    monkeypatch.setattr(v, "_SCAN_CHILD", _LIBRARY_CANNOT_OPEN + v._SCAN_CHILD)
     result = _check()
     assert result.status is Status.NOT_RUN, result
-    assert "locked.py" in result.detail
+    assert "target.py" in result.detail
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX names and permissions")
+def test_detect_secrets_non_utf8_name_with_a_key_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = os.fsdecode(b"caf\xe9.py")
+    _repo(tmp_path, monkeypatch, {name: _LINE.encode()})
+    assert _check().status is Status.FAIL
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX names and permissions")
+def test_detect_secrets_non_utf8_name_with_latin1_content_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = os.fsdecode(b"caf\xe9.py")
+    _repo(tmp_path, monkeypatch, {name: b"# caf\xe9\n" + _LINE.encode()})
+    assert _check().status is Status.NOT_RUN
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a user that is not root",
+)
+def test_detect_secrets_file_in_a_closed_directory_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"d/a.py": _LINE.encode(), "ok.py": b"x = 1\n"})
+    (tmp_path / "d").chmod(0)
+    try:
+        assert _check().status is Status.NOT_RUN
+    finally:
+        (tmp_path / "d").chmod(0o700)
 
 
 # --- failures must say what failed ------------------------------------------------------
@@ -489,40 +602,51 @@ def test_main_prints_why_a_tool_failed_in_ascii(
 
 
 def test_main_output_never_contains_a_secret_value(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # A real detect-secrets run over a repository that holds the key, driven through main().
-    _repo(tmp_path, monkeypatch, {"leak.py": _LINE.encode()})
-    real = v.run_module
-    fake = proc(0, "ok", "")
+    # gitleaks reports the value in Secret and Match; main() must print neither.
+    leak = {
+        "RuleID": "aws-access-token",
+        "File": "leak.py",
+        "StartLine": 1,
+        "Commit": "0123456789abcdef",
+        "Secret": FAKE_KEY,
+        "Match": f'aws_access_key_id = "{FAKE_KEY}"',
+    }
 
-    def module(name: str, *args: str, **kwargs: object) -> object:
-        return real(name, *args, **kwargs) if name == "detect_secrets" else fake
+    def fake_run(argv: list[str], timeout: float, env: object = None) -> object:
+        if argv[0] == "gitleaks":
+            Path(argv[argv.index("--report-path") + 1]).write_text(json.dumps([leak]))
+            return proc(10, "", "INF 1 commits scanned.")
+        return proc(0, "false")
 
-    monkeypatch.setattr(v, "run_module", module)
+    monkeypatch.setattr(v, "_run", fake_run)
+    monkeypatch.setattr(v.shutil, "which", lambda name: "gitleaks")
+    monkeypatch.setattr(v, "run_module", lambda *args, **kwargs: proc(0, "ok"))
     monkeypatch.setattr(v, "_pytest_and_coverage", list)
     assert v.main([]) == 1
     out = capsys.readouterr().out
-    assert "leak.py:1" in out
+    assert "leak.py:1 aws-access-token" in out
     assert FAKE_KEY not in out
 
 
-@pytest.mark.parametrize(
-    "name", ["we" + chr(34) + "ird.py", "back" + chr(92) + "slash.py", "tab" + chr(9) + ".py"]
-)
-def test_detect_secrets_with_a_name_git_still_quotes_is_not_run(
-    monkeypatch: pytest.MonkeyPatch, name: str
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot hold a quote")
+def test_detect_secrets_scans_a_name_that_git_would_quote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    clean = json.dumps({"plugins_used": [{"name": "A"}], "results": {}})
+    _repo(tmp_path, monkeypatch, {'we"ird.py': _LINE.encode()})
+    result = _check()
+    assert result.status is Status.FAIL, result
+    assert FAKE_KEY not in result.detail + result.extra
 
-    def fake_run(argv: list[str], timeout: float, env: object = None) -> object:
-        return proc(0, "ok.py" + chr(0) + name + chr(0))
 
-    monkeypatch.setattr(v, "_run", fake_run)
-    monkeypatch.setattr(v, "run_module", lambda *args, **kwargs: proc(0, clean))
-    result = v._detect_secrets_check()
-    assert result.status is Status.NOT_RUN
-    assert "quot" in result.detail
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot hold a backslash")
+def test_detect_secrets_reads_a_name_holding_a_backslash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"back" + chr(92) + "slash.py": _LINE.encode()})
+    result = _check()
+    assert result.status is Status.FAIL, result
 
 
 def test_bandit_skipped_files_are_named_with_their_reason() -> None:
