@@ -16,6 +16,7 @@ New work follows the hunt track of ADR-007.
 ```
 src/bladerunner/
 ├── core/       → Event, Sensor, Detector, Actuator, Orchestrator
+├── hunt/       → hunt sessions (ADR-007); never imports the v0.1 packages
 ├── sensors/    → sensor implementations
 ├── detectors/  → detector implementations
 ├── actuators/  → actuator implementations

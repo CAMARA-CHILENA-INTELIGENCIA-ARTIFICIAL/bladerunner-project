@@ -61,6 +61,7 @@ for _state in State:
         _RAW[(_state, Event.ABORT)] = Transition(State.CLOSED)
 
 TRANSITIONS: Mapping[tuple[State, Event], Transition] = MappingProxyType(_RAW)
+del _RAW  # the read-only view is the only way in
 
 
 def to_mermaid() -> str:

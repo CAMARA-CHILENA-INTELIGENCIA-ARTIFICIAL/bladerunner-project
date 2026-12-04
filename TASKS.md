@@ -22,26 +22,23 @@
 
 ## 🎯 Current task
 
-### [TASK-011] HuntSession: scope, TTL, mode and state machine
+### [TASK-012] Evidence manifest with hash chain
 - **Type:** feature
 - **Milestone:** M1 (Phase 1 — safety core)
 - **Priority:** high
 - **Effort:** M
-- **Depends on:** —
-- **Description:** model a `HuntSession` with explicit scope, TTL and mode,
-  and its lifecycle `Triggered → Preparing → Observing → Proposal →
-  Containing → Verifying → Closed`, with abort from any state. Rename the
-  `monitor` mode to `observe`.
+- **Depends on:** TASK-011
+- **Description:** append-only evidence directory per session
+  (`evidence/hs-<session_id>/`) with hash-chained events and a sealed
+  SHA-256 `manifest.json`.
 - **Acceptance criteria:**
-  - [ ] Invalid transitions are rejected; `Closed` is final and never
-        reopens.
-  - [ ] The TTL closes the session automatically and never interrupts an
-        action in progress.
-  - [ ] Sessions opened by a tripwire can only be `observe`.
-  - [ ] `observe` is the default mode; `monitor` is renamed everywhere.
-  - [ ] Unit tests for every transition, TTL expiry and abort.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
-  `docs/decisions.md` (ADR-005 note).
+  - [ ] Each event includes the hash of the previous one.
+  - [ ] Altering or deleting an intermediate event breaks verification.
+  - [ ] A failed sensor is recorded as `UNAVAILABLE`, never as "no
+        activity".
+  - [ ] Secret values are never written, only fingerprints.
+  - [ ] Tests for sealing, verification and tampering detection.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ---
 
@@ -62,24 +59,6 @@
 > only when a different person takes it.
 
 ### 🧱 M1 — Phase 1: safety core
-
-### [TASK-012] Evidence manifest with hash chain
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** TASK-011
-- **Description:** append-only evidence directory per session
-  (`evidence/hs-<session_id>/`) with hash-chained events and a sealed
-  SHA-256 `manifest.json`.
-- **Acceptance criteria:**
-  - [ ] Each event includes the hash of the previous one.
-  - [ ] Altering or deleting an intermediate event breaks verification.
-  - [ ] A failed sensor is recorded as `UNAVAILABLE`, never as "no
-        activity".
-  - [ ] Secret values are never written, only fingerprints.
-  - [ ] Tests for sealing, verification and tampering detection.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### [TASK-015] Signed approval via CLI and verifier
 - **Type:** security
@@ -623,7 +602,28 @@
 
 ## ✅ Completed
 
-(empty for now)
+### [TASK-011] HuntSession: scope, TTL, mode and state machine
+> ✅ Completed on 2026-12-03.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** —
+- **Description:** model a `HuntSession` with explicit scope, TTL and mode,
+  and its lifecycle `Triggered → Preparing → Observing → Proposal →
+  Containing → Verifying → Closed`, with abort from any state. Rename the
+  `monitor` mode to `observe`.
+- **Acceptance criteria:**
+  - [x] Invalid transitions are rejected; `Closed` is final and never
+        reopens.
+  - [x] The TTL closes the session automatically and never interrupts an
+        action in progress.
+  - [x] Sessions opened by a tripwire can only be `observe`.
+  - [x] `observe` is the default mode; `monitor` is renamed everywhere.
+  - [x] Unit tests for every transition, TTL expiry and abort.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
+  `docs/decisions.md` (ADR-005 note).
 
 ---
 

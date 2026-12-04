@@ -6,6 +6,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `HuntSession` (`bladerunner.hunt`): a hunt with a fixed scope, TTL and mode that always
+  ends and never reopens. It observes by default, records evidence before every state
+  change, and closes if evidence cannot be written (TASK-011).
 - Fail-closed verification gate (`scripts/verify.py`, `make verify` and a `verify` CI job):
   ruff, mypy, pytest, coverage, bandit, pip-audit and a secrets scan. A tool that does not
   run counts as a failure. Gated packages need 90 % of lines and of branches; the rest of
@@ -37,6 +40,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `CONTRIBUTING.md`.
 
 ### Changed
+- **Breaking:** the `monitor` mode is now `observe`, and `--mode monitor` is no longer a
+  documented value. Any mode other than `enforce` only observes (TASK-011).
 - `LICENSE` now contains the full Apache 2.0 text, with copyright
   "Marcelo Báez Cerda and Bladerunner Contributors".
 - `pyproject.toml`: author and maintainer set to Marcelo Báez Cerda.
