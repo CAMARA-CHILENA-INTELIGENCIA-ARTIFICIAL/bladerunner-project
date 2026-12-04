@@ -8,7 +8,8 @@ so whoever owns the session must poll ``state``.
 
 An abort waits for nobody. It can arrive from another thread while the lock is taken, or from a
 signal handler, which runs in the thread it interrupts and so in the middle of another operation.
-In both cases it leaves a request in ``_closing``, and the operation in progress records it.
+In both cases it leaves a request in ``_closing``, and the operation in progress records it. If that
+operation was already closing the session for another reason, the abort is only logged.
 """
 
 from __future__ import annotations

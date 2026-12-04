@@ -548,7 +548,7 @@ PADDING = " " * 262_144
         {"\ud83d\ude00": COMMAND, "\U0001f600": "benign"},
         {"cmd": COMMAND, "x": [10**308, 10**309, -(10**400), 1 << 13_999], 10**400: "x"},
         {"x": nested(32, [[] for _ in range(333_400)] + [{"cmd": COMMAND}])},
-        {"x": nested(32, [[0] * 700_000, [COMMAND]])},
+        {"x": nested(32, [[0] * 700_000, {"cmd": COMMAND}])},
         {"cmd": COMMAND, "x": 1 << 16_000, 1 << 16_000: "x"},
         {"cmd": COMMAND, "x": 1 << 8_000_000},
         {"cmd": COMMAND, "x": NOW, NOW.date(): "x"},
