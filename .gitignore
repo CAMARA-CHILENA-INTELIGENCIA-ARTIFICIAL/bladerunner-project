@@ -43,3 +43,6 @@ framework.md
 .coverage
 htmlcov/
 coverage.xml
+
+# Evidence of hunt sessions
+/evidence/

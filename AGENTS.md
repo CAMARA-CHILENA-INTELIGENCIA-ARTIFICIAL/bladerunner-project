@@ -123,6 +123,6 @@ Follow docs/plugins.md. Checklist:
 
 ## Related documentation
 
-| [TASKS.md](TASKS.md) | Live backlog — always look for "🎯 Current task" |
+| [TASKS.md](TASKS.md) | Live backlog — always look for "Current task" |
 | [DEFINITION_OF_DONE.md](DEFINITION_OF_DONE.md) | When a task is considered done |
 | [docs/agent_workflow.md](docs/agent_workflow.md) | Full operational workflow for agents |

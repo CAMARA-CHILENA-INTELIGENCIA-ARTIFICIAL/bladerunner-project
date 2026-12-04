@@ -62,11 +62,12 @@ PRs that lower coverage will be rejected.
 ### Verification gate
 
 `python scripts/verify.py` (or `make verify`) runs ruff, ruff format, mypy, pytest with
-coverage, the hypothesis property tests, bandit, pip-audit and a secrets scan, and CI runs it as the `verify` job. It is
-fail-closed: a check passes only with proof that the tool did its work, and a tool that
-is missing, crashes, times out or scans nothing is reported as `NOT RUN`, which fails the
-gate just like a finding. Pass `--report <path.md>` to also write the results as a
-Markdown table. The secrets scan refuses shallow clones (use `fetch-depth: 0` in CI).
+coverage, the hypothesis property tests, bandit, pip-audit, a secrets scan and the local
+hunt session demo, and CI runs it as the `verify` job. It is fail-closed: a check passes
+only with proof that the tool did its work, and a tool that is missing, crashes, times out
+or scans nothing is reported as `NOT RUN`, which fails the gate just like a finding.
+Pass `--report <path.md>` to also write the results as a Markdown table. The secrets scan
+refuses shallow clones (use `fetch-depth: 0` in CI).
 gitleaks scans commits, so uncommitted changes are not covered until they are committed.
 When a check is not PASS, the gate prints what is needed to diagnose it (a bounded output
 tail, or file, line and rule for findings; never a secret value).

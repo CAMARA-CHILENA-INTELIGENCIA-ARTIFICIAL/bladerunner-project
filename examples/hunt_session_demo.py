@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Local demo of a hunt session and its evidence. It finishes at once and needs no cluster.
+
+It opens a session in observe mode, walks it through its states, lets the TTL close it
+(a manual clock jumps ahead, nothing sleeps), checks the evidence, and then changes one
+event in a temporary copy to show that the check notices. The evidence is written to
+``evidence/`` in the current directory; the copy is deleted.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
+from bladerunner.hunt.lifecycle import Event
+from bladerunner.hunt.session import HuntSession, Scope, SessionInfo
+
+ROOT = Path("evidence")
+
+
+def _timeline(path: Path) -> None:
+    print("What the session recorded (times are UTC):")
+    for name in sorted((path / "events").iterdir()):
+        event = json.loads(name.read_text(encoding="ascii"))
+        payload = event["payload"]
+        if event["type"] == "transition":
+            what = (
+                f"{payload['from']} -> {payload['to']}  ({payload['event']}, by {payload['actor']})"
+            )
+        elif event["type"] == "sensor_status":
+            what = f"sensor '{event['source']}': {payload['status']} ({payload['reason']})"
+        else:
+            what = f"{event['source']}: {event['type']}"
+        print(f"  {event['seq']:>2}  {event['recorded_at'][11:19]}  {what}")
+
+
+def _tamper(copy: Path) -> str:
+    """Make the sensor that gave no data say it is fine. Return the file that was changed."""
+    for name in sorted((copy / "events").iterdir()):
+        data = name.read_bytes()
+        if b"UNAVAILABLE" in data:
+            name.write_bytes(data.replace(b"UNAVAILABLE", b"AVAILABLE"))
+            return f"events/{name.name}"
+    raise RuntimeError("the demo has no UNAVAILABLE event to change")
+
+
+def main() -> int:
+    clock = ManualClock(wall=datetime.now(timezone.utc))
+
+    def open_recorder(info: SessionInfo) -> EvidenceStore:
+        return EvidenceStore(ROOT, info, clock=clock)
+
+    scope = Scope(namespace="shop", kind="Pod", name="checkout-7d9f")
+    session = HuntSession(
+        scope,
+        timedelta(minutes=15),
+        opened_by="demo",
+        open_recorder=open_recorder,
+        clock=clock,
+    )
+    print(f"Hunt session {session.info.session_id} on {scope.kind} {scope.namespace}/{scope.name}")
+    minutes = int((session.info.expires_at - session.info.created_at).total_seconds() // 60)
+    print(f"Mode: {session.info.mode.value} (nothing is changed), time limit: {minutes} minutes")
+    print()
+
+    session.apply(Event.PREPARE, actor="demo")
+    session.record_unavailable("process", "the sensor timed out")
+    session.apply(Event.SENSORS_READY, actor="demo")
+    clock.advance(timedelta(minutes=2))
+    session.apply(Event.PROPOSE, actor="demo", detail="suspicious outbound traffic")
+    session.apply(Event.REJECT, actor="demo", detail="observe mode: kept as a proposal only")
+    clock.advance(timedelta(minutes=14))  # the time limit passes; the clock is a manual one
+    print(f"Time is up. The session is now {session.state.value}.")
+    print()
+
+    path = ROOT / session.info.session_id
+    _timeline(path)
+    print()
+
+    print("Checking the saved evidence against the seal hash kept outside it:")
+    problems = verify_evidence(path, expected_manifest_sha256=session.manifest_sha256)
+    if problems:
+        print("Result: NOT INTACT (unexpected)")
+        print("\n".join(f"  {line}" for line in problems))
+        return 1
+    print("Result: INTACT")
+    print()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / path.name
+        shutil.copytree(path, copy)
+        changed = _tamper(copy)
+        print(f"Now a copy is changed on purpose: {changed} says the sensor was fine.")
+        print("Each file records the hash of the one before it, so a change shows up in the")
+        print("next file and in the manifest.")
+        problems = verify_evidence(copy, expected_manifest_sha256=session.manifest_sha256)
+    if not problems:
+        print("Result: INTACT (the change was NOT noticed)")
+        return 1
+    print("Result: TAMPERED")
+    print("\n".join(f"  {line}" for line in problems))
+    print()
+    print(f"The original in {path.as_posix()} was not touched. Verification detects partial")
+    print("changes like this one; it does not make evidence tamper-proof.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

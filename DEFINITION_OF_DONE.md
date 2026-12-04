@@ -2,13 +2,13 @@
 
 > **Instructions for the AI agent:** a task is done **only if it meets ALL
 > the criteria for its type**. If one is missing, the task is not done. Do
-> not move it to "✅ Completed" until all of them are met.
+> not move it to "Completed" until all of them are met.
 
 ---
 
 ## Criteria by task type
 
-### 🟢 Feature (new functionality)
+### Feature (new functionality)
 
 - [ ] Code implemented in the correct path.
 - [ ] Inherits from the corresponding base class (if applicable).
@@ -22,9 +22,9 @@
 - [ ] `ruff check .` passes.
 - [ ] `pytest -v` passes.
 - [ ] Global coverage does not drop.
-- [ ] Task moved to "✅ Completed" in `TASKS.md`.
+- [ ] Task moved to "Completed" in `TASKS.md`.
 
-### 🔴 Bugfix
+### Bugfix
 
 - [ ] Bug reproduced with a regression test (fails before the fix).
 - [ ] Fix implemented.
@@ -33,18 +33,18 @@
 - [ ] Root cause documented in the PR.
 - [ ] Entry in `CHANGELOG.md` under `[Unreleased] / Fixed`.
 - [ ] `ruff check .` and `pytest -v` pass.
-- [ ] Task moved to "✅ Completed" in `TASKS.md`.
+- [ ] Task moved to "Completed" in `TASKS.md`.
 
-### 📚 Docs (documentation only)
+### Docs (documentation only)
 
 - [ ] Content written with runnable examples where applicable.
 - [ ] Internal links verified (no broken links).
 - [ ] Spelling and grammar reviewed.
 - [ ] If it describes behavior, it matches the current code.
 - [ ] Entry in `CHANGELOG.md` under `[Unreleased] / Changed` or `Added`.
-- [ ] Task moved to "✅ Completed" in `TASKS.md`.
+- [ ] Task moved to "Completed" in `TASKS.md`.
 
-### ♻️ Refactor
+### Refactor
 
 - [ ] No functional changes (existing tests still pass unchanged).
 - [ ] If behavior changes, it is treated as a feature.
@@ -52,31 +52,31 @@
 - [ ] Documentation updated if applicable.
 - [ ] Entry in `CHANGELOG.md` under `[Unreleased] / Changed`.
 - [ ] `ruff check .` and `pytest -v` pass.
-- [ ] Task moved to "✅ Completed" in `TASKS.md`.
+- [ ] Task moved to "Completed" in `TASKS.md`.
 
-### 🧪 Test (tests only)
+### Test (tests only)
 
 - [ ] Added tests cover the specified case.
 - [ ] Global coverage goes up or stays the same.
 - [ ] Existing tests are not modified just to "make them pass".
 - [ ] If the test uncovers a bug, an issue or new task is opened.
 - [ ] Entry in `CHANGELOG.md` if it adds visible value.
-- [ ] Task moved to "✅ Completed" in `TASKS.md`.
+- [ ] Task moved to "Completed" in `TASKS.md`.
 
-### 🔧 Chore (maintenance)
+### Chore (maintenance)
 
 - [ ] Minimal, localized change.
 - [ ] Does not break the build, lint, or tests.
 - [ ] Documented in the PR if it affects other contributors.
-- [ ] Task moved to "✅ Completed" in `TASKS.md`.
+- [ ] Task moved to "Completed" in `TASKS.md`.
 
-### 🔒 Security
+### Security
 
 - [ ] Vulnerability identified and documented.
 - [ ] Fix implemented with a regression test.
 - [ ] Maintainers notified if critical (see `SECURITY.md`).
 - [ ] Entry in `CHANGELOG.md` under `[Unreleased] / Security`.
-- [ ] Task moved to "✅ Completed" in `TASKS.md`.
+- [ ] Task moved to "Completed" in `TASKS.md`.
 
 ---
 
@@ -99,17 +99,17 @@
 
 ## Anti-criteria (the task is NOT done if...)
 
-- ❌ The test "passes" but doesn't actually test what it claims to.
-- ❌ An error is silenced with `try/except: pass`.
-- ❌ `# type: ignore` is added without justification.
-- ❌ Global coverage drops.
-- ❌ Code is commented out without a tracking issue.
-- ❌ `git push --force` is done to `main`.
-- ❌ It is merged without every required check green.
-- ❌ It is declared done without the command output that proves it.
-- ❌ It is merged without updating `CHANGELOG.md`.
-- ❌ It is merged without updating `TASKS.md`.
-- ❌ `enforce` mode is left as the default (`observe` is the default).
+- The test "passes" but doesn't actually test what it claims to.
+- An error is silenced with `try/except: pass`.
+- `# type: ignore` is added without justification.
+- Global coverage drops.
+- Code is commented out without a tracking issue.
+- `git push --force` is done to `main`.
+- It is merged without every required check green.
+- It is declared done without the command output that proves it.
+- It is merged without updating `CHANGELOG.md`.
+- It is merged without updating `TASKS.md`.
+- `enforce` mode is left as the default (`observe` is the default).
 
 ## Phase completion
 

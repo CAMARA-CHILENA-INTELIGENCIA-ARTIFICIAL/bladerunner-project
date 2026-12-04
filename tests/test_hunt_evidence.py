@@ -1,0 +1,845 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Evidence store: what reaches the disk, and what its verification does and does not detect."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import sys
+import threading
+from collections import UserDict
+from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner.hunt import evidence
+from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
+from bladerunner.hunt.lifecycle import Event
+from bladerunner.hunt.session import (
+    EvidenceError,
+    ExtensionRejected,
+    HuntSession,
+    Mode,
+    Scope,
+    SessionInfo,
+    TransitionRejected,
+    Trigger,
+)
+
+ID = "hs-0123456789abcdef"
+OTHER_ID = "hs-fedcba9876543210"
+NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
+HALF = "hunt"
+SECRET = HALF + "er2"
+UNSEALED = ["manifest.json: missing, the session is not sealed"]
+
+
+def make_info(session_id: str = ID, opened_by: str = "ana") -> SessionInfo:
+    return SessionInfo(
+        session_id=session_id,
+        scope=SCOPE,
+        mode=Mode.OBSERVE,
+        trigger=Trigger.OPERATOR,
+        opened_by=opened_by,
+        created_at=NOW,
+        expires_at=NOW + timedelta(hours=1),
+    )
+
+
+def open_store(root: Path, session_id: str = ID, events: int = 0) -> EvidenceStore:
+    store = EvidenceStore(root, make_info(session_id), clock=ManualClock(NOW))
+    for number in range(events):
+        store.append("sensor", "log", {"number": number})
+    return store
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def read(path: Path) -> Any:
+    return json.loads(path.read_bytes())
+
+
+def event_path(folder: Path, seq: int) -> Path:
+    return folder / "events" / f"{seq:06d}.json"
+
+
+# --- Writing ---
+
+
+def test_every_event_carries_the_hash_of_the_previous_file(tmp_path: Path) -> None:
+    store = EvidenceStore(tmp_path / "new" / "root", make_info(), clock=ManualClock(NOW))
+    assert store.append("sensor", "log", {"b": 1, "a": "é"}) == "events/000001"
+    assert store.append("sensor", "log", {}) == "events/000002"
+
+    folder = tmp_path / "new" / "root" / ID
+    assert read(folder / "session.json") == make_info().model_dump(mode="json")
+    assert read(event_path(folder, 1)) == {
+        "v": 1,
+        "seq": 1,
+        "session_id": ID,
+        "recorded_at": "2026-01-02T03:04:05+00:00",
+        "source": "sensor",
+        "type": "log",
+        "payload": {"a": "é", "b": 1},
+        "prev_hash": sha256(folder / "session.json"),
+    }
+    assert b'"payload":{"a":"\\u00e9","b":1},"prev_hash"' in event_path(folder, 1).read_bytes()
+    assert read(event_path(folder, 2))["prev_hash"] == sha256(event_path(folder, 1))
+
+    assert store.seal() == sha256(folder / "manifest.json")
+    assert read(folder / "manifest.json") == {
+        "v": 1,
+        "session_id": ID,
+        "chain_head": sha256(event_path(folder, 2)),
+        "files": {
+            "session.json": sha256(folder / "session.json"),
+            "events/000001.json": sha256(event_path(folder, 1)),
+            "events/000002.json": sha256(event_path(folder, 2)),
+        },
+    }
+
+
+@pytest.mark.parametrize("session_id", ["../x", "hs-" + "0" * 15, ID + "\n", "/tmp/x", "C:\\x"])
+def test_an_invalid_session_id_creates_nothing(tmp_path: Path, session_id: str) -> None:
+    with pytest.raises(ValueError, match="session_id"):
+        open_store(tmp_path / "root", session_id)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_only_the_owner_can_read_the_evidence(tmp_path: Path) -> None:
+    root = tmp_path / "evidence"
+    open_store(root)
+    folders = (root, root / ID, root / ID / "events")
+    assert [folder.stat().st_mode & 0o777 for folder in folders] == [0o700] * 3
+
+
+def test_a_session_has_one_writer(tmp_path: Path) -> None:
+    store = open_store(tmp_path, events=1)
+    with pytest.raises(EvidenceError):
+        open_store(tmp_path)
+    store.seal()
+    assert verify_evidence(tmp_path / ID) == []
+
+
+def test_nothing_is_accepted_after_the_seal(tmp_path: Path) -> None:
+    store = open_store(tmp_path, events=1)
+    store.seal()
+    with pytest.raises(EvidenceError):
+        store.append("sensor", "log", {})
+    with pytest.raises(EvidenceError):
+        store.seal()
+    assert verify_evidence(tmp_path / ID) == []
+
+
+def test_threads_share_one_chain(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    start = threading.Barrier(8)
+
+    def write() -> None:
+        start.wait()
+        for number in range(25):
+            store.append("sensor", "log", {"number": number})
+
+    threads = [threading.Thread(target=write) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    store.seal()
+    assert verify_evidence(tmp_path / ID) == []
+    assert len(list((tmp_path / ID / "events").iterdir())) == 200
+
+
+def test_a_hunt_session_leaves_verifiable_evidence_without_secrets(tmp_path: Path) -> None:
+    session = HuntSession(
+        SCOPE,
+        timedelta(hours=1),
+        opened_by=f"ana password={SECRET}",
+        open_recorder=lambda info: EvidenceStore(tmp_path, info),
+    )
+    session.record(f"token={SECRET}", f"password={SECRET}", {"password": SECRET})
+    session.record(f"token={SECRET}", f"password={SECRET}", {"x": float("nan"), "y": SECRET})
+    session.apply(Event.ABORT, actor="ana", detail=f"password={SECRET}")
+
+    folder = tmp_path / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+    files = [path for path in folder.rglob("*") if path.is_file()]
+    assert len(files) == 5
+    assert [path for path in files if SECRET.encode() in path.read_bytes()] == []
+
+
+# --- Interrupted writes ---
+
+
+@pytest.mark.parametrize(
+    ("error", "raised"), [(OSError, EvidenceError), (KeyboardInterrupt, KeyboardInterrupt)]
+)
+@pytest.mark.parametrize("operation", ["append", "seal"])
+def test_after_half_a_write_nothing_else_is_accepted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    error: type[BaseException],
+    raised: type[BaseException],
+) -> None:
+    store = open_store(tmp_path, events=1)
+
+    def write_half(path: Path, mode: str) -> None:
+        path.write_bytes(b'{"v":1,')
+        raise error
+
+    monkeypatch.setattr(evidence, "open", write_half, raising=False)
+    with pytest.raises(raised):
+        store.seal() if operation == "seal" else store.append("sensor", "log", {})
+    monkeypatch.undo()
+
+    with pytest.raises(EvidenceError):
+        store.append("sensor", "log", {})
+    with pytest.raises(EvidenceError):
+        store.seal()
+    problems = verify_evidence(tmp_path / ID)
+    damaged = "manifest.json" if operation == "seal" else "events/000002.json"
+    assert any(damaged in problem for problem in problems)
+
+
+def test_an_interrupted_seal_does_not_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = open_store(tmp_path, events=1)
+
+    def interrupt(*paths: object) -> None:
+        raise KeyboardInterrupt
+
+    # Nothing can be renamed or deleted: what is on disk at that point stays there.
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", interrupt)
+        patch.setattr(os, "unlink", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            store.seal()
+    with pytest.raises(EvidenceError):
+        store.seal()
+    assert verify_evidence(tmp_path / ID) == ["'manifest.partial': unexpected", *UNSEALED]
+
+
+def test_a_seal_that_cannot_finish_is_an_evidence_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = open_store(tmp_path, events=1)
+
+    def fail(*paths: object) -> None:
+        raise PermissionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", fail)
+        with pytest.raises(EvidenceError):
+            store.seal()
+    assert verify_evidence(tmp_path / ID)
+
+
+def test_seal_keeps_a_manifest_that_it_did_not_write(tmp_path: Path) -> None:
+    other = open_store(tmp_path / "other", events=1)
+    other.seal()
+    planted = (tmp_path / "other" / ID / "manifest.json").read_bytes()
+    store = open_store(tmp_path, events=1)
+    (tmp_path / ID / "manifest.json").write_bytes(planted)  # it matches the files
+    with pytest.raises(EvidenceError):
+        store.seal()
+    assert (tmp_path / ID / "manifest.json").read_bytes() == planted
+    assert verify_evidence(tmp_path / ID)
+
+
+def test_a_relative_root_survives_a_change_of_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path)
+    store = open_store(Path("root"))
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    store.append("sensor", "log", {})
+    store.seal()
+    assert verify_evidence(tmp_path / "root" / ID) == []
+
+
+def test_a_call_in_the_middle_of_a_write_is_rejected(tmp_path: Path) -> None:
+    """A signal handler runs in the thread that holds the lock."""
+
+    class InterruptedClock(ManualClock):
+        def now(self) -> datetime:
+            with pytest.raises(EvidenceError):
+                store.append("handler", "log", {})
+            return super().now()
+
+    store = EvidenceStore(tmp_path, make_info(), clock=InterruptedClock(NOW))
+    store.append("sensor", "log", {})
+    store.seal()
+    assert verify_evidence(tmp_path / ID) == []
+    assert len(list((tmp_path / ID / "events").iterdir())) == 1
+
+
+# --- Hostile data ---
+
+
+def nested(levels: int) -> object:
+    value: object = 0
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def cyclic() -> object:
+    value: list[object] = []
+    value.append(value)
+    return value
+
+
+class Growing(UserDict[str, int]):
+    """A table that a sensor thread adds to while it is being redacted."""
+
+    def __getitem__(self, key: str) -> int:
+        self.data[f"{key}+"] = 0
+        return 0
+
+
+class Shrinking(UserDict[str, int]):
+    """A table that loses an entry while it is being redacted."""
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(["gone"])
+
+
+def test_a_lone_surrogate_is_stored(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    store.append("\udc80", "\udc80", {"\udc80": "\ud800"})
+    event = read(event_path(tmp_path / ID, 1))
+    assert (event["source"], event["payload"]) == ("\udc80", {"\udc80": "\ud800"})
+
+
+@pytest.mark.parametrize(
+    "make_payload",
+    [
+        lambda: {"x": float("nan")},
+        lambda: {"a": 1, ("b",): 2},
+        lambda: {"1": "a", 1: "b"},
+        lambda: {"x": nested(100_000)},
+        lambda: {"x": cyclic()},
+        lambda: {"x": object()},
+        lambda: Growing(a=0),
+        lambda: Shrinking(),
+    ],
+    ids=["nan", "mixed keys", "equal keys", "deep", "cyclic", "object", "growing", "shrinking"],
+)
+def test_unserializable_data_does_not_stop_the_store(
+    tmp_path: Path, make_payload: Callable[[], Any]
+) -> None:
+    store = open_store(tmp_path)
+    store.append("sensor", "log", make_payload())
+    store.append("sensor", "log", {"next": True})
+    store.seal()
+
+    event = read(event_path(tmp_path / ID, 1))
+    assert (event["source"], event["type"]) == ("sensor", "unserializable")
+    assert event["payload"] == {"type": "log"}
+    assert read(event_path(tmp_path / ID, 2))["payload"] == {"next": True}
+    assert verify_evidence(tmp_path / ID) == []
+
+
+@pytest.mark.parametrize("label", ["x" * 2_000_001, float("nan"), object()])
+def test_an_unserializable_source_or_type_does_not_stop_the_store(
+    tmp_path: Path, label: Any
+) -> None:
+    open_store(tmp_path).append(label, label, {})
+    event = read(event_path(tmp_path / ID, 1))
+    assert (event["source"], event["type"]) == ("unserializable", "unserializable")
+    assert event["payload"] == {"type": "unserializable"}
+
+
+def test_an_event_over_the_size_limit_is_unserializable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(evidence, "_MAX_SIZE", 20_000, raising=False)
+    store = open_store(tmp_path)
+    store.append("sensor", "log", {"x": "x" * 20_000})
+    store.append("s" * 20_000, "t" * 20_000, {})
+    store.seal()
+    for seq in (1, 2):
+        assert read(event_path(tmp_path / ID, seq))["type"] == "unserializable"
+    assert verify_evidence(tmp_path / ID) == []
+
+
+def test_the_longest_text_that_redaction_accepts_is_stored(tmp_path: Path) -> None:
+    text = "\U0001f600" * 1_999_000  # twelve bytes each, once escaped
+    store = open_store(tmp_path)
+    store.append("sensor", "log", {"x": text})
+    store.seal()
+    assert read(event_path(tmp_path / ID, 1))["payload"] == {"x": text}
+    assert verify_evidence(tmp_path / ID) == []
+
+
+def test_the_deepest_payload_that_is_stored_can_be_verified(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    for levels in range(100, 1200, 20):
+        store.append("sensor", "log", {"x": nested(levels)})
+    store.seal()
+    assert verify_evidence(tmp_path / ID) == []
+
+
+# --- What the session writes about itself keeps its content ---
+
+TOO_LONG = "x" * 2_000_001  # more than redaction accepts
+ODD_TEXT = [
+    pytest.param(TOO_LONG, "[too long]", id="too long"),
+    pytest.param("x" * 10_001, "[too long]", id="just too long"),
+    pytest.param("x" * 10_000, "x" * 10_000, id="longest"),
+    pytest.param(TimeoutError(SECRET), "[not text]", id="not text"),
+]
+
+
+def open_hunt(root: Path, **options: Any) -> HuntSession:
+    return HuntSession(
+        SCOPE,
+        timedelta(hours=1),
+        opened_by="ana",
+        open_recorder=lambda info: EvidenceStore(root, info),
+        mode=Mode.ENFORCE,
+        **options,
+    )
+
+
+def last_event(root: Path, session: HuntSession) -> Any:
+    return read(max((root / session.info.session_id / "events").iterdir()))
+
+
+def propose(session: HuntSession) -> None:
+    for event in (Event.PREPARE, Event.SENSORS_READY, Event.PROPOSE):
+        session.apply(event, actor="ana")
+
+
+@pytest.mark.parametrize(("text", "stored"), ODD_TEXT)
+def test_an_odd_detail_does_not_erase_a_transition(tmp_path: Path, text: Any, stored: str) -> None:
+    session = open_hunt(tmp_path)
+    propose(session)
+    session.apply(Event.AUTHORIZE, actor="ana", detail=text)
+    assert last_event(tmp_path, session)["payload"] == {
+        "from": "proposal",
+        "event": "authorize",
+        "to": "containing",
+        "actor": "ana",
+        "detail": stored,
+    }
+    session.apply(Event.ABORT, actor=text, detail=text)
+    payload = last_event(tmp_path, session)["payload"]
+    assert payload["unverified_action"] is True
+    assert payload["actor"] == ("unknown" if stored == "[not text]" else stored)
+    assert payload["detail"] == stored
+    folder = tmp_path / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+
+
+@pytest.mark.parametrize(("text", "stored"), ODD_TEXT)
+def test_an_odd_detail_does_not_erase_an_abort_in_the_middle_of_a_write(
+    tmp_path: Path, text: Any, stored: str
+) -> None:
+    class Interrupted(EvidenceStore):
+        def append(self, *args: Any) -> str:
+            if args[1] == "log":
+                session.apply(Event.ABORT, actor="ana", detail=text)
+            return super().append(*args)
+
+    session = HuntSession(
+        SCOPE,
+        timedelta(hours=1),
+        opened_by="ana",
+        open_recorder=lambda info: Interrupted(tmp_path, info),
+    )
+    session.record("process", "log", {})
+    payload = last_event(tmp_path, session)["payload"]
+    assert (payload["event"], payload["detail"]) == ("abort", stored)
+
+
+@pytest.mark.parametrize(("text", "stored"), ODD_TEXT)
+def test_an_odd_detail_does_not_erase_a_rejection(tmp_path: Path, text: Any, stored: str) -> None:
+    session = open_hunt(tmp_path)
+    with pytest.raises(TransitionRejected):
+        session.apply(Event.AUTHORIZE, actor="ana", detail=text)
+    event = last_event(tmp_path, session)
+    assert event["type"] == "transition_rejected"
+    assert event["payload"]["actor"] == "ana"
+    assert event["payload"]["detail"] == stored
+
+
+@pytest.mark.parametrize(("text", "stored"), ODD_TEXT)
+def test_unavailable_is_always_recorded(tmp_path: Path, text: Any, stored: str) -> None:
+    session = open_hunt(tmp_path)
+    for sensor, source in (("process", "process"), (text, stored)):
+        session.record_unavailable(sensor, text)
+        event = last_event(tmp_path, session)
+        assert (event["source"], event["type"]) == (source, "sensor_status")
+        assert event["payload"] == {"status": "UNAVAILABLE", "reason": stored}
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_a_long_actor_does_not_erase_an_extension(tmp_path: Path, accepted: bool) -> None:
+    signers = []
+
+    def verify_extension(info: SessionInfo, expiry: datetime, actor: str, signature: bytes) -> bool:
+        signers.append(actor)
+        return accepted
+
+    session = open_hunt(tmp_path, verify_extension=verify_extension)
+    if accepted:
+        session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, signature=b"")
+    else:
+        with pytest.raises(ExtensionRejected):
+            session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, signature=b"")
+    event = last_event(tmp_path, session)
+    assert event["type"] == ("ttl_extended" if accepted else "extension_rejected")
+    assert event["payload"]["actor"] == "[too long]"
+    assert signers == [TOO_LONG]  # the signature covers the real one
+
+
+@pytest.mark.parametrize("actor", ["", " ", None, b"ana", 5])
+def test_only_an_abort_accepts_an_odd_actor(tmp_path: Path, actor: Any) -> None:
+    session = open_hunt(tmp_path)
+    with pytest.raises(ValueError, match="actor"):
+        session.apply(Event.PREPARE, actor=actor)
+    with pytest.raises(ValueError, match="actor"):
+        session.extend_ttl(timedelta(hours=1), actor=actor, signature=b"")
+    session.apply(Event.ABORT, actor=actor)
+    assert last_event(tmp_path, session)["payload"]["actor"] == "unknown"
+
+
+# --- Verification: one test per row of the table of what it detects ---
+
+SEALED, SEALED_WITH_HASH, OPEN = "sealed", "sealed, hash kept outside", "open"
+EVERY_CASE = [SEALED, SEALED_WITH_HASH, OPEN]
+
+
+def make_evidence(root: Path, case: str) -> tuple[Path, str | None]:
+    """A session with four events, and the manifest hash if someone kept it."""
+    store = open_store(root, events=4)
+    manifest = None if case == OPEN else store.seal()
+    return root / ID, manifest if case == SEALED_WITH_HASH else None
+
+
+def verify(folder: Path, manifest: str | None) -> list[str]:
+    """Compare the manifest with its hash only if someone kept it."""
+    if manifest is None:
+        return verify_evidence(folder)
+    return verify_evidence(folder, expected_manifest_sha256=manifest)
+
+
+def edit(path: Path, **changes: object) -> None:
+    content = {**read(path), **changes}
+    path.write_text(json.dumps(content, sort_keys=True, separators=(",", ":")))
+
+
+def forge_event(folder: Path, seq: int) -> None:
+    """Write an event that is correctly linked to the one before it."""
+    previous = event_path(folder, seq - 1)
+    event_path(folder, seq).write_bytes(previous.read_bytes())
+    edit(event_path(folder, seq), seq=seq, prev_hash=sha256(previous), payload={"forged": True})
+
+
+def alter_middle(folder: Path) -> None:
+    edit(event_path(folder, 2), payload={})
+
+
+def delete_middle(folder: Path) -> None:
+    event_path(folder, 2).unlink()
+
+
+def insert_middle(folder: Path) -> None:
+    event_path(folder, 4).rename(event_path(folder, 5))
+    event_path(folder, 3).rename(event_path(folder, 4))
+    forge_event(folder, 3)
+
+
+def reorder_middle(folder: Path) -> None:
+    second = event_path(folder, 2).read_bytes()
+    event_path(folder, 2).write_bytes(event_path(folder, 3).read_bytes())
+    event_path(folder, 3).write_bytes(second)
+
+
+def alter_end(folder: Path) -> None:
+    edit(event_path(folder, 4), payload={})
+
+
+def truncate_end(folder: Path) -> None:
+    event_path(folder, 4).unlink()
+
+
+def append_end(folder: Path) -> None:
+    forge_event(folder, 5)
+
+
+def add_file(folder: Path) -> None:
+    (folder / "notes.txt").write_text("x")
+
+
+def add_event_like_file(folder: Path) -> None:
+    (folder / "events" / "5.json").write_text("{}")
+
+
+def add_directory(folder: Path) -> None:
+    (folder / "events" / "000005.json").mkdir()
+
+
+def relink_after_a_gap(folder: Path) -> None:
+    event_path(folder, 2).unlink()
+    event_path(folder, 3).unlink()
+    edit(event_path(folder, 4), prev_hash=sha256(event_path(folder, 1)))
+    if (folder / "manifest.json").exists():
+        head = sha256(event_path(folder, 4))
+        files = {
+            name: sha256(folder / name)
+            for name in ("session.json", "events/000001.json", "events/000004.json")
+        }
+        edit(folder / "manifest.json", chain_head=head, files=files)
+
+
+def add_event_zero(folder: Path) -> None:
+    event_path(folder, 0).write_bytes(event_path(folder, 1).read_bytes())
+    edit(event_path(folder, 0), seq=0)
+
+
+def swap_folder(folder: Path) -> None:
+    sealed = (folder / "manifest.json").exists()
+    store = open_store(folder.parent, OTHER_ID, events=4)
+    if sealed:
+        store.seal()
+    folder.rename(folder.parent / "moved")
+    (folder.parent / OTHER_ID).rename(folder)
+
+
+@pytest.mark.parametrize("case", EVERY_CASE)
+def test_untouched_evidence(tmp_path: Path, case: str) -> None:
+    folder, manifest = make_evidence(tmp_path, case)
+    expected = UNSEALED if case == OPEN else []
+    assert verify(folder, manifest) == expected
+
+
+@pytest.mark.parametrize("case", EVERY_CASE)
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        alter_middle,
+        delete_middle,
+        insert_middle,
+        reorder_middle,
+        add_file,
+        add_event_like_file,
+        add_directory,
+        relink_after_a_gap,
+        add_event_zero,
+        swap_folder,
+    ],
+)
+def test_always_detected(tmp_path: Path, tamper: Callable[[Path], None], case: str) -> None:
+    folder, manifest = make_evidence(tmp_path, case)
+    tamper(folder)
+    problems = verify(folder, manifest)
+    assert [problem for problem in problems if problem not in UNSEALED]
+
+
+@pytest.mark.parametrize("case", EVERY_CASE)
+@pytest.mark.parametrize("tamper", [alter_end, truncate_end, append_end])
+def test_changes_at_the_end_are_not_detected_while_open(
+    tmp_path: Path, tamper: Callable[[Path], None], case: str
+) -> None:
+    folder, manifest = make_evidence(tmp_path, case)
+    tamper(folder)
+    problems = verify(folder, manifest)
+    assert (problems == UNSEALED) if case == OPEN else problems
+
+
+@pytest.mark.parametrize("case", EVERY_CASE)
+@pytest.mark.parametrize("name", ["events", "events/000002.json", "session.json", ""])
+def test_symbolic_links_are_detected(tmp_path: Path, name: str, case: str) -> None:
+    folder, manifest = make_evidence(tmp_path / "root", case)
+    original = tmp_path / "original"
+    (folder / name).rename(original)
+    try:
+        (folder / name).symlink_to(original, target_is_directory=original.is_dir())
+    except OSError as exc:
+        pytest.skip(f"this system does not allow symbolic links: {exc}")
+    problems = verify(folder, manifest)
+    assert [problem for problem in problems if problem not in UNSEALED]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows has junctions")
+def test_junctions_are_detected(tmp_path: Path) -> None:
+    import _winapi
+
+    folder, _ = make_evidence(tmp_path / "root", SEALED)
+    original = tmp_path / "original"
+    (folder / "events").rename(original)
+    _winapi.CreateJunction(str(original), str(folder / "events"))
+    assert verify_evidence(folder)
+
+
+@pytest.mark.parametrize("case", [SEALED, SEALED_WITH_HASH])
+def test_a_rewritten_manifest_is_only_detected_with_its_hash(tmp_path: Path, case: str) -> None:
+    folder, manifest = make_evidence(tmp_path, case)
+    alter_end(folder)
+    head = sha256(event_path(folder, 4))
+    files = read(folder / "manifest.json")["files"]
+    edit(folder / "manifest.json", chain_head=head, files={**files, "events/000004.json": head})
+    problems = verify(folder, manifest)
+    assert problems if case == SEALED_WITH_HASH else problems == []
+
+
+def test_forged_evidence_of_a_session_without_a_confirmed_seal_is_a_problem(tmp_path: Path) -> None:
+    session = open_hunt(tmp_path)
+    folder = tmp_path / session.info.session_id
+    (folder / "manifest.partial").write_text("")  # makes the seal fail
+    with pytest.raises(EvidenceError):
+        session.apply(Event.ABORT, actor="ana")
+    assert session.manifest_sha256 is None
+    # Whoever can write there deletes the traces and seals it again.
+    (folder / "manifest.partial").unlink()
+    files = {name: sha256(folder / name) for name in ("session.json", "events/000001.json")}
+    content = {
+        "v": 1,
+        "session_id": folder.name,
+        "chain_head": files["events/000001.json"],
+        "files": files,
+    }
+    (folder / "manifest.json").write_text("{}")
+    edit(folder / "manifest.json", **content)
+    assert verify_evidence(folder) == []  # nobody kept a hash: the documented limit
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == [
+        "manifest.json: its expected hash is None, the session has no confirmed seal"
+    ]
+
+
+@pytest.mark.parametrize("case", [SEALED, SEALED_WITH_HASH])
+def test_without_its_manifest_a_session_is_unsealed(tmp_path: Path, case: str) -> None:
+    folder, manifest = make_evidence(tmp_path, case)
+    (folder / "manifest.json").unlink()
+    assert verify(folder, manifest) == UNSEALED
+
+
+@pytest.mark.parametrize("case", EVERY_CASE)
+def test_a_deleted_folder_is_only_noticed_by_who_expects_it(tmp_path: Path, case: str) -> None:
+    folder, manifest = make_evidence(tmp_path, case)
+    open_store(tmp_path, OTHER_ID, events=1).seal()
+    shutil.rmtree(folder)
+    # Nothing in what is left shows that there was another session.
+    assert [verify_evidence(path) for path in tmp_path.iterdir()] == [[]]
+    if manifest:  # its holder knows which folder to ask for
+        assert verify(folder, manifest)
+
+
+# --- Verification never raises ---
+
+
+def test_a_path_that_is_not_a_folder_is_a_problem(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("x")
+    for path in (tmp_path / "missing", tmp_path / "file", tmp_path, Path("a\0b")):
+        assert verify_evidence(path)
+
+
+@pytest.mark.parametrize("name", ["events/000002.json", "events/000004.json", "session.json"])
+def test_a_truncated_file_is_a_problem(tmp_path: Path, name: str) -> None:
+    folder, _ = make_evidence(tmp_path, OPEN)
+    data = (folder / name).read_bytes()
+    (folder / name).write_bytes(data[: len(data) // 2])
+    assert any(name in problem for problem in verify_evidence(folder))
+
+
+def test_a_missing_session_file_is_a_problem(tmp_path: Path) -> None:
+    folder, _ = make_evidence(tmp_path, OPEN)
+    (folder / "session.json").unlink()
+    assert "session.json: missing" in verify_evidence(folder)
+
+
+@pytest.mark.parametrize(
+    "content", [b"", b"[]", b"\xff", b"[" * 100_000, b'{"files":[]}', b'{"files":{"a":[]}}']
+)
+def test_a_hostile_manifest_is_a_problem(tmp_path: Path, content: bytes) -> None:
+    folder, _ = make_evidence(tmp_path, SEALED)
+    (folder / "manifest.json").write_bytes(content)
+    assert verify_evidence(folder)
+
+
+@pytest.mark.parametrize("field", ["v", "session_id", "chain_head"])
+def test_every_manifest_field_is_checked(tmp_path: Path, field: str) -> None:
+    folder, _ = make_evidence(tmp_path, SEALED)
+    edit(folder / "manifest.json", **{field: "x"})
+    assert verify_evidence(folder)
+
+
+def test_paths_in_the_manifest_are_not_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder, _ = make_evidence(tmp_path, SEALED)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    files = read(folder / "manifest.json")["files"]
+    edit(folder / "manifest.json", files={**files, "../outside.json": sha256(outside)})
+    opened: list[str] = []
+
+    def spy(path: Path, mode: str) -> Any:
+        opened.append(path.name)
+        return open(path, mode)
+
+    monkeypatch.setattr(evidence, "open", spy, raising=False)
+    assert verify_evidence(folder) == ["manifest.json: damaged, or does not match the files"]
+    assert "manifest.json" in opened and "outside.json" not in opened
+
+
+def test_a_file_that_cannot_be_read_is_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder, _ = make_evidence(tmp_path, SEALED)
+
+    def deny(path: Path, mode: str) -> None:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(evidence, "open", deny, raising=False)
+    assert verify_evidence(folder) == ["verification stopped: PermissionError: denied"]
+
+
+def test_a_file_over_the_size_limit_is_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder, _ = make_evidence(tmp_path, OPEN)
+    monkeypatch.setattr(evidence, "_MAX_SIZE", 1000, raising=False)
+    with event_path(folder, 4).open("ab") as file:
+        file.write(b" " * 1000)  # still valid JSON
+    assert any("events/000004.json" in problem for problem in verify_evidence(folder))
+
+
+def test_an_endless_file_is_not_read_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder, _ = make_evidence(tmp_path, SEALED)
+    sizes: list[int | None] = []
+
+    class Endless(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            sizes.append(size)
+            return b" " * 2000 if size is None or size < 0 else b" " * size
+
+    monkeypatch.setattr(evidence, "_MAX_SIZE", 1000, raising=False)
+    monkeypatch.setattr(evidence, "open", lambda path, mode: Endless(), raising=False)
+    problems = verify_evidence(folder)
+    assert [problem for problem in problems if "damaged" in problem] == problems
+    assert len(problems) == len(sizes) == 6
+    assert all(size is not None and 0 < size < 2000 for size in sizes)
+
+
+def test_a_relative_path_is_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder, _ = make_evidence(tmp_path, SEALED)
+    monkeypatch.chdir(folder)
+    assert verify_evidence(Path(os.curdir)) == []

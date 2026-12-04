@@ -1,6 +1,6 @@
 # BUILD_INSTRUCTIONS.md — Construcción completa del repositorio Bladerunner
 
-## 🎯 Instrucciones para el agente IA
+## Instrucciones para el agente IA
 
 Eres un agente encargado de construir el repositorio **Bladerunner Project** desde cero. Debes:
 
@@ -109,7 +109,7 @@ python scripts/evaluate.py
 
 **Bladerunner** es un framework open source para **detectar, aislar y neutralizar agentes autónomos descontrolados** (LLMs, bots, agentes RL) sin necesidad de inspeccionar su código interno. Funciona como un "caza-agentes": observa el comportamiento externo, decide si es anómalo y aplica contramedidas graduadas.
 
-> ⚠️ Bladerunner es **defensivo por diseño**. No realiza acciones ofensivas fuera de la infraestructura que controlas.
+> Bladerunner es **defensivo por diseño**. No realiza acciones ofensivas fuera de la infraestructura que controlas.
 
 ## ¿Por qué?
 
@@ -223,12 +223,12 @@ agentes autónomos descontrolados sin inspeccionar su código interno.
 
 ## 5. Fases del proyecto
 
-- ✅ Fase 0 — Bootstrap (completada).
-- 🟡 Fase 1 — MVP estable (actual).
-- 🔵 Fase 2 — Detección con ML.
-- 🟣 Fase 3 — Políticas adaptativas (RL).
-- 🟢 Fase 4 — Integraciones.
-- 🔴 Fase 5 — Producción.
+- Fase 0 — Bootstrap (completada).
+- Fase 1 — MVP estable (actual).
+- Fase 2 — Detección con ML.
+- Fase 3 — Políticas adaptativas (RL).
+- Fase 4 — Integraciones.
+- Fase 5 — Producción.
 
 ## 6. Convenciones
 
@@ -2162,7 +2162,7 @@ Próximos pasos:
 
 ---
 
-## 🎯 Reglas finales para el agente
+## Reglas finales para el agente
 
 1. **No improvises.** Si algo no está en este documento, pregunta al usuario.
 2. **No commitees `.ai/`.** Verifica el `.gitignore` antes de `git add`.

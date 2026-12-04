@@ -1,5 +1,5 @@
 ---
-name: 📚 Documentation
+name: Documentation
 about: Improve or add documentation
 title: "[DOCS] "
 labels: ["documentation", "triage"]

@@ -6,13 +6,17 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- `HuntSession` (`bladerunner.hunt.session`): a hunt with a fixed scope, TTL and mode that always
-  ends and never reopens. It observes by default, records evidence before every state
+- `HuntSession` (`bladerunner.hunt.session`): a hunt with a fixed scope, TTL and mode that
+  always ends and never reopens. It observes by default, records evidence before every state
   change, and closes if evidence cannot be written (TASK-011).
+- Evidence manifest (`bladerunner.hunt.evidence`): one file per event, chained by SHA-256 and
+  sealed when the session closes. `verify_evidence` reports partial changes, and recognized
+  secrets are stored as fingerprints. Demo: `examples/hunt_session_demo.py` (TASK-012).
 - Fail-closed verification gate (`scripts/verify.py`, `make verify` and a `verify` CI job):
-  ruff, mypy, pytest, coverage, hypothesis, bandit, pip-audit and a secrets scan. A tool that does not
-  run counts as a failure. Gated packages need 90 % of lines and of branches; the rest of
-  the code has a combined floor. `--report` writes the results as a Markdown table.
+  ruff, mypy, pytest, coverage, hypothesis, bandit, pip-audit, a secrets scan and the local
+  hunt session demo. A tool that does not run counts as a failure. Gated packages need 90 % of
+  lines and of branches; the rest of the code has a combined floor. `--report` writes the
+  results as a Markdown table.
 - Pull request gates: DCO sign-off check in CI; CodeQL (Python and Actions,
   `security-extended`); dependency review and secret scanning (TruffleHog);
   advisory Claude code review; Dependabot for pip and

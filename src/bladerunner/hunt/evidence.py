@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Evidence of a hunt session: one file per event, chained by hash, and a manifest at the end.
+
+Verification detects partial changes; the evidence is not tamper-proof. Whoever can write in the
+directory can rewrite the end of an open session, or all the files and the manifest. Only a copy
+of the manifest hash, kept elsewhere, reveals the latter. NTFS alternate streams are not checked.
+
+A session without ``manifest_sha256`` has no confirmed seal. Files are not synced to disk: a power
+cut can lose the last events. If a signal handler raises while an event is being redacted, the
+event can lose its content and become ``unserializable``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import threading
+from collections.abc import Mapping
+from datetime import timezone
+from pathlib import Path
+from typing import Any
+
+from bladerunner.hunt.clock import Clock, SystemClock
+from bladerunner.hunt.redaction import Redactor
+from bladerunner.hunt.session import EvidenceError, SessionInfo
+
+_VERSION = 1
+_SESSION = "session.json"
+_MANIFEST = "manifest.json"
+_PARTIAL_MANIFEST = "manifest.partial"
+_EVENTS = "events"
+
+_SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")
+_EVENT_FILE = re.compile(rf"{_EVENTS}/([0-9]{{6}}|[1-9][0-9]{{6,}})\.json")
+
+_UNSERIALIZABLE = "unserializable"
+# What redaction and serialization raise for data they refuse, or that changes meanwhile.
+_REFUSED = (TypeError, ValueError, LookupError, RuntimeError)
+
+# Limit for an event or session.json, in bytes. The two million characters that redaction accepts
+# take up to 24 MB as JSON.
+_MAX_SIZE = 32 * 1024 * 1024
+
+# Only the owner can read the evidence. On Windows 0o700 would replace the inherited permissions.
+_FOLDER_MODE = 0o777 if os.name == "nt" else 0o700
+
+# Not None, which is what a session without a confirmed seal has.
+_NO_OUTSIDE_HASH: Any = object()
+
+
+class EvidenceStore:
+    """The only writer of a session's evidence. It can be used from several threads."""
+
+    def __init__(self, root: Path, info: SessionInfo, *, clock: Clock | None = None) -> None:
+        # The id becomes a directory name.
+        if not _SESSION_ID.fullmatch(info.session_id):
+            raise ValueError("invalid session_id")
+        self._session_id = info.session_id
+        self._path = Path(os.path.abspath(root)) / info.session_id
+        self._clock = clock or SystemClock()
+        self._redactor = Redactor(secrets.token_bytes(32))
+        self._lock = threading.RLock()
+        self._hashes: dict[str, str] = {}  # of every file, in the order they were written
+        self._head = ""  # the last of them
+
+        session = _encode(self._redactor.redact(info.model_dump(mode="json")))
+        try:
+            self._path.parent.mkdir(_FOLDER_MODE, parents=True, exist_ok=True)
+            self._path.mkdir(_FOLDER_MODE)  # fails if the session already has a writer
+            (self._path / _EVENTS).mkdir(_FOLDER_MODE)
+        except OSError as exc:
+            raise EvidenceError("cannot create the evidence directory") from exc
+        self._write(_SESSION, session)
+        self._ready = True
+
+    def append(self, source: str, type: str, payload: Mapping[str, object]) -> str:
+        """Store an event and return its citation. Only a disk failure is an error.
+
+        Data that cannot be stored is replaced by an ``unserializable`` event.
+        """
+        with self._lock:
+            self._begin()
+            seq = len(self._hashes)  # session.json takes the place of event 0
+            citation = f"{_EVENTS}/{seq:06d}"
+            event: dict[str, object] = {
+                "v": _VERSION,
+                "seq": seq,
+                "session_id": self._session_id,
+                "recorded_at": self._clock.now().astimezone(timezone.utc).isoformat(),
+                "prev_hash": self._head,
+            }
+            try:
+                event["source"] = self._redactor.redact(source)
+                event["type"] = self._redactor.redact(type)
+                event["payload"] = self._redactor.redact(payload)
+                data = _encode(event)
+                if len(data) > _MAX_SIZE:
+                    raise ValueError("the event is too large")
+            except _REFUSED:
+                event["source"] = self._redact_label(source)
+                event["type"] = _UNSERIALIZABLE
+                event["payload"] = {"type": self._redact_label(type)}
+                data = _encode(event)
+            self._write(f"{citation}.json", data)
+            self._ready = True
+            return citation
+
+    def seal(self) -> str:
+        """Write the manifest, accept no more events and return the manifest's SHA-256."""
+        with self._lock:
+            self._begin()
+            manifest = _manifest(self._session_id, self._head, self._hashes)
+            digest = self._write(_PARTIAL_MANIFEST, _encode(manifest))
+            # Renaming is the last step, so an interrupted seal never looks like a finished one.
+            try:
+                if os.path.lexists(self._path / _MANIFEST):
+                    raise FileExistsError(_MANIFEST)
+                os.rename(self._path / _PARTIAL_MANIFEST, self._path / _MANIFEST)
+            except OSError as exc:
+                raise EvidenceError(f"cannot write {_MANIFEST}") from exc
+            return digest
+
+    def _begin(self) -> None:
+        """Accept nothing more until the operation ends, which it may never do.
+
+        After an interrupted write nobody knows what is on disk.
+        """
+        if not self._ready:
+            raise EvidenceError("the evidence is sealed, or a write is in progress or failed")
+        self._ready = False
+
+    def _redact_label(self, label: object) -> str:
+        try:
+            redacted = self._redactor.redact(label)
+        except _REFUSED:
+            redacted = None
+        return redacted[:1000] if isinstance(redacted, str) else _UNSERIALIZABLE
+
+    def _write(self, name: str, data: bytes) -> str:
+        try:
+            with open(self._path / name, "xb") as file:
+                file.write(data)
+        except OSError as exc:
+            raise EvidenceError(f"cannot write {name}") from exc
+        self._head = self._hashes[name] = hashlib.sha256(data).hexdigest()
+        return self._head
+
+
+def verify_evidence(
+    path: Path, *, expected_manifest_sha256: str | None = _NO_OUTSIDE_HASH
+) -> list[str]:
+    """Return the problems found, one per line. Never raises; an empty list means intact.
+
+    Without ``expected_manifest_sha256``, a copy of the hash kept outside the evidence, a
+    rewritten manifest is not detected. Passing None is a problem: the session that it comes
+    from has no confirmed seal.
+    """
+    problems: list[str] = []
+    if expected_manifest_sha256 is None:
+        problems.append(
+            f"{_MANIFEST}: its expected hash is None, the session has no confirmed seal"
+        )
+    try:
+        _verify(Path(os.path.abspath(path)), expected_manifest_sha256, problems)
+    except Exception as exc:  # noqa: BLE001 - any failure means that it is not intact
+        problems.append(f"verification stopped: {type(exc).__name__}: {exc}")
+    return problems
+
+
+def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> None:
+    for folder in (path, path / _EVENTS):
+        if _is_link(folder) or not folder.is_dir():
+            problems.append(f"{folder.name!r}: missing, or not a directory")
+            return
+
+    # Only files found on disk are opened, never a path taken from their content.
+    found = set()
+    for entry in sorted([*path.iterdir(), *(path / _EVENTS).iterdir()]):
+        name = entry.relative_to(path).as_posix()
+        is_known = name in (_SESSION, _MANIFEST) or _EVENT_FILE.fullmatch(name)
+        if is_known and entry.is_file() and not _is_link(entry):
+            found.add(name)
+        elif name != _EVENTS:
+            problems.append(f"{name!r}: unexpected")
+
+    session_id = path.name
+    hashes: dict[str, str] = {}
+    head = ""
+    if _SESSION in found:
+        head, session = _read(path / _SESSION)
+        hashes[_SESSION] = head
+        if session.get("session_id") != session_id:
+            problems.append(f"{_SESSION}: damaged, or from another session")
+    else:
+        problems.append(f"{_SESSION}: missing")
+
+    previous = 0
+    for name in sorted(found - {_SESSION, _MANIFEST}, key=lambda name: (len(name), name)):
+        seq = int(Path(name).stem)
+        if seq != previous + 1:
+            problems.append(f"{name}: its number does not follow the previous one")
+        previous = seq
+        link = {"v": _VERSION, "seq": seq, "session_id": session_id, "prev_hash": head}
+        head, event = _read(path / name)
+        hashes[name] = head
+        if any(event.get(field) != value for field, value in link.items()):
+            problems.append(f"{name}: damaged, or does not follow the previous file")
+
+    if _MANIFEST not in found:
+        problems.append(f"{_MANIFEST}: missing, the session is not sealed")
+        return
+    # Its only valid content is known, so it is compared and never parsed.
+    valid = _encode(_manifest(session_id, head, hashes))
+    manifest = _read_up_to(len(valid), path / _MANIFEST)
+    if manifest != valid:
+        problems.append(f"{_MANIFEST}: damaged, or does not match the files")
+    digest = hashlib.sha256(manifest).hexdigest()
+    if expected_manifest not in (None, _NO_OUTSIDE_HASH, digest):
+        problems.append(f"{_MANIFEST}: does not have the expected hash")
+
+
+def _manifest(session_id: str, head: str, hashes: dict[str, str]) -> dict[str, object]:
+    return {"v": _VERSION, "session_id": session_id, "chain_head": head, "files": hashes}
+
+
+def _encode(content: object) -> bytes:
+    text = json.dumps(content, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return text.encode("ascii")
+
+
+def _read(path: Path) -> tuple[str, dict[str, object]]:
+    """The SHA-256 of a file and its content, which is empty if it is not valid."""
+    data = _read_up_to(_MAX_SIZE, path)
+    try:
+        content = json.loads(data) if len(data) <= _MAX_SIZE else None
+    except (ValueError, RecursionError):
+        content = None
+    return hashlib.sha256(data).hexdigest(), content if isinstance(content, dict) else {}
+
+
+def _read_up_to(size: int, path: Path) -> bytes:
+    """Read a file, or one byte more than ``size`` if it is larger."""
+    with open(path, "rb") as file:
+        # Python reserves all the memory it is asked for, so do not ask for more than there is.
+        return file.read(min(size, path.stat().st_size) + 1)
+
+
+def _is_link(path: Path) -> bool:
+    """Whether it is a symbolic link or, on Windows, a junction."""
+    try:
+        os.readlink(path)
+    except (OSError, ValueError):
+        return False
+    return True

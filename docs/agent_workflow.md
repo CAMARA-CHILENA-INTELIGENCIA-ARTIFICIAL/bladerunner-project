@@ -23,7 +23,7 @@ At the start of EVERY session:
 
 1. Read `AGENTS.md` in full.
 2. Read `MASTER_WORKFLOW.md` for general context.
-3. Read `TASKS.md` and find the **"🎯 Current task"** section.
+3. Read `TASKS.md` and find the **"Current task"** section.
 4. Read `DEFINITION_OF_DONE.md` to know when the task will be done.
 5. If the task involves a new component, read `docs/plugins.md`.
 6. If the task involves tests, read `docs/testing.md`.
@@ -86,9 +86,9 @@ If something fails, **fix it before continuing**. Do not accumulate errors.
 ## Step 5 — Update TASKS.md
 
 1. Mark all the task's acceptance criteria with `[x]`.
-2. Move the task from **"🎯 Current task"** to **"✅ Completed"**.
+2. Move the task from **"Current task"** to **"Completed"**.
 3. Add the completion date: `(completed YYYY-MM-DD)`.
-4. Promote the next task from **"📋 Pending"** to **"🎯 Current task"**.
+4. Promote the next task from **"Pending"** to **"Current task"**.
 
 ---
 
@@ -171,7 +171,7 @@ Questions / blockers:
 ### If you find a bug while working on something else
 
 1. Open an issue using the bug template.
-2. Add a new task to `TASKS.md` under "📋 Pending".
+2. Add a new task to `TASKS.md` under "Pending".
 3. **Do not fix the bug on the current branch.** Finish the task in
    progress first.
 
@@ -179,7 +179,7 @@ Questions / blockers:
 
 1. Split the task into subtasks in `TASKS.md`.
 2. Work on one subtask at a time.
-3. Mark the original task as "🚫 Blocked until the subtasks are completed".
+3. Mark the original task as "Blocked until the subtasks are completed".
 
 ### If the task requires an architectural decision
 
@@ -209,20 +209,20 @@ Questions / blockers:
 
 ## Anti-patterns (what you must NEVER do)
 
-- ❌ Work on two tasks at once.
-- ❌ Commit without tests.
-- ❌ Commit without updating `CHANGELOG.md` and `TASKS.md`.
-- ❌ Silence errors with `try/except: pass`.
-- ❌ Lower test coverage.
-- ❌ Add dependencies without justification.
-- ❌ Push to `main` or run `git push --force` on it (it is protected).
-- ❌ Commit without `-s` (DCO sign-off).
-- ❌ Declare a task done without the command output that proves it.
-- ❌ Commit `.ai/`, `CLAUDE.local.md` or `.env`, or modify `.ai/` beyond
+- Work on two tasks at once.
+- Commit without tests.
+- Commit without updating `CHANGELOG.md` and `TASKS.md`.
+- Silence errors with `try/except: pass`.
+- Lower test coverage.
+- Add dependencies without justification.
+- Push to `main` or run `git push --force` on it (it is protected).
+- Commit without `-s` (DCO sign-off).
+- Declare a task done without the command output that proves it.
+- Commit `.ai/`, `CLAUDE.local.md` or `.env`, or modify `.ai/` beyond
   what the maintainer allows.
-- ❌ Default to `enforce` mode.
-- ❌ Execute offensive actions outside the perimeter.
-- ❌ Improvise when there is ambiguity.
+- Default to `enforce` mode.
+- Execute offensive actions outside the perimeter.
+- Improvise when there is ambiguity.
 
 ---
 

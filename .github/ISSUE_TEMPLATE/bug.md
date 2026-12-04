@@ -1,5 +1,5 @@
 ---
-name: 🔴 Bug report
+name: Bug report
 about: Report incorrect behavior
 title: "[BUG] "
 labels: ["bug", "triage"]

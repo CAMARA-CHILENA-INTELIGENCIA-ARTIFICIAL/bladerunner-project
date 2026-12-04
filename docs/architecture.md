@@ -59,6 +59,73 @@ Rules for code that acts on a session:
 - Evidence can show an authorization or an extension whose caller was told it was rejected,
   when an abort arrived during the write. It does not prove that an action ran.
 
+## Hunt session evidence
+
+`EvidenceStore` (`src/bladerunner/hunt/evidence.py`) is the only writer of a session's evidence:
+
+```
+evidence/hs-<16 hex>/
+  session.json          scope, TTL, mode, trigger and who opened it; written once
+  events/000001.json    one file per event: seq, source, type, payload, prev_hash
+  manifest.json         written only when the session closes
+```
+
+Each event carries the SHA-256 of the previous file in `prev_hash`; the first one carries that of
+`session.json`, which ties the chain to its session. `manifest.json` lists the hash of every file
+and the head of the chain. `HuntSession.manifest_sha256` is the hash of the manifest itself: keep a
+copy outside the evidence directory. The session replaces any `detail`, `reason` or `actor` of its
+own records that is not text or is over 10,000 characters with a short note.
+
+What `verify_evidence` detects:
+
+| Change | Sealed session | Sealed, with the manifest hash kept elsewhere | Open session |
+|---|---|---|---|
+| Altering, deleting, inserting or reordering events in the middle | yes | yes | yes |
+| Altering or truncating the end, or appending to it | yes | yes | no |
+| Extra files, symbolic links, a folder swapped for another session's | yes | yes | yes |
+| Changing the evidence and rewriting `manifest.json` | no | yes | not applicable |
+| Deleting the manifest | reported as not sealed, never as intact | same | not applicable |
+| Deleting the whole folder | no | yes (it does not exist) | no |
+
+For a deleted folder, `verify_evidence` on the missing path does report a problem; the "no" means
+that nothing tells you the session ever existed.
+
+It detects partial changes. It does not make the evidence tamper-proof: signing (TASK-015) and an
+external store (TASK-031) cover the rest.
+
+Secrets are replaced by a fingerprint before anything is written: pydantic `SecretStr` values,
+values under sensitive keys (`password`, `token`, `api_key`, `authorization`, and the `name` and
+`value` pairs of Kubernetes environment variables) and known patterns in free text (PEM keys, AWS
+keys, GitHub tokens, JWTs, `Bearer` tokens, `password=` and credentials in URLs). Data that cannot
+be serialized becomes an `unserializable` event without its content.
+
+Known limits:
+
+- A secret with no recognizable name or shape in free text, or the value of a short option
+  such as `-p`, is not detected. Neither are Kubernetes `name` and `value` pairs written as text,
+  nor a private key split into a list of lines.
+- An identity that looks like a secret is hidden for good, because the fingerprint key is never
+  saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded
+  must be decided before TASK-015 and TASK-024.
+- Redaction runs under the session lock, so a flood of very large events can delay an `abort` by
+  seconds.
+- The evidence of a session has no size limit. A flood can fill the disk, and the failed write
+  closes the session.
+- On POSIX only the owner can read the evidence folders that the store creates. A root folder that
+  already exists, and Windows, keep their permissions.
+- A hostile agent can hide its own text by placing it after a sensitive name, so detectors must
+  read events before redaction, and sensors should record the executable, process id and
+  destination as separate fields.
+- Files are not synced to disk: a power cut can lose the last events.
+- Data in NTFS alternate streams is not detected.
+- A signal handler that raises during `append` can turn an event into `unserializable`; if it
+  raises during a write, the session closes but its evidence stays unsealed.
+- An interrupted seal leaves `manifest.partial`, which verification reports as an unexpected file.
+- A session whose `manifest_sha256` is `None` has no confirmed seal, and its evidence can be forged.
+  Always pass that value to `verify_evidence`, which reports `None` as a problem.
+
+`python examples/hunt_session_demo.py` shows the whole cycle, including a changed copy being caught.
+
 ## Overview
 
 Four decoupled layers connected by an event bus:

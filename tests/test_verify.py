@@ -293,6 +293,27 @@ def test_coverage_detail_reports_the_global_figure() -> None:
     assert all("overall 50.0%" in r.detail for r in results)
 
 
+def test_a_line_break_cannot_add_a_row_to_the_report() -> None:
+    result = v.Result("secrets", Status.NOT_RUN, "unread: a\r| x | PASS | b\r\nc\nd")
+    rows = v.render_report([result]).splitlines()
+    assert rows[2:] == [r"| secrets | NOT RUN | unread: a \| x \| PASS \| b c d |"]
+
+
+def test_a_crashed_gate_does_not_leave_an_old_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def crash(*args: object) -> None:
+        raise RuntimeError("crash")
+
+    report = tmp_path / "report.md"
+    v.write_report(report, [v.Result("ruff", Status.PASS, "exit 0")])
+    monkeypatch.setattr(v, "_tool", crash)
+    with pytest.raises(RuntimeError):
+        v.main(["--report", str(report)])
+    text = report.read_text(encoding="utf-8")
+    assert "| PASS |" not in text and "| NOT RUN |" in text
+
+
 def test_report_has_one_row_per_result_and_creates_the_folder(tmp_path: Path) -> None:
     results = [
         v.Result("ruff", Status.PASS, "exit 0"),
@@ -614,7 +635,7 @@ def test_main_output_never_contains_a_secret_value(
         "Match": f'aws_access_key_id = "{FAKE_KEY}"',
     }
 
-    def fake_run(argv: list[str], timeout: float, env: object = None) -> object:
+    def fake_run(argv: list[str], timeout: float, env: object = None, cwd: object = None) -> object:
         if argv[0] == "gitleaks":
             Path(argv[argv.index("--report-path") + 1]).write_text(json.dumps([leak]))
             return proc(10, "", "INF 1 commits scanned.")
@@ -662,3 +683,62 @@ def test_detect_secrets_does_not_skip_files_by_extension(
 ) -> None:
     _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1", name: _LINE.encode()})
     assert _check().status is Status.FAIL
+
+
+# --- the demo row ----------------------------------------------------------------------
+
+DEMO_OUT = "Result: INTACT\nchanged on purpose\nResult: TAMPERED\n"
+
+
+def test_demo_passes_with_exit_zero_and_both_results_in_order() -> None:
+    result = v.judge_demo(proc(0, DEMO_OUT))
+    assert result.name == "demo" and result.status is Status.PASS
+
+
+def test_demo_that_ran_and_failed_fails() -> None:
+    failed = proc(1, "Result: INTACT\n", "Traceback (most recent call last)\nboom")
+    result = v._with_output(v.judge_demo(failed), failed)
+    assert result.status is Status.FAIL
+    assert "boom" in result.extra
+
+
+@pytest.mark.parametrize(
+    "out",
+    ["", "Result: INTACT\n", "Result: TAMPERED\nResult: INTACT\n", "Result: TAMPERED\n"],
+    ids=["silent", "no-tamper-result", "wrong-order", "no-intact-result"],
+)
+def test_demo_without_proof_of_its_work_is_not_run(out: str) -> None:
+    assert v.judge_demo(proc(0, out)).status is Status.NOT_RUN
+
+
+def test_demo_that_could_not_start_is_not_run() -> None:
+    result = v.judge_demo(proc(None, "", "could not start: boom"))
+    assert result.status is Status.NOT_RUN
+
+
+def test_demo_check_leaves_no_evidence_in_the_repository(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[Path] = []
+
+    def fake_run(
+        argv: list[str], timeout: float, env: object = None, cwd: Path | None = None
+    ) -> object:
+        assert cwd is not None
+        seen.append(cwd)
+        return proc(0, DEMO_OUT)
+
+    monkeypatch.setattr(v, "_run", fake_run)
+    assert v._demo_check().status is Status.PASS
+    assert seen and seen[0] != v.ROOT and v.ROOT not in seen[0].parents
+
+
+def test_main_runs_the_demo_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    names: list[str] = []
+    monkeypatch.setattr(v, "run_module", lambda *args, **kwargs: proc(0, "ok"))
+    monkeypatch.setattr(v, "_pytest_and_coverage", list)
+    monkeypatch.setattr(v, "_secrets_check", lambda: v.Result("secrets", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "exit_code", lambda results: names.extend(r.name for r in results) or 0)
+    v.main([])
+    assert "demo" in names

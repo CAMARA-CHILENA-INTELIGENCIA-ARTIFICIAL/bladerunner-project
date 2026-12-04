@@ -1,9 +1,9 @@
 # TASKS.md — Bladerunner live backlog
 
 > **Instructions for the AI agent:** this is your backlog. At the start of
-> each session, find the **"🎯 Current task"** section and work on it. When
-> you finish it, move it to **"✅ Completed"** and promote the next one from
-> **"📋 Pending"** to **"🎯 Current task"**.
+> each session, find the **"Current task"** section and work on it. When
+> you finish it, move it to **"Completed"** and promote the next one from
+> **"Pending"** to **"Current task"**.
 >
 > Format for each task:
 > ```
@@ -20,45 +20,7 @@
 
 ---
 
-## 🎯 Current task
-
-### [TASK-012] Evidence manifest with hash chain
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** TASK-011
-- **Description:** append-only evidence directory per session
-  (`evidence/hs-<session_id>/`) with hash-chained events and a sealed
-  SHA-256 `manifest.json`.
-- **Acceptance criteria:**
-  - [ ] Each event includes the hash of the previous one.
-  - [ ] Altering or deleting an intermediate event breaks verification.
-  - [ ] A failed sensor is recorded as `UNAVAILABLE`, never as "no
-        activity".
-  - [ ] Secret values are never written, only fingerprints.
-  - [ ] Tests for sealing, verification and tampering detection.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
-
----
-
-## 📋 Pending (ordered by priority)
-
-> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
-> Task IDs in this file are canonical. The Spanish technical specification
-> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
-> TASK-021 here, in the same order.
->
-> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
-> arena scenarios detected by deterministic detectors and contained with
-> rungs 1–2, with sealed evidence and signed approval available. No trained
-> model and no GPU are needed for M1.
->
-> TASK-025 (containment spike) has no dependencies and may run in parallel
-> with the current task; it is the one exception to the golden rule and
-> only when a different person takes it.
-
-### 🧱 M1 — Phase 1: safety core
+## Current task
 
 ### [TASK-015] Signed approval via CLI and verifier
 - **Type:** security
@@ -79,6 +41,26 @@
   - [ ] Final CLI command names fixed and documented.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
   `SECURITY.md`.
+
+---
+
+## Pending (ordered by priority)
+
+> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
+> Task IDs in this file are canonical. The Spanish technical specification
+> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
+> TASK-021 here, in the same order.
+>
+> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
+> arena scenarios detected by deterministic detectors and contained with
+> rungs 1–2, with sealed evidence and signed approval available. No trained
+> model and no GPU are needed for M1.
+>
+> TASK-025 (containment spike) has no dependencies and may run in parallel
+> with the current task; it is the one exception to the golden rule and
+> only when a different person takes it.
+
+### M1 — Phase 1: safety core
 
 ### [TASK-022] Deterministic policy engine and policies as code
 - **Type:** security
@@ -227,6 +209,8 @@
   - [ ] GitOps reconcilers are paused and verification confirms the
         containment held.
   - [ ] The suspend mechanism is the one chosen by the TASK-025 ADR.
+  - [ ] Every action has a maximum time: one that hangs cannot keep a session
+        open.
   - [ ] In `observe`, both remain proposals.
   - [ ] Integration test on kind or k3d with Calico.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
@@ -274,7 +258,7 @@
 - **Documents to update:** `CHANGELOG.md`, `docs/training.md`,
   `docs/testing.md`.
 
-### 🛰️ M2 — Phase 2: hunter and containment
+### M2 — Phase 2: hunter and containment
 
 ### [TASK-017] Inference service and hunter JSON contract
 - **Type:** feature
@@ -476,7 +460,7 @@
         containment, sessions closed by TTL without findings.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
-### 🏁 M3 — Phase 3: validation and release
+### M3 — Phase 3: validation and release
 
 ### [TASK-033] Phase 3: auditor package, Spanish documentation and release
 - **Type:** docs
@@ -496,7 +480,7 @@
         revocation not covered, overt (not stealthy) hunting.
 - **Documents to update:** `CHANGELOG.md`, `README.md`, `docs/`.
 
-### 🔁 Cross-cutting
+### Cross-cutting
 
 ### [TASK-008] Test coverage >80%
 - **Type:** test
@@ -527,10 +511,10 @@
   - [ ] Add a regression test for each critical point.
 - **Documents to update:** `docs/security_review.md` (new), `CHANGELOG.md`.
 
-### ⏸️ Deferred (host-level v0.1 backlog)
+### Deferred (host-level v0.1 backlog)
 
 ### [TASK-004] Complete REST API
-> ⏸️ Deferred: host-level v0.1 backlog, not on the path to M1–M3.
+> Deferred: host-level v0.1 backlog, not on the path to M1–M3.
 
 - **Type:** feature
 - **Milestone:** v0.2
@@ -548,7 +532,7 @@
 - **Documents to update:** `CHANGELOG.md`, `docs/api_reference.md`.
 
 ### [TASK-005] ML detector — Random Forest
-> ⏸️ Deferred: host-level v0.1 backlog, not on the path to M1–M3.
+> Deferred: host-level v0.1 backlog, not on the path to M1–M3.
 
 - **Type:** feature
 - **Milestone:** v0.3
@@ -566,7 +550,7 @@
 - **Documents to update:** `CHANGELOG.md`, `docs/training.md`.
 
 ### [TASK-006] Minimal web dashboard (HTMX)
-> ⏸️ Deferred: host-level v0.1 backlog, not on the path to M1–M3.
+> Deferred: host-level v0.1 backlog, not on the path to M1–M3.
 
 - **Type:** feature
 - **Milestone:** v0.2
@@ -582,7 +566,7 @@
 - **Documents to update:** `CHANGELOG.md`, `README.md`.
 
 ### [TASK-009] Advanced examples documentation
-> ⏸️ Deferred: host-level v0.1 backlog, not on the path to M1–M3.
+> Deferred: host-level v0.1 backlog, not on the path to M1–M3.
 
 - **Type:** docs
 - **Milestone:** v0.2
@@ -600,10 +584,32 @@
 
 ---
 
-## ✅ Completed
+## Completed
+
+### [TASK-012] Evidence manifest with hash chain
+> Completed on 2026-12-04.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-011
+- **Description:** append-only evidence directory per session
+  (`evidence/hs-<session_id>/`) with hash-chained events and a sealed
+  SHA-256 `manifest.json`.
+- **Acceptance criteria:**
+  - [x] Each event includes the hash of the previous one.
+  - [x] Altering or deleting an intermediate event breaks verification.
+  - [x] A failed sensor is recorded as `UNAVAILABLE`, never as "no
+        activity".
+  - [x] Secret values are never written, only fingerprints. Known limit: a
+        secret without a recognizable name or shape in free text is not
+        detected (`docs/architecture.md`).
+  - [x] Tests for sealing, verification and tampering detection.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### [TASK-011] HuntSession: scope, TTL, mode and state machine
-> ✅ Completed on 2026-12-03.
+> Completed on 2026-12-03.
 
 - **Type:** feature
 - **Milestone:** M1 (Phase 1 — safety core)
@@ -627,10 +633,10 @@
 
 ---
 
-## 🚫 Discarded / Blocked
+## Discarded / Blocked
 
 ### [TASK-002] Isolation actuator (isolation_actuator.py)
-> 🚫 Superseded on 2026-11-13 (ADR-007 accepted): replaced by TASK-016 (rung 2, `NetworkPolicy`).
+> Superseded on 2026-11-13 (ADR-007 accepted): replaced by TASK-016 (rung 2, `NetworkPolicy`).
 
 - **Type:** feature
 - **Milestone:** v0.2
@@ -650,7 +656,7 @@
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### [TASK-003] SQLite persistence
-> 🚫 Superseded on 2026-11-13 (ADR-007 accepted): replaced by TASK-012 (evidence manifest).
+> Superseded on 2026-11-13 (ADR-007 accepted): replaced by TASK-012 (evidence manifest).
 
 - **Type:** feature
 - **Milestone:** v0.2
@@ -667,7 +673,7 @@
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### [TASK-007] Human in the loop (approval webhook)
-> 🚫 Superseded on 2026-11-13 (ADR-007 accepted): replaced by TASK-015 (signed approval).
+> Superseded on 2026-11-13 (ADR-007 accepted): replaced by TASK-015 (signed approval).
 
 - **Type:** feature
 - **Milestone:** v0.2
@@ -685,18 +691,18 @@
 
 ---
 
-## 📝 How to update this file
+## How to update this file
 
 1. When finishing the "Current task":
-   - Move it to "✅ Completed" with the completion date.
+   - Move it to "Completed" with the completion date.
    - Mark all its acceptance criteria with `[x]`.
-2. Promote the next task from "📋 Pending" to "🎯 Current task".
-3. If a new task comes up during development, add it to "📋 Pending" using
+2. Promote the next task from "Pending" to "Current task".
+3. If a new task comes up during development, add it to "Pending" using
    the standard format.
-4. If a task gets blocked, move it to "🚫 Discarded / Blocked" with the
+4. If a task gets blocked, move it to "Discarded / Blocked" with the
    reason.
 
-## 🔄 Golden rule
+## Golden rule
 
 **Never work on two tasks at once.** Finish, verify, document, close, and
 only then move on to the next one.
