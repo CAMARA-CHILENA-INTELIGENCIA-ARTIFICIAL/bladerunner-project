@@ -3,7 +3,8 @@
 """Replaces secrets with fingerprints before evidence is written.
 
 A secret is recognized by its type, by the name it is stored under or by its shape. One that
-has none of these, in the middle of free text, is not detected. In doubt, text is hidden.
+has none of these, in the middle of free text or after a short option such as ``-p``, is not
+detected. In doubt, text is hidden.
 
 The input is hostile: every pattern must run in linear time.
 """
@@ -38,6 +39,14 @@ _IS = r"""[\\"']{0,4}\s*[=:]+>?"""
 _COUNT = rf"s{_IS}\s*\d+(?:[\s,;}}\])]|\Z)"
 _QUOTED = r"""(?<=")(?:[^"\\]+|\\.)+|(?<=')(?:[^'\\]+|\\.)+"""
 
+# The start of a command-line option with a sensitive name, and what separates it from the next
+# argument: ` `, `", "`.
+_NEXT = r"""[\\"']{0,4}[\s,\\]+["']?"""
+_OPTION = (
+    r"(?<![\w-])--?(?=\w)[\w.-]{0,40}?"
+    rf"(?:{_NAMES}|token(?!s{_NEXT}\d+(?:[\s,;\"')\]]|\Z)))"
+)
+
 # Each pattern has two groups: what is kept and the secret. Private keys go first: they contain
 # spaces, so another pattern could hide only their first word.
 _PATTERNS = (
@@ -64,6 +73,12 @@ _PATTERNS = (
     ),
     # After the names, or `Bearer token: x` would lose the name and keep the secret.
     re.compile(r"""(bearer[\s:="']+)([^\s"']+)""", re.IGNORECASE),
+    # `--password x`. An option followed by another sensitive option has no value of its own.
+    re.compile(
+        rf"({_OPTION}[\w.-]{{0,40}}(?!{_NEXT}{_OPTION}){_NEXT}(?:(?:bearer|basic)\s+)?)"
+        rf"""({_QUOTED}|\S*[^\s"'])""",
+        re.IGNORECASE | re.DOTALL,
+    ),
 )
 
 
@@ -96,7 +111,10 @@ class Redactor:
         if isinstance(value, (int, float)):
             return self._fingerprint(str(value)) if hide == _TEXT_AND_NUMBERS else value
         if isinstance(value, (list, tuple)):
-            return [self._redact(item, hide, left) for item in value]
+            return [
+                self._redact(item, max(hide, _hidden_after(previous, item)), left)
+                for previous, item in zip((None, *value), value)
+            ]
         if isinstance(value, Mapping):
             return self._redact_mapping(value, hide, left)
         raise TypeError(f"JSON has no {type(value).__name__}")
@@ -137,3 +155,20 @@ def _hidden_under(name: object) -> int:
     if _SENSITIVE.search(name):
         return _TEXT_AND_NUMBERS
     return _TEXT if "token" in name.lower() else _NOTHING
+
+
+def _hidden_after(previous: object, item: object) -> int:
+    """What to hide in an argument because the previous one is an option with a sensitive name."""
+    if not _is_sensitive_option(previous) or _is_sensitive_option(item):
+        return _NOTHING
+    hidden = _hidden_under(previous)
+    is_count = isinstance(item, str) and item.isdigit() and str(previous).lower().endswith("tokens")
+    return _NOTHING if hidden == _TEXT and is_count else hidden
+
+
+def _is_sensitive_option(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"--?\w[\w.-]*", value) is not None
+        and _hidden_under(value) != _NOTHING
+    )

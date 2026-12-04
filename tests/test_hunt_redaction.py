@@ -50,6 +50,12 @@ def redact(value: object, key: bytes = b"k") -> Any:
         ({GITHUB: 1}, GITHUB),
         ({"tokens": {SECRET: 1}}, SECRET),
         ([({"a": f"x {GITHUB}"},)], GITHUB),
+        (["mysql", "--password", SECRET], SECRET),
+        (("mysql", "-password", f"a {SECRET}"), SECRET),
+        (["serve", "--no-auth", "--db-password", SECRET], SECRET),
+        (["run", "--token", SECRET], SECRET),
+        (["run", "--password", 12345678], "12345678"),
+        (["run", f"--password={SECRET}"], SECRET),
     ],
 )
 def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> None:
@@ -78,6 +84,19 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("https://u:p@{}@host/", SECRET),
         ("https://{}@host/", SECRET),
         ("https://{}:x-oauth-basic@host/", SECRET),
+        ("mysql --password {} db", SECRET),
+        ("mysql -password {}", SECRET),
+        ("mysql --db-password '{}'", SECRET),
+        ('run --api-key "correct horse {}" x', SECRET),
+        ("run --token {}", SECRET),
+        ("run --tokens 1{}", SECRET),
+        ("run --auth Bearer {}", SECRET),
+        ("run --password={}", SECRET),
+        ("run --password -{}", SECRET),
+        ("run --password a&b;{}", SECRET),
+        ("serve --no-auth --password {}", SECRET),
+        ("run --password \\\n  {}", SECRET),
+        ("Popen(['mysql', '--password', '{}'])", SECRET),
         ("id {} end", AWS),
         ("push with {}", GITHUB),
         ("jwt {} end", JWT),
@@ -99,6 +118,15 @@ def test_only_the_secret_is_replaced() -> None:
     )
 
 
+def test_only_the_value_of_an_option_is_replaced() -> None:
+    assert re.fullmatch(
+        rf"mysql --password {PRINT} -h db '--token' '{PRINT}' x",
+        redact(f"mysql --password {SECRET} -h db '--token' '{SECRET}' x"),
+    )
+    command = redact(["serve", "--no-auth", "--password", SECRET, "db"])
+    assert command == ["serve", "--no-auth", "--password", redact(SecretStr(SECRET)), "db"]
+
+
 def test_a_private_key_without_its_end_is_hidden_to_the_end() -> None:
     assert re.fullmatch(f"log {PRINT}", redact(f"log {PEM_BEGIN}\n{PEM_BODY}\nmore"))
 
@@ -111,6 +139,9 @@ def test_a_private_key_without_its_end_is_hidden_to_the_end() -> None:
         {"name": "REGION", "value": "us-east-1"},
         {"name": 1, "value": "us-east-1"},
         "The agent opened https://example.com/a:b and read 3 files; tokens: 5000, done.",
+        "the password was changed - token expired, re-auth needed",
+        "run --max-tokens 5000 --user bob",
+        ["run", "--max-tokens", "5000", "--user", "bob", "--password"],
         "-----BEGIN CERTIFICATE-----",
         [1, 2.5, None, True, "", "\ud800"],
     ],
@@ -156,6 +187,14 @@ def test_keys_that_would_overwrite_each_other_are_refused() -> None:
         redact({1: "a", "1": "b"})
 
 
+def test_an_argument_is_not_expanded_to_decide_if_it_is_a_count() -> None:
+    class Argument(list[object]):
+        def __str__(self) -> str:
+            raise AssertionError("expanded")
+
+    assert redact(["--max-tokens", Argument([1])]) == ["--max-tokens", [1]]
+
+
 def test_endless_nesting_is_refused() -> None:
     loop: list[object] = []
     loop.append(loop)
@@ -193,6 +232,13 @@ def test_a_small_payload_that_expands_is_refused(seed: str) -> None:
         "cookie\n",
         "Bearer ",
         "Bearer",
+        "--password ",
+        '--password "',
+        "--tokens ",
+        "-a",
+        "-a ",
+        "-",
+        ", ",
         "://",
         "://a:",
         "://a@",
@@ -205,7 +251,7 @@ def test_a_small_payload_that_expands_is_refused(seed: str) -> None:
         "a",
     ],
 )
-@pytest.mark.parametrize("start", ["", "password="])
+@pytest.mark.parametrize("start", ["", "password=", "--password "])
 def test_hostile_text_is_read_in_linear_time(start: str, unit: str) -> None:
     text = start + unit * (1_000_000 // len(unit))
     began = time.perf_counter()
