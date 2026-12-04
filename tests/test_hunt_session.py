@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import logging
 import re
 import sys
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from functools import partial
+from types import FrameType
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
+from bladerunner.hunt import session as session_module
 from bladerunner.hunt.clock import ManualClock, SystemClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.session import (
@@ -162,6 +166,31 @@ def test_no_session_without_evidence() -> None:
 
     with pytest.raises(EvidenceError):
         open_session(open_recorder=broken)
+
+
+def test_tampered_scope_copy_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        open_session(scope=SCOPE.model_copy(update={"namespace": "*"}))
+
+
+def test_open_recorder_must_return_a_recorder() -> None:
+    with pytest.raises(EvidenceError):
+        open_session(open_recorder=lambda info: None)
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_blank_names_are_rejected(blank: str) -> None:
+    with pytest.raises(ValueError, match="opened_by"):
+        open_session(opened_by=blank)
+    hunt = Hunt()
+    with pytest.raises(ValueError, match="actor"):
+        hunt.session.apply(Event.PREPARE, actor=blank)
+    with pytest.raises(ValueError, match="actor"):
+        hunt.session.extend_ttl(TTL, actor=blank, signature=b"sig")
+    with pytest.raises(ValueError, match="source"):
+        hunt.session.record(blank, "exec", {})
+    assert hunt.session.apply(Event.ABORT, actor=blank) is State.CLOSED
+    assert hunt.recorder.of_type("transition")[-1]["actor"] == "unknown"
 
 
 # --- Lifecycle -------------------------------------------------------------------------
@@ -428,13 +457,23 @@ def test_record_returns_the_citation() -> None:
     ]
 
 
-def test_sensors_cannot_forge_session_events() -> None:
+@pytest.mark.parametrize("source", ["session", "Session", " session "])
+def test_sensors_cannot_forge_session_events(source: str) -> None:
     hunt = Hunt()
     with pytest.raises(ValueError, match="reserved"):
-        hunt.session.record("session", "transition", {"to": "closed"})
+        hunt.session.record(source, "transition", {"to": "closed"})
     with pytest.raises(ValueError, match="reserved"):
-        hunt.session.record_unavailable("session", "down")
+        hunt.session.record_unavailable(source, "down")
     assert hunt.recorder.events == []
+
+
+def test_reading_state_at_expiry_reports_an_evidence_failure_once() -> None:
+    hunt = Hunt(State.OBSERVING)
+    hunt.clock.advance(TTL)
+    hunt.recorder.fail = True
+    with pytest.raises(EvidenceError):
+        _ = hunt.session.state
+    assert hunt.session.state is State.CLOSED
 
 
 @pytest.mark.parametrize(
@@ -479,22 +518,217 @@ def test_seal_failure_closes_the_session(monkeypatch: pytest.MonkeyPatch) -> Non
 # --- Concurrency -----------------------------------------------------------------------
 
 
-def test_abort_from_a_signal_handler_is_not_undone(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A handler runs in the thread that holds the lock, in the middle of a transition."""
+def assert_valid_path(hunt: Hunt) -> State:
+    """The recorded transitions follow the table. Returns where they end."""
+    current = State.TRIGGERED
+    for origin, event, target in hunt.transitions():
+        assert origin == current.value
+        current = TRANSITIONS[(current, Event(event))].target
+        assert target == current.value
+    return current
+
+
+@pytest.mark.parametrize("write", ["append", "seal"])
+def test_evidence_is_written_before_the_state_changes(write: str) -> None:
     hunt = Hunt(State.PROPOSAL)
-    append = hunt.recorder.append
+    seen: list[tuple[str, State]] = []
+    hunt.recorder.on_write = lambda operation: seen.append((operation, hunt.session.state))
+    hunt.apply(Event.ABORT)
+    assert (write, State.PROPOSAL) in seen
+    assert len(seen) == 2
 
-    def interrupted(source: str, type: str, payload: Mapping[str, object]) -> str:
-        citation = append(source, type, payload)
-        if payload["event"] == "authorize":
-            hunt.apply(Event.ABORT)
-        return citation
 
-    monkeypatch.setattr(hunt.recorder, "append", interrupted)
+def test_abort_during_a_transition_wins() -> None:
+    hunt = Hunt(State.PROPOSAL)
+    answers: list[State] = []
+
+    def handler(operation: str) -> None:
+        hunt.recorder.on_write = lambda operation: None
+        answers.append(hunt.session.apply(Event.ABORT, actor="bob", detail="ctrl-c"))
+        answers.append(hunt.session.state)
+
+    hunt.recorder.on_write = handler
     with pytest.raises(TransitionRejected):
         hunt.apply(Event.AUTHORIZE)
+    assert answers == [State.CLOSED, State.CLOSED]
     assert hunt.session.state is State.CLOSED
+    assert hunt.recorder.sealed and not hunt.recorder.reentered
+    assert hunt.recorder.of_type("transition")[-1] == {
+        "from": "containing",
+        "event": "abort",
+        "to": "closed",
+        "actor": "bob",
+        "detail": "ctrl-c",
+        "unverified_action": True,
+    }
+
+
+def test_abort_during_an_extension_rejects_it() -> None:
+    hunt = Hunt(verify_extension=lambda *args: True)
+
+    def handler(operation: str) -> None:
+        hunt.recorder.on_write = lambda operation: None
+        hunt.apply(Event.ABORT)
+
+    hunt.recorder.on_write = handler
+    with pytest.raises(ExtensionRejected):
+        hunt.extend()
     assert hunt.recorder.sealed
+
+
+@pytest.mark.parametrize(
+    ("operation", "error"),
+    [
+        (lambda h: h.apply(Event.PROPOSE), TransitionRejected),
+        (lambda h: h.session.record("sensor", "exec", {}), EvidenceError),
+        (lambda h: h.extend(), ExtensionRejected),
+    ],
+)
+def test_other_nested_operations_are_only_logged(
+    operation: Callable[[Hunt], object],
+    error: type[Exception],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hunt = Hunt(State.PREPARING, verify_extension=lambda *args: True)
+    rejected: list[bool] = []
+
+    def handler(_: str) -> None:
+        hunt.clock.advance(TTL)  # reading the state here must not apply the TTL
+        assert hunt.session.state is State.PREPARING
+        with pytest.raises(error):
+            operation(hunt)
+        rejected.append(True)
+        hunt.recorder.on_write = lambda operation: None
+
+    hunt.recorder.on_write = handler
+    assert hunt.apply(Event.SENSORS_READY) is State.CLOSED
+    assert rejected == [True]
+    assert hunt.session.info.session_id in caplog.text
+    assert not hunt.recorder.reentered
+    assert [e[1] for e in hunt.transitions()] == ["prepare", "sensors_ready", "ttl_expired"]
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("write", ["append", "seal"])
+def test_interrupted_write_closes_the_session(
+    write: str, interruption: type[BaseException]
+) -> None:
+    hunt = Hunt(State.OBSERVING)
+
+    def interrupt(operation: str) -> None:
+        if operation == write:
+            raise interruption
+
+    hunt.recorder.on_write = interrupt
+    with pytest.raises(interruption):
+        hunt.apply(Event.ABORT)
+    assert hunt.session.state is State.CLOSED
+
+
+def test_failure_to_record_an_abort_does_not_hide_the_exit() -> None:
+    hunt = Hunt(State.OBSERVING)
+    now = hunt.clock.now
+
+    def interrupted() -> datetime:
+        hunt.clock.now = now  # type: ignore[method-assign]
+        hunt.recorder.fail = True
+        hunt.apply(Event.ABORT)
+        raise SystemExit
+
+    hunt.clock.now = interrupted  # type: ignore[method-assign]
+    with pytest.raises(SystemExit):
+        hunt.apply(Event.PROPOSE)
+    assert hunt.session.state is State.CLOSED
+
+
+def run_interrupted(operation: Callable[[], object], at: int, action: Callable[[], None]) -> bool:
+    """Run ``operation`` and call ``action`` before its ``at``-th bytecode in session.py.
+
+    Returns whether that bytecode was reached. Python runs signal handlers the same way:
+    in the same thread, between two bytecodes.
+    """
+    count = 0
+
+    def trace(frame: FrameType, event: str, arg: object) -> Any:
+        nonlocal count
+        if frame.f_code.co_filename != session_module.__file__:
+            return None
+        frame.f_trace_opcodes = True
+        if event == "opcode":
+            count += 1
+            if count == at:
+                action()
+        return trace
+
+    previous = sys.gettrace()
+    sys._getframe().f_trace_opcodes = True  # Python 3.12 ignores requests made after settrace
+    sys.settrace(trace)
+    try:
+        operation()
+    except (TransitionRejected, ExtensionRejected, EvidenceError, KeyboardInterrupt):
+        pass  # rejected or interrupted: the caller checks what is left
+    finally:
+        sys.settrace(previous)
+    return count >= at
+
+
+OPERATIONS: dict[str, tuple[State, Callable[[Hunt], object]]] = {
+    "authorize": (State.PROPOSAL, lambda h: h.apply(Event.AUTHORIZE)),
+    "held": (State.VERIFYING, lambda h: h.apply(Event.CONTAINMENT_HELD)),
+    "abort": (State.OBSERVING, lambda h: h.apply(Event.ABORT)),
+    "rejected": (State.OBSERVING, lambda h: h.apply(Event.PREPARE)),
+    "record": (State.OBSERVING, lambda h: h.session.record("sensor", "exec", {})),
+    "extend": (State.OBSERVING, lambda h: h.extend()),
+    "state": (State.OBSERVING, lambda h: h.session.state),
+}
+
+
+@pytest.mark.parametrize("name", OPERATIONS)
+def test_abort_between_any_two_bytecodes(name: str) -> None:
+    state, operation = OPERATIONS[name]
+
+    def abort(hunt: Hunt) -> None:
+        with contextlib.suppress(TransitionRejected):
+            assert hunt.apply(Event.ABORT) is State.CLOSED
+        assert hunt.session.state is State.CLOSED
+
+    for at in itertools.count(1):
+        hunt = Hunt(state, verify_extension=lambda *args: True)
+        if not run_interrupted(partial(operation, hunt), at, partial(abort, hunt)):
+            break
+        assert hunt.session.state is State.CLOSED, at
+        assert hunt.recorder.sealed and not hunt.recorder.reentered, at
+        assert assert_valid_path(hunt) is State.CLOSED, at
+    assert at > 20
+
+
+@pytest.mark.parametrize("abort_first", [False, True])
+@pytest.mark.parametrize("name", OPERATIONS)
+def test_keyboard_interrupt_between_any_two_bytecodes(name: str, abort_first: bool) -> None:
+    state, operation = OPERATIONS[name]
+
+    def interrupt(hunt: Hunt) -> None:
+        if abort_first:
+            with contextlib.suppress(TransitionRejected):
+                hunt.apply(Event.ABORT)
+        raise KeyboardInterrupt
+
+    for at in itertools.count(1):
+        hunt = Hunt(state, verify_extension=lambda *args: True)
+        if not run_interrupted(partial(operation, hunt), at, partial(interrupt, hunt)):
+            break
+        if abort_first:
+            assert hunt.session.state is State.CLOSED, at
+        # Still usable, or closed: never stuck, and never reopened.
+        visible = hunt.session.state
+        assert_valid_path(hunt)
+        assert not (hunt.recorder.sealed and visible is not State.CLOSED), at
+        if visible not in (State.CLOSED, State.CONTAINING, State.VERIFYING):
+            hunt.clock.advance(2 * TTL)
+            assert hunt.session.state is State.CLOSED, at
+            assert hunt.recorder.sealed, at
+        assert not hunt.recorder.reentered, at
+    assert at > 20
 
 
 @pytest.fixture
@@ -521,10 +755,24 @@ def test_concurrent_authorize_and_abort_respect_the_table() -> None:
         for future in futures:
             future.result()
 
-        current = State.TRIGGERED
-        for origin, event, target in hunt.transitions():
-            assert origin == current.value
-            current = TRANSITIONS[(current, Event(event))].target
-            assert target == current.value
-        assert current is State.CLOSED
+        assert assert_valid_path(hunt) is State.CLOSED
         assert hunt.session.state is State.CLOSED
+
+
+@pytest.mark.usefixtures("eager_thread_switching")
+def test_calls_from_other_threads_wait_for_their_turn() -> None:
+    """Only a call from the same thread is nested. Any other must wait, not be rejected."""
+    hunt = Hunt(State.OBSERVING)
+    barrier = threading.Barrier(8)
+
+    def run() -> None:
+        barrier.wait(timeout=10)
+        for _ in range(100):
+            hunt.session.record("sensor", "exec", {})
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(run) for _ in range(8)]
+    for future in futures:
+        future.result()
+    assert len(hunt.recorder.of_type("exec")) == 800
+    assert not hunt.recorder.reentered
