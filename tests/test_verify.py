@@ -1,0 +1,540 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+
+"""Tests for the fail-closed result classification in scripts/verify.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
+
+
+def _load() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("verify_gate", _SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["verify_gate"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+v = _load()
+Status = v.Status
+
+
+def proc(code: int | None, stdout: str = "", stderr: str = "") -> object:
+    return v.Proc(code, stdout, stderr)
+
+
+def junit(tests: int, failures: int = 0, skipped: int = 0) -> str:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?><testsuites>'
+        f'<testsuite name="pytest" errors="0" failures="{failures}" skipped="{skipped}" '
+        f'tests="{tests}"></testsuite></testsuites>'
+    )
+
+
+def test_missing_module_is_not_run() -> None:
+    result = v.run_module("no_such_module_xyz")
+    assert result.returncode is None
+    assert v.judge_exit("ruff", result).status is Status.NOT_RUN
+
+
+def test_timeout_is_not_run() -> None:
+    result = v.run_module("timeit", "-n1", "-r1", "while True: pass", timeout=0.5)
+    assert result.returncode is None
+
+
+@pytest.mark.parametrize(("code", "expected"), [(0, "PASS"), (1, "FAIL")])
+def test_exit_codes_zero_and_one(code: int, expected: str) -> None:
+    assert v.judge_exit("ruff", proc(code)).status.value == expected
+
+
+@pytest.mark.parametrize("code", [2, 3, 127, -9, None])
+def test_unknown_exit_code_is_not_run(code: int | None) -> None:
+    assert v.judge_exit("mypy", proc(code)).status is Status.NOT_RUN
+
+
+def test_pytest_without_tests_is_not_run() -> None:
+    assert v.judge_pytest(proc(0), junit(0)).status is Status.NOT_RUN
+    assert v.judge_pytest(proc(5), junit(0)).status is Status.NOT_RUN
+    assert v.judge_pytest(proc(0), junit(3, skipped=3)).status is Status.NOT_RUN
+    assert v.judge_pytest(proc(0), "").status is Status.NOT_RUN
+    assert v.judge_pytest(proc(0), "<not xml").status is Status.NOT_RUN
+
+
+def test_pytest_pass_and_failure() -> None:
+    assert v.judge_pytest(proc(0), junit(4)).status is Status.PASS
+    assert v.judge_pytest(proc(1), junit(4, failures=1)).status is Status.FAIL
+    assert v.judge_pytest(proc(2), junit(4)).status is Status.NOT_RUN
+
+
+def _bandit(errors: list[object], loc: int, results: list[object]) -> str:
+    return json.dumps({"errors": errors, "results": results, "metrics": {"_totals": {"loc": loc}}})
+
+
+def test_bandit_errors_are_not_run() -> None:
+    skipped = _bandit([{"filename": "x.py", "reason": "syntax error"}], 100, [])
+    assert v.judge_bandit(proc(0, skipped)).status is Status.NOT_RUN
+    assert v.judge_bandit(proc(0, _bandit([], 0, []))).status is Status.NOT_RUN
+    assert v.judge_bandit(proc(1, "Traceback")).status is Status.NOT_RUN
+    assert v.judge_bandit(proc(1, _bandit([], 100, []))).status is Status.NOT_RUN
+
+
+def test_bandit_pass_and_findings() -> None:
+    assert v.judge_bandit(proc(0, _bandit([], 100, []))).status is Status.PASS
+    assert v.judge_bandit(proc(1, _bandit([], 100, [{"issue_text": "x"}]))).status is Status.FAIL
+
+
+def _audit(deps: list[dict[str, object]]) -> str:
+    return json.dumps({"dependencies": deps})
+
+
+_OK_DEP = {"name": "requests", "version": "2.0", "vulns": []}
+_PROJECT_SKIP = {"name": "bladerunner-agent-hunter", "skip_reason": "editable"}
+
+
+def test_pip_audit_network_error_is_not_run() -> None:
+    assert v.judge_pip_audit(proc(1, "")).status is Status.NOT_RUN
+    assert v.judge_pip_audit(proc(0, _audit([]))).status is Status.NOT_RUN
+    assert v.judge_pip_audit(proc(0, _audit([_PROJECT_SKIP]))).status is Status.NOT_RUN
+
+
+def test_pip_audit_vulnerability_fails() -> None:
+    dep = {"name": "requests", "version": "2.0", "vulns": [{"id": "PYSEC-1"}]}
+    assert v.judge_pip_audit(proc(1, _audit([dep]))).status is Status.FAIL
+
+
+def test_pip_audit_unexpected_skip_is_not_run() -> None:
+    other = {"name": "mystery", "skip_reason": "not on PyPI"}
+    assert v.judge_pip_audit(proc(0, _audit([_OK_DEP, other]))).status is Status.NOT_RUN
+
+
+def test_pip_audit_pass_allows_only_the_project_skip() -> None:
+    assert v.judge_pip_audit(proc(0, _audit([_OK_DEP, _PROJECT_SKIP]))).status is Status.PASS
+
+
+def test_gitleaks_zero_commits_is_not_run() -> None:
+    assert v.judge_gitleaks(proc(0, "", "INF 0 commits scanned.")).status is Status.NOT_RUN
+    assert v.judge_gitleaks(proc(0, "", "")).status is Status.NOT_RUN
+    assert (
+        v.judge_gitleaks(proc(0, "", "ERR boom\nINF 3 commits scanned.")).status is Status.NOT_RUN
+    )
+    assert v.judge_gitleaks(proc(1, "", "INF 3 commits scanned.")).status is Status.NOT_RUN
+
+
+def test_gitleaks_pass_and_leak() -> None:
+    clean = "\x1b[32mINF\x1b[0m \x1b[1m14 commits scanned.\x1b[0m"
+    assert v.judge_gitleaks(proc(0, "", clean)).status is Status.PASS
+    assert v.judge_gitleaks(proc(10, "", "INF 14 commits scanned.")).status is Status.FAIL
+
+
+def test_detect_secrets_findings_fail() -> None:
+    found = json.dumps({"plugins_used": [{"name": "A"}], "results": {"a.py": [{"type": "x"}]}})
+    clean = json.dumps({"plugins_used": [{"name": "A"}], "results": {}})
+    assert v.judge_detect_secrets(proc(0, found), 5).status is Status.FAIL
+    assert v.judge_detect_secrets(proc(0, clean), 5).status is Status.PASS
+    assert v.judge_detect_secrets(proc(0, ""), 5).status is Status.NOT_RUN
+    assert v.judge_detect_secrets(proc(0, "{}"), 5).status is Status.NOT_RUN
+    assert v.judge_detect_secrets(proc(2, clean), 5).status is Status.NOT_RUN
+
+
+def test_detect_secrets_without_scanned_files_is_not_run() -> None:
+    clean = json.dumps({"plugins_used": [{"name": "A"}], "results": {}})
+    assert v.judge_detect_secrets(proc(0, clean), 0).status is Status.NOT_RUN
+    git_failed = proc(0, clean, "fatal: not a git repository (or any of the parent directories)")
+    assert v.judge_detect_secrets(git_failed, 5).status is Status.NOT_RUN
+
+
+def test_ruff_with_no_python_files_is_not_run() -> None:
+    warning = "warning: No Python files found under the given path(s)"
+    nothing = proc(0, "All checks passed!", warning)
+    assert v.judge_exit("ruff", nothing).status is Status.NOT_RUN
+    assert v.judge_exit("ruff format", nothing).status is Status.NOT_RUN
+
+
+def test_bandit_internal_errors_are_not_run() -> None:
+    report = _bandit([], 100, [])
+    crashed = "Bandit internal error running: B101 on file x.py at line 3: boom"
+    assert v.judge_bandit(proc(0, report, crashed)).status is Status.NOT_RUN
+    logged = "[tester]	ERROR	something broke"
+    assert v.judge_bandit(proc(0, report, logged)).status is Status.NOT_RUN
+    info = "[main]	INFO	profile include tests: None"
+    assert v.judge_bandit(proc(0, report, info)).status is Status.PASS
+
+
+def test_exit_code_requires_every_pass() -> None:
+    ok = v.Result("a", Status.PASS, "")
+    assert v.exit_code([]) == 1
+    assert v.exit_code([ok, v.Result("b", Status.NOT_RUN, "")]) == 1
+    assert v.exit_code([ok, v.Result("b", Status.FAIL, "")]) == 1
+    assert v.exit_code([ok, ok]) == 0
+
+
+def test_root_does_not_depend_on_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert (v.ROOT / "pyproject.toml").is_file()
+
+
+def test_pytest_failures_fail_even_with_exit_zero() -> None:
+    assert v.judge_pytest(proc(0), junit(4, failures=1)).status is Status.FAIL
+
+
+def test_tool_traceback_is_not_run() -> None:
+    crash = "Traceback (most recent call last):\n  File x\nValueError: boom"
+    assert v.judge_exit("mypy", proc(1, "", crash)).status is Status.NOT_RUN
+    assert v.judge_exit("mypy", proc(1, "", "src/a.py:1: error: bad")).status is Status.FAIL
+    assert v.judge_pytest(proc(1, "", crash), junit(4, failures=1)).status is Status.NOT_RUN
+
+
+def test_timeout_is_effective_with_a_surviving_grandchild() -> None:
+    # Both processes idle (no CPU burn); the grandchild outlives the timeout and would
+    # hold a captured pipe open, so the test still fails if output goes through pipes.
+    grandchild = "import time; time.sleep(20)"
+    code = (
+        f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {grandchild!r}]); "
+    )
+    code += "time.sleep(60)"
+    started = time.monotonic()
+    result = v._run([sys.executable, "-c", code], timeout=1)
+    assert result.returncode is None
+    assert time.monotonic() - started < 15
+
+
+def test_gitleaks_failure_is_not_run_and_never_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(argv: list[str], timeout: float) -> object:
+        if argv[:2] == ["git", "rev-parse"]:
+            return proc(0, "false\n")
+        return proc(2, "", "ERR could not open the repository")
+
+    def forbidden(*args: object, **kwargs: object) -> object:
+        raise AssertionError("detect-secrets must not run when gitleaks is installed")
+
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    monkeypatch.setattr(v, "_run", fake_run)
+    monkeypatch.setattr(v, "run_module", forbidden)
+    assert v._secrets_check().status is Status.NOT_RUN
+
+
+def test_shallow_clone_does_not_pass_the_secrets_check() -> None:
+    assert v.judge_shallow(proc(0, "true\n")).status is Status.NOT_RUN
+    assert v.judge_shallow(proc(0, "")).status is Status.NOT_RUN
+    assert v.judge_shallow(proc(128, "", "fatal: not a git repository")).status is Status.NOT_RUN
+    assert v.judge_shallow(proc(0, "false\n")) is None
+
+
+def test_shallow_clone_stops_before_any_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(argv: list[str], timeout: float) -> object:
+        if argv[:2] == ["git", "rev-parse"]:
+            return proc(0, "true\n")
+        return proc(0, "", "INF 5 commits scanned.")  # a scanner that would say "clean"
+
+    monkeypatch.setattr(v, "_run", fake_run)
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    assert v._secrets_check().status is Status.NOT_RUN
+
+
+def _cov(files: dict[str, tuple[int, int, int, int]]) -> dict[str, object]:
+    """path -> (statements, covered lines, branches, covered branches)."""
+    keys = ("num_statements", "covered_lines", "num_branches", "covered_branches")
+    return {
+        "meta": {"branch_coverage": True},
+        "files": {p: {"summary": dict(zip(keys, n, strict=True))} for p, n in files.items()},
+    }
+
+
+HUNT = "src/bladerunner/hunt"
+
+
+def _hunt(report: dict[str, object]) -> object:
+    return v.judge_coverage(report, [HUNT], 0)[0]
+
+
+@pytest.mark.parametrize("sep", ["/", "\\"])
+def test_package_coverage_thresholds(sep: str) -> None:
+    def path(name: str) -> str:
+        return sep.join(["src", "bladerunner", "hunt", name])
+
+    assert _hunt(_cov({path("a.py"): (1000, 899, 100, 100)})).status is Status.FAIL
+    assert _hunt(_cov({path("a.py"): (1000, 950, 1000, 899)})).status is Status.FAIL
+    assert _hunt(_cov({path("a.py"): (1000, 900, 1000, 900)})).status is Status.PASS
+    assert _hunt(_cov({path("a.py"): (10, 10, 0, 0)})).status is Status.PASS
+
+
+def test_listed_package_missing_or_empty_is_not_run() -> None:
+    other = _cov({"src/bladerunner/cli.py": (10, 10, 0, 0)})
+    assert _hunt(other).status is Status.NOT_RUN
+    empty = _cov({HUNT + "/a.py": (0, 0, 0, 0), "src/bladerunner/cli.py": (10, 10, 0, 0)})
+    assert _hunt(empty).status is Status.NOT_RUN
+    assert v.judge_coverage({}, [HUNT], 0)[0].status is Status.NOT_RUN
+    assert v.judge_coverage({"files": {}}, [], 0)[0].status is Status.NOT_RUN
+
+
+def test_unlisted_code_is_held_to_the_floor() -> None:
+    report = _cov({r"src\bladerunner\cli.py": (80, 60, 20, 10)})  # 70 of 100 combined
+    assert v.judge_coverage(report, [], 71)[0].status is Status.FAIL
+    assert v.judge_coverage(report, [], 70)[0].status is Status.PASS
+
+
+def test_coverage_detail_reports_the_global_figure() -> None:
+    report = _cov({HUNT + "/a.py": (10, 10, 0, 0), "src/bladerunner/cli.py": (10, 0, 0, 0)})
+    results = v.judge_coverage(report, [HUNT], 0)
+    assert [r.name for r in results] == [f"coverage: {HUNT}", "coverage: other code"]
+    assert all("overall 50.0%" in r.detail for r in results)
+
+
+def test_report_has_one_row_per_result_and_creates_the_folder(tmp_path: Path) -> None:
+    results = [
+        v.Result("ruff", Status.PASS, "exit 0"),
+        v.Result("pytest", Status.NOT_RUN, "a | b"),
+    ]
+    target = tmp_path / "new" / "dir" / "report.md"
+    v.write_report(target, results)
+    raw = target.read_bytes()
+    assert b"\r" not in raw
+    lines = raw.decode("utf-8").splitlines()
+    assert lines[2:] == ["| ruff | PASS | exit 0 |", r"| pytest | NOT RUN | a \| b |"]
+
+
+def test_coverage_without_branch_data_is_not_run() -> None:
+    path = HUNT + "/a.py"
+    no_branch_fields = {"meta": {"branch_coverage": True}, "files": {}}
+    no_branch_fields["files"] = {path: {"summary": {"num_statements": 10, "covered_lines": 10}}}
+    assert v.judge_coverage(no_branch_fields, [HUNT], 0)[0].status is Status.NOT_RUN
+    report = _cov({path: (10, 10, 0, 0)})
+    report["meta"] = {"branch_coverage": False}
+    assert all(r.status is Status.NOT_RUN for r in v.judge_coverage(report, [HUNT], 0))
+    del report["meta"]
+    assert all(r.status is Status.NOT_RUN for r in v.judge_coverage(report, [HUNT], 0))
+
+
+def test_coverage_file_without_summary_is_not_run() -> None:
+    good = _cov({HUNT + "/a.py": (10, 10, 0, 0)})["files"]
+    assert isinstance(good, dict)
+    report = {"meta": {"branch_coverage": True}, "files": {**good, "src/bladerunner/cli.py": {}}}
+    results = v.judge_coverage(report, [HUNT], 0)
+    assert all(r.status is Status.NOT_RUN for r in results)
+
+
+def test_pytest_and_coverage_without_a_coverage_report_is_not_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(v, "run_module", lambda module, *args, **kwargs: proc(0, "1 passed"))
+    results = v._pytest_and_coverage()
+    assert [r.name for r in results] == ["pytest", "coverage"]
+    assert all(r.status is Status.NOT_RUN for r in results)
+    assert "no coverage report" in results[1].detail
+
+
+# --- detect-secrets must never PASS on files it did not read ---------------------------
+
+# Built by concatenation so that secret scanners ignore this test file.
+FAKE_KEY = "AKIA" + "QYLPMN5HHHFPZAM1"
+_LINE = f'aws_access_key_id = "{FAKE_KEY}"\n'
+
+
+def _repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    git("add", "-A")
+    monkeypatch.setattr(v, "ROOT", tmp_path)
+    monkeypatch.setattr(v.shutil, "which", lambda name: None)
+
+
+def _check() -> object:
+    return v._secrets_check()
+
+
+def test_detect_secrets_clean_repository_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"a.py": b"x = 1\n", "b.txt": "caf\u00e9\n".encode()})
+    result = _check()
+    assert result.status is Status.PASS, result
+
+
+def test_detect_secrets_finds_a_key_in_an_accented_file_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"configuraci\u00f3n.py": _LINE.encode()})
+    result = _check()
+    assert result.status is Status.FAIL, result
+    assert FAKE_KEY not in result.detail + result.extra
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"# caf\xe9\n" + _LINE.encode(), _LINE.encode("utf-16")],
+    ids=["latin-1", "utf-16"],
+)
+def test_detect_secrets_unreadable_encoding_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1\n", "config.py": data})
+    result = _check()
+    assert result.status is Status.NOT_RUN, result
+    assert "config.py" in result.detail
+
+
+def test_detect_secrets_utf16_without_bom_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1\n", "c.py": _LINE.encode("utf-16-le")})
+    assert _check().status is Status.NOT_RUN
+
+
+def test_detect_secrets_findings_win_over_unreadable_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"a.py": _LINE.encode(), "b.py": b"# caf\xe9\n"})
+    assert _check().status is Status.FAIL
+
+
+def test_detect_secrets_ignores_known_binary_types_and_deleted_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"ok.py": b"x = 1\n", "logo.png": b"\x89PNG\xff\x00\x01", "gone.py": b"y = 2\n"}
+    _repo(tmp_path, monkeypatch, files)
+    (tmp_path / "gone.py").unlink()
+    result = _check()
+    assert result.status is Status.PASS, result
+
+
+def test_detect_secrets_unreadable_tracked_file_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1\n", "locked.py": b"z = 3\n"})
+    real = Path.read_bytes
+
+    def read_bytes(self: Path) -> bytes:
+        if self.name == "locked.py":
+            raise PermissionError("denied")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    result = _check()
+    assert result.status is Status.NOT_RUN, result
+    assert "locked.py" in result.detail
+
+
+# --- failures must say what failed ------------------------------------------------------
+
+
+def test_bandit_failure_lists_file_line_and_rule() -> None:
+    finding = {"filename": "src/a.py", "line_number": 7, "test_id": "B602", "issue_text": "x"}
+    result = v.judge_bandit(proc(1, _bandit([], 100, [finding])))
+    assert "src/a.py:7 B602" in result.extra
+
+
+def test_pip_audit_failure_lists_package_version_and_advisory() -> None:
+    dep = {"name": "requests", "version": "2.0", "vulns": [{"id": "PYSEC-1"}, {"id": "CVE-2"}]}
+    result = v.judge_pip_audit(proc(1, _audit([dep])))
+    assert "requests 2.0" in result.extra
+    assert "PYSEC-1" in result.extra and "CVE-2" in result.extra
+
+
+def test_detect_secrets_failure_lists_file_line_and_type_only() -> None:
+    item = {"type": "AWS Access Key", "line_number": 3, "hashed_value": "deadbeef"}
+    found = json.dumps({"plugins_used": [{"name": "A"}], "results": {"a.py": [item]}})
+    result = v.judge_detect_secrets(proc(0, found), 5)
+    assert "a.py:3 AWS Access Key" in result.extra
+    assert "deadbeef" not in result.extra
+
+
+def test_gitleaks_failure_lists_file_line_rule_and_commit() -> None:
+    report = json.dumps(
+        [
+            {
+                "RuleID": "aws-access-token",
+                "File": "a.py",
+                "StartLine": 4,
+                "Commit": "0123456789abcdef",
+                "Match": "REDACTED",
+            }
+        ]
+    )
+    result = v.judge_gitleaks(proc(10, "", "INF 14 commits scanned."), report)
+    assert result.status is Status.FAIL
+    assert "a.py:4 aws-access-token (commit 0123456789ab)" in result.extra
+
+
+def test_main_prints_why_a_tool_failed_in_ascii(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fake_module(module: str, *args: str, **kwargs: object) -> object:
+        if module == "mypy":
+            return proc(1, "src/a.py:1: error: caf\u00e9 \u2713 wrong type\nFound 1 error", "")
+        return proc(0, "All checks passed!")
+
+    monkeypatch.setattr(v, "run_module", fake_module)
+    monkeypatch.setattr(v, "_secrets_check", lambda: v.Result("secrets", Status.PASS, "ok"))
+    assert v.main([]) == 1
+    out = capsys.readouterr().out
+    out.encode("ascii")
+    assert "src/a.py:1: error: caf" in out and "wrong type" in out
+    assert "running mypy" in out
+
+
+def test_main_output_never_contains_a_secret_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A real detect-secrets run over a repository that holds the key, driven through main().
+    _repo(tmp_path, monkeypatch, {"leak.py": _LINE.encode()})
+    real = v.run_module
+    fake = proc(0, "ok", "")
+
+    def module(name: str, *args: str, **kwargs: object) -> object:
+        return real(name, *args, **kwargs) if name == "detect_secrets" else fake
+
+    monkeypatch.setattr(v, "run_module", module)
+    monkeypatch.setattr(v, "_pytest_and_coverage", list)
+    assert v.main([]) == 1
+    out = capsys.readouterr().out
+    assert "leak.py:1" in out
+    assert FAKE_KEY not in out
+
+
+@pytest.mark.parametrize(
+    "name", ["we" + chr(34) + "ird.py", "back" + chr(92) + "slash.py", "tab" + chr(9) + ".py"]
+)
+def test_detect_secrets_with_a_name_git_still_quotes_is_not_run(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    clean = json.dumps({"plugins_used": [{"name": "A"}], "results": {}})
+
+    def fake_run(argv: list[str], timeout: float, env: object = None) -> object:
+        return proc(0, "ok.py" + chr(0) + name + chr(0))
+
+    monkeypatch.setattr(v, "_run", fake_run)
+    monkeypatch.setattr(v, "run_module", lambda *args, **kwargs: proc(0, clean))
+    result = v._detect_secrets_check()
+    assert result.status is Status.NOT_RUN
+    assert "quot" in result.detail
+
+
+def test_bandit_skipped_files_are_named_with_their_reason() -> None:
+    errors = [{"filename": "src/x.py", "reason": "syntax error while parsing AST"}]
+    result = v.judge_bandit(proc(0, _bandit(errors, 100, [])))
+    assert result.status is Status.NOT_RUN
+    assert "src/x.py: syntax error while parsing AST" in result.extra
+
+
+@pytest.mark.parametrize("name", ["site.css", "deps.lock", "go.sum", "icon.svg", "app.js.map"])
+def test_detect_secrets_does_not_skip_files_by_extension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1", name: _LINE.encode()})
+    assert _check().status is Status.FAIL

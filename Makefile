@@ -1,4 +1,4 @@
-.PHONY: help install install-dev lint format test test-cov demo api docker clean pre-commit pre-commit-install
+.PHONY: verify help install install-dev lint format test test-cov demo api docker clean pre-commit pre-commit-install
 
 help:  ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -23,6 +23,9 @@ test:  ## Ejecuta los tests
 
 test-cov:  ## Tests con cobertura
 	pytest --cov=src/bladerunner --cov-report=term-missing --cov-report=html
+
+verify:  ## Run the fail-closed verification gate
+	python scripts/verify.py
 
 demo:  ## Ejecuta la demo end-to-end
 	python examples/run_demo.py

@@ -39,6 +39,22 @@ Thresholds:
 - sensors/actuators: >80%
 - global: >80%
 
+## Verification gate
+
+`python scripts/verify.py [--report <path.md>]` (`make verify`) is the single entry point
+that CI runs as the `verify` job. Pytest runs once, with `--cov=bladerunner --cov-branch`.
+
+| Check | Passes when |
+|---|---|
+| ruff, ruff format, mypy | exit 0 on at least one Python file |
+| pytest | at least one test executed, none failed |
+| coverage | each package in `GATED_PACKAGES` has >= 90 % of lines and of branches; all other code is at or above `LEGACY_COVERAGE_FLOOR` (combined lines and branches), which only goes up |
+| bandit, pip-audit | a complete report with no findings |
+| secrets | gitleaks scanned the full git history with no leaks; gitleaks scans commits, so uncommitted changes are not covered until committed; where gitleaks is not installed, detect-secrets scanned the tracked files (not the history), and a tracked text file that is not valid UTF-8 or cannot be read makes the check NOT RUN. A shallow clone never passes |
+
+A tool that is missing, crashes with a traceback, times out or checks nothing is `NOT RUN`,
+and `NOT RUN` fails the gate: no data is never read as "clean".
+
 ## Rules
 
 1. Every feature includes tests.

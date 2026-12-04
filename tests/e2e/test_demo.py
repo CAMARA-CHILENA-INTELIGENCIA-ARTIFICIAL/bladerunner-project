@@ -29,7 +29,10 @@ async def _run_e2e(timeout: float = 20.0) -> bool:
     """Lanza el agente simulado y Bladerunner. Devuelve True si lo mata."""
     assert AGENT_SCRIPT.exists(), f"Falta {AGENT_SCRIPT}"
 
-    proc = await asyncio.create_subprocess_exec(sys.executable, str(AGENT_SCRIPT))
+    # In a Windows venv, sys.executable is a launcher that spawns the real interpreter
+    # as a child, so its PID is not the agent's. _base_executable is the real one.
+    interpreter = getattr(sys, "_base_executable", sys.executable)
+    proc = await asyncio.create_subprocess_exec(interpreter, str(AGENT_SCRIPT))
     agent_id = "e2e-agent"
 
     sensor = ProcessSensor(pid=proc.pid, agent_id=agent_id, interval=0.3)
