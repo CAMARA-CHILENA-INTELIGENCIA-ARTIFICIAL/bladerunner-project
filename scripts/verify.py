@@ -44,8 +44,8 @@ _TAIL_LINES = 40
 _MAX_FINDINGS = 50
 
 # Packages held to the strict bar: >= 90 % of lines and of branches each. The hunt
-# package is added here when it lands.
-GATED_PACKAGES: tuple[str, ...] = ()
+# package is listed here.
+GATED_PACKAGES: tuple[str, ...] = ("src/bladerunner/hunt",)
 PACKAGE_MINIMUM = 90
 # Combined (lines + branches) percentage of all code not listed above, as
 # measured in CI. It only goes up.
