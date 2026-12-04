@@ -20,8 +20,8 @@ from collections.abc import Mapping
 
 from pydantic import SecretBytes, SecretStr
 
-# Limit for one payload, in characters; every value counts as ten more. Nested references to the
-# same object can expand a small payload without end.
+# Limit for one payload, in characters; every value counts as ten more, and an integer as its
+# digits. Nested references to the same object can expand a small payload without end.
 _MAX_SIZE = 2_000_000
 
 # What to hide under a name. A number under a token name is usually a count.
@@ -95,7 +95,7 @@ class Redactor:
     def _redact(
         self, value: object, hide: int, left: list[int], is_argument: bool = False
     ) -> object:
-        left[0] -= 10 + (len(value) if isinstance(value, str) else 0)
+        left[0] -= 10 + _length(value)
         if left[0] < 0:
             raise ValueError("the payload is too large")
         if isinstance(value, SecretStr):
@@ -167,6 +167,15 @@ class Redactor:
             return secret
         digest = hmac.new(self._key, secret.encode(errors="surrogatepass"), hashlib.sha256)
         return f"secret:hmac-sha256:{digest.hexdigest()[:16]}"
+
+
+def _length(value: object) -> int:
+    """The characters of a string, or the digits of an integer, counted without writing them."""
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, int):
+        return value.bit_length() * 30103 // 100000 + 1  # log10(2), rounded up
+    return 0
 
 
 def _hidden_under(name: object) -> int:

@@ -8,6 +8,7 @@ The fake secrets are concatenated so that secret scanners do not report this fil
 import json
 import re
 import time
+import tracemalloc
 from typing import Any
 
 import pytest
@@ -230,6 +231,21 @@ def test_an_argument_is_not_expanded_to_decide_if_it_is_a_count() -> None:
             raise AssertionError("expanded")
 
     assert redact(["--max-tokens", Argument([1])]) == ["--max-tokens", [1]]
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_a_huge_integer_counts_as_its_digits(hidden: bool) -> None:
+    """An integer of 2.4 million digits is refused, and without writing any of them."""
+    huge = 1 << 8_000_000
+    value: object = {"password": huge} if hidden else [huge]
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="too large"):
+            redact(value)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000
 
 
 def test_endless_nesting_is_refused() -> None:
