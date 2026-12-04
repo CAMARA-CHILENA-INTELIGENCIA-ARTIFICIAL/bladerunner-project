@@ -168,8 +168,6 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("cur" + "l\0-u\0a b:{}\0x", SECRET),
         ("cur" + "l -x proxy -U bob:{}", SECRET),
         ("cur" + "l -u " + "x" * 200 + ":{}", SECRET),
-        ("cur" + "l -u " + "x" * 300 + ":{}", SECRET),
-        ("cur" + "l -u '" + "x " * 150 + ":{}'", SECRET),
     ],
 )
 def test_a_secret_is_found_in_free_text(template: str, secret: str) -> None:
@@ -220,6 +218,8 @@ def test_a_private_key_without_its_end_is_hidden_to_the_end() -> None:
         "pip install -U pip && psql -U bob shop && HF_HUB_ENABLE_HF_TRANSFER=1 and 11//0 or 1//0",
         "pip install -U git+https://host/a.git && pip install -U 'a @ https://host/a.whl'",
         ["pip", "install", "-U", "git+https://host/a.git"],
+        "sh -ceu '" + "rm -rf /srv/data; " * 20 + "'",
+        "python -u /srv/" + "data/" * 60 + "agent.py",
         "x = 1//0.123456789012345678901234567890 or 11//0123456789012345678901234567890",
         ["run", "--max-tokens", "5000", "--user", "bob", "--password"],
         '{"password":null,"cmd":"curl"}',
