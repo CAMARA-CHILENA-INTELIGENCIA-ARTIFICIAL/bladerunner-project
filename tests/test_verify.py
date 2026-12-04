@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import time
@@ -387,6 +388,7 @@ def _repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, byte
 
     git("init", "-q")
     for name, data in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes(data)
     git("add", "-A")
     monkeypatch.setattr(v, "ROOT", tmp_path)
@@ -452,21 +454,61 @@ def test_detect_secrets_ignores_known_binary_types_and_deleted_files(
     assert result.status is Status.PASS, result
 
 
-def test_detect_secrets_unreadable_tracked_file_is_not_run(
+def _child(monkeypatch: pytest.MonkeyPatch, report: dict[str, object]) -> None:
+    """Make the child process report ``report``; git lists nothing of its own."""
+    base: dict[str, object] = {"plugins_used": [{"name": "A"}], "results": {}, "scanned": 3}
+    out = json.dumps({**base, **report})
+    monkeypatch.setattr(v, "_run", lambda argv, timeout, env=None: proc(0, out))
+
+
+def test_detect_secrets_files_the_child_could_not_read_are_not_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _child(monkeypatch, {"unread": ["locked.py"]})
+    result = v._detect_secrets_check()
+    assert result.status is Status.NOT_RUN, result
+    assert "could not be read as UTF-8 text" in result.detail and "locked.py" in result.detail
+
+
+def test_detect_secrets_findings_win_over_files_the_child_could_not_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = {"type": "AWS Access Key", "line_number": 1}
+    _child(monkeypatch, {"unread": ["b.py"], "results": {"a.py": [item]}})
+    assert v._detect_secrets_check().status is Status.FAIL
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX names and permissions")
+def test_detect_secrets_non_utf8_name_with_a_key_is_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _repo(tmp_path, monkeypatch, {"ok.py": b"x = 1\n", "locked.py": b"z = 3\n"})
-    real = Path.read_bytes
+    name = os.fsdecode(b"caf\xe9.py")
+    _repo(tmp_path, monkeypatch, {name: _LINE.encode()})
+    assert _check().status is Status.FAIL
 
-    def read_bytes(self: Path) -> bytes:
-        if self.name == "locked.py":
-            raise PermissionError("denied")
-        return real(self)
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
-    result = _check()
-    assert result.status is Status.NOT_RUN, result
-    assert "locked.py" in result.detail
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX names and permissions")
+def test_detect_secrets_non_utf8_name_with_latin1_content_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = os.fsdecode(b"caf\xe9.py")
+    _repo(tmp_path, monkeypatch, {name: b"# caf\xe9\n" + _LINE.encode()})
+    assert _check().status is Status.NOT_RUN
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a user that is not root",
+)
+def test_detect_secrets_file_in_a_closed_directory_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"d/a.py": _LINE.encode(), "ok.py": b"x = 1\n"})
+    (tmp_path / "d").chmod(0)
+    try:
+        assert _check().status is Status.NOT_RUN
+    finally:
+        (tmp_path / "d").chmod(0o700)
 
 
 # --- failures must say what failed ------------------------------------------------------

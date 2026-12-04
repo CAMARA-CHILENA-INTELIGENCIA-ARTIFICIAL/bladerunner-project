@@ -453,67 +453,85 @@ def judge_shallow(proc: Proc) -> Result | None:
     return None
 
 
-def _unreadable(names: Sequence[str]) -> list[str]:
-    """Tracked text files that are not valid UTF-8 (or hold NUL bytes) or cannot be read.
-
-    A file deleted from the working tree is skipped: there is nothing left to scan.
-    """
-    bad = []
-    for name in names:
-        path = ROOT / name
-        if Path(name).suffix.lower() in _BINARY_SUFFIXES or not os.path.lexists(path):
-            continue
-        if path.is_dir():  # a submodule or other gitlink
-            continue
-        try:
-            data = path.read_bytes()
-            data.decode("utf-8")
-        except (OSError, UnicodeDecodeError):
-            bad.append(name)
-        else:
-            if b"\x00" in data:
-                bad.append(name)
-    return bad
-
-
-# Runs in a child process: it takes the names from ``git ls-files -z``, which never quotes
-# them, and scans each file in-process, so no worker can miss the filters that are off.
-# It calls ``scan_file`` of the core module, because the collection's method rewrites a
-# backslash in a name into a slash and then skips the file it cannot find. The default
-# filter ``is_ignored_due_to_verification_policies`` is left out on purpose: the scan is
-# stricter, and no candidate secret is sent to an outside service to be verified.
+# Runs in a child process, and only the child decides what was read. It lists the names with
+# ``git ls-files -z`` (never quoted) and skips a file only if it is gone from the working
+# tree, has a known binary type or is a gitlink. Every other file must be read and decoded as
+# UTF-8 here, and the library must not have failed to open it; otherwise it is reported as
+# unread. It calls the core ``scan_file``, because the collection's method rewrites a
+# backslash in a name into a slash. The default filter
+# ``is_ignored_due_to_verification_policies`` is left out on purpose: the scan is stricter,
+# and no candidate secret is sent to an outside service to be verified.
 _SCAN_CHILD = r"""
-import json, os, subprocess, sys
+import json, logging, os, stat, subprocess, sys
 from detect_secrets import SecretsCollection
+from detect_secrets.core.log import log
 from detect_secrets.core.scan import scan_file
 from detect_secrets.settings import default_settings
 
+binary = set(json.loads(sys.argv[1]))
+unread, swallowed = [], []
+
+
+class Swallowed(logging.Handler):
+    def emit(self, record):
+        swallowed.append(record.getMessage())
+
+
+log.addHandler(Swallowed())
 listing = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
 names = [os.fsdecode(n) for n in listing.split(b"\0") if n]
+scanned = 0
 with default_settings() as settings:
-    settings.disable_filters(*sys.argv[1:])
+    settings.disable_filters(*sys.argv[2:])
     secrets = SecretsCollection()
     for name in names:
-        if os.path.isfile(name):
-            for secret in scan_file(name):
-                secrets[name].add(secret)
-    report = {"plugins_used": settings.json()["plugins_used"], "results": secrets.json()}
+        try:
+            mode = os.lstat(name).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unread.append(name)
+            continue
+        if stat.S_ISDIR(mode) or os.path.splitext(name)[1].lower() in binary:
+            continue
+        try:
+            with open(name, "rb") as handle:
+                data = handle.read()
+            data.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            unread.append(name)
+            continue
+        if b"\0" in data:
+            unread.append(name)
+            continue
+        before = len(swallowed)
+        for secret in scan_file(name):
+            secrets[name].add(secret)
+        scanned += 1
+        if len(swallowed) > before:
+            unread.append(name)
+    report = {
+        "plugins_used": settings.json()["plugins_used"],
+        "results": secrets.json(),
+        "scanned": scanned,
+        "unread": unread,
+    }
 print(json.dumps(report))
 """
 
 
 def _detect_secrets_check() -> Result:
-    listing = _run(["git", "ls-files", "-z"], 60)
-    names = [n for n in listing.stdout.split("\0") if n] if listing.returncode == 0 else []
     skip = [f"detect_secrets.filters.heuristic.{name}" for name in _SKIP_FILTERS]
-    proc = _run([sys.executable, "-c", _SCAN_CHILD, *skip], 900)
-    result = judge_detect_secrets(proc, len(names))
-    if result.status is Status.PASS:
-        bad = _unreadable(names)
-        if bad:
-            shown = ", ".join(bad[:5]) + (f" and {len(bad) - 5} more" if len(bad) > 5 else "")
-            why = f"{len(bad)} tracked file(s) are not UTF-8 text, so the scan cannot be trusted"
-            return Result(result.name, Status.NOT_RUN, f"{why}: {shown}", _bounded(bad))
+    binary = json.dumps(sorted(_BINARY_SUFFIXES))
+    proc = _run([sys.executable, "-c", _SCAN_CHILD, binary, *skip], 900)
+    data = _json(proc.stdout)
+    report = data if isinstance(data, dict) else {}
+    result = judge_detect_secrets(proc, int(report.get("scanned") or 0))
+    unread = [str(n) for n in report.get("unread") or []]
+    if result.status is Status.PASS and unread:
+        shown = ", ".join(unread[:5]) + (f" and {len(unread) - 5} more" if len(unread) > 5 else "")
+        why = f"{len(unread)} tracked file(s) could not be read as UTF-8 text"
+        return Result(result.name, Status.NOT_RUN, f"{why}: {shown}", _bounded(unread))
     return _with_output(result, proc, stdout=False)
 
 
