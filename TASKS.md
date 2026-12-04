@@ -22,23 +22,25 @@
 
 ## Current task
 
-### [TASK-012] Evidence manifest with hash chain
-- **Type:** feature
+### [TASK-015] Signed approval via CLI and verifier
+- **Type:** security
 - **Milestone:** M1 (Phase 1 — safety core)
 - **Priority:** high
 - **Effort:** M
-- **Depends on:** TASK-011
-- **Description:** append-only evidence directory per session
-  (`evidence/hs-<session_id>/`) with hash-chained events and a sealed
-  SHA-256 `manifest.json`.
+- **Depends on:** TASK-012
+- **Description:** `bladerunner approve` signs a canonical (RFC 8785)
+  payload with `ssh-keygen -Y sign` (namespace `bladerunner-approval`); the
+  controller verifies it right before executing.
 - **Acceptance criteria:**
-  - [ ] Each event includes the hash of the previous one.
-  - [ ] Altering or deleting an intermediate event breaks verification.
-  - [ ] A failed sensor is recorded as `UNAVAILABLE`, never as "no
-        activity".
-  - [ ] Secret values are never written, only fingerprints.
-  - [ ] Tests for sealing, verification and tampering detection.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+  - [ ] Verification checks signer and role in `allowed_signers`, unused
+        nonce, expiry, current target UID, evidence manifest hash, and
+        session scope/TTL.
+  - [ ] Any failure blocks the action and is logged as evidence.
+  - [ ] Tests for replay, expired approval, recreated pod (UID change) and
+        unknown signer.
+  - [ ] Final CLI command names fixed and documented.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
+  `SECURITY.md`.
 
 ---
 
@@ -59,26 +61,6 @@
 > only when a different person takes it.
 
 ### M1 — Phase 1: safety core
-
-### [TASK-015] Signed approval via CLI and verifier
-- **Type:** security
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** TASK-012
-- **Description:** `bladerunner approve` signs a canonical (RFC 8785)
-  payload with `ssh-keygen -Y sign` (namespace `bladerunner-approval`); the
-  controller verifies it right before executing.
-- **Acceptance criteria:**
-  - [ ] Verification checks signer and role in `allowed_signers`, unused
-        nonce, expiry, current target UID, evidence manifest hash, and
-        session scope/TTL.
-  - [ ] Any failure blocks the action and is logged as evidence.
-  - [ ] Tests for replay, expired approval, recreated pod (UID change) and
-        unknown signer.
-  - [ ] Final CLI command names fixed and documented.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
-  `SECURITY.md`.
 
 ### [TASK-022] Deterministic policy engine and policies as code
 - **Type:** security
@@ -227,6 +209,8 @@
   - [ ] GitOps reconcilers are paused and verification confirms the
         containment held.
   - [ ] The suspend mechanism is the one chosen by the TASK-025 ADR.
+  - [ ] Every action has a maximum time: one that hangs cannot keep a session
+        open.
   - [ ] In `observe`, both remain proposals.
   - [ ] Integration test on kind or k3d with Calico.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
@@ -601,6 +585,28 @@
 ---
 
 ## Completed
+
+### [TASK-012] Evidence manifest with hash chain
+> Completed on 2026-12-04.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-011
+- **Description:** append-only evidence directory per session
+  (`evidence/hs-<session_id>/`) with hash-chained events and a sealed
+  SHA-256 `manifest.json`.
+- **Acceptance criteria:**
+  - [x] Each event includes the hash of the previous one.
+  - [x] Altering or deleting an intermediate event breaks verification.
+  - [x] A failed sensor is recorded as `UNAVAILABLE`, never as "no
+        activity".
+  - [x] Secret values are never written, only fingerprints. Known limit: a
+        secret without a recognizable name or shape in free text is not
+        detected (`docs/architecture.md`).
+  - [x] Tests for sealing, verification and tampering detection.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### [TASK-011] HuntSession: scope, TTL, mode and state machine
 > Completed on 2026-12-03.

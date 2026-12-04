@@ -22,7 +22,7 @@ maps severity to actions automatically.
 Runs on kind or k3d. Needs no GPU and no trained model.
 
 - [x] HuntSession: scope, TTL, mode, state machine (TASK-011)
-- [ ] Evidence manifest with hash chain (TASK-012)
+- [x] Evidence manifest with hash chain (TASK-012)
 - [ ] Signed approval and verifier (TASK-015)
 - [ ] Deterministic policy engine, policies as code (TASK-022)
 - [ ] Spike: does containment hold? (TASK-025)
