@@ -125,7 +125,7 @@ Push only with the user's authorization. Open a PR on GitHub **using the
 template** (it loads automatically). Fill in every field.
 
 **Wait for all required checks to pass** (`test`, `DCO`, `codeql`,
-`dependency-review`, `secrets`, `verify`; see "Review process" in `CONTRIBUTING.md`).
+`dependency-review`, `verify`, `secrets`; see "Review process" in `CONTRIBUTING.md`).
 If one fails, fix it and push again.
 
 **If a Claude review was requested** (label `claude-review`, added by a
