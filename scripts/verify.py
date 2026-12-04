@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 
@@ -48,8 +47,8 @@ _MAX_FINDINGS = 50
 # package is added here when it lands.
 GATED_PACKAGES: tuple[str, ...] = ()
 PACKAGE_MINIMUM = 90
-# Combined (lines + branches) percentage of all code not listed above. Provisional:
-# the measurement taken in CI replaces it. It only goes up.
+# Combined (lines + branches) percentage of all code not listed above, as
+# measured in CI. It only goes up.
 LEGACY_COVERAGE_FLOOR = 65
 
 
