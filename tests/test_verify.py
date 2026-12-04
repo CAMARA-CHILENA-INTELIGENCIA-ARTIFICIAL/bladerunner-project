@@ -330,9 +330,48 @@ def test_pytest_and_coverage_without_a_coverage_report_is_not_run(
 ) -> None:
     monkeypatch.setattr(v, "run_module", lambda module, *args, **kwargs: proc(0, "1 passed"))
     results = v._pytest_and_coverage()
-    assert [r.name for r in results] == ["pytest", "coverage"]
+    assert [r.name for r in results] == ["pytest", "hypothesis", "coverage"]
     assert all(r.status is Status.NOT_RUN for r in results)
-    assert "no coverage report" in results[1].detail
+    assert "no coverage report" in results[2].detail
+
+
+def _cases(*cases: tuple[str, str]) -> str:
+    """JUnit report with (classname, outcome) cases; outcome is pass, fail, error or skip."""
+    body = ""
+    for name, outcome in cases:
+        child = {"pass": "", "fail": "<failure/>", "error": "<error/>", "skip": "<skipped/>"}[
+            outcome
+        ]
+        body += f'<testcase classname="{name}" name="runTest">{child}</testcase>'
+    return f'<testsuites><testsuite name="pytest">{body}</testsuite></testsuites>'
+
+
+PROP = "tests.test_hunt_session_properties.TestObserveMachine"
+
+
+def test_hypothesis_row_passes_with_executed_property_cases() -> None:
+    result = v.judge_properties(_cases((PROP, "pass"), ("tests.test_a.TestA", "fail")))
+    assert result.name == "hypothesis" and result.status is Status.PASS
+
+
+@pytest.mark.parametrize("outcome", ["fail", "error"])
+def test_hypothesis_row_fails_on_a_failed_property_case(outcome: str) -> None:
+    result = v.judge_properties(_cases((PROP, "pass"), (PROP, outcome)))
+    assert result.status is Status.FAIL
+
+
+@pytest.mark.parametrize(
+    "xml",
+    [
+        "not xml",
+        _cases(("tests.test_a.TestA", "pass")),
+        _cases((PROP, "skip")),
+        _cases(("tests.test_a_properties_extra.TestA", "pass")),
+    ],
+    ids=["unreadable", "no-property-module", "all-skipped", "name-only-contains-it"],
+)
+def test_hypothesis_row_without_executed_cases_is_not_run(xml: str) -> None:
+    assert v.judge_properties(xml).status is Status.NOT_RUN
 
 
 # --- detect-secrets must never PASS on files it did not read ---------------------------
