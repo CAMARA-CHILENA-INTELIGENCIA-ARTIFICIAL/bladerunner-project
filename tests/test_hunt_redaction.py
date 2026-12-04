@@ -70,6 +70,7 @@ def redact(value: object, key: bytes = b"k") -> Any:
         (["run", "--password", f"-pass-{SECRET}"], SECRET),
         (["run", "--tokens", f"5 {SECRET}"], SECRET),
         (["curl", f"--user=bob:correct {SECRET}"], SECRET),
+        (["curl", "-u", f"a b=c:{SECRET}"], SECRET),
     ],
 )
 def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> None:
@@ -153,6 +154,13 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("<cfg>\n <password>\n  {}\n </pa", SECRET),
         ("<password>\n{}\n</password >", SECRET),
         ("<password>\n{}", SECRET),
+        ("<password>a</passwordhint>{}</password>", SECRET),
+        ("cur" + "l -u \\\n  bob:{}", SECRET),
+        ('args:\n- "-u"\n- "bob:{}"', SECRET),
+        ("cur" + 'l -u bob:"a {}" x', SECRET),
+        ("cur" + 'l -u "bob":{} x', SECRET),
+        ("['curl','-u','a b:{}']", SECRET),
+        ("cur" + "l\0-u\0a b:{}\0x", SECRET),
     ],
 )
 def test_a_secret_is_found_in_free_text(template: str, secret: str) -> None:
