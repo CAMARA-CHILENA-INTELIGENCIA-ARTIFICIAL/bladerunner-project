@@ -566,6 +566,38 @@ def test_a_secret_stays_hidden_where_a_list_is_cut() -> None:
         assert SECRET not in str(redact(value))
 
 
+@pytest.mark.parametrize(
+    "secret",
+    [
+        ["run", "--password", SECRET],
+        {"a": 1, "name": "DB_PASSWORD", "value": SECRET},
+        {"password": [SECRET]},
+    ],
+    ids=["argument", "environment", "table"],
+)
+def test_a_secret_stays_hidden_where_nested_data_is_cut(
+    secret: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redaction, "_MAX_SIZE", 600)
+    for before in range(250):
+        for after in (0, 5, 200):
+            value: object = [[]] * before + [secret] + [[]] * after
+            for _ in range(32):
+                value = [value]
+            assert SECRET not in str(redact(value))
+
+
+def test_nested_tables_do_not_measure_their_content_again_and_again() -> None:
+    value: object = []
+    for _ in range(7):
+        value = [value] * 10
+    for _ in range(31):
+        value = {"a": value}
+    began = time.perf_counter()
+    assert "evidence lost" in str(redact(value))
+    assert time.perf_counter() - began < 8
+
+
 @pytest.mark.parametrize("spaces", [0, 40_000, 90_000])
 def test_spaces_before_a_name_do_not_uncover_its_block(spaces: int) -> None:
     for shift in range(0, 16_384, 4_096):

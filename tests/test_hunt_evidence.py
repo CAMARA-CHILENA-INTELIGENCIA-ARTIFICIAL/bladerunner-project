@@ -353,8 +353,7 @@ def test_a_call_in_the_middle_of_a_write_is_rejected(tmp_path: Path) -> None:
 # --- Hostile data ---
 
 
-def nested(levels: int) -> object:
-    value: object = 0
+def nested(levels: int, value: object = 0) -> object:
     for _ in range(levels):
         value = [value]
     return value
@@ -548,6 +547,8 @@ PADDING = " " * 262_144
         {"cmd": COMMAND, "x": {1: "a", "1": "b"}},
         {"\ud83d\ude00": COMMAND, "\U0001f600": "benign"},
         {"cmd": COMMAND, "x": [10**308, 10**309, -(10**400), 1 << 13_999], 10**400: "x"},
+        {"x": nested(32, [[] for _ in range(333_400)] + [{"cmd": COMMAND}])},
+        {"x": nested(32, [[0] * 700_000, [COMMAND]])},
         {"cmd": COMMAND, "x": 1 << 16_000, 1 << 16_000: "x"},
         {"cmd": COMMAND, "x": 1 << 8_000_000},
         {"cmd": COMMAND, "x": NOW, NOW.date(): "x"},
@@ -575,6 +576,8 @@ PADDING = " " * 262_144
         "equal keys",
         "keys equal once written",
         "integer over a float",
+        "nested after empty lists",
+        "nested after a long list",
         "long integer",
         "huge integer",
         "dates",
