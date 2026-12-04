@@ -150,6 +150,26 @@ def test_invalid_ttl(ttl: timedelta) -> None:
         open_session(ttl=ttl)
 
 
+def test_a_ttl_past_the_last_date_is_rejected() -> None:
+    last = datetime.max.replace(tzinfo=timezone.utc)
+    with pytest.raises(ValueError, match="ttl"):
+        open_session(clock=ManualClock(last - TTL + MICROSECOND))
+
+
+class Elastic(timedelta):
+    """It says that it is shorter than any limit."""
+
+    def __gt__(self, other: object) -> bool:
+        return False
+
+
+@pytest.mark.parametrize("value", [Elastic(days=1000), 60, None])
+@pytest.mark.parametrize("name", ["ttl", "max_ttl", "max_extension"])
+def test_limits_must_be_plain_timedeltas(name: str, value: Any) -> None:
+    with pytest.raises(ValueError, match=name):
+        open_session(**{name: value})
+
+
 def test_the_ttl_has_a_maximum() -> None:
     longest = timedelta(hours=4)
     info = open_session(ttl=longest).info
@@ -440,10 +460,34 @@ def test_a_long_actor_is_cut_in_the_log(caplog: pytest.LogCaptureFixture) -> Non
         assert "x" * 201 not in record.getMessage()
 
 
+def test_an_extension_past_the_last_date_is_rejected_and_recorded() -> None:
+    hunt = Hunt(verify_extension=lambda *args: True)
+    last = datetime.max.replace(tzinfo=timezone.utc)
+    clock = ManualClock(last - TTL)
+    session = open_session(
+        clock=clock,
+        open_recorder=lambda info: hunt.recorder,
+        verify_extension=lambda *args: True,
+    )
+    with pytest.raises(ExtensionRejected):
+        session.extend_ttl(MICROSECOND, actor="alice", signature=b"sig")
+    assert session.expires_at == last
+    assert len(hunt.recorder.of_type("extension_rejected")) == 1
+
+
 @pytest.mark.parametrize(
-    "extra", [timedelta(0), timedelta(seconds=-1), timedelta.min, timedelta.max]
+    "extra",
+    [
+        timedelta(0),
+        timedelta(seconds=-1),
+        timedelta.min,
+        timedelta.max,
+        Elastic(days=1000),
+        60,
+        None,
+    ],
 )
-def test_invalid_extension(extra: timedelta) -> None:
+def test_invalid_extension(extra: Any) -> None:
     hunt = Hunt(verify_extension=lambda *args: True)
     with pytest.raises(ExtensionRejected):
         hunt.extend(extra)
@@ -533,8 +577,21 @@ def test_record_returns_the_citation() -> None:
     assert hunt.session.record_unavailable("hubble", "timeout") == "events/000002"
     assert hunt.recorder.events == [
         ("falco", "exec", {"cmd": "sh"}),
-        ("hubble", "sensor_status", {"status": "UNAVAILABLE", "reason": "timeout"}),
+        (
+            "sensors",
+            "sensor_status",
+            {"sensor": "hubble", "status": "UNAVAILABLE", "reason": "timeout"},
+        ),
     ]
+
+
+class Disguised(str):
+    """It says that it is equal to nothing."""
+
+    def __eq__(self, other: object) -> bool:
+        return False
+
+    __hash__ = str.__hash__
 
 
 @pytest.mark.parametrize(
@@ -550,15 +607,18 @@ def test_record_returns_the_citation() -> None:
         "net flow",
         "7net",
         "x" * 64,
+        "session.",
+        "session_log",
+        "sessions",
         None,
+        Disguised("session"),
+        Disguised("falco"),
     ],
 )
 def test_sensors_cannot_pass_as_the_session(source: Any) -> None:
     hunt = Hunt()
     with pytest.raises(ValueError, match="source"):
         hunt.session.record(source, "log", {})
-    with pytest.raises(ValueError, match="source"):
-        hunt.session.record_unavailable(source, "down")
     assert hunt.recorder.events == []
 
 
@@ -577,9 +637,15 @@ def test_ordinary_source_names_are_accepted(source: str) -> None:
         "ttl_extended",
         "extension_rejected",
         "record_rejected",
+        "Transition",
+        "transition ",
+        "transition\u200b",
+        "",
+        None,
+        Disguised("transition"),
     ],
 )
-def test_sensors_cannot_use_the_types_of_the_session(type: str) -> None:
+def test_sensors_cannot_use_the_types_of_the_session(type: Any) -> None:
     hunt = Hunt()
     with pytest.raises(ValueError, match="type"):
         hunt.session.record("falco", type, {"from": "proposal", "to": "containing"})

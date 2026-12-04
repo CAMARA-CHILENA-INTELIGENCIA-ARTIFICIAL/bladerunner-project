@@ -86,7 +86,7 @@ def test_an_unavailable_sensor_is_recorded_as_unavailable(tmp_path: Path) -> Non
     event = json.loads((tmp_path / session.info.session_id / f"{citation}.json").read_text())
     assert event["payload"]["status"] == "UNAVAILABLE"
     assert event["payload"]["reason"] == "timeout"
-    assert event["source"] == "process"
+    assert event["payload"]["sensor"] == "process"
 
 
 def test_the_demo_runs_and_leaves_intact_evidence(tmp_path: Path) -> None:

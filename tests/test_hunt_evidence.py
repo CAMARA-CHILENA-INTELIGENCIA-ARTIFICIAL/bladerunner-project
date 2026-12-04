@@ -170,14 +170,15 @@ def test_a_hunt_session_leaves_verifiable_evidence_without_secrets(tmp_path: Pat
         opened_by=f"ana password={SECRET}",
         open_recorder=lambda info: EvidenceStore(tmp_path, info),
     )
-    session.record("process", f"password={SECRET}", {"password": SECRET})
-    session.record("process", f"password={SECRET}", {"x": float("nan"), "y": SECRET})
+    session.record("process", "log", {"password": SECRET})
+    session.record("process", "log", {"x": float("nan"), "y": SECRET})
+    session.record_unavailable(f"password={SECRET}", f"password={SECRET}")
     session.apply(Event.ABORT, actor="ana", detail=f"password={SECRET}")
 
     folder = tmp_path / session.info.session_id
     assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
     files = [path for path in folder.rglob("*") if path.is_file()]
-    assert len(files) == 5
+    assert len(files) == 6
     assert [path for path in files if SECRET.encode() in path.read_bytes()] == []
 
 
@@ -438,7 +439,7 @@ def test_an_event_over_the_size_limit_is_unserializable(
 
 
 def test_the_longest_text_that_redaction_accepts_is_stored(tmp_path: Path) -> None:
-    text = "\U0001f600" * 1_999_000  # twelve bytes each, once escaped
+    text = ["\U0001f600" * 256 * 1024] * 7  # twelve bytes each, once escaped
     store = open_store(tmp_path)
     store.append("sensor", "log", {"x": text})
     store.seal()
@@ -541,10 +542,19 @@ def test_an_odd_detail_does_not_erase_a_rejection(tmp_path: Path, text: Any, sto
 @pytest.mark.parametrize(("text", "stored"), ODD_TEXT)
 def test_unavailable_is_always_recorded(tmp_path: Path, text: Any, stored: str) -> None:
     session = open_hunt(tmp_path)
-    session.record_unavailable("process", text)
-    event = last_event(tmp_path, session)
-    assert (event["source"], event["type"]) == ("process", "sensor_status")
-    assert event["payload"] == {"status": "UNAVAILABLE", "reason": stored}
+    for sensor, name in (("process", "process"), (text, stored)):
+        session.record_unavailable(sensor, text)
+        event = last_event(tmp_path, session)
+        assert (event["source"], event["type"]) == ("sensors", "sensor_status")
+        assert event["payload"] == {"sensor": name, "status": "UNAVAILABLE", "reason": stored}
+
+
+@pytest.mark.parametrize("sensor", ["Falco", "eBPF-exec", "net/flows", "k8s audit", "session", ""])
+def test_unavailable_is_recorded_whatever_the_sensor_is_called(tmp_path: Path, sensor: str) -> None:
+    session = open_hunt(tmp_path)
+    session.record_unavailable(sensor, "timeout")
+    payload = last_event(tmp_path, session)["payload"]
+    assert payload == {"sensor": sensor, "status": "UNAVAILABLE", "reason": "timeout"}
 
 
 @pytest.mark.parametrize("accepted", [True, False])
