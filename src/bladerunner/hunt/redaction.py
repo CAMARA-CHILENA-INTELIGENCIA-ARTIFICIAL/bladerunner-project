@@ -8,7 +8,7 @@ not detected, among others:
 - a secret with no name and no known shape;
 - a name in the middle of a line with only a space before its value, as in ``the password x``;
 - the value of a short option such as ``-p``, except the ``user:password`` of ``-u``, and that one
-  too if it is written together, as in ``-ubob:x``;
+  too if it is written together, as in ``-ubob:x``, or if the user has more than 256 characters;
 - Kubernetes ``name``/``value`` pairs;
 - XML whose name is in an attribute or is escaped, nested in a tag of the same name, or cut;
 - a private key given as a list of lines;
@@ -95,16 +95,15 @@ _TOKEN = re.compile(
 # also takes `git+https://...` and `name @ https://...`.
 _NOT_A_LOGIN = rf"(?!\d+:\d+(?![^\s\"'])|(?:[\w.-]+ @ )?\w+(?:\+\w+)?://|{_FINGERPRINT.pattern})"
 _LOGIN = re.compile(rf"{_NOT_A_LOGIN}[^:]*:")
-# `curl -u user:password`, as a command or as a list written in text. The colon is searched for in
-# 257 characters only, or each option would read the rest of the line. A longer user is hidden.
+# `curl -u user:password`, as a command or as a list written in text. The user has a maximum length:
+# without it, each option would read the rest of the line.
 _LOGIN_IN_TEXT = re.compile(
     rf"(?<![\w-]){_LOGIN_OPTION}"
     r"(?:[\\\"']*[ \t]*,\s*|(?:[ \t=]|\\\r?\n)+|[\"']?\r?\n[ \t]*-[ \t]+)"
     rf"(?P<quote>[\\\"']{{1,3}})?"
-    rf"(?={_NOT_A_LOGIN}(?(quote)(?:[^\n:\"']{{257}}|[^\n:\"']{{0,256}}[\"']?:)"
-    r"|(?:[^\s:=\"']{257}|[^\s:=\"']{0,256}[\"']?:)))"
+    rf"(?={_NOT_A_LOGIN}(?(quote)[^\n:\"']{{0,256}}|[^\s:=\"']{{0,256}})[\"']?:)"
 )
-_UNQUOTED = re.compile(r"[^\s:]*:?(?:\"[^\"\n]*\"|'[^'\n]*')?(?:\\.|[^\s\\])*")
+_UNQUOTED = re.compile(r"[^\s:]*:(?:\"[^\"\n]*\"|'[^'\n]*')?(?:\\.|[^\s\\])*")
 _NETRC = re.compile(r"((?:machine|login)\s+\S+\s+password\s+)(\"[^\"]*\"|'[^']*'|\S+)")
 # A name at the start of a line, with only a space before its value.
 _FIRST_WORD = re.compile(
