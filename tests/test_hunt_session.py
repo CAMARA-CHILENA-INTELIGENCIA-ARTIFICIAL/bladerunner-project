@@ -2,10 +2,12 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 from __future__ import annotations
 
+import _thread
 import contextlib
 import itertools
 import logging
 import re
+import signal
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -623,6 +625,48 @@ def test_interrupted_write_closes_the_session(
     with pytest.raises(interruption):
         hunt.apply(Event.ABORT)
     assert hunt.session.state is State.CLOSED
+
+
+@pytest.mark.parametrize(
+    ("write", "event"), [("append", Event.ACTION_FINISHED), ("seal", Event.ABORT)]
+)
+def test_two_signals_during_a_write_close_the_session(
+    write: str, event: Event, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python 3.10 delivers the second one before the first line of the ``except`` block."""
+    hunt = Hunt(State.CONTAINING)
+    store = getattr(hunt.recorder, write)
+    delivered: list[int] = []
+
+    def handler(signum: int, frame: FrameType | None) -> None:
+        delivered.append(signum)
+        raise KeyboardInterrupt if signum == signal.SIGINT else SystemExit
+
+    def interrupted(*args: object) -> None:
+        store(*args)
+        list(map(_thread.interrupt_main, [signal.SIGINT, signal.SIGTERM]))
+
+    monkeypatch.setattr(hunt.recorder, write, interrupted)
+    previous = {s: signal.signal(s, handler) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with pytest.raises((KeyboardInterrupt, SystemExit)):
+            hunt.apply(event)
+    finally:
+        for signum, old in previous.items():
+            signal.signal(signum, old)
+    assert sorted(delivered) == sorted(previous)
+    assert hunt.session.state is State.CLOSED
+
+
+def test_abort_does_not_depend_on_the_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken() -> datetime:
+        raise OSError("no clock")
+
+    hunt = Hunt(State.OBSERVING)
+    monkeypatch.setattr(hunt.clock, "now", broken)
+    assert hunt.apply(Event.ABORT) is State.CLOSED
+    assert hunt.session.state is State.CLOSED
+    assert hunt.recorder.sealed
 
 
 def test_failure_to_record_an_abort_does_not_hide_the_exit() -> None:
