@@ -87,7 +87,8 @@
 - [ ] PR opened with the full template filled in.
 - [ ] All required checks green: `test`, `DCO`, `codeql (python)`,
       `codeql (actions)`, `dependency-review`, `secrets`.
-- [ ] Automated Claude review read; Critical findings fixed or answered.
+- [ ] If a Claude review was requested (label `claude-review`): Critical
+      findings fixed or answered.
 - [ ] At least one reviewer assigned (or self-review with the checklist checked).
 - [ ] No `TODO` without an associated issue.
 - [ ] No secrets, `.env`, `.ai/`, `CLAUDE.local.md`, or personal data in the diff.

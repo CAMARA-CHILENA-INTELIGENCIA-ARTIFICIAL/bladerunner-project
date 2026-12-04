@@ -35,7 +35,7 @@ See [DEFINITION_OF_DONE.md](../DEFINITION_OF_DONE.md) for the full criteria.
 - [ ] No secrets, `.env`, `.ai/`, `CLAUDE.local.md`, or personal data in the diff.
 - [ ] No new dependencies without justification.
 - [ ] Every commit signed off (`git commit -s`).
-- [ ] All required checks green; Claude review read and Critical findings addressed.
+- [ ] All required checks green; if a Claude review was requested, Critical findings addressed.
 
 ## How to test
 
