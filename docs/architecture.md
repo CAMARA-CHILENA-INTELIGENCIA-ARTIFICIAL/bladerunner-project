@@ -40,6 +40,14 @@ stateDiagram-v2
 ```
 <!-- END GENERATED: hunt-lifecycle -->
 
+Known limits:
+
+- The TTL is evaluated when the session is used, so its owner must poll `state`.
+- An expired session waits for an action or verification in progress. If that hangs, only
+  `abort` closes the session.
+- Evidence is written under the session lock: a disk write that hangs also blocks `abort`.
+- A session interrupted during a write closes, but its evidence stays unsealed.
+
 ## Overview
 
 Four decoupled layers connected by an event bus:

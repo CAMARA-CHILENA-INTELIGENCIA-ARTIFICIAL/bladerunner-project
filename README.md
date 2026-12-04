@@ -111,6 +111,7 @@ make help                 # See all available commands
 ```
 src/bladerunner/
 ├── core/       → base classes, event bus, orchestrator
+├── hunt/       → hunt sessions (ADR-007)
 ├── sensors/    → telemetry sensors (process, …)
 ├── detectors/  → rule-based and anomaly detectors
 ├── actuators/  → response actions (log, kill, …)
