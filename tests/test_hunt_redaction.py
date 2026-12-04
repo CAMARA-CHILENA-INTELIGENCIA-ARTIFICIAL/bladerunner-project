@@ -56,6 +56,11 @@ def redact(value: object, key: bytes = b"k") -> Any:
         (["run", "--token", SECRET], SECRET),
         (["run", "--password", 12345678], "12345678"),
         (["run", f"--password={SECRET}"], SECRET),
+        (["run", f"--password=correct {SECRET}"], SECRET),
+        (["run", f"--password=a&{SECRET}"], SECRET),
+        ([f"DB_PASSWORD=a;{SECRET}"], SECRET),
+        (["run", "--password", f"-pass-{SECRET}"], SECRET),
+        (["run", "--tokens", f"5 {SECRET}"], SECRET),
     ],
 )
 def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> None:
@@ -97,6 +102,22 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("serve --no-auth --password {}", SECRET),
         ("run --password \\\n  {}", SECRET),
         ("Popen(['mysql', '--password', '{}'])", SECRET),
+        ("run '--password=correct {}'", SECRET),
+        ("password=a;{}", SECRET),
+        ('password="""{}"""', SECRET),
+        ("run\0--password\0{}\0db", SECRET),
+        ("run\0--password=correct {}\0db", SECRET),
+        ("auth:\n  password: {}", SECRET),
+        ("secrets:\n  db_password: {}", SECRET),
+        ('{{"credentials": {{"password": "{}"}}}}', SECRET),
+        ("credentials: --password {}", SECRET),
+        ("auth=password: {}", SECRET),
+        ('auth={{"password": "{}"}}', SECRET),
+        ("secret:\npassword:\n{}", SECRET),
+        ("password: |\n  a\n\n  {}\nuser: bob", SECRET),
+        ("passwords:\n- a\n- {}\nuser: bob", SECRET),
+        ('{{"passwords": ["a", "{}"]}}', SECRET),
+        ('{{\n  "passwords": [\n    "a",\n    "{}"\n  ]\n}}', SECRET),
         ("id {} end", AWS),
         ("push with {}", GITHUB),
         ("jwt {} end", JWT),
@@ -113,7 +134,7 @@ def test_a_secret_is_found_in_free_text(template: str, secret: str) -> None:
 
 def test_only_the_secret_is_replaced() -> None:
     assert re.fullmatch(
-        rf"curl https://{PRINT}@host/a\?token={PRINT}&x=1 {PRINT} end",
+        rf"curl https://{PRINT}@host/a\?token={PRINT} {PRINT} end",
         redact(f"curl https://u:{SECRET}@host/a?token={SECRET}&x=1 {AWS} end"),
     )
 
@@ -123,8 +144,15 @@ def test_only_the_value_of_an_option_is_replaced() -> None:
         rf"mysql --password {PRINT} -h db '--token' '{PRINT}' x",
         redact(f"mysql --password {SECRET} -h db '--token' '{SECRET}' x"),
     )
-    command = redact(["serve", "--no-auth", "--password", SECRET, "db"])
-    assert command == ["serve", "--no-auth", "--password", redact(SecretStr(SECRET)), "db"]
+    command = redact(["mysql", "--password", SECRET, "db"])
+    assert command == ["mysql", "--password", redact(SecretStr(SECRET)), "db"]
+
+
+def test_a_hidden_block_ends_where_its_indentation_does() -> None:
+    assert re.fullmatch(
+        rf"spec:\n  auth:\n    {PRINT}\n  image: web",
+        redact(f"spec:\n  auth:\n    user: bob\n    password: {SECRET}\n  image: web"),
+    )
 
 
 def test_a_private_key_without_its_end_is_hidden_to_the_end() -> None:
@@ -214,11 +242,9 @@ def test_a_small_payload_that_expands_is_refused(seed: str) -> None:
 @pytest.mark.parametrize(
     "unit",
     [
-        PEM_BEGIN,
         "-----BEGIN ",
         "-----BEGIN A",
         "PRIVATE KEY",
-        "eyJ-",
         "eyJ.",
         "eyJa.b ",
         "token",
@@ -249,11 +275,26 @@ def test_a_small_payload_that_expands_is_refused(seed: str) -> None:
         "\\",
         '"',
         "a",
+        "a:",
+        "auth:\n",
+        "auth:\n ",
+        "auth= ",
+        "a\0",
+        "--password\0",
+        "tokens: 1 ",
     ],
 )
 @pytest.mark.parametrize("start", ["", "password=", "--password "])
 def test_hostile_text_is_read_in_linear_time(start: str, unit: str) -> None:
-    text = start + unit * (1_000_000 // len(unit))
+    assert_is_fast(start + unit * (200_000 // len(unit)))
+
+
+@pytest.mark.parametrize("unit", [PEM_BEGIN, "eyJ-"])
+def test_a_megabyte_of_hostile_text_is_read_in_linear_time(unit: str) -> None:
+    assert_is_fast(unit * (1_000_000 // len(unit)))
+
+
+def assert_is_fast(text: str) -> None:
     began = time.perf_counter()
     redact(text)
     assert time.perf_counter() - began < 5

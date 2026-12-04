@@ -2,11 +2,11 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """Replaces secrets with fingerprints before evidence is written.
 
-A secret is recognized by its type, by the name it is stored under or by its shape. One that
-has none of these, in the middle of free text or after a short option such as ``-p``, is not
-detected. In doubt, text is hidden.
+A secret is recognized by its type, by its shape or by the name before it. In text, these are
+not detected: a secret with no name or known shape, the value of a short option such as ``-p``,
+and Kubernetes ``name``/``value`` pairs. In doubt, text is hidden.
 
-The input is hostile: every pattern must run in linear time.
+The input is hostile: reading it must take linear time.
 """
 
 from __future__ import annotations
@@ -21,35 +21,22 @@ from pydantic import SecretBytes, SecretStr
 
 # Limit for one payload, in characters; every value counts as ten more. Nested references to the
 # same object can expand a small payload without end.
-_MAX_SIZE = 4_000_000
+_MAX_SIZE = 2_000_000
 
 # What to hide under a name. A number under a token name is usually a count.
 _NOTHING, _TEXT, _TEXT_AND_NUMBERS = range(3)
 
 _FINGERPRINT = re.compile(r"secret:hmac-sha256:[0-9a-f]{16}")
 
-_NAMES = (
-    r"passw|passphrase|pwd|pass(?![a-z])|secret(?!:hmac-sha256:[0-9a-f]{16}\b)|credential|cookie"
-    r"|auth(?![a-z])|authorization|(?:api|access|private)[\W_]?key"
-)
-_SENSITIVE = re.compile(_NAMES, re.IGNORECASE)
-
-# What separates a name from its value in text: `=`, `: `, `" : "`, ` => `.
-_IS = r"""[\\"']{0,4}\s*[=:]+>?"""
-_COUNT = rf"s{_IS}\s*\d+(?:[\s,;}}\])]|\Z)"
-_QUOTED = r"""(?<=")(?:[^"\\]+|\\.)+|(?<=')(?:[^'\\]+|\\.)+"""
-
-# The start of a command-line option with a sensitive name, and what separates it from the next
-# argument: ` `, `", "`.
-_NEXT = r"""[\\"']{0,4}[\s,\\]+["']?"""
-_OPTION = (
-    r"(?<![\w-])--?(?=\w)[\w.-]{0,40}?"
-    rf"(?:{_NAMES}|token(?!s{_NEXT}\d+(?:[\s,;\"')\]]|\Z)))"
+_SENSITIVE = re.compile(
+    rf"passw|passphrase|pwd|pass(?![a-z])|(?!{_FINGERPRINT.pattern}\b)secret|credential|cookie"
+    r"|auth(?![a-z])|authorization|bearer|(?:api|access|private)[\W_]?key",
+    re.IGNORECASE,
 )
 
-# Each pattern has two groups: what is kept and the secret. Private keys go first: they contain
-# spaces, so another pattern could hide only their first word.
-_PATTERNS = (
+# Secrets with a known shape. Each pattern has two groups: what is kept and the secret.
+_SHAPES = (
+    # Private keys go first: another pattern could hide only a part of them.
     re.compile(
         r"()(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
         r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z))",
@@ -61,25 +48,30 @@ _PATTERNS = (
         r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*){2,})"
     ),
     re.compile(r"(://)([^\s/]+)(?=@)"),
-    # These headers can hold several values, so the rest of the line is hidden.
-    re.compile(
-        rf"""((?:authorization|cookie){_IS}(?!\s*["']?bearer\s)\s*["']?)({_QUOTED}|[^\r\n]+)""",
-        re.IGNORECASE | re.DOTALL,
-    ),
-    re.compile(
-        rf"((?:{_NAMES}|token(?!{_COUNT}))[\w.-]{{0,40}}{_IS}\s*"
-        rf"""(?:(?:bearer|basic)\s+)?\\{{0,4}}["']?)({_QUOTED}|[^\s&;]*[^\s&;"'])""",
-        re.IGNORECASE | re.DOTALL,
-    ),
-    # After the names, or `Bearer token: x` would lose the name and keep the secret.
-    re.compile(r"""(bearer[\s:="']+)([^\s"']+)""", re.IGNORECASE),
-    # `--password x`. An option followed by another sensitive option has no value of its own.
-    re.compile(
-        rf"({_OPTION}[\w.-]{{0,40}}(?!{_NEXT}{_OPTION}){_NEXT}(?:(?:bearer|basic)\s+)?)"
-        rf"""({_QUOTED}|\S*[^\s"'])""",
-        re.IGNORECASE | re.DOTALL,
-    ),
 )
+
+# A word whose value is the next word: `--password x`, `Bearer x`.
+_OPTION = re.compile(r"--?\w[\w.-]*|bearer", re.IGNORECASE)
+
+# A name and what separates it from its value: `=`, `: `, `" : "`, ` => `, or a space or `", "`
+# after an option.
+_NAMED = re.compile(
+    rf"(?<![\w.-])(?!{_FINGERPRINT.pattern}\b)(?:"
+    r"(?P<name>(?:(?:api|access|private)\s)?[\w.-]+)(?P<closed>[]\[\\\"']{0,4})\s*(?P<is>[=:]+>?)"
+    rf"|(?P<option>{_OPTION.pattern})(?P<option_closed>[\\\"']{{0,4}})[\s,\\]+)",
+    re.IGNORECASE,
+)
+_BEFORE_VALUE = re.compile(r"\s*(?:(?:bearer|basic)\s+)?", re.IGNORECASE)
+_WORD = re.compile(r"(?:\S*[^\s\"'])?")
+# The first quote is already read. Two more make a triple quote.
+_UNTIL_QUOTE = {
+    '"': re.compile(r'(?:"")?(?:[^"\\]+|\\.)*', re.DOTALL),
+    "'": re.compile(r"(?:'')?(?:[^'\\]+|\\.)*", re.DOTALL),
+}
+_OPENING = "{[(\\"
+_LINE = re.compile(r"[^\n]*")
+_INDENTATION = re.compile(r"[ \t-]*")
+_NUMBER = re.compile(r"\d+\.?(?=[\s,;&\"')}\]]|\Z)")
 
 
 class Redactor:
@@ -96,7 +88,9 @@ class Redactor:
         """
         return self._redact(value, _NOTHING, [_MAX_SIZE])
 
-    def _redact(self, value: object, hide: int, left: list[int]) -> object:
+    def _redact(
+        self, value: object, hide: int, left: list[int], is_argument: bool = False
+    ) -> object:
         left[0] -= 10 + (len(value) if isinstance(value, str) else 0)
         if left[0] < 0:
             raise ValueError("the payload is too large")
@@ -105,14 +99,14 @@ class Redactor:
         if isinstance(value, SecretBytes):
             return self._fingerprint(value.get_secret_value().decode(errors="surrogateescape"))
         if isinstance(value, str):
-            return self._fingerprint(value) if hide else self._redact_text(value)
+            return self._fingerprint(value) if hide else self._redact_text(value, is_argument)
         if value is None or isinstance(value, bool):
             return value
         if isinstance(value, (int, float)):
             return self._fingerprint(str(value)) if hide == _TEXT_AND_NUMBERS else value
         if isinstance(value, (list, tuple)):
             return [
-                self._redact(item, max(hide, _hidden_after(previous, item)), left)
+                self._redact(item, max(hide, _hidden_after(previous, item)), left, True)
                 for previous, item in zip((None, *value), value)
             ]
         if isinstance(value, Mapping):
@@ -137,10 +131,32 @@ class Redactor:
             result[new_key] = redacted
         return result
 
-    def _redact_text(self, text: str) -> str:
-        for pattern in _PATTERNS:
+    def _redact_text(self, text: str, is_argument: bool) -> str:
+        for pattern in _SHAPES:
             text = pattern.sub(lambda match: match[1] + self._fingerprint(match[2]), text)
-        return text
+        if "\0" not in text:
+            return self._redact_named(text, is_argument)
+        # Linux separates the arguments and the environment of a process with NUL.
+        arguments = text.split("\0")
+        return "\0".join(
+            self._fingerprint(item)
+            if _hidden_after(previous, item)
+            else self._redact_named(item, True)
+            for previous, item in zip((None, *arguments), arguments)
+        )
+
+    def _redact_named(self, text: str, is_argument: bool) -> str:
+        result = []
+        done = 0
+        while match := _NAMED.search(text, done):
+            start = end = match.end()
+            if _hidden_under(match["name"] or match["option"]):
+                start, end = _find_value(text, match, is_argument)
+            result.append(text[done:start])
+            if end > start:
+                result.append(self._fingerprint(text[start:end]))
+            done = end
+        return "".join(result) + text[done:]
 
     def _fingerprint(self, secret: str) -> str:
         if _FINGERPRINT.fullmatch(secret):
@@ -158,17 +174,65 @@ def _hidden_under(name: object) -> int:
 
 
 def _hidden_after(previous: object, item: object) -> int:
-    """What to hide in an argument because the previous one is an option with a sensitive name."""
-    if not _is_sensitive_option(previous) or _is_sensitive_option(item):
+    """What to hide in an argument because of the previous one."""
+    if not isinstance(previous, str) or not _OPTION.fullmatch(previous):
         return _NOTHING
-    hidden = _hidden_under(previous)
-    is_count = isinstance(item, str) and item.isdigit() and str(previous).lower().endswith("tokens")
-    return _NOTHING if hidden == _TEXT and is_count else hidden
+    if isinstance(item, str) and item.isdigit() and _is_count(previous, item, 0):
+        return _NOTHING
+    return _hidden_under(previous)
 
 
-def _is_sensitive_option(value: object) -> bool:
+def _is_count(name: str, text: str, start: int) -> bool:
+    """Whether the value of ``name``, at ``start``, is a count, as in `max_tokens: 5000`."""
     return (
-        isinstance(value, str)
-        and re.fullmatch(r"--?\w[\w.-]*", value) is not None
-        and _hidden_under(value) != _NOTHING
+        name.lower().endswith("tokens")
+        and _hidden_under(name) == _TEXT
+        and _NUMBER.match(text, start) is not None
     )
+
+
+def _find_value(text: str, match: re.Match[str], is_argument: bool) -> tuple[int, int]:
+    """Where the value of a sensitive name starts and ends. The value of a count is empty."""
+    name = match["name"] or match["option"]
+    start = _skip(_BEFORE_VALUE, text, match.end())
+    is_word = match["option"] is not None or (match["is"] == "=" and start == match.end())
+    quote = text[start : start + 1]
+    if quote in _UNTIL_QUOTE:
+        start += 1
+    elif not (match["closed"] or match["option_closed"]):
+        # In `'password=x y'` the quote opens before the name.
+        quote = text[max(match.start() - 1, 0) : match.start()]
+    if _is_count(name, text, start):
+        return start, start
+    if is_argument and match.start() == 0 and match["is"] == "=":
+        return start, len(text)
+    if quote in _UNTIL_QUOTE:
+        return start, _skip(_UNTIL_QUOTE[quote], text, start)
+    end = _skip(_WORD, text, start)
+    # A bracket, or another sensitive name, means that the value goes on after the word.
+    if is_word and text[start : start + 1] not in _OPENING and not _hidden_under(text[start:end]):
+        return start, end
+    return start, _end_of_block(text, match.start(), start)
+
+
+def _end_of_block(text: str, name: int, start: int) -> int:
+    """The end of the line, and of the lines below that are more indented than the name.
+
+    A line that ends in a colon continues in the next one.
+    """
+    line = text.rfind("\n", 0, name) + 1
+    indentation = _skip(_INDENTATION, text, line) - line
+    end = _skip(_LINE, text, start)
+    while end < len(text):
+        line = end + 1
+        next_end = _skip(_LINE, text, line)
+        is_inside = _skip(_INDENTATION, text, line) - line > indentation or text[end - 1] == ":"
+        if not is_inside and text[line:next_end].strip():
+            break
+        end = next_end
+    return end
+
+
+def _skip(pattern: re.Pattern[str], text: str, start: int) -> int:
+    match = pattern.match(text, start)
+    return match.end() if match else start
