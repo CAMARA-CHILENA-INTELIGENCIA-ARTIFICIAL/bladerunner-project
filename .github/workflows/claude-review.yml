@@ -1,14 +1,17 @@
 name: Claude review
 
-# Advisory AI code review on every pull request. It comments; it does not
-# approve or block. Merges are decided by the required checks and a maintainer.
+# Advisory AI code review, on demand only: it runs when a maintainer adds the
+# label `claude-review` to a pull request (remove and add it again to re-run).
+# It comments; it does not approve or block. Merges are decided by the required
+# checks and a maintainer. Running it on demand keeps usage proportional: early
+# or trivial changes do not need it.
 # Needs the repository secret CLAUDE_CODE_OAUTH_TOKEN (run `claude setup-token`)
 # or ANTHROPIC_API_KEY. Without either, the job skips with a notice.
 # Pull requests from forks are skipped by the action unless explicitly allowed.
 
 on:
   pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]
+    types: [labeled]
 
 permissions:
   contents: read
@@ -19,7 +22,7 @@ concurrency:
 
 jobs:
   review:
-    if: github.event.pull_request.draft == false
+    if: github.event.label.name == 'claude-review' && github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -84,4 +87,5 @@ jobs:
             counts per severity. If there are no findings, say so in the summary.
             Only post GitHub comments; do not approve, request changes or push.
           claude_args: |
+            --max-turns 15
             --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
