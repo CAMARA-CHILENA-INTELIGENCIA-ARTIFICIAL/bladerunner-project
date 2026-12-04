@@ -527,6 +527,23 @@ def test_what_is_lost_of_a_list_or_a_table_is_counted() -> None:
     assert stored[notes[1]] == f"{300_002 - len(stored)} items omitted"
 
 
+@pytest.mark.parametrize("repeated", ["--" + "a" * 60_000, "a" * 60_000, [0] * 1_500])
+@pytest.mark.parametrize("before", ["", "-u", "x"])
+def test_a_repeated_reference_is_not_read_again_and_again(repeated: object, before: str) -> None:
+    """YAML aliases: a document of a few kilobytes can repeat a long text thousands of times."""
+    value = [repeated, before] * 6_000
+    began = time.perf_counter()
+    redact(value)
+    assert time.perf_counter() - began < 5
+
+
+@pytest.mark.parametrize("spaces", [0, 40_000, 90_000])
+def test_spaces_before_a_name_do_not_uncover_its_block(spaces: int) -> None:
+    for shift in range(0, 16_384, 4_096):
+        text = "x" * 60_000 + " " * (spaces + shift) + f"password: |\n  {SECRET}\n"
+        assert SECRET not in redact(text)
+
+
 def test_a_secret_stays_hidden_when_its_name_is_lost() -> None:
     filler = ["x"] * 300_000
     for value in (

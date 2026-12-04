@@ -544,6 +544,17 @@ PADDING = " " * 262_144
         {"x" * 2_100_000: COMMAND},
         {"x" * 2_100_000 + "a": 1, "x" * 2_100_000 + "b": 2, "cmd": COMMAND},
         {"cmd": COMMAND, "x": float("nan")},
+        {"cmd": ["sh", "-c", COMMAND + " " * 1100] + ["a"] * 182_000},
+        {"cmd": ["sh", "-c", COMMAND + " " * 1100] + ["a"] * 900_000},
+        {"cmd": ["a"] * 900_000 + [COMMAND + " " * 1100]},
+        {"cmd": COMMAND, "x": {1: "a", "1": "b"}},
+        {"\ud83d\ude00": COMMAND, "\U0001f600": "benign"},
+        {"cmd": COMMAND, "x": 1 << 16_000, 1 << 16_000: "x"},
+        {"cmd": COMMAND, "x": 1 << 8_000_000},
+        {"cmd": COMMAND, "x": NOW, NOW.date(): "x"},
+        {"cmd": COMMAND.encode()},
+        {"cmd": {COMMAND}},
+        {(COMMAND, 1): "x"},
     ],
     ids=[
         "after",
@@ -559,6 +570,17 @@ PADDING = " " * 262_144
         "under a long key",
         "long keys",
         "not a number",
+        "long among arguments",
+        "long at the start",
+        "long at the end",
+        "equal keys",
+        "keys equal once written",
+        "long integer",
+        "huge integer",
+        "dates",
+        "bytes",
+        "set",
+        "compound key",
     ],
 )
 def test_padding_does_not_hide_a_command(tmp_path: Path, payload: dict[str, object]) -> None:
@@ -567,6 +589,7 @@ def test_padding_does_not_hide_a_command(tmp_path: Path, payload: dict[str, obje
     store.seal()
     event = read(event_path(tmp_path / ID, 1))
     assert event["type"] == "exec"
+    # Parsed, as a reader does: of two equal keys, only the last one is seen.
     assert COMMAND in json.dumps(event["payload"])
     assert verify_evidence(tmp_path / ID) == []
 

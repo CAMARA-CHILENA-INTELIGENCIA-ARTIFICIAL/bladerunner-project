@@ -1053,6 +1053,33 @@ def test_closing_keeps_the_observations_in_progress(
     assert hunt.recorder.sealed
 
 
+def test_reading_the_state_does_not_take_the_lock() -> None:
+    """An operation can start at any time, and its write can hang."""
+    hunt = Hunt(State.OBSERVING)
+    with ThreadPoolExecutor(max_workers=1) as pool, hunt.session._lock:
+        reading = pool.submit(lambda: hunt.session.state)
+        done = threading.Event()
+        reading.add_done_callback(lambda _: done.set())
+        waited = not done.wait(timeout=2)
+    assert not waited
+    assert reading.result() is State.OBSERVING
+
+
+def test_an_accepted_observation_is_stored_or_leaves_a_trace() -> None:
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    for at in itertools.count(1):
+        hunt = Hunt(State.OBSERVING)
+        accepted: list[bool] = []
+        hunt.recorder.on_redact = partial(accepted.append, True)
+        before = len(hunt.recorder.events)
+        if not run_interrupted(partial(hunt.session.record, "falco", "exec", {}), at, interrupt):
+            break
+        assert not accepted or len(hunt.recorder.events) > before, at
+    assert at > 20
+
+
 @pytest.mark.parametrize("error", [None, KeyboardInterrupt])
 def test_an_observation_is_refused_if_the_evidence_fails_meanwhile(
     error: type[BaseException] | None,
