@@ -9,7 +9,8 @@ not detected:
 - a name in the middle of a line with only a space before its value, as in ``the password x``;
 - the value of a short option such as ``-p``, except the ``user:password`` of ``-u``, and that one
   too if it is written together, as in ``-ubob:x``;
-- Kubernetes ``name``/``value`` pairs, and XML whose name is in an attribute or is escaped;
+- Kubernetes ``name``/``value`` pairs;
+- XML whose name is in an attribute or is escaped, or a tag inside another with its name;
 - a private key given as a list of lines.
 
 In doubt, text is hidden.
@@ -24,7 +25,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from pydantic import SecretBytes, SecretStr
 
@@ -46,10 +47,6 @@ _SENSITIVE = re.compile(
 )
 
 _LOGIN_OPTION = r"(?:-[A-Za-z]{0,8}u|--(?:proxy-)?user)"
-# What else `-u` can be followed by: the numbers of a user and its group, or a URL.
-_NOT_A_LOGIN = rf"(?!\d+:\d+(?![^\s\"'])|\w+://|{_FINGERPRINT.pattern})"
-_LOGIN = re.compile(rf"{_NOT_A_LOGIN}[^:]*:")
-
 # Secrets with a known shape. Each pattern has two groups: what is kept and the secret.
 _SHAPES = (
     # Private keys go first: another pattern could hide only a part of them.
@@ -63,28 +60,7 @@ _SHAPES = (
         r"()((?:AKIA|ASIA)[A-Z0-9]{16}|gh[a-z]_[A-Za-z0-9]{36,}|github_pat_\w{22,}"
         r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*){2,})"
     ),
-    # Tokens with a prefix. `sk-` also ends words such as `task-`.
-    re.compile(
-        r"()((?:sk-(?:ant|proj|svcacct|admin)-|gl(?:pat|dt|rt)-|glsa_|xox[a-z]-|xapp-|AIza|pypi-AgE"
-        r"|PMAK-|hvs\.|SG\.)[\w.-]{10,}"
-        r"|(?:(?<![A-Za-z]{2})sk-|[rs]k_(?:live|test|prod)_|hf_|npm_|dop_v1_|shpat_|dapi|lin_api_"
-        r"|pul-|rubygems_|sntryu_|dp\.pt\.)[A-Za-z0-9]{16,})"
-    ),
     re.compile(r"(://)([^\s/]+)(?=@)"),
-    # .netrc files.
-    re.compile(r"((?:machine|login)\s+\S+\s+password\s+)(\"[^\"]*\"|\S+)"),
-    # `curl -u user:password`, as a command or as a list written in text.
-    *(
-        re.compile(
-            rf"((?<![\w-]){_LOGIN_OPTION}(?:[\"'],\s*|[\s=]+){quote})"
-            rf"({_NOT_A_LOGIN}{user}*:{password})"
-        )
-        for quote, user, password in (
-            ('"', '[^":]', '[^"]*'),
-            ("'", "[^':]", "[^']*"),
-            ("", "[^\\s:=\"']", "(?:\\S*[^\\s\"'])?"),
-        )
-    ),
 )
 
 # A word whose value is the next word: `--password x`, `Bearer x`.
@@ -99,12 +75,30 @@ _NAMED = re.compile(
     rf"|(?P<option>{_OPTION.pattern})(?P<option_closed>[\\\"']{{0,4}})[\s,\\]+)",
     re.IGNORECASE,
 )
+# The patterns from here to the closing tag run after the others, so they can only hide more.
+# Tokens with a prefix. `sk-` also ends words such as `task-`.
+_TOKEN = re.compile(
+    r"(?:sk-(?:ant|proj|svcacct|admin|None)-|gl(?:pat|dt|rt)-|glsa_|xox[a-z]-|xapp-|AIza|pypi-AgE"
+    r"|PMAK-|hvs\.|SG\.)[\w.-]{10,}"
+    r"|(?:(?<![A-Za-z]{2})sk-|[rs]k_(?:live|test|prod)_|hf_|npm_|dop_v1_|shpat_|dapi|lin_api_"
+    r"|pul-|rubygems_|sntryu_|dp\.pt\.)[A-Za-z0-9]{16,}"
+)
+# What else `-u` can be followed by: the numbers of a user and its group, or a URL.
+_IS_LOGIN = rf"(?!\d+:\d+(?![^\s\"'])|\w+://|{_FINGERPRINT.pattern})[^\s:=\"']*:"
+_LOGIN = re.compile(_IS_LOGIN)
+# `curl -u user:password`, as a command or as a list written in text.
+_LOGIN_IN_TEXT = re.compile(
+    rf"(?<![\w-]){_LOGIN_OPTION}(?:[\\\"']*[ \t]*,\s*|[ \t=]+|\n[ \t]*-[ \t]+)"
+    rf"(?P<quote>[\\\"']{{1,3}})?(?={_IS_LOGIN})"
+)
+_UNQUOTED = re.compile(r"(?:\\.|[^\s\\])*")
+_NETRC = re.compile(r"((?:machine|login)\s+\S+\s+password\s+)(\"[^\"]*\"|'[^']*'|\S+)")
 # A name at the start of a line, with only a space before its value.
 _FIRST_WORD = re.compile(
     r"^([ \t]*([\w.-]+)[ \t]+)(?![=:])(\"[^\"\n]*\"|'[^'\n]*'|\S+)", re.MULTILINE
 )
 _OPENING_TAG = re.compile(r"<([\w.:-]+)(?:\s[^<>]*)?(?<!/)>")
-_CLOSING_TAG = re.compile(r"</([\w.:-]+)>")
+_CLOSING_TAG = re.compile(r"</([\w.:-]+)\s*>")
 _BEFORE_VALUE = re.compile(r"\s*(?:(?:bearer|basic)\s+)?", re.IGNORECASE)
 _WORD = re.compile(r"(?:\S*[^\s\"'])?")
 # A quote can be tripled or, inside other quotes, doubled. An empty value also has two quotes.
@@ -185,7 +179,6 @@ class Redactor:
     def _redact_text(self, text: str, is_argument: bool) -> str:
         for pattern in _SHAPES:
             text = pattern.sub(lambda match: match[1] + self._fingerprint(match[2]), text)
-        text = self._redact_tags(text)
         if "\0" not in text:
             return self._redact_named(text, is_argument)
         # Linux separates the arguments and the environment of a process with NUL.
@@ -196,24 +189,6 @@ class Redactor:
             else self._redact_named(item, True)
             for previous, item in zip((None, *arguments), arguments)
         )
-
-    def _redact_tags(self, text: str) -> str:
-        """Hide what is inside the XML tags with a sensitive name."""
-        last_closing = {match[1]: match.start() for match in _CLOSING_TAG.finditer(text)}
-        result = []
-        done = 0
-        while match := _OPENING_TAG.search(text, done):
-            start = end = match.end()
-            if _hidden_under(match[1]):
-                if last_closing.get(match[1], -1) >= start:
-                    end = text.index(f"</{match[1]}>", start)
-                else:  # cut, or not XML
-                    end = _skip(_LINE, text, start)
-            result.append(text[done:start])
-            if end > start:
-                result.append(self._fingerprint(text[start:end]))
-            done = end
-        return "".join(result) + text[done:]
 
     def _redact_first_word(self, match: re.Match[str]) -> str:
         name, value = match[2], match[3]
@@ -232,7 +207,26 @@ class Redactor:
             if end > start:
                 result.append(self._fingerprint(text[start:end]))
             done = end
-        return _FIRST_WORD.sub(self._redact_first_word, "".join(result) + text[done:])
+        text = "".join(result) + text[done:]
+        text = _TOKEN.sub(lambda match: self._fingerprint(match[0]), text)
+        text = self._hide(text, _LOGIN_IN_TEXT, lambda match: _end_of_login(match, is_argument))
+        text = _NETRC.sub(lambda match: match[1] + self._fingerprint(match[2]), text)
+        last_closing = {match[1]: match.start() for match in _CLOSING_TAG.finditer(text)}
+        text = self._hide(text, _OPENING_TAG, lambda match: _end_of_tag(match, last_closing))
+        return _FIRST_WORD.sub(self._redact_first_word, text)
+
+    def _hide(
+        self, text: str, pattern: re.Pattern[str], find_end: Callable[[re.Match[str]], int]
+    ) -> str:
+        """Hide what follows each match, up to where ``find_end`` says."""
+        result = []
+        done = 0
+        while match := pattern.search(text, done):
+            result.append(text[done : match.end()])
+            done = find_end(match)
+            if done > match.end():
+                result.append(self._fingerprint(text[match.end() : done]))
+        return "".join(result) + text[done:]
 
     def _fingerprint(self, secret: str) -> str:
         if _FINGERPRINT.fullmatch(secret):
@@ -302,6 +296,29 @@ def _find_value(text: str, match: re.Match[str], is_argument: bool) -> tuple[int
     if is_word and text[start : start + 1] not in _OPENING and not _hidden_under(text[start:end]):
         return start, end
     return start, _end_of_block(text, match.start(), start)
+
+
+def _end_of_login(match: re.Match[str], is_argument: bool) -> int:
+    text, start = match.string, match.end()
+    if is_argument and match.start() == 0:
+        return len(text)
+    # In `'--user=bob:x y'` the quote opens before the option.
+    quote = match["quote"] or text[max(match.start() - 1, 0) : match.start()]
+    if quote and not quote.strip("\\\"'"):
+        end = text.find(quote, start)
+        return end if end >= 0 else _skip(_LINE, text, start)
+    return _skip(_UNQUOTED, text, start)
+
+
+def _end_of_tag(match: re.Match[str], last_closing: Mapping[str, int]) -> int:
+    text, start, name = match.string, match.end(), match[1]
+    if not _hidden_under(name):
+        return start
+    if last_closing.get(name, -1) >= start:
+        return text.index(f"</{name}", start)
+    # It was cut, or it is not XML.
+    end = _end_of_block(text, match.start(), start)
+    return end if text[start:end].strip() else _skip(_LINE, text, min(end + 1, len(text)))
 
 
 def _end_of_block(text: str, name: int, start: int) -> int:

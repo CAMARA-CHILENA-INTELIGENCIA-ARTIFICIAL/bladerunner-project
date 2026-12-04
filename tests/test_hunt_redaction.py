@@ -144,6 +144,7 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("sec" + 'ret="machine h login b password x"\npassword="{}"', SECRET),
         ("cat f | sort -u\npassword: {}", SECRET),
         ("run -u password: {}", SECRET),
+        ("sk-admin-db-password: {}", SECRET),
         ('{{"cmd":"curl -u \\"bob:{}\\" http://h"}}', SECRET),
         ("args:\n- -u\n- bob:{}", SECRET),
         ('["-u" , "bob:{}"]', SECRET),

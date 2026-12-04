@@ -225,7 +225,7 @@ def test_a_secret_with_a_known_shape_is_never_stored(
         "cur" + "l -u {}: https://h/",
         "cur" + "l -sSu bob:{} https://h/",
         "cur" + "l --user 'bob:correct {}' https://h/",
-        'cur' + 'l --proxy-user="bob:correct {}" https://h/',
+        "cur" + 'l --proxy-user="bob:correct {}" https://h/',
         "curl\0-u\0bob:correct {}\0https://h/",
         "run(['curl', '-u', 'bob:{}'])",
         '["curl","-u","bob:{}"]',
