@@ -147,6 +147,10 @@ class HuntMachine(RuleBasedStateMachine):
             assert (origin, event) in TRANSITIONS
             assert TRANSITIONS[(origin, event)].target is State(str(payload["to"]))
             assert event is not Event.AUTHORIZE or self.mode is Mode.ENFORCE
+        # The state is where the last recorded transition led, never anywhere else.
+        moves = self.recorder.of_type("transition")
+        expected = State(str(moves[-1]["to"])) if moves else State.TRIGGERED
+        assert self.session.state is expected
 
     @invariant()
     def observe_never_contains(self) -> None:
@@ -170,6 +174,9 @@ class HuntMachine(RuleBasedStateMachine):
         elif expired_now:
             self.seen_expired = True
             self.frozen_expiry = self.session.expires_at
+        # A session that is open on both clocks was not closed by the clock.
+        if any(p["event"] == Event.TTL_EXPIRED.value for p in self.recorder.of_type("transition")):
+            assert self.seen_expired
 
 
 class ObserveMachine(HuntMachine):
