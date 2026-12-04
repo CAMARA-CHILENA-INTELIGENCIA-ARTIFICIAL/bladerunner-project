@@ -39,7 +39,6 @@ _BINARY_SUFFIXES = frozenset(
 )
 # detect-secrets skips files by extension or name unless these built-in filters are off.
 _SKIP_FILTERS = ("is_non_text_file", "is_lock_file", "is_swagger_file")
-_QUOTED = re.compile(r'["\\\x00-\x1f\x7f]')
 _TAIL_LINES = 40
 _MAX_FINDINGS = 50
 
@@ -479,9 +478,14 @@ def _unreadable(names: Sequence[str]) -> list[str]:
 
 # Runs in a child process: it takes the names from ``git ls-files -z``, which never quotes
 # them, and scans each file in-process, so no worker can miss the filters that are off.
+# It calls ``scan_file`` of the core module, because the collection's method rewrites a
+# backslash in a name into a slash and then skips the file it cannot find. The default
+# filter ``is_ignored_due_to_verification_policies`` is left out on purpose: the scan is
+# stricter, and no candidate secret is sent to an outside service to be verified.
 _SCAN_CHILD = r"""
 import json, os, subprocess, sys
 from detect_secrets import SecretsCollection
+from detect_secrets.core.scan import scan_file
 from detect_secrets.settings import default_settings
 
 listing = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
@@ -491,7 +495,8 @@ with default_settings() as settings:
     secrets = SecretsCollection()
     for name in names:
         if os.path.isfile(name):
-            secrets.scan_file(name)
+            for secret in scan_file(name):
+                secrets[name].add(secret)
     report = {"plugins_used": settings.json()["plugins_used"], "results": secrets.json()}
 print(json.dumps(report))
 """

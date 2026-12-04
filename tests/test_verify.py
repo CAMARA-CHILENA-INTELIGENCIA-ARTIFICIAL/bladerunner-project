@@ -566,6 +566,15 @@ def test_detect_secrets_scans_a_name_that_git_would_quote(
     assert FAKE_KEY not in result.detail + result.extra
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot hold a backslash")
+def test_detect_secrets_reads_a_name_holding_a_backslash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path, monkeypatch, {"back" + chr(92) + "slash.py": _LINE.encode()})
+    result = _check()
+    assert result.status is Status.FAIL, result
+
+
 def test_bandit_skipped_files_are_named_with_their_reason() -> None:
     errors = [{"filename": "src/x.py", "reason": "syntax error while parsing AST"}]
     result = v.judge_bandit(proc(0, _bandit(errors, 100, [])))
