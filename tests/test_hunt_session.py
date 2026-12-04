@@ -195,6 +195,13 @@ def test_blank_names_are_rejected(blank: str) -> None:
     assert hunt.recorder.of_type("transition")[-1]["actor"] == "unknown"
 
 
+@pytest.mark.parametrize("actor", [None, 7, b"marcelo"])
+def test_abort_is_never_refused_for_its_actor(actor: Any) -> None:
+    hunt = Hunt()
+    assert hunt.session.apply(Event.ABORT, actor=actor) is State.CLOSED
+    assert hunt.recorder.of_type("transition")[-1]["actor"] == "unknown"
+
+
 # --- Lifecycle -------------------------------------------------------------------------
 
 

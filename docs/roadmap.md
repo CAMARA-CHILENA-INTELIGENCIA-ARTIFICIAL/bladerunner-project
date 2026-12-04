@@ -21,7 +21,7 @@ maps severity to actions automatically.
 
 Runs on kind or k3d. Needs no GPU and no trained model.
 
-- [ ] HuntSession: scope, TTL, mode, state machine (TASK-011)
+- [x] HuntSession: scope, TTL, mode, state machine (TASK-011)
 - [ ] Evidence manifest with hash chain (TASK-012)
 - [ ] Signed approval and verifier (TASK-015)
 - [ ] Deterministic policy engine, policies as code (TASK-022)

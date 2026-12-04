@@ -46,7 +46,18 @@ Known limits:
 - An expired session waits for an action or verification in progress. If that hangs, only
   `abort` closes the session.
 - Evidence is written under the session lock: a disk write that hangs also blocks `abort`.
-- A session interrupted during a write closes, but its evidence stays unsealed.
+- If writing evidence fails or is interrupted, the session closes from any state and its
+  evidence stays unsealed.
+- Two interruptions within the same cleanup can leave the session busy: it ignores its TTL
+  and accepts only `abort`, which closes it unsealed.
+
+Rules for code that acts on a session:
+
+- Check `expires_at` just before acting: the TTL can run out while `authorize` is recorded.
+- If `authorize` raises anything other than `TransitionRejected`, do not act, and abort the
+  session: it may be left in `containing`, which the TTL does not close.
+- Evidence can show an authorization or an extension whose caller was told it was rejected,
+  when an abort arrived during the write. It does not prove that an action ran.
 
 ## Overview
 

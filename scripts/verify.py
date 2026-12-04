@@ -42,8 +42,7 @@ _SKIP_FILTERS = ("is_non_text_file", "is_lock_file", "is_swagger_file")
 _TAIL_LINES = 40
 _MAX_FINDINGS = 50
 
-# Packages held to the strict bar: >= 90 % of lines and of branches each. The hunt
-# package is listed here.
+# Packages held to the strict bar: >= 90 % of lines and of branches each.
 GATED_PACKAGES: tuple[str, ...] = ("src/bladerunner/hunt",)
 PACKAGE_MINIMUM = 90
 # Combined (lines + branches) percentage of all code not listed above, as
