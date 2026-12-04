@@ -112,6 +112,18 @@ def test_the_demo_runs_and_leaves_intact_evidence(tmp_path: Path) -> None:
     assert verify_evidence(sessions[0]) == []
 
 
+def test_the_evidence_folder_is_ignored_by_git() -> None:
+    done = subprocess.run(
+        ["git", "check-ignore", "-v", "evidence/hs-0123456789abcdef/manifest.json"],
+        cwd=_DEMO.parents[1],
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    # By the repository's own file, not by the settings of this computer.
+    assert done.stdout.startswith(b".gitignore:")
+
+
 def _load_demo() -> ModuleType:
     spec = importlib.util.spec_from_file_location("hunt_session_demo", _DEMO)
     assert spec is not None and spec.loader is not None

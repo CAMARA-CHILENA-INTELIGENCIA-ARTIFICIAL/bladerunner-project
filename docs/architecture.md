@@ -87,7 +87,8 @@ What `verify_evidence` detects:
 | Deleting the manifest | reported as not sealed, never as intact | same | not applicable |
 | Deleting the whole folder | no | yes (it does not exist) | no |
 
-For a deleted folder, `verify_evidence` on the missing path does report a problem; the "no" means that nothing tells you the session ever existed.
+For a deleted folder, `verify_evidence` on the missing path does report a problem; the "no" means
+that nothing tells you the session ever existed.
 
 It detects partial changes. It does not make the evidence tamper-proof: signing (TASK-015) and an
 external store (TASK-031) cover the rest.
@@ -101,7 +102,17 @@ be serialized becomes an `unserializable` event without its content.
 Known limits:
 
 - A secret with no recognizable name or shape in free text, or the value of a short option
-  such as `-p`, is not detected.
+  such as `-p`, is not detected. Neither are Kubernetes `name` and `value` pairs written as text,
+  nor a private key split into a list of lines.
+- An identity that looks like a secret is hidden for good, because the fingerprint key is never
+  saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded
+  must be decided before TASK-015 and TASK-024.
+- Redaction runs under the session lock, so a flood of very large events can delay an `abort` by
+  seconds.
+- The evidence of a session has no size limit. A flood can fill the disk, and the failed write
+  closes the session.
+- On POSIX only the owner can read the evidence folders that the store creates. A root folder that
+  already exists, and Windows, keep their permissions.
 - A hostile agent can hide its own text by placing it after a sensitive name, so detectors must
   read events before redaction, and sensors should record the executable, process id and
   destination as separate fields.

@@ -45,6 +45,9 @@ _REFUSED = (TypeError, ValueError, LookupError, RuntimeError)
 # take up to 24 MB as JSON.
 _MAX_SIZE = 32 * 1024 * 1024
 
+# Only the owner can read the evidence. On Windows 0o700 would replace the inherited permissions.
+_FOLDER_MODE = 0o777 if os.name == "nt" else 0o700
+
 # Not None, which is what a session without a confirmed seal has.
 _NO_OUTSIDE_HASH: Any = object()
 
@@ -66,9 +69,9 @@ class EvidenceStore:
 
         session = _encode(self._redactor.redact(info.model_dump(mode="json")))
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.mkdir()  # fails if the session already has a writer
-            (self._path / _EVENTS).mkdir()
+            self._path.parent.mkdir(_FOLDER_MODE, parents=True, exist_ok=True)
+            self._path.mkdir(_FOLDER_MODE)  # fails if the session already has a writer
+            (self._path / _EVENTS).mkdir(_FOLDER_MODE)
         except OSError as exc:
             raise EvidenceError("cannot create the evidence directory") from exc
         self._write(_SESSION, session)

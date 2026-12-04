@@ -4,7 +4,8 @@
 
 A secret is recognized by its type, by its shape or by the name before it. In text, these are
 not detected: a secret with no name or known shape, the value of a short option such as ``-p``,
-and Kubernetes ``name``/``value`` pairs. In doubt, text is hidden.
+and Kubernetes ``name``/``value`` pairs. Nor is a private key given as a list of lines. In doubt,
+text is hidden.
 A hostile agent can use this to hide its own text, so detectors must read events before redaction.
 
 The input is hostile: reading it must take linear time.
@@ -29,9 +30,11 @@ _NOTHING, _TEXT, _TEXT_AND_NUMBERS = range(3)
 
 _FINGERPRINT = re.compile(r"secret:hmac-sha256:[0-9a-f]{16}")
 
+_KEY_KINDS = "api|access|private|signing|encryption|account"
+
 _SENSITIVE = re.compile(
     rf"passw|passphrase|pwd|pass(?![a-z])|(?!{_FINGERPRINT.pattern}\b)secret|credential|cookie"
-    r"|auth(?![a-z])|authorization|bearer|(?:api|access|private)[\W_]?key",
+    rf"|auth(?![a-z])|authorization|bearer|(?:{_KEY_KINDS})[\W_]?key",
     re.IGNORECASE,
 )
 
@@ -58,7 +61,8 @@ _OPTION = re.compile(r"--?\w[\w.-]*|bearer", re.IGNORECASE)
 # after an option.
 _NAMED = re.compile(
     rf"(?<![\w.-])(?!{_FINGERPRINT.pattern}\b)(?:"
-    r"(?P<name>(?:(?:api|access|private)\s)?[\w.-]+)(?P<closed>[]\[\\\"']{0,4})\s*(?P<is>[=:]+>?)"
+    rf"(?P<name>(?:(?:{_KEY_KINDS})\s)?[\w.-]+)"
+    r"(?P<closed>[]\[\\\"']{0,4})\s*(?P<is>[=:]+>?)"
     rf"|(?P<option>{_OPTION.pattern})(?P<option_closed>[\\\"']{{0,4}})[\s,\\]+)",
     re.IGNORECASE,
 )
@@ -122,9 +126,10 @@ class Redactor:
     ) -> dict[str, object]:
         result: dict[str, object] = {}
         for key, item in value.items():
-            # Kubernetes writes an environment variable as {"name": ..., "value": ...}.
-            name = value.get("name") if key == "value" else key
-            redacted = self._redact(item, max(hide, _hidden_under(name)), left)
+            # Kubernetes writes an environment variable as {"name": ..., "value": ...}, and
+            # others use "key".
+            names = (value.get("name"), value.get("key")) if key == "value" else (key,)
+            redacted = self._redact(item, max(hide, *map(_hidden_under, names)), left)
             if key is None or isinstance(key, (int, float)):
                 # Check the size of an integer key before it becomes text.
                 if left[0] < _length(key):

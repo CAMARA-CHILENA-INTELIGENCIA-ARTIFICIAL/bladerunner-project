@@ -451,7 +451,7 @@ def render_report(results: Sequence[Result]) -> str:
     """Markdown table, one row per result."""
     rows = ["| Check | Result | Detail |", "|---|---|---|"]
     for r in results:
-        detail = r.detail.replace("|", r"\|").replace("\n", " ")
+        detail = " ".join(r.detail.replace("|", r"\|").splitlines())
         rows.append(f"| {r.name} | {r.status.value} | {detail} |")
     return "\n".join(rows) + "\n"
 
@@ -641,6 +641,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the fail-closed verification gate.")
     parser.add_argument("--report", type=Path, help="write the results as a Markdown table")
     args = parser.parse_args(argv)
+    if args.report:  # if the gate crashes, the report of an earlier run must not remain
+        write_report(args.report, [_not_run("gate", "the gate did not finish")])
     results = [
         _tool("ruff", "ruff", "check", "."),
         _tool("ruff format", "ruff", "format", "--check", "."),

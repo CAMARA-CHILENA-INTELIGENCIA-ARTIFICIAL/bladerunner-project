@@ -3,12 +3,36 @@
 
 import asyncio
 import inspect
+import re
+import subprocess
+from pathlib import Path
 
 import pytest
 
 from bladerunner.cli import watch
 from bladerunner.core.events import Action, ActionKind, Event, EventKind, Severity, Verdict
 from bladerunner.core.orchestrator import Orchestrator
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_the_retired_monitor_mode_is_gone() -> None:
+    # Only tracked files: an installation leaves old copies of the README in src/.
+    listing = subprocess.run(
+        ["git", "ls-files", "-z", "src", "deploy"],
+        cwd=ROOT,
+        capture_output=True,
+        timeout=60,
+        check=True,
+    ).stdout.decode()
+    names = [name for name in listing.split("\0") if name and (ROOT / name).is_file()]
+    assert {name.split("/")[0] for name in names} == {"src", "deploy"}
+    found = [
+        name
+        for name in names
+        if re.search(r"\bmonitor\b", (ROOT / name).read_text(encoding="utf-8"), re.IGNORECASE)
+    ]
+    assert found == []
 
 
 class AlwaysAnomalousDetector:

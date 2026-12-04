@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Reportar vulnerabilidad de seguridad
+  - name: Report a security vulnerability
     url: https://github.com/W4llker/bladerunner-project/security/advisories/new
-    about: NO abras un issue público. Ver SECURITY.md.
-  - name: Discusiones
+    about: Do NOT open a public issue. See SECURITY.md.
+  - name: Discussions
     url: https://github.com/W4llker/bladerunner-project/discussions
-    about: Preguntas abiertas, ideas, mostrar tu setup.
+    about: Open questions, ideas, show your setup.

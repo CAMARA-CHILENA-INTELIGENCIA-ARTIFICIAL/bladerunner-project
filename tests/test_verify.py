@@ -293,6 +293,27 @@ def test_coverage_detail_reports_the_global_figure() -> None:
     assert all("overall 50.0%" in r.detail for r in results)
 
 
+def test_a_line_break_cannot_add_a_row_to_the_report() -> None:
+    result = v.Result("secrets", Status.NOT_RUN, "unread: a\r| x | PASS | b\r\nc\nd")
+    rows = v.render_report([result]).splitlines()
+    assert rows[2:] == [r"| secrets | NOT RUN | unread: a \| x \| PASS \| b c d |"]
+
+
+def test_a_crashed_gate_does_not_leave_an_old_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def crash(*args: object) -> None:
+        raise RuntimeError("crash")
+
+    report = tmp_path / "report.md"
+    v.write_report(report, [v.Result("ruff", Status.PASS, "exit 0")])
+    monkeypatch.setattr(v, "_tool", crash)
+    with pytest.raises(RuntimeError):
+        v.main(["--report", str(report)])
+    text = report.read_text(encoding="utf-8")
+    assert "| PASS |" not in text and "| NOT RUN |" in text
+
+
 def test_report_has_one_row_per_result_and_creates_the_folder(tmp_path: Path) -> None:
     results = [
         v.Result("ruff", Status.PASS, "exit 0"),

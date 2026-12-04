@@ -116,6 +116,14 @@ def test_an_invalid_session_id_creates_nothing(tmp_path: Path, session_id: str) 
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_only_the_owner_can_read_the_evidence(tmp_path: Path) -> None:
+    root = tmp_path / "evidence"
+    open_store(root)
+    folders = (root, root / ID, root / ID / "events")
+    assert [folder.stat().st_mode & 0o777 for folder in folders] == [0o700] * 3
+
+
 def test_a_session_has_one_writer(tmp_path: Path) -> None:
     store = open_store(tmp_path, events=1)
     with pytest.raises(EvidenceError):
