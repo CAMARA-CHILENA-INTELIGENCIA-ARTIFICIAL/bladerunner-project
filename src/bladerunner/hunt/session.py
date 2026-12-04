@@ -223,9 +223,13 @@ class HuntSession:
     def state(self) -> State:
         """Current state. Reading it applies the TTL, so it may close the session.
 
-        During another operation it only reads the state, without waiting.
+        It takes the lock only if there is something to close, and never waits for an operation.
         """
-        if not self._busy:
+        if self._busy or self._observing and self._closing:
+            return self._current()  # what is in progress will do it
+        if self._position is not State.CLOSED and (
+            self._closing or self._writing or self._is_due()
+        ):
             self._run(self._apply_ttl, EvidenceError)
         return self._current()
 
@@ -403,10 +407,11 @@ class HuntSession:
         self._observing.add(ticket)
 
     def _store(self, ticket: object, source: str, type: str, redacted: object) -> str:
-        self._observing.discard(ticket)
         if self._position is State.CLOSED:  # a request to close waits for this observation
             self._refuse_observation(source)
-        return self._write(source, type, redacted)
+        citation = self._write(source, type, redacted)
+        self._observing.discard(ticket)  # after it, so that an interruption leaves a trace
+        return citation
 
     def _abandon(self, ticket: object, source: str, type: str) -> None:
         self._observing.discard(ticket)
@@ -446,11 +451,18 @@ class HuntSession:
         """Close the session if it is overdue, unless an action is in progress."""
         if self._current() is State.CLOSED:
             return
-        # Whichever clock expires first decides, and setting a clock back does not undo it.
-        if self._clock.now() >= self._expires_at or self._clock.monotonic() >= self._deadline:
-            self._overdue = True
+        if self._is_due():
+            self._overdue = True  # setting a clock back does not undo it
         if self._overdue and (self._current(), Event.TTL_EXPIRED) in TRANSITIONS:
             self._advance(Event.TTL_EXPIRED, actor="clock")
+
+    def _is_due(self) -> bool:
+        """Whichever clock expires first decides."""
+        return (
+            self._overdue
+            or self._clock.now() >= self._expires_at
+            or self._clock.monotonic() >= self._deadline
+        )
 
     def _advance(self, event: Event, actor: str, detail: str = "") -> None:
         """Record a transition from the table and take it.

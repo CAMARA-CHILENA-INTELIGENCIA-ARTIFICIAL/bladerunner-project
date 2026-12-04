@@ -1076,7 +1076,9 @@ def test_an_accepted_observation_is_stored_or_leaves_a_trace() -> None:
         before = len(hunt.recorder.events)
         if not run_interrupted(partial(hunt.session.record, "falco", "exec", {}), at, interrupt):
             break
-        assert not accepted or len(hunt.recorder.events) > before, at
+        # An interrupted write closes the session without a seal, which is a trace too.
+        unsealed = hunt.session.state is State.CLOSED and not hunt.recorder.sealed
+        assert not accepted or len(hunt.recorder.events) > before or unsealed, at
     assert at > 20
 
 

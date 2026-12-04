@@ -385,13 +385,11 @@ def test_a_lone_surrogate_is_stored(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "make_payload",
     [
-        lambda: {"a": 1, ("b",): 2},
-        lambda: {"1": "a", 1: "b"},
         lambda: {"x": object()},
         lambda: Growing(a=0),
         lambda: Shrinking(),
     ],
-    ids=["mixed keys", "equal keys", "object", "growing", "shrinking"],
+    ids=["object", "growing", "shrinking"],
 )
 def test_unserializable_data_does_not_stop_the_store(
     tmp_path: Path, make_payload: Callable[[], Any]
@@ -408,7 +406,7 @@ def test_unserializable_data_does_not_stop_the_store(
     assert verify_evidence(tmp_path / ID) == []
 
 
-@pytest.mark.parametrize("label", [b"log", object()])
+@pytest.mark.parametrize("label", [1j, object()])
 def test_an_unserializable_source_or_type_does_not_stop_the_store(
     tmp_path: Path, label: Any
 ) -> None:

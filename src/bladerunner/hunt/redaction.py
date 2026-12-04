@@ -36,16 +36,27 @@ import math
 import re
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
+from datetime import date
 from typing import Any
 
 from pydantic import SecretBytes, SecretStr
 
-# Limit for one payload, in characters; every value counts as ten more, and an integer as its
+# Limit for one payload, in characters; every value counts as some more, and an integer as its
 # digits. Nested references to the same object can expand a small payload without end.
 _MAX_SIZE = 2_000_000
+_VALUE = 3
 
 # In a payload over that limit, what a value can always take if there is any room left.
 _MIN_ROOM = 16 * 1024
+
+# How many items at each end of a list are kept before the others.
+_ENDS = 32
+
+# In a longer name, only this much of its start and of its end is read: YAML can repeat a name many
+# times without writing it again. An integer of more bits is written in hexadecimal.
+_MAX_NAME = 256
+_MAX_BITS = 14_000
 
 # Deeper levels are stored as one flat list: JSON has a limit, and nobody must hide below it.
 _MAX_DEPTH = 32
@@ -168,6 +179,8 @@ class _Part:
                 end = self._end + grown
             elif first < self._end:
                 end = first + before + len(replacement)
+        if not result:
+            return
         self.text = "".join(result) + text[done:]
         self._start, self._end = start, end
 
@@ -194,8 +207,8 @@ class Redactor:
     def redact(self, value: object) -> object:
         """Return a copy of ``value``, made only of JSON types, without its secrets.
 
-        Notes replace what does not fit. Raises TypeError, ValueError or RecursionError, without
-        the content, if ``value`` has types that JSON does not or an integer that is too large.
+        Notes replace what does not fit. Raises TypeError, without the content, if ``value`` has
+        types that neither JSON nor YAML have.
         """
         return self._redact(value, _NOTHING, _room(value, _MAX_SIZE))
 
@@ -207,20 +220,28 @@ class Redactor:
             return self._fingerprint(str(value.get_secret_value()))
         if isinstance(value, SecretBytes):
             return self._fingerprint(value.get_secret_value().decode(errors="surrogateescape"))
+        if isinstance(value, bytes):
+            value = value.decode(errors="surrogateescape")
+        elif isinstance(value, date):
+            value = str(value)
         if isinstance(value, str):
             return self._fingerprint(value) if hide else self._redact_text(value, room, is_argument)
         if value is None or isinstance(value, bool):
             return value
         if isinstance(value, (int, float)):
             if room is not None:
-                raise ValueError("an integer is too large")
+                return f"[evidence lost: an integer of {_length(value)} digits]"
+            is_long = isinstance(value, int) and value.bit_length() > _MAX_BITS
+            text = hex(value) if isinstance(value, int) and is_long else str(value)
             if hide == _TEXT_AND_NUMBERS:
-                return self._fingerprint(str(value))
-            return value if isinstance(value, int) or math.isfinite(value) else str(value)
+                return self._fingerprint(text)
+            return text if is_long or not math.isfinite(value) else value
         if not isinstance(value, _CONTAINERS):
             raise TypeError(f"JSON has no {type(value).__name__}")
         if depth == _MAX_DEPTH:
-            return self._redact_list(_flatten(value, hide, (room or _MAX_SIZE) // 10), room, depth)
+            return self._redact_list(
+                _flatten(value, hide, (room or _MAX_SIZE) // _VALUE), room, depth
+            )
         if isinstance(value, Mapping):
             return self._redact_mapping(value, hide, room, depth)
         return self._redact_list(_items(value, hide), room, depth)
@@ -233,7 +254,7 @@ class Redactor:
         result = [kept[index] for index in sorted(kept)]
         if lost := len(items) - len(kept):
             gap = next(index for index in range(len(items)) if index not in kept)
-            result.insert(gap, f"[evidence lost: {lost} items omitted]")
+            result.insert(gap, f"[evidence lost: {lost} items omitted from here on]")
         return result
 
     def _redact_mapping(
@@ -249,8 +270,8 @@ class Redactor:
                 key_room = _room(key, item_room // 2)
                 item_room = _room(item, item_room - (key_room or _size(key, item_room)))
             new_key = self._redact_key(key, hide, key_room)
-            if new_key in result:
-                raise ValueError("two keys become the same key")
+            while new_key in result:
+                new_key += f" [repeated key {len(result)}]"
             result[new_key] = self._redact(item, hide_item, item_room, depth + 1)
         if lost := len(items) - len(result):
             note = "[evidence lost]"
@@ -260,17 +281,19 @@ class Redactor:
         return result
 
     def _redact_key(self, key: object, hide: int, room: int | None) -> str:
-        if key is None or isinstance(key, (int, float)):
-            if room is not None:
-                raise ValueError("an integer is too large")
+        is_number = isinstance(key, (int, float))
+        if key is None or (is_number and room is None and _length(key) < _MAX_BITS // 4):
             key = json.dumps(key)
         new_key = self._redact(key, hide, room)
-        if not isinstance(new_key, str):
-            raise TypeError(f"a JSON key cannot be a {type(key).__name__}")
-        return new_key
+        if not isinstance(new_key, str):  # YAML has lists as keys
+            new_key = json.dumps(new_key)
+        # JSON writes a pair of surrogates as it writes the character that they mean.
+        return new_key.encode("utf-16", "surrogatepass").decode("utf-16", "surrogatepass")
 
     def _redact_text(self, text: str, room: int | None, is_argument: bool) -> str:
         size = len(text)
+        if size < len("pwd=x"):  # no pattern finds less
+            return text
         if room is None or size <= room:
             return self._redact_range(text, 0, size, is_argument)
         start, end = room // 2, size - room // 2
@@ -288,7 +311,10 @@ class Redactor:
             margin = max(at - _MARGIN, 0)
             first = text.rfind("\n", max(margin - _MARGIN, 0), margin) + 1 or margin
             last = min(at + _PART, end)
-            part = _Part(text[first : last + _MARGIN], at - first, last - first)
+            # In the middle of a line, spaces are not its indentation.
+            cut = "|" if first and text[first - 1] != "\n" else ""
+            before = first - len(cut)
+            part = _Part(cut + text[first : last + _MARGIN], at - before, last - before)
             result.append(self._redact_part(part, is_argument and first == 0))
         return "".join(result)
 
@@ -334,7 +360,7 @@ class Redactor:
 
 # The key of an item, or None in a list; the item; and what to hide in it.
 _Item = tuple[object, object, int]
-_CONTAINERS = (list, tuple, Mapping)
+_CONTAINERS = (list, tuple, AbstractSet, Mapping)
 
 
 def _items(value: Any, hide: int) -> list[_Item]:
@@ -376,13 +402,13 @@ def _flatten(value: object, hide: int, left: int) -> list[_Item]:
 
 def _size(value: object, limit: int) -> int:
     """The size of a value, counted only until it passes the limit."""
-    size = 10
+    size = _VALUE
     pending = [value]
     while pending and size <= limit:
         value = pending.pop()
         size += _length(value)
         if isinstance(value, _CONTAINERS):
-            size += 10 * len(value) * (2 if isinstance(value, Mapping) else 1)
+            size += _VALUE * len(value) * (2 if isinstance(value, Mapping) else 1)
             if size <= limit:
                 pending.extend(value)
                 if isinstance(value, Mapping):
@@ -395,7 +421,7 @@ def _room(value: object, limit: int) -> int | None:
 
 
 def _share(items: list[_Item], room: int | None) -> Iterator[tuple[int, int | None]]:
-    """Which items to keep, and the room of each one. Short ones and those at the ends go first."""
+    """Which items to keep, and the room of each one. Those at the ends go first, then the short."""
     count = len(items)
     if room is None:
         yield from ((index, None) for index in range(count))
@@ -403,11 +429,16 @@ def _share(items: list[_Item], room: int | None) -> Iterator[tuple[int, int | No
 
     def priority(index: int) -> tuple[int, int]:
         key, item, _ = items[index]
-        return max(_length(key) + _length(item), 1024), min(index, count - 1 - index)
+        from_end = min(index, count - 1 - index)
+        return max(_length(key) + _length(item), 1024) if from_end >= _ENDS else 0, from_end
 
+    effort = 2 * room  # what is measured, kept or not
     for done, index in enumerate(sorted(range(count), key=priority)):
         share = min(max(room // (count - done), _MIN_ROOM), room)
         size = _size(items[index][:2], share)
+        effort -= min(size, share)
+        if effort < 0:
+            return
         if size <= share:
             yield index, None
         elif share >= _MIN_ROOM:
@@ -419,7 +450,7 @@ def _share(items: list[_Item], room: int | None) -> Iterator[tuple[int, int | No
 
 def _length(value: object) -> int:
     """The characters of a string, or the digits of an integer, counted without writing them."""
-    if isinstance(value, str):
+    if isinstance(value, (str, bytes)):
         return len(value)
     if isinstance(value, int):
         return value.bit_length() * 30103 // 100000 + 1  # log10(2), rounded up
@@ -429,6 +460,8 @@ def _length(value: object) -> int:
 def _hidden_under(name: object) -> int:
     if not isinstance(name, str):
         return _NOTHING
+    if len(name) > 2 * _MAX_NAME:
+        name = f"{name[:_MAX_NAME]} {name[-_MAX_NAME:]}"
     if _SENSITIVE.search(name):
         return _TEXT_AND_NUMBERS
     return _TEXT if "token" in name.lower() else _NOTHING
@@ -436,11 +469,17 @@ def _hidden_under(name: object) -> int:
 
 def _hidden_after(previous: object, item: object) -> int:
     """What to hide in an argument because of the previous one."""
-    if not isinstance(previous, str) or not _OPTION.fullmatch(previous):
+    if not isinstance(previous, str) or len(previous) > 2 * _MAX_NAME:
         return _NOTHING
-    if isinstance(item, str) and re.fullmatch(_LOGIN_OPTION, previous) and _LOGIN.match(item):
+    if not _OPTION.fullmatch(previous):
+        return _NOTHING
+    if (
+        isinstance(item, str)
+        and re.fullmatch(_LOGIN_OPTION, previous)
+        and _LOGIN.match(item, 0, _MARGIN)
+    ):
         return _TEXT
-    if isinstance(item, str) and item.isdigit() and _is_count(previous, item, 0):
+    if isinstance(item, str) and len(item) < 64 and item.isdigit() and _is_count(previous, item, 0):
         return _NOTHING
     return _hidden_under(previous)
 

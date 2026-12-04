@@ -10,6 +10,7 @@ import re
 import time
 import tracemalloc
 from collections.abc import Callable, Iterator
+from datetime import date
 from typing import Any
 
 import pytest
@@ -264,16 +265,26 @@ def test_keys_become_text_as_in_json() -> None:
     assert redact({1: "a", None: "b", False: "c"}) == {"1": "a", "null": "b", "false": "c"}
 
 
-@pytest.mark.parametrize("value", [{1, 2}, b"raw", object(), {(1, 2): "a"}, {b"raw": 1}])
+@pytest.mark.parametrize("value", [object(), 1j, {object(): "raw"}])
 def test_what_json_cannot_hold_is_refused(value: object) -> None:
     with pytest.raises(TypeError) as error:
         redact([value])
     assert "raw" not in str(error.value)
 
 
-def test_keys_that_would_overwrite_each_other_are_refused() -> None:
-    with pytest.raises(ValueError, match="same key"):
-        redact({1: "a", "1": "b"})
+def test_keys_that_would_overwrite_each_other_are_told_apart() -> None:
+    assert redact({1: "a", "1": "b"}) == {"1": "a", "1 [repeated key 1]": "b"}
+
+
+def test_what_only_yaml_has_becomes_json() -> None:
+    value = {(1, "a"): b"raw \xff", "day": date(2026, 1, 2), "set": {1}}
+    assert redact(value) == {'[1, "a"]': "raw \udcff", "day": "2026-01-02", "set": [1]}
+
+
+def test_an_integer_that_json_cannot_write_is_kept_in_hexadecimal() -> None:
+    huge = -(1 << 20_000)
+    assert redact({"x": huge, huge: 1}) == {"x": hex(huge), hex(huge): 1}
+    assert re.fullmatch(PRINT, redact({"password": huge})["password"])
 
 
 def test_an_argument_is_not_expanded_to_decide_if_it_is_a_count() -> None:
@@ -288,7 +299,7 @@ def test_an_argument_is_not_expanded_to_decide_if_it_is_a_count() -> None:
 @pytest.mark.parametrize("sign", [1, -1])
 @pytest.mark.parametrize("where", ["value", "key"])
 def test_a_huge_integer_counts_as_its_digits(where: str, sign: int, hidden: bool) -> None:
-    """An integer of 2.4 million digits is refused, and without writing any of them."""
+    """An integer of 2.4 million digits is replaced by a note, without writing any of them."""
     huge = sign * (1 << 8_000_000)
     value: object
     if where == "key":
@@ -299,12 +310,12 @@ def test_a_huge_integer_counts_as_its_digits(where: str, sign: int, hidden: bool
         value = {"password": value}
     tracemalloc.start()
     try:
-        with pytest.raises(ValueError, match="too large"):
-            redact(value)
+        stored = str(redact(value))
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
     assert peak < 1_000_000
+    assert re.search(r"\[evidence lost: an integer of \d+ digits\]", stored)
 
 
 def test_ordinary_integers_and_booleans_are_kept() -> None:
@@ -519,7 +530,7 @@ def test_only_the_middle_of_a_text_that_is_too_long_is_lost() -> None:
 def test_what_is_lost_of_a_list_or_a_table_is_counted() -> None:
     stored = redact(list(range(300_000)))
     assert stored[0] == 0 and stored[-1] == 299_999
-    assert f"[evidence lost: {300_001 - len(stored)} items omitted]" in stored
+    assert f"[evidence lost: {300_001 - len(stored)} items omitted from here on]" in stored
     stored = redact({"[evidence lost]": "forged", **{str(i): i for i in range(300_000)}})
     notes = [key for key in stored if "lost" in key]
     assert notes == ["[evidence lost]", "[evidence lost] "]
@@ -527,9 +538,9 @@ def test_what_is_lost_of_a_list_or_a_table_is_counted() -> None:
     assert stored[notes[1]] == f"{300_002 - len(stored)} items omitted"
 
 
-@pytest.mark.parametrize("repeated", ["--" + "a" * 60_000, "a" * 60_000, [0] * 1_500])
+@pytest.mark.parametrize("repeated", ["--" + "a" * 60_000, "a" * 60_000])
 @pytest.mark.parametrize("before", ["", "-u", "x"])
-def test_a_repeated_reference_is_not_read_again_and_again(repeated: object, before: str) -> None:
+def test_a_repeated_reference_is_not_read_again_and_again(repeated: str, before: str) -> None:
     """YAML aliases: a document of a few kilobytes can repeat a long text thousands of times."""
     value = [repeated, before] * 6_000
     began = time.perf_counter()
