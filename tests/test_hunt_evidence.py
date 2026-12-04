@@ -33,6 +33,7 @@ from bladerunner.hunt.session import (
     TransitionRejected,
     Trigger,
 )
+from tests.known_secrets import KNOWN_SECRETS
 
 ID = "hs-0123456789abcdef"
 OTHER_ID = "hs-fedcba9876543210"
@@ -178,6 +179,64 @@ def test_a_hunt_session_leaves_verifiable_evidence_without_secrets(tmp_path: Pat
     files = [path for path in folder.rglob("*") if path.is_file()]
     assert len(files) == 5
     assert [path for path in files if SECRET.encode() in path.read_bytes()] == []
+
+
+def assert_not_stored(root: Path, observed: object, secret: str) -> None:
+    session = HuntSession(
+        SCOPE,
+        timedelta(hours=1),
+        opened_by="ana",
+        open_recorder=lambda info: EvidenceStore(root, info),
+    )
+    session.record("process", "log", {"observed": observed})
+    session.apply(Event.ABORT, actor="ana")
+    files = [path for path in root.rglob("*") if path.is_file()]
+    assert len(files) == 4
+    assert [path for path in files if secret.encode() in path.read_bytes()] == []
+    assert b"secret:hmac-sha256:" in event_path(root / session.info.session_id, 1).read_bytes()
+
+
+@pytest.mark.parametrize("secret", KNOWN_SECRETS.values(), ids=KNOWN_SECRETS)
+@pytest.mark.parametrize("text", ["{}", "x={};", "it said:\\n{}\\n", "a%3D{} b"])
+def test_a_secret_with_a_known_shape_is_never_stored(
+    tmp_path: Path, text: str, secret: str
+) -> None:
+    assert_not_stored(tmp_path, text.format(secret), secret[8:])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<password>{}</password>",
+        '<db:password type="text">{}</db:password>',
+        "<user>bob</user><apiKey>\n{}\n</apiKey>",
+        "<secrets><item>a</item><item>{}</item></secrets>",
+        "<password>{}",
+        "<password>{}<\\/password>",
+        "machine h login bob password {}",
+        "machine h password {}",
+        "machine h\n  login bob\n  password {}",
+        'machine h login bob password "correct {}"',
+        "password {}",
+        "log\nDB_PASSWORD\t{}\nend",
+        "  token   {}",
+        "password 'correct {}'",
+        "cur" + "l -u bob:{} https://h/",
+        "cur" + "l -u {}: https://h/",
+        "cur" + "l -sSu bob:{} https://h/",
+        "cur" + "l --user 'bob:correct {}' https://h/",
+        'cur' + 'l --proxy-user="bob:correct {}" https://h/',
+        "curl\0-u\0bob:correct {}\0https://h/",
+        "run(['curl', '-u', 'bob:{}'])",
+        '["curl","-u","bob:{}"]',
+    ],
+)
+def test_a_secret_in_a_known_place_is_never_stored(tmp_path: Path, text: str) -> None:
+    assert_not_stored(tmp_path, text.format(SECRET), SECRET)
+
+
+def test_a_login_given_as_an_argument_is_never_stored(tmp_path: Path) -> None:
+    assert_not_stored(tmp_path, ["curl", "-u", f"bob:correct {SECRET}", "https://h/"], SECRET)
 
 
 # --- Interrupted writes ---
