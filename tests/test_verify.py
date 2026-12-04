@@ -690,9 +690,8 @@ def test_demo_without_proof_of_its_work_is_not_run(out: str) -> None:
     assert v.judge_demo(proc(0, out)).status is Status.NOT_RUN
 
 
-@pytest.mark.parametrize("code", [None])
-def test_demo_that_could_not_start_is_not_run(code: None) -> None:
-    result = v.judge_demo(proc(code, "", "could not start: boom"))
+def test_demo_that_could_not_start_is_not_run() -> None:
+    result = v.judge_demo(proc(None, "", "could not start: boom"))
     assert result.status is Status.NOT_RUN
 
 
@@ -711,3 +710,14 @@ def test_demo_check_leaves_no_evidence_in_the_repository(
     monkeypatch.setattr(v, "_run", fake_run)
     assert v._demo_check().status is Status.PASS
     assert seen and seen[0] != v.ROOT and v.ROOT not in seen[0].parents
+
+
+def test_main_runs_the_demo_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    names: list[str] = []
+    monkeypatch.setattr(v, "run_module", lambda *args, **kwargs: proc(0, "ok"))
+    monkeypatch.setattr(v, "_pytest_and_coverage", list)
+    monkeypatch.setattr(v, "_secrets_check", lambda: v.Result("secrets", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "exit_code", lambda results: names.extend(r.name for r in results) or 0)
+    v.main([])
+    assert "demo" in names

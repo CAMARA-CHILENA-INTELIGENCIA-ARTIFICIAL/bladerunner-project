@@ -26,7 +26,7 @@ ROOT = Path("evidence")
 
 
 def _timeline(path: Path) -> None:
-    print("What the session recorded:")
+    print("What the session recorded (times are UTC):")
     for name in sorted((path / "events").iterdir()):
         event = json.loads(name.read_text(encoding="ascii"))
         payload = event["payload"]
@@ -66,7 +66,8 @@ def main() -> int:
         clock=clock,
     )
     print(f"Hunt session {session.info.session_id} on {scope.kind} {scope.namespace}/{scope.name}")
-    print("Mode: observe (nothing is changed), time limit: 15 minutes")
+    minutes = int((session.info.expires_at - session.info.created_at).total_seconds() // 60)
+    print(f"Mode: {session.info.mode.value} (nothing is changed), time limit: {minutes} minutes")
     print()
 
     session.apply(Event.PREPARE, actor="demo")
@@ -97,6 +98,8 @@ def main() -> int:
         shutil.copytree(path, copy)
         changed = _tamper(copy)
         print(f"Now a copy is changed on purpose: {changed} says the sensor was fine.")
+        print("Each file records the hash of the one before it, so a change shows up in the")
+        print("next file and in the manifest.")
         problems = verify_evidence(copy, expected_manifest_sha256=session.manifest_sha256)
     if not problems:
         print("Result: INTACT (the change was NOT noticed)")

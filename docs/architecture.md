@@ -86,6 +86,8 @@ What `verify_evidence` detects:
 | Deleting the manifest | reported as not sealed, never as intact | same | not applicable |
 | Deleting the whole folder | no | yes (it does not exist) | no |
 
+For a deleted folder, `verify_evidence` on the missing path does report a problem; the "no" means that nothing tells you the session ever existed.
+
 It detects partial changes. It does not make the evidence tamper-proof: signing (TASK-015) and an
 external store (TASK-031) cover the rest.
 
@@ -97,13 +99,16 @@ be serialized becomes an `unserializable` event without its content.
 
 Known limits:
 
-- A secret with no recognizable name or shape in free text is not detected.
+- A secret with no recognizable name or shape in free text, or the value of a short option
+  such as `-p`, is not detected.
 - A hostile agent can hide its own text by placing it after a sensitive name, so detectors must
   read events before redaction, and sensors should record the executable, process id and
   destination as separate fields.
 - Files are not synced to disk: a power cut can lose the last events.
 - Data in NTFS alternate streams is not detected.
-- A signal handler that raises during `append` can turn an event into `unserializable`.
+- A signal handler that raises during `append` can turn an event into `unserializable`; if it
+  raises during a write, the session closes but its evidence stays unsealed.
+- An interrupted seal leaves `manifest.partial`, which verification reports as an unexpected file.
 - A session without `manifest_sha256` has no confirmed seal.
 
 `python examples/hunt_session_demo.py` shows the whole cycle, including a changed copy being caught.

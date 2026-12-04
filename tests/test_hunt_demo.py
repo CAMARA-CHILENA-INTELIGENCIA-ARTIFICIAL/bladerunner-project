@@ -4,12 +4,16 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import ModuleType
+
+import pytest
 
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
@@ -106,3 +110,33 @@ def test_the_demo_runs_and_leaves_intact_evidence(tmp_path: Path) -> None:
     sessions = list((tmp_path / "evidence").iterdir())
     assert len(sessions) == 1
     assert verify_evidence(sessions[0]) == []
+
+
+def _load_demo() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("hunt_session_demo", _DEMO)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_demo_fails_when_a_change_goes_unnoticed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    demo = _load_demo()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(demo, "_tamper", lambda copy: "nothing")
+    assert demo.main() == 1
+    out = capsys.readouterr().out
+    assert "NOT noticed" in out
+    assert "Result: TAMPERED" not in out
+
+
+def test_the_demo_explains_why_the_next_file_is_flagged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert _load_demo().main() == 0
+    out = capsys.readouterr().out
+    assert "shows up in the next file" in " ".join(out.split())
+    assert "times are UTC" in out and "Mode: observe" in out and "15 minutes" in out
