@@ -132,6 +132,16 @@ def test_the_demo_fails_when_a_change_goes_unnoticed(
     assert "Result: TAMPERED" not in out
 
 
+def test_the_demo_fails_without_a_confirmed_seal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(HuntSession, "manifest_sha256", None)
+    assert _load_demo().main() == 1
+    out = capsys.readouterr().out
+    assert "Result: NOT INTACT" in out and "no confirmed seal" in out
+
+
 def test_the_demo_explains_why_the_next_file_is_flagged(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

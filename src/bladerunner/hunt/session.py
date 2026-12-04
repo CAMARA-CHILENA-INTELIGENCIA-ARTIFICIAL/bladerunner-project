@@ -34,6 +34,9 @@ T = TypeVar("T")
 # Source of the events the session writes about itself. Sensors cannot use it.
 _SESSION = "session"
 
+# Longest text that the session accepts in those events, in characters.
+_MAX_TEXT = 10_000
+
 _LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
 
 
@@ -98,9 +101,19 @@ def deny_extension(info: SessionInfo, expires_at: datetime, actor: str, signatur
     return False
 
 
-def _require_text(name: str, value: str) -> None:
-    if not value or not value.strip():
-        raise ValueError(f"{name} must not be blank")
+def _require_text(name: str, value: object) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be text and not blank")
+
+
+def _recordable(text: object) -> str:
+    """Replace what could make the recorder discard a whole event of the session.
+
+    It is not truncated: half a secret may no longer be recognized.
+    """
+    if not isinstance(text, str):
+        return "[not text]"
+    return text if len(text) <= _MAX_TEXT else "[too long]"
 
 
 class HuntSession:
@@ -174,7 +187,10 @@ class HuntSession:
 
     @property
     def manifest_sha256(self) -> str | None:
-        """Set once the evidence is sealed. Keep a copy outside the evidence directory."""
+        """Set once the evidence is sealed. Keep a copy outside the evidence directory.
+
+        None means that there is no confirmed seal, and ``verify_evidence`` reports it.
+        """
         return self._manifest_sha256
 
     def apply(self, event: Event, *, actor: str, detail: str = "") -> State:
@@ -187,6 +203,7 @@ class HuntSession:
         if event is Event.ABORT and not (isinstance(actor, str) and actor.strip()):
             actor = "unknown"  # an abort is never refused for this
         _require_text("actor", actor)
+        actor, detail = _recordable(actor), _recordable(detail)
         with self._lock:
             if self._busy and event is Event.ABORT and self._current() is not State.CLOSED:
                 # Closed from here on. The interrupted operation records it when it ends.
@@ -207,12 +224,14 @@ class HuntSession:
 
     def record_unavailable(self, sensor: str, reason: str) -> str:
         """Record that a sensor gave no data, which is never the same as no activity."""
-        return self.record(sensor, "sensor_status", {"status": "UNAVAILABLE", "reason": reason})
+        payload = {"status": "UNAVAILABLE", "reason": _recordable(reason)}
+        return self.record(_recordable(sensor), "sensor_status", payload)
 
     def extend_ttl(self, extra: timedelta, *, actor: str, signature: bytes) -> None:
         _require_text("actor", actor)
+        recorded = _recordable(actor)  # the verifier needs the real one
         current, proposed = self._run(
-            lambda: self._propose_extension(extra, actor), ExtensionRejected
+            lambda: self._propose_extension(extra, recorded), ExtensionRejected
         )
         # Outside the lock: a slow or hung verifier must never block an abort.
         try:
@@ -222,7 +241,8 @@ class HuntSession:
             accepted = False
         with self._lock:
             self._run(
-                lambda: self._extend(current, proposed, actor, accepted is True), ExtensionRejected
+                lambda: self._extend(current, proposed, recorded, accepted is True),
+                ExtensionRejected,
             )
             if self._current() is State.CLOSED:
                 raise ExtensionRejected("the session was closed during the extension")

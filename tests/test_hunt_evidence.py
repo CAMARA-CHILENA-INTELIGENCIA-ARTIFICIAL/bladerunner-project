@@ -2,6 +2,8 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """Evidence store: what reaches the disk, and what its verification does and does not detect."""
 
+from __future__ import annotations
+
 import hashlib
 import io
 import json
@@ -23,10 +25,12 @@ from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.session import (
     EvidenceError,
+    ExtensionRejected,
     HuntSession,
     Mode,
     Scope,
     SessionInfo,
+    TransitionRejected,
     Trigger,
 )
 
@@ -382,6 +386,131 @@ def test_the_deepest_payload_that_is_stored_can_be_verified(tmp_path: Path) -> N
     assert verify_evidence(tmp_path / ID) == []
 
 
+# --- What the session writes about itself keeps its content ---
+
+TOO_LONG = "x" * 2_000_001  # more than redaction accepts
+ODD_TEXT = [
+    pytest.param(TOO_LONG, "[too long]", id="too long"),
+    pytest.param("x" * 10_001, "[too long]", id="just too long"),
+    pytest.param("x" * 10_000, "x" * 10_000, id="longest"),
+    pytest.param(TimeoutError(SECRET), "[not text]", id="not text"),
+]
+
+
+def open_hunt(root: Path, **options: Any) -> HuntSession:
+    return HuntSession(
+        SCOPE,
+        timedelta(hours=1),
+        opened_by="ana",
+        open_recorder=lambda info: EvidenceStore(root, info),
+        mode=Mode.ENFORCE,
+        **options,
+    )
+
+
+def last_event(root: Path, session: HuntSession) -> Any:
+    return read(max((root / session.info.session_id / "events").iterdir()))
+
+
+def propose(session: HuntSession) -> None:
+    for event in (Event.PREPARE, Event.SENSORS_READY, Event.PROPOSE):
+        session.apply(event, actor="ana")
+
+
+@pytest.mark.parametrize(("text", "stored"), ODD_TEXT)
+def test_an_odd_detail_does_not_erase_a_transition(tmp_path: Path, text: Any, stored: str) -> None:
+    session = open_hunt(tmp_path)
+    propose(session)
+    session.apply(Event.AUTHORIZE, actor="ana", detail=text)
+    assert last_event(tmp_path, session)["payload"] == {
+        "from": "proposal",
+        "event": "authorize",
+        "to": "containing",
+        "actor": "ana",
+        "detail": stored,
+    }
+    session.apply(Event.ABORT, actor=text, detail=text)
+    payload = last_event(tmp_path, session)["payload"]
+    assert payload["unverified_action"] is True
+    assert payload["actor"] == ("unknown" if stored == "[not text]" else stored)
+    assert payload["detail"] == stored
+    folder = tmp_path / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+
+
+@pytest.mark.parametrize(("text", "stored"), ODD_TEXT)
+def test_an_odd_detail_does_not_erase_an_abort_in_the_middle_of_a_write(
+    tmp_path: Path, text: Any, stored: str
+) -> None:
+    class Interrupted(EvidenceStore):
+        def append(self, *args: Any) -> str:
+            if args[1] == "log":
+                session.apply(Event.ABORT, actor="ana", detail=text)
+            return super().append(*args)
+
+    session = HuntSession(
+        SCOPE,
+        timedelta(hours=1),
+        opened_by="ana",
+        open_recorder=lambda info: Interrupted(tmp_path, info),
+    )
+    session.record("process", "log", {})
+    payload = last_event(tmp_path, session)["payload"]
+    assert (payload["event"], payload["detail"]) == ("abort", stored)
+
+
+@pytest.mark.parametrize(("text", "stored"), ODD_TEXT)
+def test_an_odd_detail_does_not_erase_a_rejection(tmp_path: Path, text: Any, stored: str) -> None:
+    session = open_hunt(tmp_path)
+    with pytest.raises(TransitionRejected):
+        session.apply(Event.AUTHORIZE, actor="ana", detail=text)
+    event = last_event(tmp_path, session)
+    assert event["type"] == "transition_rejected"
+    assert event["payload"]["actor"] == "ana"
+    assert event["payload"]["detail"] == stored
+
+
+@pytest.mark.parametrize(("text", "stored"), ODD_TEXT)
+def test_unavailable_is_always_recorded(tmp_path: Path, text: Any, stored: str) -> None:
+    session = open_hunt(tmp_path)
+    for sensor, source in (("process", "process"), (text, stored)):
+        session.record_unavailable(sensor, text)
+        event = last_event(tmp_path, session)
+        assert (event["source"], event["type"]) == (source, "sensor_status")
+        assert event["payload"] == {"status": "UNAVAILABLE", "reason": stored}
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_a_long_actor_does_not_erase_an_extension(tmp_path: Path, accepted: bool) -> None:
+    signers = []
+
+    def verify_extension(info: SessionInfo, expiry: datetime, actor: str, signature: bytes) -> bool:
+        signers.append(actor)
+        return accepted
+
+    session = open_hunt(tmp_path, verify_extension=verify_extension)
+    if accepted:
+        session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, signature=b"")
+    else:
+        with pytest.raises(ExtensionRejected):
+            session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, signature=b"")
+    event = last_event(tmp_path, session)
+    assert event["type"] == ("ttl_extended" if accepted else "extension_rejected")
+    assert event["payload"]["actor"] == "[too long]"
+    assert signers == [TOO_LONG]  # the signature covers the real one
+
+
+@pytest.mark.parametrize("actor", ["", " ", None, b"ana", 5])
+def test_only_an_abort_accepts_an_odd_actor(tmp_path: Path, actor: Any) -> None:
+    session = open_hunt(tmp_path)
+    with pytest.raises(ValueError, match="actor"):
+        session.apply(Event.PREPARE, actor=actor)
+    with pytest.raises(ValueError, match="actor"):
+        session.extend_ttl(timedelta(hours=1), actor=actor, signature=b"")
+    session.apply(Event.ABORT, actor=actor)
+    assert last_event(tmp_path, session)["payload"]["actor"] == "unknown"
+
+
 # --- Verification: one test per row of the table of what it detects ---
 
 SEALED, SEALED_WITH_HASH, OPEN = "sealed", "sealed, hash kept outside", "open"
@@ -393,6 +522,13 @@ def make_evidence(root: Path, case: str) -> tuple[Path, str | None]:
     store = open_store(root, events=4)
     manifest = None if case == OPEN else store.seal()
     return root / ID, manifest if case == SEALED_WITH_HASH else None
+
+
+def verify(folder: Path, manifest: str | None) -> list[str]:
+    """Compare the manifest with its hash only if someone kept it."""
+    if manifest is None:
+        return verify_evidence(folder)
+    return verify_evidence(folder, expected_manifest_sha256=manifest)
 
 
 def edit(path: Path, **changes: object) -> None:
@@ -482,7 +618,7 @@ def swap_folder(folder: Path) -> None:
 def test_untouched_evidence(tmp_path: Path, case: str) -> None:
     folder, manifest = make_evidence(tmp_path, case)
     expected = UNSEALED if case == OPEN else []
-    assert verify_evidence(folder, expected_manifest_sha256=manifest) == expected
+    assert verify(folder, manifest) == expected
 
 
 @pytest.mark.parametrize("case", EVERY_CASE)
@@ -504,7 +640,7 @@ def test_untouched_evidence(tmp_path: Path, case: str) -> None:
 def test_always_detected(tmp_path: Path, tamper: Callable[[Path], None], case: str) -> None:
     folder, manifest = make_evidence(tmp_path, case)
     tamper(folder)
-    problems = verify_evidence(folder, expected_manifest_sha256=manifest)
+    problems = verify(folder, manifest)
     assert [problem for problem in problems if problem not in UNSEALED]
 
 
@@ -515,7 +651,7 @@ def test_changes_at_the_end_are_not_detected_while_open(
 ) -> None:
     folder, manifest = make_evidence(tmp_path, case)
     tamper(folder)
-    problems = verify_evidence(folder, expected_manifest_sha256=manifest)
+    problems = verify(folder, manifest)
     assert (problems == UNSEALED) if case == OPEN else problems
 
 
@@ -529,7 +665,7 @@ def test_symbolic_links_are_detected(tmp_path: Path, name: str, case: str) -> No
         (folder / name).symlink_to(original, target_is_directory=original.is_dir())
     except OSError as exc:
         pytest.skip(f"this system does not allow symbolic links: {exc}")
-    problems = verify_evidence(folder, expected_manifest_sha256=manifest)
+    problems = verify(folder, manifest)
     assert [problem for problem in problems if problem not in UNSEALED]
 
 
@@ -551,15 +687,39 @@ def test_a_rewritten_manifest_is_only_detected_with_its_hash(tmp_path: Path, cas
     head = sha256(event_path(folder, 4))
     files = read(folder / "manifest.json")["files"]
     edit(folder / "manifest.json", chain_head=head, files={**files, "events/000004.json": head})
-    problems = verify_evidence(folder, expected_manifest_sha256=manifest)
+    problems = verify(folder, manifest)
     assert problems if case == SEALED_WITH_HASH else problems == []
+
+
+def test_forged_evidence_of_a_session_without_a_confirmed_seal_is_a_problem(tmp_path: Path) -> None:
+    session = open_hunt(tmp_path)
+    folder = tmp_path / session.info.session_id
+    (folder / "manifest.partial").write_text("")  # makes the seal fail
+    with pytest.raises(EvidenceError):
+        session.apply(Event.ABORT, actor="ana")
+    assert session.manifest_sha256 is None
+    # Whoever can write there deletes the traces and seals it again.
+    (folder / "manifest.partial").unlink()
+    files = {name: sha256(folder / name) for name in ("session.json", "events/000001.json")}
+    content = {
+        "v": 1,
+        "session_id": folder.name,
+        "chain_head": files["events/000001.json"],
+        "files": files,
+    }
+    (folder / "manifest.json").write_text("{}")
+    edit(folder / "manifest.json", **content)
+    assert verify_evidence(folder) == []  # nobody kept a hash: the documented limit
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == [
+        "manifest.json: its expected hash is None, the session has no confirmed seal"
+    ]
 
 
 @pytest.mark.parametrize("case", [SEALED, SEALED_WITH_HASH])
 def test_without_its_manifest_a_session_is_unsealed(tmp_path: Path, case: str) -> None:
     folder, manifest = make_evidence(tmp_path, case)
     (folder / "manifest.json").unlink()
-    assert verify_evidence(folder, expected_manifest_sha256=manifest) == UNSEALED
+    assert verify(folder, manifest) == UNSEALED
 
 
 @pytest.mark.parametrize("case", EVERY_CASE)
@@ -570,7 +730,7 @@ def test_a_deleted_folder_is_only_noticed_by_who_expects_it(tmp_path: Path, case
     # Nothing in what is left shows that there was another session.
     assert [verify_evidence(path) for path in tmp_path.iterdir()] == [[]]
     if manifest:  # its holder knows which folder to ask for
-        assert verify_evidence(folder, expected_manifest_sha256=manifest)
+        assert verify(folder, manifest)
 
 
 # --- Verification never raises ---

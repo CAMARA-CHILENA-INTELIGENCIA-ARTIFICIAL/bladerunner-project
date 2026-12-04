@@ -87,7 +87,7 @@ def main() -> int:
     print("Checking the saved evidence against the seal hash kept outside it:")
     problems = verify_evidence(path, expected_manifest_sha256=session.manifest_sha256)
     if problems:
-        print("Result: TAMPERED (unexpected)")
+        print("Result: NOT INTACT (unexpected)")
         print("\n".join(f"  {line}" for line in problems))
         return 1
     print("Result: INTACT")

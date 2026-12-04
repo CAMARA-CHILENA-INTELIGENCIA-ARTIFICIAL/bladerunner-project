@@ -73,7 +73,8 @@ evidence/hs-<16 hex>/
 Each event carries the SHA-256 of the previous file in `prev_hash`; the first one carries that of
 `session.json`, which ties the chain to its session. `manifest.json` lists the hash of every file
 and the head of the chain. `HuntSession.manifest_sha256` is the hash of the manifest itself: keep a
-copy outside the evidence directory.
+copy outside the evidence directory. The session replaces any `detail`, `reason` or `actor` of its
+own records that is not text or is over 10,000 characters with a short note.
 
 What `verify_evidence` detects:
 
@@ -109,7 +110,8 @@ Known limits:
 - A signal handler that raises during `append` can turn an event into `unserializable`; if it
   raises during a write, the session closes but its evidence stays unsealed.
 - An interrupted seal leaves `manifest.partial`, which verification reports as an unexpected file.
-- A session without `manifest_sha256` has no confirmed seal.
+- A session whose `manifest_sha256` is `None` has no confirmed seal, and its evidence can be forged.
+  Always pass that value to `verify_evidence`, which reports `None` as a problem.
 
 `python examples/hunt_session_demo.py` shows the whole cycle, including a changed copy being caught.
 

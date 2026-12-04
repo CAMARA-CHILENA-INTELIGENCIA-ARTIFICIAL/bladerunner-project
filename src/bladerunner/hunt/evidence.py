@@ -22,6 +22,7 @@ import threading
 from collections.abc import Mapping
 from datetime import timezone
 from pathlib import Path
+from typing import Any
 
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.redaction import Redactor
@@ -43,6 +44,9 @@ _REFUSED = (TypeError, ValueError, LookupError, RuntimeError)
 # Limit for an event or session.json, in bytes. The two million characters that redaction accepts
 # take up to 24 MB as JSON.
 _MAX_SIZE = 32 * 1024 * 1024
+
+# Not None, which is what a session without a confirmed seal has.
+_NO_OUTSIDE_HASH: Any = object()
 
 
 class EvidenceStore:
@@ -143,13 +147,20 @@ class EvidenceStore:
         return self._head
 
 
-def verify_evidence(path: Path, *, expected_manifest_sha256: str | None = None) -> list[str]:
+def verify_evidence(
+    path: Path, *, expected_manifest_sha256: str | None = _NO_OUTSIDE_HASH
+) -> list[str]:
     """Return the problems found, one per line. Never raises; an empty list means intact.
 
     Without ``expected_manifest_sha256``, a copy of the hash kept outside the evidence, a
-    rewritten manifest is not detected.
+    rewritten manifest is not detected. Passing None is a problem: the session that it comes
+    from has no confirmed seal.
     """
     problems: list[str] = []
+    if expected_manifest_sha256 is None:
+        problems.append(
+            f"{_MANIFEST}: its expected hash is None, the session has no confirmed seal"
+        )
     try:
         _verify(Path(os.path.abspath(path)), expected_manifest_sha256, problems)
     except Exception as exc:  # noqa: BLE001 - any failure means that it is not intact
@@ -204,7 +215,8 @@ def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> N
     manifest = _read_up_to(len(valid), path / _MANIFEST)
     if manifest != valid:
         problems.append(f"{_MANIFEST}: damaged, or does not match the files")
-    if expected_manifest not in (None, hashlib.sha256(manifest).hexdigest()):
+    digest = hashlib.sha256(manifest).hexdigest()
+    if expected_manifest not in (None, _NO_OUTSIDE_HASH, digest):
         problems.append(f"{_MANIFEST}: does not have the expected hash")
 
 
