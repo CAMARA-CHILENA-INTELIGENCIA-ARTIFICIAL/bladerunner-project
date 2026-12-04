@@ -5,6 +5,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+- Sensors can no longer record events that look like those of the hunt session: source names
+  are strict ASCII, and the session's event types are reserved (TASK-011).
+- A hunt session lasts 4 hours at most, and each extension adds 1 hour at most. Both limits are
+  provisional (TASK-011).
+- Evidence hides more secrets: the tokens of common services, and passwords in XML tags,
+  `.netrc` files and `curl -u` (TASK-012).
+- The log no longer keeps the error message of a failed extension verifier, which could hold
+  the signature (TASK-011).
+
 ### Added
 - `HuntSession` (`bladerunner.hunt.session`): a hunt with a fixed scope, TTL and mode that
   always ends and never reopens. It observes by default, records evidence before every state

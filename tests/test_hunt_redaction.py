@@ -347,6 +347,8 @@ def test_a_small_payload_that_expands_is_refused(seed: str) -> None:
         "AIza",
         "-u ",
         "-u a:",
+        "-u=",
+        "--user=",
         '-u "',
         "-u",
         "login ",

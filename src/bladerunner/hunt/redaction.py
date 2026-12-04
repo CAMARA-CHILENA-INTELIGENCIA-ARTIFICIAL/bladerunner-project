@@ -3,9 +3,16 @@
 """Replaces secrets with fingerprints before evidence is written.
 
 A secret is recognized by its type, by its shape or by the name before it. In text, these are
-not detected: a secret with no name or known shape, the value of a short option such as ``-p``,
-and Kubernetes ``name``/``value`` pairs. Nor is a private key given as a list of lines. In doubt,
-text is hidden.
+not detected:
+
+- a secret with no name and no known shape;
+- a name in the middle of a line with only a space before its value, as in ``the password x``;
+- the value of a short option such as ``-p``, except the ``user:password`` of ``-u``, and that one
+  too if it is written together, as in ``-ubob:x``;
+- Kubernetes ``name``/``value`` pairs, and XML whose name is in an attribute or is escaped;
+- a private key given as a list of lines.
+
+In doubt, text is hidden.
 A hostile agent can use this to hide its own text, so detectors must read events before redaction.
 
 The input is hostile: reading it must take linear time.
@@ -38,6 +45,11 @@ _SENSITIVE = re.compile(
     re.IGNORECASE,
 )
 
+_LOGIN_OPTION = r"(?:-[A-Za-z]{0,8}u|--(?:proxy-)?user)"
+# What else `-u` can be followed by: the numbers of a user and its group, or a URL.
+_NOT_A_LOGIN = rf"(?!\d+:\d+(?![^\s\"'])|\w+://|{_FINGERPRINT.pattern})"
+_LOGIN = re.compile(rf"{_NOT_A_LOGIN}[^:]*:")
+
 # Secrets with a known shape. Each pattern has two groups: what is kept and the secret.
 _SHAPES = (
     # Private keys go first: another pattern could hide only a part of them.
@@ -51,7 +63,28 @@ _SHAPES = (
         r"()((?:AKIA|ASIA)[A-Z0-9]{16}|gh[a-z]_[A-Za-z0-9]{36,}|github_pat_\w{22,}"
         r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*){2,})"
     ),
+    # Tokens with a prefix. `sk-` also ends words such as `task-`.
+    re.compile(
+        r"()((?:sk-(?:ant|proj|svcacct|admin)-|gl(?:pat|dt|rt)-|glsa_|xox[a-z]-|xapp-|AIza|pypi-AgE"
+        r"|PMAK-|hvs\.|SG\.)[\w.-]{10,}"
+        r"|(?:(?<![A-Za-z]{2})sk-|[rs]k_(?:live|test|prod)_|hf_|npm_|dop_v1_|shpat_|dapi|lin_api_"
+        r"|pul-|rubygems_|sntryu_|dp\.pt\.)[A-Za-z0-9]{16,})"
+    ),
     re.compile(r"(://)([^\s/]+)(?=@)"),
+    # .netrc files.
+    re.compile(r"((?:machine|login)\s+\S+\s+password\s+)(\"[^\"]*\"|\S+)"),
+    # `curl -u user:password`, as a command or as a list written in text.
+    *(
+        re.compile(
+            rf"((?<![\w-]){_LOGIN_OPTION}(?:[\"'],\s*|[\s=]+){quote})"
+            rf"({_NOT_A_LOGIN}{user}*:{password})"
+        )
+        for quote, user, password in (
+            ('"', '[^":]', '[^"]*'),
+            ("'", "[^':]", "[^']*"),
+            ("", "[^\\s:=\"']", "(?:\\S*[^\\s\"'])?"),
+        )
+    ),
 )
 
 # A word whose value is the next word: `--password x`, `Bearer x`.
@@ -66,6 +99,12 @@ _NAMED = re.compile(
     rf"|(?P<option>{_OPTION.pattern})(?P<option_closed>[\\\"']{{0,4}})[\s,\\]+)",
     re.IGNORECASE,
 )
+# A name at the start of a line, with only a space before its value.
+_FIRST_WORD = re.compile(
+    r"^([ \t]*([\w.-]+)[ \t]+)(?![=:])(\"[^\"\n]*\"|'[^'\n]*'|\S+)", re.MULTILINE
+)
+_OPENING_TAG = re.compile(r"<([\w.:-]+)(?:\s[^<>]*)?(?<!/)>")
+_CLOSING_TAG = re.compile(r"</([\w.:-]+)>")
 _BEFORE_VALUE = re.compile(r"\s*(?:(?:bearer|basic)\s+)?", re.IGNORECASE)
 _WORD = re.compile(r"(?:\S*[^\s\"'])?")
 # A quote can be tripled or, inside other quotes, doubled. An empty value also has two quotes.
@@ -146,6 +185,7 @@ class Redactor:
     def _redact_text(self, text: str, is_argument: bool) -> str:
         for pattern in _SHAPES:
             text = pattern.sub(lambda match: match[1] + self._fingerprint(match[2]), text)
+        text = self._redact_tags(text)
         if "\0" not in text:
             return self._redact_named(text, is_argument)
         # Linux separates the arguments and the environment of a process with NUL.
@@ -156,6 +196,30 @@ class Redactor:
             else self._redact_named(item, True)
             for previous, item in zip((None, *arguments), arguments)
         )
+
+    def _redact_tags(self, text: str) -> str:
+        """Hide what is inside the XML tags with a sensitive name."""
+        last_closing = {match[1]: match.start() for match in _CLOSING_TAG.finditer(text)}
+        result = []
+        done = 0
+        while match := _OPENING_TAG.search(text, done):
+            start = end = match.end()
+            if _hidden_under(match[1]):
+                if last_closing.get(match[1], -1) >= start:
+                    end = text.index(f"</{match[1]}>", start)
+                else:  # cut, or not XML
+                    end = _skip(_LINE, text, start)
+            result.append(text[done:start])
+            if end > start:
+                result.append(self._fingerprint(text[start:end]))
+            done = end
+        return "".join(result) + text[done:]
+
+    def _redact_first_word(self, match: re.Match[str]) -> str:
+        name, value = match[2], match[3]
+        if not _hidden_under(name) or _is_count(name, match.string, match.start(3)):
+            return match[0]
+        return match[1] + self._fingerprint(value)
 
     def _redact_named(self, text: str, is_argument: bool) -> str:
         result = []
@@ -168,7 +232,7 @@ class Redactor:
             if end > start:
                 result.append(self._fingerprint(text[start:end]))
             done = end
-        return "".join(result) + text[done:]
+        return _FIRST_WORD.sub(self._redact_first_word, "".join(result) + text[done:])
 
     def _fingerprint(self, secret: str) -> str:
         if _FINGERPRINT.fullmatch(secret):
@@ -198,6 +262,8 @@ def _hidden_after(previous: object, item: object) -> int:
     """What to hide in an argument because of the previous one."""
     if not isinstance(previous, str) or not _OPTION.fullmatch(previous):
         return _NOTHING
+    if isinstance(item, str) and re.fullmatch(_LOGIN_OPTION, previous) and _LOGIN.match(item):
+        return _TEXT
     if isinstance(item, str) and item.isdigit() and _is_count(previous, item, 0):
         return _NOTHING
     return _hidden_under(previous)
