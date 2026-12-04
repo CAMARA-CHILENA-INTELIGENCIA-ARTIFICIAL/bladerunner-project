@@ -110,7 +110,8 @@ If you're an AI agent contributing to this repo, start with [docs/agent_workflow
 ```bash
 make install-dev        # Install with dev dependencies
 make pre-commit-install  # Install pre-commit hooks
-make lint                # Ruff + mypy
+make verify              # Verification gate (required before a pull request)
+make lint                # Ruff
 make test-cov            # Tests with coverage
 make demo                # Run the end-to-end demo
 make help                 # See all available commands

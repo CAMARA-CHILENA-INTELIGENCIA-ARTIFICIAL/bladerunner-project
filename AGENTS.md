@@ -85,7 +85,7 @@ declared done without the command that proves it.
 4. Write tests following docs/testing.md.
 5. Add an entry to CHANGELOG.md.
 6. Update docs/ if applicable.
-7. Run `ruff check . && pytest -v`.
+7. Run `python scripts/verify.py`.
 8. Open a pull request; see "Review process" in CONTRIBUTING.md for the
    required checks and the automated review.
 
@@ -98,7 +98,7 @@ Follow docs/plugins.md. Checklist:
 - [ ] Has a unit test.
 - [ ] Registered in cli.py if applicable.
 - [ ] Documented in docs/architecture.md.
-- [ ] `ruff check .` and `pytest -v` pass.
+- [ ] `python scripts/verify.py` passes.
 
 ## 7. Security rules (non-negotiable)
 

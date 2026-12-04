@@ -77,4 +77,4 @@ Add it to the corresponding list in `cli.py::watch`.
 - [ ] Unit test.
 - [ ] Registered in cli.py if applicable.
 - [ ] Documented.
-- [ ] `ruff check .` and `pytest -v` pass.
+- [ ] `python scripts/verify.py` passes.
