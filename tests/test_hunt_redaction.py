@@ -468,12 +468,67 @@ def assert_is_linear(read: Callable[[str], object], start: str, unit: str) -> No
     pytest.fail(f"{unit!r} took {times} seconds")
 
 
-def test_a_text_that_is_too_long_becomes_a_note() -> None:
-    longest = "a " * (128 * 1024)
-    assert redact(longest) == longest
-    text = f"{longest}x"
-    note = redact(text)
-    assert re.fullmatch(rf"\[too long: 262145 characters, {PRINT}\]", note)
-    assert redact(note) == note
-    assert redact({text: [text]}) == {note: [note]}
-    assert redact(text[:-1] + "y") != note
+@pytest.mark.parametrize("unit", ["-u,", "-u,\\\\", "password ", "a "])
+def test_a_very_long_hostile_text_is_read_in_linear_time(unit: str) -> None:
+    for _ in range(3):
+        times = []
+        for size in (1_000_000, 1_999_000):
+            text = unit * (size // len(unit))
+            began = time.perf_counter()
+            assert "omitted" not in redact(text)
+            times.append(time.perf_counter() - began)
+        if times[1] < 4 * times[0]:
+            return
+    pytest.fail(f"{unit!r} took {times} seconds")
+
+
+def test_a_long_text_without_secrets_is_kept_whole() -> None:
+    text = "".join(f"{i} GET /orders/{i}\n" for i in range(70_000))
+    assert 1_000_000 < len(text) < 2_000_000
+    assert redact(text) == text
+    assert redact({"log": [text]}) == {"log": [text]}
+
+
+@pytest.mark.parametrize(
+    "secret", [f"password={SECRET}", PEM, AWS, GITHUB, JWT, f"curl -u bob:{SECRET}", "a=b\0" + AWS]
+)
+def test_a_secret_is_found_wherever_a_long_text_is_split(secret: str) -> None:
+    """The text is a run of the same secret, so that every split falls inside one."""
+    for shift in range(0, len(secret) + 1, 3):
+        text = "." * shift + " " + f"{secret}\n" * (300_000 // len(secret))
+        stored = redact(text)
+        assert "omitted" not in stored
+        for part in (SECRET, PEM_BODY, AWS[4:], GITHUB[4:], JWT[8:]):
+            assert part not in stored
+
+
+def test_only_the_middle_of_a_text_that_is_too_long_is_lost() -> None:
+    # The secrets are where the text is cut.
+    secret = f" password={SECRET} "
+    text = "first " + secret * 200_000 + " last"
+    stored = redact(text)
+    assert stored.startswith("first ") and stored.endswith(" last")
+    assert SECRET not in stored
+    note = re.search(rf"\[evidence lost: (\d+) characters omitted, {PRINT}\]", stored)
+    assert note is not None
+    assert int(note[1]) == len(text) - redaction._MAX_SIZE + 10
+
+
+def test_what_is_lost_of_a_list_or_a_table_is_counted() -> None:
+    stored = redact(list(range(300_000)))
+    assert stored[0] == 0 and stored[-1] == 299_999
+    assert f"[evidence lost: {300_001 - len(stored)} items omitted]" in stored
+    stored = redact({str(i): i for i in range(300_000)})
+    notes = [key for key in stored if "lost" in key]
+    assert len(notes) == 1
+    assert stored[notes[0]] == f"{300_001 - len(stored)} items omitted"
+
+
+def test_a_secret_stays_hidden_when_its_name_is_lost() -> None:
+    filler = ["x"] * 300_000
+    for value in (
+        [*filler, "--password", SECRET, *filler],
+        {"name": "x" * 2_000_000 + "_PASSWORD", "value": SECRET},
+        {"password": [SECRET * 400_000, SECRET]},
+    ):
+        assert SECRET not in str(redact(value))
