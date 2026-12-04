@@ -8,8 +8,7 @@ so whoever owns the session must poll ``state``.
 
 A signal handler runs in the thread it interrupts, so the lock does not keep it out: it can
 call the session in the middle of another operation. ``_run`` and ``_abort_request`` exist
-for that case. Handlers should abort and return: if one raises while evidence is being
-written, the session closes unsealed and the abort is only in the log.
+for that case.
 """
 
 from __future__ import annotations
@@ -125,6 +124,7 @@ class HuntSession:
         # the table has no way out of CLOSED, and a request is never withdrawn.
         self._position = State.TRIGGERED  # where the recorded transitions lead
         self._abort_request: tuple[str, str] | None = None  # actor and detail
+        self._writing = False  # still set after a write means that it was interrupted
         self._manifest_sha256: str | None = None
 
         _require_text("opened_by", opened_by)
@@ -178,6 +178,11 @@ class HuntSession:
         return self._manifest_sha256
 
     def apply(self, event: Event, *, actor: str, detail: str = "") -> State:
+        """Take a transition, or raise ``TransitionRejected``.
+
+        A signal handler should abort and return. If it raises during a write, the session
+        closes but its evidence stays unsealed.
+        """
         event = Event(event)
         if event is Event.ABORT and (not actor or not actor.strip()):
             actor = "unknown"  # an abort is never refused for this
@@ -234,6 +239,7 @@ class HuntSession:
             try:
                 try:
                     self._busy = True
+                    self._close_if_interrupted()
                     result = operation()
                 finally:
                     self._busy = False
@@ -247,11 +253,17 @@ class HuntSession:
     def _finish(self) -> None:
         """End the operation and record an abort that arrived during it."""
         self._busy = False  # first, so that a later abort is recorded by its own call
+        self._close_if_interrupted()
         if self._abort_request is not None:
             self._busy = True
             if self._position is not State.CLOSED:
                 self._advance(Event.ABORT, *self._abort_request)
             self._busy = False
+
+    def _close_if_interrupted(self) -> None:
+        """A second signal can stop ``_write`` before it closes the session itself."""
+        if self._writing:
+            self._position = State.CLOSED
 
     def _current(self) -> State:
         return State.CLOSED if self._abort_request is not None else self._position
@@ -259,7 +271,8 @@ class HuntSession:
     # --- Everything below runs inside _run ---
 
     def _transition(self, event: Event, actor: str, detail: str) -> State:
-        self._apply_ttl()
+        if event is not Event.ABORT:  # an abort must work even if the clock does not
+            self._apply_ttl()
         state = self._current()
         transition = TRANSITIONS.get((state, event))
         if (
@@ -303,6 +316,8 @@ class HuntSession:
 
     def _apply_ttl(self) -> None:
         """Close the session if it is overdue, unless an action is in progress."""
+        if self._current() is State.CLOSED:
+            return
         # Whichever clock expires first decides, and setting a clock back does not undo it.
         if self._clock.now() >= self._expires_at or self._clock.monotonic() >= self._deadline:
             self._overdue = True
@@ -332,11 +347,13 @@ class HuntSession:
         After an interruption nobody knows what was stored, so nothing else is written.
         """
         try:
+            self._writing = True
             citation = self._recorder.append(source, type, payload)
             if target is State.CLOSED:
                 self._manifest_sha256 = self._recorder.seal()
             if target is not None:
                 self._position = target
+            self._writing = False
             return citation
         except BaseException as exc:
             self._position = State.CLOSED
