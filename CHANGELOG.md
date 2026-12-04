@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Fail-closed verification gate (`scripts/verify.py`, `make verify` and a `verify` CI job):
+  ruff, mypy, pytest, coverage, bandit, pip-audit and a secrets scan. A tool that does not
+  run counts as a failure. Gated packages need 90 % of lines and of branches; the rest of
+  the code has a combined floor. `--report` writes the results as a Markdown table.
 - Pull request gates: DCO sign-off check in CI; CodeQL (Python and Actions,
   `security-extended`); dependency review and secret scanning (TruffleHog);
   advisory Claude code review on every pull request; Dependabot for pip and
