@@ -14,6 +14,7 @@ for that case.
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 import threading
 from collections.abc import Callable, Mapping
@@ -31,8 +32,18 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-# Source of the events the session writes about itself. Sensors cannot use it.
+# Source and types of the events the session writes about itself. Sensors cannot use them.
 _SESSION = "session"
+_SESSION_TYPES = (
+    "transition",
+    "transition_rejected",
+    "ttl_extended",
+    "extension_rejected",
+    "record_rejected",
+)
+
+# Only ASCII, so that no sensor can have a name that looks like another.
+_SOURCE = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
 
 # Longest text that the session accepts in those events, in characters.
 _MAX_TEXT = 10_000
@@ -216,16 +227,20 @@ class HuntSession:
             return reached
 
     def record(self, source: str, type: str, payload: Mapping[str, object]) -> str:
-        """Store an observation and return its citation."""
-        _require_text("source", source)
-        if source.strip().lower() == _SESSION:
-            raise ValueError(f"source {_SESSION!r} is reserved")
+        """Store an observation and return its citation.
+
+        Readers must tell the events of the session by their source, not only by their type.
+        """
+        if not isinstance(source, str) or not _SOURCE.fullmatch(source) or source == _SESSION:
+            raise ValueError(f"source must match {_SOURCE.pattern} and not be {_SESSION!r}")
+        if type in _SESSION_TYPES:
+            raise ValueError(f"type {type!r} is reserved for the session")
         return self._run(lambda: self._observe(source, type, payload), EvidenceError)
 
     def record_unavailable(self, sensor: str, reason: str) -> str:
         """Record that a sensor gave no data, which is never the same as no activity."""
         payload = {"status": "UNAVAILABLE", "reason": _recordable(reason)}
-        return self.record(_recordable(sensor), "sensor_status", payload)
+        return self.record(sensor, "sensor_status", payload)
 
     def extend_ttl(self, extra: timedelta, *, actor: str, signature: bytes) -> None:
         _require_text("actor", actor)
