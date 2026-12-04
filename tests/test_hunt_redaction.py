@@ -9,11 +9,13 @@ import json
 import re
 import time
 import tracemalloc
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
 from pydantic import SecretBytes, SecretStr
 
+from bladerunner.hunt import redaction
 from bladerunner.hunt.redaction import Redactor
 
 HALF = "hunt"
@@ -136,6 +138,9 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ('{{\n  "passwords": [\n    "a",\n    "{}"\n  ]\n}}', SECRET),
         ("id {} end", AWS),
         ("push with {}", GITHUB),
+        ("google {} end", "ya29" + ".a0Af" + OPAQUE * 4),
+        ("google {} end", "1/" + "/0gAb" + OPAQUE * 4),
+        ("hugging face {} end", "HF" + "_" + OPAQUE * 3),
         ("jwt {} end", JWT),
         ("key:\n{}\nend", PEM),
         ("private_key: {}", PEM),
@@ -161,6 +166,8 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("cur" + 'l -u "bob":{} x', SECRET),
         ("['curl','-u','a b:{}']", SECRET),
         ("cur" + "l\0-u\0a b:{}\0x", SECRET),
+        ("cur" + "l -x proxy -U bob:{}", SECRET),
+        ("cur" + "l -u " + "x" * 200 + ":{}", SECRET),
     ],
 )
 def test_a_secret_is_found_in_free_text(template: str, secret: str) -> None:
@@ -208,6 +215,12 @@ def test_a_private_key_without_its_end_is_hidden_to_the_end() -> None:
         "The agent opened https://example.com/a:b and read 3 files; tokens: 5000, done.",
         "the password was changed - token expired, re-auth needed",
         "run --max-tokens 5000 --user bob",
+        "pip install -U pip && psql -U bob shop && HF_HUB_ENABLE_HF_TRANSFER=1 and 11//0 or 1//0",
+        "pip install -U git+https://host/a.git && pip install -U 'a @ https://host/a.whl'",
+        ["pip", "install", "-U", "git+https://host/a.git"],
+        "sh -ceu '" + "rm -rf /srv/data; " * 20 + "'",
+        "python -u /srv/" + "data/" * 60 + "agent.py",
+        "x = 1//0.123456789012345678901234567890 or 11//0123456789012345678901234567890",
         ["run", "--max-tokens", "5000", "--user", "bob", "--password"],
         '{"password":null,"cmd":"curl"}',
         '{"has_password": true, "cmd": "curl", "auth": false}',
@@ -315,89 +328,152 @@ def test_a_small_payload_that_expands_is_refused(seed: str) -> None:
         redact(value)
 
 
-@pytest.mark.parametrize(
-    "unit",
-    [
-        "-----BEGIN ",
-        "-----BEGIN A",
-        "PRIVATE KEY",
-        "eyJ.",
-        "eyJa.b ",
-        "token",
-        "token ",
-        "tokens=1",
-        "tokens:",
-        'password="',
-        "password='\\",
-        "authorization",
-        "authorization:",
-        "cookie\n",
-        "Bearer ",
-        "Bearer",
-        "--password ",
-        '--password "',
-        "--tokens ",
-        "-a",
-        "-a ",
-        "-",
-        ", ",
-        "://",
-        "://a:",
-        "://a@",
-        "ghp_",
-        "github_pat_",
-        "AKIA",
-        " ",
-        "\\",
-        '"',
-        "a",
-        "a:",
-        "auth:\n",
-        "auth:\n ",
-        "auth= ",
-        "a\0",
-        "--password\0",
-        "tokens: 1 ",
-        "<password>",
-        "<password>\n",
-        "<password ",
-        "<a>",
-        "</a>",
-        "<",
-        "sk-",
-        "sk-ant-",
-        "xoxb-",
-        "SG.",
-        "AIza",
-        "-u ",
-        "-u a:",
-        "-u=",
-        "--user=",
-        "-u\n- ",
-        '-u\\"a:',
-        "'-u a:",
-        "<password>\n ",
-        '-u "',
-        "-u",
-        "login ",
-        "login a ",
-        "login a password ",
-        "password\n",
-        "password \n",
-        'password "',
-    ],
-)
-@pytest.mark.parametrize("start", ["", "password=", "--password "])
+# What the patterns look for, repeated without ever completing a secret.
+HOSTILE = [
+    "-----BEGIN ",
+    "-----BEGIN A",
+    "PRIVATE KEY",
+    "eyJ.",
+    "eyJa.b ",
+    "token",
+    "token ",
+    "tokens=1",
+    "tokens:",
+    'password="',
+    "password='\\",
+    "authorization",
+    "authorization:",
+    "cookie\n",
+    "Bearer ",
+    "Bearer",
+    "--password ",
+    '--password "',
+    "--tokens ",
+    "-a",
+    "-a ",
+    "-",
+    ", ",
+    "://",
+    "://a:",
+    "://a@",
+    "ghp_",
+    "github_pat_",
+    "AKIA",
+    " ",
+    "\\",
+    '"',
+    "a",
+    "a:",
+    "auth:\n",
+    "auth:\n ",
+    "auth= ",
+    "a\0",
+    "--password\0",
+    "tokens: 1 ",
+    "<password>",
+    "<password>\n",
+    "<password ",
+    "<a>",
+    "</a>",
+    "<",
+    "sk-",
+    "sk-ant-",
+    "xoxb-",
+    "SG.",
+    "AIza",
+    "-u ",
+    "-u a:",
+    "-u=",
+    "--user=",
+    "-u\n- ",
+    '-u\\"a:',
+    "'-u a:",
+    "<password>\n ",
+    '-u "',
+    "-u",
+    "login ",
+    "login a ",
+    "login a password ",
+    "password\n",
+    "password \n",
+    'password "',
+    PEM_BEGIN,
+    "eyJ-",
+    "-u \\ ",
+    "-u \\x ",
+    "-u \\",
+    "-u '",
+    "-u,",
+    "-u,a",
+    "--user \\ ",
+    "--user,",
+    "-U,",
+    "machine x login y ",
+    "password ",
+    "<password",
+    "'",
+    "ya29.",
+    "1//0",
+    "HF_",
+]
+
+
+@pytest.mark.parametrize("unit", HOSTILE)
+@pytest.mark.parametrize("start", ["", "password=", "--password ", "-u "])
 def test_hostile_text_is_read_in_linear_time(start: str, unit: str) -> None:
-    assert_is_fast(start + unit * (200_000 // len(unit)))
-
-
-@pytest.mark.parametrize("unit", [PEM_BEGIN, "eyJ-"])
-def test_a_megabyte_of_hostile_text_is_read_in_linear_time(unit: str) -> None:
-    assert_is_fast(unit * (1_000_000 // len(unit)))
-
-
-def assert_is_fast(text: str) -> None:
+    assert_is_linear(redact, start, unit)
     began = time.perf_counter()
-    redact(text)
+    redact(start + unit * (200_000 // len(unit)))
     assert time.perf_counter() - began < 5
+
+
+# These are only tried at one position, never searched for.
+AT_ONE_POSITION = {"_LOGIN", "_UNQUOTED", "_WORD", "_NUMBER"}
+
+
+def compiled_patterns() -> Iterator[Any]:
+    for name, value in vars(redaction).items():
+        group = value.values() if isinstance(value, dict) else value
+        for pattern in group if isinstance(value, (dict, tuple)) else [value]:
+            if isinstance(pattern, re.Pattern):
+                yield pytest.param(name, pattern, id=f"{name} {pattern.pattern[:12]!a}")
+
+
+@pytest.mark.parametrize(("name", "pattern"), list(compiled_patterns()))
+def test_every_pattern_takes_linear_time(name: str, pattern: "re.Pattern[str]") -> None:
+    def read(text: str) -> None:
+        if name in AT_ONE_POSITION:
+            pattern.match(text)
+        else:
+            pattern.sub("", text)
+
+    for unit in HOSTILE:
+        assert_is_linear(read, "", unit)
+
+
+def assert_is_linear(read: Callable[[str], object], start: str, unit: str) -> None:
+    """Four times the text should take about four times as long, and sixteen if quadratic.
+
+    Short times are noise, and a busy machine can slow a measurement, so it has three chances.
+    """
+    for _ in range(3):
+        times = []
+        for size in (10_000, 40_000):
+            text = start + unit * (size // len(unit))
+            began = time.perf_counter()
+            read(text)
+            times.append(time.perf_counter() - began)
+        if times[1] < 0.05 or times[1] < 8 * times[0]:
+            return
+    pytest.fail(f"{unit!r} took {times} seconds")
+
+
+def test_a_text_that_is_too_long_becomes_a_note() -> None:
+    longest = "a " * (128 * 1024)
+    assert redact(longest) == longest
+    text = f"{longest}x"
+    note = redact(text)
+    assert re.fullmatch(rf"\[too long: 262145 characters, {PRINT}\]", note)
+    assert redact(note) == note
+    assert redact({text: [text]}) == {note: [note]}
+    assert redact(text[:-1] + "y") != note

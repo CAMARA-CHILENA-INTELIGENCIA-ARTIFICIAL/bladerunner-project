@@ -55,8 +55,10 @@ Known limits:
 
 Rules for code that acts on a session:
 
-- Tell the session's own events by their source, `session`. Sensors can use neither that
-  source nor the types of those events.
+- Tell the session's own events by their source, `session`. Sensors can use neither a source that
+  starts with it nor the types of those events.
+- A sensor that gave no data is an event of the source `sensors`, with its name in the payload.
+  Sensors cannot use that source either.
 - Check `expires_at` just before acting: the TTL can run out while `authorize` is recorded.
 - If `authorize` raises anything other than `TransitionRejected`, do not act, and abort the
   session: it may be left in `containing`, which the TTL does not close.
@@ -107,8 +109,10 @@ that cannot be serialized becomes an `unserializable` event without its content.
 Known limits:
 
 - A secret with no recognizable name or shape in free text, or the value of a short option
-  such as `-p`, is not detected. The docstring of `redaction.py` has more cases. Neither are Kubernetes `name` and `value` pairs written as text,
-  nor a private key split into a list of lines.
+  such as `-p`, is not detected. Neither are Kubernetes `name` and `value` pairs written as text,
+  nor a private key split into a list of lines. The docstring of `redaction.py` has more cases.
+- A text of more than 256 Ki characters is stored only as its length and fingerprint. The value is
+  provisional until TASK-023.
 - An identity that looks like a secret is hidden for good, because the fingerprint key is never
   saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded
   must be decided before TASK-015 and TASK-024.

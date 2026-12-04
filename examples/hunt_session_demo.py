@@ -35,7 +35,7 @@ def _timeline(path: Path) -> None:
                 f"{payload['from']} -> {payload['to']}  ({payload['event']}, by {payload['actor']})"
             )
         elif event["type"] == "sensor_status":
-            what = f"sensor '{event['source']}': {payload['status']} ({payload['reason']})"
+            what = f"sensor '{payload['sensor']}': {payload['status']} ({payload['reason']})"
         else:
             what = f"{event['source']}: {event['type']}"
         print(f"  {event['seq']:>2}  {event['recorded_at'][11:19]}  {what}")

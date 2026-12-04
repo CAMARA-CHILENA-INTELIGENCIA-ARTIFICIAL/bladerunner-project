@@ -42,8 +42,11 @@ _SESSION_TYPES = (
     "record_rejected",
 )
 
-# Only ASCII, so that no sensor can have a name that looks like another.
-_SOURCE = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
+# Source of the events that say that a sensor gave no data. Only ``record_unavailable`` uses it.
+_SENSORS = "sensors"
+
+# Sources and types. Only ASCII, so that none has characters that look like others.
+_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
 
 # Longest text that the session accepts in those events, in characters.
 _MAX_TEXT = 10_000
@@ -123,6 +126,16 @@ def _require_text(name: str, value: object) -> None:
         raise ValueError(f"{name} must be text and not blank")
 
 
+def _require_timedelta(name: str, value: object) -> None:
+    if type(value) is not timedelta:  # a subclass can change how it is compared
+        raise ValueError(f"{name} must be a timedelta")
+
+
+def _is_name(value: object) -> bool:
+    # A subclass of str can say that it is not equal to a reserved name.
+    return type(value) is str and _NAME.fullmatch(value) is not None
+
+
 def _recordable(text: object) -> str:
     """Replace what could make the recorder discard a whole event of the session.
 
@@ -130,6 +143,7 @@ def _recordable(text: object) -> str:
     """
     if not isinstance(text, str):
         return "[not text]"
+    text = str.__str__(text)  # a subclass can change its length
     return text if len(text) <= _MAX_TEXT else "[too long]"
 
 
@@ -149,6 +163,9 @@ class HuntSession:
         max_extension: timedelta = MAX_EXTENSION,
     ) -> None:
         """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them."""
+        _require_timedelta("ttl", ttl)
+        _require_timedelta("max_ttl", max_ttl)
+        _require_timedelta("max_extension", max_extension)
         self._clock = clock or SystemClock()
         self._verify_extension = verify_extension
         self._max_extension = min(max_extension, MAX_EXTENSION)
@@ -167,7 +184,10 @@ class HuntSession:
             raise ValueError("ttl must be positive")
         if ttl > min(max_ttl, MAX_TTL):
             raise ValueError("ttl is too long")
-        self._expires_at = created_at + ttl
+        try:
+            self._expires_at = created_at + ttl
+        except OverflowError as exc:
+            raise ValueError("ttl ends after the last possible date") from exc
         self._deadline = self._clock.monotonic() + ttl.total_seconds()
         self._overdue = False
 
@@ -241,16 +261,23 @@ class HuntSession:
 
         Readers must tell the events of the session by their source, not only by their type.
         """
-        if not isinstance(source, str) or not _SOURCE.fullmatch(source) or source == _SESSION:
-            raise ValueError(f"source must match {_SOURCE.pattern} and not be {_SESSION!r}")
-        if type in _SESSION_TYPES:
-            raise ValueError(f"type {type!r} is reserved for the session")
+        if not _is_name(source) or source.startswith(_SESSION) or source == _SENSORS:
+            raise ValueError(f"source must match {_NAME.pattern} and not be a reserved one")
+        if not _is_name(type) or type in _SESSION_TYPES:
+            raise ValueError(f"type must match {_NAME.pattern} and not be one of the session's")
         return self._run(lambda: self._observe(source, type, payload), EvidenceError)
 
     def record_unavailable(self, sensor: str, reason: str) -> str:
-        """Record that a sensor gave no data, which is never the same as no activity."""
-        payload = {"status": "UNAVAILABLE", "reason": _recordable(reason)}
-        return self.record(sensor, "sensor_status", payload)
+        """Record that a sensor gave no data, which is never the same as no activity.
+
+        Any name is accepted, so that this is never lost.
+        """
+        payload = {
+            "sensor": _recordable(sensor),
+            "status": "UNAVAILABLE",
+            "reason": _recordable(reason),
+        }
+        return self._run(lambda: self._observe(_SENSORS, "sensor_status", payload), EvidenceError)
 
     def extend_ttl(self, extra: timedelta, *, actor: str, signature: bytes) -> None:
         _require_text("actor", actor)
@@ -344,11 +371,16 @@ class HuntSession:
     def _propose_extension(self, extra: timedelta, actor: str) -> tuple[datetime, datetime]:
         current = self._expires_at
         self._check_extendable(current, actor)
+        if type(extra) is not timedelta:
+            self._reject_extension("the extension must be a timedelta", actor)
         if extra <= timedelta(0):
             self._reject_extension("the extension must be positive", actor)
         if extra > self._max_extension:
             self._reject_extension("the extension is too long", actor)
-        return current, current + extra
+        try:
+            return current, current + extra
+        except OverflowError:
+            self._reject_extension("the extension ends after the last possible date", actor)
 
     def _extend(self, current: datetime, proposed: datetime, actor: str, accepted: bool) -> None:
         self._check_extendable(current, actor)
