@@ -87,22 +87,24 @@ _NAMED = re.compile(
 # Tokens with a prefix. `sk-` also ends words such as `task-`.
 _TOKEN = re.compile(
     r"(?:sk-(?:ant|proj|svcacct|admin|None)-|gl(?:pat|dt|rt)-|glsa_|xox[a-z]-|xapp-|AIza|pypi-AgE"
-    r"|PMAK-|hvs\.|SG\.|ya29\.|(?<!\w)1//0)[\w.-]{10,}"
+    r"|PMAK-|hvs\.|SG\.|ya29\.)[\w.-]{10,}|(?<!\w)1//0[\w-]{20,}"
     r"|(?:(?<![A-Za-z]{2})sk-|[rs]k_(?:live|test|prod)_|hf_|HF_|npm_|dop_v1_|shpat_|dapi|lin_api_"
     r"|pul-|rubygems_|sntryu_|dp\.pt\.)[A-Za-z0-9]{16,}"
 )
-# What else `-u` can be followed by: the numbers of a user and its group, or a URL.
-_NOT_A_LOGIN = rf"(?!\d+:\d+(?![^\s\"'])|\w+://|{_FINGERPRINT.pattern})"
+# What else `-u` can be followed by: the numbers of a user and its group, or a URL. With `-U`, pip
+# also takes `git+https://...` and `name @ https://...`.
+_NOT_A_LOGIN = rf"(?!\d+:\d+(?![^\s\"'])|(?:[\w.-]+ @ )?\w+(?:\+\w+)?://|{_FINGERPRINT.pattern})"
 _LOGIN = re.compile(rf"{_NOT_A_LOGIN}[^:]*:")
-# `curl -u user:password`, as a command or as a list written in text. The user has a maximum length:
-# without it, each option would read the rest of the line.
+# `curl -u user:password`, as a command or as a list written in text. The colon is searched for in
+# 257 characters only, or each option would read the rest of the line. A longer user is hidden.
 _LOGIN_IN_TEXT = re.compile(
     rf"(?<![\w-]){_LOGIN_OPTION}"
     r"(?:[\\\"']*[ \t]*,\s*|(?:[ \t=]|\\\r?\n)+|[\"']?\r?\n[ \t]*-[ \t]+)"
     rf"(?P<quote>[\\\"']{{1,3}})?"
-    rf"(?={_NOT_A_LOGIN}(?(quote)[^\n:\"']{{0,256}}|[^\s:=\"']{{0,256}})[\"']?:)"
+    rf"(?={_NOT_A_LOGIN}(?(quote)(?:[^\n:\"']{{257}}|[^\n:\"']{{0,256}}[\"']?:)"
+    r"|(?:[^\s:=\"']{257}|[^\s:=\"']{0,256}[\"']?:)))"
 )
-_UNQUOTED = re.compile(r"[^\s:]*:(?:\"[^\"\n]*\"|'[^'\n]*')?(?:\\.|[^\s\\])*")
+_UNQUOTED = re.compile(r"[^\s:]*:?(?:\"[^\"\n]*\"|'[^'\n]*')?(?:\\.|[^\s\\])*")
 _NETRC = re.compile(r"((?:machine|login)\s+\S+\s+password\s+)(\"[^\"]*\"|'[^']*'|\S+)")
 # A name at the start of a line, with only a space before its value.
 _FIRST_WORD = re.compile(

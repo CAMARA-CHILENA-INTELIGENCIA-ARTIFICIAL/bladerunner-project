@@ -58,6 +58,7 @@ Rules for code that acts on a session:
 - Tell the session's own events by their source, `session`. Sensors can use neither a source that
   starts with it nor the types of those events.
 - A sensor that gave no data is an event of the source `sensors`, with its name in the payload.
+  Sensors cannot use that source either.
 - Check `expires_at` just before acting: the TTL can run out while `authorize` is recorded.
 - If `authorize` raises anything other than `TransitionRejected`, do not act, and abort the
   session: it may be left in `containing`, which the TTL does not close.

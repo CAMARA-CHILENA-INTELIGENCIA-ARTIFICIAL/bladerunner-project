@@ -42,7 +42,7 @@ _SESSION_TYPES = (
     "record_rejected",
 )
 
-# Source of the events that say that a sensor gave no data.
+# Source of the events that say that a sensor gave no data. Only ``record_unavailable`` uses it.
 _SENSORS = "sensors"
 
 # Sources and types. Only ASCII, so that none has characters that look like others.
@@ -143,6 +143,7 @@ def _recordable(text: object) -> str:
     """
     if not isinstance(text, str):
         return "[not text]"
+    text = str.__str__(text)  # a subclass can change its length
     return text if len(text) <= _MAX_TEXT else "[too long]"
 
 
@@ -260,8 +261,8 @@ class HuntSession:
 
         Readers must tell the events of the session by their source, not only by their type.
         """
-        if not _is_name(source) or source.startswith(_SESSION):
-            raise ValueError(f"source must match {_NAME.pattern} and not start with {_SESSION!r}")
+        if not _is_name(source) or source.startswith(_SESSION) or source == _SENSORS:
+            raise ValueError(f"source must match {_NAME.pattern} and not be a reserved one")
         if not _is_name(type) or type in _SESSION_TYPES:
             raise ValueError(f"type must match {_NAME.pattern} and not be one of the session's")
         return self._run(lambda: self._observe(source, type, payload), EvidenceError)
@@ -276,7 +277,7 @@ class HuntSession:
             "status": "UNAVAILABLE",
             "reason": _recordable(reason),
         }
-        return self.record(_SENSORS, "sensor_status", payload)
+        return self._run(lambda: self._observe(_SENSORS, "sensor_status", payload), EvidenceError)
 
     def extend_ttl(self, extra: timedelta, *, actor: str, signature: bytes) -> None:
         _require_text("actor", actor)
