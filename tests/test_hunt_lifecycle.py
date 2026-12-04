@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State, Transition, to_mermaid
+
+S, E = State, Event
+
+NON_FINAL = [s for s in State if s is not State.CLOSED]
+
+# Hand-written copy of the design table: the table in the code must equal it exactly.
+EXPECTED: dict[tuple[State, Event], Transition] = {
+    (S.TRIGGERED, E.PREPARE): Transition(S.PREPARING),
+    (S.PREPARING, E.SENSORS_READY): Transition(S.OBSERVING),
+    (S.OBSERVING, E.PROPOSE): Transition(S.PROPOSAL),
+    (S.PROPOSAL, E.REJECT): Transition(S.OBSERVING),
+    (S.PROPOSAL, E.AUTHORIZE): Transition(S.CONTAINING, enforce_only=True),
+    (S.CONTAINING, E.ACTION_FINISHED): Transition(S.VERIFYING),
+    (S.VERIFYING, E.CONTAINMENT_HELD): Transition(S.CLOSED),
+    (S.VERIFYING, E.CONTAINMENT_FAILED): Transition(S.PROPOSAL),
+    (S.TRIGGERED, E.TTL_EXPIRED): Transition(S.CLOSED),
+    (S.PREPARING, E.TTL_EXPIRED): Transition(S.CLOSED),
+    (S.OBSERVING, E.TTL_EXPIRED): Transition(S.CLOSED),
+    (S.PROPOSAL, E.TTL_EXPIRED): Transition(S.CLOSED),
+    (S.TRIGGERED, E.ABORT): Transition(S.CLOSED),
+    (S.PREPARING, E.ABORT): Transition(S.CLOSED),
+    (S.OBSERVING, E.ABORT): Transition(S.CLOSED),
+    (S.PROPOSAL, E.ABORT): Transition(S.CLOSED),
+    (S.CONTAINING, E.ABORT): Transition(S.CLOSED),
+    (S.VERIFYING, E.ABORT): Transition(S.CLOSED),
+}
+
+
+def test_table_matches_the_design() -> None:
+    assert len(EXPECTED) == 18
+    assert dict(TRANSITIONS) == EXPECTED
+
+
+def test_nothing_leaves_closed() -> None:
+    assert not [key for key in TRANSITIONS if key[0] is State.CLOSED]
+
+
+@pytest.mark.parametrize("state", NON_FINAL)
+def test_every_non_final_state_can_abort(state: State) -> None:
+    assert TRANSITIONS[(state, Event.ABORT)].target is State.CLOSED
+
+
+def test_only_authorize_is_enforce_only() -> None:
+    flagged = {key[1] for key, t in TRANSITIONS.items() if t.enforce_only}
+    assert flagged == {Event.AUTHORIZE}
+
+
+def test_table_is_read_only() -> None:
+    with pytest.raises(TypeError):
+        TRANSITIONS[(State.CLOSED, Event.ABORT)] = Transition(State.CLOSED)  # type: ignore[index]
+    with pytest.raises(TypeError):
+        del TRANSITIONS[(State.TRIGGERED, Event.PREPARE)]  # type: ignore[attr-defined]
+
+
+def test_mermaid_covers_every_transition() -> None:
+    text = to_mermaid()
+    assert text.startswith("stateDiagram-v2")
+    assert "[*] --> triggered" in text
+    assert "closed --> [*]" in text
+    for (state, event), transition in TRANSITIONS.items():
+        assert f"{state.value} --> {transition.target.value}: {event.value}" in text
+
+
+BEGIN = "<!-- BEGIN GENERATED: hunt-lifecycle -->"
+END = "<!-- END GENERATED: hunt-lifecycle -->"
+
+
+def test_architecture_diagram_is_in_sync() -> None:
+    doc = Path(__file__).resolve().parents[1] / "docs" / "architecture.md"
+    text = doc.read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert BEGIN in text and END in text, "generated markers missing from docs/architecture.md"
+    between = text.split(BEGIN, 1)[1].split(END, 1)[0].strip()
+    expected = f"```mermaid\n{to_mermaid().strip()}\n```"
+    assert between == expected, (
+        "docs/architecture.md is out of date. Regenerate the block between the "
+        'hunt-lifecycle markers with: python -c "from bladerunner.hunt.lifecycle import '
+        'to_mermaid; print(to_mermaid())" and paste it inside a ```mermaid fence.'
+    )

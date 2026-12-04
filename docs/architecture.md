@@ -1,10 +1,44 @@
 # Bladerunner Architecture
 
-> **This document describes the v0.1 host-level MVP (legacy).** The target
-> architecture — control plane, hunt sessions, policy engine, signed
-> approvals, evidence manifest — is defined in ADR-007
-> (`docs/decisions.md`) and will replace this document task by task,
-> starting with TASK-011.
+> **The sections from "Overview" onward describe the v0.1 host-level MVP
+> (legacy).** The target architecture — control plane, hunt sessions, policy
+> engine, signed approvals, evidence manifest — is defined in ADR-007
+> (`docs/decisions.md`) and will replace those sections task by task, starting
+> with TASK-011.
+
+## Hunt session lifecycle
+
+A hunt session moves through the states below. The transition table in
+`src/bladerunner/hunt/lifecycle.py` is the single source of truth; this
+diagram is generated from it and a test fails if they drift apart. `authorize`
+is only accepted in `enforce` mode, `ttl_expired` is emitted only by the
+session clock, and `abort` closes the session from any non-final state.
+
+<!-- BEGIN GENERATED: hunt-lifecycle -->
+```mermaid
+stateDiagram-v2
+    [*] --> triggered
+    triggered --> preparing: prepare
+    preparing --> observing: sensors_ready
+    observing --> proposal: propose
+    proposal --> observing: reject
+    proposal --> containing: authorize (enforce only)
+    containing --> verifying: action_finished
+    verifying --> closed: containment_held
+    verifying --> proposal: containment_failed
+    triggered --> closed: ttl_expired
+    preparing --> closed: ttl_expired
+    observing --> closed: ttl_expired
+    proposal --> closed: ttl_expired
+    triggered --> closed: abort
+    preparing --> closed: abort
+    observing --> closed: abort
+    proposal --> closed: abort
+    containing --> closed: abort
+    verifying --> closed: abort
+    closed --> [*]
+```
+<!-- END GENERATED: hunt-lifecycle -->
 
 ## Overview
 
