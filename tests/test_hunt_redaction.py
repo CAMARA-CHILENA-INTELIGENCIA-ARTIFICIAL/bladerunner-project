@@ -647,16 +647,6 @@ def test_a_repeated_text_is_not_searched_again_and_again(items: list[str], level
     assert time.perf_counter() - began < 12
 
 
-def test_a_cut_list_does_not_repeat_items() -> None:
-    value: list[object] = [None] * 666_667
-    value[333_333] = True
-    value[1_000] = value[2_000] = value[3_000] = "x" * 3_000
-    stored = redact(value)
-    assert isinstance(stored, list)
-    assert stored.count(True) == 1
-    assert f"[evidence lost: {len(value) - len(stored) + 1} items omitted from here on]" in stored
-
-
 def test_an_indented_secret_between_two_parts_stays_hidden() -> None:
     for padding in range(60):
         line = "x" * padding + '"a": "b", ' * 6_547

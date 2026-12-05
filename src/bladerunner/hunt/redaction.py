@@ -55,8 +55,11 @@ _VALUE = 3
 _MIN_ROOM = 16 * 1024
 _LEAST = 1024
 
-# In such a payload, what replaces a list or a table that also appears somewhere else.
+# In such a payload, what replaces something that also appears somewhere else, unless it is short.
+# JSON readers repeat the keys too.
 _REPEATED = "[repeated]"
+_SHORT = 2 * _VALUE
+_SHORT_KEY = 64
 
 # How many items at each end of a list are kept before the others.
 _ENDS = 32
@@ -244,6 +247,8 @@ class Redactor:
             value = value.decode(errors="surrogateescape")
         elif isinstance(value, date):
             value = str(value)
+        if isinstance(value, _Repeated) and not hide:
+            return _REPEATED
         if isinstance(value, str):
             if hide:
                 return self._fingerprint(value)
@@ -458,28 +463,44 @@ def _parts(value: Any) -> Iterator[object]:
     return chain(value, value.values()) if isinstance(value, Mapping) else iter(value)
 
 
+class _Repeated(str):
+    """Stands for something that is whole in another place. A text keeps its content, which can be
+    the name of a secret."""
+
+    __slots__ = ()
+
+
 def _fold(payload: object, memory: _Memory) -> object:
     """A copy where what is repeated appears whole only once.
 
     A few references can make a small payload endless, and leave no room for its content.
     """
     result: list[object] = []
-    seen: set[tuple[int, int]] = set()
+    # By identity, and by what is hidden: what was hidden where it appeared first must still be seen
+    # where it is not.
+    seen: dict[tuple[int, int], tuple[object, _Repeated]] = {}
+
+    def once(value: object, hide: int, shortest: int) -> Any:
+        if memory.of(value) <= shortest:
+            return value
+        if known := seen.get((id(value), hide)):
+            return known[1]
+        seen[id(value), hide] = value, _Repeated(value if isinstance(value, str) else _REPEATED)
+        return value
+
     pending: list[tuple[Any, Iterator[_Item]]] = [(result, _each([payload], _NOTHING, memory))]
     while pending:
         copy, items = pending[-1]
         for key, item, hide in items:
+            if isinstance(key, _CONTAINERS):  # YAML has lists as keys
+                key, item = (len(copy),), [key, item]
+            item = once(item, hide, _SHORT)
             nested = None
             if isinstance(item, _CONTAINERS):
-                # What was hidden where it appeared first must still be seen where it is not.
-                if (id(item), hide) in seen and memory.of(item) > 2 * len(_REPEATED):
-                    item = _REPEATED
-                else:
-                    seen.add((id(item), hide))
-                    nested = _each(item, hide, memory)
-                    item = {} if isinstance(item, Mapping) else []
+                nested = _each(item, hide, memory)
+                item = {} if isinstance(item, Mapping) else []
             if isinstance(copy, dict):
-                copy[key] = item
+                copy[once(key, hide, _SHORT_KEY)] = item
             else:
                 copy.append(item)
             if nested:
@@ -558,6 +579,8 @@ def _share(
 
 def _length(value: object) -> int:
     """The characters of a string, or the digits of an integer, counted without writing them."""
+    if isinstance(value, _Repeated):
+        return 0
     if isinstance(value, (str, bytes)):
         return len(value)
     if isinstance(value, int):
