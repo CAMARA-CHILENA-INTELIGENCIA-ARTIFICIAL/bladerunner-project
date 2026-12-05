@@ -142,10 +142,15 @@ def test_the_timeline_does_not_show_a_sensor_event_as_a_transition(
     forged = json.loads((path / "events" / "000001.json").read_text())
     forged.update(seq=2, source="falco")
     (path / "events" / "000002.json").write_text(json.dumps(forged))
+    forged.update(seq=3, type="sensor_status")
+    forged["payload"] = {"sensor": "hubble", "status": "OK", "reason": "fine"}
+    (path / "events" / "000003.json").write_text(json.dumps(forged))
     _load_demo()._timeline(path)
     out = capsys.readouterr().out
     assert out.count("triggered -> preparing") == 1
     assert "falco: transition" in out
+    assert "falco: sensor_status" in out
+    assert "hubble" not in out
 
 
 def test_the_demo_fails_when_a_change_goes_unnoticed(

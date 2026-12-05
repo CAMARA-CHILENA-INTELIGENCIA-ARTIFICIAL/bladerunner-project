@@ -47,7 +47,14 @@ Known limits:
   provisional until TASK-027 measures them. The number of extensions is not limited.
 - An expired session waits for an action or verification in progress. If that hangs, only
   `abort` closes the session.
-- Evidence is written under the session lock: a disk write that hangs also blocks `abort`.
+- `abort` never waits for another call. It closes the session at once, and the operations in
+  progress record it and seal the evidence when they end, so `manifest_sha256` can still be `None`
+  when it returns. Stop the sensors and wait for their calls before you read it or exit.
+- If the session was already closing for another reason, the evidence shows that reason, and the
+  abort is only logged.
+- A log handler that hangs can delay the return of `abort`, but the session is already closed.
+- A close also waits, to be recorded, for the observations that the session had already accepted.
+  Many large and hostile ones can delay the seal, but not the close.
 - If writing evidence fails or is interrupted, the session closes from any state and its
   evidence stays unsealed.
 - Two interruptions within the same cleanup can leave the session busy: it ignores its TTL
@@ -58,7 +65,8 @@ Rules for code that acts on a session:
 - Tell the session's own events by their source, `session`. Sensors can use neither a source that
   starts with it nor the types of those events.
 - A sensor that gave no data is an event of the source `sensors`, with its name in the payload.
-  Sensors cannot use that source either.
+  Tell it by that source, not by its type. Sensors can use neither of them, nor a source that
+  starts with `sensors`.
 - Check `expires_at` just before acting: the TTL can run out while `authorize` is recorded.
 - If `authorize` raises anything other than `TransitionRejected`, do not act, and abort the
   session: it may be left in `containing`, which the TTL does not close.
@@ -111,13 +119,16 @@ Known limits:
 - A secret with no recognizable name or shape in free text, or the value of a short option
   such as `-p`, is not detected. Neither are Kubernetes `name` and `value` pairs written as text,
   nor a private key split into a list of lines. The docstring of `redaction.py` has more cases.
-- A text of more than 256 Ki characters is stored only as its length and fingerprint. The value is
-  provisional until TASK-023.
+- A payload of more than two million characters is stored in part: the short values first, and the
+  beginning and the end of the long ones. `[evidence lost: ...]` says how much is missing. It never
+  means that there was no activity. In such a payload, what YAML references repeat is written
+  once, and the other places say `[repeated]`.
+- Data nested in more than 32 levels loses its levels, not its content.
+- In a text of more than 64 Ki characters, a secret of more than 8 Ki can be left partly visible.
 - An identity that looks like a secret is hidden for good, because the fingerprint key is never
   saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded
   must be decided before TASK-015 and TASK-024.
-- Redaction runs under the session lock, so a flood of very large events can delay an `abort` by
-  seconds.
+- Redaction of observations runs one at a time, so a large hostile one delays those of other sensors.
 - The evidence of a session has no size limit. A flood can fill the disk, and the failed write
   closes the session.
 - On POSIX only the owner can read the evidence folders that the store creates. A root folder that

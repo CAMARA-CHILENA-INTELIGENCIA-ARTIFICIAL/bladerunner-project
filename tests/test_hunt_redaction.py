@@ -10,6 +10,7 @@ import re
 import time
 import tracemalloc
 from collections.abc import Callable, Iterator
+from datetime import date
 from typing import Any
 
 import pytest
@@ -264,16 +265,26 @@ def test_keys_become_text_as_in_json() -> None:
     assert redact({1: "a", None: "b", False: "c"}) == {"1": "a", "null": "b", "false": "c"}
 
 
-@pytest.mark.parametrize("value", [{1, 2}, b"raw", object(), {(1, 2): "a"}, {b"raw": 1}])
+@pytest.mark.parametrize("value", [object(), 1j, {object(): "raw"}])
 def test_what_json_cannot_hold_is_refused(value: object) -> None:
     with pytest.raises(TypeError) as error:
         redact([value])
     assert "raw" not in str(error.value)
 
 
-def test_keys_that_would_overwrite_each_other_are_refused() -> None:
-    with pytest.raises(ValueError, match="same key"):
-        redact({1: "a", "1": "b"})
+def test_keys_that_would_overwrite_each_other_are_told_apart() -> None:
+    assert redact({1: "a", "1": "b"}) == {"1": "a", "1 [repeated key 1]": "b"}
+
+
+def test_what_only_yaml_has_becomes_json() -> None:
+    value = {(1, "a"): b"raw \xff", "day": date(2026, 1, 2), "set": {1}}
+    assert redact(value) == {'[1, "a"]': "raw \udcff", "day": "2026-01-02", "set": [1]}
+
+
+def test_an_integer_that_json_cannot_write_is_kept_in_hexadecimal() -> None:
+    huge = -(1 << 20_000)
+    assert redact({"x": huge, huge: 1}) == {"x": hex(huge), hex(huge): 1}
+    assert re.fullmatch(PRINT, redact({"password": huge})["password"])
 
 
 def test_an_argument_is_not_expanded_to_decide_if_it_is_a_count() -> None:
@@ -288,7 +299,7 @@ def test_an_argument_is_not_expanded_to_decide_if_it_is_a_count() -> None:
 @pytest.mark.parametrize("sign", [1, -1])
 @pytest.mark.parametrize("where", ["value", "key"])
 def test_a_huge_integer_counts_as_its_digits(where: str, sign: int, hidden: bool) -> None:
-    """An integer of 2.4 million digits is refused, and without writing any of them."""
+    """An integer of 2.4 million digits is replaced by a note, without writing any of them."""
     huge = sign * (1 << 8_000_000)
     value: object
     if where == "key":
@@ -299,12 +310,12 @@ def test_a_huge_integer_counts_as_its_digits(where: str, sign: int, hidden: bool
         value = {"password": value}
     tracemalloc.start()
     try:
-        with pytest.raises(ValueError, match="too large"):
-            redact(value)
+        stored = str(redact(value))
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
     assert peak < 1_000_000
+    assert re.search(r"\[evidence lost: an integer of \d+ digits\]", stored)
 
 
 def test_ordinary_integers_and_booleans_are_kept() -> None:
@@ -312,20 +323,84 @@ def test_ordinary_integers_and_booleans_are_kept() -> None:
     assert redact(value) == [0, -5, 7, True, False, -(1 << 70), {"0": 1, "-3": True}]
 
 
-def test_endless_nesting_is_refused() -> None:
-    loop: list[object] = []
-    loop.append(loop)
-    with pytest.raises(RecursionError):
-        redact(loop)
+def test_a_value_inside_itself_is_stored_once() -> None:
+    loop: list[object] = ["first"]
+    loop += loop, {"password": loop}, "last"
+    assert redact(loop) == ["first", "[repeated]", {"password": redact_hidden(loop)}, "last"]
+
+
+def redact_hidden(loop: list[object]) -> object:
+    """What is stored of the same value where it must be hidden."""
+    stored = redact({"password": loop})
+    assert isinstance(stored, dict)
+    return stored["password"]
+
+
+def test_a_key_made_of_references_is_not_read_again_and_again() -> None:
+    key: tuple[object, ...] = ("abc",) * 5
+    for _ in range(22):
+        key = (key, key)
+    began = time.perf_counter()
+    stored = str(redact([{key: "first"}, {key: "second", (0,): "third"}]))
+    assert time.perf_counter() - began < 8
+    assert all(text in stored for text in ("abc", "first", "second", "third"))
+
+
+def test_a_repeated_name_still_hides_its_value() -> None:
+    name = "DB_PASSWORD " + "x" * 300
+    tables: list[object] = [{"name": name, "value": SECRET}, {name: SECRET, "a": 1}]
+    lists: list[object] = [["--" + "password" * 40, SECRET]]
+    stored = str(redact([*tables, *lists, [tables[0], ["x" * 2_000_000]], *tables, *lists]))
+    assert SECRET not in stored
+    option = "--" + "password" * 40
+    assert SECRET not in str(redact([[option, SECRET, i] for i in range(10_000)]))
+    assert SECRET not in str(redact([{"name": name, "value": SECRET} for _ in range(10_000)]))
+
+
+def test_a_key_first_seen_where_it_is_hidden_is_kept_where_it_is_not() -> None:
+    key = "reset via curl " + "c" * 60
+    padding = "f" * 70
+    payload = json.loads(
+        json.dumps({"password": {key: 1}, "x": {key: 2}, "p": [{padding: 0}] * 30_000})
+    )
+    stored = redact(payload)
+    assert isinstance(stored, dict)
+    assert key in str(stored["x"])
+
+
+def test_a_hidden_text_is_not_fingerprinted_again_and_again() -> None:
+    text = "q" * 1_000_000
+    began = time.perf_counter()
+    stored = redact({"password": [text] * 30_000})
+    assert time.perf_counter() - began < 12
+    assert "q" * 100 not in str(stored)
+
+
+def test_references_do_not_make_the_payload_larger_than_its_limit() -> None:
+    stored = json.dumps(redact({"a": ["c" * 100] * 1_000_000}))
+    assert len(stored) < 1.5 * redaction._MAX_SIZE
+
+
+def test_a_name_after_long_indentation_still_hides_its_value() -> None:
+    for spaces in (17_000, 30_000, 70_000):
+        text = "a" * 40_000 + "\n" + " " * spaces + "password " + SECRET + "\n" + "b" * 1_000
+        assert SECRET not in str(redact(text))
+
+
+def test_only_a_payload_that_does_not_fit_has_references() -> None:
+    table = {"cmd": "x" * 1_000}
+    assert redact([table] * 1_000) == [table] * 1_000
+    assert redact([table] * 3_000) == [table] + ["[repeated]"] * 2_999
 
 
 @pytest.mark.parametrize("seed", ["x", "x" * 1_000_000])
-def test_a_small_payload_that_expands_is_refused(seed: str) -> None:
+def test_a_small_payload_that_expands_is_cut(seed: str) -> None:
     value: object = seed
     for _ in range(60):
         value = [value, value]
-    with pytest.raises(ValueError, match="too large"):
-        redact(value)
+    stored = json.dumps(redact(value))
+    assert "[repeated]" in stored
+    assert len(stored) < 4 * redaction._MAX_SIZE
 
 
 # What the patterns look for, repeated without ever completing a secret.
@@ -468,12 +543,163 @@ def assert_is_linear(read: Callable[[str], object], start: str, unit: str) -> No
     pytest.fail(f"{unit!r} took {times} seconds")
 
 
-def test_a_text_that_is_too_long_becomes_a_note() -> None:
-    longest = "a " * (128 * 1024)
-    assert redact(longest) == longest
-    text = f"{longest}x"
-    note = redact(text)
-    assert re.fullmatch(rf"\[too long: 262145 characters, {PRINT}\]", note)
-    assert redact(note) == note
-    assert redact({text: [text]}) == {note: [note]}
-    assert redact(text[:-1] + "y") != note
+@pytest.mark.parametrize("unit", ["-u,", "-u,\\\\", "password ", "a "])
+def test_a_very_long_hostile_text_is_read_in_linear_time(unit: str) -> None:
+    for _ in range(3):
+        times = []
+        for size in (1_000_000, 1_999_000):
+            text = unit * (size // len(unit))
+            began = time.perf_counter()
+            assert "omitted" not in redact(text)
+            times.append(time.perf_counter() - began)
+        if times[1] < 4 * times[0]:
+            return
+    pytest.fail(f"{unit!r} took {times} seconds")
+
+
+def test_a_long_text_without_secrets_is_kept_whole() -> None:
+    text = "".join(f"{i} GET /orders/{i}\n" for i in range(70_000))
+    assert 1_000_000 < len(text) < 2_000_000
+    assert redact(text) == text
+    assert redact({"log": [text]}) == {"log": [text]}
+
+
+@pytest.mark.parametrize(
+    "secret", [f"password={SECRET}", PEM, AWS, GITHUB, JWT, f"curl -u bob:{SECRET}", "a=b\0" + AWS]
+)
+def test_a_secret_is_found_wherever_a_long_text_is_split(secret: str) -> None:
+    """The text is a run of the same secret, so that every split falls inside one."""
+    for shift in range(0, len(secret) + 1, 3):
+        text = "." * shift + " " + f"{secret}\n" * (300_000 // len(secret))
+        stored = redact(text)
+        assert "omitted" not in stored
+        for part in (SECRET, PEM_BODY, AWS[4:], GITHUB[4:], JWT[8:]):
+            assert part not in stored
+
+
+def test_only_the_middle_of_a_text_that_is_too_long_is_lost() -> None:
+    # The secrets are where the text is cut.
+    secret = f" password={SECRET} "
+    text = "first " + secret * 200_000 + " last"
+    stored = redact(text)
+    assert stored.startswith("first ") and stored.endswith(" last")
+    assert SECRET not in stored
+    note = re.search(rf"\[evidence lost: (\d+) characters omitted, {PRINT}\]", stored)
+    assert note is not None
+    assert int(note[1]) == len(text) - redaction._MAX_SIZE
+
+
+def test_what_is_lost_of_a_list_or_a_table_is_counted() -> None:
+    stored = redact(list(range(300_000)))
+    assert stored[0] == 0 and stored[-1] == 299_999
+    assert f"[evidence lost: {300_001 - len(stored)} items omitted from here on]" in stored
+    stored = redact({"[evidence lost]": "forged", **{str(i): i for i in range(300_000)}})
+    notes = [key for key in stored if "lost" in key]
+    assert notes == ["[evidence lost]", "[evidence lost] "]
+    assert stored[notes[0]] == "forged"
+    assert stored[notes[1]] == f"{300_002 - len(stored)} items omitted"
+
+
+@pytest.mark.parametrize("repeated", ["--" + "a" * 60_000, "a" * 60_000])
+@pytest.mark.parametrize("before", ["", "-u", "x"])
+def test_a_repeated_reference_is_not_read_again_and_again(repeated: str, before: str) -> None:
+    """YAML aliases: a document of a few kilobytes can repeat a long text thousands of times."""
+    value = [repeated, before] * 6_000
+    began = time.perf_counter()
+    redact(value)
+    assert time.perf_counter() - began < 5
+
+
+@pytest.mark.parametrize(
+    "repeated",
+    [[0] * 600_000, {str(i): 0 for i in range(300_000)}, set(range(600_000))],
+    ids=["list", "table", "set"],
+)
+def test_a_repeated_list_or_table_is_not_read_again_and_again(repeated: object) -> None:
+    # Compared with reading it once, on the same machine: CI runners under coverage are slow.
+    began = time.perf_counter()
+    redact({"a": [repeated]})
+    once = time.perf_counter() - began
+    began = time.perf_counter()
+    stored = str(redact({"a": [repeated] * 200}))
+    assert time.perf_counter() - began < 10 * once + 1
+    assert "[repeated]" in stored
+
+
+def test_a_secret_stays_hidden_where_a_list_is_cut() -> None:
+    for size in (700_000, 700_001):
+        value = ["--password", SECRET] * (size // 2) + ["x"] * (size % 2)
+        assert SECRET not in str(redact(value))
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        ["run", "--password", SECRET],
+        {"a": 1, "name": "DB_PASSWORD", "value": SECRET},
+        {"password": [SECRET]},
+    ],
+    ids=["argument", "environment", "table"],
+)
+def test_a_secret_stays_hidden_where_nested_data_is_cut(
+    secret: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redaction, "_MAX_SIZE", 600)
+    for before in range(250):
+        for after in (0, 5, 200):
+            value: object = [[]] * before + [secret] + [[]] * after
+            for _ in range(32):
+                value = [value]
+            assert SECRET not in str(redact(value))
+
+
+def test_nested_tables_do_not_measure_their_content_again_and_again() -> None:
+    value: object = []
+    for _ in range(7):
+        value = [value] * 10
+    for _ in range(31):
+        value = {"a": value}
+    began = time.perf_counter()
+    assert "[repeated]" in str(redact(value))
+    assert time.perf_counter() - began < 8
+
+
+@pytest.mark.parametrize(
+    "items",
+    [["--" + "a" * 508], ["-u", "1" * 8190], ["-u,\\\\" * 3_000]],
+    ids=["name", "user and password", "long text"],
+)
+@pytest.mark.parametrize("levels", [0, 33])
+def test_a_repeated_text_is_not_searched_again_and_again(items: list[str], levels: int) -> None:
+    value: object = items * 100
+    for _ in range(2):
+        value = [value] * 100
+    for _ in range(levels):
+        value = [value]
+    began = time.perf_counter()
+    assert "[repeated]" in str(redact(value))
+    assert time.perf_counter() - began < 12
+
+
+def test_an_indented_secret_between_two_parts_stays_hidden() -> None:
+    for padding in range(60):
+        line = "x" * padding + '"a": "b", ' * 6_547
+        text = f'data:\n  {line}api key: XYZ\n  password="first\n{SECRET}"\n'  # pragma: allowlist secret
+        assert SECRET not in str(redact(text))
+
+
+@pytest.mark.parametrize("spaces", [0, 40_000, 90_000])
+def test_spaces_before_a_name_do_not_uncover_its_block(spaces: int) -> None:
+    for shift in range(0, 16_384, 4_096):
+        text = "x" * 60_000 + " " * (spaces + shift) + f"password: |\n  {SECRET}\n"
+        assert SECRET not in redact(text)
+
+
+def test_a_secret_stays_hidden_when_its_name_is_lost() -> None:
+    filler = ["x"] * 300_000
+    for value in (
+        [*filler, "--password", SECRET, *filler],
+        {"name": "x" * 2_000_000 + "_PASSWORD", "value": SECRET},
+        {"password": [SECRET * 400_000, SECRET]},
+    ):
+        assert SECRET not in str(redact(value))

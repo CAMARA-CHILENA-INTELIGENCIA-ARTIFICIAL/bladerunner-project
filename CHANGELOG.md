@@ -13,8 +13,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - Evidence hides more secrets: the tokens of common services, and passwords in XML tags,
   `.netrc` files and `curl -u` (TASK-012).
 - Text written by an agent could freeze the whole process while its secrets were searched for, so
-  that a hunt session could not be aborted. The search now takes linear time, and a text of more
-  than 256 Ki characters is stored only as its length and fingerprint (TASK-012).
+  that a hunt session could not be aborted. The search now takes linear time (TASK-012).
+- Aborting a hunt session no longer waits for another thread. Large data written by an agent could
+  delay it by seconds (TASK-011).
+- An agent can no longer erase what it did from the evidence by padding, nesting or repeating it.
+  Data repeated by reference is stored once when it does not fit. Long data is searched for secrets
+  in parts, and what does not fit is cut in the middle, with a note that says how much was lost
+  (TASK-012).
+- Only the hunt session can record that a sensor gave no data (TASK-011).
 - A sensor that gave no data is always recorded, whatever its name is (TASK-011).
 - The log no longer keeps the error message of a failed extension verifier, which could hold
   the signature (TASK-011).

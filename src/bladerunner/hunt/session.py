@@ -6,9 +6,10 @@ The session closes when its TTL expires, when someone aborts it, or when its evi
 cannot be written, and it never reopens. The TTL is evaluated when the session is used,
 so whoever owns the session must poll ``state``.
 
-A signal handler runs in the thread it interrupts, so the lock does not keep it out: it can
-call the session in the middle of another operation. ``_run`` and ``_abort_request`` exist
-for that case.
+An abort waits for nobody. It can arrive from another thread while the lock is taken, or from a
+signal handler, which runs in the thread it interrupts and so in the middle of another operation.
+In both cases it leaves a request in ``_closing``, and the operation in progress records it. If that
+operation was already closing the session for another reason, the abort is only logged.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ _SESSION_TYPES = (
 
 # Source of the events that say that a sensor gave no data. Only ``record_unavailable`` uses it.
 _SENSORS = "sensors"
+_SENSOR_STATUS = "sensor_status"
 
 # Sources and types. Only ASCII, so that none has characters that look like others.
 _NAME = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
@@ -93,7 +95,10 @@ class SessionInfo(BaseModel, frozen=True):
 class Recorder(Protocol):
     """Where the evidence of one session goes."""
 
-    def append(self, source: str, type: str, payload: Mapping[str, object]) -> str:
+    def redact(self, payload: object) -> object:
+        """Return what ``append`` takes as a payload. It can be slow, and several can run at once."""
+
+    def append(self, source: str, type: str, payload: object) -> str:
         """Store an event and return its citation."""
 
     def seal(self) -> str:
@@ -174,7 +179,9 @@ class HuntSession:
         # The session is closed if either of these says so, and neither can be undone:
         # the table has no way out of CLOSED, and a request is never withdrawn.
         self._position = State.TRIGGERED  # where the recorded transitions lead
-        self._abort_request: tuple[str, str] | None = None  # actor and detail
+        # Requests to close: event, actor and detail. The first is the one that counts.
+        self._closing: list[tuple[Event, str, str]] = []
+        self._observing: set[object] = set()  # observations accepted and not yet stored
         self._writing = False  # still set after a write means that it was interrupted
         self._manifest_sha256: str | None = None
 
@@ -215,11 +222,17 @@ class HuntSession:
 
     @property
     def state(self) -> State:
-        """Current state. Reading it applies the TTL, so it may close the session."""
-        with self._lock:
-            if not self._busy:
-                self._run(self._apply_ttl, EvidenceError)
-            return self._current()
+        """Current state. Reading it applies the TTL, so it may close the session.
+
+        It takes the lock only if there is something to close, and never waits for an operation.
+        """
+        if self._busy or self._observing and self._closing:
+            return self._current()  # what is in progress will do it
+        if self._position is not State.CLOSED and (
+            self._closing or self._writing or self._is_due()
+        ):
+            self._run(self._apply_ttl, EvidenceError)
+        return self._current()
 
     @property
     def expires_at(self) -> datetime:
@@ -229,13 +242,15 @@ class HuntSession:
     def manifest_sha256(self) -> str | None:
         """Set once the evidence is sealed. Keep a copy outside the evidence directory.
 
-        None means that there is no confirmed seal, and ``verify_evidence`` reports it.
+        None means that there is no confirmed seal, and ``verify_evidence`` reports it. After an
+        abort, the seal waits for the operations that were in progress.
         """
         return self._manifest_sha256
 
     def apply(self, event: Event, *, actor: str, detail: str = "") -> State:
-        """Take a transition, or raise ``TransitionRejected``.
+        """Take a transition, or raise ``TransitionRejected``. An abort never waits for another call.
 
+        Only a log handler that hangs can delay its return, with the session already closed.
         A signal handler should abort and return. If it raises during a write, the session
         closes but its evidence stays unsealed.
         """
@@ -244,13 +259,9 @@ class HuntSession:
             actor = "unknown"  # an abort is never refused for this
         _require_text("actor", actor)
         actor, detail = _recordable(actor), _recordable(detail)
+        if event is Event.ABORT:
+            return self._abort(actor, detail)
         with self._lock:
-            if self._busy and event is Event.ABORT and self._current() is not State.CLOSED:
-                # Closed from here on. The interrupted operation records it when it ends.
-                self._abort_request = (actor, detail)
-                shown = actor[:_MAX_LOGGED_ACTOR]
-                logger.warning("%s: aborted by %r mid-operation", self._info.session_id, shown)
-                return State.CLOSED
             reached = self._run(lambda: self._transition(event, actor, detail), TransitionRejected)
             if reached is not State.CLOSED and self._current() is State.CLOSED:
                 raise TransitionRejected("the session was closed during the transition")
@@ -261,11 +272,11 @@ class HuntSession:
 
         Readers must tell the events of the session by their source, not only by their type.
         """
-        if not _is_name(source) or source.startswith(_SESSION) or source == _SENSORS:
+        if not _is_name(source) or source.startswith((_SESSION, _SENSORS)):
             raise ValueError(f"source must match {_NAME.pattern} and not be a reserved one")
-        if not _is_name(type) or type in _SESSION_TYPES:
+        if not _is_name(type) or type in (*_SESSION_TYPES, _SENSOR_STATUS):
             raise ValueError(f"type must match {_NAME.pattern} and not be one of the session's")
-        return self._run(lambda: self._observe(source, type, payload), EvidenceError)
+        return self._observe(source, type, payload)
 
     def record_unavailable(self, sensor: str, reason: str) -> str:
         """Record that a sensor gave no data, which is never the same as no activity.
@@ -277,7 +288,7 @@ class HuntSession:
             "status": "UNAVAILABLE",
             "reason": _recordable(reason),
         }
-        return self._run(lambda: self._observe(_SENSORS, "sensor_status", payload), EvidenceError)
+        return self._observe(_SENSORS, _SENSOR_STATUS, payload)
 
     def extend_ttl(self, extra: timedelta, *, actor: str, signature: bytes) -> None:
         _require_text("actor", actor)
@@ -300,6 +311,35 @@ class HuntSession:
             )
             if self._current() is State.CLOSED:
                 raise ExtensionRejected("the session was closed during the extension")
+
+    def _abort(self, actor: str, detail: str) -> State:
+        request = (Event.ABORT, actor, detail)
+        if self._current() is not State.CLOSED:
+            self._closing.append(request)  # closed from here on
+        if not self._closing or self._closing[0] is not request:
+            reason = "abort is not allowed in closed"
+            self._record_rejection("transition_rejected", reason, actor)
+            raise TransitionRejected(reason)
+        # Whatever is in progress sees the request when it ends and records it. In this order: an
+        # observation stops being one only during an operation.
+        if self._observing or self._busy:
+            shown = actor[:_MAX_LOGGED_ACTOR]
+            logger.warning("%s: aborted by %r mid-operation", self._info.session_id, shown)
+        else:
+            self._run(lambda: None, TransitionRejected)
+        return State.CLOSED
+
+    def _observe(self, source: str, type: str, payload: Mapping[str, object]) -> str:
+        """Store an observation. Its data is hostile, so it is redacted without the lock."""
+        ticket = object()
+        try:
+            self._run(lambda: self._accept(ticket, source), EvidenceError)
+            redacted = self._recorder.redact(payload)
+            return self._run(lambda: self._store(ticket, source, type, redacted), EvidenceError)
+        finally:
+            if ticket in self._observing:
+                with suppress(EvidenceError):  # already logged; do not hide the first error
+                    self._run(lambda: self._abandon(ticket, source, type), EvidenceError)
 
     # --- One operation at a time ---
 
@@ -325,13 +365,13 @@ class HuntSession:
                 raise
 
     def _finish(self) -> None:
-        """End the operation and record an abort that arrived during it."""
+        """End the operation and record a request to close, unless an observation is pending."""
         self._busy = False  # first, so that a later abort is recorded by its own call
         self._close_if_interrupted()
-        if self._abort_request is not None:
+        if self._closing and not self._observing:
             self._busy = True
             if self._position is not State.CLOSED:
-                self._advance(Event.ABORT, *self._abort_request)
+                self._advance(*self._closing[0])
             self._busy = False
 
     def _close_if_interrupted(self) -> None:
@@ -340,13 +380,12 @@ class HuntSession:
             self._position = State.CLOSED
 
     def _current(self) -> State:
-        return State.CLOSED if self._abort_request is not None else self._position
+        return State.CLOSED if self._closing else self._position
 
     # --- Everything below runs inside _run ---
 
     def _transition(self, event: Event, actor: str, detail: str) -> State:
-        if event is not Event.ABORT:  # an abort must work even if the clock does not
-            self._apply_ttl()
+        self._apply_ttl()
         state = self._current()
         transition = TRANSITIONS.get((state, event))
         if (
@@ -359,14 +398,33 @@ class HuntSession:
             raise TransitionRejected(reason)
         self._advance(event, actor, detail)
         self._apply_ttl()
-        return self._position
+        # A close that waits for an observation has already happened for the caller.
+        waiting = self._closing and self._closing[0][0] in (event, Event.TTL_EXPIRED)
+        return State.CLOSED if waiting else self._position
 
-    def _observe(self, source: str, type: str, payload: Mapping[str, object]) -> str:
+    def _accept(self, ticket: object, source: str) -> None:
         self._apply_ttl()
         if self._current() is State.CLOSED:
-            self._record_rejection("record_rejected", "the session is closed", source)
-            raise EvidenceError("the session is closed")
-        return self._write(source, type, payload)
+            self._refuse_observation(source)
+        self._observing.add(ticket)
+
+    def _store(self, ticket: object, source: str, type: str, redacted: object) -> str:
+        if self._position is State.CLOSED:  # a request to close waits for this observation
+            self._refuse_observation(source)
+        citation = self._write(source, type, redacted)
+        self._observing.discard(ticket)  # after it, so that an interruption leaves a trace
+        return citation
+
+    def _abandon(self, ticket: object, source: str, type: str) -> None:
+        self._observing.discard(ticket)
+        if self._position is not State.CLOSED:
+            reason = "the observation was interrupted"
+            payload = {"reason": reason, "actor": source, "detail": type}
+            self._write(_SESSION, "record_rejected", payload)
+
+    def _refuse_observation(self, source: str) -> NoReturn:
+        self._record_rejection("record_rejected", "the session is closed", source)
+        raise EvidenceError("the session is closed")
 
     def _propose_extension(self, extra: timedelta, actor: str) -> tuple[datetime, datetime]:
         current = self._expires_at
@@ -395,16 +453,29 @@ class HuntSession:
         """Close the session if it is overdue, unless an action is in progress."""
         if self._current() is State.CLOSED:
             return
-        # Whichever clock expires first decides, and setting a clock back does not undo it.
-        if self._clock.now() >= self._expires_at or self._clock.monotonic() >= self._deadline:
-            self._overdue = True
+        if self._is_due():
+            self._overdue = True  # setting a clock back does not undo it
         if self._overdue and (self._current(), Event.TTL_EXPIRED) in TRANSITIONS:
             self._advance(Event.TTL_EXPIRED, actor="clock")
 
+    def _is_due(self) -> bool:
+        """Whichever clock expires first decides."""
+        return (
+            self._overdue
+            or self._clock.now() >= self._expires_at
+            or self._clock.monotonic() >= self._deadline
+        )
+
     def _advance(self, event: Event, actor: str, detail: str = "") -> None:
-        """Record a transition from the table and take it."""
+        """Record a transition from the table and take it.
+
+        If it closes the session, it is recorded after the observations that are in progress.
+        """
         origin = self._position
         target = TRANSITIONS[(origin, event)].target
+        if target is State.CLOSED and self._observing:
+            self._closing.append((event, actor, detail))
+            return
         payload: dict[str, object] = {
             "from": origin.value,
             "event": event.value,
@@ -416,9 +487,7 @@ class HuntSession:
             payload["unverified_action"] = True
         self._write(_SESSION, "transition", payload, target)
 
-    def _write(
-        self, source: str, type: str, payload: Mapping[str, object], target: State | None = None
-    ) -> str:
+    def _write(self, source: str, type: str, payload: object, target: State | None = None) -> str:
         """Write evidence, then move to ``target``. If anything interrupts it, close.
 
         After an interruption nobody knows what was stored, so nothing else is written.
@@ -452,7 +521,7 @@ class HuntSession:
 
     def _record_rejection(self, type: str, reason: str, actor: str, detail: str = "") -> None:
         if self._current() is State.CLOSED:
-            # The evidence is sealed. The detail stays out of the log: it is not redacted.
+            # The evidence takes no more. The detail is not redacted, so it stays out of the log.
             shown = actor[:_MAX_LOGGED_ACTOR]
             logger.warning("%s: %s by %r: %s", self._info.session_id, type, shown, reason)
             return

@@ -4,15 +4,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 
 class FakeRecorder:
     """Keeps events in memory. With ``fail`` set it behaves like a broken disk.
 
     ``on_write`` runs inside every write, after the data is stored: the place where a
-    signal handler would interrupt it.
+    signal handler would interrupt it. ``on_redact`` runs while a payload is redacted.
     """
 
     def __init__(self) -> None:
@@ -21,9 +22,14 @@ class FakeRecorder:
         self.fail = False
         self.reentered = False
         self.on_write: Callable[[str], object] = lambda operation: None
+        self.on_redact: Callable[[], object] = lambda: None
         self._writing = False
 
-    def append(self, source: str, type: str, payload: Mapping[str, object]) -> str:
+    def redact(self, payload: object) -> object:
+        self.on_redact()
+        return payload
+
+    def append(self, source: str, type: str, payload: Any) -> str:
         with self._write("append"):
             self.events.append((source, type, dict(payload)))
         return f"events/{len(self.events):06d}"
