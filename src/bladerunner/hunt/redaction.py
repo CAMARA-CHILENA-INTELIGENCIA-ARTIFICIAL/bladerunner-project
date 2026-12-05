@@ -224,7 +224,7 @@ class Redactor:
         Notes replace what does not fit. Raises TypeError, without the content, if ``value`` has
         types that neither JSON nor YAML have.
         """
-        memory = _Memory(self._redact_text)
+        memory = _Memory(self._redact_text, self._fingerprint)
         if memory.room(value, _MAX_SIZE):
             value = _fold(value, memory)
         return self._redact(value, _NOTHING, memory.room(value, _MAX_SIZE), memory)
@@ -251,7 +251,7 @@ class Redactor:
             return _REPEATED
         if isinstance(value, str):
             if hide:
-                return self._fingerprint(value)
+                return memory.fingerprint(value)
             if room is not None and room < _MIN_ROOM:
                 # With few different sizes, what is known of a repeated text is used again.
                 room = max(room - room % _LEAST, _LEAST)
@@ -358,7 +358,9 @@ class Redactor:
                 # In the middle of a line, spaces are not its indentation.
                 line = text.rfind("\n", 0, first) + 1
                 head = text[line : min(line + _MARGIN, first)]
-                cut = head[: _skip(_INDENTATION, head, 0)] + "|"
+                # Unless they are all that the line has before the part.
+                if _INDENTATION.match(text, line, first).end() < first:  # type: ignore[union-attr]
+                    cut = head[: _skip(_INDENTATION, head, 0)] + "|"
             before = first - len(cut)
             part = _Part(cut + text[first : last + _MARGIN], at - before, last - before)
             result.append(self._redact_part(part, is_argument and first == 0))
@@ -374,7 +376,7 @@ class Redactor:
         # Linux separates the arguments and the environment of a process with NUL.
         result: list[str] = []
         previous = None
-        memory = _Memory(self._redact_text)
+        memory = _Memory(self._redact_text, self._fingerprint)
         for argument, separator in part.split("\0"):
             text = argument.text
             if _hidden_after(previous, text, memory):
@@ -413,8 +415,11 @@ _CONTAINERS = (list, tuple, AbstractSet, Mapping)
 class _Memory:
     """What is known of a payload, so that each part of it is read once, even if it is repeated."""
 
-    def __init__(self, redact_text: Callable[[str, int | None, bool], str]) -> None:
+    def __init__(
+        self, redact_text: Callable[[str, int | None, bool], str], fingerprint: Callable[[str], str]
+    ) -> None:
         self.redact_text = cache(redact_text)
+        self.fingerprint = cache(fingerprint)
         self.hidden_under = cache(_hidden_under)
         self.is_login = cache(_is_login)
         self.is_option = cache(_OPTION.fullmatch)
@@ -488,9 +493,11 @@ def _fold(payload: object, memory: _Memory) -> object:
         seen[id(value), hide] = value, _Repeated(value if isinstance(value, str) else _REPEATED)
         return value
 
-    pending: list[tuple[Any, Iterator[_Item]]] = [(result, _each([payload], _NOTHING, memory))]
+    pending: list[tuple[Any, int, Iterator[_Item]]] = [
+        (result, _NOTHING, _each([payload], _NOTHING, memory))
+    ]
     while pending:
-        copy, items = pending[-1]
+        copy, hide_keys, items = pending[-1]
         for key, item, hide in items:
             if isinstance(key, _CONTAINERS):  # YAML has lists as keys
                 key, item = (len(copy),), [key, item]
@@ -500,11 +507,11 @@ def _fold(payload: object, memory: _Memory) -> object:
                 nested = _each(item, hide, memory)
                 item = {} if isinstance(item, Mapping) else []
             if isinstance(copy, dict):
-                copy[once(key, hide, _SHORT_KEY)] = item
+                copy[once(key, hide_keys, _SHORT_KEY)] = item
             else:
                 copy.append(item)
             if nested:
-                pending.append((item, nested))
+                pending.append((item, hide, nested))
                 break
         else:
             pending.pop()
@@ -580,7 +587,7 @@ def _share(
 def _length(value: object) -> int:
     """The characters of a string, or the digits of an integer, counted without writing them."""
     if isinstance(value, _Repeated):
-        return 0
+        return len(_REPEATED) + 1  # and its quotes
     if isinstance(value, (str, bytes)):
         return len(value)
     if isinstance(value, int):

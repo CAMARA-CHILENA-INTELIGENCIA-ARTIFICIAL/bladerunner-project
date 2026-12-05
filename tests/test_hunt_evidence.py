@@ -580,7 +580,7 @@ PADDING = " " * 262_144
         {"x": endless(5, 1)},
         {"x": endless(3, 5)},
         {"x": among(["a " * 750], 700, "a " * 750 + COMMAND + " a" * 750)},
-        {"x": among([["a"] * 30], 200_000, COMMAND)},
+        {"x": among([["a"] * 30], 60_000, COMMAND)},
         {"x": among([{"a " * 750: i} for i in range(700)], 1, "a " * 750 + COMMAND + " a" * 750)},
         {"cmd": COMMAND, "x": 1 << 16_000, 1 << 16_000: "x"},
         {"cmd": COMMAND, "x": 1 << 8_000_000},

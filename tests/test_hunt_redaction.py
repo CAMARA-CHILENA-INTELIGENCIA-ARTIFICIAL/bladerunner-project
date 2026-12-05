@@ -358,7 +358,7 @@ def test_a_repeated_name_still_hides_its_value() -> None:
 
 
 def test_a_key_first_seen_where_it_is_hidden_is_kept_where_it_is_not() -> None:
-    key = "password reset via " + "c" * 60
+    key = "reset via curl " + "c" * 60
     padding = "f" * 70
     payload = json.loads(
         json.dumps({"password": {key: 1}, "x": {key: 2}, "p": [{padding: 0}] * 30_000})
