@@ -218,7 +218,7 @@ class Redactor:
         Notes replace what does not fit. Raises TypeError, without the content, if ``value`` has
         types that neither JSON nor YAML have.
         """
-        memory = _Memory()
+        memory = _Memory(self._redact_text)
         return self._redact(value, _NOTHING, memory.room(value, _MAX_SIZE), memory)
 
     def _redact(
@@ -240,7 +240,12 @@ class Redactor:
         elif isinstance(value, date):
             value = str(value)
         if isinstance(value, str):
-            return self._fingerprint(value) if hide else self._redact_text(value, room, is_argument)
+            if hide:
+                return self._fingerprint(value)
+            if room is not None and room < _MIN_ROOM:
+                # With few different sizes, what is known of a repeated text is used again.
+                room = max(room - room % _LEAST, _LEAST)
+            return memory.redact_text(value, room, is_argument)
         if value is None or isinstance(value, bool):
             return value
         if isinstance(value, (int, float)):
@@ -364,7 +369,7 @@ class Redactor:
         # Linux separates the arguments and the environment of a process with NUL.
         result: list[str] = []
         previous = None
-        memory = _Memory()
+        memory = _Memory(self._redact_text)
         for argument, separator in part.split("\0"):
             text = argument.text
             if _hidden_after(previous, text, memory):
@@ -403,7 +408,8 @@ _CONTAINERS = (list, tuple, AbstractSet, Mapping)
 class _Memory:
     """What is known of a payload, so that each part of it is read once, even if it is repeated."""
 
-    def __init__(self) -> None:
+    def __init__(self, redact_text: Callable[[str, int | None, bool], str]) -> None:
+        self.redact_text = cache(redact_text)
         self.hidden_under = cache(_hidden_under)
         self.is_login = cache(_is_login)
         self.is_option = cache(_OPTION.fullmatch)
