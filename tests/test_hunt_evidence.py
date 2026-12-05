@@ -371,6 +371,16 @@ def padded(levels: int, value: object) -> object:
     return value
 
 
+def endless(levels: int, references: int) -> object:
+    """What YAML makes of ``&a [*a, [*a, "command", *a], *a]``."""
+    whole: list[object] = []
+    value: object = COMMAND
+    for _ in range(levels):
+        value = [whole] * references + [value] + [whole] * references
+    whole.append(value)
+    return whole
+
+
 class Growing(UserDict[str, int]):
     """A table that a sensor thread adds to while it is being redacted."""
 
@@ -563,6 +573,8 @@ PADDING = " " * 262_144
         {"x": nested(32, [[0] * 700_000, {"cmd": COMMAND}])},
         {"x": repeated(25, {"cmd": COMMAND})},
         {"x": padded(10, {"cmd": COMMAND})},
+        {"x": endless(5, 1)},
+        {"x": endless(3, 5)},
         {"cmd": COMMAND, "x": 1 << 16_000, 1 << 16_000: "x"},
         {"cmd": COMMAND, "x": 1 << 8_000_000},
         {"cmd": COMMAND, "x": NOW, NOW.date(): "x"},
@@ -594,6 +606,8 @@ PADDING = " " * 262_144
         "nested after a long list",
         "repeated at many levels",
         "padded at many levels",
+        "among references to itself",
+        "among more references to itself",
         "long integer",
         "huge integer",
         "dates",
