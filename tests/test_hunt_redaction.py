@@ -727,7 +727,7 @@ OVER_LIMIT = r"\[evidence lost: input over limit, (\d+)\+ nodes / (\d+)\+ chars,
     "value",
     [
         ["a"] * 200_001,
-        [{"password": "xxxxx"} for _ in range(70_000)],
+        [{"password": "xxxxx"} for _ in range(70_000)],  # pragma: allowlist secret
         {str(i): i for i in range(100_001)},
         "x" * 2_000_001,
         ["x" * 1_000_000 + "a", "x" * 1_000_000 + "b"],
@@ -760,7 +760,7 @@ def test_an_input_at_the_limit_is_redacted() -> None:
 
 
 def test_measuring_an_input_takes_time_that_depends_on_the_limit_not_on_the_input() -> None:
-    table = {"password": "xxxxx"}
+    table = {"password": "xxxxx"}  # pragma: allowlist secret
     small, large = [table] * 1_000_000, [table] * 20_000_000
     timings = []
     for value in (small, large):

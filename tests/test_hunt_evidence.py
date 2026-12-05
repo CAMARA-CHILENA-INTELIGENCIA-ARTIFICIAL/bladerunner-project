@@ -552,7 +552,7 @@ def test_only_one_thread_at_a_time_redacts_the_observations_of_a_session(
 
 @pytest.fixture(scope="module")
 def two_million_tables() -> dict[str, object]:
-    return {"k": [{"password": "xxxxx"} for _ in range(2_000_000)]}
+    return {"k": [{"password": "xxxxx"} for _ in range(2_000_000)]}  # pragma: allowlist secret
 
 
 def record_quietly(session: HuntSession, payload: Any) -> None:
