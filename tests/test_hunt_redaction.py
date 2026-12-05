@@ -298,8 +298,16 @@ def test_an_argument_is_not_expanded_to_decide_if_it_is_a_count() -> None:
 @pytest.mark.parametrize("hidden", [False, True])
 @pytest.mark.parametrize("sign", [1, -1])
 @pytest.mark.parametrize("where", ["value", "key"])
-def test_a_huge_integer_counts_as_its_digits(where: str, sign: int, hidden: bool) -> None:
-    """An integer of 2.4 million digits is replaced by a note, without writing any of them."""
+@pytest.mark.parametrize("limited", [True, False], ids=["input limit", "room"])
+def test_a_huge_integer_counts_as_its_digits(
+    where: str, sign: int, hidden: bool, limited: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An integer of 2.4 million digits is replaced by a note, without writing any of them.
+
+    It is over the limit for an input; without that limit, it does not fit in its room.
+    """
+    if not limited:
+        monkeypatch.setattr(redaction, "_MAX_CHARS", 10_000_000)
     huge = sign * (1 << 8_000_000)
     value: object
     if where == "key":
@@ -315,7 +323,8 @@ def test_a_huge_integer_counts_as_its_digits(where: str, sign: int, hidden: bool
     finally:
         tracemalloc.stop()
     assert peak < 1_000_000
-    assert re.search(r"\[evidence lost: an integer of \d+ digits\]", stored)
+    note = "input over limit" if limited else r"an integer of \d+ digits"
+    assert re.search(rf"\[evidence lost: {note}", stored)
 
 
 def test_ordinary_integers_and_booleans_are_kept() -> None:
@@ -581,7 +590,8 @@ def test_only_the_middle_of_a_text_that_is_too_long_is_lost() -> None:
     # The secrets are where the text is cut.
     secret = f" password={SECRET} "
     text = "first " + secret * 200_000 + " last"
-    stored = redact(text)
+    # Such a text is over the limit; here only the room for it is given, as a payload would.
+    stored = Redactor(b"k")._redact_text(text, redaction._MAX_SIZE, False)
     assert stored.startswith("first ") and stored.endswith(" last")
     assert SECRET not in stored
     note = re.search(rf"\[evidence lost: (\d+) characters omitted, {PRINT}\]", stored)
@@ -589,7 +599,10 @@ def test_only_the_middle_of_a_text_that_is_too_long_is_lost() -> None:
     assert int(note[1]) == len(text) - redaction._MAX_SIZE
 
 
-def test_what_is_lost_of_a_list_or_a_table_is_counted() -> None:
+def test_what_is_lost_of_a_list_or_a_table_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Over the limit for an input: without it, to see how the room is shared.
+    monkeypatch.setattr(redaction, "_MAX_NODES", 1_000_000)
+    monkeypatch.setattr(redaction, "_MAX_CHARS", 10_000_000)
     stored = redact(list(range(300_000)))
     assert stored[0] == 0 and stored[-1] == 299_999
     assert f"[evidence lost: {300_001 - len(stored)} items omitted from here on]" in stored
@@ -612,7 +625,7 @@ def test_a_repeated_reference_is_not_read_again_and_again(repeated: str, before:
 
 @pytest.mark.parametrize(
     "repeated",
-    [[0] * 600_000, {str(i): 0 for i in range(300_000)}, set(range(600_000))],
+    [[0] * 190_000, {str(i): 0 for i in range(90_000)}, set(range(190_000))],
     ids=["list", "table", "set"],
 )
 def test_a_repeated_list_or_table_is_not_read_again_and_again(repeated: object) -> None:
@@ -726,7 +739,7 @@ OVER_LIMIT = r"\[evidence lost: input over limit, (\d+)\+ nodes / (\d+)\+ chars,
 def test_an_input_over_the_limit_is_replaced_by_a_note(value: object) -> None:
     note = re.fullmatch(OVER_LIMIT, redact(value))
     assert note is not None
-    assert int(note[1]) > redaction._MAX_NODES or int(note[2]) > redaction._MAX_SIZE
+    assert int(note[1]) > redaction._MAX_NODES or int(note[2]) > redaction._MAX_CHARS
 
 
 def test_the_note_of_an_input_over_the_limit_has_the_fingerprint_of_what_was_read() -> None:
@@ -740,7 +753,7 @@ def test_the_note_of_an_input_over_the_limit_has_the_fingerprint_of_what_was_rea
 
 def test_an_input_at_the_limit_is_redacted() -> None:
     assert redact(["a"] * (redaction._MAX_NODES - 1)) == ["a"] * (redaction._MAX_NODES - 1)
-    text = "x" * redaction._MAX_SIZE
+    text = "x" * redaction._MAX_CHARS
     # The same text is read once, however many times it appears.
     assert "input over limit" not in str(redact([text] * 3))
     assert "input over limit" in str(redact([text, text + "x"]))
@@ -801,8 +814,7 @@ class Twice(dict[str, str]):
 def test_keys_that_collide_in_the_copy_leave_a_note() -> None:
     value = {"x": Twice(cmd=COMMAND), "pad": ["p" * 100_000] * 31}
     stored = redact(value)
-    assert list(stored["x"].values()) == [COMMAND, COMMAND]
-    assert "[evidence lost: key collision]" in stored["x"]
+    assert stored["x"] == {"cmd": COMMAND, "[evidence lost: key collision]": "[repeated]"}
 
 
 # --- Private keys are hidden in the whole text before it is split ---
@@ -860,3 +872,10 @@ def test_what_is_flattened_below_the_deepest_level_says_so() -> None:
         stored = stored[0]
     assert stored == ["[flattened from depth 32]", "cmd", "x"]
     assert redact([[1, 2]]) == [[1, 2]]
+
+
+def test_a_text_with_little_room_is_cut_to_a_round_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(redaction, "_MAX_SIZE", 3_000)
+    stored = redact(["start " + "x" * 5_000 + " end"])
+    assert stored[0].startswith("start ") and stored[0].endswith(" end")
+    assert "characters omitted" in stored[0]
