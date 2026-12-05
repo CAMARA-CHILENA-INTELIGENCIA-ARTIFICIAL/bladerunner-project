@@ -336,6 +336,27 @@ def redact_hidden(loop: list[object]) -> object:
     return stored["password"]
 
 
+def test_a_key_made_of_references_is_not_read_again_and_again() -> None:
+    key: tuple[object, ...] = ("abc",) * 5
+    for _ in range(22):
+        key = (key, key)
+    began = time.perf_counter()
+    stored = str(redact([{key: "first"}, {key: "second", (0,): "third"}]))
+    assert time.perf_counter() - began < 8
+    assert all(text in stored for text in ("abc", "first", "second", "third"))
+
+
+def test_a_repeated_name_still_hides_its_value() -> None:
+    name = "DB_PASSWORD " + "x" * 300
+    tables: list[object] = [{"name": name, "value": SECRET}, {name: SECRET, "a": 1}]
+    lists: list[object] = [["--" + "password" * 40, SECRET]]
+    stored = str(redact([*tables, *lists, [tables[0], ["x" * 2_000_000]], *tables, *lists]))
+    assert SECRET not in stored
+    option = "--" + "password" * 40
+    assert SECRET not in str(redact([[option, SECRET, i] for i in range(10_000)]))
+    assert SECRET not in str(redact([{"name": name, "value": SECRET} for _ in range(10_000)]))
+
+
 def test_only_a_payload_that_does_not_fit_has_references() -> None:
     table = {"cmd": "x" * 1_000}
     assert redact([table] * 1_000) == [table] * 1_000

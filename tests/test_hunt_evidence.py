@@ -381,6 +381,10 @@ def endless(levels: int, references: int) -> object:
     return whole
 
 
+def among(repeated: list[object], times: int, value: object) -> object:
+    return [*repeated * times, value, *repeated * times]
+
+
 class Growing(UserDict[str, int]):
     """A table that a sensor thread adds to while it is being redacted."""
 
@@ -575,6 +579,9 @@ PADDING = " " * 262_144
         {"x": padded(10, {"cmd": COMMAND})},
         {"x": endless(5, 1)},
         {"x": endless(3, 5)},
+        {"x": among(["a " * 750], 700, "a " * 750 + COMMAND + " a" * 750)},
+        {"x": among([["a"] * 30], 200_000, COMMAND)},
+        {"x": among([{"a " * 750: i} for i in range(700)], 1, "a " * 750 + COMMAND + " a" * 750)},
         {"cmd": COMMAND, "x": 1 << 16_000, 1 << 16_000: "x"},
         {"cmd": COMMAND, "x": 1 << 8_000_000},
         {"cmd": COMMAND, "x": NOW, NOW.date(): "x"},
@@ -608,6 +615,9 @@ PADDING = " " * 262_144
         "padded at many levels",
         "among references to itself",
         "among more references to itself",
+        "among references to a text",
+        "among references to a list",
+        "among references to a key",
         "long integer",
         "huge integer",
         "dates",
