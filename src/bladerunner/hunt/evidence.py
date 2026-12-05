@@ -6,6 +6,9 @@ Verification detects partial changes; the evidence is not tamper-proof. Whoever 
 directory can rewrite the end of an open session, or all the files and the manifest. Only a copy
 of the manifest hash, kept elsewhere, reveals the latter. NTFS alternate streams are not checked.
 
+An observation can be stored after events that came later than it: it carries where it was accepted,
+and ``timeline`` puts it there.
+
 A session without ``manifest_sha256`` has no confirmed seal. Files are not synced to disk: a power
 cut can lose the last events. If a signal handler raises while an event is being redacted, the
 event can lose its content and become ``unserializable``.
@@ -19,6 +22,7 @@ import os
 import re
 import secrets
 import threading
+from collections.abc import Mapping
 from datetime import timezone
 from pathlib import Path
 from typing import Any
@@ -36,9 +40,16 @@ _EVENTS = "events"
 _SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")
 _EVENT_FILE = re.compile(rf"{_EVENTS}/([0-9]{{6}}|[1-9][0-9]{{6,}})\.json")
 
-# Redaction of hostile data keeps the interpreter busy. One at a time, so that a thread that wants
-# to abort a session competes with a single one. A signal handler can need it again: it is an RLock.
-_REDACTING = threading.RLock()
+# What the session says of an observation: where and when it was accepted, and in which state it
+# was stored. It is not part of the payload, which comes from the agent.
+_OBSERVED = (
+    "accepted_seq",
+    "accepted_order",
+    "accepted_at",
+    "accepted_state",
+    "stored_state",
+    "late",
+)
 
 _UNSERIALIZABLE = "unserializable"
 # What redaction and serialization raise for data they refuse, or that changes meanwhile.
@@ -76,6 +87,10 @@ class EvidenceStore:
         self._clock = clock or SystemClock()
         self._redactor = Redactor(secrets.token_bytes(32))
         self._lock = threading.RLock()
+        # Redaction of hostile data keeps the interpreter busy, so a session redacts one observation
+        # at a time. Each one has its own lock: no session waits for another. Its cost is bounded by
+        # the limit of an input. A signal handler can need it again: it is an RLock.
+        self._redacting = threading.RLock()
         self._hashes: dict[str, str] = {}  # of every file, in the order they were written
         self._head = ""  # the last of them
 
@@ -91,7 +106,7 @@ class EvidenceStore:
 
     def redact(self, payload: object) -> object:
         """Do the slow part of ``append`` before it, without the lock that writes take."""
-        with _REDACTING:
+        with self._redacting:
             return self._redact(payload)
 
     def _redact(self, payload: object) -> _Redacted:
@@ -100,10 +115,17 @@ class EvidenceStore:
         except _REFUSED:
             return _Redacted(None, refused=True)
 
-    def append(self, source: str, type: str, payload: object) -> str:
+    def append(
+        self,
+        source: str,
+        type: str,
+        payload: object,
+        observed: Mapping[str, object] | None = None,
+    ) -> str:
         """Store an event and return its citation. Only a disk failure is an error.
 
-        Data that cannot be stored is replaced by an ``unserializable`` event.
+        Data that cannot be stored is replaced by an ``unserializable`` event. ``observed`` is what
+        the session says of an observation, and it is stored next to the payload.
         """
         redacted = payload if isinstance(payload, _Redacted) else self._redact(payload)
         with self._lock:
@@ -117,6 +139,8 @@ class EvidenceStore:
                 "recorded_at": self._clock.now().astimezone(timezone.utc).isoformat(),
                 "prev_hash": self._head,
             }
+            if observed is not None:
+                event.update({name: observed[name] for name in _OBSERVED})
             try:
                 event["source"] = self._redactor.redact(source)
                 event["type"] = self._redactor.redact(type)
@@ -195,6 +219,28 @@ def verify_evidence(
     except Exception as exc:  # noqa: BLE001 - any failure means that it is not intact
         problems.append(f"verification stopped: {type(exc).__name__}: {exc}")
     return problems
+
+
+def timeline(path: Path) -> list[dict[str, Any]]:
+    """The events of a session in the order in which they happened.
+
+    It is the order of the chain, except that each observation goes where it was accepted: before
+    the events written while it was being redacted. Files that cannot be read are left out, so
+    check the evidence with ``verify_evidence`` first.
+    """
+    events = []
+    for entry in (Path(os.path.abspath(path)) / _EVENTS).iterdir():
+        event = _read(entry)[1]
+        if type(event.get("seq")) is int:
+            events.append(event)
+
+    def order(event: dict[str, Any]) -> tuple[int, int, int]:
+        accepted, number = event.get("accepted_seq"), event.get("accepted_order")
+        if type(accepted) is int and type(number) is int:
+            return accepted, 0, number
+        return event["seq"], 1, 0
+
+    return sorted(events, key=order)
 
 
 def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> None:

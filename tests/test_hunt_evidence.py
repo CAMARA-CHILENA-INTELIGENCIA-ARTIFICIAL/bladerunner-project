@@ -11,6 +11,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import sys
 import threading
@@ -368,9 +369,9 @@ def repeated(levels: int, value: object) -> object:
     return value
 
 
-def padded(levels: int, value: object) -> object:
+def padded(levels: int, value: object, pad: str = "x" * 1_000_000) -> object:
     for _ in range(levels):
-        value = {"pad": "x" * 1_000_000, "in": value}
+        value = {"pad": pad, "in": value}
     return value
 
 
@@ -807,24 +808,24 @@ PADDING = " " * 262_144
         {"cmd": COMMAND + PADDING},
         {"cmd": PADDING + COMMAND},
         {"cmd": PADDING + COMMAND + PADDING},
-        {"cmd": COMMAND + PADDING * 12},
-        {"cmd": PADDING * 12 + COMMAND},
-        {"a": PADDING * 8, "cmd": COMMAND, "z": PADDING * 8},
+        {"cmd": COMMAND + PADDING * 7},
+        {"cmd": PADDING * 7 + COMMAND},
+        {"a": PADDING * 3, "cmd": COMMAND, "z": PADDING * 3},
         {"a": [PADDING] * 20, "cmd": COMMAND, "z": [PADDING] * 20},
-        {"cmd": ["x"] * 300_000 + [COMMAND]},
-        {"cmd": [COMMAND] + ["x"] * 300_000},
-        {**{f"k{i}": i for i in range(300_000)}, "cmd": COMMAND},
-        {"x" * 2_100_000: COMMAND},
-        {"x" * 2_100_000 + "a": 1, "x" * 2_100_000 + "b": 2, "cmd": COMMAND},
+        {"cmd": ["x"] * 190_000 + [COMMAND]},
+        {"cmd": [COMMAND] + ["x"] * 190_000},
+        {**{f"k{i}": i for i in range(90_000)}, "cmd": COMMAND},
+        {"x" * 1_900_000: COMMAND},
+        {"x" * 900_000 + "a": 1, "x" * 900_000 + "b": 2, "cmd": COMMAND},
         {"cmd": COMMAND, "x": float("nan")},
         {"cmd": ["sh", "-c", COMMAND + " " * 1100] + ["a"] * 182_000},
-        {"cmd": ["sh", "-c", COMMAND + " " * 1100] + ["a"] * 900_000},
-        {"cmd": ["a"] * 900_000 + [COMMAND + " " * 1100]},
+        {"cmd": ["sh", "-c", COMMAND + " " * 1100] + ["a"] * 190_000},
+        {"cmd": ["a"] * 190_000 + [COMMAND + " " * 1100]},
         {"cmd": COMMAND, "x": {1: "a", "1": "b"}},
         {"\ud83d\ude00": COMMAND, "\U0001f600": "benign"},
         {"cmd": COMMAND, "x": [10**308, 10**309, -(10**400), 1 << 13_999], 10**400: "x"},
-        {"x": nested(32, [[] for _ in range(333_400)] + [{"cmd": COMMAND}])},
-        {"x": nested(32, [[0] * 700_000, {"cmd": COMMAND}])},
+        {"x": nested(32, [[] for _ in range(190_000)] + [{"cmd": COMMAND}])},
+        {"x": nested(32, [[0] * 190_000, {"cmd": COMMAND}])},
         {"x": repeated(25, {"cmd": COMMAND})},
         {"x": padded(10, {"cmd": COMMAND})},
         {"x": endless(5, 1)},
@@ -833,7 +834,7 @@ PADDING = " " * 262_144
         {"x": among([["a"] * 30], 60_000, COMMAND)},
         {"x": among([{"a " * 750: i} for i in range(700)], 1, "a " * 750 + COMMAND + " a" * 750)},
         {"cmd": COMMAND, "x": 1 << 16_000, 1 << 16_000: "x"},
-        {"cmd": COMMAND, "x": 1 << 8_000_000},
+        {"cmd": COMMAND, "x": 1 << 6_000_000},
         {"cmd": COMMAND, "x": NOW, NOW.date(): "x"},
         {"cmd": COMMAND.encode()},
         {"cmd": {COMMAND}},
@@ -884,6 +885,45 @@ def test_padding_does_not_hide_a_command(tmp_path: Path, payload: dict[str, obje
     assert event["type"] == "exec"
     # Parsed, as a reader does: of two equal keys, only the last one is seen.
     assert COMMAND in json.dumps(event["payload"])
+    assert verify_evidence(tmp_path / ID) == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"cmd": COMMAND + PADDING * 12},
+        {"a": PADDING * 8, "cmd": COMMAND, "z": PADDING * 8},
+        {"cmd": ["x"] * 300_000 + [COMMAND]},
+        {**{f"k{i}": i for i in range(300_000)}, "cmd": COMMAND},
+        {"x" * 2_100_000: COMMAND},
+        {"x": nested(32, [[] for _ in range(333_400)] + [{"cmd": COMMAND}])},
+        {"x": padded(1, padded(1, {"cmd": COMMAND}, "x" * 1_000_000 + "a"), "x" * 1_000_001)},
+        {"cmd": COMMAND, "x": 1 << 8_000_000},
+    ],
+    ids=[
+        "long text",
+        "between texts",
+        "long list",
+        "long table",
+        "long key",
+        "nested after a long list",
+        "padded at many levels",
+        "huge integer",
+    ],
+)
+def test_padding_over_the_limit_leaves_a_note_that_says_so(
+    tmp_path: Path, payload: dict[str, object]
+) -> None:
+    """The command is lost with all the rest, and the note says so. TASK-023 sets the limits."""
+    store = open_store(tmp_path)
+    store.append("agent", "exec", payload)
+    store.seal()
+    stored = read(event_path(tmp_path / ID, 1))["payload"]
+    assert re.fullmatch(
+        r"\[evidence lost: input over limit, \d+\+ nodes / \d+\+ chars, "
+        r"secret:hmac-sha256:[0-9a-f]{16}\]",
+        stored,
+    )
     assert verify_evidence(tmp_path / ID) == []
 
 

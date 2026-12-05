@@ -249,6 +249,10 @@ def test_every_state_and_event(state: State, event: Event) -> None:
     before = list(hunt.recorder.events)
     transition = TRANSITIONS.get((state, event))
 
+    if state is State.CLOSED and event is Event.ABORT:  # an abort is never refused
+        assert hunt.apply(event) is State.CLOSED
+        assert hunt.recorder.events == before
+        return
     if transition is None or event is Event.TTL_EXPIRED:
         with pytest.raises(TransitionRejected):
             hunt.apply(event)
@@ -1214,3 +1218,43 @@ def test_calls_from_other_threads_wait_for_their_turn() -> None:
         future.result()
     assert len(hunt.recorder.of_type("exec")) == 800
     assert not hunt.recorder.reentered
+
+
+def test_only_the_first_requests_to_close_are_recorded_with_the_close() -> None:
+    hunt = Hunt(State.OBSERVING)
+    with in_progress(hunt, "on_redact", lambda: hunt.session.record("falco", "exec", {})):
+        for number in range(21):
+            hunt.session.apply(Event.ABORT, actor=f"op{number}")
+    closing = hunt.recorder.of_type("transition")[-1]
+    assert closing["actor"] == "op0"
+    assert [other["actor"] for other in closing["also_requested"]] == [  # type: ignore[union-attr]
+        f"op{number}" for number in range(1, 17)
+    ]
+    assert closing["also_requested_omitted"] == 4
+
+
+class Broken(dict[str, object]):
+    def __iter__(self) -> Any:
+        raise RuntimeError("changed during iteration")
+
+    def keys(self) -> Any:
+        raise RuntimeError("changed during iteration")
+
+
+@pytest.mark.parametrize(
+    ("payload", "copied"),
+    [
+        ({"cmd": "sh"}, True),
+        (["not", "a", "table"], False),
+        (Broken(cmd="sh"), False),
+        ({str(number): number for number in range(200_001)}, False),
+    ],
+    ids=["table", "not a table", "cannot be copied", "too large to copy"],
+)
+def test_a_payload_is_copied_only_if_it_can_be(payload: Any, copied: bool) -> None:
+    hunt = Hunt(State.OBSERVING)
+    received: list[object] = []
+    hunt.recorder.redact = lambda value: received.append(value) or {}  # type: ignore[method-assign]
+    hunt.session.record("falco", "exec", payload)
+    assert (received[0] is not payload) is copied
+    assert received[0] == payload

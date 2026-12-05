@@ -9,7 +9,12 @@ so whoever owns the session must poll ``state``.
 An abort waits for nobody. It can arrive from another thread while the lock is taken, or from a
 signal handler, which runs in the thread it interrupts and so in the middle of another operation.
 In both cases it leaves a request in ``_closing``, and the operation in progress records it. If that
-operation was already closing the session for another reason, the abort is only logged.
+operation was already closing the session for another reason, the abort is recorded with that close,
+or only logged if the close was already being written. An abort of a closed session returns CLOSED.
+
+An observation is redacted outside the lock, so events can be stored while it waits. Its event says
+where it was accepted (``accepted_seq``, the number that the next event had then, and
+``accepted_order``), when and in which state, and ``late`` if a transition was stored meanwhile.
 """
 
 from __future__ import annotations
@@ -20,7 +25,7 @@ import secrets
 import threading
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Annotated, NoReturn, Protocol, TypeVar
 
@@ -54,6 +59,13 @@ _NAME = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
 _MAX_TEXT = 10_000
 
 _MAX_LOGGED_ACTOR = 200
+
+# Most requests to close recorded with the one that closes the session.
+_MAX_ALSO_REQUESTED = 16
+
+# A payload is copied when it is accepted, unless it has more items: it would be over the limit of
+# the recorder anyway, which then stores only a note.
+_MAX_COPIED = 200_000
 
 # Provisional: TASK-027 will measure what a hunt needs.
 MAX_TTL = timedelta(hours=4)
@@ -98,8 +110,15 @@ class Recorder(Protocol):
     def redact(self, payload: object) -> object:
         """Return what ``append`` takes as a payload. It can be slow, and several can run at once."""
 
-    def append(self, source: str, type: str, payload: object) -> str:
-        """Store an event and return its citation."""
+    def append(
+        self,
+        source: str,
+        type: str,
+        payload: object,
+        observed: Mapping[str, object] | None = None,
+    ) -> str:
+        """Store an event and return its citation. ``observed`` says where an observation was
+        accepted; it is None for the events of the session."""
 
     def seal(self) -> str:
         """Accept no more events and return the SHA-256 of the manifest."""
@@ -152,6 +171,19 @@ def _recordable(text: object) -> str:
     return text if len(text) <= _MAX_TEXT else "[too long]"
 
 
+def _copy(payload: Mapping[str, object]) -> Mapping[str, object]:
+    """The top level of a payload, so that the sensor cannot change it once it is accepted.
+
+    A table that cannot be copied is left as it is: redaction will refuse it too.
+    """
+    if not isinstance(payload, Mapping):
+        return payload
+    try:
+        return dict(payload) if len(payload) <= _MAX_COPIED else payload
+    except (TypeError, ValueError, LookupError, RuntimeError):
+        return payload
+
+
 class HuntSession:
     def __init__(
         self,
@@ -181,7 +213,12 @@ class HuntSession:
         self._position = State.TRIGGERED  # where the recorded transitions lead
         # Requests to close: event, actor and detail. The first is the one that counts.
         self._closing: list[tuple[Event, str, str]] = []
-        self._observing: set[object] = set()  # observations accepted and not yet stored
+        # Observations accepted and not yet stored: where they were accepted, and how many
+        # transitions had been stored then.
+        self._observing: dict[object, tuple[dict[str, object], int]] = {}
+        self._stored = 0  # events, without session.json
+        self._transitions = 0
+        self._accepted = 0
         self._writing = False  # still set after a write means that it was interrupted
         self._manifest_sha256: str | None = None
 
@@ -270,7 +307,8 @@ class HuntSession:
     def record(self, source: str, type: str, payload: Mapping[str, object]) -> str:
         """Store an observation and return its citation.
 
-        Readers must tell the events of the session by their source, not only by their type.
+        Readers must tell the events of the session by their source, not only by their type. Only
+        the top level of ``payload`` is copied: what is nested in it must not change after the call.
         """
         if not _is_name(source) or source.startswith((_SESSION, _SENSORS)):
             raise ValueError(f"source must match {_NAME.pattern} and not be a reserved one")
@@ -314,12 +352,13 @@ class HuntSession:
 
     def _abort(self, actor: str, detail: str) -> State:
         request = (Event.ABORT, actor, detail)
-        if self._current() is not State.CLOSED:
+        if self._position is not State.CLOSED:
             self._closing.append(request)  # closed from here on
         if not self._closing or self._closing[0] is not request:
-            reason = "abort is not allowed in closed"
-            self._record_rejection("transition_rejected", reason, actor)
-            raise TransitionRejected(reason)
+            # Already closed, or closing: the close records it if it is not written yet.
+            shown = actor[:_MAX_LOGGED_ACTOR]
+            logger.warning("%s: aborted by %r once closed or closing", self._info.session_id, shown)
+            return State.CLOSED
         # Whatever is in progress sees the request when it ends and records it. In this order: an
         # observation stops being one only during an operation.
         if self._observing or self._busy:
@@ -332,6 +371,7 @@ class HuntSession:
     def _observe(self, source: str, type: str, payload: Mapping[str, object]) -> str:
         """Store an observation. Its data is hostile, so it is redacted without the lock."""
         ticket = object()
+        payload = _copy(payload)
         try:
             self._run(lambda: self._accept(ticket, source), EvidenceError)
             redacted = self._recorder.redact(payload)
@@ -371,7 +411,7 @@ class HuntSession:
         if self._closing and not self._observing:
             self._busy = True
             if self._position is not State.CLOSED:
-                self._advance(*self._closing[0])
+                self._advance(*self._closing[0], request=self._closing[0])
             self._busy = False
 
     def _close_if_interrupted(self) -> None:
@@ -406,17 +446,30 @@ class HuntSession:
         self._apply_ttl()
         if self._current() is State.CLOSED:
             self._refuse_observation(source)
-        self._observing.add(ticket)
+        self._accepted += 1
+        accepted: dict[str, object] = {
+            "accepted_seq": self._stored + 1,
+            "accepted_order": self._accepted,
+            "accepted_at": self._clock.now().astimezone(timezone.utc).isoformat(),
+            "accepted_state": self._position.value,
+        }
+        self._observing[ticket] = accepted, self._transitions
 
     def _store(self, ticket: object, source: str, type: str, redacted: object) -> str:
         if self._position is State.CLOSED:  # a request to close waits for this observation
             self._refuse_observation(source)
-        citation = self._write(source, type, redacted)
-        self._observing.discard(ticket)  # after it, so that an interruption leaves a trace
+        accepted, transitions = self._observing[ticket]
+        observed = {
+            **accepted,
+            "stored_state": self._position.value,
+            "late": self._transitions != transitions,
+        }
+        citation = self._write(source, type, redacted, observed=observed)
+        self._observing.pop(ticket)  # after it, so that an interruption leaves a trace
         return citation
 
     def _abandon(self, ticket: object, source: str, type: str) -> None:
-        self._observing.discard(ticket)
+        self._observing.pop(ticket)
         if self._position is not State.CLOSED:
             reason = "the observation was interrupted"
             payload = {"reason": reason, "actor": source, "detail": type}
@@ -466,10 +519,18 @@ class HuntSession:
             or self._clock.monotonic() >= self._deadline
         )
 
-    def _advance(self, event: Event, actor: str, detail: str = "") -> None:
-        """Record a transition from the table and take it.
+    def _advance(
+        self,
+        event: Event,
+        actor: str,
+        detail: str = "",
+        request: tuple[Event, str, str] | None = None,
+    ) -> None:
+        """Record a transition from the table and take it. ``request`` is the request to close that
+        it records, if it comes from one.
 
-        If it closes the session, it is recorded after the observations that are in progress.
+        If it closes the session, it is recorded after the observations that are in progress, and
+        with the other requests to close that came meanwhile.
         """
         origin = self._position
         target = TRANSITIONS[(origin, event)].target
@@ -485,16 +546,34 @@ class HuntSession:
         }
         if event is Event.ABORT and origin in (State.CONTAINING, State.VERIFYING):
             payload["unverified_action"] = True
+        others = [other for other in self._closing if other is not request]
+        if target is State.CLOSED and others:
+            payload["also_requested"] = [
+                {"event": other[0].value, "actor": other[1], "detail": other[2]}
+                for other in others[:_MAX_ALSO_REQUESTED]
+            ]
+            if len(others) > _MAX_ALSO_REQUESTED:
+                payload["also_requested_omitted"] = len(others) - _MAX_ALSO_REQUESTED
         self._write(_SESSION, "transition", payload, target)
 
-    def _write(self, source: str, type: str, payload: object, target: State | None = None) -> str:
+    def _write(
+        self,
+        source: str,
+        type: str,
+        payload: object,
+        target: State | None = None,
+        observed: Mapping[str, object] | None = None,
+    ) -> str:
         """Write evidence, then move to ``target``. If anything interrupts it, close.
 
         After an interruption nobody knows what was stored, so nothing else is written.
         """
         try:
             self._writing = True
-            citation = self._recorder.append(source, type, payload)
+            citation = self._recorder.append(source, type, payload, observed)
+            self._stored += 1
+            if target is not None:
+                self._transitions += 1
             if target is State.CLOSED:
                 self._manifest_sha256 = self._recorder.seal()
             if target is not None:

@@ -10,7 +10,6 @@ event in a temporary copy to show that the check notices. The evidence is writte
 
 from __future__ import annotations
 
-import json
 import shutil
 import sys
 import tempfile
@@ -18,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from bladerunner.hunt.clock import ManualClock
-from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
+from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.session import HuntSession, Scope, SessionInfo
 
@@ -26,9 +25,9 @@ ROOT = Path("evidence")
 
 
 def _timeline(path: Path) -> None:
-    print("What the session recorded (times are UTC):")
-    for name in sorted((path / "events").iterdir()):
-        event = json.loads(name.read_text(encoding="ascii"))
+    print("What the session recorded, in the order it happened (times are UTC):")
+    # Observations go where they were accepted, which can be before events stored ahead of them.
+    for event in timeline(path):
         payload = event["payload"]
         if event["source"] == "session" and event["type"] == "transition":
             what = (
@@ -38,6 +37,8 @@ def _timeline(path: Path) -> None:
             what = f"sensor '{payload['sensor']}': {payload['status']} ({payload['reason']})"
         else:
             what = f"{event['source']}: {event['type']}"
+        if event.get("late"):
+            what += f"  (accepted in {event['accepted_state']}, stored later)"
         print(f"  {event['seq']:>2}  {event['recorded_at'][11:19]}  {what}")
 
 

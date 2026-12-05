@@ -20,6 +20,21 @@ Versioning: [Semantic Versioning](https://semver.org/).
   Data repeated by reference is stored once when it does not fit. Long data is searched for secrets
   in parts, and what does not fit is cut in the middle, with a note that says how much was lost
   (TASK-012).
+- Evidence measures an input before it copies it, and stops at the limit: two million characters
+  or 200,000 values. An input over it is replaced by a note with the fingerprint of what was read,
+  so a large payload no longer delays an abort or the seal. Each session redacts with its own lock,
+  so a session no longer waits for the redaction of another (TASK-012).
+- An observation stored after a transition no longer looks as if it happened after it: its event
+  says where, when and in which state it was accepted, and `late` if a transition was stored in
+  between. `timeline` and the demo order observations by where they were accepted (TASK-011).
+- Two keys that are not text, or one of them and the key `"[repeated]"`, no longer overwrite each
+  other when a payload is folded. Each folded key is unique, and a collision leaves a note
+  (TASK-012).
+- A private key is hidden in the whole text before it is split, so that no part of it reaches the
+  disk where a long output is split (TASK-012).
+- The payload is copied when it is accepted. An abort of a session that is closed, or closing,
+  returns `closed`, and is recorded with the close if that is not written yet. Data flattened below
+  32 levels says so (TASK-011, TASK-012).
 - Only the hunt session can record that a sensor gave no data (TASK-011).
 - A sensor that gave no data is always recorded, whatever its name is (TASK-011).
 - The log no longer keeps the error message of a failed extension verifier, which could hold
