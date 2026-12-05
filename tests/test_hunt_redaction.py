@@ -323,12 +323,23 @@ def test_ordinary_integers_and_booleans_are_kept() -> None:
     assert redact(value) == [0, -5, 7, True, False, -(1 << 70), {"0": 1, "-3": True}]
 
 
-def test_endless_nesting_ends_in_a_note() -> None:
+def test_a_value_inside_itself_is_stored_once() -> None:
     loop: list[object] = ["first"]
-    loop.append(loop)
-    stored = json.dumps(redact(loop))
-    assert stored.startswith('["first", ["first"')
-    assert "[evidence lost: the rest is nested too deeply]" in stored
+    loop += loop, {"password": loop}, "last"
+    assert redact(loop) == ["first", "[repeated]", {"password": redact_hidden(loop)}, "last"]
+
+
+def redact_hidden(loop: list[object]) -> object:
+    """What is stored of the same value where it must be hidden."""
+    stored = redact({"password": loop})
+    assert isinstance(stored, dict)
+    return stored["password"]
+
+
+def test_only_a_payload_that_does_not_fit_has_references() -> None:
+    table = {"cmd": "x" * 1_000}
+    assert redact([table] * 1_000) == [table] * 1_000
+    assert redact([table] * 3_000) == [table] + ["[repeated]"] * 2_999
 
 
 @pytest.mark.parametrize("seed", ["x", "x" * 1_000_000])
@@ -337,7 +348,7 @@ def test_a_small_payload_that_expands_is_cut(seed: str) -> None:
     for _ in range(60):
         value = [value, value]
     stored = json.dumps(redact(value))
-    assert "[evidence lost: " in stored
+    assert "[repeated]" in stored
     assert len(stored) < 4 * redaction._MAX_SIZE
 
 
@@ -557,7 +568,7 @@ def test_a_repeated_list_or_table_is_not_read_again_and_again(repeated: object) 
     began = time.perf_counter()
     stored = str(redact({"a": [repeated] * 200}))
     assert time.perf_counter() - began < 12
-    assert "evidence lost" in stored
+    assert "[repeated]" in stored
 
 
 def test_a_secret_stays_hidden_where_a_list_is_cut() -> None:
@@ -594,7 +605,7 @@ def test_nested_tables_do_not_measure_their_content_again_and_again() -> None:
     for _ in range(31):
         value = {"a": value}
     began = time.perf_counter()
-    assert "evidence lost" in str(redact(value))
+    assert "[repeated]" in str(redact(value))
     assert time.perf_counter() - began < 8
 
 
@@ -611,7 +622,7 @@ def test_a_repeated_text_is_not_searched_again_and_again(items: list[str], level
     for _ in range(levels):
         value = [value]
     began = time.perf_counter()
-    assert "evidence lost" in str(redact(value))
+    assert "[repeated]" in str(redact(value))
     assert time.perf_counter() - began < 12
 
 

@@ -121,8 +121,9 @@ Known limits:
   nor a private key split into a list of lines. The docstring of `redaction.py` has more cases.
 - A payload of more than two million characters is stored in part: the short values first, and the
   beginning and the end of the long ones. `[evidence lost: ...]` says how much is missing. It never
-  means that there was no activity. Data nested in more than 32 levels loses its levels, not its
-  content.
+  means that there was no activity. In such a payload, a list or a table that is in several places
+  is written once, and the others say `[repeated]`.
+- Data nested in more than 32 levels loses its levels, not its content.
 - In a text of more than 64 Ki characters, a secret of more than 8 Ki can be left partly visible.
 - An identity that looks like a secret is hidden for good, because the fingerprint key is never
   saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded
