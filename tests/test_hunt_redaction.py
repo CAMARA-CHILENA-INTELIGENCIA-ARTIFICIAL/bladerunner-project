@@ -598,6 +598,39 @@ def test_nested_tables_do_not_measure_their_content_again_and_again() -> None:
     assert time.perf_counter() - began < 8
 
 
+@pytest.mark.parametrize(
+    "items", [["--" + "a" * 508], ["-u", "1" * 8190]], ids=["name", "user and password"]
+)
+@pytest.mark.parametrize("levels", [0, 33])
+def test_a_repeated_text_is_not_searched_again_and_again(items: list[str], levels: int) -> None:
+    value: object = items * 100
+    for _ in range(2):
+        value = [value] * 100
+    for _ in range(levels):
+        value = [value]
+    began = time.perf_counter()
+    assert "evidence lost" in str(redact(value))
+    assert time.perf_counter() - began < 12
+
+
+def test_a_cut_list_does_not_repeat_items() -> None:
+    value: list[object] = [None] * 666_667
+    value[333_333] = True
+    value[1_000] = value[2_000] = value[3_000] = "x" * 3_000
+    stored = redact(value)
+    assert isinstance(stored, list)
+    assert stored.count(True) == 1
+    assert f"[evidence lost: {len(value) - len(stored) + 1} items omitted from here on]" in stored
+
+
+def test_an_indented_secret_between_two_parts_stays_hidden() -> None:
+    start, end = "data:\n  ", "api key: XYZ\n"
+    for shift in range(0, 60, 2):
+        line = ('"a": "b", ' * 7_000)[: 65_536 - len(start) - len(end) - shift]
+        text = f'{start}{line}{end}  password="first\n{SECRET}"\n' + "ok\n" * 20
+        assert SECRET not in str(redact(text))
+
+
 @pytest.mark.parametrize("spaces", [0, 40_000, 90_000])
 def test_spaces_before_a_name_do_not_uncover_its_block(spaces: int) -> None:
     for shift in range(0, 16_384, 4_096):

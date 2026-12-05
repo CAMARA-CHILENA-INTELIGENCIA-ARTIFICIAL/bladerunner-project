@@ -359,6 +359,18 @@ def nested(levels: int, value: object = 0) -> object:
     return value
 
 
+def repeated(levels: int, value: object) -> object:
+    for _ in range(levels):
+        value = {"x": value, "y": value}
+    return value
+
+
+def padded(levels: int, value: object) -> object:
+    for _ in range(levels):
+        value = {"pad": "x" * 1_000_000, "in": value}
+    return value
+
+
 class Growing(UserDict[str, int]):
     """A table that a sensor thread adds to while it is being redacted."""
 
@@ -549,6 +561,8 @@ PADDING = " " * 262_144
         {"cmd": COMMAND, "x": [10**308, 10**309, -(10**400), 1 << 13_999], 10**400: "x"},
         {"x": nested(32, [[] for _ in range(333_400)] + [{"cmd": COMMAND}])},
         {"x": nested(32, [[0] * 700_000, {"cmd": COMMAND}])},
+        {"x": repeated(25, {"cmd": COMMAND})},
+        {"x": padded(10, {"cmd": COMMAND})},
         {"cmd": COMMAND, "x": 1 << 16_000, 1 << 16_000: "x"},
         {"cmd": COMMAND, "x": 1 << 8_000_000},
         {"cmd": COMMAND, "x": NOW, NOW.date(): "x"},
@@ -578,6 +592,8 @@ PADDING = " " * 262_144
         "integer over a float",
         "nested after empty lists",
         "nested after a long list",
+        "repeated at many levels",
+        "padded at many levels",
         "long integer",
         "huge integer",
         "dates",
