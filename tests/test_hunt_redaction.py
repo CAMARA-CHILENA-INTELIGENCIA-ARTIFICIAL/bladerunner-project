@@ -624,10 +624,9 @@ def test_a_cut_list_does_not_repeat_items() -> None:
 
 
 def test_an_indented_secret_between_two_parts_stays_hidden() -> None:
-    start, end = "data:\n  ", "api key: XYZ\n"
-    for shift in range(0, 60, 2):
-        line = ('"a": "b", ' * 7_000)[: 65_536 - len(start) - len(end) - shift]
-        text = f'{start}{line}{end}  password="first\n{SECRET}"\n' + "ok\n" * 20
+    for padding in range(60):
+        line = "x" * padding + '"a": "b", ' * 6_547
+        text = f'data:\n  {line}api key: XYZ\n  password="first\n{SECRET}"\n'
         assert SECRET not in str(redact(text))
 
 

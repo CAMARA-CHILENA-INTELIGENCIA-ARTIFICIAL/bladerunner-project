@@ -39,6 +39,7 @@ from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from datetime import date
+from functools import cache
 from itertools import chain, islice
 from typing import Any
 
@@ -49,8 +50,10 @@ from pydantic import SecretBytes, SecretStr
 _MAX_SIZE = 2_000_000
 _VALUE = 3
 
-# In a payload over that limit, what a value can always take if there is any room left.
+# In a payload over that limit, what a value can take, or half of what is left if that is less. A
+# value that does not fit in the least room is left out.
 _MIN_ROOM = 16 * 1024
+_LEAST = 1024
 
 # How many items at each end of a list are kept before the others.
 _ENDS = 32
@@ -215,15 +218,15 @@ class Redactor:
         Notes replace what does not fit. Raises TypeError, without the content, if ``value`` has
         types that neither JSON nor YAML have.
         """
-        sizes = _Sizes()
-        return self._redact(value, _NOTHING, sizes.room(value, _MAX_SIZE), sizes)
+        memory = _Memory()
+        return self._redact(value, _NOTHING, memory.room(value, _MAX_SIZE), memory)
 
     def _redact(
         self,
         value: object,
         hide: int,
         room: int | None,
-        sizes: _Sizes,
+        memory: _Memory,
         depth: int = 0,
         is_argument: bool = False,
     ) -> object:
@@ -254,23 +257,26 @@ class Redactor:
             return value if is_json else text
         if not isinstance(value, _CONTAINERS):
             raise TypeError(f"JSON has no {type(value).__name__}")
-        if depth == _MAX_DEPTH:
-            items, is_cut = _flatten(value, hide, room)
-            result = self._redact_list(items, len(items), room, sizes, depth)
+        if depth == _MAX_DEPTH or (room is not None and room < 2 * _MIN_ROOM):
+            # Each level would leave less room for the next one.
+            items, is_cut = _flatten(value, hide, room, memory)
+            result = self._redact_list(items, len(items), room, memory, depth)
             if is_cut:
                 result.append("[evidence lost: the rest is nested too deeply]")
             return result
         if isinstance(value, Mapping):
-            return self._redact_mapping(value, hide, room, sizes, depth)
-        items = _items(value, hide, room)
-        return self._redact_list(items, len(value), room, sizes, depth)
+            return self._redact_mapping(value, hide, room, memory, depth)
+        items = _items(value, hide, room, memory)
+        return self._redact_list(items, len(value), room, memory, depth)
 
     def _redact_list(
-        self, items: list[_Item], count: int, room: int | None, sizes: _Sizes, depth: int
+        self, items: list[_Item], count: int, room: int | None, memory: _Memory, depth: int
     ) -> list[object]:
         kept = {
-            index: self._redact(items[index][1], items[index][2], item_room, sizes, depth + 1, True)
-            for index, item_room in _share(items, room, sizes)
+            index: self._redact(
+                items[index][1], items[index][2], item_room, memory, depth + 1, True
+            )
+            for index, item_room in _share(items, room, memory)
         }
         result = [kept[index] for index in sorted(kept)]
         if lost := count - len(kept):
@@ -283,22 +289,22 @@ class Redactor:
         value: Mapping[object, object],
         hide: int,
         room: int | None,
-        sizes: _Sizes,
+        memory: _Memory,
         depth: int,
     ) -> dict[str, object]:
-        items = _items(value, hide, room)
+        items = _items(value, hide, room, memory)
         result: dict[str, object] = {}
-        for index, item_room in sorted(_share(items, room, sizes), key=lambda kept: kept[0]):
+        for index, item_room in sorted(_share(items, room, memory), key=lambda kept: kept[0]):
             key, item, hide_item = items[index]
             key_room = None
             if item_room is not None:
                 # A long key cannot take the room of its value.
-                key_room = sizes.room(key, item_room // 2)
-                item_room = sizes.room(item, item_room - (key_room or sizes.of(key)))
-            new_key = self._redact_key(key, hide, key_room, sizes)
+                key_room = memory.room(key, item_room // 2)
+                item_room = memory.room(item, item_room - (key_room or memory.of(key)))
+            new_key = self._redact_key(key, hide, key_room, memory)
             while new_key in result:
                 new_key += f" [repeated key {len(result)}]"
-            result[new_key] = self._redact(item, hide_item, item_room, sizes, depth + 1)
+            result[new_key] = self._redact(item, hide_item, item_room, memory, depth + 1)
         if lost := len(value) - len(result):
             note = "[evidence lost]"
             while note in result:
@@ -306,11 +312,11 @@ class Redactor:
             result[note] = f"{lost} items omitted"
         return result
 
-    def _redact_key(self, key: object, hide: int, room: int | None, sizes: _Sizes) -> str:
+    def _redact_key(self, key: object, hide: int, room: int | None, memory: _Memory) -> str:
         is_number = isinstance(key, (int, float))
         if key is None or (is_number and room is None and _length(key) < _MAX_BITS // 4):
             key = json.dumps(key)
-        new_key = self._redact(key, hide, room, sizes)
+        new_key = self._redact(key, hide, room, memory)
         if not isinstance(new_key, str):  # YAML has lists as keys
             new_key = json.dumps(new_key)
         # JSON writes a pair of surrogates as it writes the character that they mean.
@@ -337,8 +343,12 @@ class Redactor:
             margin = max(at - _MARGIN, 0)
             first = text.rfind("\n", max(margin - _MARGIN, 0), margin) + 1 or margin
             last = min(at + _PART, end)
-            # In the middle of a line, spaces are not its indentation.
-            cut = "|" if first and text[first - 1] != "\n" else ""
+            cut = ""
+            if first and text[first - 1] != "\n":
+                # In the middle of a line, spaces are not its indentation.
+                line = text.rfind("\n", 0, first) + 1
+                head = text[line : min(line + _MARGIN, first)]
+                cut = head[: _skip(_INDENTATION, head, 0)] + "|"
             before = first - len(cut)
             part = _Part(cut + text[first : last + _MARGIN], at - before, last - before)
             result.append(self._redact_part(part, is_argument and first == 0))
@@ -354,9 +364,10 @@ class Redactor:
         # Linux separates the arguments and the environment of a process with NUL.
         result: list[str] = []
         previous = None
+        memory = _Memory()
         for argument, separator in part.split("\0"):
             text = argument.text
-            if _hidden_after(previous, text):
+            if _hidden_after(previous, text, memory):
                 argument.replace([(0, len(text))], self._fingerprint)
             elif len(text) >= _SHORTEST:
                 self._redact_named(argument, True)
@@ -389,11 +400,14 @@ _Item = tuple[object, object, int]
 _CONTAINERS = (list, tuple, AbstractSet, Mapping)
 
 
-class _Sizes:
-    """How much each value takes. A value is measured once, however many times it is repeated."""
+class _Memory:
+    """What is known of a payload, so that each part of it is read once, even if it is repeated."""
 
     def __init__(self) -> None:
-        # By identity. The value is there too, so that no other one takes its identity.
+        self.hidden_under = cache(_hidden_under)
+        self.is_login = cache(_is_login)
+        self.is_option = cache(_OPTION.fullmatch)
+        # The size of each value, by identity. The value is there so that no other one takes it.
         self._known: dict[int, tuple[object, int]] = {}
 
     def room(self, value: object, limit: int) -> int | None:
@@ -438,19 +452,19 @@ def _parts(value: Any) -> Iterator[object]:
     return chain(value, value.values()) if isinstance(value, Mapping) else iter(value)
 
 
-def _items(value: Any, hide: int, room: int | None) -> list[_Item]:
+def _items(value: Any, hide: int, room: int | None, memory: _Memory) -> list[_Item]:
     """The items of a value. If they are more than fit in the room, only those at its ends.
 
     The same long value can be in many places, and nobody must pay for reading it whole in each.
     """
-    if room is None or len(value) <= room // _VALUE:
-        return list(_each(value, hide))
+    if room is None or len(value) <= room // _VALUE + 1:
+        return list(_each(value, hide, memory))
     half = room // _VALUE // 2 + 1
-    end = list(islice(_each(value, hide, backwards=True), half))
-    return [*islice(_each(value, hide), half), *reversed(end)]
+    end = list(islice(_each(value, hide, memory, backwards=True), half))
+    return [*islice(_each(value, hide, memory), half), *reversed(end)]
 
 
-def _each(value: Any, hide: int, backwards: bool = False) -> Iterator[_Item]:
+def _each(value: Any, hide: int, memory: _Memory, backwards: bool = False) -> Iterator[_Item]:
     """The items of a value, one by one."""
     if isinstance(value, Mapping):
         pairs = value.items() if isinstance(value, dict) else list(value.items())
@@ -458,41 +472,44 @@ def _each(value: Any, hide: int, backwards: bool = False) -> Iterator[_Item]:
             # Kubernetes writes an environment variable as {"name": ..., "value": ...}, and others
             # use "key".
             names = (value.get("name"), value.get("key")) if key == "value" else (key,)
-            yield key, item, max(hide, *map(_hidden_under, names))
+            hidden = [memory.hidden_under(name) for name in names if isinstance(name, str)]
+            yield key, item, max(hide, *hidden, _NOTHING)
         return
     if isinstance(value, AbstractSet):
         value = list(value)
     indexes = range(len(value))
     for index in reversed(indexes) if backwards else indexes:
         previous = value[index - 1] if index else None
-        yield None, value[index], max(hide, _hidden_after(previous, value[index]))
+        yield None, value[index], max(hide, _hidden_after(previous, value[index], memory))
 
 
-def _flatten(value: object, hide: int, room: int | None) -> tuple[list[_Item], bool]:
+def _flatten(
+    value: object, hide: int, room: int | None, memory: _Memory
+) -> tuple[list[_Item], bool]:
     """What a nested value has at all its levels, as one list, and whether its middle is missing."""
     most = None if room is None else room // _VALUE
-    items, is_cut = _leaves(value, hide, most)
+    items, is_cut = _leaves(value, hide, memory, most)
     if most is None or not is_cut:
         return items, False
-    start, _ = _leaves(value, hide, most // 2)
-    end, _ = _leaves(value, hide, most // 2, backwards=True)
+    start, _ = _leaves(value, hide, memory, most // 2)
+    end, _ = _leaves(value, hide, memory, most // 2, backwards=True)
     return [*start, *reversed(end)], True
 
 
 def _leaves(
-    value: object, hide: int, most: int | None, backwards: bool = False
+    value: object, hide: int, memory: _Memory, most: int | None, backwards: bool = False
 ) -> tuple[list[_Item], bool]:
     """Keys and values, and whether there are more. ``most`` is how many values can be read."""
     leaves: list[_Item] = []
     read = 0
-    pending = [_flat(value, hide, backwards)]
+    pending = [_flat(value, hide, memory, backwards)]
     while pending:
         for item in pending[-1]:
             if read == most:
                 return leaves, True
             read += 1
             if isinstance(item[1], _CONTAINERS):
-                pending.append(_flat(item[1], item[2], backwards))
+                pending.append(_flat(item[1], item[2], memory, backwards))
                 break
             leaves.append(item)
         else:
@@ -500,9 +517,9 @@ def _leaves(
     return leaves, False
 
 
-def _flat(value: object, hide: int, backwards: bool) -> Iterator[_Item]:
+def _flat(value: object, hide: int, memory: _Memory, backwards: bool) -> Iterator[_Item]:
     """The items of a value, with the keys of a table as items too."""
-    for key, item, hide_item in _each(value, hide, backwards):
+    for key, item, hide_item in _each(value, hide, memory, backwards):
         if not isinstance(value, Mapping):
             yield None, item, hide_item
         elif backwards:
@@ -511,7 +528,9 @@ def _flat(value: object, hide: int, backwards: bool) -> Iterator[_Item]:
             yield from ((None, key, hide), (None, item, hide_item))
 
 
-def _share(items: list[_Item], room: int | None, sizes: _Sizes) -> Iterator[tuple[int, int | None]]:
+def _share(
+    items: list[_Item], room: int | None, memory: _Memory
+) -> Iterator[tuple[int, int | None]]:
     """Which items to keep, and the room of each one. Those at the ends go first, then the short."""
     count = len(items)
     if room is None:
@@ -524,12 +543,12 @@ def _share(items: list[_Item], room: int | None, sizes: _Sizes) -> Iterator[tupl
         return max(_length(key) + _length(item), 1024) if from_end >= _ENDS else 0, from_end
 
     for done, index in enumerate(sorted(range(count), key=priority)):
-        share = min(max(room // (count - done), _MIN_ROOM), room)
+        share = max(room // (count - done), min(_MIN_ROOM, room // 2))
         key, item, _ = items[index]
-        size = sizes.of(item) + (0 if key is None else sizes.of(key))
+        size = memory.of(item) + (0 if key is None else memory.of(key))
         if size <= share:
             yield index, None
-        elif share >= _MIN_ROOM:
+        elif share >= _LEAST:
             yield index, share
         else:
             continue
@@ -545,9 +564,7 @@ def _length(value: object) -> int:
     return 0
 
 
-def _hidden_under(name: object) -> int:
-    if not isinstance(name, str):
-        return _NOTHING
+def _hidden_under(name: str) -> int:
     if len(name) > 2 * _MAX_NAME:
         name = f"{name[:_MAX_NAME]} {name[-_MAX_NAME:]}"
     if _SENSITIVE.search(name):
@@ -555,21 +572,21 @@ def _hidden_under(name: object) -> int:
     return _TEXT if "token" in name.lower() else _NOTHING
 
 
-def _hidden_after(previous: object, item: object) -> int:
+def _is_login(text: str) -> bool:
+    return _LOGIN.match(text, 0, _MARGIN) is not None
+
+
+def _hidden_after(previous: object, item: object, memory: _Memory) -> int:
     """What to hide in an argument because of the previous one."""
     if not isinstance(previous, str) or len(previous) > 2 * _MAX_NAME:
         return _NOTHING
-    if not _OPTION.fullmatch(previous):
+    if not memory.is_option(previous):
         return _NOTHING
-    if (
-        isinstance(item, str)
-        and re.fullmatch(_LOGIN_OPTION, previous)
-        and _LOGIN.match(item, 0, _MARGIN)
-    ):
+    if isinstance(item, str) and re.fullmatch(_LOGIN_OPTION, previous) and memory.is_login(item):
         return _TEXT
     if isinstance(item, str) and len(item) < 64 and item.isdigit() and _is_count(previous, item, 0):
         return _NOTHING
-    return _hidden_under(previous)
+    return memory.hidden_under(previous)
 
 
 def _is_count(name: str, text: str, start: int) -> bool:
