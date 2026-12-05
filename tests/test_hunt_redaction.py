@@ -599,7 +599,9 @@ def test_nested_tables_do_not_measure_their_content_again_and_again() -> None:
 
 
 @pytest.mark.parametrize(
-    "items", [["--" + "a" * 508], ["-u", "1" * 8190]], ids=["name", "user and password"]
+    "items",
+    [["--" + "a" * 508], ["-u", "1" * 8190], ["-u,\\\\" * 3_000]],
+    ids=["name", "user and password", "long text"],
 )
 @pytest.mark.parametrize("levels", [0, 33])
 def test_a_repeated_text_is_not_searched_again_and_again(items: list[str], levels: int) -> None:
