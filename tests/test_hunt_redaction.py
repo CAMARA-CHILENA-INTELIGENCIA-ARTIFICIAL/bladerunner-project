@@ -616,9 +616,13 @@ def test_a_repeated_reference_is_not_read_again_and_again(repeated: str, before:
     ids=["list", "table", "set"],
 )
 def test_a_repeated_list_or_table_is_not_read_again_and_again(repeated: object) -> None:
+    # Compared with reading it once, on the same machine: CI runners under coverage are slow.
+    began = time.perf_counter()
+    redact({"a": [repeated]})
+    once = time.perf_counter() - began
     began = time.perf_counter()
     stored = str(redact({"a": [repeated] * 200}))
-    assert time.perf_counter() - began < 12
+    assert time.perf_counter() - began < 10 * once + 1
     assert "[repeated]" in stored
 
 
@@ -680,7 +684,7 @@ def test_a_repeated_text_is_not_searched_again_and_again(items: list[str], level
 def test_an_indented_secret_between_two_parts_stays_hidden() -> None:
     for padding in range(60):
         line = "x" * padding + '"a": "b", ' * 6_547
-        text = f'data:\n  {line}api key: XYZ\n  password="first\n{SECRET}"\n'
+        text = f'data:\n  {line}api key: XYZ\n  password="first\n{SECRET}"\n'  # pragma: allowlist secret
         assert SECRET not in str(redact(text))
 
 
