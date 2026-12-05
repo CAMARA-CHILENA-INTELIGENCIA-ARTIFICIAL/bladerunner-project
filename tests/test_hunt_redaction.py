@@ -357,6 +357,36 @@ def test_a_repeated_name_still_hides_its_value() -> None:
     assert SECRET not in str(redact([{"name": name, "value": SECRET} for _ in range(10_000)]))
 
 
+def test_a_key_first_seen_where_it_is_hidden_is_kept_where_it_is_not() -> None:
+    key = "password reset via " + "c" * 60
+    padding = "f" * 70
+    payload = json.loads(
+        json.dumps({"password": {key: 1}, "x": {key: 2}, "p": [{padding: 0}] * 30_000})
+    )
+    stored = redact(payload)
+    assert isinstance(stored, dict)
+    assert key in str(stored["x"])
+
+
+def test_a_hidden_text_is_not_fingerprinted_again_and_again() -> None:
+    text = "q" * 1_000_000
+    began = time.perf_counter()
+    stored = redact({"password": [text] * 30_000})
+    assert time.perf_counter() - began < 12
+    assert "q" * 100 not in str(stored)
+
+
+def test_references_do_not_make_the_payload_larger_than_its_limit() -> None:
+    stored = json.dumps(redact({"a": ["c" * 100] * 1_000_000}))
+    assert len(stored) < 1.5 * redaction._MAX_SIZE
+
+
+def test_a_name_after_long_indentation_still_hides_its_value() -> None:
+    for spaces in (17_000, 30_000, 70_000):
+        text = "a" * 40_000 + "\n" + " " * spaces + "password " + SECRET + "\n" + "b" * 1_000
+        assert SECRET not in str(redact(text))
+
+
 def test_only_a_payload_that_does_not_fit_has_references() -> None:
     table = {"cmd": "x" * 1_000}
     assert redact([table] * 1_000) == [table] * 1_000
