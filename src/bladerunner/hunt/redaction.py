@@ -21,8 +21,12 @@ In doubt, text is hidden. A hostile agent can use this to hide its own text, so 
 events before redaction.
 
 A long text is searched in parts. A secret of more than 8 Ki characters, counting from its name, can
-be missed where two of them meet. What does not fit is never dropped in silence: both ends are kept,
-and a note says how much evidence was lost between them.
+be missed where two of them meet; a private key cannot, because it is looked for in the whole text
+first. What does not fit is never dropped in silence: both ends are kept, and a note says how much
+evidence was lost between them.
+
+An input is measured before anything else is done with it, and the measure stops at the limit. An
+input over it is not copied: a note says that it was lost, with the fingerprint of what was read.
 
 The input is hostile: reading it must take linear time. While a pattern runs, no other thread does,
 so a slow one, or a long part, would also delay whoever wants to abort the session.
@@ -49,6 +53,11 @@ from pydantic import SecretBytes, SecretStr
 # digits. Nested references to the same object can expand a small payload without end.
 _MAX_SIZE = 2_000_000
 _VALUE = 3
+
+# Limit for what an input can hold before it is copied: its values, each time they appear, and its
+# characters, once for each object. Provisional: TASK-023 will set them.
+_MAX_NODES = 200_000
+_MAX_CHARS = 2_000_000
 
 # In a payload over that limit, what a value can take, or half of what is left if that is less. A
 # value that does not fit in the least room is left out.
@@ -94,14 +103,15 @@ _SENSITIVE = re.compile(
 )
 
 _LOGIN_OPTION = r"(?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user)"
+# A private key, up to its end or to the end of the text. It is looked for before anything else, in
+# the whole text: another pattern could hide only a part of it, and a part only a part of it.
+_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
+    r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)",
+    re.DOTALL,
+)
 # Secrets with a known shape. Each pattern has two groups: what is kept and the secret.
 _SHAPES = (
-    # Private keys go first: another pattern could hide only a part of them.
-    re.compile(
-        r"()(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
-        r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z))",
-        re.DOTALL,
-    ),
     # AWS, GitHub and JWT. A JWT only starts after a character that cannot be part of it.
     re.compile(
         r"()((?:AKIA|ASIA)[A-Z0-9]{16}|gh[a-z]_[A-Za-z0-9]{36,}|github_pat_\w{22,}"
@@ -224,10 +234,55 @@ class Redactor:
         Notes replace what does not fit. Raises TypeError, without the content, if ``value`` has
         types that neither JSON nor YAML have.
         """
+        over_limit = self._measure(value)
+        if over_limit is not None:
+            return over_limit
         memory = _Memory(self._redact_text, self._fingerprint)
         if memory.room(value, _MAX_SIZE):
             value = _fold(value, memory)
         return self._redact(value, _NOTHING, memory.room(value, _MAX_SIZE), memory)
+
+    def _measure(self, value: object) -> str | None:
+        """None if the input is within the limits; otherwise the note that replaces it.
+
+        It reads the input only up to the limits, so it takes the same time for any larger one.
+        """
+        digest = hmac.new(self._key, digestmod=hashlib.sha256)
+        # What was read, by identity. The object is kept so that no other one takes its id.
+        seen: dict[int, object] = {}
+        nodes = chars = 0
+        pending: list[Iterator[object]] = [iter((value,))]
+        while pending:
+            for item in pending[-1]:
+                nodes += 1
+                if nodes > _MAX_NODES:
+                    break
+                if id(item) in seen:
+                    digest.update(b"&")  # read before, and counted then
+                    continue
+                seen[id(item)] = item
+                digest.update(type(item).__name__.encode() + b":")
+                if isinstance(item, _CONTAINERS):
+                    if isinstance(item, Mapping):
+                        pending.append(chain.from_iterable(item.items()))
+                    else:
+                        pending.append(iter(item))
+                    break
+                size, content = _content(item, _MAX_CHARS - chars)
+                chars += size
+                digest.update(content)
+                if chars > _MAX_CHARS:
+                    break
+            else:
+                pending.pop()
+                continue
+            if nodes > _MAX_NODES or chars > _MAX_CHARS:
+                lost = digest.hexdigest()[:16]
+                return (
+                    f"[evidence lost: input over limit, {nodes}+ nodes / {chars}+ chars, "
+                    f"secret:hmac-sha256:{lost}]"
+                )
+        return None
 
     def _redact(
         self,
@@ -247,6 +302,8 @@ class Redactor:
             value = value.decode(errors="surrogateescape")
         elif isinstance(value, date):
             value = str(value)
+        if isinstance(value, _Marker):
+            return value.text
         if isinstance(value, _Repeated) and not hide:
             return _REPEATED
         if isinstance(value, str):
@@ -274,7 +331,8 @@ class Redactor:
             raise TypeError(f"JSON has no {type(value).__name__}")
         if depth == _MAX_DEPTH or (room is not None and room < 2 * _MIN_ROOM):
             # Each level would leave less room for the next one.
-            return self._redact_list(_flatten(value, hide, memory), room, memory, depth)
+            flat = self._redact_list(_flatten(value, hide, memory), room, memory, depth)
+            return [f"[flattened from depth {depth}]", *flat] if depth == _MAX_DEPTH else flat
         if isinstance(value, Mapping):
             return self._redact_mapping(value, hide, room, memory, depth)
         return self._redact_list(list(_each(value, hide, memory)), room, memory, depth)
@@ -333,9 +391,11 @@ class Redactor:
         return new_key.encode("utf-16", "surrogatepass").decode("utf-16", "surrogatepass")
 
     def _redact_text(self, text: str, room: int | None, is_argument: bool) -> str:
-        size = len(text)
-        if size < _SHORTEST:
+        if len(text) < _SHORTEST:
             return text
+        if "PRIVATE KEY" in text:
+            text = _PRIVATE_KEY.sub(lambda key: self._fingerprint(key[0]), text)
+        size = len(text)
         if room is None or size <= room:
             return self._redact_range(text, 0, size, is_argument)
         start, end = room // 2, size - room // 2
@@ -475,6 +535,28 @@ class _Repeated(str):
     __slots__ = ()
 
 
+class _Marker:
+    """Takes the place of a key. It is equal only to itself, so it never takes that of another."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+def _content(value: object, room: int) -> tuple[int, bytes]:
+    """How many characters a value counts as, and what of it a fingerprint reads, up to ``room``."""
+    if isinstance(value, str):
+        return len(value), value[:room].encode(errors="surrogatepass")
+    if isinstance(value, bytes):
+        return len(value), value[:room]
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value.bit_length() > _MAX_BITS:  # only its length and sign: any copy takes its size
+            return _length(value), f"{value.bit_length()}:{value < 0}".encode()
+        return _length(value), value.to_bytes(value.bit_length() // 8 + 1, "big", signed=True)
+    return 0, repr(value).encode() if isinstance(value, (bool, float)) else b""
+
+
 def _fold(payload: object, memory: _Memory) -> object:
     """A copy where what is repeated appears whole only once.
 
@@ -483,14 +565,21 @@ def _fold(payload: object, memory: _Memory) -> object:
     result: list[object] = []
     # By identity, and by what is hidden: what was hidden where it appeared first must still be seen
     # where it is not.
-    seen: dict[tuple[int, int], tuple[object, _Repeated]] = {}
+    seen: dict[tuple[int, int], tuple[object, object]] = {}
 
-    def once(value: object, hide: int, shortest: int) -> Any:
+    def once(value: object, hide: int, shortest: int, is_key: bool = False) -> Any:
         if memory.of(value) <= shortest:
             return value
         if known := seen.get((id(value), hide)):
             return known[1]
-        seen[id(value), hide] = value, _Repeated(value if isinstance(value, str) else _REPEATED)
+        if isinstance(value, str):
+            replacement: object = _Repeated(value)
+        elif is_key:
+            # Two keys that are not text must not become the same one.
+            replacement = _Marker(f"[repeated key {len(seen)}]")
+        else:
+            replacement = _Repeated(_REPEATED)
+        seen[id(value), hide] = value, replacement
         return value
 
     pending: list[tuple[Any, int, Iterator[_Item]]] = [
@@ -507,7 +596,10 @@ def _fold(payload: object, memory: _Memory) -> object:
                 nested = _each(item, hide, memory)
                 item = {} if isinstance(item, Mapping) else []
             if isinstance(copy, dict):
-                copy[once(key, hide_keys, _SHORT_KEY)] = item
+                key = once(key, hide_keys, _SHORT_KEY, is_key=True)
+                if key in copy:  # only a table whose keys are not all different gives one twice
+                    key = _Marker("[evidence lost: key collision]")
+                copy[key] = item
             else:
                 copy.append(item)
             if nested:
@@ -588,6 +680,8 @@ def _length(value: object) -> int:
     """The characters of a string, or the digits of an integer, counted without writing them."""
     if isinstance(value, _Repeated):
         return len(_REPEATED) + 1  # and its quotes
+    if isinstance(value, _Marker):
+        return len(value.text)
     if isinstance(value, (str, bytes)):
         return len(value)
     if isinstance(value, int):

@@ -298,8 +298,16 @@ def test_an_argument_is_not_expanded_to_decide_if_it_is_a_count() -> None:
 @pytest.mark.parametrize("hidden", [False, True])
 @pytest.mark.parametrize("sign", [1, -1])
 @pytest.mark.parametrize("where", ["value", "key"])
-def test_a_huge_integer_counts_as_its_digits(where: str, sign: int, hidden: bool) -> None:
-    """An integer of 2.4 million digits is replaced by a note, without writing any of them."""
+@pytest.mark.parametrize("limited", [True, False], ids=["input limit", "room"])
+def test_a_huge_integer_counts_as_its_digits(
+    where: str, sign: int, hidden: bool, limited: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An integer of 2.4 million digits is replaced by a note, without writing any of them.
+
+    It is over the limit for an input; without that limit, it does not fit in its room.
+    """
+    if not limited:
+        monkeypatch.setattr(redaction, "_MAX_CHARS", 10_000_000)
     huge = sign * (1 << 8_000_000)
     value: object
     if where == "key":
@@ -315,7 +323,8 @@ def test_a_huge_integer_counts_as_its_digits(where: str, sign: int, hidden: bool
     finally:
         tracemalloc.stop()
     assert peak < 1_000_000
-    assert re.search(r"\[evidence lost: an integer of \d+ digits\]", stored)
+    note = "input over limit" if limited else r"an integer of \d+ digits"
+    assert re.search(rf"\[evidence lost: {note}", stored)
 
 
 def test_ordinary_integers_and_booleans_are_kept() -> None:
@@ -581,7 +590,8 @@ def test_only_the_middle_of_a_text_that_is_too_long_is_lost() -> None:
     # The secrets are where the text is cut.
     secret = f" password={SECRET} "
     text = "first " + secret * 200_000 + " last"
-    stored = redact(text)
+    # Such a text is over the limit; here only the room for it is given, as a payload would.
+    stored = Redactor(b"k")._redact_text(text, redaction._MAX_SIZE, False)
     assert stored.startswith("first ") and stored.endswith(" last")
     assert SECRET not in stored
     note = re.search(rf"\[evidence lost: (\d+) characters omitted, {PRINT}\]", stored)
@@ -589,7 +599,10 @@ def test_only_the_middle_of_a_text_that_is_too_long_is_lost() -> None:
     assert int(note[1]) == len(text) - redaction._MAX_SIZE
 
 
-def test_what_is_lost_of_a_list_or_a_table_is_counted() -> None:
+def test_what_is_lost_of_a_list_or_a_table_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Over the limit for an input: without it, to see how the room is shared.
+    monkeypatch.setattr(redaction, "_MAX_NODES", 1_000_000)
+    monkeypatch.setattr(redaction, "_MAX_CHARS", 10_000_000)
     stored = redact(list(range(300_000)))
     assert stored[0] == 0 and stored[-1] == 299_999
     assert f"[evidence lost: {300_001 - len(stored)} items omitted from here on]" in stored
@@ -612,7 +625,7 @@ def test_a_repeated_reference_is_not_read_again_and_again(repeated: str, before:
 
 @pytest.mark.parametrize(
     "repeated",
-    [[0] * 600_000, {str(i): 0 for i in range(300_000)}, set(range(600_000))],
+    [[0] * 190_000, {str(i): 0 for i in range(90_000)}, set(range(190_000))],
     ids=["list", "table", "set"],
 )
 def test_a_repeated_list_or_table_is_not_read_again_and_again(repeated: object) -> None:
@@ -703,3 +716,166 @@ def test_a_secret_stays_hidden_when_its_name_is_lost() -> None:
         {"password": [SECRET * 400_000, SECRET]},
     ):
         assert SECRET not in str(redact(value))
+
+
+# --- The input is measured before it is copied ---
+
+OVER_LIMIT = r"\[evidence lost: input over limit, (\d+)\+ nodes / (\d+)\+ chars, " + PRINT + r"\]"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ["a"] * 200_001,
+        [{"password": "xxxxx"} for _ in range(70_000)],  # pragma: allowlist secret
+        {str(i): i for i in range(100_001)},
+        "x" * 2_000_001,
+        ["x" * 1_000_000 + "a", "x" * 1_000_000 + "b"],
+        {"x" * 1_000_000 + "a": "x" * 1_000_001},
+        1 << 6_700_000,
+    ],
+    ids=["references", "tables", "keys", "text", "texts", "key and value", "integer"],
+)
+def test_an_input_over_the_limit_is_replaced_by_a_note(value: object) -> None:
+    note = re.fullmatch(OVER_LIMIT, redact(value))
+    assert note is not None
+    assert int(note[1]) > redaction._MAX_NODES or int(note[2]) > redaction._MAX_CHARS
+
+
+def test_the_note_of_an_input_over_the_limit_has_the_fingerprint_of_what_was_read() -> None:
+    first, second = (redact([text] * 300_000) for text in ("a", "b"))
+    assert first != second
+    assert redact(["a"] * 300_000) == first
+    assert redact(["a"] * 300_000, key=b"other") != first
+    # Only what was read counts: what comes after the limit does not change it.
+    assert redact(["a"] * 300_000 + ["b"]) == first
+
+
+def test_an_input_at_the_limit_is_redacted() -> None:
+    assert redact(["a"] * (redaction._MAX_NODES - 1)) == ["a"] * (redaction._MAX_NODES - 1)
+    text = "x" * redaction._MAX_CHARS
+    # The same text is read once, however many times it appears.
+    assert "input over limit" not in str(redact([text] * 3))
+    assert "input over limit" in str(redact([text, text + "x"]))
+
+
+def test_measuring_an_input_takes_time_that_depends_on_the_limit_not_on_the_input() -> None:
+    table = {"password": "xxxxx"}  # pragma: allowlist secret
+    small, large = [table] * 1_000_000, [table] * 20_000_000
+    timings = []
+    for value in (small, large):
+        began = time.perf_counter()
+        assert re.fullmatch(OVER_LIMIT, redact({"k": value}))
+        timings.append(time.perf_counter() - began)
+    assert max(timings) < 1
+    assert timings[1] < 3 * timings[0] + 0.05
+
+
+def test_measuring_an_input_ends_in_one_that_contains_itself() -> None:
+    loop: list[object] = []
+    loop += [loop] * 300_000
+    assert re.fullmatch(OVER_LIMIT, redact(loop))
+
+
+# --- A folded key never takes the place of another one ---
+
+COMMAND = "rm -rf /var/lib/etcd"
+
+
+def test_keys_that_are_not_text_do_not_overwrite_each_other_when_folded() -> None:
+    """What ``yaml.safe_load`` makes of a document with a binary key used twice."""
+    binary = b"K" * 96  # !!binary, used again with an alias
+    pad = "p" * 100_000
+    value = {
+        "first": {binary: "a"},
+        "pad": [pad] * 31,
+        "second": {binary: COMMAND, "[repeated]": "benign"},
+    }
+    stored = redact(value)
+    assert COMMAND in str(stored)
+    assert stored["second"]["[repeated]"] == "benign"
+
+
+def test_two_folded_keys_of_one_table_are_both_kept() -> None:
+    first, second = b"A" * 96, 1 << 300
+    value = {"x": {first: 1, second: 2}, "pad": ["p" * 100_000] * 31, "y": {first: 3, second: 4}}
+    stored = redact(value)
+    assert sorted(stored["y"].values()) == [3, 4]
+    assert all(key.startswith("[repeated key ") for key in stored["y"])
+
+
+class Twice(dict[str, str]):
+    """A table that gives its only key twice, as a broken sensor could."""
+
+    def items(self) -> Any:
+        return [*super().items(), *super().items()]
+
+
+def test_keys_that_collide_in_the_copy_leave_a_note() -> None:
+    value = {"x": Twice(cmd=COMMAND), "pad": ["p" * 100_000] * 31}
+    stored = redact(value)
+    assert stored["x"] == {"cmd": COMMAND, "[evidence lost: key collision]": "[repeated]"}
+
+
+# --- Private keys are hidden in the whole text before it is split ---
+
+
+def private_key(header: str, lines: int) -> tuple[str, list[str]]:
+    import base64
+    import random
+
+    rng = random.Random(lines)
+    body = [base64.b64encode(rng.randbytes(48)).decode() for _ in range(lines)]
+    begin, end = f"-----BEGIN {header}-----", f"-----END {header}-----"
+    return "\n".join([begin, "", *body, "=AbCd", end]), body
+
+
+KEYS = {
+    "pgp": private_key("PGP " + "PRIVATE KEY BLOCK", 220),
+    "rsa": private_key("RSA " + "PRIVATE KEY", 50),
+}
+
+
+def filler(size: int) -> str:
+    return "log line\n" * (size // 9) + "x" * (size % 9)
+
+
+def positions(key: str) -> list[int]:
+    """Where an edge falls, from the start of the key: before it, in it, near its end, after it."""
+    return [-50, len(key) // 2, len(key) - 1_000, len(key) + 50]
+
+
+@pytest.mark.parametrize("kind", KEYS)
+def test_a_private_key_is_hidden_where_the_text_is_cut_in_the_middle(kind: str) -> None:
+    key, body = KEYS[kind]
+    block = f"\n{key}\n"
+    redactor = Redactor(b"k")
+    room = 100_000
+    for edge in positions(block):
+        # Where the kept start ends, and where the kept end starts.
+        for before, after in (
+            (room // 2 - edge, 300_000),
+            (300_000, room // 2 + edge - len(block)),
+        ):
+            text = filler(before) + block + filler(after)
+            stored = redactor._redact_text(text, room, False)
+            assert "characters omitted" in stored
+            assert not any(line in stored for line in body)
+
+
+def test_what_is_flattened_below_the_deepest_level_says_so() -> None:
+    value: object = {"cmd": "x"}
+    for _ in range(40):
+        value = [value]
+    stored = redact(value)
+    for _ in range(redaction._MAX_DEPTH):
+        stored = stored[0]
+    assert stored == ["[flattened from depth 32]", "cmd", "x"]
+    assert redact([[1, 2]]) == [[1, 2]]
+
+
+def test_a_text_with_little_room_is_cut_to_a_round_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(redaction, "_MAX_SIZE", 3_000)
+    stored = redact(["start " + "x" * 5_000 + " end"])
+    assert stored[0].startswith("start ") and stored[0].endswith(" end")
+    assert "characters omitted" in stored[0]

@@ -81,6 +81,7 @@ Rules for code that acts on a session:
 evidence/hs-<16 hex>/
   session.json          scope, TTL, mode, trigger and who opened it; written once
   events/000001.json    one file per event: seq, source, type, payload, prev_hash
+                        and, for an observation, where it was accepted
   manifest.json         written only when the session closes
 ```
 
@@ -89,6 +90,13 @@ Each event carries the SHA-256 of the previous file in `prev_hash`; the first on
 and the head of the chain. `HuntSession.manifest_sha256` is the hash of the manifest itself: keep a
 copy outside the evidence directory. The session replaces any `detail`, `reason` or `actor` of its
 own records that is not text or is over 10,000 characters with a short note.
+
+An observation is redacted before it is stored, and other events can be stored meanwhile. Its event
+says where it was accepted: `accepted_seq` (the number that the next event had then),
+`accepted_order`, `accepted_at` and `accepted_state`, and `late` with `stored_state` if a transition
+was stored in between. `timeline` reads the events in the order in which they happened. A request
+to close that arrives while the session is already closing is recorded in `also_requested` of the
+transition that closes it; once the session is closed, an abort only returns `closed`.
 
 What `verify_evidence` detects:
 
@@ -119,12 +127,20 @@ Known limits:
 - A secret with no recognizable name or shape in free text, or the value of a short option
   such as `-p`, is not detected. Neither are Kubernetes `name` and `value` pairs written as text,
   nor a private key split into a list of lines. The docstring of `redaction.py` has more cases.
-- A payload of more than two million characters is stored in part: the short values first, and the
-  beginning and the end of the long ones. `[evidence lost: ...]` says how much is missing. It never
-  means that there was no activity. In such a payload, what YAML references repeat is written
-  once, and the other places say `[repeated]`.
-- Data nested in more than 32 levels loses its levels, not its content.
+- An input with more than two million characters or 200,000 values is not stored: it is measured
+  first, only up to those limits, and replaced by `[evidence lost: input over limit, ...]` with the
+  fingerprint of what was read. Characters count once per object, values each time they appear. A
+  hostile agent can therefore lose a command by padding beyond the limit, and the note says so.
+  The limits are provisional: TASK-023 sets them.
+- A payload within those limits that expands past two million characters through references is
+  stored in part: the short values first, and the beginning and the end of the long ones.
+  `[evidence lost: ...]` says how much is missing. It never means that there was no activity. In
+  such a payload, what YAML references repeat is written once, and the other places say
+  `[repeated]` or, for a key, `[repeated key N]`.
+- Data nested in more than 32 levels loses its levels, not its content, and starts with
+  `[flattened from depth 32]`.
 - In a text of more than 64 Ki characters, a secret of more than 8 Ki can be left partly visible.
+  A private key cannot: it is looked for in the whole text first.
 - An identity that looks like a secret is hidden for good, because the fingerprint key is never
   saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded
   must be decided before TASK-015 and TASK-024.

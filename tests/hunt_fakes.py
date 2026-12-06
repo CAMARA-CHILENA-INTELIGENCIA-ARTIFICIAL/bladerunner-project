@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -18,6 +18,7 @@ class FakeRecorder:
 
     def __init__(self) -> None:
         self.events: list[tuple[str, str, dict[str, object]]] = []
+        self.observed: list[Mapping[str, object] | None] = []  # what the session adds to each one
         self.sealed = False
         self.fail = False
         self.reentered = False
@@ -29,9 +30,12 @@ class FakeRecorder:
         self.on_redact()
         return payload
 
-    def append(self, source: str, type: str, payload: Any) -> str:
+    def append(
+        self, source: str, type: str, payload: Any, observed: Mapping[str, object] | None = None
+    ) -> str:
         with self._write("append"):
             self.events.append((source, type, dict(payload)))
+            self.observed.append(observed)
         return f"events/{len(self.events):06d}"
 
     def seal(self) -> str:
