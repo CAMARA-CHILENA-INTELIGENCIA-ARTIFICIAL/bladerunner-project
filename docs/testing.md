@@ -2,7 +2,7 @@
 
 ## Stack
 
-- pytest + pytest-asyncio
+- pytest
 - pytest-cov (minimum 80%)
 - unittest.mock
 
@@ -52,8 +52,8 @@ that CI runs as the `verify` job. Pytest runs once, with `--cov=bladerunner --co
 | hypothesis | at least one property test (`*_properties` modules) executed, none failed |
 | demo | `examples/hunt_session_demo.py` exits 0 in a temporary folder and prints its two results, `INTACT` and then `TAMPERED`; it exits 1 if it fails, and it leaves nothing in the repository |
 | bandit, pip-audit | a complete report with no findings; bandit scans `src` at every severity (no `-ll`) and its detail reports the `nosec` and `skipped_tests` counts |
-| suppressions | every `nosec` and secret-allowlist comment in `src/`, `tests/` and `scripts/` follows the format below; comments are read with `tokenize`, so text inside a string is ignored, and a file that cannot be tokenized is `NOT RUN` |
-| gate tools | every package pinned in `requirements-gate.txt` is installed at exactly the locked version; any difference fails, and a missing or empty lock is `NOT RUN` |
+| suppressions | every `nosec` and secret-allowlist comment in `src/`, `tests/` and `scripts/` follows the format below; `nosec` comments are read with `tokenize` (as bandit reads them), so a `nosec` inside a string is ignored; the secret-allowlist pragma is read on raw lines (as detect-secrets reads them), so one inside a string literal is found and judged by the same rules; a file that cannot be tokenized is `NOT RUN` |
+| gate tools | every package pinned in `requirements-gate.txt` is installed at exactly the locked version; any difference fails, and a missing or empty lock, a lock line that is not a `name==version` pin (for example a direct URL) or installed packages that cannot be read are `NOT RUN` |
 | secrets | gitleaks scanned the full git history with no leaks; gitleaks scans commits, so uncommitted changes are not covered until committed; where gitleaks is not installed, detect-secrets scanned the tracked files (not the history), and a tracked text file that is not valid UTF-8 or cannot be read makes the check NOT RUN. A shallow clone never passes; with `--require-gitleaks` a missing gitleaks is `NOT RUN` (no fallback) and both tools run, gitleaks over the history and detect-secrets over the tracked files, as two rows that must both pass |
 
 CI runs `verify.py --require-gitleaks`. It first downloads gitleaks 8.30.1 (linux x64) from
@@ -104,7 +104,8 @@ The `gate tools` control compares the installed versions with the lock (names no
 per PEP 503); packages installed but not in the lock are ignored. A lock line with an
 environment marker (for example `colorama ; sys_platform == 'win32'`) counts only where its
 marker is true, so it is not reported as missing on other platforms. Markers are evaluated
-with `packaging`, which the lock pins.
+with `packaging`, which the lock pins. Any other line that is not a comment, an option or a
+continuation makes the control `NOT RUN` instead of being skipped.
 
 A tool that is missing, crashes with a traceback, times out or checks nothing is `NOT RUN`,
 and `NOT RUN` fails the gate: no data is never read as "clean".

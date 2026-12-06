@@ -10,7 +10,7 @@ Run with elevated permissions or restrict the sensor's scope.
 
 ## pytest can't find tests
 
-Check `asyncio_mode = "auto"` in pyproject.toml.
+Check `testpaths` in `[tool.pytest.ini_options]` of pyproject.toml and run `pytest` from the repository root.
 
 ## The agent isn't killed in enforce mode
 

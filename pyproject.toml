@@ -28,7 +28,6 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-    "pytest-asyncio>=0.23",
     "pytest-cov>=5.0",
     "ruff>=0.17.6",
     "mypy>=1.10",
@@ -63,7 +62,6 @@ extend-exclude = ["BUILD_INSTRUCTIONS.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-asyncio_mode = "auto"
 markers = [
     "e2e: test end-to-end (lento, lanza subprocesos)",
     "docker: builds a real image; skipped when Docker is not available",
