@@ -1191,3 +1191,32 @@ def test_bandit_still_scans_src(monkeypatch: pytest.MonkeyPatch) -> None:
     v.main([])
     (bandit,) = [c for c in calls if c[0] == "bandit"]
     assert bandit[bandit.index("-r") + 1] == "src"
+
+
+# bandit reads every word after nosec up to the next '#' as a test code or name
+# (bandit/core/manager.py:27-28 and 478-497), so the declared codes must be all it reads
+BANDIT_READS_MORE = [
+    'exec("x")  # nosec B603 - unrelated text that names B102 in passing\n',
+    "assert 1  # nosec B603 - reason text mentions assert_used too\n",
+    "x()  # nosec B603 - jitter comes from random, not a secret\n",
+    "x()  # nosec B603,B404 - fixed argv, no shell\n",
+    "x()  # nosec B999 - a code that bandit does not know\n",
+    "x()  # nosec B101 - long reason here # nosec B102 - second marker here\n",
+]
+
+
+@pytest.mark.parametrize("line", BANDIT_READS_MORE)
+def test_nosec_fails_when_bandit_reads_other_tests_than_declared(tmp_path: Path, line: str) -> None:
+    result = _judge(tmp_path, line)
+    assert result.status is Status.FAIL, line  # type: ignore[attr-defined]
+    assert "sample.py:1" in result.extra  # type: ignore[attr-defined]
+
+
+def test_nosec_failure_names_what_bandit_would_silence(tmp_path: Path) -> None:
+    result = _judge(tmp_path, BANDIT_READS_MORE[0])
+    assert "B102" in result.extra  # type: ignore[attr-defined]
+
+
+def test_nosec_records_the_tests_bandit_reads(tmp_path: Path) -> None:
+    (item,) = _suppressions(tmp_path, "run()  # nosec B603, B404 - fixed argv, no shell\n")
+    assert sorted(item.honoured) == ["B404", "B603"]  # type: ignore[attr-defined]
