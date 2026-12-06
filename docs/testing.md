@@ -52,7 +52,34 @@ that CI runs as the `verify` job. Pytest runs once, with `--cov=bladerunner --co
 | hypothesis | at least one property test (`*_properties` modules) executed, none failed |
 | demo | `examples/hunt_session_demo.py` exits 0 in a temporary folder and prints its two results, `INTACT` and then `TAMPERED`; it exits 1 if it fails, and it leaves nothing in the repository |
 | bandit, pip-audit | a complete report with no findings |
+| gate tools | every package pinned in `requirements-gate.txt` is installed at exactly the locked version; any difference fails, and a missing or empty lock is `NOT RUN` |
 | secrets | gitleaks scanned the full git history with no leaks; gitleaks scans commits, so uncommitted changes are not covered until committed; where gitleaks is not installed, detect-secrets scanned the tracked files (not the history), and a tracked text file that is not valid UTF-8 or cannot be read makes the check NOT RUN. A shallow clone never passes |
+
+### Gate lock
+
+`requirements-gate.in` lists the runtime dependencies and the gate tools (not pre-commit).
+`requirements-gate.txt` is generated from it, with hashes, for Python 3.10 and later on every
+platform. `uv` is only needed to regenerate it, so run it from any environment:
+
+```bash
+uv pip compile requirements-gate.in --universal --python-version 3.10 \
+  --generate-hashes -o requirements-gate.txt
+```
+
+CI (the `test` and `verify` jobs) installs exactly that set, then the project without its
+dependencies, then checks consistency. Do the same locally:
+
+```bash
+pip install --require-hashes --no-deps -r requirements-gate.txt
+pip install --no-deps -e .
+pip check
+```
+
+The `gate tools` control compares the installed versions with the lock (names normalized
+per PEP 503); packages installed but not in the lock are ignored. A lock line with an
+environment marker (for example `colorama ; sys_platform == 'win32'`) counts only where its
+marker is true, so it is not reported as missing on other platforms. Markers are evaluated
+with `packaging`, which the lock pins.
 
 A tool that is missing, crashes with a traceback, times out or checks nothing is `NOT RUN`,
 and `NOT RUN` fails the gate: no data is never read as "clean".
