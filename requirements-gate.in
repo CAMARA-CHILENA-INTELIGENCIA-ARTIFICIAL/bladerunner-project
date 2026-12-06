@@ -2,7 +2,8 @@
 # Regenerate (uv is not a gate dependency; run it from any environment):
 #   uv pip compile requirements-gate.in --universal --python-version 3.10 \
 #     --generate-hashes -o requirements-gate.txt
-# Keep the runtime block equal to [project] dependencies in pyproject.toml.
+# Keep the runtime block equal to [project] dependencies in pyproject.toml, the tool block equal
+# to the dev extra without pre-commit, and the build block equal to [build-system] requires.
 
 # Runtime dependencies
 fastapi>=0.110
@@ -23,3 +24,7 @@ bandit>=1.9
 pip-audit>=2.10
 detect-secrets>=1.5
 types-psutil>=7.2
+
+# Build backend ([build-system] requires; CI installs the project with --no-build-isolation)
+setuptools>=68
+wheel

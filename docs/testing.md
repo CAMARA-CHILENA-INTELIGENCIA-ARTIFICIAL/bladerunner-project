@@ -92,21 +92,27 @@ KEY = "xxxxx"  # pragma: allowlist secret - dummy value, not a credential
 
 ### Gate lock
 
-`requirements-gate.in` lists the runtime dependencies and the gate tools (not pre-commit).
-`requirements-gate.txt` is generated from it, with hashes, for Python 3.10 and later on every
-platform. `uv` is only needed to regenerate it, so run it from any environment:
+`requirements-gate.in` lists the runtime dependencies, the gate tools (the `dev` extra
+without pre-commit) and the build backend (`[build-system] requires`: setuptools and wheel);
+tests keep each block equal to `pyproject.toml`. `requirements-gate.txt` is generated from it,
+with hashes, for Python 3.10 and later on every platform; uv keeps pip, setuptools and wheel in
+the output by default, so no extra flag is needed. `uv` is only needed to regenerate it, so run
+it from any environment:
 
 ```bash
 uv pip compile requirements-gate.in --universal --python-version 3.10 \
   --generate-hashes -o requirements-gate.txt
 ```
 
-CI (the `test` and `verify` jobs) installs exactly that set, then the project without its
-dependencies, then checks consistency. Do the same locally:
+CI (the `test` and `verify` jobs) installs exactly that set, pip, setuptools and wheel
+included, so nothing is installed without a hash; it does not upgrade pip first. It then
+installs the project without its dependencies and without build isolation, so the build uses
+the locked setuptools and wheel instead of downloading them, and checks consistency. Do the
+same locally:
 
 ```bash
 pip install --require-hashes --no-deps -r requirements-gate.txt
-pip install --no-deps -e .
+pip install --no-deps --no-build-isolation -e .
 pip check
 ```
 
