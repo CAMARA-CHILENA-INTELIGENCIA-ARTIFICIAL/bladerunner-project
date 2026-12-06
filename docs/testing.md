@@ -41,7 +41,7 @@ Thresholds:
 
 ## Verification gate
 
-`python scripts/verify.py [--report <path.md>]` (`make verify`) is the single entry point
+`python scripts/verify.py [--report <path.md>] [--require-gitleaks]` (`make verify`) is the single entry point
 that CI runs as the `verify` job. Pytest runs once, with `--cov=bladerunner --cov-branch`.
 
 | Check | Passes when |
@@ -53,7 +53,12 @@ that CI runs as the `verify` job. Pytest runs once, with `--cov=bladerunner --co
 | demo | `examples/hunt_session_demo.py` exits 0 in a temporary folder and prints its two results, `INTACT` and then `TAMPERED`; it exits 1 if it fails, and it leaves nothing in the repository |
 | bandit, pip-audit | a complete report with no findings |
 | gate tools | every package pinned in `requirements-gate.txt` is installed at exactly the locked version; any difference fails, and a missing or empty lock is `NOT RUN` |
-| secrets | gitleaks scanned the full git history with no leaks; gitleaks scans commits, so uncommitted changes are not covered until committed; where gitleaks is not installed, detect-secrets scanned the tracked files (not the history), and a tracked text file that is not valid UTF-8 or cannot be read makes the check NOT RUN. A shallow clone never passes |
+| secrets | gitleaks scanned the full git history with no leaks; gitleaks scans commits, so uncommitted changes are not covered until committed; where gitleaks is not installed, detect-secrets scanned the tracked files (not the history), and a tracked text file that is not valid UTF-8 or cannot be read makes the check NOT RUN. A shallow clone never passes; with `--require-gitleaks` a missing gitleaks is `NOT RUN` (no fallback) and both tools run, gitleaks over the history and detect-secrets over the tracked files, as two rows that must both pass |
+
+CI runs `verify.py --require-gitleaks`. It first downloads gitleaks 8.30.1 (linux x64) from
+the official release and checks the archive against the sha256 pinned in the workflow; a
+mismatch stops the job. Locally the flag is optional: without it the gate uses gitleaks when
+installed and falls back to detect-secrets otherwise.
 
 ### Gate lock
 

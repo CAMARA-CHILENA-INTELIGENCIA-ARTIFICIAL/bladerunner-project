@@ -635,13 +635,7 @@ def _demo_check() -> Result:
     return _with_output(judge_demo(proc), proc)
 
 
-def _secrets_check() -> Result:
-    shallow = judge_shallow(_run(["git", "rev-parse", "--is-shallow-repository"], 60))
-    if shallow:
-        return shallow
-    gitleaks = shutil.which("gitleaks")
-    if not gitleaks:
-        return _detect_secrets_check()
+def _gitleaks_check(gitleaks: str) -> Result:
     with tempfile.TemporaryDirectory() as tmp:
         report_path = Path(tmp) / "gitleaks.json"
         argv = [gitleaks, "git", "--no-banner", "--no-color", "--redact", "--exit-code", "10"]
@@ -649,6 +643,33 @@ def _secrets_check() -> Result:
         proc = _run([*argv, str(ROOT)], 900)
         report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
     return _with_output(judge_gitleaks(proc, report), proc, stdout=False)
+
+
+def _secrets_check() -> Result:
+    shallow = judge_shallow(_run(["git", "rev-parse", "--is-shallow-repository"], 60))
+    if shallow:
+        return shallow
+    gitleaks = shutil.which("gitleaks")
+    if not gitleaks:
+        return _detect_secrets_check()
+    return _gitleaks_check(gitleaks)
+
+
+def _secrets_checks(require_gitleaks: bool = False) -> list[Result]:
+    """One row today; with ``require_gitleaks``, gitleaks over the history and detect-secrets over the tree."""
+    if not require_gitleaks:
+        return [_secrets_check()]
+    shallow = judge_shallow(_run(["git", "rev-parse", "--is-shallow-repository"], 60))
+    if shallow:
+        return [shallow]
+    gitleaks = shutil.which("gitleaks")
+    if not gitleaks:
+        return [
+            _not_run(
+                "secrets (gitleaks)", "gitleaks is required (--require-gitleaks) but not installed"
+            )
+        ]
+    return [_gitleaks_check(gitleaks), _detect_secrets_check()]
 
 
 def _pytest_and_coverage() -> list[Result]:
@@ -708,6 +729,11 @@ def _tool(name: str, module: str, *args: str) -> Result:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the fail-closed verification gate.")
     parser.add_argument("--report", type=Path, help="write the results as a Markdown table")
+    parser.add_argument(
+        "--require-gitleaks",
+        action="store_true",
+        help="NOT RUN if gitleaks is missing; run it over the history and detect-secrets over the tree",
+    )
     args = parser.parse_args(argv)
     if args.report:  # if the gate crashes, the report of an earlier run must not remain
         write_report(args.report, [_not_run("gate", "the gate did not finish")])
@@ -727,7 +753,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     proc = run_module("pip_audit", "--skip-editable", "-f", "json", "--progress-spinner", "off")
     results.append(_with_output(judge_pip_audit(proc), proc, stdout=False))
     _step("secrets")
-    results.append(_secrets_check())
+    results += _secrets_checks(args.require_gitleaks)
     _step("demo")
     results.append(_demo_check())
     print()
