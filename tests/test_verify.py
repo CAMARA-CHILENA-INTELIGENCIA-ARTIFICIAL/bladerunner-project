@@ -989,3 +989,50 @@ def test_bandit_runs_at_all_severities(monkeypatch: pytest.MonkeyPatch) -> None:
     v.main([])
     (bandit,) = [c for c in calls if c[0] == "bandit"]
     assert not {"-l", "-ll", "-lll"} & set(bandit)
+
+
+BYPASS_FORMS = [
+    "x()  # nosecurity",
+    "x()  # nosec_x",
+    "x()  # nosec: B101 - long reason here",
+    "x()  #nosec B101 - long reason here",
+    "x = 1  # pragma: allowlist-secret",
+    "x = 1  # pragma: allowlist nextline-secret",
+    "x = 1  # pragma: allowlist-nextline-secret",
+    "x = 1  # pragma: allowlist-secret - dummy value, not a credential",
+    "x = 1  # pragma:allowlist secret - dummy value, not a credential",
+    "x()  # nosec B101 - long reason here # pragma: allowlist nextline secret",
+    "x()  # nosec B101 - long reason here # pragma: whitelist secret",
+    "x = 1  # pragma: allowlist secret - dummy value, not a credential # nosec",
+    "x = 1  # pragma: allowlist secret - dummy value, not a credential # nosecurity",
+]
+
+
+@pytest.mark.parametrize("line", BYPASS_FORMS)
+def test_forms_that_a_tool_honours_but_are_not_the_format_fail(tmp_path: Path, line: str) -> None:
+    result = _judge(tmp_path, line + "\n")
+    assert result.status is Status.FAIL  # type: ignore[attr-defined]
+
+
+def test_both_markers_in_one_comment_are_found(tmp_path: Path) -> None:
+    line = "x()  # nosec B101 - long reason here # pragma: allowlist secret - dummy value, ok\n"
+    found = _suppressions(tmp_path, line)
+    assert sorted(s.kind for s in found) == ["allowlist", "nosec"]  # type: ignore[attr-defined]
+    assert v.judge_suppressions(found).status is Status.PASS  # type: ignore[arg-type]
+
+
+def test_bandit_still_scans_src(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def fake(module: str, *args: str, **kwargs: object) -> object:
+        calls.append((module, *args))
+        return proc(0, "ok")
+
+    monkeypatch.setattr(v, "run_module", fake)
+    monkeypatch.setattr(v, "_secrets_checks", lambda flag=False: [])
+    monkeypatch.setattr(v, "_pytest_and_coverage", list)
+    monkeypatch.setattr(v, "gate_tools_check", lambda: v.Result("gate tools", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    v.main([])
+    (bandit,) = [c for c in calls if c[0] == "bandit"]
+    assert bandit[bandit.index("-r") + 1] == "src"
