@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: claude-review-${{ github.event.pull_request.number }}
+  group: claude-review-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
   cancel-in-progress: true
 
 jobs:
@@ -82,10 +82,11 @@ jobs:
             Report findings by severity: Critical (must be fixed before merge),
             Important, Minor. Be specific and actionable, cite file and line.
             Use `mcp__github_inline_comment__create_inline_comment` (with
-            `confirmed: true`) for code-specific findings, and one top-level summary
-            with `gh pr comment` that starts with "Claude review:" and lists the
-            counts per severity. If there are no findings, say so in the summary.
-            Only post GitHub comments; do not approve, request changes or push.
+            `confirmed: true`) for code-specific findings. End your answer with one
+            top-level summary that starts with "Claude review:" and lists the counts
+            per severity; the action publishes it as its own sticky comment. If there
+            are no findings, say so in the summary. Only comment; do not approve,
+            request changes or push.
           claude_args: |
             --max-turns 15
-            --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
+            --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment"
