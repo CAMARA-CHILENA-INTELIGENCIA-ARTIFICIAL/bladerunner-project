@@ -797,6 +797,90 @@ def test_gate_tools_not_run_with_empty_lock() -> None:
     assert v.judge_gate_tools({"ruff": "1"}, {}).status is Status.NOT_RUN
 
 
+def test_gate_tools_not_run_when_the_installed_versions_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "lock.txt"
+    lock.write_text("ruff==0.17.6 \\\n    --hash=sha256:aa\n", encoding="utf-8")
+
+    def broken() -> dict[str, str]:
+        raise OSError("metadata unreadable")
+
+    monkeypatch.setattr(v, "installed_versions", broken)
+    result = v.gate_tools_check(lock)
+    assert result.status is Status.NOT_RUN
+    assert "OSError" in result.detail
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "name @ https://example.invalid/name-1.0.tar.gz",
+        "name>=1.0",
+        "name",
+        "git+https://example.invalid/name.git",
+    ],
+)
+def test_parse_lock_rejects_a_line_that_is_not_a_pin(line: str) -> None:
+    with pytest.raises(ValueError):
+        v.parse_lock(f"ruff==0.17.6\n{line}\n")
+
+
+def test_gate_tools_not_run_on_a_lock_line_that_is_not_a_pin(tmp_path: Path) -> None:
+    lock = tmp_path / "lock.txt"
+    lock.write_text("ruff==0.17.6\nname @ https://example.invalid/n.tar.gz\n", encoding="utf-8")
+    assert v.gate_tools_check(lock).status is Status.NOT_RUN
+
+
+def test_gate_tools_not_run_when_packaging_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "lock.txt"
+    lock.write_text("alpha==1.0 ; python_version >= '3.0'\n", encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "packaging.markers", None)  # import raises ImportError
+    result = v.gate_tools_check(lock)
+    assert result.status is Status.NOT_RUN
+    assert "ModuleNotFoundError" in result.detail
+
+
+def test_gate_tools_not_run_on_an_invalid_marker(tmp_path: Path) -> None:
+    lock = tmp_path / "lock.txt"
+    lock.write_text("alpha==1.0 ; this is not a marker\n", encoding="utf-8")
+    result = v.gate_tools_check(lock)
+    assert result.status is Status.NOT_RUN
+    assert "could not read the lock" in result.detail
+
+
+def test_main_emits_the_gate_tools_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    names: list[str] = []
+    monkeypatch.setattr(v, "gate_tools_check", lambda: v.Result("gate tools", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "run_module", lambda *args, **kwargs: proc(0, "ok"))
+    monkeypatch.setattr(v, "_pytest_and_coverage", list)
+    monkeypatch.setattr(v, "_secrets_checks", lambda flag=False: [])
+    monkeypatch.setattr(v, "_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "exit_code", lambda results: names.extend(r.name for r in results) or 0)
+    v.main([])
+    assert names[0] == "gate tools"
+
+
+def _dependency_array(text: str, header: str) -> list[str]:
+    """Read ``dependencies = [ ... ]`` from pyproject.toml as text (tomllib needs Python 3.11)."""
+    section = text.split(header, 1)[1]
+    body = section.split("\n]", 1)[0]
+    return [item.strip().strip(",").strip('"') for item in body.splitlines() if item.strip()]
+
+
+def test_gate_input_runtime_block_matches_the_project_dependencies() -> None:
+    root = Path(__file__).resolve().parents[1]
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    declared = _dependency_array(pyproject, "\ndependencies = [")
+    gate_in = (root / "requirements-gate.in").read_text(encoding="utf-8")
+    block = gate_in.split("# Runtime dependencies", 1)[1].split("\n\n", 1)[0]
+    pinned = [ln.strip() for ln in block.splitlines() if ln.strip()]
+    assert declared, "no dependencies were read from pyproject.toml"
+    assert pinned == declared
+
+
 # --- --require-gitleaks: gitleaks over the history and detect-secrets over the tree ------
 
 
@@ -847,6 +931,46 @@ def test_required_run_stops_on_a_shallow_clone(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
     results = v._secrets_checks(require_gitleaks=True)
     assert [r.status for r in results] == [Status.NOT_RUN]
+
+
+def _gitleaks_run(returncode: int, report: list[dict[str, object]] | None = None):  # type: ignore[no-untyped-def]
+    def fake_run(argv: list[str], timeout: float, **kwargs: object) -> object:
+        if argv[:2] == ["git", "rev-parse"]:
+            return proc(0, "false\n")
+        if report is not None:
+            Path(argv[argv.index("--report-path") + 1]).write_text(json.dumps(report))
+        return proc(returncode, "", "INF 5 commits scanned.")
+
+    return fake_run
+
+
+def test_required_run_gitleaks_crash_is_not_run_and_fails_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    monkeypatch.setattr(v, "_run", _gitleaks_run(2))
+    monkeypatch.setattr(
+        v, "_detect_secrets_check", lambda: v.Result("secrets (detect-secrets)", Status.PASS, "ok")
+    )
+    results = v._secrets_checks(require_gitleaks=True)
+    assert results[0].name == "secrets (gitleaks)"
+    assert results[0].status is Status.NOT_RUN
+    assert v.exit_code(results) != 0
+
+
+def test_required_run_gitleaks_leak_fails_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    leak = [
+        {"RuleID": "aws-access-token", "File": "a.py", "StartLine": 4, "Commit": "0123456789abcdef"}
+    ]
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    monkeypatch.setattr(v, "_run", _gitleaks_run(10, leak))
+    monkeypatch.setattr(
+        v, "_detect_secrets_check", lambda: v.Result("secrets (detect-secrets)", Status.PASS, "ok")
+    )
+    results = v._secrets_checks(require_gitleaks=True)
+    assert results[0].status is Status.FAIL
+    assert "a.py:4 aws-access-token" in results[0].extra
+    assert v.exit_code(results) != 0
 
 
 def test_without_flag_falls_back_to_detect_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -943,10 +1067,39 @@ def test_whitelist_and_nextline_are_forbidden(tmp_path: Path) -> None:
         assert result.status is Status.FAIL, comment  # type: ignore[attr-defined]
 
 
-def test_comment_inside_a_string_is_ignored(tmp_path: Path) -> None:
-    source = 'text = "# nosec"\nother = """\n# pragma: allowlist secret\n"""\n'
+def test_nosec_inside_a_string_is_ignored(tmp_path: Path) -> None:
+    # bandit reads comments with tokenize (bandit/core/manager.py:313-318), so a string is not one
+    source = 'text = "# nosec"\nother = """\n# nosec\n"""\n'
     assert _suppressions(tmp_path, source) == []
     assert _judge(tmp_path, source).status is Status.PASS  # type: ignore[attr-defined]
+
+
+def test_allowlist_inside_a_string_is_found_because_detect_secrets_reads_raw_lines(
+    tmp_path: Path,
+) -> None:
+    source = 'x = "abc # pragma: allowlist secret"\n'
+    found = _suppressions(tmp_path, source)
+    assert [(s.kind, s.line) for s in found] == [("allowlist", 1)]  # type: ignore[attr-defined]
+    assert _judge(tmp_path, source).status is Status.FAIL  # type: ignore[attr-defined]
+
+
+def test_allowlist_inside_a_string_follows_the_same_rules(tmp_path: Path) -> None:
+    ok = 'x = "key # pragma: allowlist secret - dummy value, not a credential"\n'
+    assert _judge(tmp_path, ok).status is Status.PASS  # type: ignore[attr-defined]
+    for form in ("whitelist secret", "allowlist nextline secret", "allowlist-secret"):
+        bad = f'x = "key # pragma: {form} - dummy value, not a credential"\n'
+        assert _judge(tmp_path, bad).status is Status.FAIL, form  # type: ignore[attr-defined]
+
+
+def test_allowlist_in_a_multiline_string_is_found_on_its_line(tmp_path: Path) -> None:
+    source = 'other = """\nsecret\n# pragma: allowlist secret\n"""\n'
+    found = _suppressions(tmp_path, source)
+    assert [(s.kind, s.line) for s in found] == [("allowlist", 3)]  # type: ignore[attr-defined]
+
+
+def test_allowlist_in_a_comment_is_counted_once(tmp_path: Path) -> None:
+    found = _suppressions(tmp_path, "x = 1  # pragma: allowlist secret - dummy value, ok\n")
+    assert [s.kind for s in found] == ["allowlist"]  # type: ignore[attr-defined]
 
 
 def test_unreadable_source_is_not_run(tmp_path: Path) -> None:
