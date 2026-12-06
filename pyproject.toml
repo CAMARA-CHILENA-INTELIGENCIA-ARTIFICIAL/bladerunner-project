@@ -66,6 +66,7 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
     "e2e: test end-to-end (lento, lanza subprocesos)",
+    "docker: builds a real image; skipped when Docker is not available",
 ]
 
 [[tool.mypy.overrides]]
