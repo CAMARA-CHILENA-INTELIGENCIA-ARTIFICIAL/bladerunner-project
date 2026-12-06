@@ -883,3 +883,109 @@ def test_main_passes_the_flag_to_the_secrets_check(monkeypatch: pytest.MonkeyPat
     v.main(["--require-gitleaks"])
     v.main([])
     assert seen == [True, False]
+
+
+# --- suppressions -----------------------------------------------------------
+
+
+def _suppressions(tmp_path: Path, source: str) -> list[object]:
+    target = tmp_path / "sample.py"
+    target.write_text(source, encoding="utf-8")
+    return list(v.find_suppressions([target]))
+
+
+def _judge(tmp_path: Path, source: str) -> object:
+    return v.judge_suppressions(_suppressions(tmp_path, source))
+
+
+def test_nosec_with_code_and_reason_is_valid(tmp_path: Path) -> None:
+    found = _suppressions(tmp_path, "run()  # nosec B603 - fixed argv, no shell\n")
+    assert len(found) == 1
+    item = found[0]
+    assert (item.kind, item.codes, item.line) == ("nosec", ("B603",), 1)  # type: ignore[attr-defined]
+    assert item.reason == "fixed argv, no shell"  # type: ignore[attr-defined]
+    assert v.judge_suppressions(found).status is Status.PASS  # type: ignore[arg-type]
+    several = _judge(tmp_path, "run()  # nosec B603, B404 - fixed argv, no shell\n")
+    assert several.status is Status.PASS  # type: ignore[attr-defined]
+
+
+def test_nosec_without_code_fails(tmp_path: Path) -> None:
+    for line in ("x()  # nosec\n", "x()  # nosec - blanket silence here\n"):
+        result = _judge(tmp_path, line)
+        assert result.status is Status.FAIL  # type: ignore[attr-defined]
+        assert "sample.py:1" in result.extra  # type: ignore[attr-defined]
+
+
+def test_reason_shorter_than_ten_chars_fails(tmp_path: Path) -> None:
+    assert _judge(tmp_path, "x()  # nosec B101 - too short\n").status is Status.PASS  # type: ignore[attr-defined]
+    assert _judge(tmp_path, "x()  # nosec B101 - short\n").status is Status.FAIL  # type: ignore[attr-defined]
+    assert _judge(tmp_path, "x()  # nosec B101\n").status is Status.FAIL  # type: ignore[attr-defined]
+    bare = _judge(tmp_path, "x = 1  # pragma: allowlist secret - short\n")
+    assert bare.status is Status.FAIL  # type: ignore[attr-defined]
+
+
+def test_allowlist_with_reason_is_valid(tmp_path: Path) -> None:
+    source = 'x = {"k": "v"}  # pragma: allowlist secret - dummy value, not a credential\n'
+    found = _suppressions(tmp_path, source)
+    assert [s.kind for s in found] == ["allowlist"]  # type: ignore[attr-defined]
+    assert v.judge_suppressions(found).status is Status.PASS  # type: ignore[arg-type]
+    assert _judge(tmp_path, "x = 1  # pragma: allowlist secret\n").status is Status.FAIL  # type: ignore[attr-defined]
+
+
+def test_whitelist_and_nextline_are_forbidden(tmp_path: Path) -> None:
+    reason = " - dummy value, not a credential"
+    for comment in (
+        "# pragma: whitelist secret",
+        "# pragma: allowlist nextline secret",
+        "# pragma: whitelist nextline secret",
+    ):
+        result = _judge(tmp_path, f"x = 1  {comment}{reason}\n")
+        assert result.status is Status.FAIL, comment  # type: ignore[attr-defined]
+
+
+def test_comment_inside_a_string_is_ignored(tmp_path: Path) -> None:
+    source = 'text = "# nosec"\nother = """\n# pragma: allowlist secret\n"""\n'
+    assert _suppressions(tmp_path, source) == []
+    assert _judge(tmp_path, source).status is Status.PASS  # type: ignore[attr-defined]
+
+
+def test_unreadable_source_is_not_run(tmp_path: Path) -> None:
+    target = tmp_path / "broken.py"
+    target.write_text("x = (\n", encoding="utf-8")
+    assert v.suppressions_check([tmp_path]).status is Status.NOT_RUN
+    assert v.suppressions_check([tmp_path / "missing"]).status is Status.NOT_RUN
+
+
+def test_the_repository_suppressions_are_valid() -> None:
+    assert v.suppressions_check().status is Status.PASS
+
+
+def test_bandit_detail_reports_nosec_and_skipped_tests() -> None:
+    report = json.dumps(
+        {
+            "errors": [],
+            "results": [],
+            "metrics": {"_totals": {"loc": 100, "nosec": 3, "skipped_tests": 2}},
+        }
+    )
+    result = v.judge_bandit(proc(0, report))
+    assert result.status is Status.PASS
+    assert "3 nosec" in result.detail
+    assert "2 skipped_tests" in result.detail
+
+
+def test_bandit_runs_at_all_severities(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def fake(module: str, *args: str, **kwargs: object) -> object:
+        calls.append((module, *args))
+        return proc(0, "ok")
+
+    monkeypatch.setattr(v, "run_module", fake)
+    monkeypatch.setattr(v, "_secrets_checks", lambda flag=False: [])
+    monkeypatch.setattr(v, "_pytest_and_coverage", list)
+    monkeypatch.setattr(v, "gate_tools_check", lambda: v.Result("gate tools", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    v.main([])
+    (bandit,) = [c for c in calls if c[0] == "bandit"]
+    assert not {"-l", "-ll", "-lll"} & set(bandit)
