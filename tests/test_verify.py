@@ -1498,7 +1498,13 @@ def test_gate_lock_targets_python_311_and_later() -> None:
     root = Path(__file__).resolve().parents[1]
     command = "--universal --python-version 3.11 --generate-hashes"
     for name in ("requirements-gate.txt", "requirements-gate.in"):
-        text = (root / name).read_text(encoding="utf-8").replace("\\n", "").replace("#", "")
+        text = (
+            (root / name)
+            .read_text(encoding="utf-8")
+            .replace("\r", "")
+            .replace("\\\n", "")
+            .replace("#", "")
+        )
         assert command in " ".join(text.split()), name
     assert "python_full_version < '3.11'" not in (root / "requirements-gate.txt").read_text(
         encoding="utf-8"
