@@ -464,19 +464,30 @@ def _normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+_LOCK_INCLUDES = frozenset({"-r", "--requirement", "-c", "--constraint", "-e", "--editable"})
+
+
 def parse_lock(text: str) -> dict[str, str]:
     """Read ``name==version`` pins from a pip-compile style lock (hashes are ignored).
 
     An entry with an environment marker counts only where the marker is true here, so
     ``colorama ; sys_platform == 'win32'`` is not "missing" on Linux. Markers are
     evaluated with ``packaging``, which the lock itself pins (pytest needs it). Any other
-    line that is not a comment, an option or a continuation raises ``ValueError``.
+    line that is not a comment, an option or a continuation raises ``ValueError``, and so
+    does an option that pulls in other requirements (``-r``, ``-c``) or an editable install
+    (``-e``). pip strips leading blanks, so an indented line is read like any other.
     """
     pins: dict[str, str] = {}
     for raw in text.splitlines():
-        if not raw or raw[0].isspace() or raw[0] in "#-":
+        line = raw.strip()
+        if not line or line[0] == "#":
             continue
-        spec, _, marker = raw.rstrip(" \\").partition(";")
+        if line[0] == "-":
+            option = re.split(r"[\s=]", line, maxsplit=1)[0]
+            if option in _LOCK_INCLUDES or option[:2] in _LOCK_INCLUDES:
+                raise ValueError(f"include or editable line: {line[:40]}")
+            continue
+        spec, _, marker = line.rstrip(" \\").partition(";")
         name, sep, version = spec.partition("==")
         if not sep:  # a direct URL or a range is not a pin: do not skip it silently
             raise ValueError(f"not a name==version pin: {raw.strip()[:40]}")

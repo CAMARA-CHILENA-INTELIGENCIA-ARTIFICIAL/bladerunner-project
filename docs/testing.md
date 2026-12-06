@@ -115,7 +115,10 @@ per PEP 503); packages installed but not in the lock are ignored. A lock line wi
 environment marker (for example `colorama ; sys_platform == 'win32'`) counts only where its
 marker is true, so it is not reported as missing on other platforms. Markers are evaluated
 with `packaging`, which the lock pins. Any other line that is not a comment, an option or a
-continuation makes the control `NOT RUN` instead of being skipped.
+continuation makes the control `NOT RUN` instead of being skipped, and so does an option that
+pulls in other requirements or an editable install (`-r`, `-c`, `-e` and their long forms);
+options such as `--hash` and `--index-url` are allowed. An indented line is read like any
+other, as pip reads it.
 
 A tool that is missing, crashes with a traceback, times out or checks nothing is `NOT RUN`,
 and `NOT RUN` fails the gate: no data is never read as "clean".
