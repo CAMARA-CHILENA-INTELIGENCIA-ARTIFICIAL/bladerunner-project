@@ -10,7 +10,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   a new "gate tools" control fails when an installed version differs from the lock.
 - CI downloads gitleaks 8.30.1, checks it against a pinned SHA-256 and runs it over the history
   together with detect-secrets over the tree; `verify.py --require-gitleaks` reports NOT RUN
-  instead of falling back when gitleaks is missing.
+  instead of falling back when gitleaks is missing. gitleaks runs with `--ignore-gitleaks-allow`,
+  and its row is NOT RUN when a gitleaks config or ignore file, or a config variable, is present.
 - A new "suppressions" control reads every tracked file. Each `# nosec` in a Python file must
   name its bandit codes and give a reason, and bandit's own parser must read exactly those codes
   from it, so a reason cannot silence other tests. The secret allowlist pragma must be the exact

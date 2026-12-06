@@ -893,10 +893,31 @@ def _demo_check() -> Result:
     return _with_output(judge_demo(proc), proc)
 
 
+# What would change the rules or allowlist of a gitleaks run (`gitleaks git --help`, 8.30.1):
+# --config, then GITLEAKS_CONFIG, then GITLEAKS_CONFIG_TOML, then .gitleaks.toml in the target;
+# a .gitleaksignore in the target or in the folder given by -i (default "."). With any of them
+# the scan is not the default-rules scan the gate defines, so the row is NOT RUN.
+_GITLEAKS_ENV = ("GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML")
+
+
+def _gitleaks_overrides() -> list[str]:
+    found = [f"{name} is set" for name in _GITLEAKS_ENV if name in os.environ]
+    places = [(ROOT, ".gitleaks.toml"), (ROOT, ".gitleaksignore"), (Path.cwd(), ".gitleaksignore")]
+    found += [
+        f"{name} in {folder}" for folder, name in dict.fromkeys(places) if (folder / name).exists()
+    ]
+    return found
+
+
 def _gitleaks_check(gitleaks: str) -> Result:
+    overrides = _gitleaks_overrides()
+    if overrides:
+        why = "gitleaks would not use its default rules and no allowlist: "
+        return _not_run("secrets (gitleaks)", why + "; ".join(overrides))
     with tempfile.TemporaryDirectory() as tmp:
         report_path = Path(tmp) / "gitleaks.json"
         argv = [gitleaks, "git", "--no-banner", "--no-color", "--redact", "--exit-code", "10"]
+        argv += ["--ignore-gitleaks-allow"]
         argv += ["--report-format", "json", "--report-path", str(report_path)]
         proc = _run([*argv, str(ROOT)], 900)
         report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
