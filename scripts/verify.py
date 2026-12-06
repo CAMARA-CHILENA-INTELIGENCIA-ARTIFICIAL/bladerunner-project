@@ -12,6 +12,7 @@ the gate: the absence of data is never read as "clean".
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -29,6 +30,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT_DIST = "bladerunner-agent-hunter"
+GATE_LOCK = ROOT / "requirements-gate.txt"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _TRACEBACK = "Traceback (most recent call last)"
 # Tracked files that are not text; every other tracked file must be readable as UTF-8,
@@ -447,6 +449,72 @@ def judge_coverage(report: Mapping[str, Any], packages: Sequence[str], floor: in
     return results
 
 
+def _normalize(name: str) -> str:
+    """PEP 503 name normalization, so ``Pytest_Cov`` and ``pytest-cov`` are one package."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def parse_lock(text: str) -> dict[str, str]:
+    """Read ``name==version`` pins from a pip-compile style lock (hashes are ignored).
+
+    An entry with an environment marker counts only where the marker is true here, so
+    ``colorama ; sys_platform == 'win32'`` is not "missing" on Linux. Markers are
+    evaluated with ``packaging``, which the lock itself pins (pytest needs it).
+    """
+    pins: dict[str, str] = {}
+    for raw in text.splitlines():
+        if not raw or raw[0].isspace() or raw[0] in "#-":
+            continue
+        spec, _, marker = raw.rstrip(" \\").partition(";")
+        name, sep, version = spec.partition("==")
+        if not sep:
+            continue
+        if marker.strip():
+            from packaging.markers import Marker  # lazy: only locks with markers need it
+
+            if not Marker(marker.strip()).evaluate():
+                continue
+        pins[_normalize(name.partition("[")[0].strip())] = version.strip()
+    return pins
+
+
+def judge_gate_tools(installed: Mapping[str, str], locked: Mapping[str, str]) -> Result:
+    """Every package pinned in the lock must be installed at exactly the locked version."""
+    name = "gate tools"
+    if not locked:
+        return _not_run(name, "the lock pins no package")
+    have = {_normalize(k): val for k, val in installed.items()}
+    diffs = [
+        f"{pkg} {have.get(pkg, 'not installed')} != {ver}"
+        for pkg, ver in sorted(locked.items())
+        if have.get(pkg) != ver
+    ]
+    if diffs:
+        shown = "; ".join(diffs[:_MAX_FINDINGS])
+        return Result(name, Status.FAIL, f"{len(diffs)} differ from the lock: {shown}")
+    return Result(name, Status.PASS, f"{len(locked)} packages match the lock")
+
+
+def installed_versions() -> dict[str, str]:
+    """Thin wrapper over importlib.metadata; the judging logic never touches the install."""
+    found: dict[str, str] = {}
+    for dist in importlib.metadata.distributions():
+        dist_name = dist.metadata["Name"]
+        if dist_name:
+            found[_normalize(dist_name)] = dist.version
+    return found
+
+
+def gate_tools_check(lock: Path = GATE_LOCK) -> Result:
+    if not lock.is_file():
+        return _not_run("gate tools", f"lock file missing: {lock.name}")
+    try:
+        locked = parse_lock(lock.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ImportError, ValueError) as exc:
+        return _not_run("gate tools", f"could not read the lock: {type(exc).__name__}")
+    return judge_gate_tools(installed_versions(), locked)
+
+
 def render_report(results: Sequence[Result]) -> str:
     """Markdown table, one row per result."""
     rows = ["| Check | Result | Detail |", "|---|---|---|"]
@@ -643,7 +711,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.report:  # if the gate crashes, the report of an earlier run must not remain
         write_report(args.report, [_not_run("gate", "the gate did not finish")])
+    _step("gate tools")
     results = [
+        gate_tools_check(),
         _tool("ruff", "ruff", "check", "."),
         _tool("ruff format", "ruff", "format", "--check", "."),
         _tool("mypy", "mypy", "src"),
