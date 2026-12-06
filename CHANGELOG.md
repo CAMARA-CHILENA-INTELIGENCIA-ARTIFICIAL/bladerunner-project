@@ -11,8 +11,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - CI downloads gitleaks 8.30.1, checks it against a pinned SHA-256 and runs it over the history
   together with detect-secrets over the tree; `verify.py --require-gitleaks` reports NOT RUN
   instead of falling back when gitleaks is missing.
-- Every `# nosec` and `# pragma: allowlist secret` must carry a code and a reason: a new
-  "suppressions" control rejects any other form that bandit or detect-secrets would honour.
+- A new "suppressions" control reads every tracked file. Each `# nosec` in a Python file must
+  name its bandit codes and give a reason, and bandit's own parser must read exactly those codes
+  from it, so a reason cannot silence other tests. The secret allowlist pragma must be the exact
+  `#` form with a reason; any other spelling detect-secrets honours (another comment opener,
+  `whitelist`, `nextline`) fails, and so does the gitleaks inline allow marker.
   bandit now reports findings of every severity.
 - `.dockerignore` keeps private files, local evidence, caches and tool settings out of the
   Docker build context.

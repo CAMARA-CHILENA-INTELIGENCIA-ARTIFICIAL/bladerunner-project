@@ -52,7 +52,7 @@ that CI runs as the `verify` job. Pytest runs once, with `--cov=bladerunner --co
 | hypothesis | at least one property test (`*_properties` modules) executed, none failed |
 | demo | `examples/hunt_session_demo.py` exits 0 in a temporary folder and prints its two results, `INTACT` and then `TAMPERED`; it exits 1 if it fails, and it leaves nothing in the repository |
 | bandit, pip-audit | a complete report with no findings; bandit scans `src` at every severity (no `-ll`) and its detail reports the `nosec` and `skipped_tests` counts |
-| suppressions | every `nosec` and secret-allowlist comment in `src/`, `tests/` and `scripts/` follows the format below; `nosec` comments are read with `tokenize` (as bandit reads them), so a `nosec` inside a string is ignored; the secret-allowlist pragma is read on raw lines (as detect-secrets reads them), so one inside a string literal is found and judged by the same rules; a file that cannot be tokenized is `NOT RUN` |
+| suppressions | every `nosec` comment in a tracked `.py` file and every secret allow marker in any tracked file follows the format below; `nosec` comments are read with `tokenize` and bandit's own parser (as bandit reads them), so a `nosec` inside a string is ignored; the secret-allowlist pragma and the gitleaks inline marker are read on raw lines (as detect-secrets and gitleaks read them), so one inside a string literal is found and judged by the same rules; a file that cannot be read as UTF-8 text or tokenized, a failed `git ls-files`, or a missing bandit or detect-secrets is `NOT RUN` |
 | gate tools | every package pinned in `requirements-gate.txt` is installed at exactly the locked version; any difference fails, and a missing or empty lock, a lock line that is not a `name==version` pin (for example a direct URL) or installed packages that cannot be read are `NOT RUN` |
 | secrets | gitleaks scanned the full git history with no leaks; gitleaks scans commits, so uncommitted changes are not covered until committed; where gitleaks is not installed, detect-secrets scanned the tracked files (not the history), and a tracked text file that is not valid UTF-8 or cannot be read makes the check NOT RUN. A shallow clone never passes; with `--require-gitleaks` a missing gitleaks is `NOT RUN` (no fallback) and both tools run, gitleaks over the history and detect-secrets over the tracked files, as two rows that must both pass |
 
@@ -71,14 +71,24 @@ KEY = "xxxxx"  # pragma: allowlist secret - dummy value, not a credential
 ```
 
 - `# nosec Bnnn[, Bnnn] - <reason>`: at least one bandit code, then a reason of 10 or more
-  characters. A bare `# nosec` or one without a reason is rejected.
-- `# pragma: allowlist secret - <reason>`: same reason rule.
-- The `whitelist` and `nextline` forms (`# pragma: whitelist secret`,
-  `# pragma: allowlist nextline secret`) are forbidden.
-- The control detects whatever bandit and detect-secrets would honour (`# nosecurity`, `#nosec`,
-  `# pragma: allowlist-secret`, ...) and rejects every spelling that is not exactly the format above. A
-  marker's reason ends at the next `#`, and a comment may hold both markers.
-- Directives in non-Python files (for example the workflow YAML) are outside this control.
+  characters. A bare `# nosec` or one without a reason is rejected. The comment is also read
+  with bandit's own parser, and the tests it silences must be exactly the declared codes:
+  bandit reads every word up to the next `#` as a test code or name, so a reason that names
+  another code, a plugin (`assert_used`) or a blacklisted call (`random`) fails, and so do
+  codes joined without a space after the comma and codes bandit does not know (which bandit
+  reads as a blanket `nosec`).
+- `# pragma: allowlist secret - <reason>`: same reason rule, and the pragma must follow `# `.
+- The allowlist pragma with `whitelist` or `nextline` is forbidden, and so is the gitleaks
+  inline allow marker in any spelling (the gate runs gitleaks with `--ignore-gitleaks-allow`).
+- The control finds whatever bandit and detect-secrets would honour (`# nosecurity`, `#nosec`,
+  the pragma after `//`, `/*`, `'`, `--` or `<!--`, with a hyphen instead of a space, ...) and
+  rejects every spelling that is not exactly the format above. Each line is also checked with
+  detect-secrets' own allowlist regexes, so a form it honours is never missed. A marker's
+  reason ends at the next `#`, and a comment may hold both markers.
+- Scope: every git-tracked file. `nosec` is read in `.py` files only, with `tokenize`; the
+  allowlist pragma and the gitleaks marker are read on every raw line of every file (Markdown,
+  YAML, ...), inside string literals too. A known binary type is skipped, as the detect-secrets
+  scan skips it; any other file that is not UTF-8 text, or holds a NUL byte, is `NOT RUN`.
 
 ### Gate lock
 

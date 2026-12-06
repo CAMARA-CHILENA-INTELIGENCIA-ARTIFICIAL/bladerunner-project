@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess  # nosec B404 - fixed argv lists, never a shell
 import sys
 import tempfile
@@ -533,24 +534,32 @@ def gate_tools_check(lock: Path = GATE_LOCK) -> Result:
 
 # --- suppressions ------------------------------------------------------------
 
-SUPPRESSION_DIRS: tuple[str, ...] = ("src", "tests", "scripts")
 MIN_REASON = 10
-# The patterns mirror what the tools honour, so that anything they would honour is found
-# here. nosec: bandit reads comment tokens only (bandit/core/manager.py:313-318, tokenize),
-# with NOSEC_COMMENT `#\s*nosec:?\s*(?P<tests>[^#]+)?#?` (no word boundary), so it is matched
-# in comments after tokenize has separated them from strings. allowlist: detect-secrets reads
-# raw lines (detect_secrets/filters/allowlist.py) with `#[ 	]* *pragma: ?(allow|white)list`
-# then an optional `[ -]nextline` then `[ -]secret`, so a pragma inside a string literal
-# suppresses a finding too and it is matched on raw lines. Each marker takes the text up to
-# the next '#', and no pattern has nested quantifiers.
+# The patterns mirror what the tools honour, so that anything they would honour is found here.
+# For nosec, bandit reads comment tokens only (bandit/core/manager.py:310-318, tokenize), so it is
+# matched in .py comments after tokenize has separated them from strings, and the tests that a
+# comment silences are read with bandit's own parser (see _bandit_nosec_reader).
+# allowlist: detect-secrets reads raw lines of every file it scans and honours the pragma after
+# any of six comment openers, '#', '//', '/*', a single quote, '--' and '<!--' (only '#' in
+# YAML), with 'pragma:', an optional space, allow or white, 'list', an optional nextline and
+# then secret (detect_secrets/filters/allowlist.py:36-50 and 72-88). So the pragma is found
+# here wherever 'pragma:' is followed by blanks and allow or white plus 'list', whatever comes
+# before it, and only the exact form after '# ' passes. As a fail-safe, every line is also
+# matched against detect-secrets' own regexes for the file (allowlist.py:53-67).
+# gitleaks: an inline allow marker anywhere on the line suppresses a finding unless
+# --ignore-gitleaks-allow is given; any spelling of it is forbidden. The marker strings are
+# built from parts so that this file does not hold them. No pattern has nested quantifiers.
 _NOSEC = re.compile(r"(#\s*nosec)([^#]*)")
 _NOSEC_FORM = re.compile(r"\s+(B\d{3}(?:\s*,\s*B\d{3})*)\s+-\s+(\S.*)$")
-_ALLOWLIST = re.compile(
-    r"#[ 	]*(pragma:[ \t]*(allow|white)list(?:[ \t-]nextline)?[ \t-]secret)([^#]*)"
+_PRAGMA = "pragma" + ":"
+_ALLOWLIST_ANY = re.compile(
+    _PRAGMA + r"[ \t]*(allow|white)list((?:[ \t-]nextline)?[ \t-]secret)?([^#]*)"
 )
 _ALLOWLIST_REASON = re.compile(r"\s+-\s+(\S.*)$")
+_GITLEAKS_ALLOW = re.compile("gitleaks" + ":allow", re.IGNORECASE)
 _NOSEC_EXACT = "# nosec"
-_ALLOWLIST_EXACT = "pragma: allowlist secret"
+_ALLOWLIST_EXACT = _PRAGMA + " allowlist secret"
+_ALLOWLIST_FORMAT = f"'# {_ALLOWLIST_EXACT} - <reason>'"
 
 
 @dataclass(frozen=True)
@@ -611,13 +620,13 @@ def _parse_nosec(
 
 def _parse_allowlist(path: Path, line: int, text: str) -> list[Suppression]:
     found: list[Suppression] = []
-    for allow in _ALLOWLIST.finditer(text):
-        marker = allow.group(1)
-        if marker == _ALLOWLIST_EXACT:
+    for allow in _ALLOWLIST_ANY.finditer(text):
+        marker = allow.group(0)[: len(allow.group(0)) - len(allow.group(3))]
+        if marker == _ALLOWLIST_EXACT and text[: allow.start()].endswith("# "):
             kind = "allowlist"
-        elif "nextline" in marker:
+        elif "nextline" in (allow.group(2) or ""):
             kind = "nextline"
-        elif allow.group(2) == "white":
+        elif allow.group(1) == "white":
             kind = "whitelist"
         else:
             kind = "malformed"
@@ -626,31 +635,76 @@ def _parse_allowlist(path: Path, line: int, text: str) -> list[Suppression]:
     return found
 
 
-def find_suppressions(paths: Sequence[Path]) -> list[Suppression]:
-    """Every nosec comment (read with tokenize) and secret-allowlist pragma (read on raw lines).
+def _parse_raw_line(
+    path: Path, line: int, text: str, detect_secrets_regexes: Sequence[re.Pattern[str]]
+) -> list[Suppression]:
+    found = _parse_allowlist(path, line, text)
+    if not found and any(regex.search(text) for regex in detect_secrets_regexes):
+        found.append(Suppression(path, line, "malformed", (), ""))
+    found += [Suppression(path, line, "gitleaks", (), "") for _ in _GITLEAKS_ALLOW.finditer(text)]
+    return found
 
-    A nosec inside a string literal is not a comment and is ignored, as bandit ignores it.
-    An allowlist pragma inside a string literal is found, because detect-secrets honours it.
-    A file that cannot be tokenized raises, so the caller can report NOT RUN.
+
+def _detect_secrets_regexes(path: Path) -> list[re.Pattern[str]]:
+    """The allowlist regexes detect-secrets applies to this file, on the line and the next."""
+    from detect_secrets.filters.allowlist import _get_allowlist_regexes_for_file
+
+    return [regex for group in _get_allowlist_regexes_for_file(str(path)) for regex in group]
+
+
+def _read_text(path: Path) -> str | None:
+    """The file as text, or None where the detect-secrets scan skips it too.
+
+    The scan (``_SCAN_CHILD``) skips a file that is gone, a directory (a gitlink) or a known
+    binary type, and reports any other file it cannot read as UTF-8 text as unread. Here the
+    same files raise, so the caller reports NOT RUN.
+    """
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(mode) or path.suffix.lower() in _BINARY_SUFFIXES:
+        return None
+    data = path.read_bytes()
+    if b"\0" in data:
+        raise ValueError(f"NUL byte in {path.name}")
+    return data.decode("utf-8")
+
+
+def find_suppressions(paths: Sequence[Path]) -> list[Suppression]:
+    """Every nosec comment (read with tokenize) and secret allow marker (read on raw lines).
+
+    nosec is read in ``.py`` files only, as bandit reads only those; one inside a string
+    literal is not a comment and is ignored, as bandit ignores it. The allowlist pragma and
+    the gitleaks marker are read on every raw line of every file, inside string literals too,
+    because detect-secrets and gitleaks honour them there. A file that cannot be read as UTF-8
+    text or tokenized raises, so the caller can report NOT RUN.
     """
     found: list[Suppression] = []
-    bandit_reads = _bandit_nosec_reader()
+    bandit_reads: Callable[[str], frozenset[str] | None] | None = None
     for path in paths:
-        with tokenize.open(path) as handle:
-            text = handle.read()
-        for token in tokenize.generate_tokens(io.StringIO(text).readline):
-            if token.type == tokenize.COMMENT:
-                found += _parse_nosec(path, token.start[0], token.string, bandit_reads)
-        for number, raw in enumerate(io.StringIO(text), start=1):
-            found += _parse_allowlist(path, number, raw)
+        text = _read_text(path)
+        if text is None:
+            continue
+        if path.suffix == ".py":
+            bandit_reads = bandit_reads or _bandit_nosec_reader()
+            source = text.removeprefix("\ufeff")
+            for token in tokenize.generate_tokens(io.StringIO(source).readline):
+                if token.type == tokenize.COMMENT:
+                    found += _parse_nosec(path, token.start[0], token.string, bandit_reads)
+        regexes = _detect_secrets_regexes(path)
+        for number, raw in enumerate(text.splitlines(), start=1):
+            found += _parse_raw_line(path, number, raw, regexes)
     return found
 
 
 def _suppression_problem(item: Suppression) -> str | None:
+    if item.kind == "gitleaks":
+        return "forbidden: the gate ignores the gitleaks inline allow marker; remove it"
     if item.kind in ("whitelist", "nextline"):
-        return f"forbidden form ({item.kind}); use '# pragma: allowlist secret - <reason>'"
+        return f"forbidden form ({item.kind}); use {_ALLOWLIST_FORMAT}"
     if item.kind == "malformed":
-        return "not the exact format: '# nosec Bnnn - <reason>' or '# pragma: allowlist secret - <reason>'"
+        return f"not the exact format: '# nosec Bnnn - <reason>' or {_ALLOWLIST_FORMAT}"
     if item.kind == "nosec" and not item.codes:
         return "nosec needs a code and a reason: '# nosec Bnnn - <reason>'"
     if item.kind == "nosec" and set(item.honoured) != set(item.codes):
@@ -684,21 +738,38 @@ def _display(path: Path) -> str:
         return path.name
 
 
+def _tracked_files() -> list[Path] | None:
+    """The files git tracks, as ``git ls-files -z`` lists them; None if git fails."""
+    proc = _run(["git", "ls-files", "-z"], 60)
+    if proc.returncode != 0:
+        return None
+    names = [n for n in proc.stdout.split("\0") if n]
+    if any("\ufffd" in n for n in names):
+        return None  # a name that is not UTF-8 would be read as another file
+    return [ROOT / n for n in names]
+
+
 def suppressions_check(roots: Sequence[Path] | None = None) -> Result:
+    """Every git-tracked file, or every file under ``roots``."""
     name = "suppressions"
-    folders = list(roots) if roots is not None else [ROOT / d for d in SUPPRESSION_DIRS]
-    missing = [f.name for f in folders if not f.is_dir()]
-    if missing:
-        return _not_run(name, f"folder missing: {', '.join(missing)}")
-    files = sorted(p for folder in folders for p in folder.rglob("*.py"))
+    if roots is None:
+        tracked = _tracked_files()
+        if tracked is None:
+            return _not_run(name, "git could not list the tracked files")
+        files = sorted(tracked)
+    else:
+        missing = [f.name for f in roots if not f.is_dir()]
+        if missing:
+            return _not_run(name, f"folder missing: {', '.join(missing)}")
+        files = sorted(p for folder in roots for p in folder.rglob("*") if not p.is_dir())
     if not files:
-        return _not_run(name, "no Python files to scan")
+        return _not_run(name, "no files to scan")
     try:
         found = find_suppressions(files)
     except ImportError as exc:
-        return _not_run(name, f"bandit cannot be loaded to read nosec: {type(exc).__name__}")
-    except (OSError, SyntaxError, UnicodeDecodeError, tokenize.TokenError) as exc:
-        return _not_run(name, f"could not read the comments: {type(exc).__name__}")
+        return _not_run(name, f"bandit or detect-secrets cannot be loaded: {type(exc).__name__}")
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError, tokenize.TokenError) as exc:
+        return _not_run(name, f"could not read the files: {type(exc).__name__}")
     return judge_suppressions(found)
 
 
