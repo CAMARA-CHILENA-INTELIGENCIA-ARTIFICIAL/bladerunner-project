@@ -22,3 +22,8 @@ coverage.xml
 logs/
 data/
 models/
+.claude/
+.coverage.*
+dist/
+build/
+**/*.egg-info
