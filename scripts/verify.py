@@ -21,6 +21,7 @@ import shutil
 import subprocess  # nosec B404 - fixed argv lists, never a shell
 import sys
 import tempfile
+import tokenize
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -265,7 +266,8 @@ def judge_bandit(proc: Proc) -> Result:
         skipped = [f"{e.get('filename')}: {e.get('reason')}" for e in errors if isinstance(e, dict)]
         detail = f"{len(errors)} file(s) skipped or unparsed"
         return replace(_not_run(name, detail), extra=_bounded(skipped))
-    loc = ((data.get("metrics") or {}).get("_totals") or {}).get("loc", 0)
+    totals = (data.get("metrics") or {}).get("_totals") or {}
+    loc = totals.get("loc", 0)
     if not loc:
         return _not_run(name, "0 lines scanned")
     findings = data.get("results") or []
@@ -276,10 +278,14 @@ def judge_bandit(proc: Proc) -> Result:
             if isinstance(f, dict)
         ]
         detail = f"{len(findings)} finding(s), {loc} lines scanned"
+        detail += (
+            f", {totals.get('nosec', 0)} nosec, {totals.get('skipped_tests', 0)} skipped_tests"
+        )
         return Result(name, Status.FAIL, detail, _bounded(where))
     if proc.returncode != 0:
         return _not_run(name, f"exit {proc.returncode} without a clean report")
-    return Result(name, Status.PASS, f"{loc} lines scanned, no findings")
+    marks = f"{totals.get('nosec', 0)} nosec, {totals.get('skipped_tests', 0)} skipped_tests"
+    return Result(name, Status.PASS, f"{loc} lines scanned, no findings, {marks}")
 
 
 def judge_pip_audit(proc: Proc) -> Result:
@@ -515,6 +521,108 @@ def gate_tools_check(lock: Path = GATE_LOCK) -> Result:
     return judge_gate_tools(installed_versions(), locked)
 
 
+# --- suppressions ------------------------------------------------------------
+
+SUPPRESSION_DIRS: tuple[str, ...] = ("src", "tests", "scripts")
+MIN_REASON = 10
+# Comments are matched after tokenize has separated them from strings; every pattern
+# is anchored on a keyword and has no nested quantifiers.
+_NOSEC = re.compile(r"\bnosec\b(.*)$")
+_NOSEC_FORM = re.compile(r"\s+(B\d{3}(?:\s*,\s*B\d{3})*)\s+-\s+(\S.*)$")
+_ALLOWLIST = re.compile(r"pragma:\s*(allowlist|whitelist)(\s+nextline)?\s+secret\b(.*)$")
+_ALLOWLIST_REASON = re.compile(r"\s+-\s+(\S.*)$")
+
+
+@dataclass(frozen=True)
+class Suppression:
+    path: Path
+    line: int
+    kind: str  # the marker kind: allowlist, or a forbidden form (whitelist, nextline)
+    codes: tuple[str, ...]
+    reason: str
+
+
+def _parse_comment(path: Path, line: int, text: str) -> Suppression | None:
+    nosec = _NOSEC.search(text)
+    if nosec:
+        form = _NOSEC_FORM.match(nosec.group(1).rstrip())
+        if not form:
+            return Suppression(path, line, "nosec", (), "")
+        codes = tuple(c.strip() for c in form.group(1).split(","))
+        return Suppression(path, line, "nosec", codes, form.group(2).strip())
+    allow = _ALLOWLIST.search(text)
+    if allow:
+        kind = "whitelist" if allow.group(1) == "whitelist" else "allowlist"
+        if allow.group(2):
+            kind = "nextline"
+        reason = _ALLOWLIST_REASON.match(allow.group(3).rstrip())
+        return Suppression(path, line, kind, (), reason.group(1).strip() if reason else "")
+    return None
+
+
+def find_suppressions(paths: Sequence[Path]) -> list[Suppression]:
+    """Every nosec and secret-allowlist comment in the files, read with tokenize.
+
+    Text inside a string literal is not a comment and is ignored. A file that cannot
+    be tokenized raises, so the caller can report NOT RUN.
+    """
+    found: list[Suppression] = []
+    for path in paths:
+        with tokenize.open(path) as handle:
+            for token in tokenize.generate_tokens(handle.readline):
+                if token.type == tokenize.COMMENT:
+                    item = _parse_comment(path, token.start[0], token.string)
+                    if item:
+                        found.append(item)
+    return found
+
+
+def _suppression_problem(item: Suppression) -> str | None:
+    if item.kind in ("whitelist", "nextline"):
+        return f"forbidden form ({item.kind}); use '# pragma: allowlist secret - <reason>'"
+    if item.kind == "nosec" and not item.codes:
+        return "nosec needs a code and a reason: '# nosec Bnnn - <reason>'"
+    if len(item.reason) < MIN_REASON:
+        return f"reason shorter than {MIN_REASON} characters"
+    return None
+
+
+def judge_suppressions(found: Sequence[Suppression]) -> Result:
+    name = "suppressions"
+    bad = [
+        f"{_display(item.path)}:{item.line} {problem}"
+        for item in found
+        if (problem := _suppression_problem(item))
+    ]
+    if bad:
+        detail = f"{len(bad)} of {len(found)} suppression(s) invalid"
+        return Result(name, Status.FAIL, detail, _bounded(bad))
+    return Result(name, Status.PASS, f"{len(found)} suppression(s), each with a code and a reason")
+
+
+def _display(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return path.name
+
+
+def suppressions_check(roots: Sequence[Path] | None = None) -> Result:
+    name = "suppressions"
+    folders = list(roots) if roots is not None else [ROOT / d for d in SUPPRESSION_DIRS]
+    missing = [f.name for f in folders if not f.is_dir()]
+    if missing:
+        return _not_run(name, f"folder missing: {', '.join(missing)}")
+    files = sorted(p for folder in folders for p in folder.rglob("*.py"))
+    if not files:
+        return _not_run(name, "no Python files to scan")
+    try:
+        found = find_suppressions(files)
+    except (OSError, SyntaxError, UnicodeDecodeError, tokenize.TokenError) as exc:
+        return _not_run(name, f"could not read the comments: {type(exc).__name__}")
+    return judge_suppressions(found)
+
+
 def render_report(results: Sequence[Result]) -> str:
     """Markdown table, one row per result."""
     rows = ["| Check | Result | Detail |", "|---|---|---|"]
@@ -747,8 +855,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     _step("pytest and coverage")
     results += _pytest_and_coverage()
     _step("bandit")
-    proc = run_module("bandit", "-r", "src", "-ll", "-f", "json")
+    proc = run_module("bandit", "-r", "src", "-f", "json")
     results.append(_with_output(judge_bandit(proc), proc, stdout=False))
+    _step("suppressions")
+    results.append(suppressions_check())
     _step("pip-audit")
     proc = run_module("pip_audit", "--skip-editable", "-f", "json", "--progress-spinner", "off")
     results.append(_with_output(judge_pip_audit(proc), proc, stdout=False))

@@ -917,7 +917,7 @@ def test_nosec_without_code_fails(tmp_path: Path) -> None:
 
 
 def test_reason_shorter_than_ten_chars_fails(tmp_path: Path) -> None:
-    assert _judge(tmp_path, "x()  # nosec B101 - too short\n").status is Status.PASS  # type: ignore[attr-defined]
+    assert _judge(tmp_path, "x()  # nosec B101 - 0123456789\n").status is Status.PASS  # type: ignore[attr-defined]
     assert _judge(tmp_path, "x()  # nosec B101 - short\n").status is Status.FAIL  # type: ignore[attr-defined]
     assert _judge(tmp_path, "x()  # nosec B101\n").status is Status.FAIL  # type: ignore[attr-defined]
     bare = _judge(tmp_path, "x = 1  # pragma: allowlist secret - short\n")
