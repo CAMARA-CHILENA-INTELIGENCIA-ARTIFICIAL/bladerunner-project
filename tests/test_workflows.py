@@ -24,3 +24,9 @@ def test_review_allows_no_bash_gh() -> None:
     text = _review_text()
     assert "Bash(gh" not in text
     assert "gh pr comment" not in text
+
+
+def test_review_publishes_through_the_action_tracking_comment() -> None:
+    lines = [line.strip() for line in _review_text().splitlines()]
+    assert "track_progress: true" in lines
+    assert "use_sticky_comment: true" in lines
