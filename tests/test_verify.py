@@ -1420,3 +1420,38 @@ def test_gitleaks_config_in_the_environment_is_not_run(
     assert result.status is Status.NOT_RUN
     assert variable in result.detail
     assert not [argv for argv in seen if argv[0] == "/usr/bin/gitleaks"]
+
+
+INCLUDE_LINES = [
+    "-r other.txt",
+    "-rother.txt",
+    "--requirement other.txt",
+    "--requirement=other.txt",
+    "-c constraints.txt",
+    "--constraint=constraints.txt",
+    "-e .",
+    "--editable ./src",
+    "    -e .",
+]
+
+
+@pytest.mark.parametrize("line", INCLUDE_LINES)
+def test_parse_lock_rejects_an_include_or_editable_line(line: str) -> None:
+    with pytest.raises(ValueError):
+        v.parse_lock(f"ruff==0.17.6 \\\n    --hash=sha256:aa\n{line}\n")
+
+
+@pytest.mark.parametrize("line", INCLUDE_LINES)
+def test_gate_tools_not_run_on_an_include_or_editable_line(tmp_path: Path, line: str) -> None:
+    lock = tmp_path / "lock.txt"
+    lock.write_text(f"ruff==0.17.6\n{line}\n", encoding="utf-8")
+    assert v.gate_tools_check(lock).status is Status.NOT_RUN
+
+
+def test_parse_lock_allows_index_and_hash_options() -> None:
+    text = "--index-url https://pypi.org/simple\nruff==0.17.6 \\\n    --hash=sha256:aa\n"
+    assert v.parse_lock(text) == {"ruff": "0.17.6"}
+
+
+def test_parse_lock_reads_an_indented_pin_as_pip_does() -> None:
+    assert v.parse_lock("ruff==0.17.6\n    mypy==1.0\n") == {"ruff": "0.17.6", "mypy": "1.0"}
