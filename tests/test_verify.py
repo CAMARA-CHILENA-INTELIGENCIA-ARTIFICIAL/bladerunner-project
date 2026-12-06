@@ -795,3 +795,91 @@ def test_gate_tools_not_run_without_lock(tmp_path: Path) -> None:
 
 def test_gate_tools_not_run_with_empty_lock() -> None:
     assert v.judge_gate_tools({"ruff": "1"}, {}).status is Status.NOT_RUN
+
+
+# --- --require-gitleaks: gitleaks over the history and detect-secrets over the tree ------
+
+
+def _fake_git_and_gitleaks(argv: list[str], timeout: float, **kwargs: object) -> object:
+    if argv[:2] == ["git", "rev-parse"]:
+        return proc(0, "false\n")
+    return proc(0, "", "INF 5 commits scanned.")
+
+
+def test_require_gitleaks_reports_not_run_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: object, **kwargs: object) -> object:
+        raise AssertionError("no fallback to detect-secrets when gitleaks is required")
+
+    monkeypatch.setattr(v.shutil, "which", lambda name: None)
+    monkeypatch.setattr(v, "_run", _fake_git_and_gitleaks)
+    monkeypatch.setattr(v, "_detect_secrets_check", forbidden)
+    results = v._secrets_checks(require_gitleaks=True)
+    assert [r.status for r in results] == [Status.NOT_RUN]
+    assert "gitleaks" in results[0].detail
+    assert v.exit_code(results) != 0
+
+
+def test_secrets_runs_both_tools_when_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    monkeypatch.setattr(v, "_run", _fake_git_and_gitleaks)
+    monkeypatch.setattr(
+        v, "_detect_secrets_check", lambda: v.Result("secrets (detect-secrets)", Status.PASS, "ok")
+    )
+    results = v._secrets_checks(require_gitleaks=True)
+    assert [r.name for r in results] == ["secrets (gitleaks)", "secrets (detect-secrets)"]
+    assert all(r.status is Status.PASS for r in results)
+
+
+def test_required_run_fails_when_either_tool_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    monkeypatch.setattr(v, "_run", _fake_git_and_gitleaks)
+    monkeypatch.setattr(
+        v, "_detect_secrets_check", lambda: v.Result("secrets (detect-secrets)", Status.FAIL, "x")
+    )
+    assert v.exit_code(v._secrets_checks(require_gitleaks=True)) != 0
+
+
+def test_required_run_stops_on_a_shallow_clone(monkeypatch: pytest.MonkeyPatch) -> None:
+    def shallow(argv: list[str], timeout: float, **kwargs: object) -> object:
+        return proc(0, "true\n")
+
+    monkeypatch.setattr(v, "_run", shallow)
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    results = v._secrets_checks(require_gitleaks=True)
+    assert [r.status for r in results] == [Status.NOT_RUN]
+
+
+def test_without_flag_falls_back_to_detect_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    fallback = v.Result("secrets (detect-secrets)", Status.PASS, "ok")
+    monkeypatch.setattr(v.shutil, "which", lambda name: None)
+    monkeypatch.setattr(v, "_run", _fake_git_and_gitleaks)
+    monkeypatch.setattr(v, "_detect_secrets_check", lambda: fallback)
+    assert v._secrets_checks(require_gitleaks=False) == [fallback]
+
+
+def test_without_flag_uses_gitleaks_only_when_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: object, **kwargs: object) -> object:
+        raise AssertionError("detect-secrets must not run beside gitleaks without the flag")
+
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    monkeypatch.setattr(v, "_run", _fake_git_and_gitleaks)
+    monkeypatch.setattr(v, "_detect_secrets_check", forbidden)
+    results = v._secrets_checks(require_gitleaks=False)
+    assert [r.name for r in results] == ["secrets (gitleaks)"]
+
+
+def test_main_passes_the_flag_to_the_secrets_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[bool] = []
+
+    def fake(require_gitleaks: bool = False) -> list[v.Result]:
+        seen.append(require_gitleaks)
+        return [v.Result("secrets", Status.PASS, "ok")]
+
+    monkeypatch.setattr(v, "_secrets_checks", fake)
+    monkeypatch.setattr(v, "run_module", lambda *a, **k: proc(0, "ok"))
+    monkeypatch.setattr(v, "_pytest_and_coverage", list)
+    monkeypatch.setattr(v, "gate_tools_check", lambda: v.Result("gate tools", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    v.main(["--require-gitleaks"])
+    v.main([])
+    assert seen == [True, False]
