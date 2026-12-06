@@ -1341,3 +1341,82 @@ def test_the_gate_source_holds_no_allowlist_pragma() -> None:
     # its messages show the format, and must not allowlist the lines that hold them
     found = v.find_suppressions([Path(v.__file__)])
     assert [s for s in found if s.kind != "nosec"] == []  # type: ignore[attr-defined]
+
+
+# --- gitleaks runs with its default rules and no allowlist of the repository -------------
+
+
+def _recording_gitleaks(seen: list[list[str]]):  # type: ignore[no-untyped-def]
+    def fake_run(argv: list[str], timeout: float, **kwargs: object) -> object:
+        seen.append(list(argv))
+        if argv[:2] == ["git", "rev-parse"]:
+            return proc(0, "false\n")
+        return proc(0, "", "INF 5 commits scanned.")
+
+    return fake_run
+
+
+def _gitleaks_only(
+    monkeypatch: pytest.MonkeyPatch, root: Path, seen: list[list[str]]
+) -> list[v.Result]:
+    monkeypatch.setattr(v, "ROOT", root)
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    monkeypatch.setattr(v, "_run", _recording_gitleaks(seen))
+    monkeypatch.delenv("GITLEAKS_CONFIG", raising=False)
+    monkeypatch.delenv("GITLEAKS_CONFIG_TOML", raising=False)
+    return v._secrets_checks(require_gitleaks=False)
+
+
+def test_gitleaks_ignores_inline_allow_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.chdir(tmp_path)
+    results = _gitleaks_only(monkeypatch, tmp_path, seen)
+    assert [r.status for r in results] == [Status.PASS]
+    (scan,) = [argv for argv in seen if argv[0] == "/usr/bin/gitleaks"]
+    assert "--ignore-gitleaks-allow" in scan
+
+
+@pytest.mark.parametrize("name", [".gitleaks.toml", ".gitleaksignore"])
+def test_gitleaks_config_in_the_repository_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / name).write_text("# allow everything\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    seen: list[list[str]] = []
+    (result,) = _gitleaks_only(monkeypatch, tmp_path / "repo", seen)
+    assert result.status is Status.NOT_RUN
+    assert name in result.detail
+    assert not [argv for argv in seen if argv[0] == "/usr/bin/gitleaks"]
+
+
+def test_gitleaks_ignore_file_in_the_working_directory_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "repo").mkdir()
+    (tmp_path / ".gitleaksignore").write_text("abc:t.py:rule:1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    (result,) = _gitleaks_only(monkeypatch, tmp_path / "repo", [])
+    assert result.status is Status.NOT_RUN
+    assert ".gitleaksignore" in result.detail
+
+
+@pytest.mark.parametrize("variable", ["GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML"])
+def test_gitleaks_config_in_the_environment_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(v, "ROOT", tmp_path)
+    monkeypatch.setattr(v.shutil, "which", lambda name: "/usr/bin/gitleaks")
+    monkeypatch.setattr(v, "_run", _recording_gitleaks(seen))
+    monkeypatch.delenv("GITLEAKS_CONFIG", raising=False)
+    monkeypatch.delenv("GITLEAKS_CONFIG_TOML", raising=False)
+    monkeypatch.setenv(variable, "[allowlist]")
+    (result, *_) = v._secrets_checks(require_gitleaks=True)
+    assert result.name == "secrets (gitleaks)"
+    assert result.status is Status.NOT_RUN
+    assert variable in result.detail
+    assert not [argv for argv in seen if argv[0] == "/usr/bin/gitleaks"]
