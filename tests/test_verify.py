@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -1012,12 +1013,23 @@ def test_main_passes_the_flag_to_the_secrets_check(monkeypatch: pytest.MonkeyPat
 # --- suppressions -----------------------------------------------------------
 
 
+def _on_disk(source: str) -> str:
+    # detect-secrets honours an allowlist pragma after any comment opener on any raw line, and
+    # gitleaks its inline allow marker, so this file spells them "@ pragma%" and "gitleaks%allow"
+    # and the real markers only exist in the samples written to disk
+    source = source.replace("@ pragma", "# pragma").replace("pragma%", "pragma:")
+    return re.sub(r"(?i)gitleaks%allow", lambda m: m.group(0).replace("%", ":"), source)
+
+
+def _write(folder: Path, name: str, source: str) -> Path:
+    target = folder / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(_on_disk(source), encoding="utf-8")
+    return target
+
+
 def _suppressions(tmp_path: Path, source: str) -> list[object]:
-    # detect-secrets honours a pragma on any raw line, so this file spells it "@ pragma" and the
-    # real marker only exists in the sample written to disk
-    target = tmp_path / "sample.py"
-    target.write_text(source.replace("@ pragma", "# pragma"), encoding="utf-8")
-    return list(v.find_suppressions([target]))
+    return list(v.find_suppressions([_write(tmp_path, "sample.py", source)]))
 
 
 def _judge(tmp_path: Path, source: str) -> object:
@@ -1046,24 +1058,24 @@ def test_reason_shorter_than_ten_chars_fails(tmp_path: Path) -> None:
     assert _judge(tmp_path, "x()  # nosec B101 - 0123456789\n").status is Status.PASS  # type: ignore[attr-defined]
     assert _judge(tmp_path, "x()  # nosec B101 - short\n").status is Status.FAIL  # type: ignore[attr-defined]
     assert _judge(tmp_path, "x()  # nosec B101\n").status is Status.FAIL  # type: ignore[attr-defined]
-    bare = _judge(tmp_path, "x = 1  @ pragma: allowlist secret - short\n")
+    bare = _judge(tmp_path, "x = 1  @ pragma% allowlist secret - short\n")
     assert bare.status is Status.FAIL  # type: ignore[attr-defined]
 
 
 def test_allowlist_with_reason_is_valid(tmp_path: Path) -> None:
-    source = 'x = {"k": "v"}  @ pragma: allowlist secret - dummy value, not a credential\n'
+    source = 'x = {"k": "v"}  @ pragma% allowlist secret - dummy value, not a credential\n'
     found = _suppressions(tmp_path, source)
     assert [s.kind for s in found] == ["allowlist"]  # type: ignore[attr-defined]
     assert v.judge_suppressions(found).status is Status.PASS  # type: ignore[arg-type]
-    assert _judge(tmp_path, "x = 1  @ pragma: allowlist secret\n").status is Status.FAIL  # type: ignore[attr-defined]
+    assert _judge(tmp_path, "x = 1  @ pragma% allowlist secret\n").status is Status.FAIL  # type: ignore[attr-defined]
 
 
 def test_whitelist_and_nextline_are_forbidden(tmp_path: Path) -> None:
     reason = " - dummy value, not a credential"
     for comment in (
-        "@ pragma: whitelist secret",
-        "@ pragma: allowlist nextline secret",
-        "@ pragma: whitelist nextline secret",
+        "@ pragma% whitelist secret",
+        "@ pragma% allowlist nextline secret",
+        "@ pragma% whitelist nextline secret",
     ):
         result = _judge(tmp_path, f"x = 1  {comment}{reason}\n")
         assert result.status is Status.FAIL, comment  # type: ignore[attr-defined]
@@ -1079,28 +1091,28 @@ def test_nosec_inside_a_string_is_ignored(tmp_path: Path) -> None:
 def test_allowlist_inside_a_string_is_found_because_detect_secrets_reads_raw_lines(
     tmp_path: Path,
 ) -> None:
-    source = 'x = "abc @ pragma: allowlist secret"\n'
+    source = 'x = "abc @ pragma% allowlist secret"\n'
     found = _suppressions(tmp_path, source)
     assert [(s.kind, s.line) for s in found] == [("allowlist", 1)]  # type: ignore[attr-defined]
     assert _judge(tmp_path, source).status is Status.FAIL  # type: ignore[attr-defined]
 
 
 def test_allowlist_inside_a_string_follows_the_same_rules(tmp_path: Path) -> None:
-    ok = 'x = "key @ pragma: allowlist secret - dummy value, not a credential"\n'
+    ok = 'x = "key @ pragma% allowlist secret - dummy value, not a credential"\n'
     assert _judge(tmp_path, ok).status is Status.PASS  # type: ignore[attr-defined]
     for form in ("whitelist secret", "allowlist nextline secret", "allowlist-secret"):
-        bad = f'x = "key @ pragma: {form} - dummy value, not a credential"\n'
+        bad = f'x = "key @ pragma% {form} - dummy value, not a credential"\n'
         assert _judge(tmp_path, bad).status is Status.FAIL, form  # type: ignore[attr-defined]
 
 
 def test_allowlist_in_a_multiline_string_is_found_on_its_line(tmp_path: Path) -> None:
-    source = 'other = """\nsecret\n@ pragma: allowlist secret\n"""\n'
+    source = 'other = """\nsecret\n@ pragma% allowlist secret\n"""\n'
     found = _suppressions(tmp_path, source)
     assert [(s.kind, s.line) for s in found] == [("allowlist", 3)]  # type: ignore[attr-defined]
 
 
 def test_allowlist_in_a_comment_is_counted_once(tmp_path: Path) -> None:
-    found = _suppressions(tmp_path, "x = 1  @ pragma: allowlist secret - dummy value, ok\n")
+    found = _suppressions(tmp_path, "x = 1  @ pragma% allowlist secret - dummy value, ok\n")
     assert [s.kind for s in found] == ["allowlist"]  # type: ignore[attr-defined]
 
 
@@ -1151,15 +1163,15 @@ BYPASS_FORMS = [
     "x()  # nosec_x",
     "x()  # nosec: B101 - long reason here",
     "x()  #nosec B101 - long reason here",
-    "x = 1  @ pragma: allowlist-secret",
-    "x = 1  @ pragma: allowlist nextline-secret",
-    "x = 1  @ pragma: allowlist-nextline-secret",
-    "x = 1  @ pragma: allowlist-secret - dummy value, not a credential",
-    "x = 1  @ pragma:allowlist secret - dummy value, not a credential",
-    "x()  # nosec B101 - long reason here @ pragma: allowlist nextline secret",
-    "x()  # nosec B101 - long reason here @ pragma: whitelist secret",
-    "x = 1  @ pragma: allowlist secret - dummy value, not a credential # nosec",
-    "x = 1  @ pragma: allowlist secret - dummy value, not a credential # nosecurity",
+    "x = 1  @ pragma% allowlist-secret",
+    "x = 1  @ pragma% allowlist nextline-secret",
+    "x = 1  @ pragma% allowlist-nextline-secret",
+    "x = 1  @ pragma% allowlist-secret - dummy value, not a credential",
+    "x = 1  @ pragma%allowlist secret - dummy value, not a credential",
+    "x()  # nosec B101 - long reason here @ pragma% allowlist nextline secret",
+    "x()  # nosec B101 - long reason here @ pragma% whitelist secret",
+    "x = 1  @ pragma% allowlist secret - dummy value, not a credential # nosec",
+    "x = 1  @ pragma% allowlist secret - dummy value, not a credential # nosecurity",
 ]
 
 
@@ -1170,7 +1182,7 @@ def test_forms_that_a_tool_honours_but_are_not_the_format_fail(tmp_path: Path, l
 
 
 def test_both_markers_in_one_comment_are_found(tmp_path: Path) -> None:
-    line = "x()  # nosec B101 - long reason here @ pragma: allowlist secret - dummy value, ok\n"
+    line = "x()  # nosec B101 - long reason here @ pragma% allowlist secret - dummy value, ok\n"
     found = _suppressions(tmp_path, line)
     assert sorted(s.kind for s in found) == ["allowlist", "nosec"]  # type: ignore[attr-defined]
     assert v.judge_suppressions(found).status is Status.PASS  # type: ignore[arg-type]
@@ -1220,3 +1232,112 @@ def test_nosec_failure_names_what_bandit_would_silence(tmp_path: Path) -> None:
 def test_nosec_records_the_tests_bandit_reads(tmp_path: Path) -> None:
     (item,) = _suppressions(tmp_path, "run()  # nosec B603, B404 - fixed argv, no shell\n")
     assert sorted(item.honoured) == ["B404", "B603"]  # type: ignore[attr-defined]
+
+
+# detect-secrets honours the pragma after '#', '//', '/*', "'", '--' and '<!--' in every file
+# but YAML (detect_secrets/filters/allowlist.py:36-67), so every opener is found and only the
+# exact '#' form passes
+OTHER_OPENERS = [
+    "B = 'k'; N = 'pragma% allowlist secret'\n",
+    "C = 'k'  -- pragma% allowlist secret\n",
+    "D = 'k'  // pragma% allowlist secret - dummy value, not a credential\n",
+    "E = 'k'  /* pragma% allowlist secret - dummy value, not a credential */\n",
+    "F = 'k'  <!-- pragma% allowlist secret - dummy value, not a credential -->\n",
+    "G = 'k'  #pragma% allowlist secret - dummy value, not a credential\n",
+    "H = 'k'  @  pragma% allowlist secret - dummy value, not a credential\n",
+    "I = 'k'  @ pragma%  allowlist secret - dummy value, not a credential\n",
+]
+
+
+@pytest.mark.parametrize("line", OTHER_OPENERS)
+def test_allowlist_after_any_other_opener_fails(tmp_path: Path, line: str) -> None:
+    found = _suppressions(tmp_path, line)
+    assert found, line
+    assert v.judge_suppressions(found).status is Status.FAIL, line  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "x = 'k'  # gitleaks%allow\n",
+        "x = 'k'  # gitleaks%allow - dummy value, not a credential\n",
+        "x = 'k'  // GITLEAKS%ALLOW\n",
+    ],
+)
+def test_gitleaks_inline_allow_is_forbidden(tmp_path: Path, line: str) -> None:
+    result = _judge(tmp_path, line)
+    assert result.status is Status.FAIL  # type: ignore[attr-defined]
+    assert "sample.py:1" in result.extra  # type: ignore[attr-defined]
+
+
+def test_a_line_detect_secrets_honours_is_never_missed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # if the control's own pattern ever missed a form, detect-secrets' regexes still catch it
+    monkeypatch.setattr(v, "_ALLOWLIST_ANY", re.compile(r"(?!)"))
+    line = "x = 'k'  @ pragma% allowlist secret - dummy value, not a credential\n"
+    assert _judge(tmp_path, line).status is Status.FAIL  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("name", ["notes.md", "ci.yaml", "config.txt", "Makefile", "page.html"])
+def test_allowlist_is_found_in_every_text_file(tmp_path: Path, name: str) -> None:
+    _write(tmp_path, name, "KEY: x  @ pragma% allowlist secret\n")
+    result = v.suppressions_check([tmp_path])
+    assert result.status is Status.FAIL, name
+    assert name in result.extra
+
+
+def test_valid_allowlist_in_yaml_passes(tmp_path: Path) -> None:
+    line = "SHA: x  @ pragma% allowlist secret - public checksum of an archive\n"
+    _write(tmp_path, "ci.yml", line)
+    assert v.suppressions_check([tmp_path]).status is Status.PASS
+
+
+def test_nosec_outside_python_files_is_not_read(tmp_path: Path) -> None:
+    _write(tmp_path, "README.md", "run()  # nosec\n")
+    assert v.suppressions_check([tmp_path]).status is Status.PASS
+
+
+def test_binary_types_are_skipped_as_detect_secrets_skips_them(tmp_path: Path) -> None:
+    marker = _on_disk("x  @ pragma% allowlist secret").encode()
+    (tmp_path / "logo.png").write_bytes(b"\x89PNG\xff\x00 " + marker)
+    _write(tmp_path, "ok.py", "x = 1\n")
+    assert v.suppressions_check([tmp_path]).status is Status.PASS
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"# caf\xe9\n", b"x = 1\x00\n", "x = 1\n".encode("utf-16")],
+    ids=["latin-1", "nul", "utf-16"],
+)
+def test_text_that_cannot_be_read_as_utf8_is_not_run(tmp_path: Path, data: bytes) -> None:
+    _write(tmp_path, "ok.py", "x = 1\n")
+    (tmp_path / "notes.md").write_bytes(data)
+    assert v.suppressions_check([tmp_path]).status is Status.NOT_RUN
+
+
+def test_default_scope_is_every_tracked_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "a.py": b"x = 1\n",
+        "docs/notes.md": _on_disk("KEY  @ pragma% allowlist secret\n").encode(),
+        "logo.png": b"\x89PNG\xff",
+    }
+    _repo(tmp_path, monkeypatch, files)
+    _write(tmp_path, "untracked.md", "KEY  @ pragma% whitelist secret\n")
+    result = v.suppressions_check()
+    assert result.status is Status.FAIL
+    assert "docs/notes.md:1" in result.extra
+    assert "untracked.md" not in result.extra
+
+
+def test_default_scope_without_a_git_listing_is_not_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(v, "_run", lambda argv, timeout, env=None, cwd=None: proc(128, "", "fatal"))
+    assert v.suppressions_check().status is Status.NOT_RUN
+
+
+def test_the_gate_source_holds_no_allowlist_pragma() -> None:
+    # its messages show the format, and must not allowlist the lines that hold them
+    found = v.find_suppressions([Path(v.__file__)])
+    assert [s for s in found if s.kind != "nosec"] == []  # type: ignore[attr-defined]
