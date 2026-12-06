@@ -75,6 +75,9 @@ KEY = "xxxxx"  # pragma: allowlist secret - dummy value, not a credential
 - `# pragma: allowlist secret - <reason>`: same reason rule.
 - The `whitelist` and `nextline` forms (`# pragma: whitelist secret`,
   `# pragma: allowlist nextline secret`) are forbidden.
+- The control detects whatever bandit and detect-secrets would honour (`# nosecurity`, `#nosec`,
+  `# pragma: allowlist-secret`, ...) and rejects every spelling that is not exactly the format above. A
+  marker's reason ends at the next `#`, and a comment may hold both markers.
 - Directives in non-Python files (for example the workflow YAML) are outside this control.
 
 ### Gate lock

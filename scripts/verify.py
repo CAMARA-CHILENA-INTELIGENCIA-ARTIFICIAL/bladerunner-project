@@ -525,39 +525,53 @@ def gate_tools_check(lock: Path = GATE_LOCK) -> Result:
 
 SUPPRESSION_DIRS: tuple[str, ...] = ("src", "tests", "scripts")
 MIN_REASON = 10
-# Comments are matched after tokenize has separated them from strings; every pattern
-# is anchored on a keyword and has no nested quantifiers.
-_NOSEC = re.compile(r"\bnosec\b(.*)$")
+# Comments are matched after tokenize has separated them from strings. The patterns mirror
+# what the tools honour, so that anything they would honour is found here: bandit's
+# NOSEC_COMMENT (bandit/core/manager.py) is `#\s*nosec:?\s*(?P<tests>[^#]+)?#?` with no
+# word boundary, and detect-secrets (detect_secrets/filters/allowlist.py) matches
+# `pragma: ?(allow|white)list` then an optional `[ -]nextline` then `[ -]secret`. Each
+# marker takes the text up to the next '#', and no pattern has nested quantifiers.
+_NOSEC = re.compile(r"(#\s*nosec)([^#]*)")
 _NOSEC_FORM = re.compile(r"\s+(B\d{3}(?:\s*,\s*B\d{3})*)\s+-\s+(\S.*)$")
-_ALLOWLIST = re.compile(r"pragma:\s*(allowlist|whitelist)(\s+nextline)?\s+secret\b(.*)$")
+_ALLOWLIST = re.compile(r"(pragma:[ \t]*(allow|white)list(?:[ \t-]nextline)?[ \t-]secret)([^#]*)")
 _ALLOWLIST_REASON = re.compile(r"\s+-\s+(\S.*)$")
+_NOSEC_EXACT = "# nosec"
+_ALLOWLIST_EXACT = "pragma: allowlist secret"
 
 
 @dataclass(frozen=True)
 class Suppression:
     path: Path
     line: int
-    kind: str  # the marker kind: allowlist, or a forbidden form (whitelist, nextline)
+    # the marker found: allowlist, or a form that is not accepted (whitelist, nextline, malformed)
+    kind: str
     codes: tuple[str, ...]
     reason: str
 
 
-def _parse_comment(path: Path, line: int, text: str) -> Suppression | None:
-    nosec = _NOSEC.search(text)
-    if nosec:
-        form = _NOSEC_FORM.match(nosec.group(1).rstrip())
+def _parse_comment(path: Path, line: int, text: str) -> list[Suppression]:
+    found: list[Suppression] = []
+    for nosec in _NOSEC.finditer(text):
+        form = _NOSEC_FORM.match(nosec.group(2).rstrip())
         if not form:
-            return Suppression(path, line, "nosec", (), "")
+            found.append(Suppression(path, line, "nosec", (), ""))
+            continue
         codes = tuple(c.strip() for c in form.group(1).split(","))
-        return Suppression(path, line, "nosec", codes, form.group(2).strip())
-    allow = _ALLOWLIST.search(text)
-    if allow:
-        kind = "whitelist" if allow.group(1) == "whitelist" else "allowlist"
-        if allow.group(2):
+        kind = "nosec" if nosec.group(1) == _NOSEC_EXACT else "malformed"
+        found.append(Suppression(path, line, kind, codes, form.group(2).strip()))
+    for allow in _ALLOWLIST.finditer(text):
+        marker = allow.group(1)
+        if marker == _ALLOWLIST_EXACT:
+            kind = "allowlist"
+        elif "nextline" in marker:
             kind = "nextline"
+        elif allow.group(2) == "white":
+            kind = "whitelist"
+        else:
+            kind = "malformed"
         reason = _ALLOWLIST_REASON.match(allow.group(3).rstrip())
-        return Suppression(path, line, kind, (), reason.group(1).strip() if reason else "")
-    return None
+        found.append(Suppression(path, line, kind, (), reason.group(1).strip() if reason else ""))
+    return found
 
 
 def find_suppressions(paths: Sequence[Path]) -> list[Suppression]:
@@ -571,15 +585,15 @@ def find_suppressions(paths: Sequence[Path]) -> list[Suppression]:
         with tokenize.open(path) as handle:
             for token in tokenize.generate_tokens(handle.readline):
                 if token.type == tokenize.COMMENT:
-                    item = _parse_comment(path, token.start[0], token.string)
-                    if item:
-                        found.append(item)
+                    found += _parse_comment(path, token.start[0], token.string)
     return found
 
 
 def _suppression_problem(item: Suppression) -> str | None:
     if item.kind in ("whitelist", "nextline"):
         return f"forbidden form ({item.kind}); use '# pragma: allowlist secret - <reason>'"
+    if item.kind == "malformed":
+        return "not the exact format: '# nosec Bnnn - <reason>' or '# pragma: allowlist secret - <reason>'"
     if item.kind == "nosec" and not item.codes:
         return "nosec needs a code and a reason: '# nosec Bnnn - <reason>'"
     if len(item.reason) < MIN_REASON:
