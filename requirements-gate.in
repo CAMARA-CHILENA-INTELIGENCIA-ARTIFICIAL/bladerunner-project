@@ -1,6 +1,6 @@
 # Input of requirements-gate.txt, the hash-pinned set the verification gate runs with.
 # Regenerate (uv is not a gate dependency; run it from any environment):
-#   uv pip compile requirements-gate.in --universal --python-version 3.10 \
+#   uv pip compile requirements-gate.in --universal --python-version 3.11 \
 #     --generate-hashes -o requirements-gate.txt
 # Keep the runtime block equal to [project] dependencies in pyproject.toml, the tool block equal
 # to the dev extra without pre-commit, and the build block equal to [build-system] requires.

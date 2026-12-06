@@ -7,7 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
 
 ### Security
 - The verification gate installs its tools from a lock with hashes (`requirements-gate.txt`) and
-  a new "gate tools" control fails when an installed version differs from the lock. The lock
+  a new "gate tools" control fails when an installed version differs from the lock. The lock (Python 3.11 and later)
   also pins pip, setuptools and wheel, and CI installs the project with `--no-build-isolation`,
   so nothing is installed without a hash; an include or editable line in the lock is NOT RUN.
 - CI downloads gitleaks 8.30.1, checks it against a pinned SHA-256 and runs it over the history

@@ -95,12 +95,12 @@ KEY = "xxxxx"  # pragma: allowlist secret - dummy value, not a credential
 `requirements-gate.in` lists the runtime dependencies, the gate tools (the `dev` extra
 without pre-commit) and the build backend (`[build-system] requires`: setuptools and wheel);
 tests keep each block equal to `pyproject.toml`. `requirements-gate.txt` is generated from it,
-with hashes, for Python 3.10 and later on every platform; uv keeps pip, setuptools and wheel in
+with hashes, for Python 3.11 and later on every platform (the gate runs on 3.11 in CI; the package itself supports 3.10); uv keeps pip, setuptools and wheel in
 the output by default, so no extra flag is needed. `uv` is only needed to regenerate it, so run
 it from any environment:
 
 ```bash
-uv pip compile requirements-gate.in --universal --python-version 3.10 \
+uv pip compile requirements-gate.in --universal --python-version 3.11 \
   --generate-hashes -o requirements-gate.txt
 ```
 
