@@ -1455,3 +1455,40 @@ def test_parse_lock_allows_index_and_hash_options() -> None:
 
 def test_parse_lock_reads_an_indented_pin_as_pip_does() -> None:
     assert v.parse_lock("ruff==0.17.6\n    mypy==1.0\n") == {"ruff": "0.17.6", "mypy": "1.0"}
+
+
+def _block(text: str, header: str) -> list[str]:
+    """The requirement lines under a ``# <header>`` comment of requirements-gate.in."""
+    body = text.split(f"# {header}", 1)[1].split("\n", 1)[1].split("\n\n", 1)[0]
+    return [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.startswith("#")]
+
+
+def _gate_in() -> str:
+    return (Path(__file__).resolve().parents[1] / "requirements-gate.in").read_text(
+        encoding="utf-8"
+    )
+
+
+def _pyproject() -> str:
+    return (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+
+
+def test_gate_input_tool_block_is_the_dev_extra_without_pre_commit() -> None:
+    dev = _dependency_array(_pyproject(), "\ndev = [")
+    assert dev, "no dev extra was read from pyproject.toml"
+    expected = [d for d in dev if not d.startswith("pre-commit")]
+    assert _block(_gate_in(), "Gate tools") == expected
+
+
+def test_gate_input_build_block_is_the_build_system_requirements() -> None:
+    requires = _pyproject().split("[build-system]", 1)[1].split("requires = [", 1)[1]
+    declared = [r.strip().strip('"') for r in requires.split("]", 1)[0].split(",") if r.strip()]
+    assert declared, "no build requirements were read from pyproject.toml"
+    assert _block(_gate_in(), "Build backend") == declared
+
+
+def test_gate_lock_pins_the_build_backend_and_pip() -> None:
+    lock = v.parse_lock(
+        (Path(__file__).resolve().parents[1] / "requirements-gate.txt").read_text(encoding="utf-8")
+    )
+    assert {"setuptools", "wheel", "pip"} <= set(lock)
