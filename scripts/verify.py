@@ -16,6 +16,7 @@ import importlib.metadata
 import importlib.util
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -23,8 +24,9 @@ import subprocess  # nosec B404 - fixed argv lists, never a shell
 import sys
 import tempfile
 import tokenize
+import warnings
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -559,9 +561,41 @@ class Suppression:
     kind: str
     codes: tuple[str, ...]
     reason: str
+    # only for a nosec: the test ids that bandit itself reads from the whole comment
+    honoured: tuple[str, ...] = ()
 
 
-def _parse_nosec(path: Path, line: int, text: str) -> list[Suppression]:
+def _bandit_nosec_reader() -> Callable[[str], frozenset[str] | None]:
+    """Bandit's own nosec parser, with the tests it knows (plugins and blacklist calls).
+
+    bandit/core/manager.py:27-28 define NOSEC_COMMENT and NOSEC_COMMENT_TESTS, and
+    ``_parse_nosec_comment`` (manager.py:478-497) maps every word of the comment after
+    ``nosec`` up to the next '#' to a test id through ``extension_loader.MANAGER``
+    (``check_id`` for ids, ``get_test_id`` for plugin and blacklist names), so words in a
+    reason silence tests too. An empty set is a blanket nosec. Importing bandit here keeps
+    the control equal to the installed bandit; if it is missing the control is NOT RUN.
+    """
+    with warnings.catch_warnings():  # its plugin loader warns about a stevedore argument
+        warnings.simplefilter("ignore", DeprecationWarning)
+        from bandit.core import manager as bandit_manager  # lazy: only Python files need it
+
+    log = logging.getLogger(bandit_manager.__name__)
+
+    def read(comment: str) -> frozenset[str] | None:
+        was = log.disabled
+        log.disabled = True  # bandit warns about every word of the reason that is not a test
+        try:
+            tests = bandit_manager._parse_nosec_comment(comment)
+        finally:
+            log.disabled = was
+        return None if tests is None else frozenset(tests)
+
+    return read
+
+
+def _parse_nosec(
+    path: Path, line: int, text: str, bandit_reads: Callable[[str], frozenset[str] | None]
+) -> list[Suppression]:
     found: list[Suppression] = []
     for nosec in _NOSEC.finditer(text):
         form = _NOSEC_FORM.match(nosec.group(2).rstrip())
@@ -570,7 +604,8 @@ def _parse_nosec(path: Path, line: int, text: str) -> list[Suppression]:
             continue
         codes = tuple(c.strip() for c in form.group(1).split(","))
         kind = "nosec" if nosec.group(1) == _NOSEC_EXACT else "malformed"
-        found.append(Suppression(path, line, kind, codes, form.group(2).strip()))
+        honoured = tuple(sorted(bandit_reads(text) or ()))
+        found.append(Suppression(path, line, kind, codes, form.group(2).strip(), honoured))
     return found
 
 
@@ -599,12 +634,13 @@ def find_suppressions(paths: Sequence[Path]) -> list[Suppression]:
     A file that cannot be tokenized raises, so the caller can report NOT RUN.
     """
     found: list[Suppression] = []
+    bandit_reads = _bandit_nosec_reader()
     for path in paths:
         with tokenize.open(path) as handle:
             text = handle.read()
         for token in tokenize.generate_tokens(io.StringIO(text).readline):
             if token.type == tokenize.COMMENT:
-                found += _parse_nosec(path, token.start[0], token.string)
+                found += _parse_nosec(path, token.start[0], token.string, bandit_reads)
         for number, raw in enumerate(io.StringIO(text), start=1):
             found += _parse_allowlist(path, number, raw)
     return found
@@ -617,6 +653,12 @@ def _suppression_problem(item: Suppression) -> str | None:
         return "not the exact format: '# nosec Bnnn - <reason>' or '# pragma: allowlist secret - <reason>'"
     if item.kind == "nosec" and not item.codes:
         return "nosec needs a code and a reason: '# nosec Bnnn - <reason>'"
+    if item.kind == "nosec" and set(item.honoured) != set(item.codes):
+        read = ", ".join(item.honoured) or "every test (a blanket nosec)"
+        return (
+            f"bandit reads this comment as silencing {read}, not exactly "
+            f"{', '.join(item.codes)}; keep codes and plugin names out of the reason"
+        )
     if len(item.reason) < MIN_REASON:
         return f"reason shorter than {MIN_REASON} characters"
     return None
@@ -653,6 +695,8 @@ def suppressions_check(roots: Sequence[Path] | None = None) -> Result:
         return _not_run(name, "no Python files to scan")
     try:
         found = find_suppressions(files)
+    except ImportError as exc:
+        return _not_run(name, f"bandit cannot be loaded to read nosec: {type(exc).__name__}")
     except (OSError, SyntaxError, UnicodeDecodeError, tokenize.TokenError) as exc:
         return _not_run(name, f"could not read the comments: {type(exc).__name__}")
     return judge_suppressions(found)
