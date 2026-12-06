@@ -40,6 +40,11 @@ FORBIDDEN = [
     "logs/x",
     "data/x",
     "models/x",
+    ".claude/settings.local.json",
+    ".coverage.host.123",
+    "dist/x.whl",
+    "build/lib/x",
+    "src/bladerunner.egg-info/PKG-INFO",
 ]
 KEPT = ["pyproject.toml", "src/bladerunner/cli.py", "README.md", "LICENSE"]
 
@@ -50,7 +55,11 @@ def _patterns() -> list[str]:
 
 
 def _to_regex(pattern: str) -> re.Pattern[str]:
-    """Translate a .dockerignore pattern (Go filepath.Match plus `**`) to a regex."""
+    """Translate a .dockerignore pattern (Go filepath.Match plus `**`) to a regex.
+
+    A minimal model of Docker's rules: no character classes, no escapes and no
+    filepath.Clean. The `docker`-marked build test below is the real safeguard.
+    """
     pattern = pattern.rstrip("/")
     out = ""
     i = 0
