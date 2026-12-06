@@ -1013,8 +1013,10 @@ def test_main_passes_the_flag_to_the_secrets_check(monkeypatch: pytest.MonkeyPat
 
 
 def _suppressions(tmp_path: Path, source: str) -> list[object]:
+    # detect-secrets honours a pragma on any raw line, so this file spells it "@ pragma" and the
+    # real marker only exists in the sample written to disk
     target = tmp_path / "sample.py"
-    target.write_text(source, encoding="utf-8")
+    target.write_text(source.replace("@ pragma", "# pragma"), encoding="utf-8")
     return list(v.find_suppressions([target]))
 
 
@@ -1044,24 +1046,24 @@ def test_reason_shorter_than_ten_chars_fails(tmp_path: Path) -> None:
     assert _judge(tmp_path, "x()  # nosec B101 - 0123456789\n").status is Status.PASS  # type: ignore[attr-defined]
     assert _judge(tmp_path, "x()  # nosec B101 - short\n").status is Status.FAIL  # type: ignore[attr-defined]
     assert _judge(tmp_path, "x()  # nosec B101\n").status is Status.FAIL  # type: ignore[attr-defined]
-    bare = _judge(tmp_path, "x = 1  # pragma: allowlist secret - short\n")
+    bare = _judge(tmp_path, "x = 1  @ pragma: allowlist secret - short\n")
     assert bare.status is Status.FAIL  # type: ignore[attr-defined]
 
 
 def test_allowlist_with_reason_is_valid(tmp_path: Path) -> None:
-    source = 'x = {"k": "v"}  # pragma: allowlist secret - dummy value, not a credential\n'
+    source = 'x = {"k": "v"}  @ pragma: allowlist secret - dummy value, not a credential\n'
     found = _suppressions(tmp_path, source)
     assert [s.kind for s in found] == ["allowlist"]  # type: ignore[attr-defined]
     assert v.judge_suppressions(found).status is Status.PASS  # type: ignore[arg-type]
-    assert _judge(tmp_path, "x = 1  # pragma: allowlist secret\n").status is Status.FAIL  # type: ignore[attr-defined]
+    assert _judge(tmp_path, "x = 1  @ pragma: allowlist secret\n").status is Status.FAIL  # type: ignore[attr-defined]
 
 
 def test_whitelist_and_nextline_are_forbidden(tmp_path: Path) -> None:
     reason = " - dummy value, not a credential"
     for comment in (
-        "# pragma: whitelist secret",
-        "# pragma: allowlist nextline secret",
-        "# pragma: whitelist nextline secret",
+        "@ pragma: whitelist secret",
+        "@ pragma: allowlist nextline secret",
+        "@ pragma: whitelist nextline secret",
     ):
         result = _judge(tmp_path, f"x = 1  {comment}{reason}\n")
         assert result.status is Status.FAIL, comment  # type: ignore[attr-defined]
@@ -1077,28 +1079,28 @@ def test_nosec_inside_a_string_is_ignored(tmp_path: Path) -> None:
 def test_allowlist_inside_a_string_is_found_because_detect_secrets_reads_raw_lines(
     tmp_path: Path,
 ) -> None:
-    source = 'x = "abc # pragma: allowlist secret"\n'
+    source = 'x = "abc @ pragma: allowlist secret"\n'
     found = _suppressions(tmp_path, source)
     assert [(s.kind, s.line) for s in found] == [("allowlist", 1)]  # type: ignore[attr-defined]
     assert _judge(tmp_path, source).status is Status.FAIL  # type: ignore[attr-defined]
 
 
 def test_allowlist_inside_a_string_follows_the_same_rules(tmp_path: Path) -> None:
-    ok = 'x = "key # pragma: allowlist secret - dummy value, not a credential"\n'
+    ok = 'x = "key @ pragma: allowlist secret - dummy value, not a credential"\n'
     assert _judge(tmp_path, ok).status is Status.PASS  # type: ignore[attr-defined]
     for form in ("whitelist secret", "allowlist nextline secret", "allowlist-secret"):
-        bad = f'x = "key # pragma: {form} - dummy value, not a credential"\n'
+        bad = f'x = "key @ pragma: {form} - dummy value, not a credential"\n'
         assert _judge(tmp_path, bad).status is Status.FAIL, form  # type: ignore[attr-defined]
 
 
 def test_allowlist_in_a_multiline_string_is_found_on_its_line(tmp_path: Path) -> None:
-    source = 'other = """\nsecret\n# pragma: allowlist secret\n"""\n'
+    source = 'other = """\nsecret\n@ pragma: allowlist secret\n"""\n'
     found = _suppressions(tmp_path, source)
     assert [(s.kind, s.line) for s in found] == [("allowlist", 3)]  # type: ignore[attr-defined]
 
 
 def test_allowlist_in_a_comment_is_counted_once(tmp_path: Path) -> None:
-    found = _suppressions(tmp_path, "x = 1  # pragma: allowlist secret - dummy value, ok\n")
+    found = _suppressions(tmp_path, "x = 1  @ pragma: allowlist secret - dummy value, ok\n")
     assert [s.kind for s in found] == ["allowlist"]  # type: ignore[attr-defined]
 
 
@@ -1149,15 +1151,15 @@ BYPASS_FORMS = [
     "x()  # nosec_x",
     "x()  # nosec: B101 - long reason here",
     "x()  #nosec B101 - long reason here",
-    "x = 1  # pragma: allowlist-secret",
-    "x = 1  # pragma: allowlist nextline-secret",
-    "x = 1  # pragma: allowlist-nextline-secret",
-    "x = 1  # pragma: allowlist-secret - dummy value, not a credential",
-    "x = 1  # pragma:allowlist secret - dummy value, not a credential",
-    "x()  # nosec B101 - long reason here # pragma: allowlist nextline secret",
-    "x()  # nosec B101 - long reason here # pragma: whitelist secret",
-    "x = 1  # pragma: allowlist secret - dummy value, not a credential # nosec",
-    "x = 1  # pragma: allowlist secret - dummy value, not a credential # nosecurity",
+    "x = 1  @ pragma: allowlist-secret",
+    "x = 1  @ pragma: allowlist nextline-secret",
+    "x = 1  @ pragma: allowlist-nextline-secret",
+    "x = 1  @ pragma: allowlist-secret - dummy value, not a credential",
+    "x = 1  @ pragma:allowlist secret - dummy value, not a credential",
+    "x()  # nosec B101 - long reason here @ pragma: allowlist nextline secret",
+    "x()  # nosec B101 - long reason here @ pragma: whitelist secret",
+    "x = 1  @ pragma: allowlist secret - dummy value, not a credential # nosec",
+    "x = 1  @ pragma: allowlist secret - dummy value, not a credential # nosecurity",
 ]
 
 
@@ -1168,7 +1170,7 @@ def test_forms_that_a_tool_honours_but_are_not_the_format_fail(tmp_path: Path, l
 
 
 def test_both_markers_in_one_comment_are_found(tmp_path: Path) -> None:
-    line = "x()  # nosec B101 - long reason here # pragma: allowlist secret - dummy value, ok\n"
+    line = "x()  # nosec B101 - long reason here @ pragma: allowlist secret - dummy value, ok\n"
     found = _suppressions(tmp_path, line)
     assert sorted(s.kind for s in found) == ["allowlist", "nosec"]  # type: ignore[attr-defined]
     assert v.judge_suppressions(found).status is Status.PASS  # type: ignore[arg-type]

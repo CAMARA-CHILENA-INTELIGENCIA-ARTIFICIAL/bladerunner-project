@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import importlib.util
+import io
 import json
 import os
 import re
@@ -465,7 +466,8 @@ def parse_lock(text: str) -> dict[str, str]:
 
     An entry with an environment marker counts only where the marker is true here, so
     ``colorama ; sys_platform == 'win32'`` is not "missing" on Linux. Markers are
-    evaluated with ``packaging``, which the lock itself pins (pytest needs it).
+    evaluated with ``packaging``, which the lock itself pins (pytest needs it). Any other
+    line that is not a comment, an option or a continuation raises ``ValueError``.
     """
     pins: dict[str, str] = {}
     for raw in text.splitlines():
@@ -473,8 +475,8 @@ def parse_lock(text: str) -> dict[str, str]:
             continue
         spec, _, marker = raw.rstrip(" \\").partition(";")
         name, sep, version = spec.partition("==")
-        if not sep:
-            continue
+        if not sep:  # a direct URL or a range is not a pin: do not skip it silently
+            raise ValueError(f"not a name==version pin: {raw.strip()[:40]}")
         if marker.strip():
             from packaging.markers import Marker  # lazy: only locks with markers need it
 
@@ -518,22 +520,32 @@ def gate_tools_check(lock: Path = GATE_LOCK) -> Result:
         locked = parse_lock(lock.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ImportError, ValueError) as exc:
         return _not_run("gate tools", f"could not read the lock: {type(exc).__name__}")
-    return judge_gate_tools(installed_versions(), locked)
+    try:
+        installed = installed_versions()
+    except Exception as exc:  # noqa: BLE001 - importlib.metadata can fail in many ways; none may crash the gate
+        return _not_run(
+            "gate tools", f"could not read the installed packages: {type(exc).__name__}"
+        )
+    return judge_gate_tools(installed, locked)
 
 
 # --- suppressions ------------------------------------------------------------
 
 SUPPRESSION_DIRS: tuple[str, ...] = ("src", "tests", "scripts")
 MIN_REASON = 10
-# Comments are matched after tokenize has separated them from strings. The patterns mirror
-# what the tools honour, so that anything they would honour is found here: bandit's
-# NOSEC_COMMENT (bandit/core/manager.py) is `#\s*nosec:?\s*(?P<tests>[^#]+)?#?` with no
-# word boundary, and detect-secrets (detect_secrets/filters/allowlist.py) matches
-# `pragma: ?(allow|white)list` then an optional `[ -]nextline` then `[ -]secret`. Each
-# marker takes the text up to the next '#', and no pattern has nested quantifiers.
+# The patterns mirror what the tools honour, so that anything they would honour is found
+# here. nosec: bandit reads comment tokens only (bandit/core/manager.py:313-318, tokenize),
+# with NOSEC_COMMENT `#\s*nosec:?\s*(?P<tests>[^#]+)?#?` (no word boundary), so it is matched
+# in comments after tokenize has separated them from strings. allowlist: detect-secrets reads
+# raw lines (detect_secrets/filters/allowlist.py) with `#[ 	]* *pragma: ?(allow|white)list`
+# then an optional `[ -]nextline` then `[ -]secret`, so a pragma inside a string literal
+# suppresses a finding too and it is matched on raw lines. Each marker takes the text up to
+# the next '#', and no pattern has nested quantifiers.
 _NOSEC = re.compile(r"(#\s*nosec)([^#]*)")
 _NOSEC_FORM = re.compile(r"\s+(B\d{3}(?:\s*,\s*B\d{3})*)\s+-\s+(\S.*)$")
-_ALLOWLIST = re.compile(r"(pragma:[ \t]*(allow|white)list(?:[ \t-]nextline)?[ \t-]secret)([^#]*)")
+_ALLOWLIST = re.compile(
+    r"#[ 	]*(pragma:[ \t]*(allow|white)list(?:[ \t-]nextline)?[ \t-]secret)([^#]*)"
+)
 _ALLOWLIST_REASON = re.compile(r"\s+-\s+(\S.*)$")
 _NOSEC_EXACT = "# nosec"
 _ALLOWLIST_EXACT = "pragma: allowlist secret"
@@ -549,7 +561,7 @@ class Suppression:
     reason: str
 
 
-def _parse_comment(path: Path, line: int, text: str) -> list[Suppression]:
+def _parse_nosec(path: Path, line: int, text: str) -> list[Suppression]:
     found: list[Suppression] = []
     for nosec in _NOSEC.finditer(text):
         form = _NOSEC_FORM.match(nosec.group(2).rstrip())
@@ -559,6 +571,11 @@ def _parse_comment(path: Path, line: int, text: str) -> list[Suppression]:
         codes = tuple(c.strip() for c in form.group(1).split(","))
         kind = "nosec" if nosec.group(1) == _NOSEC_EXACT else "malformed"
         found.append(Suppression(path, line, kind, codes, form.group(2).strip()))
+    return found
+
+
+def _parse_allowlist(path: Path, line: int, text: str) -> list[Suppression]:
+    found: list[Suppression] = []
     for allow in _ALLOWLIST.finditer(text):
         marker = allow.group(1)
         if marker == _ALLOWLIST_EXACT:
@@ -575,17 +592,21 @@ def _parse_comment(path: Path, line: int, text: str) -> list[Suppression]:
 
 
 def find_suppressions(paths: Sequence[Path]) -> list[Suppression]:
-    """Every nosec and secret-allowlist comment in the files, read with tokenize.
+    """Every nosec comment (read with tokenize) and secret-allowlist pragma (read on raw lines).
 
-    Text inside a string literal is not a comment and is ignored. A file that cannot
-    be tokenized raises, so the caller can report NOT RUN.
+    A nosec inside a string literal is not a comment and is ignored, as bandit ignores it.
+    An allowlist pragma inside a string literal is found, because detect-secrets honours it.
+    A file that cannot be tokenized raises, so the caller can report NOT RUN.
     """
     found: list[Suppression] = []
     for path in paths:
         with tokenize.open(path) as handle:
-            for token in tokenize.generate_tokens(handle.readline):
-                if token.type == tokenize.COMMENT:
-                    found += _parse_comment(path, token.start[0], token.string)
+            text = handle.read()
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == tokenize.COMMENT:
+                found += _parse_nosec(path, token.start[0], token.string)
+        for number, raw in enumerate(io.StringIO(text), start=1):
+            found += _parse_allowlist(path, number, raw)
     return found
 
 
@@ -768,23 +789,17 @@ def _gitleaks_check(gitleaks: str) -> Result:
 
 
 def _secrets_check() -> Result:
-    shallow = judge_shallow(_run(["git", "rev-parse", "--is-shallow-repository"], 60))
-    if shallow:
-        return shallow
-    gitleaks = shutil.which("gitleaks")
-    if not gitleaks:
-        return _detect_secrets_check()
-    return _gitleaks_check(gitleaks)
+    return _secrets_checks(False)[0]
 
 
 def _secrets_checks(require_gitleaks: bool = False) -> list[Result]:
-    """One row today; with ``require_gitleaks``, gitleaks over the history and detect-secrets over the tree."""
-    if not require_gitleaks:
-        return [_secrets_check()]
+    """One row: gitleaks if installed, else detect-secrets. With ``require_gitleaks``, both."""
     shallow = judge_shallow(_run(["git", "rev-parse", "--is-shallow-repository"], 60))
     if shallow:
         return [shallow]
     gitleaks = shutil.which("gitleaks")
+    if not require_gitleaks:
+        return [_gitleaks_check(gitleaks) if gitleaks else _detect_secrets_check()]
     if not gitleaks:
         return [
             _not_run(
