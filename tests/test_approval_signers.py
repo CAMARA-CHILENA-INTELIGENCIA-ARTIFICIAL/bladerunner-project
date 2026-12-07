@@ -218,3 +218,70 @@ def test_malformed_key_blobs_are_refused(tmp_path: Path, raw: bytes) -> None:
     key = base64.b64encode(raw).decode()
     with pytest.raises(SignersError):
         load(tmp_path, f"alice@operator {NS} ssh-ed25519 {key}\n")
+
+
+# --- Whitespace and control characters: which are tolerated, which invalidate the file ---
+
+
+def test_leading_and_trailing_spaces_and_tabs_of_a_line_are_tolerated(tmp_path: Path) -> None:
+    result = load(tmp_path, f"  \t{line()} \t \n")
+    assert [s.principal for s in result.signers] == ["alice@operator"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        f"alice@operator\x00 {NS} ssh-ed25519 {KEY_A}",
+        f"alice@operator {NS} ssh-ed25519 {KEY_A}\x00",
+        f"\x00{line()}",
+        f"alice@operator {NS} ssh-ed25519 {KEY_A}",
+        f"alice@operator {NS} ssh-ed25519 {KEY_A}",
+        f" {line()}",
+        f"{line()} ",
+        f"alice@operator {NS} ssh-ed25519 {KEY_A}",
+        f"{line()} ",
+        f"　{line()}",
+        f"alice@operator {NS} ssh-ed25519 {KEY_A}\x0b",
+        f"alice@operator{NS} ssh-ed25519 {KEY_A}",
+    ],
+    ids=[
+        "nul-in-principal", "nul-at-end", "nul-at-start", "nbsp-after-principal",
+        "nbsp-between-fields", "nbsp-leading", "nbsp-trailing", "line-separator-between",
+        "line-separator-trailing", "ideographic-space", "vertical-tab", "no-separator",
+    ],
+)  # fmt: skip
+def test_odd_whitespace_and_control_characters_invalidate_the_file(
+    tmp_path: Path, bad: str
+) -> None:
+    with pytest.raises(SignersError):
+        load(tmp_path, f"{line('good@security', KEY_B)}\n{bad}\n")
+
+
+def test_a_line_with_a_trailing_newline_is_not_a_line() -> None:
+    with pytest.raises(SignersError):
+        signers_module._parse_line(1, line() + "\n")
+
+
+def _non_canonical(key: str) -> str:
+    """The same key with a non-zero bit in the padding of its last base64 character."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    body = key.rstrip("=")
+    assert key != body and alphabet.index(body[-1]) % 4 == 0
+    return body[:-1] + alphabet[alphabet.index(body[-1]) | 1] + key[len(body) :]
+
+
+@pytest.mark.parametrize(
+    ("kind", "key"),
+    [
+        ("ssh-ed25519", blob("ssh-ed25519", struct.pack(">I", 32) + bytes([9]) * 31)),
+        ("sk-ssh-ed25519@openssh.com", blob("sk-ssh-ed25519@openssh.com", b"\x01" * 35)),
+    ],
+)
+def test_non_canonical_base64_is_refused_for_both_key_types(
+    tmp_path: Path, kind: str, key: str
+) -> None:
+    assert len(load(tmp_path, line("a@operator", key, kind)).signers) == 1
+    tampered = _non_canonical(key)
+    assert base64.b64decode(tampered, validate=True) == base64.b64decode(key, validate=True)
+    with pytest.raises(SignersError):
+        load(tmp_path, line("a@operator", tampered, kind))
