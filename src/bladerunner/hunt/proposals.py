@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated
+from typing import Annotated, Protocol
 
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -40,3 +40,9 @@ class ProposalRecord(BaseModel, frozen=True, extra="forbid", strict=True):
     evidence_refs: tuple[str, ...]
     skip_from_rung: Annotated[int, Field(ge=0, le=4)] | None
     justification_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None
+
+
+class NonceConsumer(Protocol):
+    """Spends a one-time approval nonce. ``True`` only the first time for a (session, nonce)."""
+
+    def consume(self, session_id: str, nonce: str) -> bool: ...
