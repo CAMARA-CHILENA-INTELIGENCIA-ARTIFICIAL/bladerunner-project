@@ -273,7 +273,10 @@ def _is_name(value: object) -> bool:
     return type(value) is str and _NAME.fullmatch(value) is not None
 
 
-# Only for what goes to the log: its fingerprints are never read, so the key is not kept.
+# Only for what goes to the log: its fingerprints are never read, so the key is not kept. They are
+# random per process, so they cannot be matched with the fingerprints in the evidence. The Redactor
+# keeps no state between calls, so one shared instance is safe from any thread. What bounds its work
+# is the ``_MAX_TEXT`` cap that ``_recordable`` applies before the text reaches it.
 _LOG_REDACTOR = Redactor(secrets.token_bytes(32))
 _LOG_PLACEHOLDER = "[unavailable]"
 
