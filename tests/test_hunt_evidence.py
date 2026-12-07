@@ -1542,3 +1542,19 @@ def test_a_file_that_goes_away_while_it_is_read_is_not_a_prefix(
 
     monkeypatch.setattr(evidence, "_read", failing)
     assert evidence.verify_prefix(folder, 2) is None
+
+
+@pytest.mark.parametrize("upto", [10**9, 10**12, 10**30])
+def test_a_huge_checkpoint_is_not_a_prefix_and_costs_nothing(tmp_path: Path, upto: int) -> None:
+    open_store(tmp_path, events=3)
+    started = time.monotonic()
+    assert evidence.verify_prefix(tmp_path / ID, upto) is None
+    assert time.monotonic() - started < 1
+
+
+def test_the_fake_recorder_rejects_a_bool_like_the_store() -> None:
+    from tests.hunt_fakes import FakeRecorder
+
+    fake = FakeRecorder()
+    assert fake.verify_prefix(True) is None
+    assert fake.verify_prefix(0) is not None
