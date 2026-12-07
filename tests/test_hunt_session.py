@@ -1266,3 +1266,86 @@ def test_a_payload_is_copied_only_if_it_can_be(payload: Any, copied: bool) -> No
     hunt.session.record("falco", "exec", payload)
     assert (received[0] is not payload) is copied
     assert received[0] == payload
+
+
+# --- Rejections after the seal go to the log only --------------------------------------
+def _sealed() -> Hunt:
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: True)
+    hunt.apply(Event.ABORT)
+    return hunt
+
+
+def _extend_as(hunt: Hunt, actor: str) -> None:
+    with pytest.raises(ExtensionRejected):
+        hunt.session.extend_ttl(TTL, actor=actor, signature=b"SIGBYTES")
+
+
+def test_an_extension_after_the_seal_is_logged_with_its_reason_and_writes_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hunt = _sealed()
+    events = list(hunt.recorder.events)
+    with caplog.at_level(logging.WARNING):
+        _extend_as(hunt, "mallory")
+    assert hunt.recorder.events == events
+    assert "extension_rejected" in caplog.text and "expired or closed" in caplog.text
+    assert "mallory" in caplog.text and "SIGBYTES" not in caplog.text
+
+
+def test_a_secret_in_the_actor_never_reaches_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    hunt = _sealed()
+    with caplog.at_level(logging.WARNING):
+        _extend_as(hunt, "bob password=hunter2zzz")
+    assert "hunter2zzz" not in caplog.text
+    assert "bob" in caplog.text
+
+
+def test_a_long_actor_after_the_seal_is_cut_to_200_characters(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hunt = _sealed()
+    with caplog.at_level(logging.WARNING):
+        _extend_as(hunt, "x" * 10_000)
+        _extend_as(hunt, "y" * 20_000)
+    first, second = (record.getMessage() for record in caplog.records)
+    assert "x" * 200 in first and "x" * 201 not in first
+    assert "y" not in second
+
+
+def test_a_redactor_that_fails_leaves_a_placeholder_in_the_log(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(self: object, value: object) -> object:
+        raise RuntimeError("password=leaked99")
+
+    monkeypatch.setattr("bladerunner.hunt.redaction.Redactor.redact", fail)
+    hunt = _sealed()
+    with caplog.at_level(logging.WARNING):
+        _extend_as(hunt, "mallory")
+    assert "mallory" not in caplog.text and "leaked99" not in caplog.text
+    assert "[unavailable]" in caplog.text
+
+
+def test_an_approval_after_the_seal_writes_nothing_and_logs_the_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hunt = _sealed()
+    events = list(hunt.recorder.events)
+    consumed: list[str] = []
+
+    class Nonces:
+        def consume(self, session_id: str, nonce: str) -> bool:
+            consumed.append(nonce)
+            return True
+
+    with caplog.at_level(logging.WARNING):
+        accepted = hunt.session.settle_approval(
+            lambda context: "password=hunter2zzz " + "q" * 5000,
+            nonce="n" * 32,
+            nonces=Nonces(),
+            summary={"a": 1},
+        )
+    assert accepted is False and consumed == []
+    assert hunt.recorder.events == events
+    assert hunt.session.info.session_id in caplog.text
+    assert "hunter2zzz" not in caplog.text and "q" * 201 not in caplog.text
