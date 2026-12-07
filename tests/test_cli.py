@@ -157,6 +157,61 @@ def test_approve_prints_what_is_being_signed(
         assert text in result.output
 
 
+def test_approve_shows_the_proposal_id(
+    request_file: Path, ed25519_key: Any, tmp_path: Path
+) -> None:
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    payload = parse_payload(request_file.read_bytes())
+    assert f"proposal: {payload.proposal_id}" in result.output
+    assert "SKIP" not in result.output
+    assert "session expires" not in result.output
+
+
+def test_approve_shows_a_rung_skip_before_signing(
+    tmp_path: Path, ed25519_key: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(tmp_path / "evidence")
+    record = session.open_proposal(DRAFT, actor="engine")
+    checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
+    digest = "ab" * 32
+    data = session.approval_request(
+        record.proposal_id, checkpoint, action="quarantine", rung=3, target=TARGET,
+        valid_for=timedelta(minutes=5), skip_from_rung=1, justification_sha256=digest,
+    )  # fmt: skip
+    path = tmp_path / "skip.json"
+    path.write_bytes(data)
+
+    def failing(payload: bytes, key: Path) -> bytes:
+        raise sshsig.SshKeygenFailed("no")
+
+    monkeypatch.setattr(sshsig, "sign", failing)
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, ["approve", str(path), "--key", str(key)])
+    assert f"SKIP: from rung 1 to rung 3, justification sha256={digest}" in result.output
+    assert result.output.index("SKIP") < result.output.index("signing failed")
+
+
+def test_approve_shows_the_new_session_expiry_of_an_extension(
+    tmp_path: Path, ed25519_key: Any
+) -> None:
+    session = make_session(tmp_path / "evidence")
+    checkpoint = session.checkpoint(actor="alice")
+    data = session.approval_request(
+        None, checkpoint, action="extend_ttl", rung=0,
+        target=TargetRef(cluster="local", namespace="shop", kind="Pod", name="checkout", uid=UID),
+        valid_for=timedelta(minutes=5),
+        session_expires_at=session.info.expires_at + timedelta(minutes=10),
+    )  # fmt: skip
+    path = tmp_path / "extend.json"
+    path.write_bytes(data)
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, ["approve", str(path), "--key", str(key)])
+    assert result.exit_code == 0, result.output
+    assert "session expires: 2026-01-02T03:44:05Z" in result.output
+    assert "proposal: none" in result.output
+
+
 def test_approve_writes_to_out(request_file: Path, ed25519_key: Any, tmp_path: Path) -> None:
     key = ed25519_key(tmp_path, "alice")
     out = tmp_path / "chosen.sig"
