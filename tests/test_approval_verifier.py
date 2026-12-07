@@ -936,8 +936,15 @@ def test_a_signers_copy_that_cannot_be_opened_is_cleaned_up(
     tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bench = Bench(tmp_path, approval_keys)
+    opened: list[tuple[int, str]] = []
     closed: list[int] = []
+    real_mkstemp = verifier_module.tempfile.mkstemp
     real_close = verifier_module.os.close
+
+    def mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        fd, name = real_mkstemp(*args, **kwargs)
+        opened.append((fd, name))
+        return fd, name
 
     def no_fdopen(fd: int, mode: str) -> Any:
         raise OSError("no handle")
@@ -946,10 +953,14 @@ def test_a_signers_copy_that_cannot_be_opened_is_cleaned_up(
         closed.append(fd)
         real_close(fd)
 
+    monkeypatch.setattr(verifier_module.tempfile, "mkstemp", mkstemp)
     monkeypatch.setattr(verifier_module.os, "fdopen", no_fdopen)
     monkeypatch.setattr(verifier_module.os, "close", close)
     reject(bench, signed(bench), ReasonCode.BAD_SIGNATURE)
-    assert len(closed) == 1
+    # Other code closes descriptors too (directory syncs on POSIX): count only ours.
+    [(fd, name)] = opened
+    assert closed.count(fd) == 1
+    assert not Path(name).exists()
 
 
 def test_a_signers_copy_that_cannot_be_created_is_a_recorded_rejection(
