@@ -77,7 +77,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   approval, with at most four extensions and eight hours from creation.
 - CLI `bladerunner approve <request> --key <key> [--out <file>]`: signs the request exactly as
   it is, refuses anything that is not canonical, and never overwrites a signature. Its `action`
-  is a lowercase identifier. The other hunt commands belong to TASK-024.
+  is a lowercase identifier. Before it signs it shows the proposal, any rung skip with its
+  justification hash, and the new session expiry of an extension. `ssh-keygen` is looked up only
+  in absolute `PATH` entries. The other hunt commands belong to TASK-024.
 - Approval is not wired to any action yet; TASK-016 and TASK-024 bind execution to the session.
 - `HuntSession` (`bladerunner.hunt.session`): a hunt with a fixed scope, TTL and mode that
   always ends and never reopens. It observes by default, records evidence before every state

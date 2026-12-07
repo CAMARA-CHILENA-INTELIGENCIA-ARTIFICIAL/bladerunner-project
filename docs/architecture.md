@@ -179,7 +179,9 @@ The flow:
    `bladerunner.hunt.canonical`, re-exported by `bladerunner.approval.canonical`).
 3. The operator reads the request and signs exactly those bytes:
    `bladerunner approve request.json --key ~/.ssh/id_ed25519`. It writes `request.json.sig` (or
-   `--out`), never overwrites a file, and signs nothing if the bytes are not canonical.
+   `--out`), never overwrites a file, and signs nothing if the bytes are not canonical. It first
+   prints the proposal, any rung skip with its justification hash, and the new session expiry of
+   an extension.
 4. `ApprovalVerifier.verify(ApprovalRequest(payload, signatures), session)` checks, just before
    acting, in the order of `ReasonCode`; the first failure wins. It records `approval_accepted`
    (with the signed head and the head at the time of acting) or `approval_rejected` (with the
