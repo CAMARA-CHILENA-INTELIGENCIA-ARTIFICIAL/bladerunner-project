@@ -23,6 +23,7 @@ _NONCE = re.compile(r"^[0-9a-f]{32}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SESSION_ID = re.compile(r"^hs-[0-9a-f]{16}$")
 _PROPOSAL_ID = re.compile(r"^pr-[0-9]{1,9}$")
+_ACTION = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 class PayloadError(ValueError):
@@ -58,7 +59,7 @@ class ApprovalPayload(BaseModel, frozen=True, extra="forbid", strict=True):
     v: Annotated[int, Field(ge=1, le=1)]
     session_id: Annotated[str, StringConstraints(pattern=_SESSION_ID.pattern)]
     proposal_id: Annotated[str, StringConstraints(pattern=_PROPOSAL_ID.pattern)] | None
-    action: Annotated[str, StringConstraints(min_length=1, max_length=64)]
+    action: Annotated[str, StringConstraints(pattern=_ACTION.pattern)]
     rung: Rung
     target: TargetRef
     evidence: EvidenceRef

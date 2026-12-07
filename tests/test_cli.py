@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 from typer.testing import CliRunner
@@ -349,7 +349,8 @@ def test_an_action_must_be_an_identifier(action: str) -> None:
         from bladerunner.hunt.proposals import ProposalRecord
 
         ProposalRecord(
-            proposal_id="pr-1", **{**dict(DRAFT), "action": action}  # type: ignore[arg-type]
+            proposal_id="pr-1",
+            **{**dict(DRAFT), "action": action},  # type: ignore[arg-type]
         )
 
 
@@ -408,10 +409,10 @@ def test_a_failed_write_leaves_no_partial_signature(
         def __init__(self, handle: Any) -> None:
             self.handle = handle
 
-        def __enter__(self) -> Failing:
+        def __enter__(self) -> Self:
             return self
 
-        def __exit__(self, *args: Any) -> None:
+        def __exit__(self, *args: object) -> None:
             self.handle.close()
 
         def write(self, data: bytes) -> int:

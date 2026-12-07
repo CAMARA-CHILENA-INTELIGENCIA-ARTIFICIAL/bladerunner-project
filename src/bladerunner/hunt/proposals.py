@@ -17,6 +17,7 @@ _KIND = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 _OBJECT_NAME = re.compile(rf"^{_LABEL}(\.{_LABEL})*$")
 _UID = re.compile(r"^[0-9a-f-]{1,64}$")
 _PROPOSAL_ID = re.compile(r"^pr-[0-9]{1,9}$")
+_ACTION = re.compile(r"^[a-z][a-z0-9_]{0,63}$")  # an identifier: it is shown to the operator
 
 Label = Annotated[str, StringConstraints(pattern=_NAME.pattern, max_length=63)]
 
@@ -32,7 +33,7 @@ class TargetRef(BaseModel, frozen=True, extra="forbid", strict=True):
 
 
 class _Proposal(BaseModel, frozen=True, extra="forbid", strict=True):
-    action: Annotated[str, StringConstraints(min_length=1, max_length=64)]
+    action: Annotated[str, StringConstraints(pattern=_ACTION.pattern)]
     rung: Annotated[int, Field(ge=0, le=4)]
     target: TargetRef
     evidence_refs: tuple[str, ...]

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from pathlib import Path
@@ -103,17 +104,6 @@ def approve(
         raise _fail(f"{target_path} already exists: it is not overwritten")
     if not key.is_file():
         raise _fail("the key file was not found")
-    try:
-        signature = sshsig.sign(data, key)
-    except sshsig.SshKeygenMissing:
-        raise _fail("ssh-keygen was not found") from None
-    except (sshsig.SshKeygenFailed, OSError) as error:
-        raise _fail(f"signing failed: {type(error).__name__}") from None
-    try:
-        with open(target_path, "xb") as handle:
-            handle.write(signature)
-    except OSError as error:
-        raise _fail(f"cannot write the signature: {type(error).__name__}") from None
     target = payload.target
     typer.echo(f"session:  {payload.session_id}")
     typer.echo(f"action:   {payload.action} (rung {payload.rung})")
@@ -123,6 +113,22 @@ def approve(
     )
     typer.echo(f"evidence: seq={payload.evidence.seq} sha256={payload.evidence.sha256}")
     typer.echo(f"valid:    {payload.issued_at} -> {payload.expires_at}")
+    try:
+        signature = sshsig.sign(data, key)
+    except sshsig.SshKeygenMissing:
+        raise _fail("ssh-keygen was not found") from None
+    except (sshsig.SshKeygenFailed, OSError) as error:
+        raise _fail(f"signing failed: {type(error).__name__}") from None
+    created = False
+    try:
+        with open(target_path, "xb") as handle:
+            created = True
+            handle.write(signature)
+    except OSError as error:
+        if created:  # the file is ours (exclusive create): a partial one is removed
+            with contextlib.suppress(OSError):
+                target_path.unlink()
+        raise _fail(f"cannot write the signature: {type(error).__name__}") from None
     typer.echo(f"signature written to {target_path}")
 
 
