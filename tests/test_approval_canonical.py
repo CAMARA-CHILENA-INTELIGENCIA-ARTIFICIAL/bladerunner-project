@@ -147,3 +147,21 @@ def test_cycle_is_rejected() -> None:
 
 def test_output_is_bytes() -> None:
     assert isinstance(canonical({"a": "b"}), bytes)
+
+
+def _nested(levels: int) -> object:
+    value: object = []
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def test_depth_cap_boundary() -> None:
+    assert canonical(_nested(32)) == b"[" * 33 + b"]" * 33
+    with pytest.raises(CanonicalError):
+        canonical(_nested(33))
+
+
+def test_nested_non_ascii_key_is_rejected() -> None:
+    with pytest.raises(CanonicalError):
+        canonical({"a": [{"b": {"é": 1}}]})
