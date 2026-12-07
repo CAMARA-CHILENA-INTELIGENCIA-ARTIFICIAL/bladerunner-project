@@ -152,7 +152,11 @@ class SessionInfo(BaseModel, frozen=True):
 
 
 class Recorder(Protocol):
-    """Where the evidence of one session goes."""
+    """Where the evidence of one session goes.
+
+    The session logs only the type of an exception that a method raises, never its message,
+    but an exception must still not carry payload text.
+    """
 
     def redact(self, payload: object) -> object:
         """Return what ``append`` takes as a payload. It can be slow, and several can run at once."""
@@ -828,7 +832,11 @@ class HuntSession:
             return seq, digest
         except Exception as exc:
             self._position = State.CLOSED
-            logger.exception("%s: evidence head unreadable, session closed", self._info.session_id)
+            logger.error(
+                "%s: evidence head unreadable (%s), session closed",
+                self._info.session_id,
+                type(exc).__name__,
+            )
             raise EvidenceError("cannot read the evidence head; the session is closed") from exc
 
     def _accept(self, ticket: object, source: str) -> None:
@@ -984,7 +992,11 @@ class HuntSession:
             return citation
         except BaseException as exc:
             self._position = State.CLOSED
-            logger.exception("%s: evidence failure, session closed", self._info.session_id)
+            logger.error(
+                "%s: evidence failure (%s), session closed",
+                self._info.session_id,
+                exc.__class__.__name__,  # ``type`` is a parameter here,
+            )
             if isinstance(exc, Exception):
                 raise EvidenceError("cannot write evidence; the session is closed") from exc
             raise
