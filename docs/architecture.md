@@ -144,7 +144,8 @@ Known limits:
 - An identity that looks like a secret is hidden for good, because the fingerprint key is never
   saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded
   must be decided before TASK-015 and TASK-024.
-- Redaction of observations runs one at a time, so a large hostile one delays those of other sensors.
+- Redaction of observations runs one at a time, so a large hostile one delays those of other
+  sensors.
 - The evidence of a session has no size limit. A flood can fill the disk, and the failed write
   closes the session.
 - On POSIX only the owner can read the evidence folders that the store creates. A root folder that
@@ -182,7 +183,9 @@ The flow:
 4. `ApprovalVerifier.verify(ApprovalRequest(payload, signatures), session)` checks, just before
    acting, in the order of `ReasonCode`; the first failure wins. It records `approval_accepted`
    (with the signed head and the head at the time of acting) or `approval_rejected` (with the
-   reason and the hashes of what was received, never the signature) in the session's evidence.
+   reason and the hashes of what was received, never the signature) in the session's evidence while
+   the session is open. A rejection after it is closed, or from inside another session operation, is
+   only logged.
    The nonce is spent in the same step.
 5. An extension of the TTL goes through `HuntSession.extend_ttl(extra, actor=..., approval=...)`,
    which asks `ApprovalVerifier.extension_verifier(session)`.
@@ -236,8 +239,9 @@ the chain and the hashes of an approval pass through the evidence redactor uncha
 
 - Python is not a sandbox. The checks protect against a hostile agent's data and a mistaken
   operator, not against code running in the controller's own process.
-- `ssh-keygen` (an OpenSSH that supports `-Y sign` and `-Y verify`) is a system requirement, not a Python dependency.
-  If it is missing, signing and verification fail closed.
+- `ssh-keygen` (an OpenSSH that supports `-Y sign` and `-Y verify`) is a system requirement, not a
+  Python dependency. It is looked up only in absolute `PATH` entries, never in the current
+  directory. If it is missing, signing and verification fail closed.
 - Approving does not execute anything yet. TASK-016 and TASK-024 will bind execution to the
   session's `authorize` transition together with the `approval_accepted` record.
 - The only CLI command of this task is `bladerunner approve`. The rest of the hunt CLI belongs to

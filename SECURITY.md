@@ -26,7 +26,8 @@ details, the `allowed_signers` format and the limits are in
 [docs/architecture.md](docs/architecture.md#signed-approval).
 
 - Only the keys in the allowed signers file count, and only for the roles of their principal
-  (`@operator` or `@security`). A rejected approval is recorded in the evidence with its reason.
+  (`@operator` or `@security`). While the session is open, a rejected approval is recorded in the evidence with its reason;
+  once it is closed, the rejection is only logged.
 - An approval is single-use, short-lived, tied to one session, one target UID and one checkpoint
   of the evidence.
 - Python is not a sandbox: these checks do not protect against code that runs inside the

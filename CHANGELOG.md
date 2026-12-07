@@ -70,7 +70,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - Nonce store: one file per consumed nonce, created exclusively under
   `<evidence root>/.approval-nonces/`.
 - `ApprovalVerifier` with ordered reason codes (`ReasonCode`): the first failure wins, and every
-  acceptance or rejection is recorded in the evidence (`approval_accepted`, `approval_rejected`).
+  acceptance, and every rejection while the session is open, is recorded in the evidence
+  (`approval_accepted`, `approval_rejected`). A rejection that arrives when the session is closed, or
+  inside another session operation, is only logged.
 - Signed TTL extension: `HuntSession.extend_ttl(extra, actor=..., approval=...)` takes a signed
   approval, with at most four extensions and eight hours from creation.
 - CLI `bladerunner approve <request> --key <key> [--out <file>]`: signs the request exactly as

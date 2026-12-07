@@ -123,7 +123,11 @@ class ApprovalVerifier:
         self._two_person = two_person_rungs
 
     def verify(self, request: ApprovalRequest, session: HuntSession) -> VerifiedApproval:
-        """Accept the approval and record it, or raise ``ApprovalRejected`` once it is recorded."""
+        """Accept the approval and record it, or raise ``ApprovalRejected``.
+
+        While the session is open a rejection is recorded before it is raised. Once the session
+        is closed, or when this is called inside another session operation, it is only logged.
+        """
         return self._verify(request, session, None)
 
     def extension_verifier(self, session: HuntSession) -> ExtensionVerifier:
