@@ -19,7 +19,6 @@ from bladerunner.hunt import evidence
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.session import (
     NONCE_REUSED,
-    SESSION_CLOSED,
     ApprovalContext,
     EvidenceError,
     HuntSession,
@@ -145,7 +144,7 @@ def test_a_spent_or_unusable_nonce_is_a_rejection(
     assert (nonces.error is not None) == ("OSError" in caplog.text)
 
 
-def test_a_closed_session_writes_nothing_and_logs_the_reason(
+def test_a_closed_session_writes_nothing_and_logs_a_fixed_line(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     hunt = in_proposal()
@@ -159,12 +158,13 @@ def test_a_closed_session_writes_nothing_and_logs_the_reason(
     assert settled is False
     assert nonces.calls == []
     assert hunt.recorder.events == before
-    assert SESSION_CLOSED in caplog.text
+    assert "approval rejected once closed" in caplog.text
+    caplog.clear()
     with caplog.at_level(logging.WARNING):
         hunt.session.settle_approval(
             lambda context: "x" * 500, nonce=NONCE, nonces=nonces, summary=SUMMARY
         )
-    assert "x" * 200 in caplog.text and "x" * 201 not in caplog.text
+    assert "xxxx" not in caplog.text
 
 
 def test_a_check_that_raises_writes_and_consumes_nothing() -> None:

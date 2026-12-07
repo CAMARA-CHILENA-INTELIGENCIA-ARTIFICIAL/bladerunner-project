@@ -549,7 +549,7 @@ def test_session_closed_while_a_close_waits_for_an_observation(
         assert caught.value.reason is ReasonCode.SESSION_CLOSED
         # A closed session takes no more evidence: the rejection is only logged.
         assert bench.rejections() == []
-        assert "session_closed" in caplog.text
+        assert "approval rejected once closed" in caplog.text
     finally:
         release.set()
         observer.join()
