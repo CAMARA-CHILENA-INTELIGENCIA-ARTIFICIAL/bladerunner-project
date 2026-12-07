@@ -362,6 +362,9 @@ def _checkpoint(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCod
             return ReasonCode.EVIDENCE_CHANGED
         accepted.append(mark)
     body = event.get("payload")
+    # ``upto_seq`` of the body is not checked: it is ``seq - 1`` by construction (the session writes
+    # it under its lock, as the head just before this event), and the signed hash covers the whole
+    # body, so only a bug in the writer could make it differ, and the chain shows no other event.
     if (
         event.get("source") != "session"
         or event.get("type") != "checkpoint"
@@ -415,13 +418,22 @@ def _parse(stamp: str) -> datetime:
 def _summary(request: ApprovalRequest, signed: _Signed) -> dict[str, object]:
     """What the evidence keeps of a request: hashes of the bytes, never a signature."""
     data, signatures = request.payload, request.signatures
+    # Only what is within the size caps is hashed: a request that was refused for its size must
+    # not cost a hash of its whole length. A skipped hash is recorded as None.
     hashes = [
         hashlib.sha256(signature).hexdigest()
+        if len(signature) <= sshsig.MAX_SIGNATURE_BYTES
+        else None
         for signature in (signatures if type(signatures) is tuple else ())[:MAX_SIGNATURES]
         if type(signature) is bytes
     ]
+    hashed_payload = (
+        hashlib.sha256(data).hexdigest()
+        if type(data) is bytes and len(data) <= MAX_PAYLOAD_BYTES
+        else None
+    )
     summary: dict[str, object] = {
-        "payload_sha256": hashlib.sha256(data).hexdigest() if type(data) is bytes else None,
+        "payload_sha256": hashed_payload,
         "signatures_sha256": hashes,
         "principals": list(signed.principals),
         "two_person": signed.two_person,
