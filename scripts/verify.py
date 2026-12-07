@@ -12,16 +12,22 @@ the gate: the absence of data is never read as "clean".
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import importlib.util
+import io
 import json
+import logging
 import os
 import re
 import shutil
+import stat
 import subprocess  # nosec B404 - fixed argv lists, never a shell
 import sys
 import tempfile
+import tokenize
+import warnings
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -29,6 +35,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT_DIST = "bladerunner-agent-hunter"
+GATE_LOCK = ROOT / "requirements-gate.txt"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _TRACEBACK = "Traceback (most recent call last)"
 # Tracked files that are not text; every other tracked file must be readable as UTF-8,
@@ -263,7 +270,8 @@ def judge_bandit(proc: Proc) -> Result:
         skipped = [f"{e.get('filename')}: {e.get('reason')}" for e in errors if isinstance(e, dict)]
         detail = f"{len(errors)} file(s) skipped or unparsed"
         return replace(_not_run(name, detail), extra=_bounded(skipped))
-    loc = ((data.get("metrics") or {}).get("_totals") or {}).get("loc", 0)
+    totals = (data.get("metrics") or {}).get("_totals") or {}
+    loc = totals.get("loc", 0)
     if not loc:
         return _not_run(name, "0 lines scanned")
     findings = data.get("results") or []
@@ -274,10 +282,14 @@ def judge_bandit(proc: Proc) -> Result:
             if isinstance(f, dict)
         ]
         detail = f"{len(findings)} finding(s), {loc} lines scanned"
+        detail += (
+            f", {totals.get('nosec', 0)} nosec, {totals.get('skipped_tests', 0)} skipped_tests"
+        )
         return Result(name, Status.FAIL, detail, _bounded(where))
     if proc.returncode != 0:
         return _not_run(name, f"exit {proc.returncode} without a clean report")
-    return Result(name, Status.PASS, f"{loc} lines scanned, no findings")
+    marks = f"{totals.get('nosec', 0)} nosec, {totals.get('skipped_tests', 0)} skipped_tests"
+    return Result(name, Status.PASS, f"{loc} lines scanned, no findings, {marks}")
 
 
 def judge_pip_audit(proc: Proc) -> Result:
@@ -447,6 +459,331 @@ def judge_coverage(report: Mapping[str, Any], packages: Sequence[str], floor: in
     return results
 
 
+def _normalize(name: str) -> str:
+    """PEP 503 name normalization, so ``Pytest_Cov`` and ``pytest-cov`` are one package."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+_LOCK_INCLUDES = frozenset({"-r", "--requirement", "-c", "--constraint", "-e", "--editable"})
+
+
+def parse_lock(text: str) -> dict[str, str]:
+    """Read ``name==version`` pins from a pip-compile style lock (hashes are ignored).
+
+    An entry with an environment marker counts only where the marker is true here, so
+    ``colorama ; sys_platform == 'win32'`` is not "missing" on Linux. Markers are
+    evaluated with ``packaging``, which the lock itself pins (pytest needs it). Any other
+    line that is not a comment, an option or a continuation raises ``ValueError``, and so
+    does an option that pulls in other requirements (``-r``, ``-c``) or an editable install
+    (``-e``). pip strips leading blanks, so an indented line is read like any other.
+    """
+    pins: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line[0] == "#":
+            continue
+        if line[0] == "-":
+            option = re.split(r"[\s=]", line, maxsplit=1)[0]
+            if option in _LOCK_INCLUDES or option[:2] in _LOCK_INCLUDES:
+                raise ValueError(f"include or editable line: {line[:40]}")
+            continue
+        spec, _, marker = line.rstrip(" \\").partition(";")
+        name, sep, version = spec.partition("==")
+        if not sep:  # a direct URL or a range is not a pin: do not skip it silently
+            raise ValueError(f"not a name==version pin: {raw.strip()[:40]}")
+        if marker.strip():
+            from packaging.markers import Marker  # lazy: only locks with markers need it
+
+            if not Marker(marker.strip()).evaluate():
+                continue
+        pins[_normalize(name.partition("[")[0].strip())] = version.strip()
+    return pins
+
+
+def judge_gate_tools(installed: Mapping[str, str], locked: Mapping[str, str]) -> Result:
+    """Every package pinned in the lock must be installed at exactly the locked version."""
+    name = "gate tools"
+    if not locked:
+        return _not_run(name, "the lock pins no package")
+    have = {_normalize(k): val for k, val in installed.items()}
+    diffs = [
+        f"{pkg} {have.get(pkg, 'not installed')} != {ver}"
+        for pkg, ver in sorted(locked.items())
+        if have.get(pkg) != ver
+    ]
+    if diffs:
+        shown = "; ".join(diffs[:_MAX_FINDINGS])
+        return Result(name, Status.FAIL, f"{len(diffs)} differ from the lock: {shown}")
+    return Result(name, Status.PASS, f"{len(locked)} packages match the lock")
+
+
+def installed_versions() -> dict[str, str]:
+    """Thin wrapper over importlib.metadata; the judging logic never touches the install."""
+    found: dict[str, str] = {}
+    for dist in importlib.metadata.distributions():
+        dist_name = dist.metadata["Name"]
+        if dist_name:
+            found[_normalize(dist_name)] = dist.version
+    return found
+
+
+def gate_tools_check(lock: Path = GATE_LOCK) -> Result:
+    if not lock.is_file():
+        return _not_run("gate tools", f"lock file missing: {lock.name}")
+    try:
+        locked = parse_lock(lock.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ImportError, ValueError) as exc:
+        return _not_run("gate tools", f"could not read the lock: {type(exc).__name__}")
+    try:
+        installed = installed_versions()
+    except Exception as exc:  # noqa: BLE001 - importlib.metadata can fail in many ways; none may crash the gate
+        return _not_run(
+            "gate tools", f"could not read the installed packages: {type(exc).__name__}"
+        )
+    return judge_gate_tools(installed, locked)
+
+
+# --- suppressions ------------------------------------------------------------
+
+MIN_REASON = 10
+# The patterns mirror what the tools honour, so that anything they would honour is found here.
+# For nosec, bandit reads comment tokens only (bandit/core/manager.py:310-318, tokenize), so it is
+# matched in .py comments after tokenize has separated them from strings, and the tests that a
+# comment silences are read with bandit's own parser (see _bandit_nosec_reader).
+# allowlist: detect-secrets reads raw lines of every file it scans and honours the pragma after
+# any of six comment openers, '#', '//', '/*', a single quote, '--' and '<!--' (only '#' in
+# YAML), with 'pragma:', an optional space, allow or white, 'list', an optional nextline and
+# then secret (detect_secrets/filters/allowlist.py:36-50 and 72-88). So the pragma is found
+# here wherever 'pragma:' is followed by blanks and allow or white plus 'list', whatever comes
+# before it, and only the exact form after '# ' passes. As a fail-safe, every line is also
+# matched against detect-secrets' own regexes for the file (allowlist.py:53-67).
+# gitleaks: an inline allow marker anywhere on the line suppresses a finding unless
+# --ignore-gitleaks-allow is given; any spelling of it is forbidden. The marker strings are
+# built from parts so that this file does not hold them. No pattern has nested quantifiers.
+_NOSEC = re.compile(r"(#\s*nosec)([^#]*)")
+_NOSEC_FORM = re.compile(r"\s+(B\d{3}(?:\s*,\s*B\d{3})*)\s+-\s+(\S.*)$")
+_PRAGMA = "pragma" + ":"
+_ALLOWLIST_ANY = re.compile(
+    _PRAGMA + r"[ \t]*(allow|white)list((?:[ \t-]nextline)?[ \t-]secret)?([^#]*)"
+)
+_ALLOWLIST_REASON = re.compile(r"\s+-\s+(\S.*)$")
+_GITLEAKS_ALLOW = re.compile("gitleaks" + ":allow", re.IGNORECASE)
+_NOSEC_EXACT = "# nosec"
+_ALLOWLIST_EXACT = _PRAGMA + " allowlist secret"
+_ALLOWLIST_FORMAT = f"'# {_ALLOWLIST_EXACT} - <reason>'"
+
+
+@dataclass(frozen=True)
+class Suppression:
+    path: Path
+    line: int
+    # the marker found: allowlist, or a form that is not accepted (whitelist, nextline, malformed)
+    kind: str
+    codes: tuple[str, ...]
+    reason: str
+    # only for a nosec: the test ids that bandit itself reads from the whole comment
+    honoured: tuple[str, ...] = ()
+
+
+def _bandit_nosec_reader() -> Callable[[str], frozenset[str] | None]:
+    """Bandit's own nosec parser, with the tests it knows (plugins and blacklist calls).
+
+    bandit/core/manager.py:27-28 define NOSEC_COMMENT and NOSEC_COMMENT_TESTS, and
+    ``_parse_nosec_comment`` (manager.py:478-497) maps every word of the comment after
+    ``nosec`` up to the next '#' to a test id through ``extension_loader.MANAGER``
+    (``check_id`` for ids, ``get_test_id`` for plugin and blacklist names), so words in a
+    reason silence tests too. An empty set is a blanket nosec. Importing bandit here keeps
+    the control equal to the installed bandit; if it is missing the control is NOT RUN.
+    """
+    with warnings.catch_warnings():  # its plugin loader warns about a stevedore argument
+        warnings.simplefilter("ignore", DeprecationWarning)
+        from bandit.core import manager as bandit_manager  # lazy: only Python files need it
+
+    log = logging.getLogger(bandit_manager.__name__)
+
+    def read(comment: str) -> frozenset[str] | None:
+        was = log.disabled
+        log.disabled = True  # bandit warns about every word of the reason that is not a test
+        try:
+            tests = bandit_manager._parse_nosec_comment(comment)
+        finally:
+            log.disabled = was
+        return None if tests is None else frozenset(tests)
+
+    return read
+
+
+def _parse_nosec(
+    path: Path, line: int, text: str, bandit_reads: Callable[[str], frozenset[str] | None]
+) -> list[Suppression]:
+    found: list[Suppression] = []
+    for nosec in _NOSEC.finditer(text):
+        form = _NOSEC_FORM.match(nosec.group(2).rstrip())
+        if not form:
+            found.append(Suppression(path, line, "nosec", (), ""))
+            continue
+        codes = tuple(c.strip() for c in form.group(1).split(","))
+        kind = "nosec" if nosec.group(1) == _NOSEC_EXACT else "malformed"
+        honoured = tuple(sorted(bandit_reads(text) or ()))
+        found.append(Suppression(path, line, kind, codes, form.group(2).strip(), honoured))
+    return found
+
+
+def _parse_allowlist(path: Path, line: int, text: str) -> list[Suppression]:
+    found: list[Suppression] = []
+    for allow in _ALLOWLIST_ANY.finditer(text):
+        marker = allow.group(0)[: len(allow.group(0)) - len(allow.group(3))]
+        if marker == _ALLOWLIST_EXACT and text[: allow.start()].endswith("# "):
+            kind = "allowlist"
+        elif "nextline" in (allow.group(2) or ""):
+            kind = "nextline"
+        elif allow.group(1) == "white":
+            kind = "whitelist"
+        else:
+            kind = "malformed"
+        reason = _ALLOWLIST_REASON.match(allow.group(3).rstrip())
+        found.append(Suppression(path, line, kind, (), reason.group(1).strip() if reason else ""))
+    return found
+
+
+def _parse_raw_line(
+    path: Path, line: int, text: str, detect_secrets_regexes: Sequence[re.Pattern[str]]
+) -> list[Suppression]:
+    found = _parse_allowlist(path, line, text)
+    if not found and any(regex.search(text) for regex in detect_secrets_regexes):
+        found.append(Suppression(path, line, "malformed", (), ""))
+    found += [Suppression(path, line, "gitleaks", (), "") for _ in _GITLEAKS_ALLOW.finditer(text)]
+    return found
+
+
+def _detect_secrets_regexes(path: Path) -> list[re.Pattern[str]]:
+    """The allowlist regexes detect-secrets applies to this file, on the line and the next."""
+    from detect_secrets.filters.allowlist import _get_allowlist_regexes_for_file
+
+    return [regex for group in _get_allowlist_regexes_for_file(str(path)) for regex in group]
+
+
+def _read_text(path: Path) -> str | None:
+    """The file as text, or None where the detect-secrets scan skips it too.
+
+    The scan (``_SCAN_CHILD``) skips a file that is gone, a directory (a gitlink) or a known
+    binary type, and reports any other file it cannot read as UTF-8 text as unread. Here the
+    same files raise, so the caller reports NOT RUN.
+    """
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(mode) or path.suffix.lower() in _BINARY_SUFFIXES:
+        return None
+    data = path.read_bytes()
+    if b"\0" in data:
+        raise ValueError(f"NUL byte in {path.name}")
+    return data.decode("utf-8")
+
+
+def find_suppressions(paths: Sequence[Path]) -> list[Suppression]:
+    """Every nosec comment (read with tokenize) and secret allow marker (read on raw lines).
+
+    nosec is read in ``.py`` files only, as bandit reads only those; one inside a string
+    literal is not a comment and is ignored, as bandit ignores it. The allowlist pragma and
+    the gitleaks marker are read on every raw line of every file, inside string literals too,
+    because detect-secrets and gitleaks honour them there. A file that cannot be read as UTF-8
+    text or tokenized raises, so the caller can report NOT RUN.
+    """
+    found: list[Suppression] = []
+    bandit_reads: Callable[[str], frozenset[str] | None] | None = None
+    for path in paths:
+        text = _read_text(path)
+        if text is None:
+            continue
+        if path.suffix == ".py":
+            bandit_reads = bandit_reads or _bandit_nosec_reader()
+            source = text.removeprefix("\ufeff")
+            for token in tokenize.generate_tokens(io.StringIO(source).readline):
+                if token.type == tokenize.COMMENT:
+                    found += _parse_nosec(path, token.start[0], token.string, bandit_reads)
+        regexes = _detect_secrets_regexes(path)
+        for number, raw in enumerate(text.splitlines(), start=1):
+            found += _parse_raw_line(path, number, raw, regexes)
+    return found
+
+
+def _suppression_problem(item: Suppression) -> str | None:
+    if item.kind == "gitleaks":
+        return "forbidden: the gate ignores the gitleaks inline allow marker; remove it"
+    if item.kind in ("whitelist", "nextline"):
+        return f"forbidden form ({item.kind}); use {_ALLOWLIST_FORMAT}"
+    if item.kind == "malformed":
+        return f"not the exact format: '# nosec Bnnn - <reason>' or {_ALLOWLIST_FORMAT}"
+    if item.kind == "nosec" and not item.codes:
+        return "nosec needs a code and a reason: '# nosec Bnnn - <reason>'"
+    if item.kind == "nosec" and set(item.honoured) != set(item.codes):
+        read = ", ".join(item.honoured) or "every test (a blanket nosec)"
+        return (
+            f"bandit reads this comment as silencing {read}, not exactly "
+            f"{', '.join(item.codes)}; keep codes and plugin names out of the reason"
+        )
+    if len(item.reason) < MIN_REASON:
+        return f"reason shorter than {MIN_REASON} characters"
+    return None
+
+
+def judge_suppressions(found: Sequence[Suppression]) -> Result:
+    name = "suppressions"
+    bad = [
+        f"{_display(item.path)}:{item.line} {problem}"
+        for item in found
+        if (problem := _suppression_problem(item))
+    ]
+    if bad:
+        detail = f"{len(bad)} of {len(found)} suppression(s) invalid"
+        return Result(name, Status.FAIL, detail, _bounded(bad))
+    return Result(name, Status.PASS, f"{len(found)} suppression(s), each with a code and a reason")
+
+
+def _display(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _tracked_files() -> list[Path] | None:
+    """The files git tracks, as ``git ls-files -z`` lists them; None if git fails."""
+    proc = _run(["git", "ls-files", "-z"], 60)
+    if proc.returncode != 0:
+        return None
+    names = [n for n in proc.stdout.split("\0") if n]
+    if any("\ufffd" in n for n in names):
+        return None  # a name that is not UTF-8 would be read as another file
+    return [ROOT / n for n in names]
+
+
+def suppressions_check(roots: Sequence[Path] | None = None) -> Result:
+    """Every git-tracked file, or every file under ``roots``."""
+    name = "suppressions"
+    if roots is None:
+        tracked = _tracked_files()
+        if tracked is None:
+            return _not_run(name, "git could not list the tracked files")
+        files = sorted(tracked)
+    else:
+        missing = [f.name for f in roots if not f.is_dir()]
+        if missing:
+            return _not_run(name, f"folder missing: {', '.join(missing)}")
+        files = sorted(p for folder in roots for p in folder.rglob("*") if not p.is_dir())
+    if not files:
+        return _not_run(name, "no files to scan")
+    try:
+        found = find_suppressions(files)
+    except ImportError as exc:
+        return _not_run(name, f"bandit or detect-secrets cannot be loaded: {type(exc).__name__}")
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError, tokenize.TokenError) as exc:
+        return _not_run(name, f"could not read the files: {type(exc).__name__}")
+    return judge_suppressions(found)
+
+
 def render_report(results: Sequence[Result]) -> str:
     """Markdown table, one row per result."""
     rows = ["| Check | Result | Detail |", "|---|---|---|"]
@@ -567,20 +904,56 @@ def _demo_check() -> Result:
     return _with_output(judge_demo(proc), proc)
 
 
-def _secrets_check() -> Result:
-    shallow = judge_shallow(_run(["git", "rev-parse", "--is-shallow-repository"], 60))
-    if shallow:
-        return shallow
-    gitleaks = shutil.which("gitleaks")
-    if not gitleaks:
-        return _detect_secrets_check()
+# What would change the rules or allowlist of a gitleaks run (`gitleaks git --help`, 8.30.1):
+# --config, then GITLEAKS_CONFIG, then GITLEAKS_CONFIG_TOML, then .gitleaks.toml in the target;
+# a .gitleaksignore in the target or in the folder given by -i (default "."). With any of them
+# the scan is not the default-rules scan the gate defines, so the row is NOT RUN.
+_GITLEAKS_ENV = ("GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML")
+
+
+def _gitleaks_overrides() -> list[str]:
+    found = [f"{name} is set" for name in _GITLEAKS_ENV if name in os.environ]
+    places = [(ROOT, ".gitleaks.toml"), (ROOT, ".gitleaksignore"), (Path.cwd(), ".gitleaksignore")]
+    found += [
+        f"{name} in {folder}" for folder, name in dict.fromkeys(places) if (folder / name).exists()
+    ]
+    return found
+
+
+def _gitleaks_check(gitleaks: str) -> Result:
+    overrides = _gitleaks_overrides()
+    if overrides:
+        why = "gitleaks would not use its default rules and no allowlist: "
+        return _not_run("secrets (gitleaks)", why + "; ".join(overrides))
     with tempfile.TemporaryDirectory() as tmp:
         report_path = Path(tmp) / "gitleaks.json"
         argv = [gitleaks, "git", "--no-banner", "--no-color", "--redact", "--exit-code", "10"]
+        argv += ["--ignore-gitleaks-allow"]
         argv += ["--report-format", "json", "--report-path", str(report_path)]
         proc = _run([*argv, str(ROOT)], 900)
         report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
     return _with_output(judge_gitleaks(proc, report), proc, stdout=False)
+
+
+def _secrets_check() -> Result:
+    return _secrets_checks(False)[0]
+
+
+def _secrets_checks(require_gitleaks: bool = False) -> list[Result]:
+    """One row: gitleaks if installed, else detect-secrets. With ``require_gitleaks``, both."""
+    shallow = judge_shallow(_run(["git", "rev-parse", "--is-shallow-repository"], 60))
+    if shallow:
+        return [shallow]
+    gitleaks = shutil.which("gitleaks")
+    if not require_gitleaks:
+        return [_gitleaks_check(gitleaks) if gitleaks else _detect_secrets_check()]
+    if not gitleaks:
+        return [
+            _not_run(
+                "secrets (gitleaks)", "gitleaks is required (--require-gitleaks) but not installed"
+            )
+        ]
+    return [_gitleaks_check(gitleaks), _detect_secrets_check()]
 
 
 def _pytest_and_coverage() -> list[Result]:
@@ -640,10 +1013,17 @@ def _tool(name: str, module: str, *args: str) -> Result:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the fail-closed verification gate.")
     parser.add_argument("--report", type=Path, help="write the results as a Markdown table")
+    parser.add_argument(
+        "--require-gitleaks",
+        action="store_true",
+        help="NOT RUN if gitleaks is missing; run it over the history and detect-secrets over the tree",
+    )
     args = parser.parse_args(argv)
     if args.report:  # if the gate crashes, the report of an earlier run must not remain
         write_report(args.report, [_not_run("gate", "the gate did not finish")])
+    _step("gate tools")
     results = [
+        gate_tools_check(),
         _tool("ruff", "ruff", "check", "."),
         _tool("ruff format", "ruff", "format", "--check", "."),
         _tool("mypy", "mypy", "src"),
@@ -651,13 +1031,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     _step("pytest and coverage")
     results += _pytest_and_coverage()
     _step("bandit")
-    proc = run_module("bandit", "-r", "src", "-ll", "-f", "json")
+    proc = run_module("bandit", "-r", "src", "-f", "json")
     results.append(_with_output(judge_bandit(proc), proc, stdout=False))
+    _step("suppressions")
+    results.append(suppressions_check())
     _step("pip-audit")
     proc = run_module("pip_audit", "--skip-editable", "-f", "json", "--progress-spinner", "off")
     results.append(_with_output(judge_pip_audit(proc), proc, stdout=False))
     _step("secrets")
-    results.append(_secrets_check())
+    results += _secrets_checks(args.require_gitleaks)
     _step("demo")
     results.append(_demo_check())
     print()

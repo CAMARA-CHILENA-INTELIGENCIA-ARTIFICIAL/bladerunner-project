@@ -697,7 +697,7 @@ def test_a_repeated_text_is_not_searched_again_and_again(items: list[str], level
 def test_an_indented_secret_between_two_parts_stays_hidden() -> None:
     for padding in range(60):
         line = "x" * padding + '"a": "b", ' * 6_547
-        text = f'data:\n  {line}api key: XYZ\n  password="first\n{SECRET}"\n'  # pragma: allowlist secret
+        text = f'data:\n  {line}api key: XYZ\n  password="first\n{SECRET}"\n'  # pragma: allowlist secret - made-up key to be redacted
         assert SECRET not in str(redact(text))
 
 
@@ -720,6 +720,11 @@ def test_a_secret_stays_hidden_when_its_name_is_lost() -> None:
 
 # --- The input is measured before it is copied ---
 
+
+def _row() -> dict[str, str]:
+    return {"password": "xxxxx"}  # pragma: allowlist secret - dummy value, not a credential
+
+
 OVER_LIMIT = r"\[evidence lost: input over limit, (\d+)\+ nodes / (\d+)\+ chars, " + PRINT + r"\]"
 
 
@@ -727,7 +732,7 @@ OVER_LIMIT = r"\[evidence lost: input over limit, (\d+)\+ nodes / (\d+)\+ chars,
     "value",
     [
         ["a"] * 200_001,
-        [{"password": "xxxxx"} for _ in range(70_000)],  # pragma: allowlist secret
+        [_row() for _ in range(70_000)],
         {str(i): i for i in range(100_001)},
         "x" * 2_000_001,
         ["x" * 1_000_000 + "a", "x" * 1_000_000 + "b"],
@@ -760,7 +765,7 @@ def test_an_input_at_the_limit_is_redacted() -> None:
 
 
 def test_measuring_an_input_takes_time_that_depends_on_the_limit_not_on_the_input() -> None:
-    table = {"password": "xxxxx"}  # pragma: allowlist secret
+    table = {"password": "xxxxx"}  # pragma: allowlist secret - dummy value, not a credential
     small, large = [table] * 1_000_000, [table] * 20_000_000
     timings = []
     for value in (small, large):

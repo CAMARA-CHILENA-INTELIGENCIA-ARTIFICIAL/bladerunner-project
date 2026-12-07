@@ -550,9 +550,13 @@ def test_only_one_thread_at_a_time_redacts_the_observations_of_a_session(
 # --- What does not fit is not copied, and does not hold an abort or a seal ---
 
 
+def _row() -> dict[str, str]:
+    return {"password": "xxxxx"}  # pragma: allowlist secret - dummy value, not a credential
+
+
 @pytest.fixture(scope="module")
 def two_million_tables() -> dict[str, object]:
-    return {"k": [{"password": "xxxxx"} for _ in range(2_000_000)]}  # pragma: allowlist secret
+    return {"k": [_row() for _ in range(2_000_000)]}
 
 
 def record_quietly(session: HuntSession, payload: Any) -> None:

@@ -6,6 +6,22 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- The verification gate installs its tools from a lock with hashes (`requirements-gate.txt`) and
+  a new "gate tools" control fails when an installed version differs from the lock. The lock (Python 3.11 and later)
+  also pins pip, setuptools and wheel, and CI installs the project with `--no-build-isolation`,
+  so nothing is installed without a hash; an include or editable line in the lock is NOT RUN.
+- CI downloads gitleaks 8.30.1, checks it against a pinned SHA-256 and runs it over the history
+  together with detect-secrets over the tree; `verify.py --require-gitleaks` reports NOT RUN
+  instead of falling back when gitleaks is missing. gitleaks runs with `--ignore-gitleaks-allow`,
+  and its row is NOT RUN when a gitleaks config or ignore file, or a config variable, is present.
+- A new "suppressions" control reads every tracked file. Each `# nosec` in a Python file must
+  name its bandit codes and give a reason, and bandit's own parser must read exactly those codes
+  from it, so a reason cannot silence other tests. The secret allowlist pragma must be the exact
+  `#` form with a reason; any other spelling detect-secrets honours (another comment opener,
+  `whitelist`, `nextline`) fails, and so does the gitleaks inline allow marker.
+  bandit now reports findings of every severity.
+- `.dockerignore` keeps private files, local evidence, caches and tool settings out of the
+  Docker build context.
 - Sensors can no longer record events as if they were the hunt session: source names are
   strict ASCII, and the session's event types are reserved (TASK-011).
 - A hunt session lasts 4 hours at most, and each extension adds 1 hour at most. Both limits are
@@ -82,7 +98,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - **Breaking:** the `monitor` mode is now `observe`, and `--mode monitor` is no longer a
   documented value. Any mode other than `enforce` only observes (TASK-011).
 - Claude code review runs on demand only (label `claude-review`), with a turn
-  limit, instead of on every pull request.
+  limit, instead of on every pull request. Runs are grouped by label, the review has no
+  `gh` command, and the action posts the summary in its own tracking comment.
+- `pytest-asyncio` and the `asyncio_mode` setting are removed: no test needs them.
 - `LICENSE` now contains the full Apache 2.0 text, with copyright
   "Marcelo Báez Cerda and Bladerunner Contributors".
 - `pyproject.toml`: author and maintainer set to Marcelo Báez Cerda.

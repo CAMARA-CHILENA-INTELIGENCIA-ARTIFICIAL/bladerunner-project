@@ -1,0 +1,29 @@
+# Keep private, generated and local-only files out of the Docker build context.
+# The context is sent to the daemon and `COPY . .` bakes it into an image layer.
+.git/
+.ai/
+.env*
+.venv*
+evidence/
+**/evidence/
+htmlcov/
+CLAUDE.local.md
+AGENTS.local.md
+.superpowers/
+Claude outputs/
+**/__pycache__
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+coverage.xml
+.vscode/
+logs/
+data/
+models/
+.claude/
+.coverage.*
+dist/
+build/
+**/*.egg-info
