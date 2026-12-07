@@ -446,12 +446,13 @@ def test_remaining_schema_refusals_and_edges() -> None:
 def test_non_finite_numbers_fail_range_keywords() -> None:
     assert validate(float("nan"), {"minimum": 0}) != []
     assert validate(float("inf"), {"maximum": 5}) != []
-    assert validate(float("inf"), {}) == []
+    assert validate(float("inf"), {}) != []
 
 
 def test_error_cap_holds_for_objects_too() -> None:
-    schema = {"type": "object", "additionalProperties": False}
-    errors = validate({str(i): i for i in range(1000)}, schema)
+    keys = {str(i): {"type": "string"} for i in range(300)}
+    schema = {"type": "object", "properties": keys}
+    errors = validate({k: 1 for k in keys}, schema)
     assert len(errors) == events_schema.MAX_ERRORS
 
 

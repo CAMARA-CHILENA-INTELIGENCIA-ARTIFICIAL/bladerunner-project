@@ -54,10 +54,15 @@
       }
     },
     "signal": {
+      "description": "A suspicion raised by an analyzer of the normalizer. It only raises suspicion, it never clears it. The only signal defined so far is the directed-text one.",
       "type": "object",
-      "required": ["kind"],
+      "required": ["kind", "ngram", "position", "list_version"],
+      "additionalProperties": false,
       "properties": {
-        "kind": {"$ref": "#/$defs/name"}
+        "kind": {"enum": ["analyzer_directed_text"]},
+        "ngram": {"type": "string", "maxLength": 256},
+        "position": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "list_version": {"type": "string", "maxLength": 64}
       }
     }
   }
