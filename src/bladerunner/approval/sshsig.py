@@ -38,13 +38,22 @@ class SshKeygenFailed(RuntimeError):
 def _binary() -> str | None:
     """Resolve ``ssh-keygen`` once; tests reset it with ``_binary.cache_clear()``.
 
+    Only absolute ``PATH`` entries are searched, and the answer must be an absolute path:
+    an empty or relative entry (``.``) and the current directory, which Windows searches
+    first, would let a planted binary receive the private key path or accept any signature.
     On Windows only a real ``.exe`` is accepted: a ``.cmd``/``.bat`` found through PATHEXT
     would run through cmd.exe and its argument parsing.
     """
-    found = shutil.which("ssh-keygen")
-    if found is not None and _IS_WINDOWS and not found.lower().endswith(".exe"):
-        return None
-    return found
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        found = shutil.which("ssh-keygen", path=entry)
+        if found is None or not os.path.isabs(found):
+            continue
+        if _IS_WINDOWS and not found.lower().endswith(".exe"):
+            return None
+        return found
+    return None
 
 
 def _stop(proc: "subprocess.Popen[bytes]") -> None:
