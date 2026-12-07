@@ -16,11 +16,12 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
+# Both are used with ``fullmatch``: ``$`` would also accept a trailing newline.
 _LINE = re.compile(
-    r'^(?P<principal>[a-z0-9._-]+@[a-z]+)[ \t]+namespaces="bladerunner-approval"'
-    r"[ \t]+(?P<key_type>[a-z0-9@.-]+)[ \t]+(?P<key>[A-Za-z0-9+/]+={0,2})[ \t]*$"
+    r'(?P<principal>[a-z0-9._-]+@[a-z]+)[ \t]+namespaces="bladerunner-approval"'
+    r"[ \t]+(?P<key_type>[a-z0-9@.-]+)[ \t]+(?P<key>[A-Za-z0-9+/]+={0,2})[ \t]*"
 )
-_PRINCIPAL = re.compile(r"^[a-z0-9._-]+@(operator|security)$")
+_PRINCIPAL = re.compile(r"[a-z0-9._-]+@(operator|security)")
 _KEY_TYPES = ("ssh-ed25519", "sk-ssh-ed25519@openssh.com")
 _BOM = b"\xef\xbb\xbf"
 
@@ -51,6 +52,8 @@ def _embedded_type(key: str) -> str | None:
         raw = base64.b64decode(key, validate=True)
     except (binascii.Error, ValueError):
         return None
+    if base64.b64encode(raw).decode("ascii") != key:
+        return None  # non-zero padding bits: another spelling of the same key
     if len(raw) < 4:
         return None
     (size,) = struct.unpack(">I", raw[:4])
@@ -63,11 +66,11 @@ def _embedded_type(key: str) -> str | None:
 
 
 def _parse_line(number: int, text: str) -> Signer:
-    match = _LINE.match(text)
+    match = _LINE.fullmatch(text)
     if match is None:
         raise SignersError(f"line {number}: not exactly principal, namespaces option, type, key")
     principal = match["principal"]
-    if _PRINCIPAL.match(principal) is None:
+    if _PRINCIPAL.fullmatch(principal) is None:
         raise SignersError(f"line {number}: principal is not name@operator or name@security")
     key_type, key = match["key_type"], match["key"]
     if key_type not in _KEY_TYPES:
