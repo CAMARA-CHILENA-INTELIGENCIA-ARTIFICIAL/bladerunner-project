@@ -223,6 +223,41 @@ def test_a_closed_session_has_no_current_proposal() -> None:
     assert hunt.session.current_proposal is None
 
 
+def test_a_proposal_does_not_survive_any_way_back_to_observing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bladerunner.hunt.lifecycle import TRANSITIONS, Transition
+
+    extra = {(State.PROPOSAL, Event.SENSORS_READY): Transition(State.OBSERVING)}
+    monkeypatch.setattr(session_module, "TRANSITIONS", {**TRANSITIONS, **extra})
+    hunt = Hunt(State.OBSERVING)
+    hunt.open()
+    assert hunt.session.current_proposal is not None
+    hunt.session.apply(Event.SENSORS_READY, actor="alice")  # hand-built way back
+    assert hunt.session.state is State.OBSERVING
+    assert hunt.session.current_proposal is None
+    assert hunt.session._proposal is None
+
+
+def test_no_current_proposal_while_an_abort_is_in_flight() -> None:
+    hunt = Hunt(State.OBSERVING)
+    record = hunt.open()
+    seen: list[ProposalRecord | None] = []
+
+    def handler(operation: str) -> None:
+        hunt.recorder.on_write = lambda operation: None
+        hunt.session.apply(Event.ABORT, actor="bob")  # registered, applied after this write
+        seen.append(hunt.session.current_proposal)
+
+    assert hunt.session.current_proposal == record
+    hunt.recorder.on_write = handler
+    with pytest.raises(TransitionRejected, match="closed"):
+        hunt.checkpoint(record.proposal_id)
+    assert seen == [None]
+    assert hunt.session.state is State.CLOSED
+    assert hunt.session.current_proposal is None
+
+
 def test_an_abort_while_a_proposal_is_opened_wins() -> None:
     hunt = Hunt(State.OBSERVING)
 
