@@ -331,7 +331,7 @@ def test_the_app_needs_a_subcommand() -> None:
 
 # --- Review round 1 ---------------------------------------------------------------------
 
-BAD_ACTIONS = ["quar\x1b[2Jantine", "a\nb", "quarantín", "Quarantine", "1abc", "a" * 65, "a b"]
+BAD_ACTIONS = ["quar\x1b[2Jantine", "a\nb", "quarantín", "Quarantine", "1abc", "a" * 65, "a b", "a\n"]
 
 
 @pytest.mark.parametrize("action", BAD_ACTIONS)
