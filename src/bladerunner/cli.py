@@ -106,13 +106,21 @@ def approve(
         raise _fail("the key file was not found")
     target = payload.target
     typer.echo(f"session:  {payload.session_id}")
+    typer.echo(f"proposal: {payload.proposal_id if payload.proposal_id is not None else 'none'}")
     typer.echo(f"action:   {payload.action} (rung {payload.rung})")
+    if payload.skip_from_rung is not None:
+        typer.echo(
+            f"SKIP: from rung {payload.skip_from_rung} to rung {payload.rung}, "
+            f"justification sha256={payload.justification_sha256}"
+        )
     typer.echo(
         f"target:   {target.cluster}/{target.namespace}/{target.kind}/{target.name} "
         f"uid={target.uid}"
     )
     typer.echo(f"evidence: seq={payload.evidence.seq} sha256={payload.evidence.sha256}")
     typer.echo(f"valid:    {payload.issued_at} -> {payload.expires_at}")
+    if payload.session_expires_at is not None:
+        typer.echo(f"session expires: {payload.session_expires_at}")
     try:
         signature = sshsig.sign(data, key)
     except sshsig.SshKeygenMissing:
