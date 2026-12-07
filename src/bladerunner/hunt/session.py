@@ -359,8 +359,7 @@ class HuntSession:
             self._expires_at = created_at + ttl
         except OverflowError as exc:
             raise ValueError("ttl ends after the last possible date") from exc
-        self._created_mono = self._clock.monotonic()
-        self._deadline = self._created_mono + ttl.total_seconds()
+        self._deadline = self._clock.monotonic() + ttl.total_seconds()
         self._extensions = 0
         self._overdue = False
 
@@ -504,6 +503,10 @@ class HuntSession:
         The limits come first, under the lock: a fifth extension, or one that would make the
         session live more than ``MAX_LIFETIME`` from ``created_at``, is rejected without asking
         the verifier, so no signature is checked and no nonce is spent.
+
+        The approval is checked like an action's, on a checkpoint without proposal and with the
+        session's scope as its target. If the object in scope was recreated or is gone, the
+        extension is rejected (``target_recreated``): open a new session with a revised scope.
         """
         _require_text("actor", actor)
         recorded = _recordable(actor)  # the verifier needs the real one
@@ -829,12 +832,12 @@ class HuntSession:
             proposed = current + extra
         except OverflowError:
             self._reject_extension("the extension ends after the last possible date", actor)
-        # Both clocks, each from its own start: the lifetime is measured, not the wall clock now.
-        mono_life = self._deadline + extra.total_seconds() - self._created_mono
-        if (
-            proposed - self._info.created_at > MAX_LIFETIME
-            or mono_life > MAX_LIFETIME.total_seconds()
-        ):
+        # The lifetime is measured on the expiry, never on the wall clock now. One check bounds
+        # both clocks: the wall expiry and the monotonic deadline start together (ttl after
+        # created_at and after the monotonic reading at creation) and every extension moves both
+        # by the same amount, so the deadline is never more than MAX_LIFETIME after creation
+        # either. The TTL then closes the session on whichever clock gets there first.
+        if proposed - self._info.created_at > MAX_LIFETIME:
             self._reject_extension(f"the session would live more than {MAX_LIFETIME}", actor)
         return current, proposed
 

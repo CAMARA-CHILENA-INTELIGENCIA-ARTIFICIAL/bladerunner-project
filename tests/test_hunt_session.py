@@ -1438,10 +1438,7 @@ def test_at_the_lifetime_the_monotonic_clock_alone_closes_the_session(
     assert hunt.session.state is State.CLOSED
     with pytest.raises(ExtensionRejected, match="expired or closed"):
         hunt.extend(timedelta(minutes=1))
-    assert (
-        hunt.recorder.of_type("ttl_extended") != []
-        and len(hunt.recorder.of_type("ttl_extended")) == 1
-    )
+    assert len(hunt.recorder.of_type("ttl_extended")) == 1
 
 
 def test_at_the_lifetime_the_wall_clock_alone_closes_the_session(
