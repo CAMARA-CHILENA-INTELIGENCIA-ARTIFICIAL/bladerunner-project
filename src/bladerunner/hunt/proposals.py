@@ -10,14 +10,14 @@ from typing import Annotated, Protocol
 
 from pydantic import BaseModel, Field, StringConstraints
 
-from bladerunner.hunt.session import _LABEL
+from bladerunner.hunt.session import LABEL
 
-_NAME = re.compile(rf"^{_LABEL}$")
+_NAME = re.compile(rf"^{LABEL}$")
 _KIND = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
-_OBJECT_NAME = re.compile(rf"^{_LABEL}(\.{_LABEL})*$")
+_OBJECT_NAME = re.compile(rf"^{LABEL}(\.{LABEL})*$")
 _UID = re.compile(r"^[0-9a-f-]{1,64}$")
-_PROPOSAL_ID = re.compile(r"^pr-[0-9]{1,9}$")
-_ACTION = re.compile(r"^[a-z][a-z0-9_]{0,63}$")  # an identifier: it is shown to the operator
+PROPOSAL_ID = re.compile(r"^pr-[0-9]{1,9}$")
+ACTION = re.compile(r"^[a-z][a-z0-9_]{0,63}$")  # an identifier: it is shown to the operator
 
 Label = Annotated[str, StringConstraints(pattern=_NAME.pattern, max_length=63)]
 
@@ -33,7 +33,7 @@ class TargetRef(BaseModel, frozen=True, extra="forbid", strict=True):
 
 
 class _Proposal(BaseModel, frozen=True, extra="forbid", strict=True):
-    action: Annotated[str, StringConstraints(pattern=_ACTION.pattern)]
+    action: Annotated[str, StringConstraints(pattern=ACTION.pattern)]
     rung: Annotated[int, Field(ge=0, le=4)]
     target: TargetRef
     evidence_refs: tuple[str, ...]
@@ -48,7 +48,7 @@ class ProposalDraft(_Proposal, frozen=True, extra="forbid", strict=True):
 class ProposalRecord(_Proposal, frozen=True, extra="forbid", strict=True):
     """A proposal as it was recorded: the policy engine decides, a human signs what is irreversible."""
 
-    proposal_id: Annotated[str, StringConstraints(pattern=_PROPOSAL_ID.pattern)]
+    proposal_id: Annotated[str, StringConstraints(pattern=PROPOSAL_ID.pattern)]
 
 
 @dataclass(frozen=True)

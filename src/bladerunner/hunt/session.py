@@ -112,7 +112,7 @@ MAX_EXTENSION = timedelta(hours=1)
 MAX_EXTENSIONS = 4
 MAX_LIFETIME = timedelta(hours=8)
 
-_LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
 
 # Reasons that the session itself gives when it settles an approval.
 NONCE_REUSED = "nonce_reused"
@@ -132,10 +132,10 @@ class Trigger(str, Enum):
 class Scope(BaseModel, frozen=True, revalidate_instances="always"):
     """The one Kubernetes object under investigation. Wildcards are not valid names."""
 
-    cluster: Annotated[str, StringConstraints(pattern=rf"^{_LABEL}$", max_length=63)] = "local"
-    namespace: Annotated[str, StringConstraints(pattern=rf"^{_LABEL}$", max_length=63)]
+    cluster: Annotated[str, StringConstraints(pattern=rf"^{LABEL}$", max_length=63)] = "local"
+    namespace: Annotated[str, StringConstraints(pattern=rf"^{LABEL}$", max_length=63)]
     kind: Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9]*$", max_length=63)]
-    name: Annotated[str, StringConstraints(pattern=rf"^{_LABEL}(\.{_LABEL})*$", max_length=253)]
+    name: Annotated[str, StringConstraints(pattern=rf"^{LABEL}(\.{LABEL})*$", max_length=253)]
 
 
 class SessionInfo(BaseModel, frozen=True):
