@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 from pathlib import Path
 
 NONCE = re.compile(r"[0-9a-f]{32}")
@@ -19,6 +20,16 @@ _FLAGS = (
 )
 # Directories can be opened and fsynced only on POSIX.
 _FSYNC_DIR = hasattr(os, "O_DIRECTORY")
+# Windows marks symlinks and junctions with this attribute; lstat does not follow either.
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+
+
+def _fsync_dir(path: Path) -> None:
+    dir_fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 class NonceStore:
@@ -41,7 +52,7 @@ class NonceStore:
         if not SESSION_ID.fullmatch(session_id) or not NONCE.fullmatch(nonce):
             raise ValueError("invalid session id or nonce format")
         name = hashlib.sha256(f"{session_id}:{nonce}".encode("ascii")).hexdigest()
-        self._dir.mkdir(parents=False, exist_ok=True)
+        self._ensure_dir()
         try:
             fd = os.open(self._dir / name, _FLAGS, 0o600)
         except FileExistsError:
@@ -52,9 +63,30 @@ class NonceStore:
         finally:
             os.close(fd)
         if _FSYNC_DIR:
-            dir_fd = os.open(self._dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            _fsync_dir(self._dir)
         return True
+
+    def _ensure_dir(self) -> None:
+        """Create the directory if needed and refuse anything that is not a real directory.
+
+        A symlink or junction would send the nonce files, and so the record of what was spent,
+        somewhere this store does not own.
+        """
+        created = False
+        try:
+            self._dir.mkdir(parents=False)
+            created = True
+        except FileExistsError:
+            pass
+        except PermissionError:
+            # Windows reports a concurrent mkdir of the same directory this way.
+            if not self._dir.is_dir():
+                raise
+        info = os.lstat(self._dir)
+        is_link = stat.S_ISLNK(info.st_mode) or bool(
+            getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+        )
+        if is_link or not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError("the nonce directory is not a plain directory")
+        if created and _FSYNC_DIR:
+            _fsync_dir(self._dir.parent)  # make the new directory entry durable
