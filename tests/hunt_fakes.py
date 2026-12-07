@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
@@ -42,6 +43,15 @@ class FakeRecorder:
         with self._write("seal"):
             self.sealed = True
         return "f" * 64
+
+    def _hash(self, seq: int) -> str:
+        return hashlib.sha256(f"event-{seq}".encode()).hexdigest()
+
+    def chain_head(self) -> tuple[int, str]:
+        return len(self.events), self._hash(len(self.events))
+
+    def verify_prefix(self, upto: int) -> str | None:
+        return self._hash(upto) if 0 <= upto <= len(self.events) else None
 
     @contextmanager
     def _write(self, operation: str) -> Iterator[None]:
