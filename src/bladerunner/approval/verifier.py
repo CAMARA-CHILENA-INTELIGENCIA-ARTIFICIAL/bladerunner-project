@@ -214,13 +214,17 @@ class ApprovalVerifier:
         roles = frozenset(role for role, allowed in self._roles.items() if right in allowed)
         covering = tuple(dict.fromkeys(self._signers.principals_for(roles)))
         principals: list[str] = []
-        with self._signers_file() as path:
-            for signature in signatures:
-                principal, reason = self._signer_of(data, signature, path, covering)
-                if principal is None:
-                    found = tuple(sorted(set(principals)))
-                    return _Signed(payload, reason or ReasonCode.BAD_SIGNATURE, found)
-                principals.append(principal)
+        try:
+            with self._signers_file() as path:
+                for signature in signatures:
+                    principal, reason = self._signer_of(data, signature, path, covering)
+                    if principal is None:
+                        found = tuple(sorted(set(principals)))
+                        return _Signed(payload, reason or ReasonCode.BAD_SIGNATURE, found)
+                    principals.append(principal)
+        except OSError:
+            # No private copy of the signers, so no signature can be checked: not accepted.
+            return _Signed(payload, ReasonCode.BAD_SIGNATURE)
         distinct = tuple(sorted(set(principals)))
         two_person = "not_required"
         if payload.rung in self._two_person:
