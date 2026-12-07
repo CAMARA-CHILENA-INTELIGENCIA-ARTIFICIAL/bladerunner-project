@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bladerunner.invalid/schemas/event.v1.json",
+  "title": "Normalized hunt event, version 1",
+  "description": "Envelope of an event after normalization. Every string that came from the observed agent is an untrusted-text object, never plain text. The typed pairs of source and type are added on top of the generic fields.",
+  "type": "object",
+  "required": ["v", "source", "type", "fields", "signals", "limits_hit"],
+  "additionalProperties": false,
+  "properties": {
+    "v": {"const": 1},
+    "source": {"type": "string", "minLength": 1, "maxLength": 32},
+    "type": {"type": "string", "minLength": 1, "maxLength": 64},
+    "observed_at": {"$ref": "#/$defs/untrusted_text"},
+    "fields": {"type": "object"},
+    "signals": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/signal"}},
+    "limits_hit": {"type": "array", "maxItems": 1024, "items": {"type": "string", "maxLength": 256}}
+  },
+  "$defs": {
+    "untrusted_text": {
+      "description": "Text read from the observed agent: a quoted, possibly truncated copy plus a keyed fingerprint of what was read.",
+      "type": "object",
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 64, "maxLength": 64}
+      }
+    },
+    "signal": {
+      "description": "A suspicion raised by the normalizer or an analyzer. It only raises suspicion, it never clears it.",
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {"type": "string", "minLength": 1, "maxLength": 64}
+      }
+    }
+  }
+}

@@ -45,8 +45,10 @@ def _walk(node: object, found: set[str], *, names: bool = False) -> None:
 
 @pytest.mark.parametrize("name", SCHEMA_NAMES)
 def test_schemas_use_only_supported_keywords(name: str) -> None:
-    text = resources.files("bladerunner.hunt.events").joinpath(f"schemas/{name}.json").read_text(
-        encoding="utf-8"
+    text = (
+        resources.files("bladerunner.hunt.events")
+        .joinpath(f"schemas/{name}.json")
+        .read_text(encoding="utf-8")
     )
     found: set[str] = set()
     _walk(json.loads(text), found)
@@ -143,7 +145,11 @@ def test_required_and_properties() -> None:
 
 
 def test_additional_properties_false_rejects_extra_keys() -> None:
-    schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "additionalProperties": False}
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "additionalProperties": False,
+    }
     assert validate({"a": 1}, schema) == []
     errors = validate({"a": 1, "zzz": 2}, schema)
     assert errors and "zzz" in errors[0]
@@ -167,7 +173,7 @@ def test_subclasses_and_exotic_types_are_not_accepted() -> None:
     class S(str):
         pass
 
-    class I(int):  # noqa: E742
+    class I(int):
         pass
 
     assert validate(D(), {"type": "object"}) != []
@@ -193,7 +199,9 @@ def test_local_ref() -> None:
     assert validate({"a": "abcd"}, schema) != []
 
 
-@pytest.mark.parametrize("ref", ["#/$defs/missing", "http://x/y", "#/properties/a", "#", "other.json#/$defs/a"])
+@pytest.mark.parametrize(
+    "ref", ["#/$defs/missing", "http://x/y", "#/properties/a", "#", "other.json#/$defs/a"]
+)
 def test_bad_refs_are_refused(ref: str) -> None:
     schema = {"$defs": {"a": {"type": "string"}}, "properties": {"a": {"$ref": ref}}}
     with pytest.raises(SchemaError):
@@ -247,7 +255,13 @@ def test_malformed_schemas_are_refused() -> None:
 
 # --- event.v1 -------------------------------------------------------------------------------------
 
-UNTRUSTED = {"untrusted": True, "quoted": "hello", "truncated": False, "length": 5, "fingerprint": SHA}
+UNTRUSTED = {
+    "untrusted": True,
+    "quoted": "hello",
+    "truncated": False,
+    "length": 5,
+    "fingerprint": SHA,
+}
 
 
 def _event() -> dict[str, Any]:
@@ -345,8 +359,19 @@ def test_window_schema_accepts_a_window() -> None:
 @pytest.mark.parametrize(
     "key",
     [
-        "v", "session_id", "window_id", "from_seq", "to_seq", "from_accepted", "to_accepted",
-        "events", "sources", "signals", "sensors_unavailable", "limits_hit", "head_seq",
+        "v",
+        "session_id",
+        "window_id",
+        "from_seq",
+        "to_seq",
+        "from_accepted",
+        "to_accepted",
+        "events",
+        "sources",
+        "signals",
+        "sensors_unavailable",
+        "limits_hit",
+        "head_seq",
         "head_sha256",
     ],
 )
@@ -383,10 +408,34 @@ def test_window_schema_rejects_bad_windows(mutate: Any) -> None:
 
 def test_schema_files_are_valid_json_with_a_dialect() -> None:
     for name in SCHEMA_NAMES:
-        text = resources.files("bladerunner.hunt.events").joinpath(f"schemas/{name}.json").read_text(
-            encoding="utf-8"
+        text = (
+            resources.files("bladerunner.hunt.events")
+            .joinpath(f"schemas/{name}.json")
+            .read_text(encoding="utf-8")
         )
         data = json.loads(text)
         assert data["$schema"] == "https://json-schema.org/draft/2020-12/schema"
         assert data["$id"].endswith(f"{name}.json")
         assert data["additionalProperties"] is False
+
+
+def test_remaining_schema_refusals_and_edges() -> None:
+    for bad in ({"minimum": "1"}, {"maximum": True}, {"title": 1}, {"$schema": 1}, {"enum": []}):
+        with pytest.raises(SchemaError):
+            check_schema(bad)
+    with pytest.raises(SchemaError):
+        validate(1, [])  # type: ignore[arg-type]
+    with pytest.raises(SchemaError):
+        check_schema([])
+
+
+def test_non_finite_numbers_fail_range_keywords() -> None:
+    assert validate(float("nan"), {"minimum": 0}) != []
+    assert validate(float("inf"), {"maximum": 5}) != []
+    assert validate(float("inf"), {}) == []
+
+
+def test_error_cap_holds_for_objects_too() -> None:
+    schema = {"type": "object", "additionalProperties": False}
+    errors = validate({str(i): i for i in range(1000)}, schema)
+    assert len(errors) == events_schema.MAX_ERRORS

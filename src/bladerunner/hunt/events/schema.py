@@ -1,0 +1,259 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""A minimal JSON Schema validator, and the loader of the event and window schemas.
+
+It understands a fixed set of keywords (``SUPPORTED_KEYWORDS``) and refuses any other one, so a
+schema cannot quietly mean more than this module checks. There is no ``pattern``, ``format`` or
+combinator: nothing here can run a regular expression over hostile text. The only reference is a
+local ``#/$defs/<name>``. Types are exact (``type(x) is dict``): a subclass, a tuple or a
+``bool`` where an integer is expected is not valid. The depth of a schema, references included, is
+bounded, so a cyclic ``$ref`` or a deep schema cannot recurse without end, and the instance can only
+be walked as deep as the schema is.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Mapping
+from importlib import resources
+from typing import Any
+
+SUPPORTED_KEYWORDS = frozenset(
+    {
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "items",
+        "maxLength",
+        "minLength",
+        "maxItems",
+        "minItems",
+        "enum",
+        "const",
+        "minimum",
+        "maximum",
+        "$schema",
+        "$id",
+        "title",
+        "description",
+        "$defs",
+        "$ref",
+    }
+)
+
+MAX_SCHEMA_DEPTH = 8  # nesting of subschemas, references included
+MAX_ERRORS = 100  # a hostile instance cannot make the list of errors grow without bound
+SCHEMA_NAMES = frozenset({"event.v1", "window.v1"})
+
+_TYPES = frozenset({"string", "integer", "number", "boolean", "null", "object", "array"})
+_REF_PREFIX = "#/$defs/"
+
+
+class SchemaError(ValueError):
+    """The schema itself is not one this validator accepts (not a problem of the instance)."""
+
+
+def _is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _is_number(value: object) -> bool:
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def _has_type(value: object, name: str) -> bool:
+    if name == "string":
+        return type(value) is str
+    if name == "integer":
+        return type(value) is int
+    if name == "number":
+        return _is_number(value)
+    if name == "boolean":
+        return type(value) is bool
+    if name == "null":
+        return value is None
+    if name == "object":
+        return type(value) is dict
+    return type(value) is list  # "array"
+
+
+def _same(left: object, right: object) -> bool:
+    return type(left) is type(right) and left == right
+
+
+def _shallow_check(schema: object) -> dict[str, Any]:
+    """Check one schema node without descending into its subschemas."""
+    if type(schema) is not dict:
+        raise SchemaError("a schema must be an object")
+    unknown = set(schema) - SUPPORTED_KEYWORDS
+    if unknown:
+        raise SchemaError(f"unsupported keyword: {min(map(str, unknown))}")
+    kind = schema.get("type")
+    if "type" in schema:
+        names = [kind] if type(kind) is str else kind
+        if type(names) is not list or not names or any(n not in _TYPES for n in names):
+            raise SchemaError("type must be a known type name or a list of them")
+    for key in ("maxLength", "minLength", "maxItems", "minItems"):
+        if key in schema and (not _is_int(schema[key]) or schema[key] < 0):
+            raise SchemaError(f"{key} must be a non-negative integer")
+    for key in ("minimum", "maximum"):
+        if key in schema and not _is_number(schema[key]):
+            raise SchemaError(f"{key} must be a number")
+    if "required" in schema:
+        required = schema["required"]
+        if type(required) is not list or any(type(n) is not str for n in required):
+            raise SchemaError("required must be a list of names")
+    if "enum" in schema and (type(schema["enum"]) is not list or not schema["enum"]):
+        raise SchemaError("enum must be a non-empty list")
+    for key in ("properties", "$defs"):
+        if key in schema:
+            table = schema[key]
+            if type(table) is not dict or any(type(k) is not str for k in table):
+                raise SchemaError(f"{key} must be an object of schemas")
+    if "additionalProperties" in schema and type(schema["additionalProperties"]) is not bool:
+        raise SchemaError("additionalProperties must be true or false")
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        if (
+            type(ref) is not str
+            or not ref.startswith(_REF_PREFIX)
+            or "/" in ref[len(_REF_PREFIX) :]
+        ):
+            raise SchemaError("$ref must be a local #/$defs/<name>")
+    for key in ("$schema", "$id", "title", "description"):
+        if key in schema and type(schema[key]) is not str:
+            raise SchemaError(f"{key} must be a string")
+    return schema
+
+
+def check_schema(schema: object, _depth: int = 1) -> None:
+    """Raise ``SchemaError`` unless every node uses only supported keywords, within the depth."""
+    if _depth > MAX_SCHEMA_DEPTH:
+        raise SchemaError("schema is nested too deep")
+    node = _shallow_check(schema)
+    for key in ("properties", "$defs"):
+        for sub in node.get(key, {}).values():
+            check_schema(sub, _depth + 1)
+    if "items" in node:
+        check_schema(node["items"], _depth + 1)
+
+
+def load_schema(name: str) -> dict[str, Any]:
+    """A fresh copy of the packaged schema ``name`` (``event.v1`` or ``window.v1``), checked."""
+    if type(name) is not str or name not in SCHEMA_NAMES:
+        raise SchemaError("unknown schema")
+    text = resources.files("bladerunner.hunt.events").joinpath(f"schemas/{name}.json")
+    schema = json.loads(text.read_text(encoding="utf-8"))
+    check_schema(schema)
+    return dict(schema)
+
+
+def validate(instance: object, schema: Mapping[str, object]) -> list[str]:
+    """The reasons ``instance`` does not match ``schema``; an empty list means it does.
+
+    At most ``MAX_ERRORS`` reasons are returned. A schema this module does not accept raises
+    ``SchemaError`` instead.
+    """
+    errors: list[str] = []
+    if type(schema) is not dict:
+        raise SchemaError("a schema must be an object")
+    _walk(instance, schema, schema, "$", 1, errors)
+    return errors[:MAX_ERRORS]
+
+
+def _add(errors: list[str], path: str, message: str) -> None:
+    if len(errors) < MAX_ERRORS:
+        errors.append(f"{path}: {message}")
+
+
+def _walk(
+    value: object,
+    schema: dict[str, Any],
+    root: dict[str, Any],
+    path: str,
+    depth: int,
+    errors: list[str],
+) -> None:
+    if depth > MAX_SCHEMA_DEPTH:
+        raise SchemaError("schema is nested too deep")
+    node = _shallow_check(schema)
+    if "$ref" in node:
+        target = root.get("$defs", {}).get(node["$ref"][len(_REF_PREFIX) :])
+        if target is None:
+            raise SchemaError("$ref points to nothing")
+        _walk(value, target, root, path, depth + 1, errors)
+    if "type" in node:
+        names = [node["type"]] if type(node["type"]) is str else node["type"]
+        if not any(_has_type(value, n) for n in names):
+            _add(errors, path, f"expected {' or '.join(names)}")
+            return
+    if "const" in node and not _same(value, node["const"]):
+        _add(errors, path, "does not equal the required constant")
+    if "enum" in node and not any(_same(value, option) for option in node["enum"]):
+        _add(errors, path, "not one of the allowed values")
+    if type(value) is str:
+        if "maxLength" in node and len(value) > node["maxLength"]:
+            _add(errors, path, f"longer than {node['maxLength']} characters")
+        if "minLength" in node and len(value) < node["minLength"]:
+            _add(errors, path, f"shorter than {node['minLength']} characters")
+    elif _is_number(value) or (type(value) is float):
+        _check_number(value, node, path, errors)
+    elif type(value) is list:
+        _check_array(value, node, root, path, depth, errors)
+    elif type(value) is dict:
+        _check_object(value, node, root, path, depth, errors)
+
+
+def _check_number(value: Any, node: dict[str, Any], path: str, errors: list[str]) -> None:
+    if not math.isfinite(value) and ("minimum" in node or "maximum" in node):
+        _add(errors, path, "not a finite number")
+        return
+    if "minimum" in node and value < node["minimum"]:
+        _add(errors, path, f"below the minimum {node['minimum']}")
+    if "maximum" in node and value > node["maximum"]:
+        _add(errors, path, f"above the maximum {node['maximum']}")
+
+
+def _check_array(
+    value: list[Any],
+    node: dict[str, Any],
+    root: dict[str, Any],
+    path: str,
+    depth: int,
+    errors: list[str],
+) -> None:
+    if "maxItems" in node and len(value) > node["maxItems"]:
+        _add(errors, path, f"more than {node['maxItems']} items")
+    if "minItems" in node and len(value) < node["minItems"]:
+        _add(errors, path, f"fewer than {node['minItems']} items")
+    if "items" in node:
+        for index, item in enumerate(value):
+            if len(errors) >= MAX_ERRORS:
+                return
+            _walk(item, node["items"], root, f"{path}[{index}]", depth + 1, errors)
+
+
+def _check_object(
+    value: dict[Any, Any],
+    node: dict[str, Any],
+    root: dict[str, Any],
+    path: str,
+    depth: int,
+    errors: list[str],
+) -> None:
+    if any(type(key) is not str for key in value):
+        _add(errors, path, "keys must be strings")
+        return
+    for name in node.get("required", ()):
+        if name not in value:
+            _add(errors, path, f"{name} is required")
+    properties = node.get("properties", {})
+    if node.get("additionalProperties") is False:
+        for key in value:
+            if key not in properties:
+                _add(errors, path, f"unexpected property {key[:64]!r}")
+    for key, sub in properties.items():
+        if key in value:
+            _walk(value[key], sub, root, f"{path}.{key}", depth + 1, errors)

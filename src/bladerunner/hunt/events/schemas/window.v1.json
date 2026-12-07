@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bladerunner.invalid/schemas/window.v1.json",
+  "title": "Evidence window, version 1",
+  "description": "A bounded slice of a session's evidence for the hunter: citations to events with their hashes, the sources they came from, and the head of the chain they were read from.",
+  "type": "object",
+  "required": [
+    "v",
+    "session_id",
+    "window_id",
+    "from_seq",
+    "to_seq",
+    "from_accepted",
+    "to_accepted",
+    "events",
+    "sources",
+    "signals",
+    "sensors_unavailable",
+    "limits_hit",
+    "head_seq",
+    "head_sha256"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": {"const": 1},
+    "session_id": {"type": "string", "minLength": 19, "maxLength": 19},
+    "window_id": {"type": "string", "minLength": 3, "maxLength": 24},
+    "from_seq": {"$ref": "#/$defs/counter"},
+    "to_seq": {"$ref": "#/$defs/counter"},
+    "from_accepted": {"$ref": "#/$defs/counter"},
+    "to_accepted": {"$ref": "#/$defs/counter"},
+    "events": {"type": "array", "maxItems": 1024, "items": {"$ref": "#/$defs/citation"}},
+    "sources": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/name"}},
+    "signals": {"type": "array", "maxItems": 1024, "items": {"$ref": "#/$defs/signal"}},
+    "sensors_unavailable": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/name"}},
+    "limits_hit": {"type": "array", "maxItems": 1024, "items": {"type": "string", "maxLength": 256}},
+    "head_seq": {"$ref": "#/$defs/counter"},
+    "head_sha256": {"$ref": "#/$defs/sha256"}
+  },
+  "$defs": {
+    "counter": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "name": {"type": "string", "minLength": 1, "maxLength": 64},
+    "sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+    "citation": {
+      "description": "A reference to a stored event, with the hash of its file.",
+      "type": "object",
+      "required": ["ref", "sha256", "source", "type"],
+      "additionalProperties": false,
+      "properties": {
+        "ref": {"type": "string", "minLength": 8, "maxLength": 32},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "source": {"$ref": "#/$defs/name"},
+        "type": {"$ref": "#/$defs/name"}
+      }
+    },
+    "signal": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/name"}
+      }
+    }
+  }
+}
