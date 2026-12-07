@@ -8,6 +8,7 @@ import hashlib
 import multiprocessing
 import os
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -26,7 +27,7 @@ NONCE_2 = "b" * 32
 
 def _consume_in_process(root: str, barrier: object, results: object) -> None:
     store = NonceStore(Path(root))
-    barrier.wait()  # type: ignore[attr-defined]
+    barrier.wait(timeout=10)  # type: ignore[attr-defined]
     results.put(store.consume(SESSION_A, NONCE_1))  # type: ignore[attr-defined]
 
 
@@ -107,7 +108,7 @@ def test_sixteen_threads_consume_exactly_once(tmp_path: Path) -> None:
     lock = threading.Lock()
 
     def work() -> None:
-        barrier.wait()
+        barrier.wait(timeout=10)
         got = store.consume(SESSION_A, NONCE_1)
         with lock:
             results.append(got)
@@ -144,19 +145,19 @@ def test_directory_fsync_is_skipped_without_o_directory(
     assert NonceStore(tmp_path).consume(SESSION_A, NONCE_1) is True
 
 
-def test_directory_is_fsynced_where_supported(
+def test_directories_are_fsynced_where_supported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     synced: list[int] = []
     real_fsync = os.fsync
     monkeypatch.setattr(nonces_module.os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd)))
     monkeypatch.setattr(nonces_module.os, "O_DIRECTORY", 0, raising=False)
-    opened: list[str] = []
+    opened_dirs: list[str] = []
     real_open = os.open
 
     def spy(path: object, flags: int, *args: int) -> int:
-        opened.append(str(path))
-        if str(path).endswith(".approval-nonces"):
+        if Path(str(path)).is_dir():  # a directory cannot be opened on Windows: use a file
+            opened_dirs.append(Path(str(path)).name)
             return real_open(
                 tmp_path / "dummy", os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
             )
@@ -164,9 +165,81 @@ def test_directory_is_fsynced_where_supported(
 
     monkeypatch.setattr(nonces_module.os, "open", spy)
     monkeypatch.setattr(nonces_module, "_FSYNC_DIR", True)
+    store = NonceStore(tmp_path)
+    assert store.consume(SESSION_A, NONCE_1) is True
+    # the file, the new directory's parent (it was just created) and the directory itself
+    assert len(synced) == 3
+    assert opened_dirs == [tmp_path.name, ".approval-nonces"]
+    assert store.consume(SESSION_A, NONCE_2) is True
+    assert len(synced) == 5  # the parent is not synced again: the directory already existed
+
+
+def test_concurrent_mkdir_permission_error_is_tolerated_if_the_directory_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_mkdir = Path.mkdir
+
+    def racing(self: Path, *args: object, **kwargs: object) -> None:
+        real_mkdir(self, *args, **kwargs)  # type: ignore[arg-type]
+        raise PermissionError("another thread is creating it")  # what Windows reports
+
+    monkeypatch.setattr(Path, "mkdir", racing)
     assert NonceStore(tmp_path).consume(SESSION_A, NONCE_1) is True
-    assert len(synced) == 2
-    assert any(p.endswith(".approval-nonces") for p in opened)
+
+
+def test_mkdir_permission_error_propagates_if_the_directory_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def denied(self: Path, *args: object, **kwargs: object) -> None:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "mkdir", denied)
+    with pytest.raises(PermissionError):
+        NonceStore(tmp_path).consume(SESSION_A, NONCE_1)
+
+
+def test_nonce_directory_that_is_a_symlink_is_refused(tmp_path: Path) -> None:
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    try:
+        os.symlink(elsewhere, root / ".approval-nonces", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this account cannot create symlinks")
+    with pytest.raises(OSError):
+        NonceStore(root).consume(SESSION_A, NONCE_1)
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_nonce_directory_that_is_a_dangling_symlink_is_refused(tmp_path: Path) -> None:
+    try:
+        os.symlink(tmp_path / "nowhere", tmp_path / ".approval-nonces", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this account cannot create symlinks")
+    with pytest.raises(OSError):
+        NonceStore(tmp_path).consume(SESSION_A, NONCE_1)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions exist only on Windows")
+def test_nonce_directory_that_is_a_junction_is_refused(tmp_path: Path) -> None:
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    made = subprocess.run(  # noqa: S603  # nosec B603 B607 - fixed argv, test only
+        ["cmd", "/c", "mklink", "/J", str(root / ".approval-nonces"), str(elsewhere)],
+        capture_output=True,
+        check=False,
+    )
+    assert made.returncode == 0, made.stderr
+    with pytest.raises(OSError):
+        NonceStore(root).consume(SESSION_A, NONCE_1)
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_nonce_path_that_is_a_file_is_refused(tmp_path: Path) -> None:
+    (tmp_path / ".approval-nonces").write_bytes(b"x")
+    with pytest.raises(OSError):
+        NonceStore(tmp_path).consume(SESSION_A, NONCE_1)
 
 
 HOSTILE = ["a", "0", "-", "hs-", "hs-0", "a" * 31]
