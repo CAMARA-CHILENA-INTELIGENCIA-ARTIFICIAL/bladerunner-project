@@ -936,14 +936,14 @@ def test_a_signers_copy_that_cannot_be_opened_is_cleaned_up(
     tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bench = Bench(tmp_path, approval_keys)
-    opened: list[tuple[int, str]] = []
+    opened: list[tuple[int, str, int]] = []
     closed: list[int] = []
     real_mkstemp = verifier_module.tempfile.mkstemp
     real_close = verifier_module.os.close
 
     def mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
         fd, name = real_mkstemp(*args, **kwargs)
-        opened.append((fd, name))
+        opened.append((fd, name, len(closed)))
         return fd, name
 
     def no_fdopen(fd: int, mode: str) -> Any:
@@ -958,8 +958,9 @@ def test_a_signers_copy_that_cannot_be_opened_is_cleaned_up(
     monkeypatch.setattr(verifier_module.os, "close", close)
     reject(bench, signed(bench), ReasonCode.BAD_SIGNATURE)
     # Other code closes descriptors too (directory syncs on POSIX): count only ours.
-    [(fd, name)] = opened
-    assert closed.count(fd) == 1
+    # The descriptor number may have been closed earlier (a subprocess pipe): count from the mark.
+    [(fd, name, mark)] = opened
+    assert closed[mark:].count(fd) == 1
     assert not Path(name).exists()
 
 
