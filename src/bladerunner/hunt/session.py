@@ -19,8 +19,9 @@ where it was accepted (``accepted_seq``, the number that the next event had then
 A checkpoint records the evidence shown so far: the number and hash of the last event before it, a
 nonce and both clocks. What a human signs names a checkpoint, and is later checked against it. A
 proposal is opened with ``open_proposal``: it writes ``proposal_opened`` and then the ``propose``
-transition, both before the state changes, so the evidence never shows a proposal state without
-the proposal that led to it.
+transition, both before the state changes. Only ``open_proposal`` guarantees a ``proposal_opened``
+event: ``apply(Event.PROPOSE)`` reaches the same state without one, and a session reached that
+way has no ``current_proposal``.
 
 An approval is settled with ``settle_approval``: under the lock it runs a check that it receives
 (this module knows nothing of signatures), spends the nonce and writes ``approval_accepted``, or
@@ -409,9 +410,10 @@ class HuntSession:
     def current_proposal(self) -> ProposalRecord | None:
         """The proposal opened with ``open_proposal`` that has not been rejected, if any.
 
-        A failed containment keeps it. A proposal state reached with ``apply`` has none.
+        A failed containment keeps it. A proposal state reached with ``apply`` has none, and a
+        closed session has none.
         """
-        return self._proposal
+        return None if self._position is State.CLOSED else self._proposal
 
     @property
     def manifest_sha256(self) -> str | None:
