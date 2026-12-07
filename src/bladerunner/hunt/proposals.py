@@ -43,6 +43,6 @@ class ProposalRecord(BaseModel, frozen=True, extra="forbid", strict=True):
 
 
 class NonceConsumer(Protocol):
-    """Spends a one-time approval nonce. ``True`` only the first time for a (session, nonce)."""
+    """Spends a one-time nonce. ``True`` only the first time for a (session, nonce)."""
 
     def consume(self, session_id: str, nonce: str) -> bool: ...

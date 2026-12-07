@@ -140,7 +140,7 @@ def test_four_processes_consume_exactly_once(tmp_path: Path) -> None:
 def test_directory_fsync_is_skipped_without_o_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delattr(nonces_module.os, "O_DIRECTORY", raising=False)
+    monkeypatch.setattr(nonces_module, "_FSYNC_DIR", False)
     assert NonceStore(tmp_path).consume(SESSION_A, NONCE_1) is True
 
 
@@ -157,7 +157,9 @@ def test_directory_is_fsynced_where_supported(
     def spy(path: object, flags: int, *args: int) -> int:
         opened.append(str(path))
         if str(path).endswith(".approval-nonces"):
-            return real_open(os.devnull, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            return real_open(
+                tmp_path / "dummy", os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
+            )
         return real_open(path, flags, *args)  # type: ignore[arg-type]
 
     monkeypatch.setattr(nonces_module.os, "open", spy)
