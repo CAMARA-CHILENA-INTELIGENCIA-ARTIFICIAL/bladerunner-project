@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Annotated, Protocol
 
 from pydantic import BaseModel, Field, StringConstraints
@@ -47,6 +48,14 @@ class ProposalRecord(_Proposal, frozen=True, extra="forbid", strict=True):
     """A proposal as it was recorded: the policy engine decides, a human signs what is irreversible."""
 
     proposal_id: Annotated[str, StringConstraints(pattern=_PROPOSAL_ID.pattern)]
+
+
+@dataclass(frozen=True)
+class ApprovalRequest:
+    """The exact bytes that were signed, and one signature per signer."""
+
+    payload: bytes
+    signatures: tuple[bytes, ...]
 
 
 class NonceConsumer(Protocol):

@@ -49,7 +49,12 @@ from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.redaction import Redactor
 
 if TYPE_CHECKING:  # proposals imports this module
-    from bladerunner.hunt.proposals import NonceConsumer, ProposalDraft, ProposalRecord
+    from bladerunner.hunt.proposals import (
+        ApprovalRequest,
+        NonceConsumer,
+        ProposalDraft,
+        ProposalRecord,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +105,10 @@ _MAX_COPIED = 200_000
 # Provisional: TASK-027 will measure what a hunt needs.
 MAX_TTL = timedelta(hours=4)
 MAX_EXTENSION = timedelta(hours=1)
+# Extensions that a session takes, and how long it can live from created_at, on either clock.
+# Past that, a new session with a revised scope.
+MAX_EXTENSIONS = 4
+MAX_LIFETIME = timedelta(hours=8)
 
 _LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
 
@@ -235,12 +244,14 @@ class EvidenceError(Exception):
     """Evidence could not be written. The session, if there is one, is closed."""
 
 
-# Receives the session, the resulting expiry, the actor and the signature. Signing the
+# Receives the session, the resulting expiry, the actor and the signed request. Signing the
 # resulting expiry, not the added time, means a signature cannot extend a session twice.
-ExtensionVerifier = Callable[[SessionInfo, datetime, str, bytes], bool]
+ExtensionVerifier = Callable[[SessionInfo, datetime, str, "ApprovalRequest"], bool]
 
 
-def deny_extension(info: SessionInfo, expires_at: datetime, actor: str, signature: bytes) -> bool:
+def deny_extension(
+    info: SessionInfo, expires_at: datetime, actor: str, approval: ApprovalRequest
+) -> bool:
     return False
 
 
@@ -348,7 +359,9 @@ class HuntSession:
             self._expires_at = created_at + ttl
         except OverflowError as exc:
             raise ValueError("ttl ends after the last possible date") from exc
-        self._deadline = self._clock.monotonic() + ttl.total_seconds()
+        self._created_mono = self._clock.monotonic()
+        self._deadline = self._created_mono + ttl.total_seconds()
+        self._extensions = 0
         self._overdue = False
 
         self._info = SessionInfo(
@@ -485,7 +498,13 @@ class HuntSession:
         }
         return self._observe(_SENSORS, _SENSOR_STATUS, payload)
 
-    def extend_ttl(self, extra: timedelta, *, actor: str, signature: bytes) -> None:
+    def extend_ttl(self, extra: timedelta, *, actor: str, approval: ApprovalRequest) -> None:
+        """Extend the TTL by ``extra`` if ``approval`` signs the resulting expiry.
+
+        The limits come first, under the lock: a fifth extension, or one that would make the
+        session live more than ``MAX_LIFETIME`` from ``created_at``, is rejected without asking
+        the verifier, so no signature is checked and no nonce is spent.
+        """
         _require_text("actor", actor)
         recorded = _recordable(actor)  # the verifier needs the real one
         current, proposed = self._run(
@@ -493,7 +512,7 @@ class HuntSession:
         )
         # Outside the lock: a slow or hung verifier must never block an abort.
         try:
-            accepted = self._verify_extension(self._info, proposed, actor, signature)
+            accepted = self._verify_extension(self._info, proposed, actor, approval)
         except Exception as exc:  # noqa: BLE001 - whatever it is, the extension is rejected
             # Only its type: the message or the traceback could hold the signature.
             name = type(exc).__name__
@@ -804,10 +823,20 @@ class HuntSession:
             self._reject_extension("the extension must be positive", actor)
         if extra > self._max_extension:
             self._reject_extension("the extension is too long", actor)
+        if self._extensions >= MAX_EXTENSIONS:
+            self._reject_extension(f"too many extensions: {MAX_EXTENSIONS} at most", actor)
         try:
-            return current, current + extra
+            proposed = current + extra
         except OverflowError:
             self._reject_extension("the extension ends after the last possible date", actor)
+        # Both clocks, each from its own start: the lifetime is measured, not the wall clock now.
+        mono_life = self._deadline + extra.total_seconds() - self._created_mono
+        if (
+            proposed - self._info.created_at > MAX_LIFETIME
+            or mono_life > MAX_LIFETIME.total_seconds()
+        ):
+            self._reject_extension(f"the session would live more than {MAX_LIFETIME}", actor)
+        return current, proposed
 
     def _extend(self, current: datetime, proposed: datetime, actor: str, accepted: bool) -> None:
         self._check_extendable(current, actor)
@@ -817,6 +846,7 @@ class HuntSession:
         self._write(_SESSION, "ttl_extended", payload)
         self._expires_at = proposed
         self._deadline += (proposed - current).total_seconds()
+        self._extensions += 1
 
     def _apply_ttl(self) -> None:
         """Close the session if it is overdue, unless an action is in progress."""

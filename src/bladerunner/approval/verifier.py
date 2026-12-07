@@ -32,11 +32,13 @@ from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_pa
 from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.signers import AllowedSigners
 from bladerunner.hunt.lifecycle import State
-from bladerunner.hunt.proposals import NonceConsumer, TargetResolver
+from bladerunner.hunt.proposals import ApprovalRequest, NonceConsumer, TargetResolver
 from bladerunner.hunt.session import (
     ApprovalContext,
     EvidenceError,
+    ExtensionVerifier,
     HuntSession,
+    SessionInfo,
     TransitionRejected,
 )
 
@@ -48,14 +50,6 @@ EXTEND_TTL = "extend_ttl"
 _ARMOR = b"-----BEGIN SSH SIGNATURE-----"
 _STAMP = "%Y-%m-%dT%H:%M:%SZ"
 _TOKEN = object()
-
-
-@dataclass(frozen=True)
-class ApprovalRequest:
-    """The exact bytes that were signed, and one signature per signer."""
-
-    payload: bytes
-    signatures: tuple[bytes, ...]
 
 
 @dataclass(frozen=True)
@@ -130,6 +124,29 @@ class ApprovalVerifier:
 
     def verify(self, request: ApprovalRequest, session: HuntSession) -> VerifiedApproval:
         """Accept the approval and record it, or raise ``ApprovalRejected`` once it is recorded."""
+        return self._verify(request, session, None)
+
+    def extension_verifier(self, session: HuntSession) -> ExtensionVerifier:
+        """What ``session`` calls to accept an extension: the checks of ``verify``, for a payload
+        ``extend_ttl`` on a checkpoint without proposal that signs the resulting expiry."""
+
+        def verify_extension(
+            info: SessionInfo, expires_at: datetime, actor: str, request: ApprovalRequest
+        ) -> bool:
+            if info.session_id != session.info.session_id:
+                return False  # another session's: nothing is checked or written
+            try:
+                self._verify(request, session, expires_at)
+            except ApprovalRejected:
+                return False
+            return True
+
+        return verify_extension
+
+    def _verify(
+        self, request: ApprovalRequest, session: HuntSession, extension: datetime | None
+    ) -> VerifiedApproval:
+        """``extension`` is the expiry an extension would give, or None for an action."""
         signed = self._signatures(request)  # ssh-keygen: outside the session's lock
         payload = signed.payload
         outcome: list[ReasonCode | None] = []
@@ -137,7 +154,7 @@ class ApprovalVerifier:
         def check(context: ApprovalContext) -> ReasonCode | None:
             reason = signed.reason
             if reason is None and payload is not None:
-                reason = self._session_checks(payload, context)
+                reason = self._session_checks(payload, context, extension)
             outcome.append(reason)
             return reason
 
@@ -161,7 +178,9 @@ class ApprovalVerifier:
         if signed.reason is not None or signed.payload is None:
             return signed.reason or ReasonCode.BAD_PAYLOAD
         payload = signed.payload
-        reason = session.inspect_approval(lambda context: self._session_checks(payload, context))
+        reason = session.inspect_approval(
+            lambda context: self._session_checks(payload, context, None)
+        )
         return None if reason is None else ReasonCode(reason)
 
     # --- Steps 1 and 2: the payload and the signatures, outside the lock ---
@@ -247,25 +266,20 @@ class ApprovalVerifier:
     # --- Steps 3 to 7: under the session's lock ---
 
     def _session_checks(
-        self, payload: ApprovalPayload, context: ApprovalContext
+        self, payload: ApprovalPayload, context: ApprovalContext, extension: datetime | None
     ) -> ReasonCode | None:
         if payload.session_id != context.info.session_id:
             return ReasonCode.WRONG_SESSION
-        if payload.action == EXTEND_TTL:
-            return ReasonCode.WRONG_ACTION  # an extension goes through ``extend_ttl``
-        proposal = context.proposal
-        if proposal is None or payload.proposal_id != proposal.proposal_id:
-            return ReasonCode.WRONG_PROPOSAL
-        if payload.action != proposal.action:
-            return ReasonCode.WRONG_ACTION
-        if (payload.rung, payload.skip_from_rung, payload.justification_sha256) != (
-            proposal.rung,
-            proposal.skip_from_rung,
-            proposal.justification_sha256,
-        ):
-            return ReasonCode.WRONG_RUNG
-        if payload.target != proposal.target:
-            return ReasonCode.WRONG_TARGET
+        if (payload.action == EXTEND_TTL) != (extension is not None):
+            return ReasonCode.WRONG_ACTION  # an extension goes only through ``extend_ttl``
+        if extension is not None:
+            reason = _extension(payload, context, extension)
+        else:
+            reason = _proposal(payload, context)
+        return reason or self._object(payload, context)
+
+    def _object(self, payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
+        """Steps 4 to 7."""
         try:
             uid = self._resolver.current_uid(payload.target)
         except Exception:  # noqa: BLE001 - an unknown uid is never the signed one
@@ -293,6 +307,35 @@ class ApprovalVerifier:
         ):
             return ReasonCode.VALIDITY_TOO_LONG
         return None
+
+
+def _proposal(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
+    """Step 3 for an action: the proposal in force."""
+    proposal = context.proposal
+    if proposal is None or payload.proposal_id != proposal.proposal_id:
+        return ReasonCode.WRONG_PROPOSAL
+    if payload.action != proposal.action:
+        return ReasonCode.WRONG_ACTION
+    if (payload.rung, payload.skip_from_rung, payload.justification_sha256) != (
+        proposal.rung,
+        proposal.skip_from_rung,
+        proposal.justification_sha256,
+    ):
+        return ReasonCode.WRONG_RUNG
+    if payload.target != proposal.target:
+        return ReasonCode.WRONG_TARGET
+    return None
+
+
+def _extension(
+    payload: ApprovalPayload, context: ApprovalContext, expires_at: datetime
+) -> ReasonCode | None:
+    """Step 3 for an extension: the session's scope, and the expiry that it would give."""
+    if payload.target.model_dump(exclude={"uid"}) != context.info.scope.model_dump():
+        return ReasonCode.WRONG_TARGET
+    if payload.session_expires_at != expires_at.astimezone(timezone.utc).strftime(_STAMP):
+        return ReasonCode.WRONG_SESSION_EXPIRY
+    return None
 
 
 def _checkpoint(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | _Issued:

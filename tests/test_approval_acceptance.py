@@ -332,3 +332,25 @@ def test_a_signed_extension_past_eight_hours_is_rejected(
     assert len(bench.events("approval_accepted")) == 1
     assert bench.rejections() == []
     assert len(bench.events("extension_rejected")) == 1
+
+
+def test_an_extension_verifier_ignores_another_session(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = extension_bench(tmp_path, approval_keys)
+    request = extension(bench)
+    verify = bench.verifier.extension_verifier(bench.session)
+    other = bench.session.info.model_copy(update={"session_id": "hs-0000000000000000"})
+    assert verify(other, bench.session.expires_at + EXTRA, "carol", request) is False
+    assert bench.rejections() == []
+    assert bench.events("approval_accepted") == []
+    # Nothing was spent: the request still extends its own session.
+    bench.session.extend_ttl(EXTRA, actor="carol", approval=request)
+    assert len(bench.events("ttl_extended")) == 1
+
+
+def test_an_extension_for_another_object_is_rejected(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = extension_bench(tmp_path, approval_keys)
+    other = bench.proposal.target.model_copy(update={"name": "other"}).model_dump()
+    with pytest.raises(ExtensionRejected):
+        bench.session.extend_ttl(EXTRA, actor="carol", approval=extension(bench, target=other))
+    assert bench.rejections() == ["wrong_target"]
+    assert bench.events("ttl_extended") == []

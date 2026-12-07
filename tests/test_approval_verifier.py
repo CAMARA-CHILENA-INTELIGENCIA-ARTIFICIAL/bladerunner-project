@@ -47,6 +47,7 @@ ORDER = [
     "wrong_action",
     "wrong_rung",
     "wrong_target",
+    "wrong_session_expiry",
     "target_recreated",
     "checkpoint_not_found",
     "checkpoint_superseded",

@@ -11,7 +11,8 @@ The first failure wins, so an approval that fails several checks reports the ear
    these bytes), ``unknown_signer``, ``role_not_allowed``, ``two_person_missing``.
 3. The proposal: ``wrong_session``, ``wrong_proposal``, ``wrong_action`` (also an ``extend_ttl``
    payload, which only ``extend_ttl`` takes), ``wrong_rung`` (also ``skip_from_rung`` and its
-   justification), ``wrong_target``.
+   justification), ``wrong_target``, ``wrong_session_expiry`` (an extension whose
+   ``session_expires_at`` is not the expiry that this extension would give).
 4. The object: ``target_recreated`` (another uid, no object, or a resolver that fails).
 5. The evidence: ``checkpoint_not_found``, ``checkpoint_superseded``, ``evidence_unreadable`` (an
    event that cannot be read, such as a deleted session folder), ``evidence_changed`` (the hash on
@@ -41,6 +42,7 @@ class ReasonCode(str, Enum):
     WRONG_ACTION = "wrong_action"
     WRONG_RUNG = "wrong_rung"
     WRONG_TARGET = "wrong_target"
+    WRONG_SESSION_EXPIRY = "wrong_session_expiry"
     TARGET_RECREATED = "target_recreated"
     CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
     CHECKPOINT_SUPERSEDED = "checkpoint_superseded"
