@@ -183,6 +183,10 @@ class EvidenceStore:
         """See the function of the same name. It reads the disk, never what is in memory."""
         return verify_prefix(self._path, upto)
 
+    def read_event(self, seq: int) -> tuple[str, dict[str, object]]:
+        """See the function of the same name. It reads the disk, never what is in memory."""
+        return read_event(self._path, seq)
+
     def _begin(self) -> None:
         """Accept nothing more until the operation ends, which it may never do.
 
@@ -364,6 +368,19 @@ def _verify_prefix(path: Path, upto: int) -> str | None:
         elif not _follows(event, seq, session_id, previous):
             return None
     return digest
+
+
+def read_event(path: Path, seq: int) -> tuple[str, dict[str, object]]:
+    """The SHA-256 of event ``seq`` and its content, read from the same bytes.
+
+    It checks nothing else: the content is empty if it is not a JSON object, and only a hash that
+    is compared with an expected one says that it was not altered. Raises ``OSError`` if the event
+    cannot be read, and ``ValueError`` if ``seq`` is not the number of an event.
+    """
+    if type(seq) is not int or seq < 0:
+        raise ValueError("seq must be the number of an event")
+    path = Path(os.path.abspath(path))
+    return _read(path / (_SESSION if seq == 0 else f"{_EVENTS}/{seq:06d}.json"))
 
 
 def _manifest(session_id: str, head: str, hashes: dict[str, str]) -> dict[str, object]:

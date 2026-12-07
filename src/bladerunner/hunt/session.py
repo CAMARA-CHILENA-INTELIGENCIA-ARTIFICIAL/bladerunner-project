@@ -21,6 +21,12 @@ nonce and both clocks. What a human signs names a checkpoint, and is later check
 proposal is opened with ``open_proposal``: it writes ``proposal_opened`` and then the ``propose``
 transition, both before the state changes, so the evidence never shows a proposal state without
 the proposal that led to it.
+
+An approval is settled with ``settle_approval``: under the lock it runs a check that it receives
+(this module knows nothing of signatures), spends the nonce and writes ``approval_accepted``, or
+writes ``approval_rejected`` with the reason. A closed session writes neither: the reason is only
+logged. The check sees the session as it is (``ApprovalContext``); settling does not apply the TTL,
+so a due session is reported by the check and closed by its next use.
 """
 
 from __future__ import annotations
@@ -34,7 +40,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Annotated, NoReturn, Protocol, TypeVar
+from typing import TYPE_CHECKING, Annotated, NoReturn, Protocol, TypeVar, cast
 
 from pydantic import BaseModel, StringConstraints
 
@@ -42,7 +48,7 @@ from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 
 if TYPE_CHECKING:  # proposals imports this module
-    from bladerunner.hunt.proposals import ProposalDraft, ProposalRecord
+    from bladerunner.hunt.proposals import NonceConsumer, ProposalDraft, ProposalRecord
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +101,10 @@ MAX_TTL = timedelta(hours=4)
 MAX_EXTENSION = timedelta(hours=1)
 
 _LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+
+# Reasons that the session itself gives when it settles an approval.
+NONCE_REUSED = "nonce_reused"
+SESSION_CLOSED = "session_closed"
 
 
 class Mode(str, Enum):
@@ -157,6 +167,11 @@ class Recorder(Protocol):
         altered event ``upto`` still gives a hash, a different one: callers MUST compare the
         result with the expected signed hash."""
 
+    def read_event(self, seq: int) -> tuple[str, Mapping[str, object]]:
+        """The SHA-256 of event ``seq`` and its content, read from the same bytes on disk.
+
+        It checks nothing else. It raises ``OSError`` if the event cannot be read."""
+
 
 @dataclasses.dataclass(frozen=True)
 class Checkpoint:
@@ -176,6 +191,35 @@ class Checkpoint:
     transitions: int
     proposal_id: str | None
     state: State
+
+
+@dataclasses.dataclass(frozen=True)
+class ApprovalContext:
+    """What an approval check sees, taken under the session's lock.
+
+    ``checkpoints`` lists every checkpoint written, as (seq, proposal_id), in order: it only says
+    where they are, and the check reads their content from the evidence. ``pending_accepted`` has
+    the ``accepted_seq`` of the observations that were accepted and are not stored yet. ``stored``
+    is the number of the last event written.
+    """
+
+    info: SessionInfo
+    state: State
+    transitions: int
+    proposal: ProposalRecord | None
+    checkpoints: tuple[tuple[int, str | None], ...]
+    pending_accepted: tuple[int, ...]
+    stored: int
+    expires_at: datetime
+    deadline: float
+    overdue: bool
+    now_wall: datetime
+    now_mono: float
+    recorder: Recorder
+
+
+# Returns why the approval is rejected, or None. It must not write anything.
+ApprovalCheck = Callable[[ApprovalContext], "str | None"]
 
 
 class TransitionRejected(Exception):
@@ -275,6 +319,7 @@ class HuntSession:
         self._accepted = 0
         self._proposals = 0  # ids given, so that none is used twice
         self._proposal: ProposalRecord | None = None
+        self._checkpoints: list[tuple[int, str | None]] = []  # where each one is, and its proposal
         self._writing = False  # still set after a write means that it was interrupted
         self._manifest_sha256: str | None = None
 
@@ -447,6 +492,52 @@ class HuntSession:
             if self._current() is State.CLOSED:
                 raise ExtensionRejected("the session was closed during the extension")
 
+    def inspect_approval(self, check: ApprovalCheck) -> str | None:
+        """Run ``check`` under the lock and return its reason. It writes and spends nothing."""
+        with self._lock:
+            return check(self._approval_context())
+
+    def settle_approval(
+        self,
+        check: ApprovalCheck,
+        *,
+        nonce: str,
+        nonces: NonceConsumer,
+        summary: Mapping[str, object],
+    ) -> bool:
+        """Accept an approval, or record why not. True only if it was accepted and written.
+
+        Under the lock: run ``check``; if it passes, spend the nonce and write ``approval_accepted``
+        with the current head; otherwise write ``approval_rejected`` with the reason. A nonce
+        that was spent already, or a nonce store that fails, is ``nonce_reused``. If the write fails
+        after the nonce was spent, the nonce stays spent and ``EvidenceError`` is raised. A closed
+        session writes nothing and returns False: the reason is only logged. Inside another
+        operation it raises ``TransitionRejected``. ``summary`` must hold no signature, only hashes.
+        """
+        with self._lock:
+            return self._run(
+                lambda: self._settle(check, nonce, nonces, dict(summary)), TransitionRejected
+            )
+
+    def _approval_context(self) -> ApprovalContext:
+        return ApprovalContext(
+            info=self._info,
+            state=self._current(),
+            transitions=self._transitions,
+            proposal=self._proposal,
+            checkpoints=tuple(self._checkpoints),
+            pending_accepted=tuple(
+                cast(int, accepted["accepted_seq"]) for accepted, _ in self._observing.values()
+            ),
+            stored=self._stored,
+            expires_at=self._expires_at,
+            deadline=self._deadline,
+            overdue=self._overdue,
+            now_wall=self._clock.now(),
+            now_mono=self._clock.monotonic(),
+            recorder=self._recorder,
+        )
+
     def _abort(self, actor: str, detail: str) -> State:
         request = (Event.ABORT, actor, detail)
         if self._position is not State.CLOSED:
@@ -601,8 +692,39 @@ class HuntSession:
             "state": state.value,
         }
         self._write(_SESSION, "checkpoint", payload)
+        self._checkpoints.append((checkpoint.seq, checkpoint.proposal_id))
         digest = self._head(checkpoint.seq)[1]
         return dataclasses.replace(checkpoint, sha256=digest)
+
+    def _settle(
+        self,
+        check: ApprovalCheck,
+        nonce: str,
+        nonces: NonceConsumer,
+        summary: dict[str, object],
+    ) -> bool:
+        context = self._approval_context()
+        reason = check(context)
+        if context.state is State.CLOSED:
+            # The evidence takes no more. Only the reason, which never holds a signature.
+            shown = _recordable(reason or SESSION_CLOSED)[:_MAX_LOGGED_ACTOR]
+            logger.warning("%s: approval rejected once closed: %s", self._info.session_id, shown)
+            return False
+        if reason is None:
+            try:
+                spent = nonces.consume(self._info.session_id, nonce) is True
+            except Exception as exc:  # noqa: BLE001 - a store that fails never accepts
+                name = type(exc).__name__
+                logger.error("%s: the nonce store failed: %s", self._info.session_id, name)
+                spent = False
+            if spent:
+                seq, digest = self._head(self._stored)
+                head = {"seq": seq, "sha256": digest}
+                self._write(_SESSION, "approval_accepted", {**summary, "current_head": head})
+                return True
+            reason = NONCE_REUSED
+        self._write(_SESSION, "approval_rejected", {**summary, "reason": _recordable(reason)})
+        return False
 
     def _head(self, expected: int) -> tuple[int, str]:
         """The head of the evidence, which must be event ``expected``. If not, close.

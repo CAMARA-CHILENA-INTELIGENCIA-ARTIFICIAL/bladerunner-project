@@ -1,0 +1,397 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Verify a signed approval just before acting.
+
+An irreversible action runs only with a fresh human signature over canonical bytes that name a
+checkpoint of this session's evidence. ``ApprovalVerifier.verify`` checks, in order, the payload,
+the signatures, the proposal, the object, the evidence, the time, the session and the nonce (see
+``reasons``); the first failure wins and the session records ``approval_rejected``. ``ssh-keygen``
+runs outside the session's lock; the rest runs under it, through ``HuntSession.settle_approval``,
+which spends the nonce and records ``approval_accepted``.
+
+Signatures are checked with a temporary copy of the allowed signers that were parsed, never with a
+file that ssh-keygen would read on its own, and only for principals taken from that parse.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import tempfile
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import NamedTuple
+
+from bladerunner.approval import sshsig
+from bladerunner.approval.canonical import CanonicalError, canonical
+from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
+from bladerunner.approval.reasons import ReasonCode
+from bladerunner.approval.signers import AllowedSigners
+from bladerunner.hunt.lifecycle import State
+from bladerunner.hunt.proposals import NonceConsumer, TargetResolver
+from bladerunner.hunt.session import (
+    ApprovalContext,
+    EvidenceError,
+    HuntSession,
+    TransitionRejected,
+)
+
+MAX_PAYLOAD_BYTES = 8 * 1024
+MAX_SIGNATURES = 4
+MAX_VALIDITY = timedelta(minutes=15)  # the module's cap; the policy sets a lower one
+MAX_SKEW = timedelta(minutes=5)
+EXTEND_TTL = "extend_ttl"
+_ARMOR = b"-----BEGIN SSH SIGNATURE-----"
+_STAMP = "%Y-%m-%dT%H:%M:%SZ"
+_TOKEN = object()
+
+
+@dataclass(frozen=True)
+class ApprovalRequest:
+    """The exact bytes that were signed, and one signature per signer."""
+
+    payload: bytes
+    signatures: tuple[bytes, ...]
+
+
+@dataclass(frozen=True)
+class VerifiedApproval:
+    """An approval that was verified and recorded. Only ``ApprovalVerifier`` makes one."""
+
+    _token: object = field(repr=False, compare=False)
+    payload: ApprovalPayload
+    principals: tuple[str, ...]
+    checkpoint_seq: int
+
+    def __post_init__(self) -> None:
+        if self._token is not _TOKEN:
+            raise TypeError("only ApprovalVerifier makes a VerifiedApproval")
+
+
+class ApprovalRejected(Exception):
+    """The approval was not accepted. ``reason`` says why."""
+
+    def __init__(self, reason: ReasonCode) -> None:
+        super().__init__(f"approval rejected: {reason.value}")
+        self.reason = reason
+
+
+class _Signed(NamedTuple):
+    """What steps 1 and 2 found, outside the lock."""
+
+    payload: ApprovalPayload | None
+    reason: ReasonCode | None
+    principals: tuple[str, ...] = ()
+    two_person: str | None = None
+
+
+class _Issued(NamedTuple):
+    wall: datetime
+    mono: float
+
+
+class ApprovalVerifier:
+    def __init__(
+        self,
+        signers_path: Path,
+        signers: AllowedSigners,
+        roles: Mapping[str, frozenset[int | str]],
+        nonces: NonceConsumer,
+        resolver: TargetResolver,
+        *,
+        max_validity: timedelta,
+        skew: timedelta = timedelta(seconds=60),
+        two_person_rungs: frozenset[int],
+    ) -> None:
+        """``signers_path`` is where ``signers`` was loaded from; ssh-keygen never reads it.
+
+        ``roles`` maps a role to the rungs it may sign, and ``"extend_ttl"`` if it may extend.
+        """
+        if type(max_validity) is not timedelta or not timedelta(0) < max_validity <= MAX_VALIDITY:
+            raise ValueError(f"max_validity must be a timedelta in (0, {MAX_VALIDITY}]")
+        if type(skew) is not timedelta or not timedelta(0) <= skew <= MAX_SKEW:
+            raise ValueError(f"skew must be a timedelta in [0, {MAX_SKEW}]")
+        if type(two_person_rungs) is not frozenset or any(
+            type(rung) is not int for rung in two_person_rungs
+        ):
+            raise ValueError("two_person_rungs must be a frozenset of rungs")
+        self.signers_path = signers_path
+        self._signers = signers
+        self._roles = {role: frozenset(allowed) for role, allowed in roles.items()}
+        self._nonces = nonces
+        self._resolver = resolver
+        self._max_validity = max_validity
+        self._skew = skew
+        self._two_person = two_person_rungs
+
+    def verify(self, request: ApprovalRequest, session: HuntSession) -> VerifiedApproval:
+        """Accept the approval and record it, or raise ``ApprovalRejected`` once it is recorded."""
+        signed = self._signatures(request)  # ssh-keygen: outside the session's lock
+        payload = signed.payload
+        outcome: list[ReasonCode | None] = []
+
+        def check(context: ApprovalContext) -> ReasonCode | None:
+            reason = signed.reason
+            if reason is None and payload is not None:
+                reason = self._session_checks(payload, context)
+            outcome.append(reason)
+            return reason
+
+        nonce = payload.nonce if payload is not None else ""
+        summary = _summary(request, signed)
+        try:
+            settled = session.settle_approval(
+                check, nonce=nonce, nonces=self._nonces, summary=summary
+            )
+        except (EvidenceError, TransitionRejected) as exc:
+            # The session is closed or busy: whatever the check said, nothing is approved.
+            raise ApprovalRejected((outcome or [None])[0] or ReasonCode.SESSION_CLOSED) from exc
+        if not settled or payload is None:
+            # The check passed and still nothing was settled: the nonce was spent.
+            raise ApprovalRejected(outcome[0] or ReasonCode.NONCE_REUSED)
+        return VerifiedApproval(_TOKEN, payload, signed.principals, payload.evidence.seq)
+
+    def precheck(self, request: ApprovalRequest, session: HuntSession) -> ReasonCode | None:
+        """Steps 1 to 7, without spending the nonce or writing evidence. None if they pass."""
+        signed = self._signatures(request)
+        if signed.reason is not None or signed.payload is None:
+            return signed.reason or ReasonCode.BAD_PAYLOAD
+        payload = signed.payload
+        reason = session.inspect_approval(lambda context: self._session_checks(payload, context))
+        return None if reason is None else ReasonCode(reason)
+
+    # --- Steps 1 and 2: the payload and the signatures, outside the lock ---
+
+    def _signatures(self, request: ApprovalRequest) -> _Signed:
+        data, signatures = request.payload, request.signatures
+        if type(data) is not bytes or len(data) > MAX_PAYLOAD_BYTES:
+            return _Signed(None, ReasonCode.BAD_PAYLOAD)
+        if (
+            type(signatures) is not tuple
+            or len(signatures) > MAX_SIGNATURES
+            or any(type(signature) is not bytes for signature in signatures)
+        ):
+            return _Signed(None, ReasonCode.BAD_PAYLOAD)
+        try:
+            same = canonical(json.loads(data.decode("utf-8"))) == data
+        except (ValueError, TypeError, RecursionError, CanonicalError):
+            return _Signed(None, ReasonCode.BAD_PAYLOAD)
+        if not same:
+            return _Signed(None, ReasonCode.NOT_CANONICAL)
+        try:
+            payload = parse_payload(data)
+        except PayloadError:
+            return _Signed(None, ReasonCode.BAD_PAYLOAD)
+        if not signatures or any(
+            not signature.startswith(_ARMOR) or len(signature) > sshsig.MAX_SIGNATURE_BYTES
+            for signature in signatures
+        ):
+            return _Signed(payload, ReasonCode.BAD_SIGNATURE)
+        right = EXTEND_TTL if payload.action == EXTEND_TTL else payload.rung
+        roles = frozenset(role for role, allowed in self._roles.items() if right in allowed)
+        covering = tuple(dict.fromkeys(self._signers.principals_for(roles)))
+        principals: list[str] = []
+        with self._signers_file() as path:
+            for signature in signatures:
+                principal, reason = self._signer_of(data, signature, path, covering)
+                if principal is None:
+                    found = tuple(sorted(set(principals)))
+                    return _Signed(payload, reason or ReasonCode.BAD_SIGNATURE, found)
+                principals.append(principal)
+        distinct = tuple(sorted(set(principals)))
+        two_person = "not_required"
+        if payload.rung in self._two_person:
+            two_person = "satisfied" if len(covering) >= 2 else "not_available"
+            if len(covering) >= 2 and len(distinct) < 2:
+                return _Signed(payload, ReasonCode.TWO_PERSON_MISSING, distinct, two_person)
+        return _Signed(payload, None, distinct, two_person)
+
+    def _signer_of(
+        self, data: bytes, signature: bytes, path: Path, covering: tuple[str, ...]
+    ) -> tuple[str | None, ReasonCode | None]:
+        """Who made ``signature`` over ``data``. Every decision is ``verify -I`` for a principal
+        of the parsed file; ``find_principals`` only puts the likely ones first."""
+        found = set(sshsig.find_principals(signature, path))
+        everyone = dict.fromkeys(signer.principal for signer in self._signers.signers)
+        known = [principal for principal in everyone if principal in found]
+        first = [principal for principal in known if principal in covering]
+        for principal in first if known else list(covering):
+            if sshsig.verify(data, signature, path, principal):
+                return principal, None
+        for principal in known:
+            if principal not in covering and sshsig.verify(data, signature, path, principal):
+                return None, ReasonCode.ROLE_NOT_ALLOWED
+        return None, ReasonCode.BAD_SIGNATURE if known else ReasonCode.UNKNOWN_SIGNER
+
+    @contextlib.contextmanager
+    def _signers_file(self) -> Iterator[Path]:
+        """A private copy of the parsed signers, with LF, deleted after use."""
+        fd, name = tempfile.mkstemp(prefix="br-signers-", suffix=".txt")
+        try:
+            try:
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                handle.write(self._signers.text.encode("utf-8"))
+            yield Path(name)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(name)
+
+    # --- Steps 3 to 7: under the session's lock ---
+
+    def _session_checks(
+        self, payload: ApprovalPayload, context: ApprovalContext
+    ) -> ReasonCode | None:
+        if payload.session_id != context.info.session_id:
+            return ReasonCode.WRONG_SESSION
+        if payload.action == EXTEND_TTL:
+            return ReasonCode.WRONG_ACTION  # an extension goes through ``extend_ttl``
+        proposal = context.proposal
+        if proposal is None or payload.proposal_id != proposal.proposal_id:
+            return ReasonCode.WRONG_PROPOSAL
+        if payload.action != proposal.action:
+            return ReasonCode.WRONG_ACTION
+        if (payload.rung, payload.skip_from_rung, payload.justification_sha256) != (
+            proposal.rung,
+            proposal.skip_from_rung,
+            proposal.justification_sha256,
+        ):
+            return ReasonCode.WRONG_RUNG
+        if payload.target != proposal.target:
+            return ReasonCode.WRONG_TARGET
+        try:
+            uid = self._resolver.current_uid(payload.target)
+        except Exception:  # noqa: BLE001 - an unknown uid is never the signed one
+            uid = None
+        if type(uid) is not str or uid != payload.target.uid:
+            return ReasonCode.TARGET_RECREATED
+        issued = _checkpoint(payload, context)
+        if not isinstance(issued, _Issued):
+            return issued
+        return self._time(payload, context, issued) or _session_state(payload, context)
+
+    def _time(
+        self, payload: ApprovalPayload, context: ApprovalContext, issued: _Issued
+    ) -> ReasonCode | None:
+        issued_at, expires_at = _parse(payload.issued_at), _parse(payload.expires_at)
+        if not context.now_wall < expires_at:
+            return ReasonCode.EXPIRED_WALL
+        if not context.now_mono < issued.mono + (expires_at - issued.wall).total_seconds():
+            return ReasonCode.EXPIRED_MONOTONIC
+        if issued_at < issued.wall - self._skew:
+            return ReasonCode.ISSUED_TOO_EARLY
+        if (
+            not timedelta(0) < expires_at - issued_at <= self._max_validity
+            or expires_at - issued.wall > self._max_validity + self._skew
+        ):
+            return ReasonCode.VALIDITY_TOO_LONG
+        return None
+
+
+def _checkpoint(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | _Issued:
+    """Step 5. The values come from the evidence on disk, once its hash is the signed one."""
+    seq, signed = payload.evidence.seq, payload.evidence.sha256
+    mine = [at for at, proposal_id in context.checkpoints if proposal_id == payload.proposal_id]
+    if seq not in mine:
+        return ReasonCode.CHECKPOINT_NOT_FOUND
+    if seq != mine[-1]:
+        return ReasonCode.CHECKPOINT_SUPERSEDED
+    recorder = context.recorder
+    try:
+        digest, event = recorder.read_event(seq)
+        later = [recorder.read_event(n)[1] for n in range(seq + 1, context.stored + 1)]
+        prefix = recorder.verify_prefix(seq)
+    except Exception:  # noqa: BLE001 - what cannot be read is not evidence
+        return ReasonCode.EVIDENCE_UNREADABLE
+    if digest != signed or prefix != signed:
+        return ReasonCode.EVIDENCE_CHANGED
+    accepted: list[int] = list(context.pending_accepted)
+    for number, entry in enumerate(later, start=seq + 1):
+        mark = entry.get("accepted_seq", number)
+        if entry.get("seq") != number or type(mark) is not int:
+            return ReasonCode.EVIDENCE_CHANGED
+        accepted.append(mark)
+    body = event.get("payload")
+    if (
+        event.get("source") != "session"
+        or event.get("type") != "checkpoint"
+        or event.get("seq") != seq
+        or not isinstance(body, dict)
+        or body.get("proposal_id") != payload.proposal_id
+    ):
+        return ReasonCode.CHECKPOINT_NOT_FOUND
+    issued = _issued(body)
+    if issued is None:
+        return ReasonCode.CHECKPOINT_NOT_FOUND
+    if body.get("nonce") != payload.nonce:
+        return ReasonCode.NONCE_MISMATCH
+    transitions = body.get("transitions")
+    if type(transitions) is not int or transitions != context.transitions:
+        return ReasonCode.TRANSITIONS_SINCE
+    if any(mark <= seq for mark in accepted):
+        return ReasonCode.LATE_OBSERVATION
+    return issued
+
+
+def _issued(body: Mapping[str, object]) -> _Issued | None:
+    wall, mono = body.get("issued_wall"), body.get("issued_mono")
+    if type(wall) is not str or isinstance(mono, bool) or not isinstance(mono, (int, float)):
+        return None
+    try:
+        return _Issued(_parse(wall), float(mono))
+    except ValueError:
+        return None
+
+
+def _session_state(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
+    """Step 7: open, not due, and the object inside the scope."""
+    if context.state is State.CLOSED:
+        return ReasonCode.SESSION_CLOSED
+    if (
+        context.overdue
+        or context.now_wall >= context.expires_at
+        or context.now_mono >= context.deadline
+    ):
+        return ReasonCode.SESSION_EXPIRED
+    if payload.target.model_dump(exclude={"uid"}) != context.info.scope.model_dump():
+        return ReasonCode.OUT_OF_SCOPE
+    return None
+
+
+def _parse(stamp: str) -> datetime:
+    return datetime.strptime(stamp, _STAMP).replace(tzinfo=timezone.utc)
+
+
+def _summary(request: ApprovalRequest, signed: _Signed) -> dict[str, object]:
+    """What the evidence keeps of a request: hashes of the bytes, never a signature."""
+    data, signatures = request.payload, request.signatures
+    hashes = [
+        hashlib.sha256(signature).hexdigest()
+        for signature in (signatures if type(signatures) is tuple else ())[:MAX_SIGNATURES]
+        if type(signature) is bytes
+    ]
+    summary: dict[str, object] = {
+        "payload_sha256": hashlib.sha256(data).hexdigest() if type(data) is bytes else None,
+        "signatures_sha256": hashes,
+        "principals": list(signed.principals),
+        "two_person": signed.two_person,
+    }
+    payload = signed.payload
+    if payload is not None:
+        summary.update(
+            proposal_id=payload.proposal_id,
+            action=payload.action,
+            rung=payload.rung,
+            nonce=payload.nonce,
+            signed_head={"seq": payload.evidence.seq, "sha256": payload.evidence.sha256},
+            issued_at=payload.issued_at,
+            expires_at=payload.expires_at,
+        )
+    return summary

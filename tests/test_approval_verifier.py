@@ -13,6 +13,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from bladerunner.approval import sshsig
+from bladerunner.approval import verifier as verifier_module
+from bladerunner.approval.canonical import canonical
+from bladerunner.approval.nonces import NonceStore
+from bladerunner.approval.payload import payload_bytes
 from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.verifier import (
     MAX_PAYLOAD_BYTES,
@@ -22,12 +28,6 @@ from bladerunner.approval.verifier import (
     ApprovalVerifier,
     VerifiedApproval,
 )
-
-from bladerunner.approval import sshsig
-from bladerunner.approval import verifier as verifier_module
-from bladerunner.approval.canonical import canonical
-from bladerunner.approval.nonces import NonceStore
-from bladerunner.approval.payload import payload_bytes
 from bladerunner.hunt import session as session_module
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
@@ -553,7 +553,11 @@ def test_nonce_reused(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
     request = signed(bench)
     bench.verifier.verify(request, bench.session)
-    reject(bench, request, ReasonCode.NONCE_REUSED)
+    with pytest.raises(ApprovalRejected) as caught:
+        bench.verifier.verify(request, bench.session)
+    assert caught.value.reason is ReasonCode.NONCE_REUSED
+    assert bench.rejections() == ["nonce_reused"]
+    assert len(bench.events("approval_accepted")) == 1
 
 
 def test_a_failing_nonce_store_rejects(tmp_path: Path, approval_keys: Keys) -> None:
@@ -819,3 +823,81 @@ def test_an_approval_rejected_carries_its_reason() -> None:
     error = ApprovalRejected(ReasonCode.WRONG_RUNG)
     assert error.reason is ReasonCode.WRONG_RUNG
     assert "wrong_rung" in str(error)
+
+
+# --- Defence in depth: a checkpoint read from the evidence is checked once more ----------
+
+
+class Lying:
+    """A recorder whose events have the signed hash but not the content of a checkpoint."""
+
+    def __init__(self, event: dict[str, Any]) -> None:
+        self.event = event
+
+    def read_event(self, seq: int) -> tuple[str, dict[str, Any]]:
+        return "a" * 64, {**self.event, "seq": seq} if seq == self.event["seq"] else {"seq": seq}
+
+    def verify_prefix(self, upto: int) -> str:
+        return "a" * 64
+
+
+def context_of(bench: Bench) -> Any:
+    seen: list[Any] = []
+    bench.session.inspect_approval(lambda context: seen.append(context))  # type: ignore[func-returns-value]
+    return seen[0]
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"type": "transition"}, ReasonCode.CHECKPOINT_NOT_FOUND),
+        ({"payload": "not a table"}, ReasonCode.CHECKPOINT_NOT_FOUND),
+        ({"payload": {"proposal_id": "pr-1", "issued_wall": 5}}, ReasonCode.CHECKPOINT_NOT_FOUND),
+        (
+            {"payload": {"proposal_id": "pr-1", "issued_wall": "x", "issued_mono": 1.0}},
+            ReasonCode.CHECKPOINT_NOT_FOUND,
+        ),
+        (
+            {
+                "payload": {
+                    "proposal_id": "pr-1",
+                    "issued_wall": "2026-01-01T12:30:45Z",
+                    "issued_mono": True,
+                }
+            },
+            ReasonCode.CHECKPOINT_NOT_FOUND,
+        ),
+    ],
+)
+def test_a_checkpoint_is_checked_again_from_the_evidence(
+    tmp_path: Path, approval_keys: Keys, changes: dict[str, Any], reason: ReasonCode
+) -> None:
+    import dataclasses
+
+    bench = Bench(tmp_path, approval_keys)
+    assert bench.cp is not None
+    event = {"seq": bench.cp.seq, "source": "session", "type": "checkpoint", **changes}
+    context = dataclasses.replace(context_of(bench), recorder=Lying(event))
+    payload = bench.payload(evidence={"seq": bench.cp.seq, "sha256": "a" * 64})
+    assert verifier_module._checkpoint(payload, context) is reason
+
+
+def test_a_signers_copy_that_cannot_be_opened_is_cleaned_up(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    closed: list[int] = []
+    real_close = verifier_module.os.close
+
+    def no_fdopen(fd: int, mode: str) -> Any:
+        raise OSError("no handle")
+
+    def close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(verifier_module.os, "fdopen", no_fdopen)
+    monkeypatch.setattr(verifier_module.os, "close", close)
+    with pytest.raises(OSError):
+        bench.verifier.precheck(signed(bench), bench.session)
+    assert len(closed) == 1
