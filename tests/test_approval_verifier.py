@@ -335,6 +335,25 @@ def test_checkpoint_superseded(tmp_path: Path, approval_keys: Keys) -> None:
     reject(bench, request, ReasonCode.CHECKPOINT_SUPERSEDED)
 
 
+def test_a_checkpoint_written_while_ssh_keygen_runs_supersedes_the_signed_one(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    request = signed(bench)
+    real = sshsig.verify
+    taken: list[object] = []
+
+    def spy(*args: Any, **kwargs: Any) -> bool:
+        good = real(*args, **kwargs)  # the signature checks out, outside the lock
+        if not taken:
+            taken.append(bench.take_checkpoint())  # and then a newer checkpoint is written
+        return good
+
+    monkeypatch.setattr(verifier_module.sshsig, "verify", spy)
+    reject(bench, request, ReasonCode.CHECKPOINT_SUPERSEDED)
+    assert len(taken) == 1
+
+
 def test_evidence_unreadable_when_the_session_folder_is_deleted(
     tmp_path: Path, approval_keys: Keys, caplog: pytest.LogCaptureFixture
 ) -> None:
