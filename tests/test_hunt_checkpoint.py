@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from bladerunner.hunt import session as session_module
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
@@ -103,7 +105,7 @@ def record_of(draft: ProposalDraft, proposal_id: str) -> ProposalRecord:
 def test_a_draft_is_a_proposal_without_its_id() -> None:
     assert set(ProposalDraft.model_fields) == set(ProposalRecord.model_fields) - {"proposal_id"}
     with pytest.raises(ValidationError):
-        ProposalDraft(proposal_id="pr-1", **dict(DRAFT))
+        ProposalDraft(proposal_id="pr-1", **dict(DRAFT))  # type: ignore[call-arg]
     assert not isinstance(record_of(DRAFT, "pr-1"), ProposalDraft)
 
 
@@ -477,3 +479,36 @@ def test_readers_require_session_source() -> None:
         if type in (*RESERVED, "sensor_status", "transition"):
             assert source == owners.get(type, "session")
     assert ("sensors", "checkpoint") not in [(s, t) for s, t, _ in hunt.recorder.events]
+
+
+# --- Regular expressions -----------------------------------------------------------------
+
+HOSTILE = ["0", "a", "-", "f" * 63 + "g", "\n", "a" * 70]
+
+
+def session_patterns() -> list[Any]:
+    return [
+        pytest.param(value, id=f"session.{name}")
+        for name, value in vars(session_module).items()
+        if isinstance(value, re.Pattern)
+    ]
+
+
+def test_the_head_hash_pattern_is_checked() -> None:
+    assert session_module._SHA256 in [param.values[0] for param in session_patterns()]
+
+
+@pytest.mark.parametrize("pattern", session_patterns())
+def test_every_session_pattern_takes_linear_time(pattern: re.Pattern[str]) -> None:
+    for unit in HOSTILE:
+        for _ in range(3):
+            times = []
+            for size in (10_000, 40_000):
+                text = unit * (size // len(unit))
+                began = time.perf_counter()
+                pattern.fullmatch(text)
+                times.append(time.perf_counter() - began)
+            if times[1] < 0.05 or times[1] < 8 * times[0]:
+                break
+        else:
+            pytest.fail(f"{pattern.pattern!r} took {times} seconds on {unit!r}")
