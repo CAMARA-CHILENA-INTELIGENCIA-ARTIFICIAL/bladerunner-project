@@ -126,7 +126,7 @@ def test_rejected_values(value: object) -> None:
 
 def test_error_message_does_not_echo_large_values() -> None:
     with pytest.raises(CanonicalError) as info:
-        canonical({"k" * 5000: 1})
+        canonical({"é" * 5000: 1})
     assert len(str(info.value)) < 200
 
 

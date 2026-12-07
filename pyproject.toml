@@ -68,7 +68,12 @@ markers = [
 ]
 
 [[tool.mypy.overrides]]
-module = ["bladerunner.hunt", "bladerunner.hunt.*"]
+module = [
+    "bladerunner.hunt",
+    "bladerunner.hunt.*",
+    "bladerunner.approval",
+    "bladerunner.approval.*",
+]
 disallow_untyped_defs = true
 disallow_any_generics = true
 disallow_untyped_calls = true
