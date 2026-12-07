@@ -101,7 +101,7 @@ def test_temp_signature_file_removed(
 def _fake_sleeper(folder: Path) -> Path:
     if os.name == "nt":
         fake = folder / "ssh-keygen.cmd"
-        fake.write_text("@echo off\r\nping -n 4 127.0.0.1 >nul\r\n", encoding="ascii")
+        fake.write_text("@echo off\r\nping -n 3 127.0.0.1 >nul\r\n", encoding="ascii")
     else:
         fake = folder / "ssh-keygen"
         fake.write_text("#!/bin/sh\nexec sleep 30\n", encoding="ascii")
@@ -185,5 +185,3 @@ def test_fixture_fails_without_binary(
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     with pytest.raises(pytest.fail.Exception):
         request.getfixturevalue("ssh_keygen")
-
-

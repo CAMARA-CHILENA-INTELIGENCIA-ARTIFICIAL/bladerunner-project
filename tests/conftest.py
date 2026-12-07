@@ -54,4 +54,3 @@ def ed25519_key(ssh_keygen: str):  # type: ignore[no-untyped-def]
         return path
 
     return make
-
