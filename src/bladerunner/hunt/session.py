@@ -803,9 +803,8 @@ class HuntSession:
         context = self._approval_context()
         reason = check(context)
         if context.state is State.CLOSED:
-            # The evidence takes no more. Only the reason, which never holds a signature.
-            shown = _loggable(reason or SESSION_CLOSED)
-            logger.warning("%s: approval rejected once closed: %s", self._info.session_id, shown)
+            # The evidence takes no more. The line is fixed: nothing the check returned is logged.
+            logger.warning("%s: approval rejected once closed", self._info.session_id)
             return False
         if reason is None:
             try:
