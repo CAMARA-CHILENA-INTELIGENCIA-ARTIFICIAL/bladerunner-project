@@ -54,3 +54,25 @@ def ed25519_key(ssh_keygen: str):  # type: ignore[no-untyped-def]
         return path
 
     return make
+
+
+APPROVAL_PRINCIPALS = ("alice@operator", "carol@security", "dave@security", "mallory@operator")
+
+
+@pytest.fixture(scope="session")
+def approval_keys(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """One real ed25519 key per test principal, made once. Fails (never skips) without ssh-keygen."""
+    found = shutil.which("ssh-keygen")
+    if found is None:
+        pytest.fail("ssh-keygen is required for these tests and was not found on PATH")
+    folder = tmp_path_factory.mktemp("approval-keys")
+    keys = {}
+    for principal in APPROVAL_PRINCIPALS:
+        path = folder / principal.split("@")[0]
+        subprocess.run(
+            [found, "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", str(path)],
+            check=True,
+            capture_output=True,
+        )
+        keys[principal] = path
+    return keys

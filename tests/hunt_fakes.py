@@ -57,6 +57,15 @@ class FakeRecorder:
             return None
         return self._hash(upto)
 
+    def read_event(self, seq: int) -> tuple[str, dict[str, object]]:
+        if type(seq) is not int or not 1 <= seq <= len(self.events):
+            raise FileNotFoundError(f"event {seq}")
+        source, event_type, payload = self.events[seq - 1]
+        content: dict[str, object] = {"seq": seq, "source": source, "type": event_type}
+        content["payload"] = payload
+        content.update(self.observed[seq - 1] or {})
+        return self._hash(seq), content
+
     @contextmanager
     def _write(self, operation: str) -> Iterator[None]:
         self.reentered = self.reentered or self._writing
