@@ -16,6 +16,7 @@ from typing import cast
 
 MAX_SAFE_INT = 2**53 - 1
 _MAX_DEPTH = 32
+MAX_NODES = 100_000  # counted per visit, so a shared sub-list repeated many times still adds up
 
 
 class CanonicalError(ValueError):
@@ -29,9 +30,12 @@ def _check_str(text: str, what: str) -> None:
         raise CanonicalError(f"{what} holds a lone surrogate") from None
 
 
-def _check(value: object, depth: int) -> None:
+def _check(value: object, depth: int, seen: list[int]) -> None:
     if depth > _MAX_DEPTH:
         raise CanonicalError("value is nested too deeply")
+    seen[0] += 1
+    if seen[0] > MAX_NODES:
+        raise CanonicalError("value has too many nodes")
     kind = type(value)
     if value is None or kind is bool:
         return
@@ -42,21 +46,21 @@ def _check(value: object, depth: int) -> None:
         _check_str(cast(str, value), "string")
     elif kind is list:
         for item in cast(list[object], value):
-            _check(item, depth + 1)
+            _check(item, depth + 1, seen)
     elif kind is dict:
         for key, item in cast(dict[object, object], value).items():
             if type(key) is not str:
                 raise CanonicalError("object key is not an exact str")
             if not cast(str, key).isascii():
                 raise CanonicalError("object key is not ASCII")
-            _check(item, depth + 1)
+            _check(item, depth + 1, seen)
     else:
         raise CanonicalError(f"type {kind.__name__[:40]} is not allowed")
 
 
 def canonical(value: object) -> bytes:
     """Return the canonical UTF-8 encoding of ``value``, or raise ``CanonicalError``."""
-    _check(value, 0)
+    _check(value, 0, [0])
     text = json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
