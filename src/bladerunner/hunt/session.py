@@ -416,7 +416,7 @@ class HuntSession:
         A failed containment keeps it. A proposal state reached with ``apply`` has none, and a
         closed session has none.
         """
-        return None if self._position is State.CLOSED else self._proposal
+        return None if self.state is State.CLOSED else self._proposal
 
     @property
     def manifest_sha256(self) -> str | None:
@@ -955,8 +955,8 @@ class HuntSession:
             if len(others) > _MAX_ALSO_REQUESTED:
                 payload["also_requested_omitted"] = len(others) - _MAX_ALSO_REQUESTED
         self._write(_SESSION, "transition", payload, target)
-        if event is Event.REJECT:
-            self._proposal = None
+        if target in (State.OBSERVING, State.CLOSED):
+            self._proposal = None  # a proposal is over whichever way the session leaves it
 
     def _write(
         self,
