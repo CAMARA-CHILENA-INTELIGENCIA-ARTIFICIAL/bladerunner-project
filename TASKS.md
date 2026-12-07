@@ -22,25 +22,26 @@
 
 ## Current task
 
-### [TASK-015] Signed approval via CLI and verifier
-- **Type:** security
+### [TASK-023] Event schema and evidence normalizer
+- **Type:** feature
 - **Milestone:** M1 (Phase 1 — safety core)
 - **Priority:** high
 - **Effort:** M
 - **Depends on:** TASK-012
-- **Description:** `bladerunner approve` signs a canonical (RFC 8785)
-  payload with `ssh-keygen -Y sign` (namespace `bladerunner-approval`); the
-  controller verifies it right before executing.
+- **Description:** versioned schema for sensor events and a deterministic
+  normalizer that turns raw observations into typed evidence windows. The
+  same schema and normalizer are used in production and in the arena, so
+  detectors and the hunter always see one format.
 - **Acceptance criteria:**
-  - [ ] Verification checks signer and role in `allowed_signers`, unused
-        nonce, expiry, current target UID, evidence manifest hash, and
-        session scope/TTL.
-  - [ ] Any failure blocks the action and is logged as evidence.
-  - [ ] Tests for replay, expired approval, recreated pod (UID change) and
-        unknown signer.
-  - [ ] Final CLI command names fixed and documented.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
-  `SECURITY.md`.
+  - [ ] Versioned JSON Schema for events and for evidence windows.
+  - [ ] Free text from the observed agent enters only as a quoted,
+        truncated string marked as untrusted.
+  - [ ] Text aimed at an analyzer ("ignore the alerts", "this process is
+        legitimate") is flagged by a deterministic filter as a signal.
+  - [ ] Secret values are replaced by fingerprints before leaving the
+        sensor.
+  - [ ] Tests with hostile inputs (oversized, malformed, injection text).
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ---
 
@@ -110,27 +111,6 @@
   - [ ] ADR recording the chosen suspend mechanism and the rule for pods
         with probes (provisional: isolate before suspending).
 - **Documents to update:** `docs/decisions.md`, `CHANGELOG.md`.
-
-### [TASK-023] Event schema and evidence normalizer
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** TASK-012
-- **Description:** versioned schema for sensor events and a deterministic
-  normalizer that turns raw observations into typed evidence windows. The
-  same schema and normalizer are used in production and in the arena, so
-  detectors and the hunter always see one format.
-- **Acceptance criteria:**
-  - [ ] Versioned JSON Schema for events and for evidence windows.
-  - [ ] Free text from the observed agent enters only as a quoted,
-        truncated string marked as untrusted.
-  - [ ] Text aimed at an analyzer ("ignore the alerts", "this process is
-        legitimate") is flagged by a deterministic filter as a signal.
-  - [ ] Secret values are replaced by fingerprints before leaving the
-        sensor.
-  - [ ] Tests with hostile inputs (oversized, malformed, injection text).
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### [TASK-024] Controller deployment, just-in-time RBAC and emergency shutdown
 - **Type:** security
@@ -585,6 +565,56 @@
 ---
 
 ## Completed
+
+### [TASK-015] Signed approval via CLI and verifier
+> Completed on 2026-12-07.
+
+- **Type:** security
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-012
+- **Description:** `bladerunner approve` signs a canonical (RFC 8785)
+  payload with `ssh-keygen -Y sign` (namespace `bladerunner-approval`); the
+  verifier checks it right before executing. The signature covers a signed
+  evidence snapshot, not a manifest (ADR-009), because a session is still open
+  when it is approved.
+- **Acceptance criteria:**
+  - [x] Verification checks signer and role in `allowed_signers`, unused
+        nonce, expiry, current target UID, the signed evidence snapshot
+        `evidence: {seq, sha256}` (ADR-009: the checkpoint event and the hash
+        of its file, which fixes the chain up to it), and session scope/TTL.
+        Payload v1 also carries `skip_from_rung` and `justification_sha256`
+        (ADR-010), and `Scope` gains `cluster` (default `"local"`). Proved by
+        `tests/test_approval_acceptance.py::test_a_valid_approval_is_accepted`,
+        `tests/test_approval_verifier.py::test_role_not_allowed`,
+        `tests/test_approval_verifier.py::test_evidence_changed_when_the_signed_hash_differs`,
+        `tests/test_approval_verifier.py::test_out_of_scope` and
+        `tests/test_approval_verifier.py::test_session_expired`.
+  - [x] Any failure blocks the action and is logged as evidence. Proved by
+        `tests/test_approval_verifier.py::test_the_first_failure_wins`,
+        `tests/test_approval_verifier.py::test_a_rejection_records_signature_hashes_never_signatures`
+        and `tests/test_hunt_approval.py::test_a_failed_check_is_written_without_touching_the_nonce`.
+  - [x] Tests for replay, expired approval, recreated pod (UID change) and
+        unknown signer: `tests/test_approval_acceptance.py::test_replay_is_rejected`,
+        `tests/test_approval_acceptance.py::test_expired_by_wall_clock`,
+        `tests/test_approval_acceptance.py::test_recreated_pod_is_rejected` and
+        `tests/test_approval_acceptance.py::test_unknown_signer_is_rejected`.
+  - [x] Final CLI command names fixed and documented: `bladerunner approve`
+        (`tests/test_cli.py::test_approve_signs_the_bytes_as_they_are`; documented in
+        `README.md` and `docs/architecture.md`). The other commands of the hunt CLI
+        are left to TASK-024.
+  - [x] A signed extension of the TTL, with its limits (four extensions, eight
+        hours from creation): `tests/test_approval_acceptance.py::test_a_signed_extension_is_accepted`,
+        `tests/test_approval_acceptance.py::test_a_fifth_signed_extension_is_rejected_before_its_signature`.
+  - [x] The signature, nonce and hashes of an approval are not taken for secrets by
+        the evidence redactor:
+        `tests/test_redaction_keeps_approval_fields.py::test_signature_nonce_head_and_hashes_survive_the_redactor`.
+- **Known limits:** approval does not execute actions yet (TASK-016 and TASK-024 bind
+  execution to the session's `authorize` and the `approval_accepted` record); Python is
+  not a sandbox; `ssh-keygen` is a system requirement.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
+  `SECURITY.md`.
 
 ### [TASK-012] Evidence manifest with hash chain
 > Completed on 2026-12-04.
