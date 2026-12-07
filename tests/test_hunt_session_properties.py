@@ -12,6 +12,7 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, 
 
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
+from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.session import (
     EvidenceError,
     ExtensionRejected,
@@ -28,8 +29,10 @@ TTL = timedelta(hours=4)
 SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
 ACTION_STATES = (State.CONTAINING, State.VERIFYING)  # the clock waits for these to finish
 
+REQUEST = ApprovalRequest(b"payload", (b"signature",))
 
-def _accept(info: SessionInfo, expires_at: datetime, actor: str, signature: bytes) -> bool:
+
+def _accept(info: SessionInfo, expires_at: datetime, actor: str, approval: ApprovalRequest) -> bool:
     return True
 
 
@@ -121,7 +124,7 @@ class HuntMachine(RuleBasedStateMachine):
     @rule(seconds=st.sampled_from([-60, 0, 60, 3600]))
     def extend_ttl(self, seconds: int) -> None:
         try:
-            self.session.extend_ttl(timedelta(seconds=seconds), actor="tester", signature=b"sig")
+            self.session.extend_ttl(timedelta(seconds=seconds), actor="tester", approval=REQUEST)
         except ExtensionRejected:
             self.rejected += 1  # not positive, expired or closed; the invariants check the rest
 

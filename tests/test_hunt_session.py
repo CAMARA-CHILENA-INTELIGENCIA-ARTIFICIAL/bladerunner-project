@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import _thread
 import contextlib
+import inspect
 import itertools
 import logging
 import re
@@ -23,6 +24,7 @@ from pydantic import ValidationError
 from bladerunner.hunt import session as session_module
 from bladerunner.hunt.clock import ManualClock, SystemClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
+from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.session import (
     EvidenceError,
     ExtensionRejected,
@@ -32,6 +34,7 @@ from bladerunner.hunt.session import (
     SessionInfo,
     TransitionRejected,
     Trigger,
+    deny_extension,
 )
 from tests.hunt_fakes import FakeRecorder
 
@@ -58,6 +61,8 @@ PATHS: dict[State, list[Event]] = {
     State.CLOSED: [Event.ABORT],
 }
 
+REQUEST = ApprovalRequest(b"payload", (b"signature",))
+
 
 class Hunt:
     """A session in the requested state, with its clock and recorder at hand."""
@@ -82,7 +87,7 @@ class Hunt:
         return self.session.apply(event, actor="alice")
 
     def extend(self, extra: timedelta = TTL) -> None:
-        self.session.extend_ttl(extra, actor="alice", signature=b"sig")
+        self.session.extend_ttl(extra, actor="alice", approval=REQUEST)
 
     def transitions(self) -> list[tuple[object, object, object]]:
         return [(p["from"], p["event"], p["to"]) for p in self.recorder.of_type("transition")]
@@ -225,7 +230,7 @@ def test_blank_names_are_rejected(blank: str) -> None:
     with pytest.raises(ValueError, match="actor"):
         hunt.session.apply(Event.PREPARE, actor=blank)
     with pytest.raises(ValueError, match="actor"):
-        hunt.session.extend_ttl(TTL, actor=blank, signature=b"sig")
+        hunt.session.extend_ttl(TTL, actor=blank, approval=REQUEST)
     with pytest.raises(ValueError, match="source"):
         hunt.session.record(blank, "exec", {})
     assert hunt.session.apply(Event.ABORT, actor=blank) is State.CLOSED
@@ -438,8 +443,10 @@ def test_an_extension_has_a_maximum(options: dict[str, Any], longest: timedelta)
 
 
 def test_a_failed_verifier_is_logged_without_its_message(caplog: pytest.LogCaptureFixture) -> None:
-    def verify(info: SessionInfo, expires_at: datetime, actor: str, signature: bytes) -> bool:
-        raise RuntimeError(f"bad signature {signature!r}")
+    def verify(
+        info: SessionInfo, expires_at: datetime, actor: str, approval: ApprovalRequest
+    ) -> bool:
+        raise RuntimeError(f"bad signature {approval!r}")
 
     hunt = Hunt(verify_extension=verify)
     with pytest.raises(ExtensionRejected):
@@ -478,7 +485,7 @@ def test_an_extension_past_the_last_date_is_rejected_and_recorded() -> None:
         verify_extension=lambda *args: True,
     )
     with pytest.raises(ExtensionRejected):
-        session.extend_ttl(MICROSECOND, actor="alice", signature=b"sig")
+        session.extend_ttl(MICROSECOND, actor="alice", approval=REQUEST)
     assert session.expires_at == last
     assert len(hunt.recorder.of_type("extension_rejected")) == 1
 
@@ -512,7 +519,7 @@ def test_verified_extension_moves_both_clocks() -> None:
 
     hunt = Hunt(verify_extension=verify)
     hunt.extend()
-    assert calls == [(hunt.session.info, START + 2 * TTL, "alice", b"sig")]
+    assert calls == [(hunt.session.info, START + 2 * TTL, "alice", REQUEST)]
     assert hunt.session.expires_at == START + 2 * TTL
     assert hunt.session.info.expires_at == START + TTL
     assert hunt.recorder.of_type("ttl_extended") == [
@@ -548,9 +555,11 @@ def test_session_that_expires_while_verifying_is_not_extended(state: State) -> N
 
 
 def test_extension_granted_meanwhile_invalidates_the_pending_one() -> None:
-    def verify(info: SessionInfo, expires_at: datetime, actor: str, signature: bytes) -> bool:
+    def verify(
+        info: SessionInfo, expires_at: datetime, actor: str, approval: ApprovalRequest
+    ) -> bool:
         if actor == "alice":
-            hunt.session.extend_ttl(timedelta(minutes=1), actor="bob", signature=b"sig")
+            hunt.session.extend_ttl(timedelta(minutes=1), actor="bob", approval=REQUEST)
         return True
 
     hunt = Hunt(verify_extension=verify)
@@ -1277,7 +1286,9 @@ def _sealed() -> Hunt:
 
 def _extend_as(hunt: Hunt, actor: str) -> None:
     with pytest.raises(ExtensionRejected):
-        hunt.session.extend_ttl(TTL, actor=actor, signature=b"SIGBYTES")
+        hunt.session.extend_ttl(
+            TTL, actor=actor, approval=ApprovalRequest(b"PAYLOAD", (b"SIGBYTES",))
+        )
 
 
 def test_an_extension_after_the_seal_is_logged_with_its_reason_and_writes_nothing(
@@ -1349,3 +1360,62 @@ def test_an_approval_after_the_seal_writes_nothing_and_logs_the_reason(
     assert hunt.recorder.events == events
     assert hunt.session.info.session_id in caplog.text
     assert "hunter2zzz" not in caplog.text and "q" * 201 not in caplog.text
+
+
+# --- Limits of the extensions ----------------------------------------------------------
+def test_deny_extension_is_still_the_default() -> None:
+    default = inspect.signature(HuntSession).parameters["verify_extension"].default
+    assert default is deny_extension
+    hunt = Hunt()
+    with pytest.raises(ExtensionRejected):
+        hunt.extend()
+    assert hunt.session.expires_at == START + TTL
+
+
+def test_a_fifth_extension_is_rejected_without_asking_the_verifier() -> None:
+    calls: list[object] = []
+    hunt = Hunt(verify_extension=lambda *args: calls.append(args) is None)
+    for _ in range(session_module.MAX_EXTENSIONS):
+        hunt.extend(timedelta(minutes=1))
+    assert session_module.MAX_EXTENSIONS == 4
+    with pytest.raises(ExtensionRejected, match="too many extensions"):
+        hunt.extend(timedelta(minutes=1))
+    assert len(calls) == 4
+    assert len(hunt.recorder.of_type("ttl_extended")) == 4
+    [rejected] = hunt.recorder.of_type("extension_rejected")
+    assert "too many extensions" in str(rejected["reason"])
+    assert hunt.session.expires_at == START + TTL + timedelta(minutes=4)
+
+
+def test_the_lifetime_is_eight_hours_at_most() -> None:
+    assert timedelta(hours=8) == session_module.MAX_LIFETIME
+
+
+@pytest.mark.parametrize("jump", [timedelta(0), -timedelta(hours=3), timedelta(minutes=20)])
+def test_an_extension_past_the_lifetime_is_rejected_whatever_the_wall_clock_says(
+    monkeypatch: pytest.MonkeyPatch, jump: timedelta
+) -> None:
+    monkeypatch.setattr(session_module, "MAX_LIFETIME", TTL + timedelta(minutes=25))
+    calls: list[object] = []
+    hunt = Hunt(verify_extension=lambda *args: calls.append(args) is None)
+    hunt.clock.wall += jump  # the wall clock moves alone: the lifetime does not
+    hunt.extend(timedelta(minutes=25))
+    with pytest.raises(ExtensionRejected, match="more than"):
+        hunt.extend(MICROSECOND)
+    assert len(calls) == 1
+    [rejected] = hunt.recorder.of_type("extension_rejected")
+    assert "more than" in str(rejected["reason"])
+
+
+def test_an_extension_past_the_lifetime_by_the_monotonic_clock_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_module, "MAX_LIFETIME", TTL + timedelta(minutes=25))
+    calls: list[object] = []
+    hunt = Hunt(verify_extension=lambda *args: calls.append(args) is None)
+    hunt.clock.mono += 600.0  # 10 minutes pass on the monotonic clock only
+    hunt.clock.wall -= timedelta(hours=1)  # and the wall clock is set back
+    with pytest.raises(ExtensionRejected, match="more than"):
+        hunt.extend(timedelta(minutes=25) + MICROSECOND)
+    hunt.extend(timedelta(minutes=25))
+    assert len(calls) == 1

@@ -15,12 +15,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from bladerunner.approval import sshsig
+from bladerunner.approval.payload import ApprovalPayload, payload_bytes
 from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.verifier import ApprovalRejected, ApprovalRequest, VerifiedApproval
-
-from bladerunner.approval.payload import payload_bytes
+from bladerunner.hunt import session as session_module
 from bladerunner.hunt.evidence import EvidenceStore
-from tests.approval_bench import ROLES, Bench
+from bladerunner.hunt.session import ExtensionRejected
+from tests.approval_bench import ROLES, TTL, Bench, stamp
 
 Keys = dict[str, Path]
 
@@ -203,3 +206,129 @@ def test_older_checkpoint_of_same_proposal_is_rejected(tmp_path: Path, approval_
     request = bench.request()  # signs the first checkpoint
     bench.take_checkpoint()
     rejected(bench, request, ReasonCode.CHECKPOINT_SUPERSEDED)
+
+
+# --- Signed extension of the TTL --------------------------------------------------------
+EXTRA = timedelta(minutes=10)
+
+
+def extension_bench(tmp_path: Path, keys: Keys) -> Bench:
+    """A bench whose session checks extensions with its own approval verifier."""
+    holder: list[Any] = []
+    bench = Bench(tmp_path, keys, verify_extension=lambda *args: holder[0](*args))
+    holder.append(bench.verifier.extension_verifier(bench.session))
+    return bench
+
+
+def extension(bench: Bench, extra: timedelta = EXTRA, **changes: Any) -> ApprovalRequest:
+    """An extension signed by security, on a checkpoint without proposal."""
+    cp = bench.session.checkpoint(actor="alice")
+    assert cp.proposal_id is None
+    fields: dict[str, Any] = {
+        "v": 1,
+        "session_id": bench.session.info.session_id,
+        "proposal_id": None,
+        "action": "extend_ttl",
+        "rung": 0,
+        "target": bench.proposal.target.model_dump(),
+        "evidence": {"seq": cp.seq, "sha256": cp.sha256},
+        "skip_from_rung": None,
+        "justification_sha256": None,
+        "nonce": cp.nonce,
+        "issued_at": stamp(cp.issued_wall),
+        "expires_at": stamp(cp.issued_wall + timedelta(minutes=5)),
+        "session_expires_at": stamp(bench.session.expires_at + extra),
+    }
+    fields.update(changes)
+    data = payload_bytes(ApprovalPayload.model_validate(fields))
+    return ApprovalRequest(data, bench.sign(data, "carol@security"))
+
+
+def test_a_signed_extension_is_accepted(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = extension_bench(tmp_path, approval_keys)
+    before = bench.session.expires_at
+    bench.session.extend_ttl(EXTRA, actor="carol", approval=extension(bench))
+    assert bench.session.expires_at == before + EXTRA
+    [accepted] = bench.events("approval_accepted")
+    assert accepted["action"] == "extend_ttl" and accepted["proposal_id"] is None
+    assert accepted["principals"] == ["carol@security"]
+    [extended] = bench.events("ttl_extended")
+    assert extended["expires_at"] == (before + EXTRA).isoformat()
+    assert bench.rejections() == []
+
+
+def test_an_extension_to_another_expiry_is_rejected(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = extension_bench(tmp_path, approval_keys)
+    before = bench.session.expires_at
+    request = extension(bench, EXTRA + timedelta(minutes=1))
+    with pytest.raises(ExtensionRejected):
+        bench.session.extend_ttl(EXTRA, actor="carol", approval=request)
+    assert bench.rejections() == ["wrong_session_expiry"]
+    assert len(bench.events("extension_rejected")) == 1
+    assert bench.events("ttl_extended") == []
+    assert bench.session.expires_at == before
+
+
+def test_a_replayed_extension_is_rejected(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = extension_bench(tmp_path, approval_keys)
+    request = extension(bench)
+    bench.session.extend_ttl(EXTRA, actor="carol", approval=request)
+    extended = bench.session.expires_at
+    with pytest.raises(ExtensionRejected):
+        bench.session.extend_ttl(EXTRA, actor="carol", approval=request)
+    # The signed expiry was reached already: the replay names an expiry that is not the next one.
+    assert bench.rejections() == ["wrong_session_expiry"]
+    assert len(bench.events("ttl_extended")) == 1
+    assert bench.session.expires_at == extended
+
+
+def test_an_approval_of_an_action_does_not_extend(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = extension_bench(tmp_path, approval_keys)
+    action = bench.request()
+    with pytest.raises(ExtensionRejected):
+        bench.session.extend_ttl(EXTRA, actor="alice", approval=action)
+    assert bench.rejections() == ["wrong_action"]
+    # Its nonce was not spent: the action can still be approved.
+    assert isinstance(bench.verifier.verify(action, bench.session), VerifiedApproval)
+
+
+def test_an_operator_cannot_sign_an_extension(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = extension_bench(tmp_path, approval_keys)
+    request = extension(bench)
+    data = request.payload
+    request = ApprovalRequest(data, bench.sign(data, "alice@operator"))
+    with pytest.raises(ExtensionRejected):
+        bench.session.extend_ttl(EXTRA, actor="alice", approval=request)
+    assert bench.rejections() == ["role_not_allowed"]
+
+
+def test_a_fifth_signed_extension_is_rejected_before_its_signature(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = extension_bench(tmp_path, approval_keys)
+    for _ in range(4):
+        bench.session.extend_ttl(EXTRA, actor="carol", approval=extension(bench))
+    request = extension(bench)
+    checked: list[object] = []
+    monkeypatch.setattr(sshsig, "verify", lambda *args: checked.append(args) or True)
+    with pytest.raises(ExtensionRejected, match="too many extensions"):
+        bench.session.extend_ttl(EXTRA, actor="carol", approval=request)
+    assert checked == []
+    assert len(bench.events("approval_accepted")) == 4
+    assert bench.rejections() == []
+    [rejected] = bench.events("extension_rejected")
+    assert "too many extensions" in str(rejected["reason"])
+
+
+def test_a_signed_extension_past_eight_hours_is_rejected(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "MAX_LIFETIME", TTL + EXTRA)
+    bench = extension_bench(tmp_path, approval_keys)
+    bench.session.extend_ttl(EXTRA, actor="carol", approval=extension(bench))
+    request = extension(bench, timedelta(minutes=1))
+    with pytest.raises(ExtensionRejected, match="more than"):
+        bench.session.extend_ttl(timedelta(minutes=1), actor="carol", approval=request)
+    assert len(bench.events("approval_accepted")) == 1
+    assert bench.rejections() == []
+    assert len(bench.events("extension_rejected")) == 1

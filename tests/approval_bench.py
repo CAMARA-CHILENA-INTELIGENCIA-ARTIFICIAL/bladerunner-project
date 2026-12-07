@@ -13,17 +13,24 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from bladerunner.approval.verifier import ApprovalRequest, ApprovalVerifier
-
 from bladerunner.approval import sshsig
 from bladerunner.approval.nonces import NonceStore
 from bladerunner.approval.payload import ApprovalPayload, payload_bytes
 from bladerunner.approval.signers import load_allowed_signers
+from bladerunner.approval.verifier import ApprovalRequest, ApprovalVerifier
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, timeline
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.proposals import ProposalDraft, ProposalRecord, TargetRef
-from bladerunner.hunt.session import Checkpoint, HuntSession, Mode, Scope, SessionInfo
+from bladerunner.hunt.session import (
+    Checkpoint,
+    ExtensionVerifier,
+    HuntSession,
+    Mode,
+    Scope,
+    SessionInfo,
+    deny_extension,
+)
 from tests.hunt_fakes import FakeTargetResolver
 
 START = datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc)
@@ -74,6 +81,7 @@ class Bench:
         store: Callable[[Path, SessionInfo, ManualClock], EvidenceStore] | None = None,
         nonces: Any = None,
         checkpoint: bool = True,
+        verify_extension: ExtensionVerifier = deny_extension,
     ) -> None:
         self.keys = keys
         self.clock = ManualClock(START, 1000.25)
@@ -87,6 +95,7 @@ class Bench:
             open_recorder=lambda info: make(self.root, info, self.clock),
             clock=self.clock,
             mode=Mode.ENFORCE,
+            verify_extension=verify_extension,
         )
         self.folder = self.root / self.session.info.session_id
         self.session.apply(Event.PREPARE, actor="alice")

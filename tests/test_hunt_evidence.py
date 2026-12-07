@@ -28,6 +28,7 @@ from bladerunner.hunt import evidence
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
 from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.redaction import Redactor
 from bladerunner.hunt.session import (
     EvidenceError,
@@ -48,6 +49,8 @@ SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
 HALF = "hunt"
 SECRET = HALF + "er2"
 UNSEALED = ["manifest.json: missing, the session is not sealed"]
+
+REQUEST = ApprovalRequest(b"payload", (b"signature",))
 
 
 def make_info(session_id: str = ID, opened_by: str = "ana") -> SessionInfo:
@@ -1035,16 +1038,18 @@ def test_unavailable_is_recorded_whatever_the_sensor_is_called(tmp_path: Path, s
 def test_a_long_actor_does_not_erase_an_extension(tmp_path: Path, accepted: bool) -> None:
     signers = []
 
-    def verify_extension(info: SessionInfo, expiry: datetime, actor: str, signature: bytes) -> bool:
+    def verify_extension(
+        info: SessionInfo, expiry: datetime, actor: str, approval: ApprovalRequest
+    ) -> bool:
         signers.append(actor)
         return accepted
 
     session = open_hunt(tmp_path, verify_extension=verify_extension)
     if accepted:
-        session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, signature=b"")
+        session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, approval=REQUEST)
     else:
         with pytest.raises(ExtensionRejected):
-            session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, signature=b"")
+            session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, approval=REQUEST)
     event = last_event(tmp_path, session)
     assert event["type"] == ("ttl_extended" if accepted else "extension_rejected")
     assert event["payload"]["actor"] == "[too long]"
@@ -1057,7 +1062,7 @@ def test_only_an_abort_accepts_an_odd_actor(tmp_path: Path, actor: Any) -> None:
     with pytest.raises(ValueError, match="actor"):
         session.apply(Event.PREPARE, actor=actor)
     with pytest.raises(ValueError, match="actor"):
-        session.extend_ttl(timedelta(hours=1), actor=actor, signature=b"")
+        session.extend_ttl(timedelta(hours=1), actor=actor, approval=REQUEST)
     session.apply(Event.ABORT, actor=actor)
     assert last_event(tmp_path, session)["payload"]["actor"] == "unknown"
 
