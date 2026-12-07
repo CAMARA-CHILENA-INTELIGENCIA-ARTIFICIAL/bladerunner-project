@@ -958,9 +958,10 @@ def test_a_signers_copy_that_cannot_be_opened_is_cleaned_up(
     monkeypatch.setattr(verifier_module.os, "close", close)
     reject(bench, signed(bench), ReasonCode.BAD_SIGNATURE)
     # Other code closes descriptors too (directory syncs on POSIX): count only ours.
-    # The descriptor number may have been closed earlier (a subprocess pipe): count from the mark.
+    # Earlier closes (a subprocess pipe) and later ones (a directory sync that reuses the
+    # number) share the descriptor number: the first close after the copy is ours.
     [(fd, name, mark)] = opened
-    assert closed[mark:].count(fd) == 1
+    assert len(closed) > mark and closed[mark] == fd
     assert not Path(name).exists()
 
 
