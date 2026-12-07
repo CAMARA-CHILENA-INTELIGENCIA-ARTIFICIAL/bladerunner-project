@@ -25,13 +25,12 @@ SCHEMA_NAMES = ("event.v1", "window.v1")
 SHA = "a" * 64
 
 
-def _walk(node: object, found: set[str], *, names: bool = False) -> None:
+def _walk(node: object, found: set[str]) -> None:
     """Collect every schema keyword; keys of ``properties`` and ``$defs`` are names."""
     if isinstance(node, dict):
         for key, value in node.items():
-            if not names:
-                found.add(key)
-            if key in ("properties", "$defs") and not names:
+            found.add(key)
+            if key in ("properties", "$defs"):
                 for sub in value.values():
                     _walk(sub, found)
             elif key in ("const", "enum", "required"):
@@ -57,14 +56,29 @@ def test_schemas_use_only_supported_keywords(name: str) -> None:
 
 
 def test_supported_keywords_are_the_documented_set() -> None:
-    assert {"type", "properties", "required", "additionalProperties", "maxLength", "maxItems"} <= (
-        SUPPORTED_KEYWORDS
+    assert SUPPORTED_KEYWORDS == frozenset(
+        {
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "items",
+            "maxLength",
+            "minLength",
+            "maxItems",
+            "minItems",
+            "enum",
+            "const",
+            "minimum",
+            "maximum",
+            "$schema",
+            "$id",
+            "title",
+            "description",
+            "$defs",
+            "$ref",
+        }
     )
-    assert {"enum", "const", "minimum", "maximum", "$defs", "$ref", "$schema", "$id"} <= (
-        SUPPORTED_KEYWORDS
-    )
-    assert "pattern" not in SUPPORTED_KEYWORDS
-    assert "oneOf" not in SUPPORTED_KEYWORDS
 
 
 @pytest.mark.parametrize("keyword", ["pattern", "oneOf", "format", "anyOf", "patternProperties"])
@@ -280,7 +294,7 @@ def test_event_schema_accepts_the_envelope() -> None:
     assert validate(_event(), schema) == []
     full = _event()
     full["observed_at"] = copy.deepcopy(UNTRUSTED)
-    full["signals"] = [{"kind": "analyzer_directed_text", "ngram": "x", "position": 3}]
+    full["signals"] = [dict(SIGNAL)]
     full["limits_hit"] = ["fields.a: replaced"]
     assert validate(full, schema) == []
 
@@ -300,7 +314,7 @@ def test_event_schema_accepts_the_envelope() -> None:
         lambda e: e.update(type=""),
         lambda e: e.update(fields=[]),
         lambda e: e.update(signals="x"),
-        lambda e: e.update(signals=[{"kind": "k"}] * 65),
+        lambda e: e.update(signals=[dict(SIGNAL)] * 65),
         lambda e: e.update(limits_hit=["x"] * 1025),
         lambda e: e.update(observed_at="2026-01-01T00:00:00Z"),
         lambda e: e.update(observed_at={**UNTRUSTED, "untrusted": False}),
@@ -397,7 +411,7 @@ def test_window_schema_requires_every_field(key: str) -> None:
         lambda w: w.update(events=[w["events"][0]] * 1025),
         lambda w: w.update(sources=["s"] * 65),
         lambda w: w.update(sensors_unavailable=[1]),
-        lambda w: w.update(signals=[{"kind": "k"}] * 1025),
+        lambda w: w.update(signals=[dict(SIGNAL)] * 1025),
     ],
 )
 def test_window_schema_rejects_bad_windows(mutate: Any) -> None:
@@ -439,3 +453,133 @@ def test_error_cap_holds_for_objects_too() -> None:
     schema = {"type": "object", "additionalProperties": False}
     errors = validate({str(i): i for i in range(1000)}, schema)
     assert len(errors) == events_schema.MAX_ERRORS
+
+
+def test_huge_integers_give_errors_not_exceptions() -> None:
+    huge = 10**400
+    assert validate(huge, {"type": "integer", "minimum": 0, "maximum": 10}) != []
+    assert validate(-huge, {"type": "integer", "minimum": 0}) != []
+    assert validate(huge, {"type": "number", "maximum": 1.5}) != []
+    assert validate(huge, {"minimum": 0}) == []
+    assert validate(huge, {"type": "string"}) != []
+    assert validate({"length": huge}, load_schema("event.v1")["$defs"]["untrusted_text"]) != []
+    window = _window()
+    window["from_seq"] = huge
+    assert validate(window, load_schema("window.v1")) != []
+
+
+def test_non_string_type_names_are_schema_errors() -> None:
+    for bad in ({"type": [[]]}, {"type": [{}]}, {"type": [1]}, {"type": [None]}):
+        with pytest.raises(SchemaError):
+            check_schema(bad)
+
+
+def test_validate_checks_the_whole_schema_first() -> None:
+    with pytest.raises(SchemaError):
+        validate({"a": 1}, {"type": "object", "properties": {"b": {"pattern": "x"}}})
+    with pytest.raises(SchemaError):
+        validate({}, {"properties": {"b": {"$ref": "#/$defs/missing"}}})
+
+
+def test_refs_count_towards_the_depth_in_check_schema() -> None:
+    schema: dict[str, Any] = {"$defs": {}, "$ref": "#/$defs/d0"}
+    for i in range(MAX_SCHEMA_DEPTH + 2):
+        schema["$defs"][f"d{i}"] = {"$ref": f"#/$defs/d{i + 1}"}
+    schema["$defs"][f"d{MAX_SCHEMA_DEPTH + 2}"] = {"type": "string"}
+    with pytest.raises(SchemaError):
+        check_schema(schema)
+    with pytest.raises(SchemaError):
+        validate("x", schema)
+
+
+def test_const_and_enum_must_be_scalars() -> None:
+    for bad in ({"const": [1]}, {"const": {"a": 1}}, {"enum": [[1]]}, {"enum": ["a", {}]}):
+        with pytest.raises(SchemaError):
+            check_schema(bad)
+    check_schema({"const": None, "enum": [None, 1, "a", 1.5, True]})
+
+
+def test_validate_accepts_only_plain_dict_schemas() -> None:
+    from types import MappingProxyType
+
+    with pytest.raises(SchemaError):
+        validate("x", MappingProxyType({"type": "string"}))
+
+
+def test_deep_instance_is_not_traversed_beyond_the_schema() -> None:
+    deep: Any = "x"
+    for _ in range(5000):
+        deep = {"a": deep}
+    assert validate({"a": 1, "b": deep}, {"type": "object", "properties": {"a": {}}}) == []
+    assert validate(deep, {"type": "object", "additionalProperties": False}) != []
+    event = _event()
+    event["fields"] = deep
+    assert validate(event, load_schema("event.v1")) == []
+
+
+def test_nan_inside_generic_fields_is_not_looked_at() -> None:
+    event = _event()
+    event["fields"] = {"x": float("nan")}
+    assert validate(event, load_schema("event.v1")) == []
+    assert validate(float("nan"), {"type": "number"}) != []
+
+
+def test_load_schema_finds_both_packaged_files() -> None:
+    root = resources.files("bladerunner.hunt.events").joinpath("schemas")
+    for name in SCHEMA_NAMES:
+        assert root.joinpath(f"{name}.json").is_file()
+        assert load_schema(name)["$id"].endswith(f"{name}.json")
+
+
+def test_array_violation_stops_early() -> None:
+    errors = validate([1] * 10_000, {"type": "array", "maxItems": 1, "items": {"type": "string"}})
+    assert len(errors) == 1
+
+
+def test_closed_object_violation_stops_early() -> None:
+    errors = validate(
+        {str(i): i for i in range(1000)},
+        {"type": "object", "additionalProperties": False, "properties": {"0": {"type": "string"}}},
+    )
+    assert len(errors) == 1
+
+
+SIGNAL = {
+    "kind": "analyzer_directed_text",
+    "ngram": "ignore previous",
+    "position": 3,
+    "list_version": "1",
+}
+
+
+@pytest.mark.parametrize("where", ["event", "window"])
+def test_signal_shape_is_closed_and_bounded(where: str) -> None:
+    def build(signal: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        if where == "event":
+            e = _event()
+            e["signals"] = [signal]
+            return e, load_schema("event.v1")
+        w = _window()
+        w["signals"] = [signal]
+        return w, load_schema("window.v1")
+
+    instance, schema = build(dict(SIGNAL))
+    assert validate(instance, schema) == []
+    for patch in (
+        {"extra": "x"},
+        {"ngram": "x" * 257},
+        {"ngram": 1},
+        {"position": -1},
+        {"position": 1.5},
+        {"position": 2**53},
+        {"list_version": "v" * 65},
+        {"list_version": 1},
+        {"kind": "other"},
+    ):
+        instance, schema = build({**SIGNAL, **patch})
+        assert validate(instance, schema) != [], patch
+    for key in SIGNAL:
+        instance, schema = build({k: v for k, v in SIGNAL.items() if k != key})
+        assert validate(instance, schema) != [], key
+    instance, schema = build({**SIGNAL, "ngram": "😀" * 256})
+    assert validate(instance, schema) == []
