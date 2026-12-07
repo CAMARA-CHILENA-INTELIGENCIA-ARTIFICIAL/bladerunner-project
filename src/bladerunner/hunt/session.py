@@ -586,7 +586,11 @@ class HuntSession:
                 raise ExtensionRejected("the session was closed during the extension")
 
     def inspect_approval(self, check: ApprovalCheck) -> str | None:
-        """Run ``check`` under the lock and return its reason. It writes and spends nothing."""
+        """Run ``check`` under the lock and return its reason. It writes and spends nothing.
+
+        Advisory: it does not go through ``_run``, so it can see the state between two steps of an
+        operation that a signal handler interrupted. Only ``settle_approval`` decides.
+        """
         with self._lock:
             return check(self._approval_context())
 

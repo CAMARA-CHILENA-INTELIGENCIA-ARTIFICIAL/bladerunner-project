@@ -37,7 +37,8 @@ class NonceStore:
     """Records consumed nonces under ``<root>/.approval-nonces/``.
 
     ``root`` is the evidence root (the parent of the ``hs-*`` session folders) and must exist.
-    The nonce is not secret, so each file holds only the session id.
+    The nonce is not secret, so each file holds only the session id. A reparse point in the
+    nonce directory fails closed, including a cloud placeholder such as a OneDrive folder.
     """
 
     def __init__(self, root: Path) -> None:
