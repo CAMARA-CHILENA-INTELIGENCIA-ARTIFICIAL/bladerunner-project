@@ -972,6 +972,10 @@ def test_a_signature_that_is_not_bytes_keeps_its_position_in_the_summary(
     odd = ApprovalRequest(request.payload, (b"sig", "text", request.signatures[0]))  # type: ignore[arg-type]
     reject(bench, odd, ReasonCode.BAD_PAYLOAD)
     [record] = bench.events("approval_rejected")
-    assert record["signatures_sha256"] == [hashlib.sha256(b"sig").hexdigest(), None, None]
+    assert record["signatures_sha256"] == [
+        hashlib.sha256(b"sig").hexdigest(),
+        None,
+        hashlib.sha256(request.signatures[0]).hexdigest(),
+    ]
     assert record["signatures_len"] == [3, None, len(request.signatures[0])]
     assert record["payload_len"] == len(request.payload)

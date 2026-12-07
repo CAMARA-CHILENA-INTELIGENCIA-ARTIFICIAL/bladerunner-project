@@ -428,13 +428,14 @@ def _summary(request: ApprovalRequest, signed: _Signed) -> dict[str, object]:
     data, signatures = request.payload, request.signatures
     # Only what is within the size caps is hashed: a request that was refused for its size must
     # not cost a hash of its whole length. A skipped hash is recorded as None.
+    received = (signatures if type(signatures) is tuple else ())[:MAX_SIGNATURES]
     hashes = [
         hashlib.sha256(signature).hexdigest()
-        if len(signature) <= sshsig.MAX_SIGNATURE_BYTES
+        if type(signature) is bytes and len(signature) <= sshsig.MAX_SIGNATURE_BYTES
         else None
-        for signature in (signatures if type(signatures) is tuple else ())[:MAX_SIGNATURES]
-        if type(signature) is bytes
+        for signature in received
     ]
+    lengths = [len(signature) if type(signature) is bytes else None for signature in received]
     hashed_payload = (
         hashlib.sha256(data).hexdigest()
         if type(data) is bytes and len(data) <= MAX_PAYLOAD_BYTES
@@ -443,6 +444,8 @@ def _summary(request: ApprovalRequest, signed: _Signed) -> dict[str, object]:
     summary: dict[str, object] = {
         "payload_sha256": hashed_payload,
         "signatures_sha256": hashes,
+        "payload_len": len(data) if type(data) is bytes else None,
+        "signatures_len": lengths,
         "principals": list(signed.principals),
         "two_person": signed.two_person,
     }
