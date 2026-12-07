@@ -4,6 +4,7 @@
 import os
 import shutil
 import subprocess
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -101,10 +102,10 @@ def test_temp_signature_file_removed(
 def _fake_sleeper(folder: Path) -> Path:
     if os.name == "nt":
         fake = folder / "ssh-keygen.cmd"
-        fake.write_text("@echo off\r\nping -n 3 127.0.0.1 >nul\r\n", encoding="ascii")
+        fake.write_text("@echo off\r\nping -n 5 127.0.0.1 >nul\r\n", encoding="ascii")
     else:
         fake = folder / "ssh-keygen"
-        fake.write_text("#!/bin/sh\nexec sleep 30\n", encoding="ascii")
+        fake.write_text("#!/bin/sh\nsleep 4\n", encoding="ascii")
         fake.chmod(0o755)
     return fake
 
@@ -116,10 +117,17 @@ def test_timeout_rejects(
     fake = _fake_sleeper(tmp_path)
     monkeypatch.setattr(sshsig, "_binary", lambda: str(fake))
     monkeypatch.setattr(sshsig, "TIMEOUT_S", 0.5)
+    bound = sshsig.TIMEOUT_S + 1.5
+    started = time.monotonic()
     assert sshsig.verify(PAYLOAD, signature, signers, "alice@operator") is False
+    assert time.monotonic() - started < bound
+    started = time.monotonic()
     assert sshsig.find_principals(signature, signers) == ()
+    assert time.monotonic() - started < bound
+    started = time.monotonic()
     with pytest.raises(sshsig.SshKeygenFailed):
         sshsig.sign(PAYLOAD, tmp_path / "id")
+    assert time.monotonic() - started < bound
 
 
 def test_oserror_rejects(
@@ -150,21 +158,23 @@ def test_temp_file_failure_rejects(
 
 def test_argv_without_shell(signed: tuple[Path, bytes], monkeypatch: pytest.MonkeyPatch) -> None:
     signers, signature = signed
-    calls: list[tuple[Any, dict[str, Any]]] = []
-    real = subprocess.run
+    seen: list[dict[str, Any]] = []
 
-    def spy(*args: Any, **kwargs: Any) -> Any:
-        calls.append((args[0], kwargs))
-        return real(*args, **kwargs)
+    class Spy(subprocess.Popen):  # type: ignore[type-arg]
+        def __init__(self, argv: Any, **kwargs: Any) -> None:
+            seen.append({"argv": argv, "shell": kwargs.get("shell")})
+            super().__init__(argv, **kwargs)
 
-    monkeypatch.setattr(sshsig.subprocess, "run", spy)
+        def communicate(self, input: Any = None, timeout: Any = None) -> Any:  # noqa: A002
+            seen.append({"input": input, "timeout": timeout})
+            return super().communicate(input, timeout)
+
+    monkeypatch.setattr(sshsig.subprocess, "Popen", Spy)
     assert sshsig.verify(PAYLOAD, signature, signers, "alice@operator") is True
-    assert len(calls) == 1
-    argv, kwargs = calls[0]
-    assert isinstance(argv, list)
-    assert kwargs["shell"] is False
-    assert kwargs["input"] == PAYLOAD
-    assert kwargs["timeout"] == sshsig.TIMEOUT_S
+    assert isinstance(seen[0]["argv"], list)
+    assert seen[0]["shell"] is False
+    assert seen[1]["input"] == PAYLOAD
+    assert seen[1]["timeout"] == sshsig.TIMEOUT_S
 
 
 def test_missing_binary_rejects(
@@ -185,3 +195,61 @@ def test_fixture_fails_without_binary(
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     with pytest.raises(pytest.fail.Exception):
         request.getfixturevalue("ssh_keygen")
+
+
+def test_nul_in_arguments_never_raises(signed: tuple[Path, bytes]) -> None:
+    signers, signature = signed
+    assert sshsig.verify(PAYLOAD, signature, signers, "alice" + chr(0) + "@operator") is False
+    assert (
+        sshsig.verify(PAYLOAD, signature, signers, "alice@operator", "ns" + chr(0) + "x") is False
+    )
+    assert sshsig.verify(PAYLOAD, signature, Path("a" + chr(0) + "b"), "alice@operator") is False
+    assert sshsig.find_principals(signature, Path("a" + chr(0) + "b")) == ()
+    with pytest.raises(sshsig.SshKeygenFailed):
+        sshsig.sign(PAYLOAD, Path("a" + chr(0) + "b"))
+
+
+def test_lone_surrogate_never_raises(signed: tuple[Path, bytes]) -> None:
+    signers, signature = signed
+    bad = "alice" + chr(0xDC80) + "@operator"
+    assert sshsig.verify(PAYLOAD, signature, signers, bad) is False
+
+
+def test_oversized_signature_rejected(signed: tuple[Path, bytes]) -> None:
+    signers, signature = signed
+    big = signature + b"x" * sshsig.MAX_SIGNATURE_BYTES
+    assert sshsig.verify(PAYLOAD, big, signers, "alice@operator") is False
+    assert sshsig.find_principals(big, signers) == ()
+
+
+def test_windows_refuses_non_exe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sshsig, "_IS_WINDOWS", True)
+    monkeypatch.setattr(shutil, "which", lambda _name: "C:/x/ssh-keygen.CMD")
+    assert sshsig._binary() is None
+    sshsig._binary.cache_clear()
+    monkeypatch.setattr(shutil, "which", lambda _name: "C:/x/ssh-keygen.EXE")
+    assert sshsig._binary() == "C:/x/ssh-keygen.EXE"
+
+
+def test_fdopen_failure_closes_descriptor(
+    signed: tuple[Path, bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signers, signature = signed
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(scratch))
+    closed: list[int] = []
+    real_close = os.close
+
+    def spy_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def boom(*_: Any, **__: Any) -> Any:
+        raise OSError("no fdopen")
+
+    monkeypatch.setattr(os, "fdopen", boom)
+    monkeypatch.setattr(os, "close", spy_close)
+    assert sshsig.verify(PAYLOAD, signature, signers, "alice@operator") is False
+    assert len(closed) == 1
+    assert list(scratch.iterdir()) == []
