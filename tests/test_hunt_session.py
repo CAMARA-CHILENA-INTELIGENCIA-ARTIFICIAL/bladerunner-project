@@ -312,6 +312,26 @@ def test_an_abort_after_the_seal_returns_closed_and_is_logged(
     assert hunt.session.info.session_id in caplog.text and "'bob'" in caplog.text
 
 
+def test_an_abort_of_a_closed_session_logs_one_exact_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hunt = Hunt(State.OBSERVING)
+    hunt.apply(Event.ABORT)
+    with caplog.at_level(logging.DEBUG):
+        assert hunt.session.apply(Event.ABORT, actor="bob password=hunter2zzz") is State.CLOSED
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    shown = record.getMessage()
+    assert shown.startswith(f"{hunt.session.info.session_id}: aborted by 'bob ")
+    assert shown.endswith("' once closed or closing")
+    assert "hunter2zzz" not in shown
+
+
+@pytest.mark.parametrize("actor", [None, 7, b"bob", ["bob"], object()])
+def test_a_text_that_is_not_a_string_is_logged_as_a_note(actor: object) -> None:
+    assert session_module._loggable(actor) == "[not text]"
+
+
 # --- TTL -------------------------------------------------------------------------------
 
 
