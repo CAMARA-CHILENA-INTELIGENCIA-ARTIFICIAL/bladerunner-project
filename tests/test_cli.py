@@ -327,3 +327,121 @@ def test_watch_reports_a_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> 
 def test_the_app_needs_a_subcommand() -> None:
     result = runner.invoke(cli.app, ["4242"])
     assert result.exit_code != 0
+
+
+# --- Review round 1 ---------------------------------------------------------------------
+
+BAD_ACTIONS = ["quar\x1b[2Jantine", "a\nb", "quarantín", "Quarantine", "1abc", "a" * 65, "a b"]
+
+
+@pytest.mark.parametrize("action", BAD_ACTIONS)
+def test_an_action_must_be_an_identifier(action: str) -> None:
+    from pydantic import ValidationError
+
+    from bladerunner.approval.payload import PayloadError
+    from bladerunner.hunt.canonical import canonical
+
+    data = json.loads(request_bytes_cache())
+    data["action"] = action
+    with pytest.raises(PayloadError):
+        parse_payload(canonical(data))
+    with pytest.raises(ValidationError):
+        from bladerunner.hunt.proposals import ProposalRecord
+
+        ProposalRecord(
+            proposal_id="pr-1", **{**dict(DRAFT), "action": action}  # type: ignore[arg-type]
+        )
+
+
+_CACHE: list[bytes] = []
+
+
+def request_bytes_cache() -> bytes:
+    if not _CACHE:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            _CACHE.append(request_bytes(Path(folder)))
+    return _CACHE[0]
+
+
+def test_approve_refuses_a_hostile_action_and_never_echoes_it(
+    request_file: Path, ed25519_key: Any, tmp_path: Path
+) -> None:
+    from bladerunner.hunt.canonical import canonical
+
+    key = ed25519_key(tmp_path, "alice")
+    data = json.loads(request_file.read_bytes())
+    data["action"] = "quarantine\x1b[2J"
+    request_file.write_bytes(canonical(data))
+    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    assert result.exit_code != 0
+    assert "\x1b" not in result.output
+    assert not Path(str(request_file) + ".sig").exists()
+
+
+def test_approve_shows_the_summary_before_it_signs(
+    request_file: Path, ed25519_key: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = ed25519_key(tmp_path, "alice")
+
+    def failing(payload: bytes, key: Path) -> bytes:
+        raise sshsig.SshKeygenFailed("no")
+
+    monkeypatch.setattr(sshsig, "sign", failing)
+    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    assert result.exit_code == 1
+    assert "quarantine" in result.output and f"uid={UID}" in result.output
+    assert result.output.index("quarantine") < result.output.index("signing failed")
+    assert not Path(str(request_file) + ".sig").exists()
+
+
+def test_a_failed_write_leaves_no_partial_signature(
+    request_file: Path, ed25519_key: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+
+    key = ed25519_key(tmp_path, "alice")
+    real_open = builtins.open
+
+    class Failing:
+        def __init__(self, handle: Any) -> None:
+            self.handle = handle
+
+        def __enter__(self) -> Failing:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.handle.close()
+
+        def write(self, data: bytes) -> int:
+            raise OSError("disk full")
+
+    def fake_open(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(path, mode, *args, **kwargs)
+        return Failing(handle) if mode == "xb" else handle
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    assert result.exit_code == 1
+    assert "cannot write the signature" in result.output
+    assert not Path(str(request_file) + ".sig").exists()
+
+
+def test_out_equal_to_the_request_is_refused(
+    request_file: Path, ed25519_key: Any, tmp_path: Path
+) -> None:
+    key = ed25519_key(tmp_path, "alice")
+    before = request_file.read_bytes()
+    result = runner.invoke(
+        cli.app, ["approve", str(request_file), "--key", str(key), "--out", str(request_file)]
+    )
+    assert result.exit_code != 0
+    assert request_file.read_bytes() == before
+
+
+def test_a_key_that_is_a_directory_fails_cleanly(request_file: Path, tmp_path: Path) -> None:
+    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output
+    assert not Path(str(request_file) + ".sig").exists()
