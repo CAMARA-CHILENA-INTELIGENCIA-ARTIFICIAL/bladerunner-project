@@ -53,3 +53,12 @@ class NonceConsumer(Protocol):
     """Spends a one-time nonce. ``True`` only the first time for a (session, nonce)."""
 
     def consume(self, session_id: str, nonce: str) -> bool: ...
+
+
+class TargetResolver(Protocol):
+    """Reports the uid an object has now, so a recreated object does not inherit a signature.
+
+    The lookup ignores ``target.uid``. ``None`` means the object does not exist.
+    """
+
+    def current_uid(self, target: TargetRef) -> str | None: ...

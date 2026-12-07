@@ -9,6 +9,8 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
+from bladerunner.approval.doubles import StaticTargetResolver
+
 
 class FakeRecorder:
     """Keeps events in memory. With ``fail`` set it behaves like a broken disk.
@@ -71,3 +73,7 @@ class FakeRecorder:
 
     def of_type(self, type: str) -> list[dict[str, object]]:
         return [payload for _, event_type, payload in self.events if event_type == type]
+
+
+class FakeTargetResolver(StaticTargetResolver):
+    """The demo's static resolver, reused as the hunt tests' resolver (tests may import both packages)."""
