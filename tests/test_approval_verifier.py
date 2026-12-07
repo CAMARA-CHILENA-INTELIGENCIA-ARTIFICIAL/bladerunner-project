@@ -918,9 +918,21 @@ def test_a_signers_copy_that_cannot_be_opened_is_cleaned_up(
 
     monkeypatch.setattr(verifier_module.os, "fdopen", no_fdopen)
     monkeypatch.setattr(verifier_module.os, "close", close)
-    with pytest.raises(OSError):
-        bench.verifier.precheck(signed(bench), bench.session)
+    reject(bench, signed(bench), ReasonCode.BAD_SIGNATURE)
     assert len(closed) == 1
+
+
+def test_a_signers_copy_that_cannot_be_created_is_a_recorded_rejection(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+
+    def no_temp(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(verifier_module.tempfile, "mkstemp", no_temp)
+    reject(bench, signed(bench), ReasonCode.BAD_SIGNATURE)
+    assert bench.verifier.precheck(signed(bench), bench.session) is ReasonCode.BAD_SIGNATURE
 
 
 def test_oversized_inputs_are_not_hashed_into_the_rejection(
