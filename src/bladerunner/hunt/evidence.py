@@ -285,10 +285,10 @@ def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> N
         if seq != previous + 1:
             problems.append(f"{name}: its number does not follow the previous one")
         previous = seq
-        link = {"prev_hash": head}
+        previous_hash = head
         head, event = _read(path / name)
         hashes[name] = head
-        if not _follows(event, seq, session_id, link["prev_hash"]):
+        if not _follows(event, seq, session_id, previous_hash):
             problems.append(f"{name}: damaged, or does not follow the previous file")
 
     if _MANIFEST not in found:
@@ -313,7 +313,8 @@ def _follows(event: dict[str, object], seq: int, session_id: str, prev_hash: obj
 def chain_head(path: Path) -> tuple[int, str]:
     """The number and SHA-256 of the last event on disk. Event 0 is ``session.json``.
 
-    It reads what is on disk and does not check the chain; ``verify_prefix`` does.
+    It follows the highest event number on disk and checks neither the chain nor the links.
+    A decision that must be trusted uses ``verify_prefix``.
     """
     path = Path(os.path.abspath(path))
     try:
@@ -333,6 +334,9 @@ def verify_prefix(path: Path, upto: int) -> str | None:
     """The SHA-256 of event ``upto`` if events 0..``upto`` are intact on disk, otherwise None.
 
     Later events are not read. It never raises: whatever cannot be read is not intact.
+    None covers a missing, unreadable or altered event before ``upto``, and any broken link. An
+    altered event ``upto`` still gives a hash, a different one: the caller MUST compare the result
+    with the hash it expects, the one that was signed.
     """
     if type(upto) is not int or upto < 0:
         return None
@@ -346,10 +350,10 @@ def _verify_prefix(path: Path, upto: int) -> str | None:
     for folder in (path, path / _EVENTS):
         if _is_link(folder) or not folder.is_dir():
             return None
-    names = [_SESSION, *(f"{_EVENTS}/{seq:06d}.json" for seq in range(1, upto + 1))]
     digest, session_id = "", path.name
-    for seq, name in enumerate(names):
-        entry = path / name
+    # Lazily, so that a huge ``upto`` stops at the first file that is missing.
+    for seq in range(upto + 1):
+        entry = path / (_SESSION if seq == 0 else f"{_EVENTS}/{seq:06d}.json")
         if _is_link(entry) or not entry.is_file():
             return None
         previous = digest

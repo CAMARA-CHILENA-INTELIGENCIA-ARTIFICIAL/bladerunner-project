@@ -51,7 +51,9 @@ class FakeRecorder:
         return len(self.events), self._hash(len(self.events))
 
     def verify_prefix(self, upto: int) -> str | None:
-        return self._hash(upto) if 0 <= upto <= len(self.events) else None
+        if type(upto) is not int or not 0 <= upto <= len(self.events):
+            return None
+        return self._hash(upto)
 
     @contextmanager
     def _write(self, operation: str) -> Iterator[None]:
