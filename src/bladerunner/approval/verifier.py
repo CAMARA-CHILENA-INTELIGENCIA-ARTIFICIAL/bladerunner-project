@@ -101,7 +101,8 @@ class ApprovalVerifier:
         skew: timedelta = timedelta(seconds=60),
         two_person_rungs: frozenset[int],
     ) -> None:
-        """``signers_path`` is where ``signers`` was loaded from; ssh-keygen never reads it.
+        """``signers_path`` is where ``signers`` was loaded from. It is informational: nothing
+        reads it, and ssh-keygen only sees a private copy of the parsed ``signers``.
 
         ``roles`` maps a role to the rungs it may sign, and ``"extend_ttl"`` if it may extend.
         """
@@ -113,6 +114,9 @@ class ApprovalVerifier:
             type(rung) is not int for rung in two_person_rungs
         ):
             raise ValueError("two_person_rungs must be a frozenset of rungs")
+        for role, allowed in roles.items():
+            if any(not (type(item) is int or item == EXTEND_TTL) for item in allowed):
+                raise ValueError(f"roles[{role!r}] may hold only rungs and {EXTEND_TTL!r}")
         self.signers_path = signers_path
         self._signers = signers
         self._roles = {role: frozenset(allowed) for role, allowed in roles.items()}
@@ -177,7 +181,11 @@ class ApprovalVerifier:
         return VerifiedApproval(_TOKEN, payload, signed.principals, payload.evidence.seq)
 
     def precheck(self, request: ApprovalRequest, session: HuntSession) -> ReasonCode | None:
-        """Steps 1 to 7, without spending the nonce or writing evidence. None if they pass."""
+        """Steps 1 to 7, without spending the nonce or writing evidence. None if they pass.
+
+        Advisory: it runs outside the session's operation lock, so a caller in a signal handler
+        may see a state that an operation in progress is about to change. Only ``verify`` decides.
+        """
         signed = self._signatures(request)
         if signed.reason is not None or signed.payload is None:
             return signed.reason or ReasonCode.BAD_PAYLOAD
