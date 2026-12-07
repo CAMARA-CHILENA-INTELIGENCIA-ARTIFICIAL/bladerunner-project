@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""What a containment proposal names: the target object and the record kept of the proposal."""
+
+from __future__ import annotations
+
+import re
+from typing import Annotated
+
+from pydantic import BaseModel, Field, StringConstraints
+
+from bladerunner.hunt.session import _LABEL
+
+_NAME = re.compile(rf"^{_LABEL}$")
+_KIND = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+_OBJECT_NAME = re.compile(rf"^{_LABEL}(\.{_LABEL})*$")
+_UID = re.compile(r"^[0-9a-f-]{1,64}$")
+_PROPOSAL_ID = re.compile(r"^pr-[0-9]{1,9}$")
+
+Label = Annotated[str, StringConstraints(pattern=_NAME.pattern, max_length=63)]
+
+
+class TargetRef(BaseModel, frozen=True, extra="forbid", strict=True):
+    """One Kubernetes object, pinned by its uid so a recreated object is not the same target."""
+
+    cluster: Label
+    namespace: Label
+    kind: Annotated[str, StringConstraints(pattern=_KIND.pattern, max_length=63)]
+    name: Annotated[str, StringConstraints(pattern=_OBJECT_NAME.pattern, max_length=253)]
+    uid: Annotated[str, StringConstraints(pattern=_UID.pattern)]
+
+
+class ProposalRecord(BaseModel, frozen=True, extra="forbid", strict=True):
+    """A proposal as it was recorded: the policy engine decides, a human signs what is irreversible."""
+
+    proposal_id: Annotated[str, StringConstraints(pattern=_PROPOSAL_ID.pattern)]
+    action: Annotated[str, StringConstraints(min_length=1, max_length=64)]
+    rung: Annotated[int, Field(ge=0, le=4)]
+    target: TargetRef
+    evidence_refs: tuple[str, ...]
+    skip_from_rung: Annotated[int, Field(ge=0, le=4)] | None
+    justification_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None

@@ -87,6 +87,7 @@ class Trigger(str, Enum):
 class Scope(BaseModel, frozen=True, revalidate_instances="always"):
     """The one Kubernetes object under investigation. Wildcards are not valid names."""
 
+    cluster: Annotated[str, StringConstraints(pattern=rf"^{_LABEL}$", max_length=63)] = "local"
     namespace: Annotated[str, StringConstraints(pattern=rf"^{_LABEL}$", max_length=63)]
     kind: Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9]*$", max_length=63)]
     name: Annotated[str, StringConstraints(pattern=rf"^{_LABEL}(\.{_LABEL})*$", max_length=253)]

@@ -25,8 +25,8 @@ from bladerunner.approval.payload import (
     payload_bytes,
 )
 from bladerunner.hunt import proposals
+from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
-from bladerunner.hunt.lifecycle import ManualClock
 from bladerunner.hunt.proposals import ProposalRecord, TargetRef
 from bladerunner.hunt.session import Mode, Scope, SessionInfo, Trigger
 
@@ -199,9 +199,7 @@ def test_dates_must_be_utc_without_fraction(stamp: str) -> None:
         parse_payload(encode(raw(issued_at=stamp)))
     with pytest.raises(PayloadError):
         parse_payload(encode(raw(expires_at=stamp)))
-    extend = raw(
-        action="extend_ttl", rung=0, proposal_id=None, session_expires_at=stamp
-    )
+    extend = raw(action="extend_ttl", rung=0, proposal_id=None, session_expires_at=stamp)
     with pytest.raises(PayloadError):
         parse_payload(encode(extend))
 
@@ -343,7 +341,7 @@ def test_there_are_patterns_to_check() -> None:
 
 
 @pytest.mark.parametrize("pattern", new_patterns())
-def test_every_payload_pattern_takes_linear_time(pattern: "re.Pattern[str]") -> None:
+def test_every_payload_pattern_takes_linear_time(pattern: re.Pattern[str]) -> None:
     for unit in HOSTILE:
         for _ in range(3):
             times = []
