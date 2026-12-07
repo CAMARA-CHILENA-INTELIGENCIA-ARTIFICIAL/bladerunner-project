@@ -9,6 +9,7 @@ import enum
 import pytest
 
 from bladerunner.approval.canonical import MAX_SAFE_INT, CanonicalError, canonical
+from bladerunner.hunt.canonical import MAX_NODES
 
 
 class _Color(enum.IntEnum):
@@ -165,3 +166,17 @@ def test_depth_cap_boundary() -> None:
 def test_nested_non_ascii_key_is_rejected() -> None:
     with pytest.raises(CanonicalError):
         canonical({"a": [{"b": {"é": 1}}]})
+
+
+def test_dag_bomb_fails_fast() -> None:
+    shared: list[object] = []
+    for _ in range(40):  # 2**40 paths, 41 distinct lists
+        shared = [shared, shared]
+    with pytest.raises(CanonicalError):
+        canonical(shared)
+
+
+def test_node_cap_boundary() -> None:
+    assert canonical([0] * (MAX_NODES - 1)).startswith(b"[0,")
+    with pytest.raises(CanonicalError):
+        canonical([0] * MAX_NODES)
