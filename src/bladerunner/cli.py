@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 from pathlib import Path
+from typing import Annotated
 
 import typer
 from rich.console import Console
@@ -89,9 +90,11 @@ def _read_payload(request: Path) -> tuple[bytes, ApprovalPayload]:
 
 @app.command()
 def approve(
-    request: Path = typer.Argument(..., help="Canonical approval request (JSON bytes to sign)"),
-    key: Path = typer.Option(..., "--key", help="Private key of the operator (ssh-keygen -Y)"),
-    out: Path | None = typer.Option(None, "--out", help="Where to write the signature"),
+    request: Annotated[
+        Path, typer.Argument(help="Canonical approval request (the exact bytes to sign)")
+    ],
+    key: Annotated[Path, typer.Option("--key", help="Private key of the operator (ssh-keygen -Y)")],
+    out: Annotated[Path | None, typer.Option("--out", help="Where to write the signature")] = None,
 ) -> None:
     """Sign an approval request exactly as it is. It never rebuilds or reformats the payload."""
     data, payload = _read_payload(request)

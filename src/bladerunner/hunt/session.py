@@ -497,6 +497,7 @@ class HuntSession:
         """
         if proposal_id != checkpoint.proposal_id:
             raise ValueError("proposal_id must be the one the checkpoint names")
+
         def stamp(moment: datetime) -> str:
             return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -514,9 +515,7 @@ class HuntSession:
             "nonce": checkpoint.nonce,
             "issued_at": stamp(issued),
             "expires_at": stamp(issued + valid_for),
-            "session_expires_at": None
-            if session_expires_at is None
-            else stamp(session_expires_at),
+            "session_expires_at": None if session_expires_at is None else stamp(session_expires_at),
         }
         return canonical(payload)
 
