@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -450,6 +451,34 @@ def test_a_head_that_does_not_match_the_evidence_closes_the_session(
     with pytest.raises(EvidenceError):
         hunt.checkpoint()
     assert hunt.session.state is State.CLOSED
+
+
+def test_a_failed_head_read_is_logged_by_type_only(caplog: pytest.LogCaptureFixture) -> None:
+    hunt = Hunt(State.OBSERVING)
+
+    def broken() -> tuple[int, str]:
+        raise OSError("payload-text-hunter2")
+
+    hunt.recorder.chain_head = broken  # type: ignore[method-assign]
+    with caplog.at_level(logging.ERROR), pytest.raises(EvidenceError):
+        hunt.checkpoint()
+    assert "OSError" in caplog.text
+    assert "hunter2" not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_a_failed_write_is_logged_by_type_only(caplog: pytest.LogCaptureFixture) -> None:
+    hunt = Hunt(State.OBSERVING)
+
+    def failing(operation: str) -> None:
+        raise OSError("payload-text-hunter2")
+
+    hunt.recorder.on_write = failing
+    with caplog.at_level(logging.ERROR), pytest.raises(EvidenceError):
+        hunt.checkpoint()
+    assert "OSError" in caplog.text
+    assert "hunter2" not in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 def test_a_checkpoint_on_disk_cites_the_files_as_written(tmp_path: Path) -> None:
