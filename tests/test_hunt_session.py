@@ -1357,7 +1357,7 @@ def test_a_redactor_that_fails_leaves_a_placeholder_in_the_log(
     assert "[unavailable]" in caplog.text
 
 
-def test_an_approval_after_the_seal_writes_nothing_and_logs_the_reason(
+def test_an_approval_after_the_seal_writes_nothing_and_logs_a_fixed_line(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     hunt = _sealed()
@@ -1378,8 +1378,9 @@ def test_an_approval_after_the_seal_writes_nothing_and_logs_the_reason(
         )
     assert accepted is False and consumed == []
     assert hunt.recorder.events == events
-    assert hunt.session.info.session_id in caplog.text
-    assert "hunter2zzz" not in caplog.text and "q" * 201 not in caplog.text
+    [record] = caplog.records
+    assert record.getMessage() == f"{hunt.session.info.session_id}: approval rejected once closed"
+    assert "hunter2zzz" not in caplog.text and "qqqq" not in caplog.text
 
 
 # --- Limits of the extensions ----------------------------------------------------------
