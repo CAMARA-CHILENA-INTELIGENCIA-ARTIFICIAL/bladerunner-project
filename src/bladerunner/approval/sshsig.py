@@ -21,6 +21,7 @@ from typing import IO, cast
 NAMESPACE = "bladerunner-approval"
 TIMEOUT_S: float = 10
 MAX_SIGNATURE_BYTES = 64 * 1024
+MAX_PAYLOAD_BYTES = 64 * 1024  # an approval payload is a few hundred bytes
 _CLEANUP_S = 0.2
 _IS_WINDOWS = os.name == "nt"
 
@@ -93,10 +94,13 @@ def sign(payload: bytes, key: Path) -> bytes:
     """Sign ``payload`` (stdin) with ``key`` in the approval namespace; the signature is stdout.
 
     Raises SshKeygenMissing if the binary is missing and SshKeygenFailed on a timeout, an
-    OS error, an invalid argument (NUL) or a non-zero exit code. It never returns empty bytes.
+    OS error, an invalid argument (NUL), a payload over MAX_PAYLOAD_BYTES or a non-zero exit
+    code. It never returns empty bytes.
     """
     if _binary() is None:
         raise SshKeygenMissing("ssh-keygen was not found on PATH")
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise SshKeygenFailed("payload is too large to sign")
     done = _run(["-Y", "sign", "-f", str(key), "-n", NAMESPACE], payload)
     if done is None or done[0] != 0 or not done[1]:
         raise SshKeygenFailed("ssh-keygen -Y sign failed")
@@ -128,7 +132,7 @@ def verify(
     namespace: str = NAMESPACE,
 ) -> bool:
     """True only if ssh-keygen exits 0 for this principal and namespace. Never raises."""
-    if len(signature) > MAX_SIGNATURE_BYTES:
+    if len(signature) > MAX_SIGNATURE_BYTES or len(payload) > MAX_PAYLOAD_BYTES:
         return False
     try:
         with _signature_file(signature) as sig_path:
