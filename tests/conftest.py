@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 
+import shutil
+import subprocess
+from pathlib import Path
+
 import pytest
 
 from bladerunner.core.events import Event, EventKind
@@ -24,3 +28,30 @@ def anomalous_event() -> Event:
         agent_id="a1",
         data={"cpu_percent": 99, "connections": 500},
     )
+
+
+@pytest.fixture
+def ssh_keygen() -> str:
+    """Path of the real ssh-keygen. Fails (never skips) when the binary is missing."""
+    found = shutil.which("ssh-keygen")
+    if found is None:
+        pytest.fail("ssh-keygen is required for these tests and was not found on PATH")
+    return found
+
+
+@pytest.fixture
+def ed25519_key(ssh_keygen: str):  # type: ignore[no-untyped-def]
+    """Factory: generate an unencrypted ed25519 key pair at tmp_path / name."""
+
+    def make(tmp_path: Path, name: str) -> Path:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", str(path)],
+            check=True,
+            capture_output=True,
+        )
+        return path
+
+    return make
+
