@@ -46,7 +46,7 @@ def test_signature_nonce_head_and_hashes_survive_the_redactor(tmp_path: Path) ->
         expires_at=NOW + timedelta(hours=1),
     )
     store = EvidenceStore(tmp_path, info, clock=ManualClock(NOW))
-    nonce = "0123456789abcdef0123456789abcdef"
+    nonce = "0123456789abcdef0123456789abcdef"  # pragma: allowlist secret - fixed test nonce, not a credential
     payload: dict[str, object] = {
         "armored_signature": _armored_signature(),
         "nonce": nonce,
