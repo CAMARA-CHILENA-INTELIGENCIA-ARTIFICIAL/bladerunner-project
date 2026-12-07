@@ -1528,3 +1528,17 @@ def test_links_are_not_a_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     assert evidence.verify_prefix(folder, 2) is None
     if name == "events/000002.json":
         assert evidence.verify_prefix(folder, 1) is not None  # the link is after the checkpoint
+
+
+@pytest.mark.parametrize("error", [PermissionError("denied"), FileNotFoundError("gone")])
+def test_a_file_that_goes_away_while_it_is_read_is_not_a_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    open_store(tmp_path, events=2)
+    folder = tmp_path / ID
+
+    def failing(path: Path) -> tuple[str, dict[str, object]]:
+        raise error
+
+    monkeypatch.setattr(evidence, "_read", failing)
+    assert evidence.verify_prefix(folder, 2) is None

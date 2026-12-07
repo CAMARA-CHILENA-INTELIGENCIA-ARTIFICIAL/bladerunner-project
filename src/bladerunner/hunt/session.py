@@ -124,6 +124,12 @@ class Recorder(Protocol):
     def seal(self) -> str:
         """Accept no more events and return the SHA-256 of the manifest."""
 
+    def chain_head(self) -> tuple[int, str]:
+        """The number and SHA-256 of the last event stored. Event 0 is the session itself."""
+
+    def verify_prefix(self, upto: int) -> str | None:
+        """The SHA-256 of event ``upto`` if events 0..``upto`` are intact on disk, else None."""
+
 
 class TransitionRejected(Exception):
     """The event is not allowed in the current state or mode."""
