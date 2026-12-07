@@ -225,7 +225,7 @@ def test_nonce_directory_that_is_a_junction_is_refused(tmp_path: Path) -> None:
     root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
     root.mkdir()
     elsewhere.mkdir()
-    made = subprocess.run(  # nosec B603 B607 - fixed argv, test only
+    made = subprocess.run(  # nosec B603 - fixed argv list without a shell, test only
         ["cmd", "/c", "mklink", "/J", str(root / ".approval-nonces"), str(elsewhere)],
         capture_output=True,
         check=False,
