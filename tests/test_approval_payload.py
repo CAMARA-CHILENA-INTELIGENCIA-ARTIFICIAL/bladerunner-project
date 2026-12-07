@@ -123,6 +123,27 @@ def test_floats_and_oversized_numbers_are_refused() -> None:
         parse_payload(json.dumps(raw(rung=3.0), sort_keys=True, separators=(",", ":")).encode())
 
 
+def _text(**changes: Any) -> str:
+    return encode(raw(**changes)).decode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _text().replace('"v":1', '"v":1,"v":1').encode(),
+        _text().replace('"rung":3', '"rung":NaN').encode(),
+        _text().replace('"rung":3', '"rung":9007199254740992').encode(),
+        _text().replace('"rung":3', '"rung":99999999999999999999999').encode(),
+        _text().replace('"action":"quarantine"', '"action":"\\ud800"').encode(),
+        b'{"v":1,"x":' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+    ],
+    ids=["duplicate-key", "nan", "int-over-2-53", "huge-int", "lone-surrogate", "depth-bomb"],
+)
+def test_hostile_payload_text_is_refused(data: bytes) -> None:
+    with pytest.raises(PayloadError):
+        parse_payload(data)
+
+
 def test_unknown_key_is_refused() -> None:
     for data in (raw(extra=1), raw(target={**target(), "extra": "x"})):
         with pytest.raises(PayloadError):
@@ -284,6 +305,38 @@ def test_session_json_with_cluster_still_verifies(tmp_path: Path) -> None:
     folder = tmp_path / info.session_id
     assert json.loads((folder / "session.json").read_bytes())["scope"]["cluster"] == "local"
     assert verify_evidence(folder, expected_manifest_sha256=manifest) == []
+
+
+def test_m1a_session_json_without_cluster_loads_and_verifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    info = SessionInfo(
+        session_id="hs-0123456789abcdef",
+        scope=Scope(namespace="agents", kind="Pod", name="suspect-0"),
+        mode=Mode.OBSERVE,
+        trigger=Trigger.OPERATOR,
+        opened_by="ana",
+        created_at=now,
+        expires_at=now + timedelta(hours=1),
+    )
+    real_dump = SessionInfo.model_dump
+
+    def m1a_dump(self: SessionInfo, **kwargs: Any) -> dict[str, Any]:
+        data = real_dump(self, **kwargs)
+        del data["scope"]["cluster"]  # what M1-A wrote
+        return data
+
+    monkeypatch.setattr(SessionInfo, "model_dump", m1a_dump)
+    store = EvidenceStore(tmp_path, info, clock=ManualClock(now))
+    store.append("sensor", "log", {"n": 1})
+    manifest = store.seal()
+    monkeypatch.undo()
+    folder = tmp_path / info.session_id
+    stored = json.loads((folder / "session.json").read_bytes())
+    assert "cluster" not in stored["scope"]
+    assert verify_evidence(folder, expected_manifest_sha256=manifest) == []
+    assert SessionInfo.model_validate(stored).scope.cluster == "local"
 
 
 def test_target_ref_and_proposal_record() -> None:
