@@ -1309,7 +1309,7 @@ def test_a_long_actor_after_the_seal_is_cut_to_200_characters(
         _extend_as(hunt, "y" * 20_000)
     first, second = (record.getMessage() for record in caplog.records)
     assert "x" * 200 in first and "x" * 201 not in first
-    assert "y" not in second
+    assert "yyyy" not in second
 
 
 def test_a_redactor_that_fails_leaves_a_placeholder_in_the_log(

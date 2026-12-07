@@ -46,6 +46,7 @@ from pydantic import BaseModel, StringConstraints
 
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
+from bladerunner.hunt.redaction import Redactor
 
 if TYPE_CHECKING:  # proposals imports this module
     from bladerunner.hunt.proposals import NonceConsumer, ProposalDraft, ProposalRecord
@@ -256,6 +257,20 @@ def _require_timedelta(name: str, value: object) -> None:
 def _is_name(value: object) -> bool:
     # A subclass of str can say that it is not equal to a reserved name.
     return type(value) is str and _NAME.fullmatch(value) is not None
+
+
+# Only for what goes to the log: its fingerprints are never read, so the key is not kept.
+_LOG_REDACTOR = Redactor(secrets.token_bytes(32))
+_LOG_PLACEHOLDER = "[unavailable]"
+
+
+def _loggable(text: object) -> str:
+    """Text for a log line: redacted, then cut. Never raises; a failure leaves a placeholder."""
+    try:
+        clean = _LOG_REDACTOR.redact(_recordable(text))
+        return clean[:_MAX_LOGGED_ACTOR] if isinstance(clean, str) else _LOG_PLACEHOLDER
+    except Exception:  # noqa: BLE001 - the log path never fails, and never shows the input
+        return _LOG_PLACEHOLDER
 
 
 def _recordable(text: object) -> str:
@@ -544,13 +559,13 @@ class HuntSession:
             self._closing.append(request)  # closed from here on
         if not self._closing or self._closing[0] is not request:
             # Already closed, or closing: the close records it if it is not written yet.
-            shown = actor[:_MAX_LOGGED_ACTOR]
+            shown = _loggable(actor)
             logger.warning("%s: aborted by %r once closed or closing", self._info.session_id, shown)
             return State.CLOSED
         # Whatever is in progress sees the request when it ends and records it. In this order: an
         # observation stops being one only during an operation.
         if self._observing or self._busy:
-            shown = actor[:_MAX_LOGGED_ACTOR]
+            shown = _loggable(actor)
             logger.warning("%s: aborted by %r mid-operation", self._info.session_id, shown)
         else:
             self._run(lambda: None, TransitionRejected)
@@ -707,7 +722,7 @@ class HuntSession:
         reason = check(context)
         if context.state is State.CLOSED:
             # The evidence takes no more. Only the reason, which never holds a signature.
-            shown = _recordable(reason or SESSION_CLOSED)[:_MAX_LOGGED_ACTOR]
+            shown = _loggable(reason or SESSION_CLOSED)
             logger.warning("%s: approval rejected once closed: %s", self._info.session_id, shown)
             return False
         if reason is None:
@@ -904,7 +919,7 @@ class HuntSession:
     def _record_rejection(self, type: str, reason: str, actor: str, detail: str = "") -> None:
         if self._current() is State.CLOSED:
             # The evidence takes no more. The detail is not redacted, so it stays out of the log.
-            shown = actor[:_MAX_LOGGED_ACTOR]
+            shown = _loggable(actor)
             logger.warning("%s: %s by %r: %s", self._info.session_id, type, shown, reason)
             return
         self._write(_SESSION, type, {"reason": reason, "actor": actor, "detail": detail})
