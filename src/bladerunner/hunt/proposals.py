@@ -30,16 +30,23 @@ class TargetRef(BaseModel, frozen=True, extra="forbid", strict=True):
     uid: Annotated[str, StringConstraints(pattern=_UID.pattern)]
 
 
-class ProposalRecord(BaseModel, frozen=True, extra="forbid", strict=True):
-    """A proposal as it was recorded: the policy engine decides, a human signs what is irreversible."""
-
-    proposal_id: Annotated[str, StringConstraints(pattern=_PROPOSAL_ID.pattern)]
+class _Proposal(BaseModel, frozen=True, extra="forbid", strict=True):
     action: Annotated[str, StringConstraints(min_length=1, max_length=64)]
     rung: Annotated[int, Field(ge=0, le=4)]
     target: TargetRef
     evidence_refs: tuple[str, ...]
     skip_from_rung: Annotated[int, Field(ge=0, le=4)] | None
     justification_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None
+
+
+class ProposalDraft(_Proposal, frozen=True, extra="forbid", strict=True):
+    """A proposal before the session opens it. The session gives it its id."""
+
+
+class ProposalRecord(_Proposal, frozen=True, extra="forbid", strict=True):
+    """A proposal as it was recorded: the policy engine decides, a human signs what is irreversible."""
+
+    proposal_id: Annotated[str, StringConstraints(pattern=_PROPOSAL_ID.pattern)]
 
 
 class NonceConsumer(Protocol):

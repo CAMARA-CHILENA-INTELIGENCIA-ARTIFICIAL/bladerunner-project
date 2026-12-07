@@ -15,10 +15,17 @@ or only logged if the close was already being written. An abort of a closed sess
 An observation is redacted outside the lock, so events can be stored while it waits. Its event says
 where it was accepted (``accepted_seq``, the number that the next event had then, and
 ``accepted_order``), when and in which state, and ``late`` if a transition was stored meanwhile.
+
+A checkpoint records the evidence shown so far: the number and hash of the last event before it, a
+nonce and both clocks. What a human signs names a checkpoint, and is later checked against it. A
+proposal is opened with ``open_proposal``: it writes ``proposal_opened`` and then the ``propose``
+transition, both before the state changes, so the evidence never shows a proposal state without
+the proposal that led to it.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import re
 import secrets
@@ -27,18 +34,22 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Annotated, NoReturn, Protocol, TypeVar
+from typing import TYPE_CHECKING, Annotated, NoReturn, Protocol, TypeVar
 
 from pydantic import BaseModel, StringConstraints
 
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 
+if TYPE_CHECKING:  # proposals imports this module
+    from bladerunner.hunt.proposals import ProposalDraft, ProposalRecord
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-# Source and types of the events the session writes about itself. Sensors cannot use them.
+# Source and types of the events the session writes about itself. Sensors cannot use them, and
+# readers must check the source as well as the type.
 _SESSION = "session"
 _SESSION_TYPES = (
     "transition",
@@ -46,11 +57,23 @@ _SESSION_TYPES = (
     "ttl_extended",
     "extension_rejected",
     "record_rejected",
+    "checkpoint",
+    "proposal_opened",
+    "approval_accepted",
+    "approval_rejected",
+    "policy_decision",
+    "containment_verified",
+    "containment_active",
 )
 
-# Source of the events that say that a sensor gave no data. Only ``record_unavailable`` uses it.
+# Source of the events that the session writes about its sensors: that one gave no data
+# (``record_unavailable``) or went over a limit.
 _SENSORS = "sensors"
 _SENSOR_STATUS = "sensor_status"
+_LIMIT_EXCEEDED = "limit_exceeded"
+_RESERVED_TYPES = (*_SESSION_TYPES, _SENSOR_STATUS, _LIMIT_EXCEEDED)
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 # Sources and types. Only ASCII, so that none has characters that look like others.
 _NAME = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
@@ -133,6 +156,26 @@ class Recorder(Protocol):
         None covers a missing, unreadable or altered event before ``upto``, and broken links. An
         altered event ``upto`` still gives a hash, a different one: callers MUST compare the
         result with the expected signed hash."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Checkpoint:
+    """A checkpoint as written: event ``seq``, whose file has hash ``sha256``.
+
+    It cites the evidence shown before it, event ``upto_seq`` (always ``seq - 1``) with hash
+    ``upto_head``. ``issued_wall`` has no fractions of a second.
+    """
+
+    seq: int
+    sha256: str
+    nonce: str
+    upto_seq: int
+    upto_head: str
+    issued_wall: datetime
+    issued_mono: float
+    transitions: int
+    proposal_id: str | None
+    state: State
 
 
 class TransitionRejected(Exception):
@@ -230,6 +273,8 @@ class HuntSession:
         self._stored = 0  # events, without session.json
         self._transitions = 0
         self._accepted = 0
+        self._proposals = 0  # ids given, so that none is used twice
+        self._proposal: ProposalRecord | None = None
         self._writing = False  # still set after a write means that it was interrupted
         self._manifest_sha256: str | None = None
 
@@ -287,6 +332,14 @@ class HuntSession:
         return self._expires_at
 
     @property
+    def current_proposal(self) -> ProposalRecord | None:
+        """The proposal opened with ``open_proposal`` that has not been rejected, if any.
+
+        A failed containment keeps it. A proposal state reached with ``apply`` has none.
+        """
+        return self._proposal
+
+    @property
     def manifest_sha256(self) -> str | None:
         """Set once the evidence is sealed. Keep a copy outside the evidence directory.
 
@@ -315,6 +368,39 @@ class HuntSession:
                 raise TransitionRejected("the session was closed during the transition")
             return reached
 
+    def open_proposal(self, draft: ProposalDraft, *, actor: str) -> ProposalRecord:
+        """Give the draft the next id, record it and take ``propose``. Only while observing.
+
+        Ids are ``pr-1``, ``pr-2``, ... and are never reused in a session, not even after a reject.
+        """
+        from bladerunner.hunt.proposals import ProposalDraft, ProposalRecord
+
+        if type(draft) is not ProposalDraft:
+            raise TypeError("draft must be a ProposalDraft")
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        fields = {name: getattr(draft, name) for name in ProposalDraft.model_fields}
+        with self._lock:
+            record = self._run(
+                lambda: self._open_proposal(ProposalRecord, fields, actor), TransitionRejected
+            )
+            if self._current() is State.CLOSED:
+                raise TransitionRejected("the session was closed while the proposal was opened")
+            return record
+
+    def checkpoint(self, *, actor: str, proposal_id: str | None = None) -> Checkpoint:
+        """Record what has been shown so far, for a human to sign. Any open state.
+
+        With ``proposal_id`` it names the current proposal, and is only taken in ``proposal``.
+        """
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        with self._lock:
+            checkpoint = self._run(lambda: self._checkpoint(actor, proposal_id), TransitionRejected)
+            if self._current() is State.CLOSED:
+                raise TransitionRejected("the session was closed during the checkpoint")
+            return checkpoint
+
     def record(self, source: str, type: str, payload: Mapping[str, object]) -> str:
         """Store an observation and return its citation.
 
@@ -323,7 +409,7 @@ class HuntSession:
         """
         if not _is_name(source) or source.startswith((_SESSION, _SENSORS)):
             raise ValueError(f"source must match {_NAME.pattern} and not be a reserved one")
-        if not _is_name(type) or type in (*_SESSION_TYPES, _SENSOR_STATUS):
+        if not _is_name(type) or type in _RESERVED_TYPES:
             raise ValueError(f"type must match {_NAME.pattern} and not be one of the session's")
         return self._observe(source, type, payload)
 
@@ -453,6 +539,88 @@ class HuntSession:
         waiting = self._closing and self._closing[0][0] in (event, Event.TTL_EXPIRED)
         return State.CLOSED if waiting else self._position
 
+    def _open_proposal(
+        self, record: type[ProposalRecord], fields: dict[str, object], actor: str
+    ) -> ProposalRecord:
+        self._apply_ttl()
+        state = self._current()
+        if state is not State.OBSERVING:
+            reason = f"a proposal cannot be opened in {state.value}"
+            self._record_rejection("transition_rejected", reason, actor)
+            raise TransitionRejected(reason)
+        self._proposals += 1
+        proposal = record.model_validate({"proposal_id": f"pr-{self._proposals}", **fields})
+        # The proposal first: both events are written before the state changes.
+        self._write(
+            _SESSION, "proposal_opened", {"actor": actor, **proposal.model_dump(mode="json")}
+        )
+        self._advance(Event.PROPOSE, actor, proposal.proposal_id)
+        self._proposal = proposal
+        return proposal
+
+    def _checkpoint(self, actor: str, proposal_id: object) -> Checkpoint:
+        self._apply_ttl()
+        state = self._current()
+        reason = None
+        if state is State.CLOSED:
+            reason = "the session is closed"
+        elif proposal_id is not None and not (
+            state is State.PROPOSAL
+            and self._proposal is not None
+            and type(proposal_id) is str  # a subclass can say it is equal to anything
+            and proposal_id == self._proposal.proposal_id
+        ):
+            reason = "a checkpoint can only name the current proposal, in proposal"
+        if reason is not None:
+            self._record_rejection("transition_rejected", reason, actor, "checkpoint")
+            raise TransitionRejected(reason)
+        # Under the lock, so the checkpoint is the event that follows this head.
+        upto_seq, upto_head = self._head(self._stored)
+        now = self._clock.now().astimezone(timezone.utc).replace(microsecond=0)
+        checkpoint = Checkpoint(
+            seq=upto_seq + 1,
+            sha256="",
+            nonce=secrets.token_hex(16),
+            upto_seq=upto_seq,
+            upto_head=upto_head,
+            issued_wall=now,
+            issued_mono=self._clock.monotonic(),
+            transitions=self._transitions,
+            proposal_id=proposal_id if type(proposal_id) is str else None,
+            state=state,
+        )
+        payload = {
+            "actor": actor,
+            "nonce": checkpoint.nonce,
+            "upto_seq": upto_seq,
+            "upto_head": upto_head,
+            "issued_wall": now.replace(tzinfo=None).isoformat() + "Z",
+            "issued_mono": checkpoint.issued_mono,
+            "transitions": checkpoint.transitions,
+            "proposal_id": checkpoint.proposal_id,
+            "state": state.value,
+        }
+        self._write(_SESSION, "checkpoint", payload)
+        digest = self._head(checkpoint.seq)[1]
+        return dataclasses.replace(checkpoint, sha256=digest)
+
+    def _head(self, expected: int) -> tuple[int, str]:
+        """The head of the evidence, which must be event ``expected``. If not, close.
+
+        A head that is not the last event written means that nobody knows what a checkpoint cites.
+        """
+        try:
+            seq, digest = self._recorder.chain_head()
+            if type(seq) is not int or seq != expected:
+                raise ValueError("the head is not the last event written")
+            if type(digest) is not str or not _SHA256.fullmatch(digest):
+                raise ValueError("the head has no valid hash")
+            return seq, digest
+        except Exception as exc:
+            self._position = State.CLOSED
+            logger.exception("%s: evidence head unreadable, session closed", self._info.session_id)
+            raise EvidenceError("cannot read the evidence head; the session is closed") from exc
+
     def _accept(self, ticket: object, source: str) -> None:
         self._apply_ttl()
         if self._current() is State.CLOSED:
@@ -566,6 +734,8 @@ class HuntSession:
             if len(others) > _MAX_ALSO_REQUESTED:
                 payload["also_requested_omitted"] = len(others) - _MAX_ALSO_REQUESTED
         self._write(_SESSION, "transition", payload, target)
+        if event is Event.REJECT:
+            self._proposal = None
 
     def _write(
         self,
