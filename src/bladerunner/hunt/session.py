@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, Annotated, NoReturn, Protocol, TypeVar, cast
 
 from pydantic import BaseModel, StringConstraints
 
+from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.redaction import Redactor
@@ -54,6 +55,7 @@ if TYPE_CHECKING:  # proposals imports this module
         NonceConsumer,
         ProposalDraft,
         ProposalRecord,
+        TargetRef,
     )
 
 logger = logging.getLogger(__name__)
@@ -472,6 +474,51 @@ class HuntSession:
             if self._current() is State.CLOSED:
                 raise TransitionRejected("the session was closed during the checkpoint")
             return checkpoint
+
+    def approval_request(
+        self,
+        proposal_id: str | None,
+        checkpoint: Checkpoint,
+        *,
+        action: str,
+        rung: int,
+        target: TargetRef,
+        valid_for: timedelta,
+        session_expires_at: datetime | None = None,
+        skip_from_rung: int | None = None,
+        justification_sha256: str | None = None,
+    ) -> bytes:
+        """The canonical bytes an operator signs to approve ``action`` on ``checkpoint``.
+
+        The session, the evidence, the nonce and the issue time come from the checkpoint; the
+        approval is valid for ``valid_for`` after it. For ``extend_ttl`` pass the new expiry as
+        ``session_expires_at``. Nothing is validated beyond the encoding: the verifier refuses
+        a payload that does not fit its rules.
+        """
+        if proposal_id != checkpoint.proposal_id:
+            raise ValueError("proposal_id must be the one the checkpoint names")
+        def stamp(moment: datetime) -> str:
+            return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        issued = checkpoint.issued_wall
+        payload: dict[str, object] = {
+            "v": 1,
+            "session_id": self._info.session_id,
+            "proposal_id": proposal_id,
+            "action": action,
+            "rung": rung,
+            "target": dict(target),
+            "evidence": {"seq": checkpoint.seq, "sha256": checkpoint.sha256},
+            "skip_from_rung": skip_from_rung,
+            "justification_sha256": justification_sha256,
+            "nonce": checkpoint.nonce,
+            "issued_at": stamp(issued),
+            "expires_at": stamp(issued + valid_for),
+            "session_expires_at": None
+            if session_expires_at is None
+            else stamp(session_expires_at),
+        }
+        return canonical(payload)
 
     def record(self, source: str, type: str, payload: Mapping[str, object]) -> str:
         """Store an observation and return its citation.

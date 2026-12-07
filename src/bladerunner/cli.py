@@ -6,17 +6,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from pathlib import Path
 
 import typer
 from rich.console import Console
 
 from bladerunner.actuators.log_only import LogOnlyActuator
 from bladerunner.actuators.process_killer import ProcessKillerActuator
+from bladerunner.approval import sshsig
+from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
 from bladerunner.core.events import ActionKind
 from bladerunner.core.orchestrator import Orchestrator
 from bladerunner.detectors.anomaly import AnomalyDetector
 from bladerunner.detectors.rule_based import RuleBasedDetector
+from bladerunner.hunt.canonical import CanonicalError, canonical
 from bladerunner.sensors.process_sensor import ProcessSensor
 
 app = typer.Typer(help="Bladerunner — Open Source Agent Hunter")
@@ -56,6 +61,66 @@ def watch(
         asyncio.run(orch.run())
     except KeyboardInterrupt:
         console.print("\n[yellow]Detenido por el usuario.[/]")
+
+
+def _fail(message: str) -> typer.Exit:
+    typer.echo(f"error: {message}", err=True)
+    return typer.Exit(code=1)
+
+
+def _read_payload(request: Path) -> tuple[bytes, ApprovalPayload]:
+    try:
+        data = request.read_bytes()
+    except OSError as error:
+        raise _fail(f"cannot read the request: {type(error).__name__}") from None
+    try:
+        return data, parse_payload(data)
+    except PayloadError as error:
+        # BOM, CRLF, a final newline or other spacing are valid JSON that is not the canonical
+        # spelling. Say so, and do not rewrite it: the bytes that are signed are the bytes read.
+        try:
+            same = canonical(json.loads(data.decode("utf-8-sig"))) == data
+        except (ValueError, RecursionError, CanonicalError):
+            same = True
+        if not same:
+            raise _fail("the request is not canonical: nothing was signed") from None
+        raise _fail(f"the request is not a valid approval payload ({error})") from None
+
+
+@app.command()
+def approve(
+    request: Path = typer.Argument(..., help="Canonical approval request (JSON bytes to sign)"),
+    key: Path = typer.Option(..., "--key", help="Private key of the operator (ssh-keygen -Y)"),
+    out: Path | None = typer.Option(None, "--out", help="Where to write the signature"),
+) -> None:
+    """Sign an approval request exactly as it is. It never rebuilds or reformats the payload."""
+    data, payload = _read_payload(request)
+    target_path = out if out is not None else request.with_name(request.name + ".sig")
+    if target_path.exists():
+        raise _fail(f"{target_path} already exists: it is not overwritten")
+    if not key.is_file():
+        raise _fail("the key file was not found")
+    try:
+        signature = sshsig.sign(data, key)
+    except sshsig.SshKeygenMissing:
+        raise _fail("ssh-keygen was not found") from None
+    except (sshsig.SshKeygenFailed, OSError) as error:
+        raise _fail(f"signing failed: {type(error).__name__}") from None
+    try:
+        with open(target_path, "xb") as handle:
+            handle.write(signature)
+    except OSError as error:
+        raise _fail(f"cannot write the signature: {type(error).__name__}") from None
+    target = payload.target
+    typer.echo(f"session:  {payload.session_id}")
+    typer.echo(f"action:   {payload.action} (rung {payload.rung})")
+    typer.echo(
+        f"target:   {target.cluster}/{target.namespace}/{target.kind}/{target.name} "
+        f"uid={target.uid}"
+    )
+    typer.echo(f"evidence: seq={payload.evidence.seq} sha256={payload.evidence.sha256}")
+    typer.echo(f"valid:    {payload.issued_at} -> {payload.expires_at}")
+    typer.echo(f"signature written to {target_path}")
 
 
 if __name__ == "__main__":
