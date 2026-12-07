@@ -80,6 +80,19 @@ cluster. Evidence goes to `evidence/` in the current directory.
 python examples/hunt_session_demo.py
 ```
 
+### Sign an approval
+
+An irreversible containment step needs a human signature. Sign a canonical approval request with
+an SSH key (`ssh-keygen` must be installed):
+
+```bash
+bladerunner approve request.json --key ~/.ssh/id_ed25519
+```
+
+It prints what is being signed and writes `request.json.sig`. How the request is built and
+verified is in [docs/architecture.md](docs/architecture.md#signed-approval). Nothing executes an
+approved action yet.
+
 ### Watch a real process
 
 ```bash
@@ -123,6 +136,7 @@ make help                 # See all available commands
 src/bladerunner/
 ├── core/       → base classes, event bus, orchestrator
 ├── hunt/       → hunt sessions (ADR-007)
+├── approval/   → signed human approval
 ├── sensors/    → telemetry sensors (process, …)
 ├── detectors/  → rule-based and anomaly detectors
 ├── actuators/  → response actions (log, kill, …)

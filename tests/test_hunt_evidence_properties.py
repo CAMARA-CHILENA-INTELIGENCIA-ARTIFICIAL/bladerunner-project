@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import tempfile
@@ -182,3 +183,54 @@ def test_any_json_payload_is_stored_whole_and_verifies(payloads: list[object]) -
             else:
                 assert event["type"] == "log"
                 assert event["payload"] == want
+
+
+def recomputed(session: Path, upto: int) -> str:
+    """The hash of event ``upto`` by following the chain, without the library's checks."""
+    names = ["session.json", *(f"events/{seq:06d}.json" for seq in range(1, upto + 1))]
+    digest = ""
+    for seq, name in enumerate(names):
+        data = (session / name).read_bytes()
+        if seq:
+            assert json.loads(data)["prev_hash"] == digest
+        digest = hashlib.sha256(data).hexdigest()
+    return digest
+
+
+@_SETTINGS
+@given(events=st.integers(min_value=0, max_value=6), pick=_OFFSET, where=_OFFSET, bit=_BYTES)
+def test_a_prefix_is_the_recomputed_chain_and_any_change_in_it_is_found(
+    events: int, pick: int, where: int, bit: bytes
+) -> None:
+    with tempfile.TemporaryDirectory() as root:
+        store = EvidenceStore(Path(root), INFO, clock=ManualClock(NOW))
+        for number in range(events):
+            store.append("sensor", "log", {"number": number})
+        session = Path(root) / ID
+        upto = pick % (events + 1)
+        assert store.chain_head()[0] == events
+        assert store.verify_prefix(upto) == recomputed(session, upto)
+        assert store.verify_prefix(events + 1) is None
+
+        def file_of(seq: int) -> Path:
+            return session / ("session.json" if seq == 0 else f"events/{seq:06d}.json")
+
+        # A change after the checkpoint does not touch it.
+        for later in range(upto + 1, events + 1):
+            target = file_of(later)
+            data = bytearray(target.read_bytes())
+            data[where % len(data)] ^= bit[0] or 1
+            target.write_bytes(bytes(data))
+        assert store.verify_prefix(upto) == recomputed(session, upto)
+
+        # A change up to it does: before it, the next file stops following; at it, the hash differs.
+        changed = where % (upto + 1)
+        original = store.verify_prefix(upto)
+        target = file_of(changed)
+        data = bytearray(target.read_bytes())
+        data[where % len(data)] ^= bit[0] or 1
+        target.write_bytes(bytes(data))
+        found = store.verify_prefix(upto)
+        assert found != original
+        if changed < upto:
+            assert found is None

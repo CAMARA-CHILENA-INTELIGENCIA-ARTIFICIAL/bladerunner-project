@@ -57,6 +57,30 @@ Versioning: [Semantic Versioning](https://semver.org/).
   the signature (TASK-011).
 
 ### Added
+- Signed approval (`bladerunner.approval`, TASK-015): an irreversible containment step needs an
+  SSH signature over canonical JSON (an own RFC 8785 subset, `bladerunner.hunt.canonical`). The
+  signature covers a checkpoint of the evidence, `evidence: {seq, sha256}` (ADR-009), which
+  `HuntSession.checkpoint` writes and `EvidenceStore` can check up to (`chain_head`,
+  `verify_prefix`, `read_event`). Payload v1 also carries `skip_from_rung` and
+  `justification_sha256` (ADR-010).
+- `allowed_signers` loader: strict `<name>@operator` and `<name>@security` principals,
+  `namespaces="bladerunner-approval"`, `ssh-ed25519` and `sk-ssh-ed25519@openssh.com` keys only.
+- `ssh-keygen -Y` wrapper (`sign`, `verify`, `find-principals`): no shell, timeouts, output caps,
+  and success only on exit code 0. `ssh-keygen` is a system requirement, not a dependency.
+- Nonce store: one file per consumed nonce, created exclusively under
+  `<evidence root>/.approval-nonces/`.
+- `ApprovalVerifier` with ordered reason codes (`ReasonCode`): the first failure wins, and every
+  acceptance, and every rejection while the session is open, is recorded in the evidence
+  (`approval_accepted`, `approval_rejected`). A rejection that arrives when the session is closed, or
+  inside another session operation, is only logged.
+- Signed TTL extension: `HuntSession.extend_ttl(extra, actor=..., approval=...)` takes a signed
+  approval, with at most four extensions and eight hours from creation.
+- CLI `bladerunner approve <request> --key <key> [--out <file>]`: signs the request exactly as
+  it is, refuses anything that is not canonical, and never overwrites a signature. Its `action`
+  is a lowercase identifier. Before it signs it shows the proposal, any rung skip with its
+  justification hash, and the new session expiry of an extension. `ssh-keygen` is looked up only
+  in absolute `PATH` entries. The other hunt commands belong to TASK-024.
+- Approval is not wired to any action yet; TASK-016 and TASK-024 bind execution to the session.
 - `HuntSession` (`bladerunner.hunt.session`): a hunt with a fixed scope, TTL and mode that
   always ends and never reopens. It observes by default, records evidence before every state
   change, and closes if evidence cannot be written (TASK-011).
@@ -95,6 +119,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `CONTRIBUTING.md`.
 
 ### Changed
+- `Scope` gains `cluster`, which defaults to `"local"` (TASK-015).
 - **Breaking:** the `monitor` mode is now `observe`, and `--mode monitor` is no longer a
   documented value. Any mode other than `enforce` only observes (TASK-011).
 - Claude code review runs on demand only (label `claude-review`), with a turn

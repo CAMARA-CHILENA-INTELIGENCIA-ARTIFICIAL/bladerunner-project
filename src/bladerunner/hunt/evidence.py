@@ -29,7 +29,7 @@ from typing import Any
 
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.redaction import Redactor
-from bladerunner.hunt.session import EvidenceError, SessionInfo
+from bladerunner.hunt.session import SESSION_ID, EvidenceError, SessionInfo
 
 _VERSION = 1
 _SESSION = "session.json"
@@ -37,7 +37,6 @@ _MANIFEST = "manifest.json"
 _PARTIAL_MANIFEST = "manifest.partial"
 _EVENTS = "events"
 
-_SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")
 _EVENT_FILE = re.compile(rf"{_EVENTS}/([0-9]{{6}}|[1-9][0-9]{{6,}})\.json")
 
 # What the session says of an observation: where and when it was accepted, and in which state it
@@ -80,7 +79,7 @@ class EvidenceStore:
 
     def __init__(self, root: Path, info: SessionInfo, *, clock: Clock | None = None) -> None:
         # The id becomes a directory name.
-        if not _SESSION_ID.fullmatch(info.session_id):
+        if not SESSION_ID.fullmatch(info.session_id):
             raise ValueError("invalid session_id")
         self._session_id = info.session_id
         self._path = Path(os.path.abspath(root)) / info.session_id
@@ -173,6 +172,19 @@ class EvidenceStore:
             except OSError as exc:
                 raise EvidenceError(f"cannot write {_MANIFEST}") from exc
             return digest
+
+    def chain_head(self) -> tuple[int, str]:
+        """The number and SHA-256 of the last event written. Event 0 is ``session.json``."""
+        with self._lock:
+            return len(self._hashes) - 1, self._head
+
+    def verify_prefix(self, upto: int) -> str | None:
+        """See the function of the same name. It reads the disk, never what is in memory."""
+        return verify_prefix(self._path, upto)
+
+    def read_event(self, seq: int) -> tuple[str, dict[str, object]]:
+        """See the function of the same name. It reads the disk, never what is in memory."""
+        return read_event(self._path, seq)
 
     def _begin(self) -> None:
         """Accept nothing more until the operation ends, which it may never do.
@@ -276,10 +288,10 @@ def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> N
         if seq != previous + 1:
             problems.append(f"{name}: its number does not follow the previous one")
         previous = seq
-        link = {"v": _VERSION, "seq": seq, "session_id": session_id, "prev_hash": head}
+        previous_hash = head
         head, event = _read(path / name)
         hashes[name] = head
-        if any(event.get(field) != value for field, value in link.items()):
+        if not _follows(event, seq, session_id, previous_hash):
             problems.append(f"{name}: damaged, or does not follow the previous file")
 
     if _MANIFEST not in found:
@@ -293,6 +305,81 @@ def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> N
     digest = hashlib.sha256(manifest).hexdigest()
     if expected_manifest not in (None, _NO_OUTSIDE_HASH, digest):
         problems.append(f"{_MANIFEST}: does not have the expected hash")
+
+
+def _follows(event: dict[str, object], seq: int, session_id: str, prev_hash: object) -> bool:
+    """Whether an event says that it is number ``seq`` and comes after ``prev_hash``."""
+    link = {"v": _VERSION, "seq": seq, "session_id": session_id, "prev_hash": prev_hash}
+    return all(event.get(field) == value for field, value in link.items())
+
+
+def chain_head(path: Path) -> tuple[int, str]:
+    """The number and SHA-256 of the last event on disk. Event 0 is ``session.json``.
+
+    It follows the highest event number on disk and checks neither the chain nor the links.
+    A decision that must be trusted uses ``verify_prefix``.
+    """
+    path = Path(os.path.abspath(path))
+    try:
+        numbers = [
+            int(entry.stem)
+            for entry in (path / _EVENTS).iterdir()
+            if _EVENT_FILE.fullmatch(f"{_EVENTS}/{entry.name}")
+        ]
+        seq = max(numbers, default=0)
+        name = f"{_EVENTS}/{seq:06d}.json" if seq else _SESSION
+        return seq, _read(path / name)[0]
+    except OSError as exc:
+        raise EvidenceError("cannot read the evidence") from exc
+
+
+def verify_prefix(path: Path, upto: int) -> str | None:
+    """The SHA-256 of event ``upto`` if events 0..``upto`` are intact on disk, otherwise None.
+
+    Later events are not read. It never raises: whatever cannot be read is not intact.
+    None covers a missing, unreadable or altered event before ``upto``, and any broken link. An
+    altered event ``upto`` still gives a hash, a different one: the caller MUST compare the result
+    with the hash it expects, the one that was signed.
+    """
+    if type(upto) is not int or upto < 0:
+        return None
+    try:
+        return _verify_prefix(Path(os.path.abspath(path)), upto)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _verify_prefix(path: Path, upto: int) -> str | None:
+    for folder in (path, path / _EVENTS):
+        if _is_link(folder) or not folder.is_dir():
+            return None
+    digest, session_id = "", path.name
+    # Lazily, so that a huge ``upto`` stops at the first file that is missing.
+    for seq in range(upto + 1):
+        entry = path / (_SESSION if seq == 0 else f"{_EVENTS}/{seq:06d}.json")
+        if _is_link(entry) or not entry.is_file():
+            return None
+        previous = digest
+        digest, event = _read(entry)
+        if seq == 0:
+            if event.get("session_id") != session_id:
+                return None
+        elif not _follows(event, seq, session_id, previous):
+            return None
+    return digest
+
+
+def read_event(path: Path, seq: int) -> tuple[str, dict[str, object]]:
+    """The SHA-256 of event ``seq`` and its content, read from the same bytes.
+
+    It checks nothing else: the content is empty if it is not a JSON object, and only a hash that
+    is compared with an expected one says that it was not altered. Raises ``OSError`` if the event
+    cannot be read, and ``ValueError`` if ``seq`` is not the number of an event.
+    """
+    if type(seq) is not int or seq < 0:
+        raise ValueError("seq must be the number of an event")
+    path = Path(os.path.abspath(path))
+    return _read(path / (_SESSION if seq == 0 else f"{_EVENTS}/{seq:06d}.json"))
 
 
 def _manifest(session_id: str, head: str, hashes: dict[str, str]) -> dict[str, object]:

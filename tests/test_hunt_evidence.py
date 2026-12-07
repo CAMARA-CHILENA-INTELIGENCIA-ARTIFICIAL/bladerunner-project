@@ -28,6 +28,7 @@ from bladerunner.hunt import evidence
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
 from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.redaction import Redactor
 from bladerunner.hunt.session import (
     EvidenceError,
@@ -48,6 +49,8 @@ SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
 HALF = "hunt"
 SECRET = HALF + "er2"
 UNSEALED = ["manifest.json: missing, the session is not sealed"]
+
+REQUEST = ApprovalRequest(b"payload", (b"signature",))
 
 
 def make_info(session_id: str = ID, opened_by: str = "ana") -> SessionInfo:
@@ -1035,16 +1038,18 @@ def test_unavailable_is_recorded_whatever_the_sensor_is_called(tmp_path: Path, s
 def test_a_long_actor_does_not_erase_an_extension(tmp_path: Path, accepted: bool) -> None:
     signers = []
 
-    def verify_extension(info: SessionInfo, expiry: datetime, actor: str, signature: bytes) -> bool:
+    def verify_extension(
+        info: SessionInfo, expiry: datetime, actor: str, approval: ApprovalRequest
+    ) -> bool:
         signers.append(actor)
         return accepted
 
     session = open_hunt(tmp_path, verify_extension=verify_extension)
     if accepted:
-        session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, signature=b"")
+        session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, approval=REQUEST)
     else:
         with pytest.raises(ExtensionRejected):
-            session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, signature=b"")
+            session.extend_ttl(timedelta(hours=1), actor=TOO_LONG, approval=REQUEST)
     event = last_event(tmp_path, session)
     assert event["type"] == ("ttl_extended" if accepted else "extension_rejected")
     assert event["payload"]["actor"] == "[too long]"
@@ -1057,7 +1062,7 @@ def test_only_an_abort_accepts_an_odd_actor(tmp_path: Path, actor: Any) -> None:
     with pytest.raises(ValueError, match="actor"):
         session.apply(Event.PREPARE, actor=actor)
     with pytest.raises(ValueError, match="actor"):
-        session.extend_ttl(timedelta(hours=1), actor=actor, signature=b"")
+        session.extend_ttl(timedelta(hours=1), actor=actor, approval=REQUEST)
     session.apply(Event.ABORT, actor=actor)
     assert last_event(tmp_path, session)["payload"]["actor"] == "unknown"
 
@@ -1385,3 +1390,176 @@ def test_a_relative_path_is_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyP
     folder, _ = make_evidence(tmp_path, SEALED)
     monkeypatch.chdir(folder)
     assert verify_evidence(Path(os.curdir)) == []
+
+
+# --- Chain head and verified prefix ---
+
+
+def flip(path: Path, index: int = 5) -> None:
+    data = bytearray(path.read_bytes())
+    data[index] ^= 1
+    path.write_bytes(bytes(data))
+
+
+def test_the_chain_head_is_the_last_event_on_disk(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    folder = tmp_path / ID
+    assert store.chain_head() == (0, sha256(folder / "session.json"))
+    assert evidence.chain_head(folder) == store.chain_head()
+    store.append("sensor", "log", {})
+    store.append("sensor", "log", {})
+    assert store.chain_head() == (2, sha256(event_path(folder, 2)))
+    assert evidence.chain_head(folder) == store.chain_head()
+    store.seal()
+    assert evidence.chain_head(folder) == (2, sha256(event_path(folder, 2)))
+
+
+def test_the_chain_head_of_a_missing_folder_is_an_evidence_error(tmp_path: Path) -> None:
+    with pytest.raises(EvidenceError):
+        evidence.chain_head(tmp_path / ID)
+
+
+def test_an_intact_prefix_gives_the_hash_of_its_last_event(tmp_path: Path) -> None:
+    store = open_store(tmp_path, events=4)
+    folder = tmp_path / ID
+    assert store.verify_prefix(0) == sha256(folder / "session.json")
+    for seq in range(1, 5):
+        assert store.verify_prefix(seq) == sha256(event_path(folder, seq))
+        assert evidence.verify_prefix(folder, seq) == sha256(event_path(folder, seq))
+    store.seal()
+    assert evidence.verify_prefix(folder, 2) == sha256(event_path(folder, 2))
+
+
+def test_nothing_beyond_the_head_or_below_zero_is_a_prefix(tmp_path: Path) -> None:
+    open_store(tmp_path, events=2)
+    folder = tmp_path / ID
+    assert evidence.verify_prefix(folder, 3) is None
+    assert evidence.verify_prefix(folder, -1) is None
+    assert evidence.verify_prefix(folder, True) is None  # a bool is not a number here
+    assert evidence.verify_prefix(folder, "1") is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("changed", [0, 1, 2, 3])
+def test_a_changed_file_up_to_the_checkpoint_is_not_intact(tmp_path: Path, changed: int) -> None:
+    open_store(tmp_path, events=5)
+    folder = tmp_path / ID
+    target = folder / "session.json" if changed == 0 else event_path(folder, changed)
+    original = evidence.verify_prefix(folder, 3)
+    flip(target)
+    after = evidence.verify_prefix(folder, 3)
+    assert after != original
+    if changed < 3:
+        assert after is None  # the next file no longer follows it
+
+
+def test_a_changed_checkpoint_event_does_not_give_the_signed_hash(tmp_path: Path) -> None:
+    open_store(tmp_path, events=2)
+    folder = tmp_path / ID
+    signed = evidence.verify_prefix(folder, 2)
+    event_path(folder, 2).write_bytes(event_path(folder, 2).read_bytes() + b" ")
+    assert evidence.verify_prefix(folder, 2) != signed
+
+
+def test_a_deleted_event_up_to_the_checkpoint_is_not_intact(tmp_path: Path) -> None:
+    open_store(tmp_path, events=4)
+    folder = tmp_path / ID
+    event_path(folder, 3).unlink()
+    assert evidence.verify_prefix(folder, 3) is None
+    assert evidence.verify_prefix(folder, 2) is not None
+
+
+def test_events_after_the_checkpoint_do_not_matter(tmp_path: Path) -> None:
+    open_store(tmp_path, events=5)
+    folder = tmp_path / ID
+    before = evidence.verify_prefix(folder, 2)
+    assert before is not None
+    flip(event_path(folder, 4))
+    event_path(folder, 5).write_bytes(b"\xff not json")
+    event_path(folder, 3).unlink()
+    assert evidence.verify_prefix(folder, 2) == before
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda path: path.write_bytes(b"\xff\xfe not json"),
+        lambda path: path.write_bytes(b"[1]"),
+        lambda path: path.write_bytes(b"[" * 100_000),
+        lambda path: path.unlink(),
+        lambda path: (path.unlink(), path.mkdir()),
+    ],
+    ids=["garbled", "not-an-object", "too-deep", "missing", "a-directory"],
+)
+@pytest.mark.parametrize("name", ["session.json", "events/000002.json"])
+def test_unreadable_files_are_not_a_prefix_and_raise_nothing(
+    tmp_path: Path, name: str, damage: Callable[[Path], object]
+) -> None:
+    open_store(tmp_path, events=2)
+    folder = tmp_path / ID
+    damage(folder / name)
+    assert evidence.verify_prefix(folder, 2) is None
+
+
+def test_a_session_json_of_another_session_is_not_a_prefix(tmp_path: Path) -> None:
+    open_store(tmp_path, events=1)
+    folder = tmp_path / ID
+    other = tmp_path / OTHER_ID
+    shutil.copytree(folder, other)
+    assert evidence.verify_prefix(other, 1) is None
+
+
+def test_a_deleted_or_unreadable_folder_is_not_a_prefix_and_raises_nothing(
+    tmp_path: Path,
+) -> None:
+    store = open_store(tmp_path, events=2)
+    folder = tmp_path / ID
+    shutil.rmtree(folder / "events")
+    assert store.verify_prefix(2) is None
+    assert evidence.verify_prefix(folder, 0) is None
+    shutil.rmtree(folder)
+    assert store.verify_prefix(0) is None
+    assert evidence.verify_prefix(tmp_path / "nothing" / ID, 0) is None
+    assert evidence.verify_prefix(Path("\0"), 0) is None
+
+
+@pytest.mark.parametrize("name", ["", "events", "session.json", "events/000002.json"])
+def test_links_are_not_a_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    open_store(tmp_path, events=2)
+    folder = tmp_path / ID
+    assert evidence.verify_prefix(folder, 2) is not None
+    real = evidence._is_link
+    target = folder / name if name else folder
+    monkeypatch.setattr(evidence, "_is_link", lambda path: path == target or real(path))
+    assert evidence.verify_prefix(folder, 2) is None
+    if name == "events/000002.json":
+        assert evidence.verify_prefix(folder, 1) is not None  # the link is after the checkpoint
+
+
+@pytest.mark.parametrize("error", [PermissionError("denied"), FileNotFoundError("gone")])
+def test_a_file_that_goes_away_while_it_is_read_is_not_a_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    open_store(tmp_path, events=2)
+    folder = tmp_path / ID
+
+    def failing(path: Path) -> tuple[str, dict[str, object]]:
+        raise error
+
+    monkeypatch.setattr(evidence, "_read", failing)
+    assert evidence.verify_prefix(folder, 2) is None
+
+
+@pytest.mark.parametrize("upto", [10**9, 10**12, 10**30])
+def test_a_huge_checkpoint_is_not_a_prefix_and_costs_nothing(tmp_path: Path, upto: int) -> None:
+    open_store(tmp_path, events=3)
+    started = time.monotonic()
+    assert evidence.verify_prefix(tmp_path / ID, upto) is None
+    assert time.monotonic() - started < 1
+
+
+def test_the_fake_recorder_rejects_a_bool_like_the_store() -> None:
+    from tests.hunt_fakes import FakeRecorder
+
+    fake = FakeRecorder()
+    assert fake.verify_prefix(True) is None
+    assert fake.verify_prefix(0) is not None

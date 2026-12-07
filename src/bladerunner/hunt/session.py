@@ -15,10 +15,24 @@ or only logged if the close was already being written. An abort of a closed sess
 An observation is redacted outside the lock, so events can be stored while it waits. Its event says
 where it was accepted (``accepted_seq``, the number that the next event had then, and
 ``accepted_order``), when and in which state, and ``late`` if a transition was stored meanwhile.
+
+A checkpoint records the evidence shown so far: the number and hash of the last event before it, a
+nonce and both clocks. What a human signs names a checkpoint, and is later checked against it. A
+proposal is opened with ``open_proposal``: it writes ``proposal_opened`` and then the ``propose``
+transition, both before the state changes. Only ``open_proposal`` guarantees a ``proposal_opened``
+event: ``apply(Event.PROPOSE)`` reaches the same state without one, and a session reached that
+way has no ``current_proposal``.
+
+An approval is settled with ``settle_approval``: under the lock it runs a check that it receives
+(this module knows nothing of signatures), spends the nonce and writes ``approval_accepted``, or
+writes ``approval_rejected`` with the reason. A closed session writes neither: the reason is only
+logged. The check sees the session as it is (``ApprovalContext``); settling does not apply the TTL,
+so a due session is reported by the check and closed by its next use.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import re
 import secrets
@@ -27,18 +41,30 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Annotated, NoReturn, Protocol, TypeVar
+from typing import TYPE_CHECKING, Annotated, NoReturn, Protocol, TypeVar, cast
 
 from pydantic import BaseModel, StringConstraints
 
+from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
+from bladerunner.hunt.redaction import Redactor
+
+if TYPE_CHECKING:  # proposals imports this module
+    from bladerunner.hunt.proposals import (
+        ApprovalRequest,
+        NonceConsumer,
+        ProposalDraft,
+        ProposalRecord,
+        TargetRef,
+    )
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-# Source and types of the events the session writes about itself. Sensors cannot use them.
+# Source and types of the events the session writes about itself. Sensors cannot use them, and
+# readers must check the source as well as the type.
 _SESSION = "session"
 _SESSION_TYPES = (
     "transition",
@@ -46,11 +72,24 @@ _SESSION_TYPES = (
     "ttl_extended",
     "extension_rejected",
     "record_rejected",
+    "checkpoint",
+    "proposal_opened",
+    "approval_accepted",
+    "approval_rejected",
+    "policy_decision",
+    "containment_verified",
+    "containment_active",
 )
 
-# Source of the events that say that a sensor gave no data. Only ``record_unavailable`` uses it.
+# Source of the events that the session writes about its sensors: that one gave no data
+# (``record_unavailable``) or went over a limit.
 _SENSORS = "sensors"
 _SENSOR_STATUS = "sensor_status"
+_LIMIT_EXCEEDED = "limit_exceeded"
+_RESERVED_TYPES = (*_SESSION_TYPES, _SENSOR_STATUS, _LIMIT_EXCEEDED)
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")  # ``hs-`` and 16 hex digits; matched with fullmatch
 
 # Sources and types. Only ASCII, so that none has characters that look like others.
 _NAME = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
@@ -70,8 +109,16 @@ _MAX_COPIED = 200_000
 # Provisional: TASK-027 will measure what a hunt needs.
 MAX_TTL = timedelta(hours=4)
 MAX_EXTENSION = timedelta(hours=1)
+# Extensions that a session takes, and how long it can live from created_at, on either clock.
+# Past that, a new session with a revised scope.
+MAX_EXTENSIONS = 4
+MAX_LIFETIME = timedelta(hours=8)
 
-_LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+
+# Reasons that the session itself gives when it settles an approval.
+NONCE_REUSED = "nonce_reused"
+SESSION_CLOSED = "session_closed"
 
 
 class Mode(str, Enum):
@@ -87,9 +134,10 @@ class Trigger(str, Enum):
 class Scope(BaseModel, frozen=True, revalidate_instances="always"):
     """The one Kubernetes object under investigation. Wildcards are not valid names."""
 
-    namespace: Annotated[str, StringConstraints(pattern=rf"^{_LABEL}$", max_length=63)]
+    cluster: Annotated[str, StringConstraints(pattern=rf"^{LABEL}$", max_length=63)] = "local"
+    namespace: Annotated[str, StringConstraints(pattern=rf"^{LABEL}$", max_length=63)]
     kind: Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9]*$", max_length=63)]
-    name: Annotated[str, StringConstraints(pattern=rf"^{_LABEL}(\.{_LABEL})*$", max_length=253)]
+    name: Annotated[str, StringConstraints(pattern=rf"^{LABEL}(\.{LABEL})*$", max_length=253)]
 
 
 class SessionInfo(BaseModel, frozen=True):
@@ -105,7 +153,11 @@ class SessionInfo(BaseModel, frozen=True):
 
 
 class Recorder(Protocol):
-    """Where the evidence of one session goes."""
+    """Where the evidence of one session goes.
+
+    The session logs only the type of an exception that a method raises, never its message,
+    but an exception must still not carry payload text.
+    """
 
     def redact(self, payload: object) -> object:
         """Return what ``append`` takes as a payload. It can be slow, and several can run at once."""
@@ -123,6 +175,70 @@ class Recorder(Protocol):
     def seal(self) -> str:
         """Accept no more events and return the SHA-256 of the manifest."""
 
+    def chain_head(self) -> tuple[int, str]:
+        """The number and SHA-256 of the last event stored. Event 0 is the session itself."""
+
+    def verify_prefix(self, upto: int) -> str | None:
+        """The SHA-256 of event ``upto`` if events 0..``upto`` are intact on disk, else None.
+
+        None covers a missing, unreadable or altered event before ``upto``, and broken links. An
+        altered event ``upto`` still gives a hash, a different one: callers MUST compare the
+        result with the expected signed hash."""
+
+    def read_event(self, seq: int) -> tuple[str, Mapping[str, object]]:
+        """The SHA-256 of event ``seq`` and its content, read from the same bytes on disk.
+
+        It checks nothing else. It raises ``OSError`` if the event cannot be read."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Checkpoint:
+    """A checkpoint as written: event ``seq``, whose file has hash ``sha256``.
+
+    It cites the evidence shown before it, event ``upto_seq`` (always ``seq - 1``) with hash
+    ``upto_head``. ``issued_wall`` has no fractions of a second.
+    """
+
+    seq: int
+    sha256: str
+    nonce: str
+    upto_seq: int
+    upto_head: str
+    issued_wall: datetime
+    issued_mono: float
+    transitions: int
+    proposal_id: str | None
+    state: State
+
+
+@dataclasses.dataclass(frozen=True)
+class ApprovalContext:
+    """What an approval check sees, taken under the session's lock.
+
+    ``checkpoints`` lists every checkpoint written, as (seq, proposal_id), in order: it only says
+    where they are, and the check reads their content from the evidence. ``pending_accepted`` has
+    the ``accepted_seq`` of the observations that were accepted and are not stored yet. ``stored``
+    is the number of the last event written.
+    """
+
+    info: SessionInfo
+    state: State
+    transitions: int
+    proposal: ProposalRecord | None
+    checkpoints: tuple[tuple[int, str | None], ...]
+    pending_accepted: tuple[int, ...]
+    stored: int
+    expires_at: datetime
+    deadline: float
+    overdue: bool
+    now_wall: datetime
+    now_mono: float
+    recorder: Recorder
+
+
+# Returns why the approval is rejected, or None. It must not write anything.
+ApprovalCheck = Callable[[ApprovalContext], "str | None"]
+
 
 class TransitionRejected(Exception):
     """The event is not allowed in the current state or mode."""
@@ -136,12 +252,14 @@ class EvidenceError(Exception):
     """Evidence could not be written. The session, if there is one, is closed."""
 
 
-# Receives the session, the resulting expiry, the actor and the signature. Signing the
+# Receives the session, the resulting expiry, the actor and the signed request. Signing the
 # resulting expiry, not the added time, means a signature cannot extend a session twice.
-ExtensionVerifier = Callable[[SessionInfo, datetime, str, bytes], bool]
+ExtensionVerifier = Callable[[SessionInfo, datetime, str, "ApprovalRequest"], bool]
 
 
-def deny_extension(info: SessionInfo, expires_at: datetime, actor: str, signature: bytes) -> bool:
+def deny_extension(
+    info: SessionInfo, expires_at: datetime, actor: str, approval: ApprovalRequest
+) -> bool:
     return False
 
 
@@ -158,6 +276,23 @@ def _require_timedelta(name: str, value: object) -> None:
 def _is_name(value: object) -> bool:
     # A subclass of str can say that it is not equal to a reserved name.
     return type(value) is str and _NAME.fullmatch(value) is not None
+
+
+# Only for what goes to the log: its fingerprints are never read, so the key is not kept. They are
+# random per process, so they cannot be matched with the fingerprints in the evidence. The Redactor
+# keeps no state between calls, so one shared instance is safe from any thread. What bounds its work
+# is the ``_MAX_TEXT`` cap that ``_recordable`` applies before the text reaches it.
+_LOG_REDACTOR = Redactor(secrets.token_bytes(32))
+_LOG_PLACEHOLDER = "[unavailable]"
+
+
+def _loggable(text: object) -> str:
+    """Text for a log line: redacted, then cut. Never raises; a failure leaves a placeholder."""
+    try:
+        clean = _LOG_REDACTOR.redact(_recordable(text))
+        return clean[:_MAX_LOGGED_ACTOR] if isinstance(clean, str) else _LOG_PLACEHOLDER
+    except Exception:  # noqa: BLE001 - the log path never fails, and never shows the input
+        return _LOG_PLACEHOLDER
 
 
 def _recordable(text: object) -> str:
@@ -219,6 +354,9 @@ class HuntSession:
         self._stored = 0  # events, without session.json
         self._transitions = 0
         self._accepted = 0
+        self._proposals = 0  # ids given, so that none is used twice
+        self._proposal: ProposalRecord | None = None
+        self._checkpoints: list[tuple[int, str | None]] = []  # where each one is, and its proposal
         self._writing = False  # still set after a write means that it was interrupted
         self._manifest_sha256: str | None = None
 
@@ -233,6 +371,7 @@ class HuntSession:
         except OverflowError as exc:
             raise ValueError("ttl ends after the last possible date") from exc
         self._deadline = self._clock.monotonic() + ttl.total_seconds()
+        self._extensions = 0
         self._overdue = False
 
         self._info = SessionInfo(
@@ -276,6 +415,15 @@ class HuntSession:
         return self._expires_at
 
     @property
+    def current_proposal(self) -> ProposalRecord | None:
+        """The proposal opened with ``open_proposal`` that has not been rejected, if any.
+
+        A failed containment keeps it. A proposal state reached with ``apply`` has none, and a
+        closed session has none.
+        """
+        return None if self.state is State.CLOSED else self._proposal
+
+    @property
     def manifest_sha256(self) -> str | None:
         """Set once the evidence is sealed. Keep a copy outside the evidence directory.
 
@@ -304,6 +452,83 @@ class HuntSession:
                 raise TransitionRejected("the session was closed during the transition")
             return reached
 
+    def open_proposal(self, draft: ProposalDraft, *, actor: str) -> ProposalRecord:
+        """Give the draft the next id, record it and take ``propose``. Only while observing.
+
+        Ids are ``pr-1``, ``pr-2``, ... and are never reused in a session, not even after a reject.
+        """
+        from bladerunner.hunt.proposals import ProposalDraft, ProposalRecord
+
+        if type(draft) is not ProposalDraft:
+            raise TypeError("draft must be a ProposalDraft")
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        fields = {name: getattr(draft, name) for name in ProposalDraft.model_fields}
+        with self._lock:
+            record = self._run(
+                lambda: self._open_proposal(ProposalRecord, fields, actor), TransitionRejected
+            )
+            if self._current() is State.CLOSED:
+                raise TransitionRejected("the session was closed while the proposal was opened")
+            return record
+
+    def checkpoint(self, *, actor: str, proposal_id: str | None = None) -> Checkpoint:
+        """Record what has been shown so far, for a human to sign. Any open state.
+
+        With ``proposal_id`` it names the current proposal, and is only taken in ``proposal``.
+        """
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        with self._lock:
+            checkpoint = self._run(lambda: self._checkpoint(actor, proposal_id), TransitionRejected)
+            if self._current() is State.CLOSED:
+                raise TransitionRejected("the session was closed during the checkpoint")
+            return checkpoint
+
+    def approval_request(
+        self,
+        proposal_id: str | None,
+        checkpoint: Checkpoint,
+        *,
+        action: str,
+        rung: int,
+        target: TargetRef,
+        valid_for: timedelta,
+        session_expires_at: datetime | None = None,
+        skip_from_rung: int | None = None,
+        justification_sha256: str | None = None,
+    ) -> bytes:
+        """The canonical bytes an operator signs to approve ``action`` on ``checkpoint``.
+
+        The session, the evidence, the nonce and the issue time come from the checkpoint; the
+        approval is valid for ``valid_for`` after it. For ``extend_ttl`` pass the new expiry as
+        ``session_expires_at``. Nothing is validated beyond the encoding: the verifier refuses
+        a payload that does not fit its rules.
+        """
+        if proposal_id != checkpoint.proposal_id:
+            raise ValueError("proposal_id must be the one the checkpoint names")
+
+        def stamp(moment: datetime) -> str:
+            return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        issued = checkpoint.issued_wall
+        payload: dict[str, object] = {
+            "v": 1,
+            "session_id": self._info.session_id,
+            "proposal_id": proposal_id,
+            "action": action,
+            "rung": rung,
+            "target": dict(target),
+            "evidence": {"seq": checkpoint.seq, "sha256": checkpoint.sha256},
+            "skip_from_rung": skip_from_rung,
+            "justification_sha256": justification_sha256,
+            "nonce": checkpoint.nonce,
+            "issued_at": stamp(issued),
+            "expires_at": stamp(issued + valid_for),
+            "session_expires_at": None if session_expires_at is None else stamp(session_expires_at),
+        }
+        return canonical(payload)
+
     def record(self, source: str, type: str, payload: Mapping[str, object]) -> str:
         """Store an observation and return its citation.
 
@@ -312,7 +537,7 @@ class HuntSession:
         """
         if not _is_name(source) or source.startswith((_SESSION, _SENSORS)):
             raise ValueError(f"source must match {_NAME.pattern} and not be a reserved one")
-        if not _is_name(type) or type in (*_SESSION_TYPES, _SENSOR_STATUS):
+        if not _is_name(type) or type in _RESERVED_TYPES:
             raise ValueError(f"type must match {_NAME.pattern} and not be one of the session's")
         return self._observe(source, type, payload)
 
@@ -328,7 +553,17 @@ class HuntSession:
         }
         return self._observe(_SENSORS, _SENSOR_STATUS, payload)
 
-    def extend_ttl(self, extra: timedelta, *, actor: str, signature: bytes) -> None:
+    def extend_ttl(self, extra: timedelta, *, actor: str, approval: ApprovalRequest) -> None:
+        """Extend the TTL by ``extra`` if ``approval`` signs the resulting expiry.
+
+        The limits come first, under the lock: a fifth extension, or one that would make the
+        session live more than ``MAX_LIFETIME`` from ``created_at``, is rejected without asking
+        the verifier, so no signature is checked and no nonce is spent.
+
+        The approval is checked like an action's, on a checkpoint without proposal and with the
+        session's scope as its target. If the object in scope was recreated or is gone, the
+        extension is rejected (``target_recreated``): open a new session with a revised scope.
+        """
         _require_text("actor", actor)
         recorded = _recordable(actor)  # the verifier needs the real one
         current, proposed = self._run(
@@ -336,7 +571,7 @@ class HuntSession:
         )
         # Outside the lock: a slow or hung verifier must never block an abort.
         try:
-            accepted = self._verify_extension(self._info, proposed, actor, signature)
+            accepted = self._verify_extension(self._info, proposed, actor, approval)
         except Exception as exc:  # noqa: BLE001 - whatever it is, the extension is rejected
             # Only its type: the message or the traceback could hold the signature.
             name = type(exc).__name__
@@ -350,19 +585,69 @@ class HuntSession:
             if self._current() is State.CLOSED:
                 raise ExtensionRejected("the session was closed during the extension")
 
+    def inspect_approval(self, check: ApprovalCheck) -> str | None:
+        """Run ``check`` under the lock and return its reason. It writes and spends nothing.
+
+        Advisory: it does not go through ``_run``, so it can see the state between two steps of an
+        operation that a signal handler interrupted. Only ``settle_approval`` decides.
+        """
+        with self._lock:
+            return check(self._approval_context())
+
+    def settle_approval(
+        self,
+        check: ApprovalCheck,
+        *,
+        nonce: str,
+        nonces: NonceConsumer,
+        summary: Mapping[str, object],
+    ) -> bool:
+        """Accept an approval, or record why not. True only if it was accepted and written.
+
+        Under the lock: run ``check``; if it passes, spend the nonce and write ``approval_accepted``
+        with the current head; otherwise write ``approval_rejected`` with the reason. A nonce
+        that was spent already, or a nonce store that fails, is ``nonce_reused``. If the write fails
+        after the nonce was spent, the nonce stays spent and ``EvidenceError`` is raised. A closed
+        session writes nothing and returns False: the reason is only logged. Inside another
+        operation it raises ``TransitionRejected``. ``summary`` must hold no signature, only hashes.
+        """
+        with self._lock:
+            return self._run(
+                lambda: self._settle(check, nonce, nonces, dict(summary)), TransitionRejected
+            )
+
+    def _approval_context(self) -> ApprovalContext:
+        return ApprovalContext(
+            info=self._info,
+            state=self._current(),
+            transitions=self._transitions,
+            proposal=self._proposal,
+            checkpoints=tuple(self._checkpoints),
+            pending_accepted=tuple(
+                cast(int, accepted["accepted_seq"]) for accepted, _ in self._observing.values()
+            ),
+            stored=self._stored,
+            expires_at=self._expires_at,
+            deadline=self._deadline,
+            overdue=self._overdue,
+            now_wall=self._clock.now(),
+            now_mono=self._clock.monotonic(),
+            recorder=self._recorder,
+        )
+
     def _abort(self, actor: str, detail: str) -> State:
         request = (Event.ABORT, actor, detail)
         if self._position is not State.CLOSED:
             self._closing.append(request)  # closed from here on
         if not self._closing or self._closing[0] is not request:
             # Already closed, or closing: the close records it if it is not written yet.
-            shown = actor[:_MAX_LOGGED_ACTOR]
+            shown = _loggable(actor)
             logger.warning("%s: aborted by %r once closed or closing", self._info.session_id, shown)
             return State.CLOSED
         # Whatever is in progress sees the request when it ends and records it. In this order: an
         # observation stops being one only during an operation.
         if self._observing or self._busy:
-            shown = actor[:_MAX_LOGGED_ACTOR]
+            shown = _loggable(actor)
             logger.warning("%s: aborted by %r mid-operation", self._info.session_id, shown)
         else:
             self._run(lambda: None, TransitionRejected)
@@ -442,6 +727,122 @@ class HuntSession:
         waiting = self._closing and self._closing[0][0] in (event, Event.TTL_EXPIRED)
         return State.CLOSED if waiting else self._position
 
+    def _open_proposal(
+        self, record: type[ProposalRecord], fields: dict[str, object], actor: str
+    ) -> ProposalRecord:
+        self._apply_ttl()
+        state = self._current()
+        if state is not State.OBSERVING:
+            reason = f"a proposal cannot be opened in {state.value}"
+            self._record_rejection("transition_rejected", reason, actor)
+            raise TransitionRejected(reason)
+        self._proposals += 1
+        proposal = record.model_validate({"proposal_id": f"pr-{self._proposals}", **fields})
+        # The proposal first: both events are written before the state changes.
+        self._write(
+            _SESSION, "proposal_opened", {"actor": actor, **proposal.model_dump(mode="json")}
+        )
+        self._advance(Event.PROPOSE, actor, proposal.proposal_id)
+        self._proposal = proposal
+        return proposal
+
+    def _checkpoint(self, actor: str, proposal_id: object) -> Checkpoint:
+        self._apply_ttl()
+        state = self._current()
+        reason = None
+        if state is State.CLOSED:
+            reason = "the session is closed"
+        elif proposal_id is not None and not (
+            state is State.PROPOSAL
+            and self._proposal is not None
+            and type(proposal_id) is str  # a subclass can say it is equal to anything
+            and proposal_id == self._proposal.proposal_id
+        ):
+            reason = "a checkpoint can only name the current proposal, in proposal"
+        if reason is not None:
+            self._record_rejection("transition_rejected", reason, actor, "checkpoint")
+            raise TransitionRejected(reason)
+        # Under the lock, so the checkpoint is the event that follows this head.
+        upto_seq, upto_head = self._head(self._stored)
+        now = self._clock.now().astimezone(timezone.utc).replace(microsecond=0)
+        checkpoint = Checkpoint(
+            seq=upto_seq + 1,
+            sha256="",
+            nonce=secrets.token_hex(16),
+            upto_seq=upto_seq,
+            upto_head=upto_head,
+            issued_wall=now,
+            issued_mono=self._clock.monotonic(),
+            transitions=self._transitions,
+            proposal_id=proposal_id if type(proposal_id) is str else None,
+            state=state,
+        )
+        payload = {
+            "actor": actor,
+            "nonce": checkpoint.nonce,
+            "upto_seq": upto_seq,
+            "upto_head": upto_head,
+            "issued_wall": now.replace(tzinfo=None).isoformat() + "Z",
+            "issued_mono": checkpoint.issued_mono,
+            "transitions": checkpoint.transitions,
+            "proposal_id": checkpoint.proposal_id,
+            "state": state.value,
+        }
+        self._write(_SESSION, "checkpoint", payload)
+        self._checkpoints.append((checkpoint.seq, checkpoint.proposal_id))
+        digest = self._head(checkpoint.seq)[1]
+        return dataclasses.replace(checkpoint, sha256=digest)
+
+    def _settle(
+        self,
+        check: ApprovalCheck,
+        nonce: str,
+        nonces: NonceConsumer,
+        summary: dict[str, object],
+    ) -> bool:
+        context = self._approval_context()
+        reason = check(context)
+        if context.state is State.CLOSED:
+            # The evidence takes no more. The line is fixed: nothing the check returned is logged.
+            logger.warning("%s: approval rejected once closed", self._info.session_id)
+            return False
+        if reason is None:
+            try:
+                spent = nonces.consume(self._info.session_id, nonce) is True
+            except Exception as exc:  # noqa: BLE001 - a store that fails never accepts
+                name = type(exc).__name__
+                logger.error("%s: the nonce store failed: %s", self._info.session_id, name)
+                spent = False
+            if spent:
+                seq, digest = self._head(self._stored)
+                head = {"seq": seq, "sha256": digest}
+                self._write(_SESSION, "approval_accepted", {**summary, "current_head": head})
+                return True
+            reason = NONCE_REUSED
+        self._write(_SESSION, "approval_rejected", {**summary, "reason": _recordable(reason)})
+        return False
+
+    def _head(self, expected: int) -> tuple[int, str]:
+        """The head of the evidence, which must be event ``expected``. If not, close.
+
+        A head that is not the last event written means that nobody knows what a checkpoint cites.
+        """
+        try:
+            seq, digest = self._recorder.chain_head()
+            if type(seq) is not int or seq != expected:
+                raise ValueError("the head is not the last event written")
+            if type(digest) is not str or not _SHA256.fullmatch(digest):
+                raise ValueError("the head has no valid hash")
+            return seq, digest
+        except Exception as exc:
+            self._position = State.CLOSED
+            logger.error(
+                "%s: evidence head unreadable (%s), session closed",
+                self._info.session_id,
+                type(exc).__name__,
+            )
+            raise EvidenceError("cannot read the evidence head; the session is closed") from exc
+
     def _accept(self, ticket: object, source: str) -> None:
         self._apply_ttl()
         if self._current() is State.CLOSED:
@@ -488,10 +889,20 @@ class HuntSession:
             self._reject_extension("the extension must be positive", actor)
         if extra > self._max_extension:
             self._reject_extension("the extension is too long", actor)
+        if self._extensions >= MAX_EXTENSIONS:
+            self._reject_extension(f"too many extensions: {MAX_EXTENSIONS} at most", actor)
         try:
-            return current, current + extra
+            proposed = current + extra
         except OverflowError:
             self._reject_extension("the extension ends after the last possible date", actor)
+        # The lifetime is measured on the expiry, never on the wall clock now. One check bounds
+        # both clocks: the wall expiry and the monotonic deadline start together (ttl after
+        # created_at and after the monotonic reading at creation) and every extension moves both
+        # by the same amount, so the deadline is never more than MAX_LIFETIME after creation
+        # either. The TTL then closes the session on whichever clock gets there first.
+        if proposed - self._info.created_at > MAX_LIFETIME:
+            self._reject_extension(f"the session would live more than {MAX_LIFETIME}", actor)
+        return current, proposed
 
     def _extend(self, current: datetime, proposed: datetime, actor: str, accepted: bool) -> None:
         self._check_extendable(current, actor)
@@ -501,6 +912,7 @@ class HuntSession:
         self._write(_SESSION, "ttl_extended", payload)
         self._expires_at = proposed
         self._deadline += (proposed - current).total_seconds()
+        self._extensions += 1
 
     def _apply_ttl(self) -> None:
         """Close the session if it is overdue, unless an action is in progress."""
@@ -555,6 +967,8 @@ class HuntSession:
             if len(others) > _MAX_ALSO_REQUESTED:
                 payload["also_requested_omitted"] = len(others) - _MAX_ALSO_REQUESTED
         self._write(_SESSION, "transition", payload, target)
+        if target in (State.OBSERVING, State.CLOSED):
+            self._proposal = None  # a proposal is over whichever way the session leaves it
 
     def _write(
         self,
@@ -582,7 +996,11 @@ class HuntSession:
             return citation
         except BaseException as exc:
             self._position = State.CLOSED
-            logger.exception("%s: evidence failure, session closed", self._info.session_id)
+            logger.error(
+                "%s: evidence failure (%s), session closed",
+                self._info.session_id,
+                exc.__class__.__name__,  # ``type`` is a parameter here,
+            )
             if isinstance(exc, Exception):
                 raise EvidenceError("cannot write evidence; the session is closed") from exc
             raise
@@ -601,7 +1019,7 @@ class HuntSession:
     def _record_rejection(self, type: str, reason: str, actor: str, detail: str = "") -> None:
         if self._current() is State.CLOSED:
             # The evidence takes no more. The detail is not redacted, so it stays out of the log.
-            shown = actor[:_MAX_LOGGED_ACTOR]
+            shown = _loggable(actor)
             logger.warning("%s: %s by %r: %s", self._info.session_id, type, shown, reason)
             return
         self._write(_SESSION, type, {"reason": reason, "actor": actor, "detail": detail})

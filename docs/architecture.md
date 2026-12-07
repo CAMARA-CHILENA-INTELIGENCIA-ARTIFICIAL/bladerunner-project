@@ -144,7 +144,8 @@ Known limits:
 - An identity that looks like a secret is hidden for good, because the fingerprint key is never
   saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded
   must be decided before TASK-015 and TASK-024.
-- Redaction of observations runs one at a time, so a large hostile one delays those of other sensors.
+- Redaction of observations runs one at a time, so a large hostile one delays those of other
+  sensors.
 - The evidence of a session has no size limit. A flood can fill the disk, and the failed write
   closes the session.
 - On POSIX only the owner can read the evidence folders that the store creates. A root folder that
@@ -161,6 +162,96 @@ Known limits:
   Always pass that value to `verify_evidence`, which reports `None` as a problem.
 
 `python examples/hunt_session_demo.py` shows the whole cycle, including a changed copy being caught.
+
+## Signed approval
+
+An irreversible containment step needs a fresh signature from a human who has seen the evidence.
+The `bladerunner.approval` package checks it; the model never holds it, and nothing in it runs an
+action. Design decisions: ADR-009 (the signed evidence snapshot) and ADR-010 (rungs within one
+session) in `docs/decisions.md`.
+
+The flow:
+
+1. `HuntSession.checkpoint(actor=..., proposal_id=...)` writes a reserved `checkpoint` event
+   (source `session`) with the head of the chain at that point, a nonce issued by the session and
+   the issue times. Sensors cannot write that type.
+2. `HuntSession.approval_request(...)` returns the canonical bytes to sign (RFC 8785 subset,
+   `bladerunner.hunt.canonical`, re-exported by `bladerunner.approval.canonical`).
+3. The operator reads the request and signs exactly those bytes:
+   `bladerunner approve request.json --key ~/.ssh/id_ed25519`. It writes `request.json.sig` (or
+   `--out`), never overwrites a file, and signs nothing if the bytes are not canonical. It first
+   prints the proposal, any rung skip with its justification hash, and the new session expiry of
+   an extension.
+4. `ApprovalVerifier.verify(ApprovalRequest(payload, signatures), session)` checks, just before
+   acting, in the order of `ReasonCode`; the first failure wins. It records `approval_accepted`
+   (with the signed head and the head at the time of acting) or `approval_rejected` (with the
+   reason and the hashes of what was received, never the signature) in the session's evidence while
+   the session is open. A rejection after it is closed, or from inside another session operation, is
+   only logged.
+   The nonce is spent in the same step.
+5. An extension of the TTL goes through `HuntSession.extend_ttl(extra, actor=..., approval=...)`,
+   which asks `ApprovalVerifier.extension_verifier(session)`.
+
+Payload version 1 carries `v`, `session_id`, `proposal_id`, `action`, `rung`, `target`
+(`cluster`, `namespace`, `kind`, `name`, `uid`), `evidence` (`seq` of the checkpoint and the
+`sha256` of its file, which fixes the chain up to it), `skip_from_rung` and `justification_sha256`
+(both or neither: ADR-010), `nonce` (32 hex characters), `issued_at`, `expires_at` and, only for
+`extend_ttl`, `session_expires_at`. An extension uses rung 0, no proposal and the session's scope
+as target. `action` is a lowercase identifier (`[a-z][a-z0-9_]{0,63}`). `Scope` has a `cluster`
+that defaults to `"local"`. The payload is strict: unknown keys, floats and anything that is not
+the exact canonical spelling are refused.
+
+### `allowed_signers`
+
+One signer per line, in the format of `ssh-keygen`, restricted:
+
+```
+alice@operator namespaces="bladerunner-approval" ssh-ed25519 AAAA...
+bob@security   namespaces="bladerunner-approval" sk-ssh-ed25519@openssh.com AAAA...
+```
+
+- The principal is `<name>@operator` or `<name>@security`; the part after `@` is the role.
+- The `namespaces="bladerunner-approval"` option is mandatory. Wildcards (`*`, `?`, `!`) and
+  comma lists are refused.
+- Only `ssh-ed25519` and `sk-ssh-ed25519@openssh.com` keys. A duplicate key, a BOM, a lone
+  carriage return or an empty file is refused, and one bad line invalidates the whole file.
+- `load_allowed_signers` parses it; the verifier gives `ssh-keygen` a temporary copy of what was
+  parsed, never the original file, and checks a signature for one principal at a time
+  (`ssh-keygen -Y verify -I <principal>`). `find-principals` only picks candidates.
+
+### Roles and limits
+
+`ApprovalVerifier` takes `roles` (which rungs each role may sign, and `"extend_ttl"`), the rungs
+that need two people (two distinct principals), the maximum validity of an approval (at most 15
+minutes) and the clock skew (60 seconds by default). Building that policy from configuration is
+TASK-022. Other limits: at most 4 signatures and 8 KiB of payload per request; at most 4
+extensions per session, and a session never lives more than 8 hours from its creation.
+
+An approval is rejected when the evidence before its checkpoint changed, a state transition
+happened after it, an observation accepted before the checkpoint was stored after it, either
+clock says it expired, the target object was recreated (its UID changed), or the nonce was used
+before. Events that sensors keep writing after the checkpoint do not invalidate it.
+
+Nonces are one file per consumed nonce in `<evidence root>/.approval-nonces/`, created with
+`O_CREAT|O_EXCL` and synced, so two threads or processes cannot both win. The nonce, the head of
+the chain and the hashes of an approval pass through the evidence redactor unchanged
+(`tests/test_redaction_keeps_approval_fields.py`).
+
+### Known limits
+
+- Python is not a sandbox. The checks protect against a hostile agent's data and a mistaken
+  operator, not against code running in the controller's own process.
+- `ssh-keygen` (an OpenSSH that supports `-Y sign` and `-Y verify`) is a system requirement, not a
+  Python dependency. It is looked up only in absolute `PATH` entries, never in the current
+  directory. If it is missing, signing and verification fail closed.
+- Approving does not execute anything yet. TASK-016 and TASK-024 will bind execution to the
+  session's `authorize` transition together with the `approval_accepted` record.
+- The only CLI command of this task is `bladerunner approve`. The rest of the hunt CLI belongs to
+  TASK-024.
+- The target UID comes from a `TargetResolver`; until the controller (TASK-024) provides one, only
+  the test double `StaticTargetResolver` exists.
+- The signed checkpoint heads are a partial external anchor for the evidence; the seal hash must
+  still be kept outside the evidence directory.
 
 ## Overview
 

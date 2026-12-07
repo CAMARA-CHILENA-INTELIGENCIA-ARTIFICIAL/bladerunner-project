@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
+
+from bladerunner.approval.doubles import StaticTargetResolver
 
 
 class FakeRecorder:
@@ -43,6 +46,26 @@ class FakeRecorder:
             self.sealed = True
         return "f" * 64
 
+    def _hash(self, seq: int) -> str:
+        return hashlib.sha256(f"event-{seq}".encode()).hexdigest()
+
+    def chain_head(self) -> tuple[int, str]:
+        return len(self.events), self._hash(len(self.events))
+
+    def verify_prefix(self, upto: int) -> str | None:
+        if type(upto) is not int or not 0 <= upto <= len(self.events):
+            return None
+        return self._hash(upto)
+
+    def read_event(self, seq: int) -> tuple[str, dict[str, object]]:
+        if type(seq) is not int or not 1 <= seq <= len(self.events):
+            raise FileNotFoundError(f"event {seq}")
+        source, event_type, payload = self.events[seq - 1]
+        content: dict[str, object] = {"seq": seq, "source": source, "type": event_type}
+        content["payload"] = payload
+        content.update(self.observed[seq - 1] or {})
+        return self._hash(seq), content
+
     @contextmanager
     def _write(self, operation: str) -> Iterator[None]:
         self.reentered = self.reentered or self._writing
@@ -59,3 +82,7 @@ class FakeRecorder:
 
     def of_type(self, type: str) -> list[dict[str, object]]:
         return [payload for _, event_type, payload in self.events if event_type == type]
+
+
+class FakeTargetResolver(StaticTargetResolver):
+    """The demo's static resolver, reused as the hunt tests' resolver (tests may import both packages)."""
