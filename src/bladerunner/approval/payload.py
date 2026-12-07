@@ -17,11 +17,12 @@ from pydantic import AfterValidator, BaseModel, Field, StringConstraints, Valida
 
 from bladerunner.approval.canonical import CanonicalError, canonical
 from bladerunner.hunt.proposals import ACTION, PROPOSAL_ID, TargetRef
+from bladerunner.hunt.session import SESSION_ID
 
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 _NONCE = re.compile(r"^[0-9a-f]{32}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_SESSION_ID = re.compile(r"^hs-[0-9a-f]{16}$")
+_SESSION_ID = f"^{SESSION_ID.pattern}$"  # pydantic searches: anchor it
 
 
 class PayloadError(ValueError):
@@ -55,7 +56,7 @@ class EvidenceRef(BaseModel, frozen=True, extra="forbid", strict=True):
 
 class ApprovalPayload(BaseModel, frozen=True, extra="forbid", strict=True):
     v: Annotated[int, Field(ge=1, le=1)]
-    session_id: Annotated[str, StringConstraints(pattern=_SESSION_ID.pattern)]
+    session_id: Annotated[str, StringConstraints(pattern=_SESSION_ID)]
     proposal_id: Annotated[str, StringConstraints(pattern=PROPOSAL_ID.pattern)] | None
     action: Annotated[str, StringConstraints(pattern=ACTION.pattern)]
     rung: Rung

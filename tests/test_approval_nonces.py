@@ -16,8 +16,9 @@ from pathlib import Path
 import pytest
 
 from bladerunner.approval import nonces as nonces_module
-from bladerunner.approval.nonces import NONCE, SESSION_ID, NonceStore
+from bladerunner.approval.nonces import NONCE, NonceStore
 from bladerunner.hunt.proposals import NonceConsumer
+from bladerunner.hunt.session import SESSION_ID
 
 SESSION_A = "hs-0123456789abcdef"
 SESSION_B = "hs-fedcba9876543210"

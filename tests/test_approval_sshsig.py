@@ -235,7 +235,7 @@ def test_windows_refuses_non_exe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
 
 @pytest.mark.parametrize(
-    "found", ["ssh-keygen", "./ssh-keygen", ".\ssh-keygen.EXE", "bin/ssh-keygen"]
+    "found", ["ssh-keygen", "./ssh-keygen", r".\ssh-keygen.EXE", "bin/ssh-keygen"]
 )
 def test_a_relative_result_is_refused(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, found: str

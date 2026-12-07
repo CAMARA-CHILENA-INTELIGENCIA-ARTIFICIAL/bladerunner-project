@@ -89,6 +89,7 @@ _LIMIT_EXCEEDED = "limit_exceeded"
 _RESERVED_TYPES = (*_SESSION_TYPES, _SENSOR_STATUS, _LIMIT_EXCEEDED)
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")  # ``hs-`` and 16 hex digits; matched with fullmatch
 
 # Sources and types. Only ASCII, so that none has characters that look like others.
 _NAME = re.compile(r"[a-z][a-z0-9_.-]{0,62}")

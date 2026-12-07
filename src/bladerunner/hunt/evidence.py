@@ -29,7 +29,7 @@ from typing import Any
 
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.redaction import Redactor
-from bladerunner.hunt.session import EvidenceError, SessionInfo
+from bladerunner.hunt.session import SESSION_ID, EvidenceError, SessionInfo
 
 _VERSION = 1
 _SESSION = "session.json"
@@ -37,7 +37,6 @@ _MANIFEST = "manifest.json"
 _PARTIAL_MANIFEST = "manifest.partial"
 _EVENTS = "events"
 
-_SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")
 _EVENT_FILE = re.compile(rf"{_EVENTS}/([0-9]{{6}}|[1-9][0-9]{{6,}})\.json")
 
 # What the session says of an observation: where and when it was accepted, and in which state it
@@ -80,7 +79,7 @@ class EvidenceStore:
 
     def __init__(self, root: Path, info: SessionInfo, *, clock: Clock | None = None) -> None:
         # The id becomes a directory name.
-        if not _SESSION_ID.fullmatch(info.session_id):
+        if not SESSION_ID.fullmatch(info.session_id):
             raise ValueError("invalid session_id")
         self._session_id = info.session_id
         self._path = Path(os.path.abspath(root)) / info.session_id

@@ -11,8 +11,9 @@ import re
 import stat
 from pathlib import Path
 
+from bladerunner.hunt.session import SESSION_ID
+
 NONCE = re.compile(r"[0-9a-f]{32}")
-SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")
 
 _DIRNAME = ".approval-nonces"
 _FLAGS = (
