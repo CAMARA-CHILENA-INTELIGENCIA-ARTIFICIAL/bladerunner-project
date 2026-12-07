@@ -253,3 +253,40 @@ def test_fdopen_failure_closes_descriptor(
     assert sshsig.verify(PAYLOAD, signature, signers, "alice@operator") is False
     assert len(closed) == 1
     assert list(scratch.iterdir()) == []
+
+
+def _count_spawns(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    spawned: list[object] = []
+    real = subprocess.Popen
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        spawned.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    return spawned
+
+
+def test_oversized_payload_never_reaches_ssh_keygen(
+    signed: tuple[Path, bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signers, signature = signed
+    spawned = _count_spawns(monkeypatch)
+    big = b"x" * (sshsig.MAX_PAYLOAD_BYTES + 1)
+    assert sshsig.verify(big, signature, signers, "alice@operator") is False
+    with pytest.raises(sshsig.SshKeygenFailed):
+        sshsig.sign(big, tmp_path / "id")
+    assert spawned == []
+
+
+def test_payload_at_the_cap_is_still_passed_on(
+    signed: tuple[Path, bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signers, signature = signed
+    spawned = _count_spawns(monkeypatch)
+    edge = b"x" * sshsig.MAX_PAYLOAD_BYTES
+    assert sshsig.verify(edge, signature, signers, "alice@operator") is False
+    assert len(spawned) == 1
+    with pytest.raises(sshsig.SshKeygenFailed):  # no such key: it ran and failed
+        sshsig.sign(edge, tmp_path / "no-such-key")
+    assert len(spawned) == 2
