@@ -1407,7 +1407,7 @@ def test_an_extension_past_the_lifetime_is_rejected_whatever_the_wall_clock_says
     assert "more than" in str(rejected["reason"])
 
 
-def test_an_extension_past_the_lifetime_by_the_monotonic_clock_is_rejected(
+def test_the_lifetime_ignores_both_clocks_moving_before_the_extension(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(session_module, "MAX_LIFETIME", TTL + timedelta(minutes=25))
@@ -1419,3 +1419,48 @@ def test_an_extension_past_the_lifetime_by_the_monotonic_clock_is_rejected(
         hunt.extend(timedelta(minutes=25) + MICROSECOND)
     hunt.extend(timedelta(minutes=25))
     assert len(calls) == 1
+
+
+def _extended_to_the_lifetime(monkeypatch: pytest.MonkeyPatch) -> Hunt:
+    monkeypatch.setattr(session_module, "MAX_LIFETIME", TTL + timedelta(minutes=25))
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: True)
+    hunt.extend(timedelta(minutes=25))
+    assert hunt.session.expires_at == START + session_module.MAX_LIFETIME
+    return hunt
+
+
+def test_at_the_lifetime_the_monotonic_clock_alone_closes_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hunt = _extended_to_the_lifetime(monkeypatch)
+    hunt.clock.wall -= timedelta(hours=5)  # the wall clock is set back by hours
+    hunt.clock.mono += session_module.MAX_LIFETIME.total_seconds()  # only this one reaches it
+    assert hunt.session.state is State.CLOSED
+    with pytest.raises(ExtensionRejected, match="expired or closed"):
+        hunt.extend(timedelta(minutes=1))
+    assert (
+        hunt.recorder.of_type("ttl_extended") != []
+        and len(hunt.recorder.of_type("ttl_extended")) == 1
+    )
+
+
+def test_at_the_lifetime_the_wall_clock_alone_closes_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hunt = _extended_to_the_lifetime(monkeypatch)
+    hunt.clock.wall = START + session_module.MAX_LIFETIME  # the monotonic clock is held
+    assert hunt.session.state is State.CLOSED
+    with pytest.raises(ExtensionRejected, match="expired or closed"):
+        hunt.extend(timedelta(minutes=1))
+    assert len(hunt.recorder.of_type("ttl_extended")) == 1
+
+
+def test_a_session_one_tick_before_the_lifetime_cannot_pass_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hunt = _extended_to_the_lifetime(monkeypatch)
+    hunt.clock.mono += session_module.MAX_LIFETIME.total_seconds() - 1.0
+    hunt.clock.wall -= timedelta(hours=5)
+    assert hunt.session.state is State.OBSERVING
+    with pytest.raises(ExtensionRejected, match="more than"):
+        hunt.extend(MICROSECOND)

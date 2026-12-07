@@ -282,6 +282,22 @@ def test_a_replayed_extension_is_rejected(tmp_path: Path, approval_keys: Keys) -
     assert bench.session.expires_at == extended
 
 
+def test_a_replayed_extension_to_the_same_signed_second_is_rejected_by_its_nonce(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = extension_bench(tmp_path, approval_keys)
+    request = extension(bench)
+    bench.session.extend_ttl(EXTRA, actor="carol", approval=request)
+    extended = bench.session.expires_at
+    tick = timedelta(microseconds=1)
+    assert stamp(extended + tick) == stamp(extended)  # the signed stamp names this expiry too
+    with pytest.raises(ExtensionRejected):
+        bench.session.extend_ttl(tick, actor="carol", approval=request)
+    assert bench.rejections() == ["nonce_reused"]
+    assert len(bench.events("ttl_extended")) == 1
+    assert bench.session.expires_at == extended
+
+
 def test_an_approval_of_an_action_does_not_extend(tmp_path: Path, approval_keys: Keys) -> None:
     bench = extension_bench(tmp_path, approval_keys)
     action = bench.request()
