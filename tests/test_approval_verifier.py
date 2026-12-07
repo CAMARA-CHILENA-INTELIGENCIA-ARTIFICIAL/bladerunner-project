@@ -921,3 +921,30 @@ def test_a_signers_copy_that_cannot_be_opened_is_cleaned_up(
     with pytest.raises(OSError):
         bench.verifier.precheck(signed(bench), bench.session)
     assert len(closed) == 1
+
+
+def test_oversized_inputs_are_not_hashed_into_the_rejection(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    big_payload = b'{"v":1}' + b" " * MAX_PAYLOAD_BYTES
+    big_signature = b"x" * (sshsig.MAX_SIGNATURE_BYTES + 1)
+    small = b"sig"
+    hashed: list[int] = []
+    real = hashlib.sha256
+
+    def spy(data: bytes = b"", **kwargs: Any) -> Any:
+        hashed.append(len(data))
+        return real(data, **kwargs)
+
+    monkeypatch.setattr(verifier_module.hashlib, "sha256", spy)
+    reject(
+        bench,
+        ApprovalRequest(big_payload, (big_signature, small)),
+        ReasonCode.BAD_PAYLOAD,
+    )
+    [record] = bench.events("approval_rejected")
+    assert record["payload_sha256"] is None
+    assert record["signatures_sha256"] == [None, real(small).hexdigest()]
+    assert len(big_payload) not in hashed
+    assert len(big_signature) not in hashed
