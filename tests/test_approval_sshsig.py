@@ -165,7 +165,7 @@ def test_argv_without_shell(signed: tuple[Path, bytes], monkeypatch: pytest.Monk
             seen.append({"argv": argv, "shell": kwargs.get("shell")})
             super().__init__(argv, **kwargs)
 
-        def communicate(self, input: Any = None, timeout: Any = None) -> Any:  # noqa: A002
+        def communicate(self, input: Any = None, timeout: Any = None) -> Any:
             seen.append({"input": input, "timeout": timeout})
             return super().communicate(input, timeout)
 

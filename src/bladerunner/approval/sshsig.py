@@ -14,10 +14,15 @@ import os
 import shutil
 import subprocess  # nosec B404 - fixed argv lists, never a shell
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+from typing import IO, cast
 
 NAMESPACE = "bladerunner-approval"
 TIMEOUT_S: float = 10
+MAX_SIGNATURE_BYTES = 64 * 1024
+_CLEANUP_S = 0.2
+_IS_WINDOWS = os.name == "nt"
 
 
 class SshKeygenMissing(RuntimeError):
@@ -30,47 +35,84 @@ class SshKeygenFailed(RuntimeError):
 
 @functools.lru_cache(maxsize=1)
 def _binary() -> str | None:
-    """Resolve ``ssh-keygen`` once; tests reset it with ``_binary.cache_clear()``."""
-    return shutil.which("ssh-keygen")
+    """Resolve ``ssh-keygen`` once; tests reset it with ``_binary.cache_clear()``.
+
+    On Windows only a real ``.exe`` is accepted: a ``.cmd``/``.bat`` found through PATHEXT
+    would run through cmd.exe and its argument parsing.
+    """
+    found = shutil.which("ssh-keygen")
+    if found is not None and _IS_WINDOWS and not found.lower().endswith(".exe"):
+        return None
+    return found
 
 
-def _run(args: list[str], payload: bytes | None) -> subprocess.CompletedProcess[bytes] | None:
-    """Run ssh-keygen; None on a missing binary, a timeout or an OS error."""
+def _stop(proc: "subprocess.Popen[bytes]") -> None:
+    """Kill the child and give up on any descendant that still holds the pipes."""
+    with contextlib.suppress(OSError):
+        proc.kill()
+    try:
+        proc.communicate(timeout=_CLEANUP_S)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass
+    # stdout and stderr are left to the garbage collector: closing a pipe that a reader
+    # thread is blocked on waits for the descendant that still holds it.
+    with contextlib.suppress(OSError, ValueError):
+        cast("IO[bytes]", proc.stdin).close()  # always a pipe: Popen was given stdin=PIPE
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=_CLEANUP_S)
+
+
+def _run(args: list[str], payload: bytes | None) -> tuple[int, bytes] | None:
+    """Run ssh-keygen; (returncode, stdout), or None on anything that is not a clean run.
+
+    The wall time is bounded by TIMEOUT_S plus a short cleanup, even if a descendant of
+    the child keeps the pipes open after the kill.
+    """
     binary = _binary()
     if binary is None:
         return None
     try:
-        return subprocess.run(  # nosec B603 - argv is a list built here, no shell
+        proc = subprocess.Popen(  # nosec B603 - argv is a list built here, no shell
             [binary, *args],
-            input=payload if payload is not None else b"",
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             shell=False,
-            timeout=TIMEOUT_S,
-            check=False,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except (OSError, ValueError):  # ValueError: NUL or lone surrogate in an argument
         return None
+    try:
+        out, _ = proc.communicate(payload if payload is not None else b"", timeout=TIMEOUT_S)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        _stop(proc)
+        return None
+    return proc.returncode, out
 
 
 def sign(payload: bytes, key: Path) -> bytes:
     """Sign ``payload`` (stdin) with ``key`` in the approval namespace; the signature is stdout.
 
     Raises SshKeygenMissing if the binary is missing and SshKeygenFailed on a timeout, an
-    OS error or a non-zero exit code. It never returns empty bytes.
+    OS error, an invalid argument (NUL) or a non-zero exit code. It never returns empty bytes.
     """
     if _binary() is None:
         raise SshKeygenMissing("ssh-keygen was not found on PATH")
     done = _run(["-Y", "sign", "-f", str(key), "-n", NAMESPACE], payload)
-    if done is None or done.returncode != 0 or not done.stdout:
+    if done is None or done[0] != 0 or not done[1]:
         raise SshKeygenFailed("ssh-keygen -Y sign failed")
-    return done.stdout
+    return done[1]
 
 
 @contextlib.contextmanager
-def _signature_file(signature: bytes):  # type: ignore[no-untyped-def]
+def _signature_file(signature: bytes) -> Iterator[str]:
     fd, name = tempfile.mkstemp(prefix="br-sig-", suffix=".sig")
     try:
-        with os.fdopen(fd, "wb") as handle:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
             handle.write(signature)
         yield name
     finally:
@@ -86,6 +128,8 @@ def verify(
     namespace: str = NAMESPACE,
 ) -> bool:
     """True only if ssh-keygen exits 0 for this principal and namespace. Never raises."""
+    if len(signature) > MAX_SIGNATURE_BYTES:
+        return False
     try:
         with _signature_file(signature) as sig_path:
             done = _run(
@@ -105,20 +149,24 @@ def verify(
             )
     except OSError:
         return False
-    return done is not None and done.returncode == 0
+    return done is not None and done[0] == 0
 
 
 def find_principals(signature: bytes, signers: Path) -> tuple[str, ...]:
     """Candidate principals whose key made ``signature``; empty on any failure.
 
-    It ignores the namespace, so it never decides anything by itself.
+    It ignores the namespace, so it never decides anything by itself. Its output may be a
+    pattern or a list from the signers file: callers must only pass to ``verify -I`` principals
+    taken from the parsed AllowedSigners, never a raw value returned here.
     """
+    if len(signature) > MAX_SIGNATURE_BYTES:
+        return ()
     try:
         with _signature_file(signature) as sig_path:
             done = _run(["-Y", "find-principals", "-f", str(signers), "-s", sig_path], None)
     except OSError:
         return ()
-    if done is None or done.returncode != 0:
+    if done is None or done[0] != 0:
         return ()
-    lines = done.stdout.decode("utf-8", errors="replace").splitlines()
+    lines = done[1].decode("utf-8", errors="replace").splitlines()
     return tuple(line.strip() for line in lines if line.strip())
