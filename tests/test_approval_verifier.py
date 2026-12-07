@@ -839,6 +839,36 @@ def test_the_verifier_refuses_bad_limits(
         )
 
 
+@pytest.mark.parametrize("allowed", [{True}, {False}, {1.0}, {"x"}, {"extend_ttl2"}, {None}])
+def test_roles_must_hold_rungs_or_extend_ttl(
+    tmp_path: Path, approval_keys: Keys, allowed: set[Any]
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    with pytest.raises(ValueError, match="roles"):
+        ApprovalVerifier(
+            bench.signers_path,
+            bench.allowed,
+            {"operator": frozenset(allowed)},
+            bench.nonces,
+            bench.resolver,
+            max_validity=VALIDITY,
+            two_person_rungs=TWO_PERSON,
+        )
+
+
+def test_roles_may_hold_rungs_and_extend_ttl(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    ApprovalVerifier(
+        bench.signers_path,
+        bench.allowed,
+        {"operator": frozenset({0, 4, "extend_ttl"})},
+        bench.nonces,
+        bench.resolver,
+        max_validity=VALIDITY,
+        two_person_rungs=TWO_PERSON,
+    )
+
+
 def test_an_approval_rejected_carries_its_reason() -> None:
     error = ApprovalRejected(ReasonCode.WRONG_RUNG)
     assert error.reason is ReasonCode.WRONG_RUNG
