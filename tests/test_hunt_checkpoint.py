@@ -214,6 +214,15 @@ def test_a_proposal_that_cannot_be_written_closes_the_session(failing_write: int
     assert hunt.session.current_proposal is None
 
 
+def test_a_closed_session_has_no_current_proposal() -> None:
+    hunt = Hunt(State.OBSERVING)
+    record = hunt.open()
+    assert hunt.session.current_proposal == record
+    hunt.session.apply(Event.ABORT, actor="bob")
+    assert hunt.session.state is State.CLOSED
+    assert hunt.session.current_proposal is None
+
+
 def test_an_abort_while_a_proposal_is_opened_wins() -> None:
     hunt = Hunt(State.OBSERVING)
 
