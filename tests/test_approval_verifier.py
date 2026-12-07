@@ -960,3 +960,18 @@ def test_oversized_inputs_are_not_hashed_into_the_rejection(
     assert record["signatures_sha256"] == [None, real(small).hexdigest()]
     assert len(big_payload) not in hashed
     assert len(big_signature) not in hashed
+    assert record["payload_len"] == len(big_payload)
+    assert record["signatures_len"] == [len(big_signature), len(small)]
+
+
+def test_a_signature_that_is_not_bytes_keeps_its_position_in_the_summary(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    request = signed(bench, "alice@operator")
+    odd = ApprovalRequest(request.payload, (b"sig", "text", request.signatures[0]))  # type: ignore[arg-type]
+    reject(bench, odd, ReasonCode.BAD_PAYLOAD)
+    [record] = bench.events("approval_rejected")
+    assert record["signatures_sha256"] == [hashlib.sha256(b"sig").hexdigest(), None, None]
+    assert record["signatures_len"] == [3, None, len(request.signatures[0])]
+    assert record["payload_len"] == len(request.payload)
