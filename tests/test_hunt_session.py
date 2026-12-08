@@ -39,7 +39,6 @@ from bladerunner.hunt.session import (
     SessionInfo,
     TransitionRejected,
     Trigger,
-    deny_extension,
 )
 from tests.hunt_fakes import TEST_POLICY, FakeRecorder, fields
 
@@ -1761,8 +1760,10 @@ def test_an_approval_after_the_seal_writes_nothing_and_logs_a_fixed_line(
 
 # --- Limits of the extensions ----------------------------------------------------------
 def test_deny_extension_is_still_the_default() -> None:
-    default = inspect.signature(HuntSession).parameters["verify_extension"].default
-    assert default is deny_extension
+    # None, not deny_extension, so that passing it with a factory is always seen; None denies.
+    parameters = inspect.signature(HuntSession).parameters
+    assert parameters["verify_extension"].default is None
+    assert parameters["extension_verifier_factory"].default is None
     hunt = Hunt()
     with pytest.raises(ExtensionRejected):
         hunt.extend()
@@ -1972,3 +1973,32 @@ def test_a_factory_is_called_once() -> None:
     hunt.extend(timedelta(minutes=1))
     hunt.extend(timedelta(minutes=1))
     assert calls == [hunt.session]
+
+
+def test_a_factory_error_is_reported_even_if_the_abort_cannot_be_written() -> None:
+    recorder = FakeRecorder()
+
+    def factory(session: HuntSession) -> NoReturn:
+        recorder.fail = True
+        raise FactoryBroke("no verifier")
+
+    with pytest.raises(FactoryBroke):
+        open_session(open_recorder=lambda info: recorder, extension_verifier_factory=factory)
+    assert recorder.sealed is False
+
+
+class Falsy:
+    """A verifier that is callable and false: it is still the one used."""
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __call__(self, *args: object) -> bool:
+        return True
+
+
+def test_a_false_verifier_is_not_replaced_by_the_default() -> None:
+    hunt = Hunt(State.OBSERVING, verify_extension=Falsy())
+    before = hunt.session.expires_at
+    hunt.extend()
+    assert hunt.session.expires_at == before + TTL
