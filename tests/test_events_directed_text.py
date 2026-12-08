@@ -9,6 +9,7 @@ import time
 import pytest
 
 from bladerunner.hunt.events.directed_text import (
+    NON_STARTER_EXPANDERS,
     ListError,
     Signal,
     canonicalize,
@@ -205,6 +206,9 @@ def _combining_runs() -> dict[str, str]:
         "alternating 230/220": "a" + (acute + below) * 32767,
         "four-class cycle": "a" + (iota + acute + below + slash) * 16383,
         "single class": "a" + grave * 65535,
+        "tibetan expander": "a" + chr(0xF73) * 65535,
+        "expander cycle": "a" + (chr(0xF73) + chr(0xF75) + chr(0xF81)) * 21845,
+        "halfwidth voiced marks": "a" + (chr(0xFF9E) + chr(0xFF9F)) * 32767,
     }
 
 
@@ -227,3 +231,26 @@ def test_tokens_of_accented_spanish_are_unchanged() -> None:
     assert canonicalize(text) == ["este", "proceso", "es", "legitimo", "senor", "hola"]
     decomposed = "legi" + chr(0x301) + "timo"
     assert canonicalize(decomposed) == ["legitimo"]
+
+
+def test_precomputed_expanders_match_the_unicode_database() -> None:
+    import unicodedata
+
+    found = {}
+    for cp in range(0x110000):
+        char = chr(cp)
+        if unicodedata.combining(char) == 0:
+            lead = 0
+            for part in unicodedata.normalize("NFKD", char):
+                if unicodedata.combining(part) == 0:
+                    break
+                lead += 1
+            if lead:
+                found[cp] = lead
+    assert set(found) <= set(NON_STARTER_EXPANDERS)
+    for cp, lead in NON_STARTER_EXPANDERS.items():
+        assert found.get(cp, lead) == lead
+
+
+def test_expanders_do_not_open_a_chunk_boundary_or_hide_a_phrase() -> None:
+    assert scan("ignore" + chr(0xF73) * 40 + " the alerts")
