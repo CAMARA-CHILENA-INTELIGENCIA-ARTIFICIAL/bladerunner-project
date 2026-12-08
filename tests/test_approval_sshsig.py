@@ -7,6 +7,7 @@ import os
 import posixpath
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -503,3 +504,25 @@ def test_a_clean_find_principals_logs_nothing(
 def test_the_minimum_openssh_is_documented() -> None:
     doc = " ".join((sshsig.__doc__ or "").split())
     assert "requires OpenSSH >= 8.2 (-Y find-principals)" in doc
+
+
+def test_the_find_principals_warning_is_logged_once_across_threads(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    barrier = threading.Barrier(8)
+
+    def race() -> None:
+        barrier.wait()
+        sshsig._warn_find_principals(1)
+
+    with caplog.at_level(logging.WARNING, logger=sshsig.__name__):
+        threads = [threading.Thread(target=race) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    assert len(_find_principals_warnings(caplog)) == 1
+
+
+def test_the_find_principals_warning_flag_is_guarded_by_a_lock() -> None:
+    assert isinstance(sshsig._warn_lock, type(threading.Lock()))

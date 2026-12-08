@@ -2017,9 +2017,12 @@ def _refused(hunt: Hunt, times: int) -> None:
             hunt.extend(timedelta(minutes=1))
 
 
-def test_hostile_extensions_past_the_session_cap_are_not_written() -> None:
-    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: False)
+def test_hostile_extensions_past_the_session_cap_are_not_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cap = session_module.MAX_REJECTIONS_PER_SESSION
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_PROPOSAL", cap + 100)
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: False)
     _refused(hunt, cap + 1)
     assert len(_extension_rejections(hunt)) == cap
     [notice] = hunt.recorder.of_type("approval_rejections_suppressed")
@@ -2058,3 +2061,38 @@ def test_extensions_refused_for_their_limits_are_capped_too(
             hunt.extend(timedelta(0))
     assert len(_extension_rejections(hunt)) == 2
     assert hunt.session.state is State.OBSERVING
+
+
+def test_hostile_extensions_cannot_drown_the_rejections_of_a_real_proposal() -> None:
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: False)
+    cap = session_module.MAX_REJECTIONS_PER_PROPOSAL
+    _refused(hunt, cap + 10)
+    assert len(_extension_rejections(hunt)) == cap  # the no-proposal key's cap
+    from tests.test_hunt_checkpoint import DRAFT
+
+    hunt.session.open_proposal(DRAFT, actor="engine")
+    settled = hunt.session.settle_approval(
+        lambda context: "wrong_rung",
+        nonce="ab" * 16,
+        nonces=None,
+        summary={"rung": 4},  # type: ignore[arg-type]
+    )
+    assert settled is False
+    assert hunt.recorder.of_type("approval_rejected")[-1] == {"rung": 4, "reason": "wrong_rung"}
+
+
+def test_extension_and_no_proposal_approval_rejections_share_one_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_PROPOSAL", 3)
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: False)
+    for _ in range(2):
+        hunt.session.settle_approval(
+            lambda context: "bad_signature",
+            nonce="ab" * 16,
+            nonces=None,
+            summary={},  # type: ignore[arg-type]
+        )
+    _refused(hunt, 3)
+    assert len(hunt.recorder.of_type("approval_rejected")) == 2
+    assert len(_extension_rejections(hunt)) == 1
