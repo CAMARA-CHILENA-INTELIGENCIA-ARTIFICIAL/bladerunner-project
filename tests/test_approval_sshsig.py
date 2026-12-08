@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 
+import ntpath
 import os
+import posixpath
 import shutil
 import subprocess
 import time
@@ -19,9 +21,9 @@ PAYLOAD = b'{"v":1,"action":"isolate"}'
 
 @pytest.fixture(autouse=True)
 def _fresh_binary_cache() -> Iterator[None]:
-    sshsig._binary.cache_clear()
+    sshsig._forget_binary()
     yield
-    sshsig._binary.cache_clear()
+    sshsig._forget_binary()
 
 
 def _signers(path: Path, key: Path, principal: str = "alice@operator") -> Path:
@@ -181,8 +183,10 @@ def test_missing_binary_rejects(
     signed: tuple[Path, bytes], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     signers, signature = signed
-    monkeypatch.setattr(shutil, "which", lambda _name, path=None: None)
-    sshsig._binary.cache_clear()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    sshsig._forget_binary()
     assert sshsig.verify(PAYLOAD, signature, signers, "alice@operator") is False
     assert sshsig.find_principals(signature, signers) == ()
     with pytest.raises(sshsig.SshKeygenMissing):
@@ -222,65 +226,130 @@ def test_oversized_signature_rejected(signed: tuple[Path, bytes]) -> None:
     assert sshsig.find_principals(big, signers) == ()
 
 
-def test_windows_refuses_non_exe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(sshsig, "_IS_WINDOWS", True)
-    monkeypatch.setenv("PATH", str(tmp_path))
-    cmd = str(tmp_path / "ssh-keygen.CMD")
-    monkeypatch.setattr(shutil, "which", lambda _name, path=None: cmd)
-    assert sshsig._binary() is None
-    sshsig._binary.cache_clear()
-    exe = str(tmp_path / "ssh-keygen.EXE")
-    monkeypatch.setattr(shutil, "which", lambda _name, path=None: exe)
-    assert sshsig._binary() == exe
+NAME = "ssh-keygen.exe" if os.name == "nt" else "ssh-keygen"
 
 
-@pytest.mark.parametrize(
-    "found", ["ssh-keygen", "./ssh-keygen", r".\ssh-keygen.EXE", "bin/ssh-keygen"]
-)
-def test_a_relative_result_is_refused(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, found: str
-) -> None:
-    monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.setattr(shutil, "which", lambda _name, path=None: found)
-    assert sshsig._binary() is None
+def _plant(folder: Path, name: str = NAME) -> Path:
+    """A file that looks like the binary. It is never run: only its path is looked at."""
+    folder.mkdir(parents=True, exist_ok=True)
+    planted = folder / name
+    planted.write_bytes(b"MZ not a real binary")
+    planted.chmod(0o755)
+    return planted
 
 
-def test_only_absolute_path_entries_are_searched(
+def test_the_binary_is_taken_from_an_absolute_path_entry(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    searched: list[str | None] = []
+    found = _plant(tmp_path / "bin")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "none"), str(tmp_path / "bin")]))
+    assert sshsig._binary() == str(found)
 
-    def which(_name: str, path: str | None = None) -> str | None:
-        searched.append(path)
-        return None
 
-    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "bin", str(tmp_path)]))
-    monkeypatch.setattr(shutil, "which", which)
+@pytest.mark.parametrize("entry", ["", ".", "bin"])
+def test_a_binary_planted_in_the_current_directory_is_never_chosen(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entry: str
+) -> None:
+    cwd = tmp_path / "cwd"
+    _plant(cwd)
+    _plant(cwd / "bin")
+    real = _plant(tmp_path / "real")
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("PATH", os.pathsep.join([entry, str(tmp_path / "real")]))
+    assert sshsig._binary() == str(real)
+
+
+def test_a_binary_planted_in_the_current_directory_does_not_stop_discovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cwd = tmp_path / "cwd"
+    _plant(cwd, "ssh-keygen.exe")
+    _plant(cwd, "ssh-keygen")
+    real = _plant(tmp_path / "real")
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("PATH", str(tmp_path / "real"))
+    assert sshsig._binary() == str(real)
+
+
+def test_nothing_found_is_not_remembered(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     assert sshsig._binary() is None
-    assert searched == [str(tmp_path)]
+    real = _plant(tmp_path / "real")
+    monkeypatch.setenv("PATH", str(tmp_path / "real"))
+    assert sshsig._binary() == str(real)
+
+
+def test_a_found_binary_is_remembered(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    real = _plant(tmp_path / "real")
+    monkeypatch.setenv("PATH", str(tmp_path / "real"))
+    assert sshsig._binary() == str(real)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert sshsig._binary() == str(real)
+
+
+def test_only_the_exact_name_is_accepted(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """On Windows a ``.cmd`` or ``.bat`` would run through cmd.exe; no PATHEXT search is made."""
+    folder = tmp_path / "bin"
+    for name in ("ssh-keygen.cmd", "ssh-keygen.bat", "ssh-keygen.com", "ssh-keygen.ps1"):
+        _plant(folder, name)
+    if os.name == "nt":
+        _plant(folder, "ssh-keygen")
+    monkeypatch.setenv("PATH", str(folder))
+    assert sshsig._binary() is None
+
+
+def test_a_directory_with_the_name_is_not_the_binary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "bin" / NAME).mkdir(parents=True)
+    real = _plant(tmp_path / "real")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "bin"), str(tmp_path / "real")]))
+    assert sshsig._binary() == str(real)
+
+
+def test_a_file_that_cannot_be_executed_is_skipped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    first = _plant(tmp_path / "first")
+    real = _plant(tmp_path / "real")
+    monkeypatch.setattr(sshsig.os, "access", lambda path, mode: path != str(first))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "first"), str(tmp_path / "real")]))
+    assert sshsig._binary() == str(real)
 
 
 def test_an_empty_path_finds_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PATH", "")
     assert sshsig._binary() is None
-    sshsig._binary.cache_clear()
     monkeypatch.delenv("PATH")
     assert sshsig._binary() is None
 
 
-@pytest.mark.skipif(
-    os.name != "nt", reason="the current directory is searched first only on Windows"
+@pytest.mark.parametrize(
+    ("entry", "searched"),
+    [
+        (r"C:\tools\bin", True),
+        ("C:/tools/bin", True),
+        (r"\\server\share\bin", True),
+        (r"\tools\bin", False),
+        ("/tools/bin", False),
+        (r"C:tools\bin", False),
+        (r"tools\bin", False),
+        (".", False),
+        ("", False),
+    ],
 )
-def test_a_binary_planted_in_the_current_directory_is_not_used(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    planted = tmp_path / "ssh-keygen.exe"
-    planted.write_bytes(b"MZ planted")
-    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
-    monkeypatch.chdir(tmp_path)
-    found = sshsig._binary()
-    assert found is None or not Path(found).resolve().is_relative_to(tmp_path.resolve())
-    assert found is None or os.path.isabs(found)
+def test_a_windows_entry_needs_a_drive_or_a_share(entry: str, searched: bool) -> None:
+    assert sshsig._searchable(entry, ntpath) is searched
+
+
+@pytest.mark.parametrize(
+    ("entry", "searched"),
+    [("/usr/bin", True), ("//usr/bin", True), ("usr/bin", False), (".", False), ("", False)],
+)
+def test_a_posix_entry_must_be_absolute(entry: str, searched: bool) -> None:
+    assert sshsig._searchable(entry, posixpath) is searched
 
 
 def test_fdopen_failure_closes_descriptor(
