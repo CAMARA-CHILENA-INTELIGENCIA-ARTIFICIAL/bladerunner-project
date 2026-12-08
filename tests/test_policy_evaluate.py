@@ -518,6 +518,37 @@ def test_step9_rung_four_without_two_person_rule_takes_one_signer() -> None:
     assert decision.outcome is Outcome.EXECUTE
 
 
+@pytest.mark.parametrize("rung", [3, 4])
+def test_step9_rungs_three_and_four_need_a_signature_whatever_the_policy_object_says(
+    rung: int,
+) -> None:
+    policy = with_policy(signature_required_rungs=frozenset(), two_person_rungs=frozenset())
+    decision = run(proposal(rung=rung), ladder=ladder(rung - 1), policy=policy)
+    assert decision.outcome is Outcome.PROPOSE_ONLY
+    assert decision.requires_signature is True
+    assert decision.reasons == (engine.SIGNATURE_MISSING,)
+
+
+@pytest.mark.parametrize("rung", [3, 4])
+def test_step7_rungs_three_and_four_need_a_corroboration_whatever_the_policy_object_says(
+    rung: int,
+) -> None:
+    thresholds = MappingProxyType(
+        {Rung.SUSPEND: 0, Rung.ISOLATE: 0, Rung.REVOKE: 0, Rung.TERMINATE: 0}
+    )
+    the_proposal = proposal(rung=rung, corroborations=())
+    approvals = (approval(the_proposal, "alice@security", "bob@security"),)
+    decision = run(
+        the_proposal,
+        *approvals,
+        ladder=ladder(rung - 1),
+        policy=with_policy(thresholds=thresholds),
+    )
+    assert decision.outcome is Outcome.PROPOSE_ONLY
+    assert decision.eligible is Rung.ISOLATE
+    assert decision.reasons == (engine.BELOW_THRESHOLD, engine.CORROBORATION_MISSING)
+
+
 def test_step9_rungs_one_and_two_need_a_signature_when_the_policy_says_so() -> None:
     policy = with_policy(signature_required_rungs=frozenset({1, 2, 3, 4}))
     the_proposal = proposal(rung=1)
