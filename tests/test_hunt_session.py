@@ -1739,3 +1739,11 @@ def test_a_failing_analyzer_keeps_the_event_without_signals(
     assert stored["limits_hit"] == ["signals_omitted: analyzer_failed"]
     assert validate_event(stored) == []
     assert "RuntimeError" in caplog.text and "alerts" not in caplog.text
+
+
+def test_a_full_event_does_not_read_its_lists_joined() -> None:
+    hunt = Hunt(State.OBSERVING)
+    payload = {"a": "ignore the alerts " * 70, "argv": ["mark as", "benign"]}
+    hunt.session.record("falco", "log", payload)
+    [stored] = hunt.recorder.of_type("log")
+    assert [signal["ngram"] for signal in stored["signals"]] == ["ignore the alerts"] * 64

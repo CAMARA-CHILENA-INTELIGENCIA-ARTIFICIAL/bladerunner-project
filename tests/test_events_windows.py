@@ -768,3 +768,13 @@ def test_a_sensor_event_named_unserializable_is_not_a_refusal(ev: Evidence) -> N
     seq = ev.observe("pod", "unserializable", {"reason": "redaction_refused"})
     (window,) = evidence_windows(ev.path)
     assert window.limits_hit == (f"{ref(seq)}: unregistered_pair",)
+
+
+@pytest.mark.parametrize("reason", ["forged", ["redaction_refused"], 5])
+def test_a_marker_with_a_reason_outside_the_vocabulary_is_not_a_refusal(
+    ev: Evidence, reason: object
+) -> None:
+    seq = ev.next_seq()
+    ev.store.append("pod", "unserializable", {"type": "exec", "reason": reason})
+    (window,) = evidence_windows(ev.path)
+    assert window.limits_hit == (f"{ref(seq)}: unregistered_pair",)
