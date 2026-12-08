@@ -17,6 +17,7 @@ schema of each registered pair lives in ``$defs`` and ``validate_event`` applies
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 from collections.abc import Mapping
@@ -180,14 +181,29 @@ def _resolve(node: dict[str, Any], root: dict[str, Any]) -> dict[str, Any]:
     return target  # type: ignore[no-any-return]
 
 
+# The packaged schemas, each read and checked once. They are never handed out: only copies are.
+_PACKAGED: dict[str, dict[str, Any]] = {}
+
+
+def _read_packaged(name: str) -> dict[str, Any]:
+    text = resources.files("bladerunner.hunt.events").joinpath(f"schemas/{name}.json")
+    schema: dict[str, Any] = json.loads(text.read_text(encoding="utf-8"))
+    check_schema(schema)
+    return schema
+
+
+def _packaged(name: str) -> dict[str, Any]:
+    schema = _PACKAGED.get(name)
+    if schema is None:
+        schema = _PACKAGED[name] = _read_packaged(name)
+    return schema
+
+
 def load_schema(name: str) -> dict[str, Any]:
     """A fresh copy of the packaged schema ``name`` (``event.v1`` or ``window.v1``), checked."""
     if type(name) is not str or name not in SCHEMA_NAMES:
         raise SchemaError("unknown schema")
-    text = resources.files("bladerunner.hunt.events").joinpath(f"schemas/{name}.json")
-    schema = json.loads(text.read_text(encoding="utf-8"))
-    check_schema(schema)
-    return dict(schema)
+    return copy.deepcopy(_packaged(name))
 
 
 def validate(instance: object, schema: Mapping[str, object]) -> list[str]:
@@ -212,18 +228,21 @@ def validate_event(event: object) -> list[str]:
     """The reasons ``event`` is not a valid normalized event; an empty list means it is.
 
     The envelope is checked against event.v1 and, for a registered pair, ``fields`` against the
-    closed schema of that pair. At most ``MAX_ERRORS`` reasons are returned.
+    closed schema of that pair. At most ``MAX_ERRORS`` reasons are returned. The packaged schema
+    is read and checked once, the first time, and never again.
     """
-    schema = load_schema("event.v1")
-    errors = validate(event, schema)
+    schema = _packaged("event.v1")
+    errors: list[str] = []
+    _walk(event, schema, schema, "$", errors)
     if errors:
-        return errors
+        return errors[:MAX_ERRORS]
     envelope: dict[str, Any] = event  # type: ignore[assignment]  # validated: an exact dict
     name = PAIR_SCHEMAS.get((envelope["source"], envelope["type"]))
     if name is None:
         return errors
     pair = {"$defs": schema["$defs"], "$ref": f"{_REF_PREFIX}{name}"}
-    return ["$.fields" + error[1:] for error in validate(envelope["fields"], pair)]
+    _walk(envelope["fields"], pair, pair, "$", errors)
+    return ["$.fields" + error[1:] for error in errors[:MAX_ERRORS]]
 
 
 def _add(errors: list[str], path: str, message: str) -> None:
