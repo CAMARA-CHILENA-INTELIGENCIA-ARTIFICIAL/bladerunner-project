@@ -22,6 +22,7 @@ EXPECTED: dict[tuple[State, Event], Transition] = {
     (S.CONTAINING, E.ACTION_FINISHED): Transition(S.VERIFYING),
     (S.VERIFYING, E.CONTAINMENT_HELD): Transition(S.CLOSED),
     (S.VERIFYING, E.CONTAINMENT_FAILED): Transition(S.PROPOSAL),
+    (S.VERIFYING, E.CONTINUE_HUNT): Transition(S.OBSERVING, enforce_only=True),
     (S.TRIGGERED, E.TTL_EXPIRED): Transition(S.CLOSED),
     (S.PREPARING, E.TTL_EXPIRED): Transition(S.CLOSED),
     (S.OBSERVING, E.TTL_EXPIRED): Transition(S.CLOSED),
@@ -36,7 +37,7 @@ EXPECTED: dict[tuple[State, Event], Transition] = {
 
 
 def test_table_matches_the_design() -> None:
-    assert len(EXPECTED) == 18
+    assert len(EXPECTED) == 19
     assert dict(TRANSITIONS) == EXPECTED
 
 
@@ -49,9 +50,9 @@ def test_every_non_final_state_can_abort(state: State) -> None:
     assert TRANSITIONS[(state, Event.ABORT)].target is State.CLOSED
 
 
-def test_only_authorize_is_enforce_only() -> None:
+def test_only_the_action_events_are_enforce_only() -> None:
     flagged = {key[1] for key, t in TRANSITIONS.items() if t.enforce_only}
-    assert flagged == {Event.AUTHORIZE}
+    assert flagged == {Event.AUTHORIZE, Event.CONTINUE_HUNT}
 
 
 def test_table_is_read_only() -> None:

@@ -87,6 +87,12 @@ class HuntMachine(RuleBasedStateMachine):
         if state in forward:
             self.apply(forward[state])
 
+    @rule()
+    def continue_hunt(self) -> None:
+        """Back to observing after a verified action, so that the loop is exercised."""
+        if self.session.state is State.VERIFYING:
+            self.apply(Event.CONTINUE_HUNT)
+
     @rule(seconds=st.sampled_from([0, 1, 60, 600, 7200]))
     def advance(self, seconds: int) -> None:
         self.clock.advance(timedelta(seconds=seconds))

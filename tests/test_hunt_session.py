@@ -288,6 +288,20 @@ def test_every_state_and_event(state: State, event: Event) -> None:
     assert hunt.session.manifest_sha256 == ("f" * 64 if hunt.recorder.sealed else None)
 
 
+def test_continue_hunt_returns_a_verified_session_to_observing() -> None:
+    hunt = Hunt(State.VERIFYING)
+    assert hunt.apply(Event.CONTINUE_HUNT) is State.OBSERVING
+    assert hunt.transitions()[-1] == ("verifying", "continue_hunt", "observing")
+    assert not hunt.recorder.sealed
+    assert hunt.apply(Event.PROPOSE) is State.PROPOSAL
+
+
+def test_continue_hunt_is_refused_in_observe_mode() -> None:
+    hunt = Hunt(State.OBSERVING, mode=Mode.OBSERVE)
+    with pytest.raises(TransitionRejected):
+        hunt.apply(Event.CONTINUE_HUNT)
+
+
 def test_plain_strings_get_no_special_treatment() -> None:
     hunt = Hunt()
     with pytest.raises(TransitionRejected):
