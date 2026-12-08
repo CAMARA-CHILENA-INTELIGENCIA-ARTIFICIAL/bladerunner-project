@@ -45,6 +45,10 @@ MAX_CANONICAL = 256 * 1024  # characters of canonical text that are examined
 CHUNK = 4096  # input characters canonicalized at a time
 MAX_WINDOW = 16
 MAX_NON_STARTERS = 30  # UAX #15 stream-safe limit
+# Characters of combining class 0 whose NFKD starts with non-starters, and how many. They count
+# toward a run of non-starters and are never a chunk boundary. Precomputed (Unicode 15.0); a
+# test recomputes the table from the running Unicode database and compares.
+NON_STARTER_EXPANDERS: dict[int, int] = {0xF73: 2, 0xF75: 2, 0xF81: 2, 0xFF9E: 1, 0xFF9F: 1}
 MAX_NGRAM = 6
 MAX_NGRAM_CHARS = 256  # event.v1.json: signal.ngram maxLength
 MAX_VERSION_CHARS = 64  # event.v1.json: signal.list_version maxLength
@@ -79,9 +83,11 @@ def _stream_safe(text: str) -> str:
     combining = unicodedata.combining
     out: list[str] = []
     run = 0
+    expanders = NON_STARTER_EXPANDERS
     for char in text:
-        if combining(char) != 0:
-            run += 1
+        weight = 1 if combining(char) != 0 else expanders.get(ord(char), 0)
+        if weight:
+            run += weight
             if run > MAX_NON_STARTERS:
                 continue
         else:
@@ -115,7 +121,9 @@ def canonicalize(text: str) -> list[str]:
     size = len(text)
     while start < size and total < MAX_CANONICAL:
         end = min(start + CHUNK, size)
-        while end < size and unicodedata.combining(text[end]) != 0:
+        while end < size and (
+            unicodedata.combining(text[end]) != 0 or ord(text[end]) in NON_STARTER_EXPANDERS
+        ):
             end += 1
         piece: list[str] = []
         total += _fold(text[start:end], piece)
