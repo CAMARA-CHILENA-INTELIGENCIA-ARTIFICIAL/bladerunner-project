@@ -1543,3 +1543,27 @@ def test_a_verify_the_session_refused_can_be_asked_again(monkeypatch: pytest.Mon
     with pytest.raises(DecisionRefused, match="not_verifiable"):
         rig.engine.verify(decision)
     assert rig.engine.verify(decision).held is True
+
+
+def test_a_replayed_signed_decision_runs_no_ssh_keygen(
+    tmp_path: Path, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 3)
+    approval = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    rig.engine.execute(decision, [approval])
+    runs: list[object] = []
+    real = sshsig.find_principals
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        runs.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sshsig, "find_principals", counted)
+    with pytest.raises(DecisionRefused, match="decision_used"):
+        rig.engine.execute(decision, [approval] * 4)
+    assert runs == []
+    assert len(rig.calls()) == 1
