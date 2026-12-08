@@ -430,3 +430,29 @@ def test_decisions_are_numbered_by_the_session() -> None:
     second = rig.engine.decide(record.proposal_id)
     assert (first.decision_id, second.decision_id) == ("dc-1", "dc-2")
     assert isinstance(first, Decision)
+
+
+def test_a_proposal_replaced_meanwhile_is_not_decided(monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = Rig()
+    first = rig.engine.propose(rig.proposal(1, action="isolate_network"))
+    stale = rig.session.engine_view(rig.engine._binding)  # type: ignore[arg-type]
+    rig.engine.decide(first.proposal_id)  # a reject: the proposal is closed
+    rig.engine.propose(rig.proposal())
+    monkeypatch.setattr(rig.session, "engine_view", lambda binding: stale)
+    with pytest.raises(NoOpenProposal):
+        rig.engine.decide(first.proposal_id)
+
+
+def test_the_clocks_must_give_floats() -> None:
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    rig.clock.mono = 1001  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="floats"):
+        rig.engine.decide(record.proposal_id)
+
+
+def test_only_the_verifier_makes_a_checked_approval() -> None:
+    from bladerunner.approval.verifier import CheckedApproval
+
+    with pytest.raises(TypeError):
+        CheckedApproval(object(), None, ())  # type: ignore[arg-type]
