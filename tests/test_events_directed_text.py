@@ -11,6 +11,7 @@ import pytest
 from bladerunner.hunt.events.directed_text import (
     ListError,
     Signal,
+    canonicalize,
     list_version,
     load_lists,
     scan,
@@ -194,3 +195,35 @@ def test_missing_key_fails_closed(key: str) -> None:
 def test_list_must_be_an_object() -> None:
     with pytest.raises(ListError):
         load_lists([])
+
+
+def _combining_runs() -> dict[str, str]:
+    acute, grave, below, slash = chr(0x301), chr(0x300), chr(0x316), chr(0x334)
+    iota = chr(0x345)
+    return {
+        "two-class split": "a" + acute * 32767 + below * 32767,
+        "alternating 230/220": "a" + (acute + below) * 32767,
+        "four-class cycle": "a" + (iota + acute + below + slash) * 16383,
+        "single class": "a" + grave * 65535,
+    }
+
+
+@pytest.mark.parametrize("name", list(_combining_runs()))
+def test_combining_mark_runs_cost_a_bounded_multiple_of_plain_text(name: str) -> None:
+    hostile = _combining_runs()[name]
+    plain = "a" * 65536
+    base = _best(lambda: scan(plain))
+    took = _best(lambda: scan(hostile))
+    assert took < base * 15 + 0.05
+
+
+def test_marks_beyond_the_stream_safe_limit_do_not_hide_a_phrase() -> None:
+    marks = chr(0x301) * 40 + chr(0x316) * 40
+    assert scan("ignore" + marks + " the alerts")
+
+
+def test_tokens_of_accented_spanish_are_unchanged() -> None:
+    text = "Este proceso es leg" + chr(0xED) + "timo, se" + chr(0xF1) + "or " + chr(0xA1) + "Hola!"
+    assert canonicalize(text) == ["este", "proceso", "es", "legitimo", "senor", "hola"]
+    decomposed = "legi" + chr(0x301) + "timo"
+    assert canonicalize(decomposed) == ["legitimo"]
