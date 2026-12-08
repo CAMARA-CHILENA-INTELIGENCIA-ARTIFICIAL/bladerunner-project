@@ -841,6 +841,60 @@ class PolicyEngine:
             return ActionResult(order.decision_id, action, False, ACTUATOR_BAD_RESULT)
         return result
 
+    # --- verify, conclude, continue_hunt ---
+
+    def verify(self, decision: Decision) -> VerificationResult:
+        """Ask the checker whether the containment of ``decision`` held, and record its answer.
+
+        The checker runs outside the session's lock; its bool decides, and one that raises is a
+        failure. ``containment_verified`` is written; a failure takes ``containment_failed`` back
+        to ``proposal``, a containment that held stays in ``verifying`` for ``conclude`` or
+        ``continue_hunt``.
+        """
+        session, binding = self._bound()
+        entry = self._checked(decision)
+        order = entry.order
+        with self._lock:
+            if order is None or entry.verified:
+                raise DecisionRefused("not_verifiable")
+            entry.verified = True
+        try:
+            held = self._checker.check(order) is True
+        except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing held
+            logger.error("%s: the checker failed: %s", decision.decision_id, type(exc).__name__)
+            held = False
+        try:
+            state = session.engine_verified(binding, decision, actor=ENGINE_ACTOR, held=held)
+        except TransitionRejected as exc:
+            raise DecisionRefused("not_verifiable") from exc
+        proposal = entry.proposal
+        return VerificationResult(
+            decision.decision_id,
+            Rung(proposal.rung),
+            ActionName(proposal.action),
+            proposal.target.uid,
+            held,
+            state,
+        )
+
+    def conclude(self, decision: Decision) -> State:
+        """Close the session with the containment of ``decision`` in place, once it held."""
+        session, binding = self._bound()
+        self._checked(decision)
+        try:
+            return session.engine_conclude(binding, decision, actor=ENGINE_ACTOR)
+        except TransitionRejected as exc:
+            raise DecisionRefused("not_held") from exc
+
+    def continue_hunt(self, decision: Decision) -> State:
+        """Back to ``observing`` after the containment of ``decision`` held. Enforce only."""
+        session, binding = self._bound()
+        self._checked(decision)
+        try:
+            return session.engine_continue(binding, decision, actor=ENGINE_ACTOR)
+        except TransitionRejected as exc:
+            raise DecisionRefused("not_held") from exc
+
 
 def _requests(approvals: Sequence[ApprovalRequest]) -> tuple[ApprovalRequest, ...]:
     """Only signed bytes: an approval object, even a verified one, never stands for them."""
