@@ -64,7 +64,7 @@ from pydantic import BaseModel, StringConstraints
 
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
-from bladerunner.hunt.events.directed_text import scan
+from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.redaction import redact
@@ -402,6 +402,18 @@ def _texts(value: object) -> Iterator[str]:
             pending.extend(reversed(item))
 
 
+def _lists(value: object) -> Iterator[list[object]]:
+    """Every list of a normalized view, in the order they are written."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if type(item) is dict:
+            pending.extend(reversed(item.values()))
+        elif type(item) is list:
+            yield item
+            pending.extend(reversed(item))
+
+
 def _size(value: object) -> int:
     """Bytes of the compact JSON form with ASCII escapes, as the normalizer counts them."""
     return len(json.dumps(value, separators=(",", ":")))
@@ -410,14 +422,21 @@ def _size(value: object) -> int:
 def _with_signals(normalized: Normalized) -> Normalized:
     """The normalized event with the signals that the directed-text filter finds in its texts.
 
-    The filter reads the copy before redaction. Signals that would take the event over its size
+    The filter reads the copy before redaction: each text, and then the texts of each list
+    joined, as a command line reads (``argv``). Signals that would take the event over its size
     limit are left out, and a note says so.
     """
     found: list[dict[str, object]] = []
-    for text in _texts(normalized.raw_view["fields"]):
+    fields = normalized.raw_view["fields"]
+    for text in _texts(fields):
         if len(found) >= _MAX_SIGNALS:
             break
         signals = scan(text, max_signals=_MAX_SIGNALS - len(found))
+        found += (signal.as_event_signal() for signal in signals)
+    for items in _lists(fields):
+        if len(found) >= _MAX_SIGNALS:
+            break
+        signals = scan_joined(items, max_signals=_MAX_SIGNALS - len(found))
         found += (signal.as_event_signal() for signal in signals)
     if not found:
         return normalized

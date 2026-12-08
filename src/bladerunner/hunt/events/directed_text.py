@@ -40,6 +40,8 @@ from __future__ import annotations
 
 import json
 import unicodedata
+from bisect import bisect_right
+from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import resources
 
@@ -58,6 +60,18 @@ MAX_NGRAM_CHARS = 256  # event.v1.json: signal.ngram maxLength
 MAX_VERSION_CHARS = 64  # event.v1.json: signal.list_version maxLength
 _SEPARATOR_CATEGORIES = frozenset({"P", "S", "Z"})
 GAP = " ... "  # between the verb and the object of a rule match
+BIDI_CONTROL = "bidi_control"  # the ngram of the signal of a text with bidi controls
+# Bidirectional controls: embeddings, overrides, isolates and marks. They can make a reader see
+# text in another order than the one it is stored and read in.
+BIDI_CONTROLS = (
+    *map(chr, range(0x202A, 0x202F)),
+    *map(chr, range(0x2066, 0x206A)),
+    chr(0x200E),
+    chr(0x200F),
+    chr(0x061C),
+)
+# Casefolding turns this mark (Mn) into a letter (iota), so it is dropped before.
+_YPOGEGRAMMENI = chr(0x345)
 
 
 @dataclass(frozen=True)
@@ -102,7 +116,10 @@ def _stream_safe(text: str) -> str:
 
 
 def _fold(chunk: str, out: list[str]) -> int:
-    folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", chunk).casefold())
+    # NFKD(casefold(NFKD(x))), the compatibility caseless form of Unicode, without the one mark
+    # that casefolding makes a letter.
+    decomposed = unicodedata.normalize("NFKD", chunk).replace(_YPOGEGRAMMENI, "")
+    folded = unicodedata.normalize("NFKD", decomposed.casefold())
     category = unicodedata.category
     kept = 0
     for char in folded:
@@ -211,32 +228,88 @@ def list_version() -> str:
     return _LISTS.version
 
 
-def _match_at(tokens: list[str], i: int) -> str | None:
+def _match_at(tokens: list[str], i: int) -> tuple[str, int] | None:
+    """The match that starts at token ``i``, and the token after its end."""
     lists = _LISTS
     total = len(tokens)
     for n in lists.lengths:  # longest first
         if i + n <= total:
             candidate = " ".join(tokens[i : i + n])
             if candidate in lists.phrases:
-                return candidate
+                return candidate, i + n
     for verbs, objects in lists.rules:
         if tokens[i] in verbs:
             for j in range(i + 1, min(i + 1 + lists.window, total)):
                 if tokens[j] in objects:
-                    return f"{tokens[i]}{GAP}{tokens[j]}"  # words of the list only
+                    return f"{tokens[i]}{GAP}{tokens[j]}", j + 1  # words of the list only
     return None
 
 
+def _signal(ngram: str, position: int) -> Signal:
+    return Signal(SIGNAL_NAME, ngram[:MAX_NGRAM_CHARS], position, _LISTS.version)
+
+
 def scan(text: str, *, max_signals: int = 16) -> tuple[Signal, ...]:
-    """Signals for the phrases aimed at the analyzer in ``text``; ``()`` means no signal only."""
+    """Signals for the phrases aimed at the analyzer in ``text``; ``()`` means no signal only.
+
+    A text with a bidirectional control (``BIDI_CONTROLS``) also gets one signal, first, whose
+    ngram is ``bidi_control`` and whose position is the index of the first control in the text
+    (a character, not a token). The filter reads the text in its stored order, so a reversed
+    instruction is not matched as a phrase: this signal is what raises suspicion of it.
+    """
     if type(text) is not str or max_signals <= 0:
         return ()
-    tokens = canonicalize(text)
     found: list[Signal] = []
+    examined = text[:MAX_TEXT]
+    controls = [at for at in map(examined.find, BIDI_CONTROLS) if at >= 0]
+    if controls:
+        found.append(_signal(BIDI_CONTROL, min(controls)))
+    tokens = canonicalize(text)
     for i in range(len(tokens)):
+        if len(found) >= max_signals:
+            break
         hit = _match_at(tokens, i)
         if hit is not None:
-            found.append(Signal(SIGNAL_NAME, hit[:MAX_NGRAM_CHARS], i, _LISTS.version))
-            if len(found) >= max_signals:
-                break
+            found.append(_signal(hit[0], i))
+    return tuple(found)
+
+
+def scan_joined(texts: Sequence[object], *, max_signals: int = 16) -> tuple[Signal, ...]:
+    """Signals of the texts of a list read as one line (``argv``), that no single text holds.
+
+    The texts (items that are not ``str`` are skipped) are joined with single spaces, as a reader
+    of a command line sees them, and only the first ``MAX_TEXT`` characters are examined, as in
+    ``scan``. A match that lies inside one text is left out, since ``scan`` of that text finds
+    it. Positions are tokens of the joined text. Bidirectional controls are ``scan``'s to report.
+    """
+    if max_signals <= 0:
+        return ()
+    pieces: list[str] = []
+    size = 0
+    for text in texts:
+        if size >= MAX_TEXT:
+            break
+        if type(text) is str:
+            piece = text[: MAX_TEXT - size]
+            pieces.append(piece)
+            size += len(piece) + 1
+    if len(pieces) < 2:
+        return ()
+    starts: list[int] = []
+    ends: list[int] = []
+    for piece in pieces:  # where the tokens of each text are in the joined tokens
+        first = ends[-1] if ends else 0
+        starts.append(first)
+        ends.append(first + len(canonicalize(piece)))
+    tokens = canonicalize(" ".join(pieces))
+    found: list[Signal] = []
+    for i in range(len(tokens)):
+        if len(found) >= max_signals:
+            break
+        hit = _match_at(tokens, i)
+        if hit is None:
+            continue
+        item = bisect_right(starts, i) - 1
+        if hit[1] > ends[item]:  # it goes on into the next text
+            found.append(_signal(hit[0], i))
     return tuple(found)
