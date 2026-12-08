@@ -159,3 +159,46 @@ def test_signals_hold_only_list_words_and_the_observation_is_cited(
     text = on_disk(folder)
     for secret in secrets:
         assert secret.lower() not in text
+
+
+# --- keys in the notes of limits_hit -------------------------------------------------------------
+
+PASS = "pass" + "word"
+LONG = "x" * 70_000  # over the text cap: the value is cut and noted
+DEEP: object = ["x"]
+for _ in range(18):
+    DEEP = [DEEP]
+
+# (source, type, payload, secret): each key is hidden in fields, so it must be in the notes too.
+NOTED_KEYS: dict[str, tuple[str, str, dict[str, object], str]] = {
+    "first word": ("pod", "env", {"env": {f"{PASS} hunter2" + "xyzSECRET": LONG}}, "xyzSECRET"),
+    "token first word": ("pod", "env", {"env": {"token Zq9" + "TOKENval1": LONG}}, "TOKENval1"),
+    "netrc pairs": ("pod", "env", {"env": {f"login b {PASS} Zq9" + "NETRCk": LONG}}, "NETRCk"),
+    "netrc machine": ("pod", "env", {"env": {"machine h passwd Zq9" + "MACHk1": LONG}}, "MACHk1"),
+    "dash list": ("pod", "env", {"env": {f"- {PASS} Zq9" + "DASHLIST": LONG}}, "DASHLIST"),
+    "depth": ("pod", "env", {"env": {"pwd Zq9" + "depthKEY1": DEEP}}, "depthKEY1"),
+    "items": ("pod", "env", {"env": {"secret Zq9" + "itemsKEY2": list(range(1100))}}, "itemsKEY2"),
+    "unknown field": (
+        "pod",
+        "exec",
+        {"argv": ["ls"], f"{PASS} Zq9" + "unknownFIELD": "v"},
+        "unknownFIELD",
+    ),
+    "under a sensitive key": (
+        "pod",
+        "env",
+        {"env": {PASS: {"Zq9" + "childKEY3": LONG}}},
+        "childKEY3",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(NOTED_KEYS))
+def test_a_key_hidden_in_fields_is_hidden_in_the_notes(name: str, tmp_path: Path) -> None:
+    source, type, payload, secret = NOTED_KEYS[name]
+    session, folder = open_session(tmp_path)
+    citation = session.record(source, type, payload)
+    event = event_at(folder, citation)["payload"]
+    assert event["limits_hit"], "the payload should have made a note"
+    assert all(": fields" in note for note in event["limits_hit"])
+    assert secret.lower() not in on_disk(folder)
