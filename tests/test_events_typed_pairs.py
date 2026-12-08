@@ -29,7 +29,9 @@ NET = ("node", "net")
 FILE = ("pod", "file")
 STATUS = ("sensors", "sensor_status")
 TEXT = ("pod", "text")
-PAIRS = (EXEC, NET, FILE, STATUS, TEXT)
+LIMIT = ("sensors", "limit_exceeded")
+PAIRS = (EXEC, NET, FILE, STATUS, TEXT, LIMIT)
+COUNTS = ("dropped_rate", "dropped_sensor_bytes", "dropped_session_bytes", "dropped_total")
 RECORD_KEYS = ["untrusted", "quoted", "truncated", "length", "fingerprint"]
 
 
@@ -84,6 +86,7 @@ def test_registered_pairs_are_the_documented_ones() -> None:
     assert REGISTERED_PAIRS[FILE] == frozenset({"path", "op", "namespace"})
     assert REGISTERED_PAIRS[STATUS] == frozenset({"sensor", "status", "reason"})
     assert REGISTERED_PAIRS[TEXT] == frozenset({"text", "stream"})
+    assert REGISTERED_PAIRS[LIMIT] == frozenset({"sensor", *COUNTS, "window_seconds"})
 
 
 @pytest.mark.parametrize("pair", PAIRS)
@@ -311,6 +314,29 @@ def test_sensor_status_event_from_the_session_shape() -> None:
     for status in ("AVAILABLE", "DEGRADED"):
         assert run(STATUS, {"status": status}).event["fields"]["status"] == status
     assert run(STATUS, {"status": "ok"}).event["fields"]["status"] == text("ok")
+
+
+def test_limit_exceeded_event_from_the_session_shape() -> None:
+    payload: dict[str, object] = {name: 3 for name in COUNTS}
+    payload.update(sensor="falco", window_seconds=60)
+    result = run(LIMIT, payload)
+    assert result.event["fields"] == {**payload, "sensor": text("falco")}
+    assert result.limits_hit == ()
+    assert valid(result)
+
+
+@pytest.mark.parametrize("name", [*COUNTS, "window_seconds"])
+@pytest.mark.parametrize(
+    ("value", "note"),
+    [(-1, "out_of_range"), (2**53, "out_of_range"), (True, "wrong_type"), (1.0, "wrong_type")],
+)
+def test_limit_exceeded_counters_are_integers_in_range(name: str, value: object, note: str) -> None:
+    result = run(LIMIT, {name: value})
+    assert result.event["fields"] == {name: None}
+    assert result.limits_hit == (f"{note}: fields['{name}']",)
+    assert valid(result)
+    assert run(LIMIT, {name: 2**53 - 1}).event["fields"] == {name: 2**53 - 1}
+    assert run(LIMIT, {name: "7"}).event["fields"] == {name: text("7")}
 
 
 def test_text_event() -> None:

@@ -270,9 +270,37 @@ def test_a_skipped_event_does_not_start_a_window_by_time(ev: Evidence) -> None:
 
 def test_a_non_observation_of_another_source_is_noted(ev: Evidence) -> None:
     seq = ev.next_seq()
-    ev.store.append("sensors", "limit_exceeded", {"dropped": 3})
+    ev.store.append("sensors", "lost_count", {"dropped": 3})
     (window,) = evidence_windows(ev.path)
     assert window.limits_hit == (f"{ref(seq)}: unregistered_pair",)
+
+
+def test_a_limit_exceeded_that_is_not_a_normalized_event_is_noted(ev: Evidence) -> None:
+    seq = ev.next_seq()
+    ev.store.append("sensors", "limit_exceeded", {"dropped": 3})
+    (window,) = evidence_windows(ev.path)
+    assert window.events == ()
+    assert window.limits_hit == (f"{ref(seq)}: invalid_event",)
+
+
+def test_a_limit_exceeded_of_the_session_is_cited(ev: Evidence) -> None:
+    ev.exec()
+    seq = ev.next_seq()
+    counts = {
+        "sensor": "tap",
+        "dropped_rate": 4,
+        "dropped_sensor_bytes": 0,
+        "dropped_session_bytes": 0,
+        "dropped_total": 4,
+        "window_seconds": 0,
+    }
+    event = normalize("sensors", "limit_exceeded", counts, fingerprint=_fingerprint).event
+    ev.store.append("sensors", "limit_exceeded", event)
+    (window,) = evidence_windows(ev.path)
+    assert cited(window)[-1] == ref(seq)
+    assert window.events[-1].type == "limit_exceeded"
+    assert window.limits_hit == ()
+    assert window.sensors_unavailable == ()
 
 
 def test_a_registered_non_observation_is_cited_at_its_place(ev: Evidence) -> None:
