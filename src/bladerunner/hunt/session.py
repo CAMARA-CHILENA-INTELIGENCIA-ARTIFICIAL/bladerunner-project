@@ -502,7 +502,8 @@ class HuntSession:
         trigger: Trigger = Trigger.OPERATOR,
         mode: Mode = Mode.OBSERVE,
         clock: Clock | None = None,
-        verify_extension: ExtensionVerifier = deny_extension,
+        verify_extension: ExtensionVerifier | None = None,
+        extension_verifier_factory: Callable[[HuntSession], ExtensionVerifier] | None = None,
         max_ttl: timedelta = MAX_TTL,
         max_extension: timedelta = MAX_EXTENSION,
         on_normalized: Callable[[Normalized], None] | None = None,
@@ -523,8 +524,18 @@ class HuntSession:
         read here, capped at ``MAX_ACTION_DEADLINE_S``: each entry into ``containing`` or
         ``verifying`` gets that long on both clocks, and the first poll past it aborts the session
         with ``unverified_action``.
+
+        An extension is checked by ``verify_extension`` or, when the verifier needs the session
+        (``ApprovalVerifier.extension_verifier``), by what ``extension_verifier_factory`` returns:
+        it is called once, last, with the session fully built. Not both (``TypeError``); neither
+        means that every extension is denied. If the factory raises or returns something that is not
+        callable, the session is aborted (detail ``extension_verifier_factory``), so its evidence is
+        closed and sealed, and the error propagates (``TypeError`` for a result that is not callable).
         """
         from bladerunner.hunt.proposals import PolicyRef  # proposals imports this module
+
+        if verify_extension is not None and extension_verifier_factory is not None:
+            raise TypeError("pass verify_extension or extension_verifier_factory, not both")
 
         if type(policy) is not PolicyRef:  # a subclass or a look-alike could change its fields
             raise TypeError("policy must be a PolicyRef")
@@ -548,7 +559,9 @@ class HuntSession:
         _require_timedelta("max_ttl", max_ttl)
         _require_timedelta("max_extension", max_extension)
         self._clock = clock or SystemClock()
-        self._verify_extension = verify_extension
+        self._verify_extension: ExtensionVerifier = (
+            deny_extension if verify_extension is None else verify_extension
+        )
         self._on_normalized = on_normalized
         self._max_extension = min(max_extension, MAX_EXTENSION)
         self._lock = threading.RLock()
@@ -616,6 +629,22 @@ class HuntSession:
             raise EvidenceError("cannot open the evidence; the session was not created") from exc
         if self._recorder is None:
             raise EvidenceError("open_recorder returned no recorder; the session was not created")
+        if extension_verifier_factory is not None:
+            self._bind_extension_verifier(extension_verifier_factory)
+
+    def _bind_extension_verifier(self, factory: Callable[[HuntSession], ExtensionVerifier]) -> None:
+        """Ask ``factory`` for the extension verifier. If it fails, the session is aborted."""
+        try:
+            verifier = factory(self)
+            if not callable(verifier):
+                raise TypeError("extension_verifier_factory must return a callable")
+        except BaseException:
+            # An evidence failure here already closed the session and was logged: the factory's
+            # error is the one to report.
+            with suppress(EvidenceError):
+                self.apply(Event.ABORT, actor="session", detail="extension_verifier_factory")
+            raise
+        self._verify_extension = verifier
 
     @property
     def info(self) -> SessionInfo:
