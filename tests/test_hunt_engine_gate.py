@@ -464,9 +464,20 @@ def test_a_replaced_decision_fails_its_mac() -> None:
     assert gate.rejections()[-1] == "the decision's MAC does not match"
 
 
+def test_an_execute_decision_is_never_recorded_in_observe() -> None:
+    gate = Gate(mode=Mode.OBSERVE).to(State.PROPOSAL)
+    with pytest.raises(TransitionRejected):
+        gate.engine.decide()  # outcome execute, with a valid MAC
+    assert gate.rejections()[-1] == "an execute decision needs enforce mode"
+    assert gate.recorder.of_type("policy_decision") == []
+    assert gate.session.state is State.PROPOSAL
+    # Nothing was spent: the next decision still takes the first id.
+    assert gate.engine.decide(outcome="propose_only").decision_id == "dc-1"
+
+
 def test_authorize_is_enforce_only_and_spends_nothing_in_observe() -> None:
     gate = Gate(mode=Mode.OBSERVE).to(State.PROPOSAL)
-    gate.engine.decide()
+    gate.engine.decide(outcome="propose_only")
     with pytest.raises(TransitionRejected):
         gate.engine.authorize()
     assert gate.rejections()[-1] == "authorize is not allowed in proposal"
