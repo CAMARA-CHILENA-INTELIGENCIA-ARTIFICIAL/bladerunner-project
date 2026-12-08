@@ -681,6 +681,27 @@ def test_find_principals_output_is_never_passed_to_verify(
     assert principals == []
 
 
+@pytest.mark.parametrize(
+    "found",
+    [
+        ("*", "alice@*", "eve@operator", "alice@operator"),
+        ("alice@operator,eve@operator", "eve@operator", "alice@operator"),
+        ("alice@operator", "-I", "eve@security"),
+    ],
+)
+def test_only_parsed_principals_named_by_find_principals_reach_verify(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch, found: tuple[str, ...]
+) -> None:
+    """Raw output mixed with a known principal: only the known one is ever passed to ``-I``."""
+    bench = Bench(tmp_path, approval_keys)
+    monkeypatch.setattr(verifier_module.sshsig, "find_principals", lambda signature, signers: found)
+    tried = _count_verify(monkeypatch)
+    verified = bench.verifier.verify(signed(bench), bench.session)
+    assert verified.principals == ("alice@operator",)
+    assert tried == ["alice@operator"]
+    assert set(tried) <= {s.principal for s in bench.allowed.signers}
+
+
 def _count_verify(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     tried: list[str] = []
     real = sshsig.verify

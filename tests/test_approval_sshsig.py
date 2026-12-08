@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 
+import logging
 import ntpath
 import os
 import posixpath
@@ -20,8 +21,9 @@ PAYLOAD = b'{"v":1,"action":"isolate"}'
 
 
 @pytest.fixture(autouse=True)
-def _fresh_binary_cache() -> Iterator[None]:
+def _fresh_binary_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     sshsig._forget_binary()
+    monkeypatch.setattr(sshsig, "_warned_find_principals", False, raising=False)
     yield
     sshsig._forget_binary()
 
@@ -437,3 +439,67 @@ def test_find_principals_that_could_not_run_is_none(
     signers, signature = signed
     monkeypatch.setattr(sshsig, "_run", lambda args, payload: None)
     assert sshsig.find_principals(signature, signers) is None
+
+
+def _find_principals_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if r.name == sshsig.__name__ and "find-principals" in r.getMessage()
+    ]
+
+
+def test_a_non_zero_find_principals_logs_a_fixed_warning(
+    tmp_path: Path,
+    ed25519_key: KeyFactory,
+    signed: tuple[Path, bytes],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, signature = signed
+    other = _signers(tmp_path / "other-signers", ed25519_key(tmp_path, "other"))
+    with caplog.at_level(logging.WARNING, logger=sshsig.__name__):
+        assert sshsig.find_principals(signature, other) == ()
+    [record] = _find_principals_warnings(caplog)
+    assert record.levelno == logging.WARNING
+    message = record.getMessage()
+    assert "OpenSSH >= 8.2" in message
+    assert str(other) not in caplog.text and str(tmp_path) not in caplog.text
+    assert "No principal matched" not in caplog.text
+    assert record.exc_info is None
+
+
+def test_the_find_principals_warning_shows_only_the_exit_code(
+    signed: tuple[Path, bytes], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    signers, signature = signed
+    monkeypatch.setattr(sshsig, "_run", lambda args, payload: (3, b"hostile output"))
+    with caplog.at_level(logging.WARNING, logger=sshsig.__name__):
+        assert sshsig.find_principals(signature, signers) == ()
+    [record] = _find_principals_warnings(caplog)
+    assert "exited 3" in record.getMessage()
+    assert "hostile" not in caplog.text and str(signers) not in caplog.text
+
+
+def test_the_find_principals_warning_is_logged_once_per_process(
+    signed: tuple[Path, bytes], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    signers, signature = signed
+    monkeypatch.setattr(sshsig, "_run", lambda args, payload: (1, b""))
+    with caplog.at_level(logging.WARNING, logger=sshsig.__name__):
+        for _ in range(50):
+            assert sshsig.find_principals(signature, signers) == ()
+    assert len(_find_principals_warnings(caplog)) == 1
+
+
+def test_a_clean_find_principals_logs_nothing(
+    signed: tuple[Path, bytes], caplog: pytest.LogCaptureFixture
+) -> None:
+    signers, signature = signed
+    with caplog.at_level(logging.WARNING, logger=sshsig.__name__):
+        assert sshsig.find_principals(signature, signers) == ("alice@operator",)
+    assert _find_principals_warnings(caplog) == []
+
+
+def test_the_minimum_openssh_is_documented() -> None:
+    doc = " ".join((sshsig.__doc__ or "").split())
+    assert "requires OpenSSH >= 8.2 (-Y find-principals)" in doc
