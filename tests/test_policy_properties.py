@@ -16,7 +16,9 @@ spies' call logs and the session's evidence:
   ran, and a corroboration citing stored evidence;
 * every approval kind that must fail is refused with its own reason, never accepted and never
   executed; each nonce is accepted at most once;
-* no rung above the highest verified + 1 without a signed skip whose justification is stored;
+* no rung above the highest verified + 1 without a signed skip from the highest verified whose
+  justification is stored, except a retry of the rung that failed on that same proposal;
+* in ``observe``, rungs 3 and 4 are decided and only proposed;
 * every decision has ``eligible <= requested``;
 * in ``observe`` no spy is ever called;
 * every call follows its ``policy_decision`` (execute) and its ``authorize``, before its
@@ -178,6 +180,10 @@ class PolicyMachine(RuleBasedStateMachine):
             if source == "session"
         ]
 
+    def opened(self) -> list[dict[str, Any]]:
+        """The session's own ``proposal_opened`` events: the type alone is not enough."""
+        return [payload for _, kind, payload in self.events() if kind == "proposal_opened"]
+
     def approvals_for(self, kind: str) -> list[ApprovalRequest]:
         """Real signed approvals of the open proposal, of ``kind``."""
         session = self.rig.session
@@ -297,7 +303,7 @@ class PolicyMachine(RuleBasedStateMachine):
     def _propose(self, proposal: Proposal, target_kind: str) -> ProposalRecord | None:
         rig = self.rig
         before = rig.session.state
-        opened = len(rig.recorder.of_type("proposal_opened"))
+        opened = len(self.opened())
         try:
             record = rig.engine.propose(proposal)
         except ProposalRejected as rejected:
@@ -307,14 +313,14 @@ class PolicyMachine(RuleBasedStateMachine):
             assert (payload["stage"], payload["outcome"], payload["reasons"]) == (
                 "propose", "reject", [rejected.reason],
             )  # fmt: skip
-            assert len(rig.recorder.of_type("proposal_opened")) == opened
+            assert len(self.opened()) == opened
             assert rig.session.state is before
             note(f"propose rejected: {rejected.reason}")
             return None
         except TransitionRejected:
             # Out of observing; out of scope too once the session closed.
             assert target_kind == "scope" or rig.session.state is State.CLOSED
-            assert len(rig.recorder.of_type("proposal_opened")) == opened
+            assert len(self.opened()) == opened
             return None
         assert target_kind == "scope"
         return record
@@ -334,6 +340,9 @@ class PolicyMachine(RuleBasedStateMachine):
         assert decision.eligible <= decision.requested
         if self.mode is Mode.OBSERVE:
             assert decision.outcome is not Outcome.EXECUTE
+            if record is not None and record.rung >= Rung.REVOKE:
+                assert decision.outcome is Outcome.PROPOSE_ONLY
+                REACHED["observe rung 3 or 4 propose_only"] += 1
         if decision.outcome is Outcome.REJECT:
             assert rig.session.state in (State.OBSERVING, State.CLOSED)
         if record is not None and record.rung >= Rung.REVOKE and approvals:
@@ -674,10 +683,19 @@ class PolicyMachine(RuleBasedStateMachine):
 
     @invariant()
     def no_rung_is_skipped_without_a_signed_justified_skip(self) -> None:
+        """ADR-010: one rung above the highest verified, or a retry of the rung that failed on
+        that same proposal; anything else is a skip from the highest verified, signed with its
+        stored justification."""
         highest = 0
+        failed: tuple[str, int] | None = None  # the proposal and rung whose containment failed
         for seq, kind, payload in self.events():
-            if kind == "containment_verified" and payload["held"] is True:
-                highest = max(highest, payload["rung"])
+            if kind == "containment_verified":
+                if payload["held"] is True:
+                    highest = max(highest, payload["rung"])
+                elif payload["rung"] > highest:
+                    verified = self._decision_of(payload["decision_id"], seq)
+                    assert verified is not None
+                    failed = (verified["proposal_id"], payload["rung"])
             if not (kind == "transition" and payload["event"] == "authorize"):
                 continue
             decision = self._decision_of(payload["decision_id"], seq)
@@ -685,8 +703,10 @@ class PolicyMachine(RuleBasedStateMachine):
             proposal = self._proposal_of(decision["proposal_id"], seq)
             if proposal["rung"] <= highest + 1:
                 continue
+            if failed == (proposal["proposal_id"], proposal["rung"]):
+                continue  # the retry of the same rung, on the proposal where it failed
             text, digest = proposal["skip_justification"], proposal["justification_sha256"]
-            assert text and text.strip() and proposal["skip_from_rung"] is not None
+            assert text and text.strip() and proposal["skip_from_rung"] == highest
             assert hashlib.sha256(text.encode("utf-8")).hexdigest() == digest
             signing = [
                 self._signed_fields(p)
@@ -695,7 +715,7 @@ class PolicyMachine(RuleBasedStateMachine):
                 and p["proposal_id"] == proposal["proposal_id"]
             ]  # fmt: skip
             assert any(
-                fields["skip_from_rung"] == proposal["skip_from_rung"]
+                fields["skip_from_rung"] == proposal["skip_from_rung"] == highest
                 and fields["justification_sha256"] == digest
                 for fields in signing
             ), f"rung {proposal['rung']} above {highest} without a signed skip"
@@ -780,4 +800,7 @@ def test_policy_machine_enforce(signed: Policy, approval_keys: dict[str, Path]) 
 
 
 def test_policy_machine_observe(signed: Policy, approval_keys: dict[str, Path]) -> None:
+    REACHED.clear()
     run(ObservePolicyMachine, signed, approval_keys, examples=30)
+    # Not vacuous: rungs 3 and 4 were decided, and only proposed.
+    assert REACHED["observe rung 3 or 4 propose_only"] > 0, dict(REACHED)
