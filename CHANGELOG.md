@@ -6,6 +6,24 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- The policy engine is the only path from a proposal to an actuator. The session accepts
+  `propose`, `authorize`, `action_finished`, `containment_held`, `containment_failed` and
+  `continue_hunt` only from the engine bound to it, with a decision that carries a MAC the session
+  recomputes from the decision's own fields. Settling a signed approval and authorizing happen in
+  one step under the session's lock, and execution is bound to the session's `approval_accepted`
+  record, so a copied or replaced `VerifiedApproval` authorizes nothing. A decision is spent on its
+  first `authorize` attempt (TASK-022).
+- An actuator acts only on an order that carries a one-use capability issued by the engine for one
+  decision, action and target. The engine resolves the target's UID at `propose` and again before
+  every `execute`; a recreated or vanished object is refused. A window remains until the
+  Kubernetes actuator applies its change with the UID as a precondition (TASK-022).
+- A session that is left in `containing` or `verifying` past its deadline aborts with
+  `unverified_action`. Rejected approvals are capped at 16 per proposal and 256 per session
+  (TASK-022).
+- The `enforce` path of the v0.1 watcher is disabled and `ProcessKillerActuator` is wired nowhere.
+  A static test fails if code outside the engine applies an actuator, calls `revert` or builds the
+  process killer; its limits are in `SECURITY.md` (TASK-022).
+- OpenSSH 8.2 or later is required for signed approvals (TASK-022).
 - The verification gate installs its tools from a lock with hashes (`requirements-gate.txt`) and
   a new "gate tools" control fails when an installed version differs from the lock. The lock (Python 3.11 and later)
   also pins pip, setuptools and wheel, and CI installs the project with `--no-build-isolation`,
@@ -77,6 +95,24 @@ Versioning: [Semantic Versioning](https://semver.org/).
   joined, and U+0345 no longer turns into a letter before the phrases are looked up (TASK-023).
 
 ### Added
+- Deterministic policy engine (`bladerunner.policy`, TASK-022, ADR-007 and ADR-010): `evaluate`
+  decides a proposal in ten steps (schema, session, scope and namespace, evidence, rung actions,
+  mode, thresholds, ladder, signature and corroboration for rungs 3 and 4, notice for rungs 1 and
+  2), and `PolicyEngine` carries it out with `bind`, `propose`, `decide`, `execute`, `verify`,
+  `conclude` and `continue_hunt`. The ladder goes up one rung at a time; a signed, justified skip
+  is the only exception. `observe` only proposes.
+- Policies as code under `policies/` (`policy.json`, `namespaces.json`, `thresholds.json`,
+  `allowed_signers`, `schema/`), read by `load_policy`, which fingerprints every file
+  (`policy_sha256`) and refuses values over the module's caps. `session.json` records
+  `policy_version` and `policy_sha256`, and every session needs a policy.
+- Actuators and one-use capabilities (`Actuator`, `ActionOrder`, `GuardedActuator`) with test
+  doubles; `ContainmentChecker`; deadlines for `containing` and `verifying` (600 seconds in the
+  shipped policy); `continue_hunt`, back from `verifying` to `observing` in `enforce`; and a
+  `containment_active` event that lists what was authorized when the session closes.
+- `ApprovalVerifier.resolver`, a read-only view of its target resolver; `EngineBinding` and the
+  gated events in `bladerunner.hunt.gate`.
+- Tests: a property-based `PolicyMachine` (no input reaches rung 3 or 4 without a valid approval),
+  an oracle for `evaluate`, and a static test of who may call an actuator.
 - Event schemas (`bladerunner.hunt.events`, TASK-023): `event.v1` for normalized events, with a
   closed `fields` schema for each registered pair of source and type (`pod/exec`, `pod/file`,
   `pod/text`, `node/net`, `sensors/sensor_status`, `sensors/limit_exceeded`), and `window.v1` for
@@ -166,6 +202,13 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `CONTRIBUTING.md`.
 
 ### Changed
+- **Breaking:** `HuntSession` needs a `policy` (a `PolicyRef`) in every mode, and `apply` refuses
+  `propose`, `authorize`, `action_finished`, `containment_held`, `containment_failed` and
+  `continue_hunt`: they go through the policy engine (TASK-022).
+- **Breaking:** the `enforce` mode of the v0.1 watcher is disabled. `bladerunner watch --mode
+  enforce` and `Orchestrator(mode="enforce")` fail, any other value than `observe` is refused as
+  unknown, `ISOLATE` and `KILL` are always downgraded to `ALERT`, and the demo runs in `observe`.
+  This replaces the note below that any mode other than `enforce` only observes (TASK-022).
 - Simplified redactor (ADR-011, M1-B stage, TASK-023): one entry point, `redact(payload) ->
   Redacted`, over normalized data only. Data that is not normalized or is too large is refused,
   never trimmed. The two-million-character limit, `[evidence lost: ...]`, `[repeated]`, folding,
@@ -184,7 +227,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (TASK-023).
 - `Scope` gains `cluster`, which defaults to `"local"` (TASK-015).
 - **Breaking:** the `monitor` mode is now `observe`, and `--mode monitor` is no longer a
-  documented value. Any mode other than `enforce` only observes (TASK-011).
+  documented value. Any mode other than `enforce` only observes (TASK-011; since TASK-022 any mode
+  other than `observe` is refused).
 - Claude code review runs on demand only (label `claude-review`), with a turn
   limit, instead of on every pull request. Runs are grouped by label, the review has no
   `gh` command, and the action posts the summary in its own tracking comment.

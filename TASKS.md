@@ -22,32 +22,26 @@
 
 ## Current task
 
-### [TASK-022] Deterministic policy engine and policies as code
-- **Type:** security
+### [TASK-025] Spike: does containment hold? (reconcilers, probes, suspend)
+- **Type:** test
 - **Milestone:** M1 (Phase 1 — safety core)
 - **Priority:** high
 - **Effort:** M
-- **Depends on:** TASK-011, TASK-012
-- **Description:** the only path from a proposal to an actuator. A
-  deterministic engine that validates the proposal schema, the session
-  scope, the namespace allow-list and the thresholds, and decides which rung
-  is eligible. Policies, allow-list, signers and thresholds live versioned
-  under `policies/`. Replaces the fixed `Severity → ActionKind` mapping
-  (ADR-003).
+- **Depends on:** —
+- **Description:** the project's main technical risk, validated before the
+  actuators are written. On kind or k3d with Calico, measure whether rungs
+  1–2 survive what normally undoes them, and choose the suspend mechanism.
 - **Acceptance criteria:**
-  - [ ] No actuator can be invoked except through the engine.
-  - [ ] The engine may lower a proposed rung, never raise it; rungs go up
-        one at a time unless a signed, justified skip is present.
-  - [ ] In `observe`, every rung stays a proposal.
-  - [ ] Rungs 3–4 are ineligible without a corroborating detector verdict
-        and a verified signature.
-  - [ ] A target outside the allow-list or the session scope is rejected
-        and the rejection is written to the evidence manifest.
-  - [ ] The policy version is recorded in `session.json`.
-  - [ ] Property-style tests: no input combination reaches rung 3–4 without
-        a valid approval.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
-  `docs/decisions.md` (ADR-003 note).
+  - [ ] Reproducible scripts for: a Deployment/ReplicaSet recreating a pod,
+        an HPA restoring replicas, and a GitOps reconciler (Argo CD or
+        Flux) reverting a `NetworkPolicy`.
+  - [ ] Suspend tested with `SIGSTOP` from an ephemeral container and with
+        a runtime/cgroup pause, on pods with and without liveness probes.
+  - [ ] Written result per case: holds, holds with a stated extra step, or
+        does not hold.
+  - [ ] ADR recording the chosen suspend mechanism and the rule for pods
+        with probes (provisional: isolate before suspending).
+- **Documents to update:** `docs/decisions.md`, `CHANGELOG.md`.
 
 ---
 
@@ -62,34 +56,8 @@
 > arena scenarios detected by deterministic detectors and contained with
 > rungs 1–2, with sealed evidence and signed approval available. No trained
 > model and no GPU are needed for M1.
->
-> TASK-025 (containment spike) has no dependencies and may run in parallel
-> with the current task; it is the one exception to the golden rule and
-> only when a different person takes it.
 
 ### M1 — Phase 1: safety core
-
-### [TASK-025] Spike: does containment hold? (reconcilers, probes, suspend)
-- **Type:** test
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** —
-- **Description:** the project's main technical risk, validated before the
-  actuators are written. On kind or k3d with Calico, measure whether rungs
-  1–2 survive what normally undoes them, and choose the suspend mechanism.
-  Can run in parallel with TASK-011.
-- **Acceptance criteria:**
-  - [ ] Reproducible scripts for: a Deployment/ReplicaSet recreating a pod,
-        an HPA restoring replicas, and a GitOps reconciler (Argo CD or
-        Flux) reverting a `NetworkPolicy`.
-  - [ ] Suspend tested with `SIGSTOP` from an ephemeral container and with
-        a runtime/cgroup pause, on pods with and without liveness probes.
-  - [ ] Written result per case: holds, holds with a stated extra step, or
-        does not hold.
-  - [ ] ADR recording the chosen suspend mechanism and the rule for pods
-        with probes (provisional: isolate before suspending).
-- **Documents to update:** `docs/decisions.md`, `CHANGELOG.md`.
 
 ### [TASK-024] Controller deployment, just-in-time RBAC and emergency shutdown
 - **Type:** security
@@ -117,6 +85,19 @@
   and a kill; on timeout the observation is stored as
   `[evidence lost: redaction timeout]` with its fingerprint. In M1-B it
   runs in the session process.
+- **Carried from TASK-022 (policy engine):**
+  - A Kubernetes `TargetResolver`, and actuators that apply their change
+    with the target UID as a precondition (`metadata.uid`), so a window
+    between the engine's last check and the action cannot reach another
+    object.
+  - The verifier calls the resolver under the session's lock on signed
+    rungs: move that I/O out of the lock once the resolver talks to
+    Kubernetes.
+  - Caps for the `transition_rejected` events of refused gated calls, for the
+    approvals in one `decide` or `execute`, and for the total number of
+    `ssh-keygen` processes (approval rejections are already capped).
+  - Split the engine gate out of `hunt/session.py`, which is about 2,100
+    lines.
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
   `SECURITY.md`.
 
@@ -549,6 +530,56 @@
 ---
 
 ## Completed
+
+### [TASK-022] Deterministic policy engine and policies as code
+> Completed on 2026-12-08.
+
+- **Type:** security
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-011, TASK-012
+- **Description:** the only path from a proposal to an actuator. A
+  deterministic engine that validates the proposal schema, the session
+  scope, the namespace allow-list and the thresholds, and decides which rung
+  is eligible. Policies, allow-list, signers and thresholds live versioned
+  under `policies/`. Replaces the fixed `Severity → ActionKind` mapping
+  (ADR-003).
+- **Acceptance criteria:**
+  - [x] No actuator can be invoked except through the engine:
+        `tests/test_policy_static.py::test_only_the_engine_applies_an_actuator`,
+        `tests/test_policy_actuators.py::test_no_capability_refused` and
+        `tests/test_policy_engine.py::test_execute_calls_the_one_actuator_with_a_capability_after_its_evidence`.
+  - [x] The engine may lower a proposed rung, never raise it; rungs go up
+        one at a time unless a signed, justified skip is present:
+        `tests/test_policy_evaluate.py::test_step7_can_lower_to_observe_and_never_raises`,
+        `tests/test_policy_evaluate.py::test_step8_zero_to_two_is_never_allowed_without_a_signature` and
+        `tests/test_policy_evaluate.py::test_step8_a_signed_skip_with_a_stored_justification_executes`.
+  - [x] In `observe`, every rung stays a proposal:
+        `tests/test_policy_evaluate.py::test_step6_observe_mode_only_proposes_at_every_rung` and
+        `tests/test_policy_properties.py::test_policy_machine_observe`.
+  - [x] Rungs 3–4 are ineligible without a corroborating detector verdict
+        and a verified signature:
+        `tests/test_policy_evaluate.py::test_step9_rung_three_without_a_signature_only_proposes` and
+        `tests/test_policy_evaluate.py::test_step9_rung_three_without_corroboration_says_so`.
+  - [x] A target outside the allow-list or the session scope is rejected
+        and the rejection is written to the evidence manifest:
+        `tests/test_policy_engine.py::test_out_of_scope_or_uncited_is_rejected_in_the_evidence` and
+        `tests/test_policy_engine.py::test_a_namespace_outside_the_allow_list_is_rejected`.
+  - [x] The policy version is recorded in `session.json`:
+        `tests/test_hunt_session_policy.py::test_session_json_records_the_policy_version_and_hash`.
+  - [x] Property-style tests: no input combination reaches rung 3–4 without
+        a valid approval:
+        `tests/test_policy_properties.py::test_policy_machine_enforce` and
+        `tests/test_policy_evaluate_properties.py::test_evaluate_agrees_with_the_oracle`.
+- **Known limits:** Python is not a sandbox, so the engine stops mistakes and
+  unwired callers, not hostile code in the same process; the static test is
+  syntactic; the check of the target UID leaves a window until the M1-C
+  actuator applies it as a precondition; `thresholds.json` has no confidence
+  field until TASK-026 (`SECURITY.md`, `docs/architecture.md`). The legacy
+  `enforce` path is disabled.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
+  `docs/decisions.md` (ADR-003 note), `SECURITY.md`, `README.md`.
 
 ### [TASK-023] Event schema and evidence normalizer
 > Completed on 2026-12-08.
