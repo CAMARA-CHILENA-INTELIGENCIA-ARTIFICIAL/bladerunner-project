@@ -467,6 +467,16 @@ def test_step8_after_containment_failed_a_higher_rung_needs_a_signed_skip() -> N
     assert run(the_proposal, signed, ladder=ladder(1, failed=2)).outcome is Outcome.EXECUTE
 
 
+@pytest.mark.parametrize("failed", [3, 4])
+def test_step8_a_failed_rung_never_makes_a_lower_unverified_rung_reachable(failed: int) -> None:
+    # Only the failed rung itself comes back (a retry); rung 2 is still a skip from rung 0.
+    decision = run(proposal(rung=2), ladder=ladder(0, failed=failed))
+    assert decision.outcome is Outcome.PROPOSE_ONLY
+    assert decision.requires_signature is True
+    assert decision.eligible is Rung.SUSPEND
+    assert decision.reasons == (engine.SKIP_NOT_SIGNED, engine.SIGNATURE_MISSING)
+
+
 def test_step8_eligible_never_exceeds_requested_after_a_failure() -> None:
     decision = run(proposal(rung=1), ladder=ladder(0, failed=2))
     assert decision.eligible is Rung.SUSPEND

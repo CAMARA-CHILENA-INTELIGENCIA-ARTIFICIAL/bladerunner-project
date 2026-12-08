@@ -1339,3 +1339,26 @@ def test_execute_refuses_an_action_below_its_module_rung(monkeypatch: pytest.Mon
         rig.engine.execute(decision)
     assert rig.calls() == []
     assert not [p for p in rig.recorder.of_type("transition") if p["event"] == "authorize"]
+
+
+# --- A failed rung is retried on its own proposal only (I1) ---------------------------------
+
+
+def test_a_failed_signed_skip_does_not_open_lower_rungs_to_a_new_proposal(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 3)
+    approval = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    rig.engine.execute(decision, [approval])
+    rig.checker.held = False
+    assert rig.engine.verify(decision).state is State.PROPOSAL
+    rig.session.apply(Event.REJECT, actor="alice")
+    lower = rig.engine.propose(rig.proposal(2))
+    again = rig.engine.decide(lower.proposal_id)
+    assert again.outcome is Outcome.PROPOSE_ONLY
+    assert again.requires_signature is True
+    assert "skip_not_signed" in again.reasons
+    assert again.eligible == Rung.SUSPEND
+    assert [call[0] for call in rig.spies[ActionName.ISOLATE_NETWORK].calls] == []

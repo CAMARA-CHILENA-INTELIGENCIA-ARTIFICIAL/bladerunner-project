@@ -347,8 +347,8 @@ def oracle(case: dict[str, Any]) -> tuple[str, int, bool, tuple[str, ...]]:
         eligible -= 1
     if eligible != p.rung:
         reasons.append("below_threshold")
-    top = ladder.failed_rung if ladder.failed_rung is not None else ladder.highest_verified + 1
-    if eligible > top:
+    top = ladder.highest_verified + 1  # the failed rung, only for a retry of that same rung
+    if not reachable(ladder, eligible):
         signed = [
             a
             for a in valid
@@ -359,7 +359,7 @@ def oracle(case: dict[str, Any]) -> tuple[str, int, bool, tuple[str, ...]]:
             reasons.append("skip_not_signed")
             eligible = top
     # Rungs 3 and 4 need a signature whatever the policy object says; so does every skip.
-    needs_signature = p.rung >= 3 or p.rung in rules["signed"] or p.rung > top
+    needs_signature = p.rung >= 3 or p.rung in rules["signed"] or not reachable(ladder, p.rung)
     if p.rung >= 3 and len(p.corroborations) == 0:
         reasons.append("corroboration_missing")
     if needs_signature and len(valid) == 0:
@@ -374,6 +374,11 @@ def oracle(case: dict[str, Any]) -> tuple[str, int, bool, tuple[str, ...]]:
         return ("propose_only", eligible, needs_signature, tuple(reasons))
     notice = ("execute_notice",) if p.rung <= 2 else ()
     return ("execute", eligible, needs_signature, notice)
+
+
+def reachable(ladder: LadderState, rung: int) -> bool:
+    """ADR-010: one rung above the highest verified, or a retry of the rung that just failed."""
+    return rung <= ladder.highest_verified + 1 or rung == ladder.failed_rung
 
 
 def approves(approval: VerifiedApproval, p: Proposal) -> bool:
@@ -411,8 +416,7 @@ def test_evaluate_agrees_with_the_oracle(case: dict[str, Any]) -> None:
     if decision.outcome is Outcome.EXECUTE and p.rung >= 3:
         assert any(approves(a, p) for a in case["approvals"])
         assert any(set(v.evidence_refs) <= view.evidence_ids for v in p.corroborations)
-    top = ladder.failed_rung if ladder.failed_rung is not None else ladder.highest_verified + 1
-    if decision.eligible > top:
+    if not reachable(ladder, decision.eligible):
         assert any(
             approves(a, p)
             and a.payload.skip_from_rung == ladder.highest_verified

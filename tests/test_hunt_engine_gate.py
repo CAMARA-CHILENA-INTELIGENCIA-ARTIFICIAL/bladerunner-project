@@ -646,6 +646,22 @@ def test_a_failed_containment_returns_to_the_same_proposal_and_marks_the_rung() 
     assert (view.highest_verified, view.failed_rung) == (1, None)
 
 
+@pytest.mark.parametrize("close", ["reject", "abort"])
+def test_a_failed_rung_ends_with_its_proposal(close: str) -> None:
+    gate = Gate().to(State.VERIFYING)
+    gate.engine.verified(held=False)
+    assert gate.session.engine_view(gate.engine.binding).failed_rung == 1
+    if close == "reject":
+        gate.session.apply(Event.REJECT, actor="alice")
+        view = gate.session.engine_view(gate.engine.binding)
+        assert (view.state, view.proposal, view.failed_rung) == (State.OBSERVING, None, None)
+        gate.engine.propose()  # a new proposal starts with no failed rung
+        assert gate.session.engine_view(gate.engine.binding).failed_rung is None
+    else:
+        gate.session.apply(Event.ABORT, actor="alice")
+        assert gate.session._failed_rung is None
+
+
 def test_a_failure_below_the_highest_verified_rung_marks_nothing() -> None:
     gate = Gate().to(State.VERIFYING)
     gate.engine.verified(held=True)
