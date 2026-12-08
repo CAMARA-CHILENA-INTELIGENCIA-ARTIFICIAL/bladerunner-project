@@ -172,7 +172,10 @@ def test_a_consistent_skip_is_accepted() -> None:
         {"skip_from_rung": None, "justification_sha256": None},
         {"skip_justification": None, "justification_sha256": None},
         {"justification_sha256": "b" * 64},
-        {"skip_justification": "   \n", "justification_sha256": hashlib.sha256(b"   \n").hexdigest()},
+        {
+            "skip_justification": "   \n",
+            "justification_sha256": hashlib.sha256(b"   \n").hexdigest(),
+        },
         {"skip_justification": ""},
         {"skip_from_rung": 2},
         {"skip_from_rung": 3},
