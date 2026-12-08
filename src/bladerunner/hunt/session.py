@@ -926,6 +926,7 @@ class HuntSession:
         with the binding. The session checks the MAC, the id (the view's ``next_decision_id``),
         the transitions, the proposal and the policy hash, then writes ``policy_decision`` with
         the decision (never its MAC) and ``notes`` as plain JSON. A ``reject`` takes ``reject``.
+        An ``execute`` decision is refused unless the session is in ``enforce``.
         Only in ``proposal``; anything else raises ``TransitionRejected`` and records why.
         """
         _require_text("actor", actor)
@@ -1485,6 +1486,9 @@ class HuntSession:
         decision_id = cast(str, fields["decision_id"])
         if decision_id != f"dc-{self._decisions + 1}":
             self._refuse("the decision does not have the next id", actor, "decide")
+        if fields["outcome"] == _EXECUTE and self._info.mode is not Mode.ENFORCE:
+            # A second line: ``evaluate`` never decides to execute in observe either.
+            self._refuse("an execute decision needs enforce mode", actor, "decide")
         payload = {"actor": actor, "decision": fields, "approvals": notes}
         self._write(_SESSION, "policy_decision", payload)
         self._decisions += 1
