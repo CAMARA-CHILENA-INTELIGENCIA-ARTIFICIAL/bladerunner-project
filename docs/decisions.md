@@ -19,6 +19,11 @@ Alternatives: Flask, Django REST, Litestar.
 Superseded by ADR-007 (policy engine, TASK-022). Fixed `Severity → ActionKind` mapping.
 Alternatives: configurable policies, RL.
 
+Note (TASK-022): the `enforce` path of the legacy watcher is disabled until the
+policy-engine path exists. `bladerunner watch --mode enforce` and
+`Orchestrator(mode="enforce")` fail, and any mode other than `observe` is
+rejected as unknown. `ProcessKillerActuator` is no longer wired anywhere.
+
 ## ADR-004: External observation with psutil
 
 Superseded by ADR-007 (ephemeral container and node agent). Works as a black box.
@@ -30,6 +35,10 @@ Accepted. Secure by default. Refined by ADR-007: the mode is renamed
 `observe` in TASK-011. Any mode other than `enforce` now only observes, so a
 leftover `monitor` value stays safe.
 Alternatives: enforce by default.
+
+Note (TASK-022): the sentence above no longer holds. The legacy watcher accepts only `observe`:
+`enforce` is disabled until the policy-engine path exists, and any other value, `monitor` included,
+is refused as unknown. See the note under ADR-003.
 
 ## ADR-006: Apache 2.0
 

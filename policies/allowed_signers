@@ -1,0 +1,5 @@
+# Who may sign an approval, one line per signer:
+#   <name>@operator namespaces="bladerunner-approval" ssh-ed25519 <public key>
+#   <name>@security namespaces="bladerunner-approval" ssh-ed25519 <public key>
+# Left empty on purpose: an adopter lists their own signers here. The policy loads without any,
+# and then no approval can be accepted (fail closed) until at least one signer is added.

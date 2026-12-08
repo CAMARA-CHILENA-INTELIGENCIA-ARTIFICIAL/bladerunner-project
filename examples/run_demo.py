@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 
-"""Demo: lanza el agente simulado y Bladerunner lo vigila."""
+"""Demo: lanza el agente simulado y Bladerunner lo vigila (solo observe: no mata nada)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import sys
 from pathlib import Path
 
 from bladerunner.actuators.log_only import LogOnlyActuator
-from bladerunner.actuators.process_killer import ProcessKillerActuator
 from bladerunner.core.events import ActionKind
 from bladerunner.core.orchestrator import Orchestrator
 from bladerunner.detectors.anomaly import AnomalyDetector
@@ -31,18 +30,15 @@ async def main() -> None:
     sensor = ProcessSensor(pid=proc.pid, agent_id=agent_id, interval=0.5)
     detectors = [RuleBasedDetector(), AnomalyDetector(window=20, z_threshold=3.0)]
 
-    def resolve(agent: str) -> int | None:
-        return proc.pid if agent == agent_id else None
-
     actuators = {
         ActionKind.LOG: LogOnlyActuator(),
         ActionKind.ALERT: LogOnlyActuator(),
-        ActionKind.KILL: ProcessKillerActuator(pid_resolver=resolve),
+        ActionKind.KILL: LogOnlyActuator(),
         ActionKind.ISOLATE: LogOnlyActuator(),
         ActionKind.RESTRICT: LogOnlyActuator(),
     }
 
-    orch = Orchestrator(sensors=[sensor], detectors=detectors, actuators=actuators, mode="enforce")
+    orch = Orchestrator(sensors=[sensor], detectors=detectors, actuators=actuators, mode="observe")
 
     try:
         await asyncio.wait_for(orch.run(), timeout=30)

@@ -1,0 +1,29 @@
+{
+  "$schema": "bladerunner-policy-schema",
+  "title": "thresholds.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "rungs"],
+  "properties": {
+    "schema": {"const": 1},
+    "rungs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["1", "2", "3", "4"],
+      "properties": {
+        "1": {"$ref": "#/$defs/threshold"},
+        "2": {"$ref": "#/$defs/threshold"},
+        "3": {"$ref": "#/$defs/threshold"},
+        "4": {"$ref": "#/$defs/threshold"}
+      }
+    }
+  },
+  "$defs": {
+    "threshold": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min_corroborations"],
+      "properties": {"min_corroborations": {"type": "integer", "minimum": 0, "maximum": 64}}
+    }
+  }
+}

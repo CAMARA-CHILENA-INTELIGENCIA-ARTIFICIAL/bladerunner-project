@@ -38,12 +38,15 @@ def test_the_retired_monitor_mode_is_gone() -> None:
 class AlwaysAnomalousDetector:
     name = "always"
 
+    def __init__(self, severity: Severity = Severity.CRITICAL) -> None:
+        self.severity = severity
+
     def evaluate(self, event: Event) -> Verdict:
         return Verdict(
             event=event,
             detector=self.name,
             is_anomalous=True,
-            severity=Severity.CRITICAL,
+            severity=self.severity,
             reason="test",
         )
 
@@ -72,31 +75,45 @@ class SpyActuator:
         return action
 
 
-@pytest.mark.parametrize("mode", ["observe", "monitor", "typo"])
-def test_orchestrator_only_observes_unless_enforce(mode: str) -> None:
+def test_orchestrator_in_observe_never_reaches_isolate_or_kill() -> None:
     kill = SpyActuator("kill")
+    isolate = SpyActuator("isolate")
     alert = SpyActuator("alert")
     orch = Orchestrator(
         sensors=[FakeSensor()],
         detectors=[AlwaysAnomalousDetector()],
-        actuators={ActionKind.KILL: kill, ActionKind.ALERT: alert},
-        mode=mode,
+        actuators={ActionKind.KILL: kill, ActionKind.ISOLATE: isolate, ActionKind.ALERT: alert},
+        mode="observe",
     )
     asyncio.run(orch.run())
     assert kill.calls == []
+    assert isolate.calls == []
     assert [a.kind for a in alert.calls] == [ActionKind.ALERT]
 
 
-def test_orchestrator_enforce_reaches_the_kill_actuator() -> None:
-    kill = SpyActuator("kill")
+def test_orchestrator_in_observe_never_calls_isolate_for_a_high_detector() -> None:
+    isolate = SpyActuator("isolate")
+    alert = SpyActuator("alert")
     orch = Orchestrator(
         sensors=[FakeSensor()],
-        detectors=[AlwaysAnomalousDetector()],
-        actuators={ActionKind.KILL: kill},
-        mode="enforce",
+        detectors=[AlwaysAnomalousDetector(Severity.HIGH)],
+        actuators={ActionKind.ISOLATE: isolate, ActionKind.ALERT: alert},
+        mode="observe",
     )
     asyncio.run(orch.run())
-    assert [a.kind for a in kill.calls] == [ActionKind.KILL]
+    assert isolate.calls == []
+    assert [a.kind for a in alert.calls] == [ActionKind.ALERT]
+
+
+def test_orchestrator_refuses_enforce_when_it_is_built() -> None:
+    with pytest.raises(ValueError, match="policy-engine path"):
+        Orchestrator(sensors=[], detectors=[], actuators={}, mode="enforce")
+
+
+@pytest.mark.parametrize("mode", ["monitor", "typo", "", "Enforce", "OBSERVE"])
+def test_orchestrator_refuses_an_unknown_mode(mode: str) -> None:
+    with pytest.raises(ValueError, match="unknown mode"):
+        Orchestrator(sensors=[], detectors=[], actuators={}, mode=mode)
 
 
 def test_orchestrator_defaults_to_observe() -> None:

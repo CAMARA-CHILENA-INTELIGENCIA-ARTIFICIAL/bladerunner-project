@@ -31,7 +31,7 @@ from bladerunner.hunt.session import (
     SessionInfo,
     deny_extension,
 )
-from tests.hunt_fakes import FakeTargetResolver
+from tests.hunt_fakes import TEST_POLICY, FakeTargetResolver, open_proposal
 
 START = datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
@@ -82,31 +82,17 @@ class Bench:
         nonces: Any = None,
         checkpoint: bool = True,
         verify_extension: ExtensionVerifier = deny_extension,
+        late_extension: bool = False,
     ) -> None:
+        """``late_extension`` wires the verifier's own extension verifier through the session's
+        ``extension_verifier_factory`` instead of ``verify_extension``."""
         self.keys = keys
         self.clock = ManualClock(START, 1000.25)
         self.root = root if root is not None else tmp_path / "evidence"
         self.root.mkdir(parents=True, exist_ok=True)
-        make = store or (lambda root, info, clock: EvidenceStore(root, info, clock=clock))
-        self.session = HuntSession(
-            SCOPE,
-            ttl,
-            opened_by="alice",
-            open_recorder=lambda info: make(self.root, info, self.clock),
-            clock=self.clock,
-            mode=Mode.ENFORCE,
-            verify_extension=verify_extension,
-        )
-        self.folder = self.root / self.session.info.session_id
-        self.session.apply(Event.PREPARE, actor="alice")
-        self.session.apply(Event.SENSORS_READY, actor="alice")
         self.resolver = FakeTargetResolver(
             {("local", "agents", "Pod", "suspect-0"): UID, ("local", "agents", "Pod", "other"): UID}
         )
-        self.proposal: ProposalRecord = self.session.open_proposal(draft(rung, name), actor="eng")
-        self.cp: Checkpoint | None = None
-        if checkpoint:
-            self.take_checkpoint()
         self.signers_path = tmp_path / "policies" / "allowed_signers"
         self.signers_path.parent.mkdir(parents=True, exist_ok=True)
         lines = []
@@ -125,6 +111,29 @@ class Bench:
             max_validity=VALIDITY,
             two_person_rungs=TWO_PERSON,
         )
+        make = store or (lambda root, info, clock: EvidenceStore(root, info, clock=clock))
+        extension: dict[str, Any] = (
+            {"extension_verifier_factory": lambda s: self.verifier.extension_verifier(s)}
+            if late_extension
+            else {"verify_extension": verify_extension}
+        )
+        self.session = HuntSession(
+            SCOPE,
+            ttl,
+            opened_by="alice",
+            open_recorder=lambda info: make(self.root, info, self.clock),
+            clock=self.clock,
+            mode=Mode.ENFORCE,
+            policy=TEST_POLICY,
+            **extension,
+        )
+        self.folder = self.root / self.session.info.session_id
+        self.session.apply(Event.PREPARE, actor="alice")
+        self.session.apply(Event.SENSORS_READY, actor="alice")
+        self.proposal: ProposalRecord = open_proposal(self.session, draft(rung, name), actor="eng")
+        self.cp: Checkpoint | None = None
+        if checkpoint:
+            self.take_checkpoint()
 
     def take_checkpoint(self) -> Checkpoint:
         self.cp = self.session.checkpoint(actor="alice", proposal_id=self.proposal.proposal_id)

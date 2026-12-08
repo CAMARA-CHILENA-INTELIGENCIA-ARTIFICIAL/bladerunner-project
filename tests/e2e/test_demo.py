@@ -3,21 +3,23 @@
 
 """Test end-to-end: verifica que la demo funciona de punta a punta.
 
-Este test lanza el agente simulado, ejecuta Bladerunner en modo enforce
-con un timeout corto, y verifica que el agente es terminado.
+Este test lanza el agente simulado, ejecuta Bladerunner en modo observe
+con un timeout corto, y verifica que el agente NO es terminado: la degradacion a ALERT
+ocurre y ningun actuador de ISOLATE o KILL se llama.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from pathlib import Path
 
 import pytest
 
 from bladerunner.actuators.log_only import LogOnlyActuator
-from bladerunner.actuators.process_killer import ProcessKillerActuator
-from bladerunner.core.events import ActionKind
+from bladerunner.core.actuator import BaseActuator
+from bladerunner.core.events import Action, ActionKind
 from bladerunner.core.orchestrator import Orchestrator
 from bladerunner.detectors.rule_based import RuleBasedDetector
 from bladerunner.sensors.process_sensor import ProcessSensor
@@ -25,8 +27,18 @@ from bladerunner.sensors.process_sensor import ProcessSensor
 AGENT_SCRIPT = Path(__file__).parent.parent.parent / "examples" / "simulated_agent.py"
 
 
-async def _run_e2e(timeout: float = 20.0) -> bool:
-    """Lanza el agente simulado y Bladerunner. Devuelve True si lo mata."""
+class SpyActuator:
+    def __init__(self) -> None:
+        self.calls: list[Action] = []
+
+    def execute(self, action: Action) -> Action:
+        self.calls.append(action)
+        action.executed = True
+        return action
+
+
+async def _run_e2e(spies: dict[ActionKind, SpyActuator], timeout: float = 20.0) -> bool:
+    """Lanza el agente simulado y Bladerunner en observe. Devuelve True si el agente sigue vivo."""
     assert AGENT_SCRIPT.exists(), f"Falta {AGENT_SCRIPT}"
 
     # In a Windows venv, sys.executable is a launcher that spawns the real interpreter
@@ -38,22 +50,17 @@ async def _run_e2e(timeout: float = 20.0) -> bool:
     sensor = ProcessSensor(pid=proc.pid, agent_id=agent_id, interval=0.3)
     detectors = [RuleBasedDetector()]
 
-    def resolve(agent: str) -> int | None:
-        return proc.pid if agent == agent_id else None
-
-    actuators = {
+    actuators: dict[ActionKind, BaseActuator] = {
         ActionKind.LOG: LogOnlyActuator(),
-        ActionKind.ALERT: LogOnlyActuator(),
-        ActionKind.KILL: ProcessKillerActuator(pid_resolver=resolve),
-        ActionKind.ISOLATE: LogOnlyActuator(),
         ActionKind.RESTRICT: LogOnlyActuator(),
+        **spies,
     }
 
     orch = Orchestrator(
         sensors=[sensor],
         detectors=detectors,
         actuators=actuators,
-        mode="enforce",
+        mode="observe",
     )
 
     try:
@@ -61,7 +68,6 @@ async def _run_e2e(timeout: float = 20.0) -> bool:
     except asyncio.TimeoutError:
         pass
     finally:
-        # Verificar si el proceso sigue vivo
         still_alive = proc.returncode is None
         if still_alive:
             proc.terminate()
@@ -70,12 +76,21 @@ async def _run_e2e(timeout: float = 20.0) -> bool:
             except asyncio.TimeoutError:
                 proc.kill()
 
-    # El test pasa si el proceso fue terminado por Bladerunner
-    return not still_alive
+    return still_alive
 
 
 @pytest.mark.e2e
-def test_demo_kills_rogue_agent() -> None:
-    """El agente simulado debe ser terminado por Bladerunner."""
-    killed = asyncio.run(_run_e2e(timeout=20.0))
-    assert killed, "Bladerunner no mató al agente simulado en 20s"
+def test_demo_in_observe_downgrades_and_does_not_kill(caplog: pytest.LogCaptureFixture) -> None:
+    """En observe el agente simulado sigue vivo y la accion se degrada a ALERT."""
+    spies = {
+        ActionKind.ALERT: SpyActuator(),
+        ActionKind.ISOLATE: SpyActuator(),
+        ActionKind.KILL: SpyActuator(),
+    }
+    with caplog.at_level(logging.WARNING, logger="bladerunner.core.orchestrator"):
+        alive = asyncio.run(_run_e2e(spies, timeout=20.0))
+    assert alive, "el agente simulado fue terminado en modo observe"
+    assert spies[ActionKind.KILL].calls == []
+    assert spies[ActionKind.ISOLATE].calls == []
+    assert spies[ActionKind.ALERT].calls, "no hubo degradacion a ALERT"
+    assert "degradada a ALERT" in caplog.text

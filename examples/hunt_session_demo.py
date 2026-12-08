@@ -16,12 +16,23 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from bladerunner.approval.doubles import StaticTargetResolver
+from bladerunner.approval.nonces import NonceStore
+from bladerunner.approval.verifier import ApprovalVerifier
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event
+from bladerunner.hunt.proposals import TargetRef
 from bladerunner.hunt.session import HuntSession, Scope, SessionInfo
+from bladerunner.policy.doubles import FakeContainmentChecker
+from bladerunner.policy.engine import PolicyEngine
+from bladerunner.policy.loader import load_policy
+from bladerunner.policy.models import Proposal
 
 ROOT = Path("evidence")
+# The policy shipped with the repository: its allow-list holds the namespace ``agents``.
+POLICIES = Path(__file__).resolve().parent.parent / "policies"
+TARGET_UID = "0f6c2b1e-0000-4a2b-9c3d-0123456789ab"
 
 
 def _quoted(slot: object) -> str:
@@ -66,16 +77,20 @@ def main() -> int:
     def open_recorder(info: SessionInfo) -> EvidenceStore:
         return EvidenceStore(ROOT, info, clock=clock)
 
-    scope = Scope(namespace="shop", kind="Pod", name="checkout-7d9f")
+    loaded = load_policy(POLICIES)
+    policy = loaded.ref()
+    scope = Scope(namespace="agents", kind="Pod", name="checkout-7d9f")
     session = HuntSession(
         scope,
         timedelta(minutes=15),
         opened_by="demo",
         open_recorder=open_recorder,
+        policy=policy,
         clock=clock,
     )
     print(f"Hunt session {session.info.session_id} on {scope.kind} {scope.namespace}/{scope.name}")
     minutes = int((session.info.expires_at - session.info.created_at).total_seconds() // 60)
+    print(f"Policy: {policy.version} (sha256 {policy.sha256[:12]}...)")
     print(f"Mode: {session.info.mode.value} (nothing is changed), time limit: {minutes} minutes")
     print()
 
@@ -83,7 +98,26 @@ def main() -> int:
     session.record_unavailable("process", "the sensor timed out")
     session.apply(Event.SENSORS_READY, actor="demo")
     clock.advance(timedelta(minutes=2))
-    session.apply(Event.PROPOSE, actor="demo", detail="suspicious outbound traffic")
+    # The policy engine is the only path from a proposal to an action. No actuator is wired:
+    # in observe mode it only proposes, whatever the rung.
+    ROOT.mkdir(parents=True, exist_ok=True)
+    resolver = StaticTargetResolver(
+        {("local", scope.namespace, scope.kind, scope.name): TARGET_UID}
+    )
+    verifier = ApprovalVerifier(
+        loaded.signers_path, loaded.signers, loaded.signer_roles, NonceStore(ROOT), resolver,
+        max_validity=loaded.approval_validity, two_person_rungs=loaded.two_person_rungs,
+    )  # fmt: skip
+    engine = PolicyEngine(loaded, [], verifier, FakeContainmentChecker(), clock)
+    engine.bind(session)
+    target = TargetRef(**scope.model_dump(), uid=TARGET_UID)
+    proposal = Proposal(
+        action="suspend", rung=1, target=target, evidence_refs=(), skip_from_rung=None,
+        justification_sha256=None, corroborations=(), skip_justification=None,
+    )  # fmt: skip
+    record = engine.propose(proposal)
+    decision = engine.decide(record.proposal_id)
+    print(f"Policy decision on {record.proposal_id}: {decision.outcome.value}")
     session.apply(Event.REJECT, actor="demo", detail="observe mode: kept as a proposal only")
     clock.advance(timedelta(minutes=14))  # the time limit passes; the clock is a manual one
     print(f"Time is up. The session is now {session.state.value}.")

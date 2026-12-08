@@ -16,9 +16,9 @@ import typer
 from rich.console import Console
 
 from bladerunner.actuators.log_only import LogOnlyActuator
-from bladerunner.actuators.process_killer import ProcessKillerActuator
 from bladerunner.approval import sshsig
 from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
+from bladerunner.core.actuator import BaseActuator
 from bladerunner.core.events import ActionKind
 from bladerunner.core.orchestrator import Orchestrator
 from bladerunner.detectors.anomaly import AnomalyDetector
@@ -34,7 +34,7 @@ console = Console()
 def watch(
     pid: int = typer.Argument(..., help="PID del agente a vigilar"),
     agent_id: str = typer.Option("agent-1", help="Identificador lógico del agente"),
-    mode: str = typer.Option("observe", help="observe | enforce"),
+    mode: str = typer.Option("observe", help="observe (enforce is disabled)"),
     interval: float = typer.Option(1.0, help="Segundos entre muestras"),
 ) -> None:
     """Vigila un proceso y aplica contramedidas si se descontrola."""
@@ -42,16 +42,20 @@ def watch(
         level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
     )
 
+    if mode == "enforce":
+        raise _fail("enforce is disabled until the policy-engine path exists")
+    if mode != "observe":
+        raise _fail(f"unknown mode {mode!r}: the only accepted mode is 'observe'")
+
     sensor = ProcessSensor(pid=pid, agent_id=agent_id, interval=interval)
     detectors = [RuleBasedDetector(), AnomalyDetector()]
 
-    def resolve(agent: str) -> int | None:
-        return pid if agent == agent_id else None
-
-    actuators = {
+    # No actuator touches the process: the legacy watcher only logs and alerts. KILL maps to
+    # LogOnlyActuator (the observe downgrade keeps it from being reached anyway).
+    actuators: dict[ActionKind, BaseActuator] = {
         ActionKind.LOG: LogOnlyActuator(),
         ActionKind.ALERT: LogOnlyActuator(),
-        ActionKind.KILL: ProcessKillerActuator(pid_resolver=resolve),
+        ActionKind.KILL: LogOnlyActuator(),
         ActionKind.ISOLATE: LogOnlyActuator(),
         ActionKind.RESTRICT: LogOnlyActuator(),
     }

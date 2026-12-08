@@ -76,6 +76,8 @@ module = [
     "bladerunner.hunt.*",
     "bladerunner.approval",
     "bladerunner.approval.*",
+    "bladerunner.policy",
+    "bladerunner.policy.*",
 ]
 disallow_untyped_defs = true
 disallow_any_generics = true

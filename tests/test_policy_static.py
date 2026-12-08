@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Static AST checks: only the policy engine can reach an actuator (§7.4 bis).
+
+Every ``.py`` under ``src/bladerunner`` and ``examples`` is parsed (never
+imported). Each check is a small pure function over ``(relative path, source)``
+that returns the offending call sites, so the probe tests can feed it a
+violating module and prove the check is not vacuous.
+
+The checks are syntactic, and these evade them (``SECURITY.md`` lists them too):
+``importlib.import_module``, ``__import__``, ``getattr`` with a computed name,
+aliasing a function or a module into another name and calling it later, and
+``from bladerunner import policy`` followed by ``policy.actuators``. A plain
+``import bladerunner.policy.actuators as x`` and relative imports are caught.
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+SCAN_DIRS = ("src/bladerunner", "examples")
+
+ACTUATORS_MODULE = "bladerunner.policy.actuators"
+DOUBLES_MODULE = "bladerunner.policy.doubles"
+
+# (relative path, receiver source) of every allowed ``<receiver>.apply(...)``.
+# ``GuardedActuator.apply`` calls ``self._apply``, a different attribute, so it
+# needs no entry. ``session.apply`` is the HuntSession lifecycle method, not an
+# actuator.
+APPLY_ALLOWLIST = frozenset(
+    {
+        ("src/bladerunner/policy/engine.py", "actuator"),
+        ("src/bladerunner/hunt/session.py", "self"),
+        ("examples/hunt_session_demo.py", "session"),
+    }
+)
+
+# Modules allowed to import ``bladerunner.policy.actuators``.
+ACTUATORS_IMPORTERS = frozenset(
+    {
+        "src/bladerunner/policy/engine.py",
+        "src/bladerunner/policy/doubles.py",
+    }
+)
+
+# Modules allowed to import ``bladerunner.policy.doubles`` from src/ or examples/.
+# The demo needs a fake containment checker.
+DOUBLES_IMPORTERS = frozenset({"examples/hunt_session_demo.py"})
+
+# (relative path, receiver source) of every allowed ``<receiver>.execute(...)``.
+# The legacy orchestrator is observe-only since the legacy close (LOG/ALERT
+# only); it is the single documented exception. No new call sites.
+EXECUTE_ALLOWLIST = frozenset({("src/bladerunner/core/orchestrator.py", "actuator")})
+
+Site = tuple[str, int, str]
+
+
+def _module_files() -> list[Path]:
+    files: list[Path] = []
+    for d in SCAN_DIRS:
+        files.extend(sorted((ROOT / d).rglob("*.py")))
+    return files
+
+
+def _rel(path: Path) -> str:
+    return path.relative_to(ROOT).as_posix()
+
+
+def _sources() -> list[tuple[str, str]]:
+    return [(_rel(p), p.read_text(encoding="utf-8")) for p in _module_files()]
+
+
+def _package(rel: str) -> str:
+    """Dotted package of a module path, for resolving relative imports."""
+    parts = rel.removesuffix(".py").split("/")
+    if parts[0] == "src":
+        parts = parts[1:]
+    parts = parts[:-1]
+    return ".".join(parts)
+
+
+def attribute_calls(rel: str, source: str, name: str) -> list[Site]:
+    """Every ``<receiver>.<name>(...)`` call: (path, line, receiver source)."""
+    sites: list[Site] = []
+    for node in ast.walk(ast.parse(source)):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == name
+        ):
+            sites.append((rel, node.lineno, ast.unparse(node.func.value)))
+    return sites
+
+
+def imported_modules(rel: str, source: str) -> list[tuple[int, str]]:
+    """Absolute dotted names a module imports, relative forms resolved.
+
+    ``from a import b`` yields both ``a`` and ``a.b`` so that importing a
+    submodule through its package is seen too.
+    """
+    found: list[tuple[int, str]] = []
+    pkg = _package(rel).split(".") if _package(rel) else []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found.extend((node.lineno, alias.name) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = pkg[: len(pkg) - (node.level - 1)] if node.level > 1 else pkg
+                module = ".".join([*base, *([node.module] if node.module else [])])
+            else:
+                module = node.module or ""
+            found.append((node.lineno, module))
+            found.extend((node.lineno, f"{module}.{alias.name}") for alias in node.names)
+    return found
+
+
+def check_apply(sources: list[tuple[str, str]]) -> list[str]:
+    """``.apply`` calls outside the exact allowlist, plus stale entries."""
+    problems: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for rel, src in sources:
+        for path, line, receiver in attribute_calls(rel, src, "apply"):
+            if (path, receiver) in APPLY_ALLOWLIST:
+                seen.add((path, receiver))
+            else:
+                problems.append(f"{path}:{line}: {receiver}.apply(...) is not allowlisted")
+    return problems + _stale("apply", APPLY_ALLOWLIST, seen, sources)
+
+
+def check_revert(sources: list[tuple[str, str]]) -> list[str]:
+    """Any attribute call named ``revert`` (definitions are fine)."""
+    return [
+        f"{path}:{line}: {receiver}.revert(...) is forbidden"
+        for rel, src in sources
+        for path, line, receiver in attribute_calls(rel, src, "revert")
+    ]
+
+
+def check_execute(sources: list[tuple[str, str]]) -> list[str]:
+    """``.execute`` calls outside the exact allowlist, plus stale entries."""
+    problems: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for rel, src in sources:
+        for path, line, receiver in attribute_calls(rel, src, "execute"):
+            if (path, receiver) in EXECUTE_ALLOWLIST:
+                seen.add((path, receiver))
+            else:
+                problems.append(f"{path}:{line}: {receiver}.execute(...) is not allowlisted")
+    return problems + _stale("execute", EXECUTE_ALLOWLIST, seen, sources)
+
+
+def _under(module: str, base: str) -> bool:
+    return module == base or module.startswith(base + ".")
+
+
+def check_imports(sources: list[tuple[str, str]]) -> list[str]:
+    """Imports of the actuators module and of the doubles, outside the allowlists."""
+    problems: list[str] = []
+    for rel, src in sources:
+        for line, module in imported_modules(rel, src):
+            if _under(module, ACTUATORS_MODULE) and rel not in ACTUATORS_IMPORTERS:
+                problems.append(f"{rel}:{line}: imports {ACTUATORS_MODULE}")
+            if _under(module, DOUBLES_MODULE) and rel not in DOUBLES_IMPORTERS:
+                problems.append(f"{rel}:{line}: imports {DOUBLES_MODULE}")
+    return problems
+
+
+def check_process_killer(sources: list[tuple[str, str]]) -> list[str]:
+    """Any construction of ``ProcessKillerActuator`` (its class definition is fine)."""
+    problems: list[str] = []
+    for rel, src in sources:
+        for node in ast.walk(ast.parse(src)):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+            if name == "ProcessKillerActuator":
+                problems.append(f"{rel}:{node.lineno}: ProcessKillerActuator is instantiated")
+    return problems
+
+
+def _stale(
+    kind: str,
+    allowlist: frozenset[tuple[str, str]],
+    seen: set[tuple[str, str]],
+    sources: list[tuple[str, str]],
+) -> list[str]:
+    del sources
+    return [
+        f"stale {kind} allowlist entry: {path} {receiver}"
+        for path, receiver in sorted(allowlist - seen)
+    ]
+
+
+def _stale_modules(
+    allowlist: frozenset[str], module: str, sources: list[tuple[str, str]]
+) -> list[str]:
+    importers = {
+        rel for rel, src in sources if any(_under(m, module) for _, m in imported_modules(rel, src))
+    }
+    return [
+        f"stale import allowlist entry: {rel} ({module})" for rel in sorted(allowlist - importers)
+    ]
+
+
+# --- the real tree -------------------------------------------------------------------
+
+
+def test_scan_sees_the_expected_modules() -> None:
+    rels = {rel for rel, _ in _sources()}
+    assert "src/bladerunner/policy/engine.py" in rels
+    assert "src/bladerunner/policy/actuators.py" in rels
+    assert "examples/hunt_session_demo.py" in rels
+
+
+def test_only_the_engine_applies_an_actuator() -> None:
+    assert check_apply(_sources()) == []
+
+
+def test_nobody_calls_revert() -> None:
+    assert check_revert(_sources()) == []
+
+
+def test_only_the_engine_imports_the_actuators_module() -> None:
+    sources = _sources()
+    assert check_imports(sources) == []
+    assert _stale_modules(ACTUATORS_IMPORTERS, ACTUATORS_MODULE, sources) == []
+    assert _stale_modules(DOUBLES_IMPORTERS, DOUBLES_MODULE, sources) == []
+
+
+def test_no_new_legacy_execute_call_sites() -> None:
+    assert check_execute(_sources()) == []
+
+
+def test_the_process_killer_is_never_instantiated() -> None:
+    assert check_process_killer(_sources()) == []
+
+
+# --- red proofs: each check reports a violating probe ---------------------------------
+
+OTHER = "src/bladerunner/other.py"
+
+
+@pytest.mark.parametrize(
+    ("check", "rel", "source", "needle"),
+    [
+        (check_apply, OTHER, "def f(x, order):\n    x.apply(order)\n", "x.apply"),
+        (
+            check_apply,
+            "src/bladerunner/policy/engine.py",
+            "def f(x, order):\n    x.apply(order)\n",
+            "x.apply",
+        ),
+        (check_revert, OTHER, "def f(a, o):\n    a.revert(o)\n", "a.revert"),
+        (
+            check_imports,
+            OTHER,
+            "from bladerunner.policy.actuators import GuardedActuator\n",
+            "imports bladerunner.policy.actuators",
+        ),
+        (
+            check_imports,
+            OTHER,
+            "import bladerunner.policy.actuators\n",
+            "imports bladerunner.policy.actuators",
+        ),
+        (
+            check_imports,
+            OTHER,
+            "import bladerunner.policy.actuators as x\n",
+            "imports bladerunner.policy.actuators",
+        ),
+        (
+            check_imports,
+            "src/bladerunner/hunt/x.py",
+            "from ..policy import actuators\n",
+            "imports bladerunner.policy.actuators",
+        ),
+        (
+            check_imports,
+            "src/bladerunner/policy/other.py",
+            "from .actuators import GuardedActuator\n",
+            "imports bladerunner.policy.actuators",
+        ),
+        (
+            check_imports,
+            "src/bladerunner/policy/other.py",
+            "from . import actuators\n",
+            "imports bladerunner.policy.actuators",
+        ),
+        (
+            check_imports,
+            "src/bladerunner/policy/other.py",
+            "from bladerunner.policy import actuators\n",
+            "imports bladerunner.policy.actuators",
+        ),
+        (
+            check_imports,
+            OTHER,
+            "from bladerunner.policy.doubles import FakeContainmentChecker\n",
+            "imports bladerunner.policy.doubles",
+        ),
+        (check_execute, OTHER, "def f(a, x):\n    a.execute(x)\n", "a.execute"),
+        (
+            check_execute,
+            "src/bladerunner/core/orchestrator.py",
+            "def f(other, x):\n    other.execute(x)\n",
+            "other.execute",
+        ),
+        (
+            check_process_killer,
+            OTHER,
+            "x = ProcessKillerActuator(1)\n",
+            "ProcessKillerActuator is instantiated",
+        ),
+        (
+            check_process_killer,
+            OTHER,
+            "import m\nx = m.ProcessKillerActuator(1)\n",
+            "ProcessKillerActuator is instantiated",
+        ),
+    ],
+)
+def test_each_check_reports_a_violating_probe(check, rel: str, source: str, needle: str) -> None:  # type: ignore[no-untyped-def]
+    problems = check([(rel, source)])
+    assert any(needle in p for p in problems), problems
+
+
+def test_a_stale_allowlist_entry_is_reported() -> None:
+    assert any("stale apply" in p for p in check_apply([(OTHER, "x = 1\n")]))
+    assert any("stale execute" in p for p in check_execute([(OTHER, "x = 1\n")]))
+    assert _stale_modules(ACTUATORS_IMPORTERS, ACTUATORS_MODULE, [(OTHER, "x = 1\n")])
+
+
+def test_definitions_and_allowed_sites_are_not_reported() -> None:
+    assert check_revert([(OTHER, "class A:\n    def revert(self, o):\n        pass\n")]) == []
+    assert check_process_killer([(OTHER, "class ProcessKillerActuator:\n    pass\n")]) == []
+    ok = [("src/bladerunner/policy/engine.py", "def f(actuator, o):\n    actuator.apply(o)\n")]
+    assert not any("not allowlisted" in p for p in check_apply(ok))

@@ -1,0 +1,994 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The policy engine's pure decision: ``evaluate`` turns one proposal into a ``Decision``.
+
+``evaluate`` reads no clock, writes nothing and calls nothing: the caller hands it the session as
+seen under its lock (``SessionView``), the ladder so far (``LadderState``), the loaded policy,
+the approvals the verifier already accepted, and the time on both clocks. The same inputs always
+give the same decision. It runs these steps, in this order:
+
+1. the proposal is valid;
+2. the session is in ``proposal`` and has not expired on either clock;
+3. the target is the session's scope object, and its namespace is huntable;
+4. every evidence reference, the proposal's and its corroborations', exists in the session;
+5. the action belongs to the rung in the policy, and the rung is not below the action's own
+   (``ACTION_RUNGS``), even in a ``Policy`` built by hand;
+6. ``observe`` mode only proposes, at every rung;
+7. thresholds may lower the rung, never raise it;
+8. the ladder: one rung above the highest verified, or the rung whose containment just failed on
+   this same proposal (a retry); any other rung only with a signed skip whose justification is
+   stored in the evidence. A failed rung never makes a lower unverified rung reachable;
+9. corroboration for rungs 3 and 4, a matching approval wherever a signature is required, and
+   two distinct people for the rungs the policy names;
+10. rungs 1 and 2 execute with a notice.
+
+A failure in steps 1 to 5, or a signed skip with an empty or unstored justification, rejects the
+proposal. Anything else that falls short only proposes. ``execute`` needs every step to pass at
+the requested rung.
+
+``PolicyEngine`` wraps ``evaluate`` around one hunt session, and is the only path from a proposal
+to an actuator. It binds the session once (``HuntSession.bind_engine``), and every step it takes
+goes through the session's gated methods, which check its MAC'd decisions:
+
+* ``propose`` checks steps 1, 3 and 4, and that the verifier's ``TargetResolver`` knows the
+  target under the UID the proposal names, then opens the proposal; a failure is recorded as a
+  ``policy_decision`` with outcome ``reject`` and raises ``ProposalRejected``;
+* ``decide`` checks each approval without spending it, runs ``evaluate`` on what the session
+  recorded and records the decision (a ``reject`` also closes the proposal);
+* ``execute`` checks the decision again, settles its approvals and authorizes in one step under
+  the session's lock, then calls the one actuator of the action, outside the lock, with a one-use
+  capability, and records ``action_finished`` whatever the actuator did;
+* ``verify`` asks the ``ContainmentChecker`` whether the containment held and records it;
+* ``conclude`` closes with the containment in place, ``continue_hunt`` keeps hunting.
+
+Nothing calls an actuator's ``revert``: a containment stays in place until a person undoes it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import math
+import re
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, NoReturn, Protocol
+
+from bladerunner.approval.payload import ApprovalPayload
+from bladerunner.approval.verifier import (
+    ApprovalRejected,
+    ApprovalVerifier,
+    CheckedApproval,
+    PreparedApproval,
+    VerifiedApproval,
+)
+from bladerunner.hunt.clock import Clock
+from bladerunner.hunt.gate import EngineBinding, EngineView, decision_bytes
+from bladerunner.hunt.lifecycle import State
+from bladerunner.hunt.proposals import (
+    PROPOSAL_ID,
+    ApprovalRequest,
+    ProposalDraft,
+    ProposalRecord,
+    TargetRef,
+)
+from bladerunner.hunt.session import (
+    SESSION_ID,
+    ApprovalContext,
+    EvidenceError,
+    HuntSession,
+    Mode,
+    ProposalNotStorable,
+    Scope,
+    TransitionRejected,
+)
+from bladerunner.policy.actuators import (
+    ActionOrder,
+    ActionResult,
+    Actuator,
+    issue_capability,
+)
+from bladerunner.policy.loader import MIN_CORROBORATIONS_FLOOR, MUST_BE_SIGNED, Policy
+from bladerunner.policy.models import (
+    _DECISION_ID,
+    _SHA256,
+    ACTION_RUNGS,
+    ActionName,
+    Decision,
+    Outcome,
+    Proposal,
+    Rung,
+)
+
+logger = logging.getLogger(__name__)
+
+# Reasons that reject the proposal.
+INVALID_PROPOSAL = "invalid_proposal"
+NOT_IN_PROPOSAL = "session_not_in_proposal"
+SESSION_EXPIRED = "session_expired"
+TARGET_OUT_OF_SCOPE = "target_out_of_scope"
+NAMESPACE_NOT_HUNTABLE = "namespace_not_huntable"
+EVIDENCE_MISSING = "evidence_missing"
+TARGET_NOT_FOUND = "target_not_found"
+TARGET_UID_MISMATCH = "target_uid_mismatch"
+ACTION_NOT_IN_RUNG = "action_not_in_rung"
+SKIP_JUSTIFICATION_INVALID = "skip_justification_invalid"
+# Reasons that leave it as a proposal.
+OBSERVE_MODE = "observe_mode"
+BELOW_THRESHOLD = "below_threshold"
+SKIP_NOT_SIGNED = "skip_not_signed"
+CORROBORATION_MISSING = "corroboration_missing"
+SIGNATURE_MISSING = "signature_missing"
+SECOND_SIGNER_MISSING = "second_signer_missing"
+# The notice that comes with an unsigned execution at rungs 1 and 2.
+EXECUTE_NOTICE = "execute_notice"
+
+REJECT_REASONS = frozenset(
+    {
+        INVALID_PROPOSAL,
+        NOT_IN_PROPOSAL,
+        SESSION_EXPIRED,
+        TARGET_OUT_OF_SCOPE,
+        NAMESPACE_NOT_HUNTABLE,
+        EVIDENCE_MISSING,
+        TARGET_NOT_FOUND,
+        TARGET_UID_MISMATCH,
+        ACTION_NOT_IN_RUNG,
+        SKIP_JUSTIFICATION_INVALID,
+    }
+)
+REASONS = REJECT_REASONS | {
+    OBSERVE_MODE,
+    BELOW_THRESHOLD,
+    SKIP_NOT_SIGNED,
+    CORROBORATION_MISSING,
+    SIGNATURE_MISSING,
+    SECOND_SIGNER_MISSING,
+    EXECUTE_NOTICE,
+}
+
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_STAMP = "%Y-%m-%dT%H:%M:%SZ"
+_STATES = frozenset(state.value for state in State)
+
+
+class NoOpenProposal(ValueError):
+    """The session has no open proposal, so there is nothing a decision could name."""
+
+
+def _require(ok: bool, message: str) -> None:
+    if not ok:
+        raise ValueError(message)
+
+
+def _whole(value: object, low: int, high: int) -> bool:
+    return type(value) is int and low <= value <= high
+
+
+def _aware(value: object) -> bool:
+    return isinstance(value, datetime) and value.utcoffset() is not None
+
+
+def _finite(value: object) -> bool:
+    return type(value) is float and math.isfinite(value)
+
+
+@dataclass(frozen=True)
+class LadderState:
+    """How far the containment ladder went in this session.
+
+    ``highest_verified`` is the highest rung whose containment held (0 if none).
+    ``failed_rung`` is the rung whose containment failed on the open proposal, which may retry
+    it. The session forgets it as soon as that proposal ends, so it never reaches another one.
+    """
+
+    highest_verified: int
+    failed_rung: int | None
+
+    # The caller builds it from the session's own ``containment_verified`` and
+    # ``containment_failed`` records: ``failed_rung`` makes that one rung reachable again without a
+    # skip, and no other.
+
+    def __post_init__(self) -> None:
+        _require(_whole(self.highest_verified, 0, 4), "ladder: highest_verified is a rung 0-4")
+        _require(
+            self.failed_rung is None or _whole(self.failed_rung, self.highest_verified + 1, 4),
+            "ladder: failed_rung is a rung above the highest verified",
+        )
+
+    @property
+    def next_rung(self) -> int:
+        """The rung one above the highest verified: where an unsigned skip falls back to."""
+        return min(self.highest_verified + 1, int(Rung.TERMINATE))
+
+    def reachable(self, rung: int) -> bool:
+        """ADR-010: whether ``rung`` is reachable without a signed skip. That is one rung above
+        the highest verified, or a retry of the rung that just failed; never anything between."""
+        return rung <= self.highest_verified + 1 or rung == self.failed_rung
+
+
+@dataclass(frozen=True)
+class SessionView:
+    """What ``evaluate`` needs from the session, read by the caller under the session's lock."""
+
+    session_id: str
+    state: str
+    mode: Mode
+    scope: Scope
+    expires_wall: datetime
+    expires_mono: float
+    proposal_id: str | None
+    next_decision_id: str
+    transitions: int
+    evidence_ids: frozenset[str]
+    justifications: frozenset[str]
+
+    def __post_init__(self) -> None:
+        checks: tuple[tuple[bool, str], ...] = (
+            (_matches(SESSION_ID.pattern, self.session_id), "session_id"),
+            (self.state in _STATES, "state"),
+            (isinstance(self.mode, Mode), "mode"),
+            (isinstance(self.scope, Scope), "scope"),
+            (_aware(self.expires_wall), "expires_wall"),
+            (_finite(self.expires_mono), "expires_mono"),
+            (
+                self.proposal_id is None or _matches(PROPOSAL_ID.pattern, self.proposal_id),
+                "proposal_id",
+            ),
+            (_matches(_DECISION_ID, self.next_decision_id), "next_decision_id"),
+            (_whole(self.transitions, 0, 2**63), "transitions"),
+            (_strings(self.evidence_ids), "evidence_ids"),
+            (
+                _strings(self.justifications)
+                and all(_matches(_SHA256, item) for item in self.justifications),
+                "justifications",
+            ),
+        )
+        for ok, name in checks:
+            _require(ok, f"session view: {name} is malformed")
+
+
+def _matches(pattern: str, value: object) -> bool:
+    return type(value) is str and re.fullmatch(pattern, value) is not None
+
+
+def _strings(value: object) -> bool:
+    return type(value) is frozenset and all(type(item) is str for item in value)
+
+
+def _stamp(text: str) -> datetime:
+    return datetime.strptime(text, _STAMP).replace(tzinfo=timezone.utc)
+
+
+def _requested(proposal: Any) -> Rung:
+    rung = getattr(proposal, "rung", None)
+    if type(rung) is int and Rung.SUSPEND <= rung <= Rung.TERMINATE:
+        return Rung(rung)
+    return Rung.OBSERVE
+
+
+def _revalidated(proposal: Any) -> Proposal | None:
+    """The proposal checked again from its fields, or None. ``model_construct`` skips checks."""
+    if not isinstance(proposal, Proposal):
+        return None
+    try:
+        return Proposal.model_validate(proposal.model_dump(warnings=False))
+    except (ValueError, TypeError):
+        return None
+
+
+def _hard_failure(
+    proposal: Proposal, session: SessionView, policy: Policy, now_wall: datetime, now_mono: float
+) -> str | None:
+    """Steps 2 to 5: the first reason to reject, or None."""
+    if session.state != State.PROPOSAL.value:
+        return NOT_IN_PROPOSAL
+    if now_wall >= session.expires_wall or now_mono >= session.expires_mono:
+        return SESSION_EXPIRED
+    target, scope = proposal.target, session.scope
+    if (target.cluster, target.namespace, target.kind, target.name) != (
+        scope.cluster,
+        scope.namespace,
+        scope.kind,
+        scope.name,
+    ):
+        return TARGET_OUT_OF_SCOPE
+    if target.namespace not in policy.huntable:
+        return NAMESPACE_NOT_HUNTABLE
+    refs = set(proposal.evidence_refs)
+    for verdict in proposal.corroborations:
+        refs.update(verdict.evidence_refs)
+    if not refs <= session.evidence_ids:
+        return EVIDENCE_MISSING
+    rung, action = Rung(proposal.rung), ActionName(proposal.action)
+    if action not in policy.rung_actions.get(rung, ()) or rung < ACTION_RUNGS[action]:
+        return ACTION_NOT_IN_RUNG
+    return None
+
+
+# What ``evaluate`` reads of an approval: its payload and who signed it. ``decide`` passes
+# ``CheckedApproval`` (checked, nothing spent); a ``VerifiedApproval`` (recorded) is accepted too.
+Approval = CheckedApproval | VerifiedApproval
+
+
+def _approves(
+    approval: Approval, proposal: Proposal, session: SessionView, now_wall: datetime
+) -> bool:
+    """Whether a verified approval signs this proposal of this session, and is valid now."""
+    payload = approval.payload
+    return (
+        payload.session_id == session.session_id
+        and payload.proposal_id == session.proposal_id
+        and payload.action == proposal.action
+        and payload.rung == proposal.rung
+        and payload.target == proposal.target
+        and _stamp(payload.issued_at) <= now_wall < _stamp(payload.expires_at)
+    )
+
+
+def _threshold(policy: Policy, rung: Rung) -> int:
+    return max(policy.thresholds[rung], MIN_CORROBORATIONS_FLOOR.get(rung, 0))
+
+
+def _signs_skip(approval: Approval, proposal: Proposal, ladder: LadderState) -> bool:
+    payload = approval.payload
+    return (
+        payload.skip_from_rung == ladder.highest_verified
+        and proposal.skip_from_rung == ladder.highest_verified
+        and payload.justification_sha256 == proposal.justification_sha256
+    )
+
+
+def evaluate(
+    proposal: Proposal,
+    ladder: LadderState,
+    session: SessionView,
+    policy: Policy,
+    approvals: Sequence[Approval],
+    now_wall: datetime,
+    now_mono: float,
+) -> Decision:
+    """Decide what the engine does with ``proposal``. Pure: no clock, no I/O, no side effects.
+
+    Raises ``NoOpenProposal`` when the session has no proposal to decide on, ``TypeError`` for
+    inputs of the wrong type and ``ValueError`` for a clock reading that is not usable.
+    """
+    if not isinstance(ladder, LadderState):
+        raise TypeError("ladder must be a LadderState")
+    if not isinstance(session, SessionView):
+        raise TypeError("session must be a SessionView")
+    if not isinstance(policy, Policy):
+        raise TypeError("policy must be a loaded Policy")
+    approvals = tuple(approvals)
+    if not all(isinstance(approval, (CheckedApproval, VerifiedApproval)) for approval in approvals):
+        raise TypeError(
+            "approvals must be CheckedApproval or VerifiedApproval, made by the verifier"
+        )
+    _require(_aware(now_wall) and _finite(now_mono), "clock: an aware time and a finite float")
+    if session.proposal_id is None:
+        raise NoOpenProposal("the session has no open proposal")
+    proposal_id = session.proposal_id
+    requested = _requested(proposal)
+
+    def decision(
+        outcome: Outcome, eligible: int, reasons: Sequence[str], requires_signature: bool
+    ) -> Decision:
+        return Decision(
+            decision_id=session.next_decision_id,
+            proposal_id=proposal_id,
+            outcome=outcome,
+            requested=requested,
+            eligible=Rung(eligible),
+            reasons=tuple(reasons),
+            requires_signature=requires_signature,
+            policy_version=policy.version,
+            policy_sha256=policy.sha256,
+            transitions=session.transitions,
+            issued_wall=now_wall,
+            issued_mono=now_mono,
+            mac=None,
+        )
+
+    def reject(reason: str) -> Decision:
+        return decision(Outcome.REJECT, Rung.OBSERVE, (reason,), False)
+
+    # Step 1.
+    valid = _revalidated(proposal)
+    if valid is None:
+        return reject(INVALID_PROPOSAL)
+    # Steps 2 to 5.
+    failure = _hard_failure(valid, session, policy, now_wall, now_mono)
+    if failure is not None:
+        return reject(failure)
+
+    matching = tuple(a for a in approvals if _approves(a, valid, session, now_wall))
+    next_rung = ladder.next_rung
+    # The module's floors hold even for a Policy built by hand, which load_policy did not check.
+    signed_rungs = policy.signature_required_rungs | MUST_BE_SIGNED
+    requires_signature = int(requested) in signed_rungs or not ladder.reachable(requested)
+    reasons: list[str] = []
+    # Step 6.
+    if session.mode is Mode.OBSERVE:
+        reasons.append(OBSERVE_MODE)
+    # Step 7: distinct detectors, every reference already checked in step 4.
+    detectors = len({verdict.detector for verdict in valid.corroborations})
+    eligible = int(requested)
+    while eligible > Rung.OBSERVE and _threshold(policy, Rung(eligible)) > detectors:
+        eligible -= 1
+    if eligible < requested:
+        reasons.append(BELOW_THRESHOLD)
+    # Step 8.
+    for approval in matching:
+        signed = approval.payload.justification_sha256
+        if signed is not None and (signed == EMPTY_SHA256 or signed not in session.justifications):
+            return reject(SKIP_JUSTIFICATION_INVALID)
+    if not ladder.reachable(eligible) and not any(_signs_skip(a, valid, ladder) for a in matching):
+        eligible = next_rung
+        reasons.append(SKIP_NOT_SIGNED)
+    # Step 9.
+    if requested >= Rung.REVOKE and not valid.corroborations:
+        reasons.append(CORROBORATION_MISSING)
+    if requires_signature and not matching:
+        reasons.append(SIGNATURE_MISSING)
+    if int(requested) in policy.two_person_rungs:
+        principals = {principal for a in matching for principal in a.principals}
+        if len(principals) < 2:
+            reasons.append(SECOND_SIGNER_MISSING)
+    if reasons:
+        return decision(Outcome.PROPOSE_ONLY, eligible, reasons, requires_signature)
+    # Step 10.
+    notice = (EXECUTE_NOTICE,) if requested <= Rung.ISOLATE else ()
+    return decision(Outcome.EXECUTE, eligible, notice, requires_signature)
+
+
+# --- The engine around one session ------------------------------------------------------------
+
+ENGINE_ACTOR = "policy_engine"
+# How long an unsigned decision (rungs 1 and 2) can wait for ``execute``, on either clock.
+UNSIGNED_VALIDITY = timedelta(seconds=60)
+# What ``execute`` reports when the actuator raised, or returned something else than its result.
+ACTUATOR_ERROR = "actuator_error"
+ACTUATOR_BAD_RESULT = "actuator_bad_result"
+SESSION_CLOSED = "session_closed"
+
+
+class ProposalRejected(ValueError):
+    """``propose`` rejected the proposal and recorded why; nothing was opened."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"proposal rejected: {reason}")
+        self.reason = reason
+
+
+class DecisionRefused(PermissionError):
+    """The engine refused a step for this decision before any action. ``reason`` is a fixed code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"decision refused: {reason}")
+        self.reason = reason
+
+
+class EngineError(RuntimeError):
+    """The engine is not bound, or is bound already."""
+
+
+class ContainmentChecker(Protocol):
+    """Says whether the containment of ``order`` holds. Its answer is the only one that counts."""
+
+    def check(self, order: ActionOrder) -> bool: ...
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    """What ``verify`` found and recorded (``containment_verified``)."""
+
+    decision_id: str
+    rung: Rung
+    action: ActionName
+    target_uid: str
+    held: bool
+    state: State
+
+
+# What identifies an approval between ``decide`` and ``execute``.
+_Identity = tuple[str, str | None, int, str, TargetRef]
+
+
+def _identity(payload: ApprovalPayload) -> _Identity:
+    return (payload.nonce, payload.proposal_id, payload.rung, payload.action, payload.target)
+
+
+@dataclass
+class _Entry:
+    """What the engine keeps of one decision."""
+
+    proposal: Proposal
+    approvals: frozenset[_Identity]
+    used: bool = False
+    order: ActionOrder | None = None  # what the checker is shown, once the action finished
+    verifying: bool = False  # a verify is in progress
+    verified: bool = False  # set once ``containment_verified`` is recorded
+
+
+def _scope_failure(proposal: Proposal, view: EngineView, policy: Policy) -> str | None:
+    """Steps 3 and 4 of ``evaluate``, on the session as it is now."""
+    target, scope = proposal.target, view.scope
+    if (target.cluster, target.namespace, target.kind, target.name) != (
+        scope.cluster,
+        scope.namespace,
+        scope.kind,
+        scope.name,
+    ):
+        return TARGET_OUT_OF_SCOPE
+    if target.namespace not in policy.huntable:
+        return NAMESPACE_NOT_HUNTABLE
+    refs = set(proposal.evidence_refs)
+    for verdict in proposal.corroborations:
+        refs.update(verdict.evidence_refs)
+    if not refs <= view.evidence_ids:
+        return EVIDENCE_MISSING
+    return None
+
+
+def _check_verifier(verifier: ApprovalVerifier, policy: Policy) -> None:
+    """The verifier must enforce the policy that every decision records (``policy_sha256``)."""
+    mismatches = [
+        name
+        for name, same in (
+            ("signers", verifier.signers_text == policy.signers.text),
+            ("roles", dict(verifier.roles) == dict(policy.signer_roles)),
+            ("two_person_rungs", verifier.two_person_rungs == policy.two_person_rungs),
+            ("max_validity", verifier.max_validity <= policy.approval_validity),
+        )
+        if not same
+    ]
+    if mismatches:
+        raise ValueError(f"the verifier does not enforce this policy: {', '.join(mismatches)}")
+
+
+class PolicyEngine:
+    """The deterministic policy engine of one hunt session: the only caller of an actuator.
+
+    ``actuators`` holds one actuator per action, each on the rung of its action; they are given
+    here and nowhere else. ``verifier`` must enforce ``policy``: the same signers, roles and
+    two-person rungs, and approvals valid no longer than the policy allows (``ValueError``). ``clock`` must be the session's clock (``bind`` checks it), so the
+    engine and the session measure time alike.
+    """
+
+    def __init__(
+        self,
+        policy: Policy,
+        actuators: Sequence[Actuator],
+        verifier: ApprovalVerifier,
+        checker: ContainmentChecker,
+        clock: Clock,
+    ) -> None:
+        if not isinstance(policy, Policy):
+            raise TypeError("policy must be a loaded Policy")
+        if not isinstance(verifier, ApprovalVerifier):
+            raise TypeError("verifier must be an ApprovalVerifier")
+        _check_verifier(verifier, policy)
+        if not callable(getattr(checker, "check", None)):
+            raise TypeError("checker must have a check(order) method")
+        if not callable(getattr(clock, "now", None)) or not callable(
+            getattr(clock, "monotonic", None)
+        ):
+            raise TypeError("clock must have now() and monotonic()")
+        by_action: dict[ActionName, Actuator] = {}
+        for actuator in actuators:
+            action = ActionName(actuator.action)
+            if ACTION_RUNGS[action] != actuator.rung:
+                raise ValueError(f"the actuator for {action.value} is on the wrong rung")
+            if not callable(getattr(actuator, "apply", None)):
+                raise TypeError(f"the actuator for {action.value} has no apply(order)")
+            if action in by_action:
+                raise ValueError(f"two actuators for {action.value}: one per action")
+            by_action[action] = actuator
+        self._policy = policy
+        self._actuators = by_action
+        self._verifier = verifier
+        self._checker = checker
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._session: HuntSession | None = None
+        self._binding: EngineBinding | None = None
+        self._proposals: dict[str, Proposal] = {}
+        self._entries: dict[str, _Entry] = {}
+
+    @property
+    def policy(self) -> Policy:
+        return self._policy
+
+    def bind(self, session: HuntSession) -> None:
+        """Bind ``session``, once. Its policy and clock must be this engine's."""
+        if not isinstance(session, HuntSession):
+            raise TypeError("session must be a HuntSession")
+        with self._lock:
+            if self._session is not None:
+                raise EngineError("this engine is bound to a session already")
+            if session.policy.sha256 != self._policy.sha256:
+                raise ValueError("the session was opened under another policy")
+            if session.clock is not self._clock:
+                raise ValueError("the engine and the session must read the same clock")
+            self._binding = session.bind_engine()  # EngineAlreadyBound for a second engine
+            self._session = session
+
+    def _bound(self) -> tuple[HuntSession, EngineBinding]:
+        session, binding = self._session, self._binding
+        if session is None or binding is None:
+            raise EngineError("the engine is not bound to a session")
+        return session, binding
+
+    # --- propose ---
+
+    def propose(self, proposal: Proposal) -> ProposalRecord:
+        """Open ``proposal`` in the session, the only way to ``propose``.
+
+        It checks the proposal (step 1), its target against the scope and the allow-list
+        (step 3), and that everything it cites is stored (step 4). If any fails, the session
+        records a ``policy_decision`` with outcome ``reject`` and the reason, nothing is opened,
+        and ``ProposalRejected`` is raised. Otherwise ``proposal_opened`` holds the whole
+        proposal: its corroborations and its skip justification as well as the draft.
+
+        Then it asks the verifier's resolver (the one source of truth for UIDs) for the target's
+        current UID, outside every lock: ``target_not_found`` if the object does not exist, and
+        ``target_uid_mismatch`` if the UID the proposal names is not the current one, with both
+        UIDs in the evidence. So ``proposal_opened`` holds the UID that was checked.
+
+        The session opens it only if the evidence stores it exactly as it is: one that redaction
+        refuses, that is too large, or that redaction would change (a secret in the skip
+        justification, whose stored text must still hash to the signed hash) is rejected with
+        ``invalid_proposal``, and nothing is opened.
+        """
+        session, binding = self._bound()
+        if not isinstance(proposal, Proposal):
+            raise TypeError("proposal must be a Proposal")
+        valid = _revalidated(proposal)
+        if valid is None:
+            self._reject_draft(INVALID_PROPOSAL, None)
+        view = session.engine_view(binding)
+        failure = _scope_failure(valid, view, self._policy)
+        if failure is not None:
+            self._reject_draft(failure, valid.model_dump(mode="json"))
+        current = self._verifier.resolver.current_uid(valid.target)
+        if current is None:
+            self._reject_draft(TARGET_NOT_FOUND, valid.model_dump(mode="json"))
+        if current != valid.target.uid:
+            seen = {**valid.model_dump(mode="json"), "resolved_uid": current}
+            self._reject_draft(TARGET_UID_MISMATCH, seen)
+        draft = ProposalDraft(**{name: getattr(valid, name) for name in ProposalDraft.model_fields})
+        try:
+            record = session.open_proposal(
+                draft,
+                actor=ENGINE_ACTOR,
+                binding=binding,
+                corroborations=[
+                    verdict.model_dump(mode="json") for verdict in valid.corroborations
+                ],
+                skip_justification=valid.skip_justification,
+            )
+        except ProposalNotStorable:
+            # The session said why in ``transition_rejected``; the proposal itself is left out,
+            # since the evidence would not hold it as it is.
+            self._reject_draft(INVALID_PROPOSAL, None)
+        with self._lock:
+            self._proposals[record.proposal_id] = valid
+        return record
+
+    def _reject_draft(self, reason: str, proposal: dict[str, object] | None) -> NoReturn:
+        session, binding = self._bound()
+        session.engine_reject_draft(binding, actor=ENGINE_ACTOR, reason=reason, proposal=proposal)
+        raise ProposalRejected(reason)
+
+    # --- decide ---
+
+    def decide(self, proposal_id: str, approvals: Sequence[ApprovalRequest] = ()) -> Decision:
+        """Decide on the open proposal ``proposal_id`` and record the decision.
+
+        Each approval is checked by the verifier without spending its nonce or writing anything
+        (``ApprovalVerifier.check``); those that fail are left out, and the decision records why.
+        Under the session's lock, after its TTL and deadlines, ``evaluate`` runs on what the
+        session itself recorded: the stored evidence, the justifications written, and the rungs
+        verified or failed. ``policy_decision`` holds the decision without its MAC. Raises
+        ``NoOpenProposal`` when ``proposal_id`` is not the open proposal.
+        """
+        session, binding = self._bound()
+        if type(proposal_id) is not str:
+            raise TypeError("proposal_id must be text")
+        requests = _requests(approvals)
+        current = session.engine_view(binding).proposal
+        with self._lock:
+            proposal = self._proposals.get(proposal_id)
+        if current is None or current.proposal_id != proposal_id or proposal is None:
+            raise NoOpenProposal(f"{proposal_id!r} is not the open proposal")
+        checked: list[CheckedApproval] = []
+        notes: list[dict[str, object]] = []
+        for request in requests:
+            try:
+                approval = self._verifier.check(request, session)
+            except ApprovalRejected as exc:
+                notes.append({"nonce": None, "rejected": exc.reason.value})
+                continue
+            checked.append(approval)
+            notes.append({"nonce": approval.payload.nonce, "rejected": None})
+
+        def build(view: EngineView) -> Decision:
+            if view.proposal is None or view.proposal.proposal_id != proposal_id:
+                raise NoOpenProposal(f"{proposal_id!r} is no longer the open proposal")
+            if type(view.now_mono) is not float or type(view.expires_mono) is not float:
+                raise TypeError("the monotonic clock must give floats")
+            ladder = LadderState(view.highest_verified, view.failed_rung)
+            seen = SessionView(
+                session_id=view.session_id,
+                state=view.state.value,
+                mode=view.mode,
+                scope=view.scope,
+                expires_wall=view.expires_wall,
+                expires_mono=view.expires_mono,
+                proposal_id=view.proposal.proposal_id,
+                next_decision_id=view.next_decision_id,
+                transitions=view.transitions,
+                evidence_ids=view.evidence_ids,
+                justifications=view.justifications,
+            )
+            decision = evaluate(
+                proposal, ladder, seen, self._policy, checked, view.now_wall, view.now_mono
+            )
+            return decision.model_copy(update={"mac": binding.mac(decision_bytes(decision))})
+
+        decision = session.engine_decide(binding, build, actor=ENGINE_ACTOR, notes=notes)
+        identities = frozenset(_identity(approval.payload) for approval in checked)
+        with self._lock:
+            self._entries[decision.decision_id] = _Entry(proposal, identities)
+        return decision
+
+    # --- execute ---
+
+    def _checked(self, decision: Decision) -> _Entry:
+        """The entry of a decision whose MAC is this engine's."""
+        _, binding = self._bound()
+        if type(decision) is not Decision:
+            raise TypeError("decision must be a Decision")
+        expected = binding.mac(decision_bytes(decision))
+        if decision.mac is None or not hmac.compare_digest(decision.mac, expected):
+            raise DecisionRefused("bad_mac")
+        with self._lock:
+            entry = self._entries.get(decision.decision_id)
+        if entry is None:
+            raise DecisionRefused("unknown_decision")
+        return entry
+
+    def execute(
+        self, decision: Decision, approvals: Sequence[ApprovalRequest] = ()
+    ) -> ActionResult:
+        """Carry out ``decision``: the only call to an actuator.
+
+        Before anything: the MAC, that the decision was never used, that it is ``execute``, and
+        that the policy hash is the engine's and the session's. A signed decision needs the
+        same approvals that ``decide`` checked (nonce, proposal, rung, action, target); an
+        unsigned one takes none. Then, in one step under the session's lock, the session
+        checks the decision again, the TTL, the deadlines, that no transition happened since,
+        and that the approval is still valid on both clocks (until ``expires_at`` and
+        ``issued_mono`` + the policy's validity for a signed decision; 60 s from both issue
+        times for an unsigned one); it settles each approval (nonce spent, ``approval_accepted``)
+        and takes ``authorize``. Any failure raises ``DecisionRefused`` with nothing executed; an
+        evidence failure, which closes the session, is ``session_closed``.
+
+        Then the actuator of the action gets an order with a one-use capability, outside the
+        session's lock, unless the session closed meanwhile. ``action_finished`` follows with
+        what it reported; if it raised, with ``ok: false`` and ``actuator_error``, so the
+        session goes on to ``verifying`` and its deadline still applies. The result is returned
+        in every case. If the session closed while the actuator ran, ``action_finished`` cannot
+        be recorded: the error is logged and ``containment_active`` lists the action as
+        authorized.
+
+        For every rung, signed or not, the target is resolved again just before that step, outside
+        the session's lock: an object that is gone (``target_not_found``) or has another UID than
+        the one ``proposal_opened`` holds (``target_uid_mismatch``) is refused, with nothing
+        authorized, no actuator called and no nonce spent. A window remains between this check and
+        the action, so the actuator must apply its change with the UID as a precondition: the
+        Kubernetes actuator of M1-C has to send it (``metadata.uid``) and let the cluster refuse a
+        change to another object.
+        """
+        session, binding = self._bound()
+        entry = self._checked(decision)
+        requests = _requests(approvals)
+        if decision.outcome is not Outcome.EXECUTE:
+            raise DecisionRefused("not_executable")
+        if not decision.policy_sha256 == self._policy.sha256 == session.policy.sha256:
+            raise DecisionRefused("policy_changed")
+        action = ActionName(entry.proposal.action)
+        if entry.proposal.rung < ACTION_RUNGS[action]:
+            raise DecisionRefused(ACTION_NOT_IN_RUNG)
+        actuator = self._actuators.get(action)
+        if actuator is None:
+            raise DecisionRefused("no_actuator")
+        with self._lock:  # a first look, so a replay costs no ssh-keygen run
+            if entry.used:
+                raise DecisionRefused("decision_used")
+        prepared = tuple(self._verifier.prepare(request) for request in requests)  # ssh-keygen
+        self._match_approvals(decision, entry, prepared)
+        current = self._verifier.resolver.current_uid(entry.proposal.target)  # I/O: no lock held
+        if current is None:
+            raise DecisionRefused(TARGET_NOT_FOUND)
+        if current != entry.proposal.target.uid:
+            raise DecisionRefused(TARGET_UID_MISMATCH)
+        with self._lock:  # the look that counts, taken with the mark
+            if entry.used:
+                raise DecisionRefused("decision_used")
+            entry.used = True
+        try:
+            session.engine_authorize(
+                binding,
+                decision,
+                actor=ENGINE_ACTOR,
+                gate=self._gate(decision, prepared),
+                settlements=[approval.settlement for approval in prepared],
+            )
+        except TransitionRejected as exc:
+            raise DecisionRefused("not_authorized") from exc
+        except EvidenceError as exc:  # the session closed: no actuator is called
+            raise DecisionRefused(SESSION_CLOSED) from exc
+        target = entry.proposal.target
+        shown = ActionOrder(decision.decision_id, target, None)  # what the checker will see
+        if session.state is State.CLOSED:
+            entry.order = shown  # nothing ran; verify is refused by the closed session
+            return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
+        capability = issue_capability(decision.decision_id, action, target)
+        result = self._apply(actuator, ActionOrder(decision.decision_id, target, capability))
+        try:
+            session.engine_finish(
+                binding, decision, actor=ENGINE_ACTOR, ok=result.ok, detail=result.detail
+            )
+        except (TransitionRejected, EvidenceError) as exc:
+            logger.error(
+                "%s: action_finished could not be recorded: %s",
+                decision.decision_id,
+                type(exc).__name__,
+            )
+            return result
+        entry.order = shown  # only now can the containment be verified
+        return result
+
+    def _match_approvals(
+        self, decision: Decision, entry: _Entry, prepared: tuple[PreparedApproval, ...]
+    ) -> None:
+        if not decision.requires_signature:
+            if prepared:
+                raise DecisionRefused("approval_not_needed")
+            return
+        identities = [
+            _identity(approval.payload) for approval in prepared if approval.payload is not None
+        ]
+        distinct = set(identities)
+        if len(identities) != len(prepared) or len(distinct) != len(identities):
+            raise DecisionRefused("approval_mismatch")  # unparsed, or the same one twice
+        if distinct != entry.approvals:
+            raise DecisionRefused("approval_mismatch")
+        if int(decision.requested) in self._policy.two_person_rungs:
+            principals = {principal for approval in prepared for principal in approval.principals}
+            if len(principals) < 2:
+                raise DecisionRefused("second_signer_missing")
+
+    def _gate(
+        self, decision: Decision, prepared: tuple[PreparedApproval, ...]
+    ) -> Callable[[ApprovalContext], str | None]:
+        """The checks of time that the session runs under its lock, just before ``authorize``."""
+        validity = self._policy.approval_validity.total_seconds()
+        expiries = [
+            _stamp(approval.payload.expires_at)
+            for approval in prepared
+            if approval.payload is not None
+        ]
+
+        def gate(context: ApprovalContext) -> str | None:
+            if decision.requires_signature:
+                if any(not context.now_wall < expiry for expiry in expiries):
+                    return "approval_expired_wall"
+                if not context.now_mono < decision.issued_mono + validity:
+                    return "approval_expired_monotonic"
+                return None
+            if not context.now_wall < decision.issued_wall + UNSIGNED_VALIDITY:
+                return "decision_expired_wall"
+            if not context.now_mono < decision.issued_mono + UNSIGNED_VALIDITY.total_seconds():
+                return "decision_expired_monotonic"
+            return None
+
+        return gate
+
+    @staticmethod
+    def _apply(actuator: Actuator, order: ActionOrder) -> ActionResult:
+        action = ActionName(actuator.action)
+        try:
+            result = actuator.apply(order)
+        except Exception as exc:  # noqa: BLE001 - any failure is a failed action, never a crash
+            logger.error(
+                "%s: the %s actuator failed: %s",
+                order.decision_id,
+                action.value,
+                type(exc).__name__,
+            )
+            return ActionResult(order.decision_id, action, False, ACTUATOR_ERROR)
+        if (
+            type(result) is not ActionResult
+            or result.decision_id != order.decision_id
+            or result.action is not action
+        ):
+            return ActionResult(order.decision_id, action, False, ACTUATOR_BAD_RESULT)
+        return result
+
+    # --- verify, conclude, continue_hunt ---
+
+    def verify(self, decision: Decision) -> VerificationResult:
+        """Ask the checker whether the containment of ``decision`` held, and record its answer.
+
+        Only once ``action_finished`` is recorded, and once: a verify while the actuator runs, or
+        while another verify is in progress, is refused and spends nothing; a verify the session
+        refused can be asked again. The checker runs outside the session's lock; its bool decides,
+        and one that raises is a failure. ``containment_verified`` is written; a failure takes ``containment_failed`` back
+        to ``proposal``, a containment that held stays in ``verifying`` for ``conclude`` or
+        ``continue_hunt``.
+        """
+        session, binding = self._bound()
+        entry = self._checked(decision)
+        with self._lock:
+            order = entry.order
+            if order is None or entry.verified or entry.verifying:
+                raise DecisionRefused("not_verifiable")
+            entry.verifying = True
+        try:
+            try:
+                held = self._checker.check(order) is True
+            except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing held
+                logger.error("%s: the checker failed: %s", decision.decision_id, type(exc).__name__)
+                held = False
+            try:
+                state = session.engine_verified(binding, decision, actor=ENGINE_ACTOR, held=held)
+            except TransitionRejected as exc:
+                raise DecisionRefused("not_verifiable") from exc
+            except EvidenceError as exc:  # the session closed before the result was recorded
+                raise DecisionRefused(SESSION_CLOSED) from exc
+            entry.verified = True  # recorded: this decision is verified once
+        finally:
+            with self._lock:
+                entry.verifying = False
+        proposal = entry.proposal
+        return VerificationResult(
+            decision.decision_id,
+            Rung(proposal.rung),
+            ActionName(proposal.action),
+            proposal.target.uid,
+            held,
+            state,
+        )
+
+    def conclude(self, decision: Decision) -> State:
+        """Close the session with the containment of ``decision`` in place, once it held."""
+        session, binding = self._bound()
+        self._checked(decision)
+        try:
+            return session.engine_conclude(binding, decision, actor=ENGINE_ACTOR)
+        except TransitionRejected as exc:
+            raise DecisionRefused("not_held") from exc
+
+    def continue_hunt(self, decision: Decision) -> State:
+        """Back to ``observing`` after the containment of ``decision`` held. Enforce only."""
+        session, binding = self._bound()
+        self._checked(decision)
+        try:
+            return session.engine_continue(binding, decision, actor=ENGINE_ACTOR)
+        except TransitionRejected as exc:
+            raise DecisionRefused("not_held") from exc
+
+
+def _requests(approvals: Sequence[ApprovalRequest]) -> tuple[ApprovalRequest, ...]:
+    """Only signed bytes: an approval object, even a verified one, never stands for them."""
+    if isinstance(approvals, (str, bytes)):
+        raise TypeError("approvals must be a sequence of ApprovalRequest")
+    requests = tuple(approvals)
+    if any(type(request) is not ApprovalRequest for request in requests):
+        raise TypeError("approvals must be ApprovalRequest: the signed bytes, not a result")
+    return requests

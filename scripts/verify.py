@@ -50,7 +50,11 @@ _TAIL_LINES = 40
 _MAX_FINDINGS = 50
 
 # Packages held to the strict bar: >= 90 % of lines and of branches each.
-GATED_PACKAGES: tuple[str, ...] = ("src/bladerunner/hunt", "src/bladerunner/approval")
+GATED_PACKAGES: tuple[str, ...] = (
+    "src/bladerunner/hunt",
+    "src/bladerunner/approval",
+    "src/bladerunner/policy",
+)
 PACKAGE_MINIMUM = 90
 # Combined (lines + branches) percentage of all code not listed above, as
 # measured in CI. It only goes up.

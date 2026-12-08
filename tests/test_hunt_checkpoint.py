@@ -34,7 +34,7 @@ from bladerunner.hunt.session import (
     Scope,
     TransitionRejected,
 )
-from tests.hunt_fakes import FakeRecorder
+from tests.hunt_fakes import TEST_POLICY, EngineDriver, FakeRecorder, open_proposal
 
 START = datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
@@ -84,13 +84,15 @@ class Hunt:
             open_recorder=lambda info: self.recorder,
             clock=self.clock,
             mode=Mode.ENFORCE,
+            policy=TEST_POLICY,
         )
+        self.engine = EngineDriver(self.session, actor="alice")
         for event in PATHS[state]:
-            self.session.apply(event, actor="alice")
+            self.engine.apply(event, actor="alice")
         assert self.session.state is state
 
     def open(self, draft: Any = DRAFT) -> ProposalRecord:
-        return self.session.open_proposal(draft, actor="engine")
+        return open_proposal(self.session, draft, actor="engine")
 
     def checkpoint(self, proposal_id: Any = None) -> Checkpoint:
         return self.session.checkpoint(actor="alice", proposal_id=proposal_id)
@@ -112,7 +114,8 @@ def test_a_draft_is_a_proposal_without_its_id() -> None:
 
 def test_a_session_starts_without_a_proposal() -> None:
     assert Hunt(State.OBSERVING).session.current_proposal is None
-    assert Hunt(State.PROPOSAL).session.current_proposal is None  # reached by hand
+    # ``propose`` only goes through ``open_proposal``: every proposal state has its proposal.
+    assert Hunt(State.PROPOSAL).session.current_proposal is not None
 
 
 def test_opening_a_proposal_records_it_then_proposes() -> None:
@@ -126,7 +129,16 @@ def test_opening_a_proposal_records_it_then_proposes() -> None:
     # The proposal and the transition are both written before the state changes.
     assert seen == [State.OBSERVING, State.OBSERVING]
     assert hunt.recorder.events[-2:] == [
-        ("session", "proposal_opened", {"actor": "engine", **record.model_dump(mode="json")}),
+        (
+            "session",
+            "proposal_opened",
+            {
+                "actor": "engine",
+                **record.model_dump(mode="json"),
+                "corroborations": [],
+                "skip_justification": None,
+            },
+        ),
         (
             "session",
             "transition",
@@ -145,11 +157,13 @@ def test_opening_a_proposal_records_it_then_proposes() -> None:
 def test_a_proposal_is_only_opened_while_observing(state: State) -> None:
     hunt = Hunt(state)
     before = len(hunt.recorder.events)
+    current = hunt.session.current_proposal
+    opened = hunt.recorder.of_type("proposal_opened")
     with pytest.raises(TransitionRejected, match="proposal"):
         hunt.open()
     assert hunt.session.state is state
-    assert hunt.session.current_proposal is None
-    assert hunt.recorder.of_type("proposal_opened") == []
+    assert hunt.session.current_proposal == current
+    assert hunt.recorder.of_type("proposal_opened") == opened
     if state is not State.CLOSED:
         assert hunt.recorder.events[before:] == [
             (
@@ -176,7 +190,7 @@ def test_only_a_draft_opens_a_proposal(draft: Any) -> None:
 def test_a_blank_actor_cannot_open_a_proposal() -> None:
     hunt = Hunt(State.OBSERVING)
     with pytest.raises(ValueError, match="actor"):
-        hunt.session.open_proposal(DRAFT, actor=" ")
+        open_proposal(hunt.session, DRAFT, actor=" ")
     assert hunt.session.state is State.OBSERVING
 
 
@@ -193,7 +207,7 @@ def test_a_failed_containment_keeps_the_proposal() -> None:
     hunt = Hunt(State.OBSERVING)
     record = hunt.open()
     for event in (Event.AUTHORIZE, Event.ACTION_FINISHED, Event.CONTAINMENT_FAILED):
-        hunt.session.apply(event, actor="alice")
+        hunt.engine.apply(event)
         assert hunt.session.current_proposal == record
     assert hunt.session.state is State.PROPOSAL
 
@@ -354,9 +368,9 @@ def test_a_checkpoint_cannot_name_another_proposal(proposal_id: Any) -> None:
 
 @pytest.mark.parametrize("state", NON_FINAL)
 def test_a_checkpoint_names_a_proposal_only_while_it_is_current(state: State) -> None:
-    hunt = Hunt(state)  # a proposal reached by hand is not a current one
+    hunt = Hunt(state)
     with pytest.raises(TransitionRejected, match="proposal"):
-        hunt.checkpoint("pr-1")
+        hunt.checkpoint("pr-2" if state is State.PROPOSAL else "pr-1")
     assert hunt.recorder.of_type("checkpoint") == []
 
 
@@ -489,6 +503,7 @@ def test_a_checkpoint_on_disk_cites_the_files_as_written(tmp_path: Path) -> None
         opened_by="alice",
         open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
         clock=clock,
+        policy=TEST_POLICY,
     )
     folder = tmp_path / session.info.session_id
 
@@ -520,6 +535,7 @@ RESERVED = [
     "proposal_opened",
     "approval_accepted",
     "approval_rejected",
+    "approval_rejections_suppressed",
     "policy_decision",
     "containment_verified",
     "containment_active",

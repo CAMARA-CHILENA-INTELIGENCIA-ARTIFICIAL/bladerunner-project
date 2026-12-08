@@ -18,12 +18,14 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import NamedTuple
 
 from bladerunner.approval import sshsig
@@ -31,6 +33,7 @@ from bladerunner.approval.canonical import CanonicalError, canonical
 from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
 from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.signers import AllowedSigners
+from bladerunner.hunt.gate import Settlement
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import ApprovalRequest, NonceConsumer, TargetResolver
 from bladerunner.hunt.session import (
@@ -41,6 +44,8 @@ from bladerunner.hunt.session import (
     SessionInfo,
     TransitionRejected,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_PAYLOAD_BYTES = 8 * 1024
 MAX_SIGNATURES = 4
@@ -64,6 +69,42 @@ class VerifiedApproval:
     def __post_init__(self) -> None:
         if self._token is not _TOKEN:
             raise TypeError("only ApprovalVerifier makes a VerifiedApproval")
+
+
+@dataclass(frozen=True)
+class CheckedApproval:
+    """An approval whose checks passed without spending its nonce or writing anything.
+
+    Only ``ApprovalVerifier.check`` makes one. It means "would be accepted now", never "accepted":
+    the policy engine decides with it, and ``execute`` verifies and records the approval again.
+    """
+
+    _token: object = field(repr=False, compare=False)
+    payload: ApprovalPayload
+    principals: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self._token is not _TOKEN:
+            raise TypeError("only ApprovalVerifier makes a CheckedApproval")
+
+
+@dataclass(frozen=True)
+class PreparedApproval:
+    """An approval whose signatures were checked, ready to be settled inside another session
+    step (``HuntSession.engine_authorize``). Only ``ApprovalVerifier.prepare`` makes one.
+
+    ``payload`` is None when the bytes are not a payload; ``settlement`` still settles it, as a
+    rejection with its reason.
+    """
+
+    _token: object = field(repr=False, compare=False)
+    payload: ApprovalPayload | None
+    principals: tuple[str, ...]
+    settlement: Settlement
+
+    def __post_init__(self) -> None:
+        if self._token is not _TOKEN:
+            raise TypeError("only ApprovalVerifier makes a PreparedApproval")
 
 
 class ApprovalRejected(Exception):
@@ -126,11 +167,43 @@ class ApprovalVerifier:
         self._skew = skew
         self._two_person = two_person_rungs
 
+    @property
+    def resolver(self) -> TargetResolver:
+        """The resolver the verifier checks target UIDs with: the one source of truth for them."""
+        return self._resolver
+
+    @property
+    def signers_text(self) -> str:
+        """The text of the allowed signers it checks signatures against."""
+        return self._signers.text
+
+    @property
+    def roles(self) -> Mapping[str, frozenset[int | str]]:
+        """Each role and what it may sign, read-only."""
+        return MappingProxyType(self._roles)
+
+    @property
+    def two_person_rungs(self) -> frozenset[int]:
+        """The rungs that need two distinct signers."""
+        return self._two_person
+
+    @property
+    def max_validity(self) -> timedelta:
+        """The longest an approval may be valid for."""
+        return self._max_validity
+
     def verify(self, request: ApprovalRequest, session: HuntSession) -> VerifiedApproval:
         """Accept the approval and record it, or raise ``ApprovalRejected``.
 
         While the session is open a rejection is recorded before it is raised. Once the session
         is closed, or when this is called inside another session operation, it is only logged.
+
+        Hostile requests are bounded by the session, not here: there is no caller identity at this
+        layer, so no per-caller rate limit. The session records at most
+        ``MAX_REJECTIONS_PER_PROPOSAL`` rejections per proposal and ``MAX_REJECTIONS_PER_SESSION``
+        per session, and counts the rest; every rejection is still raised. A request costs at
+        most ``MAX_SIGNATURES`` ``find_principals`` runs, plus the ``verify`` runs of the
+        principals they name (or of every covering principal, if one could not run).
         """
         return self._verify(request, session, None)
 
@@ -186,14 +259,45 @@ class ApprovalVerifier:
         Advisory: it runs outside the session's operation lock, so a caller in a signal handler
         may see a state that an operation in progress is about to change. Only ``verify`` decides.
         """
+        try:
+            self.check(request, session)
+        except ApprovalRejected as exc:
+            return exc.reason
+        return None
+
+    def check(self, request: ApprovalRequest, session: HuntSession) -> CheckedApproval:
+        """What ``precheck`` checks, returning the payload and its signers, or raising
+        ``ApprovalRejected``. Nothing is spent or written: the policy engine decides with it."""
         signed = self._signatures(request)
         if signed.reason is not None or signed.payload is None:
-            return signed.reason or ReasonCode.BAD_PAYLOAD
+            raise ApprovalRejected(signed.reason or ReasonCode.BAD_PAYLOAD)
         payload = signed.payload
         reason = session.inspect_approval(
             lambda context: self._session_checks(payload, context, None)
         )
-        return None if reason is None else ReasonCode(reason)
+        if reason is not None:
+            raise ApprovalRejected(ReasonCode(reason))
+        return CheckedApproval(_TOKEN, payload, signed.principals)
+
+    def prepare(self, request: ApprovalRequest) -> PreparedApproval:
+        """Check the signatures now (ssh-keygen, outside any lock) and return what settles the
+        approval later, inside the session step that also authorizes (``engine_authorize``).
+
+        The settlement runs steps 3 to 7 under the session's lock, spends the nonce and writes
+        ``approval_accepted``, or writes ``approval_rejected`` with the first reason, exactly as
+        ``verify`` does. Its nonce store is this verifier's.
+        """
+        signed = self._signatures(request)
+        payload = signed.payload
+
+        def check(context: ApprovalContext) -> ReasonCode | None:
+            if signed.reason is not None or payload is None:
+                return signed.reason or ReasonCode.BAD_PAYLOAD
+            return self._session_checks(payload, context, None)
+
+        nonce = payload.nonce if payload is not None else ""
+        settlement = Settlement(check, nonce, self._nonces, _summary(request, signed))
+        return PreparedApproval(_TOKEN, payload, signed.principals, settlement)
 
     # --- Steps 1 and 2: the payload and the signatures, outside the lock ---
 
@@ -234,8 +338,10 @@ class ApprovalVerifier:
                         found = tuple(sorted(set(principals)))
                         return _Signed(payload, reason or ReasonCode.BAD_SIGNATURE, found)
                     principals.append(principal)
-        except OSError:
-            # No private copy of the signers, so no signature can be checked: not accepted.
+        except OSError as exc:
+            # No private copy of the signers, so no signature can be checked: not accepted. Only
+            # the type is logged: the message names a temporary path.
+            logger.warning("the signers could not be prepared: %s", type(exc).__name__)
             return _Signed(payload, ReasonCode.BAD_SIGNATURE)
         distinct = tuple(sorted(set(principals)))
         two_person = "not_required"
@@ -249,18 +355,29 @@ class ApprovalVerifier:
         self, data: bytes, signature: bytes, path: Path, covering: tuple[str, ...]
     ) -> tuple[str | None, ReasonCode | None]:
         """Who made ``signature`` over ``data``. Every decision is ``verify -I`` for a principal
-        of the parsed file; ``find_principals`` only puts the likely ones first."""
-        found = set(sshsig.find_principals(signature, path))
+        of the parsed file; ``find_principals`` only says which ones to try.
+
+        Each ``verify`` is one ssh-keygen process. When ``find_principals`` ran and named no
+        principal of the parsed file, no known key made the signature: ``unknown_signer`` at once,
+        without a ``verify``. Only when it could not run is every covering principal tried.
+        """
+        found = sshsig.find_principals(signature, path)
+        if found is None:
+            for principal in covering:
+                if sshsig.verify(data, signature, path, principal):
+                    return principal, None
+            return None, ReasonCode.UNKNOWN_SIGNER
         everyone = dict.fromkeys(signer.principal for signer in self._signers.signers)
         known = [principal for principal in everyone if principal in found]
-        first = [principal for principal in known if principal in covering]
-        for principal in first if known else list(covering):
-            if sshsig.verify(data, signature, path, principal):
+        if not known:
+            return None, ReasonCode.UNKNOWN_SIGNER
+        for principal in known:
+            if principal in covering and sshsig.verify(data, signature, path, principal):
                 return principal, None
         for principal in known:
             if principal not in covering and sshsig.verify(data, signature, path, principal):
                 return None, ReasonCode.ROLE_NOT_ALLOWED
-        return None, ReasonCode.BAD_SIGNATURE if known else ReasonCode.UNKNOWN_SIGNER
+        return None, ReasonCode.BAD_SIGNATURE
 
     @contextlib.contextmanager
     def _signers_file(self) -> Iterator[Path]:

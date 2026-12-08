@@ -4,13 +4,21 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import hmac
-from collections.abc import Callable, Iterator, Mapping
+import weakref
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import datetime
 from typing import Any
 
 from bladerunner.approval.doubles import StaticTargetResolver
+from bladerunner.hunt.gate import EngineBinding, EngineView, Settlement, decision_bytes
+from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.proposals import PolicyRef, ProposalDraft, ProposalRecord, TargetRef
+from bladerunner.hunt.redaction import Redacted
+from bladerunner.hunt.session import HuntSession
 
 
 def plain(value: Any) -> Any:
@@ -57,6 +65,8 @@ class FakeRecorder:
     def append(
         self, source: str, type: str, payload: Any, observed: Mapping[str, object] | None = None
     ) -> str:
+        if isinstance(payload, Redacted):  # what ``redact`` returned, as the real store takes it
+            payload = payload.content
         with self._write("append"):
             self.events.append((source, type, dict(payload)))
             self.observed.append(observed)
@@ -107,3 +117,183 @@ class FakeRecorder:
 
 class FakeTargetResolver(StaticTargetResolver):
     """The demo's static resolver, reused as the hunt tests' resolver (tests may import both packages)."""
+
+
+# The policy that every test session is opened under. Its hash is computed, not a literal.
+TEST_POLICY = PolicyRef(
+    version="test.1",
+    sha256=hashlib.sha256(b"bladerunner test policy").hexdigest(),
+    huntable=frozenset({"agents", "shop", "payments", "a"}),
+    deadlines={"containing_s": 600, "verifying_s": 600},
+    max_extensions=4,
+)
+
+
+FAKE_UID = "0f6c2b1e-0000-4a2b-9c3d-0123456789ab"
+ENGINE = "engine"
+
+
+@dataclasses.dataclass(frozen=True)
+class FakeDecision:
+    """The fields of a policy decision that the session checks, for tests of ``hunt`` alone."""
+
+    decision_id: str
+    proposal_id: str
+    outcome: str
+    requested: int
+    eligible: int
+    reasons: tuple[str, ...]
+    requires_signature: bool
+    policy_version: str
+    policy_sha256: str
+    transitions: int
+    issued_wall: datetime
+    issued_mono: float
+    mac: str | None = None
+
+
+_BINDINGS: weakref.WeakKeyDictionary[HuntSession, EngineBinding] = weakref.WeakKeyDictionary()
+
+
+def binding_of(session: HuntSession) -> EngineBinding:
+    """The session's engine binding, made on first use. Tests only: an engine binds once."""
+    binding = _BINDINGS.get(session)
+    if binding is None:
+        binding = _BINDINGS[session] = session.bind_engine()
+    return binding
+
+
+def draft_for(session: HuntSession, *, action: str = "suspend", rung: int = 1) -> ProposalDraft:
+    """A draft whose target is the session's scope object."""
+    scope = session.info.scope
+    target = TargetRef(**scope.model_dump(), uid=FAKE_UID)
+    return ProposalDraft(
+        action=action,
+        rung=rung,
+        target=target,
+        evidence_refs=(),
+        skip_from_rung=None,
+        justification_sha256=None,
+    )
+
+
+def open_proposal(session: HuntSession, draft: Any, *, actor: str = ENGINE) -> ProposalRecord:
+    """Open ``draft`` as the policy engine does, through the session's binding."""
+    return session.open_proposal(draft, actor=actor, binding=binding_of(session))
+
+
+class EngineDriver:
+    """Takes the gated steps of a session as the policy engine would, without ``policy``.
+
+    ``apply`` maps each event to those steps: ``authorize`` is a decision to execute and its
+    authorization, ``containment_held`` a verified containment and the close, ``continue_hunt``
+    a verified containment and the return to observing. Other events go to ``session.apply``.
+    """
+
+    def __init__(self, session: HuntSession, actor: str = ENGINE) -> None:
+        self.session = session
+        self.binding = binding_of(session)
+        self.actor = actor
+        self.decision: FakeDecision | None = None
+        self.held = False
+
+    def propose(self, draft: ProposalDraft | None = None, **options: Any) -> ProposalRecord:
+        return self.session.open_proposal(
+            draft or draft_for(self.session), actor=self.actor, binding=self.binding, **options
+        )
+
+    def make(self, view: EngineView, **changes: Any) -> FakeDecision:
+        """A decision for ``view``, MAC'd with the binding unless ``mac`` is given."""
+        proposal = view.proposal
+        fields: dict[str, Any] = {
+            "decision_id": view.next_decision_id,
+            "proposal_id": "pr-1" if proposal is None else proposal.proposal_id,
+            "outcome": "execute",
+            "requested": 1 if proposal is None else proposal.rung,
+            "eligible": 1 if proposal is None else proposal.rung,
+            "reasons": (),
+            "requires_signature": False,
+            "policy_version": self.session.policy.version,
+            "policy_sha256": self.session.policy.sha256,
+            "transitions": view.transitions,
+            "issued_wall": view.now_wall,
+            "issued_mono": float(view.now_mono),
+        }
+        mac = changes.pop("mac", None)
+        fields.update(changes)
+        decision = FakeDecision(**fields)
+        if mac is None:
+            mac = self.binding.mac(decision_bytes(decision))
+        return dataclasses.replace(decision, mac=mac)
+
+    def decide(self, notes: Sequence[Mapping[str, object]] = (), **changes: Any) -> FakeDecision:
+        decision = self.session.engine_decide(
+            self.binding, lambda view: self.make(view, **changes), actor=self.actor, notes=notes
+        )
+        self.decision = decision
+        self.held = False
+        return decision
+
+    def _current(self, decision: FakeDecision | None) -> FakeDecision:
+        """The decision given, else the last one made, else one the session never made."""
+        found = decision or self.decision
+        if found is None:
+            policy = self.session.policy
+            found = FakeDecision(
+                "dc-1", "pr-1", "execute", 1, 1, (), False, policy.version, policy.sha256, 0,
+                self.session.info.created_at, 0.0, "0" * 64,
+            )  # fmt: skip
+        return found
+
+    def authorize(
+        self,
+        decision: FakeDecision | None = None,
+        *,
+        gate: Callable[[Any], str | None] = lambda context: None,
+        settlements: Sequence[Settlement] = (),
+    ) -> State:
+        return self.session.engine_authorize(
+            self.binding, self._current(decision), actor=self.actor, gate=gate,
+            settlements=settlements,
+        )  # fmt: skip
+
+    def finish(
+        self, decision: FakeDecision | None = None, *, ok: bool = True, detail: str = "done"
+    ) -> State:
+        return self.session.engine_finish(
+            self.binding, self._current(decision), actor=self.actor, ok=ok, detail=detail
+        )
+
+    def verified(self, decision: FakeDecision | None = None, *, held: bool = True) -> State:
+        state = self.session.engine_verified(
+            self.binding, self._current(decision), actor=self.actor, held=held
+        )
+        self.held = held
+        return state
+
+    def conclude(self, decision: FakeDecision | None = None) -> State:
+        return self.session.engine_conclude(self.binding, self._current(decision), actor=self.actor)
+
+    def continue_hunt(self, decision: FakeDecision | None = None) -> State:
+        return self.session.engine_continue(self.binding, self._current(decision), actor=self.actor)
+
+    def apply(self, event: Event, *, actor: str | None = None, detail: str = "") -> State:
+        """Take ``event`` the way the engine would. Raises like the session does."""
+        event = Event(event)
+        if event is Event.PROPOSE:
+            self.propose()
+            return State.PROPOSAL
+        if event is Event.AUTHORIZE:
+            self.decide()
+            return self.authorize()
+        if event is Event.ACTION_FINISHED:
+            return self.finish()
+        if event is Event.CONTAINMENT_FAILED:
+            return self.verified(held=False)
+        if event in (Event.CONTAINMENT_HELD, Event.CONTINUE_HUNT):
+            if not self.held:
+                self.verified(held=True)
+            if event is Event.CONTAINMENT_HELD:
+                return self.conclude()
+            return self.continue_hunt()
+        return self.session.apply(event, actor=actor or self.actor, detail=detail)

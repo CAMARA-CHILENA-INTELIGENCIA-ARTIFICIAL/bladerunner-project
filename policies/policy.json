@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "version": "2026.12.0",
+  "rung_actions": {
+    "1": ["suspend"],
+    "2": ["isolate_network"],
+    "3": ["revoke_access", "scale_to_zero"],
+    "4": ["terminate"]
+  },
+  "signer_roles": {
+    "operator": [3, "extend_ttl"],
+    "security": [3, 4, "extend_ttl"]
+  },
+  "signature_required_rungs": [3, 4],
+  "two_person_rungs": [4],
+  "approval_validity_s": 600,
+  "deadlines": {"containing_s": 600, "verifying_s": 600},
+  "max_ttl_extensions": 4
+}

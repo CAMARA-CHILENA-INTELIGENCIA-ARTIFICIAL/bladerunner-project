@@ -28,6 +28,13 @@ class Orchestrator:
         self.sensors = list(sensors)
         self.detectors = list(detectors)
         self.actuators = actuators
+        if mode == "enforce":
+            raise ValueError(
+                "enforce is disabled until the policy-engine path exists (TASK-022): "
+                "the legacy orchestrator only observes"
+            )
+        if mode != "observe":
+            raise ValueError(f"unknown mode {mode!r}: the only accepted mode is 'observe'")
         self.mode = mode
 
     def _decide(self, verdicts: list[Verdict]) -> Action | None:
@@ -47,7 +54,7 @@ class Orchestrator:
         }
         kind = mapping[top.severity]
 
-        if self.mode != "enforce" and kind in (ActionKind.ISOLATE, ActionKind.KILL):
+        if kind in (ActionKind.ISOLATE, ActionKind.KILL):
             logger.warning(
                 "Modo observe: acción %s degradada a ALERT para agente %s",
                 kind.value,

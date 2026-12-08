@@ -20,6 +20,7 @@ from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.proposals import ProposalDraft, TargetRef
 from bladerunner.hunt.session import HuntSession, Mode, Scope
+from tests.hunt_fakes import TEST_POLICY, open_proposal
 
 runner = CliRunner()
 START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -44,6 +45,7 @@ def make_session(root: Path) -> HuntSession:
         open_recorder=lambda info: EvidenceStore(root, info, clock=clock),
         clock=clock,
         mode=Mode.ENFORCE,
+        policy=TEST_POLICY,
     )
     session.apply(Event.PREPARE, actor="alice")
     session.apply(Event.SENSORS_READY, actor="alice")
@@ -52,7 +54,7 @@ def make_session(root: Path) -> HuntSession:
 
 def request_bytes(tmp_path: Path) -> bytes:
     session = make_session(tmp_path / "evidence")
-    record = session.open_proposal(DRAFT, actor="engine")
+    record = open_proposal(session, DRAFT, actor="engine")
     checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
     return session.approval_request(
         record.proposal_id,
@@ -85,7 +87,7 @@ def signers_for(key: Path, tmp_path: Path) -> Path:
 
 def test_approval_request_is_canonical_and_built_from_the_checkpoint(tmp_path: Path) -> None:
     session = make_session(tmp_path)
-    record = session.open_proposal(DRAFT, actor="engine")
+    record = open_proposal(session, DRAFT, actor="engine")
     checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
     data = session.approval_request(
         "pr-1", checkpoint, action="quarantine", rung=3, target=TARGET,
@@ -117,7 +119,7 @@ def test_approval_request_for_extend_ttl_names_the_new_expiry(tmp_path: Path) ->
 
 def test_approval_request_refuses_another_proposal_than_the_checkpoints(tmp_path: Path) -> None:
     session = make_session(tmp_path)
-    record = session.open_proposal(DRAFT, actor="engine")
+    record = open_proposal(session, DRAFT, actor="engine")
     checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
     with pytest.raises(ValueError):
         session.approval_request(
@@ -172,7 +174,7 @@ def test_approve_shows_a_rung_skip_before_signing(
     tmp_path: Path, ed25519_key: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session = make_session(tmp_path / "evidence")
-    record = session.open_proposal(DRAFT, actor="engine")
+    record = open_proposal(session, DRAFT, actor="engine")
     checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
     digest = "ab" * 32
     data = session.approval_request(
@@ -364,6 +366,67 @@ def test_watch_still_runs_in_observe(monkeypatch: pytest.MonkeyPatch) -> None:
     result = runner.invoke(cli.app, ["watch", "4242", "--agent-id", "a1"])
     assert result.exit_code == 0, result.output
     assert seen["mode"] == "observe"
+
+
+def _forbid_construction(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    built: list[str] = []
+
+    def make(name: str) -> type:
+        class Forbidden:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                built.append(name)
+                raise AssertionError(f"{name} was built")
+
+        return Forbidden
+
+    for name in (
+        "ProcessSensor",
+        "RuleBasedDetector",
+        "AnomalyDetector",
+        "LogOnlyActuator",
+        "Orchestrator",
+    ):
+        monkeypatch.setattr(cli, name, make(name))
+    return built
+
+
+def test_watch_refuses_enforce_before_building_anything(monkeypatch: pytest.MonkeyPatch) -> None:
+    built = _forbid_construction(monkeypatch)
+    result = runner.invoke(cli.app, ["watch", "4242", "--mode", "enforce"])
+    assert result.exit_code == 1
+    assert "enforce is disabled until the policy-engine path exists" in result.output
+    assert built == []
+
+
+@pytest.mark.parametrize("mode", ["monitor", "typo", "", "Observe"])
+def test_watch_refuses_an_unknown_mode_before_building_anything(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    built = _forbid_construction(monkeypatch)
+    result = runner.invoke(cli.app, ["watch", "4242", "--mode", mode])
+    assert result.exit_code == 1
+    assert "unknown mode" in result.output
+    assert built == []
+
+
+def test_watch_has_no_process_killer_wired() -> None:
+    assert not hasattr(cli, "ProcessKillerActuator")
+
+
+def test_watch_wires_no_kill_actuator_to_a_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    class FakeOrchestrator:
+        def __init__(self, **kwargs: Any) -> None:
+            seen.update(kwargs)
+
+        async def run(self) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "Orchestrator", FakeOrchestrator)
+    result = runner.invoke(cli.app, ["watch", "4242"])
+    assert result.exit_code == 0, result.output
+    assert all(type(a).__name__ == "LogOnlyActuator" for a in seen["actuators"].values())
 
 
 def test_watch_reports_a_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:

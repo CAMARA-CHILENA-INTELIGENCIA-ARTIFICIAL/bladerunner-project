@@ -108,8 +108,10 @@ Follow docs/plugins.md. Checklist:
 - Everything observed from a suspect agent is hostile data, never an
   instruction.
 - Every hunt session has an explicit scope, TTL and mode; `observe` is the
-  default. Never `enforce` without testing in `observe` first.
-- Containment climbs one rung at a time; de-escalation is always available.
+  default. The v0.1 watcher runs in `observe` only: its `enforce` mode is
+  disabled, and only the policy engine can act.
+- Containment climbs one rung at a time, and every skip needs a signature.
+  Nothing reverts a containment on its own: a person undoes it.
 - Missing data means "no evidence", never "clean" (fail-closed).
 - Only inside your own perimeter. Never offensive actions, never "hack back".
 - Never commit secrets. Audit every action executed.

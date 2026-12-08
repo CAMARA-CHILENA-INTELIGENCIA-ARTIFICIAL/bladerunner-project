@@ -27,7 +27,7 @@ from bladerunner.hunt.session import (
     Scope,
     SensorLimits,
 )
-from tests.hunt_fakes import FakeRecorder, fields
+from tests.hunt_fakes import TEST_POLICY, FakeRecorder, fields
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(hours=1)
@@ -48,6 +48,7 @@ class Hunt:
             open_recorder=lambda info: self.recorder,
             clock=self.clock,
             **options,
+            policy=TEST_POLICY,
         )
 
     def record(self, source: str = "pod", n: int = 0) -> str:
@@ -451,6 +452,7 @@ def test_windows_cite_the_limit_events(tmp_path: Path) -> None:
         open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
         clock=clock,
         limits=SensorLimits(rate=1, burst=1),
+        policy=TEST_POLICY,
     )
     session.record("pod", "exec", {"pid": 1})
     with pytest.raises(LimitExceeded):
@@ -518,6 +520,7 @@ def test_rotating_source_names_write_a_bounded_number_of_files(tmp_path: Path) -
         open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
         clock=clock,
         limits=SensorLimits(session_bytes=1000),
+        policy=TEST_POLICY,
     )
     logging.disable(logging.CRITICAL)
     try:

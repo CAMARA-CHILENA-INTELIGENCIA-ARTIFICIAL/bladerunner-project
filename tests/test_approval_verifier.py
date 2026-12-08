@@ -32,6 +32,7 @@ from bladerunner.hunt import session as session_module
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from tests.approval_bench import OTHER_UID, ROLES, TWO_PERSON, VALIDITY, Bench, stamp, target
+from tests.hunt_fakes import EngineDriver
 
 Keys = dict[str, Path]
 
@@ -429,7 +430,7 @@ def test_nonce_mismatch(tmp_path: Path, approval_keys: Keys) -> None:
 def test_transitions_since(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
     request = signed(bench)
-    bench.session.apply(Event.AUTHORIZE, actor="alice")
+    EngineDriver(bench.session, actor="alice").apply(Event.AUTHORIZE)
     reject(bench, request, ReasonCode.TRANSITIONS_SINCE)
 
 
@@ -676,8 +677,73 @@ def test_find_principals_output_is_never_passed_to_verify(
         return real(payload, signature, signers, principal, **kw)
 
     monkeypatch.setattr(verifier_module.sshsig, "verify", spy)
-    bench.verifier.verify(signed(bench), bench.session)
-    assert set(principals) <= {s.principal for s in bench.allowed.signers}
+    # It ran and named no principal of the parsed file: nobody known signed, so nothing is tried.
+    reject(bench, signed(bench), ReasonCode.UNKNOWN_SIGNER)
+    assert principals == []
+
+
+@pytest.mark.parametrize(
+    "found",
+    [
+        ("*", "alice@*", "eve@operator", "alice@operator"),
+        ("alice@operator,eve@operator", "eve@operator", "alice@operator"),
+        ("alice@operator", "-I", "eve@security"),
+    ],
+)
+def test_only_parsed_principals_named_by_find_principals_reach_verify(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch, found: tuple[str, ...]
+) -> None:
+    """Raw output mixed with a known principal: only the known one is ever passed to ``-I``."""
+    bench = Bench(tmp_path, approval_keys)
+    monkeypatch.setattr(verifier_module.sshsig, "find_principals", lambda signature, signers: found)
+    tried = _count_verify(monkeypatch)
+    verified = bench.verifier.verify(signed(bench), bench.session)
+    assert verified.principals == ("alice@operator",)
+    assert tried == ["alice@operator"]
+    assert set(tried) <= {s.principal for s in bench.allowed.signers}
+
+
+def _count_verify(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    tried: list[str] = []
+    real = sshsig.verify
+
+    def spy(payload: bytes, signature: bytes, signers: Path, principal: str, **kw: Any) -> bool:
+        tried.append(principal)
+        return real(payload, signature, signers, principal, **kw)
+
+    monkeypatch.setattr(verifier_module.sshsig, "verify", spy)
+    return tried
+
+
+def test_an_unknown_signer_costs_no_verify_once_find_principals_ran(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    tried = _count_verify(monkeypatch)
+    reject(bench, signed(bench, "mallory@operator"), ReasonCode.UNKNOWN_SIGNER)
+    assert tried == []
+
+
+def test_an_unknown_signer_tries_the_covering_principals_when_find_principals_failed(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    monkeypatch.setattr(verifier_module.sshsig, "find_principals", lambda signature, signers: None)
+    tried = _count_verify(monkeypatch)
+    reject(bench, signed(bench, "mallory@operator"), ReasonCode.UNKNOWN_SIGNER)
+    covering = bench.allowed.principals_for(frozenset({"operator", "security"}))
+    assert tried == list(covering)
+
+
+def test_a_known_signer_is_found_when_find_principals_failed(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    monkeypatch.setattr(verifier_module.sshsig, "find_principals", lambda signature, signers: None)
+    tried = _count_verify(monkeypatch)
+    verified = bench.verifier.verify(signed(bench), bench.session)
+    assert verified.principals == ("alice@operator",)
+    assert tried == ["alice@operator"]
 
 
 def test_a_rejection_records_signature_hashes_never_signatures(
@@ -730,6 +796,8 @@ def test_two_sessions_with_the_same_nonce_text_each_consume_their_own(
     real = session_module.secrets.token_hex
 
     class FixedNonces:
+        token_bytes = staticmethod(session_module.secrets.token_bytes)  # the engine key: random
+
         @staticmethod
         def token_hex(size: int) -> str:
             return "5" * 32 if size == 16 else real(size)
@@ -1022,3 +1090,75 @@ def test_a_signature_that_is_not_bytes_keeps_its_position_in_the_summary(
     ]
     assert record["signatures_len"] == [3, None, len(request.signatures[0])]
     assert record["payload_len"] == len(request.payload)
+
+
+def test_a_signers_copy_that_cannot_be_created_logs_only_the_error_type(
+    tmp_path: Path,
+    approval_keys: Keys,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    secret = str(tmp_path / "private-temp-dir")
+
+    def no_temp(*args: Any, **kwargs: Any) -> Any:
+        raise PermissionError(13, "denied", secret)
+
+    monkeypatch.setattr(verifier_module.tempfile, "mkstemp", no_temp)
+    with caplog.at_level(logging.WARNING, logger=verifier_module.__name__):
+        reject(bench, signed(bench), ReasonCode.BAD_SIGNATURE)
+    [record] = [r for r in caplog.records if r.name == verifier_module.__name__]
+    assert record.levelno == logging.WARNING
+    assert "PermissionError" in record.getMessage()
+    assert "signers" in record.getMessage()
+    assert secret not in caplog.text and "denied" not in caplog.text
+    assert record.exc_info is None
+
+
+def test_bad_signature_is_documented_as_covering_unprepared_signers() -> None:
+    from bladerunner.approval import reasons
+
+    doc = " ".join((reasons.__doc__ or "").split())
+    assert "the signers could not be prepared" in doc
+
+
+def test_hostile_requests_past_the_cap_are_still_refused_but_not_recorded(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    cap = session_module.MAX_REJECTIONS_PER_PROPOSAL
+    for _ in range(cap + 4):
+        with pytest.raises(ApprovalRejected) as caught:
+            bench.verifier.verify(ApprovalRequest(b"not json", (b"sig",)), bench.session)
+        assert caught.value.reason is ReasonCode.BAD_PAYLOAD
+    assert len(bench.rejections()) == cap
+    [notice] = bench.events("approval_rejections_suppressed")
+    assert notice["suppressed"] == 1
+
+
+def test_the_verifier_says_that_the_caps_are_its_rate_limit() -> None:
+    doc = " ".join((ApprovalVerifier.verify.__doc__ or "").split())
+    assert "no caller identity" in doc
+
+
+def test_the_verifier_shows_its_resolver_and_it_cannot_be_replaced(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    assert bench.verifier.resolver is bench.resolver
+    with pytest.raises(AttributeError):
+        bench.verifier.resolver = bench.resolver  # type: ignore[misc]
+
+
+def test_the_verifier_shows_what_it_enforces_read_only(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    verifier = bench.verifier
+    assert verifier.signers_text == bench.allowed.text
+    assert dict(verifier.roles) == dict(ROLES)
+    with pytest.raises(TypeError):
+        verifier.roles["operator"] = frozenset({4})  # type: ignore[index]
+    assert verifier.two_person_rungs == TWO_PERSON
+    assert verifier.max_validity == VALIDITY
+    for name in ("signers_text", "roles", "two_person_rungs", "max_validity"):
+        with pytest.raises(AttributeError):
+            setattr(verifier, name, None)

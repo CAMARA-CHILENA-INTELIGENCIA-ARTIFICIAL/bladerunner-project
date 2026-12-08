@@ -7,8 +7,8 @@ The first failure wins, so an approval that fails several checks reports the ear
 1. The payload: ``not_canonical`` (bytes that are JSON but not the canonical spelling),
    ``bad_payload`` (not JSON, not a valid payload v1, too large, too many signatures, or a request
    that is not bytes).
-2. The signatures: ``bad_signature`` (none, not an SSH signature, or a known key that did not sign
-   these bytes), ``unknown_signer``, ``role_not_allowed``, ``two_person_missing``.
+2. The signatures: ``bad_signature`` (none, not an SSH signature, a known key that did not sign
+   these bytes, or the signers could not be prepared for ssh-keygen), ``unknown_signer``, ``role_not_allowed``, ``two_person_missing``.
 3. The proposal: ``wrong_session``, ``wrong_proposal``, ``wrong_action`` (also an ``extend_ttl``
    payload, which only ``extend_ttl`` takes), ``wrong_rung`` (also ``skip_from_rung`` and its
    justification), ``wrong_target``, ``wrong_session_expiry`` (an extension whose

@@ -727,6 +727,35 @@ def test_every_pattern_takes_linear_time(name: str, pattern: "re.Pattern[str]") 
         assert_is_linear(read, "", unit)
 
 
+# The patterns that the policy engine block added, outside this module: each is matched whole.
+ENGINE_PATTERNS = [
+    ("bladerunner.hunt.proposals", "POLICY_VERSION"),
+    ("bladerunner.hunt.proposals", "_SHA256"),
+    ("bladerunner.hunt.proposals", "PROPOSAL_ID"),
+    ("bladerunner.hunt.proposals", "ACTION"),
+    ("bladerunner.policy.models", "_DECISION_ID"),
+    ("bladerunner.policy.models", "_SHA256"),
+    ("bladerunner.policy.actuators", "_DECISION_ID"),
+    ("bladerunner.policy.actuators", "_DETAIL"),
+    ("bladerunner.policy.loader", "_LABEL"),
+    ("bladerunner.hunt.session", "_CODE"),
+]
+
+
+@pytest.mark.parametrize(
+    ("module", "name"),
+    ENGINE_PATTERNS,
+    ids=[f"{m.rsplit('.', 1)[1]}.{n}" for m, n in ENGINE_PATTERNS],
+)
+def test_every_engine_pattern_takes_linear_time(module: str, name: str) -> None:
+    import importlib
+
+    value = getattr(importlib.import_module(module), name)
+    pattern = value if isinstance(value, re.Pattern) else re.compile(value)
+    for unit in HOSTILE + ["a", "0", "dc-0", "pr-", "a" * 63, "-", "_"]:
+        assert_is_linear(pattern.fullmatch, "", unit)
+
+
 def assert_is_linear(read: Callable[[str], object], start: str, unit: str) -> None:
     """Four times the text should take about four times as long, and sixteen if quadratic.
 

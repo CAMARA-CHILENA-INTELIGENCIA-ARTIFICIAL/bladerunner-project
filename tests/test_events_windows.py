@@ -26,6 +26,7 @@ from bladerunner.hunt.events.schema import load_schema, validate
 from bladerunner.hunt.events.windows import Citation, Window, evidence_windows, window_bytes
 from bladerunner.hunt.evidence import EvidenceStore, chain_head, verify_prefix
 from bladerunner.hunt.session import EvidenceError, Mode, Scope, SessionInfo, Trigger
+from tests.hunt_fakes import TEST_POLICY
 
 ID = "hs-0123456789abcdef"
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -46,6 +47,8 @@ def _info() -> SessionInfo:
         opened_by="ana",
         created_at=NOW,
         expires_at=NOW + timedelta(hours=1),
+        policy_version=TEST_POLICY.version,
+        policy_sha256=TEST_POLICY.sha256,
     )
 
 

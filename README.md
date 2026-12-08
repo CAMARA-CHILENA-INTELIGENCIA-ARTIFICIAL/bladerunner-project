@@ -9,7 +9,7 @@
 
 > **Bladerunner is defensive by design.** It only acts within infrastructure you control, and it never performs offensive actions against third parties.
 
-> **Project status.** The code in this repository is the v0.1 host-level MVP: it watches one process and maps severity to actions automatically. The target design is different — an on-demand incident-response kit for agents on Kubernetes, where a model only proposes, a deterministic policy decides, and **a human signs anything irreversible** ([ADR-007](docs/decisions.md), accepted). The sections below describe v0.1; see the [roadmap](docs/roadmap.md) and [TASKS.md](TASKS.md) for what is being built. Do not run v0.1 in `enforce` mode outside a test environment.
+> **Project status.** The code in this repository is the v0.1 host-level MVP: it watches one process and maps severity to actions automatically. The target design is different — an on-demand incident-response kit for agents on Kubernetes, where a model only proposes, a deterministic policy decides, and **a human signs anything irreversible** ([ADR-007](docs/decisions.md), accepted). The sections below describe v0.1; see the [roadmap](docs/roadmap.md) and [TASKS.md](TASKS.md) for what is being built. The v0.1 `enforce` mode is disabled: the watcher only observes, until containment goes through the policy engine.
 
 ---
 
@@ -21,9 +21,9 @@ As autonomous agents proliferate — LLMs with tool access, automation bots, rei
 
 - **Black-box observation** — monitors process-level signals (CPU, open connections, file handles) without requiring access to the agent's source code or model weights.
 - **Pluggable detection** — rule-based thresholds and statistical anomaly detection (z-score) out of the box; both a `Sensor` and `Detector` are extension points.
-- **Graduated response** — actions escalate from `LOG` → `ALERT` → `RESTRICT` → `ISOLATE` → `KILL` based on severity, never jumping straight to termination unless warranted.
-- **Observe vs. enforce modes** — run in observe-only mode during rollout, then switch to `enforce` once you trust the detection rules.
-- **Human-in-the-loop optional** — `observe` mode downgrades destructive actions to alerts, keeping a human in control until you're ready to automate.
+- **Graduated response** — the v0.1 actions escalate from `LOG` → `ALERT` → `RESTRICT` → `ISOLATE` → `KILL` based on severity; the new policy engine moves one rung at a time and asks for a human signature before anything irreversible.
+- **Observe by default** — the v0.1 watcher runs in `observe` mode only: `enforce` is disabled until the policy-engine path exists.
+- **Human in the loop** — `observe` mode downgrades destructive actions to alerts, and the policy engine needs a signed approval for rungs 3 and 4.
 - **Auditable by default** — every event, verdict, and action is logged for after-the-fact review.
 
 ## Architecture
@@ -45,14 +45,18 @@ Four decoupled layers connected by an event stream:
 
 ### Severity → action mapping
 
-| Severity | Action (enforce mode) |
+| Severity | Action (v0.1 mapping) |
 |---|---|
 | INFO / LOW | LOG |
 | MEDIUM | ALERT |
 | HIGH | ISOLATE |
 | CRITICAL | KILL |
 
-In `observe` mode, `ISOLATE` and `KILL` are downgraded to `ALERT` so nothing destructive happens without explicit opt-in.
+`ISOLATE` and `KILL` are always downgraded to `ALERT`: the `enforce` mode that used to carry them out is disabled, so nothing destructive happens.
+
+### Policy engine
+
+The policy engine (`bladerunner.policy`) is the only path from a proposal to an actuator. It is deterministic: it checks the proposal, the session scope, the namespace allow-list and the thresholds, and decides which rung is eligible. Rungs go up one at a time (a signed, justified skip is the only exception), `observe` only proposes, and rungs 3 and 4 need a corroborating verdict and a human signature. Policies, the allow-list, the signers and the thresholds live under `policies/`. The actuators for rungs 1 to 4 are not built yet (TASK-016 and TASK-018). See [docs/architecture.md](docs/architecture.md#policy-engine).
 
 ## Quickstart
 
@@ -64,7 +68,7 @@ pip install -e ".[dev]"
 
 ### Run the demo
 
-Spins up a simulated rogue agent and watches Bladerunner detect and kill it end to end:
+Spins up a simulated rogue agent and watches Bladerunner detect it end to end, in `observe` mode (it alerts, and nothing is killed):
 
 ```bash
 python examples/run_demo.py
@@ -83,24 +87,25 @@ python examples/hunt_session_demo.py
 ### Sign an approval
 
 An irreversible containment step needs a human signature. Sign a canonical approval request with
-an SSH key (`ssh-keygen` must be installed):
+an SSH key (`ssh-keygen` from OpenSSH 8.2 or later must be installed: it needs
+`-Y find-principals`):
 
 ```bash
 bladerunner approve request.json --key ~/.ssh/id_ed25519
 ```
 
 It prints what is being signed and writes `request.json.sig`. How the request is built and
-verified is in [docs/architecture.md](docs/architecture.md#signed-approval). Nothing executes an
-approved action yet.
+verified is in [docs/architecture.md](docs/architecture.md#signed-approval). The policy engine
+executes an approved action only through an actuator, and none exists yet for rungs 3 and 4.
 
 ### Watch a real process
 
 ```bash
-python -m bladerunner.cli watch <PID> --agent-id my-agent --mode enforce --interval 1.0
+python -m bladerunner.cli watch <PID> --agent-id my-agent --mode observe --interval 1.0
 ```
 
 - `--mode observe` (default) only logs and alerts.
-- `--mode enforce` allows Bladerunner to isolate or kill the process once severity reaches `HIGH`/`CRITICAL`.
+- `--mode enforce` is disabled and fails: it returns once the policy-engine path exists. Any other mode is refused as unknown.
 
 ## Documentation
 
@@ -137,6 +142,7 @@ src/bladerunner/
 ├── core/       → base classes, event bus, orchestrator
 ├── hunt/       → hunt sessions (ADR-007)
 ├── approval/   → signed human approval
+├── policy/     → deterministic policy engine and policies as code
 ├── sensors/    → telemetry sensors (process, …)
 ├── detectors/  → rule-based and anomaly detectors
 ├── actuators/  → response actions (log, kill, …)

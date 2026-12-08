@@ -21,7 +21,7 @@ from bladerunner.hunt.events.windows import evidence_windows
 from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.session import HuntSession, Mode, Scope, SessionInfo
-from tests.hunt_fakes import fields
+from tests.hunt_fakes import TEST_POLICY, EngineDriver, fields
 
 _DEMO = Path(__file__).resolve().parents[1] / "examples" / "hunt_session_demo.py"
 _VERIFY = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
@@ -39,6 +39,7 @@ def _open(root: Path, clock: ManualClock, mode: Mode = Mode.OBSERVE) -> HuntSess
         open_recorder=open_recorder,
         mode=mode,
         clock=clock,
+        policy=TEST_POLICY,
     )
 
 
@@ -54,6 +55,7 @@ def _check_sealed(root: Path, session: HuntSession) -> None:
 
 def test_closing_by_verification_leaves_intact_evidence(tmp_path: Path) -> None:
     session = _open(tmp_path, _clock(), Mode.ENFORCE)
+    engine = EngineDriver(session, actor="tester")
     for event in (
         Event.PREPARE,
         Event.SENSORS_READY,
@@ -62,7 +64,7 @@ def test_closing_by_verification_leaves_intact_evidence(tmp_path: Path) -> None:
         Event.ACTION_FINISHED,
         Event.CONTAINMENT_HELD,
     ):
-        session.apply(event, actor="tester")
+        engine.apply(event)
     assert session.state is State.CLOSED
     _check_sealed(tmp_path, session)
 
@@ -212,7 +214,11 @@ def test_an_observation_is_stored_as_a_valid_normalized_event(tmp_path: Path) ->
         return stores[0]
 
     session = HuntSession(
-        _SCOPE, timedelta(minutes=10), opened_by="tester", open_recorder=open_recorder
+        _SCOPE,
+        timedelta(minutes=10),
+        opened_by="tester",
+        open_recorder=open_recorder,
+        policy=TEST_POLICY,
     )
     session.apply(Event.PREPARE, actor="tester")
     citation = session.record("pod", "exec", {"argv": ["sh"], "pid": 7})

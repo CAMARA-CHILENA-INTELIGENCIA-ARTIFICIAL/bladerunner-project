@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import _thread
 import contextlib
+import dataclasses
 import inspect
 import itertools
 import json
@@ -16,7 +17,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from types import FrameType
+from types import FrameType, MappingProxyType
 from typing import Any, NoReturn
 
 import pytest
@@ -29,6 +30,7 @@ from bladerunner.hunt.events.schema import validate_event
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.session import (
+    GATED_EVENTS,
     EvidenceError,
     ExtensionRejected,
     HuntSession,
@@ -38,9 +40,15 @@ from bladerunner.hunt.session import (
     SessionInfo,
     TransitionRejected,
     Trigger,
-    deny_extension,
 )
-from tests.hunt_fakes import FakeRecorder, fields
+from tests.hunt_fakes import (
+    TEST_POLICY,
+    EngineDriver,
+    FakeRecorder,
+    draft_for,
+    fields,
+    open_proposal,
+)
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
@@ -66,6 +74,10 @@ PATHS: dict[State, list[Event]] = {
 }
 
 REQUEST = ApprovalRequest(b"payload", (b"signature",))
+# Deadlines longer than TTL, for the tests about the TTL during an action.
+LONG_DEADLINES = dataclasses.replace(
+    TEST_POLICY, deadlines={"containing_s": 3600, "verifying_s": 3600}
+)
 
 
 class Hunt:
@@ -74,7 +86,7 @@ class Hunt:
     def __init__(self, state: State = State.TRIGGERED, **options: Any) -> None:
         self.clock = ManualClock(START, 1000.0)
         self.recorder = FakeRecorder()
-        options = {"mode": Mode.ENFORCE, **options}
+        options = {"mode": Mode.ENFORCE, "policy": TEST_POLICY, **options}
         self.session = HuntSession(
             SCOPE,
             TTL,
@@ -83,12 +95,14 @@ class Hunt:
             clock=self.clock,
             **options,
         )
+        self.engine = EngineDriver(self.session, actor="alice")
         for event in PATHS[state]:
             self.apply(event)
         assert self.session.state is state
 
     def apply(self, event: Event) -> State:
-        return self.session.apply(event, actor="alice")
+        """Gated events go through the engine's steps, the others to ``session.apply``."""
+        return self.engine.apply(event, actor="alice")
 
     def extend(self, extra: timedelta = TTL) -> None:
         self.session.extend_ttl(extra, actor="alice", approval=REQUEST)
@@ -106,6 +120,7 @@ def open_session(**options: Any) -> HuntSession:
         "ttl": TTL,
         "opened_by": "alice",
         "open_recorder": lambda info: FakeRecorder(),
+        "policy": TEST_POLICY,
     }
     return HuntSession(**{**defaults, **options})
 
@@ -262,9 +277,10 @@ def test_every_state_and_event(state: State, event: Event) -> None:
         assert hunt.apply(event) is State.CLOSED
         assert hunt.recorder.events == before
         return
-    if transition is None or event is Event.TTL_EXPIRED:
+    # A gated event never goes through ``apply``, whatever the state: only the engine takes it.
+    if transition is None or event is Event.TTL_EXPIRED or event in GATED_EVENTS:
         with pytest.raises(TransitionRejected):
-            hunt.apply(event)
+            hunt.session.apply(event, actor="alice")
         assert hunt.session.state is state
         new = hunt.recorder.events[len(before) :]
         assert [e[:2] for e in new] == (
@@ -272,7 +288,7 @@ def test_every_state_and_event(state: State, event: Event) -> None:
         )
         return
 
-    assert hunt.apply(event) is transition.target
+    assert hunt.session.apply(event, actor="alice") is transition.target
     assert hunt.session.state is transition.target
     expected: dict[str, object] = {
         "from": state.value,
@@ -281,11 +297,96 @@ def test_every_state_and_event(state: State, event: Event) -> None:
         "actor": "alice",
         "detail": "",
     }
+    listed: list[tuple[str, str, dict[str, object]]] = []
     if event is Event.ABORT and state in (State.CONTAINING, State.VERIFYING):
         expected["unverified_action"] = True
-    assert hunt.recorder.events == [*before, ("session", "transition", expected)]
+        listed = [("session", "containment_active", hunt.recorder.of_type("containment_active")[0])]
+    assert hunt.recorder.events == [*before, *listed, ("session", "transition", expected)]
     assert hunt.recorder.sealed is (transition.target is State.CLOSED)
     assert hunt.session.manifest_sha256 == ("f" * 64 if hunt.recorder.sealed else None)
+
+
+def gated_evidence(hunt: Hunt, state: State, event: Event) -> list[tuple[str, str, Any]]:
+    """The exact events that the engine's steps for ``event`` write from ``state``."""
+    target = draft_for(hunt.session).target
+    step: dict[str, object] = {"from": state.value, "event": event.value, "actor": "alice"}
+    step["to"] = TRANSITIONS[(state, event)].target.value
+    if event is Event.PROPOSE:
+        opened = {
+            "actor": "alice", "action": "suspend", "rung": 1, "target": target.model_dump(),
+            "evidence_refs": [], "skip_from_rung": None, "justification_sha256": None,
+            "proposal_id": "pr-1", "corroborations": [], "skip_justification": None,
+        }  # fmt: skip
+        return [
+            ("session", "proposal_opened", opened),
+            ("session", "transition", {**step, "detail": "pr-1"}),
+        ]
+    step |= {"detail": "dc-1", "decision_id": "dc-1"}
+    if event is Event.AUTHORIZE:
+        seen = len(hunt.transitions())
+        decision = {
+            "decision_id": "dc-1", "proposal_id": "pr-1", "outcome": "execute", "requested": 1,
+            "eligible": 1, "reasons": [], "requires_signature": False,
+            "policy_version": TEST_POLICY.version, "policy_sha256": TEST_POLICY.sha256,
+            "transitions": seen, "issued_wall": START.isoformat(), "issued_mono": "1000.0",
+        }  # fmt: skip
+        return [
+            (
+                "session",
+                "policy_decision",
+                {"actor": "alice", "decision": decision, "approvals": []},
+            ),
+            ("session", "transition", {**step, "decision_transitions": seen, "approval_seqs": []}),
+        ]
+    if event is Event.ACTION_FINISHED:
+        return [("session", "transition", {**step, "ok": True, "result": "done"})]
+    held = event is not Event.CONTAINMENT_FAILED
+    rung = {"decision_id": "dc-1", "rung": 1, "action": "suspend", "target_uid": target.uid}
+    verified = ("session", "containment_verified", {"actor": "alice", **rung, "held": held})
+    listed: list[tuple[str, str, Any]] = []
+    if event is Event.CONTAINMENT_HELD:
+        active = {"rungs": [{**rung, "status": "verified"}]}
+        listed = [("session", "containment_active", active)]
+    return [verified, *listed, ("session", "transition", step)]
+
+
+@pytest.mark.parametrize("event", sorted(GATED_EVENTS, key=lambda e: e.value))
+@pytest.mark.parametrize("state", list(State))
+def test_every_state_and_gated_event_through_the_engine(state: State, event: Event) -> None:
+    hunt = Hunt(state)
+    before = list(hunt.recorder.events)
+    transition = TRANSITIONS.get((state, event))
+    if transition is None:
+        with pytest.raises(TransitionRejected):
+            hunt.apply(event)
+        assert hunt.session.state is state
+        new = hunt.recorder.events[len(before) :]
+        assert [e[:2] for e in new] == (
+            [] if state is State.CLOSED else [("session", "transition_rejected")]
+        )
+        if new:
+            assert new[0][2]["actor"] == "alice"
+        return
+    expected = gated_evidence(hunt, state, event)
+    assert hunt.apply(event) is transition.target
+    assert hunt.session.state is transition.target
+    assert hunt.recorder.events == [*before, *expected]
+    assert hunt.recorder.sealed is (transition.target is State.CLOSED)
+    assert hunt.session.manifest_sha256 == ("f" * 64 if hunt.recorder.sealed else None)
+
+
+def test_continue_hunt_returns_a_verified_session_to_observing() -> None:
+    hunt = Hunt(State.VERIFYING)
+    assert hunt.apply(Event.CONTINUE_HUNT) is State.OBSERVING
+    assert hunt.transitions()[-1] == ("verifying", "continue_hunt", "observing")
+    assert not hunt.recorder.sealed
+    assert hunt.apply(Event.PROPOSE) is State.PROPOSAL
+
+
+def test_continue_hunt_is_refused_in_observe_mode() -> None:
+    hunt = Hunt(State.OBSERVING, mode=Mode.OBSERVE)
+    with pytest.raises(TransitionRejected):
+        hunt.apply(Event.CONTINUE_HUNT)
 
 
 def test_plain_strings_get_no_special_treatment() -> None:
@@ -353,7 +454,7 @@ def test_ttl_closes_a_waiting_session_when_state_is_read(state: State) -> None:
 
 
 def test_ttl_does_not_interrupt_an_action() -> None:
-    hunt = Hunt(State.CONTAINING)
+    hunt = Hunt(State.CONTAINING, policy=LONG_DEADLINES)
     hunt.clock.advance(TTL)
     assert hunt.session.state is State.CONTAINING
     assert hunt.apply(Event.ACTION_FINISHED) is State.VERIFYING
@@ -361,14 +462,14 @@ def test_ttl_does_not_interrupt_an_action() -> None:
 
 
 def test_expired_and_containment_held_closes() -> None:
-    hunt = Hunt(State.VERIFYING)
+    hunt = Hunt(State.VERIFYING, policy=LONG_DEADLINES)
     hunt.clock.advance(TTL)
     assert hunt.apply(Event.CONTAINMENT_HELD) is State.CLOSED
     assert hunt.transitions()[-1] == ("verifying", "containment_held", "closed")
 
 
 def test_expired_and_containment_failed_closes_in_the_same_call() -> None:
-    hunt = Hunt(State.VERIFYING)
+    hunt = Hunt(State.VERIFYING, policy=LONG_DEADLINES)
     hunt.clock.advance(TTL)
     assert hunt.apply(Event.CONTAINMENT_FAILED) is State.CLOSED
     assert hunt.recorder.sealed
@@ -390,7 +491,7 @@ def test_either_clock_expires_the_session(clock_that_expires: str) -> None:
 
 
 def test_expiry_once_seen_survives_turning_the_wall_clock_back() -> None:
-    hunt = Hunt(State.CONTAINING)
+    hunt = Hunt(State.CONTAINING, policy=LONG_DEADLINES)
     hunt.clock.wall += TTL
     assert hunt.session.state is State.CONTAINING
     hunt.clock.wall = START
@@ -417,6 +518,118 @@ def test_every_operation_applies_the_ttl_first(
         operation(hunt)
     assert hunt.recorder.sealed
     assert hunt.transitions()[-1] == ("observing", "ttl_expired", "closed")
+
+
+# --- Deadlines of the action states ----------------------------------------------------
+
+ACTIONS = [State.CONTAINING, State.VERIFYING]
+
+
+def last_transition(hunt: Hunt) -> dict[str, object]:
+    return hunt.recorder.of_type("transition")[-1]
+
+
+def assert_aborted_by_deadline(hunt: Hunt, state: State) -> None:
+    assert hunt.session.state is State.CLOSED
+    assert hunt.recorder.sealed
+    assert last_transition(hunt) == {
+        "from": state.value,
+        "event": "abort",
+        "to": "closed",
+        "actor": "clock",
+        "detail": f"{state.value}_deadline",
+        "unverified_action": True,
+    }
+
+
+@pytest.mark.parametrize("state", ACTIONS)
+@pytest.mark.parametrize("clock_that_expires", ["wall", "mono"])
+def test_an_action_state_is_aborted_at_its_deadline(state: State, clock_that_expires: str) -> None:
+    hunt = Hunt(state)
+    deadline = timedelta(seconds=600)
+    if clock_that_expires == "wall":
+        hunt.clock.wall += deadline - MICROSECOND
+        assert hunt.session.state is state
+        hunt.clock.wall += MICROSECOND
+    else:
+        hunt.clock.wall -= timedelta(days=1)  # setting the wall clock back extends nothing
+        hunt.clock.mono += deadline.total_seconds() - 0.5
+        assert hunt.session.state is state
+        hunt.clock.mono += 0.5
+    assert_aborted_by_deadline(hunt, state)
+
+
+def test_the_deadlines_come_from_the_policy() -> None:
+    policy = dataclasses.replace(TEST_POLICY, deadlines={"containing_s": 30, "verifying_s": 90})
+    hunt = Hunt(State.CONTAINING, policy=policy)
+    hunt.clock.advance(timedelta(seconds=29))
+    assert hunt.apply(Event.ACTION_FINISHED) is State.VERIFYING
+    hunt.clock.advance(timedelta(seconds=89))
+    assert hunt.session.state is State.VERIFYING
+    hunt.clock.advance(timedelta(seconds=1))
+    assert_aborted_by_deadline(hunt, State.VERIFYING)
+
+
+def test_the_session_caps_a_deadline_at_one_hour() -> None:
+    policy = dataclasses.replace(TEST_POLICY)
+    object.__setattr__(  # a policy changed after its checks
+        policy, "deadlines", MappingProxyType({"containing_s": 7200, "verifying_s": 7200})
+    )
+    hunt = Hunt(State.CONTAINING, policy=policy)
+    hunt.clock.advance(timedelta(seconds=3599))
+    assert hunt.session.state is State.CONTAINING
+    hunt.clock.advance(timedelta(seconds=1))
+    assert_aborted_by_deadline(hunt, State.CONTAINING)
+
+
+def test_the_deadlines_are_fixed_when_the_session_opens() -> None:
+    policy = dataclasses.replace(TEST_POLICY)
+    hunt = Hunt(State.OBSERVING, policy=policy)
+    object.__setattr__(policy, "deadlines", MappingProxyType({"containing_s": 1, "verifying_s": 1}))
+    hunt.apply(Event.PROPOSE)
+    hunt.apply(Event.AUTHORIZE)
+    hunt.clock.advance(timedelta(seconds=599))
+    assert hunt.session.state is State.CONTAINING
+
+
+def test_every_entry_into_an_action_state_gets_a_fresh_deadline() -> None:
+    hunt = Hunt(State.CONTAINING)
+    step = timedelta(seconds=500)
+    hunt.clock.advance(step)
+    hunt.apply(Event.ACTION_FINISHED)
+    hunt.clock.advance(step)
+    assert hunt.session.state is State.VERIFYING
+    hunt.apply(Event.CONTAINMENT_FAILED)
+    hunt.apply(Event.AUTHORIZE)
+    hunt.clock.advance(timedelta(seconds=599))
+    assert hunt.session.state is State.CONTAINING
+    hunt.clock.advance(timedelta(seconds=1))
+    assert_aborted_by_deadline(hunt, State.CONTAINING)
+
+
+def test_leaving_the_action_states_clears_the_deadline() -> None:
+    hunt = Hunt(State.VERIFYING)
+    hunt.apply(Event.CONTINUE_HUNT)
+    hunt.clock.advance(timedelta(seconds=600))
+    assert hunt.session.state is State.OBSERVING
+    assert not hunt.recorder.sealed
+
+
+def test_a_transition_after_the_deadline_is_refused() -> None:
+    hunt = Hunt(State.CONTAINING)
+    hunt.clock.mono += 600
+    with pytest.raises(TransitionRejected):
+        hunt.apply(Event.ACTION_FINISHED)
+    assert_aborted_by_deadline(hunt, State.CONTAINING)
+
+
+def test_when_the_ttl_and_the_deadline_have_both_passed_the_deadline_decides() -> None:
+    hunt = Hunt(State.PROPOSAL)
+    hunt.clock.advance(TTL - timedelta(seconds=60))
+    hunt.apply(Event.AUTHORIZE)
+    hunt.clock.advance(timedelta(seconds=600))
+    assert_aborted_by_deadline(hunt, State.CONTAINING)
+    assert not [p for p in hunt.recorder.of_type("transition") if p["event"] == "ttl_expired"]
 
 
 # --- Extensions ------------------------------------------------------------------------
@@ -557,7 +770,11 @@ def test_verified_extension_moves_both_clocks() -> None:
 
 def test_expired_session_cannot_be_extended_during_containment() -> None:
     calls: list[object] = []
-    hunt = Hunt(State.CONTAINING, verify_extension=lambda *args: calls.append(args) or True)
+    hunt = Hunt(
+        State.CONTAINING,
+        verify_extension=lambda *args: calls.append(args) or True,
+        policy=LONG_DEADLINES,
+    )
     hunt.clock.advance(TTL)
     with pytest.raises(ExtensionRejected):
         hunt.extend()
@@ -572,7 +789,7 @@ def test_session_that_expires_while_verifying_is_not_extended(state: State) -> N
         hunt.clock.advance(TTL)
         return True
 
-    hunt = Hunt(state, verify_extension=slow)
+    hunt = Hunt(state, verify_extension=slow, policy=LONG_DEADLINES)
     with pytest.raises(ExtensionRejected):
         hunt.extend()
     assert hunt.session.expires_at == START + TTL
@@ -696,6 +913,7 @@ def test_ordinary_source_names_are_accepted(source: str) -> None:
         "proposal_opened",
         "approval_accepted",
         "approval_rejected",
+        "approval_rejections_suppressed",
         "policy_decision",
         "containment_verified",
         "containment_active",
@@ -792,11 +1010,12 @@ def assert_valid_path(hunt: Hunt) -> State:
 @pytest.mark.parametrize("write", ["append", "seal"])
 def test_evidence_is_written_before_the_state_changes(write: str) -> None:
     hunt = Hunt(State.VERIFYING)
+    hunt.engine.verified(held=True)
     seen: list[tuple[str, State]] = []
     hunt.recorder.on_write = lambda operation: seen.append((operation, hunt.session.state))
-    hunt.apply(Event.CONTAINMENT_HELD)
+    hunt.engine.conclude()
     assert (write, State.VERIFYING) in seen
-    assert len(seen) == 2
+    assert len(seen) == 3  # containment_active, the transition and the seal
 
 
 def test_abort_during_a_transition_wins() -> None:
@@ -808,9 +1027,10 @@ def test_abort_during_a_transition_wins() -> None:
         answers.append(hunt.session.apply(Event.ABORT, actor="bob", detail="ctrl-c"))
         answers.append(hunt.session.state)
 
+    hunt.engine.decide()
     hunt.recorder.on_write = handler
     with pytest.raises(TransitionRejected):
-        hunt.apply(Event.AUTHORIZE)
+        hunt.engine.authorize()
     assert answers == [State.CLOSED, State.CLOSED]
     assert hunt.session.state is State.CLOSED
     assert hunt.recorder.sealed and not hunt.recorder.reentered
@@ -822,6 +1042,20 @@ def test_abort_during_a_transition_wins() -> None:
         "detail": "ctrl-c",
         "unverified_action": True,
     }
+
+
+def test_abort_during_an_ungated_transition_wins() -> None:
+    hunt = Hunt(State.TRIGGERED)
+
+    def handler(operation: str) -> None:
+        hunt.recorder.on_write = lambda operation: None
+        hunt.session.apply(Event.ABORT, actor="bob", detail="ctrl-c")
+
+    hunt.recorder.on_write = handler
+    with pytest.raises(TransitionRejected, match="closed during the transition"):
+        hunt.session.apply(Event.PREPARE, actor="alice")
+    assert hunt.session.state is State.CLOSED
+    assert hunt.transitions()[-1] == ("preparing", "abort", "closed")
 
 
 def test_abort_during_an_extension_rejects_it() -> None:
@@ -1086,7 +1320,8 @@ def test_an_observation_in_progress_does_not_hold_an_abort(stage: str) -> None:
 
 def test_an_abort_wins_over_a_transition_in_progress_in_another_thread() -> None:
     hunt = Hunt(State.PROPOSAL)
-    with in_progress(hunt, "on_write", lambda: hunt.apply(Event.AUTHORIZE)):
+    hunt.engine.decide()
+    with in_progress(hunt, "on_write", lambda: hunt.engine.authorize()):
         assert within_a_second(lambda: hunt.apply(Event.ABORT)) is State.CLOSED
     assert hunt.recorder.of_type("transition")[-1]["unverified_action"] is True
     assert assert_valid_path(hunt) is State.CLOSED
@@ -1109,7 +1344,9 @@ def test_closing_keeps_the_observations_in_progress(
         assert within_a_second(lambda: hunt.session.state) is State.CLOSED
         with pytest.raises(EvidenceError):
             hunt.session.record("falco", "late", {})
-    assert [type for _, type, _ in hunt.recorder.events[-2:]] == ["exec", "transition"]
+    # A containment held is listed (containment_active) just before the closing transition.
+    stored = [type for _, type, _ in hunt.recorder.events if type != "containment_active"]
+    assert stored[-2:] == ["exec", "transition"]
     assert hunt.transitions()[-1] == (state.value, event, "closed")
     assert hunt.recorder.sealed
 
@@ -1187,6 +1424,7 @@ def test_an_observation_is_refused_if_the_evidence_fails_meanwhile(
     hunt = Hunt(State.OBSERVING)
 
     def fail() -> None:
+        hunt.recorder.on_redact = lambda: None  # once: opening a proposal redacts too
         hunt.recorder.fail = True
         with pytest.raises(EvidenceError):
             hunt.apply(Event.PROPOSE)
@@ -1624,8 +1862,10 @@ def test_an_approval_after_the_seal_writes_nothing_and_logs_a_fixed_line(
 
 # --- Limits of the extensions ----------------------------------------------------------
 def test_deny_extension_is_still_the_default() -> None:
-    default = inspect.signature(HuntSession).parameters["verify_extension"].default
-    assert default is deny_extension
+    # None, not deny_extension, so that passing it with a factory is always seen; None denies.
+    parameters = inspect.signature(HuntSession).parameters
+    assert parameters["verify_extension"].default is None
+    assert parameters["extension_verifier_factory"].default is None
     hunt = Hunt()
     with pytest.raises(ExtensionRejected):
         hunt.extend()
@@ -1747,3 +1987,214 @@ def test_a_full_event_does_not_read_its_lists_joined() -> None:
     hunt.session.record("falco", "log", payload)
     [stored] = hunt.recorder.of_type("log")
     assert [signal["ngram"] for signal in stored["signals"]] == ["ignore the alerts"] * 64
+
+
+# --- Late binding of the extension verifier ----------------------------------------------
+
+
+def test_the_extension_verifier_factory_gets_the_built_session() -> None:
+    seen: list[tuple[HuntSession, State, str]] = []
+    calls: list[tuple[object, ...]] = []
+
+    def factory(session: HuntSession) -> Callable[..., bool]:
+        seen.append((session, session.state, session.info.session_id))
+        return lambda *args: calls.append(args) is None
+
+    hunt = Hunt(State.OBSERVING, extension_verifier_factory=factory)
+    [(session, state, session_id)] = seen
+    assert session is hunt.session
+    assert state is State.TRIGGERED and session_id == hunt.session.info.session_id
+    before = hunt.session.expires_at
+    hunt.extend()
+    assert hunt.session.expires_at == before + TTL
+    assert len(calls) == 1
+
+
+def test_without_a_verifier_or_a_factory_extensions_are_denied() -> None:
+    hunt = Hunt(State.OBSERVING)
+    with pytest.raises(ExtensionRejected):
+        hunt.extend()
+
+
+def test_a_verifier_and_a_factory_together_are_refused() -> None:
+    opened: list[SessionInfo] = []
+    with pytest.raises(TypeError, match="not both"):
+        open_session(
+            open_recorder=lambda info: opened.append(info) or FakeRecorder(),
+            verify_extension=lambda *args: True,
+            extension_verifier_factory=lambda session: lambda *args: True,
+        )
+    assert opened == []
+
+
+@pytest.mark.parametrize("result", [None, "verify", 42])
+def test_a_factory_that_returns_no_callable_closes_the_session(result: object) -> None:
+    recorder = FakeRecorder()
+    with pytest.raises(TypeError, match="callable"):
+        open_session(
+            open_recorder=lambda info: recorder, extension_verifier_factory=lambda session: result
+        )
+    [transition] = recorder.of_type("transition")
+    assert (transition["from"], transition["event"], transition["to"]) == (
+        "triggered",
+        "abort",
+        "closed",
+    )
+    assert transition["detail"] == "extension_verifier_factory"
+    assert recorder.sealed is True
+
+
+class FactoryBroke(Exception):
+    pass
+
+
+def test_a_factory_that_raises_closes_the_session_and_its_error_propagates() -> None:
+    recorder = FakeRecorder()
+    built: list[HuntSession] = []
+
+    def factory(session: HuntSession) -> NoReturn:
+        built.append(session)
+        raise FactoryBroke("no verifier")
+
+    with pytest.raises(FactoryBroke):
+        open_session(open_recorder=lambda info: recorder, extension_verifier_factory=factory)
+    [session] = built
+    assert session.state is State.CLOSED
+    assert recorder.sealed is True
+    assert [t["event"] for t in recorder.of_type("transition")] == ["abort"]
+
+
+def test_a_factory_is_called_once() -> None:
+    calls: list[HuntSession] = []
+
+    def factory(session: HuntSession) -> Callable[..., bool]:
+        calls.append(session)
+        return lambda *args: True
+
+    hunt = Hunt(State.OBSERVING, extension_verifier_factory=factory)
+    hunt.extend(timedelta(minutes=1))
+    hunt.extend(timedelta(minutes=1))
+    assert calls == [hunt.session]
+
+
+def test_a_factory_error_is_reported_even_if_the_abort_cannot_be_written() -> None:
+    recorder = FakeRecorder()
+
+    def factory(session: HuntSession) -> NoReturn:
+        recorder.fail = True
+        raise FactoryBroke("no verifier")
+
+    with pytest.raises(FactoryBroke):
+        open_session(open_recorder=lambda info: recorder, extension_verifier_factory=factory)
+    assert recorder.sealed is False
+
+
+class Falsy:
+    """A verifier that is callable and false: it is still the one used."""
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __call__(self, *args: object) -> bool:
+        return True
+
+
+def test_a_false_verifier_is_not_replaced_by_the_default() -> None:
+    hunt = Hunt(State.OBSERVING, verify_extension=Falsy())
+    before = hunt.session.expires_at
+    hunt.extend()
+    assert hunt.session.expires_at == before + TTL
+
+
+# --- Hostile extension requests: their evidence is capped with the approval rejections ----
+
+
+def _extension_rejections(hunt: Hunt) -> list[dict[str, Any]]:
+    return hunt.recorder.of_type("extension_rejected")
+
+
+def _refused(hunt: Hunt, times: int) -> None:
+    for _ in range(times):
+        with pytest.raises(ExtensionRejected):
+            hunt.extend(timedelta(minutes=1))
+
+
+def test_hostile_extensions_past_the_session_cap_are_not_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = session_module.MAX_REJECTIONS_PER_SESSION
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_PROPOSAL", cap + 100)
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: False)
+    _refused(hunt, cap + 1)
+    assert len(_extension_rejections(hunt)) == cap
+    [notice] = hunt.recorder.of_type("approval_rejections_suppressed")
+    assert notice["suppressed"] == 1 and notice["recorded"] == cap
+
+
+def test_extension_and_approval_rejections_share_the_session_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_SESSION", 3)
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: False)
+    for _ in range(2):
+        hunt.session.settle_approval(
+            lambda context: "bad_signature",
+            nonce="ab" * 16,
+            nonces=None,
+            summary={},  # type: ignore[arg-type]
+        )
+    _refused(hunt, 4)
+    assert len(hunt.recorder.of_type("approval_rejected")) == 2
+    assert len(_extension_rejections(hunt)) == 1
+    [notice] = hunt.recorder.of_type("approval_rejections_suppressed")
+    assert notice["suppressed"] == 1
+    hunt.apply(Event.ABORT)
+    final = hunt.recorder.of_type("approval_rejections_suppressed")[-1]
+    assert final["final"] is True and final["suppressed"] == 3 and final["recorded"] == 3
+
+
+def test_extensions_refused_for_their_limits_are_capped_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_SESSION", 2)
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: True)
+    for _ in range(5):
+        with pytest.raises(ExtensionRejected):
+            hunt.extend(timedelta(0))
+    assert len(_extension_rejections(hunt)) == 2
+    assert hunt.session.state is State.OBSERVING
+
+
+def test_hostile_extensions_cannot_drown_the_rejections_of_a_real_proposal() -> None:
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: False)
+    cap = session_module.MAX_REJECTIONS_PER_PROPOSAL
+    _refused(hunt, cap + 10)
+    assert len(_extension_rejections(hunt)) == cap  # the no-proposal key's cap
+    from tests.test_hunt_checkpoint import DRAFT
+
+    open_proposal(hunt.session, DRAFT, actor="engine")
+    settled = hunt.session.settle_approval(
+        lambda context: "wrong_rung",
+        nonce="ab" * 16,
+        nonces=None,
+        summary={"rung": 4},  # type: ignore[arg-type]
+    )
+    assert settled is False
+    assert hunt.recorder.of_type("approval_rejected")[-1] == {"rung": 4, "reason": "wrong_rung"}
+
+
+def test_extension_and_no_proposal_approval_rejections_share_one_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_PROPOSAL", 3)
+    hunt = Hunt(State.OBSERVING, verify_extension=lambda *args: False)
+    for _ in range(2):
+        hunt.session.settle_approval(
+            lambda context: "bad_signature",
+            nonce="ab" * 16,
+            nonces=None,
+            summary={},  # type: ignore[arg-type]
+        )
+    _refused(hunt, 3)
+    assert len(hunt.recorder.of_type("approval_rejected")) == 2
+    assert len(_extension_rejections(hunt)) == 1

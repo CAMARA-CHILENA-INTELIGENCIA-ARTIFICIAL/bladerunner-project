@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
@@ -14,6 +15,7 @@ from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.session import (
+    GATED_EVENTS,
     EvidenceError,
     ExtensionRejected,
     HuntSession,
@@ -22,7 +24,7 @@ from bladerunner.hunt.session import (
     SessionInfo,
     TransitionRejected,
 )
-from tests.hunt_fakes import FakeRecorder
+from tests.hunt_fakes import TEST_POLICY, EngineDriver, FakeRecorder
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(hours=4)
@@ -53,24 +55,43 @@ class HuntMachine(RuleBasedStateMachine):
             mode=self.mode,
             clock=self.clock,
             verify_extension=_accept,
+            policy=TEST_POLICY,
         )
+        # Gated events go through the engine's steps, as the policy engine takes them.
+        self.engine = EngineDriver(self.session, actor="tester")
         self.start_mono = self.clock.mono
         self.rejected = 0
         self.seen_closed = False
         self.seen_expired = False
         self.frozen_expiry: datetime | None = None
         self.states_seen: set[State] = {State.TRIGGERED}
+        # The last entry into an action state: transitions recorded then, the state and both clocks.
+        self.entry: tuple[int, State, datetime, float] | None = None
 
     # --- Actions ---
 
     @rule(event=st.sampled_from(list(Event)))
     def apply(self, event: Event) -> None:
         try:
-            self.session.apply(event, actor="tester")
+            self.engine.apply(event, actor="tester")
         except TransitionRejected:
             self.rejected += 1
         else:
             assert event is not Event.TTL_EXPIRED  # only the clock emits it
+
+    @rule(event=st.sampled_from(sorted(GATED_EVENTS, key=lambda e: e.value)))
+    def apply_gated_by_hand(self, event: Event) -> None:
+        """Without the engine, a gated event is refused in every state."""
+        moves = len(self.recorder.of_type("transition"))
+        try:
+            self.session.apply(event, actor="mallory")
+        except TransitionRejected:
+            self.rejected += 1
+        else:
+            raise AssertionError(f"{event.value} was taken without the engine")
+        # The clock may close the session first; the gated event itself is never recorded.
+        taken = self.recorder.of_type("transition")[moves:]
+        assert all(Event(str(p["event"])) not in GATED_EVENTS for p in taken)
 
     @rule()
     def apply_forward(self) -> None:
@@ -86,6 +107,12 @@ class HuntMachine(RuleBasedStateMachine):
         }
         if state in forward:
             self.apply(forward[state])
+
+    @rule()
+    def continue_hunt(self) -> None:
+        """Back to observing after a verified action, so that the loop is exercised."""
+        if self.session.state is State.VERIFYING:
+            self.apply(Event.CONTINUE_HUNT)
 
     @rule(seconds=st.sampled_from([0, 1, 60, 600, 7200]))
     def advance(self, seconds: int) -> None:
@@ -130,8 +157,12 @@ class HuntMachine(RuleBasedStateMachine):
 
     # --- Invariants ---
 
+    # Reading ``session.state`` lets the session abort at a deadline, so every invariant that
+    # reads it checks the deadline first: their order does not matter.
+
     @invariant()
     def closed_is_final_and_sealed(self) -> None:
+        self._check_the_action_deadline()
         state = self.session.state
         self.states_seen.add(state)
         if self.seen_closed:
@@ -145,6 +176,7 @@ class HuntMachine(RuleBasedStateMachine):
 
     @invariant()
     def recorded_transitions_are_in_the_table(self) -> None:
+        self._check_the_action_deadline()
         for payload in self.recorder.of_type("transition"):
             origin, event = State(str(payload["from"])), Event(str(payload["event"]))
             assert (origin, event) in TRANSITIONS
@@ -156,6 +188,15 @@ class HuntMachine(RuleBasedStateMachine):
         assert self.session.state is expected
 
     @invariant()
+    def a_containment_is_listed_before_the_close(self) -> None:
+        """Once anything was authorized, the closing transition follows containment_active."""
+        moves = self.recorder.of_type("transition")
+        if not self.recorder.sealed or not any(p["event"] == "authorize" for p in moves):
+            return
+        last_types = [event_type for _, event_type, _ in self.recorder.events[-2:]]
+        assert last_types == ["containment_active", "transition"]
+
+    @invariant()
     def observe_never_contains(self) -> None:
         if self.mode is Mode.OBSERVE:
             assert State.CONTAINING not in self.states_seen
@@ -165,7 +206,11 @@ class HuntMachine(RuleBasedStateMachine):
 
     @invariant()
     def an_expired_session_never_comes_back(self) -> None:
-        """Once either clock passed the expiry, setting the wall clock back changes nothing."""
+        """Once either clock passed the expiry, setting the wall clock back changes nothing.
+
+        An action state waits for the TTL, but never past its own deadline.
+        """
+        self._check_the_action_deadline()
         info = self.session.info
         mono_limit = self.start_mono + (self.session.expires_at - info.created_at).total_seconds()
         expired_now = self.clock.wall >= self.session.expires_at or self.clock.mono >= mono_limit
@@ -180,6 +225,27 @@ class HuntMachine(RuleBasedStateMachine):
         # A session that is open on both clocks was not closed by the clock.
         if any(p["event"] == Event.TTL_EXPIRED.value for p in self.recorder.of_type("transition")):
             assert self.seen_expired
+
+    def _check_the_action_deadline(self) -> None:
+        """Once polled after its deadline on either clock, an action state is aborted."""
+        moves = self.recorder.of_type("transition")
+        last = State(str(moves[-1]["to"])) if moves else State.TRIGGERED
+        if last in ACTION_STATES and (self.entry is None or self.entry[0] != len(moves)):
+            # Rules that take a transition never move the clocks: these are the clocks at entry.
+            self.entry = (len(moves), last, self.clock.wall, self.clock.mono)
+        if self.entry is None or self.entry[0] != len(moves):
+            return
+        _, entered, wall, mono = self.entry
+        limit = TEST_POLICY.deadlines[f"{entered.value}_s"]
+        past = self.clock.wall - wall >= timedelta(seconds=limit) or self.clock.mono - mono >= limit
+        state = self.session.state
+        if past:
+            assert state is State.CLOSED
+            aborted = self.recorder.of_type("transition")[-1]
+            assert aborted["from"] == entered.value
+            assert aborted["event"] == Event.ABORT.value
+            assert aborted["detail"] == f"{entered.value}_deadline"
+            assert aborted["unverified_action"] is True
 
 
 class ObserveMachine(HuntMachine):
@@ -201,7 +267,51 @@ def test_enforce_machine_can_reach_containing() -> None:
     """The enforce run is not vacuous: its rules can get the session to ``containing``."""
     machine = EnforceMachine()
     for event in (Event.PREPARE, Event.SENSORS_READY, Event.PROPOSE, Event.AUTHORIZE):
-        machine.session.apply(event, actor="tester")
+        machine.engine.apply(event)
     assert machine.session.state is State.CONTAINING
     machine.closed_is_final_and_sealed()
     assert State.CONTAINING in machine.states_seen
+
+
+STATE_READERS = (
+    "closed_is_final_and_sealed",
+    "recorded_transitions_are_in_the_table",
+    "an_expired_session_never_comes_back",
+)
+
+
+@pytest.mark.parametrize("reader", STATE_READERS)
+def test_every_invariant_that_reads_the_state_checks_the_deadline_first(
+    reader: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The order of the invariants does not matter: whichever reads the state first (and so
+    lets the session abort at its deadline) checks the deadline before it does."""
+    machine = EnforceMachine()
+    for event in (Event.PREPARE, Event.SENSORS_READY, Event.PROPOSE, Event.AUTHORIZE):
+        machine.engine.apply(event)
+    machine.an_expired_session_never_comes_back()  # notes the entry into containing
+    machine.clock.advance(timedelta(seconds=TEST_POLICY.deadlines["containing_s"]))
+    # A session that forgot its deadline: the check must fail, whichever invariant runs first.
+    monkeypatch.setattr(machine.session, "_missed_deadline", lambda: None)
+    with pytest.raises(AssertionError):
+        getattr(machine, reader)()
+
+
+def test_a_poll_before_the_check_still_asserts_the_abort() -> None:
+    machine = EnforceMachine()
+    for event in (Event.PREPARE, Event.SENSORS_READY, Event.PROPOSE, Event.AUTHORIZE):
+        machine.engine.apply(event)
+    machine.an_expired_session_never_comes_back()
+    machine.clock.advance(timedelta(seconds=TEST_POLICY.deadlines["containing_s"]))
+    checked: list[State] = []
+    inner = machine._check_the_action_deadline
+
+    def check() -> None:
+        checked.append(State(str(machine.recorder.of_type("transition")[-1]["to"])))
+        inner()
+
+    machine._check_the_action_deadline = check  # type: ignore[method-assign]
+    machine.closed_is_final_and_sealed()  # reads the state: the session aborts here
+    assert checked and checked[0] is State.CONTAINING  # checked before the abort was taken
+    assert machine.session.state is State.CLOSED
+    assert machine.recorder.of_type("transition")[-1]["detail"] == "containing_deadline"

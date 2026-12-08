@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from bladerunner.hunt import evidence
+from bladerunner.hunt import session as session_module
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.session import (
     NONCE_REUSED,
@@ -24,6 +25,7 @@ from bladerunner.hunt.session import (
     HuntSession,
     TransitionRejected,
 )
+from tests.hunt_fakes import TEST_POLICY
 from tests.test_hunt_checkpoint import SCOPE, START, TTL, Hunt
 
 NONCE = "ab" * 16
@@ -261,6 +263,7 @@ def test_an_event_is_read_with_the_hash_of_its_bytes(tmp_path: Path) -> None:
         opened_by="alice",
         open_recorder=lambda info: evidence.EvidenceStore(tmp_path, info, clock=clock),
         clock=clock,
+        policy=TEST_POLICY,
     )
     folder = tmp_path / session.info.session_id
     session.apply(Event.PREPARE, actor="alice")
@@ -285,3 +288,99 @@ def test_the_fake_recorder_reads_its_events() -> None:
     assert (content["seq"], content["source"], content["type"]) == (seq, "session", "transition")
     with pytest.raises(FileNotFoundError):
         hunt.recorder.read_event(seq + 1)
+
+
+# --- Hostile requests: the evidence they cost is capped ---------------------------------
+
+
+def _reject(hunt: Hunt, reason: str = "bad_signature") -> bool:
+    return hunt.session.settle_approval(
+        lambda context: reason, nonce=NONCE, nonces=Nonces(), summary=SUMMARY
+    )
+
+
+def _written(hunt: Hunt, type: str) -> list[dict[str, object]]:
+    return [
+        payload
+        for source, kind, payload in hunt.recorder.events
+        if (source, kind) == ("session", type)
+    ]
+
+
+def test_the_caps_on_recorded_rejections() -> None:
+    assert session_module.MAX_REJECTIONS_PER_PROPOSAL == 16
+    assert session_module.MAX_REJECTIONS_PER_SESSION == 256
+
+
+def test_rejections_past_the_proposal_cap_are_counted_not_written() -> None:
+    hunt = in_proposal()
+    cap = session_module.MAX_REJECTIONS_PER_PROPOSAL
+    for _ in range(cap + 3):
+        assert _reject(hunt) is False
+    assert len(_written(hunt, "approval_rejected")) == cap
+    assert _written(hunt, "approval_rejections_suppressed") == [
+        {
+            "suppressed": 1,
+            "recorded": cap,
+            "max_per_proposal": cap,
+            "max_per_session": session_module.MAX_REJECTIONS_PER_SESSION,
+            "final": False,
+        }
+    ]
+    assert hunt.session.state is State.PROPOSAL
+
+
+def test_a_new_proposal_has_its_own_cap_within_the_session_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_PROPOSAL", 2)
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_SESSION", 3)
+    hunt = in_proposal()
+    for _ in range(3):
+        _reject(hunt)
+    assert len(_written(hunt, "approval_rejected")) == 2
+    hunt.session.apply(Event.REJECT, actor="alice")
+    hunt.open()
+    for _ in range(3):
+        _reject(hunt)
+    assert len(_written(hunt, "approval_rejected")) == 3  # the session cap
+    [notice] = _written(hunt, "approval_rejections_suppressed")
+    assert notice["suppressed"] == 1  # only the first one is announced
+
+
+def test_rejections_without_a_proposal_share_one_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_PROPOSAL", 2)
+    hunt = Hunt(State.OBSERVING)
+    for _ in range(4):
+        _reject(hunt)
+    assert len(_written(hunt, "approval_rejected")) == 2
+
+
+def test_the_final_count_is_written_before_the_seal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_PROPOSAL", 1)
+    hunt = in_proposal()
+    for _ in range(4):
+        _reject(hunt)
+    hunt.session.apply(Event.ABORT, actor="alice")
+    *_, (source, last, payload), (_, closing, _) = hunt.recorder.events
+    assert (source, last, closing) == ("session", "approval_rejections_suppressed", "transition")
+    assert payload["suppressed"] == 3 and payload["recorded"] == 1 and payload["final"] is True
+
+
+def test_no_suppression_writes_no_final_count() -> None:
+    hunt = in_proposal()
+    _reject(hunt)
+    hunt.session.apply(Event.ABORT, actor="alice")
+    assert _written(hunt, "approval_rejections_suppressed") == []
+
+
+def test_an_accepted_approval_is_never_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session_module, "MAX_REJECTIONS_PER_PROPOSAL", 1)
+    hunt = in_proposal()
+    for _ in range(3):
+        _reject(hunt)
+    settled = hunt.session.settle_approval(
+        lambda context: None, nonce=NONCE, nonces=Nonces(), summary=SUMMARY
+    )
+    assert settled is True
+    assert len(_written(hunt, "approval_accepted")) == 1

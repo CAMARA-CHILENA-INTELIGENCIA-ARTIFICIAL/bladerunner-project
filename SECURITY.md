@@ -68,4 +68,48 @@ details, the `allowed_signers` format and the limits are in
 - Python is not a sandbox: these checks do not protect against code that runs inside the
   controller's own process. Keep private keys off the host that runs the controller.
 - `ssh-keygen` must be installed; without it nothing is signed or verified.
-- Approving does not execute actions yet; that arrives with TASK-016 and TASK-024.
+- Approving does not execute actions by itself: the policy engine does, after it settles the
+  approval (see below).
+- OpenSSH 8.2 or later is required: signed approvals use `ssh-keygen -Y find-principals`, which
+  older versions do not have.
+
+## Policy engine
+
+The policy engine (`bladerunner.policy`) is the only path from a proposal to an actuator. It is
+deterministic and the model never holds the kill switch: rungs 3 and 4 need a human signature.
+How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine). Its limits:
+
+- Python is not a sandbox. Code that runs in the controller's own process can forge a capability
+  (`object.__new__`, a subclass), override `GuardedActuator.apply`, or reach the engine binding.
+  Whoever holds the binding can MAC any decision: the binding is the root of trust of the
+  session. The capability and the MAC stop a mistake or an unwired caller, not hostile code in the
+  same process.
+- A static test (`tests/test_policy_static.py`) checks that only the engine applies an actuator,
+  that nothing calls `revert` and that the process killer is never instantiated. It is
+  syntactic. It does not catch aliasing, `getattr`, `importlib` or `__import__`, or
+  `from bladerunner import policy` followed by `policy.actuators`.
+- `containment_active` lists every action the session authorized. The status `authorized` means
+  the action may have been applied: an abort or a deadline that lands while an actuator runs does
+  not stop it.
+- The target is resolved again just before an action, but a window remains between that check and
+  the action. The Kubernetes actuator of M1-C must apply its change with the UID as a precondition
+  (`metadata.uid`) and let the cluster refuse a change to another object. On signed rungs the
+  verifier calls the resolver while the session's lock is held, so a resolver that talks to
+  Kubernetes would do I/O under that lock; this is recorded under TASK-024.
+- A held containment that is left in `verifying` past its deadline aborts with
+  `unverified_action: true`. The deadline governs until the operator concludes the session or
+  continues the hunt. The label is noisy, but it fails closed.
+- What hostile requests can write to the evidence is capped only in part. Rejected approvals are
+  capped at 16 per proposal and 256 per session, then only counted
+  (`approval_rejections_suppressed`). Not capped yet: the `transition_rejected` events written
+  for refused gated calls, the number of approvals in one `decide` or `execute`, and the total
+  number of `ssh-keygen` processes. All three are recorded under TASK-024.
+- `thresholds.json` counts the distinct detectors of the corroborating verdicts, not the verdicts:
+  two verdicts of one detector count once. It has no confidence field until the deterministic
+  detectors exist (TASK-026).
+- Until those detectors exist, the corroborations are supplied by the proposer itself
+  (`Proposal.corroborations`): any detector name and verdict that cites stored evidence counts.
+  The corroboration floor of rungs 3 and 4 is therefore self-asserted, and the human signature is
+  the control on those rungs.
+- The legacy `enforce` mode of the v0.1 watcher is disabled, so nothing in the repository kills a
+  process on its own.
