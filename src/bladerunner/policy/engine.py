@@ -805,6 +805,9 @@ class PolicyEngine:
         actuator = self._actuators.get(action)
         if actuator is None:
             raise DecisionRefused("no_actuator")
+        with self._lock:  # a first look, so a replay costs no ssh-keygen run
+            if entry.used:
+                raise DecisionRefused("decision_used")
         prepared = tuple(self._verifier.prepare(request) for request in requests)  # ssh-keygen
         self._match_approvals(decision, entry, prepared)
         current = self._verifier.resolver.current_uid(entry.proposal.target)  # I/O: no lock held
@@ -812,7 +815,7 @@ class PolicyEngine:
             raise DecisionRefused(TARGET_NOT_FOUND)
         if current != entry.proposal.target.uid:
             raise DecisionRefused(TARGET_UID_MISMATCH)
-        with self._lock:
+        with self._lock:  # the look that counts, taken with the mark
             if entry.used:
                 raise DecisionRefused("decision_used")
             entry.used = True
