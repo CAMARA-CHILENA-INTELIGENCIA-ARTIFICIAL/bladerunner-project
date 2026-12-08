@@ -34,6 +34,10 @@ its own limit keeps its kind and a fingerprint, of two keys that JSON writes ali
 is kept (``key_collision: fields``), and an event that still does not validate is refused. Any
 other payload with such keys is refused: no key is ever renamed.
 
+What the normalizer cut is hidden where a secret can have been split: the word at the end of a
+text it cut (``truncated``), and in a note, every key it changed (``~`` and its mark) and the key
+that the length of the path cut.
+
 The input is hostile: reading it must take linear time. While a pattern runs, no other thread does,
 so a slow one would also delay whoever wants to abort the session.
 """
@@ -59,6 +63,10 @@ _LIMITS = Limits()
 _MAX_SIZE = _LIMITS.event
 _MAX_TEXT = _LIMITS.text
 _MAX_NOTE = 256  # of a note in ``limits_hit``, as event.v1 has it
+
+# At the end of a text that the normalizer cut, the word that the cut can have split is hidden up
+# to this many characters: no pattern can tell what the rest of it would have been.
+_MAX_CUT_WORD = 512
 
 # The levels of containers that a payload can have. A normalized event has fewer.
 _MAX_DEPTH = 32
@@ -215,7 +223,15 @@ class Redactor:
                 # Hidden: neither its text nor its length is kept.
                 hidden = self._fingerprint(text)
                 return {**record, "quoted": hidden, "length": len(hidden), "truncated": False}
-            redacted = self._redact_text(text, is_argument)
+            if record["truncated"] is True:
+                # The normalizer cut it: the word at the cut can be part of a secret that no
+                # pattern sees whole, so it is hidden.
+                start = _start_of_last_word(text)
+                redacted = self._redact_text(text[:start], is_argument)
+                if start < len(text):
+                    redacted += self._fingerprint(text[start:])
+            else:
+                redacted = self._redact_text(text, is_argument)
             if len(redacted) <= _MAX_TEXT:
                 return {**record, "quoted": redacted}
             # Fingerprints made it longer than a text can be: it is cut after redaction, so no
@@ -310,7 +326,8 @@ class Redactor:
         made too long keeps its kind and the fingerprint of the original.
         """
         fitted: list[str] = []
-        for original, note in zip(event["limits_hit"], content["limits_hit"]):
+        for original in event["limits_hit"]:
+            note = self._redact_text(self._hide_cut_keys(original), False)
             if len(note) > _MAX_NOTE:
                 kind = original.partition(": ")[0][:64]
                 note = f"{kind}: {self._fingerprint(original)}"
@@ -318,6 +335,24 @@ class Redactor:
         if collided:
             fitted.append(_KEY_COLLISION)
         return {**content, "limits_hit": fitted}
+
+    def _hide_cut_keys(self, note: str) -> str:
+        """A note of the normalizer with the keys it changed or cut replaced by fingerprints.
+
+        A key in a path is ``['...']`` and never holds a quote; a changed one holds ``~``, which
+        a literal key never does. The last key can have been cut with the path: it has no end.
+        """
+        parts: list[str] = []
+        end = 0
+        while (start := note.find("['", end)) >= 0:
+            close = note.find("']", start + 2)
+            key = note[start + 2 : close] if close >= 0 else note[start + 2 :]
+            parts.append(note[end : start + 2])
+            parts.append(self._fingerprint(key) if close < 0 or "~" in key else key)
+            parts.append("']")
+            end = close + 2 if close >= 0 else len(note)
+        parts.append(note[end:])
+        return "".join(parts)
 
     def _fingerprint(self, secret: str) -> str:
         if _FINGERPRINT.fullmatch(secret):
@@ -388,6 +423,15 @@ def _is_plain(payload: object) -> bool:
         if size > _MAX_SIZE:
             return False
     return True
+
+
+def _start_of_last_word(text: str) -> int:
+    """Where the run of non-space characters at the end of ``text`` starts, at most a bound back."""
+    start = len(text)
+    bound = max(start - _MAX_CUT_WORD, 0)
+    while start > bound and not text[start - 1].isspace():
+        start -= 1
+    return start
 
 
 def _cut(text: str) -> str:

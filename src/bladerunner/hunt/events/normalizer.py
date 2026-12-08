@@ -27,9 +27,10 @@ after its own (``exe``, ``pid``, ``uid``), and every later container keeps its f
 ``limits_hit`` holds notes of a fixed vocabulary (``kind: path``). A path looks like
 ``fields['env']['KEY'][3]``; each key is ASCII, cut to 32 characters, without quotes or
 backslashes, and any key that was changed (cut, or holding ``?``, ``~`` or a non-printable or
-non-ASCII character) ends in ``~`` and 8 hex digits of its SHA-256, so a literal key cannot
-render like a changed one. Notes are best-effort locators: a note can carry a fragment of a
-hostile key, and ``None`` in ``fields`` may be a value that was cut.
+non-ASCII character) ends in ``~`` and 8 hex digits of its keyed fingerprint, so a literal key
+cannot render like a changed one. Notes are best-effort locators: a note can carry a fragment of
+a hostile key (the redactor hides every changed key, and one that the path cuts), and ``None`` in
+``fields`` may be a value that was cut.
 The result has not been through the redactor: ``raw_view`` is for memory only.
 
 Registered pairs: a few pairs of source and type have closed, typed fields (``REGISTERED_PAIRS``;
@@ -54,7 +55,6 @@ past the others' reserves can be dropped with its key (noted ``event_size``).
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from collections.abc import Callable, Mapping
@@ -194,30 +194,35 @@ def _size(value: object) -> int:
     return len(json.dumps(value, separators=(",", ":"), allow_nan=False))
 
 
-def _segment(key: str) -> str:
+def _segment(key: str, fingerprint: Callable[[str], str]) -> str:
     """A key as ASCII without quotes or backslashes, cut to 32 characters.
 
-    A key that was cut or changed, or that holds ``?`` or ``~``, ends in ``~`` and 8 hex digits
-    of its SHA-256: an unchanged key never has them, so no literal key renders like a cut one.
+    A key that was cut or changed, or that holds ``?`` or ``~``, ends in ``~`` and the first 8 hex
+    digits of its keyed fingerprint (never an unkeyed hash, which anyone could test a guess
+    against): an unchanged key never has them, so no literal key renders like a cut one. What is
+    left of a cut key can still be part of a secret, so the redactor hides it.
     """
     cut = key[:_SEGMENT]
     clean = "".join(
         c if c.isascii() and c.isprintable() and c not in "'\"?~" + chr(92) else "?" for c in cut
     )
     if clean != key:
-        digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
-        clean += "~" + digest[:8]
+        clean += "~" + fingerprint(key)[-16:-8]
     return clean
 
 
-def _render(path: Any) -> str:
+def _render(path: Any, fingerprint: Callable[[str], str]) -> str:
     parts: list[str] = []
     while path is not None:
         parent, segment = path
         if parent is None:
             parts.append(segment)  # the root name is ours: "fields" or "payload"
         else:
-            parts.append(f"[{segment}]" if isinstance(segment, int) else f"['{_segment(segment)}']")
+            parts.append(
+                f"[{segment}]"
+                if isinstance(segment, int)
+                else f"['{_segment(segment, fingerprint)}']"
+            )
         path = parent
     return "".join(reversed(parts))[:_MAX_PATH]
 
@@ -244,7 +249,7 @@ class _State:
 
     def note(self, kind: str, path: tuple[object, ...] | None) -> None:
         if len(self.notes) < _MAX_NOTES:
-            note = f"{kind}: {_render(path)}"[:_MAX_NOTE]
+            note = f"{kind}: {_render(path, self.fingerprint)}"[:_MAX_NOTE]
             if note not in self.notes:  # the same cut at the same place is told once
                 self.notes.append(note)
         elif len(self.notes) == _MAX_NOTES:

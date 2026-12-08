@@ -1092,7 +1092,9 @@ def test_a_cut_key_in_a_note_is_hidden() -> None:
     stored = pipeline({token: "A" * 70_000, "B" + token: (1,)})
     notes = " ".join(stored["limits_hit"])
     assert [piece for piece in fragments(token) if piece in notes] == []
-    assert all(re.fullmatch(rf"[a-z_]+: fields\['{PRINT}'\]", note) for note in stored["limits_hit"])
+    assert all(
+        re.fullmatch(rf"[a-z_]+: fields\['{PRINT}'\]", note) for note in stored["limits_hit"]
+    )
 
 
 def test_a_key_that_the_note_path_cuts_is_hidden() -> None:
