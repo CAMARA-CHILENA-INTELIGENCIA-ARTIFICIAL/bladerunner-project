@@ -17,6 +17,7 @@ from bladerunner.approval.doubles import StaticTargetResolver
 from bladerunner.hunt.gate import EngineBinding, EngineView, Settlement, decision_bytes
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import PolicyRef, ProposalDraft, ProposalRecord, TargetRef
+from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.session import HuntSession
 
 
@@ -64,6 +65,8 @@ class FakeRecorder:
     def append(
         self, source: str, type: str, payload: Any, observed: Mapping[str, object] | None = None
     ) -> str:
+        if isinstance(payload, Redacted):  # what ``redact`` returned, as the real store takes it
+            payload = payload.content
         with self._write("append"):
             self.events.append((source, type, dict(payload)))
             self.observed.append(observed)

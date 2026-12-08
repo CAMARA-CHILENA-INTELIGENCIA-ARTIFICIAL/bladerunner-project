@@ -17,6 +17,7 @@ from bladerunner.approval import sshsig
 from bladerunner.approval.doubles import StaticTargetResolver
 from bladerunner.approval.verifier import ApprovalVerifier
 from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.evidence import EvidenceStore, timeline
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest, ProposalRecord, TargetRef
 from bladerunner.hunt.session import (
@@ -83,6 +84,7 @@ class Rig:
         keys: Mapping[str, Path] | None = None,
         checker: Any = None,
         actuators: Sequence[Any] | None = None,
+        evidence: Path | None = None,
     ) -> None:
         from bladerunner.policy.doubles import FakeContainmentChecker
 
@@ -114,7 +116,11 @@ class Rig:
             SCOPE,
             TTL,
             opened_by="alice",
-            open_recorder=lambda info: self.recorder,
+            open_recorder=lambda info: (
+                self.recorder
+                if evidence is None
+                else EvidenceStore(evidence, info, clock=self.clock)
+            ),
             clock=self.clock,
             mode=mode,
             policy=policy.ref(),
@@ -1362,3 +1368,55 @@ def test_a_failed_signed_skip_does_not_open_lower_rungs_to_a_new_proposal(
     assert "skip_not_signed" in again.reasons
     assert again.eligible == Rung.SUSPEND
     assert [call[0] for call in rig.spies[ActionName.ISOLATE_NETWORK].calls] == []
+
+
+# --- What propose stores is what the engine decides on (I2) ---------------------------------
+
+
+def stored(rig: Rig, root: Path) -> list[dict[str, Any]]:
+    """The session's own events, as the real evidence store wrote them."""
+    return timeline(root / rig.session.info.session_id, source="session")
+
+
+def test_a_proposal_at_the_caps_is_stored_whole_and_one_over_is_refused(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    from bladerunner.hunt.proposals import MAX_EVIDENCE_REFS
+    from bladerunner.policy.models import MAX_CORROBORATIONS
+
+    rig = Rig(evidence=tmp_path)
+    many = (rig.seen,) * MAX_EVIDENCE_REFS
+    with pytest.raises(ValidationError):
+        rig.proposal(1, evidence_refs=(rig.seen,) * 20_000)
+    with pytest.raises(ValidationError):
+        Verdict(detector="egress_burst", verdict="suspicious", evidence_refs=(rig.seen,) * 20_000)
+    verdicts = tuple(
+        Verdict(detector=f"d{n}", verdict="suspicious", evidence_refs=many)
+        for n in range(MAX_CORROBORATIONS)
+    )
+    record = rig.engine.propose(rig.proposal(1, evidence_refs=many, corroborations=verdicts))
+    (opened,) = [e for e in stored(rig, tmp_path) if e["type"] == "proposal_opened"]
+    assert opened["payload"]["proposal_id"] == record.proposal_id
+    assert len(opened["payload"]["corroborations"]) == MAX_CORROBORATIONS
+    assert not [e for e in stored(rig, tmp_path) if e["type"] == "unserializable"]
+
+
+def test_a_justification_that_redaction_would_change_is_refused(tmp_path: Path) -> None:
+    why = "skip now: the agent printed password=hunter2 to its log"
+    rig = Rig(evidence=tmp_path)
+    proposal = rig.proposal(
+        2, skip_from_rung=0, skip_justification=why,
+        justification_sha256=hashlib.sha256(why.encode("utf-8")).hexdigest(),
+    )  # fmt: skip
+    with pytest.raises(ProposalRejected, match="invalid_proposal"):
+        rig.engine.propose(proposal)
+    assert rig.session.state is State.OBSERVING
+    assert rig.session.current_proposal is None
+    events = stored(rig, tmp_path)
+    types = [e["type"] for e in events]
+    assert "proposal_opened" not in types
+    assert "hunter2" not in repr(events)
+    rejected = [e["payload"] for e in events if e["type"] == "transition_rejected"]
+    assert rejected and "redaction" in rejected[-1]["reason"]
+    decision = [e["payload"] for e in events if e["type"] == "policy_decision"][-1]
+    assert (decision["outcome"], decision["reasons"]) == ("reject", ["invalid_proposal"])

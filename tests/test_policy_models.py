@@ -277,3 +277,23 @@ def test_each_action_has_a_module_rung_that_cannot_be_changed() -> None:
     assert ACTION_RUNGS[ActionName.SCALE_TO_ZERO] is Rung.REVOKE
     with pytest.raises(TypeError):
         ACTION_RUNGS[ActionName.TERMINATE] = Rung.SUSPEND  # type: ignore[index]
+
+
+def test_evidence_refs_are_capped_in_a_verdict_and_a_draft() -> None:
+    from bladerunner.hunt.proposals import MAX_EVIDENCE_REFS
+
+    assert MAX_EVIDENCE_REFS == 64
+    at_cap = tuple(f"ev-{n}" for n in range(MAX_EVIDENCE_REFS))
+    assert len(_verdict(evidence_refs=at_cap).evidence_refs) == MAX_EVIDENCE_REFS
+    with pytest.raises(ValidationError):
+        _verdict(evidence_refs=(*at_cap, "ev-x"))
+    draft = {
+        "action": "suspend",
+        "rung": 1,
+        "target": _target(),
+        "skip_from_rung": None,
+        "justification_sha256": None,
+    }
+    assert len(ProposalDraft(**draft, evidence_refs=at_cap).evidence_refs) == MAX_EVIDENCE_REFS
+    with pytest.raises(ValidationError):
+        ProposalDraft(**draft, evidence_refs=(*at_cap, "ev-x"))

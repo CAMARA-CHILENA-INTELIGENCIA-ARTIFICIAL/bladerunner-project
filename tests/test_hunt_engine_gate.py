@@ -22,6 +22,7 @@ from bladerunner.hunt.gate import (
     new_binding,
 )
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
+from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.session import (
     GATED_EVENTS,
     EngineAlreadyBound,
@@ -795,3 +796,45 @@ def test_a_step_interrupted_by_an_abort_reports_it(step: str) -> None:
         getattr(gate.engine, step)()
     assert gate.session.state is State.CLOSED
     assert gate.recorder.of_type("transition")[-1]["event"] == "abort"
+
+
+# --- A proposal is opened only if it is stored as it is (I2) ---------------------------------
+
+
+@pytest.mark.parametrize(
+    ("redacted", "reason"),
+    [
+        (lambda payload: Redacted(None, refused=True), "redaction refused"),
+        (lambda payload: Redacted({**payload, "pad": "x" * (256 * 1024)}), "too large"),
+        (lambda payload: Redacted({**payload, "actor": "changed"}), "redaction changed"),
+    ],
+    ids=["refused", "oversize", "changed"],
+)
+def test_a_proposal_that_would_not_be_stored_as_it_is_is_not_opened(
+    redacted: Any, reason: str
+) -> None:
+    from bladerunner.hunt.session import ProposalNotStorable
+
+    gate = Gate()
+    gate.recorder.redact = redacted  # type: ignore[method-assign]
+    with pytest.raises(ProposalNotStorable, match=reason):
+        gate.engine.propose()
+    assert gate.session.state is State.OBSERVING
+    assert gate.session.current_proposal is None
+    assert "proposal_opened" not in gate.types()
+    assert reason in gate.rejections()[-1]
+
+
+def test_a_proposal_that_redaction_keeps_is_stored_redacted_once() -> None:
+    gate = Gate()
+    seen: list[object] = []
+
+    def redact(payload: object) -> Redacted:
+        seen.append(payload)
+        return Redacted(payload)
+
+    gate.recorder.redact = redact  # type: ignore[method-assign]
+    record = gate.engine.propose()
+    assert len(seen) == 1
+    (opened,) = gate.recorder.of_type("proposal_opened")
+    assert opened["proposal_id"] == record.proposal_id
