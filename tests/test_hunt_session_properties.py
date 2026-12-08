@@ -157,8 +157,12 @@ class HuntMachine(RuleBasedStateMachine):
 
     # --- Invariants ---
 
+    # Reading ``session.state`` lets the session abort at a deadline, so every invariant that
+    # reads it checks the deadline first: their order does not matter.
+
     @invariant()
     def closed_is_final_and_sealed(self) -> None:
+        self._check_the_action_deadline()
         state = self.session.state
         self.states_seen.add(state)
         if self.seen_closed:
@@ -172,6 +176,7 @@ class HuntMachine(RuleBasedStateMachine):
 
     @invariant()
     def recorded_transitions_are_in_the_table(self) -> None:
+        self._check_the_action_deadline()
         for payload in self.recorder.of_type("transition"):
             origin, event = State(str(payload["from"])), Event(str(payload["event"]))
             assert (origin, event) in TRANSITIONS
