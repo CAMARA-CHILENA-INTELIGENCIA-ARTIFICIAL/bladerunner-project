@@ -61,6 +61,8 @@ class HuntMachine(RuleBasedStateMachine):
         self.seen_expired = False
         self.frozen_expiry: datetime | None = None
         self.states_seen: set[State] = {State.TRIGGERED}
+        # The last entry into an action state: transitions recorded then, the state and both clocks.
+        self.entry: tuple[int, State, datetime, float] | None = None
 
     # --- Actions ---
 
@@ -172,7 +174,11 @@ class HuntMachine(RuleBasedStateMachine):
 
     @invariant()
     def an_expired_session_never_comes_back(self) -> None:
-        """Once either clock passed the expiry, setting the wall clock back changes nothing."""
+        """Once either clock passed the expiry, setting the wall clock back changes nothing.
+
+        An action state waits for the TTL, but never past its own deadline.
+        """
+        self._check_the_action_deadline()
         info = self.session.info
         mono_limit = self.start_mono + (self.session.expires_at - info.created_at).total_seconds()
         expired_now = self.clock.wall >= self.session.expires_at or self.clock.mono >= mono_limit
@@ -187,6 +193,27 @@ class HuntMachine(RuleBasedStateMachine):
         # A session that is open on both clocks was not closed by the clock.
         if any(p["event"] == Event.TTL_EXPIRED.value for p in self.recorder.of_type("transition")):
             assert self.seen_expired
+
+    def _check_the_action_deadline(self) -> None:
+        """Once polled after its deadline on either clock, an action state is aborted."""
+        moves = self.recorder.of_type("transition")
+        last = State(str(moves[-1]["to"])) if moves else State.TRIGGERED
+        if last in ACTION_STATES and (self.entry is None or self.entry[0] != len(moves)):
+            # Rules that take a transition never move the clocks: these are the clocks at entry.
+            self.entry = (len(moves), last, self.clock.wall, self.clock.mono)
+        if self.entry is None or self.entry[0] != len(moves):
+            return
+        _, entered, wall, mono = self.entry
+        limit = TEST_POLICY.deadlines[f"{entered.value}_s"]
+        past = self.clock.wall - wall >= timedelta(seconds=limit) or self.clock.mono - mono >= limit
+        state = self.session.state
+        if past:
+            assert state is State.CLOSED
+            aborted = self.recorder.of_type("transition")[-1]
+            assert aborted["from"] == entered.value
+            assert aborted["event"] == Event.ABORT.value
+            assert aborted["detail"] == f"{entered.value}_deadline"
+            assert aborted["unverified_action"] is True
 
 
 class ObserveMachine(HuntMachine):

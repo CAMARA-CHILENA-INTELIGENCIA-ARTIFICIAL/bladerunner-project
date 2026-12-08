@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import _thread
 import contextlib
+import dataclasses
 import inspect
 import itertools
 import json
@@ -16,7 +17,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from types import FrameType
+from types import FrameType, MappingProxyType
 from typing import Any, NoReturn
 
 import pytest
@@ -66,6 +67,10 @@ PATHS: dict[State, list[Event]] = {
 }
 
 REQUEST = ApprovalRequest(b"payload", (b"signature",))
+# Deadlines longer than TTL, for the tests about the TTL during an action.
+LONG_DEADLINES = dataclasses.replace(
+    TEST_POLICY, deadlines={"containing_s": 3600, "verifying_s": 3600}
+)
 
 
 class Hunt:
@@ -74,7 +79,7 @@ class Hunt:
     def __init__(self, state: State = State.TRIGGERED, **options: Any) -> None:
         self.clock = ManualClock(START, 1000.0)
         self.recorder = FakeRecorder()
-        options = {"mode": Mode.ENFORCE, **options}
+        options = {"mode": Mode.ENFORCE, "policy": TEST_POLICY, **options}
         self.session = HuntSession(
             SCOPE,
             TTL,
@@ -82,7 +87,6 @@ class Hunt:
             open_recorder=lambda info: self.recorder,
             clock=self.clock,
             **options,
-            policy=TEST_POLICY,
         )
         for event in PATHS[state]:
             self.apply(event)
@@ -369,7 +373,7 @@ def test_ttl_closes_a_waiting_session_when_state_is_read(state: State) -> None:
 
 
 def test_ttl_does_not_interrupt_an_action() -> None:
-    hunt = Hunt(State.CONTAINING)
+    hunt = Hunt(State.CONTAINING, policy=LONG_DEADLINES)
     hunt.clock.advance(TTL)
     assert hunt.session.state is State.CONTAINING
     assert hunt.apply(Event.ACTION_FINISHED) is State.VERIFYING
@@ -377,14 +381,14 @@ def test_ttl_does_not_interrupt_an_action() -> None:
 
 
 def test_expired_and_containment_held_closes() -> None:
-    hunt = Hunt(State.VERIFYING)
+    hunt = Hunt(State.VERIFYING, policy=LONG_DEADLINES)
     hunt.clock.advance(TTL)
     assert hunt.apply(Event.CONTAINMENT_HELD) is State.CLOSED
     assert hunt.transitions()[-1] == ("verifying", "containment_held", "closed")
 
 
 def test_expired_and_containment_failed_closes_in_the_same_call() -> None:
-    hunt = Hunt(State.VERIFYING)
+    hunt = Hunt(State.VERIFYING, policy=LONG_DEADLINES)
     hunt.clock.advance(TTL)
     assert hunt.apply(Event.CONTAINMENT_FAILED) is State.CLOSED
     assert hunt.recorder.sealed
@@ -406,7 +410,7 @@ def test_either_clock_expires_the_session(clock_that_expires: str) -> None:
 
 
 def test_expiry_once_seen_survives_turning_the_wall_clock_back() -> None:
-    hunt = Hunt(State.CONTAINING)
+    hunt = Hunt(State.CONTAINING, policy=LONG_DEADLINES)
     hunt.clock.wall += TTL
     assert hunt.session.state is State.CONTAINING
     hunt.clock.wall = START
@@ -433,6 +437,119 @@ def test_every_operation_applies_the_ttl_first(
         operation(hunt)
     assert hunt.recorder.sealed
     assert hunt.transitions()[-1] == ("observing", "ttl_expired", "closed")
+
+
+# --- Deadlines of the action states ----------------------------------------------------
+
+ACTIONS = [State.CONTAINING, State.VERIFYING]
+
+
+def last_transition(hunt: Hunt) -> dict[str, object]:
+    return hunt.recorder.of_type("transition")[-1]
+
+
+def assert_aborted_by_deadline(hunt: Hunt, state: State) -> None:
+    assert hunt.session.state is State.CLOSED
+    assert hunt.recorder.sealed
+    assert last_transition(hunt) == {
+        "from": state.value,
+        "event": "abort",
+        "to": "closed",
+        "actor": "clock",
+        "detail": f"{state.value}_deadline",
+        "unverified_action": True,
+    }
+
+
+@pytest.mark.parametrize("state", ACTIONS)
+@pytest.mark.parametrize("clock_that_expires", ["wall", "mono"])
+def test_an_action_state_is_aborted_at_its_deadline(state: State, clock_that_expires: str) -> None:
+    hunt = Hunt(state)
+    deadline = timedelta(seconds=600)
+    if clock_that_expires == "wall":
+        hunt.clock.wall += deadline - MICROSECOND
+        assert hunt.session.state is state
+        hunt.clock.wall += MICROSECOND
+    else:
+        hunt.clock.wall -= timedelta(days=1)  # setting the wall clock back extends nothing
+        hunt.clock.mono += deadline.total_seconds() - 0.5
+        assert hunt.session.state is state
+        hunt.clock.mono += 0.5
+    assert_aborted_by_deadline(hunt, state)
+
+
+def test_the_deadlines_come_from_the_policy() -> None:
+    policy = dataclasses.replace(TEST_POLICY, deadlines={"containing_s": 30, "verifying_s": 90})
+    hunt = Hunt(State.CONTAINING, policy=policy)
+    hunt.clock.advance(timedelta(seconds=29))
+    assert hunt.apply(Event.ACTION_FINISHED) is State.VERIFYING
+    hunt.clock.advance(timedelta(seconds=89))
+    assert hunt.session.state is State.VERIFYING
+    hunt.clock.advance(timedelta(seconds=1))
+    assert_aborted_by_deadline(hunt, State.VERIFYING)
+
+
+def test_the_session_caps_a_deadline_at_one_hour() -> None:
+    policy = dataclasses.replace(TEST_POLICY)
+    object.__setattr__(  # a policy changed after its checks
+        policy, "deadlines", MappingProxyType({"containing_s": 7200, "verifying_s": 7200})
+    )
+    hunt = Hunt(State.CONTAINING, policy=policy)
+    hunt.extend()  # so that the TTL does not end first
+    hunt.clock.advance(timedelta(seconds=3599))
+    assert hunt.session.state is State.CONTAINING
+    hunt.clock.advance(timedelta(seconds=1))
+    assert_aborted_by_deadline(hunt, State.CONTAINING)
+
+
+def test_the_deadlines_are_fixed_when_the_session_opens() -> None:
+    policy = dataclasses.replace(TEST_POLICY)
+    hunt = Hunt(State.OBSERVING, policy=policy)
+    object.__setattr__(policy, "deadlines", MappingProxyType({"containing_s": 1, "verifying_s": 1}))
+    hunt.apply(Event.PROPOSE)
+    hunt.apply(Event.AUTHORIZE)
+    hunt.clock.advance(timedelta(seconds=599))
+    assert hunt.session.state is State.CONTAINING
+
+
+def test_every_entry_into_an_action_state_gets_a_fresh_deadline() -> None:
+    hunt = Hunt(State.CONTAINING)
+    step = timedelta(seconds=500)
+    hunt.clock.advance(step)
+    hunt.apply(Event.ACTION_FINISHED)
+    hunt.clock.advance(step)
+    assert hunt.session.state is State.VERIFYING
+    hunt.apply(Event.CONTAINMENT_FAILED)
+    hunt.apply(Event.AUTHORIZE)
+    hunt.clock.advance(timedelta(seconds=599))
+    assert hunt.session.state is State.CONTAINING
+    hunt.clock.advance(timedelta(seconds=1))
+    assert_aborted_by_deadline(hunt, State.CONTAINING)
+
+
+def test_leaving_the_action_states_clears_the_deadline() -> None:
+    hunt = Hunt(State.VERIFYING)
+    hunt.apply(Event.CONTINUE_HUNT)
+    hunt.clock.advance(timedelta(seconds=600))
+    assert hunt.session.state is State.OBSERVING
+    assert not hunt.recorder.sealed
+
+
+def test_a_transition_after_the_deadline_is_refused() -> None:
+    hunt = Hunt(State.CONTAINING)
+    hunt.clock.mono += 600
+    with pytest.raises(TransitionRejected):
+        hunt.apply(Event.ACTION_FINISHED)
+    assert_aborted_by_deadline(hunt, State.CONTAINING)
+
+
+def test_when_the_ttl_and_the_deadline_have_both_passed_the_deadline_decides() -> None:
+    hunt = Hunt(State.PROPOSAL)
+    hunt.clock.advance(TTL - timedelta(seconds=60))
+    hunt.apply(Event.AUTHORIZE)
+    hunt.clock.advance(timedelta(seconds=600))
+    assert_aborted_by_deadline(hunt, State.CONTAINING)
+    assert not [p for p in hunt.recorder.of_type("transition") if p["event"] == "ttl_expired"]
 
 
 # --- Extensions ------------------------------------------------------------------------
@@ -573,7 +690,11 @@ def test_verified_extension_moves_both_clocks() -> None:
 
 def test_expired_session_cannot_be_extended_during_containment() -> None:
     calls: list[object] = []
-    hunt = Hunt(State.CONTAINING, verify_extension=lambda *args: calls.append(args) or True)
+    hunt = Hunt(
+        State.CONTAINING,
+        verify_extension=lambda *args: calls.append(args) or True,
+        policy=LONG_DEADLINES,
+    )
     hunt.clock.advance(TTL)
     with pytest.raises(ExtensionRejected):
         hunt.extend()
@@ -588,7 +709,7 @@ def test_session_that_expires_while_verifying_is_not_extended(state: State) -> N
         hunt.clock.advance(TTL)
         return True
 
-    hunt = Hunt(state, verify_extension=slow)
+    hunt = Hunt(state, verify_extension=slow, policy=LONG_DEADLINES)
     with pytest.raises(ExtensionRejected):
         hunt.extend()
     assert hunt.session.expires_at == START + TTL
