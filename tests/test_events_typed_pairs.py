@@ -15,6 +15,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from bladerunner.hunt.events.normalizer import (
+    MIN_EVENT,
     REGISTERED_PAIRS,
     Limits,
     Normalized,
@@ -467,3 +468,27 @@ def test_every_registered_pair_event_validates(
         result = run(pair, payload, observed_at=observed, limits=limits)
         assert validate_event(result.event) == []
         assert stored(result) <= limits.event
+
+
+def test_the_largest_envelope_and_notes_fit_the_minimum_event() -> None:
+    emoji = "😀"
+    payload: dict[str, object] = {f"{i:03}" + "k" * 29 + emoji * 3: (i,) for i in range(100)}
+    limits = Limits(event=MIN_EVENT)
+    widest = normalize(
+        emoji * 32, emoji * 64, payload, fingerprint=fp, limits=limits, observed_at=emoji * 99
+    )
+    assert stored(widest) <= MIN_EVENT
+    assert validate(widest.event, load_schema("event.v1")) == []
+    noisiest = run(STATUS, payload, limits=limits, observed_at=emoji * 99)
+    assert len(noisiest.limits_hit) == 65  # 64 notes and notes_omitted
+    assert max(map(len, noisiest.limits_hit)) <= 180
+    assert stored(noisiest) <= MIN_EVENT
+    assert validate_event(noisiest.event) == []
+
+
+@pytest.mark.parametrize("payload", [{"argv": ["a"]}, {"namespace": "agents"}])
+def test_a_typed_value_without_a_node_left_is_dropped(payload: dict[str, object]) -> None:
+    result = run(EXEC, payload, limits=Limits(nodes=1))
+    assert result.event["fields"] == {}
+    assert result.limits_hit == (f"nodes: fields['{next(iter(payload))}']",)
+    assert validate_event(result.event) == []
