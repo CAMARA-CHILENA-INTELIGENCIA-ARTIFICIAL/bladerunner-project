@@ -984,6 +984,20 @@ def test_abort_during_a_transition_wins() -> None:
     }
 
 
+def test_abort_during_an_ungated_transition_wins() -> None:
+    hunt = Hunt(State.TRIGGERED)
+
+    def handler(operation: str) -> None:
+        hunt.recorder.on_write = lambda operation: None
+        hunt.session.apply(Event.ABORT, actor="bob", detail="ctrl-c")
+
+    hunt.recorder.on_write = handler
+    with pytest.raises(TransitionRejected, match="closed during the transition"):
+        hunt.session.apply(Event.PREPARE, actor="alice")
+    assert hunt.session.state is State.CLOSED
+    assert hunt.transitions()[-1] == ("preparing", "abort", "closed")
+
+
 def test_abort_during_an_extension_rejects_it() -> None:
     hunt = Hunt(verify_extension=lambda *args: True)
 
