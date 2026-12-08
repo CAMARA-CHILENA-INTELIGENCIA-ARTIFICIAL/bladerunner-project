@@ -5,11 +5,28 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
 from bladerunner.approval.doubles import StaticTargetResolver
+
+
+def plain(value: Any) -> Any:
+    """A normalized value with each untrusted-text record replaced by its quoted text."""
+    if type(value) is dict:
+        if value.get("untrusted") is True and "quoted" in value:
+            return value["quoted"]
+        return {key: plain(item) for key, item in value.items()}
+    if type(value) is list:
+        return [plain(item) for item in value]
+    return value
+
+
+def fields(payload: Any) -> Any:
+    """The fields of a stored observation, as plain values."""
+    return plain(payload["fields"])
 
 
 class FakeRecorder:
@@ -28,6 +45,10 @@ class FakeRecorder:
         self.on_write: Callable[[str], object] = lambda operation: None
         self.on_redact: Callable[[], object] = lambda: None
         self._writing = False
+
+    def fingerprint(self, text: str) -> str:
+        digest = hmac.new(b"fake recorder", text.encode(errors="surrogatepass"), hashlib.sha256)
+        return f"secret:hmac-sha256:{digest.hexdigest()[:16]}"
 
     def redact(self, payload: object) -> object:
         self.on_redact()

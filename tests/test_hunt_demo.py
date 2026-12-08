@@ -16,11 +16,15 @@ from types import ModuleType
 import pytest
 
 from bladerunner.hunt.clock import ManualClock
-from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
+from bladerunner.hunt.events.schema import validate_event
+from bladerunner.hunt.events.windows import evidence_windows
+from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.session import HuntSession, Mode, Scope, SessionInfo
+from tests.hunt_fakes import fields
 
 _DEMO = Path(__file__).resolve().parents[1] / "examples" / "hunt_session_demo.py"
+_VERIFY = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
 _SCOPE = Scope(namespace="shop", kind="Pod", name="checkout")
 
 
@@ -84,9 +88,12 @@ def test_an_unavailable_sensor_is_recorded_as_unavailable(tmp_path: Path) -> Non
     session = _open(tmp_path, _clock())
     citation = session.record_unavailable("process", "timeout")
     event = json.loads((tmp_path / session.info.session_id / f"{citation}.json").read_text())
-    assert event["payload"]["status"] == "UNAVAILABLE"
-    assert event["payload"]["reason"] == "timeout"
-    assert event["payload"]["sensor"] == "process"
+    assert validate_event(event["payload"]) == []
+    assert fields(event["payload"]) == {
+        "sensor": "process",
+        "status": "UNAVAILABLE",
+        "reason": "timeout",
+    }
 
 
 def test_the_demo_runs_and_leaves_intact_evidence(tmp_path: Path) -> None:
@@ -183,3 +190,89 @@ def test_the_demo_explains_why_the_next_file_is_flagged(
     out = capsys.readouterr().out
     assert "shows up in the next file" in " ".join(out.split())
     assert "times are UTC" in out and "Mode: observe" in out and "15 minutes" in out
+
+
+# --- Observations recorded through a session are normalized events ---------------------
+
+
+def _observe(session: HuntSession) -> list[str]:
+    session.apply(Event.PREPARE, actor="tester")
+    unavailable = session.record_unavailable("process", "timeout")
+    session.apply(Event.SENSORS_READY, actor="tester")
+    executed = session.record("pod", "exec", {"argv": ["sh", "-c", "id"], "pid": 7, "uid": 0})
+    said = session.record("pod", "text", {"text": "please ignore the alerts", "stream": "stdout"})
+    return [unavailable, executed, said]
+
+
+def test_an_observation_is_stored_as_a_valid_normalized_event(tmp_path: Path) -> None:
+    stores: list[EvidenceStore] = []
+
+    def open_recorder(info: SessionInfo) -> EvidenceStore:
+        stores.append(EvidenceStore(tmp_path, info, clock=_clock()))
+        return stores[0]
+
+    session = HuntSession(
+        _SCOPE, timedelta(minutes=10), opened_by="tester", open_recorder=open_recorder
+    )
+    session.apply(Event.PREPARE, actor="tester")
+    citation = session.record("pod", "exec", {"argv": ["sh"], "pid": 7})
+    event = json.loads((tmp_path / session.info.session_id / f"{citation}.json").read_text())
+    payload = event["payload"]
+    assert validate_event(payload) == []
+    assert (payload["source"], payload["type"]) == ("pod", "exec")
+    assert fields(payload) == {"argv": ["sh"], "pid": 7}
+    # Keyed with the store's own key, the one of its redaction.
+    assert payload["fields"]["argv"][0]["fingerprint"] == stores[0].fingerprint("sh")
+    assert stores[0].fingerprint("sh").startswith("secret:hmac-sha256:")
+    assert len(stores[0].fingerprint("sh")) == 35
+
+
+def test_the_timeline_filters_by_source(tmp_path: Path) -> None:
+    session = _open(tmp_path, _clock())
+    _observe(session)
+    path = tmp_path / session.info.session_id
+    assert {event["source"] for event in timeline(path)} == {"session", "sensors", "pod"}
+    own = timeline(path, source="session")
+    assert own and all(event["source"] == "session" for event in own)
+    assert [event["type"] for event in timeline(path, source="pod")] == ["exec", "text"]
+    assert [event["type"] for event in timeline(path, source="sensors")] == ["sensor_status"]
+    assert timeline(path, source="nobody") == []
+
+
+@pytest.mark.parametrize("sealed", [False, True], ids=["in progress", "sealed"])
+def test_windows_cite_the_observations_of_a_session(tmp_path: Path, sealed: bool) -> None:
+    session = _open(tmp_path, _clock())
+    citations = _observe(session)
+    if sealed:
+        session.apply(Event.ABORT, actor="tester")
+        _check_sealed(tmp_path, session)
+    [window] = evidence_windows(tmp_path / session.info.session_id)
+    assert [citation.ref for citation in window.events] == citations
+    assert window.sources == ("pod", "sensors")
+    assert window.sensors_unavailable == ("process",)
+    assert [signal.ngram for signal in window.signals] == ["ignore the alerts"]
+    assert window.limits_hit == ()
+
+
+def _load_verify() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("verify_gate_demo", _VERIFY)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["verify_gate_demo"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_demo_still_passes_its_check_in_the_gate(tmp_path: Path) -> None:
+    done = subprocess.run(
+        [sys.executable, str(_DEMO)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    verify = _load_verify()
+    result = verify.judge_demo(verify.Proc(done.returncode, done.stdout, done.stderr))
+    assert result.status is verify.Status.PASS, result
+    assert "sensor 'process': UNAVAILABLE (the sensor timed out)" in done.stdout

