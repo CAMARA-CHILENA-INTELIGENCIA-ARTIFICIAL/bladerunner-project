@@ -41,7 +41,14 @@ from bladerunner.hunt.session import (
     TransitionRejected,
     Trigger,
 )
-from tests.hunt_fakes import TEST_POLICY, EngineDriver, FakeRecorder, fields, open_proposal
+from tests.hunt_fakes import (
+    TEST_POLICY,
+    EngineDriver,
+    FakeRecorder,
+    draft_for,
+    fields,
+    open_proposal,
+)
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
@@ -299,20 +306,73 @@ def test_every_state_and_event(state: State, event: Event) -> None:
     assert hunt.session.manifest_sha256 == ("f" * 64 if hunt.recorder.sealed else None)
 
 
+def gated_evidence(hunt: Hunt, state: State, event: Event) -> list[tuple[str, str, Any]]:
+    """The exact events that the engine's steps for ``event`` write from ``state``."""
+    target = draft_for(hunt.session).target
+    step: dict[str, object] = {"from": state.value, "event": event.value, "actor": "alice"}
+    step["to"] = TRANSITIONS[(state, event)].target.value
+    if event is Event.PROPOSE:
+        opened = {
+            "actor": "alice", "action": "suspend", "rung": 1, "target": target.model_dump(),
+            "evidence_refs": [], "skip_from_rung": None, "justification_sha256": None,
+            "proposal_id": "pr-1", "corroborations": [], "skip_justification": None,
+        }  # fmt: skip
+        return [
+            ("session", "proposal_opened", opened),
+            ("session", "transition", {**step, "detail": "pr-1"}),
+        ]
+    step |= {"detail": "dc-1", "decision_id": "dc-1"}
+    if event is Event.AUTHORIZE:
+        seen = len(hunt.transitions())
+        decision = {
+            "decision_id": "dc-1", "proposal_id": "pr-1", "outcome": "execute", "requested": 1,
+            "eligible": 1, "reasons": [], "requires_signature": False,
+            "policy_version": TEST_POLICY.version, "policy_sha256": TEST_POLICY.sha256,
+            "transitions": seen, "issued_wall": START.isoformat(), "issued_mono": "1000.0",
+        }  # fmt: skip
+        return [
+            (
+                "session",
+                "policy_decision",
+                {"actor": "alice", "decision": decision, "approvals": []},
+            ),
+            ("session", "transition", {**step, "decision_transitions": seen, "approval_seqs": []}),
+        ]
+    if event is Event.ACTION_FINISHED:
+        return [("session", "transition", {**step, "ok": True, "result": "done"})]
+    held = event is not Event.CONTAINMENT_FAILED
+    rung = {"decision_id": "dc-1", "rung": 1, "action": "suspend", "target_uid": target.uid}
+    verified = ("session", "containment_verified", {"actor": "alice", **rung, "held": held})
+    listed: list[tuple[str, str, Any]] = []
+    if event is Event.CONTAINMENT_HELD:
+        active = {"rungs": [{**rung, "status": "verified"}]}
+        listed = [("session", "containment_active", active)]
+    return [verified, *listed, ("session", "transition", step)]
+
+
 @pytest.mark.parametrize("event", sorted(GATED_EVENTS, key=lambda e: e.value))
 @pytest.mark.parametrize("state", list(State))
 def test_every_state_and_gated_event_through_the_engine(state: State, event: Event) -> None:
     hunt = Hunt(state)
+    before = list(hunt.recorder.events)
     transition = TRANSITIONS.get((state, event))
     if transition is None:
         with pytest.raises(TransitionRejected):
             hunt.apply(event)
         assert hunt.session.state is state
+        new = hunt.recorder.events[len(before) :]
+        assert [e[:2] for e in new] == (
+            [] if state is State.CLOSED else [("session", "transition_rejected")]
+        )
+        if new:
+            assert new[0][2]["actor"] == "alice"
         return
+    expected = gated_evidence(hunt, state, event)
     assert hunt.apply(event) is transition.target
     assert hunt.session.state is transition.target
-    assert hunt.transitions()[-1] == (state.value, event.value, transition.target.value)
+    assert hunt.recorder.events == [*before, *expected]
     assert hunt.recorder.sealed is (transition.target is State.CLOSED)
+    assert hunt.session.manifest_sha256 == ("f" * 64 if hunt.recorder.sealed else None)
 
 
 def test_continue_hunt_returns_a_verified_session_to_observing() -> None:
