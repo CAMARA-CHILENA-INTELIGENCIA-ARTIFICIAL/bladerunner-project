@@ -44,11 +44,12 @@ Nothing calls an actuator's ``revert``: a containment stays in place until a per
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import math
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, NoReturn, Protocol
@@ -58,6 +59,7 @@ from bladerunner.approval.verifier import (
     ApprovalRejected,
     ApprovalVerifier,
     CheckedApproval,
+    PreparedApproval,
     VerifiedApproval,
 )
 from bladerunner.hunt.clock import Clock
@@ -72,14 +74,19 @@ from bladerunner.hunt.proposals import (
 )
 from bladerunner.hunt.session import (
     SESSION_ID,
+    ApprovalContext,
+    EvidenceError,
     HuntSession,
     Mode,
     Scope,
+    TransitionRejected,
 )
 from bladerunner.policy.actuators import (
     ACTION_RUNGS,
     ActionOrder,
+    ActionResult,
     Actuator,
+    issue_capability,
 )
 from bladerunner.policy.loader import MIN_CORROBORATIONS_FLOOR, MUST_BE_SIGNED, Policy
 from bladerunner.policy.models import (
@@ -682,6 +689,157 @@ class PolicyEngine:
         with self._lock:
             self._entries[decision.decision_id] = _Entry(proposal, identities)
         return decision
+
+    # --- execute ---
+
+    def _checked(self, decision: Decision) -> _Entry:
+        """The entry of a decision whose MAC is this engine's."""
+        _, binding = self._bound()
+        if type(decision) is not Decision:
+            raise TypeError("decision must be a Decision")
+        expected = binding.mac(decision_bytes(decision))
+        if decision.mac is None or not hmac.compare_digest(decision.mac, expected):
+            raise DecisionRefused("bad_mac")
+        with self._lock:
+            entry = self._entries.get(decision.decision_id)
+        if entry is None:
+            raise DecisionRefused("unknown_decision")
+        return entry
+
+    def execute(
+        self, decision: Decision, approvals: Sequence[ApprovalRequest] = ()
+    ) -> ActionResult:
+        """Carry out ``decision``: the only call to an actuator.
+
+        Before anything: the MAC, that the decision was never used, that it is ``execute``, and
+        that the policy hash is the engine's and the session's. A signed decision needs the
+        same approvals that ``decide`` checked (nonce, proposal, rung, action, target); an
+        unsigned one takes none. Then, in one step under the session's lock, the session
+        checks the decision again, the TTL, the deadlines, that no transition happened since,
+        and that the approval is still valid on both clocks (until ``expires_at`` and
+        ``issued_mono`` + the policy's validity for a signed decision; 60 s from both issue
+        times for an unsigned one); it settles each approval (nonce spent, ``approval_accepted``)
+        and takes ``authorize``. Any failure raises ``DecisionRefused`` with nothing executed.
+
+        Then the actuator of the action gets an order with a one-use capability, outside the
+        session's lock, unless the session closed meanwhile. ``action_finished`` follows with
+        what it reported; if it raised, with ``ok: false`` and ``actuator_error``, so the
+        session goes on to ``verifying`` and its deadline still applies. The result is returned
+        in every case. If the session closed while the actuator ran, ``action_finished`` cannot
+        be recorded: the error is logged and ``containment_active`` lists the action as
+        authorized.
+        """
+        session, binding = self._bound()
+        entry = self._checked(decision)
+        requests = _requests(approvals)
+        if decision.outcome is not Outcome.EXECUTE:
+            raise DecisionRefused("not_executable")
+        if not decision.policy_sha256 == self._policy.sha256 == session.policy.sha256:
+            raise DecisionRefused("policy_changed")
+        action = ActionName(entry.proposal.action)
+        actuator = self._actuators.get(action)
+        if actuator is None:
+            raise DecisionRefused("no_actuator")
+        prepared = tuple(self._verifier.prepare(request) for request in requests)  # ssh-keygen
+        self._match_approvals(decision, entry, prepared)
+        with self._lock:
+            if entry.used:
+                raise DecisionRefused("decision_used")
+            entry.used = True
+        try:
+            session.engine_authorize(
+                binding,
+                decision,
+                actor=ENGINE_ACTOR,
+                gate=self._gate(decision, prepared),
+                settlements=[approval.settlement for approval in prepared],
+            )
+        except TransitionRejected as exc:
+            raise DecisionRefused("not_authorized") from exc
+        target = entry.proposal.target
+        entry.order = ActionOrder(decision.decision_id, target, None)
+        if session.state is State.CLOSED:
+            return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
+        capability = issue_capability(decision.decision_id, action, target)
+        result = self._apply(actuator, ActionOrder(decision.decision_id, target, capability))
+        try:
+            session.engine_finish(
+                binding, decision, actor=ENGINE_ACTOR, ok=result.ok, detail=result.detail
+            )
+        except (TransitionRejected, EvidenceError) as exc:
+            logger.error(
+                "%s: action_finished could not be recorded: %s",
+                decision.decision_id,
+                type(exc).__name__,
+            )
+        return result
+
+    def _match_approvals(
+        self, decision: Decision, entry: _Entry, prepared: tuple[PreparedApproval, ...]
+    ) -> None:
+        if not decision.requires_signature:
+            if prepared:
+                raise DecisionRefused("approval_not_needed")
+            return
+        identities = [
+            _identity(approval.payload) for approval in prepared if approval.payload is not None
+        ]
+        distinct = set(identities)
+        if len(identities) != len(prepared) or len(distinct) != len(identities):
+            raise DecisionRefused("approval_mismatch")  # unparsed, or the same one twice
+        if distinct != entry.approvals:
+            raise DecisionRefused("approval_mismatch")
+        if int(decision.requested) in self._policy.two_person_rungs:
+            principals = {principal for approval in prepared for principal in approval.principals}
+            if len(principals) < 2:
+                raise DecisionRefused("second_signer_missing")
+
+    def _gate(
+        self, decision: Decision, prepared: tuple[PreparedApproval, ...]
+    ) -> Callable[[ApprovalContext], str | None]:
+        """The checks of time that the session runs under its lock, just before ``authorize``."""
+        validity = self._policy.approval_validity.total_seconds()
+        expiries = [
+            _stamp(approval.payload.expires_at)
+            for approval in prepared
+            if approval.payload is not None
+        ]
+
+        def gate(context: ApprovalContext) -> str | None:
+            if decision.requires_signature:
+                if any(not context.now_wall < expiry for expiry in expiries):
+                    return "approval_expired_wall"
+                if not context.now_mono < decision.issued_mono + validity:
+                    return "approval_expired_monotonic"
+                return None
+            if not context.now_wall < decision.issued_wall + UNSIGNED_VALIDITY:
+                return "decision_expired_wall"
+            if not context.now_mono < decision.issued_mono + UNSIGNED_VALIDITY.total_seconds():
+                return "decision_expired_monotonic"
+            return None
+
+        return gate
+
+    @staticmethod
+    def _apply(actuator: Actuator, order: ActionOrder) -> ActionResult:
+        action = ActionName(actuator.action)
+        try:
+            result = actuator.apply(order)
+        except Exception as exc:  # noqa: BLE001 - any failure is a failed action, never a crash
+            logger.error(
+                "%s: the %s actuator failed: %s",
+                order.decision_id,
+                action.value,
+                type(exc).__name__,
+            )
+            return ActionResult(order.decision_id, action, False, ACTUATOR_ERROR)
+        if (
+            type(result) is not ActionResult
+            or result.decision_id != order.decision_id
+            or result.action is not action
+        ):
+            return ActionResult(order.decision_id, action, False, ACTUATOR_BAD_RESULT)
+        return result
 
 
 def _requests(approvals: Sequence[ApprovalRequest]) -> tuple[ApprovalRequest, ...]:

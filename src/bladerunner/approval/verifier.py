@@ -32,6 +32,7 @@ from bladerunner.approval.canonical import CanonicalError, canonical
 from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
 from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.signers import AllowedSigners
+from bladerunner.hunt.gate import Settlement
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import ApprovalRequest, NonceConsumer, TargetResolver
 from bladerunner.hunt.session import (
@@ -84,6 +85,25 @@ class CheckedApproval:
     def __post_init__(self) -> None:
         if self._token is not _TOKEN:
             raise TypeError("only ApprovalVerifier makes a CheckedApproval")
+
+
+@dataclass(frozen=True)
+class PreparedApproval:
+    """An approval whose signatures were checked, ready to be settled inside another session
+    step (``HuntSession.engine_authorize``). Only ``ApprovalVerifier.prepare`` makes one.
+
+    ``payload`` is None when the bytes are not a payload; ``settlement`` still settles it, as a
+    rejection with its reason.
+    """
+
+    _token: object = field(repr=False, compare=False)
+    payload: ApprovalPayload | None
+    principals: tuple[str, ...]
+    settlement: Settlement
+
+    def __post_init__(self) -> None:
+        if self._token is not _TOKEN:
+            raise TypeError("only ApprovalVerifier makes a PreparedApproval")
 
 
 class ApprovalRejected(Exception):
@@ -232,6 +252,26 @@ class ApprovalVerifier:
         if reason is not None:
             raise ApprovalRejected(ReasonCode(reason))
         return CheckedApproval(_TOKEN, payload, signed.principals)
+
+    def prepare(self, request: ApprovalRequest) -> PreparedApproval:
+        """Check the signatures now (ssh-keygen, outside any lock) and return what settles the
+        approval later, inside the session step that also authorizes (``engine_authorize``).
+
+        The settlement runs steps 3 to 7 under the session's lock, spends the nonce and writes
+        ``approval_accepted``, or writes ``approval_rejected`` with the first reason, exactly as
+        ``verify`` does. Its nonce store is this verifier's.
+        """
+        signed = self._signatures(request)
+        payload = signed.payload
+
+        def check(context: ApprovalContext) -> ReasonCode | None:
+            if signed.reason is not None or payload is None:
+                return signed.reason or ReasonCode.BAD_PAYLOAD
+            return self._session_checks(payload, context, None)
+
+        nonce = payload.nonce if payload is not None else ""
+        settlement = Settlement(check, nonce, self._nonces, _summary(request, signed))
+        return PreparedApproval(_TOKEN, payload, signed.principals, settlement)
 
     # --- Steps 1 and 2: the payload and the signatures, outside the lock ---
 
