@@ -1292,5 +1292,5 @@ def test_the_resolver_is_called_with_no_lock_held() -> None:
 
 def test_execute_documents_the_remaining_window() -> None:
     doc = " ".join((PolicyEngine.execute.__doc__ or "").split())
-    assert "a window remains between this check and the action" in doc
+    assert "A window remains between this check and the action" in doc
     assert "UID as a precondition" in doc

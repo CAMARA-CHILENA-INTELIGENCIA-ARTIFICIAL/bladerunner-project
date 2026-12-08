@@ -28,7 +28,8 @@ the requested rung.
 to an actuator. It binds the session once (``HuntSession.bind_engine``), and every step it takes
 goes through the session's gated methods, which check its MAC'd decisions:
 
-* ``propose`` checks steps 1, 3 and 4 and opens the proposal; a failure is recorded as a
+* ``propose`` checks steps 1, 3 and 4, and that the verifier's ``TargetResolver`` knows the
+  target under the UID the proposal names, then opens the proposal; a failure is recorded as a
   ``policy_decision`` with outcome ``reject`` and raises ``ProposalRejected``;
 * ``decide`` checks each approval without spending it, runs ``evaluate`` on what the session
   recorded and records the decision (a ``reject`` also closes the proposal);
@@ -108,6 +109,8 @@ SESSION_EXPIRED = "session_expired"
 TARGET_OUT_OF_SCOPE = "target_out_of_scope"
 NAMESPACE_NOT_HUNTABLE = "namespace_not_huntable"
 EVIDENCE_MISSING = "evidence_missing"
+TARGET_NOT_FOUND = "target_not_found"
+TARGET_UID_MISMATCH = "target_uid_mismatch"
 ACTION_NOT_IN_RUNG = "action_not_in_rung"
 SKIP_JUSTIFICATION_INVALID = "skip_justification_invalid"
 # Reasons that leave it as a proposal.
@@ -128,6 +131,8 @@ REJECT_REASONS = frozenset(
         TARGET_OUT_OF_SCOPE,
         NAMESPACE_NOT_HUNTABLE,
         EVIDENCE_MISSING,
+        TARGET_NOT_FOUND,
+        TARGET_UID_MISMATCH,
         ACTION_NOT_IN_RUNG,
         SKIP_JUSTIFICATION_INVALID,
     }
@@ -600,6 +605,11 @@ class PolicyEngine:
         records a ``policy_decision`` with outcome ``reject`` and the reason, nothing is opened,
         and ``ProposalRejected`` is raised. Otherwise ``proposal_opened`` holds the whole
         proposal: its corroborations and its skip justification as well as the draft.
+
+        Then it asks the verifier's resolver (the one source of truth for UIDs) for the target's
+        current UID, outside every lock: ``target_not_found`` if the object does not exist, and
+        ``target_uid_mismatch`` if the UID the proposal names is not the current one, with both
+        UIDs in the evidence. So ``proposal_opened`` holds the UID that was checked.
         """
         session, binding = self._bound()
         if not isinstance(proposal, Proposal):
@@ -611,6 +621,12 @@ class PolicyEngine:
         failure = _scope_failure(valid, view, self._policy)
         if failure is not None:
             self._reject_draft(failure, valid.model_dump(mode="json"))
+        current = self._verifier.resolver.current_uid(valid.target)
+        if current is None:
+            self._reject_draft(TARGET_NOT_FOUND, valid.model_dump(mode="json"))
+        if current != valid.target.uid:
+            seen = {**valid.model_dump(mode="json"), "resolved_uid": current}
+            self._reject_draft(TARGET_UID_MISMATCH, seen)
         draft = ProposalDraft(**{name: getattr(valid, name) for name in ProposalDraft.model_fields})
         record = session.open_proposal(
             draft,
@@ -728,6 +744,14 @@ class PolicyEngine:
         in every case. If the session closed while the actuator ran, ``action_finished`` cannot
         be recorded: the error is logged and ``containment_active`` lists the action as
         authorized.
+
+        For every rung, signed or not, the target is resolved again just before that step, outside
+        the session's lock: an object that is gone (``target_not_found``) or has another UID than
+        the one ``proposal_opened`` holds (``target_uid_mismatch``) is refused, with nothing
+        authorized, no actuator called and no nonce spent. A window remains between this check and
+        the action, so the actuator must apply its change with the UID as a precondition: the
+        Kubernetes actuator of M1-C has to send it (``metadata.uid``) and let the cluster refuse a
+        change to another object.
         """
         session, binding = self._bound()
         entry = self._checked(decision)
@@ -742,6 +766,11 @@ class PolicyEngine:
             raise DecisionRefused("no_actuator")
         prepared = tuple(self._verifier.prepare(request) for request in requests)  # ssh-keygen
         self._match_approvals(decision, entry, prepared)
+        current = self._verifier.resolver.current_uid(entry.proposal.target)  # I/O: no lock held
+        if current is None:
+            raise DecisionRefused(TARGET_NOT_FOUND)
+        if current != entry.proposal.target.uid:
+            raise DecisionRefused(TARGET_UID_MISMATCH)
         with self._lock:
             if entry.used:
                 raise DecisionRefused("decision_used")
