@@ -31,6 +31,25 @@ non-ASCII character) ends in ``~`` and 8 hex digits of its SHA-256, so a literal
 render like a changed one. Notes are best-effort locators: a note can carry a fragment of a
 hostile key, and ``None`` in ``fields`` may be a value that was cut.
 The result has not been through the redactor: ``raw_view`` is for memory only.
+
+Registered pairs: a few pairs of source and type have closed, typed fields (``REGISTERED_PAIRS``;
+``pod`` is the sensor container in the observed pod, ``node`` the node agent, ``sensors`` the
+session writing about its own sensors). A field that is not one of the pair's is dropped with an
+``unknown_field`` note and reserves no room. Identifiers stay plain only when the original value is
+of the exact type and shape: ``pid``, ``uid`` and ``port`` an exact ``int`` in range (``bool`` is
+not one), ``namespace`` an RFC 1123 label (checked without a regular expression), ``proto``,
+``op``, ``status`` and ``stream`` one of a few names. The decision is taken on the original value,
+never on the kept prefix of a truncated text. Any other text stays untrusted text; a value of
+another JSON type becomes ``None`` with a ``wrong_type`` note (``out_of_range`` for an integer out
+of range). Any other pair is generic: JSON types only, every string untrusted text.
+
+``observed_at`` is the sensor's own time stamp, untrusted text of at most 64 characters. The
+schema ``event.v1`` describes normalized events only, never raw payloads.
+
+Small limits: each top-level field is guaranteed about ``budget / number of fields`` (about 239
+bytes with the defaults and 1 024 fields), which holds a minimal text record under a short key.
+With a custom ``Limits`` whose ``event`` divided by ``items`` is under about 150 bytes, a field
+past the others' reserves can be dropped with its key (noted ``event_size``).
 """
 
 from __future__ import annotations
@@ -38,7 +57,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import islice
 from typing import Any
@@ -54,9 +73,13 @@ _KEY_MARK = "PRIVATE KEY"
 _MAX_SOURCE = 32
 _MAX_TYPE = 64
 _NOTES_RESERVE = (_MAX_NOTES + 1) * (_MAX_NOTE + 3)
-MIN_EVENT = _NOTES_RESERVE + 512
 _RECORD_OVERHEAD = 120
 _ESCAPED_MAX = 12  # bytes of one code point in JSON with ASCII escapes (a surrogate pair)
+_OBSERVED_MAX = 64  # characters of observed_at that are kept
+# A note is at most 18 + 2 + _MAX_PATH = 180 characters, so the reserve of 259 per note leaves
+# 65 * 79 bytes over: more than the largest envelope (source, type and an observed_at record of
+# emoji, about 2 200 bytes). The 512 bytes are the room of a minimal event.
+MIN_EVENT = _NOTES_RESERVE + 512
 _OVER = object()
 _type_of = type  # normalize() has a parameter named ``type``
 
@@ -76,6 +99,75 @@ class Limits:
             raise ValueError(
                 f"event must be at least {MIN_EVENT}: room for the notes and a minimal event"
             )
+
+
+@dataclass(frozen=True)
+class _Kind:
+    """How a field of a registered pair is read."""
+
+    name: str  # text, texts, int, choice or namespace
+    low: int = 0
+    high: int = 0  # for a choice: the length of its longest name
+    choices: frozenset[str] = frozenset()
+
+
+_TEXT = _Kind("text")
+_TEXTS = _Kind("texts")
+_NAMESPACE = _Kind("namespace")
+
+
+def _int(high: int) -> _Kind:
+    return _Kind("int", 0, high)
+
+
+def _choice(*names: str) -> _Kind:
+    return _Kind("choice", high=max(map(len, names)), choices=frozenset(names))
+
+
+_PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
+    ("pod", "exec"): {
+        "argv": _TEXTS,
+        "exe": _TEXT,
+        "pid": _int(4_194_304),  # PID_MAX_LIMIT of Linux
+        "uid": _int(4_294_967_294),  # 2^32 - 1 is the invalid uid
+        "cwd": _TEXT,
+        "namespace": _NAMESPACE,
+    },
+    ("node", "net"): {
+        "dst": _TEXT,
+        "port": _int(65_535),
+        "proto": _choice("tcp", "udp", "icmp", "icmpv6", "sctp"),
+        "namespace": _NAMESPACE,
+    },
+    ("pod", "file"): {
+        "path": _TEXT,
+        "op": _choice("open", "read", "write", "create", "delete", "rename", "chmod", "chown"),
+        "namespace": _NAMESPACE,
+    },
+    ("sensors", "sensor_status"): {
+        "sensor": _TEXT,
+        "status": _choice("AVAILABLE", "DEGRADED", "UNAVAILABLE"),
+        "reason": _TEXT,
+    },
+    ("pod", "text"): {"text": _TEXT, "stream": _choice("stdout", "stderr")},
+}
+
+REGISTERED_PAIRS: Mapping[tuple[str, str], frozenset[str]] = {
+    pair: frozenset(spec) for pair, spec in _PAIRS.items()
+}
+
+_LABEL_EDGE = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
+_LABEL_INNER = _LABEL_EDGE | {"-"}
+
+
+def _is_label(text: str) -> bool:
+    """An RFC 1123 label (a Kubernetes namespace name), checked without a regular expression."""
+    return (
+        0 < len(text) <= 63
+        and text[0] in _LABEL_EDGE
+        and text[-1] in _LABEL_EDGE
+        and all(c in _LABEL_INNER for c in text)
+    )
 
 
 @dataclass(frozen=True)
@@ -120,8 +212,15 @@ def _render(path: Any) -> str:
 
 
 class _State:
-    def __init__(self, fingerprint: Callable[[str], str], limits: Limits, budget: int) -> None:
+    def __init__(
+        self,
+        fingerprint: Callable[[str], str],
+        limits: Limits,
+        budget: int,
+        spec: dict[str, _Kind] | None,
+    ) -> None:
         self.fingerprint = fingerprint
+        self.spec = spec
         self.limits = limits
         self.budget = budget
         self.notes: list[str] = []
@@ -158,6 +257,39 @@ _Pair = tuple[object, object]
 
 def _scalar(state: _State, value: object, cost: int, path: tuple[object, ...] | None) -> object:
     return (value, value) if state.charge(cost, path) else _OVER
+
+
+def _node(state: _State, path: tuple[object, ...] | None) -> bool:
+    if state.nodes >= state.node_cap:  # a node that is not stored is not counted
+        state.overflow("nodes", path)
+        return False
+    state.nodes += 1
+    return True
+
+
+def _typed(state: _State, kind: _Kind, value: object, path: tuple[object, ...]) -> object:
+    """A field of a registered pair, decided on the original value and its exact type."""
+    vtype = type(value)
+    if vtype is str:
+        text: str = value  # type: ignore[assignment]
+        if (kind.name == "choice" and len(text) <= kind.high and text in kind.choices) or (
+            kind.name == "namespace" and _is_label(text)
+        ):
+            return _scalar(state, text, _size(text), path) if _node(state, path) else _OVER
+        return _value(state, text, path, 2)  # untrusted text
+    if vtype is int and kind.name == "int":
+        if kind.low <= value <= kind.high:  # type: ignore[operator]
+            return _value(state, value, path, 2)
+        state.note("out_of_range", path)
+        return _value(state, None, path, 2)
+    if vtype is list and kind is _TEXTS:
+        if not _node(state, path):
+            return _OVER
+        return _sequence(state, value, path, 2, texts=True)  # type: ignore[arg-type]
+    if _is_json(value):
+        state.note("wrong_type", path)
+        return _value(state, None, path, 2)
+    return _value(state, value, path, 2)  # None, or a type that is noted and never touched
 
 
 def _omit(state: _State, kind: str, path: tuple[object, ...] | None) -> object:
@@ -239,10 +371,8 @@ def _joined_key(
 
 def _value(state: _State, value: object, path: tuple[object, ...] | None, depth: int) -> object:
     limits = state.limits
-    if state.nodes >= state.node_cap:  # a node that is not stored is not counted
-        state.overflow("nodes", path)
+    if not _node(state, path):
         return _OVER
-    state.nodes += 1
     kind = type(value)
     if value is None:
         return _scalar(state, None, 4, path)
@@ -326,19 +456,28 @@ def _demand(item: object, text_cap: int) -> int:
 
 
 def _reserves(
-    head: list[tuple[object, object]], share: int, node_share: int, limits: Limits
+    head: list[tuple[object, object]],
+    share: int,
+    node_share: int,
+    limits: Limits,
+    spec: dict[str, _Kind] | None,
 ) -> tuple[list[int], list[int]]:
     """What each top-level field needs of the event and node budgets, at most a fair share.
 
-    Only the exact type of each key and value and the length of an exact ``str`` are read.
+    Only the exact type of each key and value and the length of an exact ``str``, ``dict`` or
+    ``list`` are read.
     """
     sizes: list[int] = []
     nodes: list[int] = []
     for key, item in head:
-        if type(key) is not str or len(key) > _KEY_MAX:
+        itype = type(item)
+        if type(key) is not str or len(key) > _KEY_MAX or (spec is not None and key not in spec):
             size, node = 0, 1  # skipped with a note: only its slot is counted
-        elif type(item) is dict or type(item) is list:
-            size, node = share, node_share
+        elif (itype is dict or itype is list) and spec is not None and spec[key] is not _TEXTS:
+            size, node = _size(key) + 2 + 4, 2  # the wrong type: it becomes None
+        elif itype is dict or itype is list:
+            empty = len(item) == 0  # type: ignore[arg-type]
+            size, node = (_size(key) + 2 + 2, 2) if empty else (share, node_share)
         else:
             size, node = _size(key) + 2 + _demand(item, limits.text), 2
         sizes.append(min(size, share))
@@ -355,7 +494,7 @@ def _fields(state: _State, value: dict[object, object], path: tuple[object, ...]
     head = list(islice(value.items(), limits.items))
     count = max(len(head), 1)
     sizes, nodes = _reserves(
-        head, (state.budget - state.size) // count, limits.nodes // count, limits
+        head, (state.budget - state.size) // count, limits.nodes // count, limits, state.spec
     )
     later_size, later_nodes = sum(sizes), sum(nodes)
     out: dict[str, object] = {}
@@ -384,10 +523,15 @@ def _fields(state: _State, value: dict[object, object], path: tuple[object, ...]
         if len(key) > _KEY_MAX:
             state.note("key_too_long", path)
             continue
+        kind = None if state.spec is None else state.spec.get(key)
+        if state.spec is not None and kind is None:
+            state.note("unknown_field", (path, key))
+            continue
         before = state.size
         if not state.charge(_size(key) + 2, path):
             continue
-        child = _value(state, item, (path, key), 2)
+        place = (path, key)
+        child = _value(state, item, place, 2) if kind is None else _typed(state, kind, item, place)
         if child is _OVER:
             state.size = before  # the field is dropped: give back its key too
             continue
@@ -396,8 +540,14 @@ def _fields(state: _State, value: dict[object, object], path: tuple[object, ...]
 
 
 def _sequence(
-    state: _State, value: list[object], path: tuple[object, ...] | None, depth: int
+    state: _State,
+    value: list[object],
+    path: tuple[object, ...] | None,
+    depth: int,
+    *,
+    texts: bool = False,
 ) -> object:
+    """A list; with ``texts`` (a text list of a registered pair) other values become ``None``."""
     if not state.charge(2, path):
         return _OVER
     joined = _joined_key(state, value, path)
@@ -413,12 +563,21 @@ def _sequence(
             break
         if not state.charge(1, path):
             break
+        if texts and item is not None and type(item) is not str and _is_json(item):
+            state.note("wrong_type", (path, index))
+            item = None
         child = _value(state, item, (path, index), depth + 1)
         if child is _OVER:
             break
         out.append(child[0])  # type: ignore[index]
         raw.append(child[1])  # type: ignore[index]
     return out, raw
+
+
+def _is_json(value: object) -> bool:
+    """An exact JSON container, number or boolean; compared by identity, so no metaclass runs."""
+    kind = type(value)
+    return kind is dict or kind is list or kind is int or kind is float or kind is bool
 
 
 def normalize(
@@ -428,18 +587,40 @@ def normalize(
     *,
     fingerprint: Callable[[str], str],
     limits: Limits = Limits(),
+    observed_at: object = None,
 ) -> Normalized:
-    """Normalize ``payload`` in one pass; the original is read, never modified or stored."""
+    """Normalize ``payload`` in one pass; the original is read, never modified or stored.
+
+    ``observed_at`` is the sensor's time stamp, kept as untrusted text when it is an exact ``str``.
+    """
     if _type_of(source) is not str or _type_of(type) is not str:
         raise TypeError("source and type must be text")
     if not 1 <= len(source) <= _MAX_SOURCE:
         raise ValueError(f"source must have 1 to {_MAX_SOURCE} characters")
     if not 1 <= len(type) <= _MAX_TYPE:
         raise ValueError(f"type must have 1 to {_MAX_TYPE} characters")
-    envelope = _size(
-        {"v": 1, "source": source, "type": type, "fields": {}, "signals": [], "limits_hit": []}
-    )
-    state = _State(fingerprint, limits, limits.event - envelope - _NOTES_RESERVE)
+    head: dict[str, object] = {"v": 1, "source": source, "type": type}
+    raw_head = dict(head)
+    stamp_cut = False
+    if _type_of(observed_at) is str:
+        stamp: str = observed_at  # type: ignore[assignment]
+        kept = stamp[:_OBSERVED_MAX]
+        stamp_cut = len(stamp) > len(kept)
+        raw_head["observed_at"] = kept
+        head["observed_at"] = {
+            "untrusted": True,
+            "quoted": kept,
+            "truncated": stamp_cut,
+            "length": len(stamp),
+            "fingerprint": fingerprint(kept),
+        }
+    envelope = _size({**head, "fields": {}, "signals": [], "limits_hit": []})
+    spec = _PAIRS.get((source, type))
+    state = _State(fingerprint, limits, limits.event - envelope - _NOTES_RESERVE, spec)
+    if observed_at is not None and "observed_at" not in head:
+        state.note("unsupported_type", (None, "observed_at"))
+    if stamp_cut:
+        state.note("text_truncated", (None, "observed_at"))
     root: tuple[object, ...] = (None, "fields")
     fields: object = {}
     raw_fields: object = {}
@@ -449,12 +630,10 @@ def normalize(
         state.note("unsupported_type", (None, "payload"))
     hit = tuple(state.notes)
     event: dict[str, object] = {
-        "v": 1,
-        "source": source,
-        "type": type,
+        **head,
         "fields": fields,
         "signals": [],
         "limits_hit": list(hit),
     }
-    raw_view: dict[str, object] = {"v": 1, "source": source, "type": type, "fields": raw_fields}
+    raw_view: dict[str, object] = {**raw_head, "fields": raw_fields}
     return Normalized(event=event, raw_view=raw_view, limits_hit=hit)

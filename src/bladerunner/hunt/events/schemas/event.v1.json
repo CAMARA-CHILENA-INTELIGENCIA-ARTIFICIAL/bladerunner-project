@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://bladerunner.invalid/schemas/event.v1.json",
   "title": "Normalized hunt event, version 1",
-  "description": "Envelope of an event after normalization. Every string that came from the observed agent is an untrusted-text object, never plain text. The typed pairs of source and type are added on top of the generic fields.",
+  "description": "Envelope of an event after normalization. It describes normalized events only, never the raw payload of a sensor. Every string that came from the observed agent is an untrusted-text object, never plain text, except the identifiers of a registered pair that match their pattern. A registered pair of source and type has a closed fields schema in $defs (fields_exec, fields_net, fields_file, fields_sensor_status, fields_text), which validate_event applies; the fields of any other pair are generic.",
   "type": "object",
   "required": ["v", "source", "type", "fields", "signals", "limits_hit"],
   "additionalProperties": false,
@@ -17,7 +17,7 @@
   },
   "$defs": {
     "untrusted_text": {
-      "description": "Text read from the observed agent: a quoted, possibly truncated copy plus a keyed fingerprint of what was read.",
+      "description": "Text read from the observed agent: a quoted, possibly truncated copy plus a keyed fingerprint of what was kept.",
       "type": "object",
       "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
       "additionalProperties": false,
@@ -39,6 +39,207 @@
         "ngram": {"type": "string", "maxLength": 256},
         "position": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
         "list_version": {"type": "string", "maxLength": 64}
+      }
+    },
+    "text_slot": {
+      "description": "An untrusted-text object, or null for a value that was cut or had the wrong type (limits_hit tells which).",
+      "type": ["object", "null"],
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "text_list": {
+      "description": "A list of text slots. A list of private key lines is joined into one untrusted-text object.",
+      "type": ["array", "object", "null"],
+      "maxItems": 1024,
+      "items": {"$ref": "#/$defs/text_slot"},
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "pid": {
+      "description": "A process id within the Linux limit (2^22); a string given for it stays untrusted text.",
+      "type": ["integer", "object", "null"],
+      "minimum": 0,
+      "maximum": 4194304,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "uid": {
+      "description": "A user id (32 bits, without the invalid 2^32 - 1); a string given for it stays untrusted text.",
+      "type": ["integer", "object", "null"],
+      "minimum": 0,
+      "maximum": 4294967294,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "port": {
+      "description": "A port number; a string given for it stays untrusted text.",
+      "type": ["integer", "object", "null"],
+      "minimum": 0,
+      "maximum": 65535,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "namespace": {
+      "description": "A Kubernetes namespace name (an RFC 1123 label: 1 to 63 of a-z, 0-9 and '-', starting and ending with a letter or digit) as plain text; any other text stays untrusted text. The normalizer checks the label rules; this schema bounds the length only.",
+      "type": ["string", "object", "null"],
+      "minLength": 1,
+      "maxLength": 63,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "proto": {
+      "description": "One of tcp, udp, icmp, icmpv6 or sctp as plain text; any other text stays untrusted text. The normalizer checks the list; this schema bounds the length only, since enum would also apply to the object.",
+      "type": ["string", "object", "null"],
+      "minLength": 3,
+      "maxLength": 6,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "file_op": {
+      "description": "One of open, read, write, create, delete, rename, chmod or chown as plain text; any other text stays untrusted text. The normalizer checks the list; this schema bounds the length only.",
+      "type": ["string", "object", "null"],
+      "minLength": 4,
+      "maxLength": 6,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "sensor_state": {
+      "description": "One of AVAILABLE, DEGRADED or UNAVAILABLE as plain text; any other text stays untrusted text. The normalizer checks the list; this schema bounds the length only.",
+      "type": ["string", "object", "null"],
+      "minLength": 8,
+      "maxLength": 11,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "stream": {
+      "description": "stdout or stderr as plain text; any other text stays untrusted text. The normalizer checks the list; this schema bounds the length only.",
+      "type": ["string", "object", "null"],
+      "minLength": 6,
+      "maxLength": 6,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "fields_exec": {
+      "description": "Fields of (pod, exec): a process started in the observed pod.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "argv": {"$ref": "#/$defs/text_list"},
+        "exe": {"$ref": "#/$defs/text_slot"},
+        "pid": {"$ref": "#/$defs/pid"},
+        "uid": {"$ref": "#/$defs/uid"},
+        "cwd": {"$ref": "#/$defs/text_slot"},
+        "namespace": {"$ref": "#/$defs/namespace"}
+      }
+    },
+    "fields_net": {
+      "description": "Fields of (node, net): a connection seen by the node agent.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dst": {"$ref": "#/$defs/text_slot"},
+        "port": {"$ref": "#/$defs/port"},
+        "proto": {"$ref": "#/$defs/proto"},
+        "namespace": {"$ref": "#/$defs/namespace"}
+      }
+    },
+    "fields_file": {
+      "description": "Fields of (pod, file): a file operation in the observed pod.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {"$ref": "#/$defs/text_slot"},
+        "op": {"$ref": "#/$defs/file_op"},
+        "namespace": {"$ref": "#/$defs/namespace"}
+      }
+    },
+    "fields_sensor_status": {
+      "description": "Fields of (sensors, sensor_status): what the session records about one of its sensors.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sensor": {"$ref": "#/$defs/text_slot"},
+        "status": {"$ref": "#/$defs/sensor_state"},
+        "reason": {"$ref": "#/$defs/text_slot"}
+      }
+    },
+    "fields_text": {
+      "description": "Fields of (pod, text): free output of the observed agent.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "text": {"$ref": "#/$defs/text_slot"},
+        "stream": {"$ref": "#/$defs/stream"}
       }
     }
   }

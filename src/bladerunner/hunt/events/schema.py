@@ -9,6 +9,10 @@ local ``#/$defs/<name>``. Types are exact (``type(x) is dict``): a subclass, a t
 ``bool`` where an integer is expected is not valid. The depth of a schema, references included, is
 bounded, so a cyclic ``$ref`` or a deep schema cannot recurse without end, and the instance can only
 be walked as deep as the schema is.
+
+``event.v1`` describes normalized events only, never the raw payload of a sensor. Its envelope
+cannot tell the pairs of source and type apart (there is no combinator), so the closed fields
+schema of each registered pair lives in ``$defs`` and ``validate_event`` applies it.
 """
 
 from __future__ import annotations
@@ -46,6 +50,17 @@ SUPPORTED_KEYWORDS = frozenset(
 MAX_SCHEMA_DEPTH = 8  # nesting of subschemas, references included
 MAX_ERRORS = 100  # a hostile instance cannot make the list of errors grow without bound
 SCHEMA_NAMES = frozenset({"event.v1", "window.v1"})
+
+# Registered pairs of (source, type) and the ``$defs`` entry of event.v1 that closes their fields.
+# ``pod`` is the sensor container in the observed pod, ``node`` the node agent and ``sensors`` the
+# session writing about its own sensors. Any other pair is generic.
+PAIR_SCHEMAS: Mapping[tuple[str, str], str] = {
+    ("pod", "exec"): "fields_exec",
+    ("node", "net"): "fields_net",
+    ("pod", "file"): "fields_file",
+    ("sensors", "sensor_status"): "fields_sensor_status",
+    ("pod", "text"): "fields_text",
+}
 
 _TYPES = frozenset({"string", "integer", "number", "boolean", "null", "object", "array"})
 _REF_PREFIX = "#/$defs/"
@@ -190,6 +205,24 @@ def validate(instance: object, schema: Mapping[str, object]) -> list[str]:
     check_schema(schema)
     _walk(instance, schema, schema, "$", errors)
     return errors[:MAX_ERRORS]
+
+
+def validate_event(event: object) -> list[str]:
+    """The reasons ``event`` is not a valid normalized event; an empty list means it is.
+
+    The envelope is checked against event.v1 and, for a registered pair, ``fields`` against the
+    closed schema of that pair. At most ``MAX_ERRORS`` reasons are returned.
+    """
+    schema = load_schema("event.v1")
+    errors = validate(event, schema)
+    if errors:
+        return errors
+    envelope: dict[str, Any] = event  # type: ignore[assignment]  # validated: an exact dict
+    name = PAIR_SCHEMAS.get((envelope["source"], envelope["type"]))
+    if name is None:
+        return errors
+    pair = {"$defs": schema["$defs"], "$ref": f"{_REF_PREFIX}{name}"}
+    return ["$.fields" + error[1:] for error in validate(envelope["fields"], pair)]
 
 
 def _add(errors: list[str], path: str, message: str) -> None:
