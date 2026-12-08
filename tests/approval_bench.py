@@ -31,7 +31,7 @@ from bladerunner.hunt.session import (
     SessionInfo,
     deny_extension,
 )
-from tests.hunt_fakes import TEST_POLICY, FakeTargetResolver
+from tests.hunt_fakes import TEST_POLICY, FakeTargetResolver, open_proposal
 
 START = datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
@@ -130,7 +130,7 @@ class Bench:
         self.folder = self.root / self.session.info.session_id
         self.session.apply(Event.PREPARE, actor="alice")
         self.session.apply(Event.SENSORS_READY, actor="alice")
-        self.proposal: ProposalRecord = self.session.open_proposal(draft(rung, name), actor="eng")
+        self.proposal: ProposalRecord = open_proposal(self.session, draft(rung, name), actor="eng")
         self.cp: Checkpoint | None = None
         if checkpoint:
             self.take_checkpoint()

@@ -20,7 +20,7 @@ from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.proposals import ProposalDraft, TargetRef
 from bladerunner.hunt.session import HuntSession, Mode, Scope
-from tests.hunt_fakes import TEST_POLICY
+from tests.hunt_fakes import TEST_POLICY, open_proposal
 
 runner = CliRunner()
 START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -54,7 +54,7 @@ def make_session(root: Path) -> HuntSession:
 
 def request_bytes(tmp_path: Path) -> bytes:
     session = make_session(tmp_path / "evidence")
-    record = session.open_proposal(DRAFT, actor="engine")
+    record = open_proposal(session, DRAFT, actor="engine")
     checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
     return session.approval_request(
         record.proposal_id,
@@ -87,7 +87,7 @@ def signers_for(key: Path, tmp_path: Path) -> Path:
 
 def test_approval_request_is_canonical_and_built_from_the_checkpoint(tmp_path: Path) -> None:
     session = make_session(tmp_path)
-    record = session.open_proposal(DRAFT, actor="engine")
+    record = open_proposal(session, DRAFT, actor="engine")
     checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
     data = session.approval_request(
         "pr-1", checkpoint, action="quarantine", rung=3, target=TARGET,
@@ -119,7 +119,7 @@ def test_approval_request_for_extend_ttl_names_the_new_expiry(tmp_path: Path) ->
 
 def test_approval_request_refuses_another_proposal_than_the_checkpoints(tmp_path: Path) -> None:
     session = make_session(tmp_path)
-    record = session.open_proposal(DRAFT, actor="engine")
+    record = open_proposal(session, DRAFT, actor="engine")
     checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
     with pytest.raises(ValueError):
         session.approval_request(
@@ -174,7 +174,7 @@ def test_approve_shows_a_rung_skip_before_signing(
     tmp_path: Path, ed25519_key: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session = make_session(tmp_path / "evidence")
-    record = session.open_proposal(DRAFT, actor="engine")
+    record = open_proposal(session, DRAFT, actor="engine")
     checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
     digest = "ab" * 32
     data = session.approval_request(

@@ -21,7 +21,7 @@ from bladerunner.hunt.events.windows import evidence_windows
 from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.session import HuntSession, Mode, Scope, SessionInfo
-from tests.hunt_fakes import TEST_POLICY, fields
+from tests.hunt_fakes import TEST_POLICY, EngineDriver, fields
 
 _DEMO = Path(__file__).resolve().parents[1] / "examples" / "hunt_session_demo.py"
 _VERIFY = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
@@ -55,6 +55,7 @@ def _check_sealed(root: Path, session: HuntSession) -> None:
 
 def test_closing_by_verification_leaves_intact_evidence(tmp_path: Path) -> None:
     session = _open(tmp_path, _clock(), Mode.ENFORCE)
+    engine = EngineDriver(session, actor="tester")
     for event in (
         Event.PREPARE,
         Event.SENSORS_READY,
@@ -63,7 +64,7 @@ def test_closing_by_verification_leaves_intact_evidence(tmp_path: Path) -> None:
         Event.ACTION_FINISHED,
         Event.CONTAINMENT_HELD,
     ):
-        session.apply(event, actor="tester")
+        engine.apply(event)
     assert session.state is State.CLOSED
     _check_sealed(tmp_path, session)
 

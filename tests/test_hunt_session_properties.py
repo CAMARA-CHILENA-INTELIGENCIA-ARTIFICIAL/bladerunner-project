@@ -14,6 +14,7 @@ from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.session import (
+    GATED_EVENTS,
     EvidenceError,
     ExtensionRejected,
     HuntSession,
@@ -22,7 +23,7 @@ from bladerunner.hunt.session import (
     SessionInfo,
     TransitionRejected,
 )
-from tests.hunt_fakes import TEST_POLICY, FakeRecorder
+from tests.hunt_fakes import TEST_POLICY, EngineDriver, FakeRecorder
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(hours=4)
@@ -55,6 +56,8 @@ class HuntMachine(RuleBasedStateMachine):
             verify_extension=_accept,
             policy=TEST_POLICY,
         )
+        # Gated events go through the engine's steps, as the policy engine takes them.
+        self.engine = EngineDriver(self.session, actor="tester")
         self.start_mono = self.clock.mono
         self.rejected = 0
         self.seen_closed = False
@@ -69,11 +72,25 @@ class HuntMachine(RuleBasedStateMachine):
     @rule(event=st.sampled_from(list(Event)))
     def apply(self, event: Event) -> None:
         try:
-            self.session.apply(event, actor="tester")
+            self.engine.apply(event, actor="tester")
         except TransitionRejected:
             self.rejected += 1
         else:
             assert event is not Event.TTL_EXPIRED  # only the clock emits it
+
+    @rule(event=st.sampled_from(sorted(GATED_EVENTS, key=lambda e: e.value)))
+    def apply_gated_by_hand(self, event: Event) -> None:
+        """Without the engine, a gated event is refused in every state."""
+        moves = len(self.recorder.of_type("transition"))
+        try:
+            self.session.apply(event, actor="mallory")
+        except TransitionRejected:
+            self.rejected += 1
+        else:
+            raise AssertionError(f"{event.value} was taken without the engine")
+        # The clock may close the session first; the gated event itself is never recorded.
+        taken = self.recorder.of_type("transition")[moves:]
+        assert all(Event(str(p["event"])) not in GATED_EVENTS for p in taken)
 
     @rule()
     def apply_forward(self) -> None:
@@ -165,6 +182,15 @@ class HuntMachine(RuleBasedStateMachine):
         assert self.session.state is expected
 
     @invariant()
+    def a_containment_is_listed_before_the_close(self) -> None:
+        """Once anything was authorized, the closing transition follows containment_active."""
+        moves = self.recorder.of_type("transition")
+        if not self.recorder.sealed or not any(p["event"] == "authorize" for p in moves):
+            return
+        last_types = [event_type for _, event_type, _ in self.recorder.events[-2:]]
+        assert last_types == ["containment_active", "transition"]
+
+    @invariant()
     def observe_never_contains(self) -> None:
         if self.mode is Mode.OBSERVE:
             assert State.CONTAINING not in self.states_seen
@@ -235,7 +261,7 @@ def test_enforce_machine_can_reach_containing() -> None:
     """The enforce run is not vacuous: its rules can get the session to ``containing``."""
     machine = EnforceMachine()
     for event in (Event.PREPARE, Event.SENSORS_READY, Event.PROPOSE, Event.AUTHORIZE):
-        machine.session.apply(event, actor="tester")
+        machine.engine.apply(event)
     assert machine.session.state is State.CONTAINING
     machine.closed_is_final_and_sealed()
     assert State.CONTAINING in machine.states_seen

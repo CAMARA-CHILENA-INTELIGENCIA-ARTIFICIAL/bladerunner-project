@@ -30,6 +30,7 @@ from bladerunner.hunt.events.schema import validate_event
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.session import (
+    GATED_EVENTS,
     EvidenceError,
     ExtensionRejected,
     HuntSession,
@@ -40,7 +41,7 @@ from bladerunner.hunt.session import (
     TransitionRejected,
     Trigger,
 )
-from tests.hunt_fakes import TEST_POLICY, FakeRecorder, fields
+from tests.hunt_fakes import TEST_POLICY, EngineDriver, FakeRecorder, fields, open_proposal
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
@@ -87,12 +88,14 @@ class Hunt:
             clock=self.clock,
             **options,
         )
+        self.engine = EngineDriver(self.session, actor="alice")
         for event in PATHS[state]:
             self.apply(event)
         assert self.session.state is state
 
     def apply(self, event: Event) -> State:
-        return self.session.apply(event, actor="alice")
+        """Gated events go through the engine's steps, the others to ``session.apply``."""
+        return self.engine.apply(event, actor="alice")
 
     def extend(self, extra: timedelta = TTL) -> None:
         self.session.extend_ttl(extra, actor="alice", approval=REQUEST)
@@ -267,9 +270,10 @@ def test_every_state_and_event(state: State, event: Event) -> None:
         assert hunt.apply(event) is State.CLOSED
         assert hunt.recorder.events == before
         return
-    if transition is None or event is Event.TTL_EXPIRED:
+    # A gated event never goes through ``apply``, whatever the state: only the engine takes it.
+    if transition is None or event is Event.TTL_EXPIRED or event in GATED_EVENTS:
         with pytest.raises(TransitionRejected):
-            hunt.apply(event)
+            hunt.session.apply(event, actor="alice")
         assert hunt.session.state is state
         new = hunt.recorder.events[len(before) :]
         assert [e[:2] for e in new] == (
@@ -277,7 +281,7 @@ def test_every_state_and_event(state: State, event: Event) -> None:
         )
         return
 
-    assert hunt.apply(event) is transition.target
+    assert hunt.session.apply(event, actor="alice") is transition.target
     assert hunt.session.state is transition.target
     expected: dict[str, object] = {
         "from": state.value,
@@ -286,11 +290,29 @@ def test_every_state_and_event(state: State, event: Event) -> None:
         "actor": "alice",
         "detail": "",
     }
+    listed: list[tuple[str, str, dict[str, object]]] = []
     if event is Event.ABORT and state in (State.CONTAINING, State.VERIFYING):
         expected["unverified_action"] = True
-    assert hunt.recorder.events == [*before, ("session", "transition", expected)]
+        listed = [("session", "containment_active", hunt.recorder.of_type("containment_active")[0])]
+    assert hunt.recorder.events == [*before, *listed, ("session", "transition", expected)]
     assert hunt.recorder.sealed is (transition.target is State.CLOSED)
     assert hunt.session.manifest_sha256 == ("f" * 64 if hunt.recorder.sealed else None)
+
+
+@pytest.mark.parametrize("event", sorted(GATED_EVENTS, key=lambda e: e.value))
+@pytest.mark.parametrize("state", list(State))
+def test_every_state_and_gated_event_through_the_engine(state: State, event: Event) -> None:
+    hunt = Hunt(state)
+    transition = TRANSITIONS.get((state, event))
+    if transition is None:
+        with pytest.raises(TransitionRejected):
+            hunt.apply(event)
+        assert hunt.session.state is state
+        return
+    assert hunt.apply(event) is transition.target
+    assert hunt.session.state is transition.target
+    assert hunt.transitions()[-1] == (state.value, event.value, transition.target.value)
+    assert hunt.recorder.sealed is (transition.target is State.CLOSED)
 
 
 def test_continue_hunt_returns_a_verified_session_to_observing() -> None:
@@ -928,11 +950,12 @@ def assert_valid_path(hunt: Hunt) -> State:
 @pytest.mark.parametrize("write", ["append", "seal"])
 def test_evidence_is_written_before_the_state_changes(write: str) -> None:
     hunt = Hunt(State.VERIFYING)
+    hunt.engine.verified(held=True)
     seen: list[tuple[str, State]] = []
     hunt.recorder.on_write = lambda operation: seen.append((operation, hunt.session.state))
-    hunt.apply(Event.CONTAINMENT_HELD)
+    hunt.engine.conclude()
     assert (write, State.VERIFYING) in seen
-    assert len(seen) == 2
+    assert len(seen) == 3  # containment_active, the transition and the seal
 
 
 def test_abort_during_a_transition_wins() -> None:
@@ -944,9 +967,10 @@ def test_abort_during_a_transition_wins() -> None:
         answers.append(hunt.session.apply(Event.ABORT, actor="bob", detail="ctrl-c"))
         answers.append(hunt.session.state)
 
+    hunt.engine.decide()
     hunt.recorder.on_write = handler
     with pytest.raises(TransitionRejected):
-        hunt.apply(Event.AUTHORIZE)
+        hunt.engine.authorize()
     assert answers == [State.CLOSED, State.CLOSED]
     assert hunt.session.state is State.CLOSED
     assert hunt.recorder.sealed and not hunt.recorder.reentered
@@ -1222,7 +1246,8 @@ def test_an_observation_in_progress_does_not_hold_an_abort(stage: str) -> None:
 
 def test_an_abort_wins_over_a_transition_in_progress_in_another_thread() -> None:
     hunt = Hunt(State.PROPOSAL)
-    with in_progress(hunt, "on_write", lambda: hunt.apply(Event.AUTHORIZE)):
+    hunt.engine.decide()
+    with in_progress(hunt, "on_write", lambda: hunt.engine.authorize()):
         assert within_a_second(lambda: hunt.apply(Event.ABORT)) is State.CLOSED
     assert hunt.recorder.of_type("transition")[-1]["unverified_action"] is True
     assert assert_valid_path(hunt) is State.CLOSED
@@ -1245,7 +1270,9 @@ def test_closing_keeps_the_observations_in_progress(
         assert within_a_second(lambda: hunt.session.state) is State.CLOSED
         with pytest.raises(EvidenceError):
             hunt.session.record("falco", "late", {})
-    assert [type for _, type, _ in hunt.recorder.events[-2:]] == ["exec", "transition"]
+    # A containment held is listed (containment_active) just before the closing transition.
+    stored = [type for _, type, _ in hunt.recorder.events if type != "containment_active"]
+    assert stored[-2:] == ["exec", "transition"]
     assert hunt.transitions()[-1] == (state.value, event, "closed")
     assert hunt.recorder.sealed
 
@@ -2070,7 +2097,7 @@ def test_hostile_extensions_cannot_drown_the_rejections_of_a_real_proposal() -> 
     assert len(_extension_rejections(hunt)) == cap  # the no-proposal key's cap
     from tests.test_hunt_checkpoint import DRAFT
 
-    hunt.session.open_proposal(DRAFT, actor="engine")
+    open_proposal(hunt.session, DRAFT, actor="engine")
     settled = hunt.session.settle_approval(
         lambda context: "wrong_rung",
         nonce="ab" * 16,

@@ -32,6 +32,7 @@ from bladerunner.hunt import session as session_module
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from tests.approval_bench import OTHER_UID, ROLES, TWO_PERSON, VALIDITY, Bench, stamp, target
+from tests.hunt_fakes import EngineDriver
 
 Keys = dict[str, Path]
 
@@ -429,7 +430,7 @@ def test_nonce_mismatch(tmp_path: Path, approval_keys: Keys) -> None:
 def test_transitions_since(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
     request = signed(bench)
-    bench.session.apply(Event.AUTHORIZE, actor="alice")
+    EngineDriver(bench.session, actor="alice").apply(Event.AUTHORIZE)
     reject(bench, request, ReasonCode.TRANSITIONS_SINCE)
 
 
@@ -795,6 +796,8 @@ def test_two_sessions_with_the_same_nonce_text_each_consume_their_own(
     real = session_module.secrets.token_hex
 
     class FixedNonces:
+        token_bytes = staticmethod(session_module.secrets.token_bytes)  # the engine key: random
+
         @staticmethod
         def token_hex(size: int) -> str:
             return "5" * 32 if size == 16 else real(size)
