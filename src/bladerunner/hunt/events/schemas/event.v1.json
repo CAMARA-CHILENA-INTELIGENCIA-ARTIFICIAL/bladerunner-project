@@ -73,7 +73,7 @@
       "description": "A process id within the Linux limit (2^22); a string given for it stays untrusted text.",
       "type": ["integer", "object", "null"],
       "minimum": 0,
-      "maximum": 4194304,
+      "maximum": 4194303,
       "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
       "additionalProperties": false,
       "properties": {

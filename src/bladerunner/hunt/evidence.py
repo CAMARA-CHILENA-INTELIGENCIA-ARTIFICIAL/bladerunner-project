@@ -60,6 +60,7 @@ _UNSERIALIZABLE = "unserializable"
 _REFUSED_BY_REDACTION = "redaction_refused"
 _TOO_LARGE = "too_large"
 _REASONS = (_REFUSED_BY_REDACTION, _TOO_LARGE, _UNSERIALIZABLE)
+REASONS_NOT_STORED = frozenset(_REASONS)  # for readers of the evidence
 
 # Limit for an event or session.json, in bytes. Redaction accepts 256 Ki bytes of JSON, and at worst
 # each byte becomes a fingerprint of 35.

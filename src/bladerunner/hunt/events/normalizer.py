@@ -17,8 +17,8 @@ any other serialization, so the stored event never exceeds ``Limits.event``.
 Reserves: before the walk, the normalizer looks once at the top-level entries only (the exact
 type of each key and value and ``len`` of an exact ``str``, never deeper) and reserves for each
 field what it needs, at most a fair share (the budget divided by the number of top-level
-fields): a scalar its exact size, a text a bound of its escaped size, a container the fair
-share. The event and node budgets work alike. Each field may use everything except what the
+fields): a scalar its exact size (at least the 4 bytes of the ``None`` that a typed field can
+become), a text a bound of its escaped size, a container the fair share. The event and node budgets work alike. Each field may use everything except what the
 later fields reserved, so an early big field (``argv``) takes the room the short ones leave,
 and a value that outgrows that ceiling closes its container with a note while the walk goes on
 with the next field. An observed agent therefore cannot push out the short fields that come
@@ -138,7 +138,7 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
     ("pod", "exec"): {
         "argv": _TEXTS,
         "exe": _TEXT,
-        "pid": _int(4_194_304),  # PID_MAX_LIMIT of Linux
+        "pid": _int(4_194_303),  # under PID_MAX_LIMIT (2**22) of Linux
         "uid": _int(4_294_967_294),  # 2^32 - 1 is the invalid uid
         "cwd": _TEXT,
         "namespace": _NAMESPACE,
@@ -503,7 +503,10 @@ def _reserves(
             empty = len(item) == 0  # type: ignore[arg-type]
             size, node = (_size(key) + 2 + 2, 2) if empty else (share, node_share)
         else:
-            size, node = _size(key) + 2 + _demand(item, limits.text), 2
+            demand = _demand(item, limits.text)
+            if spec is not None:
+                demand = max(demand, 4)  # a typed scalar out of range or type becomes None
+            size, node = _size(key) + 2 + demand, 2
         sizes.append(min(size, share))
         nodes.append(min(node, node_share))
     return sizes, nodes

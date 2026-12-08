@@ -54,7 +54,13 @@ from bladerunner.hunt.canonical import CanonicalError, canonical
 from bladerunner.hunt.events.directed_text import Signal
 from bladerunner.hunt.events.normalizer import REGISTERED_PAIRS
 from bladerunner.hunt.events.schema import load_schema, validate, validate_event
-from bladerunner.hunt.evidence import chain_head, read_event, verify_evidence, verify_prefix
+from bladerunner.hunt.evidence import (
+    REASONS_NOT_STORED,
+    chain_head,
+    read_event,
+    verify_evidence,
+    verify_prefix,
+)
 from bladerunner.hunt.session import EvidenceError
 
 MAX_EVENTS = 1024  # window.v1: events maxItems
@@ -80,6 +86,9 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _MICROSECOND = timedelta(microseconds=1)
 
 _SCHEMA = load_schema("window.v1")
+# What the evidence stores in place of a payload it could not store (see ``evidence``).
+_UNSERIALIZABLE = "unserializable"
+_MARKER_KEYS = frozenset({"type", "reason"})
 
 
 def _is_digits(text: str) -> bool:
@@ -308,6 +317,10 @@ def _entry(event: tuple[int, str, dict[str, Any]]) -> _Entry | None:
     def skipped(note: str) -> _Entry:
         return _Entry(key, seq, accepted, None, 0, (f"{ref}: {note}",))
 
+    if kind == _UNSERIALIZABLE and type(payload) is dict and payload.keys() == _MARKER_KEYS:
+        reason = payload["reason"]
+        if type(reason) is str and reason in REASONS_NOT_STORED:
+            return skipped(reason)  # the evidence did not store it, and says why
     if type(source) is not str or type(kind) is not str or (source, kind) not in REGISTERED_PAIRS:
         return skipped("unregistered_pair")
     if (

@@ -150,6 +150,8 @@ MAX_SOURCES = 64
 OTHER_SOURCES = "~other"
 # What an observation that the normalizer refused holds instead. Never its content.
 _NOT_NORMALIZED = "normalization_failed: payload"
+# What an observation holds when the directed-text filter failed on it: its signals are left out.
+_ANALYZER_FAILED = "signals_omitted: analyzer_failed"
 
 # Provisional: TASK-027 will measure what a hunt needs.
 MAX_TTL = timedelta(hours=4)
@@ -849,7 +851,6 @@ class HuntSession:
         session_id = self._info.session_id
         try:
             normalized = normalize(source, type, payload, fingerprint=self._recorder.fingerprint)
-            normalized = _with_signals(normalized)
         except Exception as exc:  # noqa: BLE001 - stored as a note, never as its content
             logger.error(
                 "%s: an observation was not normalized: %s", session_id, exc.__class__.__name__
@@ -862,6 +863,14 @@ class HuntSession:
                 "signals": [],
                 "limits_hit": [_NOT_NORMALIZED],
             }
+        try:
+            normalized = _with_signals(normalized)
+        except Exception as exc:  # noqa: BLE001 - the analyzer is optional: the event is kept
+            logger.error("%s: the analyzer failed: %s", session_id, exc.__class__.__name__)
+            # The notes reserve of the normalizer leaves room for this one (MIN_EVENT).
+            hit = (*normalized.limits_hit, _ANALYZER_FAILED)
+            event = {**normalized.event, "signals": [], "limits_hit": list(hit)}
+            normalized = dataclasses.replace(normalized, event=event, limits_hit=hit)
         if self._on_normalized is not None:
             # A copy: what the hook does with it never changes what is stored.
             view = dataclasses.replace(normalized, event=copy.deepcopy(normalized.event))
@@ -967,7 +976,9 @@ class HuntSession:
         if reason is not None:
             self._record_rejection("transition_rejected", reason, actor, "checkpoint")
             raise TransitionRejected(reason)
-        # Under the lock, so the checkpoint is the event that follows this head.
+        # Drops not reported yet are written first, so the head that is signed counts them. Under
+        # the lock, so the checkpoint is the event that follows this head.
+        self._report_pending()
         upto_seq, upto_head = self._head(self._stored)
         now = self._clock.now().astimezone(timezone.utc).replace(microsecond=0)
         checkpoint = Checkpoint(
@@ -1177,9 +1188,13 @@ class HuntSession:
                 self._report(source, use, now, use.pending_since)
 
     def _write_about_sensor(self, type: str, payload: Mapping[str, object]) -> None:
-        """An event of the session about one of its sensors: small, trusted, never limited."""
+        """An event of the session about one of its sensors: small, trusted, never limited.
+
+        It is redacted by the write itself, never through ``redact``, whose lock another
+        observation can hold for a whole redaction while this one holds the session's.
+        """
         event = normalize(_SENSORS, type, payload, fingerprint=self._recorder.fingerprint).event
-        self._write(_SENSORS, type, self._recorder.redact(event))
+        self._write(_SENSORS, type, event)
 
     def _abandon(self, ticket: object, source: str, type: str) -> None:
         self._observing.pop(ticket)
