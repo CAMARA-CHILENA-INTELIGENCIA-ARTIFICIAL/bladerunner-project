@@ -16,12 +16,14 @@ from bladerunner.hunt.events.normalizer import Limits, normalize
 
 LIMITS = Limits(text=64, event=24_000, nodes=60, depth=5, items=8)
 
+
 class _Str(str):
     pass
 
 
 class _Odd:
-    pass
+    def __repr__(self) -> str:
+        return "Odd()"
 
 
 _leaf = st.one_of(
@@ -33,7 +35,7 @@ _leaf = st.one_of(
     st.binary(max_size=20),
     st.builds(_Str, st.text(max_size=20)),
     st.just(_Odd()),
-    st.just(type("N" * 5000, (), {})()),
+    st.just(type("N" * 5000, (), {"__repr__": lambda self: "N"})()),
 )
 _keys = st.one_of(st.text(max_size=10), st.integers(), st.builds(_Str, st.text(max_size=5)))
 _values = st.recursive(
@@ -53,6 +55,12 @@ def _fp(text: str) -> str:
 
 
 def _depth(node: object) -> int:
+    if (
+        isinstance(node, dict)
+        and node.get("untrusted") is True
+        and isinstance(node.get("quoted"), str)
+    ):
+        return 0  # an untrusted-text record counts as a leaf
     if isinstance(node, dict):
         return 1 + max((_depth(v) for v in node.values()), default=0)
     if isinstance(node, list):

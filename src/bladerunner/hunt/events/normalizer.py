@@ -5,22 +5,40 @@
 The payload comes from the observed agent, so nothing in it is trusted. The normalizer reads
 it once, measuring and copying together, and stores only the copy. It accepts the exact JSON
 types (``dict``, ``list``, ``str``, ``int``, finite ``float``, ``bool``, ``None``); any other
-value, including subclasses and custom mappings, is replaced by a note and never walked, and
-its siblings are kept. Text over the cap keeps its start and a keyed fingerprint of what was
-read. The result has not been through the redactor: ``raw_view`` is for memory only.
+value, including subclasses and custom mappings, is replaced by ``None`` and a note, and is
+never touched: no method of it runs, not even ``len`` or ``type(x).__name__``.
+
+Every string kept in ``fields`` is wrapped as an untrusted-text record, short or long, so a
+record in the output can only have been built here: a dict taken from the payload has its own
+strings wrapped and never equals one. Keys stay plain text and are bounded. The size of the
+event is counted as the bytes of its compact JSON form with ASCII escapes, an upper bound of
+any other serialization, so the stored event never exceeds ``Limits.event``.
+
+``limits_hit`` holds notes of a fixed vocabulary (``kind: path``). The path is made only of
+validated keys cut to 32 characters, so a note can carry a fragment of a hostile key.
+The result has not been through the redactor: ``raw_view`` is for memory only.
 """
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 _MAX_NOTES = 64
-_MAX_PATH = 96
+_MAX_NOTE = 256
+_MAX_PATH = 160
+_SEGMENT = 32
+_KEY_MAX = 256
 _MAX_INT_BITS = 64
-_NODE_COST = 8
+_KEY_PREFIX = 256
 _KEY_MARK = "PRIVATE KEY"
+_MAX_SOURCE = 32
+_MAX_TYPE = 64
+_NOTES_RESERVE = (_MAX_NOTES + 1) * (_MAX_NOTE + 3)
+_HALT = object()
 _type_of = type  # normalize() has a parameter named ``type``
 
 
@@ -44,64 +62,98 @@ class Normalized:
     limits_hit: tuple[str, ...]
 
 
+def _size(value: object) -> int:
+    return len(json.dumps(value, separators=(",", ":"), allow_nan=False))
+
+
+def _render(path: Any) -> str:
+    parts: list[str] = []
+    while path is not None:
+        parent, segment = path
+        if isinstance(segment, int):
+            parts.append(f"[{segment}]")
+        else:
+            parts.append("." + "".join(c if c.isprintable() else "?" for c in segment[:_SEGMENT]))
+        path = parent
+    return "".join(reversed(parts)).lstrip(".")[:_MAX_PATH]
+
+
 class _State:
-    def __init__(self, fingerprint: Callable[[str], str], limits: Limits) -> None:
+    def __init__(self, fingerprint: Callable[[str], str], limits: Limits, budget: int) -> None:
         self.fingerprint = fingerprint
         self.limits = limits
+        self.budget = budget
         self.notes: list[str] = []
         self.nodes = 0
         self.size = 0
         self.halted = False
 
-    def note(self, path: str, reason: str) -> None:
+    def note(self, kind: str, path: tuple[object, ...] | None) -> None:
         if len(self.notes) < _MAX_NOTES:
-            self.notes.append(f"{path[:_MAX_PATH]}: {reason}")
+            note = f"{kind}: {_render(path)}"[:_MAX_NOTE]
+            if note not in self.notes:  # the same cut at the same place is told once
+                self.notes.append(note)
         elif len(self.notes) == _MAX_NOTES:
-            self.notes.append("limits_hit: further notes omitted")
+            self.notes.append("notes_omitted")
 
-    def halt(self, path: str, reason: str) -> str:
-        if not self.halted:
-            self.halted = True
-            self.note(path, reason)
-        return f"[omitted: {reason}]"
+    def halt(self, kind: str, path: tuple[object, ...] | None) -> None:
+        self.halted = True
+        self.note(kind, path)
 
-    def omit(self, path: str, reason: str) -> str:
-        self.note(path, reason)
-        return f"[omitted: {reason}]"
+    def charge(self, cost: int, path: tuple[object, ...] | None) -> bool:
+        if self.size + cost > self.budget:
+            self.halt("event_size", path)
+            return False
+        self.size += cost
+        return True
 
 
-def _text(state: _State, text: str, length: int) -> object:
-    """A kept string, or the record of a cut one (``length`` is the original length)."""
-    cap = state.limits.text
-    if length <= cap:
-        return text
-    kept = text[:cap]
-    return {
+_Pair = tuple[object, object]
+
+
+def _scalar(state: _State, value: object, cost: int, path: tuple[object, ...] | None) -> object:
+    return (value, value) if state.charge(cost, path) else _HALT
+
+
+def _omit(state: _State, kind: str, path: tuple[object, ...] | None) -> object:
+    state.note(kind, path)
+    return _scalar(state, None, 4, path)
+
+
+def _record(state: _State, kept: str, length: int, path: tuple[object, ...] | None) -> object:
+    truncated = length > len(kept)
+    if truncated:
+        state.note("text_truncated", path)
+    record = {
         "untrusted": True,
         "quoted": kept,
-        "truncated": True,
+        "truncated": truncated,
         "length": length,
         "fingerprint": state.fingerprint(kept),
     }
+    if not state.charge(_size(record), path):
+        return _HALT
+    return record, kept
 
 
-def _string(state: _State, path: str, text: str) -> object:
-    state.size += min(len(text), state.limits.text)
-    if len(text) > state.limits.text:
-        state.note(path, f"text over {state.limits.text} characters, truncated")
-    return _text(state, text, len(text))
-
-
-def _joined_key(state: _State, path: str, items: list[object]) -> object | None:
+def _joined_key(
+    state: _State, items: list[object], path: tuple[object, ...] | None
+) -> object | None:
     """Join a list of lines holding a private key, so the redactor sees it as one text."""
     first = items[0] if items else None
-    if not isinstance(first, str) or "BEGIN" not in first or _KEY_MARK not in first:
+    if type(first) is not str:
+        return None
+    prefix = first[:_KEY_PREFIX]
+    if "BEGIN" not in prefix or _KEY_MARK not in prefix:
         return None
     head = items[: state.limits.items]
     lines = [line for line in head if type(line) is str]
     if len(lines) != len(head):
         return None
+    if len(items) > len(head):
+        state.note("items", path)
     cap = state.limits.text
+    # length covers the lines that were joined (the first ``items`` ones)
     length = sum(len(line) for line in lines) + len(lines) - 1
     pieces: list[str] = []
     room = cap
@@ -111,90 +163,101 @@ def _joined_key(state: _State, path: str, items: list[object]) -> object | None:
         piece = line[:room]
         pieces.append(piece)
         room -= len(piece) + 1
-    joined = "\n".join(pieces)[:cap]
-    state.size += len(joined)
-    if len(items) > len(head):
-        state.note(path, f"more than {state.limits.items} items, cut")
-    if length > cap:
-        state.note(path, f"text over {cap} characters, truncated")
-    return _text(state, joined, length) if length > cap else joined
+    return _record(state, "\n".join(pieces)[:cap], length, path)
 
 
-def _value(state: _State, value: object, path: str, depth: int) -> object:
+def _value(state: _State, value: object, path: tuple[object, ...] | None, depth: int) -> object:
     state.nodes += 1
-    state.size += _NODE_COST
     limits = state.limits
     if state.nodes > limits.nodes:
-        return state.halt(path, f"more than {limits.nodes} nodes")
-    if state.size > limits.event:
-        return state.halt(path, f"event over {limits.event} bytes")
+        state.halt("nodes", path)
+        return _HALT
     kind = type(value)
-    if value is None or kind is bool:
-        return value
+    if value is None:
+        return _scalar(state, None, 4, path)
+    if kind is bool:
+        return _scalar(state, value, 5, path)
     if kind is int:
         if value.bit_length() > _MAX_INT_BITS:  # type: ignore[attr-defined]
-            return state.omit(path, f"integer over {_MAX_INT_BITS} bits")
-        return value
+            return _omit(state, "int_too_large", path)
+        return _scalar(state, value, len(str(value)), path)
     if kind is float:
         if not math.isfinite(value):  # type: ignore[arg-type]
-            return state.omit(path, "non-finite number")
-        return value
+            return _omit(state, "non_finite_float", path)
+        return _scalar(state, value, len(repr(value)), path)
     if kind is str:
-        return _string(state, path, value)  # type: ignore[arg-type]
+        text: str = value  # type: ignore[assignment]
+        return _record(state, text[: limits.text], len(text), path)
     if kind is dict or kind is list:
         if depth > limits.depth:
-            return state.omit(path, f"depth over {limits.depth}")
+            return _omit(state, "depth", path)
         if kind is dict:
             return _mapping(state, value, path, depth)  # type: ignore[arg-type]
         return _sequence(state, value, path, depth)  # type: ignore[arg-type]
-    return state.omit(path, f"unsupported type {kind.__name__}")
+    return _omit(state, "unsupported_type", path)
 
 
 def _mapping(
-    state: _State, value: dict[object, object], path: str, depth: int
-) -> dict[str, object]:
+    state: _State, value: dict[object, object], path: tuple[object, ...] | None, depth: int
+) -> object:
+    if not state.charge(2, path):
+        return _HALT
     out: dict[str, object] = {}
-    count = 0
-    for key, item in list(value.items()):
-        if state.halted:
-            break
-        if type(key) is not str:
-            state.note(path, f"key of type {type(key).__name__} dropped")
-            continue
-        if count >= state.limits.items:
-            state.note(path, f"more than {state.limits.items} items, cut")
-            break
-        if len(key) > state.limits.text:
-            state.note(path, "key too long, dropped")
-            continue
-        count += 1
-        state.size += len(key)
-        out[key] = _value(state, item, f"{path}.{key[:32]}", depth + 1)
-    return out
+    raw: dict[str, object] = {}
+    seen = 0
+    try:
+        for key, item in value.items():
+            if state.halted:
+                break
+            seen += 1
+            state.nodes += 1
+            if seen > state.limits.items:
+                state.note("items", path)
+                break
+            if state.nodes > state.limits.nodes:
+                state.halt("nodes", path)
+                break
+            if type(key) is not str:
+                state.note("non_str_key", path)
+                continue
+            if len(key) > _KEY_MAX:
+                state.note("key_too_long", path)
+                continue
+            if not state.charge(_size(key) + 2, path):
+                break
+            child = _value(state, item, (path, key), depth + 1)
+            if child is _HALT:
+                break
+            out[key], raw[key] = child  # type: ignore[misc]
+    except RuntimeError:  # pragma: no cover - needs another thread to resize the dict mid-walk
+        state.note("changed_while_read", path)
+    return out, raw
 
 
-def _sequence(state: _State, value: list[object], path: str, depth: int) -> object:
-    joined = _joined_key(state, path, value)
+def _sequence(
+    state: _State, value: list[object], path: tuple[object, ...] | None, depth: int
+) -> object:
+    if not state.charge(2, path):
+        return _HALT
+    joined = _joined_key(state, value, path)
     if joined is not None:
         return joined
     out: list[object] = []
+    raw: list[object] = []
     for index, item in enumerate(value):
         if state.halted:
             break
         if index >= state.limits.items:
-            state.note(path, f"more than {state.limits.items} items, cut")
+            state.note("items", path)
             break
-        out.append(_value(state, item, f"{path}[{index}]", depth + 1))
-    return out
-
-
-def _copy(node: object) -> object:
-    """Deep copy of data that is already JSON-typed and depth-bounded."""
-    if type(node) is dict:
-        return {key: _copy(item) for key, item in node.items()}  # type: ignore[attr-defined]
-    if type(node) is list:
-        return [_copy(item) for item in node]  # type: ignore[attr-defined]
-    return node
+        if not state.charge(1, path):
+            break
+        child = _value(state, item, (path, index), depth + 1)
+        if child is _HALT:
+            break
+        out.append(child[0])  # type: ignore[index]
+        raw.append(child[1])  # type: ignore[index]
+    return out, raw
 
 
 def normalize(
@@ -206,15 +269,25 @@ def normalize(
     limits: Limits = Limits(),
 ) -> Normalized:
     """Normalize ``payload`` in one pass; the original is read, never modified or stored."""
-    if not isinstance(source, str) or not isinstance(type, str):
+    if _type_of(source) is not str or _type_of(type) is not str:
         raise TypeError("source and type must be text")
-    state = _State(fingerprint, limits)
-    fields: dict[str, object]
+    if not 1 <= len(source) <= _MAX_SOURCE:
+        raise ValueError(f"source must have 1 to {_MAX_SOURCE} characters")
+    if not 1 <= len(type) <= _MAX_TYPE:
+        raise ValueError(f"type must have 1 to {_MAX_TYPE} characters")
+    envelope = _size(
+        {"v": 1, "source": source, "type": type, "fields": {}, "signals": [], "limits_hit": []}
+    )
+    state = _State(fingerprint, limits, limits.event - envelope - _NOTES_RESERVE)
+    root: tuple[object, ...] = (None, "fields")
+    fields: object = {}
+    raw_fields: object = {}
     if _type_of(payload) is dict:
-        fields = _mapping(state, payload, "fields", 1)  # type: ignore[arg-type]
+        pair = _mapping(state, payload, root, 1)  # type: ignore[arg-type]
+        if pair is not _HALT:
+            fields, raw_fields = pair  # type: ignore[misc]
     else:
-        state.note("payload", f"unsupported type {_type_of(payload).__name__}, fields left empty")
-        fields = {}
+        state.note("unsupported_type", (None, "payload"))
     hit = tuple(state.notes)
     event: dict[str, object] = {
         "v": 1,
@@ -224,5 +297,5 @@ def normalize(
         "signals": [],
         "limits_hit": list(hit),
     }
-    raw_view: dict[str, object] = {"v": 1, "source": source, "type": type, "fields": _copy(fields)}
+    raw_view: dict[str, object] = {"v": 1, "source": source, "type": type, "fields": raw_fields}
     return Normalized(event=event, raw_view=raw_view, limits_hit=hit)

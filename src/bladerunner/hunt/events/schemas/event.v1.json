@@ -26,7 +26,7 @@
         "quoted": {"type": "string", "maxLength": 65536},
         "truncated": {"type": "boolean"},
         "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
-        "fingerprint": {"type": "string", "minLength": 64, "maxLength": 64}
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
       }
     },
     "signal": {

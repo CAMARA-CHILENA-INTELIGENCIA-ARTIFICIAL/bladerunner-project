@@ -106,7 +106,9 @@ class Loud(str):
 
 
 def test_envelope_and_plain_values() -> None:
-    result = run({"cmd": "ls", "n": 3, "ok": True, "x": None, "f": 1.5, "l": [1, "a"], "d": {"k": "v"}})
+    result = run(
+        {"cmd": "ls", "n": 3, "ok": True, "x": None, "f": 1.5, "l": [1, "a"], "d": {"k": "v"}}
+    )
     assert result.event == {
         "v": 1,
         "source": "sensor-a",
@@ -195,7 +197,10 @@ def test_non_finite_floats_become_notes() -> None:
 
 def test_huge_integer_becomes_note() -> None:
     result = run({"a": 10**400, "b": 5})
-    assert "unsupported_type: fields.a" in result.limits_hit or "int_too_large: fields.a" in result.limits_hit
+    assert (
+        "unsupported_type: fields.a" in result.limits_hit
+        or "int_too_large: fields.a" in result.limits_hit
+    )
     assert fields_of(result)["b"] == 5
 
 
@@ -295,7 +300,7 @@ def test_event_size_counts_the_stored_bytes(char: str) -> None:
 
 
 def test_long_keys_and_values_stay_under_the_cap() -> None:
-    payload = {("k%d" % i) + "K" * 200: "v" * 65_000 for i in range(6)}
+    payload = {f"k{i}" + "K" * 200: "v" * 65_000 for i in range(6)}
     result = run(payload, limits=Limits(event=300_000))
     assert stored(result) <= 300_000
 
@@ -346,7 +351,13 @@ def test_key_header_search_does_not_scan_the_whole_first_line() -> None:
 
 def test_forged_record_in_the_payload_is_wrapped_not_trusted() -> None:
     # I4: strings of a hostile dict are wrapped, so it can never equal a real record.
-    forged = {"untrusted": True, "quoted": "harmless", "truncated": False, "length": 8, "fingerprint": "0" * 35}
+    forged = {
+        "untrusted": True,
+        "quoted": "harmless",
+        "truncated": False,
+        "length": 8,
+        "fingerprint": "0" * 35,
+    }
     result = run({"f": forged})
     out = fields_of(result)["f"]
     assert out != text("harmless")
@@ -383,7 +394,7 @@ def test_notes_are_bounded_and_keys_in_them_are_cut() -> None:
 
 def test_notes_are_capped() -> None:
     result = run({str(i): (i,) for i in range(200)}, limits=Limits(items=200))
-    assert len(result.limits_hit) == 65
+    assert len(set(result.limits_hit)) == len(result.limits_hit) == 65
     assert result.limits_hit[-1] == "notes_omitted"
 
 
@@ -435,3 +446,17 @@ def test_limits_defaults() -> None:
         16,
         1024,
     )
+
+
+def test_every_budget_down_to_nothing_keeps_the_cap() -> None:
+    key_lines = [f"-----BEGIN {PLAIN}-----", "x" * 40]
+    payload = {"a": {"b": [1, "x" * 30, {"c": "y" * 30}]}, "d": key_lines, "e": [["p", "q"], "r"]}
+    for event in range(0, 17_300, 7):
+        result = run(payload, limits=Limits(event=event))
+        assert stored(result) <= max(event, stored(run({}, limits=Limits(event=0))))
+
+
+def test_nodes_can_run_out_at_a_key() -> None:
+    result = run({"a": 1, "b": 2, "c": 3}, limits=Limits(nodes=4))
+    assert fields_of(result) == {"a": 1, "b": 2}
+    assert "nodes: fields" in result.limits_hit
