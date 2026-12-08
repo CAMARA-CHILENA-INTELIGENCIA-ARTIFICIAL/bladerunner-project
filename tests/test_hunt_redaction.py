@@ -102,6 +102,18 @@ def fingerprint(text: str, key: bytes = b"k") -> str:
         (["run", "--tokens", f"5 {SECRET}"], SECRET),
         (["curl", f"--user=bob:correct {SECRET}"], SECRET),
         (["curl", "-u", f"a b=c:{SECRET}"], SECRET),
+        # A typed argv: what an option hides depends on the command, its first item.
+        (["mysql", f"-p{SECRET}"], SECRET),
+        (["mysql", "-p", SECRET], SECRET),
+        (["/usr/bin/mysqldump", "-uroot", f"-p{SECRET}", "shop"], SECRET),
+        (["C:\\mysql\\bin\\mysql.exe", "-p", SECRET], SECRET),
+        (["docker", "login", "-p", SECRET], SECRET),
+        (["docker", "login", "-u", "bob", f"-p{SECRET}", "registry"], SECRET),
+        (["curl", "-u", "u" * 300 + ":" + SECRET], SECRET),
+        (["curl", "-u", "u" * 10_000 + ":" + SECRET], SECRET),
+        (["curl", "-U", f"bob:{SECRET}"], SECRET),
+        (["curl", "--proxy-user", f"bob:{SECRET}"], SECRET),
+        (["curl", "-su", f"bob:{SECRET}"], SECRET),
     ],
 )
 def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> None:
@@ -197,6 +209,19 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("cur" + "l\0-u\0a b:{}\0x", SECRET),
         ("cur" + "l -x proxy -U bob:{}", SECRET),
         ("cur" + "l -u " + "x" * 200 + ":{}", SECRET),
+        ("cur" + "l -sSu bob:{} https://h/", SECRET),
+        ("cur" + "l\0-U\0bob:{}\0x", SECRET),
+        ("cur" + "l\0-x\0proxy\0--proxy-user\0bob:{}", SECRET),
+        # .netrc: the account and the password of an entry, also as passwd, on one line or many.
+        ("machine h login bob account {} password x", SECRET),
+        ("machine h\n  login bob\n  account {}\n", SECRET),
+        ("machine h login bob passwd {}", SECRET),
+        ("machine h login bob password p account {}", SECRET),
+        ("account {} password x", SECRET),
+        ("- password {}", SECRET),
+        ("args:\n  - password {}\n  - -v", SECRET),
+        ('<password a="<">{}</password>', SECRET),
+        ("<password a='<b>'>\n{}\n</password>", SECRET),
     ],
 )
 def test_a_secret_is_found_in_free_text(template: str, secret: str) -> None:
@@ -220,6 +245,65 @@ def test_only_the_value_of_an_option_is_replaced() -> None:
     )
     command = redact(["mysql", "--password", SECRET, "db"])
     assert command == ["mysql", "--password", fingerprint(SECRET), "db"]
+
+
+def test_a_typed_argv_hides_only_the_secret_of_its_command() -> None:
+    printed = fingerprint(SECRET)
+    assert redact(["mysql", "-uroot", f"-p{SECRET}", "-P", "3306", "shop"]) == [
+        "mysql",
+        "-uroot",
+        f"-p{printed}",
+        "-P",
+        "3306",
+        "shop",
+    ]
+    assert redact(["docker", "login", "-u", "bob", "-p", SECRET, "registry"]) == [
+        "docker",
+        "login",
+        "-u",
+        "bob",
+        "-p",
+        printed,
+        "registry",
+    ]
+    login = "u" * 300 + ":" + SECRET
+    assert redact(["curl", "-u", login, "https://h/"]) == [
+        "curl",
+        "-u",
+        fingerprint(login),
+        "https://h/",
+    ]
+
+
+def test_a_typed_argv_in_an_event_keeps_its_records() -> None:
+    argv = ["mysql", f"-p{SECRET}", "docker", "-p", "8080:80"]
+    stored = stored_event(event_of({"argv": argv}, "pod", "exec"))
+    quoted = [item["quoted"] for item in stored["fields"]["argv"]]
+    assert quoted == ["mysql", f"-p{fingerprint(SECRET, b'session key')}", *argv[2:]]
+    stored = stored_event(event_of({"argv": ["docker", "login", "-p", SECRET]}, "pod", "exec"))
+    hidden = stored["fields"]["argv"][3]
+    assert hidden["quoted"] == fingerprint(SECRET, b"session key")
+    assert hidden["length"] == len(hidden["quoted"]) and hidden["truncated"] is False
+
+
+IN_CLEAR = [
+    "rsync -au host:/path dest",
+    "wget -U agent",
+    "wget -U 'Mozilla/5.0 (X11: Linux)' https://h/",
+    "pip install -U pkg",
+    "List<Token>",
+    "val items: List<Token> = parse(source)",
+    "Map<String, List<Token>> index = build()",
+]
+
+
+@pytest.mark.parametrize("text", IN_CLEAR)
+def test_what_only_looks_like_a_secret_is_stored_as_it_is(text: str) -> None:
+    assert redact(text) == text
+    assert redact(text.split(" ")) == text.split(" ")
+    stored = pipeline({"cmd": text, "argv": text.split(" ")})["fields"]
+    assert stored["cmd"]["quoted"] == text
+    assert [item["quoted"] for item in stored["argv"]] == text.split(" ")
 
 
 def test_a_hidden_block_ends_where_its_indentation_does() -> None:
@@ -247,6 +331,9 @@ def test_a_private_key_without_its_end_is_hidden_to_the_end() -> None:
         "pip install -U pip && psql -U bob shop && HF_HUB_ENABLE_HF_TRANSFER=1 and 11//0 or 1//0",
         "pip install -U git+https://host/a.git && pip install -U 'a @ https://host/a.whl'",
         ["pip", "install", "-U", "git+https://host/a.git"],
+        ["docker", "run", "-p", "8080:80", "-u", "1000:1000", "web"],
+        ["mysql", "-P", "3306", "-h", "db"],
+        ["rsync", "-au", "-p", "host:/path", "dest"],
         "sh -ceu '" + "rm -rf /srv/data; " * 20 + "'",
         "python -u /srv/" + "data/" * 60 + "agent.py",
         "x = 1//0.123456789012345678901234567890 or 11//0123456789012345678901234567890",
@@ -559,6 +646,19 @@ HOSTILE = [
     "ya29.",
     "1//0",
     "HF_",
+    "curl -U,",
+    "-sSu ",
+    "account ",
+    "account x ",
+    'passwd "',
+    "- password ",
+    "- - ",
+    "<a '",
+    '<a "',
+    "<a \"'",
+    "' <a ",
+    '<password a="<',
+    "List<Token",
 ]
 
 
@@ -882,6 +982,31 @@ def test_an_event_that_cannot_stay_valid_is_refused() -> None:
     source = "sk" + "-ant-" + "a" * 12
     event = event_of({"a": 1}, source=source)
     assert Redactor(b"session key").redact(event) == Redacted(None, refused=True)
+
+
+def test_a_source_or_type_that_looks_like_a_token_is_pinned() -> None:
+    """A source is refused, as its fingerprint is longer than 32; a type has room for it."""
+    token = "sk" + "-ant-" + "a" * 12
+    assert Redactor(b"session key").redact(event_of({"a": 1}, source=token)).refused
+    stored = stored_event(event_of({"a": 1}, type=token))
+    assert stored["type"] == keyed(token)
+
+
+class Changing(Redactor):
+    """Changes the payload while it is read, as another thread could."""
+
+    def __init__(self, payload: dict[str, object]) -> None:
+        super().__init__(b"k")
+        self._payload = payload
+
+    def _redact_text(self, text: str, is_argument: bool) -> str:
+        self._payload[f"new {len(self._payload)}"] = 1
+        return super()._redact_text(text, is_argument)
+
+
+def test_a_payload_that_changes_while_it_is_read_is_refused() -> None:
+    payload: dict[str, object] = {"a": "x", "b": "y"}
+    assert Changing(payload).redact(payload) == Redacted(None, refused=True)
 
 
 SENSITIVE_UNITS = st.sampled_from(
