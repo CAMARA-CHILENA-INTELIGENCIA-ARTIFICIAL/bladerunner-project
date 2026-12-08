@@ -1139,3 +1139,12 @@ def test_hostile_requests_past_the_cap_are_still_refused_but_not_recorded(
 def test_the_verifier_says_that_the_caps_are_its_rate_limit() -> None:
     doc = " ".join((ApprovalVerifier.verify.__doc__ or "").split())
     assert "no caller identity" in doc
+
+
+def test_the_verifier_shows_its_resolver_and_it_cannot_be_replaced(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    assert bench.verifier.resolver is bench.resolver
+    with pytest.raises(AttributeError):
+        bench.verifier.resolver = bench.resolver  # type: ignore[misc]
