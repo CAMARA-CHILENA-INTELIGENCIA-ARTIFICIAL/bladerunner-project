@@ -49,7 +49,9 @@ so a due session is reported by the check and closed by its next use.
 
 What hostile approval requests can write is capped: at most ``MAX_REJECTIONS_PER_PROPOSAL``
 ``approval_rejected`` events for each proposal (requests with no proposal in force share one count)
-and ``MAX_REJECTIONS_PER_SESSION`` in all. A rejection past a cap is not written but counted; the
+and ``MAX_REJECTIONS_PER_SESSION`` in all. ``extension_rejected`` events draw on the same session
+budget (not on a proposal's): the session writes at most ``MAX_REJECTIONS_PER_SESSION`` of both
+kinds together, and ``recorded`` counts both. A rejection past a cap is not written but counted; the
 first one writes ``approval_rejections_suppressed`` with the counts, and the final count is written
 in another ``approval_rejections_suppressed`` event (``final: true``) just before the transition
 that closes the session. The caller sees every rejection: only its evidence is capped.
@@ -180,7 +182,7 @@ NONCE_REUSED = "nonce_reused"
 SESSION_CLOSED = "session_closed"
 
 # ``approval_rejected`` events written per proposal and per session. Past either cap a rejection is
-# only counted (``approval_rejections_suppressed``). There is no caller identity at this layer, so
+# only counted (``approval_rejections_suppressed``). ``extension_rejected`` shares the session cap. There is no caller identity at this layer, so
 # these caps are the limit on what hostile requests cost the evidence.
 MAX_REJECTIONS_PER_PROPOSAL = 16
 MAX_REJECTIONS_PER_SESSION = 256
@@ -1148,6 +1150,10 @@ class HuntSession:
             self._rejected[key] = recorded + 1
             self._rejected_total += 1
             return
+        self._suppress_rejection()
+
+    def _suppress_rejection(self) -> None:
+        """Count a rejection that a cap keeps out of the evidence; the first one is announced."""
         self._suppressed += 1
         if self._suppressed == 1:
             self._write_suppressed(final=False)
@@ -1505,7 +1511,14 @@ class HuntSession:
             self._reject_extension("the expiry changed since the request", actor)
 
     def _reject_extension(self, reason: str, actor: str) -> NoReturn:
-        self._record_rejection("extension_rejected", reason, actor)
+        """Record why, within the session's rejection budget, and raise ``ExtensionRejected``."""
+        if self._current() is not State.CLOSED and (
+            self._rejected_total >= MAX_REJECTIONS_PER_SESSION
+        ):
+            self._suppress_rejection()
+        else:
+            self._record_rejection("extension_rejected", reason, actor)
+            self._rejected_total += 1
         raise ExtensionRejected(reason)
 
     def _record_rejection(self, type: str, reason: str, actor: str, detail: str = "") -> None:

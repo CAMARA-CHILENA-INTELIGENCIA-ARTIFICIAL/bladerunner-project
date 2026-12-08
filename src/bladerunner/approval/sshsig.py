@@ -6,9 +6,14 @@
 list without a shell and with a timeout. Only exit code 0 is success; a timeout, an
 exception or a missing binary is a rejection. ``find_principals`` only proposes candidates:
 the decision is always ``verify`` for one named principal and namespace.
+
+This module requires OpenSSH >= 8.2 (-Y find-principals). An older ssh-keygen has ``-Y sign`` and
+``-Y verify`` but exits non-zero on every ``find-principals``, so every signature is then an unknown
+signer: fail-closed, and the first such exit is logged once per process (``find_principals``).
 """
 
 import contextlib
+import logging
 import ntpath
 import os
 import posixpath
@@ -26,6 +31,11 @@ MAX_SIGNATURE_BYTES = 64 * 1024
 MAX_PAYLOAD_BYTES = 64 * 1024  # an approval payload is a few hundred bytes
 _CLEANUP_S = 0.2
 _IS_WINDOWS = os.name == "nt"
+
+logger = logging.getLogger(__name__)
+# Set by the first non-zero ``find-principals``: the warning is logged once per process, so hostile
+# requests, which all exit non-zero, cannot flood the log.
+_warned_find_principals = False
 
 
 class SshKeygenMissing(RuntimeError):
@@ -214,6 +224,21 @@ def find_principals(signature: bytes, signers: Path) -> tuple[str, ...] | None:
     if done is None or done[0] < 0:
         return None
     if done[0] != 0:
+        _warn_find_principals(done[0])
         return ()
     lines = done[1].decode("utf-8", errors="replace").splitlines()
     return tuple(line.strip() for line in lines if line.strip())
+
+
+def _warn_find_principals(returncode: int) -> None:
+    """Log, once per process, that find-principals exited non-zero. Only the exit code: never
+    its output or a path, which come from the request or name temporary files."""
+    global _warned_find_principals
+    if _warned_find_principals:
+        return
+    _warned_find_principals = True
+    logger.warning(
+        "ssh-keygen -Y find-principals exited %d: no known key matched, or this ssh-keygen lacks"
+        " find-principals (requires OpenSSH >= 8.2); logged once per process",
+        returncode,
+    )
