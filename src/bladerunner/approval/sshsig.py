@@ -192,21 +192,28 @@ def verify(
     return done is not None and done[0] == 0
 
 
-def find_principals(signature: bytes, signers: Path) -> tuple[str, ...]:
-    """Candidate principals whose key made ``signature``; empty on any failure.
+def find_principals(signature: bytes, signers: Path) -> tuple[str, ...] | None:
+    """Candidate principals whose key made ``signature``; None if ssh-keygen could not run.
+
+    ``()`` means that it ran and matched no key (ssh-keygen exits non-zero then, as it does for
+    a malformed signature). None means that it did not run or did not finish: no binary, a
+    timeout, an OS error, an argument it cannot take, a signature over the cap, or a child killed
+    by a signal.
 
     It ignores the namespace, so it never decides anything by itself. Its output may be a
     pattern or a list from the signers file: callers must only pass to ``verify -I`` principals
     taken from the parsed AllowedSigners, never a raw value returned here.
     """
     if len(signature) > MAX_SIGNATURE_BYTES:
-        return ()
+        return None
     try:
         with _signature_file(signature) as sig_path:
             done = _run(["-Y", "find-principals", "-f", str(signers), "-s", sig_path], None)
     except OSError:
-        return ()
-    if done is None or done[0] != 0:
+        return None
+    if done is None or done[0] < 0:
+        return None
+    if done[0] != 0:
         return ()
     lines = done[1].decode("utf-8", errors="replace").splitlines()
     return tuple(line.strip() for line in lines if line.strip())

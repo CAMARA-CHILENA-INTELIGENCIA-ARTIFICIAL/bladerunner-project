@@ -134,6 +134,13 @@ class ApprovalVerifier:
 
         While the session is open a rejection is recorded before it is raised. Once the session
         is closed, or when this is called inside another session operation, it is only logged.
+
+        Hostile requests are bounded by the session, not here: there is no caller identity at this
+        layer, so no per-caller rate limit. The session records at most
+        ``MAX_REJECTIONS_PER_PROPOSAL`` rejections per proposal and ``MAX_REJECTIONS_PER_SESSION``
+        per session, and counts the rest; every rejection is still raised. A request costs at
+        most ``MAX_SIGNATURES`` ``find_principals`` runs, plus the ``verify`` runs of the
+        principals they name (or of every covering principal, if one could not run).
         """
         return self._verify(request, session, None)
 
@@ -254,18 +261,29 @@ class ApprovalVerifier:
         self, data: bytes, signature: bytes, path: Path, covering: tuple[str, ...]
     ) -> tuple[str | None, ReasonCode | None]:
         """Who made ``signature`` over ``data``. Every decision is ``verify -I`` for a principal
-        of the parsed file; ``find_principals`` only puts the likely ones first."""
-        found = set(sshsig.find_principals(signature, path))
+        of the parsed file; ``find_principals`` only says which ones to try.
+
+        Each ``verify`` is one ssh-keygen process. When ``find_principals`` ran and named no
+        principal of the parsed file, no known key made the signature: ``unknown_signer`` at once,
+        without a ``verify``. Only when it could not run is every covering principal tried.
+        """
+        found = sshsig.find_principals(signature, path)
+        if found is None:
+            for principal in covering:
+                if sshsig.verify(data, signature, path, principal):
+                    return principal, None
+            return None, ReasonCode.UNKNOWN_SIGNER
         everyone = dict.fromkeys(signer.principal for signer in self._signers.signers)
         known = [principal for principal in everyone if principal in found]
-        first = [principal for principal in known if principal in covering]
-        for principal in first if known else list(covering):
-            if sshsig.verify(data, signature, path, principal):
+        if not known:
+            return None, ReasonCode.UNKNOWN_SIGNER
+        for principal in known:
+            if principal in covering and sshsig.verify(data, signature, path, principal):
                 return principal, None
         for principal in known:
             if principal not in covering and sshsig.verify(data, signature, path, principal):
                 return None, ReasonCode.ROLE_NOT_ALLOWED
-        return None, ReasonCode.BAD_SIGNATURE if known else ReasonCode.UNKNOWN_SIGNER
+        return None, ReasonCode.BAD_SIGNATURE
 
     @contextlib.contextmanager
     def _signers_file(self) -> Iterator[Path]:

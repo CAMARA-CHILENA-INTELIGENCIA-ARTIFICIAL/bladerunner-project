@@ -46,6 +46,13 @@ An approval is settled with ``settle_approval``: under the lock it runs a check 
 writes ``approval_rejected`` with the reason. A closed session writes neither: the reason is only
 logged. The check sees the session as it is (``ApprovalContext``); settling does not apply the TTL,
 so a due session is reported by the check and closed by its next use.
+
+What hostile approval requests can write is capped: at most ``MAX_REJECTIONS_PER_PROPOSAL``
+``approval_rejected`` events for each proposal (requests with no proposal in force share one count)
+and ``MAX_REJECTIONS_PER_SESSION`` in all. A rejection past a cap is not written but counted; the
+first one writes ``approval_rejections_suppressed`` with the counts, and the final count is written
+in another ``approval_rejections_suppressed`` event (``final: true``) just before the transition
+that closes the session. The caller sees every rejection: only its evidence is capped.
 """
 
 from __future__ import annotations
@@ -99,6 +106,7 @@ _SESSION_TYPES = (
     "proposal_opened",
     "approval_accepted",
     "approval_rejected",
+    "approval_rejections_suppressed",
     "policy_decision",
     "containment_verified",
     "containment_active",
@@ -170,6 +178,12 @@ LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
 # Reasons that the session itself gives when it settles an approval.
 NONCE_REUSED = "nonce_reused"
 SESSION_CLOSED = "session_closed"
+
+# ``approval_rejected`` events written per proposal and per session. Past either cap a rejection is
+# only counted (``approval_rejections_suppressed``). There is no caller identity at this layer, so
+# these caps are the limit on what hostile requests cost the evidence.
+MAX_REJECTIONS_PER_PROPOSAL = 16
+MAX_REJECTIONS_PER_SESSION = 256
 
 
 @dataclasses.dataclass(frozen=True)
@@ -553,6 +567,11 @@ class HuntSession:
         self._proposals = 0  # ids given, so that none is used twice
         self._proposal: ProposalRecord | None = None
         self._checkpoints: list[tuple[int, str | None]] = []  # where each one is, and its proposal
+        # ``approval_rejected`` written, per proposal id (None: no proposal) and in all, and those
+        # that were not written because of a cap.
+        self._rejected: dict[str | None, int] = {}
+        self._rejected_total = 0
+        self._suppressed = 0
         self._writing = False  # still set after a write means that it was interrupted
         self._manifest_sha256: str | None = None
 
@@ -1085,8 +1104,37 @@ class HuntSession:
                 self._write(_SESSION, "approval_accepted", {**summary, "current_head": head})
                 return True
             reason = NONCE_REUSED
-        self._write(_SESSION, "approval_rejected", {**summary, "reason": _recordable(reason)})
+        self._reject_approval(summary, reason)
         return False
+
+    def _reject_approval(self, summary: dict[str, object], reason: str) -> None:
+        """Write ``approval_rejected``, or count it if a cap is reached."""
+        key = None if self._proposal is None else self._proposal.proposal_id
+        recorded = self._rejected.get(key, 0)
+        if (
+            recorded < MAX_REJECTIONS_PER_PROPOSAL
+            and self._rejected_total < MAX_REJECTIONS_PER_SESSION
+        ):
+            self._write(_SESSION, "approval_rejected", {**summary, "reason": _recordable(reason)})
+            self._rejected[key] = recorded + 1
+            self._rejected_total += 1
+            return
+        self._suppressed += 1
+        if self._suppressed == 1:
+            self._write_suppressed(final=False)
+
+    def _write_suppressed(self, *, final: bool) -> None:
+        self._write(
+            _SESSION,
+            "approval_rejections_suppressed",
+            {
+                "suppressed": self._suppressed,
+                "recorded": self._rejected_total,
+                "max_per_proposal": MAX_REJECTIONS_PER_PROPOSAL,
+                "max_per_session": MAX_REJECTIONS_PER_SESSION,
+                "final": final,
+            },
+        )
 
     def _head(self, expected: int) -> tuple[int, str]:
         """The head of the evidence, which must be event ``expected``. If not, close.
@@ -1365,6 +1413,8 @@ class HuntSession:
             payload["unverified_action"] = True
         if target is State.CLOSED:
             self._report_pending()
+            if self._suppressed:
+                self._write_suppressed(final=True)
         others = [other for other in self._closing if other is not request]
         if target is State.CLOSED and others:
             payload["also_requested"] = [
