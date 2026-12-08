@@ -115,6 +115,15 @@ def fingerprint(text: str, key: bytes = b"k") -> str:
         (["curl", "--proxy-user", f"bob:{SECRET}"], SECRET),
         (["curl", "-su", f"bob:{SECRET}"], SECRET),
         ({"args": ["-u", f"bob:{SECRET}"]}, SECRET),
+        # A command behind a wrapper, or with a long path.
+        (["sudo", "curl", "-U", f"bob:{SECRET}"], SECRET),
+        (["sudo", "curl", "-su", f"bob:{SECRET}"], SECRET),
+        (["timeout", "5", "curl", "--proxy-user", f"bob:{SECRET}"], SECRET),
+        (["sudo", "mysql", f"-p{SECRET}"], SECRET),
+        (["sudo", "mysql", "-p", SECRET], SECRET),
+        (["env", "A=1", "docker", "login", "-p", SECRET], SECRET),
+        (["/" * 300 + "usr/bin/curl", "-U", f"bob:{SECRET}"], SECRET),
+        (["/" * 300 + "usr/bin/mysql", f"-p{SECRET}"], SECRET),
     ],
 )
 def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> None:
@@ -225,6 +234,16 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("args:\n  - password {}\n  - -v", SECRET),
         ('<password a="<">{}</password>', SECRET),
         ("<password a='<b>'>\n{}\n</password>", SECRET),
+        # A tag right after a word is still a tag when its closing tag follows.
+        ("x<password>{}</password>", SECRET),
+        ("List<password>{}</password>", SECRET),
+        ("a<token>{}</token>", SECRET),
+        # An unbalanced quote in a tag.
+        ("<password don't>{}</password>", SECRET),
+        ('<password a="x>{}</password>', SECRET),
+        # A command behind a wrapper.
+        ("sudo\0cur" + "l\0-U\0bob:{}", SECRET),
+        ("sudo\0mysql\0-p{}", SECRET),
     ],
 )
 def test_a_secret_is_found_in_free_text(template: str, secret: str) -> None:
@@ -295,6 +314,8 @@ IN_CLEAR = [
     "wget -U 'Mozilla/5.0 (X11: Linux)' https://h/",
     "pip install -U pkg",
     "List<Token>",
+    "List<Token> t;",
+    "Map<String, Token> x = y;",
     "val items: List<Token> = parse(source)",
     "Map<String, List<Token>> index = build()",
 ]
@@ -662,6 +683,9 @@ HOSTILE = [
     "' <a ",
     '<password a="<',
     "List<Token",
+    "x<password>",
+    "<a '>",
+    "sudo curl ",
 ]
 
 
