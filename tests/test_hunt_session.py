@@ -1424,6 +1424,7 @@ def test_an_observation_is_refused_if_the_evidence_fails_meanwhile(
     hunt = Hunt(State.OBSERVING)
 
     def fail() -> None:
+        hunt.recorder.on_redact = lambda: None  # once: opening a proposal redacts too
         hunt.recorder.fail = True
         with pytest.raises(EvidenceError):
             hunt.apply(Event.PROPOSE)

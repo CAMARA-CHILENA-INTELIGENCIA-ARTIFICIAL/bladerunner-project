@@ -101,7 +101,7 @@ from bladerunner.hunt.gate import (
     new_binding,
 )
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
-from bladerunner.hunt.redaction import redact
+from bladerunner.hunt.redaction import Redacted, redact
 
 if TYPE_CHECKING:  # proposals imports this module
     from bladerunner.hunt.proposals import (
@@ -419,6 +419,10 @@ class ScopeNotHuntable(ValueError):
 
 class TransitionRejected(Exception):
     """The event is not allowed in the current state or mode."""
+
+
+class ProposalNotStorable(TransitionRejected):
+    """The proposal was not opened: the evidence would not store it exactly as it was made."""
 
 
 class EngineAlreadyBound(RuntimeError):
@@ -1355,13 +1359,36 @@ class HuntSession:
         proposal = record.model_validate({"proposal_id": f"pr-{self._proposals}", **fields})
         # The proposal first: both events are written before the state changes.
         opened = {"actor": actor, **proposal.model_dump(mode="json"), **extra}
-        self._write(_SESSION, "proposal_opened", opened)
+        redacted = self._storable(opened, actor)
+        self._write(_SESSION, "proposal_opened", redacted)
         if proposal.justification_sha256 is not None:
             self._justifications.add(proposal.justification_sha256)
         self._advance(Event.PROPOSE, actor, proposal.proposal_id)
         self._proposal = proposal
         self._failed_rung = None  # already cleared when the last proposal ended: never inherited
         return proposal
+
+    def _storable(self, opened: dict[str, object], actor: str) -> object:
+        """``opened`` redacted once, as ``append`` will store it, or ``ProposalNotStorable``.
+
+        A proposal is opened only if the evidence holds it exactly as it was made: not refused by
+        redaction (it would be stored as ``unserializable``), within the size of an event, and
+        unchanged by redaction, so a skip justification stored still hashes to the signed hash.
+        """
+        redacted = self._recorder.redact(opened)
+        refused = isinstance(redacted, Redacted) and redacted.refused
+        content = redacted.content if isinstance(redacted, Redacted) else redacted
+        reason = None
+        if refused:
+            reason = "redaction refused the proposal"
+        elif _size(content) > _MAX_EVENT:
+            reason = "the proposal is too large to store"
+        elif content != opened:
+            reason = "redaction changed the proposal"
+        if reason is not None:
+            self._record_rejection("transition_rejected", reason, actor, "propose")
+            raise ProposalNotStorable(reason)
+        return redacted
 
     # --- The policy engine's steps; inside _run ---
 

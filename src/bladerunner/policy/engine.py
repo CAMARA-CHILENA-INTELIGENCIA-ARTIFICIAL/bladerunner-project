@@ -81,6 +81,7 @@ from bladerunner.hunt.session import (
     EvidenceError,
     HuntSession,
     Mode,
+    ProposalNotStorable,
     Scope,
     TransitionRejected,
 )
@@ -617,6 +618,11 @@ class PolicyEngine:
         current UID, outside every lock: ``target_not_found`` if the object does not exist, and
         ``target_uid_mismatch`` if the UID the proposal names is not the current one, with both
         UIDs in the evidence. So ``proposal_opened`` holds the UID that was checked.
+
+        The session opens it only if the evidence stores it exactly as it is: one that redaction
+        refuses, that is too large, or that redaction would change (a secret in the skip
+        justification, whose stored text must still hash to the signed hash) is rejected with
+        ``invalid_proposal``, and nothing is opened.
         """
         session, binding = self._bound()
         if not isinstance(proposal, Proposal):
@@ -635,13 +641,20 @@ class PolicyEngine:
             seen = {**valid.model_dump(mode="json"), "resolved_uid": current}
             self._reject_draft(TARGET_UID_MISMATCH, seen)
         draft = ProposalDraft(**{name: getattr(valid, name) for name in ProposalDraft.model_fields})
-        record = session.open_proposal(
-            draft,
-            actor=ENGINE_ACTOR,
-            binding=binding,
-            corroborations=[verdict.model_dump(mode="json") for verdict in valid.corroborations],
-            skip_justification=valid.skip_justification,
-        )
+        try:
+            record = session.open_proposal(
+                draft,
+                actor=ENGINE_ACTOR,
+                binding=binding,
+                corroborations=[
+                    verdict.model_dump(mode="json") for verdict in valid.corroborations
+                ],
+                skip_justification=valid.skip_justification,
+            )
+        except ProposalNotStorable:
+            # The session said why in ``transition_rejected``; the proposal itself is left out,
+            # since the evidence would not hold it as it is.
+            self._reject_draft(INVALID_PROPOSAL, None)
         with self._lock:
             self._proposals[record.proposal_id] = valid
         return record

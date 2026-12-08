@@ -20,7 +20,7 @@ from typing import Annotated, Final
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
-from bladerunner.hunt.proposals import ACTION, PROPOSAL_ID, ProposalDraft
+from bladerunner.hunt.proposals import ACTION, MAX_EVIDENCE_REFS, PROPOSAL_ID, ProposalDraft
 
 MAX_SKIP_JUSTIFICATION = 4096
 MAX_CORROBORATIONS = 64
@@ -77,7 +77,7 @@ class Verdict(BaseModel, frozen=True, extra="forbid", strict=True):
 
     detector: Identifier
     verdict: Identifier
-    evidence_refs: Annotated[tuple[str, ...], Field(min_length=1)]
+    evidence_refs: Annotated[tuple[str, ...], Field(min_length=1, max_length=MAX_EVIDENCE_REFS)]
 
 
 class Proposal(ProposalDraft, frozen=True, extra="forbid", strict=True):

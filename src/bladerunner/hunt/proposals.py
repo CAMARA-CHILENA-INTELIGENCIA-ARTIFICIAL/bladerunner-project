@@ -23,6 +23,7 @@ ACTION = re.compile(r"^[a-z][a-z0-9_]{0,63}$")  # an identifier: it is shown to 
 
 POLICY_VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+MAX_EVIDENCE_REFS = 64  # of a proposal, and of each verdict that corroborates it
 MAX_DEADLINE_S = 3600  # the module's cap on how long a session may stay in containing or verifying
 DEADLINE_KEYS = frozenset({"containing_s", "verifying_s"})
 
@@ -43,7 +44,7 @@ class _Proposal(BaseModel, frozen=True, extra="forbid", strict=True):
     action: Annotated[str, StringConstraints(pattern=ACTION.pattern)]
     rung: Annotated[int, Field(ge=0, le=4)]
     target: TargetRef
-    evidence_refs: tuple[str, ...]
+    evidence_refs: Annotated[tuple[str, ...], Field(max_length=MAX_EVIDENCE_REFS)]
     skip_from_rung: Annotated[int, Field(ge=0, le=4)] | None
     justification_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None
 
