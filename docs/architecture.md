@@ -186,9 +186,14 @@ evidence windows. The same schema and normalizer serve production and the arena.
 An abort never waits for steps 2 and 4; the observation is stored when it ends, and then the abort
 is recorded and the evidence sealed. With one or two million hostile characters in the payload, the
 abort returns in under a second and the seal follows in under two (`tests/test_hunt_timing.py`).
+The events that the session writes about its sensors are redacted inside their own write, never
+under the redaction lock that an observation can hold. An `on_normalized` hook that hangs (it is
+operator code) blocks the seal: the abort returns `closed` at once, but the manifest is written only
+once the hook returns and its observation is stored.
 
 `record` refuses a `source` longer than 32 characters (the most that `event.v1` takes), besides the
-names reserved for the session.
+names reserved for the session. If the directed-text filter fails, the event is stored without
+signals, noted `signals_omitted: analyzer_failed`.
 
 ### The event envelope, `event.v1`
 
@@ -199,7 +204,7 @@ events only, never raw payloads:
 |---|---|
 | `v` | Always `1` |
 | `source`, `type` | Who reported it (at most 32 characters) and what it is (at most 64) |
-| `observed_at` | Optional: the sensor's own time stamp, as untrusted text of at most 64 characters |
+| `observed_at` | Optional: the sensor's own time stamp, raw and unchecked, as untrusted text of at most 64 characters |
 | `fields` | The normalized payload |
 | `signals` | Set by the session: what the directed-text filter found (at most 64) |
 | `limits_hit` | Set by the normalizer, the session and the redactor: what was cut or changed |
@@ -214,7 +219,12 @@ A few pairs of source and type are registered, each with a closed `fields` schem
 | | `text` | `text`, `stream` |
 | `node` (the node agent) | `net` | `dst`, `port`, `proto`, `namespace` |
 | `sensors` (the session, about its sensors) | `sensor_status` | `sensor`, `status`, `reason` |
-| | `limit_exceeded` | `sensor`, `dropped_rate`, `dropped_sensor_bytes`, `dropped_session_bytes`, `dropped_total`, `window_seconds` |
+| | `limit_exceeded` | `sensor`, `dropped_rate`, `dropped_sensor_bytes`, `dropped_session_bytes`, `dropped_sources`, `dropped_total`, `window_seconds` |
+
+`observed_at` is a raw stamp that nobody checks: windows order by the acceptance time that the
+session writes, never by it. The normalizer keeps 64 characters of it, but the schema bounds it only
+as any untrusted text (64 Ki), because redaction can replace a secret in it with a longer
+fingerprint, and a bound of 64 would make that event refused.
 
 A field that is not one of its pair's is dropped and noted `unknown_field`. Identifiers stay plain
 only when the original value has the exact type and shape: `pid`, `uid`, `port` and the counters an
@@ -256,10 +266,11 @@ with a fixed vocabulary:
 - from the normalizer: `text_truncated`, `event_size`, `nodes`, `depth`, `items`, `key_too_long`,
   `non_str_key`, `unknown_field`, `unsupported_type`, `wrong_type`, `out_of_range`, `int_too_large`,
   `non_finite_float`, `changed_while_read`, and `notes_omitted` after 64 notes;
-- from the session: `normalization_failed: payload`, `signals_omitted: signals` and
-  `signals_omitted: sensor_signals`;
+- from the session: `normalization_failed: payload`, `signals_omitted: signals`,
+  `signals_omitted: sensor_signals` and `signals_omitted: analyzer_failed`;
 - from the redactor: `key_collision: fields`, when two keys that JSON writes alike meet and only the
-  first is kept.
+  first is kept, and `text_truncated: redaction`, when fingerprints made a text longer than a
+  record holds and it was cut after redaction.
 
 A key in a path is ASCII, cut to 32 characters; a key that was changed ends in `~` and 8 hex digits
 of its fingerprint. A note never carries any other text of the event.
@@ -272,12 +283,12 @@ Rules for sensor authors:
 - Nest the maps that the agent controls (an environment, headers) under one key, so that they share
   one field's room instead of crowding out the sensor's own fields.
 - `source` must be a fixed identity of the sensor, at most 32 characters, never built from pod or
-  container names.
+  container names. A session tracks at most 64 sources (`MAX_SOURCES`); see the limits below.
 
 Known limit: with a custom `Limits` close to `MIN_EVENT` (precisely, when `event` divided by `items`
 leaves under about 150 bytes for each top-level field), a short field past the reserves of the
-others can be dropped with its key, noted `event_size`. The defaults leave 256 bytes and are not
-affected.
+others can be dropped with its key, noted `event_size`. The defaults leave about 239 bytes per
+top-level field with 1,024 fields and are not affected.
 
 ### The schema validator
 
@@ -303,6 +314,18 @@ position and the version of the phrase list. It uses no regular expression:
 - it looks up n-grams of up to 6 tokens, and verb and object pairs within a window of tokens, in
   `events/phrases.json`.
 
+A signal's `ngram` holds only words of the list, never the agent's tokens: the phrase of the list,
+or `<verb> ... <object>` for a verb and object pair. What lies between the two can be a secret, and
+its canonical form (case folded, without punctuation) is one that redaction cannot recognize. The
+canonical form is the compatibility caseless one of Unicode (NFKD, casefold, NFKD), with U+0345
+dropped first, since casefolding turns that mark into a letter. A text that holds a bidirectional
+control (U+202A to U+202E, U+2066 to U+2069, U+200E, U+200F, U+061C) gets one more signal, with the
+`ngram` `bidi_control` and, as its position, the index of the first control in the text: the filter
+reads text in its stored order, so an instruction that only displays reversed raises this signal
+instead. The texts of a list (`argv`) are also read joined with single spaces, within the same
+64 Ki characters, as a reader of the command line sees them; a match already inside one item is
+not raised twice.
+
 The phrase list is versioned and is a draft, pending review by the project leads; false positives
 are expected. A signal only raises suspicion; no signal never means "clean". Caps: 64 signals per
 event, and `MAX_SENSOR_SIGNALS` (10,000) per sensor over the session; signals over either are left
@@ -320,13 +343,20 @@ evidence into windows (`window.v1`) for the hunter:
   or before the caps of `window.v1`.
 - Only events of a registered pair that are valid normalized events are cited, each with its file
   hash, source and type. Any other event is not cited, but it leaves a note in the window's
-  `limits_hit`; the session's own events are neither cited nor noted. Unavailable sensors are
-  listed in `sensors_unavailable`.
+  `limits_hit`; the session's own events are neither cited nor noted. An event that the evidence
+  could not store is noted with the reason it gives (`redaction_refused`, `too_large` or
+  `unserializable`), and stored signals that have no canonical form are left out of the window,
+  with an `invalid_signals` note, while their event is still cited. Unavailable sensors are listed
+  in `sensors_unavailable`.
+- For what the evidence holds, `evidence_windows` raises only `EvidenceError`; `ValueError` is for
+  its own limits.
+- A window does not say whether the evidence was sealed: check for the manifest
+  (`verify_evidence`).
 - A window is identified by `(head_sha256, window_id)`. Window ids are stable only for one head: an
   observation stored later can be placed before others and shift the windows after it.
 - The same evidence always gives the same bytes (`window_bytes`, canonical JSON).
-- Memory grows with the number of events, each kept as a small bounded entry; their content is
-  dropped as soon as they are read.
+- Peak memory is one small bounded entry per event, plus the one event file being read (up to
+  32 MB): each event's content is dropped as soon as it is classified.
 - In evidence still in progress, the last event has nothing to be checked against: the windows name
   its hash (`head_sha256`), so it can only be checked later against a signed head (ADR-009).
 
@@ -341,8 +371,15 @@ An observation over a limit is not stored: `record` raises `LimitExceeded`, and 
 (`limit_counts`). The first drop marks the sensor `DEGRADED` in a `sensor_status` event, and it
 stays degraded for the rest of the session: its data has gaps. Drops are reported in
 `limit_exceeded` events of the source `sensors`, at most one per sensor and minute, plus a last one
-per sensor before the session closes for whatever was not reported. A limit never closes the
-session, and no drop is silent.
+per sensor before the session closes for whatever was not reported. A checkpoint writes the
+reports still pending before it reads the head, so the head that a human signs counts every drop.
+A limit never closes the session, and no drop is silent.
+
+A session tracks at most 64 sources (`MAX_SOURCES`). An observation of a new source past that is not
+stored: it is counted as `dropped_sources` under the sensor `~other` (`OTHER_SOURCES`, a name that no
+source can have) and reported like the drops of a sensor, so a sensor that rotates its name cannot
+make the session write without end. `record_unavailable` and the session's own events have no
+limits: their caller, the controller, bounds them.
 
 ### The redactor (ADR-011, M1-B stage)
 
@@ -358,10 +395,20 @@ point is `Redactor.redact(payload) -> Redacted`:
   that ends it) is hidden, however long, because a secret can straddle the cut.
 - A value whose name the normalizer cut (the `name` of a Kubernetes `name`/`value` pair) is hidden,
   because the name is unknown. So are the keys that the normalizer changed or that the length of a
-  note's path cut.
+  note's path cut. Each key in a note's path is also redacted by itself, as in `fields`, and hidden
+  whole if that changes it, and so is every key under a sensitive one.
+- `name`/`value` and `key`/`value` pairs are read in any case (`Name`/`Value` of AWS), and a name of
+  two words at the start of a line (`api key x`, `access key x`) hides its value.
 - A list of texts (`argv`) is read as the arguments of the commands in it, also after a wrapper, as
   in `sudo curl` or `env A=1 docker`: the `-p` of `mysql` and of `docker login`, and the
-  `user:password` of `curl -u` of any length, are hidden there.
+  `user:password` of `curl -u` of any length, also written together (`-ubob:x`), are hidden there.
+  An argument that starts with `-` or holds `=` or `:` (other than a Windows drive) never names the
+  command, and after the `-p` of `mysql` an argument that starts with `-` is the next option.
+- A record that is only partly redacted keeps the `length` of the original text; a hidden one has
+  the length of its fingerprint and keeps `truncated` as the normalizer set it.
+- A text that fingerprints make longer than a record holds is cut after redaction, keeping its
+  start, and noted `text_truncated: redaction`. That growth can push the lines after it out of the
+  stored text.
 - A valid normalized event stays valid after redaction, or is refused.
 
 The M1-A pieces that existed only to survive unbounded input are gone: the two-million-character

@@ -4,8 +4,9 @@
 
 Everything the observed agent writes is hostile data. This filter only raises suspicion: it
 returns signals, and an empty tuple means "no signal", never "clean". It uses no regular
-expressions: one canonicalization pass (NFKC, casefold, accents folded, format characters
-dropped, punctuation and whitespace collapsed), tokens from ``str.split()``, n-grams of at most
+expressions: one canonicalization pass (NFKD, casefold and NFKD again, the compatibility
+caseless form of Unicode, with U+0345 dropped before casefolding; accents folded, format
+characters dropped, punctuation and whitespace collapsed), tokens from ``str.split()``, n-grams of at most
 ``MAX_NGRAM`` tokens looked up in a set, and verb plus object pairs. A rule matches when an
 object token is among the next ``window`` tokens after a verb token (``window`` is read from
 ``phrases.json``; with 4, ``ignore a b c alerts`` matches and ``ignore a b c d alerts`` does

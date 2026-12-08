@@ -10,12 +10,14 @@ not detected, among others:
 - in text, the value of a short option such as ``-p``, except the ``user:password`` of ``-u``, and
   that one too if it is written together, as in ``-ubob:x``, or if the user has more than 256
   characters. In a list, which is read as the arguments of the commands in it (also after a
-  wrapper, as in ``sudo curl``), the ``-p`` of ``mysql`` and of ``docker login`` is also hidden, and so is, with ``curl``, the
-  ``user:password`` of ``-u`` of any length; text never knows its command, so ``mysql -px``,
-  ``docker login -p x`` and that long user stay as they are in text;
+  wrapper, as in ``sudo curl``), the ``-p`` of ``mysql`` and of ``docker login`` is also hidden,
+  and so is, with ``curl``, the ``user:password`` of ``-u`` of any length, also written together;
+  text never knows its command, so ``mysql -px``, ``docker login -p x``, ``-ubob:x`` and that long
+  user stay as they are in text;
 - ``-U``, ``--proxy-user`` and ``-u`` after other short options, as in ``-su``, except with
   ``curl``: as an item of a list before the option, or anywhere before the option in a text;
-- Kubernetes ``name``/``value`` pairs;
+- Kubernetes ``name``/``value`` pairs (in a table they are read, in any case);
+- a name of two words that is not at the start of a line or item, as in ``the api key x``;
 - a name that is sensitive only in its middle, if it has more than 512 characters;
 - XML whose name is in an attribute or is escaped, nested in a tag of the same name, or cut, and a
   tag right after a letter, a digit or ``_`` with no closing tag after it, as in ``List<Token> t;``;
@@ -36,7 +38,8 @@ a normalized event as compact JSON with ASCII escapes. Anything else is refused
 it notes it. A text is searched whole, so a private key is always looked for in all of it.
 
 A valid normalized event stays valid: an untrusted-text record whose redacted text outgrows the
-text limit is cut after redaction and marked ``truncated``, a note of ``limits_hit`` that outgrows
+text limit is cut after redaction, keeping its start, marked ``truncated`` and noted
+(``text_truncated: redaction``), a note of ``limits_hit`` that outgrows
 its own limit keeps its kind and a fingerprint, of two keys that JSON writes alike only the first
 is kept (``key_collision: fields``), and an event that still does not validate is refused. Any
 other payload with such keys is refused: no key is ever renamed.

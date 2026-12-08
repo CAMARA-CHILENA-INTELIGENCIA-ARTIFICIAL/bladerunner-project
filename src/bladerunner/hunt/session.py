@@ -487,7 +487,9 @@ class HuntSession:
 
         ``on_normalized`` receives each observation once it is normalized, before redaction and
         without the lock. It must not keep ``raw_view``, which has not been redacted. It sees
-        the signals before the per-sensor cap is applied.
+        the signals before the per-sensor cap is applied. It must return: an abort does not wait
+        for it, but the seal does, since the close waits for every observation in progress, so a
+        hook that hangs leaves the session closed and its evidence unsealed.
         """
         limits = SensorLimits() if limits is None else limits
         if type(limits) is not SensorLimits:
