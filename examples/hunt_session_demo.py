@@ -24,6 +24,11 @@ from bladerunner.hunt.session import HuntSession, Scope, SessionInfo
 ROOT = Path("evidence")
 
 
+def _quoted(slot: object) -> str:
+    """The text that a sensor gave, as the normalizer quoted it."""
+    return str(slot.get("quoted")) if isinstance(slot, dict) else "?"
+
+
 def _timeline(path: Path) -> None:
     print("What the session recorded, in the order it happened (times are UTC):")
     # Observations go where they were accepted, which can be before events stored ahead of them.
@@ -33,8 +38,11 @@ def _timeline(path: Path) -> None:
             what = (
                 f"{payload['from']} -> {payload['to']}  ({payload['event']}, by {payload['actor']})"
             )
-        elif event["source"] == "sensors":
-            what = f"sensor '{payload['sensor']}': {payload['status']} ({payload['reason']})"
+        elif event["source"] == "sensors" and event["type"] == "sensor_status":
+            # A normalized event: the sensor's texts are quoted, its status is a plain name.
+            fields = payload.get("fields", {}) if isinstance(payload, dict) else {}
+            sensor, reason = _quoted(fields.get("sensor")), _quoted(fields.get("reason"))
+            what = f"sensor '{sensor}': {fields.get('status')} ({reason})"
         else:
             what = f"{event['source']}: {event['type']}"
         if event.get("late"):

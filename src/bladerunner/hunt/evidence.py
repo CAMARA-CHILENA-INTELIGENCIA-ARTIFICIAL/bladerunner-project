@@ -17,6 +17,7 @@ event can lose its content and become ``unserializable``.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -84,7 +85,10 @@ class EvidenceStore:
         self._session_id = info.session_id
         self._path = Path(os.path.abspath(root)) / info.session_id
         self._clock = clock or SystemClock()
-        self._redactor = Redactor(secrets.token_bytes(32))
+        self._key = secrets.token_bytes(
+            32
+        )  # of the fingerprints, in redaction and in the normalizer
+        self._redactor = Redactor(self._key)
         self._lock = threading.RLock()
         # Redaction of hostile data keeps the interpreter busy, so a session redacts one observation
         # at a time. Each one has its own lock: no session waits for another. Its cost is bounded by
@@ -102,6 +106,11 @@ class EvidenceStore:
             raise EvidenceError("cannot create the evidence directory") from exc
         self._write(_SESSION, session)
         self._ready = True
+
+    def fingerprint(self, text: str) -> str:
+        """The HMAC-SHA256 of ``text`` with the key of this session's redaction, as it writes it."""
+        digest = hmac.new(self._key, text.encode(errors="surrogatepass"), hashlib.sha256)
+        return f"secret:hmac-sha256:{digest.hexdigest()[:16]}"
 
     def redact(self, payload: object) -> object:
         """Do the slow part of ``append`` before it, without the lock that writes take."""
@@ -233,17 +242,18 @@ def verify_evidence(
     return problems
 
 
-def timeline(path: Path) -> list[dict[str, Any]]:
-    """The events of a session in the order in which they happened.
+def timeline(path: Path, *, source: str | None = None) -> list[dict[str, Any]]:
+    """The events of a session in the order in which they happened; with ``source``, only its own.
 
     It is the order of the chain, except that each observation goes where it was accepted: before
     the events written while it was being redacted. Files that cannot be read are left out, so
-    check the evidence with ``verify_evidence`` first.
+    check the evidence with ``verify_evidence`` first. A type means nothing without its source:
+    ``source="session"`` gives the events that the session wrote about itself.
     """
     events = []
     for entry in (Path(os.path.abspath(path)) / _EVENTS).iterdir():
         event = _read(entry)[1]
-        if type(event.get("seq")) is int:
+        if type(event.get("seq")) is int and (source is None or event.get("source") == source):
             events.append(event)
 
     def order(event: dict[str, Any]) -> tuple[int, int, int]:

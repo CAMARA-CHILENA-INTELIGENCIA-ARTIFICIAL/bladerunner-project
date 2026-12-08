@@ -12,8 +12,12 @@ In both cases it leaves a request in ``_closing``, and the operation in progress
 operation was already closing the session for another reason, the abort is recorded with that close,
 or only logged if the close was already being written. An abort of a closed session returns CLOSED.
 
-An observation is redacted outside the lock, so events can be stored while it waits. Its event says
-where it was accepted (``accepted_seq``, the number that the next event had then, and
+An observation is normalized and redacted outside the lock, so events can be stored while it waits.
+What is stored is its normalized copy (``events.normalizer``), never the payload as given, with the
+signals of the directed-text filter in ``signals``. ``on_normalized`` receives that copy before
+redaction (``raw_view``); whatever it raises is logged by type and the event is stored anyway. An
+observation that cannot be normalized is stored as an empty event whose ``limits_hit`` says so. Its
+event says where it was accepted (``accepted_seq``, the number that the next event had then, and
 ``accepted_order``), when and in which state, and ``late`` if a transition was stored meanwhile.
 
 A checkpoint records the evidence shown so far: the number and hash of the last event before it, a
@@ -32,12 +36,14 @@ so a due session is reported by the check and closed by its next use.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import json
 import logging
 import re
 import secrets
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -47,6 +53,8 @@ from pydantic import BaseModel, StringConstraints
 
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
+from bladerunner.hunt.events.directed_text import scan
+from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.redaction import Redactor
 
@@ -102,9 +110,12 @@ _MAX_LOGGED_ACTOR = 200
 # Most requests to close recorded with the one that closes the session.
 _MAX_ALSO_REQUESTED = 16
 
-# A payload is copied when it is accepted, unless it has more items: it would be over the limit of
-# the recorder anyway, which then stores only a note.
-_MAX_COPIED = 200_000
+# Signals of an observation: event.v1 takes 64 at most, and the event stays within its size limit.
+_MAX_SIGNALS = 64
+_MAX_EVENT = Limits().event
+_SIGNALS_OMITTED = "signals_omitted: signals"
+# What an observation that the normalizer refused holds instead. Never its content.
+_NOT_NORMALIZED = "normalization_failed: payload"
 
 # Provisional: TASK-027 will measure what a hunt needs.
 MAX_TTL = timedelta(hours=4)
@@ -158,6 +169,10 @@ class Recorder(Protocol):
     The session logs only the type of an exception that a method raises, never its message,
     but an exception must still not carry payload text.
     """
+
+    def fingerprint(self, text: str) -> str:
+        """The keyed fingerprint of ``text``, with the key of ``redact``: ``secret:hmac-sha256:``
+        and 16 hex digits. The normalizer gives it to every text it keeps."""
 
     def redact(self, payload: object) -> object:
         """Return what ``append`` takes as a payload. It can be slow, and several can run at once."""
@@ -306,17 +321,52 @@ def _recordable(text: object) -> str:
     return text if len(text) <= _MAX_TEXT else "[too long]"
 
 
-def _copy(payload: Mapping[str, object]) -> Mapping[str, object]:
-    """The top level of a payload, so that the sensor cannot change it once it is accepted.
+def _texts(value: object) -> Iterator[str]:
+    """Every text of a normalized view, keys included, in the order they are written."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if type(item) is str:
+            yield item
+        elif type(item) is dict:
+            for key, child in reversed(item.items()):
+                pending += (child, key)
+        elif type(item) is list:
+            pending.extend(reversed(item))
 
-    A table that cannot be copied is left as it is: redaction will refuse it too.
+
+def _size(value: object) -> int:
+    """Bytes of the compact JSON form with ASCII escapes, as the normalizer counts them."""
+    return len(json.dumps(value, separators=(",", ":")))
+
+
+def _with_signals(normalized: Normalized) -> Normalized:
+    """The normalized event with the signals that the directed-text filter finds in its texts.
+
+    The filter reads the copy before redaction. Signals that would take the event over its size
+    limit are left out, and a note says so.
     """
-    if not isinstance(payload, Mapping):
-        return payload
-    try:
-        return dict(payload) if len(payload) <= _MAX_COPIED else payload
-    except (TypeError, ValueError, LookupError, RuntimeError):
-        return payload
+    found: list[dict[str, object]] = []
+    for text in _texts(normalized.raw_view["fields"]):
+        if len(found) >= _MAX_SIGNALS:
+            break
+        signals = scan(text, max_signals=_MAX_SIGNALS - len(found))
+        found += (signal.as_event_signal() for signal in signals)
+    if not found:
+        return normalized
+    event = dict(normalized.event)
+    room = _MAX_EVENT - _size(event) - _size(_SIGNALS_OMITTED) - 1
+    kept: list[dict[str, object]] = []
+    hit = normalized.limits_hit
+    for signal in found:
+        room -= _size(signal) + 1
+        if room < 0:
+            hit = (*hit, _SIGNALS_OMITTED)
+            event["limits_hit"] = list(hit)
+            break
+        kept.append(signal)
+    event["signals"] = kept
+    return dataclasses.replace(normalized, event=event, limits_hit=hit)
 
 
 class HuntSession:
@@ -333,13 +383,19 @@ class HuntSession:
         verify_extension: ExtensionVerifier = deny_extension,
         max_ttl: timedelta = MAX_TTL,
         max_extension: timedelta = MAX_EXTENSION,
+        on_normalized: Callable[[Normalized], None] | None = None,
     ) -> None:
-        """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them."""
+        """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them.
+
+        ``on_normalized`` receives each observation once it is normalized, before redaction and
+        without the lock. It must not keep ``raw_view``, which has not been redacted.
+        """
         _require_timedelta("ttl", ttl)
         _require_timedelta("max_ttl", max_ttl)
         _require_timedelta("max_extension", max_extension)
         self._clock = clock or SystemClock()
         self._verify_extension = verify_extension
+        self._on_normalized = on_normalized
         self._max_extension = min(max_extension, MAX_EXTENSION)
         self._lock = threading.RLock()
         self._busy = False
@@ -532,8 +588,9 @@ class HuntSession:
     def record(self, source: str, type: str, payload: Mapping[str, object]) -> str:
         """Store an observation and return its citation.
 
-        Readers must tell the events of the session by their source, not only by their type. Only
-        the top level of ``payload`` is copied: what is nested in it must not change after the call.
+        Readers must tell the events of the session by their source, not only by their type. The
+        payload is read once, after it is accepted, and only its normalized copy is stored: it must
+        not change during the call.
         """
         if not _is_name(source) or source.startswith((_SESSION, _SENSORS)):
             raise ValueError(f"source must match {_NAME.pattern} and not be a reserved one")
@@ -654,17 +711,44 @@ class HuntSession:
         return State.CLOSED
 
     def _observe(self, source: str, type: str, payload: Mapping[str, object]) -> str:
-        """Store an observation. Its data is hostile, so it is redacted without the lock."""
+        """Store an observation. Its data is hostile, so it is normalized and redacted without the
+        lock."""
         ticket = object()
-        payload = _copy(payload)
         try:
             self._run(lambda: self._accept(ticket, source), EvidenceError)
-            redacted = self._recorder.redact(payload)
+            redacted = self._recorder.redact(self._normalize(source, type, payload))
             return self._run(lambda: self._store(ticket, source, type, redacted), EvidenceError)
         finally:
             if ticket in self._observing:
                 with suppress(EvidenceError):  # already logged; do not hide the first error
                     self._run(lambda: self._abandon(ticket, source, type), EvidenceError)
+
+    def _normalize(self, source: str, type: str, payload: object) -> dict[str, object]:
+        """The event to store, made without the lock. Nothing raised here loses the observation."""
+        session_id = self._info.session_id
+        try:
+            normalized = normalize(source, type, payload, fingerprint=self._recorder.fingerprint)
+            normalized = _with_signals(normalized)
+        except Exception as exc:  # noqa: BLE001 - stored as a note, never as its content
+            logger.error(
+                "%s: an observation was not normalized: %s", session_id, exc.__class__.__name__
+            )
+            return {
+                "v": 1,
+                "source": source,
+                "type": type,
+                "fields": {},
+                "signals": [],
+                "limits_hit": [_NOT_NORMALIZED],
+            }
+        if self._on_normalized is not None:
+            # A copy: what the hook does with it never changes what is stored.
+            view = dataclasses.replace(normalized, event=copy.deepcopy(normalized.event))
+            try:
+                self._on_normalized(view)
+            except Exception as exc:  # noqa: BLE001 - only its type: the message can hold the text
+                logger.error("%s: on_normalized failed: %s", session_id, exc.__class__.__name__)
+        return normalized.event
 
     # --- One operation at a time ---
 

@@ -306,6 +306,11 @@ class Redactor:
             return value.text
         if isinstance(value, _Repeated) and not hide:
             return _REPEATED
+        quoted = _quoted(value)
+        if hide and isinstance(quoted, str) and quoted is not value:
+            # Its text is hidden; its length and its keyed fingerprint stay, as the schema has them.
+            record: dict[str, object] = dict(value)  # type: ignore[call-overload]
+            return {**record, "quoted": memory.fingerprint(quoted)}
         if isinstance(value, str):
             if hide:
                 return memory.fingerprint(value)
@@ -616,7 +621,11 @@ def _each(value: Any, hide: int, memory: _Memory) -> Iterator[_Item]:
         for key, item in value.items():
             # Kubernetes writes an environment variable as {"name": ..., "value": ...}, and others
             # use "key".
-            names = (value.get("name"), value.get("key")) if key == "value" else (key,)
+            names = (
+                (_quoted(value.get("name")), _quoted(value.get("key")))
+                if key == "value"
+                else (key,)
+            )
             hidden = [memory.hidden_under(name) for name in names if isinstance(name, str)]
             yield key, item, max(hide, *hidden, _NOTHING)
         return
@@ -689,6 +698,25 @@ def _length(value: object) -> int:
     return 0
 
 
+_RECORD_KEYS = frozenset({"untrusted", "quoted", "truncated", "length", "fingerprint"})
+
+
+def _quoted(value: object) -> object:
+    """The text of an untrusted-text record of the normalizer, else the value itself.
+
+    The normalizer wraps every text, so an argument, or the name of a value, is read through its
+    record: ``-u`` before a record is still an option.
+    """
+    if (
+        type(value) is dict
+        and value.keys() == _RECORD_KEYS
+        and value["untrusted"] is True
+        and type(value["quoted"]) is str
+    ):
+        return value["quoted"]
+    return value
+
+
 def _hidden_under(name: str) -> int:
     if len(name) > 2 * _MAX_NAME:
         name = f"{name[:_MAX_NAME]} {name[-_MAX_NAME:]}"
@@ -703,6 +731,7 @@ def _is_login(text: str) -> bool:
 
 def _hidden_after(previous: object, item: object, memory: _Memory) -> int:
     """What to hide in an argument because of the previous one."""
+    previous, item = _quoted(previous), _quoted(item)
     if not isinstance(previous, str) or len(previous) > 2 * _MAX_NAME:
         return _NOTHING
     if not memory.is_option(previous):
