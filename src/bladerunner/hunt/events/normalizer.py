@@ -14,11 +14,15 @@ strings wrapped and never equals one. Keys stay plain text and are bounded. The 
 event is counted as the bytes of its compact JSON form with ASCII escapes, an upper bound of
 any other serialization, so the stored event never exceeds ``Limits.event``.
 
-Fair share: the event budget and the node budget are shared out among the top-level fields by
-position. Each field gets what is left divided by the number of fields not yet visited, and
-what it does not use flows to the later ones. A value that outgrows its field's share closes
-its container with a note and the walk goes on with the next top-level field, so an observed
-agent cannot push out the short fields that come after its own (``exe``, ``pid``, ``uid``).
+Reserves: before the walk, the normalizer looks once at the top-level entries only (the exact
+type of each key and value and ``len`` of an exact ``str``, never deeper) and reserves for each
+field what it needs, at most a fair share (the budget divided by the number of top-level
+fields): a scalar its exact size, a text a bound of its escaped size, a container the fair
+share. The event and node budgets work alike. Each field may use everything except what the
+later fields reserved, so an early big field (``argv``) takes the room the short ones leave,
+and a value that outgrows that ceiling closes its container with a note while the walk goes on
+with the next field. An observed agent therefore cannot push out the short fields that come
+after its own (``exe``, ``pid``, ``uid``), and every later container keeps its fair share.
 
 ``limits_hit`` holds notes of a fixed vocabulary (``kind: path``). A path looks like
 ``fields['env']['KEY'][3]``; each key is ASCII, cut to 32 characters, without quotes or
@@ -36,6 +40,7 @@ import json
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
 
 _MAX_NOTES = 64
@@ -51,6 +56,7 @@ _MAX_TYPE = 64
 _NOTES_RESERVE = (_MAX_NOTES + 1) * (_MAX_NOTE + 3)
 MIN_EVENT = _NOTES_RESERVE + 512
 _RECORD_OVERHEAD = 120
+_ESCAPED_MAX = 12  # bytes of one code point in JSON with ASCII escapes (a surrogate pair)
 _OVER = object()
 _type_of = type  # normalize() has a parameter named ``type``
 
@@ -159,19 +165,21 @@ def _omit(state: _State, kind: str, path: tuple[object, ...] | None) -> object:
     return _scalar(state, None, 4, path)
 
 
-def _record(state: _State, kept: str, length: int, path: tuple[object, ...] | None) -> object:
-    """The untrusted-text record of ``kept``, cut again if it does not fit in the field's share.
+def _record(state: _State, text: str, length: int, path: tuple[object, ...] | None) -> object:
+    """The untrusted-text record of ``text`` up to the cap, cut to fit the field's ceiling.
 
     The cut keeps the start of the text, marks ``truncated`` and fingerprints what was kept.
-    The value is dropped only when not even an empty record fits.
+    Only ``room + 1`` characters are read and measured: each escapes to at least one byte, so a
+    longer prefix cannot fit. The value is dropped only when not even an empty record fits.
     """
-    room = state.size_cap - state.size
     overhead = _RECORD_OVERHEAD + len(str(length))
-    if len(json.dumps(kept)) - 2 + overhead > room:
-        if overhead > room:
-            state.overflow("event_size", path)
-            return _OVER
-        kept = kept[: _fitting_prefix(kept, room - overhead)]
+    room = state.size_cap - state.size - overhead
+    if room < 0:
+        state.overflow("event_size", path)
+        return _OVER
+    kept = text[: min(state.limits.text, room + 1)]
+    if len(json.dumps(kept)) - 2 > room:
+        kept = kept[: _fitting_prefix(kept, room)]
     truncated = length > len(kept)
     if truncated:
         state.note("text_truncated", path)
@@ -230,11 +238,11 @@ def _joined_key(
 
 
 def _value(state: _State, value: object, path: tuple[object, ...] | None, depth: int) -> object:
-    state.nodes += 1
     limits = state.limits
-    if state.nodes > state.node_cap:
+    if state.nodes >= state.node_cap:  # a node that is not stored is not counted
         state.overflow("nodes", path)
         return _OVER
+    state.nodes += 1
     kind = type(value)
     if value is None:
         return _scalar(state, None, 4, path)
@@ -250,7 +258,7 @@ def _value(state: _State, value: object, path: tuple[object, ...] | None, depth:
         return _scalar(state, value, len(repr(value)), path)
     if kind is str:
         text: str = value  # type: ignore[assignment]
-        return _record(state, text[: limits.text], len(text), path)
+        return _record(state, text, len(text), path)
     if kind is dict or kind is list:
         if depth > limits.depth:
             return _omit(state, "depth", path)
@@ -278,13 +286,13 @@ def _mapping(
             state.note("changed_while_read", path)
             break
         seen += 1
-        state.nodes += 1
         if seen > state.limits.items:
             state.note("items", path)
             break
-        if state.nodes > state.node_cap:
+        if state.nodes >= state.node_cap:
             state.overflow("nodes", path)
             break
+        state.nodes += 1
         if type(key) is not str:
             state.note("non_str_key", path)
             continue
@@ -300,34 +308,76 @@ def _mapping(
     return out, raw
 
 
+def _demand(item: object, text_cap: int) -> int:
+    """Bytes a scalar or a text needs once stored, read from its type and length only."""
+    kind = type(item)
+    if kind is bool:
+        return 5
+    if kind is int:
+        number: int = item  # type: ignore[assignment]
+        return len(str(number)) if number.bit_length() <= _MAX_INT_BITS else 4
+    if kind is float:
+        real: float = item  # type: ignore[assignment]
+        return len(repr(real)) if math.isfinite(real) else 4
+    if kind is str:
+        length = len(item)  # type: ignore[arg-type]
+        return _RECORD_OVERHEAD + len(str(length)) + _ESCAPED_MAX * min(length, text_cap)
+    return 4  # None, or a value that becomes None
+
+
+def _reserves(
+    head: list[tuple[object, object]], share: int, node_share: int, limits: Limits
+) -> tuple[list[int], list[int]]:
+    """What each top-level field needs of the event and node budgets, at most a fair share.
+
+    Only the exact type of each key and value and the length of an exact ``str`` are read.
+    """
+    sizes: list[int] = []
+    nodes: list[int] = []
+    for key, item in head:
+        if type(key) is not str or len(key) > _KEY_MAX:
+            size, node = 0, 1  # skipped with a note: only its slot is counted
+        elif type(item) is dict or type(item) is list:
+            size, node = share, node_share
+        else:
+            size, node = _size(key) + 2 + _demand(item, limits.text), 2
+        sizes.append(min(size, share))
+        nodes.append(min(node, node_share))
+    return sizes, nodes
+
+
 def _fields(state: _State, value: dict[object, object], path: tuple[object, ...]) -> _Pair:
-    """The top-level dict: each field gets a fair share of what is left, by position."""
+    """The top-level dict: each field may use all but what the later fields reserved."""
     state.size += 2  # the braces; MIN_EVENT guarantees the room
+    limits = state.limits
+    if len(value) > limits.items:
+        state.note("items", path)  # told first, so later notes cannot crowd it out
+    head = list(islice(value.items(), limits.items))
+    count = max(len(head), 1)
+    sizes, nodes = _reserves(
+        head, (state.budget - state.size) // count, limits.nodes // count, limits
+    )
+    later_size, later_nodes = sum(sizes), sum(nodes)
     out: dict[str, object] = {}
     raw: dict[str, object] = {}
-    total = min(len(value), state.limits.items)
     seen = 0
     entries = iter(value.items())
-    while True:
+    while seen < len(head):
         try:
             key, item = next(entries)
-        except StopIteration:
-            break
-        except RuntimeError:  # the dict was resized by someone else while it was read
+        except (StopIteration, RuntimeError):  # the dict changed while it was read
             state.note("changed_while_read", path)
             break
+        later_size -= sizes[seen]
+        later_nodes -= nodes[seen]
         seen += 1
-        if seen > state.limits.items:
-            state.note("items", path)
-            break
-        left = max(total - seen + 1, 1)
-        state.size_cap = state.size + (state.budget - state.size) // left
-        state.node_cap = state.nodes + (state.limits.nodes - state.nodes) // left
+        state.size_cap = state.budget - later_size
+        state.node_cap = limits.nodes - later_nodes
         state.field_over = False
-        state.nodes += 1
-        if state.nodes > state.node_cap:
+        if state.nodes >= state.node_cap:
             state.note("nodes", path)
             continue
+        state.nodes += 1
         if type(key) is not str:
             state.note("non_str_key", path)
             continue
