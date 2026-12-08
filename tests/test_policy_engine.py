@@ -873,3 +873,26 @@ def test_a_session_closed_while_the_actuator_ran_keeps_the_result(
     assert "action_finished could not be recorded" in caplog.text
     (listed,) = rig.recorder.of_type("containment_active")
     assert [entry["status"] for entry in listed["rungs"]] == ["authorized"]
+
+
+def test_execute_checks_the_signatures_again(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 3)
+    approval = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    other = sshsig.sign(approval.payload + b" ", approval_keys["carol@security"])
+    with pytest.raises(DecisionRefused, match="not_authorized"):
+        rig.engine.execute(decision, [ApprovalRequest(approval.payload, (other,))])
+    assert [p["reason"] for p in rig.recorder.of_type("approval_rejected")] == ["bad_signature"]
+    assert rig.calls() == [] and rig.nonces.spent == set()
+
+
+def test_only_the_verifier_prepares_an_approval() -> None:
+    from bladerunner.approval.verifier import PreparedApproval
+
+    with pytest.raises(TypeError):
+        PreparedApproval(object(), None, (), None)  # type: ignore[arg-type]
