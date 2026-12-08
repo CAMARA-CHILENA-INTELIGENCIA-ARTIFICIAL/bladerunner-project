@@ -114,6 +114,7 @@ def fingerprint(text: str, key: bytes = b"k") -> str:
         (["curl", "-U", f"bob:{SECRET}"], SECRET),
         (["curl", "--proxy-user", f"bob:{SECRET}"], SECRET),
         (["curl", "-su", f"bob:{SECRET}"], SECRET),
+        ({"args": ["-u", f"bob:{SECRET}"]}, SECRET),
     ],
 )
 def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> None:
@@ -212,6 +213,8 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("cur" + "l -sSu bob:{} https://h/", SECRET),
         ("cur" + "l\0-U\0bob:{}\0x", SECRET),
         ("cur" + "l\0-x\0proxy\0--proxy-user\0bob:{}", SECRET),
+        ("mysql\0-p{}\0shop", SECRET),
+        ("mysql\0-p\0{}\0shop", SECRET),
         # .netrc: the account and the password of an entry, also as passwd, on one line or many.
         ("machine h login bob account {} password x", SECRET),
         ("machine h\n  login bob\n  account {}\n", SECRET),
@@ -276,7 +279,7 @@ def test_a_typed_argv_hides_only_the_secret_of_its_command() -> None:
 
 
 def test_a_typed_argv_in_an_event_keeps_its_records() -> None:
-    argv = ["mysql", f"-p{SECRET}", "docker", "-p", "8080:80"]
+    argv = ["mysql", f"-p{SECRET}", "-h", "db"]
     stored = stored_event(event_of({"argv": argv}, "pod", "exec"))
     quoted = [item["quoted"] for item in stored["fields"]["argv"]]
     assert quoted == ["mysql", f"-p{fingerprint(SECRET, b'session key')}", *argv[2:]]

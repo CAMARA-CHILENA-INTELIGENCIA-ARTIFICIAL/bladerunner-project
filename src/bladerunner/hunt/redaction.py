@@ -7,16 +7,23 @@ not detected, among others:
 
 - a secret with no name and no known shape;
 - a name in the middle of a line with only a space before its value, as in ``the password x``;
-- the value of a short option such as ``-p``, except the ``user:password`` of ``-u``, and that one
-  too if it is written together, as in ``-ubob:x``, or if the user has more than 256 characters;
+- in text, the value of a short option such as ``-p``, except the ``user:password`` of ``-u``, and
+  that one too if it is written together, as in ``-ubob:x``, or if the user has more than 256
+  characters. In a list, which is read as the arguments of the command that is its first item, the
+  ``-p`` of ``mysql`` and of ``docker login`` is also hidden, and so is, with ``curl``, the
+  ``user:password`` of ``-u`` of any length; text never knows its command, so ``mysql -px``,
+  ``docker login -p x`` and that long user stay as they are in text;
+- ``-U``, ``--proxy-user`` and ``-u`` after other short options, as in ``-su``, except with
+  ``curl``: as the first item of a list, or anywhere before the option in a text;
 - Kubernetes ``name``/``value`` pairs;
 - a name that is sensitive only in its middle, if it has more than 512 characters;
-- XML whose name is in an attribute or is escaped, nested in a tag of the same name, or cut;
+- XML whose name is in an attribute or is escaped, nested in a tag of the same name, or cut, and a
+  tag right after a letter, a digit or ``_``, as ``<Token>`` in ``List<Token>``;
 - a private key given as a list of lines, unless the list starts with its first line (the
   normalizer joins those);
 - a secret written with other Unicode characters, or after a no-break space;
-- the ``account`` line of ``.netrc``, the items of a list such as ``- password x``, ``sshpass -p``,
-  and a token split between the items of a list.
+- a ``.netrc`` value with no other pair of ``.netrc`` next to it, ``sshpass -p``, and a token split
+  between the items of a list.
 
 In doubt, text is hidden. A hostile agent can use this to hide its own text, so detectors must read
 events before redaction.
@@ -92,7 +99,11 @@ _SENSITIVE = re.compile(
     re.IGNORECASE,
 )
 
-_LOGIN_OPTION = r"(?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user)"
+# The option before a `user:password`. With curl, also `-U`, `--proxy-user` and `-u` after other short
+# options; `rsync -au host:/path`, `wget -U agent` and `pip install -U pkg` are not logins.
+_LOGIN_OPTION = re.compile(r"-u|--user")
+_CURL_LOGIN_OPTION = re.compile(r"-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user")
+_CURL = re.compile(r"(?<![\w-])curl(?![\w-])", re.IGNORECASE)
 # A private key, up to its end or to the end of the text. It is looked for before anything else, in
 # the whole text: another pattern could hide only a part of it, and a part only a part of it.
 _PRIVATE_KEY = re.compile(
@@ -137,18 +148,21 @@ _LOGIN = re.compile(rf"{_NOT_A_LOGIN}[^:]*:")
 # `curl -u user:password`, as a command or as a list written in text. The user has a maximum length:
 # without it, each option would read the rest of the line.
 _LOGIN_IN_TEXT = re.compile(
-    rf"(?<![\w-]){_LOGIN_OPTION}"
+    rf"(?<![\w-])(?P<option>{_CURL_LOGIN_OPTION.pattern})"
     r"(?:[\\\"']*[ \t]*,\s*|(?:[ \t=]|\\\r?\n)+|[\"']?\r?\n[ \t]*-[ \t]+)"
     rf"(?P<quote>[\\\"']{{1,3}})?"
     rf"(?={_NOT_A_LOGIN}(?(quote)[^\n:\"']{{0,256}}|[^\s:=\"']{{0,256}})[\"']?:)"
 )
 _UNQUOTED = re.compile(r"[^\s:]*:(?:\"[^\"\n]*\"|'[^'\n]*')?(?:\\.|[^\s\\])*")
-_NETRC = re.compile(r"((?:machine|login)\s+\S+\s+password\s+)(\"[^\"]*\"|'[^']*'|\S+)")
-# A name at the start of a line, with only a space before its value.
+# A pair of .netrc: a word and its value.
+_NETRC = re.compile(r"(?<!\S)(machine|login|account|passwd|password)\s+(\"[^\"]*\"|'[^']*'|\S+)")
+_NETRC_SECRETS = frozenset({"account", "passwd", "password"})
+# A name at the start of a line, or of an item of a list, with only a space before its value.
 _FIRST_WORD = re.compile(
-    r"^([ \t]*([\w.-]+)[ \t]+)(?![=:])(\"[^\"\n]*\"|'[^'\n]*'|\S+)", re.MULTILINE
+    r"^([ \t]*(?:-[ \t]+)?([\w.-]+)[ \t]+)(?![=:])(\"[^\"\n]*\"|'[^'\n]*'|\S+)", re.MULTILINE
 )
-_OPENING_TAG = re.compile(r"<([\w.:-]+)(?:\s[^<>]*)?(?<!/)>")
+# A tag, whose attributes can quote `<` and `>`. Right after a word it is a type, as in `List<Token>`.
+_OPENING_TAG = re.compile(r"(?<!\w)<([\w.:-]+)(?:\s(?:[^<>\"']|\"[^\"]*\"|'[^']*')*)?(?<!/)>")
 _CLOSING_TAG = re.compile(r"</([\w.:-]+)\s*>")
 _BEFORE_VALUE = re.compile(r"\s*(?:(?:bearer|basic)\s+)?", re.IGNORECASE)
 _WORD = re.compile(r"(?:\S*[^\s\"'])?")
@@ -190,14 +204,19 @@ class Redactor:
         """A copy of ``payload`` without its secrets, or a refusal. Never raises for the data.
 
         ``payload`` must be what the normalizer gives (see the module); anything else is refused,
-        and so is a valid normalized event that cannot stay valid. It must not change while it is
-        redacted: the session redacts its own copy.
+        and so is a valid normalized event that cannot stay valid: a source that looks like a
+        secret, as its fingerprint is longer than the 32 characters of a source (a type has room for
+        it). It must not change while it is redacted, the session redacts its own copy; if it does,
+        it is refused.
         """
         if not _is_plain(payload):
             return _REFUSED
         is_event = type(payload) is dict and "fields" in payload and not validate_event(payload)
         collided: list[str] = []
-        content = self._redact(payload, _NOTHING, collided)
+        try:
+            content = self._redact(payload, _NOTHING, collided)
+        except RuntimeError:  # a table changed while it was read
+            return _REFUSED
         if is_event:
             content = self._fit_notes(payload, content, collided)  # type: ignore[arg-type]
             if validate_event(content):
@@ -261,12 +280,23 @@ class Redactor:
 
     def _redact_list(self, value: list[object], hide: int, collided: list[str]) -> list[object]:
         result: list[object] = []
-        previous: object = None
+        arguments = _Arguments()
         for item in value:
-            hidden = max(hide, _hidden_after(previous, item))
-            result.append(self._redact(item, hidden, collided, True))
-            previous = item
+            hidden, keep = arguments.read(item)
+            if keep and not hide:
+                result.append(self._redact_attached(item, keep))
+            else:
+                result.append(self._redact(item, max(hide, hidden), collided, True))
         return result
+
+    def _redact_attached(self, item: object, keep: int) -> object:
+        """``item`` with what follows its first ``keep`` characters hidden, as in ``-px``."""
+        text: str = _quoted(item)  # type: ignore[assignment]
+        hidden = text[:keep] + self._fingerprint(text[keep:])
+        if text is item:
+            return hidden
+        record: dict[str, object] = item  # type: ignore[assignment]
+        return {**record, "quoted": hidden, "length": len(hidden), "truncated": False}
 
     def _redact_text(self, text: str, is_argument: bool) -> str:
         if len(text) < _SHORTEST:
@@ -279,23 +309,27 @@ class Redactor:
             return self._redact_named(text, is_argument)
         # Linux separates the arguments and the environment of a process with NUL.
         result: list[str] = []
-        previous = None
+        arguments = _Arguments()
         for argument in text.split("\0"):
-            if _hidden_after(previous, argument):
+            hidden, keep = arguments.read(argument)
+            if keep:
+                result.append(self._redact_attached(argument, keep))  # type: ignore[arg-type]
+            elif hidden:
                 result.append(self._fingerprint(argument))
             elif len(argument) >= _SHORTEST:
                 result.append(self._redact_named(argument, True))
             else:
                 result.append(argument)
-            previous = argument
         return "\0".join(result)
 
     def _redact_named(self, text: str, is_argument: bool) -> str:
         text = self._replace(text, _named_values(text, is_argument))
         text = self._replace(text, (match.span() for match in _TOKEN.finditer(text)))
-        logins = _find(text, _LOGIN_IN_TEXT, lambda match: _end_of_login(match, is_argument))
+        curl = _CURL.search(text)
+        after = curl.start() if curl else len(text)
+        logins = _find(text, _LOGIN_IN_TEXT, lambda match: _end_of_login(match, is_argument, after))
         text = self._replace(text, logins)
-        text = self._replace(text, (match.span(2) for match in _NETRC.finditer(text)))
+        text = self._replace(text, _netrc_values(text))
         closings: dict[str, list[int]] = {}
         for closing in _CLOSING_TAG.finditer(text):
             closings.setdefault(closing[1], []).append(closing.start())
@@ -488,7 +522,49 @@ def _hidden_under(name: str) -> int:
     return _TEXT if "token" in name.lower() else _NOTHING
 
 
-def _hidden_after(previous: object, item: object) -> int:
+# Commands whose `-p` is a password: always, or after the word `login`.
+_PASSWORD_P = ("mysql", "mariadb")
+_LOGIN_P = frozenset({"docker", "podman", "nerdctl"})
+
+
+class _Arguments:
+    """What each argument of a command hides, because of the command and of the arguments before.
+
+    The command is the first argument, without its directory or ``.exe``.
+    """
+
+    def __init__(self) -> None:
+        self._command: str | None = None
+        self._previous: object = None
+        self._takes_password = False
+
+    def read(self, item: object) -> tuple[int, int]:
+        """What to hide of the next argument, and, if only what follows a part of it, its length."""
+        previous, self._previous = self._previous, item
+        text = _quoted(item)
+        if self._command is None:
+            self._command = _command_of(text)
+            self._takes_password = self._command.startswith(_PASSWORD_P)
+            return _NOTHING, 0
+        hidden = _hidden_after(previous, item, self._command == "curl")
+        if self._takes_password and _quoted(previous) == "-p":
+            return _TEXT_AND_NUMBERS, 0
+        if isinstance(text, str):
+            if self._takes_password and len(text) > 2 and text.startswith("-p"):
+                return hidden, 2
+            if self._command in _LOGIN_P and text == "login":
+                self._takes_password = True
+        return hidden, 0
+
+
+def _command_of(text: object) -> str:
+    if not isinstance(text, str) or len(text) > _MAX_NAME:
+        return ""
+    name = text.replace("\\", "/").rpartition("/")[2].lower()
+    return name.removesuffix(".exe")
+
+
+def _hidden_after(previous: object, item: object, is_curl: bool) -> int:
     """What to hide in an argument because of the previous one."""
     previous, item = _quoted(previous), _quoted(item)
     if not isinstance(previous, str) or len(previous) > 2 * _MAX_NAME:
@@ -496,7 +572,9 @@ def _hidden_after(previous: object, item: object) -> int:
     if not _OPTION.fullmatch(previous):
         return _NOTHING
     if isinstance(item, str):
-        if re.fullmatch(_LOGIN_OPTION, previous) and _is_login(item):
+        if is_curl and _CURL_LOGIN_OPTION.fullmatch(previous) and ":" in item:
+            return _TEXT  # the user of curl is read whole, however long
+        if _LOGIN_OPTION.fullmatch(previous) and _is_login(item):
             return _TEXT
         if len(item) < 64 and item.isdigit() and _is_count(previous, item, 0):
             return _NOTHING
@@ -537,6 +615,25 @@ def _find(
             yield match.end(), done
 
 
+def _netrc_values(text: str) -> Iterator[tuple[int, int]]:
+    """The values of ``account``, ``passwd`` and ``password`` in .netrc entries.
+
+    A pair is in an entry if only space separates it from another pair.
+    """
+    previous: re.Match[str] | None = None
+    is_entry = False
+    for match in _NETRC.finditer(text):
+        if previous and not text[previous.end() : match.start()].strip():
+            if not is_entry and previous[1] in _NETRC_SECRETS:
+                yield previous.span(2)
+            if match[1] in _NETRC_SECRETS:
+                yield match.span(2)
+            is_entry = True
+        else:
+            is_entry = False
+        previous = match
+
+
 def _first_words(text: str) -> Iterator[tuple[int, int]]:
     for match in _FIRST_WORD.finditer(text):
         if _hidden_under(match[2]) and not _is_count(match[2], text, match.start(3)):
@@ -569,8 +666,11 @@ def _find_value(text: str, match: re.Match[str], is_argument: bool) -> tuple[int
     return start, _end_of_block(text, match.start(), start)
 
 
-def _end_of_login(match: re.Match[str], is_argument: bool) -> int:
+def _end_of_login(match: re.Match[str], is_argument: bool, curl: int) -> int:
+    """The end of a login, or where it starts if it is not one. ``curl`` is where curl first is."""
     text, start = match.string, match.end()
+    if not _LOGIN_OPTION.fullmatch(match["option"]) and not curl < match.start():
+        return start
     if is_argument and match.start() == 0:
         return len(text)
     # In `'--user=bob:x y'` the quote opens before the option.
