@@ -1076,12 +1076,35 @@ def test_only_the_word_at_the_cut_is_hidden() -> None:
     assert redact(["run", text_record("x" * 600)])[1]["quoted"] == "x" * 600
 
 
-def test_the_word_at_the_cut_is_hidden_up_to_a_bound() -> None:
-    long_word = "y" * 2_000
-    stored = pipeline({"t": "a" * (LIMITS.text - 1_000) + long_word})
-    quoted = stored["fields"]["t"]["quoted"]
-    assert quoted.endswith("y" * (1_000 - redaction._MAX_CUT_WORD) + quoted[-35:])
-    assert re.fullmatch(PRINT, quoted[-35:])
+def test_the_word_at_the_cut_is_hidden_whole_however_long() -> None:
+    stored = pipeline({"t": "first " + "y" * (LIMITS.text + 1_000)})
+    assert re.fullmatch(f"first {PRINT}", stored["fields"]["t"]["quoted"])
+
+
+def test_a_token_far_inside_the_word_at_the_cut_is_hidden() -> None:
+    token = CUT_SECRETS["github"]
+    word = "Q" * 100 + token + "R" * 490 + "S" * 1_000
+    stored = pipeline({"t": "a" * (LIMITS.text - 1_000 - 1) + " " + word})
+    written = json.dumps(stored)
+    assert [piece for piece in fragments(token) if piece in written] == []
+    assert "QQQQ" not in written and "RRRR" not in written
+
+
+def test_a_long_token_that_the_normalizer_cuts_is_hidden() -> None:
+    claims = "eyJ" + "zdWIiOiJhZG1pbiIsInJvbGVzIjpb" * 40
+    jwt = "eyJ" + "hbGciOiJIUzI1NiJ9." + claims + ".c2lnbmF0dXJl"
+    assert len(jwt) > 1_000
+    stored = pipeline({"t": "a" * (LIMITS.text - 700 - 1) + " " + jwt})
+    written = json.dumps(stored)
+    assert "eyJhbGci" not in written and "zdWIiOiJ" not in written
+
+
+def test_a_cut_text_without_any_space_is_hidden_whole() -> None:
+    stored = pipeline({"t": "z" * (LIMITS.text + 5)})
+    record = stored["fields"]["t"]
+    assert re.fullmatch(PRINT, record["quoted"])
+    assert record["truncated"] is True and record["length"] == LIMITS.text + 5
+    assert "text_truncated: fields['t']" in stored["limits_hit"]
 
 
 # --- A key that the normalizer cuts in a note never shows a secret ---
