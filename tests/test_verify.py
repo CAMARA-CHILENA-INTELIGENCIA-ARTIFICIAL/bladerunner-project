@@ -717,21 +717,98 @@ def test_demo_that_could_not_start_is_not_run() -> None:
     assert result.status is Status.NOT_RUN
 
 
-def test_demo_check_leaves_no_evidence_in_the_repository(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    seen: list[Path] = []
+APPROVAL_DEMO_OUT = (
+    "rung 1 executed\nrung 2 executed\nrung 3 needs a signature\nrejected without signature\n"
+    "approved by demo@security\nreplay rejected: nonce_reused\nevidence INTACT\n"
+    "tampered copy TAMPERED\n"
+)
+
+
+def test_approval_demo_passes_with_exit_zero_and_every_line_in_order() -> None:
+    result = v.judge_approval_demo(proc(0, APPROVAL_DEMO_OUT))
+    assert result.name == "demo" and result.status is Status.PASS
+
+
+def test_approval_demo_that_ran_and_failed_fails() -> None:
+    failed = proc(1, "rung 1 executed\n", "Traceback (most recent call last)\nboom")
+    result = v._with_output(v.judge_approval_demo(failed), failed)
+    assert result.status is Status.FAIL
+    assert "boom" in result.extra
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        "",
+        "rung 1 executed\nrung 2 executed\n",
+        "\n".join(reversed(APPROVAL_DEMO_OUT.splitlines())),
+        APPROVAL_DEMO_OUT.replace("evidence INTACT\n", ""),
+    ],
+    ids=["silent", "stops-early", "wrong-order", "one-line-missing"],
+)
+def test_approval_demo_without_proof_of_its_work_is_not_run(out: str) -> None:
+    assert v.judge_approval_demo(proc(0, out)).status is Status.NOT_RUN
+
+
+def test_approval_demo_that_could_not_start_is_not_run() -> None:
+    result = v.judge_approval_demo(proc(None, "", "could not start: boom"))
+    assert result.status is Status.NOT_RUN
+
+
+def _fake_demos(
+    monkeypatch: pytest.MonkeyPatch, hunt: object, signed: object
+) -> list[tuple[str, Path]]:
+    seen: list[tuple[str, Path]] = []
 
     def fake_run(
         argv: list[str], timeout: float, env: object = None, cwd: Path | None = None
     ) -> object:
         assert cwd is not None
-        seen.append(cwd)
-        return proc(0, DEMO_OUT)
+        script = Path(argv[1]).name
+        seen.append((script, cwd))
+        return hunt if script == "hunt_session_demo.py" else signed
 
     monkeypatch.setattr(v, "_run", fake_run)
-    assert v._demo_check().status is Status.PASS
-    assert seen and seen[0] != v.ROOT and v.ROOT not in seen[0].parents
+    return seen
+
+
+def test_demo_check_runs_both_demos_outside_the_repository(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _fake_demos(monkeypatch, proc(0, DEMO_OUT), proc(0, APPROVAL_DEMO_OUT))
+    result = v._demo_check()
+    assert result.name == "demo" and result.status is Status.PASS
+    assert [name for name, _ in seen] == ["hunt_session_demo.py", "signed_approval_demo.py"]
+    assert all(cwd != v.ROOT and v.ROOT not in cwd.parents for _, cwd in seen)
+    assert seen[0][1] != seen[1][1]  # each in its own folder
+
+
+@pytest.mark.parametrize("which", ["hunt", "signed"])
+def test_demo_check_fails_if_either_demo_fails(monkeypatch: pytest.MonkeyPatch, which: str) -> None:
+    bad = proc(1, "", "boom")
+    hunt = bad if which == "hunt" else proc(0, DEMO_OUT)
+    signed = bad if which == "signed" else proc(0, APPROVAL_DEMO_OUT)
+    _fake_demos(monkeypatch, hunt, signed)
+    result = v._demo_check()
+    assert result.status is Status.FAIL
+    assert "boom" in result.extra
+
+
+@pytest.mark.parametrize("which", ["hunt", "signed"])
+def test_demo_check_is_not_run_if_either_demo_shows_no_proof(
+    monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    hunt = proc(0, "" if which == "hunt" else DEMO_OUT)
+    signed = proc(0, "" if which == "signed" else APPROVAL_DEMO_OUT)
+    _fake_demos(monkeypatch, hunt, signed)
+    assert v._demo_check().status is Status.NOT_RUN
+
+
+def test_demo_check_reports_a_failure_before_a_missing_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_demos(monkeypatch, proc(0, ""), proc(1, "", "boom"))
+    assert v._demo_check().status is Status.FAIL
 
 
 def test_main_runs_the_demo_row(monkeypatch: pytest.MonkeyPatch) -> None:
