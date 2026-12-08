@@ -48,7 +48,7 @@ from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_REPORTED_ERRORS = 3
-MIN_CORROBORATIONS_FLOOR = {Rung.REVOKE: 1, Rung.TERMINATE: 1}
+MIN_CORROBORATIONS_FLOOR: Mapping[Rung, int] = MappingProxyType({Rung.REVOKE: 1, Rung.TERMINATE: 1})
 MUST_BE_SIGNED = frozenset({int(Rung.REVOKE), int(Rung.TERMINATE)})
 ROLES = ("operator", "security")
 SIGNERS_FILE = "allowed_signers"
