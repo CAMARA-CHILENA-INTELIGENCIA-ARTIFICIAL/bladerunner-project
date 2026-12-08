@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import tempfile
 from collections.abc import Iterator, Mapping
@@ -41,6 +42,8 @@ from bladerunner.hunt.session import (
     SessionInfo,
     TransitionRejected,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_PAYLOAD_BYTES = 8 * 1024
 MAX_SIGNATURES = 4
@@ -234,8 +237,10 @@ class ApprovalVerifier:
                         found = tuple(sorted(set(principals)))
                         return _Signed(payload, reason or ReasonCode.BAD_SIGNATURE, found)
                     principals.append(principal)
-        except OSError:
-            # No private copy of the signers, so no signature can be checked: not accepted.
+        except OSError as exc:
+            # No private copy of the signers, so no signature can be checked: not accepted. Only
+            # the type is logged: the message names a temporary path.
+            logger.warning("the signers could not be prepared: %s", type(exc).__name__)
             return _Signed(payload, ReasonCode.BAD_SIGNATURE)
         distinct = tuple(sorted(set(principals)))
         two_person = "not_required"
