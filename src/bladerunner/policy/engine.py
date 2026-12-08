@@ -774,7 +774,8 @@ class PolicyEngine:
         and that the approval is still valid on both clocks (until ``expires_at`` and
         ``issued_mono`` + the policy's validity for a signed decision; 60 s from both issue
         times for an unsigned one); it settles each approval (nonce spent, ``approval_accepted``)
-        and takes ``authorize``. Any failure raises ``DecisionRefused`` with nothing executed.
+        and takes ``authorize``. Any failure raises ``DecisionRefused`` with nothing executed; an
+        evidence failure, which closes the session, is ``session_closed``.
 
         Then the actuator of the action gets an order with a one-use capability, outside the
         session's lock, unless the session closed meanwhile. ``action_finished`` follows with
@@ -829,6 +830,8 @@ class PolicyEngine:
             )
         except TransitionRejected as exc:
             raise DecisionRefused("not_authorized") from exc
+        except EvidenceError as exc:  # the session closed: no actuator is called
+            raise DecisionRefused(SESSION_CLOSED) from exc
         target = entry.proposal.target
         shown = ActionOrder(decision.decision_id, target, None)  # what the checker will see
         if session.state is State.CLOSED:
@@ -946,6 +949,8 @@ class PolicyEngine:
                 state = session.engine_verified(binding, decision, actor=ENGINE_ACTOR, held=held)
             except TransitionRejected as exc:
                 raise DecisionRefused("not_verifiable") from exc
+            except EvidenceError as exc:  # the session closed before the result was recorded
+                raise DecisionRefused(SESSION_CLOSED) from exc
             entry.verified = True  # recorded: this decision is verified once
         finally:
             with self._lock:
