@@ -6,6 +6,12 @@ Every ``.py`` under ``src/bladerunner`` and ``examples`` is parsed (never
 imported). Each check is a small pure function over ``(relative path, source)``
 that returns the offending call sites, so the probe tests can feed it a
 violating module and prove the check is not vacuous.
+
+The checks are syntactic, and these evade them (``SECURITY.md`` lists them too):
+``importlib.import_module``, ``__import__``, ``getattr`` with a computed name,
+aliasing a function or a module into another name and calling it later, and
+``from bladerunner import policy`` followed by ``policy.actuators``. A plain
+``import bladerunner.policy.actuators as x`` and relative imports are caught.
 """
 
 from __future__ import annotations
@@ -260,6 +266,18 @@ OTHER = "src/bladerunner/other.py"
             check_imports,
             OTHER,
             "import bladerunner.policy.actuators\n",
+            "imports bladerunner.policy.actuators",
+        ),
+        (
+            check_imports,
+            OTHER,
+            "import bladerunner.policy.actuators as x\n",
+            "imports bladerunner.policy.actuators",
+        ),
+        (
+            check_imports,
+            "src/bladerunner/hunt/x.py",
+            "from ..policy import actuators\n",
             "imports bladerunner.policy.actuators",
         ),
         (
