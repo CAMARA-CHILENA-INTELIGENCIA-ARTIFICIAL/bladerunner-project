@@ -457,9 +457,9 @@ def test_every_budget_down_to_nothing_keeps_the_cap() -> None:
 
 
 def test_nodes_can_run_out_at_a_key() -> None:
-    result = run({"a": 1, "b": 2, "c": 3}, limits=Limits(nodes=4))
-    assert fields_of(result) == {"a": 1, "b": 2}
-    assert "nodes: fields" in result.limits_hit
+    result = run({"a": {"x": 1, "y": 2, "z": 3}}, limits=Limits(nodes=5))
+    assert fields_of(result) == {"a": {"x": 1}}
+    assert "nodes: fields['a']['y']" in result.limits_hit
 
 
 def test_a_text_that_does_not_fit_is_cut_and_its_siblings_stay() -> None:
@@ -578,7 +578,7 @@ def test_a_long_fingerprint_cannot_break_the_cap() -> None:
 
 def test_a_list_that_does_not_fit_by_one_byte_is_dropped() -> None:
     for filler in range(250, 450):
-        payload = {"f": "x" * filler, "a": [1], "b": [[2]]}
+        payload = {"f": "x" * filler, "a": [1], "b": [[2]], "c": {"d": {}}, "e": {"g": 1}}
         assert stored(run(payload, limits=Limits(event=MIN_EVENT))) <= MIN_EVENT
 
 
@@ -621,7 +621,7 @@ def test_a_nested_overflow_closes_the_container_and_the_walk_goes_on() -> None:
     fields = fields_of(result)
     assert fields["after"] == text("kept")
     assert 0 < len(fields["argv"]) < 2000
-    assert "event_size: fields['argv']" in result.limits_hit
+    assert any(n.startswith("event_size: fields['argv']") for n in result.limits_hit)
 
 
 def test_the_node_budget_is_shared_by_position_too() -> None:
@@ -645,3 +645,39 @@ def test_the_doc_describes_the_current_path_format() -> None:
     from bladerunner.hunt.events import normalizer
 
     assert "fields['env']" in (normalizer.__doc__ or "")
+
+
+def test_nested_odd_keys_are_dropped_with_notes() -> None:
+    result = run({"d": {"k" * 300: 1, 1: 2, "ok": 3}})
+    assert fields_of(result) == {"d": {"ok": 3}}
+    assert "key_too_long: fields['d']" in result.limits_hit
+    assert "non_str_key: fields['d']" in result.limits_hit
+
+
+def test_a_nested_dict_resized_during_the_walk_is_cut_with_a_note() -> None:
+    inner: dict[str, object] = {"a": "x", "b": "y"}
+
+    def meddling(value: str) -> str:
+        inner["z"] = 1
+        return fp(value)
+
+    result = normalize("s", "t", {"d": inner}, fingerprint=meddling)
+    assert list(fields_of(result)["d"]) == ["a"]
+    assert "changed_while_read: fields['d']" in result.limits_hit
+
+
+def test_top_level_shares_that_cannot_hold_a_key_or_a_node_drop_the_field() -> None:
+    result = run({"a": 1, "b": 2, "c": 3}, limits=Limits(nodes=2))
+    assert any(n.startswith("nodes: ") for n in result.limits_hit)
+    wide = {f"k{i}" + "K" * 250: 1 for i in range(10)}
+    squeezed = run(wide, limits=Limits(event=MIN_EVENT))
+    assert stored(squeezed) <= MIN_EVENT
+    assert any(n.startswith("event_size: ") for n in squeezed.limits_hit)
+
+
+@pytest.mark.parametrize("empty", [[], {}])
+def test_shares_just_too_small_for_a_container_drop_it(empty: object) -> None:
+    for count in range(40, 200):
+        payload = {f"{i}": copy.copy(empty) for i in range(count)}
+        result = run(payload, limits=Limits(event=MIN_EVENT, items=200))
+        assert stored(result) <= MIN_EVENT

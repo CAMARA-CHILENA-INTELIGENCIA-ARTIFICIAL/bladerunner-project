@@ -14,16 +14,26 @@ strings wrapped and never equals one. Keys stay plain text and are bounded. The 
 event is counted as the bytes of its compact JSON form with ASCII escapes, an upper bound of
 any other serialization, so the stored event never exceeds ``Limits.event``.
 
-``limits_hit`` holds notes of a fixed vocabulary (``kind: path``). The path is made only of
-validated keys cut to 32 characters, so a note can carry a fragment of a hostile key.
+Fair share: the event budget and the node budget are shared out among the top-level fields by
+position. Each field gets what is left divided by the number of fields not yet visited, and
+what it does not use flows to the later ones. A value that outgrows its field's share closes
+its container with a note and the walk goes on with the next top-level field, so an observed
+agent cannot push out the short fields that come after its own (``exe``, ``pid``, ``uid``).
+
+``limits_hit`` holds notes of a fixed vocabulary (``kind: path``). A path looks like
+``fields['env']['KEY'][3]``; each key is ASCII, cut to 32 characters, without quotes or
+backslashes, and any key that was changed (cut, or holding ``?``, ``~`` or a non-printable or
+non-ASCII character) ends in ``~`` and 8 hex digits of its SHA-256, so a literal key cannot
+render like a changed one. Notes are best-effort locators: a note can carry a fragment of a
+hostile key, and ``None`` in ``fields`` may be a value that was cut.
 The result has not been through the redactor: ``raw_view`` is for memory only.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
-import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -40,10 +50,8 @@ _MAX_SOURCE = 32
 _MAX_TYPE = 64
 _NOTES_RESERVE = (_MAX_NOTES + 1) * (_MAX_NOTE + 3)
 MIN_EVENT = _NOTES_RESERVE + 512
-_SHORT_RESERVE = 16 * 1024
-_BIG_TEXT = 512
 _RECORD_OVERHEAD = 120
-_HALT = object()
+_OVER = object()
 _type_of = type  # normalize() has a parameter named ``type``
 
 
@@ -80,15 +88,16 @@ def _size(value: object) -> int:
 def _segment(key: str) -> str:
     """A key as ASCII without quotes or backslashes, cut to 32 characters.
 
-    A key that was cut or changed gets a short checksum so that two different keys do not
-    produce the same note.
+    A key that was cut or changed, or that holds ``?`` or ``~``, ends in ``~`` and 8 hex digits
+    of its SHA-256: an unchanged key never has them, so no literal key renders like a cut one.
     """
     cut = key[:_SEGMENT]
     clean = "".join(
-        c if c.isascii() and c.isprintable() and c not in "'\"" + chr(92) else "?" for c in cut
+        c if c.isascii() and c.isprintable() and c not in "'\"?~" + chr(92) else "?" for c in cut
     )
     if clean != key:
-        clean += "~" + format(zlib.crc32(key.encode("utf-8", "surrogatepass")) & 0xFFFF, "04x")
+        digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
+        clean += "~" + digest[:8]
     return clean
 
 
@@ -109,11 +118,13 @@ class _State:
         self.fingerprint = fingerprint
         self.limits = limits
         self.budget = budget
-        self.reserve = min(_SHORT_RESERVE, budget // 4)
         self.notes: list[str] = []
         self.nodes = 0
         self.size = 0
-        self.halted = False
+        # ceilings of the top-level field being walked
+        self.size_cap = budget
+        self.node_cap = limits.nodes
+        self.field_over = False
 
     def note(self, kind: str, path: tuple[object, ...] | None) -> None:
         if len(self.notes) < _MAX_NOTES:
@@ -123,13 +134,14 @@ class _State:
         elif len(self.notes) == _MAX_NOTES:
             self.notes.append("notes_omitted")
 
-    def halt(self, kind: str, path: tuple[object, ...] | None) -> None:
-        self.halted = True
+    def overflow(self, kind: str, path: tuple[object, ...] | None) -> None:
+        """The current top-level field outgrew its share: its containers close, the walk goes on."""
+        self.field_over = True
         self.note(kind, path)
 
     def charge(self, cost: int, path: tuple[object, ...] | None) -> bool:
-        if self.size + cost > self.budget:
-            self.halt("event_size", path)
+        if self.size + cost > self.size_cap:
+            self.overflow("event_size", path)
             return False
         self.size += cost
         return True
@@ -139,7 +151,7 @@ _Pair = tuple[object, object]
 
 
 def _scalar(state: _State, value: object, cost: int, path: tuple[object, ...] | None) -> object:
-    return (value, value) if state.charge(cost, path) else _HALT
+    return (value, value) if state.charge(cost, path) else _OVER
 
 
 def _omit(state: _State, kind: str, path: tuple[object, ...] | None) -> object:
@@ -148,25 +160,18 @@ def _omit(state: _State, kind: str, path: tuple[object, ...] | None) -> object:
 
 
 def _record(state: _State, kept: str, length: int, path: tuple[object, ...] | None) -> object:
-    """The untrusted-text record of ``kept``, cut again if it does not fit in what is left.
+    """The untrusted-text record of ``kept``, cut again if it does not fit in the field's share.
 
-    A text may use the whole room that is left, except the last ``reserve`` bytes: those are
-    for short values, so a huge field cannot push out the short fields (``cmd``, ``exe``,
-    ``pid``) that sit after it. A big text with no allowance left keeps an empty ``quoted``;
-    it is dropped only when not even that fits.
+    The cut keeps the start of the text, marks ``truncated`` and fingerprints what was kept.
+    The value is dropped only when not even an empty record fits.
     """
-    room = state.budget - state.size
-    escaped = len(json.dumps(kept)) - 2
-    allowance = room
-    if escaped > _BIG_TEXT:
-        allowance = max(room - state.reserve, _RECORD_OVERHEAD + len(str(length)) + 16)
-    allowance = min(allowance, room)
+    room = state.size_cap - state.size
     overhead = _RECORD_OVERHEAD + len(str(length))
-    if escaped + overhead > allowance:
-        if overhead > allowance:
-            state.halt("event_size", path)
-            return _HALT
-        kept = kept[: _fitting_prefix(kept, allowance - overhead)]
+    if len(json.dumps(kept)) - 2 + overhead > room:
+        if overhead > room:
+            state.overflow("event_size", path)
+            return _OVER
+        kept = kept[: _fitting_prefix(kept, room - overhead)]
     truncated = length > len(kept)
     if truncated:
         state.note("text_truncated", path)
@@ -178,7 +183,7 @@ def _record(state: _State, kept: str, length: int, path: tuple[object, ...] | No
         "fingerprint": state.fingerprint(kept),
     }
     if not state.charge(_size(record), path):
-        return _HALT
+        return _OVER
     return record, kept
 
 
@@ -227,9 +232,9 @@ def _joined_key(
 def _value(state: _State, value: object, path: tuple[object, ...] | None, depth: int) -> object:
     state.nodes += 1
     limits = state.limits
-    if state.nodes > limits.nodes:
-        state.halt("nodes", path)
-        return _HALT
+    if state.nodes > state.node_cap:
+        state.overflow("nodes", path)
+        return _OVER
     kind = type(value)
     if value is None:
         return _scalar(state, None, 4, path)
@@ -259,12 +264,12 @@ def _mapping(
     state: _State, value: dict[object, object], path: tuple[object, ...] | None, depth: int
 ) -> object:
     if not state.charge(2, path):
-        return _HALT
+        return _OVER
     out: dict[str, object] = {}
     raw: dict[str, object] = {}
     seen = 0
     entries = iter(value.items())
-    while not state.halted:
+    while not state.field_over:
         try:
             key, item = next(entries)
         except StopIteration:
@@ -277,8 +282,8 @@ def _mapping(
         if seen > state.limits.items:
             state.note("items", path)
             break
-        if state.nodes > state.limits.nodes:
-            state.halt("nodes", path)
+        if state.nodes > state.node_cap:
+            state.overflow("nodes", path)
             break
         if type(key) is not str:
             state.note("non_str_key", path)
@@ -289,8 +294,53 @@ def _mapping(
         if not state.charge(_size(key) + 2, path):
             break
         child = _value(state, item, (path, key), depth + 1)
-        if child is _HALT:
+        if child is _OVER:
             break
+        out[key], raw[key] = child  # type: ignore[misc]
+    return out, raw
+
+
+def _fields(state: _State, value: dict[object, object], path: tuple[object, ...]) -> _Pair:
+    """The top-level dict: each field gets a fair share of what is left, by position."""
+    state.size += 2  # the braces; MIN_EVENT guarantees the room
+    out: dict[str, object] = {}
+    raw: dict[str, object] = {}
+    total = min(len(value), state.limits.items)
+    seen = 0
+    entries = iter(value.items())
+    while True:
+        try:
+            key, item = next(entries)
+        except StopIteration:
+            break
+        except RuntimeError:  # the dict was resized by someone else while it was read
+            state.note("changed_while_read", path)
+            break
+        seen += 1
+        if seen > state.limits.items:
+            state.note("items", path)
+            break
+        left = max(total - seen + 1, 1)
+        state.size_cap = state.size + (state.budget - state.size) // left
+        state.node_cap = state.nodes + (state.limits.nodes - state.nodes) // left
+        state.field_over = False
+        state.nodes += 1
+        if state.nodes > state.node_cap:
+            state.note("nodes", path)
+            continue
+        if type(key) is not str:
+            state.note("non_str_key", path)
+            continue
+        if len(key) > _KEY_MAX:
+            state.note("key_too_long", path)
+            continue
+        before = state.size
+        if not state.charge(_size(key) + 2, path):
+            continue
+        child = _value(state, item, (path, key), 2)
+        if child is _OVER:
+            state.size = before  # the field is dropped: give back its key too
+            continue
         out[key], raw[key] = child  # type: ignore[misc]
     return out, raw
 
@@ -299,14 +349,14 @@ def _sequence(
     state: _State, value: list[object], path: tuple[object, ...] | None, depth: int
 ) -> object:
     if not state.charge(2, path):
-        return _HALT
+        return _OVER
     joined = _joined_key(state, value, path)
     if joined is not None:
         return joined
     out: list[object] = []
     raw: list[object] = []
     for index, item in enumerate(value):
-        if state.halted:
+        if state.field_over:
             break
         if index >= state.limits.items:
             state.note("items", path)
@@ -314,7 +364,7 @@ def _sequence(
         if not state.charge(1, path):
             break
         child = _value(state, item, (path, index), depth + 1)
-        if child is _HALT:
+        if child is _OVER:
             break
         out.append(child[0])  # type: ignore[index]
         raw.append(child[1])  # type: ignore[index]
@@ -344,8 +394,7 @@ def normalize(
     fields: object = {}
     raw_fields: object = {}
     if _type_of(payload) is dict:
-        # the budget always holds the two bytes of the root, see MIN_EVENT
-        fields, raw_fields = _mapping(state, payload, root, 1)  # type: ignore[arg-type, misc]
+        fields, raw_fields = _fields(state, payload, root)  # type: ignore[arg-type, misc]
     else:
         state.note("unsupported_type", (None, "payload"))
     hit = tuple(state.notes)
