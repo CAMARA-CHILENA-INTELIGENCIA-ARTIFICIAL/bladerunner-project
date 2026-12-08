@@ -375,18 +375,27 @@ class Redactor:
         return {**content, "limits_hit": fitted}
 
     def _hide_cut_keys(self, note: str) -> str:
-        """A note of the normalizer with the keys it changed or cut replaced by fingerprints.
+        """A note of the normalizer with its keys replaced by fingerprints where ``fields`` hides
+        them.
 
         A key in a path is ``['...']`` and never holds a quote; a changed one holds ``~``, which
         a literal key never does. The last key can have been cut with the path: it has no end.
+        Each key is redacted by itself, as ``_redact_mapping`` does, so that a name at its start
+        keeps its meaning, and any key that changes is hidden whole. So is every key under a
+        sensitive one, whose keys are hidden in ``fields``.
         """
         parts: list[str] = []
         end = 0
+        hide = False
         while (start := note.find("['", end)) >= 0:
             close = note.find("']", start + 2)
             key = note[start + 2 : close] if close >= 0 else note[start + 2 :]
             parts.append(note[end : start + 2])
-            parts.append(self._fingerprint(key) if close < 0 or "~" in key else key)
+            if hide or close < 0 or "~" in key or self._redact_text(key, False) != key:
+                parts.append(self._fingerprint(key))
+            else:
+                parts.append(key)
+            hide = hide or bool(_hidden_under(key))
             parts.append("']")
             end = close + 2 if close >= 0 else len(note)
         parts.append(note[end:])
