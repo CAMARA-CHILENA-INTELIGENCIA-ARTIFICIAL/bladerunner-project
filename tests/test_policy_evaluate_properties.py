@@ -387,7 +387,7 @@ def approves(approval: VerifiedApproval, p: Proposal) -> bool:
 
 
 @settings(deadline=None, max_examples=600)
-@given(st.one_of(coherent(), cases()))
+@given(st.one_of(coherent(), coherent(), coherent(), cases()))
 def test_evaluate_agrees_with_the_oracle(case: dict[str, Any]) -> None:
     p: Proposal = case["proposal"]
     ladder: LadderState = case["ladder"]

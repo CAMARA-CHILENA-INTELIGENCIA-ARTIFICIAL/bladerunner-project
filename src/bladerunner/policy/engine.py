@@ -39,7 +39,7 @@ from bladerunner.approval.verifier import VerifiedApproval
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import PROPOSAL_ID
 from bladerunner.hunt.session import SESSION_ID, Mode, Scope
-from bladerunner.policy.loader import Policy
+from bladerunner.policy.loader import MIN_CORROBORATIONS_FLOOR, MUST_BE_SIGNED, Policy
 from bladerunner.policy.models import (
     _DECISION_ID,
     _SHA256,
@@ -127,6 +127,9 @@ class LadderState:
 
     highest_verified: int
     failed_rung: int | None
+
+    # The caller builds it from the session's own ``containment_verified`` and
+    # ``containment_failed`` records: ``failed_rung`` makes that rung reachable again unsigned.
 
     def __post_init__(self) -> None:
         _require(_whole(self.highest_verified, 0, 4), "ladder: highest_verified is a rung 0-4")
@@ -257,6 +260,10 @@ def _approves(
     )
 
 
+def _threshold(policy: Policy, rung: Rung) -> int:
+    return max(policy.thresholds[rung], MIN_CORROBORATIONS_FLOOR.get(rung, 0))
+
+
 def _signs_skip(approval: VerifiedApproval, proposal: Proposal, ladder: LadderState) -> bool:
     payload = approval.payload
     return (
@@ -328,7 +335,9 @@ def evaluate(
 
     matching = tuple(a for a in approvals if _approves(a, valid, session, now_wall))
     next_rung = ladder.next_rung
-    requires_signature = int(requested) in policy.signature_required_rungs or requested > next_rung
+    # The module's floors hold even for a Policy built by hand, which load_policy did not check.
+    signed_rungs = policy.signature_required_rungs | MUST_BE_SIGNED
+    requires_signature = int(requested) in signed_rungs or requested > next_rung
     reasons: list[str] = []
     # Step 6.
     if session.mode is Mode.OBSERVE:
@@ -336,7 +345,7 @@ def evaluate(
     # Step 7: distinct detectors, every reference already checked in step 4.
     detectors = len({verdict.detector for verdict in valid.corroborations})
     eligible = int(requested)
-    while eligible > Rung.OBSERVE and policy.thresholds[Rung(eligible)] > detectors:
+    while eligible > Rung.OBSERVE and _threshold(policy, Rung(eligible)) > detectors:
         eligible -= 1
     if eligible < requested:
         reasons.append(BELOW_THRESHOLD)
