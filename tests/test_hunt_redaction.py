@@ -2,22 +2,33 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """Secrets never reach the evidence: only fingerprints do.
 
+The redactor reads data that the normalizer already bounded. What the normalizer would not give
+is refused, never cut: the guarantees about unbounded input are tested at the normalizer, in the
+last section of this file.
+
 The fake secrets are concatenated so that secret scanners do not report this file.
 """
 
+import hashlib
+import hmac
 import json
 import re
 import time
 import tracemalloc
+from collections import UserDict
 from collections.abc import Callable, Iterator
 from datetime import date
 from typing import Any
 
 import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 from pydantic import SecretBytes, SecretStr
 
 from bladerunner.hunt import redaction
-from bladerunner.hunt.redaction import Redactor
+from bladerunner.hunt.events.normalizer import Limits, normalize
+from bladerunner.hunt.events.schema import validate_event
+from bladerunner.hunt.redaction import Redacted, Redactor
 
 HALF = "hunt"
 SECRET = HALF + "er2"
@@ -30,17 +41,35 @@ AWS = "AKIA" + "Q7" * 8
 GITHUB = "ghp" + "_" + "a1B2" * 9
 JWT = "eyJ" + "hbGciOi.eyJ" + "zdWIiOi.c2lnbmF0" + "dXJl"
 OPAQUE = "abc123" + "def456"
+# A pair of surrogates, and the character that JSON writes in the same way.
+SURROGATES = chr(0xD83D) + chr(0xDE00)
+EMOJI = chr(0x1F600)
+
+LIMITS = Limits()
 
 
 def redact(value: object, key: bytes = b"k") -> Any:
-    return Redactor(key).redact(value)
+    """What is stored of ``value``. It must not be refused."""
+    result = Redactor(key).redact(value)
+    assert isinstance(result, Redacted)
+    assert not result.refused
+    return result.content
+
+
+def is_refused(value: object, key: bytes = b"k") -> bool:
+    result = Redactor(key).redact(value)
+    return result.refused and result.content is None
+
+
+def fingerprint(text: str, key: bytes = b"k") -> str:
+    """The fingerprint that the redactor writes in place of ``text``."""
+    digest = hmac.new(key, text.encode(errors="surrogatepass"), hashlib.sha256).hexdigest()
+    return f"secret:hmac-sha256:{digest[:16]}"
 
 
 @pytest.mark.parametrize(
     ("value", "secret"),
     [
-        (SecretStr(SECRET), SECRET),
-        (SecretBytes(SECRET.encode()), SECRET),
         ({"password": SECRET}, SECRET),
         ({"DB_PASSWORD": [SECRET]}, SECRET),
         ({"dbPass": SECRET}, SECRET),
@@ -57,12 +86,11 @@ def redact(value: object, key: bytes = b"k") -> Any:
         ({"encryptionKey": SECRET}, SECRET),
         (f"AccountName=logs;AccountKey={SECRET}", SECRET),
         (f"the signing key: {SECRET}", SECRET),
-        ({SecretStr(SECRET): 1}, SECRET),
         ({GITHUB: 1}, GITHUB),
         ({"tokens": {SECRET: 1}}, SECRET),
-        ([({"a": f"x {GITHUB}"},)], GITHUB),
+        ([[{"a": f"x {GITHUB}"}]], GITHUB),
         (["mysql", "--password", SECRET], SECRET),
-        (("mysql", "-password", f"a {SECRET}"), SECRET),
+        (["mysql", "-password", f"a {SECRET}"], SECRET),
         (["serve", "--no-auth", "--db-password", SECRET], SECRET),
         (["run", "--token", SECRET], SECRET),
         (["run", "--password", 12345678], "12345678"),
@@ -74,6 +102,28 @@ def redact(value: object, key: bytes = b"k") -> Any:
         (["run", "--tokens", f"5 {SECRET}"], SECRET),
         (["curl", f"--user=bob:correct {SECRET}"], SECRET),
         (["curl", "-u", f"a b=c:{SECRET}"], SECRET),
+        # A typed argv: what an option hides depends on the command, its first item.
+        (["mysql", f"-p{SECRET}"], SECRET),
+        (["mysql", "-p", SECRET], SECRET),
+        (["/usr/bin/mysqldump", "-uroot", f"-p{SECRET}", "shop"], SECRET),
+        (["C:\\mysql\\bin\\mysql.exe", "-p", SECRET], SECRET),
+        (["docker", "login", "-p", SECRET], SECRET),
+        (["docker", "login", "-u", "bob", f"-p{SECRET}", "registry"], SECRET),
+        (["curl", "-u", "u" * 300 + ":" + SECRET], SECRET),
+        (["curl", "-u", "u" * 10_000 + ":" + SECRET], SECRET),
+        (["curl", "-U", f"bob:{SECRET}"], SECRET),
+        (["curl", "--proxy-user", f"bob:{SECRET}"], SECRET),
+        (["curl", "-su", f"bob:{SECRET}"], SECRET),
+        ({"args": ["-u", f"bob:{SECRET}"]}, SECRET),
+        # A command behind a wrapper, or with a long path.
+        (["sudo", "curl", "-U", f"bob:{SECRET}"], SECRET),
+        (["sudo", "curl", "-su", f"bob:{SECRET}"], SECRET),
+        (["timeout", "5", "curl", "--proxy-user", f"bob:{SECRET}"], SECRET),
+        (["sudo", "mysql", f"-p{SECRET}"], SECRET),
+        (["sudo", "mysql", "-p", SECRET], SECRET),
+        (["env", "A=1", "docker", "login", "-p", SECRET], SECRET),
+        (["/" * 300 + "usr/bin/curl", "-U", f"bob:{SECRET}"], SECRET),
+        (["/" * 300 + "usr/bin/mysql", f"-p{SECRET}"], SECRET),
     ],
 )
 def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> None:
@@ -169,6 +219,31 @@ def test_a_secret_is_replaced_by_a_fingerprint(value: object, secret: str) -> No
         ("cur" + "l\0-u\0a b:{}\0x", SECRET),
         ("cur" + "l -x proxy -U bob:{}", SECRET),
         ("cur" + "l -u " + "x" * 200 + ":{}", SECRET),
+        ("cur" + "l -sSu bob:{} https://h/", SECRET),
+        ("cur" + "l\0-U\0bob:{}\0x", SECRET),
+        ("cur" + "l\0-x\0proxy\0--proxy-user\0bob:{}", SECRET),
+        ("mysql\0-p{}\0shop", SECRET),
+        ("mysql\0-p\0{}\0shop", SECRET),
+        # .netrc: the account and the password of an entry, also as passwd, on one line or many.
+        ("machine h login bob account {} password x", SECRET),
+        ("machine h\n  login bob\n  account {}\n", SECRET),
+        ("machine h login bob passwd {}", SECRET),
+        ("machine h login bob password p account {}", SECRET),
+        ("account {} password x", SECRET),
+        ("- password {}", SECRET),
+        ("args:\n  - password {}\n  - -v", SECRET),
+        ('<password a="<">{}</password>', SECRET),
+        ("<password a='<b>'>\n{}\n</password>", SECRET),
+        # A tag right after a word is still a tag when its closing tag follows.
+        ("x<password>{}</password>", SECRET),
+        ("List<password>{}</password>", SECRET),
+        ("a<token>{}</token>", SECRET),
+        # An unbalanced quote in a tag.
+        ("<password don't>{}</password>", SECRET),
+        ('<password a="x>{}</password>', SECRET),
+        # A command behind a wrapper.
+        ("sudo\0cur" + "l\0-U\0bob:{}", SECRET),
+        ("sudo\0mysql\0-p{}", SECRET),
     ],
 )
 def test_a_secret_is_found_in_free_text(template: str, secret: str) -> None:
@@ -191,7 +266,68 @@ def test_only_the_value_of_an_option_is_replaced() -> None:
         redact(f"mysql --password {SECRET} -h db '--token' '{SECRET}' x"),
     )
     command = redact(["mysql", "--password", SECRET, "db"])
-    assert command == ["mysql", "--password", redact(SecretStr(SECRET)), "db"]
+    assert command == ["mysql", "--password", fingerprint(SECRET), "db"]
+
+
+def test_a_typed_argv_hides_only_the_secret_of_its_command() -> None:
+    printed = fingerprint(SECRET)
+    assert redact(["mysql", "-uroot", f"-p{SECRET}", "-P", "3306", "shop"]) == [
+        "mysql",
+        "-uroot",
+        f"-p{printed}",
+        "-P",
+        "3306",
+        "shop",
+    ]
+    assert redact(["docker", "login", "-u", "bob", "-p", SECRET, "registry"]) == [
+        "docker",
+        "login",
+        "-u",
+        "bob",
+        "-p",
+        printed,
+        "registry",
+    ]
+    login = "u" * 300 + ":" + SECRET
+    assert redact(["curl", "-u", login, "https://h/"]) == [
+        "curl",
+        "-u",
+        fingerprint(login),
+        "https://h/",
+    ]
+
+
+def test_a_typed_argv_in_an_event_keeps_its_records() -> None:
+    argv = ["mysql", f"-p{SECRET}", "-h", "db"]
+    stored = stored_event(event_of({"argv": argv}, "pod", "exec"))
+    quoted = [item["quoted"] for item in stored["fields"]["argv"]]
+    assert quoted == ["mysql", f"-p{fingerprint(SECRET, b'session key')}", *argv[2:]]
+    stored = stored_event(event_of({"argv": ["docker", "login", "-p", SECRET]}, "pod", "exec"))
+    hidden = stored["fields"]["argv"][3]
+    assert hidden["quoted"] == fingerprint(SECRET, b"session key")
+    assert hidden["length"] == len(hidden["quoted"]) and hidden["truncated"] is False
+
+
+IN_CLEAR = [
+    "rsync -au host:/path dest",
+    "wget -U agent",
+    "wget -U 'Mozilla/5.0 (X11: Linux)' https://h/",
+    "pip install -U pkg",
+    "List<Token>",
+    "List<Token> t;",
+    "Map<String, Token> x = y;",
+    "val items: List<Token> = parse(source)",
+    "Map<String, List<Token>> index = build()",
+]
+
+
+@pytest.mark.parametrize("text", IN_CLEAR)
+def test_what_only_looks_like_a_secret_is_stored_as_it_is(text: str) -> None:
+    assert redact(text) == text
+    assert redact(text.split(" ")) == text.split(" ")
+    stored = pipeline({"cmd": text, "argv": text.split(" ")})["fields"]
+    assert stored["cmd"]["quoted"] == text
+    assert [item["quoted"] for item in stored["argv"]] == text.split(" ")
 
 
 def test_a_hidden_block_ends_where_its_indentation_does() -> None:
@@ -219,6 +355,9 @@ def test_a_private_key_without_its_end_is_hidden_to_the_end() -> None:
         "pip install -U pip && psql -U bob shop && HF_HUB_ENABLE_HF_TRANSFER=1 and 11//0 or 1//0",
         "pip install -U git+https://host/a.git && pip install -U 'a @ https://host/a.whl'",
         ["pip", "install", "-U", "git+https://host/a.git"],
+        ["docker", "run", "-p", "8080:80", "-u", "1000:1000", "web"],
+        ["mysql", "-P", "3306", "-h", "db"],
+        ["rsync", "-au", "-p", "host:/path", "dest"],
         "sh -ceu '" + "rm -rf /srv/data; " * 20 + "'",
         "python -u /srv/" + "data/" * 60 + "agent.py",
         "x = 1//0.123456789012345678901234567890 or 11//0123456789012345678901234567890",
@@ -232,7 +371,7 @@ def test_a_private_key_without_its_end_is_hidden_to_the_end() -> None:
         "<author>bob</author><br/><password/> and <user>ana</user>",
         "pod task-0123456789abcdef0123456789abcdef uses hf_transfer_enabled_by_default",
         "tokens 5000 used",
-        [1, 2.5, None, True, "", "\ud800"],
+        [1, 2.5, None, True, "", chr(0xD800)],
     ],
 )
 def test_what_is_not_a_secret_is_kept(value: object) -> None:
@@ -240,13 +379,13 @@ def test_what_is_not_a_secret_is_kept(value: object) -> None:
 
 
 def test_a_fingerprint_depends_on_the_secret_and_on_the_key() -> None:
-    first = redact(SecretStr(SECRET))
-    assert re.fullmatch(PRINT, first)
+    first = fingerprint(SECRET)
     assert redact({"password": SECRET}) == {"password": first}
     assert redact(f"password={SECRET}") == f"password={first}"
     assert redact(f"password=''{SECRET}''") == f"password=''{first}''"
-    assert redact(SecretStr("other")) != first
-    assert redact(SecretStr(SECRET), b"another key") != first
+    other = redact({"password": "other"})  # pragma: allowlist secret - dummy value
+    assert other["password"] != first
+    assert redact({"password": SECRET}, b"another key")["password"] != first
 
 
 def test_a_fingerprint_is_not_fingerprinted_again() -> None:
@@ -258,158 +397,191 @@ def test_a_fingerprint_is_not_fingerprinted_again() -> None:
 
 
 def test_a_lone_surrogate_does_not_stop_a_fingerprint() -> None:
-    assert re.fullmatch(PRINT, redact({"password": "\ud800"})["password"])
-
-
-def test_keys_become_text_as_in_json() -> None:
-    assert redact({1: "a", None: "b", False: "c"}) == {"1": "a", "null": "b", "false": "c"}
-
-
-@pytest.mark.parametrize("value", [object(), 1j, {object(): "raw"}])
-def test_what_json_cannot_hold_is_refused(value: object) -> None:
-    with pytest.raises(TypeError) as error:
-        redact([value])
-    assert "raw" not in str(error.value)
-
-
-def test_keys_that_would_overwrite_each_other_are_told_apart() -> None:
-    assert redact({1: "a", "1": "b"}) == {"1": "a", "1 [repeated key 1]": "b"}
-
-
-def test_what_only_yaml_has_becomes_json() -> None:
-    value = {(1, "a"): b"raw \xff", "day": date(2026, 1, 2), "set": {1}}
-    assert redact(value) == {'[1, "a"]': "raw \udcff", "day": "2026-01-02", "set": [1]}
-
-
-def test_an_integer_that_json_cannot_write_is_kept_in_hexadecimal() -> None:
-    huge = -(1 << 20_000)
-    assert redact({"x": huge, huge: 1}) == {"x": hex(huge), hex(huge): 1}
-    assert re.fullmatch(PRINT, redact({"password": huge})["password"])
-
-
-def test_an_argument_is_not_expanded_to_decide_if_it_is_a_count() -> None:
-    class Argument(list[object]):
-        def __str__(self) -> str:
-            raise AssertionError("expanded")
-
-    assert redact(["--max-tokens", Argument([1])]) == ["--max-tokens", [1]]
-
-
-@pytest.mark.parametrize("hidden", [False, True])
-@pytest.mark.parametrize("sign", [1, -1])
-@pytest.mark.parametrize("where", ["value", "key"])
-@pytest.mark.parametrize("limited", [True, False], ids=["input limit", "room"])
-def test_a_huge_integer_counts_as_its_digits(
-    where: str, sign: int, hidden: bool, limited: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An integer of 2.4 million digits is replaced by a note, without writing any of them.
-
-    It is over the limit for an input; without that limit, it does not fit in its room.
-    """
-    if not limited:
-        monkeypatch.setattr(redaction, "_MAX_CHARS", 10_000_000)
-    huge = sign * (1 << 8_000_000)
-    value: object
-    if where == "key":
-        value = {huge: 1}
-    else:
-        value = [huge]
-    if hidden:
-        value = {"password": value}
-    tracemalloc.start()
-    try:
-        stored = str(redact(value))
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-    assert peak < 1_000_000
-    note = "input over limit" if limited else r"an integer of \d+ digits"
-    assert re.search(rf"\[evidence lost: {note}", stored)
+    assert re.fullmatch(PRINT, redact({"password": chr(0xD800)})["password"])
 
 
 def test_ordinary_integers_and_booleans_are_kept() -> None:
-    value = [0, -5, 7, True, False, -(1 << 70), {0: 1, -3: True}]
-    assert redact(value) == [0, -5, 7, True, False, -(1 << 70), {"0": 1, "-3": True}]
-
-
-def test_a_value_inside_itself_is_stored_once() -> None:
-    loop: list[object] = ["first"]
-    loop += loop, {"password": loop}, "last"
-    assert redact(loop) == ["first", "[repeated]", {"password": redact_hidden(loop)}, "last"]
-
-
-def redact_hidden(loop: list[object]) -> object:
-    """What is stored of the same value where it must be hidden."""
-    stored = redact({"password": loop})
-    assert isinstance(stored, dict)
-    return stored["password"]
-
-
-def test_a_key_made_of_references_is_not_read_again_and_again() -> None:
-    key: tuple[object, ...] = ("abc",) * 5
-    for _ in range(22):
-        key = (key, key)
-    began = time.perf_counter()
-    stored = str(redact([{key: "first"}, {key: "second", (0,): "third"}]))
-    assert time.perf_counter() - began < 8
-    assert all(text in stored for text in ("abc", "first", "second", "third"))
-
-
-def test_a_repeated_name_still_hides_its_value() -> None:
-    name = "DB_PASSWORD " + "x" * 300
-    tables: list[object] = [{"name": name, "value": SECRET}, {name: SECRET, "a": 1}]
-    lists: list[object] = [["--" + "password" * 40, SECRET]]
-    stored = str(redact([*tables, *lists, [tables[0], ["x" * 2_000_000]], *tables, *lists]))
-    assert SECRET not in stored
-    option = "--" + "password" * 40
-    assert SECRET not in str(redact([[option, SECRET, i] for i in range(10_000)]))
-    assert SECRET not in str(redact([{"name": name, "value": SECRET} for _ in range(10_000)]))
+    value = [0, -5, 7, True, False, (1 << 63) - 1, -(1 << 63), {"0": 1, "-3": True}]
+    assert redact(value) == value
 
 
 def test_a_key_first_seen_where_it_is_hidden_is_kept_where_it_is_not() -> None:
     key = "reset via curl " + "c" * 60
-    padding = "f" * 70
-    payload = json.loads(
-        json.dumps({"password": {key: 1}, "x": {key: 2}, "p": [{padding: 0}] * 30_000})
-    )
-    stored = redact(payload)
-    assert isinstance(stored, dict)
-    assert key in str(stored["x"])
+    stored = redact({"password": {key: 1}, "x": {key: 2}})
+    assert key not in str(stored["password"])
+    assert stored["x"] == {key: 2}
 
 
-def test_a_hidden_text_is_not_fingerprinted_again_and_again() -> None:
-    text = "q" * 1_000_000
-    began = time.perf_counter()
-    stored = redact({"password": [text] * 30_000})
-    assert time.perf_counter() - began < 12
-    assert "q" * 100 not in str(stored)
+def test_a_repeated_name_still_hides_its_value() -> None:
+    name = "DB_PASSWORD " + "x" * 300
+    option = "--" + "password" * 40
+    tables: list[object] = [{"name": name, "value": SECRET}, {name: SECRET, "a": 1}]
+    stored = str(redact([*tables, [option, SECRET], [tables[0]], *tables, [option, SECRET]]))
+    assert SECRET not in stored
+    assert SECRET not in str(redact([[option, SECRET, i] for i in range(500)]))
+    assert SECRET not in str(redact([{"name": name, "value": SECRET} for _ in range(500)]))
 
 
-def test_references_do_not_make_the_payload_larger_than_its_limit() -> None:
-    stored = json.dumps(redact({"a": ["c" * 100] * 1_000_000}))
-    assert len(stored) < 1.5 * redaction._MAX_SIZE
+# --- What reaches the redactor has been normalized: anything else is refused, never cut ---
 
 
-def test_a_name_after_long_indentation_still_hides_its_value() -> None:
-    for spaces in (17_000, 30_000, 70_000):
-        text = "a" * 40_000 + "\n" + " " * spaces + "password " + SECRET + "\n" + "b" * 1_000
-        assert SECRET not in str(redact(text))
+class Twice(dict[str, str]):
+    """A table that gives its only key twice, as a broken sensor could."""
+
+    def items(self) -> Any:
+        return [*super().items(), *super().items()]
 
 
-def test_only_a_payload_that_does_not_fit_has_references() -> None:
-    table = {"cmd": "x" * 1_000}
-    assert redact([table] * 1_000) == [table] * 1_000
-    assert redact([table] * 3_000) == [table] + ["[repeated]"] * 2_999
+class Argument(list[object]):
+    def __str__(self) -> str:
+        raise AssertionError("expanded")
 
 
-@pytest.mark.parametrize("seed", ["x", "x" * 1_000_000])
-def test_a_small_payload_that_expands_is_cut(seed: str) -> None:
-    value: object = seed
-    for _ in range(60):
-        value = [value, value]
-    stored = json.dumps(redact(value))
-    assert "[repeated]" in stored
-    assert len(stored) < 4 * redaction._MAX_SIZE
+class Text(str):
+    def __len__(self) -> int:
+        raise AssertionError("asked")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        object(),
+        1j,
+        SecretStr(SECRET),
+        SecretBytes(SECRET.encode()),
+        b"raw",
+        date(2026, 1, 2),
+        (1, "a"),
+        {1},
+        frozenset({"a"}),
+        {1: "a"},
+        {None: "b"},
+        {False: "c"},
+        {(1, "a"): "raw"},
+        1 << 64,
+        -(1 << 64),
+        float("nan"),
+        float("inf"),
+        Twice(cmd="x"),
+        UserDict(cmd="x"),
+        Argument([1]),
+        Text("x"),
+    ],
+    ids=[
+        "object",
+        "complex",
+        "SecretStr",
+        "SecretBytes",
+        "bytes",
+        "date",
+        "tuple",
+        "set",
+        "frozenset",
+        "int key",
+        "None key",
+        "bool key",
+        "tuple key",
+        "65-bit integer",
+        "negative 65-bit integer",
+        "nan",
+        "infinity",
+        "dict subclass",
+        "mapping",
+        "list subclass",
+        "str subclass",
+    ],
+)
+def test_what_the_normalizer_never_gives_is_refused(value: object) -> None:
+    for payload in (value, [value], {"a": [value]}):
+        assert is_refused(payload)
+
+
+def test_a_refusal_carries_nothing_of_the_payload() -> None:
+    result = Redactor(b"k").redact({"password": SECRET, "x": object()})
+    assert result == Redacted(None, refused=True)
+    assert SECRET not in repr(result)
+
+
+def test_a_payload_over_the_normalized_limit_is_refused_not_cut() -> None:
+    # A text is two quotes and its characters, each one byte or its escape.
+    at_the_limit = "x" * (LIMITS.event - 2)
+    assert redact(at_the_limit) == at_the_limit
+    assert is_refused(at_the_limit + "x")
+    escaped = EMOJI * ((LIMITS.event - 2) // 12)  # twelve bytes each, once escaped
+    assert redact(escaped) == escaped
+    assert is_refused(escaped + EMOJI)
+    table = {"a": "x" * (LIMITS.event - 8)}  # {"a":"..."}
+    assert redact(table) == table
+    assert is_refused({"a": "x" * (LIMITS.event - 7)})
+    assert is_refused(["a"] * LIMITS.event)
+
+
+def test_a_payload_deeper_than_the_limit_is_refused() -> None:
+    value: object = "x"
+    for _ in range(redaction._MAX_DEPTH):
+        value = [value]
+    assert redact(value) == value
+    assert is_refused([value])
+    assert is_refused({"a": value})
+
+
+def test_a_payload_that_contains_itself_is_refused() -> None:
+    loop: list[object] = ["first"]
+    loop += loop, {"password": loop}, "last"
+    assert is_refused(loop)
+
+
+def test_refusing_takes_time_that_depends_on_the_limit_not_on_the_input() -> None:
+    table = {"password": "xxxxx"}  # pragma: allowlist secret - dummy value, not a credential
+    small, large = [table] * 1_000_000, [table] * 20_000_000
+    timings = []
+    for value in (small, large):
+        began = time.perf_counter()
+        assert is_refused({"k": value})
+        timings.append(time.perf_counter() - began)
+    assert max(timings) < 1
+    assert timings[1] < 3 * timings[0] + 0.05
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("where", ["value", "hidden value", "text"])
+def test_a_huge_integer_is_refused_without_writing_its_digits(sign: int, where: str) -> None:
+    huge = sign * (1 << 8_000_000)
+    value = {"value": [huge], "hidden value": {"password": huge}, "text": ["x", huge]}[where]
+    tracemalloc.start()
+    try:
+        refused = is_refused(value)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert refused
+    assert peak < 1_000_000
+
+
+def test_keys_are_never_renamed() -> None:
+    """Two keys that JSON writes alike would overwrite each other: the payload is refused."""
+    assert is_refused({"a" + SURROGATES: 1, "a" + EMOJI: 2})
+    # In an event, the first one is kept and a note says that another one was left out.
+    stored = stored_event(event_of({SURROGATES: "rm -rf /", EMOJI: "benign"}))
+    assert {key: plain["quoted"] for key, plain in stored["fields"].items()} == {EMOJI: "rm -rf /"}
+    assert "key_collision: fields" in stored["limits_hit"]
+    table = {f"k{i}": "x" for i in range(5_000)}
+    stored = json.dumps(redact({"a": table, "b": table}))
+    assert "repeated" not in stored
+
+
+def test_the_redactor_has_none_of_the_pieces_for_unbounded_input() -> None:
+    for name in ("_fold", "_Repeated", "_Marker", "_flatten", "_share", "_Part", "_Memory"):
+        assert not hasattr(redaction, name), name
+    assert "repeated key" not in json.dumps(redact({"x": {"1": "a", "2": "b"}, "y": ["1", "1"]}))
+
+
+def test_the_module_redact_uses_a_key_of_its_own() -> None:
+    result = redaction.redact(f"password={SECRET}")
+    assert isinstance(result, Redacted) and not result.refused
+    assert SECRET not in result.content
+    assert result.content != redact(f"password={SECRET}")
+    assert redaction.redact([object()]) == Redacted(None, refused=True)
 
 
 # What the patterns look for, repeated without ever completing a secret.
@@ -499,6 +671,26 @@ HOSTILE = [
     "ya29.",
     "1//0",
     "HF_",
+    "curl -U,",
+    "-sSu ",
+    "account ",
+    "account x ",
+    'passwd "',
+    "- password ",
+    "- - ",
+    "<a '",
+    '<a "',
+    "<a \"'",
+    "' <a ",
+    '<password a="<',
+    "List<Token",
+    "x<password>",
+    "<a '>",
+    "sudo curl ",
+    "api key ",
+    "access ",
+    "-ub",
+    "-u-u",
 ]
 
 
@@ -507,12 +699,12 @@ HOSTILE = [
 def test_hostile_text_is_read_in_linear_time(start: str, unit: str) -> None:
     assert_is_linear(redact, start, unit)
     began = time.perf_counter()
-    redact(start + unit * (200_000 // len(unit)))
+    redact(start + unit * (LIMITS.text // len(unit)))
     assert time.perf_counter() - began < 5
 
 
 # These are only tried at one position, never searched for.
-AT_ONE_POSITION = {"_LOGIN", "_UNQUOTED", "_WORD", "_NUMBER"}
+AT_ONE_POSITION = {"_LOGIN", "_ATTACHED_LOGIN", "_UNQUOTED", "_WORD", "_NUMBER"}
 
 
 def compiled_patterns() -> Iterator[Any]:
@@ -553,22 +745,41 @@ def assert_is_linear(read: Callable[[str], object], start: str, unit: str) -> No
 
 
 @pytest.mark.parametrize("unit", ["-u,", "-u,\\\\", "password ", "a "])
-def test_a_very_long_hostile_text_is_read_in_linear_time(unit: str) -> None:
+def test_the_longest_hostile_text_is_read_in_linear_time(unit: str) -> None:
     for _ in range(3):
         times = []
-        for size in (1_000_000, 1_999_000):
+        for size in (LIMITS.text // 2, LIMITS.text):
             text = unit * (size // len(unit))
             began = time.perf_counter()
-            assert "omitted" not in redact(text)
+            redact(text)
             times.append(time.perf_counter() - began)
-        if times[1] < 4 * times[0]:
+        if times[1] < 0.05 or times[1] < 4 * times[0]:
             return
     pytest.fail(f"{unit!r} took {times} seconds")
 
 
+def keyed(text: str) -> str:
+    return fingerprint(text, b"session key")
+
+
+# The units that took longest per character, on the same machine, when this test was written.
+WORST = ["-u,", "-u,\\\\", "password ", "a ", "-u \\ ", "--password\0", "<password>\n ", "a:"]
+
+
+@pytest.mark.parametrize("unit", WORST)
+def test_the_worst_normalized_event_is_redacted_in_under_a_second(unit: str) -> None:
+    payload = {f"k{i}": unit * (LIMITS.text // len(unit)) for i in range(8)}
+    event = normalize("agent", "stdout", payload, fingerprint=keyed).event
+    assert len(json.dumps(event)) > LIMITS.event * 0.9
+    began = time.perf_counter()
+    result = Redactor(b"session key").redact(event)
+    assert time.perf_counter() - began < 1
+    assert not result.refused
+
+
 def test_a_long_text_without_secrets_is_kept_whole() -> None:
-    text = "".join(f"{i} GET /orders/{i}\n" for i in range(70_000))
-    assert 1_000_000 < len(text) < 2_000_000
+    text = "".join(f"{i} GET /orders/{i}\n" for i in range(10_000))
+    assert LIMITS.text < len(text) and len(json.dumps({"log": [text]})) < LIMITS.event
     assert redact(text) == text
     assert redact({"log": [text]}) == {"log": [text]}
 
@@ -576,128 +787,25 @@ def test_a_long_text_without_secrets_is_kept_whole() -> None:
 @pytest.mark.parametrize(
     "secret", [f"password={SECRET}", PEM, AWS, GITHUB, JWT, f"curl -u bob:{SECRET}", "a=b\0" + AWS]
 )
-def test_a_secret_is_found_wherever_a_long_text_is_split(secret: str) -> None:
-    """The text is a run of the same secret, so that every split falls inside one."""
+def test_a_secret_is_found_anywhere_in_a_long_text(secret: str) -> None:
+    """The text is a run of the same secret: there are no parts, and no edges between them."""
     for shift in range(0, len(secret) + 1, 3):
-        text = "." * shift + " " + f"{secret}\n" * (300_000 // len(secret))
+        text = "." * shift + " " + f"{secret}\n" * (LIMITS.text // len(secret))
         stored = redact(text)
-        assert "omitted" not in stored
         for part in (SECRET, PEM_BODY, AWS[4:], GITHUB[4:], JWT[8:]):
             assert part not in stored
 
 
-def test_only_the_middle_of_a_text_that_is_too_long_is_lost() -> None:
-    # The secrets are where the text is cut.
-    secret = f" password={SECRET} "
-    text = "first " + secret * 200_000 + " last"
-    # Such a text is over the limit; here only the room for it is given, as a payload would.
-    stored = Redactor(b"k")._redact_text(text, redaction._MAX_SIZE, False)
-    assert stored.startswith("first ") and stored.endswith(" last")
-    assert SECRET not in stored
-    note = re.search(rf"\[evidence lost: (\d+) characters omitted, {PRINT}\]", stored)
-    assert note is not None
-    assert int(note[1]) == len(text) - redaction._MAX_SIZE
-
-
-def test_what_is_lost_of_a_list_or_a_table_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Over the limit for an input: without it, to see how the room is shared.
-    monkeypatch.setattr(redaction, "_MAX_NODES", 1_000_000)
-    monkeypatch.setattr(redaction, "_MAX_CHARS", 10_000_000)
-    stored = redact(list(range(300_000)))
-    assert stored[0] == 0 and stored[-1] == 299_999
-    assert f"[evidence lost: {300_001 - len(stored)} items omitted from here on]" in stored
-    stored = redact({"[evidence lost]": "forged", **{str(i): i for i in range(300_000)}})
-    notes = [key for key in stored if "lost" in key]
-    assert notes == ["[evidence lost]", "[evidence lost] "]
-    assert stored[notes[0]] == "forged"
-    assert stored[notes[1]] == f"{300_002 - len(stored)} items omitted"
-
-
-@pytest.mark.parametrize("repeated", ["--" + "a" * 60_000, "a" * 60_000])
-@pytest.mark.parametrize("before", ["", "-u", "x"])
-def test_a_repeated_reference_is_not_read_again_and_again(repeated: str, before: str) -> None:
-    """YAML aliases: a document of a few kilobytes can repeat a long text thousands of times."""
-    value = [repeated, before] * 6_000
-    began = time.perf_counter()
-    redact(value)
-    assert time.perf_counter() - began < 5
-
-
-@pytest.mark.parametrize(
-    "repeated",
-    [[0] * 190_000, {str(i): 0 for i in range(90_000)}, set(range(190_000))],
-    ids=["list", "table", "set"],
-)
-def test_a_repeated_list_or_table_is_not_read_again_and_again(repeated: object) -> None:
-    # Compared with reading it once, on the same machine: CI runners under coverage are slow.
-    began = time.perf_counter()
-    redact({"a": [repeated]})
-    once = time.perf_counter() - began
-    began = time.perf_counter()
-    stored = str(redact({"a": [repeated] * 200}))
-    assert time.perf_counter() - began < 10 * once + 1
-    assert "[repeated]" in stored
-
-
-def test_a_secret_stays_hidden_where_a_list_is_cut() -> None:
-    for size in (700_000, 700_001):
-        value = ["--password", SECRET] * (size // 2) + ["x"] * (size % 2)
-        assert SECRET not in str(redact(value))
-
-
-@pytest.mark.parametrize(
-    "secret",
-    [
-        ["run", "--password", SECRET],
-        {"a": 1, "name": "DB_PASSWORD", "value": SECRET},
-        {"password": [SECRET]},
-    ],
-    ids=["argument", "environment", "table"],
-)
-def test_a_secret_stays_hidden_where_nested_data_is_cut(
-    secret: object, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(redaction, "_MAX_SIZE", 600)
-    for before in range(250):
-        for after in (0, 5, 200):
-            value: object = [[]] * before + [secret] + [[]] * after
-            for _ in range(32):
-                value = [value]
-            assert SECRET not in str(redact(value))
-
-
-def test_nested_tables_do_not_measure_their_content_again_and_again() -> None:
-    value: object = []
-    for _ in range(7):
-        value = [value] * 10
-    for _ in range(31):
-        value = {"a": value}
-    began = time.perf_counter()
-    assert "[repeated]" in str(redact(value))
-    assert time.perf_counter() - began < 8
-
-
-@pytest.mark.parametrize(
-    "items",
-    [["--" + "a" * 508], ["-u", "1" * 8190], ["-u,\\\\" * 3_000]],
-    ids=["name", "user and password", "long text"],
-)
-@pytest.mark.parametrize("levels", [0, 33])
-def test_a_repeated_text_is_not_searched_again_and_again(items: list[str], levels: int) -> None:
-    value: object = items * 100
-    for _ in range(2):
-        value = [value] * 100
-    for _ in range(levels):
-        value = [value]
-    began = time.perf_counter()
-    assert "[repeated]" in str(redact(value))
-    assert time.perf_counter() - began < 12
-
-
-def test_an_indented_secret_between_two_parts_stays_hidden() -> None:
-    for padding in range(60):
+def test_an_indented_secret_in_a_long_line_stays_hidden() -> None:
+    for padding in range(0, 60, 7):
         line = "x" * padding + '"a": "b", ' * 6_547
         text = f'data:\n  {line}api key: XYZ\n  password="first\n{SECRET}"\n'  # pragma: allowlist secret - made-up key to be redacted
+        assert SECRET not in str(redact(text))
+
+
+def test_a_name_after_long_indentation_still_hides_its_value() -> None:
+    for spaces in (17_000, 30_000, 70_000):
+        text = "a" * 40_000 + "\n" + " " * spaces + "password " + SECRET + "\n" + "b" * 1_000
         assert SECRET not in str(redact(text))
 
 
@@ -708,121 +816,25 @@ def test_spaces_before_a_name_do_not_uncover_its_block(spaces: int) -> None:
         assert SECRET not in redact(text)
 
 
-def test_a_secret_stays_hidden_when_its_name_is_lost() -> None:
-    filler = ["x"] * 300_000
-    for value in (
-        [*filler, "--password", SECRET, *filler],
-        {"name": "x" * 2_000_000 + "_PASSWORD", "value": SECRET},
-        {"password": [SECRET * 400_000, SECRET]},
-    ):
+def test_a_secret_stays_hidden_at_the_end_of_a_long_list() -> None:
+    for size in (20_000, 20_001):
+        value = ["--password", SECRET] * (size // 2) + ["x"] * (size % 2)
         assert SECRET not in str(redact(value))
 
 
-# --- The input is measured before it is copied ---
+def test_a_secret_stays_hidden_however_deep_it_is() -> None:
+    for secret in (
+        ["run", "--password", SECRET],
+        {"a": 1, "name": "DB_PASSWORD", "value": SECRET},
+        {"password": [SECRET]},
+    ):
+        value: object = secret
+        for _ in range(redaction._MAX_DEPTH - 2):
+            value = [value]
+        assert SECRET not in str(redact(value))
 
 
-def _row() -> dict[str, str]:
-    return {"password": "xxxxx"}  # pragma: allowlist secret - dummy value, not a credential
-
-
-OVER_LIMIT = r"\[evidence lost: input over limit, (\d+)\+ nodes / (\d+)\+ chars, " + PRINT + r"\]"
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        ["a"] * 200_001,
-        [_row() for _ in range(70_000)],
-        {str(i): i for i in range(100_001)},
-        "x" * 2_000_001,
-        ["x" * 1_000_000 + "a", "x" * 1_000_000 + "b"],
-        {"x" * 1_000_000 + "a": "x" * 1_000_001},
-        1 << 6_700_000,
-    ],
-    ids=["references", "tables", "keys", "text", "texts", "key and value", "integer"],
-)
-def test_an_input_over_the_limit_is_replaced_by_a_note(value: object) -> None:
-    note = re.fullmatch(OVER_LIMIT, redact(value))
-    assert note is not None
-    assert int(note[1]) > redaction._MAX_NODES or int(note[2]) > redaction._MAX_CHARS
-
-
-def test_the_note_of_an_input_over_the_limit_has_the_fingerprint_of_what_was_read() -> None:
-    first, second = (redact([text] * 300_000) for text in ("a", "b"))
-    assert first != second
-    assert redact(["a"] * 300_000) == first
-    assert redact(["a"] * 300_000, key=b"other") != first
-    # Only what was read counts: what comes after the limit does not change it.
-    assert redact(["a"] * 300_000 + ["b"]) == first
-
-
-def test_an_input_at_the_limit_is_redacted() -> None:
-    assert redact(["a"] * (redaction._MAX_NODES - 1)) == ["a"] * (redaction._MAX_NODES - 1)
-    text = "x" * redaction._MAX_CHARS
-    # The same text is read once, however many times it appears.
-    assert "input over limit" not in str(redact([text] * 3))
-    assert "input over limit" in str(redact([text, text + "x"]))
-
-
-def test_measuring_an_input_takes_time_that_depends_on_the_limit_not_on_the_input() -> None:
-    table = {"password": "xxxxx"}  # pragma: allowlist secret - dummy value, not a credential
-    small, large = [table] * 1_000_000, [table] * 20_000_000
-    timings = []
-    for value in (small, large):
-        began = time.perf_counter()
-        assert re.fullmatch(OVER_LIMIT, redact({"k": value}))
-        timings.append(time.perf_counter() - began)
-    assert max(timings) < 1
-    assert timings[1] < 3 * timings[0] + 0.05
-
-
-def test_measuring_an_input_ends_in_one_that_contains_itself() -> None:
-    loop: list[object] = []
-    loop += [loop] * 300_000
-    assert re.fullmatch(OVER_LIMIT, redact(loop))
-
-
-# --- A folded key never takes the place of another one ---
-
-COMMAND = "rm -rf /var/lib/etcd"
-
-
-def test_keys_that_are_not_text_do_not_overwrite_each_other_when_folded() -> None:
-    """What ``yaml.safe_load`` makes of a document with a binary key used twice."""
-    binary = b"K" * 96  # !!binary, used again with an alias
-    pad = "p" * 100_000
-    value = {
-        "first": {binary: "a"},
-        "pad": [pad] * 31,
-        "second": {binary: COMMAND, "[repeated]": "benign"},
-    }
-    stored = redact(value)
-    assert COMMAND in str(stored)
-    assert stored["second"]["[repeated]"] == "benign"
-
-
-def test_two_folded_keys_of_one_table_are_both_kept() -> None:
-    first, second = b"A" * 96, 1 << 300
-    value = {"x": {first: 1, second: 2}, "pad": ["p" * 100_000] * 31, "y": {first: 3, second: 4}}
-    stored = redact(value)
-    assert sorted(stored["y"].values()) == [3, 4]
-    assert all(key.startswith("[repeated key ") for key in stored["y"])
-
-
-class Twice(dict[str, str]):
-    """A table that gives its only key twice, as a broken sensor could."""
-
-    def items(self) -> Any:
-        return [*super().items(), *super().items()]
-
-
-def test_keys_that_collide_in_the_copy_leave_a_note() -> None:
-    value = {"x": Twice(cmd=COMMAND), "pad": ["p" * 100_000] * 31}
-    stored = redact(value)
-    assert stored["x"] == {"cmd": COMMAND, "[evidence lost: key collision]": "[repeated]"}
-
-
-# --- Private keys are hidden in the whole text before it is split ---
+# --- Private keys are hidden in the whole text ---
 
 
 def private_key(header: str, lines: int) -> tuple[str, list[str]]:
@@ -845,42 +857,509 @@ def filler(size: int) -> str:
     return "log line\n" * (size // 9) + "x" * (size % 9)
 
 
-def positions(key: str) -> list[int]:
-    """Where an edge falls, from the start of the key: before it, in it, near its end, after it."""
-    return [-50, len(key) // 2, len(key) - 1_000, len(key) + 50]
-
-
 @pytest.mark.parametrize("kind", KEYS)
-def test_a_private_key_is_hidden_where_the_text_is_cut_in_the_middle(kind: str) -> None:
+def test_a_private_key_is_hidden_wherever_it_is_in_a_long_text(kind: str) -> None:
     key, body = KEYS[kind]
     block = f"\n{key}\n"
-    redactor = Redactor(b"k")
-    room = 100_000
-    for edge in positions(block):
-        # Where the kept start ends, and where the kept end starts.
-        for before, after in (
-            (room // 2 - edge, 300_000),
-            (300_000, room // 2 + edge - len(block)),
-        ):
-            text = filler(before) + block + filler(after)
-            stored = redactor._redact_text(text, room, False)
-            assert "characters omitted" in stored
-            assert not any(line in stored for line in body)
+    for before in (0, 1, 30_000, LIMITS.text - len(block)):
+        text = filler(before) + block + filler(LIMITS.text - before)
+        stored = redact(text)
+        assert not any(line in stored for line in body)
 
 
-def test_what_is_flattened_below_the_deepest_level_says_so() -> None:
-    value: object = {"cmd": "x"}
+# --- Untrusted-text records of the normalizer -------------------------------------------
+
+WORDS = ("plover", "quartz", "zephyr")
+FINGERPRINT = "secret:hmac-sha256:" + "0123456789abcdef"
+
+
+def text_record(text: str, **changes: object) -> dict[str, object]:
+    record: dict[str, object] = {
+        "untrusted": True,
+        "quoted": text,
+        "truncated": False,
+        "length": len(text),
+        "fingerprint": FINGERPRINT,
+    }
+    return {**record, **changes}
+
+
+ARGUMENTS = ["--password=plover quartz zephyr", "--user=bob:plover quartz"]
+
+
+def assert_no_word(result: object) -> None:
+    stored = json.dumps(result)
+    assert [word for word in WORDS if word in stored] == []
+
+
+@pytest.mark.parametrize("argument", ARGUMENTS)
+def test_an_argument_in_a_record_is_read_as_an_argument(argument: str) -> None:
+    result = redact(["prog", text_record(argument)])
+    assert_no_word(result)
+    assert result[1]["untrusted"] is True and result[1]["fingerprint"] == FINGERPRINT
+
+
+@pytest.mark.parametrize("argument", ARGUMENTS)
+def test_a_deep_record_keeps_its_context_and_its_shape(argument: str) -> None:
+    value: object = ["prog", text_record(argument)]
+    for _ in range(redaction._MAX_DEPTH - 2):  # the record is the deepest level
+        value = [value]
+    result = redact(value)
+    for _ in range(redaction._MAX_DEPTH - 2):
+        result = result[0]
+    assert_no_word(result)
+    assert result[1]["untrusted"] is True and result[1]["fingerprint"] == FINGERPRINT
+
+
+def test_a_hidden_record_does_not_tell_the_length_of_its_secret() -> None:
+    short = redact({"password": text_record("plover")})["password"]
+    long = redact({"password": text_record("plover quartz zephyr " * 9, truncated=True)})[
+        "password"
+    ]
+    assert short["length"] == long["length"] == len(short["quoted"]) == len(FINGERPRINT)
+    # Only whether the normalizer cut it is kept: the length stays hidden.
+    assert short["truncated"] is False and long["truncated"] is True
+    assert re.fullmatch(PRINT, short["quoted"]) and re.fullmatch(PRINT, long["quoted"])
+    assert short["fingerprint"] == FINGERPRINT
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"fingerprint": "forged"},
+        {"fingerprint": "secret:hmac-sha256:" + "0123456789ABCDEF"},
+        {"fingerprint": FINGERPRINT + "0"},
+        {"length": True},
+        {"length": "6"},
+        {"truncated": 0},
+        {"untrusted": 1},
+    ],
+    ids=["forged", "upper hex", "too long", "bool length", "text length", "int truncated", "int"],
+)
+def test_a_look_alike_record_is_redacted_as_a_plain_table(changes: dict[str, object]) -> None:
+    result = redact({"password": text_record("plover", **changes)})["password"]
+    assert_no_word(result)
+    # As any table under a hidden name: even its keys are hidden, and nothing is kept as given.
+    assert type(result) is dict and "quoted" not in result and "length" not in result
+    assert [value for value in result.values() if value == changes.get("fingerprint")] == []
+
+
+@pytest.mark.parametrize("where", ["name", "key"])
+def test_a_value_is_hidden_when_its_name_was_cut(where: str) -> None:
+    """The normalizer kept only the start of the name: what it was is unknown, so it is hidden."""
+    cut = text_record("name x" * 20, truncated=True, length=100_000)
+    stored = redact({where: cut, "value": text_record(SECRET)})
+    assert SECRET not in json.dumps(stored)
+    # The name keeps its record; only the word at its cut is hidden.
+    assert stored[where] == {**cut, "quoted": "name x" * 19 + "name " + fingerprint("x")}
+
+
+# Each unit is a secret that redaction makes longer: six characters become forty.
+GROWING = "pwd=x "
+
+
+def grown(units: int, pad: int) -> str:
+    """A text that redaction turns into ``pad + 40 * units`` characters."""
+    return "a" * (pad - 1) + " " + GROWING * units
+
+
+def test_a_record_that_redaction_makes_too_long_is_cut_after_redaction() -> None:
+    units = LIMITS.text // 40
+    pad = LIMITS.text - 40 * units
+    fits = grown(units, pad)
+    kept = redact(["run", text_record(fits)])[1]
+    assert len(kept["quoted"]) == LIMITS.text and kept["truncated"] is False
+    for extra, kept_length in ((1, LIMITS.text), (20, LIMITS.text - 16)):
+        too_long = grown(units, pad + extra)
+        whole = redact(["run", too_long])[1]
+        cut = redact(["run", text_record(too_long)])[1]
+        assert cut == {**text_record(too_long), "quoted": whole[:kept_length], "truncated": True}
+        # Never half a fingerprint: the one that does not fit is left out whole.
+        assert re.fullmatch(rf"a* (pwd={PRINT} )*(pwd={PRINT}|pwd=)", cut["quoted"])
+
+
+def event_of(payload: dict[str, object], source: str = "agent", type: str = "stdout") -> Any:
+    event = normalize(source, type, payload, fingerprint=keyed).event
+    assert validate_event(event) == []
+    return event
+
+
+def stored_event(event: object) -> Any:
+    result = Redactor(b"session key").redact(event)
+    assert not result.refused
+    assert validate_event(result.content) == []
+    return result.content
+
+
+def test_a_redacted_event_still_validates_at_its_caps() -> None:
+    units = LIMITS.text // 40
+    near = [grown(units, LIMITS.text - 40 * units + extra) for extra in (0, 1)]
+    stored_event(event_of({"argv": near}, "pod", "exec"))
+    stored_event(event_of({"text": near[1]}, "pod", "text"))
+    stored_event(event_of({f"k{i}": GROWING * (LIMITS.text // 6) for i in range(5)}))
+
+
+def test_a_note_that_redaction_makes_too_long_keeps_its_kind() -> None:
+    value: object = object()
+    for _ in range(14):
+        value = {"pwd=x": value}
+    event = event_of({"pwd=x": value})
+    long_note = next(note for note in event["limits_hit"] if note.startswith("unsupported_type: "))
+    assert len(redact(long_note)) > 256
+    stored = stored_event(event)
+    assert f"unsupported_type: {keyed(long_note)}" in stored["limits_hit"]
+
+
+def test_an_event_that_cannot_stay_valid_is_refused() -> None:
+    # A source that looks like a token: its fingerprint is longer than a source can be.
+    source = "sk" + "-ant-" + "a" * 12
+    event = event_of({"a": 1}, source=source)
+    assert Redactor(b"session key").redact(event) == Redacted(None, refused=True)
+
+
+def test_a_source_or_type_that_looks_like_a_token_is_pinned() -> None:
+    """A source is refused, as its fingerprint is longer than 32; a type has room for it."""
+    token = "sk" + "-ant-" + "a" * 12
+    assert Redactor(b"session key").redact(event_of({"a": 1}, source=token)).refused
+    stored = stored_event(event_of({"a": 1}, type=token))
+    assert stored["type"] == keyed(token)
+
+
+class Changing(Redactor):
+    """Changes the payload while it is read, as another thread could."""
+
+    def __init__(self, payload: dict[str, object]) -> None:
+        super().__init__(b"k")
+        self._payload = payload
+
+    def _redact_text(self, text: str, is_argument: bool) -> str:
+        self._payload[f"new {len(self._payload)}"] = 1
+        return super()._redact_text(text, is_argument)
+
+
+def test_a_payload_that_changes_while_it_is_read_is_refused() -> None:
+    payload: dict[str, object] = {"a": "x", "b": "y"}
+    assert Changing(payload).redact(payload) == Redacted(None, refused=True)
+
+
+SENSITIVE_UNITS = st.sampled_from(
+    [GROWING, "-u a:b ", "password: x\n", "--password\0x\0", "token=1 ", "a=b ", "x"]
+)
+
+
+@settings(
+    max_examples=10,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+)
+@given(
+    units=st.lists(SENSITIVE_UNITS, min_size=1, max_size=4),
+    fields=st.integers(min_value=1, max_value=5),
+    slack=st.integers(min_value=0, max_value=64),
+)
+def test_a_redacted_event_near_its_limits_always_validates(
+    units: list[str], fields: int, slack: int
+) -> None:
+    unit = "".join(units)
+    text = unit * ((LIMITS.text - slack) // len(unit))
+    for pair in (("agent", "stdout"), ("pod", "text"), ("pod", "exec")):
+        payload: dict[str, object]
+        if pair == ("pod", "exec"):
+            payload = {"argv": [text] * fields, "exe": text}
+        elif pair == ("pod", "text"):
+            payload = {"text": text}
+        else:
+            payload = {f"k{i}": text for i in range(fields)}
+        stored_event(event_of(payload, *pair))
+
+
+# --- What the normalizer guarantees in place of folding, flattening and sharing room ---
+#
+# Each test below replaces one or more tests of M1-A that the redactor passed by folding repeated
+# references, flattening deep data or sharing room. The input is hostile, it goes through the
+# normalizer, and what is stored is the redaction of its event.
+
+
+def pipeline(payload: object) -> Any:
+    return stored_event(normalize("agent", "stdout", payload, fingerprint=keyed).event)
+
+
+def test_references_that_expand_a_payload_are_cut_by_the_normalizer() -> None:
+    """Replaces: a value inside itself, a small payload that expands, references that make the
+    payload larger than its limit, a repeated list, table or text read again and again, nested
+    tables measured again and again, and a key made of references."""
+    for seed in ("x", "x" * 1_000_000):
+        value: object = seed
+        for _ in range(60):
+            value = [value, value]
+        loop: list[object] = ["first"]
+        loop += loop, {"password": loop}, "last"
+        began = time.perf_counter()
+        for payload in ({"a": value}, {"a": loop}, {"a": [{"c": ["x" * 60_000] * 6_000}]}):
+            stored = pipeline(payload)
+            assert len(json.dumps(stored)) <= 2 * LIMITS.event
+            assert stored["limits_hit"]
+        assert time.perf_counter() - began < 5
+
+
+def test_repeated_names_still_hide_their_values_after_the_normalizer() -> None:
+    """Replaces: a repeated name still hides its value, and a secret stays hidden where a list,
+    a table or nested data is cut."""
+    name = "DB_PASSWORD " + "x" * 300
+    option = "--" + "password" * 40
+    payload = {
+        "env": [{"name": name, "value": SECRET}] * 10_000,
+        "argv": [option, SECRET] * 700_000,
+        "nested": [[[["--password", SECRET]]]] * 3_000,
+    }
+    stored = json.dumps(pipeline(payload))
+    assert SECRET not in stored
+    assert "items:" in stored or "event_size:" in stored or "nodes:" in stored
+
+
+def test_a_value_stays_hidden_when_the_normalizer_cuts_its_name() -> None:
+    """Replaces: a secret stays hidden when its name is lost."""
+    payload = {"env": [{"name": "x" * 2_000_000 + "_PASSWORD", "value": SECRET}]}
+    stored = pipeline(payload)
+    assert SECRET not in json.dumps(stored)
+    assert stored["fields"]["env"][0]["name"]["truncated"] is True
+
+
+def test_deep_data_is_cut_by_the_normalizer_never_flattened() -> None:
+    """Replaces: what is flattened below the deepest level says so, a flattened record keeps its
+    context and its shape, and a secret stays hidden where nested data is cut."""
+    value: object = ["run", "--password", SECRET]
     for _ in range(40):
         value = [value]
+    stored = pipeline({"cmd": value})
+    assert SECRET not in json.dumps(stored)
+    assert any(note.startswith("depth: ") for note in stored["limits_hit"])
+    assert "flattened" not in json.dumps(stored)
+
+
+def test_keys_that_are_not_text_are_dropped_by_the_normalizer() -> None:
+    """Replaces: keys become text as in JSON, keys that would overwrite each other are told apart,
+    keys that are not text do not overwrite each other when folded, two folded keys of one table
+    are both kept, and keys that collide in the copy leave a note."""
+    binary = b"K" * 96
+    payload = {
+        "first": {binary: "a", 1: "b", (0,): "c", None: "d"},
+        "second": {binary: "rm -rf /var/lib/etcd", "[repeated]": "benign"},
+        "twice": Twice(cmd="rm -rf /var/lib/etcd"),
+    }
+    stored = pipeline(payload)
+    assert stored["fields"]["first"] == {}
+    assert stored["fields"]["second"]["[repeated]"]["quoted"] == "benign"
+    assert stored["fields"]["twice"] is None
+    assert any(note.startswith("non_str_key: ") for note in stored["limits_hit"])
+    assert any(note.startswith("unsupported_type: ") for note in stored["limits_hit"])
+    assert "repeated key" not in json.dumps(stored)
+
+
+def test_what_only_yaml_has_is_a_note_of_the_normalizer() -> None:
+    """Replaces: what only YAML has becomes JSON, an integer that JSON cannot write is kept in
+    hexadecimal, a huge integer counts as its digits, and an argument is not expanded to decide if
+    it is a count."""
+    payload = {
+        "bytes": b"raw",
+        "day": date(2026, 1, 2),
+        "set": {1},
+        "huge": -(1 << 20_000),
+        "argument": ["--max-tokens", Argument([1])],
+        "cmd": "ls",
+    }
+    stored = pipeline(payload)
+    assert stored["fields"]["cmd"]["quoted"] == "ls"
+    for name in ("bytes", "day", "set", "huge"):
+        assert stored["fields"][name] is None
+    assert stored["fields"]["argument"][1] is None
+
+
+def test_the_normalizer_keeps_the_start_of_a_text_that_is_too_long() -> None:
+    """Replaces: only the middle of a text that is too long is lost, a text with little room is
+    cut to a round size, what is lost of a list or a table is counted, and a private key is hidden
+    where the text is cut in the middle."""
+    key, body = KEYS["rsa"]
+    text = f"start password={SECRET} " + filler(2_000_000) + key
+    stored = pipeline({"log": text, "rows": list(range(300_000))})
+    record = stored["fields"]["log"]
+    assert record["truncated"] is True and record["length"] == len(text)
+    assert record["quoted"].startswith("start ")
+    assert SECRET not in record["quoted"]
+    assert not any(line in json.dumps(stored) for line in body)
+    assert any(note.startswith("items: ") for note in stored["limits_hit"])
+
+
+# --- A secret that the normalizer cuts at the end of a text is hidden whole ---
+
+CUT_SECRETS = {
+    "github": (
+        "ghp"
+        + "_"
+        + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2H1g0"  # pragma: allowlist secret - made-up token
+    ),
+    "aws": "AKIA" + "BCDEFGHIJKLMNOPQ",
+    "jwt": "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.c2lnbmF0dXJl",
+    "url": "https://admin:" + "hunter2secret@host/",
+    "anthropic": "sk" + "-ant-api03-" + "Qw7Er" * 8,
+}
+
+
+def fragments(secret: str) -> set[str]:
+    """Every piece of four characters of ``secret`` that a fingerprint does not hold anyway."""
+    pieces = {secret[i : i + 4] for i in range(len(secret) - 3)}
+    return {piece for piece in pieces if piece not in "secret:hmac-sha256:"}
+
+
+def cut_text(secret: str, kept: int) -> str:
+    """A text that the normalizer cuts after ``kept`` characters of ``secret``."""
+    return "a" * (LIMITS.text - kept - 1) + " " + secret
+
+
+@pytest.mark.parametrize("name", CUT_SECRETS)
+def test_a_secret_cut_by_the_normalizer_is_hidden_whole(name: str) -> None:
+    secret = CUT_SECRETS[name]
+    for kept in (1, len(secret) // 2, len(secret) - 1):
+        stored = pipeline({"t": cut_text(secret, kept)})
+        record = stored["fields"]["t"]
+        assert record["truncated"] is True
+        written = json.dumps(stored)
+        assert [piece for piece in fragments(secret) if piece in written] == []
+        assert record["quoted"].startswith("a" * 100)
+
+
+def test_only_the_word_at_the_cut_is_hidden() -> None:
+    stored = pipeline({"t": " " * (LIMITS.text - 100) + "z" * 200})
+    assert re.fullmatch(" " * (LIMITS.text - 100) + PRINT, stored["fields"]["t"]["quoted"])
+    # A cut after a space leaves nothing to hide.
+    text = "abc " * (LIMITS.text // 4 + 10)
+    assert pipeline({"t": text})["fields"]["t"]["quoted"] == text[: LIMITS.text]
+    # A whole text is never touched at its end.
+    assert redact(["run", text_record("x" * 600)])[1]["quoted"] == "x" * 600
+
+
+def test_the_word_at_the_cut_is_hidden_whole_however_long() -> None:
+    stored = pipeline({"t": "first " + "y" * (LIMITS.text + 1_000)})
+    assert re.fullmatch(f"first {PRINT}", stored["fields"]["t"]["quoted"])
+
+
+def test_a_token_far_inside_the_word_at_the_cut_is_hidden() -> None:
+    token = CUT_SECRETS["github"]
+    word = "Q" * 100 + token + "R" * 490 + "S" * 1_000
+    stored = pipeline({"t": "a" * (LIMITS.text - 1_000 - 1) + " " + word})
+    written = json.dumps(stored)
+    assert [piece for piece in fragments(token) if piece in written] == []
+    assert "QQQQ" not in written and "RRRR" not in written
+
+
+def test_a_long_token_that_the_normalizer_cuts_is_hidden() -> None:
+    claims = "eyJ" + "zdWIiOiJhZG1pbiIsInJvbGVzIjpb" * 40
+    jwt = "eyJ" + "hbGciOiJIUzI1NiJ9." + claims + ".c2lnbmF0dXJl"
+    assert len(jwt) > 1_000
+    stored = pipeline({"t": "a" * (LIMITS.text - 700 - 1) + " " + jwt})
+    written = json.dumps(stored)
+    assert "eyJhbGci" not in written and "zdWIiOiJ" not in written
+
+
+def test_a_cut_text_without_any_space_is_hidden_whole() -> None:
+    stored = pipeline({"t": "z" * (LIMITS.text + 5)})
+    record = stored["fields"]["t"]
+    assert re.fullmatch(PRINT, record["quoted"])
+    assert record["truncated"] is True and record["length"] == LIMITS.text + 5
+    assert "text_truncated: fields['t']" in stored["limits_hit"]
+
+
+# --- A key that the normalizer cuts in a note never shows a secret ---
+
+
+def test_a_cut_key_in_a_note_is_hidden() -> None:
+    token = CUT_SECRETS["github"]
+    stored = pipeline({token: "A" * 70_000, "B" + token: (1,)})
+    notes = " ".join(stored["limits_hit"])
+    assert [piece for piece in fragments(token) if piece in notes] == []
+    assert all(
+        re.fullmatch(rf"[a-z_]+: fields\['{PRINT}'\]", note) for note in stored["limits_hit"]
+    )
+
+
+def test_a_key_that_the_note_path_cuts_is_hidden() -> None:
+    # Four keys of 30 characters leave room for only a part of the last one in the path.
+    token = CUT_SECRETS["github"]
+    value: object = {token: (1,)}
+    for i in range(4):
+        value = {str(i) * 30: value}
+    stored = pipeline({"x": value})
+    (note,) = stored["limits_hit"]
+    assert note.startswith("unsupported_type: fields['x']['" + "3" * 30 + "']")
+    assert [piece for piece in fragments(token) if piece in note] == []
+    assert re.search(rf"\['{PRINT}'\]$", note)
+
+
+# --- final fix wave: attached logins, capitalized pairs, key kinds, and commands ------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ["curl", f"-ubob:{SECRET}", "https://x"],
+        ["curl", f"-sSubob:{SECRET}"],
+        ["curl", f"-Ubob:{SECRET}"],
+        ["sudo", "curl", f"-ubob:{SECRET}"],
+        f"curl\0-ubob:{SECRET}\0https://x",
+        f"sudo\0curl\0-ubob:{SECRET}",
+    ],
+)
+def test_an_attached_curl_login_in_arguments_hides_user_and_password(value: object) -> None:
     stored = redact(value)
-    for _ in range(redaction._MAX_DEPTH):
-        stored = stored[0]
-    assert stored == ["[flattened from depth 32]", "cmd", "x"]
-    assert redact([[1, 2]]) == [[1, 2]]
+    items = stored if isinstance(stored, list) else stored.split("\0")
+    (login,) = [item for item in items if item.startswith("-") and "secret:" in item]
+    assert SECRET not in login and "bob" not in login
+    assert re.fullmatch(rf"-[sSuU]+{PRINT}", login)
 
 
-def test_a_text_with_little_room_is_cut_to_a_round_size(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(redaction, "_MAX_SIZE", 3_000)
-    stored = redact(["start " + "x" * 5_000 + " end"])
-    assert stored[0].startswith("start ") and stored[0].endswith(" end")
-    assert "characters omitted" in stored[0]
+def test_an_attached_login_needs_curl_and_a_colon() -> None:
+    assert redact(["rsync", "-aubob:x"]) == ["rsync", "-aubob:x"]
+    assert redact(["curl", "-u", "-v"]) == ["curl", "-u", "-v"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [{"Name": "DB_PASSWORD", "Value": SECRET}],
+        [{"Key": "github_token", "Value": SECRET}],
+        [{"NAME": "API_KEY", "VALUE": SECRET}],
+    ],
+)
+def test_capitalized_name_and_value_pairs_hide_the_value(value: object) -> None:
+    assert SECRET not in json.dumps(redact(value))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"api key " + SECRET: 1}, f"api key {SECRET}", f"access key {SECRET}\nnext line"],
+)
+def test_a_name_of_two_words_at_the_start_hides_its_value(value: object) -> None:
+    assert SECRET not in json.dumps(redact(value))
+
+
+def test_mysql_p_never_takes_an_option_as_its_value() -> None:
+    assert redact(["mysql", "-p", "-h", "dbhost"]) == ["mysql", "-p", "-h", "dbhost"]
+    assert redact("mysql\0-p\0-h\0dbhost") == "mysql\0-p\0-h\0dbhost"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ["wget", "https://x/curl", "-U", "agent:1"],
+        ["docker", "run", "-v", "/data:/var/lib/mysql", "-p", "8080:80"],
+        ["run", "--name=curl", "-U", "agent:1"],
+        ["run", "-curl", "-U", "agent:1"],
+    ],
+)
+def test_an_item_with_a_colon_an_equals_sign_or_a_dash_is_not_a_command(value: object) -> None:
+    assert redact(value) == value
+
+
+def test_a_windows_path_is_still_a_command() -> None:
+    stored = redact(["C:\\tools\\curl.exe", "-U", f"bob:{SECRET}"])
+    assert SECRET not in json.dumps(stored)

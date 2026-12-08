@@ -12,9 +12,27 @@ In both cases it leaves a request in ``_closing``, and the operation in progress
 operation was already closing the session for another reason, the abort is recorded with that close,
 or only logged if the close was already being written. An abort of a closed session returns CLOSED.
 
-An observation is redacted outside the lock, so events can be stored while it waits. Its event says
-where it was accepted (``accepted_seq``, the number that the next event had then, and
+An observation is normalized and redacted outside the lock, so events can be stored while it waits.
+What is stored is its normalized copy (``events.normalizer``), never the payload as given, with the
+signals of the directed-text filter in ``signals``. ``on_normalized`` receives that copy before
+redaction (``raw_view``); whatever it raises is logged by type and the event is stored anyway. An
+observation that cannot be normalized is stored as an empty event whose ``limits_hit`` says so. Its
+event says where it was accepted (``accepted_seq``, the number that the next event had then, and
 ``accepted_order``), when and in which state, and ``late`` if a transition was stored meanwhile.
+
+Each sensor (the ``source`` of ``record``) has limits (``SensorLimits``): a token bucket on the
+monotonic clock, the bytes it can store, and the bytes that all sensors of the session can store. An
+observation over one of them is not stored and ``record`` raises ``LimitExceeded``; the session is
+never closed by a limit. Every drop is counted (``limit_counts``). The first one marks the sensor
+``DEGRADED`` (a ``sensor_status`` event: its data has gaps for the rest of the session), and the
+drops are reported as ``limit_exceeded`` events of source ``sensors``, at most one per sensor and
+minute while the session is open (at a drop or an accepted observation a minute after the last
+report), plus a last one per sensor before the session closes for whatever is still unreported. The session writes these events itself, outside any bucket.
+A session tracks at most ``MAX_SOURCES`` sources: an observation of any other is not stored, and is
+counted and reported as the drops of one sensor named ``OTHER_SOURCES``. A ``source`` must be the
+fixed identity of a sensor, never a name that changes.
+Each sensor also has a cap of directed-text signals (``MAX_SENSOR_SIGNALS``); signals over it are
+left out of the event, counted, and noted in its ``limits_hit``.
 
 A checkpoint records the evidence shown so far: the number and hash of the last event before it, a
 nonce and both clocks. What a human signs names a checkpoint, and is later checked against it. A
@@ -32,12 +50,14 @@ so a due session is reported by the check and closed by its next use.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import json
 import logging
 import re
 import secrets
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -47,8 +67,10 @@ from pydantic import BaseModel, StringConstraints
 
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
+from bladerunner.hunt.events.directed_text import scan, scan_joined
+from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
-from bladerunner.hunt.redaction import Redactor
+from bladerunner.hunt.redaction import redact
 
 if TYPE_CHECKING:  # proposals imports this module
     from bladerunner.hunt.proposals import (
@@ -93,6 +115,7 @@ SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")  # ``hs-`` and 16 hex digits; matche
 
 # Sources and types. Only ASCII, so that none has characters that look like others.
 _NAME = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
+_MAX_SOURCE = 32  # event.v1: source maxLength
 
 # Longest text that the session accepts in those events, in characters.
 _MAX_TEXT = 10_000
@@ -102,9 +125,33 @@ _MAX_LOGGED_ACTOR = 200
 # Most requests to close recorded with the one that closes the session.
 _MAX_ALSO_REQUESTED = 16
 
-# A payload is copied when it is accepted, unless it has more items: it would be over the limit of
-# the recorder anyway, which then stores only a note.
-_MAX_COPIED = 200_000
+# Signals of an observation: event.v1 takes 64 at most, and the event stays within its size limit.
+_MAX_SIGNALS = 64
+_MAX_EVENT = Limits().event
+_SIGNALS_OMITTED = "signals_omitted: signals"
+_SENSOR_SIGNALS_OMITTED = "signals_omitted: sensor_signals"
+
+# Directed-text signals that one sensor can store in a session. A window takes 1 024, and at the
+# default rate an agent that fills every event reaches this in seconds: from then on its events only
+# say, in ``limits_hit``, that signals were left out.
+MAX_SENSOR_SIGNALS = 10_000
+# Seconds between two ``limit_exceeded`` reports of one sensor, on the monotonic clock.
+LIMIT_REPORT_INTERVAL = 60.0
+# Why an observation was not stored. Fixed names: never the sensor's.
+_RATE = "rate"
+_SENSOR_BYTES = "sensor_bytes"
+_SESSION_BYTES = "session_bytes"
+_SOURCES = "sources"
+_DROPS = (_RATE, _SENSOR_BYTES, _SESSION_BYTES, _SOURCES)
+# Sources that one session tracks. An observation of another source is not stored: it is counted
+# (``sources``) under ``OTHER_SOURCES``, a name that no source can have, and reported like the drops
+# of a sensor. So a sensor that rotates its name cannot make the session write without end.
+MAX_SOURCES = 64
+OTHER_SOURCES = "~other"
+# What an observation that the normalizer refused holds instead. Never its content.
+_NOT_NORMALIZED = "normalization_failed: payload"
+# What an observation holds when the directed-text filter failed on it: its signals are left out.
+_ANALYZER_FAILED = "signals_omitted: analyzer_failed"
 
 # Provisional: TASK-027 will measure what a hunt needs.
 MAX_TTL = timedelta(hours=4)
@@ -119,6 +166,44 @@ LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
 # Reasons that the session itself gives when it settles an approval.
 NONCE_REUSED = "nonce_reused"
 SESSION_CLOSED = "session_closed"
+
+
+@dataclasses.dataclass(frozen=True)
+class SensorLimits:
+    """Limits of each sensor of a session, and of the session as a whole.
+
+    ``rate`` events a second and ``burst`` at once per sensor; ``sensor_bytes`` stored per sensor
+    and ``session_bytes`` for all of them. What is measured is the normalized event that is stored
+    (its compact JSON form with ASCII escapes), before redaction.
+    """
+
+    rate: int = 50
+    burst: int = 200
+    sensor_bytes: int = 50_000_000
+    session_bytes: int = 500_000_000
+
+    def __post_init__(self) -> None:
+        for field in dataclasses.fields(self):
+            value = getattr(self, field.name)
+            if type(value) is not int or value <= 0:  # bool is not one
+                raise ValueError(f"{field.name} must be a positive integer")
+
+
+@dataclasses.dataclass
+class _SensorUse:
+    """What one sensor has used of its limits, and what was dropped. Changed under the lock."""
+
+    tokens: float
+    refilled: float  # monotonic time of the last refill
+    bytes: int = 0
+    signals: int = 0
+    degraded: bool = False
+    reported: float | None = None  # monotonic time of the last limit_exceeded
+    pending_since: float | None = None  # first drop not reported yet
+    pending: dict[str, int] = dataclasses.field(default_factory=lambda: dict.fromkeys(_DROPS, 0))
+    totals: dict[str, int] = dataclasses.field(
+        default_factory=lambda: dict.fromkeys((*_DROPS, "signals"), 0)
+    )
 
 
 class Mode(str, Enum):
@@ -158,6 +243,10 @@ class Recorder(Protocol):
     The session logs only the type of an exception that a method raises, never its message,
     but an exception must still not carry payload text.
     """
+
+    def fingerprint(self, text: str) -> str:
+        """The keyed fingerprint of ``text``, with the key of ``redact``: ``secret:hmac-sha256:``
+        and 16 hex digits. The normalizer gives it to every text it keeps."""
 
     def redact(self, payload: object) -> object:
         """Return what ``append`` takes as a payload. It can be slow, and several can run at once."""
@@ -252,6 +341,12 @@ class EvidenceError(Exception):
     """Evidence could not be written. The session, if there is one, is closed."""
 
 
+class LimitExceeded(Exception):
+    """The observation went over a limit of its sensor or of the session and was not stored.
+
+    The session stays open, and the drop is counted and reported."""
+
+
 # Receives the session, the resulting expiry, the actor and the signed request. Signing the
 # resulting expiry, not the added time, means a signature cannot extend a session twice.
 ExtensionVerifier = Callable[[SessionInfo, datetime, str, "ApprovalRequest"], bool]
@@ -278,19 +373,17 @@ def _is_name(value: object) -> bool:
     return type(value) is str and _NAME.fullmatch(value) is not None
 
 
-# Only for what goes to the log: its fingerprints are never read, so the key is not kept. They are
-# random per process, so they cannot be matched with the fingerprints in the evidence. The Redactor
-# keeps no state between calls, so one shared instance is safe from any thread. What bounds its work
-# is the ``_MAX_TEXT`` cap that ``_recordable`` applies before the text reaches it.
-_LOG_REDACTOR = Redactor(secrets.token_bytes(32))
+# Text for the log goes through ``redaction.redact``, whose key is random per process: its
+# fingerprints cannot be matched with those in the evidence. What bounds its work is the
+# ``_MAX_TEXT`` cap that ``_recordable`` applies before the text reaches it.
 _LOG_PLACEHOLDER = "[unavailable]"
 
 
 def _loggable(text: object) -> str:
     """Text for a log line: redacted, then cut. Never raises; a failure leaves a placeholder."""
     try:
-        clean = _LOG_REDACTOR.redact(_recordable(text))
-        return clean[:_MAX_LOGGED_ACTOR] if isinstance(clean, str) else _LOG_PLACEHOLDER
+        clean = redact(_recordable(text)).content
+        return clean[:_MAX_LOGGED_ACTOR] if type(clean) is str else _LOG_PLACEHOLDER
     except Exception:  # noqa: BLE001 - the log path never fails, and never shows the input
         return _LOG_PLACEHOLDER
 
@@ -306,17 +399,71 @@ def _recordable(text: object) -> str:
     return text if len(text) <= _MAX_TEXT else "[too long]"
 
 
-def _copy(payload: Mapping[str, object]) -> Mapping[str, object]:
-    """The top level of a payload, so that the sensor cannot change it once it is accepted.
+def _texts(value: object) -> Iterator[str]:
+    """Every text of a normalized view, keys included, in the order they are written."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if type(item) is str:
+            yield item
+        elif type(item) is dict:
+            for key, child in reversed(item.items()):
+                pending += (child, key)
+        elif type(item) is list:
+            pending.extend(reversed(item))
 
-    A table that cannot be copied is left as it is: redaction will refuse it too.
+
+def _lists(value: object) -> Iterator[list[object]]:
+    """Every list of a normalized view, in the order they are written."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if type(item) is dict:
+            pending.extend(reversed(item.values()))
+        elif type(item) is list:
+            yield item
+            pending.extend(reversed(item))
+
+
+def _size(value: object) -> int:
+    """Bytes of the compact JSON form with ASCII escapes, as the normalizer counts them."""
+    return len(json.dumps(value, separators=(",", ":")))
+
+
+def _with_signals(normalized: Normalized) -> Normalized:
+    """The normalized event with the signals that the directed-text filter finds in its texts.
+
+    The filter reads the copy before redaction: each text, and then the texts of each list
+    joined, as a command line reads (``argv``). Signals that would take the event over its size
+    limit are left out, and a note says so.
     """
-    if not isinstance(payload, Mapping):
-        return payload
-    try:
-        return dict(payload) if len(payload) <= _MAX_COPIED else payload
-    except (TypeError, ValueError, LookupError, RuntimeError):
-        return payload
+    found: list[dict[str, object]] = []
+    fields = normalized.raw_view["fields"]
+    for text in _texts(fields):
+        if len(found) >= _MAX_SIGNALS:
+            break
+        signals = scan(text, max_signals=_MAX_SIGNALS - len(found))
+        found += (signal.as_event_signal() for signal in signals)
+    for items in _lists(fields):
+        if len(found) >= _MAX_SIGNALS:
+            break
+        signals = scan_joined(items, max_signals=_MAX_SIGNALS - len(found))
+        found += (signal.as_event_signal() for signal in signals)
+    if not found:
+        return normalized
+    event = dict(normalized.event)
+    room = _MAX_EVENT - _size(event) - _size(_SIGNALS_OMITTED) - 1
+    kept: list[dict[str, object]] = []
+    hit = normalized.limits_hit
+    for signal in found:
+        room -= _size(signal) + 1
+        if room < 0:
+            hit = (*hit, _SIGNALS_OMITTED)
+            event["limits_hit"] = list(hit)
+            break
+        kept.append(signal)
+    event["signals"] = kept
+    return dataclasses.replace(normalized, event=event, limits_hit=hit)
 
 
 class HuntSession:
@@ -333,13 +480,30 @@ class HuntSession:
         verify_extension: ExtensionVerifier = deny_extension,
         max_ttl: timedelta = MAX_TTL,
         max_extension: timedelta = MAX_EXTENSION,
+        on_normalized: Callable[[Normalized], None] | None = None,
+        limits: SensorLimits | None = None,
     ) -> None:
-        """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them."""
+        """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them.
+
+        ``on_normalized`` receives each observation once it is normalized, before redaction and
+        without the lock. It must not keep ``raw_view``, which has not been redacted. It sees
+        the signals before the per-sensor cap is applied. It must return: an abort does not wait
+        for it, but the seal does, since the close waits for every observation in progress, so a
+        hook that hangs leaves the session closed and its evidence unsealed.
+        """
+        limits = SensorLimits() if limits is None else limits
+        if type(limits) is not SensorLimits:
+            raise ValueError("limits must be SensorLimits")
+        self._limits = limits
+        self._uses: dict[str, _SensorUse] = {}
+        self._sources = 0  # in ``_uses``, without ``OTHER_SOURCES``
+        self._bytes = 0  # stored by all sensors
         _require_timedelta("ttl", ttl)
         _require_timedelta("max_ttl", max_ttl)
         _require_timedelta("max_extension", max_extension)
         self._clock = clock or SystemClock()
         self._verify_extension = verify_extension
+        self._on_normalized = on_normalized
         self._max_extension = min(max_extension, MAX_EXTENSION)
         self._lock = threading.RLock()
         self._busy = False
@@ -532,14 +696,29 @@ class HuntSession:
     def record(self, source: str, type: str, payload: Mapping[str, object]) -> str:
         """Store an observation and return its citation.
 
-        Readers must tell the events of the session by their source, not only by their type. Only
-        the top level of ``payload`` is copied: what is nested in it must not change after the call.
+        Readers must tell the events of the session by their source, not only by their type. The
+        payload is read once, after it is accepted, and only its normalized copy is stored: it must
+        not change during the call. It raises ``LimitExceeded`` if the observation goes over a
+        limit of ``source`` or of the session (``SensorLimits``): it is then counted, not stored.
         """
-        if not _is_name(source) or source.startswith((_SESSION, _SENSORS)):
-            raise ValueError(f"source must match {_NAME.pattern} and not be a reserved one")
+        if (
+            not _is_name(source)
+            or len(source) > _MAX_SOURCE
+            or source.startswith((_SESSION, _SENSORS))
+        ):
+            raise ValueError(
+                f"source must match {_NAME.pattern}, have at most {_MAX_SOURCE} characters"
+                " and not be a reserved one"
+            )
         if not _is_name(type) or type in _RESERVED_TYPES:
             raise ValueError(f"type must match {_NAME.pattern} and not be one of the session's")
         return self._observe(source, type, payload)
+
+    def limit_counts(self, source: str) -> dict[str, int]:
+        """Observations of ``source`` dropped by each limit, and the signals left out of its events."""
+        with self._lock:
+            use = self._uses.get(source)
+            return dict(use.totals) if use else dict.fromkeys((*_DROPS, "signals"), 0)
 
     def record_unavailable(self, sensor: str, reason: str) -> str:
         """Record that a sensor gave no data, which is never the same as no activity.
@@ -654,17 +833,54 @@ class HuntSession:
         return State.CLOSED
 
     def _observe(self, source: str, type: str, payload: Mapping[str, object]) -> str:
-        """Store an observation. Its data is hostile, so it is redacted without the lock."""
+        """Store an observation. Its data is hostile, so it is normalized and redacted without the
+        lock."""
         ticket = object()
-        payload = _copy(payload)
         try:
             self._run(lambda: self._accept(ticket, source), EvidenceError)
-            redacted = self._recorder.redact(payload)
+            event = self._normalize(source, type, payload)
+            if source != _SENSORS:  # what the session writes about its sensors has no limits
+                event = self._run(lambda: self._charge(ticket, source, event), EvidenceError)
+            redacted = self._recorder.redact(event)
             return self._run(lambda: self._store(ticket, source, type, redacted), EvidenceError)
         finally:
             if ticket in self._observing:
                 with suppress(EvidenceError):  # already logged; do not hide the first error
                     self._run(lambda: self._abandon(ticket, source, type), EvidenceError)
+
+    def _normalize(self, source: str, type: str, payload: object) -> dict[str, object]:
+        """The event to store, made without the lock. Nothing raised here loses the observation."""
+        session_id = self._info.session_id
+        try:
+            normalized = normalize(source, type, payload, fingerprint=self._recorder.fingerprint)
+        except Exception as exc:  # noqa: BLE001 - stored as a note, never as its content
+            logger.error(
+                "%s: an observation was not normalized: %s", session_id, exc.__class__.__name__
+            )
+            return {
+                "v": 1,
+                "source": source,
+                "type": type,
+                "fields": {},
+                "signals": [],
+                "limits_hit": [_NOT_NORMALIZED],
+            }
+        try:
+            normalized = _with_signals(normalized)
+        except Exception as exc:  # noqa: BLE001 - the analyzer is optional: the event is kept
+            logger.error("%s: the analyzer failed: %s", session_id, exc.__class__.__name__)
+            # The notes reserve of the normalizer leaves room for this one (MIN_EVENT).
+            hit = (*normalized.limits_hit, _ANALYZER_FAILED)
+            event = {**normalized.event, "signals": [], "limits_hit": list(hit)}
+            normalized = dataclasses.replace(normalized, event=event, limits_hit=hit)
+        if self._on_normalized is not None:
+            # A copy: what the hook does with it never changes what is stored.
+            view = dataclasses.replace(normalized, event=copy.deepcopy(normalized.event))
+            try:
+                self._on_normalized(view)
+            except Exception as exc:  # noqa: BLE001 - only its type: the message can hold the text
+                logger.error("%s: on_normalized failed: %s", session_id, exc.__class__.__name__)
+        return normalized.event
 
     # --- One operation at a time ---
 
@@ -762,7 +978,9 @@ class HuntSession:
         if reason is not None:
             self._record_rejection("transition_rejected", reason, actor, "checkpoint")
             raise TransitionRejected(reason)
-        # Under the lock, so the checkpoint is the event that follows this head.
+        # Drops not reported yet are written first, so the head that is signed counts them. Under
+        # the lock, so the checkpoint is the event that follows this head.
+        self._report_pending()
         upto_seq, upto_head = self._head(self._stored)
         now = self._clock.now().astimezone(timezone.utc).replace(microsecond=0)
         checkpoint = Checkpoint(
@@ -847,6 +1065,8 @@ class HuntSession:
         self._apply_ttl()
         if self._current() is State.CLOSED:
             self._refuse_observation(source)
+        if source != _SENSORS:
+            self._take_token(source)
         self._accepted += 1
         accepted: dict[str, object] = {
             "accepted_seq": self._stored + 1,
@@ -868,6 +1088,115 @@ class HuntSession:
         citation = self._write(source, type, redacted, observed=observed)
         self._observing.pop(ticket)  # after it, so that an interruption leaves a trace
         return citation
+
+    # --- Limits of the sensors ---
+
+    def _take_token(self, source: str) -> None:
+        """Accept one observation of ``source`` within its limits, or drop it."""
+        now = self._clock.monotonic()
+        use = self._uses.get(source)
+        if use is None:
+            if self._sources >= MAX_SOURCES:
+                other = self._uses.get(OTHER_SOURCES)
+                if other is None:
+                    other = self._uses[OTHER_SOURCES] = _SensorUse(0.0, now)
+                self._drop(OTHER_SOURCES, other, _SOURCES, now)
+            self._sources += 1
+            use = self._uses[source] = _SensorUse(float(self._limits.burst), now)
+        if now > use.refilled:  # a clock that goes back adds nothing
+            refill = (now - use.refilled) * self._limits.rate
+            use.tokens = min(float(self._limits.burst), use.tokens + refill)
+            use.refilled = now
+        # Any event has some bytes: a full counter drops it before it is normalized.
+        if use.bytes >= self._limits.sensor_bytes:
+            self._drop(source, use, _SENSOR_BYTES, now)
+        if self._bytes >= self._limits.session_bytes:
+            self._drop(source, use, _SESSION_BYTES, now)
+        if use.tokens < 1:
+            self._drop(source, use, _RATE, now)
+        use.tokens -= 1
+        if use.pending_since is not None and self._report_due(use, now):
+            self._report(source, use, now, use.pending_since)
+
+    def _charge(self, ticket: object, source: str, event: dict[str, object]) -> dict[str, object]:
+        """Charge the normalized event to its sensor and the session, or drop it.
+
+        Under the lock, so that observations stored at once cannot go over a limit together. What
+        is charged is never given back, even if the event is not stored in the end.
+        """
+        use = self._uses[source]
+        signals = cast("list[object]", event["signals"])  # a list in every normalized event
+        room = max(MAX_SENSOR_SIGNALS - use.signals, 0)
+        omitted = max(len(signals) - room, 0)
+        if omitted:
+            notes = cast("list[str]", event["limits_hit"])
+            signals = signals[:room]
+            event = {**event, "signals": signals, "limits_hit": [*notes, _SENSOR_SIGNALS_OMITTED]}
+        size = _size(event)
+        now = self._clock.monotonic()
+        if use.bytes + size > self._limits.sensor_bytes:
+            self._observing.pop(ticket)
+            self._drop(source, use, _SENSOR_BYTES, now)
+        if self._bytes + size > self._limits.session_bytes:
+            self._observing.pop(ticket)
+            self._drop(source, use, _SESSION_BYTES, now)
+        use.bytes += size
+        self._bytes += size
+        use.signals += len(signals)
+        use.totals["signals"] += omitted
+        return event
+
+    def _drop(self, source: str, use: _SensorUse, reason: str, now: float) -> NoReturn:
+        """Count an observation that is not stored, report it if it is due, and refuse it."""
+        use.totals[reason] += 1
+        use.pending[reason] += 1
+        since = now if use.pending_since is None else use.pending_since
+        use.pending_since = since
+        if self._position is not State.CLOSED:
+            if not use.degraded:
+                use.degraded = True
+                status = {"sensor": source, "status": "DEGRADED", "reason": _LIMIT_EXCEEDED}
+                self._write_about_sensor(_SENSOR_STATUS, status)
+            if self._report_due(use, now):
+                self._report(source, use, now, since)
+        raise LimitExceeded(f"over the {reason} limit; the observation was not stored")
+
+    @staticmethod
+    def _report_due(use: _SensorUse, now: float) -> bool:
+        return use.reported is None or now - use.reported >= LIMIT_REPORT_INTERVAL
+
+    def _report(self, source: str, use: _SensorUse, now: float, since: float) -> None:
+        """Write a ``limit_exceeded`` with the drops of ``source`` not reported yet, the first of
+        them at ``since``."""
+        payload: dict[str, object] = {"sensor": source}
+        payload.update({f"dropped_{reason}": use.pending[reason] for reason in _DROPS})
+        payload["dropped_total"] = sum(use.totals[reason] for reason in _DROPS)
+        payload["window_seconds"] = int(max(0.0, now - since))
+        self._write_about_sensor(_LIMIT_EXCEEDED, payload)
+        use.reported = now
+        use.pending_since = None
+        use.pending = dict.fromkeys(_DROPS, 0)
+        logger.warning(
+            "%s: a sensor went over its limits; the observations over them were not stored"
+            " (limit_exceeded)",
+            self._info.session_id,
+        )
+
+    def _report_pending(self) -> None:
+        """Before the session closes: report every drop not reported yet."""
+        now = self._clock.monotonic()
+        for source, use in self._uses.items():
+            if use.pending_since is not None:
+                self._report(source, use, now, use.pending_since)
+
+    def _write_about_sensor(self, type: str, payload: Mapping[str, object]) -> None:
+        """An event of the session about one of its sensors: small, trusted, never limited.
+
+        It is redacted by the write itself, never through ``redact``, whose lock another
+        observation can hold for a whole redaction while this one holds the session's.
+        """
+        event = normalize(_SENSORS, type, payload, fingerprint=self._recorder.fingerprint).event
+        self._write(_SENSORS, type, event)
 
     def _abandon(self, ticket: object, source: str, type: str) -> None:
         self._observing.pop(ticket)
@@ -958,6 +1287,8 @@ class HuntSession:
         }
         if event is Event.ABORT and origin in (State.CONTAINING, State.VERIFYING):
             payload["unverified_action"] = True
+        if target is State.CLOSED:
+            self._report_pending()
         others = [other for other in self._closing if other is not request]
         if target is State.CLOSED and others:
             payload["also_requested"] = [

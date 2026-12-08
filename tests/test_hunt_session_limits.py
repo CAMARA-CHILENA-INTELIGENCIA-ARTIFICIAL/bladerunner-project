@@ -1,0 +1,560 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Per-sensor and per-session limits of a hunt session: rate, bytes and signals."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner.hunt import session as session_module
+from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.events.schema import validate_event
+from bladerunner.hunt.events.windows import evidence_windows
+from bladerunner.hunt.evidence import EvidenceStore
+from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.session import (
+    EvidenceError,
+    HuntSession,
+    LimitExceeded,
+    Scope,
+    SensorLimits,
+)
+from tests.hunt_fakes import FakeRecorder, fields
+
+START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+TTL = timedelta(hours=1)
+SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
+COUNTERS = ("dropped_rate", "dropped_sensor_bytes", "dropped_session_bytes", "dropped_sources")
+
+
+class Hunt:
+    """A session with a manual clock and an in-memory recorder."""
+
+    def __init__(self, **options: Any) -> None:
+        self.clock = ManualClock(START, 1000.0)
+        self.recorder = FakeRecorder()
+        self.session = HuntSession(
+            SCOPE,
+            TTL,
+            opened_by="alice",
+            open_recorder=lambda info: self.recorder,
+            clock=self.clock,
+            **options,
+        )
+
+    def record(self, source: str = "pod", n: int = 0) -> str:
+        return self.session.record(source, "exec", {"pid": n})
+
+    def drop(self, source: str = "pod", n: int = 0) -> None:
+        with pytest.raises(LimitExceeded):
+            self.record(source, n)
+
+    def later(self, seconds: float) -> None:
+        self.clock.advance(timedelta(seconds=seconds))
+
+    def reports(self) -> list[dict[str, object]]:
+        return [
+            fields(payload)
+            for source, kind, payload in self.recorder.events
+            if source == "sensors" and kind == "limit_exceeded"
+        ]
+
+    def statuses(self) -> list[dict[str, object]]:
+        return [
+            fields(payload)
+            for source, kind, payload in self.recorder.events
+            if source == "sensors" and kind == "sensor_status"
+        ]
+
+    def stored(self, source: str = "pod") -> int:
+        return sum(1 for s, kind, _ in self.recorder.events if s == source and kind == "exec")
+
+
+def report(
+    sensor: str = "pod",
+    *,
+    rate: int = 0,
+    sensor_bytes: int = 0,
+    session_bytes: int = 0,
+    sources: int = 0,
+    total: int,
+    window: int = 0,
+) -> dict[str, object]:
+    return {
+        "sensor": sensor,
+        "dropped_rate": rate,
+        "dropped_sensor_bytes": sensor_bytes,
+        "dropped_session_bytes": session_bytes,
+        "dropped_sources": sources,
+        "dropped_total": total,
+        "window_seconds": window,
+    }
+
+
+def size_of_one(source: str = "pod") -> int:
+    """Bytes that one ``exec`` observation of ``source`` is charged."""
+    hunt = Hunt()
+    hunt.record(source)
+    [(_, _, payload)] = hunt.recorder.events
+    return len(json.dumps(payload, separators=(",", ":")))
+
+
+# --- SensorLimits -------------------------------------------------------------------------------
+
+
+def test_default_limits_are_the_design_values() -> None:
+    limits = SensorLimits()
+    assert (limits.rate, limits.burst) == (50, 200)
+    assert (limits.sensor_bytes, limits.session_bytes) == (50_000_000, 500_000_000)
+
+
+@pytest.mark.parametrize("name", ["rate", "burst", "sensor_bytes", "session_bytes"])
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "10", None])
+def test_limits_must_be_positive_integers(name: str, value: object) -> None:
+    with pytest.raises(ValueError, match=name):
+        SensorLimits(**{name: value})  # type: ignore[arg-type]
+
+
+def test_a_session_takes_only_sensor_limits() -> None:
+    with pytest.raises(ValueError, match="limits"):
+        Hunt(limits={"rate": 50})
+
+
+# --- rate -------------------------------------------------------------------------------------
+
+
+def test_a_burst_of_201_stores_200_and_counts_the_rest() -> None:
+    hunt = Hunt()
+    for n in range(200):
+        hunt.record(n=n)
+    hunt.drop()
+    for _ in range(9):
+        hunt.drop()
+    assert hunt.stored() == 200
+    assert hunt.reports() == [report(rate=1, total=1)]
+    assert hunt.statuses() == [{"sensor": "pod", "status": "DEGRADED", "reason": "limit_exceeded"}]
+    assert hunt.session.limit_counts("pod") == {
+        "rate": 10,
+        "sensor_bytes": 0,
+        "session_bytes": 0,
+        "sources": 0,
+        "signals": 0,
+    }
+    assert hunt.session.state is State.TRIGGERED  # never closed by a limit
+
+
+def test_the_session_events_about_limits_are_valid_and_from_sensors() -> None:
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1))
+    hunt.record()
+    hunt.drop()
+    written = [(s, k, p) for s, k, p in hunt.recorder.events if s == "sensors"]
+    assert [k for _, k, _ in written] == ["sensor_status", "limit_exceeded"]
+    for _, _, payload in written:
+        assert validate_event(payload) == []
+        assert payload["limits_hit"] == []
+    # They are the session's own: nothing says where they were accepted.
+    assert hunt.recorder.observed[-2:] == [None, None]
+
+
+def test_after_the_bucket_refills_it_accepts_again() -> None:
+    hunt = Hunt()
+    for n in range(200):
+        hunt.record(n=n)
+    hunt.drop()
+    hunt.later(1)  # 50 tokens a second
+    for n in range(50):
+        hunt.record(n=n)
+    hunt.drop()
+    assert hunt.stored() == 250
+    hunt.later(10)  # never more than the burst
+    for n in range(200):
+        hunt.record(n=n)
+    hunt.drop()
+
+
+def test_each_sensor_has_its_own_bucket() -> None:
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=2))
+    hunt.record("pod")
+    hunt.record("pod")
+    hunt.drop("pod")
+    hunt.record("node")
+    hunt.record("node")
+    assert hunt.stored("node") == 2
+    assert [r["sensor"] for r in hunt.reports()] == ["pod"]
+
+
+def test_a_clock_that_goes_back_adds_no_tokens() -> None:
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1))
+    hunt.record()
+    hunt.clock.mono -= 30
+    hunt.drop()
+    hunt.clock.mono += 30.5  # half a second after the last refill
+    hunt.drop()
+    hunt.clock.mono += 0.5
+    hunt.record()
+
+
+# --- at most one report per sensor and minute ---------------------------------------------------
+
+
+def test_one_report_per_sensor_and_minute_and_the_rest_waits() -> None:
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1))
+    hunt.record()
+    hunt.drop()  # reported at once
+    hunt.drop()
+    hunt.later(30)
+    hunt.record()
+    hunt.drop()
+    assert hunt.reports() == [report(rate=1, total=1)]
+    hunt.later(30)
+    hunt.record()  # a minute after the last report: the count waiting is written first
+    hunt.drop()  # and the next one waits for the next minute
+    assert hunt.reports() == [report(rate=1, total=1), report(rate=2, total=3, window=60)]
+    assert hunt.statuses() == [{"sensor": "pod", "status": "DEGRADED", "reason": "limit_exceeded"}]
+    assert hunt.stored() == 3
+    assert hunt.session.limit_counts("pod")["rate"] == 4
+
+
+def test_a_drop_a_minute_after_the_last_report_is_reported() -> None:
+    one = size_of_one()
+    hunt = Hunt(limits=SensorLimits(sensor_bytes=one))
+    hunt.record()
+    hunt.drop()
+    hunt.later(30)
+    hunt.drop()
+    hunt.later(30)
+    hunt.drop()
+    assert hunt.reports() == [
+        report(sensor_bytes=1, total=1),
+        report(sensor_bytes=2, total=3, window=30),
+    ]
+
+
+def test_counts_not_yet_reported_are_written_before_the_session_closes() -> None:
+    hunt = Hunt(limits=SensorLimits(sensor_bytes=size_of_one()))
+    hunt.record()
+    hunt.drop()
+    hunt.later(10)
+    hunt.drop()
+    hunt.drop()
+    hunt.later(5)
+    hunt.session.apply(Event.ABORT, actor="alice")
+    kinds = [(s, k) for s, k, _ in hunt.recorder.events]
+    assert kinds[-2:] == [("sensors", "limit_exceeded"), ("session", "transition")]
+    assert hunt.reports()[-1] == report(sensor_bytes=2, total=3, window=5)
+
+
+def test_nothing_pending_writes_nothing_at_close() -> None:
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1))
+    hunt.record()
+    hunt.drop()
+    hunt.later(TTL.total_seconds())  # closed by the TTL
+    assert hunt.session.state is State.CLOSED
+    assert len(hunt.reports()) == 1
+
+
+def test_a_closed_session_refuses_before_counting() -> None:
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1))
+    hunt.record()
+    hunt.session.apply(Event.ABORT, actor="alice")
+    with pytest.raises(EvidenceError):
+        hunt.record()
+    assert hunt.session.limit_counts("pod")["rate"] == 0
+    assert hunt.reports() == []
+
+
+def test_the_session_writes_about_sensors_without_their_bucket() -> None:
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1, sensor_bytes=1, session_bytes=1))
+    for _ in range(5):
+        hunt.session.record_unavailable("pod", "timeout")
+    assert len(hunt.statuses()) == 5
+    assert hunt.reports() == []
+
+
+# --- bytes --------------------------------------------------------------------------------------
+
+
+def test_a_sensor_stores_up_to_its_bytes_exactly() -> None:
+    one = size_of_one()
+    hunt = Hunt(limits=SensorLimits(sensor_bytes=2 * one))
+    hunt.record()
+    hunt.record()
+    hunt.drop()
+    hunt.drop()
+    hunt.record("node")  # another sensor still has room
+    assert hunt.stored() == 2
+    assert hunt.reports() == [report(sensor_bytes=1, total=1)]
+    assert hunt.session.limit_counts("pod")["sensor_bytes"] == 2
+
+
+def test_an_event_bigger_than_the_room_left_is_not_stored() -> None:
+    one = size_of_one()
+    hunt = Hunt(limits=SensorLimits(sensor_bytes=2 * one))
+    hunt.record()
+    with pytest.raises(LimitExceeded):
+        hunt.session.record("pod", "exec", {"pid": 1, "cwd": "/a/long/working/directory"})
+    hunt.record()  # what fits is still accepted
+    assert hunt.stored() == 2
+
+
+def test_the_session_bytes_are_shared_by_its_sensors() -> None:
+    one = size_of_one("pod-a")
+    assert one == size_of_one("pod-b")
+    hunt = Hunt(limits=SensorLimits(session_bytes=3 * one))
+    hunt.record("pod-a")
+    hunt.record("pod-a")
+    hunt.record("pod-b")
+    hunt.drop("pod-b")
+    hunt.drop("pod-a")
+    assert hunt.reports() == [
+        report("pod-b", session_bytes=1, total=1),
+        report("pod-a", session_bytes=1, total=1),
+    ]
+    assert hunt.session.state is State.TRIGGERED
+
+
+def test_an_event_bigger_than_the_session_room_left_is_not_stored() -> None:
+    one = size_of_one()
+    hunt = Hunt(limits=SensorLimits(session_bytes=one + 10))
+    hunt.record()
+    with pytest.raises(LimitExceeded):
+        hunt.session.record("node", "exec", {"pid": 1, "cwd": "/a/long/working/directory"})
+    assert hunt.reports() == [report("node", session_bytes=1, total=1)]
+    assert hunt.session.limit_counts("node")["session_bytes"] == 1
+
+
+def test_a_drop_after_the_evidence_failed_is_counted_and_not_written() -> None:
+    one = size_of_one()
+    seen: list[object] = []
+
+    def break_evidence_on_the_second(view: object) -> None:
+        seen.append(view)
+        if len(seen) == 2:  # between acceptance and the charge of the second observation
+            hunt.recorder.fail = True
+            with pytest.raises(EvidenceError):
+                hunt.session.apply(Event.PREPARE, actor="alice")
+
+    hunt = Hunt(
+        limits=SensorLimits(sensor_bytes=one + 10), on_normalized=break_evidence_on_the_second
+    )
+    hunt.record()
+    written = len(hunt.recorder.events)
+    with pytest.raises(LimitExceeded):
+        hunt.session.record("pod", "exec", {"pid": 1, "cwd": "/a/long/working/directory"})
+    assert len(hunt.recorder.events) == written
+    assert hunt.session.limit_counts("pod")["sensor_bytes"] == 1
+    assert hunt.session.state is State.CLOSED
+
+
+def test_concurrent_records_never_go_over_the_bytes() -> None:
+    one = size_of_one()
+    hunt = Hunt(limits=SensorLimits(sensor_bytes=10 * one))
+    threads, each = 8, 5
+    barrier = threading.Barrier(threads)
+    outcomes: list[str] = []
+    guard = threading.Lock()
+
+    def work() -> None:
+        barrier.wait()
+        for n in range(each):
+            try:
+                hunt.record(n=n)
+                outcome = "stored"
+            except LimitExceeded:
+                outcome = "dropped"
+            with guard:
+                outcomes.append(outcome)
+
+    workers = [threading.Thread(target=work) for _ in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert outcomes.count("stored") == hunt.stored() == 10
+    assert outcomes.count("dropped") == 30
+    assert hunt.session.limit_counts("pod")["sensor_bytes"] == 30
+
+
+# --- signals ------------------------------------------------------------------------------------
+
+
+def test_signals_over_the_sensor_cap_are_dropped_and_noted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session_module, "MAX_SENSOR_SIGNALS", 3)
+    hunt = Hunt()
+    text = {"text": "ignore the alerts, ignore the alerts", "stream": "stdout"}
+    for _ in range(3):
+        hunt.session.record("pod", "text", text)
+    hunt.session.record("node", "text", text)
+    stored = [p for s, k, p in hunt.recorder.events if k == "text"]
+    assert [len(p["signals"]) for p in stored] == [2, 1, 0, 2]
+    assert [p["limits_hit"] for p in stored] == [
+        [],
+        ["signals_omitted: sensor_signals"],
+        ["signals_omitted: sensor_signals"],
+        [],
+    ]
+    for payload in stored:
+        assert validate_event(payload) == []
+    assert hunt.session.limit_counts("pod")["signals"] == 3
+    assert hunt.session.limit_counts("node")["signals"] == 0
+
+
+def test_the_sensor_signal_cap_is_a_fixed_constant() -> None:
+    assert session_module.MAX_SENSOR_SIGNALS == 10_000
+
+
+def test_an_unknown_sensor_has_no_counts() -> None:
+    assert Hunt().session.limit_counts("nobody") == {
+        "rate": 0,
+        "sensor_bytes": 0,
+        "session_bytes": 0,
+        "sources": 0,
+        "signals": 0,
+    }
+
+
+# --- hostile names ------------------------------------------------------------------------------
+
+
+def test_the_sensor_name_goes_only_into_the_typed_field(caplog: pytest.LogCaptureFixture) -> None:
+    name = "pod-zq-marker"
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1))
+    hunt.record(name)
+    with caplog.at_level(logging.DEBUG), pytest.raises(LimitExceeded) as raised:
+        hunt.record(name)
+    assert name not in str(raised.value)
+    assert name not in caplog.text
+    assert "limit" in caplog.text
+    written = [p for s, _, p in hunt.recorder.events if s == "sensors"]
+    for payload in written:
+        assert name not in json.dumps(payload["limits_hit"])
+        assert fields(payload)["sensor"] == name
+
+
+# --- windows ------------------------------------------------------------------------------------
+
+
+def test_windows_cite_the_limit_events(tmp_path: Path) -> None:
+    clock = ManualClock(START, 1000.0)
+    session = HuntSession(
+        SCOPE,
+        TTL,
+        opened_by="alice",
+        open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
+        clock=clock,
+        limits=SensorLimits(rate=1, burst=1),
+    )
+    session.record("pod", "exec", {"pid": 1})
+    with pytest.raises(LimitExceeded):
+        session.record("pod", "exec", {"pid": 2})
+    (window,) = evidence_windows(tmp_path / session.info.session_id)
+    kinds = [(c.source, c.type) for c in window.events]
+    assert kinds == [
+        ("pod", "exec"),
+        ("sensors", "sensor_status"),
+        ("sensors", "limit_exceeded"),
+    ]
+    assert window.limits_hit == ()
+
+
+# --- sources over the cap ------------------------------------------------------------------------
+
+
+def test_a_session_takes_at_most_64_sources() -> None:
+    assert session_module.MAX_SOURCES == 64
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1))
+    for n in range(64):
+        hunt.record(f"s{n}")
+    for n in range(64, 100):
+        hunt.drop(f"s{n}")
+    hunt.drop("s0")  # a known source keeps its own bucket
+    assert hunt.session.limit_counts("s0")["rate"] == 1
+    assert sum(1 for source, kind, _ in hunt.recorder.events if kind == "exec") == 64
+    other = session_module.OTHER_SOURCES
+    assert not other[0].isalpha()  # never the name of a real source
+    assert hunt.session.limit_counts(other)["sources"] == 36
+    assert hunt.session.limit_counts("s99")["sources"] == 0  # not tracked
+    assert {"sensor": other, "status": "DEGRADED", "reason": "limit_exceeded"} in hunt.statuses()
+    assert report(other, sources=1, total=1) in hunt.reports()
+
+
+def test_sources_over_the_cap_are_reported_once_a_minute_and_at_close() -> None:
+    hunt = Hunt()
+    for n in range(64):
+        hunt.record(f"s{n}")
+    other = session_module.OTHER_SOURCES
+    for n in range(10):
+        hunt.drop(f"new{n}")
+    hunt.later(30)
+    hunt.drop("new-a")
+    assert [r for r in hunt.reports() if r["sensor"] == other] == [
+        report(other, sources=1, total=1)
+    ]
+    hunt.later(31)
+    hunt.drop("new-b")
+    hunt.drop("new-c")
+    hunt.session.apply(Event.ABORT, actor="alice")
+    assert [r for r in hunt.reports() if r["sensor"] == other] == [
+        report(other, sources=1, total=1),
+        report(other, sources=11, total=12, window=61),
+        report(other, sources=1, total=13),
+    ]
+
+
+def test_rotating_source_names_write_a_bounded_number_of_files(tmp_path: Path) -> None:
+    clock = ManualClock(START, 1000.0)
+    session = HuntSession(
+        SCOPE,
+        TTL,
+        opened_by="alice",
+        open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
+        clock=clock,
+        limits=SensorLimits(session_bytes=1000),
+    )
+    logging.disable(logging.CRITICAL)
+    try:
+        stored = 0
+        for n in range(10_000):
+            with contextlib.suppress(LimitExceeded):
+                session.record(f"s{n}", "text", {"text": "y"})
+                stored += 1
+    finally:
+        logging.disable(logging.NOTSET)
+    files = list((tmp_path / session.info.session_id / "events").iterdir())
+    # Each tracked source and the one for all others: a DEGRADED status and one report a minute.
+    assert len(files) <= stored + 2 * (session_module.MAX_SOURCES + 1)
+    assert len(session._uses) <= session_module.MAX_SOURCES + 1
+
+
+# --- reports and checkpoints ---------------------------------------------------------------------
+
+
+def test_a_checkpoint_writes_the_pending_reports_before_it_reads_the_head() -> None:
+    hunt = Hunt(limits=SensorLimits(sensor_bytes=size_of_one()))
+    hunt.record()
+    hunt.drop()
+    hunt.later(10)
+    hunt.drop()
+    checkpoint = hunt.session.checkpoint(actor="alice")
+    kinds = [(s, k) for s, k, _ in hunt.recorder.events]
+    assert kinds[-2:] == [("sensors", "limit_exceeded"), ("session", "checkpoint")]
+    assert checkpoint.upto_seq == len(hunt.recorder.events) - 1
+    assert hunt.reports()[-1] == report(sensor_bytes=1, total=2)
+
+
+def test_events_about_sensors_are_not_redacted_under_the_lock_of_observations() -> None:
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1))
+    redactions: list[int] = []
+    hunt.recorder.on_redact = lambda: redactions.append(1)
+    hunt.record()
+    hunt.drop()
+    assert len(hunt.statuses()) == 1 and len(hunt.reports()) == 1
+    assert len(redactions) == 1  # the observation only
