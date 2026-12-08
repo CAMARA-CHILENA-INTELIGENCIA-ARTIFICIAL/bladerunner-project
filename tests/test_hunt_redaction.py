@@ -814,10 +814,11 @@ def test_a_look_alike_record_is_redacted_as_a_plain_table(changes: dict[str, obj
 @pytest.mark.parametrize("where", ["name", "key"])
 def test_a_value_is_hidden_when_its_name_was_cut(where: str) -> None:
     """The normalizer kept only the start of the name: what it was is unknown, so it is hidden."""
-    cut = text_record("x" * 100, truncated=True, length=100_000)
+    cut = text_record("name x" * 20, truncated=True, length=100_000)
     stored = redact({where: cut, "value": text_record(SECRET)})
     assert SECRET not in json.dumps(stored)
-    assert stored[where] == cut
+    # The name keeps its record; only the word at its cut is hidden.
+    assert stored[where] == {**cut, "quoted": "name x" * 19 + "name " + fingerprint("x")}
 
 
 # Each unit is a secret that redaction makes longer: six characters become forty.
@@ -1029,3 +1030,79 @@ def test_the_normalizer_keeps_the_start_of_a_text_that_is_too_long() -> None:
     assert SECRET not in record["quoted"]
     assert not any(line in json.dumps(stored) for line in body)
     assert any(note.startswith("items: ") for note in stored["limits_hit"])
+
+
+# --- A secret that the normalizer cuts at the end of a text is hidden whole ---
+
+CUT_SECRETS = {
+    "github": "ghp" + "_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2H1g0",
+    "aws": "AKIA" + "BCDEFGHIJKLMNOPQ",
+    "jwt": "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.c2lnbmF0dXJl",
+    "url": "https://admin:" + "hunter2secret@host/",
+    "anthropic": "sk" + "-ant-api03-" + "Qw7Er" * 8,
+}
+
+
+def fragments(secret: str) -> set[str]:
+    """Every piece of four characters of ``secret`` that a fingerprint does not hold anyway."""
+    pieces = {secret[i : i + 4] for i in range(len(secret) - 3)}
+    return {piece for piece in pieces if piece not in "secret:hmac-sha256:"}
+
+
+def cut_text(secret: str, kept: int) -> str:
+    """A text that the normalizer cuts after ``kept`` characters of ``secret``."""
+    return "a" * (LIMITS.text - kept - 1) + " " + secret
+
+
+@pytest.mark.parametrize("name", CUT_SECRETS)
+def test_a_secret_cut_by_the_normalizer_is_hidden_whole(name: str) -> None:
+    secret = CUT_SECRETS[name]
+    for kept in (1, len(secret) // 2, len(secret) - 1):
+        stored = pipeline({"t": cut_text(secret, kept)})
+        record = stored["fields"]["t"]
+        assert record["truncated"] is True
+        written = json.dumps(stored)
+        assert [piece for piece in fragments(secret) if piece in written] == []
+        assert record["quoted"].startswith("a" * 100)
+
+
+def test_only_the_word_at_the_cut_is_hidden() -> None:
+    stored = pipeline({"t": " " * (LIMITS.text - 100) + "z" * 200})
+    assert re.fullmatch(" " * (LIMITS.text - 100) + PRINT, stored["fields"]["t"]["quoted"])
+    # A cut after a space leaves nothing to hide.
+    text = "abc " * (LIMITS.text // 4 + 10)
+    assert pipeline({"t": text})["fields"]["t"]["quoted"] == text[: LIMITS.text]
+    # A whole text is never touched at its end.
+    assert redact(["run", text_record("x" * 600)])[1]["quoted"] == "x" * 600
+
+
+def test_the_word_at_the_cut_is_hidden_up_to_a_bound() -> None:
+    long_word = "y" * 2_000
+    stored = pipeline({"t": "a" * (LIMITS.text - 1_000) + long_word})
+    quoted = stored["fields"]["t"]["quoted"]
+    assert quoted.endswith("y" * (1_000 - redaction._MAX_CUT_WORD) + quoted[-35:])
+    assert re.fullmatch(PRINT, quoted[-35:])
+
+
+# --- A key that the normalizer cuts in a note never shows a secret ---
+
+
+def test_a_cut_key_in_a_note_is_hidden() -> None:
+    token = CUT_SECRETS["github"]
+    stored = pipeline({token: "A" * 70_000, "B" + token: (1,)})
+    notes = " ".join(stored["limits_hit"])
+    assert [piece for piece in fragments(token) if piece in notes] == []
+    assert all(re.fullmatch(rf"[a-z_]+: fields\['{PRINT}'\]", note) for note in stored["limits_hit"])
+
+
+def test_a_key_that_the_note_path_cuts_is_hidden() -> None:
+    # Four keys of 30 characters leave room for only a part of the last one in the path.
+    token = CUT_SECRETS["github"]
+    value: object = {token: (1,)}
+    for i in range(4):
+        value = {str(i) * 30: value}
+    stored = pipeline({"x": value})
+    (note,) = stored["limits_hit"]
+    assert note.startswith("unsupported_type: fields['x']['" + "3" * 30 + "']")
+    assert [piece for piece in fragments(token) if piece in note] == []
+    assert re.search(rf"\['{PRINT}'\]$", note)

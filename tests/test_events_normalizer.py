@@ -732,3 +732,14 @@ def test_the_items_note_is_never_lost_among_other_notes() -> None:
     assert "items: fields" in result.limits_hit
     assert result.limits_hit[-1] == "notes_omitted"
     assert stored(result) <= 256 * 1024
+
+
+def test_the_mark_of_a_changed_key_is_keyed_never_an_unkeyed_hash() -> None:
+    # A cut key ends in "~" and 8 hex digits of its keyed fingerprint, never of a plain SHA-256.
+    key = "k" * 40
+    mark = run({key: (1,)}).limits_hit[0].split("['")[1].split("']")[0]
+    digits = mark.split("~")[1]
+    assert digits == fp(key)[-16:-8]
+    assert digits not in hashlib.sha256(key.encode()).hexdigest()
+    other = normalize("sensor-a", "text", {key: (1,)}, fingerprint=lambda t: fp("x" + t))
+    assert other.limits_hit[0] != run({key: (1,)}).limits_hit[0]
