@@ -202,3 +202,40 @@ def test_a_key_hidden_in_fields_is_hidden_in_the_notes(name: str, tmp_path: Path
     assert event["limits_hit"], "the payload should have made a note"
     assert all(": fields" in note for note in event["limits_hit"])
     assert secret.lower() not in on_disk(folder)
+
+
+# --- what redaction itself cuts or hides ---------------------------------------------------------
+
+
+def test_a_text_cut_after_redaction_is_noted_in_the_event_and_its_window(tmp_path: Path) -> None:
+    text = "pwd=a\n" * 10_000 + "rm -rf / --no-preserve-root\n"  # under the text cap
+    session, folder = open_session(tmp_path)
+    citation = session.record("pod", "text", {"text": text, "stream": "stdout"})
+    event = event_at(folder, citation)["payload"]
+    record = event["fields"]["text"]
+    assert record["truncated"] is True and record["length"] == len(text)
+    assert record["quoted"].startswith("pwd=secret:hmac-sha256:")  # the head is kept
+    assert event["limits_hit"] == ["text_truncated: redaction"]
+    (window,) = evidence_windows(folder)
+    assert f"{citation}: event_limits_hit" in window.limits_hit
+
+
+@pytest.mark.parametrize("cut", [True, False])
+def test_a_hidden_record_keeps_truncated_as_the_normalizer_set_it(
+    tmp_path: Path, cut: bool
+) -> None:
+    session, folder = open_session(tmp_path)
+    value = "x" * (70_000 if cut else 10)
+    citation = session.record("pod", "env", {"env": {"pass" + "word": value}})
+    record = event_at(folder, citation)["payload"]["fields"]["env"]["pass" + "word"]
+    assert record["quoted"].startswith("secret:hmac-sha256:")
+    assert record["truncated"] is cut
+
+
+def test_an_attached_value_keeps_truncated_as_the_normalizer_set_it(tmp_path: Path) -> None:
+    session, folder = open_session(tmp_path)
+    argv = ["mysql", "-p" + "x" * 70_000]
+    citation = session.record("pod", "exec", {"argv": argv})
+    (_, record) = event_at(folder, citation)["payload"]["fields"]["argv"]
+    assert record["quoted"].startswith("-psecret:hmac-sha256:")
+    assert record["truncated"] is True
