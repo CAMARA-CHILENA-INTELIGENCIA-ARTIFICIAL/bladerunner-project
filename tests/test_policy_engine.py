@@ -896,3 +896,235 @@ def test_only_the_verifier_prepares_an_approval() -> None:
 
     with pytest.raises(TypeError):
         PreparedApproval(object(), None, (), None)  # type: ignore[arg-type]
+
+
+# --- verify, conclude, continue_hunt -------------------------------------------------------
+
+
+def executed(rig: Rig, rung: int = 1) -> Decision:
+    record = rig.engine.propose(rig.proposal(rung))
+    decision = rig.engine.decide(record.proposal_id)
+    assert decision.outcome is Outcome.EXECUTE, decision.reasons
+    assert rig.engine.execute(decision).ok
+    return decision
+
+
+def test_verify_records_what_the_checker_says() -> None:
+    import dataclasses
+
+    rig = Rig()
+    decision = executed(rig)
+    result = rig.engine.verify(decision)
+    assert (result.decision_id, result.rung, result.action, result.target_uid) == (
+        decision.decision_id, Rung.SUSPEND, ActionName.SUSPEND, UID,
+    )  # fmt: skip
+    assert (result.held, result.state) == (True, State.VERIFYING)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.held = False  # type: ignore[misc]
+    (order,) = rig.checker.orders
+    assert (order.decision_id, order.target, order.capability) == (
+        decision.decision_id,
+        TARGET,
+        None,
+    )
+    assert rig.recorder.of_type("containment_verified") == [
+        {
+            "actor": ENGINE_ACTOR,
+            "decision_id": decision.decision_id,
+            "rung": 1,
+            "action": "suspend",
+            "target_uid": UID,
+            "held": True,
+        }
+    ]
+
+
+def test_the_caller_never_passes_the_result_of_verify() -> None:
+    import inspect
+
+    assert list(inspect.signature(PolicyEngine.verify).parameters) == ["self", "decision"]
+
+
+@pytest.mark.parametrize("answer", [False, 1, "yes", None])
+def test_only_a_true_answer_holds(answer: Any) -> None:
+    rig = Rig()
+    decision = executed(rig)
+    rig.checker.answers[decision.decision_id] = answer
+    result = rig.engine.verify(decision)
+    assert result.held is False
+    assert result.state is State.PROPOSAL
+
+
+def test_a_checker_that_fails_says_nothing_held(caplog: pytest.LogCaptureFixture) -> None:
+    class Failing:
+        def check(self, order: Any) -> bool:
+            raise RuntimeError("probe down")
+
+    rig = Rig(checker=Failing())
+    decision = executed(rig)
+    with caplog.at_level("ERROR"):
+        assert rig.engine.verify(decision).held is False
+    assert "the checker failed: RuntimeError" in caplog.text
+    assert "probe down" not in caplog.text
+
+
+def test_verify_once_and_only_after_execute() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    with pytest.raises(DecisionRefused, match="not_verifiable"):
+        rig.engine.verify(decision)
+    rig.engine.execute(decision)
+    rig.engine.verify(decision)
+    with pytest.raises(DecisionRefused, match="not_verifiable"):
+        rig.engine.verify(decision)
+    assert len(rig.checker.orders) == 1
+
+
+def test_verify_of_a_closed_session_is_refused() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    decision = executed(rig)
+    rig.session.apply(Event.ABORT, actor="alice")
+    with pytest.raises(DecisionRefused, match="not_verifiable"):
+        rig.engine.verify(decision)
+
+
+def test_a_failed_containment_retries_the_same_rung_unsigned() -> None:
+    rig = Rig()
+    decision = executed(rig)
+    rig.checker.held = False
+    rig.engine.verify(decision)
+    assert rig.session.state is State.PROPOSAL
+    retry = rig.engine.decide(decision.proposal_id)
+    assert retry.outcome is Outcome.EXECUTE
+    rig.checker.held = True
+    rig.engine.execute(retry)
+    assert rig.engine.verify(retry).held
+
+
+def test_continue_hunt_only_after_a_containment_that_held() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    decision = executed(rig)
+    with pytest.raises(DecisionRefused, match="not_held"):
+        rig.engine.continue_hunt(decision)
+    rig.checker.held = False
+    rig.engine.verify(decision)
+    with pytest.raises(DecisionRefused, match="not_held"):
+        rig.engine.continue_hunt(decision)
+    rig.checker.held = True
+    retry = rig.engine.decide(decision.proposal_id)
+    rig.engine.execute(retry)
+    rig.engine.verify(retry)
+    assert rig.engine.continue_hunt(retry) is State.OBSERVING
+    with pytest.raises(DecisionRefused, match="not_held"):
+        rig.engine.continue_hunt(retry)
+
+
+def test_conclude_closes_with_the_containment_listed() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    decision = executed(rig)
+    with pytest.raises(DecisionRefused, match="not_held"):
+        rig.engine.conclude(decision)
+    rig.engine.verify(decision)
+    assert rig.engine.conclude(decision) is State.CLOSED
+    (listed,) = rig.recorder.of_type("containment_active")
+    assert listed["rungs"] == [
+        {
+            "decision_id": "dc-1",
+            "rung": 1,
+            "action": "suspend",
+            "target_uid": UID,
+            "status": "verified",
+        }
+    ]
+    assert rig.types()[-2:] == ["containment_active", "transition"]
+
+
+def test_isolate_network_runs_one_rung_above_a_verified_suspend() -> None:
+    rig = Rig()
+    seen = watch(rig)
+    first = executed(rig, 1)
+    rig.engine.verify(first)
+    rig.engine.continue_hunt(first)
+    second = executed(rig, 2)
+    assert [call[0] for call in rig.spies[ActionName.ISOLATE_NETWORK].calls] == ["apply"]
+    assert seen == [first.decision_id, second.decision_id]
+    rig.engine.verify(second)
+    rig.engine.continue_hunt(second)
+    # Rungs accumulate: an abort after continue_hunt lists both, still in force.
+    rig.session.apply(Event.ABORT, actor="alice")
+    (listed,) = rig.recorder.of_type("containment_active")
+    assert [(entry["rung"], entry["status"]) for entry in listed["rungs"]] == [
+        (1, "verified"),
+        (2, "verified"),
+    ]
+
+
+@pytest.mark.parametrize("stop", ["containing", "verifying"])
+def test_an_abort_mid_action_lists_what_was_authorized(stop: str) -> None:
+    from bladerunner.policy.doubles import SpyActuator
+
+    holder: list[Rig] = []
+
+    class Stopping(SpyActuator):
+        def _apply(self, order: Any) -> Any:
+            if stop == "containing":
+                holder[0].session.apply(Event.ABORT, actor="alice")
+            return super()._apply(order)
+
+    rig = Rig(actuators=[Stopping(ActionName.SUSPEND, Rung.SUSPEND)])
+    holder.append(rig)
+    executed(rig)
+    if stop == "verifying":
+        rig.session.apply(Event.ABORT, actor="alice")
+    (listed,) = rig.recorder.of_type("containment_active")
+    status = {"containing": "authorized", "verifying": "applied"}[stop]
+    assert [entry["status"] for entry in listed["rungs"]] == [status]
+    assert rig.recorder.of_type("transition")[-1]["unverified_action"] is True
+
+
+def test_conclude_and_continue_refuse_a_foreign_decision() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig, other = Rig(), Rig()
+    decision = executed(other)
+    other.engine.verify(decision)
+    for step in (rig.engine.conclude, rig.engine.continue_hunt, rig.engine.verify):
+        with pytest.raises(DecisionRefused, match="bad_mac"):
+            step(decision)
+
+
+# --- No revert ----------------------------------------------------------------------------
+
+
+def test_revert_is_not_reachable_from_the_engine() -> None:
+    assert not [name for name in dir(PolicyEngine) if "revert" in name.lower()]
+    rig = Rig()
+    decision = executed(rig)
+    rig.engine.verify(decision)
+    rig.engine.conclude(decision)
+    assert all(method == "apply" for method, _ in rig.calls())
+
+
+def test_no_code_calls_revert() -> None:
+    import ast
+
+    root = Path(__file__).resolve().parent.parent / "src" / "bladerunner"
+    calls = []
+    for source in root.rglob("*.py"):
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "revert"
+            ):
+                calls.append(source.name)
+    assert calls == []
