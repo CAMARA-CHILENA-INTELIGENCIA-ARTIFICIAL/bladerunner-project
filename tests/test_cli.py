@@ -368,6 +368,67 @@ def test_watch_still_runs_in_observe(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen["mode"] == "observe"
 
 
+def _forbid_construction(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    built: list[str] = []
+
+    def make(name: str) -> type:
+        class Forbidden:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                built.append(name)
+                raise AssertionError(f"{name} was built")
+
+        return Forbidden
+
+    for name in (
+        "ProcessSensor",
+        "RuleBasedDetector",
+        "AnomalyDetector",
+        "LogOnlyActuator",
+        "Orchestrator",
+    ):
+        monkeypatch.setattr(cli, name, make(name))
+    return built
+
+
+def test_watch_refuses_enforce_before_building_anything(monkeypatch: pytest.MonkeyPatch) -> None:
+    built = _forbid_construction(monkeypatch)
+    result = runner.invoke(cli.app, ["watch", "4242", "--mode", "enforce"])
+    assert result.exit_code == 1
+    assert "enforce is disabled until the policy-engine path exists" in result.output
+    assert built == []
+
+
+@pytest.mark.parametrize("mode", ["monitor", "typo", "", "Observe"])
+def test_watch_refuses_an_unknown_mode_before_building_anything(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    built = _forbid_construction(monkeypatch)
+    result = runner.invoke(cli.app, ["watch", "4242", "--mode", mode])
+    assert result.exit_code == 1
+    assert "unknown mode" in result.output
+    assert built == []
+
+
+def test_watch_has_no_process_killer_wired() -> None:
+    assert not hasattr(cli, "ProcessKillerActuator")
+
+
+def test_watch_wires_no_kill_actuator_to_a_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    class FakeOrchestrator:
+        def __init__(self, **kwargs: Any) -> None:
+            seen.update(kwargs)
+
+        async def run(self) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "Orchestrator", FakeOrchestrator)
+    result = runner.invoke(cli.app, ["watch", "4242"])
+    assert result.exit_code == 0, result.output
+    assert all(type(a).__name__ == "LogOnlyActuator" for a in seen["actuators"].values())
+
+
 def test_watch_reports_a_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
     class Interrupted:
         def __init__(self, **kwargs: Any) -> None: ...
