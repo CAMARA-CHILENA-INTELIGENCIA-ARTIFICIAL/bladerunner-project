@@ -25,6 +25,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import NamedTuple
 
 from bladerunner.approval import sshsig
@@ -170,6 +171,26 @@ class ApprovalVerifier:
     def resolver(self) -> TargetResolver:
         """The resolver the verifier checks target UIDs with: the one source of truth for them."""
         return self._resolver
+
+    @property
+    def signers_text(self) -> str:
+        """The text of the allowed signers it checks signatures against."""
+        return self._signers.text
+
+    @property
+    def roles(self) -> Mapping[str, frozenset[int | str]]:
+        """Each role and what it may sign, read-only."""
+        return MappingProxyType(self._roles)
+
+    @property
+    def two_person_rungs(self) -> frozenset[int]:
+        """The rungs that need two distinct signers."""
+        return self._two_person
+
+    @property
+    def max_validity(self) -> timedelta:
+        """The longest an approval may be valid for."""
+        return self._max_validity
 
     def verify(self, request: ApprovalRequest, session: HuntSession) -> VerifiedApproval:
         """Accept the approval and record it, or raise ``ApprovalRejected``.

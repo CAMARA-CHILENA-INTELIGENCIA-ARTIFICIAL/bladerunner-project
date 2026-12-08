@@ -532,11 +532,28 @@ def _scope_failure(proposal: Proposal, view: EngineView, policy: Policy) -> str 
     return None
 
 
+def _check_verifier(verifier: ApprovalVerifier, policy: Policy) -> None:
+    """The verifier must enforce the policy that every decision records (``policy_sha256``)."""
+    mismatches = [
+        name
+        for name, same in (
+            ("signers", verifier.signers_text == policy.signers.text),
+            ("roles", dict(verifier.roles) == dict(policy.signer_roles)),
+            ("two_person_rungs", verifier.two_person_rungs == policy.two_person_rungs),
+            ("max_validity", verifier.max_validity <= policy.approval_validity),
+        )
+        if not same
+    ]
+    if mismatches:
+        raise ValueError(f"the verifier does not enforce this policy: {', '.join(mismatches)}")
+
+
 class PolicyEngine:
     """The deterministic policy engine of one hunt session: the only caller of an actuator.
 
     ``actuators`` holds one actuator per action, each on the rung of its action; they are given
-    here and nowhere else. ``clock`` must be the session's clock (``bind`` checks it), so the
+    here and nowhere else. ``verifier`` must enforce ``policy``: the same signers, roles and
+    two-person rungs, and approvals valid no longer than the policy allows (``ValueError``). ``clock`` must be the session's clock (``bind`` checks it), so the
     engine and the session measure time alike.
     """
 
@@ -552,6 +569,7 @@ class PolicyEngine:
             raise TypeError("policy must be a loaded Policy")
         if not isinstance(verifier, ApprovalVerifier):
             raise TypeError("verifier must be an ApprovalVerifier")
+        _check_verifier(verifier, policy)
         if not callable(getattr(checker, "check", None)):
             raise TypeError("checker must have a check(order) method")
         if not callable(getattr(clock, "now", None)) or not callable(
