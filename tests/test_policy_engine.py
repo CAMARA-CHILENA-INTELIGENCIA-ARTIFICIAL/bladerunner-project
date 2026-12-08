@@ -1469,3 +1469,77 @@ def test_a_verifier_may_hold_approvals_for_less_time_than_the_policy() -> None:
     verifier = verifier_with(rig, max_validity=rig.policy.approval_validity / 2)
     spies = list(make_spies().values())
     assert PolicyEngine(rig.policy, spies, verifier, rig.checker, rig.clock).policy is rig.policy
+
+
+# --- verify is spent only once it is recorded (D8b) -----------------------------------------
+
+
+def test_a_verify_while_the_actuator_runs_is_refused_and_spends_nothing() -> None:
+    from bladerunner.policy.doubles import SpyActuator
+    from bladerunner.policy.engine import DecisionRefused
+
+    refused: list[str] = []
+    pending: list[Decision] = []
+
+    class Impatient(SpyActuator):
+        def _apply(self, order: Any) -> Any:
+            try:
+                rig.engine.verify(pending[0])
+            except DecisionRefused as exc:
+                refused.append(exc.reason)
+            return super()._apply(order)
+
+    spies = make_spies()
+    spies[ActionName.SUSPEND] = Impatient(ActionName.SUSPEND, Rung.SUSPEND)
+    rig = Rig(actuators=list(spies.values()))
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    pending.append(decision)
+    assert rig.engine.execute(decision).ok
+    assert refused == ["not_verifiable"]
+    assert rig.checker.orders == []
+    assert rig.engine.verify(decision).held is True
+    assert len(rig.checker.orders) == 1
+
+
+def test_a_verify_inside_the_checker_is_refused() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    refused: list[str] = []
+    pending: list[Decision] = []
+
+    class Reentrant:
+        def check(self, order: Any) -> bool:
+            try:
+                rig.engine.verify(pending[0])
+            except DecisionRefused as exc:
+                refused.append(exc.reason)
+            return True
+
+    rig = Rig(checker=Reentrant())
+    decision = executed(rig)
+    pending.append(decision)
+    assert rig.engine.verify(decision).held is True
+    assert refused == ["not_verifiable"]
+    with pytest.raises(DecisionRefused, match="not_verifiable"):
+        rig.engine.verify(decision)
+
+
+def test_a_verify_the_session_refused_can_be_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    decision = executed(rig)
+    inner = rig.session.engine_verified
+    calls: list[int] = []
+
+    def flaky(*args: Any, **kwargs: Any) -> State:
+        calls.append(1)
+        if len(calls) == 1:
+            raise TransitionRejected("another operation is in progress")
+        return inner(*args, **kwargs)
+
+    monkeypatch.setattr(rig.session, "engine_verified", flaky)
+    with pytest.raises(DecisionRefused, match="not_verifiable"):
+        rig.engine.verify(decision)
+    assert rig.engine.verify(decision).held is True
