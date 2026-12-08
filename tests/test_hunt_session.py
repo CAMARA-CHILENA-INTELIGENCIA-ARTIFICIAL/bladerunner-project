@@ -40,7 +40,7 @@ from bladerunner.hunt.session import (
     Trigger,
     deny_extension,
 )
-from tests.hunt_fakes import FakeRecorder, fields
+from tests.hunt_fakes import TEST_POLICY, FakeRecorder, fields
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
@@ -82,6 +82,7 @@ class Hunt:
             open_recorder=lambda info: self.recorder,
             clock=self.clock,
             **options,
+            policy=TEST_POLICY,
         )
         for event in PATHS[state]:
             self.apply(event)
@@ -106,6 +107,7 @@ def open_session(**options: Any) -> HuntSession:
         "ttl": TTL,
         "opened_by": "alice",
         "open_recorder": lambda info: FakeRecorder(),
+        "policy": TEST_POLICY,
     }
     return HuntSession(**{**defaults, **options})
 

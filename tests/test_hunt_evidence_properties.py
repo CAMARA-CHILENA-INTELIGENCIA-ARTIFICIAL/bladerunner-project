@@ -20,6 +20,7 @@ from hypothesis import strategies as st
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
 from bladerunner.hunt.session import Mode, Scope, SessionInfo, Trigger
+from tests.hunt_fakes import TEST_POLICY
 
 ID = "hs-0123456789abcdef"
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -31,6 +32,8 @@ INFO = SessionInfo(
     opened_by="ana",
     created_at=NOW,
     expires_at=NOW + timedelta(hours=1),
+    policy_version=TEST_POLICY.version,
+    policy_sha256=TEST_POLICY.sha256,
 )
 _SETTINGS = settings(deadline=None, derandomize=True, max_examples=300)
 

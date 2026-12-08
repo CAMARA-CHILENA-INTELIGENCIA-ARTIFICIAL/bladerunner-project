@@ -24,6 +24,7 @@ from bladerunner.hunt.session import (
     HuntSession,
     TransitionRejected,
 )
+from tests.hunt_fakes import TEST_POLICY
 from tests.test_hunt_checkpoint import SCOPE, START, TTL, Hunt
 
 NONCE = "ab" * 16
@@ -261,6 +262,7 @@ def test_an_event_is_read_with_the_hash_of_its_bytes(tmp_path: Path) -> None:
         opened_by="alice",
         open_recorder=lambda info: evidence.EvidenceStore(tmp_path, info, clock=clock),
         clock=clock,
+        policy=TEST_POLICY,
     )
     folder = tmp_path / session.info.session_id
     session.apply(Event.PREPARE, actor="alice")

@@ -19,6 +19,7 @@ from bladerunner.hunt.events.windows import evidence_windows, window_bytes
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.session import HuntSession, Scope
+from tests.hunt_fakes import TEST_POLICY
 
 SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
 SURROGATE = chr(0xD800)
@@ -40,6 +41,7 @@ def open_session(root: Path, **options: Any) -> tuple[HuntSession, Path]:
         opened_by="ana",
         open_recorder=lambda info: EvidenceStore(root, info),
         **options,
+        policy=TEST_POLICY,
     )
     session.apply(Event.PREPARE, actor="ana")
     session.apply(Event.SENSORS_READY, actor="ana")

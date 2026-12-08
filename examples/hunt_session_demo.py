@@ -20,8 +20,11 @@ from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.session import HuntSession, Scope, SessionInfo
+from bladerunner.policy.loader import load_policy
 
 ROOT = Path("evidence")
+# The policy shipped with the repository: its allow-list holds the namespace ``agents``.
+POLICIES = Path(__file__).resolve().parent.parent / "policies"
 
 
 def _quoted(slot: object) -> str:
@@ -66,16 +69,19 @@ def main() -> int:
     def open_recorder(info: SessionInfo) -> EvidenceStore:
         return EvidenceStore(ROOT, info, clock=clock)
 
-    scope = Scope(namespace="shop", kind="Pod", name="checkout-7d9f")
+    policy = load_policy(POLICIES).ref()
+    scope = Scope(namespace="agents", kind="Pod", name="checkout-7d9f")
     session = HuntSession(
         scope,
         timedelta(minutes=15),
         opened_by="demo",
         open_recorder=open_recorder,
+        policy=policy,
         clock=clock,
     )
     print(f"Hunt session {session.info.session_id} on {scope.kind} {scope.namespace}/{scope.name}")
     minutes = int((session.info.expires_at - session.info.created_at).total_seconds() // 60)
+    print(f"Policy: {policy.version} (sha256 {policy.sha256[:12]}...)")
     print(f"Mode: {session.info.mode.value} (nothing is changed), time limit: {minutes} minutes")
     print()
 

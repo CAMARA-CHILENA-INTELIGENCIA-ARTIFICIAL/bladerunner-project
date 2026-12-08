@@ -20,6 +20,7 @@ from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.proposals import ProposalDraft, TargetRef
 from bladerunner.hunt.session import HuntSession, Mode, Scope
+from tests.hunt_fakes import TEST_POLICY
 
 runner = CliRunner()
 START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -44,6 +45,7 @@ def make_session(root: Path) -> HuntSession:
         open_recorder=lambda info: EvidenceStore(root, info, clock=clock),
         clock=clock,
         mode=Mode.ENFORCE,
+        policy=TEST_POLICY,
     )
     session.apply(Event.PREPARE, actor="alice")
     session.apply(Event.SENSORS_READY, actor="alice")

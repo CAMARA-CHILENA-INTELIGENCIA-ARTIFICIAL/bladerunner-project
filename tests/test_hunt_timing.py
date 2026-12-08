@@ -25,6 +25,7 @@ from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.redaction import Redactor
 from bladerunner.hunt.session import HuntSession, Mode, Scope, SessionInfo
+from tests.hunt_fakes import TEST_POLICY
 
 _KEY = b"timing session key"
 LIMITS = Limits()
@@ -132,7 +133,12 @@ def _abort_while_recording(root: Path, payload: object) -> tuple[float, float]:
         return stores[0]
 
     session = HuntSession(
-        SCOPE, timedelta(hours=1), opened_by="ana", open_recorder=open_store, mode=Mode.ENFORCE
+        SCOPE,
+        timedelta(hours=1),
+        opened_by="ana",
+        open_recorder=open_store,
+        mode=Mode.ENFORCE,
+        policy=TEST_POLICY,
     )
     store = stores[0]
     failures: list[BaseException] = []
@@ -189,7 +195,12 @@ def test_the_gated_store_holds_the_observation_until_released(tmp_path: Path) ->
         return held[0]
 
     session = HuntSession(
-        SCOPE, timedelta(hours=1), opened_by="ana", open_recorder=open_store, mode=Mode.ENFORCE
+        SCOPE,
+        timedelta(hours=1),
+        opened_by="ana",
+        open_recorder=open_store,
+        mode=Mode.ENFORCE,
+        policy=TEST_POLICY,
     )
     store = held[0]
     recording = threading.Thread(target=session.record, args=("agent", "stdout", {"t": "x"}))

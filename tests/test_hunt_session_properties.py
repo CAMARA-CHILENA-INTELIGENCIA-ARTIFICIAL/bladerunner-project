@@ -22,7 +22,7 @@ from bladerunner.hunt.session import (
     SessionInfo,
     TransitionRejected,
 )
-from tests.hunt_fakes import FakeRecorder
+from tests.hunt_fakes import TEST_POLICY, FakeRecorder
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(hours=4)
@@ -53,6 +53,7 @@ class HuntMachine(RuleBasedStateMachine):
             mode=self.mode,
             clock=self.clock,
             verify_extension=_accept,
+            policy=TEST_POLICY,
         )
         self.start_mono = self.clock.mono
         self.rejected = 0

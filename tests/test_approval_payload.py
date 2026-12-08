@@ -29,6 +29,7 @@ from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
 from bladerunner.hunt.proposals import ProposalRecord, TargetRef
 from bladerunner.hunt.session import Mode, Scope, SessionInfo, Trigger
+from tests.hunt_fakes import TEST_POLICY
 
 SHA = "a" * 64
 OTHER_SHA = "b" * 64
@@ -298,6 +299,8 @@ def test_session_json_with_cluster_still_verifies(tmp_path: Path) -> None:
         opened_by="ana",
         created_at=now,
         expires_at=now + timedelta(hours=1),
+        policy_version=TEST_POLICY.version,
+        policy_sha256=TEST_POLICY.sha256,
     )
     store = EvidenceStore(tmp_path, info, clock=ManualClock(now))
     store.append("sensor", "log", {"n": 1})
@@ -319,6 +322,8 @@ def test_m1a_session_json_without_cluster_loads_and_verifies(
         opened_by="ana",
         created_at=now,
         expires_at=now + timedelta(hours=1),
+        policy_version=TEST_POLICY.version,
+        policy_sha256=TEST_POLICY.sha256,
     )
     real_dump = SessionInfo.model_dump
 

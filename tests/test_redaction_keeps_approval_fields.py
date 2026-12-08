@@ -17,6 +17,7 @@ from pathlib import Path
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.session import Mode, Scope, SessionInfo, Trigger
+from tests.hunt_fakes import TEST_POLICY
 
 SESSION_ID = "hs-0123456789abcdef"
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -44,6 +45,8 @@ def test_signature_nonce_head_and_hashes_survive_the_redactor(tmp_path: Path) ->
         opened_by="ana",
         created_at=NOW,
         expires_at=NOW + timedelta(hours=1),
+        policy_version=TEST_POLICY.version,
+        policy_sha256=TEST_POLICY.sha256,
     )
     store = EvidenceStore(tmp_path, info, clock=ManualClock(NOW))
     nonce = "0123456789abcdef0123456789abcdef"  # pragma: allowlist secret - fixed test nonce, not a credential

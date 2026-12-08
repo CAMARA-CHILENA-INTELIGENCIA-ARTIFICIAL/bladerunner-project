@@ -34,7 +34,7 @@ from bladerunner.hunt.session import (
     Scope,
     TransitionRejected,
 )
-from tests.hunt_fakes import FakeRecorder
+from tests.hunt_fakes import TEST_POLICY, FakeRecorder
 
 START = datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
@@ -84,6 +84,7 @@ class Hunt:
             open_recorder=lambda info: self.recorder,
             clock=self.clock,
             mode=Mode.ENFORCE,
+            policy=TEST_POLICY,
         )
         for event in PATHS[state]:
             self.session.apply(event, actor="alice")
@@ -489,6 +490,7 @@ def test_a_checkpoint_on_disk_cites_the_files_as_written(tmp_path: Path) -> None
         opened_by="alice",
         open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
         clock=clock,
+        policy=TEST_POLICY,
     )
     folder = tmp_path / session.info.session_id
 

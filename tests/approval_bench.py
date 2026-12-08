@@ -31,7 +31,7 @@ from bladerunner.hunt.session import (
     SessionInfo,
     deny_extension,
 )
-from tests.hunt_fakes import FakeTargetResolver
+from tests.hunt_fakes import TEST_POLICY, FakeTargetResolver
 
 START = datetime(2026, 1, 1, 12, 30, 45, 123456, tzinfo=timezone.utc)
 TTL = timedelta(minutes=30)
@@ -96,6 +96,7 @@ class Bench:
             clock=self.clock,
             mode=Mode.ENFORCE,
             verify_extension=verify_extension,
+            policy=TEST_POLICY,
         )
         self.folder = self.root / self.session.info.session_id
         self.session.apply(Event.PREPARE, actor="alice")

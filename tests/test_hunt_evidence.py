@@ -41,7 +41,7 @@ from bladerunner.hunt.session import (
     TransitionRejected,
     Trigger,
 )
-from tests.hunt_fakes import fields, plain
+from tests.hunt_fakes import TEST_POLICY, fields, plain
 from tests.known_secrets import KNOWN_SECRETS
 
 ID = "hs-0123456789abcdef"
@@ -64,6 +64,8 @@ def make_info(session_id: str = ID, opened_by: str = "ana") -> SessionInfo:
         opened_by=opened_by,
         created_at=NOW,
         expires_at=NOW + timedelta(hours=1),
+        policy_version=TEST_POLICY.version,
+        policy_sha256=TEST_POLICY.sha256,
     )
 
 
@@ -186,6 +188,7 @@ def test_a_hunt_session_leaves_verifiable_evidence_without_secrets(tmp_path: Pat
         timedelta(hours=1),
         opened_by=f"ana password={SECRET}",
         open_recorder=lambda info: EvidenceStore(tmp_path, info),
+        policy=TEST_POLICY,
     )
     session.record("process", "log", {"password": SECRET})
     session.record("process", "log", {"x": object(), "token": SECRET})
@@ -205,6 +208,7 @@ def assert_not_stored(root: Path, observed: object, secret: str) -> None:
         timedelta(hours=1),
         opened_by="ana",
         open_recorder=lambda info: EvidenceStore(root, info),
+        policy=TEST_POLICY,
     )
     session.record("process", "log", {"observed": observed})
     session.apply(Event.ABORT, actor="ana")
@@ -568,6 +572,7 @@ def open_hunt(root: Path, **options: Any) -> HuntSession:
         open_recorder=lambda info: EvidenceStore(root, info),
         mode=Mode.ENFORCE,
         **options,
+        policy=TEST_POLICY,
     )
 
 
@@ -1100,6 +1105,7 @@ def test_an_odd_detail_does_not_erase_an_abort_in_the_middle_of_a_write(
         timedelta(hours=1),
         opened_by="ana",
         open_recorder=lambda info: Interrupted(tmp_path, info),
+        policy=TEST_POLICY,
     )
     session.record("process", "log", {})
     payload = last_event(tmp_path, session)["payload"]

@@ -94,7 +94,7 @@ class _SubPolicy(PolicyRef):
     [
         None,
         "test.1",
-        dataclasses.asdict(TEST_POLICY),
+        {f.name: getattr(TEST_POLICY, f.name) for f in dataclasses.fields(TEST_POLICY)},
         SimpleNamespace(
             **{f.name: getattr(TEST_POLICY, f.name) for f in dataclasses.fields(TEST_POLICY)}
         ),

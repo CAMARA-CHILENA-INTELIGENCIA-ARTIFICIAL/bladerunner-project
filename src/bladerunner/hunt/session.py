@@ -76,6 +76,7 @@ if TYPE_CHECKING:  # proposals imports this module
     from bladerunner.hunt.proposals import (
         ApprovalRequest,
         NonceConsumer,
+        PolicyRef,
         ProposalDraft,
         ProposalRecord,
         TargetRef,
@@ -235,6 +236,8 @@ class SessionInfo(BaseModel, frozen=True):
     opened_by: str
     created_at: datetime
     expires_at: datetime
+    policy_version: str
+    policy_sha256: str
 
 
 class Recorder(Protocol):
@@ -327,6 +330,10 @@ class ApprovalContext:
 
 # Returns why the approval is rejected, or None. It must not write anything.
 ApprovalCheck = Callable[[ApprovalContext], "str | None"]
+
+
+class ScopeNotHuntable(ValueError):
+    """The namespace of the scope is not in the policy's allow-list. No evidence was created."""
 
 
 class TransitionRejected(Exception):
@@ -474,6 +481,7 @@ class HuntSession:
         *,
         opened_by: str,
         open_recorder: Callable[[SessionInfo], Recorder],
+        policy: PolicyRef,
         trigger: Trigger = Trigger.OPERATOR,
         mode: Mode = Mode.OBSERVE,
         clock: Clock | None = None,
@@ -490,7 +498,18 @@ class HuntSession:
         the signals before the per-sensor cap is applied. It must return: an abort does not wait
         for it, but the seal does, since the close waits for every observation in progress, so a
         hook that hangs leaves the session closed and its evidence unsealed.
+
+        ``policy`` is required in every mode: the session records its version and hash, takes
+        at most its ``max_extensions`` (never more than ``MAX_EXTENSIONS``), and is not opened
+        if the namespace of ``scope`` is not in its ``huntable`` allow-list
+        (``ScopeNotHuntable``, raised before ``open_recorder`` is called).
         """
+        from bladerunner.hunt.proposals import PolicyRef  # proposals imports this module
+
+        if type(policy) is not PolicyRef:  # a subclass or a look-alike could change its fields
+            raise TypeError("policy must be a PolicyRef")
+        self._policy = policy
+        self._max_extensions = min(policy.max_extensions, MAX_EXTENSIONS)
         limits = SensorLimits() if limits is None else limits
         if type(limits) is not SensorLimits:
             raise ValueError("limits must be SensorLimits")
@@ -546,7 +565,17 @@ class HuntSession:
             opened_by=opened_by,
             created_at=created_at,
             expires_at=self._expires_at,
+            policy_version=policy.version,
+            policy_sha256=policy.sha256,
         )
+        namespace = self._info.scope.namespace  # a validated label: safe to log
+        if namespace not in policy.huntable:
+            logger.warning(
+                "namespace %r is not huntable under policy %s; the session was not opened",
+                namespace,
+                policy.version,
+            )
+            raise ScopeNotHuntable(f"namespace {namespace!r} is not in the policy's allow-list")
         if self._info.trigger is Trigger.TRIPWIRE and self._info.mode is not Mode.OBSERVE:
             raise ValueError("a session opened by a tripwire can only observe")
         try:
@@ -559,6 +588,11 @@ class HuntSession:
     @property
     def info(self) -> SessionInfo:
         return self._info
+
+    @property
+    def policy(self) -> PolicyRef:
+        """The policy the session was opened under."""
+        return self._policy
 
     @property
     def state(self) -> State:
@@ -735,7 +769,8 @@ class HuntSession:
     def extend_ttl(self, extra: timedelta, *, actor: str, approval: ApprovalRequest) -> None:
         """Extend the TTL by ``extra`` if ``approval`` signs the resulting expiry.
 
-        The limits come first, under the lock: a fifth extension, or one that would make the
+        The limits come first, under the lock: an extension over the cap of the policy
+        (``max_extensions``, at most ``MAX_EXTENSIONS``), or one that would make the
         session live more than ``MAX_LIFETIME`` from ``created_at``, is rejected without asking
         the verifier, so no signature is checked and no nonce is spent.
 
@@ -1218,8 +1253,8 @@ class HuntSession:
             self._reject_extension("the extension must be positive", actor)
         if extra > self._max_extension:
             self._reject_extension("the extension is too long", actor)
-        if self._extensions >= MAX_EXTENSIONS:
-            self._reject_extension(f"too many extensions: {MAX_EXTENSIONS} at most", actor)
+        if self._extensions >= self._max_extensions:
+            self._reject_extension(f"too many extensions: {self._max_extensions} at most", actor)
         try:
             proposed = current + extra
         except OverflowError:
