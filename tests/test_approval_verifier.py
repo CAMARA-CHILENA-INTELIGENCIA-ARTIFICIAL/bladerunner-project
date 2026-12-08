@@ -1022,3 +1022,33 @@ def test_a_signature_that_is_not_bytes_keeps_its_position_in_the_summary(
     ]
     assert record["signatures_len"] == [3, None, len(request.signatures[0])]
     assert record["payload_len"] == len(request.payload)
+
+
+def test_a_signers_copy_that_cannot_be_created_logs_only_the_error_type(
+    tmp_path: Path,
+    approval_keys: Keys,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    secret = str(tmp_path / "private-temp-dir")
+
+    def no_temp(*args: Any, **kwargs: Any) -> Any:
+        raise PermissionError(13, "denied", secret)
+
+    monkeypatch.setattr(verifier_module.tempfile, "mkstemp", no_temp)
+    with caplog.at_level(logging.WARNING, logger=verifier_module.__name__):
+        reject(bench, signed(bench), ReasonCode.BAD_SIGNATURE)
+    [record] = [r for r in caplog.records if r.name == verifier_module.__name__]
+    assert record.levelno == logging.WARNING
+    assert "PermissionError" in record.getMessage()
+    assert "signers" in record.getMessage()
+    assert secret not in caplog.text and "denied" not in caplog.text
+    assert record.exc_info is None
+
+
+def test_bad_signature_is_documented_as_covering_unprepared_signers() -> None:
+    from bladerunner.approval import reasons
+
+    doc = " ".join((reasons.__doc__ or "").split())
+    assert "the signers could not be prepared" in doc
