@@ -580,3 +580,68 @@ def test_a_list_that_does_not_fit_by_one_byte_is_dropped() -> None:
     for filler in range(250, 450):
         payload = {"f": "x" * filler, "a": [1], "b": [[2]]}
         assert stored(run(payload, limits=Limits(event=MIN_EVENT))) <= MIN_EVENT
+
+
+IDENTITY = {"exe": "/bin/sh", "pid": 42, "uid": 0, "cwd": "/tmp"}
+
+
+def assert_identity_kept(result: Normalized) -> None:
+    fields = fields_of(result)
+    assert fields["exe"] == text("/bin/sh")
+    assert (fields["pid"], fields["uid"]) == (42, 0)
+    assert fields["cwd"] == text("/tmp")
+    assert stored(result) <= 256 * 1024
+    assert validate(result.event, load_schema("event.v1")) == []
+
+
+def test_identity_survives_600_medium_arguments() -> None:
+    assert_identity_kept(run({"argv": ["a" * 500] * 600, **IDENTITY}))
+
+
+def test_identity_survives_1024_huge_texts() -> None:
+    assert_identity_kept(run({"argv": ["b" * 65536] * 1024, **IDENTITY}))
+    assert_identity_kept(run({"argv": ["\x00" * 65536] * 1024, **IDENTITY}))
+
+
+def test_identity_survives_a_wide_environment() -> None:
+    env = {f"E{i:04d}" + "K" * 250: "v" for i in range(1024)}
+    assert_identity_kept(run({"env": env, **IDENTITY}))
+    nested = {f"d{j}": {f"E{i:04d}" + "K" * 250: 1 for i in range(1000)} for j in range(4)}
+    assert_identity_kept(run({"env": nested, **IDENTITY}))
+
+
+def test_identity_survives_many_hostile_top_level_fields() -> None:
+    payload: dict[str, object] = {f"h{i}": ["é" * 60_000] * 50 for i in range(40)}
+    payload.update(IDENTITY)
+    assert_identity_kept(run(payload))
+
+
+def test_a_nested_overflow_closes_the_container_and_the_walk_goes_on() -> None:
+    result = run({"argv": ["a" * 500] * 2000, "after": "kept"}, limits=Limits(items=2000))
+    fields = fields_of(result)
+    assert fields["after"] == text("kept")
+    assert 0 < len(fields["argv"]) < 2000
+    assert "event_size: fields['argv']" in result.limits_hit
+
+
+def test_the_node_budget_is_shared_by_position_too() -> None:
+    payload = {"big": list(range(5000)), "exe": "/bin/sh", "pid": 42}
+    result = run(payload, limits=Limits(items=5000, nodes=500))
+    assert fields_of(result)["exe"] == text("/bin/sh")
+    assert fields_of(result)["pid"] == 42
+    assert any(n.startswith("nodes: ") for n in result.limits_hit)
+
+
+def test_a_literal_key_never_renders_like_a_changed_one() -> None:
+    # N7: "é" is rendered as "?" plus a marker; a literal key spelling that must differ.
+    first = run({"é": (1,)})
+    mark = first.limits_hit[0].split("['")[1].split("']")[0]
+    second = run({mark: (1,)})
+    assert first.limits_hit != second.limits_hit
+    assert "~" in mark and len(mark.split("~")[1]) == 8
+
+
+def test_the_doc_describes_the_current_path_format() -> None:
+    from bladerunner.hunt.events import normalizer
+
+    assert "fields['env']" in (normalizer.__doc__ or "")

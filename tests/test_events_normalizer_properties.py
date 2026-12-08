@@ -89,3 +89,27 @@ def test_wide_dicts_of_odd_keys_stay_within_the_caps(width: int) -> None:
     payload: dict[object, object] = {i: 0 for i in range(width)}
     result = normalize("s", "text", payload, fingerprint=_fp, limits=LIMITS)
     assert len(json.dumps(result.event, separators=(",", ":"))) <= LIMITS.event
+
+
+_hostile = st.one_of(
+    st.text(max_size=70_000),
+    st.lists(st.text(max_size=600), max_size=1500),
+    st.dictionaries(st.text(min_size=1, max_size=255), st.integers(), max_size=1100),
+)
+
+
+@settings(
+    max_examples=15,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+)
+@given(siblings=st.lists(_hostile, max_size=25))
+def test_a_short_field_after_hostile_siblings_is_always_kept(siblings: list[object]) -> None:
+    payload: dict[str, object] = {f"h{i}": value for i, value in enumerate(siblings)}
+    payload["exe"] = "/bin/sh"
+    payload["pid"] = 42
+    result = normalize("s", "exec", payload, fingerprint=_fp)
+    fields = result.event["fields"]
+    assert fields["pid"] == 42  # type: ignore[index]
+    assert fields["exe"]["quoted"] == "/bin/sh"  # type: ignore[index]
+    assert len(json.dumps(result.event, sort_keys=True, separators=(",", ":"))) <= Limits().event
