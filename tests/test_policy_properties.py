@@ -11,7 +11,11 @@ continue the hunt, abort, record and move either clock. After every step the inv
 spies' call logs and the session's evidence:
 
 * no call at rungs 3 and 4 without an ``approval_accepted`` of that proposal, rung, action and
-  target, two people at rung 4, and a corroboration citing stored evidence;
+  target, signed only by listed principals whose role covers the rung (two people at rung 4), on
+  the latest checkpoint of that proposal with its nonce, unexpired on both clocks when the actuator
+  ran, and a corroboration citing stored evidence;
+* every approval kind that must fail is refused with its own reason, never accepted and never
+  executed; each nonce is accepted at most once;
 * no rung above the highest verified + 1 without a signed skip whose justification is stored;
 * every decision has ``eligible <= requested``;
 * in ``observe`` no spy is ever called;
@@ -30,7 +34,7 @@ import hashlib
 import json
 from collections import Counter
 from collections.abc import Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +50,7 @@ from hypothesis.stateful import (
 )
 
 from bladerunner.approval import sshsig
+from bladerunner.approval.verifier import ApprovalRejected
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest, ProposalRecord
@@ -57,20 +62,35 @@ from bladerunner.policy.engine import (
     NoOpenProposal,
     ProposalRejected,
 )
-from bladerunner.policy.loader import Policy
+from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.models import ActionName, Decision, Outcome, Proposal, Rung, Verdict
 from tests.test_policy_engine import ACTION_OF, TARGET, WHY, WHY_SHA, Rig, signed_policy
 
 OTHER_UID = "0f6c2b1e-9999-4a2b-9c3d-0123456789ab"
 OTHER_SESSION = "hs-00000000000000ff"
 SIGNED_ACTIONS = frozenset(a for a, rung in ACTION_RUNGS.items() if rung >= Rung.REVOKE)
-# What a decide is given. "reused" resubmits the last approval accepted in this session.
+# What a decide is given. "reused" is a valid approval whose nonce was spent just before.
 APPROVAL_KINDS = (
     "none", "valid", "valid", "valid", "expired_wall", "expired_mono", "other_uid", "other_rung",
     "other_session", "other_proposal", "reused", "unknown_signer", "no_role", "other_evidence",
     "one_of_two",
 )  # fmt: skip
 TARGET_KINDS = ("scope",) * 12 + ("other_name", "other_cluster", "other_namespace", "uncited")
+# The kinds that must never be accepted (at any rung), and the reason the verifier gives at
+# rungs 3 and 4, where carol and dave hold the role and nothing else is wrong with the approval.
+BAD_KINDS = {
+    "expired_wall": "expired_wall",
+    "expired_mono": "expired_monotonic",
+    "other_uid": "wrong_target",
+    "other_rung": "wrong_rung",
+    "other_session": "wrong_session",
+    "other_proposal": "wrong_proposal",
+    "unknown_signer": "unknown_signer",
+    "no_role": "role_not_allowed",
+    "other_evidence": "evidence_changed",
+    "reused": None,  # decide checks without spending: only execute sees the spent nonce
+}
+OTHER_RUNG = {1: 2, 2: 1, 3: 4, 4: 3}
 # What the run reached, over every example: the reachability check reads it at the end.
 REACHED: Counter[str] = Counter()
 # Every labelled step of the run (hypothesis ``event`` labels), for the report.
@@ -84,6 +104,11 @@ def signature(data: bytes, key: Path, principal: str) -> bytes:
     if cached is None:
         cached = _SIGNED[(data, principal)] = sshsig.sign(data, key)
     return cached
+
+
+def stamp(text: str) -> datetime:
+    """``2026-12-08T12:00:00Z`` as an aware time."""
+    return datetime.fromisoformat(text.removesuffix("Z")).replace(tzinfo=timezone.utc)
 
 
 def note(label: str) -> None:
@@ -102,6 +127,10 @@ def rewrite(data: bytes, changes: Mapping[str, Any]) -> bytes:
     return canonical(fields)
 
 
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 class PolicyMachine(RuleBasedStateMachine):
     """One engine, one session; anything a caller, a clock or an operator can do to them."""
 
@@ -113,19 +142,23 @@ class PolicyMachine(RuleBasedStateMachine):
         super().__init__()
         self.rig = Rig(mode=self.mode, policy=self.policy, keys=self.keys)
         self.session_id = self.rig.session.info.session_id
-        # (decision_id, action, events stored when the spy was called)
-        self.call_log: list[tuple[str, ActionName, int]] = []
+        # (decision_id, action, events stored, wall and monotonic clocks when the spy was called)
+        self.call_log: list[tuple[str, ActionName, int, datetime, float]] = []
         self.signed: dict[str, bytes] = {}  # payload_sha256 -> the bytes built here
+        self.kind_of: dict[str, str] = {}  # payload_sha256 -> the approval kind built
+        self.prespent: set[int] = set()  # approval_accepted seqs of the "reused" set-up
+        self.replayed: set[str] = set()  # proposals replay_a_spent_approval has tried
         self.decisions: list[tuple[Decision, tuple[ApprovalRequest, ...]]] = []
         self.executed: list[Decision] = []
-        self.last_accepted: ApprovalRequest | None = None
         self.failed_proposals: set[str] = set()
         for spy in self.rig.spies.values():
             spy._apply = self._watched(spy)  # type: ignore[method-assign]
 
     def _watched(self, spy: SpyActuator) -> Any:
         def apply(order: ActionOrder) -> ActionResult:
-            self.call_log.append((order.decision_id, spy.action, len(self.rig.recorder.events)))
+            clock = self.rig.clock
+            stored = len(self.rig.recorder.events)
+            self.call_log.append((order.decision_id, spy.action, stored, clock.wall, clock.mono))
             return SpyActuator._apply(spy, order)
 
         return apply
@@ -151,8 +184,6 @@ class PolicyMachine(RuleBasedStateMachine):
         record = session.current_proposal
         if kind == "none" or record is None:
             return []
-        if kind == "reused" and self.last_accepted is not None:
-            return [self.last_accepted]
         try:
             checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
         except TransitionRejected:
@@ -170,28 +201,55 @@ class PolicyMachine(RuleBasedStateMachine):
         )
         changes: dict[str, Any] = {
             "other_uid": {"target": {"uid": OTHER_UID}},
-            "other_rung": {"rung": record.rung % 4 + 1},
+            "other_rung": {"rung": OTHER_RUNG[record.rung]},
             "other_session": {"session_id": OTHER_SESSION},
             "other_proposal": {"proposal_id": f"pr-{int(record.proposal_id[3:]) + 1}"},
             "other_evidence": {"evidence": {"sha256": hashlib.sha256(b"other").hexdigest()}},
-            "reused": {"nonce": "0" * 32},  # nothing accepted yet: a nonce of no checkpoint
         }.get(kind, {})
         if changes:
             data = rewrite(data, changes)
+        rung = int(json.loads(data)["rung"])
         signers = {
             "unknown_signer": ("mallory@operator",),
-            "no_role": ("alice@operator",),
+            # alice is listed, but the test policy gives operators no rung: only the role fails.
+            "no_role": ("alice@operator",) if rung != 4 else ("alice@operator", "carol@security"),
             "one_of_two": ("carol@security",),
-        }.get(
-            kind, ("carol@security", "dave@security") if record.rung == 4 else ("carol@security",)
-        )
+        }.get(kind, ("carol@security", "dave@security") if rung == 4 else ("carol@security",))
         request = ApprovalRequest(data, tuple(signature(data, self.keys[p], p) for p in signers))
-        self.signed[hashlib.sha256(data).hexdigest()] = data
+        digest = hashlib.sha256(data).hexdigest()
+        self.signed[digest], self.kind_of[digest] = data, kind
+        if kind == "reused":
+            # Everything matches; only its nonce is spent, by a verify that writes no transition.
+            try:
+                self.rig.verifier.verify(request, session)
+            except ApprovalRejected:
+                pass  # rungs 1 and 2: no role may sign them
+            else:
+                self.prespent.add(self._last_seq("approval_accepted"))
         if kind == "expired_wall":
             self.rig.clock.wall += timedelta(seconds=61)
         elif kind == "expired_mono":
             self.rig.clock.mono += 301.0
         return [request]
+
+    def _replayable(self) -> str | None:
+        """The open signed proposal (rung 3 or 4) not replayed yet, if any."""
+        record = self.rig.session._proposal
+        if record is None or record.rung < Rung.REVOKE or record.proposal_id in self.replayed:
+            return None
+        return str(record.proposal_id)
+
+    def _last_seq(self, kind: str) -> int:
+        return max(seq for seq, k, _ in self.events() if k == kind)
+
+    def bad(self, data: bytes) -> bool:
+        """Whether an approval built here must never be accepted, from what the machine built."""
+        digest = hashlib.sha256(data).hexdigest()
+        kind = self.kind_of.get(digest)
+        if kind is None:
+            return False
+        rung = json.loads(self.signed[digest])["rung"]
+        return kind in BAD_KINDS or (kind == "one_of_two" and rung in self.policy.two_person_rungs)
 
     def proposal(
         self, rung: int, action: str, skip: str, verdicts: int, target_kind: str
@@ -278,10 +336,43 @@ class PolicyMachine(RuleBasedStateMachine):
             assert decision.outcome is not Outcome.EXECUTE
         if decision.outcome is Outcome.REJECT:
             assert rig.session.state in (State.OBSERVING, State.CLOSED)
+        if record is not None and record.rung >= Rung.REVOKE and approvals:
+            # The approval kind alone decides what the verifier must say at rungs 3 and 4.
+            (noted,) = [p for _, k, p in self.events() if k == "policy_decision"][-1]["approvals"]
+            expected = BAD_KINDS.get(kind, "keep")
+            if kind == "one_of_two" and record.rung in self.policy.two_person_rungs:
+                expected = "two_person_missing"
+            if expected not in ("keep", None):
+                assert noted["rejected"] == expected, (kind, noted)
+                assert decision.outcome is not Outcome.EXECUTE
+                REACHED[f"refused at decide: {expected}"] += 1
         why = "" if decision.outcome is Outcome.EXECUTE else f" {','.join(decision.reasons)}"
         note(f"decide {kind}: rung {int(decision.requested)} {decision.outcome.value}{why}")
         self.decisions.append((decision, approvals))
         return decision
+
+    @precondition(
+        lambda self: (
+            self.rig.session.state is State.PROPOSAL
+            and getattr(self.rig.session.current_proposal, "rung", 0) >= Rung.REVOKE
+        )
+    )
+    @rule(kind=st.sampled_from(sorted(set(BAD_KINDS) - {"reused"}) + ["one_of_two"]))
+    def decide_a_signed_rung_with_a_bad_approval(self, kind: str) -> None:
+        """Every kind that must fail, where carol and dave could sign: its own reason, no execute."""
+        self._decide(kind)
+
+    @precondition(
+        lambda self: self.rig.session.state is State.PROPOSAL and self._replayable() is not None
+    )
+    @rule()
+    def replay_a_spent_approval(self) -> None:
+        """A valid approval whose nonce was spent just before: only ``execute`` can tell, and
+        must refuse it for the nonce alone. Once per signed proposal."""
+        self.replayed.add(str(self._replayable()))
+        decision = self._decide("reused")
+        if decision is not None and decision.outcome is Outcome.EXECUTE:
+            self._execute(decision, self.decisions[-1][1], replay=True)
 
     @precondition(lambda self: bool(self.decisions))
     @rule(
@@ -300,20 +391,31 @@ class PolicyMachine(RuleBasedStateMachine):
             approvals = tuple(self.approvals_for("valid"))
         self._execute(decision, approvals)
 
-    def _execute(self, decision: Decision, approvals: tuple[ApprovalRequest, ...]) -> None:
+    def _execute(
+        self, decision: Decision, approvals: tuple[ApprovalRequest, ...], replay: bool = False
+    ) -> None:
+        """``replay``: right after its decide, nothing moved, so the spent nonce is the only
+        thing wrong with the approval and must be the recorded reason."""
         rig = self.rig
         calls = len(self.call_log)
         view = self.view()
         failed_before = decision.proposal_id in self.failed_proposals
+        stored = len(rig.recorder.events)
+        bad = any(self.bad(approval.payload) for approval in approvals)
         try:
             rig.engine.execute(decision, approvals)
         except DecisionRefused as refused:
             assert len(self.call_log) == calls
+            rejected = [
+                p["reason"] for s, k, p in self.events() if s > stored and k == "approval_rejected"
+            ]
+            if replay:
+                assert (refused.reason, rejected) == ("not_authorized", ["nonce_reused"])
+                REACHED["refused at execute: nonce_reused"] += 1
             note(f"execute refused: {refused.reason}")
             return
+        assert not replay and not bad, "an approval that must fail was executed"
         self.executed.append(decision)
-        if approvals:
-            self.last_accepted = approvals[0]
         rung = int(decision.requested)
         if len(self.call_log) > calls:
             if rung >= Rung.REVOKE:
@@ -477,10 +579,10 @@ class PolicyMachine(RuleBasedStateMachine):
             for spy in self.rig.spies.values()
             for method, order in spy.calls
         )
-        assert spied == sorted((d, a, "apply") for d, a, _ in self.call_log)
-        ids = [decision_id for decision_id, _, _ in self.call_log]
+        assert spied == sorted((d, a, "apply") for d, a, *_ in self.call_log)
+        ids = [decision_id for decision_id, *_ in self.call_log]
         assert len(ids) == len(set(ids)), "a decision was carried out twice"
-        for decision_id, action, upto in self.call_log:
+        for decision_id, action, upto, _, _ in self.call_log:
             decision = self._decision_of(decision_id, upto)
             assert decision is not None and decision["outcome"] == "execute"
             authorize = self._authorize_of(decision_id, upto)
@@ -495,7 +597,7 @@ class PolicyMachine(RuleBasedStateMachine):
 
     @invariant()
     def signed_rungs_need_an_accepted_approval_and_a_corroboration(self) -> None:
-        for decision_id, action, upto in self.call_log:
+        for decision_id, action, upto, wall, mono in self.call_log:
             if action not in SIGNED_ACTIONS:
                 continue
             decision = self._decision_of(decision_id, upto)
@@ -513,6 +615,9 @@ class PolicyMachine(RuleBasedStateMachine):
                 signed = self._signed_fields(payload)
                 assert signed["session_id"] == self.session_id
                 assert signed["target"] == proposal["target"]
+                assert signed["nonce"] == payload["nonce"]
+                self._check_signers(payload["principals"], proposal["rung"])
+                self._check_time(signed, proposal["proposal_id"], decision, seq, wall, mono)
                 people.update(payload["principals"])
             if proposal["rung"] in self.policy.two_person_rungs:
                 assert len(people) >= 2
@@ -522,6 +627,50 @@ class PolicyMachine(RuleBasedStateMachine):
                     number = int(ref.split("/")[1])
                     assert 1 <= number < seq
                     assert self.rig.recorder.events[number - 1][0] != "session"
+
+    def _check_signers(self, principals: list[str], rung: int) -> None:
+        """Listed in the policy's allowed_signers, with a role that may sign the rung."""
+        listed = {signer.principal for signer in self.policy.signers.signers}
+        assert principals
+        for principal in principals:
+            assert principal in listed, principal
+            assert rung in self.policy.signer_roles[principal.rsplit("@", 1)[1]], principal
+
+    def _check_time(
+        self,
+        signed: Mapping[str, Any],
+        proposal_id: str,
+        decision: Mapping[str, Any],
+        authorized: int,
+        wall: datetime,
+        mono: float,
+    ) -> None:
+        """On the latest checkpoint of the proposal, with its nonce, and unexpired on both clocks
+        when the actuator ran (no clock moves inside ``execute``)."""
+        checkpoints = [
+            (s, p) for s, k, p in self.events()
+            if s < authorized and k == "checkpoint" and p["proposal_id"] == proposal_id
+        ]  # fmt: skip
+        assert checkpoints and checkpoints[-1][0] == signed["evidence"]["seq"]
+        checkpoint = checkpoints[-1][1]
+        assert checkpoint["nonce"] == signed["nonce"]
+        issued, expires = stamp(checkpoint["issued_wall"]), stamp(signed["expires_at"])
+        assert stamp(signed["issued_at"]) <= wall < expires
+        assert mono < checkpoint["issued_mono"] + (expires - issued).total_seconds()
+        validity = self.policy.approval_validity.total_seconds()
+        assert mono < float(decision["issued_mono"]) + validity
+
+    @invariant()
+    def bad_approvals_are_never_accepted_and_nonces_once(self) -> None:
+        accepted = [(s, p) for s, k, p in self.events() if k == "approval_accepted"]
+        nonces = [p["nonce"] for _, p in accepted]
+        assert len(nonces) == len(set(nonces)), "a nonce was accepted twice"
+        for seq, payload in accepted:
+            data = self.signed[str(payload["payload_sha256"])]
+            if seq in self.prespent:
+                assert self.kind_of[sha(data)] == "reused"
+            else:
+                assert not self.bad(data), (self.kind_of[sha(data)], payload)
 
     @invariant()
     def no_rung_is_skipped_without_a_signed_justified_skip(self) -> None:
@@ -584,8 +733,16 @@ def _settings(examples: int) -> settings:
 
 @pytest.fixture(scope="module")
 def signed(tmp_path_factory: pytest.TempPathFactory, approval_keys: dict[str, Path]) -> Policy:
-    """The shipped policy with alice (operator), carol and dave (security) as its signers."""
-    return signed_policy(tmp_path_factory.mktemp("policy-machine"), approval_keys)
+    """The shipped policy with alice (operator), carol and dave (security) as its signers, where
+    operators may only extend the TTL: alice is listed but holds no rung, so ``no_role`` fails on
+    the role alone."""
+    folder = tmp_path_factory.mktemp("policy-machine")
+    signed_policy(folder, approval_keys)
+    path = folder / "policies" / "policy.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["signer_roles"]["operator"] = ["extend_ttl"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return load_policy(folder / "policies")
 
 
 def run(
@@ -602,6 +759,8 @@ def test_policy_machine_enforce(signed: Policy, approval_keys: dict[str, Path]) 
     REACHED.clear()
     SEEN.clear()
     run(PolicyMachine, signed, approval_keys, examples=200)
+    print(f"\nPolicyMachine reached: {dict(sorted(REACHED.items()))}")
+    print("\n".join(f"  {count:5d}  {label}" for label, count in sorted(SEEN.items())))
     # The run is not vacuous: it reached the states that matter.
     for state in (
         "signed rung 3 executed",
@@ -610,10 +769,14 @@ def test_policy_machine_enforce(signed: Policy, approval_keys: dict[str, Path]) 
         "containment_failed",
         "retry after containment_failed executed",
         "continue_hunt",
+        "refused at execute: nonce_reused",
+        "refused at decide: expired_wall",
+        "refused at decide: expired_monotonic",
+        "refused at decide: role_not_allowed",
+        "refused at decide: unknown_signer",
+        "refused at decide: evidence_changed",
     ):
         assert REACHED[state] > 0, (state, dict(REACHED))
-    print(f"\nPolicyMachine reached: {dict(sorted(REACHED.items()))}")
-    print("\n".join(f"  {count:5d}  {label}" for label, count in sorted(SEEN.items())))
 
 
 def test_policy_machine_observe(signed: Policy, approval_keys: dict[str, Path]) -> None:
