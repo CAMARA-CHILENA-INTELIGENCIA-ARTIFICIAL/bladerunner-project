@@ -1128,3 +1128,169 @@ def test_no_code_calls_revert() -> None:
             ):
                 calls.append(source.name)
     assert calls == []
+
+
+# --- The engine resolves the target's UID --------------------------------------------------
+
+KEY = ("local", "agents", "Pod", "suspect-0")
+OLD_UID = "1a2b3c4d-0000-4a2b-9c3d-0123456789ab"
+
+
+def rung_two(rig: Rig) -> ProposalRecord:
+    """Rung 1 executed and held, back to observing, then an unsigned rung 2 proposal."""
+    first = rig.engine.propose(rig.proposal(1))
+    decision = rig.engine.decide(first.proposal_id)
+    rig.engine.execute(decision)
+    assert rig.engine.verify(decision).held
+    rig.engine.continue_hunt(decision)
+    return rig.engine.propose(rig.proposal(2))
+
+
+def test_propose_rejects_an_object_the_resolver_does_not_know() -> None:
+    rig = Rig()
+    rig.resolver._uids.clear()
+    with pytest.raises(ProposalRejected) as caught:
+        rig.engine.propose(rig.proposal())
+    assert caught.value.reason == "target_not_found"
+    (decision,) = rig.decisions()
+    assert (decision["outcome"], decision["reasons"], decision["stage"]) == (
+        "reject",
+        ["target_not_found"],
+        "propose",
+    )
+    assert rig.recorder.of_type("proposal_opened") == []
+    assert rig.session.state is State.OBSERVING
+
+
+def test_propose_rejects_a_uid_that_is_not_the_current_one_and_records_both() -> None:
+    rig = Rig()
+    stale = TARGET.model_copy(update={"uid": OLD_UID})
+    with pytest.raises(ProposalRejected) as caught:
+        rig.engine.propose(rig.proposal(target=stale))
+    assert caught.value.reason == "target_uid_mismatch"
+    (decision,) = rig.decisions()
+    assert decision["reasons"] == ["target_uid_mismatch"]
+    assert decision["proposal"]["target"]["uid"] == OLD_UID
+    assert decision["proposal"]["resolved_uid"] == UID
+    assert rig.recorder.of_type("proposal_opened") == []
+    assert rig.session.state is State.OBSERVING
+
+
+def test_propose_opens_the_proposal_with_the_resolved_uid() -> None:
+    rig = Rig()
+    rig.engine.propose(rig.proposal())
+    assert rig.recorder.of_type("proposal_opened")[-1]["target"]["uid"] == UID
+
+
+def test_the_engine_resolves_with_the_verifiers_resolver() -> None:
+    rig = Rig()
+    assert rig.engine._verifier.resolver is rig.resolver
+
+
+def test_the_new_reasons_are_reject_reasons() -> None:
+    from bladerunner.policy import engine
+
+    assert {"target_not_found", "target_uid_mismatch"} <= engine.REJECT_REASONS
+
+
+def test_an_unsigned_rung_1_whose_target_was_recreated_is_refused() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    rig.resolver.recreate(TARGET)
+    with pytest.raises(DecisionRefused, match="target_uid_mismatch") as caught:
+        rig.engine.execute(decision)
+    assert caught.value.reason == "target_uid_mismatch"
+    assert rig.calls() == []
+    assert not [p for p in rig.recorder.of_type("transition") if p["event"] == "authorize"]
+    assert rig.session.state is State.PROPOSAL
+    # Nothing was spent: the object is the one that was proposed again, and the decision runs.
+    rig.resolver._uids[KEY] = UID
+    assert rig.engine.execute(decision).ok
+
+
+def test_an_unsigned_rung_2_whose_target_was_recreated_is_refused() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rung_two(rig)
+    decision = rig.engine.decide(record.proposal_id)
+    assert decision.outcome is Outcome.EXECUTE and decision.requested is Rung.ISOLATE
+    calls = len(rig.calls())
+    authorizes = len([p for p in rig.recorder.of_type("transition") if p["event"] == "authorize"])
+    rig.resolver.recreate(TARGET)
+    with pytest.raises(DecisionRefused, match="target_uid_mismatch"):
+        rig.engine.execute(decision)
+    assert len(rig.calls()) == calls
+    assert (
+        len([p for p in rig.recorder.of_type("transition") if p["event"] == "authorize"])
+        == authorizes
+    )
+
+
+def test_an_unsigned_target_that_vanished_is_refused_as_not_found() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    rig.resolver._uids.clear()
+    with pytest.raises(DecisionRefused, match="target_not_found") as caught:
+        rig.engine.execute(decision)
+    assert caught.value.reason == "target_not_found"
+    assert rig.calls() == []
+
+
+def test_a_signed_rung_3_whose_target_was_recreated_spends_no_nonce(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 3)
+    approval = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    assert decision.outcome is Outcome.EXECUTE
+    rig.resolver.recreate(TARGET)
+    with pytest.raises(DecisionRefused, match="target_uid_mismatch"):
+        rig.engine.execute(decision, [approval])
+    assert rig.calls() == []
+    assert rig.nonces.spent == set()
+    assert rig.recorder.of_type("approval_accepted") == []
+    assert not [p for p in rig.recorder.of_type("transition") if p["event"] == "authorize"]
+
+
+def test_the_resolver_is_called_with_no_lock_held() -> None:
+    import threading
+
+    rig = Rig()
+    held: list[bool] = []
+    inner = rig.resolver.current_uid
+
+    def current_uid(target: TargetRef) -> str | None:
+        def probe() -> None:
+            for lock in (rig.session._lock, rig.engine._lock):
+                got = lock.acquire(blocking=False)
+                if got:
+                    lock.release()
+                held.append(not got)
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join()
+        return inner(target)
+
+    rig.resolver.current_uid = current_uid  # type: ignore[method-assign]
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    rig.engine.execute(decision)
+    # One resolution in propose, one in execute, two locks each, and none of them held.
+    assert held == [False] * 4
+
+
+def test_execute_documents_the_remaining_window() -> None:
+    doc = " ".join((PolicyEngine.execute.__doc__ or "").split())
+    assert "a window remains between this check and the action" in doc
+    assert "UID as a precondition" in doc
