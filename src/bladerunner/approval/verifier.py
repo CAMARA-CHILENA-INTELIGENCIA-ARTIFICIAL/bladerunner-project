@@ -166,6 +166,11 @@ class ApprovalVerifier:
         self._skew = skew
         self._two_person = two_person_rungs
 
+    @property
+    def resolver(self) -> TargetResolver:
+        """The resolver the verifier checks target UIDs with: the one source of truth for them."""
+        return self._resolver
+
     def verify(self, request: ApprovalRequest, session: HuntSession) -> VerifiedApproval:
         """Accept the approval and record it, or raise ``ApprovalRejected``.
 
