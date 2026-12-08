@@ -217,6 +217,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (Marcelo Báez Cerda).
 - Developer Certificate of Origin (DCO) sign-off requirement in
   `CONTRIBUTING.md`.
+- `examples/signed_approval_demo.py`: a local demo of the policy engine and a signed approval
+  (rungs 1 and 2 by policy, rung 3 refused without a signature and run after `bladerunner approve`,
+  a replay refused, sealed evidence checked and a changed copy detected). `scripts/verify.py` runs
+  it with the hunt session demo in its `demo` control (TASK-022).
 
 ### Changed
 - **Breaking:** `HuntSession` needs a `policy` (a `PolicyRef`) in every mode, and `apply` refuses
