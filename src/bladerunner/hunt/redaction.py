@@ -307,10 +307,16 @@ class Redactor:
         if isinstance(value, _Repeated) and not hide:
             return _REPEATED
         quoted = _quoted(value)
-        if hide and isinstance(quoted, str) and quoted is not value:
-            # Its text is hidden; its length and its keyed fingerprint stay, as the schema has them.
+        if isinstance(quoted, str) and quoted is not value:
+            # A record of the normalizer: its text is read as it would be without it, as an argument
+            # if it is one. Its keyed fingerprint stays, as the schema has it.
             record: dict[str, object] = dict(value)  # type: ignore[call-overload]
-            return {**record, "quoted": memory.fingerprint(quoted)}
+            if hide:
+                # Hidden: neither its text nor its length is kept.
+                text = memory.fingerprint(quoted)
+                return {**record, "quoted": text, "length": len(text), "truncated": False}
+            redacted = self._redact(quoted, _NOTHING, room, memory, depth, is_argument)
+            return {**record, "quoted": redacted}
         if isinstance(value, str):
             if hide:
                 return memory.fingerprint(value)
@@ -641,7 +647,8 @@ def _flatten(value: object, hide: int, memory: _Memory) -> list[_Item]:
     pending = [_flat(value, hide, memory)]
     while pending:
         for leaf in pending[-1]:
-            if isinstance(leaf[1], _CONTAINERS):
+            # A record of the normalizer stays whole, so its text is read as one item.
+            if isinstance(leaf[1], _CONTAINERS) and _quoted(leaf[1]) is leaf[1]:
                 pending.append(_flat(leaf[1], leaf[2], memory))
                 break
             leaves.append(leaf)
@@ -712,6 +719,10 @@ def _quoted(value: object) -> object:
         and value.keys() == _RECORD_KEYS
         and value["untrusted"] is True
         and type(value["quoted"]) is str
+        and type(value["length"]) is int
+        and type(value["truncated"]) is bool
+        and type(value["fingerprint"]) is str
+        and _FINGERPRINT.fullmatch(value["fingerprint"]) is not None
     ):
         return value["quoted"]
     return value

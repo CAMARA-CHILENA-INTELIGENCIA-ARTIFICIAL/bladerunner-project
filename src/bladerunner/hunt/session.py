@@ -101,6 +101,7 @@ SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")  # ``hs-`` and 16 hex digits; matche
 
 # Sources and types. Only ASCII, so that none has characters that look like others.
 _NAME = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
+_MAX_SOURCE = 32  # event.v1: source maxLength
 
 # Longest text that the session accepts in those events, in characters.
 _MAX_TEXT = 10_000
@@ -592,8 +593,15 @@ class HuntSession:
         payload is read once, after it is accepted, and only its normalized copy is stored: it must
         not change during the call.
         """
-        if not _is_name(source) or source.startswith((_SESSION, _SENSORS)):
-            raise ValueError(f"source must match {_NAME.pattern} and not be a reserved one")
+        if (
+            not _is_name(source)
+            or len(source) > _MAX_SOURCE
+            or source.startswith((_SESSION, _SENSORS))
+        ):
+            raise ValueError(
+                f"source must match {_NAME.pattern}, have at most {_MAX_SOURCE} characters"
+                " and not be a reserved one"
+            )
         if not _is_name(type) or type in _RESERVED_TYPES:
             raise ValueError(f"type must match {_NAME.pattern} and not be one of the session's")
         return self._observe(source, type, payload)

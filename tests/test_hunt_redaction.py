@@ -924,7 +924,7 @@ def test_a_flattened_record_keeps_its_context_and_its_shape(argument: str) -> No
     for _ in range(32):
         value = [value]
     result = redact(value)
-    for _ in range(31):
+    for _ in range(32):
         result = result[0]
     assert result[0] == "[flattened from depth 32]"
     assert_no_word(result)
@@ -958,7 +958,6 @@ def test_a_hidden_record_does_not_tell_the_length_of_its_secret() -> None:
 def test_a_look_alike_record_is_redacted_as_a_plain_table(changes: dict[str, object]) -> None:
     result = redact({"password": text_record("plover", **changes)})["password"]
     assert_no_word(result)
-    # As any table under a hidden name: its numbers are hidden too, and nothing is kept as given.
-    assert type(result["length"]) is str or type(result["length"]) is bool
-    if changes.get("fingerprint") is not None:
-        assert result["fingerprint"] != changes["fingerprint"]
+    # As any table under a hidden name: even its keys are hidden, and nothing is kept as given.
+    assert type(result) is dict and "quoted" not in result and "length" not in result
+    assert [value for value in result.values() if value == changes.get("fingerprint")] == []
