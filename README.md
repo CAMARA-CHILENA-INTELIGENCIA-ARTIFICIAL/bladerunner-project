@@ -84,6 +84,18 @@ cluster. Evidence goes to `evidence/` in the current directory.
 python examples/hunt_session_demo.py
 ```
 
+### Run the signed approval demo
+
+Opens an `enforce` session on a stand-in agent and climbs the containment ladder with the policy
+engine: rungs 1 and 2 run by policy, rung 3 is refused without a signature and runs after
+`bladerunner approve` signs it, and the same signature cannot be used twice. It then seals the
+evidence, checks it, and shows that a changed copy is detected. Every actuator is a spy, the
+operator key is made by `ssh-keygen` in a temporary folder, and no cluster or network is needed.
+
+```bash
+python examples/signed_approval_demo.py
+```
+
 ### Sign an approval
 
 An irreversible containment step needs a human signature. Sign a canonical approval request with

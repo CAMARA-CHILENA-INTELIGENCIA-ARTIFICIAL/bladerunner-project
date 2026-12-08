@@ -36,6 +36,7 @@ APPLY_ALLOWLIST = frozenset(
         ("src/bladerunner/policy/engine.py", "actuator"),
         ("src/bladerunner/hunt/session.py", "self"),
         ("examples/hunt_session_demo.py", "session"),
+        ("examples/signed_approval_demo.py", "session"),
     }
 )
 
@@ -49,12 +50,18 @@ ACTUATORS_IMPORTERS = frozenset(
 
 # Modules allowed to import ``bladerunner.policy.doubles`` from src/ or examples/.
 # The demo needs a fake containment checker.
-DOUBLES_IMPORTERS = frozenset({"examples/hunt_session_demo.py"})
+DOUBLES_IMPORTERS = frozenset({"examples/hunt_session_demo.py", "examples/signed_approval_demo.py"})
 
 # (relative path, receiver source) of every allowed ``<receiver>.execute(...)``.
 # The legacy orchestrator is observe-only since the legacy close (LOG/ALERT
-# only); it is the single documented exception. No new call sites.
-EXECUTE_ALLOWLIST = frozenset({("src/bladerunner/core/orchestrator.py", "actuator")})
+# only); it is the single documented exception. The signed-approval demo calls
+# ``PolicyEngine.execute``, the engine's own entry point, never an actuator.
+EXECUTE_ALLOWLIST = frozenset(
+    {
+        ("src/bladerunner/core/orchestrator.py", "actuator"),
+        ("examples/signed_approval_demo.py", "engine"),
+    }
+)
 
 Site = tuple[str, int, str]
 

@@ -259,6 +259,44 @@ def judge_demo(proc: Proc) -> Result:
     )
 
 
+_APPROVAL_DEMO_PROOF = (
+    "rung 1 executed",
+    "rung 2 executed",
+    "rung 3 needs a signature",
+    "rejected without signature",
+    "approved by demo@security",
+    "replay rejected: transitions_since",
+    "nonce already spent: yes",
+    "evidence INTACT",
+    "tampered copy TAMPERED",
+)
+
+
+def judge_approval_demo(proc: Proc) -> Result:
+    """PASS needs exit 0 and every line of the signed-approval demo, in order."""
+    name = "demo"
+    if proc.returncode is None:
+        return _not_run(name, f"did not run: {_last_line(proc)}")
+    if proc.returncode != 0:
+        return Result(
+            name, Status.FAIL, f"the signed-approval demo failed (exit {proc.returncode})"
+        )
+    position = 0
+    for line in _APPROVAL_DEMO_PROOF:
+        found = proc.stdout.find(line, position)
+        if found < 0:
+            return _not_run(
+                name, f"exit 0, but the signed-approval demo's output lacks {line!r} in its place"
+            )
+        position = found + len(line)
+    return Result(
+        name,
+        Status.PASS,
+        "ran to the end; a signature opened rung 3, its replay was refused and recorded, the evidence "
+        "was intact and a changed copy was detected",
+    )
+
+
 def judge_bandit(proc: Proc) -> Result:
     name = "bandit"
     early = _no_start(name, proc)
@@ -899,13 +937,26 @@ def _detect_secrets_check() -> Result:
     return _with_output(result, proc, stdout=False)
 
 
-def _demo_check() -> Result:
-    # In a temporary folder: the demo writes its evidence to ``evidence/`` in its working directory.
+def _run_demo(script: str, judge: Callable[[Proc], Result]) -> Result:
+    # In its own temporary folder: a demo may write files to its working directory.
     with tempfile.TemporaryDirectory() as tmp:
-        proc = _run(
-            [sys.executable, str(ROOT / "examples" / "hunt_session_demo.py")], 300, cwd=Path(tmp)
-        )
-    return _with_output(judge_demo(proc), proc)
+        proc = _run([sys.executable, str(ROOT / "examples" / script)], 300, cwd=Path(tmp))
+    return _with_output(judge(proc), proc)
+
+
+def _demo_check() -> Result:
+    """Both demos, each judged by its own expected output: FAIL if either fails, PASS if both do."""
+    results = [
+        _run_demo("hunt_session_demo.py", judge_demo),
+        _run_demo("signed_approval_demo.py", judge_approval_demo),
+    ]
+    failed = [r for r in results if r.status is Status.FAIL]
+    unproven = [r for r in results if r.status is Status.NOT_RUN]
+    if failed:
+        return failed[0]
+    if unproven:
+        return unproven[0]
+    return Result("demo", Status.PASS, " | ".join(r.detail for r in results))
 
 
 # What would change the rules or allowlist of a gitleaks run (`gitleaks git --help`, 8.30.1):
