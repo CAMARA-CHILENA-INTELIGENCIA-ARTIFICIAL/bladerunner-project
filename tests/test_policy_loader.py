@@ -409,9 +409,9 @@ def test_an_action_may_not_sit_under_two_rungs(policy_dir: Path) -> None:
     edit(
         policy_dir,
         "policy.json",
-        lambda d: d["rung_actions"].update({"1": ["suspend", "terminate"]}),
+        lambda d: d["rung_actions"].update({"4": ["terminate", "suspend"]}),
     )
-    assert "terminate" in refused(policy_dir, "policy.json")
+    assert "suspend is listed more than once" in refused(policy_dir, "policy.json")
 
 
 def test_every_action_must_be_listed(policy_dir: Path) -> None:

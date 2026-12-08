@@ -1567,3 +1567,26 @@ def test_a_replayed_signed_decision_runs_no_ssh_keygen(
         rig.engine.execute(decision, [approval] * 4)
     assert runs == []
     assert len(rig.calls()) == 1
+
+
+def test_two_executes_of_one_decision_run_one_action() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    inner = rig.resolver.current_uid
+    nested: list[object] = []
+
+    def current_uid(target: TargetRef) -> str | None:
+        # The second execute runs to the end while the first is between its two looks.
+        if not nested:
+            nested.append("started")
+            nested.append(rig.engine.execute(decision))
+        return inner(target)
+
+    rig.resolver.current_uid = current_uid  # type: ignore[method-assign]
+    with pytest.raises(DecisionRefused, match="decision_used"):
+        rig.engine.execute(decision)
+    assert len(nested) == 2
+    assert len(rig.calls()) == 1
