@@ -884,3 +884,81 @@ def test_a_text_with_little_room_is_cut_to_a_round_size(monkeypatch: pytest.Monk
     stored = redact(["start " + "x" * 5_000 + " end"])
     assert stored[0].startswith("start ") and stored[0].endswith(" end")
     assert "characters omitted" in stored[0]
+
+
+# --- Untrusted-text records of the normalizer -------------------------------------------
+
+WORDS = ("plover", "quartz", "zephyr")
+FINGERPRINT = "secret:hmac-sha256:" + "0123456789abcdef"
+
+
+def text_record(text: str, **changes: object) -> dict[str, object]:
+    record: dict[str, object] = {
+        "untrusted": True,
+        "quoted": text,
+        "truncated": False,
+        "length": len(text),
+        "fingerprint": FINGERPRINT,
+    }
+    return {**record, **changes}
+
+
+ARGUMENTS = ["--password=plover quartz zephyr", "--user=bob:plover quartz"]
+
+
+def assert_no_word(result: object) -> None:
+    stored = json.dumps(result)
+    assert [word for word in WORDS if word in stored] == []
+
+
+@pytest.mark.parametrize("argument", ARGUMENTS)
+def test_an_argument_in_a_record_is_read_as_an_argument(argument: str) -> None:
+    result = redact(["prog", text_record(argument)])
+    assert_no_word(result)
+    assert result[1]["untrusted"] is True and result[1]["fingerprint"] == FINGERPRINT
+
+
+@pytest.mark.parametrize("argument", ARGUMENTS)
+def test_a_flattened_record_keeps_its_context_and_its_shape(argument: str) -> None:
+    value: object = ["prog", text_record(argument)]
+    for _ in range(32):
+        value = [value]
+    result = redact(value)
+    for _ in range(31):
+        result = result[0]
+    assert result[0] == "[flattened from depth 32]"
+    assert_no_word(result)
+    assert result[2]["untrusted"] is True and result[2]["fingerprint"] == FINGERPRINT
+
+
+def test_a_hidden_record_does_not_tell_the_length_of_its_secret() -> None:
+    short = redact({"password": text_record("plover")})["password"]
+    long = redact({"password": text_record("plover quartz zephyr " * 9, truncated=True)})[
+        "password"
+    ]
+    assert short["length"] == long["length"] == len(short["quoted"]) == len(FINGERPRINT)
+    assert short["truncated"] is False and long["truncated"] is False
+    assert re.fullmatch(PRINT, short["quoted"]) and re.fullmatch(PRINT, long["quoted"])
+    assert short["fingerprint"] == FINGERPRINT
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"fingerprint": "forged"},
+        {"fingerprint": "secret:hmac-sha256:" + "0123456789ABCDEF"},
+        {"fingerprint": FINGERPRINT + "0"},
+        {"length": True},
+        {"length": "6"},
+        {"truncated": 0},
+        {"untrusted": 1},
+    ],
+    ids=["forged", "upper hex", "too long", "bool length", "text length", "int truncated", "int"],
+)
+def test_a_look_alike_record_is_redacted_as_a_plain_table(changes: dict[str, object]) -> None:
+    result = redact({"password": text_record("plover", **changes)})["password"]
+    assert_no_word(result)
+    # As any table under a hidden name: its numbers are hidden too, and nothing is kept as given.
+    assert type(result["length"]) is str or type(result["length"]) is bool
+    if changes.get("fingerprint") is not None:
+        assert result["fingerprint"] != changes["fingerprint"]

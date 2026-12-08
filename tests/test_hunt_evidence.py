@@ -265,6 +265,22 @@ def test_a_normalized_text_is_still_read_in_its_context(tmp_path: Path, observed
     assert_not_stored(tmp_path, observed, SECRET)
 
 
+@pytest.mark.parametrize("pair", [("process", "log"), ("pod", "exec")])
+@pytest.mark.parametrize(
+    "argument", ["--password=plover quartz zephyr", "--user=bob:plover quartz"]
+)
+def test_no_fragment_of_an_argument_secret_reaches_the_disk(
+    tmp_path: Path, pair: tuple[str, str], argument: str
+) -> None:
+    session = open_hunt(tmp_path)
+    session.record(*pair, {"argv": ["prog", argument]})
+    session.apply(Event.ABORT, actor="ana")
+    files = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert len(files) == 4
+    for word in ("plover", "quartz", "zephyr"):
+        assert [path for path in files if word.encode() in path.read_bytes()] == []
+
+
 def test_a_hidden_text_keeps_the_shape_of_its_record(tmp_path: Path) -> None:
     session = open_hunt(tmp_path)
     session.record("pod", "exec", {"argv": ["mysql", "--password", SECRET], "pid": 7})
@@ -272,7 +288,7 @@ def test_a_hidden_text_keeps_the_shape_of_its_record(tmp_path: Path) -> None:
     assert validate_event(payload) == []
     hidden = payload["fields"]["argv"][2]
     assert hidden["quoted"].startswith("secret:hmac-sha256:")
-    assert (hidden["length"], hidden["truncated"]) == (len(SECRET), False)
+    assert (hidden["length"], hidden["truncated"]) == (len(hidden["quoted"]), False)
 
 
 # --- Interrupted writes ---
