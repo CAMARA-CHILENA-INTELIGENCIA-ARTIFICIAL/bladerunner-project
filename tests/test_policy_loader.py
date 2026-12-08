@@ -112,10 +112,63 @@ def test_every_action_sits_under_exactly_one_rung(policy_dir: Path) -> None:
     assert sorted(listed) == sorted(ActionName)
 
 
-def test_shipped_allowed_signers_is_only_a_comment_and_refuses_to_load(tmp_path: Path) -> None:
-    target = tmp_path / "policies"
-    shutil.copytree(REPO_POLICIES, target)
-    refused(target, "allowed_signers")
+def test_the_shipped_policy_directory_loads_with_no_signers() -> None:
+    policy = load_policy(REPO_POLICIES)
+    assert policy.signers.signers == ()
+    assert policy.sha256 == load_policy(REPO_POLICIES).sha256
+
+
+def test_zero_signers_fail_closed_for_every_role() -> None:
+    from datetime import timedelta as delta
+
+    from bladerunner.approval.doubles import StaticTargetResolver
+    from bladerunner.approval.verifier import ApprovalVerifier
+
+    policy = load_policy(REPO_POLICIES)
+    for role in ("operator", "security"):
+        assert policy.signers.principals_for(frozenset({role})) == ()
+    ApprovalVerifier(
+        policy.signers_path,
+        policy.signers,
+        policy.signer_roles,
+        _NoNonces(),
+        StaticTargetResolver({}),
+        max_validity=policy.approval_validity,
+        skew=delta(seconds=60),
+        two_person_rungs=policy.two_person_rungs,
+    )  # builds: nobody can sign, so no approval can ever be accepted
+
+
+class _NoNonces:
+    def consume(self, session_id: str, nonce: str) -> bool:
+        return False
+
+
+ONLY_COMMENTS = [
+    b"",
+    b"\n",
+    b"# only a comment\n",
+    b"  \t\n# a\n\n   # b\r\n",
+    b"#c\r\n#d",
+]
+
+
+@pytest.mark.parametrize("text", ONLY_COMMENTS)
+def test_comments_and_blank_lines_only_mean_zero_signers(policy_dir: Path, text: bytes) -> None:
+    (policy_dir / "allowed_signers").write_bytes(text)
+    assert load_policy(policy_dir).signers.signers == ()
+
+
+def test_zero_signers_still_change_the_hash(policy_dir: Path) -> None:
+    (policy_dir / "allowed_signers").write_text("# one\n", encoding="utf-8")
+    first = load_policy(policy_dir).sha256
+    (policy_dir / "allowed_signers").write_text("# two\n", encoding="utf-8")
+    assert load_policy(policy_dir).sha256 != first
+
+
+def test_anything_else_still_goes_through_the_strict_loader(policy_dir: Path) -> None:
+    (policy_dir / "allowed_signers").write_text("# fine\nnot a signer\n", encoding="utf-8")
+    assert "line 2" in refused(policy_dir, "allowed_signers")
 
 
 def test_the_policy_is_immutable(policy_dir: Path) -> None:
