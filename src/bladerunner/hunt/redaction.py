@@ -196,6 +196,8 @@ _REFUSED = Redacted(None, refused=True)
 
 # Two keys of a table that JSON writes alike: only the first one is kept.
 _KEY_COLLISION = "key_collision: fields"
+# A text that fingerprints made longer than a text can be, cut after redaction.
+_REDACTION_CUT = "text_truncated: redaction"
 
 
 class Redactor:
@@ -216,21 +218,21 @@ class Redactor:
         if not _is_plain(payload):
             return _REFUSED
         is_event = type(payload) is dict and "fields" in payload and not validate_event(payload)
-        collided: list[str] = []
+        added: list[str] = []  # notes of what redaction itself did
         try:
-            content = self._redact(payload, _NOTHING, collided)
+            content = self._redact(payload, _NOTHING, added)
         except RuntimeError:  # a table changed while it was read
             return _REFUSED
         if is_event:
-            content = self._fit_notes(payload, content, collided)  # type: ignore[arg-type]
+            content = self._fit_notes(payload, content, added)  # type: ignore[arg-type]
             if validate_event(content):
                 return _REFUSED
-        elif collided:
+        elif _KEY_COLLISION in added:
             return _REFUSED
         return Redacted(content)
 
     def _redact(
-        self, value: object, hide: int, collided: list[str], is_argument: bool = False
+        self, value: object, hide: int, added: list[str], is_argument: bool = False
     ) -> object:
         quoted = _quoted(value)
         if quoted is not value:
@@ -239,9 +241,10 @@ class Redactor:
             record: dict[str, object] = value  # type: ignore[assignment]
             text: str = quoted  # type: ignore[assignment]
             if hide:
-                # Hidden: neither its text nor its length is kept.
+                # Hidden: neither its text nor its length is kept. ``truncated`` still says
+                # whether the normalizer cut it.
                 hidden = self._fingerprint(text)
-                return {**record, "quoted": hidden, "length": len(hidden), "truncated": False}
+                return {**record, "quoted": hidden, "length": len(hidden)}
             if record["truncated"] is True:
                 # The normalizer cut it: the word at the cut can be part of a secret that no
                 # pattern sees whole, so it is hidden.
@@ -254,22 +257,24 @@ class Redactor:
             if len(redacted) <= _MAX_TEXT:
                 return {**record, "quoted": redacted}
             # Fingerprints made it longer than a text can be: it is cut after redaction, so no
-            # secret is lost in the cut, and never in the middle of a fingerprint.
+            # secret is lost in the cut, and never in the middle of a fingerprint. Its start is
+            # kept, so what grows can push out the lines after it: a note says it was cut.
+            added.append(_REDACTION_CUT)
             return {**record, "quoted": _cut(redacted), "truncated": True}
         kind = type(value)
         if kind is str:
             text = value  # type: ignore[assignment]
             return self._fingerprint(text) if hide else self._redact_text(text, is_argument)
         if kind is dict:
-            return self._redact_mapping(value, hide, collided)  # type: ignore[arg-type]
+            return self._redact_mapping(value, hide, added)  # type: ignore[arg-type]
         if kind is list:
-            return self._redact_list(value, hide, collided)  # type: ignore[arg-type]
+            return self._redact_list(value, hide, added)  # type: ignore[arg-type]
         if hide == _TEXT_AND_NUMBERS and (kind is int or kind is float):
             return self._fingerprint(str(value))
         return value
 
     def _redact_mapping(
-        self, value: dict[str, object], hide: int, collided: list[str]
+        self, value: dict[str, object], hide: int, added: list[str]
     ) -> dict[str, object]:
         result: dict[str, object] = {}
         for key, item in value.items():
@@ -277,12 +282,12 @@ class Redactor:
             # JSON writes a pair of surrogates as it writes the character that they mean.
             new_key = new_key.encode("utf-16", "surrogatepass").decode("utf-16", "surrogatepass")
             if new_key in result:
-                collided.append(new_key)  # it would overwrite the first one: it is left out
+                added.append(_KEY_COLLISION)  # it would overwrite the first one: it is left out
                 continue
-            result[new_key] = self._redact(item, max(hide, _hidden_in(value, key)), collided)
+            result[new_key] = self._redact(item, max(hide, _hidden_in(value, key)), added)
         return result
 
-    def _redact_list(self, value: list[object], hide: int, collided: list[str]) -> list[object]:
+    def _redact_list(self, value: list[object], hide: int, added: list[str]) -> list[object]:
         result: list[object] = []
         arguments = _Arguments()
         for item in value:
@@ -290,7 +295,7 @@ class Redactor:
             if keep and not hide:
                 result.append(self._redact_attached(item, keep))
             else:
-                result.append(self._redact(item, max(hide, hidden), collided, True))
+                result.append(self._redact(item, max(hide, hidden), added, True))
         return result
 
     def _redact_attached(self, item: object, keep: int) -> object:
@@ -300,7 +305,7 @@ class Redactor:
         if text is item:
             return hidden
         record: dict[str, object] = item  # type: ignore[assignment]
-        return {**record, "quoted": hidden, "length": len(hidden), "truncated": False}
+        return {**record, "quoted": hidden, "length": len(hidden)}
 
     def _redact_text(self, text: str, is_argument: bool) -> str:
         if len(text) < _SHORTEST:
@@ -356,9 +361,10 @@ class Redactor:
         return "".join(result) + text[done:]
 
     def _fit_notes(
-        self, event: dict[str, Any], content: dict[str, Any], collided: list[str]
+        self, event: dict[str, Any], content: dict[str, Any], added: list[str]
     ) -> dict[str, Any]:
-        """The notes of a redacted event, as event.v1 allows them, and one for left-out keys.
+        """The notes of a redacted event, as event.v1 allows them, and those of redaction itself
+        (left-out keys, texts cut after redaction), once each.
 
         A note is ``kind: path``; the path can hold a fragment of a hostile key. One that redaction
         made too long keeps its kind and the fingerprint of the original.
@@ -370,8 +376,7 @@ class Redactor:
                 kind = original.partition(": ")[0][:64]
                 note = f"{kind}: {self._fingerprint(original)}"
             fitted.append(note)
-        if collided:
-            fitted.append(_KEY_COLLISION)
+        fitted += dict.fromkeys(added)
         return {**content, "limits_hit": fitted}
 
     def _hide_cut_keys(self, note: str) -> str:

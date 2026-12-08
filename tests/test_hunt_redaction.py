@@ -912,7 +912,8 @@ def test_a_hidden_record_does_not_tell_the_length_of_its_secret() -> None:
         "password"
     ]
     assert short["length"] == long["length"] == len(short["quoted"]) == len(FINGERPRINT)
-    assert short["truncated"] is False and long["truncated"] is False
+    # Only whether the normalizer cut it is kept: the length stays hidden.
+    assert short["truncated"] is False and long["truncated"] is True
     assert re.fullmatch(PRINT, short["quoted"]) and re.fullmatch(PRINT, long["quoted"])
     assert short["fingerprint"] == FINGERPRINT
 
