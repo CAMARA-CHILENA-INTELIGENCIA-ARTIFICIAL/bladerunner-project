@@ -43,8 +43,7 @@ def ed_key(seed: int) -> str:
 
 
 SIGNERS = (
-    f"alice@operator {NS} ssh-ed25519 {ed_key(1)}\n"
-    f"bob@security {NS} ssh-ed25519 {ed_key(2)}\n"
+    f"alice@operator {NS} ssh-ed25519 {ed_key(1)}\nbob@security {NS} ssh-ed25519 {ed_key(2)}\n"
 )
 
 
@@ -93,7 +92,12 @@ def test_the_shipped_policy_loads(policy_dir: Path) -> None:
     }
     assert policy.max_ttl_extensions == 4
     assert policy.huntable == frozenset({"agents"})
-    assert policy.thresholds == {Rung.SUSPEND: 0, Rung.ISOLATE: 0, Rung.REVOKE: 1, Rung.TERMINATE: 1}
+    assert policy.thresholds == {
+        Rung.SUSPEND: 0,
+        Rung.ISOLATE: 0,
+        Rung.REVOKE: 1,
+        Rung.TERMINATE: 1,
+    }
     assert [s.principal for s in policy.signers.signers] == ["alice@operator", "bob@security"]
     assert policy.signers_path == policy_dir / "allowed_signers"
 
@@ -162,7 +166,9 @@ def test_the_hash_is_the_same_with_crlf_and_lf_checkouts(policy_dir: Path, tmp_p
     assert [s.principal for s in crlf.signers.signers] == ["alice@operator", "bob@security"]
 
 
-def test_the_hash_does_not_depend_on_where_the_directory_is(policy_dir: Path, tmp_path: Path) -> None:
+def test_the_hash_does_not_depend_on_where_the_directory_is(
+    policy_dir: Path, tmp_path: Path
+) -> None:
     other = tmp_path / "elsewhere" / "p"
     shutil.copytree(policy_dir, other)
     assert load_policy(other).sha256 == load_policy(policy_dir).sha256
@@ -177,7 +183,10 @@ def test_a_lone_carriage_return_is_refused(policy_dir: Path) -> None:
 def test_the_hash_frames_each_file_so_content_cannot_move_between_files(policy_dir: Path) -> None:
     files = {name: (policy_dir / name).read_bytes() for name in FILES}
     swapped = dict(files)
-    swapped["policy.json"], swapped["namespaces.json"] = files["namespaces.json"], files["policy.json"]
+    swapped["policy.json"], swapped["namespaces.json"] = (
+        files["namespaces.json"],
+        files["policy.json"],
+    )
     assert loader_module._digest(files) != loader_module._digest(swapped)
     merged = dict(files)
     merged["allowed_signers"] = files["allowed_signers"] + files["policy.json"]
@@ -324,7 +333,11 @@ def test_the_error_names_the_field(policy_dir: Path) -> None:
 
 def test_thresholds_for_rungs_three_and_four_cannot_go_below_one(policy_dir: Path) -> None:
     for rung in ("3", "4"):
-        edit(policy_dir, "thresholds.json", lambda d, r=rung: d["rungs"][r].update(min_corroborations=0))
+        edit(
+            policy_dir,
+            "thresholds.json",
+            lambda d, r=rung: d["rungs"][r].update(min_corroborations=0),
+        )
         assert "corroboration" in refused(policy_dir, "thresholds.json")
         shutil.copy(REPO_POLICIES / "thresholds.json", policy_dir / "thresholds.json")
 
@@ -335,7 +348,11 @@ def test_thresholds_may_raise_the_bar(policy_dir: Path) -> None:
 
 
 def test_an_action_may_not_sit_under_two_rungs(policy_dir: Path) -> None:
-    edit(policy_dir, "policy.json", lambda d: d["rung_actions"].update({"1": ["suspend", "terminate"]}))
+    edit(
+        policy_dir,
+        "policy.json",
+        lambda d: d["rung_actions"].update({"1": ["suspend", "terminate"]}),
+    )
     assert "terminate" in refused(policy_dir, "policy.json")
 
 
@@ -345,7 +362,13 @@ def test_every_action_must_be_listed(policy_dir: Path) -> None:
 
 
 def test_an_action_may_move_to_another_rung(policy_dir: Path) -> None:
-    edit(policy_dir, "policy.json", lambda d: d["rung_actions"].update({"3": ["revoke_access"], "2": ["isolate_network", "scale_to_zero"]}))
+    edit(
+        policy_dir,
+        "policy.json",
+        lambda d: d["rung_actions"].update(
+            {"3": ["revoke_access"], "2": ["isolate_network", "scale_to_zero"]}
+        ),
+    )
     assert load_policy(policy_dir).rung_actions[Rung.ISOLATE] == (
         ActionName.ISOLATE_NETWORK,
         ActionName.SCALE_TO_ZERO,
@@ -477,7 +500,9 @@ def test_invalid_utf8_is_refused(policy_dir: Path, name: str) -> None:
 
 
 @pytest.mark.parametrize("name", ["policy.json", "namespaces.json", "thresholds.json"])
-@pytest.mark.parametrize("text", ["", "{", "nope", "{'a': 1}", '{"a": NaN}', '{"a": Infinity}', "[1] x"])
+@pytest.mark.parametrize(
+    "text", ["", "{", "nope", "{'a': 1}", '{"a": NaN}', '{"a": Infinity}', "[1] x"]
+)
 def test_malformed_json_is_refused_without_a_raw_traceback(
     policy_dir: Path, name: str, text: str
 ) -> None:
@@ -619,3 +644,61 @@ def test_every_loader_pattern_takes_linear_time(pattern: re.Pattern[str]) -> Non
                 break
         else:
             pytest.fail(f"{pattern.pattern!r} looks superlinear on {unit!r}")
+
+
+# ---- the module's own checks hold when the schemas say nothing ------------------------------
+
+
+def policy_with(**changes: Any) -> dict[str, Any]:
+    document = json.loads((REPO_POLICIES / "policy.json").read_text(encoding="utf-8"))
+    document.update(changes)
+    return document
+
+
+@pytest.mark.parametrize(
+    "name, document",
+    [
+        ("policy.json", []),
+        ("policy.json", policy_with(version=5)),
+        ("policy.json", policy_with(version="has space")),
+        ("policy.json", policy_with(signature_required_rungs="34")),
+        ("policy.json", policy_with(signature_required_rungs=[3, 4, 9])),
+        ("policy.json", policy_with(signature_required_rungs=[3, 4, True])),
+        ("policy.json", policy_with(approval_validity_s=901)),
+        ("policy.json", policy_with(approval_validity_s="600")),
+        ("policy.json", policy_with(two_person_rungs=None)),
+        ("policy.json", policy_with(max_ttl_extensions=5)),
+        ("policy.json", policy_with(max_ttl_extensions=None)),
+        ("policy.json", policy_with(rung_actions=[])),
+        ("policy.json", policy_with(rung_actions={"1": ["suspend"]})),
+        ("policy.json", policy_with(rung_actions={"1": "suspend", "2": [], "3": [], "4": []})),
+        ("policy.json", policy_with(rung_actions={"1": [], "2": [], "3": [], "4": []})),
+        ("policy.json", policy_with(rung_actions={"1": ["nuke"], "2": [], "3": [], "4": []})),
+        ("policy.json", policy_with(rung_actions={"1": [["suspend"]], "2": [], "3": [], "4": []})),
+        ("policy.json", policy_with(signer_roles=[])),
+        ("policy.json", policy_with(signer_roles={"root": [3]})),
+        ("policy.json", policy_with(signer_roles={"operator": "3"})),
+        ("policy.json", policy_with(signer_roles={"operator": [7]})),
+        ("policy.json", policy_with(deadlines=[])),
+        ("policy.json", policy_with(deadlines={"containing_s": 5})),
+        ("policy.json", policy_with(deadlines={"containing_s": 5, "verifying_s": 7200})),
+        ("namespaces.json", {"huntable": []}),
+        ("namespaces.json", {"huntable": "agents"}),
+        ("namespaces.json", {"huntable": [5]}),
+        ("namespaces.json", {"huntable": ["x" * 64]}),
+        ("namespaces.json", {"huntable": ["Bad"]}),
+        ("namespaces.json", [1]),
+        ("thresholds.json", {"rungs": []}),
+        ("thresholds.json", {"rungs": {}}),
+        ("thresholds.json", {"rungs": {"1": 0, "2": 0, "3": 0, "4": 0}}),
+        ("thresholds.json", {"rungs": {r: {"min_corroborations": 0} for r in "1234"}}),
+        ("thresholds.json", {"rungs": {r: {"min_corroborations": "1"} for r in "1234"}}),
+    ],
+)
+def test_checks_in_code_hold_with_empty_schemas(
+    policy_dir: Path, name: str, document: object
+) -> None:
+    for schema in FILES[4:]:
+        (policy_dir / schema).write_text("{}", encoding="utf-8")
+    (policy_dir / name).write_text(json.dumps(document), encoding="utf-8")
+    refused(policy_dir, name)
