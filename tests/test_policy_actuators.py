@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
 import threading
 
 import pytest
@@ -30,7 +32,7 @@ def _target() -> TargetRef:
 def _order(
     decision_id: str = "dc-1", action: ActionName = ActionName.SUSPEND, cap: bool = True
 ) -> ActionOrder:
-    capability = issue_capability(decision_id, action) if cap else None
+    capability = issue_capability(decision_id, action, _target()) if cap else None
     return ActionOrder(decision_id=decision_id, target=_target(), capability=capability)
 
 
@@ -85,7 +87,7 @@ def test_capability_accepted_once_then_spent(method: str) -> None:
 
 def test_capability_of_another_decision_refused_and_not_spent() -> None:
     spy = _spy()
-    foreign = issue_capability("dc-2", ActionName.SUSPEND)
+    foreign = issue_capability("dc-2", ActionName.SUSPEND, _target())
     with pytest.raises(CapabilityRefused) as exc:
         spy.apply(ActionOrder("dc-1", _target(), foreign))
     assert exc.value.reason == "foreign_capability"
@@ -96,7 +98,7 @@ def test_capability_of_another_decision_refused_and_not_spent() -> None:
 
 def test_capability_of_another_action_refused() -> None:
     spy = _spy()
-    cap = issue_capability("dc-1", ActionName.ISOLATE_NETWORK)
+    cap = issue_capability("dc-1", ActionName.ISOLATE_NETWORK, _target())
     with pytest.raises(CapabilityRefused) as exc:
         spy.apply(ActionOrder("dc-1", _target(), cap))
     assert exc.value.reason == "foreign_capability"
@@ -105,7 +107,7 @@ def test_capability_of_another_action_refused() -> None:
 
 def test_refused_order_does_not_spend() -> None:
     spy = _spy()
-    cap = issue_capability("dc-1", ActionName.SUSPEND)
+    cap = issue_capability("dc-1", ActionName.SUSPEND, _target())
     with pytest.raises(CapabilityRefused):
         spy.apply(ActionOrder("dc-3", _target(), cap))
     spy.apply(ActionOrder("dc-1", _target(), cap))
@@ -185,6 +187,30 @@ def test_base_hooks_are_abstract() -> None:
 
 
 def test_capability_repr_is_opaque_and_issue_validates() -> None:
-    assert repr(issue_capability("dc-1", ActionName.SUSPEND)) == "Capability(<opaque>)"
+    assert repr(issue_capability("dc-1", ActionName.SUSPEND, _target())) == "Capability(<opaque>)"
     with pytest.raises(ValueError):
         issue_capability("nope", ActionName.SUSPEND)
+
+
+def test_capability_cannot_be_copied_or_pickled() -> None:
+    cap = issue_capability("dc-1", ActionName.SUSPEND, _target())
+    for clone in (copy.copy, copy.deepcopy, lambda c: pickle.loads(pickle.dumps(c))):  # noqa: S301
+        with pytest.raises(TypeError):
+            clone(cap)
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        with pytest.raises(TypeError):
+            pickle.dumps(cap, protocol=proto)
+
+
+def test_capability_bound_to_target() -> None:
+    spy = _spy()
+    cap = issue_capability("dc-1", ActionName.SUSPEND, _target())
+    other = TargetRef(
+        cluster="c1", namespace="agents", kind="Pod", name="p1", uid="99999999-2222-3333-4444-555555555555"
+    )
+    with pytest.raises(CapabilityRefused) as exc:
+        spy.apply(ActionOrder("dc-1", other, cap))
+    assert exc.value.reason == "foreign_capability"
+    assert spy.calls == []
+    spy.apply(ActionOrder("dc-1", _target(), cap))
+    assert len(spy.calls) == 1
