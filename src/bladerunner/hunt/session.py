@@ -67,7 +67,7 @@ from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.events.directed_text import scan
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
-from bladerunner.hunt.redaction import Redactor
+from bladerunner.hunt.redaction import redact
 
 if TYPE_CHECKING:  # proposals imports this module
     from bladerunner.hunt.proposals import (
@@ -362,19 +362,17 @@ def _is_name(value: object) -> bool:
     return type(value) is str and _NAME.fullmatch(value) is not None
 
 
-# Only for what goes to the log: its fingerprints are never read, so the key is not kept. They are
-# random per process, so they cannot be matched with the fingerprints in the evidence. The Redactor
-# keeps no state between calls, so one shared instance is safe from any thread. What bounds its work
-# is the ``_MAX_TEXT`` cap that ``_recordable`` applies before the text reaches it.
-_LOG_REDACTOR = Redactor(secrets.token_bytes(32))
+# Text for the log goes through ``redaction.redact``, whose key is random per process: its
+# fingerprints cannot be matched with those in the evidence. What bounds its work is the
+# ``_MAX_TEXT`` cap that ``_recordable`` applies before the text reaches it.
 _LOG_PLACEHOLDER = "[unavailable]"
 
 
 def _loggable(text: object) -> str:
     """Text for a log line: redacted, then cut. Never raises; a failure leaves a placeholder."""
     try:
-        clean = _LOG_REDACTOR.redact(_recordable(text))
-        return clean[:_MAX_LOGGED_ACTOR] if isinstance(clean, str) else _LOG_PLACEHOLDER
+        clean = redact(_recordable(text)).content
+        return clean[:_MAX_LOGGED_ACTOR] if type(clean) is str else _LOG_PLACEHOLDER
     except Exception:  # noqa: BLE001 - the log path never fails, and never shows the input
         return _LOG_PLACEHOLDER
 

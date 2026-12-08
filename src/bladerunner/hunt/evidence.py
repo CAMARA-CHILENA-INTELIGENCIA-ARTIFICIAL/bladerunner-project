@@ -10,8 +10,11 @@ An observation can be stored after events that came later than it: it carries wh
 and ``timeline`` puts it there.
 
 A session without ``manifest_sha256`` has no confirmed seal. Files are not synced to disk: a power
-cut can lose the last events. If a signal handler raises while an event is being redacted, the
-event can lose its content and become ``unserializable``.
+cut can lose the last events.
+
+A payload that redaction refuses (it was not normalized, or is over the limit of a normalized
+event) is never stored, not even in part: the event is ``unserializable``, and its payload says
+only the type it had and why (``reason``, one of ``_REASONS``).
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from bladerunner.hunt.clock import Clock, SystemClock
-from bladerunner.hunt.redaction import Redactor
+from bladerunner.hunt.redaction import Redacted, Redactor
 from bladerunner.hunt.session import SESSION_ID, EvidenceError, SessionInfo
 
 _VERSION = 1
@@ -52,23 +55,18 @@ _OBSERVED = (
 )
 
 _UNSERIALIZABLE = "unserializable"
-# What redaction and serialization raise for data they refuse, or that changes meanwhile.
-_REFUSED = (TypeError, ValueError, LookupError, RuntimeError, ArithmeticError)
+# Why an event is unserializable: redaction refused its payload, its source or its type; it is over
+# the size limit; or JSON could not write it.
+_REFUSED_BY_REDACTION = "redaction_refused"
+_TOO_LARGE = "too_large"
+_REASONS = (_REFUSED_BY_REDACTION, _TOO_LARGE, _UNSERIALIZABLE)
 
-# Limit for an event or session.json, in bytes. The two million characters that redaction accepts
-# take up to 24 MB as JSON.
+# Limit for an event or session.json, in bytes. Redaction accepts 256 Ki bytes of JSON, and at worst
+# each byte becomes a fingerprint of 35.
 _MAX_SIZE = 32 * 1024 * 1024
 
 # Only the owner can read the evidence. On Windows 0o700 would replace the inherited permissions.
 _FOLDER_MODE = 0o777 if os.name == "nt" else 0o700
-
-
-class _Redacted:
-    """A payload that has no secrets left. It has no content if redaction refused it."""
-
-    def __init__(self, content: object, refused: bool = False) -> None:
-        self.content = content
-        self.refused = refused
 
 
 # Not None, which is what a session without a confirmed seal has.
@@ -97,7 +95,10 @@ class EvidenceStore:
         self._hashes: dict[str, str] = {}  # of every file, in the order they were written
         self._head = ""  # the last of them
 
-        session = _encode(self._redactor.redact(info.model_dump(mode="json")))
+        redacted = self._redactor.redact(info.model_dump(mode="json"))
+        if redacted.refused:
+            raise ValueError("the session info is over the limit of what redaction accepts")
+        session = _encode(redacted.content)
         try:
             self._path.parent.mkdir(_FOLDER_MODE, parents=True, exist_ok=True)
             self._path.mkdir(_FOLDER_MODE)  # fails if the session already has a writer
@@ -112,16 +113,10 @@ class EvidenceStore:
         digest = hmac.new(self._key, text.encode(errors="surrogatepass"), hashlib.sha256)
         return f"secret:hmac-sha256:{digest.hexdigest()[:16]}"
 
-    def redact(self, payload: object) -> object:
+    def redact(self, payload: object) -> Redacted:
         """Do the slow part of ``append`` before it, without the lock that writes take."""
         with self._redacting:
-            return self._redact(payload)
-
-    def _redact(self, payload: object) -> _Redacted:
-        try:
-            return _Redacted(self._redactor.redact(payload))
-        except _REFUSED:
-            return _Redacted(None, refused=True)
+            return self._redactor.redact(payload)
 
     def append(
         self,
@@ -135,7 +130,7 @@ class EvidenceStore:
         Data that cannot be stored is replaced by an ``unserializable`` event. ``observed`` is what
         the session says of an observation, and it is stored next to the payload.
         """
-        redacted = payload if isinstance(payload, _Redacted) else self._redact(payload)
+        redacted = payload if isinstance(payload, Redacted) else self._redactor.redact(payload)
         with self._lock:
             self._begin()
             seq = len(self._hashes)  # session.json takes the place of event 0
@@ -149,19 +144,23 @@ class EvidenceStore:
             }
             if observed is not None:
                 event.update({name: observed[name] for name in _OBSERVED})
-            try:
-                event["source"] = self._redactor.redact(source)
-                event["type"] = self._redactor.redact(type)
+            labels = self._redactor.redact(source), self._redactor.redact(type)
+            reason = None
+            if redacted.refused or any(label.refused for label in labels):
+                reason = _REFUSED_BY_REDACTION
+            else:
+                event["source"], event["type"] = (label.content for label in labels)
                 event["payload"] = redacted.content
-                if redacted.refused:
-                    raise ValueError("the payload was refused")
-                data = _encode(event)
-                if len(data) > _MAX_SIZE:
-                    raise ValueError("the event is too large")
-            except _REFUSED:
+                try:
+                    data = _encode(event)
+                except (TypeError, ValueError, RecursionError):
+                    reason = _UNSERIALIZABLE
+                else:
+                    reason = _TOO_LARGE if len(data) > _MAX_SIZE else None
+            if reason is not None:
                 event["source"] = self._redact_label(source)
                 event["type"] = _UNSERIALIZABLE
-                event["payload"] = {"type": self._redact_label(type)}
+                event["payload"] = {"type": self._redact_label(type), "reason": reason}
                 data = _encode(event)
             self._write(f"{citation}.json", data)
             self._ready = True
@@ -205,11 +204,8 @@ class EvidenceStore:
         self._ready = False
 
     def _redact_label(self, label: object) -> str:
-        try:
-            redacted = self._redactor.redact(label)
-        except _REFUSED:
-            redacted = None
-        return redacted[:1000] if isinstance(redacted, str) else _UNSERIALIZABLE
+        redacted = self._redactor.redact(label).content
+        return redacted[:1000] if type(redacted) is str else _UNSERIALIZABLE
 
     def _write(self, name: str, data: bytes) -> str:
         try:
