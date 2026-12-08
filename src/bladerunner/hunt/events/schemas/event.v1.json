@@ -249,7 +249,7 @@
       }
     },
     "fields_limit_exceeded": {
-      "description": "Fields of (sensors, limit_exceeded): events of one sensor that the session did not store because they went over a limit. The dropped_* counters count the events since the previous report of that sensor, by limit; dropped_total counts all of the session; window_seconds is the time from the first of those drops to this report.",
+      "description": "Fields of (sensors, limit_exceeded): events of one sensor that the session did not store because they went over a limit. The dropped_* counters count the events since the previous report of that sensor, by limit (dropped_sources: under the sensor ~other, events of new sources once the session tracks its maximum of sources); dropped_total counts all of the session; window_seconds is the time from the first of those drops to this report.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -257,6 +257,7 @@
         "dropped_rate": {"$ref": "#/$defs/count"},
         "dropped_sensor_bytes": {"$ref": "#/$defs/count"},
         "dropped_session_bytes": {"$ref": "#/$defs/count"},
+        "dropped_sources": {"$ref": "#/$defs/count"},
         "dropped_total": {"$ref": "#/$defs/count"},
         "window_seconds": {"$ref": "#/$defs/count"}
       }

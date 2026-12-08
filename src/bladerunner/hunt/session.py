@@ -28,6 +28,9 @@ never closed by a limit. Every drop is counted (``limit_counts``). The first one
 drops are reported as ``limit_exceeded`` events of source ``sensors``, at most one per sensor and
 minute while the session is open (at a drop or an accepted observation a minute after the last
 report), plus a last one per sensor before the session closes for whatever is still unreported. The session writes these events itself, outside any bucket.
+A session tracks at most ``MAX_SOURCES`` sources: an observation of any other is not stored, and is
+counted and reported as the drops of one sensor named ``OTHER_SOURCES``. A ``source`` must be the
+fixed identity of a sensor, never a name that changes.
 Each sensor also has a cap of directed-text signals (``MAX_SENSOR_SIGNALS``); signals over it are
 left out of the event, counted, and noted in its ``limits_hit``.
 
@@ -138,7 +141,13 @@ LIMIT_REPORT_INTERVAL = 60.0
 _RATE = "rate"
 _SENSOR_BYTES = "sensor_bytes"
 _SESSION_BYTES = "session_bytes"
-_DROPS = (_RATE, _SENSOR_BYTES, _SESSION_BYTES)
+_SOURCES = "sources"
+_DROPS = (_RATE, _SENSOR_BYTES, _SESSION_BYTES, _SOURCES)
+# Sources that one session tracks. An observation of another source is not stored: it is counted
+# (``sources``) under ``OTHER_SOURCES``, a name that no source can have, and reported like the drops
+# of a sensor. So a sensor that rotates its name cannot make the session write without end.
+MAX_SOURCES = 64
+OTHER_SOURCES = "~other"
 # What an observation that the normalizer refused holds instead. Never its content.
 _NOT_NORMALIZED = "normalization_failed: payload"
 
@@ -483,6 +492,7 @@ class HuntSession:
             raise ValueError("limits must be SensorLimits")
         self._limits = limits
         self._uses: dict[str, _SensorUse] = {}
+        self._sources = 0  # in ``_uses``, without ``OTHER_SOURCES``
         self._bytes = 0  # stored by all sensors
         _require_timedelta("ttl", ttl)
         _require_timedelta("max_ttl", max_ttl)
@@ -1073,6 +1083,12 @@ class HuntSession:
         now = self._clock.monotonic()
         use = self._uses.get(source)
         if use is None:
+            if self._sources >= MAX_SOURCES:
+                other = self._uses.get(OTHER_SOURCES)
+                if other is None:
+                    other = self._uses[OTHER_SOURCES] = _SensorUse(0.0, now)
+                self._drop(OTHER_SOURCES, other, _SOURCES, now)
+            self._sources += 1
             use = self._uses[source] = _SensorUse(float(self._limits.burst), now)
         if now > use.refilled:  # a clock that goes back adds nothing
             refill = (now - use.refilled) * self._limits.rate

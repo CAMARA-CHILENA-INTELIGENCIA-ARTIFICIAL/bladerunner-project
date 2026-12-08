@@ -165,6 +165,7 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
         "dropped_rate": _COUNT,
         "dropped_sensor_bytes": _COUNT,
         "dropped_session_bytes": _COUNT,
+        "dropped_sources": _COUNT,
         "dropped_total": _COUNT,
         "window_seconds": _COUNT,
     },
