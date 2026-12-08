@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
@@ -31,7 +32,7 @@ from tests.hunt_fakes import FakeRecorder, fields
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(hours=1)
 SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
-COUNTERS = ("dropped_rate", "dropped_sensor_bytes", "dropped_session_bytes")
+COUNTERS = ("dropped_rate", "dropped_sensor_bytes", "dropped_session_bytes", "dropped_sources")
 
 
 class Hunt:
@@ -83,6 +84,7 @@ def report(
     rate: int = 0,
     sensor_bytes: int = 0,
     session_bytes: int = 0,
+    sources: int = 0,
     total: int,
     window: int = 0,
 ) -> dict[str, object]:
@@ -91,6 +93,7 @@ def report(
         "dropped_rate": rate,
         "dropped_sensor_bytes": sensor_bytes,
         "dropped_session_bytes": session_bytes,
+        "dropped_sources": sources,
         "dropped_total": total,
         "window_seconds": window,
     }
@@ -142,6 +145,7 @@ def test_a_burst_of_201_stores_200_and_counts_the_rest() -> None:
         "rate": 10,
         "sensor_bytes": 0,
         "session_bytes": 0,
+        "sources": 0,
         "signals": 0,
     }
     assert hunt.session.state is State.TRIGGERED  # never closed by a limit
@@ -412,6 +416,7 @@ def test_an_unknown_sensor_has_no_counts() -> None:
         "rate": 0,
         "sensor_bytes": 0,
         "session_bytes": 0,
+        "sources": 0,
         "signals": 0,
     }
 
@@ -458,3 +463,72 @@ def test_windows_cite_the_limit_events(tmp_path: Path) -> None:
         ("sensors", "limit_exceeded"),
     ]
     assert window.limits_hit == ()
+
+
+# --- sources over the cap ------------------------------------------------------------------------
+
+
+def test_a_session_takes_at_most_64_sources() -> None:
+    assert session_module.MAX_SOURCES == 64
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1))
+    for n in range(64):
+        hunt.record(f"s{n}")
+    for n in range(64, 100):
+        hunt.drop(f"s{n}")
+    hunt.drop("s0")  # a known source keeps its own bucket
+    assert hunt.session.limit_counts("s0")["rate"] == 1
+    assert sum(1 for source, kind, _ in hunt.recorder.events if kind == "exec") == 64
+    other = session_module.OTHER_SOURCES
+    assert not other[0].isalpha()  # never the name of a real source
+    assert hunt.session.limit_counts(other)["sources"] == 36
+    assert hunt.session.limit_counts("s99")["sources"] == 0  # not tracked
+    assert {"sensor": other, "status": "DEGRADED", "reason": "limit_exceeded"} in hunt.statuses()
+    assert report(other, sources=1, total=1) in hunt.reports()
+
+
+def test_sources_over_the_cap_are_reported_once_a_minute_and_at_close() -> None:
+    hunt = Hunt()
+    for n in range(64):
+        hunt.record(f"s{n}")
+    other = session_module.OTHER_SOURCES
+    for n in range(10):
+        hunt.drop(f"new{n}")
+    hunt.later(30)
+    hunt.drop("new-a")
+    assert [r for r in hunt.reports() if r["sensor"] == other] == [
+        report(other, sources=1, total=1)
+    ]
+    hunt.later(31)
+    hunt.drop("new-b")
+    hunt.drop("new-c")
+    hunt.session.apply(Event.ABORT, actor="alice")
+    assert [r for r in hunt.reports() if r["sensor"] == other] == [
+        report(other, sources=1, total=1),
+        report(other, sources=11, total=12, window=61),
+        report(other, sources=1, total=13),
+    ]
+
+
+def test_rotating_source_names_write_a_bounded_number_of_files(tmp_path: Path) -> None:
+    clock = ManualClock(START, 1000.0)
+    session = HuntSession(
+        SCOPE,
+        TTL,
+        opened_by="alice",
+        open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
+        clock=clock,
+        limits=SensorLimits(session_bytes=1000),
+    )
+    logging.disable(logging.CRITICAL)
+    try:
+        stored = 0
+        for n in range(10_000):
+            with contextlib.suppress(LimitExceeded):
+                session.record(f"s{n}", "text", {"text": "y"})
+                stored += 1
+    finally:
+        logging.disable(logging.NOTSET)
+    files = list((tmp_path / session.info.session_id / "events").iterdir())
+    # Each tracked source and the one for all others: a DEGRADED status and one report a minute.
+    assert len(files) <= stored + 2 * (session_module.MAX_SOURCES + 1)
+    assert len(session._uses) <= session_module.MAX_SOURCES + 1

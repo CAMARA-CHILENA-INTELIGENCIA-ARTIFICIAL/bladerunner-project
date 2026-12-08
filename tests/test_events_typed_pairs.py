@@ -31,7 +31,13 @@ STATUS = ("sensors", "sensor_status")
 TEXT = ("pod", "text")
 LIMIT = ("sensors", "limit_exceeded")
 PAIRS = (EXEC, NET, FILE, STATUS, TEXT, LIMIT)
-COUNTS = ("dropped_rate", "dropped_sensor_bytes", "dropped_session_bytes", "dropped_total")
+COUNTS = (
+    "dropped_rate",
+    "dropped_sensor_bytes",
+    "dropped_session_bytes",
+    "dropped_sources",
+    "dropped_total",
+)
 RECORD_KEYS = ["untrusted", "quoted", "truncated", "length", "fingerprint"]
 
 
