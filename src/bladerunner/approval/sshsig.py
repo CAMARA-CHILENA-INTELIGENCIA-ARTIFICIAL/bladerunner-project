@@ -20,6 +20,7 @@ import posixpath
 import stat
 import subprocess  # nosec B404 - fixed argv lists, never a shell
 import tempfile
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
@@ -34,8 +35,9 @@ _IS_WINDOWS = os.name == "nt"
 
 logger = logging.getLogger(__name__)
 # Set by the first non-zero ``find-principals``: the warning is logged once per process, so hostile
-# requests, which all exit non-zero, cannot flood the log.
+# requests, which all exit non-zero, cannot flood the log. The lock makes it once across threads.
 _warned_find_principals = False
+_warn_lock = threading.Lock()
 
 
 class SshKeygenMissing(RuntimeError):
@@ -234,9 +236,10 @@ def _warn_find_principals(returncode: int) -> None:
     """Log, once per process, that find-principals exited non-zero. Only the exit code: never
     its output or a path, which come from the request or name temporary files."""
     global _warned_find_principals
-    if _warned_find_principals:
-        return
-    _warned_find_principals = True
+    with _warn_lock:
+        if _warned_find_principals:
+            return
+        _warned_find_principals = True
     logger.warning(
         "ssh-keygen -Y find-principals exited %d: no known key matched, or this ssh-keygen lacks"
         " find-principals (requires OpenSSH >= 8.2); logged once per process",

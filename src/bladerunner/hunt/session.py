@@ -50,11 +50,12 @@ so a due session is reported by the check and closed by its next use.
 What hostile approval requests can write is capped: at most ``MAX_REJECTIONS_PER_PROPOSAL``
 ``approval_rejected`` events for each proposal (requests with no proposal in force share one count)
 and ``MAX_REJECTIONS_PER_SESSION`` in all. ``extension_rejected`` events draw on the same session
-budget (not on a proposal's): the session writes at most ``MAX_REJECTIONS_PER_SESSION`` of both
-kinds together, and ``recorded`` counts both. A rejection past a cap is not written but counted; the
-first one writes ``approval_rejections_suppressed`` with the counts, and the final count is written
-in another ``approval_rejections_suppressed`` event (``final: true``) just before the transition
-that closes the session. The caller sees every rejection: only its evidence is capped.
+budget and on the cap of the no-proposal key, so hostile extensions write at most
+``MAX_REJECTIONS_PER_PROPOSAL`` events and cannot use up the budget that the rejections of a real
+proposal need; ``recorded`` counts both kinds. A rejection past a cap is not written but counted;
+the first one writes ``approval_rejections_suppressed`` with the counts, and the final count is
+written in another ``approval_rejections_suppressed`` event (``final: true``) just before the
+transition that closes the session. The caller sees every rejection: only its evidence is capped.
 """
 
 from __future__ import annotations
@@ -181,9 +182,10 @@ LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
 NONCE_REUSED = "nonce_reused"
 SESSION_CLOSED = "session_closed"
 
-# ``approval_rejected`` events written per proposal and per session. Past either cap a rejection is
-# only counted (``approval_rejections_suppressed``). ``extension_rejected`` shares the session cap. There is no caller identity at this layer, so
-# these caps are the limit on what hostile requests cost the evidence.
+# ``approval_rejected`` events written per proposal and per session. Past either cap a rejection
+# is only counted (``approval_rejections_suppressed``). ``extension_rejected`` is charged to the
+# no-proposal key and to the session cap, like an approval with no proposal in force. There is no
+# caller identity at this layer, so these caps are the limit on what hostile requests cost.
 MAX_REJECTIONS_PER_PROPOSAL = 16
 MAX_REJECTIONS_PER_SESSION = 256
 
@@ -530,9 +532,10 @@ class HuntSession:
         An extension is checked by ``verify_extension`` or, when the verifier needs the session
         (``ApprovalVerifier.extension_verifier``), by what ``extension_verifier_factory`` returns:
         it is called once, last, with the session fully built. Not both (``TypeError``); neither
-        means that every extension is denied. If the factory raises or returns something that is not
-        callable, the session is aborted (detail ``extension_verifier_factory``), so its evidence is
-        closed and sealed, and the error propagates (``TypeError`` for a result that is not callable).
+        means that every extension is denied. If the factory raises or returns something that is
+        not callable, the session is aborted (detail ``extension_verifier_factory``), so its
+        evidence is closed and sealed, and the error propagates (``TypeError`` for a result that is
+        not callable).
         """
         from bladerunner.hunt.proposals import PolicyRef  # proposals imports this module
 
@@ -1141,16 +1144,21 @@ class HuntSession:
     def _reject_approval(self, summary: dict[str, object], reason: str) -> None:
         """Write ``approval_rejected``, or count it if a cap is reached."""
         key = None if self._proposal is None else self._proposal.proposal_id
-        recorded = self._rejected.get(key, 0)
-        if (
-            recorded < MAX_REJECTIONS_PER_PROPOSAL
-            and self._rejected_total < MAX_REJECTIONS_PER_SESSION
-        ):
-            self._write(_SESSION, "approval_rejected", {**summary, "reason": _recordable(reason)})
-            self._rejected[key] = recorded + 1
-            self._rejected_total += 1
+        if not self._within_caps(key):
+            self._suppress_rejection()
             return
-        self._suppress_rejection()
+        self._write(_SESSION, "approval_rejected", {**summary, "reason": _recordable(reason)})
+        self._charge_rejection(key)
+
+    def _within_caps(self, key: str | None) -> bool:
+        return (
+            self._rejected.get(key, 0) < MAX_REJECTIONS_PER_PROPOSAL
+            and self._rejected_total < MAX_REJECTIONS_PER_SESSION
+        )
+
+    def _charge_rejection(self, key: str | None) -> None:
+        self._rejected[key] = self._rejected.get(key, 0) + 1
+        self._rejected_total += 1
 
     def _suppress_rejection(self) -> None:
         """Count a rejection that a cap keeps out of the evidence; the first one is announced."""
@@ -1511,14 +1519,13 @@ class HuntSession:
             self._reject_extension("the expiry changed since the request", actor)
 
     def _reject_extension(self, reason: str, actor: str) -> NoReturn:
-        """Record why, within the session's rejection budget, and raise ``ExtensionRejected``."""
-        if self._current() is not State.CLOSED and (
-            self._rejected_total >= MAX_REJECTIONS_PER_SESSION
-        ):
+        """Record why, within the caps of the no-proposal key and the session, and raise
+        ``ExtensionRejected``."""
+        if self._current() is not State.CLOSED and not self._within_caps(None):
             self._suppress_rejection()
         else:
             self._record_rejection("extension_rejected", reason, actor)
-            self._rejected_total += 1
+            self._charge_rejection(None)
         raise ExtensionRejected(reason)
 
     def _record_rejection(self, type: str, reason: str, actor: str, detail: str = "") -> None:
