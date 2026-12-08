@@ -532,3 +532,29 @@ def test_rotating_source_names_write_a_bounded_number_of_files(tmp_path: Path) -
     # Each tracked source and the one for all others: a DEGRADED status and one report a minute.
     assert len(files) <= stored + 2 * (session_module.MAX_SOURCES + 1)
     assert len(session._uses) <= session_module.MAX_SOURCES + 1
+
+
+# --- reports and checkpoints ---------------------------------------------------------------------
+
+
+def test_a_checkpoint_writes_the_pending_reports_before_it_reads_the_head() -> None:
+    hunt = Hunt(limits=SensorLimits(sensor_bytes=size_of_one()))
+    hunt.record()
+    hunt.drop()
+    hunt.later(10)
+    hunt.drop()
+    checkpoint = hunt.session.checkpoint(actor="alice")
+    kinds = [(s, k) for s, k, _ in hunt.recorder.events]
+    assert kinds[-2:] == [("sensors", "limit_exceeded"), ("session", "checkpoint")]
+    assert checkpoint.upto_seq == len(hunt.recorder.events) - 1
+    assert hunt.reports()[-1] == report(sensor_bytes=1, total=2)
+
+
+def test_events_about_sensors_are_not_redacted_under_the_lock_of_observations() -> None:
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=1))
+    redactions: list[int] = []
+    hunt.recorder.on_redact = lambda: redactions.append(1)
+    hunt.record()
+    hunt.drop()
+    assert len(hunt.statuses()) == 1 and len(hunt.reports()) == 1
+    assert len(redactions) == 1  # the observation only

@@ -752,3 +752,19 @@ def test_a_window_that_has_no_canonical_form_is_refused() -> None:
     signal = Signal("analyzer_directed_text", "\ud800", 0, "v1")
     with pytest.raises(ValueError, match="canonical"):
         _make_window(signals=(signal,))
+
+
+def test_an_event_refused_by_redaction_is_noted_as_refused(ev: Evidence) -> None:
+    refused = ev.observe("pod", "exec", {}, payload={"fields": {"a": object()}})
+    good = ev.exec()
+    stored = json.loads((ev.path / f"{ref(refused)}.json").read_bytes())
+    assert stored["type"] == "unserializable"
+    (window,) = evidence_windows(ev.path)
+    assert cited(window) == [ref(good)]
+    assert window.limits_hit == (f"{ref(refused)}: redaction_refused",)
+
+
+def test_a_sensor_event_named_unserializable_is_not_a_refusal(ev: Evidence) -> None:
+    seq = ev.observe("pod", "unserializable", {"reason": "redaction_refused"})
+    (window,) = evidence_windows(ev.path)
+    assert window.limits_hit == (f"{ref(seq)}: unregistered_pair",)

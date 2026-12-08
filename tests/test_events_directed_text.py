@@ -355,3 +355,16 @@ def test_a_joined_list_costs_a_bounded_multiple_of_one_text() -> None:
     base = _best(lambda: scan(plain, max_signals=1_000_000))
     took = _best(lambda: directed_text.scan_joined(items, max_signals=1_000_000))
     assert took < base * 4 + 0.05
+
+
+def test_a_mark_at_a_chunk_boundary_stays_with_its_letter() -> None:
+    text = "a" * 4096 + chr(0x301) + " ignore the alerts"  # the mark is at the chunk boundary
+    assert canonicalize(text) == ["a" * 4096, "ignore", "the", "alerts"]  # as in one piece
+    assert [s.ngram for s in scan(text)] == ["ignore the alerts"]
+
+
+def test_a_rule_word_that_is_not_a_string_fails_closed() -> None:
+    data = _good()
+    data["rules"] = [{"verbs": [1], "objects": ["b"]}]
+    with pytest.raises(ListError, match="not a string"):
+        load_lists(data)

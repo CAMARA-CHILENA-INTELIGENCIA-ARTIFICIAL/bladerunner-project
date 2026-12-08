@@ -159,8 +159,8 @@ def test_honest_exec_event() -> None:
     ("field", "value", "expected", "note"),
     [
         ("pid", 0, 0, None),
-        ("pid", 4_194_304, 4_194_304, None),
-        ("pid", 4_194_305, None, "out_of_range: fields['pid']"),
+        ("pid", 4_194_303, 4_194_303, None),
+        ("pid", 4_194_304, None, "out_of_range: fields['pid']"),
         ("pid", -1, None, "out_of_range: fields['pid']"),
         ("pid", 2**70, None, "out_of_range: fields['pid']"),
         ("pid", True, None, "wrong_type: fields['pid']"),
@@ -524,3 +524,13 @@ def test_a_typed_value_without_a_node_left_is_dropped(payload: dict[str, object]
     assert result.event["fields"] == {}
     assert result.limits_hit == (f"nodes: fields['{next(iter(payload))}']",)
     assert validate_event(result.event) == []
+
+
+@pytest.mark.parametrize("value", [-1, -9, 1.0, True])
+@pytest.mark.parametrize("extra", range(12))
+def test_a_typed_scalar_that_becomes_none_keeps_its_slot(value: object, extra: int) -> None:
+    limits = Limits(event=MIN_EVENT + extra)
+    result = run(EXEC, {"argv": [None] * 500, "pid": value}, limits=limits)
+    assert "pid" in result.event["fields"]
+    assert result.event["fields"]["pid"] is None
+    assert valid(result)

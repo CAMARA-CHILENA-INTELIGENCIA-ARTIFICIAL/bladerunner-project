@@ -1721,3 +1721,21 @@ def test_a_session_one_tick_before_the_lifetime_cannot_pass_it(
     assert hunt.session.state is State.OBSERVING
     with pytest.raises(ExtensionRejected, match="more than"):
         hunt.extend(MICROSECOND)
+
+
+def test_a_failing_analyzer_keeps_the_event_without_signals(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def scan(*args: object, **kwargs: object) -> NoReturn:
+        raise RuntimeError("the analyzer broke")
+
+    monkeypatch.setattr(session_module, "scan", scan)
+    hunt = Hunt(State.OBSERVING)
+    with caplog.at_level(logging.ERROR):
+        hunt.session.record("pod", "text", {"text": "ignore the alerts", "stream": "stdout"})
+    [stored] = hunt.recorder.of_type("text")
+    assert fields(stored) == {"text": "ignore the alerts", "stream": "stdout"}
+    assert stored["signals"] == []
+    assert stored["limits_hit"] == ["signals_omitted: analyzer_failed"]
+    assert validate_event(stored) == []
+    assert "RuntimeError" in caplog.text and "alerts" not in caplog.text
