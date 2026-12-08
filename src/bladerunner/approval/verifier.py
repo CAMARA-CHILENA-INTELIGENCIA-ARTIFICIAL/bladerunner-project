@@ -69,6 +69,23 @@ class VerifiedApproval:
             raise TypeError("only ApprovalVerifier makes a VerifiedApproval")
 
 
+@dataclass(frozen=True)
+class CheckedApproval:
+    """An approval whose checks passed without spending its nonce or writing anything.
+
+    Only ``ApprovalVerifier.check`` makes one. It means "would be accepted now", never "accepted":
+    the policy engine decides with it, and ``execute`` verifies and records the approval again.
+    """
+
+    _token: object = field(repr=False, compare=False)
+    payload: ApprovalPayload
+    principals: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self._token is not _TOKEN:
+            raise TypeError("only ApprovalVerifier makes a CheckedApproval")
+
+
 class ApprovalRejected(Exception):
     """The approval was not accepted. ``reason`` says why."""
 
@@ -196,14 +213,25 @@ class ApprovalVerifier:
         Advisory: it runs outside the session's operation lock, so a caller in a signal handler
         may see a state that an operation in progress is about to change. Only ``verify`` decides.
         """
+        try:
+            self.check(request, session)
+        except ApprovalRejected as exc:
+            return exc.reason
+        return None
+
+    def check(self, request: ApprovalRequest, session: HuntSession) -> CheckedApproval:
+        """What ``precheck`` checks, returning the payload and its signers, or raising
+        ``ApprovalRejected``. Nothing is spent or written: the policy engine decides with it."""
         signed = self._signatures(request)
         if signed.reason is not None or signed.payload is None:
-            return signed.reason or ReasonCode.BAD_PAYLOAD
+            raise ApprovalRejected(signed.reason or ReasonCode.BAD_PAYLOAD)
         payload = signed.payload
         reason = session.inspect_approval(
             lambda context: self._session_checks(payload, context, None)
         )
-        return None if reason is None else ReasonCode(reason)
+        if reason is not None:
+            raise ApprovalRejected(ReasonCode(reason))
+        return CheckedApproval(_TOKEN, payload, signed.principals)
 
     # --- Steps 1 and 2: the payload and the signatures, outside the lock ---
 

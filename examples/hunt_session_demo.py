@@ -16,12 +16,18 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from bladerunner.approval.doubles import StaticTargetResolver
+from bladerunner.approval.nonces import NonceStore
+from bladerunner.approval.verifier import ApprovalVerifier
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event
-from bladerunner.hunt.proposals import ProposalDraft, TargetRef
+from bladerunner.hunt.proposals import TargetRef
 from bladerunner.hunt.session import HuntSession, Scope, SessionInfo
+from bladerunner.policy.doubles import FakeContainmentChecker
+from bladerunner.policy.engine import PolicyEngine
 from bladerunner.policy.loader import load_policy
+from bladerunner.policy.models import Proposal
 
 ROOT = Path("evidence")
 # The policy shipped with the repository: its allow-list holds the namespace ``agents``.
@@ -71,7 +77,8 @@ def main() -> int:
     def open_recorder(info: SessionInfo) -> EvidenceStore:
         return EvidenceStore(ROOT, info, clock=clock)
 
-    policy = load_policy(POLICIES).ref()
+    loaded = load_policy(POLICIES)
+    policy = loaded.ref()
     scope = Scope(namespace="agents", kind="Pod", name="checkout-7d9f")
     session = HuntSession(
         scope,
@@ -91,14 +98,26 @@ def main() -> int:
     session.record_unavailable("process", "the sensor timed out")
     session.apply(Event.SENSORS_READY, actor="demo")
     clock.advance(timedelta(minutes=2))
-    # Only the policy engine bound to the session opens a proposal.
-    binding = session.bind_engine()
-    target = TargetRef(**scope.model_dump(), uid=TARGET_UID)
-    draft = ProposalDraft(
-        action="suspend", rung=1, target=target, evidence_refs=(),
-        skip_from_rung=None, justification_sha256=None,
+    # The policy engine is the only path from a proposal to an action. No actuator is wired:
+    # in observe mode it only proposes, whatever the rung.
+    ROOT.mkdir(parents=True, exist_ok=True)
+    resolver = StaticTargetResolver(
+        {("local", scope.namespace, scope.kind, scope.name): TARGET_UID}
+    )
+    verifier = ApprovalVerifier(
+        loaded.signers_path, loaded.signers, loaded.signer_roles, NonceStore(ROOT), resolver,
+        max_validity=loaded.approval_validity, two_person_rungs=loaded.two_person_rungs,
     )  # fmt: skip
-    session.open_proposal(draft, actor="demo", binding=binding)
+    engine = PolicyEngine(loaded, [], verifier, FakeContainmentChecker(), clock)
+    engine.bind(session)
+    target = TargetRef(**scope.model_dump(), uid=TARGET_UID)
+    proposal = Proposal(
+        action="suspend", rung=1, target=target, evidence_refs=(), skip_from_rung=None,
+        justification_sha256=None, corroborations=(), skip_justification=None,
+    )  # fmt: skip
+    record = engine.propose(proposal)
+    decision = engine.decide(record.proposal_id)
+    print(f"Policy decision on {record.proposal_id}: {decision.outcome.value}")
     session.apply(Event.REJECT, actor="demo", detail="observe mode: kept as a proposal only")
     clock.advance(timedelta(minutes=14))  # the time limit passes; the clock is a manual one
     print(f"Time is up. The session is now {session.state.value}.")
