@@ -776,3 +776,14 @@ def test_checks_in_code_hold_with_empty_schemas(
         (policy_dir / schema).write_text("{}", encoding="utf-8")
     (policy_dir / name).write_text(json.dumps(document), encoding="utf-8")
     refused(policy_dir, name)
+
+
+def test_the_module_floors_cannot_be_changed_at_run_time() -> None:
+    from types import MappingProxyType
+
+    floor = loader_module.MIN_CORROBORATIONS_FLOOR
+    assert type(floor) is MappingProxyType
+    assert dict(floor) == {Rung.REVOKE: 1, Rung.TERMINATE: 1}
+    with pytest.raises(TypeError):
+        floor[Rung.TERMINATE] = 0  # type: ignore[index]
+    assert type(loader_module.MUST_BE_SIGNED) is frozenset
