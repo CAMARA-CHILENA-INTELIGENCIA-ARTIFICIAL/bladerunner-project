@@ -14,7 +14,15 @@ from hypothesis import strategies as st
 
 from bladerunner.hunt.events.normalizer import Limits, normalize
 
-LIMITS = Limits(text=64, event=2048, nodes=60, depth=5, items=8)
+LIMITS = Limits(text=64, event=24_000, nodes=60, depth=5, items=8)
+
+class _Str(str):
+    pass
+
+
+class _Odd:
+    pass
+
 
 _leaf = st.one_of(
     st.none(),
@@ -23,8 +31,11 @@ _leaf = st.one_of(
     st.floats(allow_nan=True, allow_infinity=True),
     st.text(max_size=200),
     st.binary(max_size=20),
+    st.builds(_Str, st.text(max_size=20)),
+    st.just(_Odd()),
+    st.just(type("N" * 5000, (), {})()),
 )
-_keys = st.one_of(st.text(max_size=10), st.integers())
+_keys = st.one_of(st.text(max_size=10), st.integers(), st.builds(_Str, st.text(max_size=5)))
 _values = st.recursive(
     _leaf,
     lambda children: st.one_of(
@@ -59,5 +70,14 @@ def test_output_is_bounded_json_and_input_untouched(payload: dict[str, object]) 
         text = json.dumps(view, allow_nan=False)
         assert json.loads(text) == view
     assert _depth(result.event["fields"]) <= LIMITS.depth
-    assert len(json.dumps(result.event["fields"])) < 8 * LIMITS.event
+    assert len(json.dumps(result.event, separators=(",", ":"))) <= LIMITS.event
+    assert all(len(note) <= 256 for note in result.limits_hit)
     assert result.event["limits_hit"] == list(result.limits_hit)
+
+
+@settings(max_examples=25, deadline=None)
+@given(width=st.integers(min_value=0, max_value=3000))
+def test_wide_dicts_of_odd_keys_stay_within_the_caps(width: int) -> None:
+    payload: dict[object, object] = {i: 0 for i in range(width)}
+    result = normalize("s", "text", payload, fingerprint=_fp, limits=LIMITS)
+    assert len(json.dumps(result.event, separators=(",", ":"))) <= LIMITS.event

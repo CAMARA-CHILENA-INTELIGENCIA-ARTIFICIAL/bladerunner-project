@@ -274,7 +274,7 @@ UNTRUSTED = {
     "quoted": "hello",
     "truncated": False,
     "length": 5,
-    "fingerprint": SHA,
+    "fingerprint": "secret:hmac-sha256:" + "a" * 16,
 }
 
 
