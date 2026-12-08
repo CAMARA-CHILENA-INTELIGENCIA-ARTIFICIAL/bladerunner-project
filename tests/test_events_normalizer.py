@@ -55,12 +55,22 @@ class DictChild(dict):  # type: ignore[type-arg]
 
 
 def test_envelope_and_plain_values() -> None:
-    result = run({"cmd": "ls", "n": 3, "ok": True, "x": None, "f": 1.5, "l": [1, "a"], "d": {"k": "v"}})
+    result = run(
+        {"cmd": "ls", "n": 3, "ok": True, "x": None, "f": 1.5, "l": [1, "a"], "d": {"k": "v"}}
+    )
     assert result.event == {
         "v": 1,
         "source": "sensor-a",
         "type": "text",
-        "fields": {"cmd": "ls", "n": 3, "ok": True, "x": None, "f": 1.5, "l": [1, "a"], "d": {"k": "v"}},
+        "fields": {
+            "cmd": "ls",
+            "n": 3,
+            "ok": True,
+            "x": None,
+            "f": 1.5,
+            "l": [1, "a"],
+            "d": {"k": "v"},
+        },
         "signals": [],
         "limits_hit": [],
     }
@@ -241,3 +251,27 @@ def test_limits_defaults() -> None:
         16,
         1024,
     )
+
+
+def test_key_list_with_non_text_line_is_walked_normally() -> None:
+    lines = [f"-----BEGIN {PLAIN}-----", 5]
+    assert run({"key": lines}).event["fields"] == {"key": lines}
+
+
+def test_key_list_over_the_item_cap_is_cut_and_noted() -> None:
+    lines = [f"-----BEGIN {PLAIN}-----"] + ["x"] * 20
+    result = run({"key": lines}, limits=Limits(items=5))
+    assert result.event["fields"] == {"key": "\n".join(lines[:5])}
+    assert "items" in notes(result)
+
+
+def test_long_and_odd_keys_are_dropped() -> None:
+    result = run({"k" * 100: 1, "ok": 2}, limits=Limits(text=50))
+    assert result.event["fields"] == {"ok": 2}
+    assert "key too long" in notes(result)
+
+
+def test_notes_are_capped() -> None:
+    result = run({str(i): (i,) for i in range(200)}, limits=Limits(items=200))
+    assert len(result.limits_hit) == 65
+    assert result.limits_hit[-1] == "limits_hit: further notes omitted"
