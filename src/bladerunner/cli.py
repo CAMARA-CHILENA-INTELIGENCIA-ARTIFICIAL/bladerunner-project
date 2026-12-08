@@ -18,6 +18,7 @@ from rich.console import Console
 from bladerunner.actuators.log_only import LogOnlyActuator
 from bladerunner.approval import sshsig
 from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
+from bladerunner.core.actuator import BaseActuator
 from bladerunner.core.events import ActionKind
 from bladerunner.core.orchestrator import Orchestrator
 from bladerunner.detectors.anomaly import AnomalyDetector
@@ -51,7 +52,7 @@ def watch(
 
     # No actuator touches the process: the legacy watcher only logs and alerts. KILL maps to
     # LogOnlyActuator (the observe downgrade keeps it from being reached anyway).
-    actuators = {
+    actuators: dict[ActionKind, BaseActuator] = {
         ActionKind.LOG: LogOnlyActuator(),
         ActionKind.ALERT: LogOnlyActuator(),
         ActionKind.KILL: LogOnlyActuator(),
