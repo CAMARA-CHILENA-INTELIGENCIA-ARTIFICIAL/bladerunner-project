@@ -12,9 +12,9 @@ Run with elevated permissions or restrict the sensor's scope.
 
 Check `testpaths` in `[tool.pytest.ini_options]` of pyproject.toml and run `pytest` from the repository root.
 
-## The agent isn't killed in enforce mode
+## `watch --mode enforce` fails
 
-Check `pid_resolver` and `agent_id`.
+The `enforce` mode of the v0.1 watcher is disabled (TASK-022): only `observe` runs, so nothing is killed. `enforce` will return through the policy engine, with signed approvals for the irreversible rungs.
 
 ## ruff fails in CI but not locally
 

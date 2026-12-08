@@ -36,6 +36,10 @@ Accepted. Secure by default. Refined by ADR-007: the mode is renamed
 leftover `monitor` value stays safe.
 Alternatives: enforce by default.
 
+Note (TASK-022): the sentence above no longer holds. The legacy watcher accepts only `observe`:
+`enforce` is disabled until the policy-engine path exists, and any other value, `monitor` included,
+is refused as unknown. See the note under ADR-003.
+
 ## ADR-006: Apache 2.0
 
 Accepted. Commercial use, patent clause.

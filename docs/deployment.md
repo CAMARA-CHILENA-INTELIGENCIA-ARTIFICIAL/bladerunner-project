@@ -38,7 +38,7 @@ Automated in `.github/workflows/release.yml`.
 
 ## Production security
 
-1. Never `enforce` without staging first.
+1. The v0.1 watcher runs in `observe` only (`enforce` is disabled). Once containment goes through the policy engine, never enable it without staging first.
 2. Non-root container, read-only filesystem.
 3. Rotate secrets.
 4. Ship logs to an external system.
