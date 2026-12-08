@@ -9,16 +9,16 @@ not detected, among others:
 - a name in the middle of a line with only a space before its value, as in ``the password x``;
 - in text, the value of a short option such as ``-p``, except the ``user:password`` of ``-u``, and
   that one too if it is written together, as in ``-ubob:x``, or if the user has more than 256
-  characters. In a list, which is read as the arguments of the command that is its first item, the
-  ``-p`` of ``mysql`` and of ``docker login`` is also hidden, and so is, with ``curl``, the
+  characters. In a list, which is read as the arguments of the commands in it (also after a
+  wrapper, as in ``sudo curl``), the ``-p`` of ``mysql`` and of ``docker login`` is also hidden, and so is, with ``curl``, the
   ``user:password`` of ``-u`` of any length; text never knows its command, so ``mysql -px``,
   ``docker login -p x`` and that long user stay as they are in text;
 - ``-U``, ``--proxy-user`` and ``-u`` after other short options, as in ``-su``, except with
-  ``curl``: as the first item of a list, or anywhere before the option in a text;
+  ``curl``: as an item of a list before the option, or anywhere before the option in a text;
 - Kubernetes ``name``/``value`` pairs;
 - a name that is sensitive only in its middle, if it has more than 512 characters;
 - XML whose name is in an attribute or is escaped, nested in a tag of the same name, or cut, and a
-  tag right after a letter, a digit or ``_``, as ``<Token>`` in ``List<Token>``;
+  tag right after a letter, a digit or ``_`` with no closing tag after it, as in ``List<Token> t;``;
 - a private key given as a list of lines, unless the list starts with its first line (the
   normalizer joins those);
 - a secret written with other Unicode characters, or after a no-break space;
@@ -52,6 +52,7 @@ so a slow one would also delay whoever wants to abort the session.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import hmac
 import json
 import math
@@ -161,8 +162,11 @@ _NETRC_SECRETS = frozenset({"account", "passwd", "password"})
 _FIRST_WORD = re.compile(
     r"^([ \t]*(?:-[ \t]+)?([\w.-]+)[ \t]+)(?![=:])(\"[^\"\n]*\"|'[^'\n]*'|\S+)", re.MULTILINE
 )
-# A tag, whose attributes can quote `<` and `>`. Right after a word it is a type, as in `List<Token>`.
-_OPENING_TAG = re.compile(r"(?<!\w)<([\w.:-]+)(?:\s(?:[^<>\"']|\"[^\"]*\"|'[^']*')*)?(?<!/)>")
+# A tag, whose attributes can quote `<` and `>`; and, as another pattern, one whose attributes hold
+# neither, for a quote that is not closed. What either finds is hidden.
+_OPENING_TAG = re.compile(r"<([\w.:-]+)(?:\s(?:[^<>\"']|\"[^\"]*\"|'[^']*')*)?(?<!/)>")
+_LOOSE_TAG = re.compile(r"<([\w.:-]+)(?:\s[^<>]*)?(?<!/)>")
+_WORD_CHARACTER = re.compile(r"\w")
 _CLOSING_TAG = re.compile(r"</([\w.:-]+)\s*>")
 _BEFORE_VALUE = re.compile(r"\s*(?:(?:bearer|basic)\s+)?", re.IGNORECASE)
 _WORD = re.compile(r"(?:\S*[^\s\"'])?")
@@ -333,7 +337,11 @@ class Redactor:
         closings: dict[str, list[int]] = {}
         for closing in _CLOSING_TAG.finditer(text):
             closings.setdefault(closing[1], []).append(closing.start())
-        text = self._replace(text, _find(text, _OPENING_TAG, lambda m: _end_of_tag(m, closings)))
+        tags = (
+            _find(text, tag, lambda m: _end_of_tag(m, closings))
+            for tag in (_OPENING_TAG, _LOOSE_TAG)
+        )
+        text = self._replace(text, _union(*tags))
         return self._replace(text, _first_words(text))
 
     def _replace(self, text: str, spans: Iterator[tuple[int, int]]) -> str:
@@ -528,40 +536,43 @@ _LOGIN_P = frozenset({"docker", "podman", "nerdctl"})
 
 
 class _Arguments:
-    """What each argument of a command hides, because of the command and of the arguments before.
+    """What each argument of a command hides, because of the commands before it.
 
-    The command is the first argument, without its directory or ``.exe``.
+    A command is an argument whose name, without its directory or ``.exe``, is that of curl, of
+    mysql or of docker; it can come after a wrapper, as in ``sudo curl`` or ``env A=1 docker``.
+    Once seen, it counts for the rest of the arguments.
     """
 
     def __init__(self) -> None:
-        self._command: str | None = None
         self._previous: object = None
+        self._is_curl = False
+        self._is_docker = False
         self._takes_password = False
 
     def read(self, item: object) -> tuple[int, int]:
         """What to hide of the next argument, and, if only what follows a part of it, its length."""
         previous, self._previous = self._previous, item
         text = _quoted(item)
-        if self._command is None:
-            self._command = _command_of(text)
-            self._takes_password = self._command.startswith(_PASSWORD_P)
-            return _NOTHING, 0
-        hidden = _hidden_after(previous, item, self._command == "curl")
+        hidden = _hidden_after(previous, item, self._is_curl)
         if self._takes_password and _quoted(previous) == "-p":
             return _TEXT_AND_NUMBERS, 0
-        if isinstance(text, str):
-            if self._takes_password and len(text) > 2 and text.startswith("-p"):
-                return hidden, 2
-            if self._command in _LOGIN_P and text == "login":
-                self._takes_password = True
+        if not isinstance(text, str):
+            return hidden, 0
+        if self._takes_password and len(text) > 2 and text.startswith("-p"):
+            return hidden, 2
+        command = _command_of(text)
+        self._is_curl = self._is_curl or command == "curl"
+        self._is_docker = self._is_docker or command in _LOGIN_P
+        if command.startswith(_PASSWORD_P) or (self._is_docker and text == "login"):
+            self._takes_password = True
         return hidden, 0
 
 
-def _command_of(text: object) -> str:
-    if not isinstance(text, str) or len(text) > _MAX_NAME:
+def _command_of(text: str) -> str:
+    name = text.replace("\\", "/").rpartition("/")[2]
+    if len(name) > _MAX_NAME:
         return ""
-    name = text.replace("\\", "/").rpartition("/")[2].lower()
-    return name.removesuffix(".exe")
+    return name.lower().removesuffix(".exe")
 
 
 def _hidden_after(previous: object, item: object, is_curl: bool) -> int:
@@ -690,9 +701,25 @@ def _end_of_tag(match: re.Match[str], closings: Mapping[str, list[int]]) -> int:
     positions = closings.get(name, [])
     if (first := bisect_left(positions, start)) < len(positions):
         return positions[first]
+    if match.start() and _WORD_CHARACTER.match(text, match.start() - 1):
+        return start  # without its closing tag, a type, as in `List<Token> t;`
     # It was cut, or it is not XML.
     end = _end_of_block(text, match.start(), start)
     return end if text[start:end].strip() else _skip(_LINE, text, min(end + 1, len(text)))
+
+
+def _union(*groups: Iterator[tuple[int, int]]) -> Iterator[tuple[int, int]]:
+    """The spans of all ``groups``, each in order, in order and joined where they overlap."""
+    current: tuple[int, int] | None = None
+    for first, last in heapq.merge(*groups):
+        if current and first <= current[1]:
+            current = (current[0], max(current[1], last))
+            continue
+        if current:
+            yield current
+        current = (first, last)
+    if current:
+        yield current
 
 
 def _end_of_block(text: str, name: int, start: int) -> int:
