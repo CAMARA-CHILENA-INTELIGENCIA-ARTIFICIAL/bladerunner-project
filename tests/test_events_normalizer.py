@@ -681,3 +681,54 @@ def test_shares_just_too_small_for_a_container_drop_it(empty: object) -> None:
         payload = {f"{i}": copy.copy(empty) for i in range(count)}
         result = run(payload, limits=Limits(event=MIN_EVENT, items=200))
         assert stored(result) <= MIN_EVENT
+
+
+def test_an_honest_argv_of_1024_arguments_is_kept_whole() -> None:
+    # N11: later short fields reserve only what they need, so the first big field gets the rest.
+    result = run({"argv": ["a" * 100] * 1024, **IDENTITY})
+    assert fields_of(result)["argv"] == [text("a" * 100)] * 1024
+    assert not any(n.startswith("event_size") for n in result.limits_hit)
+    assert_identity_kept(result)
+
+
+def test_a_blob_before_short_fields_keeps_the_text_cap() -> None:
+    result = run({"blob": "A" * 2_000_000, **IDENTITY})
+    blob = fields_of(result)["blob"]
+    assert len(blob["quoted"]) == 64 * 1024
+    assert (blob["truncated"], blob["length"]) == (True, 2_000_000)
+    assert_identity_kept(result)
+
+
+def test_a_node_heavy_first_field_keeps_its_nodes_when_the_rest_is_short() -> None:
+    result = run({"big": list(range(9_000)), **IDENTITY}, limits=Limits(items=9_000))
+    assert fields_of(result)["big"] == list(range(9_000))
+    assert not any(n.startswith("nodes") for n in result.limits_hit)
+    assert_identity_kept(result)
+
+
+def test_later_containers_still_get_their_fair_share() -> None:
+    payload: dict[str, object] = {"first": ["a" * 100] * 1024}
+    payload.update({f"c{i}": ["b" * 100] * 1024 for i in range(4)})
+    result = run(payload)
+    budget = 256 * 1024 - MIN_EVENT
+    for i in range(4):
+        kept = len(json.dumps(fields_of(result)[f"c{i}"], separators=(",", ":")))
+        assert kept >= budget // 5 - 300
+    assert stored(result) <= 256 * 1024
+
+
+def test_cutting_a_text_costs_the_room_not_the_text_cap() -> None:
+    # N10: many top-level fields share one big string; each cut must measure only its room.
+    def build(size: int) -> object:
+        shared = "\U0001f600" * size
+        return {f"f{i}": shared for i in range(1024)}
+
+    assert ratio_of(build, 1_000, 64 * 1024) < 8
+
+
+def test_the_items_note_is_never_lost_among_other_notes() -> None:
+    # N13: 2 000 hostile top-level fields fill the notes; the items cut must still be told.
+    result = run({f"u{i}": (i,) for i in range(2_000)})
+    assert "items: fields" in result.limits_hit
+    assert result.limits_hit[-1] == "notes_omitted"
+    assert stored(result) <= 256 * 1024
