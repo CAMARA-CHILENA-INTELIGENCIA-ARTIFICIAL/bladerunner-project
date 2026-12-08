@@ -130,7 +130,7 @@ HOSTILE: dict[str, tuple[str, str, dict[str, object], tuple[str, ...]]] = {
             "pid": 4242,
             "uid": 0,
         },
-        ("b" * 240,),
+        (),
     ),
 }
 

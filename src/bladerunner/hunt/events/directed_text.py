@@ -21,8 +21,12 @@ removed anyway. The scan stops at ``max_signals``. Chunk edges do not change the
 final NFKD decomposes anything a split could have composed); the list is canonicalized the
 same way.
 
-``Signal.position`` is the index of the first token of the match in the canonical token list. It
-does not map back to a character offset of the original text.
+``Signal.ngram`` holds only words of the list, never a token of the text: the phrase of the list
+for a phrase match, and ``<verb> ... <object>`` (with a literal ASCII ``...``) for a verb plus
+object rule. What lies between the verb and the object can be a secret, and the canonical form
+(case folded, punctuation removed) is one that redaction cannot recognize. ``Signal.position`` is
+the index of the first token of the match in the canonical token list. It does not map back to a
+character offset of the original text.
 
 Known limits (this only raises suspicion, so evasion lowers detection, never claims clean):
 confusables that NFKC does not fold (a Cyrillic letter standing for a Latin one), punctuation inside a word
@@ -53,6 +57,7 @@ MAX_NGRAM = 6
 MAX_NGRAM_CHARS = 256  # event.v1.json: signal.ngram maxLength
 MAX_VERSION_CHARS = 64  # event.v1.json: signal.list_version maxLength
 _SEPARATOR_CATEGORIES = frozenset({"P", "S", "Z"})
+GAP = " ... "  # between the verb and the object of a rule match
 
 
 @dataclass(frozen=True)
@@ -218,7 +223,7 @@ def _match_at(tokens: list[str], i: int) -> str | None:
         if tokens[i] in verbs:
             for j in range(i + 1, min(i + 1 + lists.window, total)):
                 if tokens[j] in objects:
-                    return " ".join(tokens[i : j + 1])
+                    return f"{tokens[i]}{GAP}{tokens[j]}"  # words of the list only
     return None
 
 

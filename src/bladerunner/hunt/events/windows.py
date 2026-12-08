@@ -33,6 +33,10 @@ read, so the memory used grows with the number of events, not with the size of t
 ``sensors/limit_exceeded`` (events of a sensor that the session did not store because they went
 over a limit) is a registered pair: the session writes it, and it is cited like ``sensor_status``.
 
+Stored signals that have no canonical form (a lone surrogate) are left out of the window and the
+event is still cited, with an ``invalid_signals`` note. ``evidence_windows`` raises nothing but
+``EvidenceError`` for what the evidence holds (``ValueError`` only for its own limits).
+
 A sensor whose ``sensor_status`` says ``UNAVAILABLE`` is listed in ``sensors_unavailable``. A name
 that is not a plain one (``[a-z][a-z0-9_.-]{0,62}``, checked without a regular expression) is
 listed as ``INVALID_SENSOR`` with a ``sensor_name_invalid`` note, so it is never lost.
@@ -323,6 +327,11 @@ def _entry(event: tuple[int, str, dict[str, Any]]) -> _Entry | None:
         sensor = _sensor_name(fields.get("sensor"))
         if sensor == INVALID_SENSOR:
             notes.append(f"{ref}: sensor_name_invalid")
+    try:
+        canonical(payload["signals"])
+    except CanonicalError:  # a text a window could not hold: the event is still cited
+        notes.append(f"{ref}: invalid_signals")
+        payload["signals"] = []
     signals = tuple(
         Signal(s["kind"], s["ngram"], s["position"], s["list_version"]) for s in payload["signals"]
     )
@@ -409,11 +418,14 @@ def _cut(
 ) -> list[Window]:
     result: list[Window] = []
     current = _Builder()
-    for entry in entries:
-        if current.entries and not current.fits(entry, max_events, max_micros):
+    try:
+        for entry in entries:
+            if current.entries and not current.fits(entry, max_events, max_micros):
+                result.append(current.build(session_id, len(result), head_seq, head_sha))
+                current = _Builder()
+            current.add(entry)
+        if current.entries:
             result.append(current.build(session_id, len(result), head_seq, head_sha))
-            current = _Builder()
-        current.add(entry)
-    if current.entries:
-        result.append(current.build(session_id, len(result), head_seq, head_sha))
+    except ValueError as exc:  # stored content that no window can hold: never another error
+        raise EvidenceError("the evidence gives a window that is not valid") from exc
     return result
