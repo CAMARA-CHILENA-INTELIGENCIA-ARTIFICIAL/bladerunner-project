@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -63,7 +64,7 @@ class Evidence:
         self,
         source: str,
         type: str,
-        fields: dict[str, object],
+        fields: Mapping[str, object],
         *,
         at: float = 0,
         accepted_seq: int | None = None,
@@ -458,8 +459,9 @@ def test_missing_evidence_raises(tmp_path: Path) -> None:
         evidence_windows(tmp_path / ID)
 
 
+@pytest.mark.parametrize("altered", [1, 2])
 def test_evidence_that_changes_while_it_is_read_raises(
-    ev: Evidence, monkeypatch: pytest.MonkeyPatch
+    ev: Evidence, monkeypatch: pytest.MonkeyPatch, altered: int
 ) -> None:
     ev.exec()
     ev.exec()
@@ -467,7 +469,7 @@ def test_evidence_that_changes_while_it_is_read_raises(
 
     def changed(path: Path, seq: int) -> tuple[str, dict[str, object]]:
         digest, content = real(path, seq)
-        if seq == 1:
+        if seq == altered:
             return DIGEST, content
         return digest, content
 
