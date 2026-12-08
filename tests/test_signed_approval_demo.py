@@ -15,13 +15,14 @@ LINES = (
     "rung 3 needs a signature",
     "rejected without signature",
     "approved by demo@security",
-    "replay rejected: nonce_reused",
+    "replay rejected: transitions_since",
+    "nonce already spent: yes",
     "evidence INTACT",
     "tampered copy TAMPERED",
 )
 
 
-def test_the_demo_shows_the_seven_steps_in_order(tmp_path: Path) -> None:
+def test_the_demo_shows_its_steps_in_order(tmp_path: Path) -> None:
     done = subprocess.run(  # nosec B603 - fixed argv, no shell
         [sys.executable, str(DEMO)], cwd=tmp_path, capture_output=True, timeout=300, check=False
     )
@@ -33,3 +34,6 @@ def test_the_demo_shows_the_seven_steps_in_order(tmp_path: Path) -> None:
         assert found >= 0, f"{line!r} missing or out of order in:\n{out}"
         position = found + len(line)
     assert done.stderr.decode("ascii") == ""
+    # The refusal is `not_executable`, and the recorded decision names why: no signature.
+    assert "rejected without signature (not_executable)" in out
+    assert "propose_only, signature_missing" in out

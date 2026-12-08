@@ -719,8 +719,8 @@ def test_demo_that_could_not_start_is_not_run() -> None:
 
 APPROVAL_DEMO_OUT = (
     "rung 1 executed\nrung 2 executed\nrung 3 needs a signature\nrejected without signature\n"
-    "approved by demo@security\nreplay rejected: nonce_reused\nevidence INTACT\n"
-    "tampered copy TAMPERED\n"
+    "approved by demo@security\nreplay rejected: transitions_since\nnonce already spent: yes\n"
+    "evidence INTACT\ntampered copy TAMPERED\n"
 )
 
 
