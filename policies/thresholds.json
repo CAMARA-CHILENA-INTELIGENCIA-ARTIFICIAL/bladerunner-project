@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "rungs": {
+    "1": {"min_corroborations": 0},
+    "2": {"min_corroborations": 0},
+    "3": {"min_corroborations": 1},
+    "4": {"min_corroborations": 1}
+  }
+}
