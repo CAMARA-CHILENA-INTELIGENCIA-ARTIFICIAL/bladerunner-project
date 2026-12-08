@@ -584,3 +584,38 @@ def test_signal_shape_is_closed_and_bounded(where: str) -> None:
         assert validate(instance, schema) != [], key
     instance, schema = build({**SIGNAL, "ngram": "😀" * 256})
     assert validate(instance, schema) == []
+
+
+def test_validating_many_events_reads_and_checks_the_schema_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads: list[str] = []
+    checks: list[int] = []
+    read, check = events_schema._read_packaged, events_schema.check_schema
+
+    def counted_read(name: str) -> dict[str, Any]:
+        reads.append(name)
+        return read(name)
+
+    def counted_check(*args: Any, **kwargs: Any) -> None:
+        checks.append(1)
+        check(*args, **kwargs)
+
+    monkeypatch.setattr(events_schema, "_PACKAGED", {})
+    monkeypatch.setattr(events_schema, "_read_packaged", counted_read)
+    monkeypatch.setattr(events_schema, "check_schema", counted_check)
+    event = _event()
+    event["source"], event["type"], event["fields"] = "pod", "exec", {"pid": 12}
+    assert events_schema.validate_event(event) == []
+    once = len(checks)
+    for _ in range(50):
+        assert events_schema.validate_event(event) == []
+    assert reads == ["event.v1"]
+    assert len(checks) == once
+
+
+def test_a_cached_schema_is_never_handed_out() -> None:
+    first = load_schema("event.v1")
+    first["$defs"]["signal"]["properties"]["ngram"]["maxLength"] = 1
+    assert load_schema("event.v1")["$defs"]["signal"]["properties"]["ngram"]["maxLength"] == 256
+    assert events_schema.validate_event(_event()) == []
