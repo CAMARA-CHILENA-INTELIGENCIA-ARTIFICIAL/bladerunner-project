@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import threading
 from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import Final, NoReturn, Protocol
 
 from bladerunner.hunt.proposals import TargetRef
 from bladerunner.policy.models import ActionName, Rung
@@ -41,35 +41,53 @@ class CapabilityRefused(PermissionError):
 
 
 class Capability:
-    """A one-use permission for one (decision_id, action). Only ``issue_capability`` makes one."""
+    """A one-use permission for one (decision_id, action, target). Only ``issue_capability`` makes one."""
 
-    __slots__ = ("_action", "_decision_id", "_lock", "_spent")
+    __slots__ = ("_action", "_decision_id", "_lock", "_spent", "_target")
 
-    def __init__(self, token: object, decision_id: str, action: ActionName) -> None:
+    def __init__(
+        self, token: object, decision_id: str, action: ActionName, target: TargetRef
+    ) -> None:
         if token is not _TOKEN:
             raise TypeError("only the policy engine issues a Capability")
         self._decision_id = decision_id
         self._action = action
+        self._target = target
         self._spent = False
         self._lock = threading.Lock()
 
     def __repr__(self) -> str:
         return "Capability(<opaque>)"
 
-    def _spend(self, decision_id: str, action: ActionName) -> None:
+    def __copy__(self) -> Capability:
+        raise TypeError("a Capability cannot be copied")
+
+    def __deepcopy__(self, memo: object) -> Capability:
+        raise TypeError("a Capability cannot be copied")
+
+    def __reduce_ex__(self, protocol: object) -> NoReturn:
+        raise TypeError("a Capability cannot be pickled")
+
+    def _spend(self, decision_id: str, action: ActionName, target: TargetRef) -> None:
         with self._lock:
-            if decision_id != self._decision_id or action is not self._action:
+            if (
+                decision_id != self._decision_id
+                or action is not self._action
+                or target != self._target
+            ):
                 raise CapabilityRefused("foreign_capability")
             if self._spent:
                 raise CapabilityRefused("spent_capability")
             self._spent = True
 
 
-def issue_capability(decision_id: str, action: ActionName) -> Capability:
+def issue_capability(decision_id: str, action: ActionName, target: TargetRef) -> Capability:
     """Issue a capability. The policy engine is the only caller."""
     if not isinstance(decision_id, str) or not _DECISION_ID.fullmatch(decision_id):
         raise ValueError("decision_id must look like dc-<n>")
-    return Capability(_TOKEN, decision_id, ActionName(action))
+    if not isinstance(target, TargetRef):
+        raise TypeError("target must be a TargetRef")
+    return Capability(_TOKEN, decision_id, ActionName(action), target)
 
 
 @dataclass(frozen=True)
@@ -128,7 +146,7 @@ class GuardedActuator:
         capability = order.capability
         if capability is None:
             raise CapabilityRefused("no_capability")
-        capability._spend(order.decision_id, self.action)
+        capability._spend(order.decision_id, self.action, order.target)
 
     def apply(self, order: ActionOrder) -> ActionResult:
         self._guard(order)

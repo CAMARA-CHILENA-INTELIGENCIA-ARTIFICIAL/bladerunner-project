@@ -42,9 +42,9 @@ def _spy() -> SpyActuator:
 
 def test_capability_cannot_be_built_directly() -> None:
     with pytest.raises(TypeError):
-        Capability("dc-1", ActionName.SUSPEND)  # type: ignore[call-arg]
+        Capability("dc-1", ActionName.SUSPEND, _target())  # type: ignore[call-arg]
     with pytest.raises(TypeError):
-        Capability(object(), "dc-1", ActionName.SUSPEND)  # type: ignore[arg-type]
+        Capability(object(), "dc-1", ActionName.SUSPEND, _target())  # type: ignore[arg-type]
 
 
 def test_order_validates_decision_id() -> None:
@@ -189,12 +189,14 @@ def test_base_hooks_are_abstract() -> None:
 def test_capability_repr_is_opaque_and_issue_validates() -> None:
     assert repr(issue_capability("dc-1", ActionName.SUSPEND, _target())) == "Capability(<opaque>)"
     with pytest.raises(ValueError):
-        issue_capability("nope", ActionName.SUSPEND)
+        issue_capability("nope", ActionName.SUSPEND, _target())
+    with pytest.raises(TypeError):
+        issue_capability("dc-1", ActionName.SUSPEND, "t")  # type: ignore[arg-type]
 
 
 def test_capability_cannot_be_copied_or_pickled() -> None:
     cap = issue_capability("dc-1", ActionName.SUSPEND, _target())
-    for clone in (copy.copy, copy.deepcopy, lambda c: pickle.loads(pickle.dumps(c))):  # noqa: S301
+    for clone in (copy.copy, copy.deepcopy, lambda c: pickle.loads(pickle.dumps(c))):
         with pytest.raises(TypeError):
             clone(cap)
     for proto in range(pickle.HIGHEST_PROTOCOL + 1):
@@ -206,7 +208,11 @@ def test_capability_bound_to_target() -> None:
     spy = _spy()
     cap = issue_capability("dc-1", ActionName.SUSPEND, _target())
     other = TargetRef(
-        cluster="c1", namespace="agents", kind="Pod", name="p1", uid="99999999-2222-3333-4444-555555555555"
+        cluster="c1",
+        namespace="agents",
+        kind="Pod",
+        name="p1",
+        uid="99999999-2222-3333-4444-555555555555",
     )
     with pytest.raises(CapabilityRefused) as exc:
         spy.apply(ActionOrder("dc-1", other, cap))
