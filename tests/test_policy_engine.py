@@ -1420,3 +1420,52 @@ def test_a_justification_that_redaction_would_change_is_refused(tmp_path: Path) 
     assert rejected and "redaction" in rejected[-1]["reason"]
     decision = [e["payload"] for e in events if e["type"] == "policy_decision"][-1]
     assert (decision["outcome"], decision["reasons"]) == ("reject", ["invalid_proposal"])
+
+
+# --- The verifier enforces the policy the engine records (I3) -------------------------------
+
+
+def verifier_with(rig: Rig, **changes: Any) -> ApprovalVerifier:
+    fields: dict[str, Any] = {
+        "signers": rig.policy.signers,
+        "roles": rig.policy.signer_roles,
+        "max_validity": rig.policy.approval_validity,
+        "two_person_rungs": rig.policy.two_person_rungs,
+    }
+    fields.update(changes)
+    return ApprovalVerifier(
+        rig.policy.signers_path,
+        fields["signers"],
+        fields["roles"],
+        rig.nonces,
+        rig.resolver,
+        max_validity=fields["max_validity"],
+        two_person_rungs=fields["two_person_rungs"],
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["signers", "roles", "two_person_rungs", "max_validity"],
+)
+def test_the_engine_refuses_a_verifier_that_enforces_another_policy(
+    tmp_path: Path, approval_keys: dict[str, Path], change: str
+) -> None:
+    rig = Rig()
+    other = {
+        "signers": signed_policy(tmp_path, approval_keys).signers,
+        "roles": {**rig.policy.signer_roles, "operator": frozenset({3, 4, "extend_ttl"})},
+        "two_person_rungs": frozenset(),
+        "max_validity": rig.policy.approval_validity + timedelta(seconds=1),
+    }
+    verifier = verifier_with(rig, **{change: other[change]})
+    spies = list(make_spies().values())
+    with pytest.raises(ValueError, match="verifier"):
+        PolicyEngine(rig.policy, spies, verifier, rig.checker, rig.clock)
+
+
+def test_a_verifier_may_hold_approvals_for_less_time_than_the_policy() -> None:
+    rig = Rig()
+    verifier = verifier_with(rig, max_validity=rig.policy.approval_validity / 2)
+    spies = list(make_spies().values())
+    assert PolicyEngine(rig.policy, spies, verifier, rig.checker, rig.clock).policy is rig.policy

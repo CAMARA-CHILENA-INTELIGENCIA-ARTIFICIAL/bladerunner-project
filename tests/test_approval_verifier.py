@@ -1148,3 +1148,17 @@ def test_the_verifier_shows_its_resolver_and_it_cannot_be_replaced(
     assert bench.verifier.resolver is bench.resolver
     with pytest.raises(AttributeError):
         bench.verifier.resolver = bench.resolver  # type: ignore[misc]
+
+
+def test_the_verifier_shows_what_it_enforces_read_only(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    verifier = bench.verifier
+    assert verifier.signers_text == bench.allowed.text
+    assert dict(verifier.roles) == dict(ROLES)
+    with pytest.raises(TypeError):
+        verifier.roles["operator"] = frozenset({4})  # type: ignore[index]
+    assert verifier.two_person_rungs == TWO_PERSON
+    assert verifier.max_validity == VALIDITY
+    for name in ("signers_text", "roles", "two_person_rungs", "max_validity"):
+        with pytest.raises(AttributeError):
+            setattr(verifier, name, None)
