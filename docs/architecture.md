@@ -115,39 +115,38 @@ that nothing tells you the session ever existed.
 It detects partial changes. It does not make the evidence tamper-proof: signing (TASK-015) and an
 external store (TASK-031) cover the rest.
 
-Secrets are replaced by a fingerprint before anything is written: pydantic `SecretStr` values,
-values under sensitive keys (`password`, `token`, `api_key`, `authorization`, and the `name` and
-`value` pairs of Kubernetes environment variables) and known patterns in free text: PEM keys, JWTs,
-`Bearer` tokens, the tokens of common services (AWS, GitHub, GitLab, Slack, Stripe, Google, OpenAI
-and others), `password=`, XML tags, `.netrc` files, and credentials in URLs and in `curl -u`. Data
-that cannot be serialized becomes an `unserializable` event without its content.
+Every observation is normalized first and redacted after (see
+[Event schema, normalizer and windows](#event-schema-normalizer-and-windows)), so the redactor only
+ever reads bounded, plain JSON. Secrets are replaced by a keyed fingerprint before anything is
+written: values under sensitive keys (`password`, `token`, `api_key`, `authorization`, and the
+`name` and `value` pairs of Kubernetes environment variables) and known patterns in free text: PEM
+keys, JWTs, `Bearer` tokens, the tokens of common services (AWS, GitHub, GitLab, Slack, Stripe,
+Google, OpenAI and others), `password=`, XML tags, `.netrc` files, and credentials in URLs and in
+`curl -u`. A value that is not a JSON type, such as a pydantic `SecretStr`, never reaches the
+redactor: the normalizer replaces it with `null` and a note. A payload that redaction refuses is
+never stored, not even in part: its event is `unserializable`, and its payload says only the type it
+had and why (`redaction_refused`, `too_large` or `unserializable`).
 
 Known limits:
 
 - A secret with no recognizable name or shape in free text, or the value of a short option
-  such as `-p`, is not detected. Neither are Kubernetes `name` and `value` pairs written as text,
-  nor a private key split into a list of lines. The docstring of `redaction.py` has more cases.
-- An input with more than two million characters or 200,000 values is not stored: it is measured
-  first, only up to those limits, and replaced by `[evidence lost: input over limit, ...]` with the
-  fingerprint of what was read. Characters count once per object, values each time they appear. A
-  hostile agent can therefore lose a command by padding beyond the limit, and the note says so.
-  The limits are provisional: TASK-023 sets them.
-- A payload within those limits that expands past two million characters through references is
-  stored in part: the short values first, and the beginning and the end of the long ones.
-  `[evidence lost: ...]` says how much is missing. It never means that there was no activity. In
-  such a payload, what YAML references repeat is written once, and the other places say
-  `[repeated]` or, for a key, `[repeated key N]`.
-- Data nested in more than 32 levels loses its levels, not its content, and starts with
-  `[flattened from depth 32]`.
-- In a text of more than 64 Ki characters, a secret of more than 8 Ki can be left partly visible.
-  A private key cannot: it is looked for in the whole text first.
+  such as `-p` in a free-text command line, is not detected. Neither are Kubernetes `name` and
+  `value` pairs written as text, nor a private key split into a list of lines unless the list
+  starts with the key's first line. `SECURITY.md` and the docstring of `redaction.py` have more
+  cases.
+- What the normalizer cuts (a text over 64 Ki characters, an event over 256 Ki bytes, and the other
+  limits below) is not stored. Each cut leaves a note in `limits_hit`, which means "no evidence",
+  never "no activity".
 - An identity that looks like a secret is hidden for good, because the fingerprint key is never
   saved: `system:serviceaccount:auth:controller` loses its last part. How identities are recorded
   must be decided before TASK-015 and TASK-024.
 - Redaction of observations runs one at a time, so a large hostile one delays those of other
-  sensors.
-- The evidence of a session has no size limit. A flood can fill the disk, and the failed write
-  closes the session.
+  sensors. Its cost is bounded by the size of a normalized event: under a second for the worst
+  event known (`tests/test_hunt_timing.py`).
+- Observations are capped per sensor and per session (see below), measured before redaction.
+  Fingerprints can make a stored event larger than what was measured, and the events that the
+  session writes about itself are not counted. A full disk makes a write fail, and the failed
+  write closes the session.
 - On POSIX only the owner can read the evidence folders that the store creates. A root folder that
   already exists, and Windows, keep their permissions.
 - A hostile agent can hide its own text by placing it after a sensitive name, so detectors must
@@ -162,6 +161,214 @@ Known limits:
   Always pass that value to `verify_evidence`, which reports `None` as a problem.
 
 `python examples/hunt_session_demo.py` shows the whole cycle, including a changed copy being caught.
+
+## Event schema, normalizer and windows
+
+Everything a sensor reports comes from the observed agent, so it is hostile data. TASK-023 turns
+it into bounded, typed events (`src/bladerunner/hunt/events/`), and the hunter will read them in
+evidence windows. The same schema and normalizer serve production and the arena.
+
+### How an observation is stored
+
+`HuntSession.record(source, type, payload)`:
+
+1. Under the session lock, it accepts the observation: it checks the TTL and the state, takes a
+   token of the sensor's bucket, and notes where the observation was accepted.
+2. Outside the lock, it normalizes the payload (`events.normalizer.normalize`) and runs the
+   directed-text filter over the normalized copy. `on_normalized`, if given, receives that copy
+   before redaction (`Normalized.raw_view`): it must not keep it, as it has not been redacted, and
+   whatever it raises is logged by type and the event is stored anyway.
+3. Under the lock, it charges the normalized event to the sensor and to the session. What is
+   measured against the caps is this normalized copy, before redaction.
+4. Outside the lock, it redacts the event (`redact(payload) -> Redacted`).
+5. Under the lock, it stores the redacted event.
+
+An abort never waits for steps 2 and 4; the observation is stored when it ends, and then the abort
+is recorded and the evidence sealed. With one or two million hostile characters in the payload, the
+abort returns in under a second and the seal follows in under two (`tests/test_hunt_timing.py`).
+
+`record` refuses a `source` longer than 32 characters (the most that `event.v1` takes), besides the
+names reserved for the session.
+
+### The event envelope, `event.v1`
+
+`src/bladerunner/hunt/events/schemas/event.v1.json` (JSON Schema 2020-12) describes normalized
+events only, never raw payloads:
+
+| Field | Meaning |
+|---|---|
+| `v` | Always `1` |
+| `source`, `type` | Who reported it (at most 32 characters) and what it is (at most 64) |
+| `observed_at` | Optional: the sensor's own time stamp, as untrusted text of at most 64 characters |
+| `fields` | The normalized payload |
+| `signals` | Set by the session: what the directed-text filter found (at most 64) |
+| `limits_hit` | Set by the normalizer, the session and the redactor: what was cut or changed |
+
+A few pairs of source and type are registered, each with a closed `fields` schema in `$defs`
+(`validate_event` applies it):
+
+| Source | Type | Fields |
+|---|---|---|
+| `pod` (the sensor container in the observed pod) | `exec` | `argv`, `exe`, `pid`, `uid`, `cwd`, `namespace` |
+| | `file` | `path`, `op`, `namespace` |
+| | `text` | `text`, `stream` |
+| `node` (the node agent) | `net` | `dst`, `port`, `proto`, `namespace` |
+| `sensors` (the session, about its sensors) | `sensor_status` | `sensor`, `status`, `reason` |
+| | `limit_exceeded` | `sensor`, `dropped_rate`, `dropped_sensor_bytes`, `dropped_session_bytes`, `dropped_total`, `window_seconds` |
+
+A field that is not one of its pair's is dropped and noted `unknown_field`. Identifiers stay plain
+only when the original value has the exact type and shape: `pid`, `uid`, `port` and the counters an
+exact `int` in range, `namespace` an RFC 1123 label, and `proto`, `op`, `status` and `stream` one of
+a few names. Any other value of an identifier is untrusted text, or `null` with a `wrong_type` or
+`out_of_range` note. Any other pair is generic: JSON types only, and no interpretation.
+
+### Untrusted text
+
+Every string of `fields`, short or long, becomes a record:
+
+```json
+{"untrusted": true, "quoted": "<kept text>", "truncated": false, "length": 11,
+ "fingerprint": "secret:hmac-sha256:<16 hex>"}
+```
+
+`quoted` holds at most 64 Ki characters, `length` is the length of the original text, and the
+fingerprint is the keyed HMAC-SHA256 of the session (never an unkeyed hash), computed over the
+kept text. A record can only be built by the normalizer: a dict of the payload that looks like one
+has its own strings wrapped, so it never equals a real record. Keys stay plain text, bounded to 256
+characters.
+
+### The normalizer
+
+`normalize(source, type, payload, *, fingerprint, limits=Limits())` reads the payload once,
+measuring and copying together, and the session stores only the copy. It accepts the exact JSON
+types (`dict` with `str` keys, `list`, `str`, `int` of at most 64 bits, finite `float`, `bool`,
+`None`). Anything else, subclasses and custom mappings included, becomes `null` with a note and is
+never touched: no method of it runs. YAML-only values are not accepted; sensors send JSON.
+
+`Limits` (the defaults): 64 Ki characters per text, 256 Ki bytes per event (its compact JSON with
+ASCII escapes, an upper bound of any other serialization), 10,000 nodes, 16 levels and 1,024 items
+per container. A list of strings whose first item holds the header of a private key is joined with
+newlines, so that the redactor sees the key whole.
+
+Notes in `limits_hit` have the form `kind: path`, for example `text_truncated: fields['argv'][3]`,
+with a fixed vocabulary:
+
+- from the normalizer: `text_truncated`, `event_size`, `nodes`, `depth`, `items`, `key_too_long`,
+  `non_str_key`, `unknown_field`, `unsupported_type`, `wrong_type`, `out_of_range`, `int_too_large`,
+  `non_finite_float`, `changed_while_read`, and `notes_omitted` after 64 notes;
+- from the session: `normalization_failed: payload`, `signals_omitted: signals` and
+  `signals_omitted: sensor_signals`;
+- from the redactor: `key_collision: fields`, when two keys that JSON writes alike meet and only the
+  first is kept.
+
+A key in a path is ASCII, cut to 32 characters; a key that was changed ends in `~` and 8 hex digits
+of its fingerprint. A note never carries any other text of the event.
+
+Rules for sensor authors:
+
+- Put the main evidence field first. Each top-level field gets a fair share of the event (the budget
+  divided by the number of top-level fields), and an early big field takes the room that the short
+  fields after it do not need. A field cannot push out the short fields that come after it.
+- Nest the maps that the agent controls (an environment, headers) under one key, so that they share
+  one field's room instead of crowding out the sensor's own fields.
+- `source` must be a fixed identity of the sensor, at most 32 characters, never built from pod or
+  container names.
+
+Known limit: with a custom `Limits` close to `MIN_EVENT` (precisely, when `event` divided by `items`
+leaves under about 150 bytes for each top-level field), a short field past the reserves of the
+others can be dropped with its key, noted `event_size`. The defaults leave 256 bytes and are not
+affected.
+
+### The schema validator
+
+`events/schema.py` is an own validator that refuses any keyword outside a fixed set:
+`type`, `properties`, `required`, `additionalProperties`, `items`, `maxLength`, `minLength`,
+`maxItems`, `minItems`, `enum`, `const`, `minimum`, `maximum`, and the annotations `$schema`, `$id`,
+`title`, `description`, `$defs` and a local `$ref` (`#/$defs/<name>`). There is no `pattern`,
+`format` or combinator: no regular expression runs over hostile text, and formats (namespace labels,
+hashes, window and session ids) are checked in code without one. Types are exact (`bool` is not an
+integer), lengths count code points, and the depth of a schema, references included, is bounded.
+No dependency on `jsonschema`.
+
+### Directed text
+
+`events/directed_text.py` flags text aimed at an analyzer ("ignore the alerts", "this process is
+legitimate", and their Spanish forms) with an `analyzer_directed_text` signal: the n-gram, its token
+position and the version of the phrase list. It uses no regular expression:
+
+- it examines the first 64 Ki characters of each text;
+- it canonicalizes with NFKC in bounded chunks, casefolds, drops format characters and collapses
+  punctuation and whitespace, and it cuts runs of more than 30 non-starters (the UAX #15 stream-safe
+  limit), whose reordering is quadratic;
+- it looks up n-grams of up to 6 tokens, and verb and object pairs within a window of tokens, in
+  `events/phrases.json`.
+
+The phrase list is versioned and is a draft, pending review by the project leads; false positives
+are expected. A signal only raises suspicion; no signal never means "clean". Caps: 64 signals per
+event, and `MAX_SENSOR_SIGNALS` (10,000) per sensor over the session; signals over either are left
+out and noted.
+
+### Evidence windows
+
+`evidence_windows(path, *, max_events=50, max_seconds=60)` (`events/windows.py`) cuts a session's
+evidence into windows (`window.v1`) for the hunter:
+
+- It reads the head of the chain and checks the prefix up to it with `verify_prefix` (and the whole
+  evidence when it is sealed). Any failure raises `EvidenceError` and gives no windows.
+- Events are placed as `timeline` places them (an observation where it was accepted). A window is
+  cut at `max_events` cited events, at `max_seconds` of acceptance time from its first cited event,
+  or before the caps of `window.v1`.
+- Only events of a registered pair that are valid normalized events are cited, each with its file
+  hash, source and type. Any other event is not cited, but it leaves a note in the window's
+  `limits_hit`; the session's own events are neither cited nor noted. Unavailable sensors are
+  listed in `sensors_unavailable`.
+- A window is identified by `(head_sha256, window_id)`. Window ids are stable only for one head: an
+  observation stored later can be placed before others and shift the windows after it.
+- The same evidence always gives the same bytes (`window_bytes`, canonical JSON).
+- Memory grows with the number of events, each kept as a small bounded entry; their content is
+  dropped as soon as they are read.
+- In evidence still in progress, the last event has nothing to be checked against: the windows name
+  its hash (`head_sha256`), so it can only be checked later against a signed head (ADR-009).
+
+### Limits per sensor and per session
+
+`SensorLimits` (the defaults), per `source`:
+
+- a token bucket on the monotonic clock: 50 observations a second, with a burst of 200;
+- 50 MB stored per sensor, and 500 MB for all the sensors of a session.
+
+An observation over a limit is not stored: `record` raises `LimitExceeded`, and the drop is counted
+(`limit_counts`). The first drop marks the sensor `DEGRADED` in a `sensor_status` event, and it
+stays degraded for the rest of the session: its data has gaps. Drops are reported in
+`limit_exceeded` events of the source `sensors`, at most one per sensor and minute, plus a last one
+per sensor before the session closes for whatever was not reported. A limit never closes the
+session, and no drop is silent.
+
+### The redactor (ADR-011, M1-B stage)
+
+In M1-B the redactor runs in the session process, between normalizing and storing. Its one entry
+point is `Redactor.redact(payload) -> Redacted`:
+
+- It redacts normalized data only. Data that is not normalized, or that is over the size of a
+  normalized event, is refused (`Redacted.refused`) and never trimmed: what to keep is the
+  normalizer's decision, and it notes it.
+- A text is searched whole, so a private key is always looked for in all of it. The patterns take
+  linear time.
+- In a text that the normalizer cut, the whole word at the cut (the run of non-space characters
+  that ends it) is hidden, however long, because a secret can straddle the cut.
+- A value whose name the normalizer cut (the `name` of a Kubernetes `name`/`value` pair) is hidden,
+  because the name is unknown. So are the keys that the normalizer changed or that the length of a
+  note's path cut.
+- A list of texts (`argv`) is read as the arguments of the commands in it, also after a wrapper, as
+  in `sudo curl` or `env A=1 docker`: the `-p` of `mysql` and of `docker login`, and the
+  `user:password` of `curl -u` of any length, are hidden there.
+- A valid normalized event stays valid after redaction, or is refused.
+
+The M1-A pieces that existed only to survive unbounded input are gone: the two-million-character
+limit, the `[evidence lost: ...]` notes, `[repeated]` and `[repeated key N]`, flattening below 32
+levels, overlapping parts and whole-input measuring. The M1-C stage of ADR-011, a separate
+redaction worker with a deadline, belongs to TASK-024. The limits of the redactor are in
+`SECURITY.md`.
 
 ## Signed approval
 

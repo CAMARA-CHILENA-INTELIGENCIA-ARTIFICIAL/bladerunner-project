@@ -33,6 +33,13 @@ a hostile key (the redactor hides every changed key, and one that the path cuts)
 ``fields`` may be a value that was cut.
 The result has not been through the redactor: ``raw_view`` is for memory only.
 
+The vocabulary: this module writes ``text_truncated``, ``event_size``, ``nodes``, ``depth``,
+``items``, ``key_too_long``, ``non_str_key``, ``unknown_field``, ``unsupported_type``,
+``wrong_type``, ``out_of_range``, ``int_too_large``, ``non_finite_float``,
+``changed_while_read`` and, past the cap of notes, ``notes_omitted``. Others add to the same list: the session
+``normalization_failed: payload``, ``signals_omitted: signals`` and
+``signals_omitted: sensor_signals``, and the redactor ``key_collision: fields``.
+
 Registered pairs: a few pairs of source and type have closed, typed fields (``REGISTERED_PAIRS``;
 ``pod`` is the sensor container in the observed pod, ``node`` the node agent, ``sensors`` the
 session writing about its own sensors). A field that is not one of the pair's is dropped with an

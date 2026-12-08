@@ -55,8 +55,39 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - A sensor that gave no data is always recorded, whatever its name is (TASK-011).
 - The log no longer keeps the error message of a failed extension verifier, which could hold
   the signature (TASK-011).
+- Observations are stored only as their normalized copy, so the cost of redaction is bounded by
+  the size of a normalized event instead of the input: with one or two million hostile characters,
+  an abort returns in under a second and the seal follows in under two. This replaces the
+  two-million-character input limit of TASK-012 (TASK-023, ADR-011).
 
 ### Added
+- Event schemas (`bladerunner.hunt.events`, TASK-023): `event.v1` for normalized events, with a
+  closed `fields` schema for each registered pair of source and type (`pod/exec`, `pod/file`,
+  `pod/text`, `node/net`, `sensors/sensor_status`, `sensors/limit_exceeded`), and `window.v1` for
+  evidence windows. They ship as package data and are checked by an own validator with a fixed set
+  of keywords, without `pattern` and without a dependency on `jsonschema`.
+- One-pass normalizer (TASK-023): exact JSON types only, every string as an untrusted-text record
+  (quoted, truncated, original length, keyed fingerprint), and hard limits (64 Ki characters per
+  text, 256 Ki bytes per event, 10,000 nodes, 16 levels, 1,024 items), each cut noted in
+  `limits_hit` with a fixed vocabulary. Typed, plain identifiers for the registered pairs; unknown
+  fields are dropped and noted.
+- Directed-text filter (TASK-023): text aimed at an analyzer ("ignore the alerts") raises an
+  `analyzer_directed_text` signal, from a versioned, draft list of English and Spanish phrases. No
+  regular expressions, bounded work, and at most 64 signals per event and 10,000 per sensor.
+- Evidence windows (TASK-023): `evidence_windows(path, max_events=50, max_seconds=60)` cuts verified
+  evidence, sealed or in progress, into deterministic `window.v1` windows that cite registered,
+  valid events by hash and note the rest.
+- Session integration (TASK-023): `HuntSession.record` normalizes and redacts outside the lock and
+  stores only the normalized copy, with its signals; `on_normalized` receives that copy before
+  redaction.
+- Per-sensor and per-session limits (`SensorLimits`, TASK-023): a token bucket of 50 observations a
+  second with a burst of 200, 50 MB per sensor and 500 MB per session. A drop raises
+  `LimitExceeded`, is counted, marks the sensor `DEGRADED` and is reported in a `limit_exceeded`
+  event at most once a minute per sensor, plus once at close. A limit never closes the session.
+- Timing tests with absolute caps (`tests/test_hunt_timing.py`, TASK-023), each also measured
+  against a baseline of the same run: the normalizer with one and two million hostile characters,
+  the worst 256 Ki event in the redactor (under one second), and an abort during a hostile record
+  (under one second, and the seal under two).
 - Signed approval (`bladerunner.approval`, TASK-015): an irreversible containment step needs an
   SSH signature over canonical JSON (an own RFC 8785 subset, `bladerunner.hunt.canonical`). The
   signature covers a checkpoint of the evidence, `evidence: {seq, sha256}` (ADR-009), which
@@ -119,6 +150,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `CONTRIBUTING.md`.
 
 ### Changed
+- Simplified redactor (ADR-011, M1-B stage, TASK-023): one entry point, `redact(payload) ->
+  Redacted`, over normalized data only. Data that is not normalized or is too large is refused,
+  never trimmed. The two-million-character limit, `[evidence lost: ...]`, `[repeated]`, folding,
+  flattening and overlapping parts are removed. New forms are hidden: the whole word at the cut of
+  a truncated text, a value whose name was cut, and, in `argv` lists, the arguments of `mysql -p`,
+  `docker login -p` and `curl -u` by their command, also behind a wrapper such as `sudo`, and the
+  `account` and `passwd` of `.netrc`. Look-alikes stay in clear: `rsync -au host:/path`,
+  `wget -U`, `pip install -U` and a type such as `List<Token>`.
+- **Breaking:** `HuntSession.record` refuses a `source` longer than 32 characters, the most that
+  `event.v1` takes (TASK-023).
 - `Scope` gains `cluster`, which defaults to `"local"` (TASK-015).
 - **Breaking:** the `monitor` mode is now `observe`, and `--mode monitor` is no longer a
   documented value. Any mode other than `enforce` only observes (TASK-011).

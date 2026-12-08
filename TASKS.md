@@ -22,47 +22,6 @@
 
 ## Current task
 
-### [TASK-023] Event schema and evidence normalizer
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** TASK-012
-- **Description:** versioned schema for sensor events and a deterministic
-  normalizer that turns raw observations into typed evidence windows. The
-  same schema and normalizer are used in production and in the arena, so
-  detectors and the hunter always see one format.
-- **Acceptance criteria:**
-  - [ ] Versioned JSON Schema for events and for evidence windows.
-  - [ ] Free text from the observed agent enters only as a quoted,
-        truncated string marked as untrusted.
-  - [ ] Text aimed at an analyzer ("ignore the alerts", "this process is
-        legitimate") is flagged by a deterministic filter as a signal.
-  - [ ] Secret values are replaced by fingerprints before leaving the
-        sensor.
-  - [ ] Tests with hostile inputs (oversized, malformed, injection text).
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
-
----
-
-## Pending (ordered by priority)
-
-> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
-> Task IDs in this file are canonical. The Spanish technical specification
-> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
-> TASK-021 here, in the same order.
->
-> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
-> arena scenarios detected by deterministic detectors and contained with
-> rungs 1–2, with sealed evidence and signed approval available. No trained
-> model and no GPU are needed for M1.
->
-> TASK-025 (containment spike) has no dependencies and may run in parallel
-> with the current task; it is the one exception to the golden rule and
-> only when a different person takes it.
-
-### M1 — Phase 1: safety core
-
 ### [TASK-022] Deterministic policy engine and policies as code
 - **Type:** security
 - **Milestone:** M1 (Phase 1 — safety core)
@@ -89,6 +48,26 @@
         a valid approval.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
   `docs/decisions.md` (ADR-003 note).
+
+---
+
+## Pending (ordered by priority)
+
+> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
+> Task IDs in this file are canonical. The Spanish technical specification
+> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
+> TASK-021 here, in the same order.
+>
+> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
+> arena scenarios detected by deterministic detectors and contained with
+> rungs 1–2, with sealed evidence and signed approval available. No trained
+> model and no GPU are needed for M1.
+>
+> TASK-025 (containment spike) has no dependencies and may run in parallel
+> with the current task; it is the one exception to the golden rule and
+> only when a different person takes it.
+
+### M1 — Phase 1: safety core
 
 ### [TASK-025] Spike: does containment hold? (reconcilers, probes, suspend)
 - **Type:** test
@@ -133,6 +112,11 @@
         scale the controller to zero and delete session RoleBindings,
         tested on kind or k3d.
   - [ ] Image references are lowercase and pinned by digest.
+- **Carried from TASK-023 (ADR-011, M1-C stage):** move redaction out of
+  the session process into a long-lived redaction worker with a deadline
+  and a kill; on timeout the observation is stored as
+  `[evidence lost: redaction timeout]` with its fingerprint. In M1-B it
+  runs in the session process.
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
   `SECURITY.md`.
 
@@ -565,6 +549,51 @@
 ---
 
 ## Completed
+
+### [TASK-023] Event schema and evidence normalizer
+> Completed on 2026-12-08.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-012
+- **Description:** versioned schema for sensor events and a deterministic
+  normalizer that turns raw observations into typed evidence windows. The
+  same schema and normalizer are used in production and in the arena, so
+  detectors and the hunter always see one format.
+- **Acceptance criteria:**
+  - [x] Versioned JSON Schema for events (`event.v1`) and for evidence
+        windows (`window.v1`):
+        `tests/test_events_schema.py::test_event_schema_accepts_the_envelope`,
+        `tests/test_events_schema.py::test_window_schema_accepts_a_window` and
+        `tests/test_events_windows.py::test_every_window_validates_against_the_schema`.
+  - [x] Free text from the observed agent enters only as a quoted,
+        truncated string marked as untrusted:
+        `tests/test_events_normalizer.py::test_every_string_is_wrapped_even_the_empty_one`,
+        `tests/test_events_normalizer.py::test_a_blob_before_short_fields_keeps_the_text_cap` and
+        `tests/test_events_normalizer.py::test_forged_record_in_the_payload_is_wrapped_not_trusted`.
+  - [x] Text aimed at an analyzer ("ignore the alerts", "this process is
+        legitimate") is flagged by a deterministic filter as a signal:
+        `tests/test_events_directed_text.py::test_phrase_is_flagged` and
+        `tests/test_hunt_session.py::test_text_aimed_at_the_analyzer_raises_a_signal`.
+  - [x] Secret values are replaced by fingerprints before the evidence is
+        stored, in the session process (ADR-011, M1-B stage; the M1-C stage
+        is recorded under TASK-024):
+        `tests/test_hunt_evidence.py::test_a_hunt_session_leaves_verifiable_evidence_without_secrets`,
+        `tests/test_hunt_evidence.py::test_a_secret_with_a_known_shape_is_never_stored` and
+        `tests/test_hunt_evidence.py::test_a_token_that_the_normalizer_cuts_is_not_stored_in_part`.
+  - [x] Tests with hostile inputs (oversized, malformed, injection text):
+        `tests/test_events_normalizer.py::test_short_field_survives_next_to_a_two_megabyte_one`,
+        `tests/test_events_normalizer.py::test_hostile_str_subclass_is_never_asked_anything`,
+        `tests/test_events_directed_text.py::test_marks_beyond_the_stream_safe_limit_do_not_hide_a_phrase`
+        and `tests/test_hunt_timing.py::test_an_abort_during_a_hostile_record_takes_under_a_second_and_the_seal_under_two`.
+- **Known limits:** shapeless secrets are not detected; a text is kept up to
+  64 Ki characters, and the cut is noted (`text_truncated`), never "clean";
+  the phrase list is a draft; redaction runs in the session process
+  (`SECURITY.md`, `docs/architecture.md`).
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
+  `SECURITY.md`.
 
 ### [TASK-015] Signed approval via CLI and verifier
 > Completed on 2026-12-07.
