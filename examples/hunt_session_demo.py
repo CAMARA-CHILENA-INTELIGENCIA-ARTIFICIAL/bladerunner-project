@@ -19,12 +19,14 @@ from pathlib import Path
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event
+from bladerunner.hunt.proposals import ProposalDraft, TargetRef
 from bladerunner.hunt.session import HuntSession, Scope, SessionInfo
 from bladerunner.policy.loader import load_policy
 
 ROOT = Path("evidence")
 # The policy shipped with the repository: its allow-list holds the namespace ``agents``.
 POLICIES = Path(__file__).resolve().parent.parent / "policies"
+TARGET_UID = "0f6c2b1e-0000-4a2b-9c3d-0123456789ab"
 
 
 def _quoted(slot: object) -> str:
@@ -89,7 +91,14 @@ def main() -> int:
     session.record_unavailable("process", "the sensor timed out")
     session.apply(Event.SENSORS_READY, actor="demo")
     clock.advance(timedelta(minutes=2))
-    session.apply(Event.PROPOSE, actor="demo", detail="suspicious outbound traffic")
+    # Only the policy engine bound to the session opens a proposal.
+    binding = session.bind_engine()
+    target = TargetRef(**scope.model_dump(), uid=TARGET_UID)
+    draft = ProposalDraft(
+        action="suspend", rung=1, target=target, evidence_refs=(),
+        skip_from_rung=None, justification_sha256=None,
+    )  # fmt: skip
+    session.open_proposal(draft, actor="demo", binding=binding)
     session.apply(Event.REJECT, actor="demo", detail="observe mode: kept as a proposal only")
     clock.advance(timedelta(minutes=14))  # the time limit passes; the clock is a manual one
     print(f"Time is up. The session is now {session.state.value}.")

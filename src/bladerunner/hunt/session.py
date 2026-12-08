@@ -37,9 +37,20 @@ left out of the event, counted, and noted in its ``limits_hit``.
 A checkpoint records the evidence shown so far: the number and hash of the last event before it, a
 nonce and both clocks. What a human signs names a checkpoint, and is later checked against it. A
 proposal is opened with ``open_proposal``: it writes ``proposal_opened`` and then the ``propose``
-transition, both before the state changes. Only ``open_proposal`` guarantees a ``proposal_opened``
-event: ``apply(Event.PROPOSE)`` reaches the same state without one, and a session reached that
-way has no ``current_proposal``.
+transition, both before the state changes.
+
+The policy engine binds the session once (``bind_engine``), which makes a random HMAC key that only
+the returned ``EngineBinding`` holds (``hunt.gate``). ``propose``, ``authorize``,
+``action_finished``, ``containment_held``, ``containment_failed`` and ``continue_hunt``
+(``GATED_EVENTS``) are refused by ``apply``: they are taken only through the ``engine_*`` methods
+and ``open_proposal``, with that binding (checked by identity) and a decision whose MAC under the
+key the session recomputes from the decision's own fields. ``authorize`` needs a decision that the
+session recorded (``policy_decision``) with outcome ``execute``, never used, for the current
+proposal and policy, with no transition since; it settles the decision's approvals and authorizes
+in one step under the lock. Each later step is taken once, for that decision, in its phase.
+``abort``, ``reject``, ``checkpoint``, ``record`` and the approval methods stay open to anyone.
+Whatever was authorized is listed in a ``containment_active`` event just before the transition that
+closes the session, whichever way it closes: nothing reverts a containment.
 
 An approval is settled with ``settle_approval``: under the lock it runs a check that it receives
 (this module knows nothing of signatures), spends the nonce and writes ``approval_accepted``, or
@@ -62,16 +73,18 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
+import hmac
 import json
 import logging
 import re
 import secrets
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Annotated, NoReturn, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn, Protocol, TypeVar, cast
 
 from pydantic import BaseModel, StringConstraints
 
@@ -79,6 +92,14 @@ from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
+from bladerunner.hunt.gate import (
+    EngineBinding,
+    EngineView,
+    GatedDecision,
+    Settlement,
+    decision_fields,
+    new_binding,
+)
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.redaction import redact
 
@@ -95,6 +116,7 @@ if TYPE_CHECKING:  # proposals imports this module
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+D = TypeVar("D", bound=GatedDecision)
 
 # Source and types of the events the session writes about itself. Sensors cannot use them, and
 # readers must check the source as well as the type.
@@ -133,6 +155,9 @@ _MAX_SOURCE = 32  # event.v1: source maxLength
 _MAX_TEXT = 10_000
 
 _MAX_LOGGED_ACTOR = 200
+
+# The actor of what the engine reads without naming one.
+_ENGINE = "policy_engine"
 
 # Most requests to close recorded with the one that closes the session.
 _MAX_ALSO_REQUESTED = 16
@@ -188,6 +213,41 @@ SESSION_CLOSED = "session_closed"
 # caller identity at this layer, so these caps are the limit on what hostile requests cost.
 MAX_REJECTIONS_PER_PROPOSAL = 16
 MAX_REJECTIONS_PER_SESSION = 256
+
+# Events that only the bound policy engine can cause, each through its own method. ``apply``
+# refuses them; ``open_proposal`` (PROPOSE) needs the binding as well.
+GATED_EVENTS = frozenset(
+    {
+        Event.PROPOSE,
+        Event.AUTHORIZE,
+        Event.ACTION_FINISHED,
+        Event.CONTAINMENT_HELD,
+        Event.CONTAINMENT_FAILED,
+        Event.CONTINUE_HUNT,
+    }
+)
+_EXECUTE = "execute"
+_REJECT = "reject"
+_OUTCOMES = frozenset({_EXECUTE, "propose_only", _REJECT})
+_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")  # what an actuator reports, matched with fullmatch
+# Phases of the authorized decision, in order. ``held`` waits for the operator's choice: close
+# with the containment in place (``engine_conclude``) or keep hunting (``engine_continue``).
+_AUTHORIZED = "authorized"
+_FINISHED = "finished"
+_HELD = "held"
+
+
+@dataclasses.dataclass
+class _Active:
+    """The decision that the session authorized, and how far its action got."""
+
+    decision_id: str
+    mac: str
+    rung: int
+    action: str
+    target_uid: str
+    phase: str
+    entry: dict[str, object]  # its line in ``containment_active``
 
 
 @dataclasses.dataclass(frozen=True)
@@ -361,6 +421,10 @@ class TransitionRejected(Exception):
     """The event is not allowed in the current state or mode."""
 
 
+class EngineAlreadyBound(RuntimeError):
+    """A policy engine is already bound to the session: a session has one engine at most."""
+
+
 class ExtensionRejected(Exception):
     """The TTL was not extended."""
 
@@ -425,6 +489,38 @@ def _recordable(text: object) -> str:
         return "[not text]"
     text = str.__str__(text)  # a subclass can change its length
     return text if len(text) <= _MAX_TEXT else "[too long]"
+
+
+def _plain_json(value: object, name: str) -> Any:
+    """``value`` as plain JSON values, checked by the canonical encoder, or ``ValueError``."""
+    try:
+        return json.loads(canonical(value))
+    except ValueError as exc:
+        raise ValueError(f"{name} must be plain JSON") from exc
+
+
+def _proposal_extra(
+    draft: ProposalDraft,
+    corroborations: Sequence[Mapping[str, object]],
+    skip_justification: str | None,
+) -> dict[str, object]:
+    """What ``proposal_opened`` adds to the draft. The justification must match its hash."""
+    if skip_justification is None:
+        if draft.justification_sha256 is not None:
+            raise ValueError("a skip names a justification: give it with its hash")
+    else:
+        if type(skip_justification) is not str or len(skip_justification) > _MAX_TEXT:
+            raise ValueError(f"skip_justification must be text of at most {_MAX_TEXT} characters")
+        try:
+            digest = hashlib.sha256(skip_justification.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError as exc:
+            raise ValueError("skip_justification holds a lone surrogate") from exc
+        if digest != draft.justification_sha256:
+            raise ValueError("skip_justification does not match the draft's justification_sha256")
+    if isinstance(corroborations, (str, bytes, Mapping)):
+        raise TypeError("corroborations must be a sequence of mappings")
+    plain = _plain_json([dict(item) for item in corroborations], "corroborations")
+    return {"corroborations": plain, "skip_justification": skip_justification}
 
 
 def _texts(value: object) -> Iterator[str]:
@@ -592,6 +688,19 @@ class HuntSession:
         self._suppressed = 0
         self._writing = False  # still set after a write means that it was interrupted
         self._manifest_sha256: str | None = None
+        # The policy engine: its binding, the decisions written (and the MAC of each one that
+        # executes), those spent, the one in force, the containment applied and the ladder.
+        self._binding: EngineBinding | None = None
+        self._decisions = 0
+        self._executable: dict[str, str] = {}
+        self._spent_decisions: set[str] = set()
+        self._active: _Active | None = None
+        self._containment: list[dict[str, object]] = []
+        self._highest_verified = 0
+        self._failed_rung: int | None = None
+        # What a proposal may cite: the observations stored, and the skip justifications written.
+        self._citations: set[str] = set()
+        self._justifications: set[str] = set()
 
         _require_text("opened_by", opened_by)
         created_at = self._clock.now()
@@ -661,6 +770,11 @@ class HuntSession:
         return self._policy
 
     @property
+    def clock(self) -> Clock:
+        """The clock the session reads. A bound engine must read the same one."""
+        return self._clock
+
+    @property
     def state(self) -> State:
         """Current state. Reading it applies the TTL, so it may close the session.
 
@@ -682,8 +796,7 @@ class HuntSession:
     def current_proposal(self) -> ProposalRecord | None:
         """The proposal opened with ``open_proposal`` that has not been rejected, if any.
 
-        A failed containment keeps it. A proposal state reached with ``apply`` has none, and a
-        closed session has none.
+        A failed containment keeps it; a closed session has none.
         """
         return None if self.state is State.CLOSED else self._proposal
 
@@ -716,10 +829,23 @@ class HuntSession:
                 raise TransitionRejected("the session was closed during the transition")
             return reached
 
-    def open_proposal(self, draft: ProposalDraft, *, actor: str) -> ProposalRecord:
-        """Give the draft the next id, record it and take ``propose``. Only while observing.
+    def open_proposal(
+        self,
+        draft: ProposalDraft,
+        *,
+        actor: str,
+        binding: EngineBinding | None = None,
+        corroborations: Sequence[Mapping[str, object]] = (),
+        skip_justification: str | None = None,
+    ) -> ProposalRecord:
+        """Give the draft the next id, record it and take ``propose``. Only while observing, and
+        only for the bound policy engine: without its ``binding`` it raises ``TransitionRejected``
+        (``TypeError`` for something that is not a binding) and records why.
 
-        Ids are ``pr-1``, ``pr-2``, ... and are never reused in a session, not even after a reject.
+        ``proposal_opened`` holds the draft with its id, its ``corroborations`` (plain JSON) and
+        the ``skip_justification`` whose SHA-256 the draft names; the session checks that hash and
+        then counts the justification as stored. Ids are ``pr-1``, ``pr-2``, ... and are never
+        reused in a session, not even after a reject.
         """
         from bladerunner.hunt.proposals import ProposalDraft, ProposalRecord
 
@@ -728,13 +854,175 @@ class HuntSession:
         _require_text("actor", actor)
         actor = _recordable(actor)
         fields = {name: getattr(draft, name) for name in ProposalDraft.model_fields}
+        extra = _proposal_extra(draft, corroborations, skip_justification)
         with self._lock:
             record = self._run(
-                lambda: self._open_proposal(ProposalRecord, fields, actor), TransitionRejected
+                lambda: self._open_proposal(binding, ProposalRecord, fields, extra, actor),
+                TransitionRejected,
             )
             if self._current() is State.CLOSED:
                 raise TransitionRejected("the session was closed while the proposal was opened")
             return record
+
+    # --- The policy engine, bound to the session ---
+
+    def bind_engine(self) -> EngineBinding:
+        """Bind the one policy engine of this session and return its binding, which holds a fresh
+        random HMAC key. A second call raises ``EngineAlreadyBound``."""
+        with self._lock:
+            if self._binding is not None:
+                raise EngineAlreadyBound("a policy engine is already bound to this session")
+            self._binding = new_binding(secrets.token_bytes(32), self._info.session_id)
+            return self._binding
+
+    def engine_view(self, binding: EngineBinding) -> EngineView:
+        """The session as the engine sees it, under the lock, once the TTL and the deadlines are
+        applied. It writes nothing unless the binding is refused."""
+        with self._lock:
+            return self._run(lambda: self._engine_view(binding), TransitionRejected)
+
+    def engine_reject_draft(
+        self,
+        binding: EngineBinding,
+        *,
+        actor: str,
+        reason: str,
+        proposal: Mapping[str, object] | None,
+    ) -> None:
+        """Record that the engine rejected a proposal before opening it: ``policy_decision`` with
+        outcome ``reject``, the ``reason`` (an identifier) and the proposal as plain JSON."""
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        if type(reason) is not str or not _CODE.fullmatch(reason):
+            raise ValueError("reason must be an identifier")
+        plain = None if proposal is None else _plain_json(dict(proposal), "proposal")
+        payload = {
+            "actor": actor,
+            "stage": "propose",
+            "outcome": _REJECT,
+            "reasons": [reason],
+            "proposal": plain,
+        }
+        with self._lock:
+            self._run(lambda: self._engine_record(binding, actor, payload), TransitionRejected)
+            if self._current() is State.CLOSED:
+                raise TransitionRejected("the session was closed during the rejection")
+
+    def engine_decide(
+        self,
+        binding: EngineBinding,
+        decide: Callable[[EngineView], D],
+        *,
+        actor: str,
+        notes: Sequence[Mapping[str, object]] = (),
+    ) -> D:
+        """Make a decision on the current proposal and record it, in one step under the lock.
+
+        ``decide`` receives the view (TTL and deadlines applied) and returns the decision, MAC'd
+        with the binding. The session checks the MAC, the id (the view's ``next_decision_id``),
+        the transitions, the proposal and the policy hash, then writes ``policy_decision`` with
+        the decision (never its MAC) and ``notes`` as plain JSON. A ``reject`` takes ``reject``.
+        Only in ``proposal``; anything else raises ``TransitionRejected`` and records why.
+        """
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        plain = _plain_json([dict(note) for note in notes], "notes")
+        with self._lock:
+            decision = self._run(
+                lambda: self._engine_decide(binding, decide, actor, plain), TransitionRejected
+            )
+            if self._current() is State.CLOSED:
+                raise TransitionRejected("the session was closed during the decision")
+            return decision
+
+    def engine_authorize(
+        self,
+        binding: EngineBinding,
+        decision: GatedDecision,
+        *,
+        actor: str,
+        gate: ApprovalCheck,
+        settlements: Sequence[Settlement] = (),
+    ) -> State:
+        """Authorize ``decision``, in one step under the lock (M3).
+
+        It checks the binding, the state and mode, and the decision: its MAC, that it was
+        recorded with outcome ``execute`` and never used, that no transition happened since,
+        that it is for the current proposal and policy, and that it has approvals exactly when
+        it needs a signature. Then ``gate`` (the engine's checks of time) runs with the session
+        as it is, each approval is settled as ``settle_approval`` does (nonce spent,
+        ``approval_accepted`` written), and ``authorize`` is taken with the decision id, the seq
+        of each ``approval_accepted`` and the transition count. Any failure raises
+        ``TransitionRejected`` with nothing authorized, and the decision is spent once its MAC
+        checks out.
+        """
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        settled = tuple(settlements)
+        if any(type(settlement) is not Settlement for settlement in settled):
+            raise TypeError("settlements must be Settlement")
+        if not callable(gate):
+            raise TypeError("gate must be callable")
+        with self._lock:
+            reached = self._run(
+                lambda: self._engine_authorize(binding, decision, actor, gate, settled),
+                TransitionRejected,
+            )
+            if self._current() is State.CLOSED:
+                raise TransitionRejected("the session was closed during the authorization")
+            return reached
+
+    def engine_finish(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str, ok: bool, detail: str
+    ) -> State:
+        """Take ``action_finished`` for the authorized decision, with what the actuator reported:
+        ``ok`` and ``detail`` (an identifier code)."""
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        if type(ok) is not bool:
+            raise TypeError("ok must be a bool")
+        if type(detail) is not str or not _CODE.fullmatch(detail):
+            raise ValueError("detail must be an identifier code")
+        return self._engine_step(lambda: self._engine_finish(binding, decision, actor, ok, detail))
+
+    def engine_verified(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str, held: bool
+    ) -> State:
+        """Write ``containment_verified`` for the action of ``decision``, which finished. A
+        containment that held stays in ``verifying`` until ``engine_conclude`` or
+        ``engine_continue``; one that failed takes ``containment_failed`` back to ``proposal``."""
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        if type(held) is not bool:
+            raise TypeError("held must be a bool")
+        return self._engine_step(lambda: self._engine_verified(binding, decision, actor, held))
+
+    def engine_conclude(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str
+    ) -> State:
+        """Close with the containment in place: ``containment_held``, after it was verified."""
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        return self._engine_step(
+            lambda: self._engine_after_held(binding, decision, actor, Event.CONTAINMENT_HELD)
+        )
+
+    def engine_continue(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str
+    ) -> State:
+        """Keep hunting: ``continue_hunt``, after the containment was verified. Enforce only."""
+        _require_text("actor", actor)
+        actor = _recordable(actor)
+        return self._engine_step(
+            lambda: self._engine_after_held(binding, decision, actor, Event.CONTINUE_HUNT)
+        )
+
+    def _engine_step(self, step: Callable[[], State]) -> State:
+        with self._lock:
+            reached = self._run(step, TransitionRejected)
+            if reached is not State.CLOSED and self._current() is State.CLOSED:
+                raise TransitionRejected("the session was closed during the step")
+            return reached
 
     def checkpoint(self, *, actor: str, proposal_id: str | None = None) -> Checkpoint:
         """Record what has been shown so far, for a human to sign. Any open state.
@@ -1028,6 +1316,10 @@ class HuntSession:
 
     def _transition(self, event: Event, actor: str, detail: str) -> State:
         self._apply_ttl()
+        if event in GATED_EVENTS:
+            reason = f"{event.value} only goes through the policy engine"
+            self._record_rejection("transition_rejected", reason, actor, detail)
+            raise TransitionRejected(reason)
         state = self._current()
         transition = TRANSITIONS.get((state, event))
         if (
@@ -1045,9 +1337,15 @@ class HuntSession:
         return State.CLOSED if waiting else self._position
 
     def _open_proposal(
-        self, record: type[ProposalRecord], fields: dict[str, object], actor: str
+        self,
+        binding: object,
+        record: type[ProposalRecord],
+        fields: dict[str, object],
+        extra: dict[str, object],
+        actor: str,
     ) -> ProposalRecord:
         self._apply_ttl()
+        self._check_binding(binding, actor, "propose")
         state = self._current()
         if state is not State.OBSERVING:
             reason = f"a proposal cannot be opened in {state.value}"
@@ -1056,12 +1354,245 @@ class HuntSession:
         self._proposals += 1
         proposal = record.model_validate({"proposal_id": f"pr-{self._proposals}", **fields})
         # The proposal first: both events are written before the state changes.
-        self._write(
-            _SESSION, "proposal_opened", {"actor": actor, **proposal.model_dump(mode="json")}
-        )
+        opened = {"actor": actor, **proposal.model_dump(mode="json"), **extra}
+        self._write(_SESSION, "proposal_opened", opened)
+        if proposal.justification_sha256 is not None:
+            self._justifications.add(proposal.justification_sha256)
         self._advance(Event.PROPOSE, actor, proposal.proposal_id)
         self._proposal = proposal
         return proposal
+
+    # --- The policy engine's steps; inside _run ---
+
+    def _check_binding(self, binding: object, actor: str, step: str) -> None:
+        """Refuse a step of the engine without this session's binding, and record why."""
+        if binding is not None and not isinstance(binding, EngineBinding):
+            self._record_rejection("transition_rejected", "not an engine binding", actor, step)
+            raise TypeError("binding must be an EngineBinding")
+        if binding is None or binding is not self._binding:
+            self._refuse(f"{step} only goes through the bound policy engine", actor, step)
+
+    def _refuse(self, reason: str, actor: str, step: str) -> NoReturn:
+        self._record_rejection("transition_rejected", reason, actor, step)
+        raise TransitionRejected(reason)
+
+    def _check_transition(self, event: Event, actor: str) -> None:
+        state = self._current()
+        transition = TRANSITIONS.get((state, event))
+        if transition is None or (transition.enforce_only and self._info.mode is not Mode.ENFORCE):
+            self._refuse(f"{event.value} is not allowed in {state.value}", actor, event.value)
+
+    def _engine_view(self, binding: object) -> EngineView:
+        self._apply_ttl()
+        self._check_binding(binding, _ENGINE, "view")
+        return self._view()
+
+    def _view(self) -> EngineView:
+        return EngineView(
+            session_id=self._info.session_id,
+            state=self._current(),
+            mode=self._info.mode,
+            scope=self._info.scope,
+            expires_wall=self._expires_at,
+            expires_mono=self._deadline,
+            proposal=self._proposal,
+            next_decision_id=f"dc-{self._decisions + 1}",
+            transitions=self._transitions,
+            evidence_ids=frozenset(self._citations),
+            justifications=frozenset(self._justifications),
+            highest_verified=self._highest_verified,
+            failed_rung=self._failed_rung,
+            now_wall=self._clock.now(),
+            now_mono=self._clock.monotonic(),
+        )
+
+    def _engine_record(self, binding: object, actor: str, payload: dict[str, object]) -> None:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "decide")
+        if self._current() is State.CLOSED:
+            self._refuse("the session is closed", actor, "decide")
+        self._write(_SESSION, "policy_decision", payload)
+
+    def _verified_fields(self, decision: object, actor: str, step: str) -> dict[str, object]:
+        """The decision's fields, once its MAC under this session's key checks out."""
+        try:
+            fields = decision_fields(cast(GatedDecision, decision))
+            data = canonical(fields)
+            mac = cast(GatedDecision, decision).mac
+        except (AttributeError, TypeError, ValueError):
+            self._refuse("the decision is malformed", actor, step)
+        assert self._binding is not None  # nosec B101 - _check_binding ran first
+        expected = self._binding.mac(data)
+        if type(mac) is not str or not mac.isascii() or not hmac.compare_digest(mac, expected):
+            self._refuse("the decision's MAC does not match", actor, step)
+        return fields
+
+    def _checked_decision(self, decision: object, actor: str, step: str) -> dict[str, object]:
+        """A decision of this session's engine, for its current proposal, policy and history."""
+        fields = self._verified_fields(decision, actor, step)
+        if fields["outcome"] not in _OUTCOMES:
+            self._refuse("the decision has no known outcome", actor, step)
+        if fields["policy_sha256"] != self._policy.sha256:
+            self._refuse("the decision is for another policy", actor, step)
+        if fields["transitions"] != self._transitions:
+            self._refuse("the session moved since the decision", actor, step)
+        if self._proposal is None or fields["proposal_id"] != self._proposal.proposal_id:
+            self._refuse("the decision is not for the current proposal", actor, step)
+        return fields
+
+    def _engine_decide(
+        self,
+        binding: object,
+        decide: Callable[[EngineView], D],
+        actor: str,
+        notes: object,
+    ) -> D:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "decide")
+        state = self._current()
+        if state is not State.PROPOSAL:
+            self._refuse(f"a decision is made in proposal, not in {state.value}", actor, "decide")
+        decision = decide(self._view())
+        fields = self._checked_decision(decision, actor, "decide")
+        decision_id = cast(str, fields["decision_id"])
+        if decision_id != f"dc-{self._decisions + 1}":
+            self._refuse("the decision does not have the next id", actor, "decide")
+        payload = {"actor": actor, "decision": fields, "approvals": notes}
+        self._write(_SESSION, "policy_decision", payload)
+        self._decisions += 1
+        if fields["outcome"] == _EXECUTE:
+            self._executable[decision_id] = cast(str, decision.mac)
+        elif fields["outcome"] == _REJECT:
+            self._advance(Event.REJECT, actor, decision_id, extra={"decision_id": decision_id})
+            self._apply_ttl()
+        return decision
+
+    def _engine_authorize(
+        self,
+        binding: object,
+        decision: GatedDecision,
+        actor: str,
+        gate: ApprovalCheck,
+        settlements: tuple[Settlement, ...],
+    ) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "authorize")
+        self._check_transition(Event.AUTHORIZE, actor)
+        fields = self._checked_decision(decision, actor, "authorize")
+        decision_id = cast(str, fields["decision_id"])
+        if fields["outcome"] != _EXECUTE or self._executable.get(decision_id) != decision.mac:
+            self._refuse("the decision was not recorded to execute", actor, "authorize")
+        if decision_id in self._spent_decisions:
+            self._refuse("the decision was used already", actor, "authorize")
+        self._spent_decisions.add(decision_id)
+        if fields["requires_signature"] is not bool(settlements):
+            self._refuse("a signed decision needs its approvals, and only it", actor, "authorize")
+        reason = gate(self._approval_context())
+        if reason is not None:
+            shown = _recordable(reason) if type(reason) is str else "[not text]"
+            self._refuse(f"the engine refused: {shown}", actor, "authorize")
+        accepted: list[int] = []
+        for settlement in settlements:
+            summary = dict(settlement.summary)
+            if not self._settle(settlement.check, settlement.nonce, settlement.nonces, summary):
+                self._refuse("an approval was not accepted", actor, "authorize")
+            accepted.append(self._stored)
+        proposal = cast("ProposalRecord", self._proposal)
+        extra = {
+            "decision_id": decision_id,
+            "decision_transitions": fields["transitions"],
+            "approval_seqs": accepted,
+        }
+        self._advance(Event.AUTHORIZE, actor, decision_id, extra=extra)
+        self._apply_ttl()
+        reached = self._reached(Event.AUTHORIZE)
+        entry: dict[str, object] = {
+            "decision_id": decision_id,
+            "rung": proposal.rung,
+            "action": proposal.action,
+            "target_uid": proposal.target.uid,
+            "status": "authorized",
+        }
+        self._containment.append(entry)
+        self._active = _Active(
+            decision_id, cast(str, decision.mac), proposal.rung, proposal.action,
+            proposal.target.uid, _AUTHORIZED, entry,
+        )  # fmt: skip
+        return reached
+
+    def _checked_active(self, decision: object, phase: str, actor: str, step: str) -> _Active:
+        """The authorized decision, presented again, at the step it has reached."""
+        fields = self._verified_fields(decision, actor, step)
+        active = self._active
+        if active is None or fields["decision_id"] != active.decision_id:
+            self._refuse("the decision is not the one in force", actor, step)
+        if active.phase != phase:
+            self._refuse(f"{step} is not the next step of {active.decision_id}", actor, step)
+        return active
+
+    def _engine_finish(
+        self, binding: object, decision: GatedDecision, actor: str, ok: bool, detail: str
+    ) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "action_finished")
+        self._check_transition(Event.ACTION_FINISHED, actor)
+        active = self._checked_active(decision, _AUTHORIZED, actor, "action_finished")
+        extra = {"decision_id": active.decision_id, "ok": ok, "result": detail}
+        self._advance(Event.ACTION_FINISHED, actor, active.decision_id, extra=extra)
+        self._apply_ttl()
+        active.phase = _FINISHED
+        active.entry["status"] = "applied" if ok else "apply_failed"
+        return self._reached(Event.ACTION_FINISHED)
+
+    def _engine_verified(
+        self, binding: object, decision: GatedDecision, actor: str, held: bool
+    ) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "containment_verified")
+        self._check_transition(Event.CONTAINMENT_FAILED, actor)  # only from verifying
+        active = self._checked_active(decision, _FINISHED, actor, "containment_verified")
+        verified = {
+            "actor": actor,
+            "decision_id": active.decision_id,
+            "rung": active.rung,
+            "action": active.action,
+            "target_uid": active.target_uid,
+            "held": held,
+        }
+        self._write(_SESSION, "containment_verified", verified)
+        if held:
+            active.phase = _HELD
+            active.entry["status"] = "verified"
+            self._highest_verified = max(self._highest_verified, active.rung)
+            if self._failed_rung is not None and self._failed_rung <= self._highest_verified:
+                self._failed_rung = None
+            return self._position
+        active.entry["status"] = "failed"
+        if active.rung > self._highest_verified:
+            self._failed_rung = active.rung
+        self._active = None
+        extra = {"decision_id": active.decision_id}
+        self._advance(Event.CONTAINMENT_FAILED, actor, active.decision_id, extra=extra)
+        self._apply_ttl()
+        return self._reached(Event.CONTAINMENT_FAILED)
+
+    def _engine_after_held(
+        self, binding: object, decision: GatedDecision, actor: str, event: Event
+    ) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, event.value)
+        self._check_transition(event, actor)
+        active = self._checked_active(decision, _HELD, actor, event.value)
+        self._active = None
+        self._advance(event, actor, active.decision_id, extra={"decision_id": active.decision_id})
+        self._apply_ttl()
+        return self._reached(event)
+
+    def _reached(self, event: Event) -> State:
+        """Where a step led, as ``_transition`` reports it: a close that waits for an
+        observation has already happened for the caller; a close requested meanwhile has not."""
+        waiting = self._closing and self._closing[0][0] in (event, Event.TTL_EXPIRED)
+        return State.CLOSED if waiting else self._position
 
     def _checkpoint(self, actor: str, proposal_id: object) -> Checkpoint:
         self._apply_ttl()
@@ -1225,6 +1756,7 @@ class HuntSession:
             "late": self._transitions != transitions,
         }
         citation = self._write(source, type, redacted, observed=observed)
+        self._citations.add(citation)
         self._observing.pop(ticket)  # after it, so that an interruption leaves a trace
         return citation
 
@@ -1433,6 +1965,7 @@ class HuntSession:
         actor: str,
         detail: str = "",
         request: tuple[Event, str, str] | None = None,
+        extra: Mapping[str, object] | None = None,
     ) -> None:
         """Record a transition from the table and take it. ``request`` is the request to close that
         it records, if it comes from one.
@@ -1452,12 +1985,18 @@ class HuntSession:
             "actor": actor,
             "detail": detail,
         }
+        payload.update(extra or {})
         if event is Event.ABORT and origin in (State.CONTAINING, State.VERIFYING):
             payload["unverified_action"] = True
         if target is State.CLOSED:
             self._report_pending()
             if self._suppressed:
                 self._write_suppressed(final=True)
+            if self._containment:
+                # Nothing reverts a containment: what was authorized stays listed with how far
+                # it got, whichever way the session closes.
+                rungs = [dict(entry) for entry in self._containment]
+                self._write(_SESSION, "containment_active", {"rungs": rungs})
         others = [other for other in self._closing if other is not request]
         if target is State.CLOSED and others:
             payload["also_requested"] = [
