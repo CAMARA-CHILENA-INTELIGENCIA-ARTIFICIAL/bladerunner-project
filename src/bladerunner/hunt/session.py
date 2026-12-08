@@ -161,6 +161,9 @@ MAX_EXTENSION = timedelta(hours=1)
 # Past that, a new session with a revised scope.
 MAX_EXTENSIONS = 4
 MAX_LIFETIME = timedelta(hours=8)
+# The longest a session stays in containing or verifying, whatever its policy says (ADR-010).
+MAX_ACTION_DEADLINE_S = 3600
+_ACTION_STATES = frozenset({State.CONTAINING, State.VERIFYING})
 
 LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
 
@@ -502,7 +505,10 @@ class HuntSession:
         ``policy`` is required in every mode: the session records its version and hash, takes
         at most its ``max_extensions`` (never more than ``MAX_EXTENSIONS``), and is not opened
         if the namespace of ``scope`` is not in its ``huntable`` allow-list
-        (``ScopeNotHuntable``, raised before ``open_recorder`` is called).
+        (``ScopeNotHuntable``, raised before ``open_recorder`` is called). Its ``deadlines`` are
+        read here, capped at ``MAX_ACTION_DEADLINE_S``: each entry into ``containing`` or
+        ``verifying`` gets that long on both clocks, and the first poll past it aborts the session
+        with ``unverified_action``.
         """
         from bladerunner.hunt.proposals import PolicyRef  # proposals imports this module
 
@@ -510,6 +516,13 @@ class HuntSession:
             raise TypeError("policy must be a PolicyRef")
         self._policy = policy
         self._max_extensions = min(policy.max_extensions, MAX_EXTENSIONS)
+        # Read once: a policy changed after the opening changes nothing.
+        self._action_limits = {
+            state: min(policy.deadlines[f"{state.value}_s"], MAX_ACTION_DEADLINE_S)
+            for state in _ACTION_STATES
+        }
+        # The action state the session is in, with both clocks when it entered it.
+        self._action: tuple[State, datetime, float] | None = None
         limits = SensorLimits() if limits is None else limits
         if type(limits) is not SensorLimits:
             raise ValueError("limits must be SensorLimits")
@@ -1279,21 +1292,49 @@ class HuntSession:
         self._extensions += 1
 
     def _apply_ttl(self) -> None:
-        """Close the session if it is overdue, unless an action is in progress."""
+        """Close the session if it is overdue, unless an action is in progress, and abort an
+        action that is past its deadline.
+
+        The TTL never closes an action state, so when the TTL and the deadline have both passed
+        it is the deadline that aborts, with its own detail.
+        """
         if self._current() is State.CLOSED:
             return
-        if self._is_due():
+        if self._ttl_is_due():
             self._overdue = True  # setting a clock back does not undo it
-        if self._overdue and (self._current(), Event.TTL_EXPIRED) in TRANSITIONS:
+        missed = self._missed_deadline()
+        if missed is not None:
+            self._advance(Event.ABORT, actor="clock", detail=missed)
+        elif self._overdue and (self._current(), Event.TTL_EXPIRED) in TRANSITIONS:
             self._advance(Event.TTL_EXPIRED, actor="clock")
 
     def _is_due(self) -> bool:
+        """The TTL or the deadline of the current action has passed."""
+        return self._ttl_is_due() or self._missed_deadline() is not None
+
+    def _ttl_is_due(self) -> bool:
         """Whichever clock expires first decides."""
         return (
             self._overdue
             or self._clock.now() >= self._expires_at
             or self._clock.monotonic() >= self._deadline
         )
+
+    def _missed_deadline(self) -> str | None:
+        """The detail of the abort if the current action state is past its deadline.
+
+        Measured from the entry on each clock, and either clock decides: setting the wall clock
+        back never extends it, since the monotonic clock still gets there.
+        """
+        if self._action is None:
+            return None
+        state, wall, mono = self._action
+        limit = self._action_limits[state]
+        if self._clock.now() - wall >= timedelta(seconds=limit) or (
+            self._clock.monotonic() - mono >= limit
+        ):
+            return f"{state.value}_deadline"
+        return None
 
     def _advance(
         self,
@@ -1332,7 +1373,13 @@ class HuntSession:
             ]
             if len(others) > _MAX_ALSO_REQUESTED:
                 payload["also_requested_omitted"] = len(others) - _MAX_ALSO_REQUESTED
+        # Fixed at the entry, on both clocks; any other state has none. Only an action state reads
+        # the clocks: an abort never depends on them.
+        entry = None
+        if target in _ACTION_STATES:
+            entry = (target, self._clock.now(), self._clock.monotonic())
         self._write(_SESSION, "transition", payload, target)
+        self._action = entry
         if target in (State.OBSERVING, State.CLOSED):
             self._proposal = None  # a proposal is over whichever way the session leaves it
 

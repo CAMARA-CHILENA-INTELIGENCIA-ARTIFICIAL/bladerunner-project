@@ -495,7 +495,6 @@ def test_the_session_caps_a_deadline_at_one_hour() -> None:
         policy, "deadlines", MappingProxyType({"containing_s": 7200, "verifying_s": 7200})
     )
     hunt = Hunt(State.CONTAINING, policy=policy)
-    hunt.extend()  # so that the TTL does not end first
     hunt.clock.advance(timedelta(seconds=3599))
     assert hunt.session.state is State.CONTAINING
     hunt.clock.advance(timedelta(seconds=1))
