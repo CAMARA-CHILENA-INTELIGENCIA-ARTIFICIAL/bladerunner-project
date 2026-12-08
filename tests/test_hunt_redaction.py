@@ -686,6 +686,10 @@ HOSTILE = [
     "x<password>",
     "<a '>",
     "sudo curl ",
+    "api key ",
+    "access ",
+    "-ub",
+    "-u-u",
 ]
 
 
@@ -699,7 +703,7 @@ def test_hostile_text_is_read_in_linear_time(start: str, unit: str) -> None:
 
 
 # These are only tried at one position, never searched for.
-AT_ONE_POSITION = {"_LOGIN", "_UNQUOTED", "_WORD", "_NUMBER"}
+AT_ONE_POSITION = {"_LOGIN", "_ATTACHED_LOGIN", "_UNQUOTED", "_WORD", "_NUMBER"}
 
 
 def compiled_patterns() -> Iterator[Any]:

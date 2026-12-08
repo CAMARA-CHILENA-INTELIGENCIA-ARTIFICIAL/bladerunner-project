@@ -146,6 +146,8 @@ _TOKEN = re.compile(
 # also takes `git+https://...` and `name @ https://...`.
 _NOT_A_LOGIN = rf"(?!\d+:\d+(?![^\s\"'])|(?:[\w.-]+ @ )?\w+(?:\+\w+)?://|{_FINGERPRINT.pattern})"
 _LOGIN = re.compile(rf"{_NOT_A_LOGIN}[^:]*:")
+# `-ubob:x`: with curl, a login written together with its option, as `-pX` is with mysql.
+_ATTACHED_LOGIN = re.compile(rf"(-[A-Za-z]{{0,8}}[uU]){_NOT_A_LOGIN}[^:]*:")
 # `curl -u user:password`, as a command or as a list written in text. The user has a maximum length:
 # without it, each option would read the rest of the line.
 _LOGIN_IN_TEXT = re.compile(
@@ -158,9 +160,12 @@ _UNQUOTED = re.compile(r"[^\s:]*:(?:\"[^\"\n]*\"|'[^'\n]*')?(?:\\.|[^\s\\])*")
 # A pair of .netrc: a word and its value.
 _NETRC = re.compile(r"(?<!\S)(machine|login|account|passwd|password)\s+(\"[^\"]*\"|'[^']*'|\S+)")
 _NETRC_SECRETS = frozenset({"account", "passwd", "password"})
-# A name at the start of a line, or of an item of a list, with only a space before its value.
+# A name at the start of a line, or of an item of a list, with only a space before its value. The
+# name can be two words, as in `api key x`.
 _FIRST_WORD = re.compile(
-    r"^([ \t]*(?:-[ \t]+)?([\w.-]+)[ \t]+)(?![=:])(\"[^\"\n]*\"|'[^'\n]*'|\S+)", re.MULTILINE
+    rf"^([ \t]*(?:-[ \t]+)?((?:(?i:{_KEY_KINDS})[ \t]+)?[\w.-]+)[ \t]+)(?![=:])"
+    r"(\"[^\"\n]*\"|'[^'\n]*'|\S+)",
+    re.MULTILINE,
 )
 # A tag, whose attributes can quote `<` and `>`; and, as another pattern, one whose attributes hold
 # neither, for a quote that is not closed. What either finds is hidden.
@@ -522,18 +527,22 @@ def _quoted(value: object) -> object:
 def _hidden_in(table: Mapping[str, object], key: str) -> int:
     """What to hide in the value of ``key``.
 
-    Kubernetes writes an environment variable as {"name": ..., "value": ...}, and others use "key".
-    A name that the normalizer cut is unknown, so its value is hidden.
+    Kubernetes writes an environment variable as {"name": ..., "value": ...}, and others use "key";
+    AWS and CloudFormation write "Name", "Key" and "Value". Case does not count. A name that the
+    normalizer cut is unknown, so its value is hidden.
     """
-    if key != "value":
+    if key.lower() != "value":
         return _hidden_under(key)
     hidden = _NOTHING
-    for name in (table.get("name"), table.get("key")):
+    for name in (item for other, item in table.items() if other.lower() in _PAIR_NAMES):
         text = _quoted(name)
         if isinstance(text, str):
             is_cut = isinstance(name, dict) and name["truncated"] is True  # a record
             hidden = max(hidden, _TEXT_AND_NUMBERS if is_cut else _hidden_under(text))
     return hidden
+
+
+_PAIR_NAMES = frozenset({"name", "key"})
 
 
 def _hidden_under(name: str) -> int:
@@ -554,7 +563,11 @@ class _Arguments:
 
     A command is an argument whose name, without its directory or ``.exe``, is that of curl, of
     mysql or of docker; it can come after a wrapper, as in ``sudo curl`` or ``env A=1 docker``.
-    Once seen, it counts for the rest of the arguments.
+    Once seen, it counts for the rest of the arguments. An argument that starts with ``-`` or holds
+    ``=`` or ``:`` (other than a Windows drive) is an option, a setting, a URL or a mapping, never a
+    command: ``wget https://x/curl`` and ``docker run -v /data:/var/lib/mysql`` name none. With
+    curl, ``-ubob:x`` hides what follows its option letters; after the ``-p`` of mysql, an
+    argument that starts with ``-`` is the next option, never the password.
     """
 
     def __init__(self) -> None:
@@ -568,18 +581,37 @@ class _Arguments:
         previous, self._previous = self._previous, item
         text = _quoted(item)
         hidden = _hidden_after(previous, item, self._is_curl)
-        if self._takes_password and _quoted(previous) == "-p":
+        is_option = isinstance(text, str) and text.startswith("-")
+        if self._takes_password and _quoted(previous) == "-p" and not is_option:
             return _TEXT_AND_NUMBERS, 0
         if not isinstance(text, str):
             return hidden, 0
         if self._takes_password and len(text) > 2 and text.startswith("-p"):
             return hidden, 2
+        if self._is_curl and (login := _ATTACHED_LOGIN.match(text)):
+            return hidden, login.end(1)
+        if is_option or "=" in text or ":" in _without_drive(text):
+            return hidden, 0  # an option, a setting, a URL or a mapping: never a command
         command = _command_of(text)
         self._is_curl = self._is_curl or command == "curl"
         self._is_docker = self._is_docker or command in _LOGIN_P
         if command.startswith(_PASSWORD_P) or (self._is_docker and text == "login"):
             self._takes_password = True
         return hidden, 0
+
+
+def _without_drive(text: str) -> str:
+    """``text`` without the Windows drive at its start, as in ``C:\\tools\\curl.exe``."""
+    drive = text[:1]
+    if (
+        len(text) > 2
+        and text[1] == ":"
+        and text[2] in "/\\"
+        and drive.isascii()
+        and drive.isalpha()
+    ):
+        return text[2:]
+    return text
 
 
 def _command_of(text: str) -> str:
