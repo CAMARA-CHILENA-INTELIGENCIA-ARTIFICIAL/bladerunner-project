@@ -9,13 +9,15 @@ the decision is always ``verify`` for one named principal and namespace.
 """
 
 import contextlib
-import functools
+import ntpath
 import os
-import shutil
+import posixpath
+import stat
 import subprocess  # nosec B404 - fixed argv lists, never a shell
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
+from types import ModuleType
 from typing import IO, cast
 
 NAMESPACE = "bladerunner-approval"
@@ -34,25 +36,50 @@ class SshKeygenFailed(RuntimeError):
     """``sign`` ran ssh-keygen but it timed out, crashed or returned a non-zero code."""
 
 
-@functools.lru_cache(maxsize=1)
-def _binary() -> str | None:
-    """Resolve ``ssh-keygen`` once; tests reset it with ``_binary.cache_clear()``.
+# The absolute path found, once found. A miss is never kept: a later PATH may have the binary.
+_found: list[str] = []
 
-    Only absolute ``PATH`` entries are searched, and the answer must be an absolute path:
-    an empty or relative entry (``.``) and the current directory, which Windows searches
-    first, would let a planted binary receive the private key path or accept any signature.
-    On Windows only a real ``.exe`` is accepted: a ``.cmd``/``.bat`` found through PATHEXT
-    would run through cmd.exe and its argument parsing.
+
+def _forget_binary() -> None:
+    """Drop the path that was found; the next call searches again. For tests."""
+    _found.clear()
+
+
+def _searchable(entry: str, pathmod: ModuleType) -> bool:
+    """Whether a ``PATH`` entry may be searched: absolute, and on Windows with a drive or share.
+
+    An empty or relative entry (``.``) resolves against the current directory, where a binary can
+    be planted. On Windows, Python 3.12 and older call a drive-less entry such as ``/tools/bin``
+    absolute, but it is relative to the current drive.
     """
+    if not entry or not pathmod.isabs(entry):
+        return False
+    return pathmod is not ntpath or bool(ntpath.splitdrive(entry)[0])
+
+
+def _binary() -> str | None:
+    """Resolve ``ssh-keygen``; a found path is kept, and ``_forget_binary`` drops it.
+
+    Only ``<entry>/ssh-keygen`` (``ssh-keygen.exe`` on Windows) of each searchable ``PATH`` entry
+    is looked at, and it must be a regular file that may be executed. The current directory is
+    never consulted, so a file planted there can neither be chosen nor stop the search, and no
+    ``PATHEXT`` lookup is made: a ``.cmd``/``.bat`` would run through cmd.exe.
+    """
+    if _found:
+        return _found[0]
+    pathmod = ntpath if _IS_WINDOWS else posixpath
+    name = "ssh-keygen.exe" if _IS_WINDOWS else "ssh-keygen"
     for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry):
+        if not _searchable(entry, pathmod):
             continue
-        found = shutil.which("ssh-keygen", path=entry)
-        if found is None or not os.path.isabs(found):
+        candidate: str = pathmod.join(entry, name)
+        try:
+            regular = stat.S_ISREG(os.stat(candidate).st_mode)
+        except (OSError, ValueError):
             continue
-        if _IS_WINDOWS and not found.lower().endswith(".exe"):
-            return None
-        return found
+        if regular and os.access(candidate, os.X_OK):
+            _found[:] = [candidate]
+            return candidate
     return None
 
 
