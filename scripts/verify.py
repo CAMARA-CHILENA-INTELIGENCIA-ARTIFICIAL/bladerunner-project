@@ -265,7 +265,8 @@ _APPROVAL_DEMO_PROOF = (
     "rung 3 needs a signature",
     "rejected without signature",
     "approved by demo@security",
-    "replay rejected: nonce_reused",
+    "replay rejected: transitions_since",
+    "nonce already spent: yes",
     "evidence INTACT",
     "tampered copy TAMPERED",
 )
@@ -291,8 +292,8 @@ def judge_approval_demo(proc: Proc) -> Result:
     return Result(
         name,
         Status.PASS,
-        "ran to the end; a signature opened rung 3, a replay was refused, the evidence was intact "
-        "and a changed copy was detected",
+        "ran to the end; a signature opened rung 3, its replay was refused and recorded, the evidence "
+        "was intact and a changed copy was detected",
     )
 
 

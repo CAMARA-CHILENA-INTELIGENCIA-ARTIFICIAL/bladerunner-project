@@ -23,7 +23,7 @@ import tempfile
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 from bladerunner.approval import sshsig
 from bladerunner.approval.doubles import StaticTargetResolver
@@ -138,6 +138,13 @@ def _climb(
     )
 
 
+def _session_events(path: Path, event_type: str) -> list[dict[str, Any]]:
+    """The payloads of the session's own events of one type (a sensor cannot write these)."""
+    return [
+        e["payload"] for e in timeline(path) if e["source"] == "session" and e["type"] == event_type
+    ]
+
+
 def _refused(call: Callable[[], object]) -> str:
     try:
         call()
@@ -217,6 +224,7 @@ def _run(folder: Path, clock: ManualClock) -> int:
     _expect(decision.eligible == Rung.REVOKE, "rung 3 is not the eligible rung")
     print(f"   rung 3 needs a signature: the engine only proposes it ({record.proposal_id}).")
     reason = _refused(lambda: engine.execute(decision))
+    _expect(reason == "not_executable", f"the unsigned execute was refused for {reason!r}")
     _expect(not spies[ActionName.REVOKE_ACCESS].calls, "the revoke spy ran without a signature")
     kept = [
         e["payload"]["decision"]
@@ -226,11 +234,15 @@ def _run(folder: Path, clock: ManualClock) -> int:
     _expect(
         kept[-1]["decision_id"] == decision.decision_id
         and kept[-1]["outcome"] == "propose_only"
-        and kept[-1]["requires_signature"] is True,
+        and kept[-1]["requires_signature"] is True
+        and "signature_missing" in kept[-1]["reasons"],
         "the decision that needs a signature is not in the evidence",
     )
     print(f"   rejected without signature ({reason}); the revoke spy was not called.")
-    print("   The evidence holds the decision: propose_only, signature required.")
+    print(
+        "   The engine does not record refused calls; the evidence holds the decision it refused:"
+    )
+    print("   propose_only, signature_missing.")
 
     print("5. An operator signs it with the real `bladerunner approve` command:")
     checkpoint = session.checkpoint(actor="demo", proposal_id=record.proposal_id)
@@ -246,25 +258,35 @@ def _run(folder: Path, clock: ManualClock) -> int:
     result = engine.execute(decision, [approval])
     calls = spies[ActionName.REVOKE_ACCESS].calls
     _expect(result.ok and [m for m, _ in calls] == ["apply"], "the revoke spy was not called once")
-    _expect(
-        any(e["type"] == "approval_accepted" for e in timeline(path)),
-        "the approval is not in the evidence",
+    accepted = _session_events(path, "approval_accepted")
+    _expect(len(accepted) == 1, "the approval is not in the evidence exactly once")
+    principals = accepted[0]["principals"]
+    _expect(principals == [SIGNER], f"the evidence names other signers: {principals}")
+    print(
+        f"   approved by {', '.join(principals)}: revoke_access on {target.name} recorded by the spy."
     )
-    print(f"   approved by {SIGNER}: revoke_access on {target.name} recorded by the spy.")
     _expect(engine.verify(decision).held, "rung 3 containment did not hold")
 
     print("6. The same signature is sent again:")
+    rejected_before = len(_session_events(path, "approval_rejected"))
     try:
         verifier.verify(approval, session)
     except ApprovalRejected as rejected:
         # The session has moved on since the checkpoint that was signed, so the verifier stops
         # the replay at the evidence, before it gets to the nonce.
         _expect(rejected.reason is ReasonCode.TRANSITIONS_SINCE, f"refused for {rejected.reason}")
-        print(f"   the verifier refuses it first: {rejected.reason.value} (the session moved on)")
+        reason = rejected.reason.value
     else:
         _fail("the same signature was accepted twice")
-    _expect(not nonces.consume(session.info.session_id, nonce), "the nonce was spent only once")
-    print(f"   replay rejected: {ReasonCode.NONCE_REUSED.value} (the nonce store remembers it)")
+    recorded = _session_events(path, "approval_rejected")
+    _expect(
+        len(recorded) == rejected_before + 1 and recorded[-1]["reason"] == reason,
+        "the replay is not in the evidence with its reason",
+    )
+    print(f"   replay rejected: {reason} (the session moved on; recorded in the evidence)")
+    # A second store on the same folder: the nonce is kept on disk, not in the first store's memory.
+    _expect(not NonceStore(root).consume(session.info.session_id, nonce), "the nonce was unspent")
+    print("   nonce already spent: yes (a second use of it is refused by the nonce store)")
     _expect(len(spies[ActionName.REVOKE_ACCESS].calls) == 1, "the replay reached the spy")
 
     print("7. The session closes with its containment in place; the evidence is sealed:")
