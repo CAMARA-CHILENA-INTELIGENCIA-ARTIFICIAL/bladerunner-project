@@ -176,10 +176,13 @@ def test_a_consistent_skip_is_accepted() -> None:
             "skip_justification": "   \n",
             "justification_sha256": hashlib.sha256(b"   \n").hexdigest(),
         },
-        {"skip_justification": ""},
+        {"skip_justification": "", "justification_sha256": hashlib.sha256(b"").hexdigest()},
         {"skip_from_rung": 2},
         {"skip_from_rung": 3},
-        {"skip_justification": "x" * (MAX_SKIP_JUSTIFICATION + 1)},
+        {
+            "skip_justification": "x" * (MAX_SKIP_JUSTIFICATION + 1),
+            "justification_sha256": hashlib.sha256(b"x" * (MAX_SKIP_JUSTIFICATION + 1)).hexdigest(),
+        },
     ],
 )
 def test_an_inconsistent_skip_is_refused(changes: dict[str, Any]) -> None:
