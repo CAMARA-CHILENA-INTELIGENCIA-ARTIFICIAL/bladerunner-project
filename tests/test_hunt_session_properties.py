@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
@@ -265,3 +266,47 @@ def test_enforce_machine_can_reach_containing() -> None:
     assert machine.session.state is State.CONTAINING
     machine.closed_is_final_and_sealed()
     assert State.CONTAINING in machine.states_seen
+
+
+STATE_READERS = (
+    "closed_is_final_and_sealed",
+    "recorded_transitions_are_in_the_table",
+    "an_expired_session_never_comes_back",
+)
+
+
+@pytest.mark.parametrize("reader", STATE_READERS)
+def test_every_invariant_that_reads_the_state_checks_the_deadline_first(
+    reader: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The order of the invariants does not matter: whichever reads the state first (and so
+    lets the session abort at its deadline) checks the deadline before it does."""
+    machine = EnforceMachine()
+    for event in (Event.PREPARE, Event.SENSORS_READY, Event.PROPOSE, Event.AUTHORIZE):
+        machine.engine.apply(event)
+    machine.an_expired_session_never_comes_back()  # notes the entry into containing
+    machine.clock.advance(timedelta(seconds=TEST_POLICY.deadlines["containing_s"]))
+    # A session that forgot its deadline: the check must fail, whichever invariant runs first.
+    monkeypatch.setattr(machine.session, "_missed_deadline", lambda: None)
+    with pytest.raises(AssertionError):
+        getattr(machine, reader)()
+
+
+def test_a_poll_before_the_check_still_asserts_the_abort() -> None:
+    machine = EnforceMachine()
+    for event in (Event.PREPARE, Event.SENSORS_READY, Event.PROPOSE, Event.AUTHORIZE):
+        machine.engine.apply(event)
+    machine.an_expired_session_never_comes_back()
+    machine.clock.advance(timedelta(seconds=TEST_POLICY.deadlines["containing_s"]))
+    checked: list[State] = []
+    inner = machine._check_the_action_deadline
+
+    def check() -> None:
+        checked.append(State(str(machine.recorder.of_type("transition")[-1]["to"])))
+        inner()
+
+    machine._check_the_action_deadline = check  # type: ignore[method-assign]
+    machine.closed_is_final_and_sealed()  # reads the state: the session aborts here
+    assert checked and checked[0] is State.CONTAINING  # checked before the abort was taken
+    assert machine.session.state is State.CLOSED
+    assert machine.recorder.of_type("transition")[-1]["detail"] == "containing_deadline"
