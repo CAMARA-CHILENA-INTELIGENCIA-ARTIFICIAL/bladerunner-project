@@ -182,3 +182,9 @@ def test_base_hooks_are_abstract() -> None:
         base.apply(_order())
     with pytest.raises(NotImplementedError):
         base.revert(_order())
+
+
+def test_capability_repr_is_opaque_and_issue_validates() -> None:
+    assert repr(issue_capability("dc-1", ActionName.SUSPEND)) == "Capability(<opaque>)"
+    with pytest.raises(ValueError):
+        issue_capability("nope", ActionName.SUSPEND)
