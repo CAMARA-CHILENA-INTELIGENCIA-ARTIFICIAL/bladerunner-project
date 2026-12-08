@@ -23,7 +23,15 @@ A window is cut before a cited event when it already holds ``max_events``, when 
 accepted ``max_seconds`` or more after the first cited event of the window (or before it: a clock
 that went back), or when the event would push the signals, notes or unavailable sensors over the
 caps of ``window.v1``. Skipped events never start a window by time. The same evidence always gives
-the same windows, byte for byte (``window_bytes``, canonical JSON).
+the same windows, byte for byte (``window_bytes``, canonical JSON). A window's identity is
+``(head_sha256, window_id)``: window ids are stable only for one head, because an observation
+stored later can be placed before others and shift the windows that follow it.
+
+Each event is classified as soon as it is read and its content is dropped before the next one is
+read, so the memory used grows with the number of events, not with the size of their payloads.
+
+``sensors/limit_exceeded`` is not a registered pair: it is noted (``unregistered_pair``), not
+cited, until the per-sensor limits give it a registered schema.
 
 A sensor whose ``sensor_status`` says ``UNAVAILABLE`` is listed in ``sensors_unavailable``. A name
 that is not a plain one (``[a-z][a-z0-9_.-]{0,62}``, checked without a regular expression) is
@@ -231,16 +239,18 @@ def evidence_windows(path: Path, *, max_events: int = 50, max_seconds: int = 60)
         raise EvidenceError("the evidence is not intact")
     if os.path.lexists(path / _MANIFEST) and verify_evidence(path):
         raise EvidenceError("the sealed evidence is not intact")
-    session_id, events = _read_chain(path, head_seq, head_sha)
-    entries = sorted((e for e in map(_entry, events) if e is not None), key=lambda e: e.key)
+    session_id, entries = _read_chain(path, head_seq, head_sha)
+    entries.sort(key=lambda e: e.key)
     return _cut(entries, session_id, head_seq, head_sha, max_events, max_seconds * 1_000_000)
 
 
-def _read_chain(
-    path: Path, head_seq: int, head_sha: str
-) -> tuple[str, list[tuple[int, str, dict[str, Any]]]]:
-    """Events 0 to the head, checked to be the chain that was verified."""
-    events: list[tuple[int, str, dict[str, Any]]] = []
+def _read_chain(path: Path, head_seq: int, head_sha: str) -> tuple[str, list[_Entry]]:
+    """Events 0 to the head, checked to be the chain that was verified, as small entries.
+
+    Each event is classified as soon as it is read and its content is dropped before the next one
+    is read: only the entry stays, so memory does not grow with the size of the payloads.
+    """
+    entries: list[_Entry] = []
     previous = ""
     session_id: object = None
     for seq in range(head_seq + 1):
@@ -256,11 +266,14 @@ def _read_chain(
             link = {"v": _VERSION, "seq": seq, "session_id": session_id, "prev_hash": previous}
             if any(content.get(k) != value for k, value in link.items()):
                 raise EvidenceError("the evidence changed while it was read")
-            events.append((seq, digest, content))
+            entry = _entry((seq, digest, content))
+            if entry is not None:
+                entries.append(entry)
         previous = digest
+        del content  # not kept while the next event is read
     if previous != head_sha:
         raise EvidenceError("the evidence changed while it was read")
-    return session_id, events  # type: ignore[return-value]  # checked by _is_session_id
+    return session_id, entries  # type: ignore[return-value]  # checked by _is_session_id
 
 
 def _time(stamp: object) -> int | None:
