@@ -1284,3 +1284,73 @@ def test_a_key_that_the_note_path_cuts_is_hidden() -> None:
     assert note.startswith("unsupported_type: fields['x']['" + "3" * 30 + "']")
     assert [piece for piece in fragments(token) if piece in note] == []
     assert re.search(rf"\['{PRINT}'\]$", note)
+
+
+# --- final fix wave: attached logins, capitalized pairs, key kinds, and commands ------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ["curl", f"-ubob:{SECRET}", "https://x"],
+        ["curl", f"-sSubob:{SECRET}"],
+        ["curl", f"-Ubob:{SECRET}"],
+        ["sudo", "curl", f"-ubob:{SECRET}"],
+        f"curl\0-ubob:{SECRET}\0https://x",
+        f"sudo\0curl\0-ubob:{SECRET}",
+    ],
+)
+def test_an_attached_curl_login_in_arguments_hides_user_and_password(value: object) -> None:
+    stored = redact(value)
+    items = stored if isinstance(stored, list) else stored.split("\0")
+    (login,) = [item for item in items if item.startswith("-") and "secret:" in item]
+    assert SECRET not in login and "bob" not in login
+    assert re.fullmatch(rf"-[sSuU]+{PRINT}", login)
+
+
+def test_an_attached_login_needs_curl_and_a_colon() -> None:
+    assert redact(["rsync", "-aubob:x"]) == ["rsync", "-aubob:x"]
+    assert redact(["curl", "-u", "-v"]) == ["curl", "-u", "-v"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [{"Name": "DB_PASSWORD", "Value": SECRET}],
+        [{"Key": "github_token", "Value": SECRET}],
+        [{"NAME": "API_KEY", "VALUE": SECRET}],
+    ],
+)
+def test_capitalized_name_and_value_pairs_hide_the_value(value: object) -> None:
+    assert SECRET not in json.dumps(redact(value))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"api key " + SECRET: 1}, f"api key {SECRET}", f"access key {SECRET}\nnext line"],
+)
+def test_a_name_of_two_words_at_the_start_hides_its_value(value: object) -> None:
+    assert SECRET not in json.dumps(redact(value))
+
+
+def test_mysql_p_never_takes_an_option_as_its_value() -> None:
+    assert redact(["mysql", "-p", "-h", "dbhost"]) == ["mysql", "-p", "-h", "dbhost"]
+    assert redact("mysql\0-p\0-h\0dbhost") == "mysql\0-p\0-h\0dbhost"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ["wget", "https://x/curl", "-U", "agent:1"],
+        ["docker", "run", "-v", "/data:/var/lib/mysql", "-p", "8080:80"],
+        ["run", "--name=curl", "-U", "agent:1"],
+        ["run", "-curl", "-U", "agent:1"],
+    ],
+)
+def test_an_item_with_a_colon_an_equals_sign_or_a_dash_is_not_a_command(value: object) -> None:
+    assert redact(value) == value
+
+
+def test_a_windows_path_is_still_a_command() -> None:
+    stored = redact(["C:\\tools\\curl.exe", "-U", f"bob:{SECRET}"])
+    assert SECRET not in json.dumps(stored)
