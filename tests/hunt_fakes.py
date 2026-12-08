@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from bladerunner.approval.doubles import StaticTargetResolver
+from bladerunner.hunt.proposals import PolicyRef
 
 
 def plain(value: Any) -> Any:
@@ -107,3 +108,13 @@ class FakeRecorder:
 
 class FakeTargetResolver(StaticTargetResolver):
     """The demo's static resolver, reused as the hunt tests' resolver (tests may import both packages)."""
+
+
+# The policy that every test session is opened under. Its hash is computed, not a literal.
+TEST_POLICY = PolicyRef(
+    version="test.1",
+    sha256=hashlib.sha256(b"bladerunner test policy").hexdigest(),
+    huntable=frozenset({"agents", "shop", "payments", "a"}),
+    deadlines={"containing_s": 600, "verifying_s": 600},
+    max_extensions=4,
+)
