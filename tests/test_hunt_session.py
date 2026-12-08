@@ -1884,3 +1884,91 @@ def test_a_full_event_does_not_read_its_lists_joined() -> None:
     hunt.session.record("falco", "log", payload)
     [stored] = hunt.recorder.of_type("log")
     assert [signal["ngram"] for signal in stored["signals"]] == ["ignore the alerts"] * 64
+
+
+# --- Late binding of the extension verifier ----------------------------------------------
+
+
+def test_the_extension_verifier_factory_gets_the_built_session() -> None:
+    seen: list[tuple[HuntSession, State, str]] = []
+    calls: list[tuple[object, ...]] = []
+
+    def factory(session: HuntSession) -> Callable[..., bool]:
+        seen.append((session, session.state, session.info.session_id))
+        return lambda *args: calls.append(args) is None
+
+    hunt = Hunt(State.OBSERVING, extension_verifier_factory=factory)
+    [(session, state, session_id)] = seen
+    assert session is hunt.session
+    assert state is State.TRIGGERED and session_id == hunt.session.info.session_id
+    before = hunt.session.expires_at
+    hunt.extend()
+    assert hunt.session.expires_at == before + TTL
+    assert len(calls) == 1
+
+
+def test_without_a_verifier_or_a_factory_extensions_are_denied() -> None:
+    hunt = Hunt(State.OBSERVING)
+    with pytest.raises(ExtensionRejected):
+        hunt.extend()
+
+
+def test_a_verifier_and_a_factory_together_are_refused() -> None:
+    opened: list[SessionInfo] = []
+    with pytest.raises(TypeError, match="not both"):
+        open_session(
+            open_recorder=lambda info: opened.append(info) or FakeRecorder(),
+            verify_extension=lambda *args: True,
+            extension_verifier_factory=lambda session: lambda *args: True,
+        )
+    assert opened == []
+
+
+@pytest.mark.parametrize("result", [None, "verify", 42])
+def test_a_factory_that_returns_no_callable_closes_the_session(result: object) -> None:
+    recorder = FakeRecorder()
+    with pytest.raises(TypeError, match="callable"):
+        open_session(
+            open_recorder=lambda info: recorder, extension_verifier_factory=lambda session: result
+        )
+    [transition] = recorder.of_type("transition")
+    assert (transition["from"], transition["event"], transition["to"]) == (
+        "triggered",
+        "abort",
+        "closed",
+    )
+    assert transition["detail"] == "extension_verifier_factory"
+    assert recorder.sealed is True
+
+
+class FactoryBroke(Exception):
+    pass
+
+
+def test_a_factory_that_raises_closes_the_session_and_its_error_propagates() -> None:
+    recorder = FakeRecorder()
+    built: list[HuntSession] = []
+
+    def factory(session: HuntSession) -> NoReturn:
+        built.append(session)
+        raise FactoryBroke("no verifier")
+
+    with pytest.raises(FactoryBroke):
+        open_session(open_recorder=lambda info: recorder, extension_verifier_factory=factory)
+    [session] = built
+    assert session.state is State.CLOSED
+    assert recorder.sealed is True
+    assert [t["event"] for t in recorder.of_type("transition")] == ["abort"]
+
+
+def test_a_factory_is_called_once() -> None:
+    calls: list[HuntSession] = []
+
+    def factory(session: HuntSession) -> Callable[..., bool]:
+        calls.append(session)
+        return lambda *args: True
+
+    hunt = Hunt(State.OBSERVING, extension_verifier_factory=factory)
+    hunt.extend(timedelta(minutes=1))
+    hunt.extend(timedelta(minutes=1))
+    assert calls == [hunt.session]

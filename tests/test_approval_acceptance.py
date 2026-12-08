@@ -257,6 +257,20 @@ def test_a_signed_extension_is_accepted(tmp_path: Path, approval_keys: Keys) -> 
     assert bench.rejections() == []
 
 
+def test_a_late_bound_extension_verifier_accepts_a_signed_extension(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    """The session is built with ``extension_verifier_factory``: no holder, no late assignment."""
+    bench = Bench(tmp_path, approval_keys, late_extension=True)
+    before = bench.session.expires_at
+    bench.session.extend_ttl(EXTRA, actor="carol", approval=extension(bench))
+    assert bench.session.expires_at == before + EXTRA
+    [accepted] = bench.events("approval_accepted")
+    assert accepted["action"] == "extend_ttl"
+    assert accepted["principals"] == ["carol@security"]
+    assert len(bench.events("ttl_extended")) == 1
+
+
 def test_an_extension_to_another_expiry_is_rejected(tmp_path: Path, approval_keys: Keys) -> None:
     bench = extension_bench(tmp_path, approval_keys)
     before = bench.session.expires_at
