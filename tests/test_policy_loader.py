@@ -419,16 +419,32 @@ def test_every_action_must_be_listed(policy_dir: Path) -> None:
     assert "scale_to_zero" in refused(policy_dir, "policy.json")
 
 
-def test_an_action_may_move_to_another_rung(policy_dir: Path) -> None:
+@pytest.mark.parametrize(
+    "rungs",
+    [
+        {"1": ["terminate"], "4": ["suspend"]},
+        {"3": ["revoke_access"], "2": ["isolate_network", "scale_to_zero"]},
+    ],
+    ids=["terminate-under-1", "scale_to_zero-under-2"],
+)
+def test_an_action_may_not_move_below_its_module_rung(
+    policy_dir: Path, rungs: dict[str, list[str]]
+) -> None:
+    edit(policy_dir, "policy.json", lambda d: d["rung_actions"].update(rungs))
+    message = refused(policy_dir, "policy.json")
+    assert "below" in message
+
+
+def test_an_action_may_move_to_a_higher_rung(policy_dir: Path) -> None:
     edit(
         policy_dir,
         "policy.json",
         lambda d: d["rung_actions"].update(
-            {"3": ["revoke_access"], "2": ["isolate_network", "scale_to_zero"]}
+            {"3": ["revoke_access"], "4": ["terminate", "scale_to_zero"]}
         ),
     )
-    assert load_policy(policy_dir).rung_actions[Rung.ISOLATE] == (
-        ActionName.ISOLATE_NETWORK,
+    assert load_policy(policy_dir).rung_actions[Rung.TERMINATE] == (
+        ActionName.TERMINATE,
         ActionName.SCALE_TO_ZERO,
     )
 

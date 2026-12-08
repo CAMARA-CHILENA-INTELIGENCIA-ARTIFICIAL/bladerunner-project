@@ -1294,3 +1294,48 @@ def test_execute_documents_the_remaining_window() -> None:
     doc = " ".join((PolicyEngine.execute.__doc__ or "").split())
     assert "A window remains between this check and the action" in doc
     assert "UID as a precondition" in doc
+
+
+# --- The rung floor of each action (C1) -----------------------------------------------------
+
+
+def remapped_policy() -> Policy:
+    """The shipped policy, built by hand with ``terminate`` under rung 1: never loadable."""
+    import dataclasses
+    from types import MappingProxyType
+
+    table = dict(POLICY.rung_actions)
+    table[Rung.SUSPEND] = (ActionName.SUSPEND, ActionName.TERMINATE)
+    table[Rung.TERMINATE] = ()
+    return dataclasses.replace(POLICY, rung_actions=MappingProxyType(table))
+
+
+def test_a_hand_built_policy_cannot_run_terminate_unsigned() -> None:
+    rig = Rig(policy=remapped_policy())
+    record = rig.engine.propose(rig.proposal(1, action="terminate"))
+    decision = rig.engine.decide(record.proposal_id)
+    assert decision.outcome is Outcome.REJECT
+    assert decision.reasons == ("action_not_in_rung",)
+    assert rig.calls() == []
+
+
+def test_execute_refuses_an_action_below_its_module_rung(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bladerunner.policy import engine as engine_module
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig(policy=remapped_policy())
+    inner = engine_module.evaluate
+
+    def forced(*args: Any) -> Decision:
+        decision = inner(*args)
+        update = {"outcome": Outcome.EXECUTE, "reasons": (), "eligible": decision.requested}
+        return decision.model_copy(update=update)
+
+    monkeypatch.setattr(engine_module, "evaluate", forced)
+    record = rig.engine.propose(rig.proposal(1, action="terminate"))
+    decision = rig.engine.decide(record.proposal_id)
+    assert decision.outcome is Outcome.EXECUTE
+    with pytest.raises(DecisionRefused, match="action_not_in_rung"):
+        rig.engine.execute(decision)
+    assert rig.calls() == []
+    assert not [p for p in rig.recorder.of_type("transition") if p["event"] == "authorize"]

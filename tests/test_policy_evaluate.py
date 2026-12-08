@@ -292,6 +292,26 @@ def test_step5_an_action_of_another_rung_rejects() -> None:
     assert decision.requires_signature is False
 
 
+@pytest.mark.parametrize(
+    ("rung", "action", "remapped"),
+    [
+        (1, "terminate", {1: ("suspend", "terminate"), 4: ()}),
+        (2, "scale_to_zero", {2: ("isolate_network", "scale_to_zero"), 3: ("revoke_access",)}),
+    ],
+    ids=["terminate-under-1", "scale_to_zero-under-2"],
+)
+def test_step5_an_action_below_its_module_rung_rejects_even_in_a_hand_built_policy(
+    rung: int, action: str, remapped: dict[int, tuple[str, ...]]
+) -> None:
+    table = {key: tuple(value) for key, value in POLICY.rung_actions.items()}
+    for key, names in remapped.items():
+        table[Rung(key)] = tuple(engine.ActionName(name) for name in names)
+    policy = with_policy(rung_actions=MappingProxyType(table))
+    decision = run(proposal(rung=rung, action=action), ladder=ladder(rung - 1), policy=policy)
+    assert decision.outcome is Outcome.REJECT
+    assert decision.reasons == (engine.ACTION_NOT_IN_RUNG,)
+
+
 # --- step 6: observe mode --------------------------------------------------------------------
 
 

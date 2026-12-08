@@ -264,3 +264,16 @@ def test_a_mac_is_lowercase_hex() -> None:
 def test_bad_decisions_are_refused(changes: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         _decision(**changes)
+
+
+def test_each_action_has_a_module_rung_that_cannot_be_changed() -> None:
+    from types import MappingProxyType
+
+    from bladerunner.policy.models import ACTION_RUNGS
+
+    assert type(ACTION_RUNGS) is MappingProxyType
+    assert set(ACTION_RUNGS) == set(ActionName)
+    assert ACTION_RUNGS[ActionName.TERMINATE] is Rung.TERMINATE
+    assert ACTION_RUNGS[ActionName.SCALE_TO_ZERO] is Rung.REVOKE
+    with pytest.raises(TypeError):
+        ACTION_RUNGS[ActionName.TERMINATE] = Rung.SUSPEND  # type: ignore[index]
