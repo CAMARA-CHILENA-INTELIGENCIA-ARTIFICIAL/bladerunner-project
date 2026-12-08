@@ -508,8 +508,9 @@ class _Entry:
     proposal: Proposal
     approvals: frozenset[_Identity]
     used: bool = False
-    order: ActionOrder | None = None  # what the checker is shown, once the action ran
-    verified: bool = False
+    order: ActionOrder | None = None  # what the checker is shown, once the action finished
+    verifying: bool = False  # a verify is in progress
+    verified: bool = False  # set once ``containment_verified`` is recorded
 
 
 def _scope_failure(proposal: Proposal, view: EngineView, policy: Policy) -> str | None:
@@ -826,8 +827,9 @@ class PolicyEngine:
         except TransitionRejected as exc:
             raise DecisionRefused("not_authorized") from exc
         target = entry.proposal.target
-        entry.order = ActionOrder(decision.decision_id, target, None)
+        shown = ActionOrder(decision.decision_id, target, None)  # what the checker will see
         if session.state is State.CLOSED:
+            entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
         capability = issue_capability(decision.decision_id, action, target)
         result = self._apply(actuator, ActionOrder(decision.decision_id, target, capability))
@@ -841,6 +843,8 @@ class PolicyEngine:
                 decision.decision_id,
                 type(exc).__name__,
             )
+            return result
+        entry.order = shown  # only now can the containment be verified
         return result
 
     def _match_approvals(
@@ -915,27 +919,34 @@ class PolicyEngine:
     def verify(self, decision: Decision) -> VerificationResult:
         """Ask the checker whether the containment of ``decision`` held, and record its answer.
 
-        The checker runs outside the session's lock; its bool decides, and one that raises is a
-        failure. ``containment_verified`` is written; a failure takes ``containment_failed`` back
+        Only once ``action_finished`` is recorded, and once: a verify while the actuator runs, or
+        while another verify is in progress, is refused and spends nothing; a verify the session
+        refused can be asked again. The checker runs outside the session's lock; its bool decides,
+        and one that raises is a failure. ``containment_verified`` is written; a failure takes ``containment_failed`` back
         to ``proposal``, a containment that held stays in ``verifying`` for ``conclude`` or
         ``continue_hunt``.
         """
         session, binding = self._bound()
         entry = self._checked(decision)
-        order = entry.order
         with self._lock:
-            if order is None or entry.verified:
+            order = entry.order
+            if order is None or entry.verified or entry.verifying:
                 raise DecisionRefused("not_verifiable")
-            entry.verified = True
+            entry.verifying = True
         try:
-            held = self._checker.check(order) is True
-        except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing held
-            logger.error("%s: the checker failed: %s", decision.decision_id, type(exc).__name__)
-            held = False
-        try:
-            state = session.engine_verified(binding, decision, actor=ENGINE_ACTOR, held=held)
-        except TransitionRejected as exc:
-            raise DecisionRefused("not_verifiable") from exc
+            try:
+                held = self._checker.check(order) is True
+            except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing held
+                logger.error("%s: the checker failed: %s", decision.decision_id, type(exc).__name__)
+                held = False
+            try:
+                state = session.engine_verified(binding, decision, actor=ENGINE_ACTOR, held=held)
+            except TransitionRejected as exc:
+                raise DecisionRefused("not_verifiable") from exc
+            entry.verified = True  # recorded: this decision is verified once
+        finally:
+            with self._lock:
+                entry.verifying = False
         proposal = entry.proposal
         return VerificationResult(
             decision.decision_id,
