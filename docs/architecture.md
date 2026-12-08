@@ -496,8 +496,8 @@ the chain and the hashes of an approval pass through the evidence redactor uncha
 
 - Python is not a sandbox. The checks protect against a hostile agent's data and a mistaken
   operator, not against code running in the controller's own process.
-- `ssh-keygen` (an OpenSSH that supports `-Y sign` and `-Y verify`) is a system requirement, not a
-  Python dependency. It is looked up only in absolute `PATH` entries, never in the current
+- `ssh-keygen` (OpenSSH 8.2 or later, for `-Y sign`, `-Y verify` and `-Y find-principals`) is a
+  system requirement, not a Python dependency. It is looked up only in absolute `PATH` entries, never in the current
   directory. If it is missing, signing and verification fail closed.
 - Approving does not execute anything by itself. The policy engine binds execution to the
   session's `authorize` transition together with the `approval_accepted` record
@@ -524,7 +524,7 @@ A policy is a directory under version control, `policies/` in this repository:
 |---|---|
 | `policy.json` | the version, which actions belong to each rung, which role may sign which rung, the rungs that need a signature or two people, the validity of an approval, the deadlines of `containing` and `verifying`, and the limit on TTL extensions |
 | `namespaces.json` | `huntable`: the namespaces where a hunt may be opened |
-| `thresholds.json` | how many corroborating verdicts each rung needs (`min_corroborations`) |
+| `thresholds.json` | how many distinct detectors must corroborate each rung (`min_corroborations`); verdicts of the same detector count once |
 | `allowed_signers` | the public keys of the people who may approve (see [`allowed_signers`](#allowed_signers)); the shipped file lists none, so no approval can be accepted until an adopter adds their own |
 | `schema/*.schema.json` | the schema each JSON file must match |
 
@@ -537,14 +537,27 @@ they differ from the session's.
 
 The module has caps that a file cannot raise: an approval is valid for 15 minutes at most, a
 deadline lasts 1 hour at most, a session takes 4 TTL extensions at most, rungs 3 and 4 always need
-a signature, and they always need at least one corroborating verdict. A value over a cap is an
+a signature, and they always need at least one corroborating detector. A value over a cap is an
 error, never clamped, and a loosened schema does not loosen a cap.
+
+Each action has a rung of its own in the module (`ACTION_RUNGS`: `suspend` 1, `isolate_network` 2,
+`revoke_access` and `scale_to_zero` 3, `terminate` 4). `rung_actions` may move an action to a
+higher rung, never to a lower one: `load_policy` refuses that, and `evaluate` and `execute` refuse
+it too for a `Policy` built by hand. So no policy edit can put an irreversible action under a rung
+that runs unsigned.
+
+A rung that needs a signature, or a skip to it, can only be signed by a role whose grants in
+`signer_roles` include that rung. The shipped roles grant rungs 3 and 4 only, so a signed skip to
+rung 2 cannot be signed (`role_not_allowed`), and an adopter who adds rung 1 or 2 to
+`signature_required_rungs` must also grant it to a role, or nobody can sign it. Both fail closed;
+`load_policy` does not warn about them.
 
 Every session needs a policy, `observe` included. Opening a session in a scope outside `huntable`
 fails before its evidence directory exists.
 
 `thresholds.json` has no confidence field: a `Verdict` carries none until the deterministic
-detectors exist (TASK-026), so a threshold counts corroborating verdicts only.
+detectors exist (TASK-026), so a threshold counts the distinct detectors of the corroborating
+verdicts only.
 
 ### The decision
 
@@ -557,14 +570,16 @@ identifiers, never free text) and whether a signature is required. It runs ten s
 2. The session is in `proposal` and has not expired on either clock.
 3. The target is the session's scope object, and its namespace is in `huntable`.
 4. Every evidence reference, the proposal's and its corroborations', exists in the session.
-5. The action belongs to the rung in the policy.
+5. The action belongs to the rung in the policy, and the rung is not below the action's own.
 6. In `observe`, every rung is only a proposal.
 7. Thresholds may lower the rung, never raise it (`eligible <= requested`).
 8. The ladder: a rung is eligible one above the highest rung verified so far, or the same rung
-   after a containment failed. A higher rung needs a valid approval whose payload signs the skip
-   (`skip_from_rung` and the hash of a non-empty justification that is stored in the evidence).
-   Every skip needs a signature: going from 0 to 2 is not allowed without one.
-9. Rungs 3 and 4 need at least one corroborating verdict and a verified approval that matches the
+   again after its containment failed, on that same proposal (a retry). Any other rung needs a
+   valid approval whose payload signs the skip (`skip_from_rung` and the hash of a non-empty
+   justification that is stored in the evidence). Every skip needs a signature: going from 0 to 2
+   is not allowed without one. A failed rung never makes a lower unverified rung reachable, and
+   the session forgets it when its proposal ends (`reject`, a close, or a new proposal).
+9. Rungs 3 and 4 need at least one corroborating detector and a verified approval that matches the
    session, proposal, action, rung, target UID and evidence. Rung 4 needs two different people
    when the policy says so.
 10. Rungs 1 and 2 execute in `enforce` mode, with a notice, unless the adopter's policy requires a
@@ -578,15 +593,17 @@ proposal. Anything else that falls short only proposes. The rungs are 0 `observe
 
 `PolicyEngine(policy, actuators, verifier, checker, clock)` wraps `evaluate` around one session.
 The actuators are given only here: there is no global registry, and there is one per action, each on
-the rung of its action.
+the rung of its action. The verifier must enforce the policy that every decision records: the same
+signers, roles and two-person rungs, and approvals valid no longer than the policy allows; any other
+verifier is refused with `ValueError`.
 
 | Method | What it does |
 |---|---|
 | `bind(session)` | binds the engine to one session, once. The session makes a random HMAC key and hands the engine an opaque `EngineBinding` that holds it |
-| `propose(proposal)` | runs steps 1, 3 and 4, resolves the target's UID, and opens the proposal in the session. A refusal is written to the evidence as a `policy_decision` and raises `ProposalRejected` |
+| `propose(proposal)` | runs steps 1, 3 and 4, resolves the target's UID, and opens the proposal in the session. A refusal is written to the evidence as a `policy_decision` and raises `ProposalRejected`. The session opens a proposal only if the evidence stores it exactly as it is: one that redaction refuses, that is too large or that redaction would change (a secret in the skip justification, whose stored text must still hash to the signed hash) is refused (`invalid_proposal`). A proposal cites 64 evidence references at most, and so does each verdict |
 | `decide(proposal_id, approvals)` | checks each approval without spending it, runs `evaluate` on what the session recorded and records the decision. A `reject` also closes the proposal |
 | `execute(decision, approvals)` | the only place that calls an actuator |
-| `verify(decision)` | asks the `ContainmentChecker` whether the containment held, and records it. The caller never passes the result |
+| `verify(decision)` | asks the `ContainmentChecker` whether the containment held, and records it. The caller never passes the result. Only after `action_finished` is recorded, and once: a `verify` while the actuator runs is refused and spends nothing |
 | `conclude(decision)` | closes the session with the containment in place (`containment_held`) |
 | `continue_hunt(decision)` | goes back to `observing` after a containment that held (enforce only) |
 
@@ -595,20 +612,22 @@ The session knows nothing of the policy package. It accepts `propose`, `authoriz
 engine's gated methods: `apply` refuses them and records `transition_rejected`. Each gated step
 needs the binding (checked by identity) and a `Decision` whose MAC, recomputed by the session from
 the decision's own fields under the binding's key, is valid. The decision must be one that the
-session recorded itself, once and not used before.
+session recorded itself, once and not used before. The session never records an `execute`
+decision outside `enforce`, a second line behind `evaluate`.
 
 `execute` works in this order:
 
-1. It checks the MAC, that the decision was never used, that its outcome is `execute`, that the
-   policy hash is the engine's and the session's, and that the approvals are the ones `decide`
-   checked.
+1. It checks the MAC, that the decision was never used (before any `ssh-keygen` run, so a replay
+   costs nothing), that its outcome is `execute`, that the policy hash is the engine's and the
+   session's, that the rung is not below the action's own, and that the approvals are the ones
+   `decide` checked.
 2. In one step under the session's lock, the session checks the decision again, the TTL, the
    deadlines, that no transition happened since the decision, and that the approval is still valid
    on both clocks (a signed one until its `expires_at` and `issued_mono` plus the policy's validity;
    an unsigned one for 60 seconds from both issue times). It then spends each nonce, writes
    `approval_accepted` and takes `authorize`. Settling the approvals and authorizing are one atomic
    step: the action is bound to the session's `approval_accepted` record, never to an approval
-   object alone.
+   object alone. An evidence failure here closes the session and is refused as `session_closed`.
 3. Outside the lock, the actuator of the action gets an `ActionOrder` with a one-use `Capability`
    issued by the engine. `GuardedActuator` refuses an order with no capability, with one made for
    another decision, action or target, or with one already spent.

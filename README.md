@@ -87,7 +87,8 @@ python examples/hunt_session_demo.py
 ### Sign an approval
 
 An irreversible containment step needs a human signature. Sign a canonical approval request with
-an SSH key (`ssh-keygen` must be installed):
+an SSH key (`ssh-keygen` from OpenSSH 8.2 or later must be installed: it needs
+`-Y find-principals`):
 
 ```bash
 bladerunner approve request.json --key ~/.ssh/id_ed25519

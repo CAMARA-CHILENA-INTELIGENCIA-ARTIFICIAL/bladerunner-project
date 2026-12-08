@@ -32,7 +32,7 @@ labels: ["bug", "triage"]
 - OS: <!-- e.g. Ubuntu 22.04 -->
 - Python: <!-- e.g. 3.11.5 -->
 - Bladerunner: <!-- e.g. 0.1.0 -->
-- Mode: <!-- observe | enforce -->
+- Mode: <!-- observe (the only mode of the v0.1 watcher) -->
 
 ## Always reproducible?
 

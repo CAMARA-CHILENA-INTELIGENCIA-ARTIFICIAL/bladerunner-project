@@ -104,7 +104,12 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   (`approval_rejections_suppressed`). Not capped yet: the `transition_rejected` events written
   for refused gated calls, the number of approvals in one `decide` or `execute`, and the total
   number of `ssh-keygen` processes. All three are recorded under TASK-024.
-- `thresholds.json` counts corroborating verdicts only; it has no confidence field until the
-  deterministic detectors exist (TASK-026).
+- `thresholds.json` counts the distinct detectors of the corroborating verdicts, not the verdicts:
+  two verdicts of one detector count once. It has no confidence field until the deterministic
+  detectors exist (TASK-026).
+- Until those detectors exist, the corroborations are supplied by the proposer itself
+  (`Proposal.corroborations`): any detector name and verdict that cites stored evidence counts.
+  The corroboration floor of rungs 3 and 4 is therefore self-asserted, and the human signature is
+  the control on those rungs.
 - The legacy `enforce` mode of the v0.1 watcher is disabled, so nothing in the repository kills a
   process on its own.
