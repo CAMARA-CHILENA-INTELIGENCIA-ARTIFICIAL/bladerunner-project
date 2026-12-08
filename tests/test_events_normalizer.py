@@ -409,7 +409,7 @@ def test_original_not_modified_and_copy_is_independent() -> None:
 
 
 def test_raw_view_is_unredacted_and_separate_from_event() -> None:
-    secret = "ghp_" + "a1B2" * 9
+    secret = "ghp_" + "a1B2" * 9  # pragma: allowlist secret - made-up token
     result = run({"token": secret})
     assert result.raw_view is not result.event
     assert result.raw_view["fields"] == {"token": secret}

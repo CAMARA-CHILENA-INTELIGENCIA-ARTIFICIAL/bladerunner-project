@@ -383,7 +383,8 @@ def test_a_fingerprint_depends_on_the_secret_and_on_the_key() -> None:
     assert redact({"password": SECRET}) == {"password": first}
     assert redact(f"password={SECRET}") == f"password={first}"
     assert redact(f"password=''{SECRET}''") == f"password=''{first}''"
-    assert redact({"password": "other"})["password"] != first
+    other = redact({"password": "other"})  # pragma: allowlist secret - dummy value
+    assert other["password"] != first
     assert redact({"password": SECRET}, b"another key")["password"] != first
 
 
@@ -1192,7 +1193,11 @@ def test_the_normalizer_keeps_the_start_of_a_text_that_is_too_long() -> None:
 # --- A secret that the normalizer cuts at the end of a text is hidden whole ---
 
 CUT_SECRETS = {
-    "github": "ghp" + "_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2H1g0",
+    "github": (
+        "ghp"
+        + "_"
+        + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2H1g0"  # pragma: allowlist secret - made-up token
+    ),
     "aws": "AKIA" + "BCDEFGHIJKLMNOPQ",
     "jwt": "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.c2lnbmF0dXJl",
     "url": "https://admin:" + "hunter2secret@host/",
