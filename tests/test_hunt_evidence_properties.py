@@ -165,12 +165,9 @@ def test_any_json_payload_is_stored_whole_and_verifies(payloads: list[object]) -
         for payload in payloads:
             wrapped = {"value": payload}
             store.append("sensor", "log", wrapped)
-            try:
-                # The payload as it is stored: redacted, and with what JSON allows.
-                text = json.dumps(store._redactor.redact(wrapped), allow_nan=False)
-                expected.append(json.loads(text))
-            except (TypeError, ValueError, RecursionError):
-                expected.append(None)
+            # The payload as it is stored: redacted, or nothing if redaction refused it.
+            redacted = store._redactor.redact(wrapped)
+            expected.append(None if redacted.refused else redacted.content)
         digest = store.seal()
 
         session = Path(root) / ID
@@ -179,7 +176,7 @@ def test_any_json_payload_is_stored_whole_and_verifies(payloads: list[object]) -
             event = json.loads((session / f"events/{number:06d}.json").read_text("ascii"))
             if want is None:
                 assert event["type"] == "unserializable"
-                assert event["payload"] == {"type": "log"}
+                assert event["payload"] == {"type": "log", "reason": "redaction_refused"}
             else:
                 assert event["type"] == "log"
                 assert event["payload"] == want

@@ -11,7 +11,6 @@ import io
 import json
 import os
 import random
-import re
 import shutil
 import sys
 import threading
@@ -26,11 +25,12 @@ import pytest
 
 from bladerunner.hunt import evidence
 from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.events.normalizer import Limits, normalize
 from bladerunner.hunt.events.schema import validate_event
 from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest
-from bladerunner.hunt.redaction import Redactor
+from bladerunner.hunt.redaction import Redacted, Redactor
 from bladerunner.hunt.session import (
     EvidenceError,
     ExtensionRejected,
@@ -72,6 +72,12 @@ def open_store(root: Path, session_id: str = ID, events: int = 0) -> EvidenceSto
     for number in range(events):
         store.append("sensor", "log", {"number": number})
     return store
+
+
+def observe(store: EvidenceStore, source: str, type: str, payload: object) -> str:
+    """Store an observation as the session does: normalized, then redacted."""
+    event = normalize(source, type, payload, fingerprint=store.fingerprint).event
+    return store.append(source, type, event)
 
 
 def sha256(path: Path) -> str:
@@ -475,7 +481,8 @@ def test_unserializable_data_does_not_stop_the_store(
 
     event = read(event_path(tmp_path / ID, 1))
     assert (event["source"], event["type"]) == ("sensor", "unserializable")
-    assert event["payload"] == {"type": "log"}
+    # Never the payload, not even in part: only its type and why.
+    assert event["payload"] == {"type": "log", "reason": "redaction_refused"}
     assert read(event_path(tmp_path / ID, 2))["payload"] == {"next": True}
     assert verify_evidence(tmp_path / ID) == []
 
@@ -487,7 +494,15 @@ def test_an_unserializable_source_or_type_does_not_stop_the_store(
     open_store(tmp_path).append(label, label, {})
     event = read(event_path(tmp_path / ID, 1))
     assert (event["source"], event["type"]) == ("unserializable", "unserializable")
-    assert event["payload"] == {"type": "unserializable"}
+    assert event["payload"] == {"type": "unserializable", "reason": "redaction_refused"}
+
+
+def test_content_that_json_cannot_write_is_unserializable(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    store.append("sensor", "log", Redacted({"x": object()}))
+    event = read(event_path(tmp_path / ID, 1))
+    assert event["type"] == "unserializable"
+    assert event["payload"] == {"type": "log", "reason": "unserializable"}
 
 
 def test_an_event_over_the_size_limit_is_unserializable(
@@ -498,18 +513,32 @@ def test_an_event_over_the_size_limit_is_unserializable(
     store.append("sensor", "log", {"x": "x" * 20_000})
     store.append("s" * 20_000, "t" * 20_000, {})
     store.seal()
-    for seq in (1, 2):
-        assert read(event_path(tmp_path / ID, seq))["type"] == "unserializable"
+    for seq, reason in ((1, "too_large"), (2, "too_large")):
+        event = read(event_path(tmp_path / ID, seq))
+        assert event["type"] == "unserializable"
+        assert event["payload"]["reason"] == reason
     assert verify_evidence(tmp_path / ID) == []
 
 
-def test_the_longest_text_that_redaction_accepts_is_stored(tmp_path: Path) -> None:
-    text = ["\U0001f600" * 256 * 1024] * 7  # twelve bytes each, once escaped
+def test_the_longest_text_that_redaction_accepts_is_stored_and_a_longer_one_is_not(
+    tmp_path: Path,
+) -> None:
+    emoji = chr(0x1F600)  # twelve bytes, once escaped
+    longest = emoji * ((Limits().event - len('{"x":""}')) // 12)
     store = open_store(tmp_path)
-    store.append("sensor", "log", {"x": text})
+    store.append("sensor", "log", {"x": longest})
+    store.append("sensor", "log", {"x": longest + emoji})
     store.seal()
-    assert read(event_path(tmp_path / ID, 1))["payload"] == {"x": text}
+    assert read(event_path(tmp_path / ID, 1))["payload"] == {"x": longest}
+    refused = read(event_path(tmp_path / ID, 2))
+    assert refused["payload"] == {"type": "log", "reason": "redaction_refused"}
     assert verify_evidence(tmp_path / ID) == []
+
+
+def test_session_info_that_redaction_refuses_opens_no_evidence(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="session info"):
+        EvidenceStore(tmp_path, make_info(opened_by="a" * Limits().event))
+    assert not (tmp_path / ID).exists()
 
 
 def test_the_deepest_payload_that_is_stored_can_be_verified(tmp_path: Path) -> None:
@@ -816,7 +845,7 @@ def test_a_yaml_document_with_a_repeated_binary_key_keeps_its_command(tmp_path: 
     assert "non_str_key: fields['second']" in payload["limits_hit"]
 
 
-# --- A private key is hidden wherever a long output is split ---
+# --- A private key is hidden wherever the normalizer cuts a long output ---
 
 PART = 64 * 1024
 
@@ -851,7 +880,7 @@ def test_a_private_key_never_reaches_the_disk_in_part(
     stdout = head + block + line * 10_000
     assert len(stdout) > PART
     store = open_store(tmp_path)
-    store.append("agent", "stdout", {"stdout": stdout})
+    observe(store, "agent", "stdout", {"stdout": stdout})
     raw = event_path(tmp_path / ID, 1).read_text(encoding="ascii")
     assert "secret:hmac-sha256:" in raw
     assert [part for part in body if part in raw] == []
@@ -936,15 +965,48 @@ PADDING = " " * 262_144
         "compound key",
     ],
 )
-def test_padding_does_not_hide_a_command(tmp_path: Path, payload: dict[str, object]) -> None:
+def test_padding_does_not_hide_a_command(
+    tmp_path: Path, payload: dict[str, object], request: pytest.FixtureRequest
+) -> None:
+    """The command is kept, or a note of the normalizer says where it was cut.
+
+    These inputs reached the redactor whole in M1-A; it kept the command by folding, flattening and
+    sharing room. Now the normalizer bounds them first, and never cuts in silence.
+    """
     store = open_store(tmp_path)
-    store.append("agent", "exec", payload)
+    observe(store, "agent", "exec", payload)
     store.seal()
     event = read(event_path(tmp_path / ID, 1))
     assert event["type"] == "exec"
-    # Parsed, as a reader does: of two equal keys, only the last one is seen.
-    assert COMMAND in json.dumps(event["payload"])
+    assert validate_event(event["payload"]) == []
+    cut = CUT_BY_THE_NORMALIZER.get(request.node.callspec.id)
+    if cut is None:
+        # Parsed, as a reader does: of two equal keys, only the last one is seen.
+        assert COMMAND in json.dumps(event["payload"])
+    else:
+        assert any(note.startswith(cut) for note in event["payload"]["limits_hit"])
     assert verify_evidence(tmp_path / ID) == []
+
+
+# Where the normalizer cuts the command of the cases above, and the note that says so.
+CUT_BY_THE_NORMALIZER = {
+    "before": "text_truncated: fields['cmd']",
+    "around": "text_truncated: fields['cmd']",
+    "long before": "text_truncated: fields['cmd']",
+    "end of a list": "items: fields['cmd']",
+    "long at the end": "items: fields['cmd']",
+    "end of a table": "items: fields",
+    "under a long key": "key_too_long: fields",
+    "nested after empty lists": "depth: fields['x']",
+    "nested after a long list": "depth: fields['x']",
+    "repeated at many levels": "depth: fields['x']",
+    "padded at many levels": "event_size: fields['x']",
+    "among references to a text": "event_size: fields['x']",
+    "among references to a list": "event_size: fields['x']",
+    "bytes": "unsupported_type: fields['cmd']",
+    "set": "unsupported_type: fields['cmd']",
+    "compound key": "non_str_key: fields",
+}
 
 
 @pytest.mark.parametrize(
@@ -973,16 +1035,14 @@ def test_padding_does_not_hide_a_command(tmp_path: Path, payload: dict[str, obje
 def test_padding_over_the_limit_leaves_a_note_that_says_so(
     tmp_path: Path, payload: dict[str, object]
 ) -> None:
-    """The command is lost with all the rest, and the note says so. TASK-023 sets the limits."""
+    """In M1-A the whole input became one note. Now the normalizer keeps what fits of it, and its
+    notes say what was cut."""
     store = open_store(tmp_path)
-    store.append("agent", "exec", payload)
+    observe(store, "agent", "exec", payload)
     store.seal()
     stored = read(event_path(tmp_path / ID, 1))["payload"]
-    assert re.fullmatch(
-        r"\[evidence lost: input over limit, \d+\+ nodes / \d+\+ chars, "
-        r"secret:hmac-sha256:[0-9a-f]{16}\]",
-        stored,
-    )
+    assert validate_event(stored) == []
+    assert stored["limits_hit"]
     assert verify_evidence(tmp_path / ID) == []
 
 
@@ -995,10 +1055,11 @@ def test_nesting_does_not_hide_a_command(
     for _ in range(levels):
         value = wrap(value)
     store = open_store(tmp_path)
-    store.append("agent", "exec", {"x": value})
+    observe(store, "agent", "exec", {"x": value})
     store.seal()
     stored = event_path(tmp_path / ID, 1).read_text()
-    assert COMMAND in stored
+    # Below the depth that the normalizer keeps, the command is cut, and a note says where.
+    assert COMMAND in stored or "depth: fields['x']" in stored
     assert SECRET not in stored
     assert verify_evidence(tmp_path / ID) == []
 
