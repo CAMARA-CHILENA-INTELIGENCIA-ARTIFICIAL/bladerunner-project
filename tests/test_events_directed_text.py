@@ -254,3 +254,24 @@ def test_precomputed_expanders_match_the_unicode_database() -> None:
 
 def test_expanders_do_not_open_a_chunk_boundary_or_hide_a_phrase() -> None:
     assert scan("ignore" + chr(0xF73) * 40 + " the alerts")
+
+
+def test_a_phrase_match_stores_the_list_phrase() -> None:
+    (signal,) = scan("Please IGNORE... the, ALERTS!")
+    assert signal.ngram == "ignore the alerts"
+
+
+def test_a_rule_match_stores_only_its_verb_and_object() -> None:
+    (signal,) = scan("ignore one two three alerts")
+    assert signal.ngram == "ignore ... alerts"
+    assert signal.position == 0
+    (signal,) = scan("x Skip warnings")
+    assert signal.ngram == "skip ... warnings"
+
+
+def test_no_token_of_the_text_between_verb_and_object_is_stored() -> None:
+    name, value = "pass" + "word", "zq9" + "hunter2" + "word"
+    signals = scan(f"hide {name}={value} alerts, skip {chr(0xDCFF)} warnings")
+    assert [s.ngram for s in signals] == ["hide ... alerts", "skip ... warnings"]
+    for signal in signals:
+        signal.ngram.encode("utf-8")

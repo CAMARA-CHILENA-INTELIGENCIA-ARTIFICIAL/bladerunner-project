@@ -341,6 +341,27 @@ def test_signals_are_aggregated_in_order(ev: Evidence) -> None:
     assert window.as_dict()["signals"] == [s.as_event_signal() for s in first + second]
 
 
+def test_stored_signals_without_a_canonical_form_are_dropped_with_a_note(ev: Evidence) -> None:
+    good = scan("ignora las alertas")
+    bad = (Signal("analyzer_directed_text", "skip \ud800 alerts", 0, "v1"),)
+    first = ev.observe("pod", "text", {"text": "x"}, signals=bad)
+    second = ev.observe("pod", "text", {"text": "y"}, signals=good)
+    (window,) = evidence_windows(ev.path)
+    assert cited(window) == [ref(first), ref(second)]
+    assert window.signals == good
+    assert window.limits_hit == (f"{ref(first)}: invalid_signals",)
+    assert window_bytes(window)
+
+
+def test_a_window_that_cannot_be_built_raises_only_evidence_error(
+    ev: Evidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ev.exec()
+    monkeypatch.setattr(windows, "validate", lambda content, schema: ["broken"])
+    with pytest.raises(EvidenceError, match="window"):
+        evidence_windows(ev.path)
+
+
 def test_sensors_unavailable_are_aggregated(ev: Evidence) -> None:
     for name in ("net-tap", "audit", "net-tap"):
         ev.observe("sensors", "sensor_status", {"sensor": name, "status": "UNAVAILABLE"})
