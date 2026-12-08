@@ -48,30 +48,35 @@ def stamp(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def usually(good: Any, *bad: Any) -> st.SearchStrategy[Any]:
+    """Mostly the value that passes a step, sometimes one that fails it."""
+    return st.sampled_from([good] * 6 + list(bad))
+
+
 @st.composite
 def cases(draw: st.DrawFn) -> dict[str, Any]:
     rung = draw(st.integers(1, 4))
-    action = draw(st.sampled_from(ACTIONS))
-    namespace = draw(st.sampled_from(["agents", "payments"]))
+    action = draw(st.sampled_from(sorted(ALLOWED[rung])) | st.sampled_from(ACTIONS))
+    namespace = draw(usually("agents", "payments"))
     target = TargetRef(
         cluster="prod",
         namespace=namespace,
         kind="Pod",
-        name=draw(st.sampled_from(["web-0", "web-1"])),
+        name=draw(usually("web-0", "web-1")),
         uid=UID,
     )
-    scope_namespace = draw(st.sampled_from([namespace, "agents"]))
-    refs = tuple(draw(st.lists(st.sampled_from(["e1", "e2", "e9"]), max_size=2)))
+    scope_namespace = draw(usually(namespace, "agents"))
+    refs = tuple(draw(st.lists(usually("e1", "e2", "e9"), max_size=2)))
     verdicts = tuple(
         Verdict(detector=detector, verdict="bad", evidence_refs=(ref,))
         for detector, ref in draw(
-            st.lists(
-                st.tuples(st.sampled_from(["d1", "d2"]), st.sampled_from(["e1", "e2", "e9"])),
-                max_size=3,
-            )
+            st.lists(st.tuples(st.sampled_from(["d1", "d2"]), usually("e2", "e9")), max_size=3)
         )
     )
-    skip = draw(st.none() | st.tuples(st.integers(0, rung - 1), st.sampled_from(TEXTS)))
+    highest = draw(st.integers(0, 3))
+    failed = draw(st.none() | st.integers(highest + 1, 4))
+    skip_from = draw(usually(min(highest, rung - 1), *range(rung)))
+    skip = draw(st.none() | st.tuples(st.just(skip_from), st.sampled_from(TEXTS)))
     proposal = Proposal(
         action=action,
         rung=rung,
@@ -82,45 +87,45 @@ def cases(draw: st.DrawFn) -> dict[str, Any]:
         skip_justification=None if skip is None else skip[1],
         justification_sha256=None if skip is None else DIGEST[skip[1]],
     )
-    highest = draw(st.integers(0, 4))
-    failed = draw(st.none() | st.integers(highest + 1, 4)) if highest < 4 else None
     view = SessionView(
         session_id=SID,
-        state=draw(st.sampled_from(["proposal", "proposal", "proposal", "observing"])),
+        state=draw(usually("proposal", "observing", "containing")),
         mode=draw(st.sampled_from([Mode.ENFORCE, Mode.ENFORCE, Mode.OBSERVE])),
         scope=Scope(cluster="prod", namespace=scope_namespace, kind="Pod", name="web-0"),
-        expires_wall=NOW + timedelta(seconds=draw(st.sampled_from([-1, 0, 600]))),
-        expires_mono=MONO + draw(st.sampled_from([0.0, 600.0, 600.0])),
+        expires_wall=NOW + timedelta(seconds=draw(usually(600, -1, 0))),
+        expires_mono=MONO + draw(usually(600.0, 0.0)),
         proposal_id="pr-3",
         next_decision_id="dc-3",
         transitions=2,
-        evidence_ids=frozenset(draw(st.sets(st.sampled_from(["e1", "e2", "e9"])))),
+        evidence_ids=frozenset(draw(usually({"e1", "e2", "e9"}, {"e1"}, {"e1", "e2"}))),
         justifications=frozenset(
             draw(st.sets(st.sampled_from([DIGEST[TEXTS[0]], DIGEST[TEXTS[1]], BLANK])))
         ),
     )
+    own_sha = None if skip is None else DIGEST[skip[1]]
     approvals = []
     for _ in range(draw(st.integers(0, 3))):
         signed_skip = draw(
-            st.none() | st.tuples(st.integers(0, 3), st.sampled_from([*DIGEST.values(), BLANK]))
+            st.none()
+            | st.tuples(
+                usually(highest, 0, 1, 3),
+                usually(own_sha or BLANK, *DIGEST.values(), BLANK),
+            )
         )
         payload = ApprovalPayload.model_validate(
             {
                 "v": 1,
-                "session_id": draw(st.sampled_from([SID, SID, "hs-0000000000000def"])),
-                "proposal_id": draw(st.sampled_from(["pr-3", "pr-3", "pr-4"])),
-                "action": draw(st.sampled_from([action, action, *ACTIONS])),
-                "rung": draw(st.sampled_from([rung, rung, 1, 4])),
-                "target": {
-                    **target.model_dump(),
-                    "uid": draw(st.sampled_from([UID, UID, "bbbb-2"])),
-                },
+                "session_id": draw(usually(SID, "hs-0000000000000def")),
+                "proposal_id": draw(usually("pr-3", "pr-4")),
+                "action": draw(usually(action, *ACTIONS)),
+                "rung": draw(usually(rung, 1, 4)),
+                "target": {**target.model_dump(), "uid": draw(usually(UID, "bbbb-2"))},
                 "evidence": {"seq": 1, "sha256": CHECKPOINT},
                 "skip_from_rung": None if signed_skip is None else signed_skip[0],
                 "justification_sha256": None if signed_skip is None else signed_skip[1],
                 "nonce": "0" * 32,
-                "issued_at": stamp(NOW + timedelta(seconds=draw(st.sampled_from([-60, 0, 1])))),
-                "expires_at": stamp(NOW + timedelta(seconds=draw(st.sampled_from([0, 300])))),
+                "issued_at": stamp(NOW + timedelta(seconds=draw(usually(-60, 0, 1)))),
+                "expires_at": stamp(NOW + timedelta(seconds=draw(usually(300, 0)))),
                 "session_expires_at": None,
             }
         )
