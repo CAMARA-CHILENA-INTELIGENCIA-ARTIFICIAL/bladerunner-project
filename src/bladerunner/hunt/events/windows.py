@@ -30,8 +30,8 @@ stored later can be placed before others and shift the windows that follow it.
 Each event is classified as soon as it is read and its content is dropped before the next one is
 read, so the memory used grows with the number of events, not with the size of their payloads.
 
-``sensors/limit_exceeded`` is not a registered pair: it is noted (``unregistered_pair``), not
-cited, until the per-sensor limits give it a registered schema.
+``sensors/limit_exceeded`` (events of a sensor that the session did not store because they went
+over a limit) is a registered pair: the session writes it, and it is cited like ``sensor_status``.
 
 A sensor whose ``sensor_status`` says ``UNAVAILABLE`` is listed in ``sensors_unavailable``. A name
 that is not a plain one (``[a-z][a-z0-9_.-]{0,62}``, checked without a regular expression) is

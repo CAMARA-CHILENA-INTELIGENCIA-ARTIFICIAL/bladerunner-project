@@ -34,6 +34,7 @@ from bladerunner.hunt.session import (
     HuntSession,
     Mode,
     Scope,
+    SensorLimits,
     SessionInfo,
     TransitionRejected,
     Trigger,
@@ -1253,7 +1254,7 @@ def test_concurrent_authorize_and_abort_respect_the_table() -> None:
 @pytest.mark.usefixtures("eager_thread_switching")
 def test_calls_from_other_threads_wait_for_their_turn() -> None:
     """Only a call from the same thread is nested. Any other must wait, not be rejected."""
-    hunt = Hunt(State.OBSERVING)
+    hunt = Hunt(State.OBSERVING, limits=SensorLimits(burst=800))  # all 800 at the same instant
     barrier = threading.Barrier(8)
 
     def run() -> None:

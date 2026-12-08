@@ -36,8 +36,8 @@ Registered pairs: a few pairs of source and type have closed, typed fields (``RE
 ``pod`` is the sensor container in the observed pod, ``node`` the node agent, ``sensors`` the
 session writing about its own sensors). A field that is not one of the pair's is dropped with an
 ``unknown_field`` note and reserves no room. Identifiers stay plain only when the original value is
-of the exact type and shape: ``pid``, ``uid`` and ``port`` an exact ``int`` in range (``bool`` is
-not one), ``namespace`` an RFC 1123 label (checked without a regular expression), ``proto``,
+of the exact type and shape: ``pid``, ``uid``, ``port`` and the counters of ``limit_exceeded`` an
+exact ``int`` in range (``bool`` is not one), ``namespace`` an RFC 1123 label (checked without a regular expression), ``proto``,
 ``op``, ``status`` and ``stream`` one of a few names. The decision is taken on the original value,
 never on the kept prefix of a truncated text. Any other text stays untrusted text; a value of
 another JSON type becomes ``None`` with a ``wrong_type`` note (``out_of_range`` for an integer out
@@ -120,6 +120,9 @@ def _int(high: int) -> _Kind:
     return _Kind("int", 0, high)
 
 
+_COUNT = _int(2**53 - 1)  # a count of the session, exact in any JSON reader
+
+
 def _choice(*names: str) -> _Kind:
     return _Kind("choice", high=max(map(len, names)), choices=frozenset(names))
 
@@ -150,6 +153,14 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
         "reason": _TEXT,
     },
     ("pod", "text"): {"text": _TEXT, "stream": _choice("stdout", "stderr")},
+    ("sensors", "limit_exceeded"): {
+        "sensor": _TEXT,
+        "dropped_rate": _COUNT,
+        "dropped_sensor_bytes": _COUNT,
+        "dropped_session_bytes": _COUNT,
+        "dropped_total": _COUNT,
+        "window_seconds": _COUNT,
+    },
 }
 
 REGISTERED_PAIRS: Mapping[tuple[str, str], frozenset[str]] = {

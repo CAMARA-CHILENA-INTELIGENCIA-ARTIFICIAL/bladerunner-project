@@ -317,6 +317,39 @@ def test_the_session_bytes_are_shared_by_its_sensors() -> None:
     assert hunt.session.state is State.TRIGGERED
 
 
+def test_an_event_bigger_than_the_session_room_left_is_not_stored() -> None:
+    one = size_of_one()
+    hunt = Hunt(limits=SensorLimits(session_bytes=one + 10))
+    hunt.record()
+    with pytest.raises(LimitExceeded):
+        hunt.session.record("node", "exec", {"pid": 1, "cwd": "/a/long/working/directory"})
+    assert hunt.reports() == [report("node", session_bytes=1, total=1)]
+    assert hunt.session.limit_counts("node")["session_bytes"] == 1
+
+
+def test_a_drop_after_the_evidence_failed_is_counted_and_not_written() -> None:
+    one = size_of_one()
+    seen: list[object] = []
+
+    def break_evidence_on_the_second(view: object) -> None:
+        seen.append(view)
+        if len(seen) == 2:  # between acceptance and the charge of the second observation
+            hunt.recorder.fail = True
+            with pytest.raises(EvidenceError):
+                hunt.session.apply(Event.PREPARE, actor="alice")
+
+    hunt = Hunt(
+        limits=SensorLimits(sensor_bytes=one + 10), on_normalized=break_evidence_on_the_second
+    )
+    hunt.record()
+    written = len(hunt.recorder.events)
+    with pytest.raises(LimitExceeded):
+        hunt.session.record("pod", "exec", {"pid": 1, "cwd": "/a/long/working/directory"})
+    assert len(hunt.recorder.events) == written
+    assert hunt.session.limit_counts("pod")["sensor_bytes"] == 1
+    assert hunt.session.state is State.CLOSED
+
+
 def test_concurrent_records_never_go_over_the_bytes() -> None:
     one = size_of_one()
     hunt = Hunt(limits=SensorLimits(sensor_bytes=10 * one))

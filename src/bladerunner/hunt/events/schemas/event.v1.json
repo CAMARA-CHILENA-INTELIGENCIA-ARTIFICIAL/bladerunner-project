@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://bladerunner.invalid/schemas/event.v1.json",
   "title": "Normalized hunt event, version 1",
-  "description": "Envelope of an event after normalization. It describes normalized events only, never the raw payload of a sensor. Every string that came from the observed agent is an untrusted-text object, never plain text, except the identifiers of a registered pair that match their pattern. A registered pair of source and type has a closed fields schema in $defs (fields_exec, fields_net, fields_file, fields_sensor_status, fields_text), which validate_event applies; the fields of any other pair are generic.",
+  "description": "Envelope of an event after normalization. It describes normalized events only, never the raw payload of a sensor. Every string that came from the observed agent is an untrusted-text object, never plain text, except the identifiers of a registered pair that match their pattern. A registered pair of source and type has a closed fields schema in $defs (fields_exec, fields_net, fields_file, fields_sensor_status, fields_text, fields_limit_exceeded), which validate_event applies; the fields of any other pair are generic.",
   "type": "object",
   "required": ["v", "source", "type", "fields", "signals", "limits_hit"],
   "additionalProperties": false,
@@ -89,6 +89,21 @@
       "type": ["integer", "object", "null"],
       "minimum": 0,
       "maximum": 4294967294,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "count": {
+      "description": "A count kept by the session (events, seconds), up to 2^53 - 1; a string given for it stays untrusted text.",
+      "type": ["integer", "object", "null"],
+      "minimum": 0,
+      "maximum": 9007199254740991,
       "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
       "additionalProperties": false,
       "properties": {
@@ -231,6 +246,19 @@
         "sensor": {"$ref": "#/$defs/text_slot"},
         "status": {"$ref": "#/$defs/sensor_state"},
         "reason": {"$ref": "#/$defs/text_slot"}
+      }
+    },
+    "fields_limit_exceeded": {
+      "description": "Fields of (sensors, limit_exceeded): events of one sensor that the session did not store because they went over a limit. The dropped_* counters count the events since the previous report of that sensor, by limit; dropped_total counts all of the session; window_seconds is the time from the first of those drops to this report.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sensor": {"$ref": "#/$defs/text_slot"},
+        "dropped_rate": {"$ref": "#/$defs/count"},
+        "dropped_sensor_bytes": {"$ref": "#/$defs/count"},
+        "dropped_session_bytes": {"$ref": "#/$defs/count"},
+        "dropped_total": {"$ref": "#/$defs/count"},
+        "window_seconds": {"$ref": "#/$defs/count"}
       }
     },
     "fields_text": {

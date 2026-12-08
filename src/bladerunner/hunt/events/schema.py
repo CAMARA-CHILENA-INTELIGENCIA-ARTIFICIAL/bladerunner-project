@@ -60,6 +60,7 @@ PAIR_SCHEMAS: Mapping[tuple[str, str], str] = {
     ("pod", "file"): "fields_file",
     ("sensors", "sensor_status"): "fields_sensor_status",
     ("pod", "text"): "fields_text",
+    ("sensors", "limit_exceeded"): "fields_limit_exceeded",
 }
 
 _TYPES = frozenset({"string", "integer", "number", "boolean", "null", "object", "array"})
