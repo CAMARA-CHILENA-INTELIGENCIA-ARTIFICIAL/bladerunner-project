@@ -64,10 +64,6 @@ _MAX_SIZE = _LIMITS.event
 _MAX_TEXT = _LIMITS.text
 _MAX_NOTE = 256  # of a note in ``limits_hit``, as event.v1 has it
 
-# At the end of a text that the normalizer cut, the word that the cut can have split is hidden up
-# to this many characters: no pattern can tell what the rest of it would have been.
-_MAX_CUT_WORD = 512
-
 # The levels of containers that a payload can have. A normalized event has fewer.
 _MAX_DEPTH = 32
 _MAX_BITS = 64
@@ -426,10 +422,12 @@ def _is_plain(payload: object) -> bool:
 
 
 def _start_of_last_word(text: str) -> int:
-    """Where the run of non-space characters at the end of ``text`` starts, at most a bound back."""
+    """Where the run of non-space characters at the end of ``text`` starts.
+
+    It is hidden whole, however long: any bound would split a secret that straddles it.
+    """
     start = len(text)
-    bound = max(start - _MAX_CUT_WORD, 0)
-    while start > bound and not text[start - 1].isspace():
+    while start > 0 and not text[start - 1].isspace():
         start -= 1
     return start
 
