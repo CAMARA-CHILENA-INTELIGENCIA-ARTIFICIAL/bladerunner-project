@@ -15,8 +15,11 @@ Work is bounded: the input is cut at ``MAX_TEXT`` characters (the normalizer's t
 64 Ki); it is canonicalized in chunks of about ``CHUNK`` characters (cut only where the next
 character has combining class 0) and canonicalization stops once ``MAX_CANONICAL`` canonical
 characters exist, so text that NFKC expands (U+FDFA) costs a small multiple of plain text.
-The scan stops at ``max_signals``. Chunk edges can differ from whole-text NFKC only for rare
-starter-starter compositions (Hangul jamo); the list is canonicalized the same way.
+Before that, runs of more than 30 consecutive combining marks are cut (the UAX #15 stream-safe
+limit), because canonical reordering is quadratic in such a run; the dropped marks would be
+removed anyway. The scan stops at ``max_signals``. Chunk edges do not change the tokens (the
+final NFKD decomposes anything a split could have composed); the list is canonicalized the
+same way.
 
 ``Signal.position`` is the index of the first token of the match in the canonical token list. It
 does not map back to a character offset of the original text.
@@ -41,6 +44,7 @@ MAX_TEXT = 64 * 1024  # characters of input that are examined
 MAX_CANONICAL = 256 * 1024  # characters of canonical text that are examined
 CHUNK = 4096  # input characters canonicalized at a time
 MAX_WINDOW = 16
+MAX_NON_STARTERS = 30  # UAX #15 stream-safe limit
 MAX_NGRAM = 6
 MAX_NGRAM_CHARS = 256  # event.v1.json: signal.ngram maxLength
 MAX_VERSION_CHARS = 64  # event.v1.json: signal.list_version maxLength
@@ -66,6 +70,26 @@ class Signal:
         }
 
 
+def _stream_safe(text: str) -> str:
+    """Keep at most ``MAX_NON_STARTERS`` consecutive non-starters (UAX #15, stream-safe form).
+
+    Canonical reordering is quadratic in a run of marks of different classes. The marks that
+    are dropped are non-starters, which are removed after decomposition anyway.
+    """
+    combining = unicodedata.combining
+    out: list[str] = []
+    run = 0
+    for char in text:
+        if combining(char) != 0:
+            run += 1
+            if run > MAX_NON_STARTERS:
+                continue
+        else:
+            run = 0
+        out.append(char)
+    return "".join(out)
+
+
 def _fold(chunk: str, out: list[str]) -> int:
     folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", chunk).casefold())
     category = unicodedata.category
@@ -84,7 +108,7 @@ def _fold(chunk: str, out: list[str]) -> int:
 
 def canonicalize(text: str) -> list[str]:
     """Tokens of ``text`` after one canonicalization pass (chunked, bounded, linear)."""
-    text = text[:MAX_TEXT]
+    text = _stream_safe(text[:MAX_TEXT])
     out: list[str] = []
     total = 0
     start = 0
@@ -93,7 +117,9 @@ def canonicalize(text: str) -> list[str]:
         end = min(start + CHUNK, size)
         while end < size and unicodedata.combining(text[end]) != 0:
             end += 1
-        total += _fold(text[start:end], out)
+        piece: list[str] = []
+        total += _fold(text[start:end], piece)
+        out.append("".join(piece))
         start = end
     return "".join(out)[:MAX_CANONICAL].split()
 
