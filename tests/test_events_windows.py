@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+import weakref
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -457,6 +458,36 @@ def test_an_altered_last_event_of_sealed_evidence_raises(ev: Evidence) -> None:
 def test_missing_evidence_raises(tmp_path: Path) -> None:
     with pytest.raises(EvidenceError):
         evidence_windows(tmp_path / ID)
+
+
+class _Tracked(dict):  # type: ignore[type-arg]
+    """An event's content that can be weakly referenced, to see whether it is still kept."""
+
+
+def test_events_are_not_kept_while_the_next_ones_are_read(
+    ev: Evidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for _ in range(6):
+        ev.exec()
+    ev.observe("agent", "custom", {"x": 1})
+    real = evidence.read_event
+    returned: list[weakref.ref[_Tracked]] = []
+    alive_at_read: list[int] = []
+
+    def tracked(path: Path, seq: int) -> tuple[str, dict[str, object]]:
+        alive_at_read.append(sum(ref() is not None for ref in returned))
+        digest, content = real(path, seq)
+        kept = _Tracked(content)
+        returned.append(weakref.ref(kept))
+        return digest, kept
+
+    monkeypatch.setattr(windows, "read_event", tracked)
+    result = evidence_windows(ev.path)
+    assert len(alive_at_read) == 8
+    # Only the event read last may still be referenced (by the loop) when the next one is read.
+    assert max(alive_at_read) <= 1
+    assert sum(ref() is not None for ref in returned) <= 1
+    assert len(result[0].events) == 6
 
 
 @pytest.mark.parametrize("altered", [1, 2])
