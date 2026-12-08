@@ -1590,3 +1590,30 @@ def test_two_executes_of_one_decision_run_one_action() -> None:
         rig.engine.execute(decision)
     assert len(nested) == 2
     assert len(rig.calls()) == 1
+
+
+# --- A broken evidence store is a refusal, never a raw error (D8b) --------------------------
+
+
+def test_execute_refuses_when_the_evidence_fails_at_authorize() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    rig.recorder.fail = True
+    with pytest.raises(DecisionRefused, match="session_closed"):
+        rig.engine.execute(decision)
+    assert rig.calls() == []
+    assert rig.session.state is State.CLOSED
+
+
+def test_verify_refuses_when_the_evidence_fails() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    decision = executed(rig)
+    rig.recorder.fail = True
+    with pytest.raises(DecisionRefused, match="session_closed"):
+        rig.engine.verify(decision)
+    assert rig.session.state is State.CLOSED
