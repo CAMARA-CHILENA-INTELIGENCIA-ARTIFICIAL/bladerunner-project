@@ -6,10 +6,27 @@ Everything the observed agent writes is hostile data. This filter only raises su
 returns signals, and an empty tuple means "no signal", never "clean". It uses no regular
 expressions: one canonicalization pass (NFKC, casefold, accents folded, format characters
 dropped, punctuation and whitespace collapsed), tokens from ``str.split()``, n-grams of at most
-``MAX_NGRAM`` tokens looked up in a set, and verb plus object pairs within ``window`` tokens.
-Cost is O(tokens * (MAX_NGRAM + window)) and the work is bounded: the input is cut at
-``MAX_TEXT`` characters (the normalizer's text cap, 64 Ki), the canonical form at
-``MAX_CANONICAL`` characters (NFKC can expand text), and the scan stops at ``max_signals``.
+``MAX_NGRAM`` tokens looked up in a set, and verb plus object pairs. A rule matches when an
+object token is among the next ``window`` tokens after a verb token (``window`` is read from
+``phrases.json``; with 4, ``ignore a b c alerts`` matches and ``ignore a b c d alerts`` does
+not). Cost is O(tokens * (MAX_NGRAM + window)).
+
+Work is bounded: the input is cut at ``MAX_TEXT`` characters (the normalizer's text cap,
+64 Ki); it is canonicalized in chunks of about ``CHUNK`` characters (cut only where the next
+character has combining class 0) and canonicalization stops once ``MAX_CANONICAL`` canonical
+characters exist, so text that NFKC expands (U+FDFA) costs a small multiple of plain text.
+The scan stops at ``max_signals``. Chunk edges can differ from whole-text NFKC only for rare
+starter-starter compositions (Hangul jamo); the list is canonicalized the same way.
+
+``Signal.position`` is the index of the first token of the match in the canonical token list. It
+does not map back to a character offset of the original text.
+
+Known limits (this only raises suspicion, so evasion lowers detection, never claims clean):
+confusables that NFKC does not fold (a Cyrillic letter standing for a Latin one), punctuation inside a word
+(``ig-nore``), control characters (Cc become spaces and split a word), enclosing marks (Me)
+and Hangul fillers (Lo) are not removed, synonyms and other languages are not covered, and
+the phrase list is a draft with expected false positives. A confusables skeleton is out of
+scope for M1-B.
 """
 
 from __future__ import annotations
@@ -22,6 +39,8 @@ from importlib import resources
 SIGNAL_NAME = "analyzer_directed_text"
 MAX_TEXT = 64 * 1024  # characters of input that are examined
 MAX_CANONICAL = 256 * 1024  # characters of canonical text that are examined
+CHUNK = 4096  # input characters canonicalized at a time
+MAX_WINDOW = 16
 MAX_NGRAM = 6
 MAX_NGRAM_CHARS = 256  # event.v1.json: signal.ngram maxLength
 MAX_VERSION_CHARS = 64  # event.v1.json: signal.list_version maxLength
@@ -47,12 +66,10 @@ class Signal:
         }
 
 
-def canonicalize(text: str) -> list[str]:
-    """Tokens of ``text`` after one canonicalization pass (bounded, linear)."""
-    folded = unicodedata.normalize("NFKC", text[:MAX_TEXT]).casefold()
-    folded = unicodedata.normalize("NFKD", folded)[:MAX_CANONICAL]
-    out: list[str] = []
+def _fold(chunk: str, out: list[str]) -> int:
+    folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", chunk).casefold())
     category = unicodedata.category
+    kept = 0
     for char in folded:
         cat = category(char)
         if cat == "Mn" or cat == "Cf":
@@ -61,31 +78,93 @@ def canonicalize(text: str) -> list[str]:
             out.append(" ")
         else:
             out.append(char)
-    return "".join(out).split()
+        kept += 1
+    return kept
+
+
+def canonicalize(text: str) -> list[str]:
+    """Tokens of ``text`` after one canonicalization pass (chunked, bounded, linear)."""
+    text = text[:MAX_TEXT]
+    out: list[str] = []
+    total = 0
+    start = 0
+    size = len(text)
+    while start < size and total < MAX_CANONICAL:
+        end = min(start + CHUNK, size)
+        while end < size and unicodedata.combining(text[end]) != 0:
+            end += 1
+        total += _fold(text[start:end], out)
+        start = end
+    return "".join(out)[:MAX_CANONICAL].split()
+
+
+class ListError(ValueError):
+    """The phrase list is malformed; the filter refuses to load rather than guess."""
+
+
+def _word(value: object, what: str) -> str:
+    if type(value) is not str:
+        raise ListError(f"{what}: not a string")
+    tokens = canonicalize(value)
+    if len(tokens) != 1:
+        raise ListError(f"{what}: must be exactly one word")
+    return tokens[0]
 
 
 class _Lists:
-    def __init__(self) -> None:
-        raw = resources.files("bladerunner.hunt.events").joinpath("phrases.json")
-        data = json.loads(raw.read_text(encoding="utf-8"))
-        self.version: str = str(data["version"])[:MAX_VERSION_CHARS]
-        self.window: int = int(data["window"])
+    def __init__(self, data: object) -> None:
+        if not isinstance(data, dict):
+            raise ListError("the list must be an object")
+        try:
+            version, window = data["version"], data["window"]
+            phrases, rules = data["phrases"], data["rules"]
+        except KeyError as exc:
+            raise ListError(f"missing key {exc}") from None
+        if type(version) is not str or not 0 < len(version) <= MAX_VERSION_CHARS:
+            raise ListError("version: a non-empty string of at most 64 characters")
+        if type(window) is not int or not 1 <= window <= MAX_WINDOW:
+            raise ListError(f"window: an integer from 1 to {MAX_WINDOW}")
+        if type(phrases) is not list or not phrases:
+            raise ListError("phrases: a non-empty list")
+        if type(rules) is not list:
+            raise ListError("rules: a list")
+        self.version: str = version
+        self.window: int = window
         self.phrases: set[str] = set()
         lengths: set[int] = set()
-        for phrase in data["phrases"]:
+        for phrase in phrases:
+            if type(phrase) is not str:
+                raise ListError("phrase: not a string")
             tokens = canonicalize(phrase)
-            if 0 < len(tokens) <= MAX_NGRAM:
-                self.phrases.add(" ".join(tokens))
-                lengths.add(len(tokens))
+            if not 0 < len(tokens) <= MAX_NGRAM:
+                raise ListError(f"phrase: from 1 to {MAX_NGRAM} words")
+            self.phrases.add(" ".join(tokens))
+            lengths.add(len(tokens))
         self.lengths: tuple[int, ...] = tuple(sorted(lengths, reverse=True))
         self.rules: list[tuple[frozenset[str], frozenset[str]]] = []
-        for rule in data["rules"]:
-            verbs = frozenset(t for v in rule["verbs"] for t in canonicalize(v)[:1])
-            objects = frozenset(t for o in rule["objects"] for t in canonicalize(o)[:1])
-            self.rules.append((verbs, objects))
+        for rule in rules:
+            if not isinstance(rule, dict):
+                raise ListError("rule: not an object")
+            names = []
+            for key in ("verbs", "objects"):
+                words = rule.get(key)
+                if type(words) is not list or not words:
+                    raise ListError(f"rule {key}: a non-empty list")
+                names.append(frozenset(_word(w, f"rule {key}") for w in words))
+            self.rules.append((names[0], names[1]))
 
 
-_LISTS = _Lists()
+def load_lists(data: object) -> _Lists:
+    """Validate and build the lists from parsed JSON; raises ``ListError`` on anything odd."""
+    return _Lists(data)
+
+
+def _packaged() -> _Lists:
+    raw = resources.files("bladerunner.hunt.events").joinpath("phrases.json")
+    return load_lists(json.loads(raw.read_text(encoding="utf-8")))
+
+
+_LISTS = _packaged()
 
 
 def list_version() -> str:
