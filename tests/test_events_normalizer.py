@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
+from bladerunner.hunt.events.normalizer import MIN_EVENT, Limits, Normalized, normalize
 from bladerunner.hunt.events.schema import load_schema, validate
 
 _KEY = b"test-session-key"
@@ -158,7 +158,7 @@ def test_non_json_types_become_notes_and_siblings_stay() -> None:
     assert fields["keep"] == text("kept")
     for name in ("tuple", "bytes", "when", "set", "secret", "custom", "child", "loud"):
         assert fields[name] is None
-        assert f"unsupported_type: fields.{name}" in result.limits_hit
+        assert f"unsupported_type: fields['{name}']" in result.limits_hit
     assert "hunter2" not in json.dumps(result.event)
     assert "hunter2" not in json.dumps(result.raw_view)
     json.dumps(result.event, allow_nan=False)
@@ -179,7 +179,7 @@ def test_str_subclass_key_is_dropped() -> None:
 def test_mutating_mapping_is_not_entered() -> None:
     custom = Custom()
     result = run({"m": custom})
-    assert "unsupported_type: fields.m" in result.limits_hit
+    assert "unsupported_type: fields['m']" in result.limits_hit
     assert "b" not in json.dumps(result.event)
     assert custom.data == {"a": 1}
 
@@ -189,17 +189,17 @@ def test_non_finite_floats_become_notes() -> None:
     json.dumps(result.event, allow_nan=False)
     json.dumps(result.raw_view, allow_nan=False)
     assert list(result.limits_hit) == [
-        "non_finite_float: fields.a",
-        "non_finite_float: fields.b[0]",
-        "non_finite_float: fields.c",
+        "non_finite_float: fields['a']",
+        "non_finite_float: fields['b'][0]",
+        "non_finite_float: fields['c']",
     ]
 
 
 def test_huge_integer_becomes_note() -> None:
     result = run({"a": 10**400, "b": 5})
     assert (
-        "unsupported_type: fields.a" in result.limits_hit
-        or "int_too_large: fields.a" in result.limits_hit
+        "unsupported_type: fields['a']" in result.limits_hit
+        or "int_too_large: fields['a']" in result.limits_hit
     )
     assert fields_of(result)["b"] == 5
 
@@ -219,7 +219,7 @@ def test_short_field_survives_next_to_a_two_megabyte_one() -> None:
     kept = big[: 64 * 1024]
     assert blob == text(kept, truncated=True, length=len(big))
     assert blob["fingerprint"] != hashlib.sha256(kept.encode()).hexdigest()
-    assert "text_truncated: fields.blob" in result.limits_hit
+    assert "text_truncated: fields['blob']" in result.limits_hit
     assert result.raw_view["fields"]["blob"] == kept  # type: ignore[index]
 
 
@@ -249,8 +249,8 @@ def test_1025_items_are_cut() -> None:
     fields = fields_of(result)
     assert len(fields["l"]) == 1024
     assert len(fields["d"]) == 1024
-    assert "items: fields.l" in result.limits_hit
-    assert "items: fields.d" in result.limits_hit
+    assert "items: fields['l']" in result.limits_hit
+    assert "items: fields['d']" in result.limits_hit
 
 
 def test_10001_nodes_are_cut() -> None:
@@ -331,14 +331,14 @@ def test_key_list_over_the_item_cap_is_cut_and_noted() -> None:
     lines = [f"-----BEGIN {PLAIN}-----"] + ["x"] * 20
     result = run({"key": lines}, limits=Limits(items=5))
     assert fields_of(result) == {"key": text("\n".join(lines[:5]))}
-    assert "items: fields.key" in result.limits_hit
+    assert "items: fields['key']" in result.limits_hit
 
 
 def test_hostile_str_subclass_is_never_asked_anything() -> None:
     # I1: no method of a str subclass runs, neither as value nor as the first list element.
     result = run({"a": Loud("x"), "b": [Loud("y"), "z"], "c": [[Loud("w")]]})
     assert fields_of(result)["a"] is None
-    assert "unsupported_type: fields.a" in result.limits_hit
+    assert "unsupported_type: fields['a']" in result.limits_hit
 
 
 def test_key_header_search_does_not_scan_the_whole_first_line() -> None:
@@ -451,12 +451,103 @@ def test_limits_defaults() -> None:
 def test_every_budget_down_to_nothing_keeps_the_cap() -> None:
     key_lines = [f"-----BEGIN {PLAIN}-----", "x" * 40]
     payload = {"a": {"b": [1, "x" * 30, {"c": "y" * 30}]}, "d": key_lines, "e": [["p", "q"], "r"]}
-    for event in range(0, 17_300, 7):
+    for event in range(MIN_EVENT, MIN_EVENT + 1_000, 7):
         result = run(payload, limits=Limits(event=event))
-        assert stored(result) <= max(event, stored(run({}, limits=Limits(event=0))))
+        assert stored(result) <= event
 
 
 def test_nodes_can_run_out_at_a_key() -> None:
     result = run({"a": 1, "b": 2, "c": 3}, limits=Limits(nodes=4))
     assert fields_of(result) == {"a": 1, "b": 2}
     assert "nodes: fields" in result.limits_hit
+
+
+def test_a_text_that_does_not_fit_is_cut_and_its_siblings_stay() -> None:
+    # N1: non-ASCII text escapes to several bytes, so it can outgrow the budget under the text cap.
+    result = run({"blob": "é" * 2_000_000, "cmd": "ls -l"})
+    fields = fields_of(result)
+    assert fields["cmd"] == text("ls -l")
+    assert fields["blob"]["truncated"] is True
+    assert fields["blob"]["length"] == 2_000_000
+    assert fields["blob"]["fingerprint"] == fp(fields["blob"]["quoted"])
+    assert "text_truncated: fields['blob']" in result.limits_hit
+    assert stored(result) <= 256 * 1024
+    assert validate(result.event, load_schema("event.v1")) == []
+
+
+def test_a_huge_argument_does_not_erase_the_identity_fields() -> None:
+    payload = {
+        "argv": ["sh", "-c", "😀" * 21_000],
+        "exe": "/bin/sh",
+        "pid": 42,
+        "uid": 0,
+        "cwd": "/tmp",
+    }
+    result = run(payload)
+    fields = fields_of(result)
+    assert fields["exe"] == text("/bin/sh")
+    assert (fields["pid"], fields["uid"], fields["cwd"]) == (42, 0, text("/tmp"))
+    assert fields["argv"][2]["truncated"] is True
+    assert stored(result) <= 256 * 1024
+
+
+def test_many_huge_fields_still_leave_room_for_short_ones() -> None:
+    payload: dict[str, object] = {f"big{i}": "é" * 60_000 for i in range(20)}
+    payload["cmd"] = "ls"
+    payload["pid"] = 7
+    result = run(payload)
+    assert fields_of(result)["cmd"] == text("ls")
+    assert fields_of(result)["pid"] == 7
+    assert stored(result) <= 256 * 1024
+
+
+def test_notes_are_ascii_and_fit_the_reserve() -> None:
+    # N2: 64 distinct notes with emoji, quote and backslash keys, then filler up to the cap.
+    payload: dict[str, object] = {}
+    for i in range(64):
+        payload["😀" * 31 + chr(0x4E00 + i)] = {'q"\\': (1,)}
+    payload.update({f"f{i}": "x" * 900 for i in range(300)})
+    result = run(payload)
+    assert all(n.isascii() and '"' not in n and "\\" not in n for n in result.limits_hit)
+    assert stored(result) <= 256 * 1024
+    assert (
+        len(json.dumps(result.event, sort_keys=True, separators=(",", ":")).encode("ascii"))
+        <= 256 * 1024
+    )
+
+
+def test_note_paths_are_unambiguous() -> None:
+    # N3: a dotted key and a nested key do not read the same, and cut keys with one prefix differ.
+    result = run({"a.b": (1,), "a": {"b": (2,)}})
+    assert "unsupported_type: fields['a.b']" in result.limits_hit
+    assert "unsupported_type: fields['a']['b']" in result.limits_hit
+    prefix = "P" * 40
+    both = run({prefix + "1": (1,), prefix + "2": (2,)})
+    assert len(set(both.limits_hit)) == 2
+
+
+def test_a_failing_fingerprint_is_not_swallowed() -> None:
+    # N4: an error of the injected function must propagate, not read as a concurrent change.
+    def broken(_text: str) -> str:
+        raise RuntimeError("key unavailable")
+
+    with pytest.raises(RuntimeError, match="key unavailable"):
+        normalize("s", "t", {"a": "x"}, fingerprint=broken)
+
+
+def test_a_payload_resized_during_the_walk_is_cut_with_a_note() -> None:
+    payload: dict[str, object] = {"a": "x", "b": "y"}
+
+    def meddling(value: str) -> str:
+        payload["z"] = 1
+        return fp(value)
+
+    result = normalize("s", "t", payload, fingerprint=meddling)
+    assert list(fields_of(result)) == ["a"]
+    assert "changed_while_read: fields" in result.limits_hit
+
+
+def test_a_limit_too_small_for_the_notes_is_refused() -> None:
+    with pytest.raises(ValueError, match="event"):
+        Limits(event=MIN_EVENT - 1)
+    assert Limits(event=MIN_EVENT).event == MIN_EVENT
