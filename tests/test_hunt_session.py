@@ -832,6 +832,7 @@ def test_ordinary_source_names_are_accepted(source: str) -> None:
         "proposal_opened",
         "approval_accepted",
         "approval_rejected",
+        "approval_rejections_suppressed",
         "policy_decision",
         "containment_verified",
         "containment_active",

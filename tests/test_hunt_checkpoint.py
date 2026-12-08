@@ -522,6 +522,7 @@ RESERVED = [
     "proposal_opened",
     "approval_accepted",
     "approval_rejected",
+    "approval_rejections_suppressed",
     "policy_decision",
     "containment_verified",
     "containment_active",

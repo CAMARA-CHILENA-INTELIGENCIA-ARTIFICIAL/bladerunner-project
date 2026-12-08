@@ -124,7 +124,7 @@ def test_timeout_rejects(
     assert sshsig.verify(PAYLOAD, signature, signers, "alice@operator") is False
     assert time.monotonic() - started < bound
     started = time.monotonic()
-    assert sshsig.find_principals(signature, signers) == ()
+    assert sshsig.find_principals(signature, signers) is None
     assert time.monotonic() - started < bound
     started = time.monotonic()
     with pytest.raises(sshsig.SshKeygenFailed):
@@ -155,7 +155,7 @@ def test_temp_file_failure_rejects(
 
     monkeypatch.setattr("tempfile.mkstemp", boom)
     assert sshsig.verify(PAYLOAD, signature, signers, "alice@operator") is False
-    assert sshsig.find_principals(signature, signers) == ()
+    assert sshsig.find_principals(signature, signers) is None
 
 
 def test_argv_without_shell(signed: tuple[Path, bytes], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -188,7 +188,7 @@ def test_missing_binary_rejects(
     monkeypatch.setenv("PATH", str(empty))
     sshsig._forget_binary()
     assert sshsig.verify(PAYLOAD, signature, signers, "alice@operator") is False
-    assert sshsig.find_principals(signature, signers) == ()
+    assert sshsig.find_principals(signature, signers) is None
     with pytest.raises(sshsig.SshKeygenMissing):
         sshsig.sign(PAYLOAD, tmp_path / "id")
 
@@ -208,7 +208,7 @@ def test_nul_in_arguments_never_raises(signed: tuple[Path, bytes]) -> None:
         sshsig.verify(PAYLOAD, signature, signers, "alice@operator", "ns" + chr(0) + "x") is False
     )
     assert sshsig.verify(PAYLOAD, signature, Path("a" + chr(0) + "b"), "alice@operator") is False
-    assert sshsig.find_principals(signature, Path("a" + chr(0) + "b")) == ()
+    assert sshsig.find_principals(signature, Path("a" + chr(0) + "b")) is None
     with pytest.raises(sshsig.SshKeygenFailed):
         sshsig.sign(PAYLOAD, Path("a" + chr(0) + "b"))
 
@@ -223,7 +223,7 @@ def test_oversized_signature_rejected(signed: tuple[Path, bytes]) -> None:
     signers, signature = signed
     big = signature + b"x" * sshsig.MAX_SIGNATURE_BYTES
     assert sshsig.verify(PAYLOAD, big, signers, "alice@operator") is False
-    assert sshsig.find_principals(big, signers) == ()
+    assert sshsig.find_principals(big, signers) is None
 
 
 NAME = "ssh-keygen.exe" if os.name == "nt" else "ssh-keygen"
@@ -411,3 +411,29 @@ def test_payload_at_the_cap_is_still_passed_on(
     with pytest.raises(sshsig.SshKeygenFailed):  # no such key: it ran and failed
         sshsig.sign(edge, tmp_path / "no-such-key")
     assert len(spawned) == 2
+
+
+def test_find_principals_ran_and_found_nothing(
+    tmp_path: Path, ed25519_key: KeyFactory, signed: tuple[Path, bytes]
+) -> None:
+    """A clean run that matches no key is an empty tuple, not a failure to run."""
+    _, signature = signed
+    other = _signers(tmp_path / "other-signers", ed25519_key(tmp_path, "other"))
+    assert sshsig.find_principals(signature, other) == ()
+
+
+@pytest.mark.parametrize("returncode", [-9, -1])
+def test_find_principals_killed_did_not_run(
+    signed: tuple[Path, bytes], monkeypatch: pytest.MonkeyPatch, returncode: int
+) -> None:
+    signers, signature = signed
+    monkeypatch.setattr(sshsig, "_run", lambda args, payload: (returncode, b"alice@operator\n"))
+    assert sshsig.find_principals(signature, signers) is None
+
+
+def test_find_principals_that_could_not_run_is_none(
+    signed: tuple[Path, bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signers, signature = signed
+    monkeypatch.setattr(sshsig, "_run", lambda args, payload: None)
+    assert sshsig.find_principals(signature, signers) is None

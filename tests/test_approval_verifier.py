@@ -676,8 +676,52 @@ def test_find_principals_output_is_never_passed_to_verify(
         return real(payload, signature, signers, principal, **kw)
 
     monkeypatch.setattr(verifier_module.sshsig, "verify", spy)
-    bench.verifier.verify(signed(bench), bench.session)
-    assert set(principals) <= {s.principal for s in bench.allowed.signers}
+    # It ran and named no principal of the parsed file: nobody known signed, so nothing is tried.
+    reject(bench, signed(bench), ReasonCode.UNKNOWN_SIGNER)
+    assert principals == []
+
+
+def _count_verify(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    tried: list[str] = []
+    real = sshsig.verify
+
+    def spy(payload: bytes, signature: bytes, signers: Path, principal: str, **kw: Any) -> bool:
+        tried.append(principal)
+        return real(payload, signature, signers, principal, **kw)
+
+    monkeypatch.setattr(verifier_module.sshsig, "verify", spy)
+    return tried
+
+
+def test_an_unknown_signer_costs_no_verify_once_find_principals_ran(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    tried = _count_verify(monkeypatch)
+    reject(bench, signed(bench, "mallory@operator"), ReasonCode.UNKNOWN_SIGNER)
+    assert tried == []
+
+
+def test_an_unknown_signer_tries_the_covering_principals_when_find_principals_failed(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    monkeypatch.setattr(verifier_module.sshsig, "find_principals", lambda signature, signers: None)
+    tried = _count_verify(monkeypatch)
+    reject(bench, signed(bench, "mallory@operator"), ReasonCode.UNKNOWN_SIGNER)
+    covering = bench.allowed.principals_for(frozenset({"operator", "security"}))
+    assert tried == list(covering)
+
+
+def test_a_known_signer_is_found_when_find_principals_failed(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    monkeypatch.setattr(verifier_module.sshsig, "find_principals", lambda signature, signers: None)
+    tried = _count_verify(monkeypatch)
+    verified = bench.verifier.verify(signed(bench), bench.session)
+    assert verified.principals == ("alice@operator",)
+    assert tried == ["alice@operator"]
 
 
 def test_a_rejection_records_signature_hashes_never_signatures(
@@ -1052,3 +1096,22 @@ def test_bad_signature_is_documented_as_covering_unprepared_signers() -> None:
 
     doc = " ".join((reasons.__doc__ or "").split())
     assert "the signers could not be prepared" in doc
+
+
+def test_hostile_requests_past_the_cap_are_still_refused_but_not_recorded(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    cap = session_module.MAX_REJECTIONS_PER_PROPOSAL
+    for _ in range(cap + 4):
+        with pytest.raises(ApprovalRejected) as caught:
+            bench.verifier.verify(ApprovalRequest(b"not json", (b"sig",)), bench.session)
+        assert caught.value.reason is ReasonCode.BAD_PAYLOAD
+    assert len(bench.rejections()) == cap
+    [notice] = bench.events("approval_rejections_suppressed")
+    assert notice["suppressed"] == 1
+
+
+def test_the_verifier_says_that_the_caps_are_its_rate_limit() -> None:
+    doc = " ".join((ApprovalVerifier.verify.__doc__ or "").split())
+    assert "no caller identity" in doc
