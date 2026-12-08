@@ -456,3 +456,420 @@ def test_only_the_verifier_makes_a_checked_approval() -> None:
 
     with pytest.raises(TypeError):
         CheckedApproval(object(), None, ())  # type: ignore[arg-type]
+
+
+# --- execute ------------------------------------------------------------------------------
+
+
+def watch(rig: Rig) -> list[str]:
+    """Make every spy check, when it is called, that the evidence already holds its decision
+    (outcome execute) and its authorize. Returns the decision ids it saw."""
+    from bladerunner.policy.doubles import SpyActuator
+
+    seen: list[str] = []
+
+    def checked(spy: SpyActuator, order: Any) -> Any:
+        decisions = [
+            n for n, (_, t, p) in enumerate(rig.recorder.events)
+            if t == "policy_decision" and p.get("decision", {}).get("decision_id") == order.decision_id
+            and p["decision"]["outcome"] == "execute"
+        ]  # fmt: skip
+        authorized = [
+            n for n, (_, t, p) in enumerate(rig.recorder.events)
+            if t == "transition" and p["event"] == "authorize"
+            and p.get("decision_id") == order.decision_id
+        ]  # fmt: skip
+        assert decisions and authorized and decisions[0] < authorized[0]
+        assert not any(
+            t == "transition" and p["event"] == "action_finished"
+            and p.get("decision_id") == order.decision_id
+            for _, t, p in rig.recorder.events
+        )  # fmt: skip
+        seen.append(order.decision_id)
+        return SpyActuator._apply(spy, order)
+
+    for spy in rig.spies.values():
+        spy._apply = lambda order, spy=spy: checked(spy, order)  # type: ignore[method-assign]
+    return seen
+
+
+def skip_to(rig: Rig, rung: int, action: str | None = None) -> ProposalRecord:
+    """Propose ``rung`` straight from rung 0, with a written justification."""
+    proposal = rig.proposal(
+        rung, action=action or ACTION_OF[rung], skip_from_rung=0, skip_justification=WHY,
+        justification_sha256=WHY_SHA,
+    )  # fmt: skip
+    return rig.engine.propose(proposal)
+
+
+def test_execute_calls_the_one_actuator_with_a_capability_after_its_evidence() -> None:
+    rig = Rig()
+    seen = watch(rig)
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    result = rig.engine.execute(decision)
+    assert (result.decision_id, result.action, result.ok, result.detail) == (
+        decision.decision_id, ActionName.SUSPEND, True, "spy_ok",
+    )  # fmt: skip
+    assert seen == [decision.decision_id]
+    ((method, order),) = rig.spies[ActionName.SUSPEND].calls
+    assert method == "apply" and order.capability is not None and order.target == TARGET
+    assert rig.calls() == [("apply", order)]
+    finished = rig.recorder.of_type("transition")[-1]
+    assert (finished["event"], finished["ok"], finished["result"]) == (
+        "action_finished",
+        True,
+        "spy_ok",
+    )
+    assert rig.session.state is State.VERIFYING
+
+
+@pytest.mark.parametrize(
+    ("rung", "action", "signers"),
+    [
+        (3, "revoke_access", ("carol@security",)),
+        (3, "scale_to_zero", ("alice@operator",)),
+        (4, "terminate", ("carol@security", "dave@security")),
+    ],
+)
+def test_each_signed_actuator_runs_after_its_approval_is_recorded(
+    tmp_path: Path, approval_keys: dict[str, Path], rung: int, action: str, signers: tuple[str, ...]
+) -> None:
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    seen = watch(rig)
+    record = skip_to(rig, rung, action)
+    approval = rig.approval(record, *signers)
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    assert decision.outcome is Outcome.EXECUTE, decision.reasons
+    result = rig.engine.execute(decision, [approval])
+    assert result.ok and result.action is ActionName(action)
+    assert seen == [decision.decision_id]
+    assert [call[0] for call in rig.spies[ActionName(action)].calls] == ["apply"]
+    assert len(rig.calls()) == 1
+    (accepted,) = rig.recorder.of_type("approval_accepted")
+    assert sorted(accepted["principals"]) == sorted(signers)
+    authorize = next(p for p in rig.recorder.of_type("transition") if p["event"] == "authorize")
+    seqs = [n for n, (_, t, _) in enumerate(rig.recorder.events, 1) if t == "approval_accepted"]
+    assert authorize["approval_seqs"] == seqs
+    assert len(rig.nonces.spent) == 1
+
+
+def test_a_decision_is_executed_once() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    rig.engine.execute(decision)
+    with pytest.raises(DecisionRefused, match="decision_used"):
+        rig.engine.execute(decision)
+    assert len(rig.calls()) == 1
+
+
+def test_a_decision_with_transitions_since_is_refused() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    rig.session.apply(Event.REJECT, actor="alice")
+    rig.engine.propose(rig.proposal())  # two transitions later, in proposal again
+    with pytest.raises(DecisionRefused, match="not_authorized"):
+        rig.engine.execute(decision)
+    assert rig.recorder.of_type("transition_rejected")[-1]["reason"] == (
+        "the session moved since the decision"
+    )
+    assert rig.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("move", "reason"),
+    [("wall", "decision_expired_wall"), ("mono", "decision_expired_monotonic")],
+)
+def test_an_unsigned_decision_expires_on_either_clock(move: str, reason: str) -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    if move == "wall":
+        rig.clock.wall += timedelta(seconds=60)
+    else:
+        rig.clock.mono += 60.0
+    with pytest.raises(DecisionRefused):
+        rig.engine.execute(decision)
+    assert (
+        rig.recorder.of_type("transition_rejected")[-1]["reason"] == f"the engine refused: {reason}"
+    )
+    assert rig.calls() == []
+    assert rig.session.state is State.PROPOSAL
+
+
+@pytest.mark.parametrize("move", ["wall", "mono"])
+def test_a_signed_approval_that_expired_since_decide_is_refused(
+    tmp_path: Path, approval_keys: dict[str, Path], move: str
+) -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 3)
+    approval = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    if move == "wall":
+        rig.clock.wall += timedelta(minutes=5)  # the payload's expires_at
+    else:
+        rig.clock.mono += POLICY.approval_validity.total_seconds()  # the decision's validity
+    with pytest.raises(DecisionRefused):
+        rig.engine.execute(decision, [approval])
+    reason = {"wall": "approval_expired_wall", "mono": "approval_expired_monotonic"}[move]
+    assert (
+        rig.recorder.of_type("transition_rejected")[-1]["reason"] == f"the engine refused: {reason}"
+    )
+    assert rig.calls() == []
+    assert rig.nonces.spent == set()
+
+
+def test_a_decision_for_another_policy_is_refused_even_with_a_valid_mac() -> None:
+    from bladerunner.hunt.gate import decision_bytes
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    other = decision.model_copy(update={"policy_sha256": "a" * 64, "mac": None})
+    binding = rig.engine._binding
+    assert binding is not None
+    other = other.model_copy(update={"mac": binding.mac(decision_bytes(other))})
+    with pytest.raises(DecisionRefused, match="policy_changed"):
+        rig.engine.execute(other)
+    assert rig.calls() == []
+
+
+def test_a_changed_or_foreign_decision_fails_its_mac() -> None:
+    from bladerunner.hunt.gate import decision_bytes
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig, other = Rig(), Rig()
+    record = rig.engine.propose(rig.proposal(1))
+    decision = rig.engine.decide(record.proposal_id)
+    for forged in (
+        decision.model_copy(update={"requested": Rung.TERMINATE}),
+        decision.model_copy(update={"mac": None}),
+    ):
+        with pytest.raises(DecisionRefused, match="bad_mac"):
+            rig.engine.execute(forged)
+    with pytest.raises(DecisionRefused, match="bad_mac"):
+        other.engine.execute(decision)
+    binding = rig.engine._binding
+    assert binding is not None
+    stranger = decision.model_copy(update={"decision_id": "dc-9", "mac": None})
+    stranger = stranger.model_copy(update={"mac": binding.mac(decision_bytes(stranger))})
+    with pytest.raises(DecisionRefused, match="unknown_decision"):
+        rig.engine.execute(stranger)
+    with pytest.raises(TypeError):
+        rig.engine.execute(dict(decision))  # type: ignore[arg-type]
+    assert rig.calls() == other.calls() == []
+
+
+def test_only_an_execute_decision_runs() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig(mode=Mode.OBSERVE)
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    with pytest.raises(DecisionRefused, match="not_executable"):
+        rig.engine.execute(decision)
+    assert rig.calls() == []
+
+
+@pytest.mark.parametrize("rung", [1, 3, 4])
+def test_observe_never_calls_an_actuator(
+    tmp_path: Path, approval_keys: dict[str, Path], rung: int
+) -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig(mode=Mode.OBSERVE, policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, rung) if rung > 1 else rig.engine.propose(rig.proposal())
+    approvals = [rig.approval(record, "carol@security", "dave@security")] if rung > 1 else []
+    decision = rig.engine.decide(record.proposal_id, approvals)
+    assert decision.outcome is Outcome.PROPOSE_ONLY
+    with pytest.raises(DecisionRefused):
+        rig.engine.execute(decision, approvals)
+    assert rig.calls() == []
+    assert rig.nonces.spent == set()
+
+
+def test_a_replaced_verified_approval_never_authorizes(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    import dataclasses
+
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 3)
+    # A real approval of another proposal, verified and recorded, then rewritten for this one.
+    approval = rig.approval(record, "carol@security")
+    verified = rig.verifier.verify(approval, rig.session)
+    forged = dataclasses.replace(
+        verified, payload=verified.payload.model_copy(update={"nonce": "f" * 32})
+    )
+    with pytest.raises(TypeError):
+        rig.engine.decide(record.proposal_id, [forged])  # type: ignore[list-item]
+    decision = rig.engine.decide(record.proposal_id)
+    assert decision.outcome is Outcome.PROPOSE_ONLY
+    with pytest.raises(TypeError):
+        rig.engine.execute(decision, [forged])  # type: ignore[list-item]
+    assert rig.calls() == []
+
+
+def test_execute_needs_the_approvals_that_decide_checked(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 4)
+    both = rig.approval(record, "carol@security", "dave@security")
+    decision = rig.engine.decide(record.proposal_id, [both])
+    assert decision.outcome is Outcome.EXECUTE
+    one = ApprovalRequest(both.payload, both.signatures[:1])
+    for approvals, reason in (
+        ([], "approval_mismatch"),
+        ([ApprovalRequest(b"not a payload", both.signatures)], "approval_mismatch"),
+        ([both, both], "approval_mismatch"),
+        ([one], "second_signer_missing"),
+    ):
+        with pytest.raises(DecisionRefused, match=reason):
+            rig.engine.execute(decision, approvals)
+    assert rig.calls() == [] and rig.nonces.spent == set()
+    # None of those spent the decision.
+    assert rig.engine.execute(decision, [both]).ok
+
+
+def test_an_unsigned_decision_takes_no_approval() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    with pytest.raises(DecisionRefused, match="approval_not_needed"):
+        rig.engine.execute(decision, [ApprovalRequest(b"{}", ())])
+    with pytest.raises(TypeError):
+        rig.engine.execute(decision, [object()])  # type: ignore[list-item]
+    assert rig.calls() == []
+
+
+def test_an_action_without_its_actuator_is_refused_before_authorize() -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig(actuators=[])
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    with pytest.raises(DecisionRefused, match="no_actuator"):
+        rig.engine.execute(decision)
+    assert rig.session.state is State.PROPOSAL
+
+
+def test_an_abort_between_decide_and_execute_executes_nothing() -> None:
+    import threading
+
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    barrier = threading.Barrier(2)
+    aborted = threading.Event()
+    original = rig.session.engine_authorize
+
+    def late(*args: Any, **kwargs: Any) -> Any:
+        barrier.wait(timeout=5)  # the abort runs now, in the other thread
+        assert aborted.wait(timeout=5)
+        return original(*args, **kwargs)
+
+    def abort() -> None:
+        barrier.wait(timeout=5)
+        rig.session.apply(Event.ABORT, actor="alice")
+        aborted.set()
+
+    rig.session.engine_authorize = late  # type: ignore[method-assign]
+    thread = threading.Thread(target=abort)
+    thread.start()
+    with pytest.raises(DecisionRefused, match="not_authorized"):
+        rig.engine.execute(decision)
+    thread.join(timeout=5)
+    assert rig.calls() == []
+    assert rig.session.state is State.CLOSED
+    assert rig.recorder.of_type("containment_active") == []
+
+
+def test_a_session_closed_right_after_authorize_calls_no_actuator() -> None:
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    original = rig.session.engine_authorize
+
+    def then_abort(*args: Any, **kwargs: Any) -> Any:
+        reached = original(*args, **kwargs)
+        rig.session.apply(Event.ABORT, actor="alice")
+        return reached
+
+    rig.session.engine_authorize = then_abort  # type: ignore[method-assign]
+    result = rig.engine.execute(decision)
+    assert (result.ok, result.detail) == (False, "session_closed")
+    assert rig.calls() == []
+    (listed,) = rig.recorder.of_type("containment_active")
+    assert [entry["status"] for entry in listed["rungs"]] == ["authorized"]
+
+
+def test_an_actuator_that_fails_still_finishes_the_action(caplog: pytest.LogCaptureFixture) -> None:
+    from bladerunner.policy.doubles import SpyActuator
+
+    class Broken(SpyActuator):
+        def _apply(self, order: Any) -> Any:
+            raise RuntimeError("the cluster said no: secret-token-123")
+
+    class Liar(SpyActuator):
+        def _apply(self, order: Any) -> Any:
+            return "done"
+
+    for actuator, detail in (
+        (Broken(ActionName.SUSPEND, Rung.SUSPEND), "actuator_error"),
+        (Liar(ActionName.SUSPEND, Rung.SUSPEND), "actuator_bad_result"),
+    ):
+        rig = Rig(actuators=[actuator])
+        record = rig.engine.propose(rig.proposal())
+        decision = rig.engine.decide(record.proposal_id)
+        with caplog.at_level("ERROR"):
+            result = rig.engine.execute(decision)
+        assert (result.ok, result.detail) == (False, detail)
+        finished = rig.recorder.of_type("transition")[-1]
+        assert (finished["event"], finished["ok"], finished["result"]) == (
+            "action_finished", False, detail,
+        )  # fmt: skip
+        assert rig.session.state is State.VERIFYING
+    assert "secret-token-123" not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_a_session_closed_while_the_actuator_ran_keeps_the_result(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from bladerunner.policy.doubles import SpyActuator
+
+    holder: list[Rig] = []
+
+    class Aborting(SpyActuator):
+        def _apply(self, order: Any) -> Any:
+            holder[0].session.apply(Event.ABORT, actor="alice")
+            return super()._apply(order)
+
+    rig = Rig(actuators=[Aborting(ActionName.SUSPEND, Rung.SUSPEND)])
+    holder.append(rig)
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    with caplog.at_level("ERROR"):
+        result = rig.engine.execute(decision)
+    assert result.ok
+    assert "action_finished could not be recorded" in caplog.text
+    (listed,) = rig.recorder.of_type("containment_active")
+    assert [entry["status"] for entry in listed["rungs"]] == ["authorized"]
