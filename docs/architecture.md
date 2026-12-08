@@ -26,6 +26,7 @@ stateDiagram-v2
     containing --> verifying: action_finished
     verifying --> closed: containment_held
     verifying --> proposal: containment_failed
+    verifying --> observing: continue_hunt (enforce only)
     triggered --> closed: ttl_expired
     preparing --> closed: ttl_expired
     observing --> closed: ttl_expired

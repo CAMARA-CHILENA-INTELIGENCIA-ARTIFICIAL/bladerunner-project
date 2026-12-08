@@ -33,6 +33,7 @@ class Event(str, Enum):
     ACTION_FINISHED = "action_finished"
     CONTAINMENT_HELD = "containment_held"
     CONTAINMENT_FAILED = "containment_failed"
+    CONTINUE_HUNT = "continue_hunt"
     TTL_EXPIRED = "ttl_expired"
     ABORT = "abort"
 
@@ -52,6 +53,7 @@ _RAW: dict[tuple[State, Event], Transition] = {
     (State.CONTAINING, Event.ACTION_FINISHED): Transition(State.VERIFYING),
     (State.VERIFYING, Event.CONTAINMENT_HELD): Transition(State.CLOSED),
     (State.VERIFYING, Event.CONTAINMENT_FAILED): Transition(State.PROPOSAL),
+    (State.VERIFYING, Event.CONTINUE_HUNT): Transition(State.OBSERVING, enforce_only=True),
 }
 # The clock closes any session that is still waiting; every open state can be aborted.
 for _state in (State.TRIGGERED, State.PREPARING, State.OBSERVING, State.PROPOSAL):
