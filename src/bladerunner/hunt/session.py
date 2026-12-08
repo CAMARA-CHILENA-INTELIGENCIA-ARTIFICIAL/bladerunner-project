@@ -1360,6 +1360,7 @@ class HuntSession:
             self._justifications.add(proposal.justification_sha256)
         self._advance(Event.PROPOSE, actor, proposal.proposal_id)
         self._proposal = proposal
+        self._failed_rung = None  # already cleared when the last proposal ended: never inherited
         return proposal
 
     # --- The policy engine's steps; inside _run ---
@@ -2014,6 +2015,7 @@ class HuntSession:
         self._action = entry
         if target in (State.OBSERVING, State.CLOSED):
             self._proposal = None  # a proposal is over whichever way the session leaves it
+            self._failed_rung = None  # a failed rung is retried on its own proposal only
 
     def _write(
         self,

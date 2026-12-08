@@ -165,7 +165,8 @@ class EngineView:
 
     ``evidence_ids`` are the citations of the observations stored; ``justifications`` the hashes
     of the skip justifications written in ``proposal_opened``; ``highest_verified`` and
-    ``failed_rung`` come from the session's ``containment_verified`` records.
+    ``failed_rung`` come from the session's ``containment_verified`` records. ``failed_rung`` is
+    the rung that failed on the open proposal, and is None once that proposal ends.
     """
 
     session_id: str

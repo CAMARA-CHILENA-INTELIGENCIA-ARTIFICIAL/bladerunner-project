@@ -15,8 +15,9 @@ give the same decision. It runs these steps, in this order:
    (``ACTION_RUNGS``), even in a ``Policy`` built by hand;
 6. ``observe`` mode only proposes, at every rung;
 7. thresholds may lower the rung, never raise it;
-8. the ladder: one rung above the highest verified (the same rung after a failed containment),
-   higher only with a signed skip whose justification is stored in the evidence;
+8. the ladder: one rung above the highest verified, or the rung whose containment just failed on
+   this same proposal (a retry); any other rung only with a signed skip whose justification is
+   stored in the evidence. A failed rung never makes a lower unverified rung reachable;
 9. corroboration for rungs 3 and 4, a matching approval wherever a signature is required, and
    two distinct people for the rungs the policy names;
 10. rungs 1 and 2 execute with a notice.
@@ -179,14 +180,16 @@ class LadderState:
     """How far the containment ladder went in this session.
 
     ``highest_verified`` is the highest rung whose containment held (0 if none).
-    ``failed_rung`` is the rung whose containment failed last, if the session is retrying it.
+    ``failed_rung`` is the rung whose containment failed on the open proposal, which may retry
+    it. The session forgets it as soon as that proposal ends, so it never reaches another one.
     """
 
     highest_verified: int
     failed_rung: int | None
 
     # The caller builds it from the session's own ``containment_verified`` and
-    # ``containment_failed`` records: ``failed_rung`` makes that rung reachable again unsigned.
+    # ``containment_failed`` records: ``failed_rung`` makes that one rung reachable again without a
+    # skip, and no other.
 
     def __post_init__(self) -> None:
         _require(_whole(self.highest_verified, 0, 4), "ladder: highest_verified is a rung 0-4")
@@ -197,10 +200,13 @@ class LadderState:
 
     @property
     def next_rung(self) -> int:
-        """The highest rung reachable without a signed skip."""
-        if self.failed_rung is not None:
-            return self.failed_rung
+        """The rung one above the highest verified: where an unsigned skip falls back to."""
         return min(self.highest_verified + 1, int(Rung.TERMINATE))
+
+    def reachable(self, rung: int) -> bool:
+        """ADR-010: whether ``rung`` is reachable without a signed skip. That is one rung above
+        the highest verified, or a retry of the rung that just failed; never anything between."""
+        return rung <= self.highest_verified + 1 or rung == self.failed_rung
 
 
 @dataclass(frozen=True)
@@ -401,7 +407,7 @@ def evaluate(
     next_rung = ladder.next_rung
     # The module's floors hold even for a Policy built by hand, which load_policy did not check.
     signed_rungs = policy.signature_required_rungs | MUST_BE_SIGNED
-    requires_signature = int(requested) in signed_rungs or requested > next_rung
+    requires_signature = int(requested) in signed_rungs or not ladder.reachable(requested)
     reasons: list[str] = []
     # Step 6.
     if session.mode is Mode.OBSERVE:
@@ -418,7 +424,7 @@ def evaluate(
         signed = approval.payload.justification_sha256
         if signed is not None and (signed == EMPTY_SHA256 or signed not in session.justifications):
             return reject(SKIP_JUSTIFICATION_INVALID)
-    if eligible > next_rung and not any(_signs_skip(a, valid, ladder) for a in matching):
+    if not ladder.reachable(eligible) and not any(_signs_skip(a, valid, ladder) for a in matching):
         eligible = next_rung
         reasons.append(SKIP_NOT_SIGNED)
     # Step 9.
