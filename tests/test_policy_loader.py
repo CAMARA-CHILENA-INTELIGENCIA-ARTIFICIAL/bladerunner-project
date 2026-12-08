@@ -159,6 +159,11 @@ def test_comments_and_blank_lines_only_mean_zero_signers(policy_dir: Path, text:
     assert load_policy(policy_dir).signers.signers == ()
 
 
+def test_a_file_that_is_not_utf8_is_not_taken_for_comments(policy_dir: Path) -> None:
+    (policy_dir / "allowed_signers").write_bytes(b"# caf\xe9\n")
+    assert "UTF-8" in refused(policy_dir, "allowed_signers")
+
+
 def test_zero_signers_still_change_the_hash(policy_dir: Path) -> None:
     (policy_dir / "allowed_signers").write_text("# one\n", encoding="utf-8")
     first = load_policy(policy_dir).sha256

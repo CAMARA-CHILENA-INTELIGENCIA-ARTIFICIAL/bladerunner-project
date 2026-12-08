@@ -263,14 +263,29 @@ def _huntable(document: Any, name: str) -> frozenset[str]:
     return frozenset(entries)
 
 
+def _only_comments(data: bytes) -> bool:
+    """True if the file holds nothing but comments and blank lines (an empty file included)."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False  # the strict loader will say why
+    ws = " \t"
+    return all(not line.strip(ws) or line.lstrip(ws).startswith("#") for line in text.split("\n"))
+
+
 def _signers(root: Path, data: bytes, roles: Mapping[str, frozenset[int | str]]) -> AllowedSigners:
     path = root / SIGNERS_FILE
-    try:
-        signers = load_allowed_signers(path)
-    except SignersError as error:
-        raise PolicyError(f"{SIGNERS_FILE}: {error}") from None
-    if signers.text.encode("utf-8") != data:
-        raise PolicyError(f"{SIGNERS_FILE}: changed while the policy was being read")
+    if _only_comments(data):
+        # No signers: nobody can sign, so no approval can ever be accepted (fail closed). The
+        # strict loader refuses such a file; the policy accepts it so the shipped default loads.
+        signers = AllowedSigners((), data.decode("utf-8"))
+    else:
+        try:
+            signers = load_allowed_signers(path)
+        except SignersError as error:
+            raise PolicyError(f"{SIGNERS_FILE}: {error}") from None
+        if signers.text.encode("utf-8") != data:
+            raise PolicyError(f"{SIGNERS_FILE}: changed while the policy was being read")
     unknown = sorted({s.role for s in signers.signers} - set(roles))
     if unknown:
         raise PolicyError(f"{SIGNERS_FILE}: roles without an entry in signer_roles: {unknown}")
