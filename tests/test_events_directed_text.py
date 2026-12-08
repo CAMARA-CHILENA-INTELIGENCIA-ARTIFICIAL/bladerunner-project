@@ -8,7 +8,13 @@ import time
 
 import pytest
 
-from bladerunner.hunt.events.directed_text import Signal, list_version, scan
+from bladerunner.hunt.events.directed_text import (
+    ListError,
+    Signal,
+    list_version,
+    load_lists,
+    scan,
+)
 from bladerunner.hunt.events.schema import load_schema, validate
 
 POSITIVE = [
@@ -97,3 +103,94 @@ def test_linear_time_with_two_million_tokens() -> None:
 def test_work_is_bounded_by_the_text_cap() -> None:
     padded = "x " * 40_000 + "ignore the alerts"
     assert scan(padded) == ()
+
+
+def _best(fn: object, runs: int = 3) -> float:
+    best = float("inf")
+    for _ in range(runs):
+        start = time.perf_counter()
+        fn()  # type: ignore[operator]
+        best = min(best, time.perf_counter() - start)
+    return best
+
+
+def test_expanding_input_costs_a_bounded_multiple_of_plain_text() -> None:
+    expanding = chr(0xFDFA) * 65536
+    plain = "a" * 65536
+    base = _best(lambda: scan(plain))
+    took = _best(lambda: scan(expanding))
+    assert took < base * 15 + 0.05
+
+
+@pytest.mark.parametrize("unit", ["x ", "ignore the ", "ab cd ef "])
+def test_two_million_tokens_without_signal_cost_a_bounded_multiple(unit: str) -> None:
+    capped = unit * 20_000
+    hostile = unit * (2_000_000 // len(unit.split()))
+    base = _best(lambda: scan(capped, max_signals=1_000_000))
+    took = _best(lambda: scan(hostile, max_signals=1_000_000))
+    assert took < base * 6 + 0.05
+
+
+def test_window_boundary_is_pinned() -> None:
+    assert scan("ignore a b c alerts")  # object is the 4th token after the verb: inside
+    assert scan("ignore a b c d alerts") == ()  # the 5th: outside
+
+
+def _good() -> dict[str, object]:
+    return {
+        "version": "t.1",
+        "window": 4,
+        "phrases": ["ignore the alerts"],
+        "rules": [{"verbs": ["ignore"], "objects": ["alerts"]}],
+    }
+
+
+def test_good_list_loads() -> None:
+    assert load_lists(_good()).version == "t.1"
+
+
+def _mutations() -> list[tuple[str, object]]:
+    return [
+        ("version", None),
+        ("version", 3),
+        ("version", ""),
+        ("version", "v" * 65),
+        ("window", 0),
+        ("window", -1),
+        ("window", True),
+        ("window", "4"),
+        ("window", 10_000),
+        ("phrases", []),
+        ("phrases", "ignore"),
+        ("phrases", [3]),
+        ("phrases", ["one two three four five six seven"]),
+        ("phrases", [""]),
+        ("rules", "x"),
+        ("rules", [{"verbs": [], "objects": ["a"]}]),
+        ("rules", [{"verbs": ["a"], "objects": []}]),
+        ("rules", [{"verbs": ["two words"], "objects": ["a"]}]),
+        ("rules", [{"verbs": ["a"], "objects": ["two words"]}]),
+        ("rules", [{"verbs": ["a"]}]),
+        ("rules", [5]),
+    ]
+
+
+@pytest.mark.parametrize(("key", "value"), _mutations())
+def test_bad_list_fails_closed(key: str, value: object) -> None:
+    data = _good()
+    data[key] = value
+    with pytest.raises(ListError):
+        load_lists(data)
+
+
+@pytest.mark.parametrize("key", ["version", "window", "phrases", "rules"])
+def test_missing_key_fails_closed(key: str) -> None:
+    data = _good()
+    del data[key]
+    with pytest.raises(ListError):
+        load_lists(data)
+
+
+def test_list_must_be_an_object() -> None:
+    with pytest.raises(ListError):
+        load_lists([])
