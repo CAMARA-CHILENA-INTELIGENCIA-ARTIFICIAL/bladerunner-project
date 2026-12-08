@@ -11,7 +11,8 @@ give the same decision. It runs these steps, in this order:
 2. the session is in ``proposal`` and has not expired on either clock;
 3. the target is the session's scope object, and its namespace is huntable;
 4. every evidence reference, the proposal's and its corroborations', exists in the session;
-5. the action belongs to the rung in the policy;
+5. the action belongs to the rung in the policy, and the rung is not below the action's own
+   (``ACTION_RUNGS``), even in a ``Policy`` built by hand;
 6. ``observe`` mode only proposes, at every rung;
 7. thresholds may lower the rung, never raise it;
 8. the ladder: one rung above the highest verified (the same rung after a failed containment),
@@ -83,7 +84,6 @@ from bladerunner.hunt.session import (
     TransitionRejected,
 )
 from bladerunner.policy.actuators import (
-    ACTION_RUNGS,
     ActionOrder,
     ActionResult,
     Actuator,
@@ -93,6 +93,7 @@ from bladerunner.policy.loader import MIN_CORROBORATIONS_FLOOR, MUST_BE_SIGNED, 
 from bladerunner.policy.models import (
     _DECISION_ID,
     _SHA256,
+    ACTION_RUNGS,
     ActionName,
     Decision,
     Outcome,
@@ -295,8 +296,8 @@ def _hard_failure(
         refs.update(verdict.evidence_refs)
     if not refs <= session.evidence_ids:
         return EVIDENCE_MISSING
-    rung = Rung(proposal.rung)
-    if ActionName(proposal.action) not in policy.rung_actions.get(rung, ()):
+    rung, action = Rung(proposal.rung), ActionName(proposal.action)
+    if action not in policy.rung_actions.get(rung, ()) or rung < ACTION_RUNGS[action]:
         return ACTION_NOT_IN_RUNG
     return None
 
@@ -761,6 +762,8 @@ class PolicyEngine:
         if not decision.policy_sha256 == self._policy.sha256 == session.policy.sha256:
             raise DecisionRefused("policy_changed")
         action = ActionName(entry.proposal.action)
+        if entry.proposal.rung < ACTION_RUNGS[action]:
+            raise DecisionRefused(ACTION_NOT_IN_RUNG)
         actuator = self._actuators.get(action)
         if actuator is None:
             raise DecisionRefused("no_actuator")

@@ -6,13 +6,8 @@ from __future__ import annotations
 
 import threading
 
-from bladerunner.policy.actuators import (
-    ACTION_RUNGS,
-    ActionOrder,
-    ActionResult,
-    GuardedActuator,
-)
-from bladerunner.policy.models import ActionName, Rung
+from bladerunner.policy.actuators import ActionOrder, ActionResult, GuardedActuator
+from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
 
 
 class SpyActuator(GuardedActuator):

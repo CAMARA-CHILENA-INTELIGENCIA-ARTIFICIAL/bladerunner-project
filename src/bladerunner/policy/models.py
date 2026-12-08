@@ -4,15 +4,19 @@
 
 These models only check shape and internal consistency. Which action belongs to which rung is
 the policy's decision, made in ``evaluate``; the checks here are a second line of defence.
+``ACTION_RUNGS`` is the module's own floor: a policy may move an action to a higher rung, never to
+a lower one.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum, IntEnum
-from typing import Annotated
+from types import MappingProxyType
+from typing import Annotated, Final
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
@@ -45,6 +49,19 @@ class ActionName(str, Enum):
     REVOKE_ACCESS = "revoke_access"
     SCALE_TO_ZERO = "scale_to_zero"
     TERMINATE = "terminate"
+
+
+# The module's own action -> rung table, independent of the policy file: the lowest rung each
+# action may sit under. Read-only, so no caller can lower a floor at run time.
+ACTION_RUNGS: Final[Mapping[ActionName, Rung]] = MappingProxyType(
+    {
+        ActionName.SUSPEND: Rung.SUSPEND,
+        ActionName.ISOLATE_NETWORK: Rung.ISOLATE,
+        ActionName.REVOKE_ACCESS: Rung.REVOKE,
+        ActionName.SCALE_TO_ZERO: Rung.REVOKE,
+        ActionName.TERMINATE: Rung.TERMINATE,
+    }
+)
 
 
 class Outcome(str, Enum):

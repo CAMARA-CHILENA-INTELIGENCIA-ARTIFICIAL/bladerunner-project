@@ -16,20 +16,22 @@ from dataclasses import dataclass
 from typing import Final, NoReturn, Protocol
 
 from bladerunner.hunt.proposals import TargetRef
-from bladerunner.policy.models import ActionName, Rung
+from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
 
 _TOKEN: Final = object()
 _DECISION_ID: Final = re.compile(r"^dc-[0-9]{1,9}$")
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
-# The module's own action -> rung table, independent of the policy file.
-ACTION_RUNGS: Final[dict[ActionName, Rung]] = {
-    ActionName.SUSPEND: Rung.SUSPEND,
-    ActionName.ISOLATE_NETWORK: Rung.ISOLATE,
-    ActionName.REVOKE_ACCESS: Rung.REVOKE,
-    ActionName.SCALE_TO_ZERO: Rung.REVOKE,
-    ActionName.TERMINATE: Rung.TERMINATE,
-}
+__all__ = [
+    "ACTION_RUNGS",
+    "ActionOrder",
+    "ActionResult",
+    "Actuator",
+    "Capability",
+    "CapabilityRefused",
+    "GuardedActuator",
+    "issue_capability",
+]
 
 
 class CapabilityRefused(PermissionError):

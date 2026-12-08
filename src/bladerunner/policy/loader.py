@@ -44,7 +44,7 @@ from bladerunner.hunt.proposals import (
     PolicyRef,
 )
 from bladerunner.hunt.session import LABEL, MAX_EXTENSIONS
-from bladerunner.policy.models import ActionName, Rung
+from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_REPORTED_ERRORS = 3
@@ -204,6 +204,11 @@ def _rung_actions(document: Any, name: str) -> dict[Rung, tuple[ActionName, ...]
                 raise PolicyError(f"{name}: rung_actions[{key}] has an unknown action") from None
             if action in seen:
                 raise PolicyError(f"{name}: action {action.value} is listed more than once")
+            if int(key) < ACTION_RUNGS[action]:
+                raise PolicyError(
+                    f"{name}: action {action.value} is under rung {key}, below its rung "
+                    f"{int(ACTION_RUNGS[action])}; an action may only move up"
+                )
             seen.add(action)
             actions.append(action)
         result[Rung(int(key))] = tuple(actions)
