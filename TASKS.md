@@ -572,6 +572,19 @@
         a valid approval:
         `tests/test_policy_properties.py::test_policy_machine_enforce` and
         `tests/test_policy_evaluate_properties.py::test_evaluate_agrees_with_the_oracle`.
+- **Fixed in the final review:**
+  - Rung floor per action: an action may move only to a higher rung
+    (`tests/test_policy_loader.py::test_an_action_may_not_move_below_its_module_rung`,
+    `tests/test_policy_evaluate.py::test_step5_an_action_below_its_module_rung_rejects_even_in_a_hand_built_policy`,
+    `tests/test_policy_engine.py::test_execute_refuses_an_action_below_its_module_rung`).
+  - Failed rung per proposal
+    (`tests/test_policy_evaluate.py::test_step8_a_failed_rung_never_makes_a_lower_unverified_rung_reachable`,
+    `tests/test_policy_engine.py::test_a_failed_signed_skip_does_not_open_lower_rungs_to_a_new_proposal`).
+  - Bounded proposals, stored unchanged
+    (`tests/test_policy_engine.py::test_a_justification_that_redaction_would_change_is_refused`,
+    `tests/test_hunt_engine_gate.py::test_a_proposal_that_would_not_be_stored_as_it_is_is_not_opened`).
+  - Verifier and policy match
+    (`tests/test_policy_engine.py::test_the_engine_refuses_a_verifier_that_enforces_another_policy`).
 - **Known limits:** Python is not a sandbox, so the engine stops mistakes and
   unwired callers, not hostile code in the same process; the static test is
   syntactic; the check of the target UID leaves a window until the M1-C

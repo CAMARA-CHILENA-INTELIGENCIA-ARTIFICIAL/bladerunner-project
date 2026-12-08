@@ -24,6 +24,23 @@ Versioning: [Semantic Versioning](https://semver.org/).
   A static test fails if code outside the engine applies an actuator, calls `revert` or builds the
   process killer; its limits are in `SECURITY.md` (TASK-022).
 - OpenSSH 8.2 or later is required for signed approvals (TASK-022).
+- Each action has a rung floor in the module (`ACTION_RUNGS`, read-only): a policy may move an
+  action to a higher rung, never a lower one. `load_policy` refuses such a file, and `evaluate`
+  (`action_not_in_rung`) and `execute` refuse it for a `Policy` built by hand, so no policy edit
+  runs `terminate` or `scale_to_zero` without a signature (TASK-022).
+- A failed rung is reachable again without a skip only on its own proposal (a retry). The session
+  forgets it when that proposal ends, so a failed signed skip never makes a lower unverified rung
+  reachable unsigned (TASK-022, ADR-010).
+- Proposals are bounded and stored as they were made: a proposal and each verdict cite 64
+  evidence references at most, and the session opens a proposal only if redaction neither refuses
+  it nor changes it and it fits in an event, so a stored skip justification always hashes to the
+  signed hash. Otherwise `propose` rejects it (`invalid_proposal`) and nothing is opened (TASK-022).
+- The engine accepts only a verifier that enforces its policy: the same signers, roles and
+  two-person rungs, and an approval validity no longer than the policy's (TASK-022).
+- `verify` is possible only once `action_finished` is recorded and is spent only once
+  `containment_verified` is; the session never records an `execute` decision outside `enforce`;
+  a replayed decision is refused before any `ssh-keygen` run; an evidence failure in `execute` or
+  `verify` is a `session_closed` refusal; `MIN_CORROBORATIONS_FLOOR` is read-only (TASK-022).
 - The verification gate installs its tools from a lock with hashes (`requirements-gate.txt`) and
   a new "gate tools" control fails when an installed version differs from the lock. The lock (Python 3.11 and later)
   also pins pip, setuptools and wheel, and CI installs the project with `--no-build-isolation`,
