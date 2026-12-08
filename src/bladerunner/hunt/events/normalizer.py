@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -38,6 +39,10 @@ _KEY_MARK = "PRIVATE KEY"
 _MAX_SOURCE = 32
 _MAX_TYPE = 64
 _NOTES_RESERVE = (_MAX_NOTES + 1) * (_MAX_NOTE + 3)
+MIN_EVENT = _NOTES_RESERVE + 512
+_SHORT_RESERVE = 16 * 1024
+_BIG_TEXT = 512
+_RECORD_OVERHEAD = 120
 _HALT = object()
 _type_of = type  # normalize() has a parameter named ``type``
 
@@ -51,6 +56,12 @@ class Limits:
     nodes: int = 10_000
     depth: int = 16
     items: int = 1024
+
+    def __post_init__(self) -> None:
+        if self.event < MIN_EVENT:
+            raise ValueError(
+                f"event must be at least {MIN_EVENT}: room for the notes and a minimal event"
+            )
 
 
 @dataclass(frozen=True)
@@ -66,16 +77,31 @@ def _size(value: object) -> int:
     return len(json.dumps(value, separators=(",", ":"), allow_nan=False))
 
 
+def _segment(key: str) -> str:
+    """A key as ASCII without quotes or backslashes, cut to 32 characters.
+
+    A key that was cut or changed gets a short checksum so that two different keys do not
+    produce the same note.
+    """
+    cut = key[:_SEGMENT]
+    clean = "".join(
+        c if c.isascii() and c.isprintable() and c not in "'\"" + chr(92) else "?" for c in cut
+    )
+    if clean != key:
+        clean += "~" + format(zlib.crc32(key.encode("utf-8", "surrogatepass")) & 0xFFFF, "04x")
+    return clean
+
+
 def _render(path: Any) -> str:
     parts: list[str] = []
     while path is not None:
         parent, segment = path
-        if isinstance(segment, int):
-            parts.append(f"[{segment}]")
+        if parent is None:
+            parts.append(segment)  # the root name is ours: "fields" or "payload"
         else:
-            parts.append("." + "".join(c if c.isprintable() else "?" for c in segment[:_SEGMENT]))
+            parts.append(f"[{segment}]" if isinstance(segment, int) else f"['{_segment(segment)}']")
         path = parent
-    return "".join(reversed(parts)).lstrip(".")[:_MAX_PATH]
+    return "".join(reversed(parts))[:_MAX_PATH]
 
 
 class _State:
@@ -83,6 +109,7 @@ class _State:
         self.fingerprint = fingerprint
         self.limits = limits
         self.budget = budget
+        self.reserve = min(_SHORT_RESERVE, budget // 4)
         self.notes: list[str] = []
         self.nodes = 0
         self.size = 0
@@ -121,6 +148,25 @@ def _omit(state: _State, kind: str, path: tuple[object, ...] | None) -> object:
 
 
 def _record(state: _State, kept: str, length: int, path: tuple[object, ...] | None) -> object:
+    """The untrusted-text record of ``kept``, cut again if it does not fit in what is left.
+
+    A text may use the whole room that is left, except the last ``reserve`` bytes: those are
+    for short values, so a huge field cannot push out the short fields (``cmd``, ``exe``,
+    ``pid``) that sit after it. A big text with no allowance left keeps an empty ``quoted``;
+    it is dropped only when not even that fits.
+    """
+    room = state.budget - state.size
+    escaped = len(json.dumps(kept)) - 2
+    allowance = room
+    if escaped > _BIG_TEXT:
+        allowance = max(room - state.reserve, _RECORD_OVERHEAD + len(str(length)) + 16)
+    allowance = min(allowance, room)
+    overhead = _RECORD_OVERHEAD + len(str(length))
+    if escaped + overhead > allowance:
+        if overhead > allowance:
+            state.halt("event_size", path)
+            return _HALT
+        kept = kept[: _fitting_prefix(kept, allowance - overhead)]
     truncated = length > len(kept)
     if truncated:
         state.note("text_truncated", path)
@@ -134,6 +180,18 @@ def _record(state: _State, kept: str, length: int, path: tuple[object, ...] | No
     if not state.charge(_size(record), path):
         return _HALT
     return record, kept
+
+
+def _fitting_prefix(text: str, room: int) -> int:
+    """Longest prefix of ``text`` whose escaped size is at most ``room`` (binary search)."""
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(json.dumps(text[:mid])) - 2 <= room:
+            low = mid
+        else:
+            high = mid - 1
+    return low
 
 
 def _joined_key(
@@ -205,32 +263,35 @@ def _mapping(
     out: dict[str, object] = {}
     raw: dict[str, object] = {}
     seen = 0
-    try:
-        for key, item in value.items():
-            if state.halted:
-                break
-            seen += 1
-            state.nodes += 1
-            if seen > state.limits.items:
-                state.note("items", path)
-                break
-            if state.nodes > state.limits.nodes:
-                state.halt("nodes", path)
-                break
-            if type(key) is not str:
-                state.note("non_str_key", path)
-                continue
-            if len(key) > _KEY_MAX:
-                state.note("key_too_long", path)
-                continue
-            if not state.charge(_size(key) + 2, path):
-                break
-            child = _value(state, item, (path, key), depth + 1)
-            if child is _HALT:
-                break
-            out[key], raw[key] = child  # type: ignore[misc]
-    except RuntimeError:  # pragma: no cover - needs another thread to resize the dict mid-walk
-        state.note("changed_while_read", path)
+    entries = iter(value.items())
+    while not state.halted:
+        try:
+            key, item = next(entries)
+        except StopIteration:
+            break
+        except RuntimeError:  # the dict was resized by someone else while it was read
+            state.note("changed_while_read", path)
+            break
+        seen += 1
+        state.nodes += 1
+        if seen > state.limits.items:
+            state.note("items", path)
+            break
+        if state.nodes > state.limits.nodes:
+            state.halt("nodes", path)
+            break
+        if type(key) is not str:
+            state.note("non_str_key", path)
+            continue
+        if len(key) > _KEY_MAX:
+            state.note("key_too_long", path)
+            continue
+        if not state.charge(_size(key) + 2, path):
+            break
+        child = _value(state, item, (path, key), depth + 1)
+        if child is _HALT:
+            break
+        out[key], raw[key] = child  # type: ignore[misc]
     return out, raw
 
 
@@ -283,9 +344,8 @@ def normalize(
     fields: object = {}
     raw_fields: object = {}
     if _type_of(payload) is dict:
-        pair = _mapping(state, payload, root, 1)  # type: ignore[arg-type]
-        if pair is not _HALT:
-            fields, raw_fields = pair  # type: ignore[misc]
+        # the budget always holds the two bytes of the root, see MIN_EVENT
+        fields, raw_fields = _mapping(state, payload, root, 1)  # type: ignore[arg-type, misc]
     else:
         state.note("unsupported_type", (None, "payload"))
     hit = tuple(state.notes)

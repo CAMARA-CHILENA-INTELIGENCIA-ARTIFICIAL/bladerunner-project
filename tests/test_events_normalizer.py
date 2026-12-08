@@ -287,7 +287,7 @@ def test_overlong_keys_are_dropped_and_counted() -> None:
 def test_event_size_cap_stops_the_walk() -> None:
     payload = {f"k{i}": "x" * 60_000 for i in range(8)}
     result = run(payload, limits=Limits(event=200_000))
-    assert any(n.startswith("event_size: ") for n in result.limits_hit)
+    assert any(n.startswith(("event_size: ", "text_truncated: ")) for n in result.limits_hit)
     assert stored(result) <= 200_000
 
 
@@ -551,3 +551,32 @@ def test_a_limit_too_small_for_the_notes_is_refused() -> None:
     with pytest.raises(ValueError, match="event"):
         Limits(event=MIN_EVENT - 1)
     assert Limits(event=MIN_EVENT).event == MIN_EVENT
+
+
+def test_every_small_budget_with_numbers_and_wide_text_keeps_the_cap() -> None:
+    payloads = [
+        {"n": list(range(300)), "d": {f"k{i}": i for i in range(100)}, "s": "é" * 5000},
+        {"s": "é" * 5000, "t": "x" * 400, "n": [[1, 2], [3, [4]]]},
+        {"a": {"b": {"c": {"d": [1, 2, 3]}}}},
+        {"s": "é" * 5000, "l1": [1], "l2": [2], "l3": [3], "l4": [[1]], "l5": [[2]], "l6": [[3]]},
+    ]
+    for payload in payloads:
+        for event in range(MIN_EVENT, MIN_EVENT + 700):
+            assert stored(run(payload, limits=Limits(event=event))) <= event
+
+
+def test_a_long_fingerprint_cannot_break_the_cap() -> None:
+    def long_fp(_text: str) -> str:
+        return "f" * 400
+
+    for event in range(MIN_EVENT, MIN_EVENT + 700, 3):
+        result = normalize(
+            "s", "t", {"s": "x" * 100, "t": "y"}, fingerprint=long_fp, limits=Limits(event=event)
+        )
+        assert stored(result) <= event
+
+
+def test_a_list_that_does_not_fit_by_one_byte_is_dropped() -> None:
+    for filler in range(250, 450):
+        payload = {"f": "x" * filler, "a": [1], "b": [[2]]}
+        assert stored(run(payload, limits=Limits(event=MIN_EVENT))) <= MIN_EVENT
