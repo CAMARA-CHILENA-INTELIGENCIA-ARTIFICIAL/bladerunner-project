@@ -1680,3 +1680,14 @@ def test_the_fake_recorder_rejects_a_bool_like_the_store() -> None:
     fake = FakeRecorder()
     assert fake.verify_prefix(True) is None
     assert fake.verify_prefix(0) is not None
+
+
+def test_a_token_that_the_normalizer_cuts_is_not_stored_in_part(tmp_path: Path) -> None:
+    token = "ghp" + "_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2H1g0"
+    store = open_store(tmp_path)
+    for number, kept in enumerate((1, len(token) // 2, len(token) - 1), start=1):
+        stdout = "a" * (64 * 1024 - kept - 1) + " " + token + " tail"
+        observe(store, "agent", "stdout", {"stdout": stdout, token: "b" * 70_000})
+        raw = event_path(tmp_path / ID, number).read_text(encoding="ascii")
+        pieces = {token[i : i + 4] for i in range(len(token) - 3)}
+        assert [piece for piece in pieces if piece in raw] == []
