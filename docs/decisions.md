@@ -466,8 +466,8 @@ Both measures, in two stages.
 
 ## ADR-012: Corroborations until TASK-026
 
+- **Date:** 2026-12-09
 - **Status:** accepted (2026-12-09, by the lead maintainer)
-- **Status:** proposed
 - **Tasks:** TASK-022 (M1-B, policy engine), TASK-015 (signed approval),
   TASK-026 (M1-D, deterministic detectors).
 
