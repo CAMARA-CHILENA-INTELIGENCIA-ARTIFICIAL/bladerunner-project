@@ -18,7 +18,7 @@ from bladerunner.policy.actuators import (
     Capability,
     CapabilityRefused,
     GuardedActuator,
-    issue_capability,
+    _issue_capability,
 )
 from bladerunner.policy.doubles import SpyActuator, make_spies
 
@@ -32,7 +32,7 @@ def _target() -> TargetRef:
 def _order(
     decision_id: str = "dc-1", action: ActionName = ActionName.SUSPEND, cap: bool = True
 ) -> ActionOrder:
-    capability = issue_capability(decision_id, action, _target()) if cap else None
+    capability = _issue_capability(decision_id, action, _target()) if cap else None
     return ActionOrder(decision_id=decision_id, target=_target(), capability=capability)
 
 
@@ -87,7 +87,7 @@ def test_capability_accepted_once_then_spent(method: str) -> None:
 
 def test_capability_of_another_decision_refused_and_not_spent() -> None:
     spy = _spy()
-    foreign = issue_capability("dc-2", ActionName.SUSPEND, _target())
+    foreign = _issue_capability("dc-2", ActionName.SUSPEND, _target())
     with pytest.raises(CapabilityRefused) as exc:
         spy.apply(ActionOrder("dc-1", _target(), foreign))
     assert exc.value.reason == "foreign_capability"
@@ -98,7 +98,7 @@ def test_capability_of_another_decision_refused_and_not_spent() -> None:
 
 def test_capability_of_another_action_refused() -> None:
     spy = _spy()
-    cap = issue_capability("dc-1", ActionName.ISOLATE_NETWORK, _target())
+    cap = _issue_capability("dc-1", ActionName.ISOLATE_NETWORK, _target())
     with pytest.raises(CapabilityRefused) as exc:
         spy.apply(ActionOrder("dc-1", _target(), cap))
     assert exc.value.reason == "foreign_capability"
@@ -107,7 +107,7 @@ def test_capability_of_another_action_refused() -> None:
 
 def test_refused_order_does_not_spend() -> None:
     spy = _spy()
-    cap = issue_capability("dc-1", ActionName.SUSPEND, _target())
+    cap = _issue_capability("dc-1", ActionName.SUSPEND, _target())
     with pytest.raises(CapabilityRefused):
         spy.apply(ActionOrder("dc-3", _target(), cap))
     spy.apply(ActionOrder("dc-1", _target(), cap))
@@ -187,15 +187,15 @@ def test_base_hooks_are_abstract() -> None:
 
 
 def test_capability_repr_is_opaque_and_issue_validates() -> None:
-    assert repr(issue_capability("dc-1", ActionName.SUSPEND, _target())) == "Capability(<opaque>)"
+    assert repr(_issue_capability("dc-1", ActionName.SUSPEND, _target())) == "Capability(<opaque>)"
     with pytest.raises(ValueError):
-        issue_capability("nope", ActionName.SUSPEND, _target())
+        _issue_capability("nope", ActionName.SUSPEND, _target())
     with pytest.raises(TypeError):
-        issue_capability("dc-1", ActionName.SUSPEND, "t")  # type: ignore[arg-type]
+        _issue_capability("dc-1", ActionName.SUSPEND, "t")  # type: ignore[arg-type]
 
 
 def test_capability_cannot_be_copied_or_pickled() -> None:
-    cap = issue_capability("dc-1", ActionName.SUSPEND, _target())
+    cap = _issue_capability("dc-1", ActionName.SUSPEND, _target())
     for clone in (copy.copy, copy.deepcopy, lambda c: pickle.loads(pickle.dumps(c))):
         with pytest.raises(TypeError):
             clone(cap)
@@ -206,7 +206,7 @@ def test_capability_cannot_be_copied_or_pickled() -> None:
 
 def test_capability_bound_to_target() -> None:
     spy = _spy()
-    cap = issue_capability("dc-1", ActionName.SUSPEND, _target())
+    cap = _issue_capability("dc-1", ActionName.SUSPEND, _target())
     other = TargetRef(
         cluster="c1",
         namespace="agents",

@@ -11,7 +11,13 @@ The checks are syntactic, and these evade them (``SECURITY.md`` lists them too):
 ``importlib.import_module``, ``__import__``, ``getattr`` with a computed name,
 aliasing a function or a module into another name and calling it later, and
 ``from bladerunner import policy`` followed by ``policy.actuators``. A plain
-``import bladerunner.policy.actuators as x`` and relative imports are caught.
+``import bladerunner.policy.actuators as x`` and relative imports are caught, and so are a
+reference to the capability issuer outside the actuators module and the engine, and a reference
+to an actuator's ``_apply`` or ``_revert`` hook (or the engine's ``_apply``) anywhere but the
+guard and the engine.
+
+They stop an unwired caller in ``src/`` and ``examples/``, not code running in the controller's
+process that uses Python's reflection: that is outside the threat model.
 """
 
 from __future__ import annotations
@@ -37,6 +43,29 @@ APPLY_ALLOWLIST = frozenset(
         ("src/bladerunner/hunt/session.py", "self"),
         ("examples/hunt_session_demo.py", "session"),
         ("examples/signed_approval_demo.py", "session"),
+    }
+)
+
+# (relative path, receiver source) of every allowed ``<receiver>._apply`` or ``._revert``
+# reference, called or not. ``GuardedActuator.apply`` and ``.revert`` call their own hooks
+# after the capability check, and the engine calls its own ``_apply``, which calls
+# ``actuator.apply``. Anything else reaches an actuator, or the engine's apply step, without a
+# decision: ``actuator._apply(order)`` needs no capability at all.
+HOOK_ALLOWLIST = frozenset(
+    {
+        ("src/bladerunner/policy/actuators.py", "self", "_apply"),
+        ("src/bladerunner/policy/actuators.py", "self", "_revert"),
+        ("src/bladerunner/policy/engine.py", "self", "_apply"),
+    }
+)
+
+# The capability issuer, public before the V1 correction and private since. Any reference to
+# either name (a call, an attribute, a name, an import) outside these modules is a violation.
+ISSUER_NAMES = frozenset({"issue_capability", "_issue_capability"})
+ISSUER_MODULES = frozenset(
+    {
+        "src/bladerunner/policy/actuators.py",
+        "src/bladerunner/policy/engine.py",
     }
 )
 
@@ -160,6 +189,48 @@ def check_execute(sources: list[tuple[str, str]]) -> list[str]:
     return problems + _stale("execute", EXECUTE_ALLOWLIST, seen, sources)
 
 
+def check_hooks(sources: list[tuple[str, str]]) -> list[str]:
+    """Any reference to an attribute ``_apply`` or ``_revert`` outside the exact allowlist.
+
+    Definitions (``def _apply``) are not attribute references and are fine.
+    """
+    problems: list[str] = []
+    seen: set[tuple[str, str, str]] = set()
+    for rel, src in sources:
+        for node in ast.walk(ast.parse(src)):
+            if not (isinstance(node, ast.Attribute) and node.attr in ("_apply", "_revert")):
+                continue
+            site = (rel, ast.unparse(node.value), node.attr)
+            if site in HOOK_ALLOWLIST:
+                seen.add(site)
+            else:
+                problems.append(f"{rel}:{node.lineno}: {site[1]}.{node.attr} is not allowlisted")
+    stale = [
+        f"stale hook allowlist entry: {path} {receiver}.{attr}"
+        for path, receiver, attr in sorted(HOOK_ALLOWLIST - seen)
+    ]
+    return problems + stale
+
+
+def check_issuer(sources: list[tuple[str, str]]) -> list[str]:
+    """Any reference to the capability issuer outside the actuators module and the engine."""
+    problems: list[str] = []
+    for rel, src in sources:
+        if rel in ISSUER_MODULES:
+            continue
+        for node in ast.walk(ast.parse(src)):
+            if isinstance(node, ast.Attribute) and node.attr in ISSUER_NAMES:
+                name = node.attr
+            elif isinstance(node, ast.Name) and node.id in ISSUER_NAMES:
+                name = node.id
+            elif isinstance(node, ast.alias) and node.name in ISSUER_NAMES:
+                name = node.name
+            else:
+                continue
+            problems.append(f"{rel}:{getattr(node, 'lineno', 0)}: references {name}")
+    return problems
+
+
 def _under(module: str, base: str) -> bool:
     return module == base or module.startswith(base + ".")
 
@@ -228,6 +299,23 @@ def test_only_the_engine_applies_an_actuator() -> None:
     assert check_apply(_sources()) == []
 
 
+def test_only_the_guard_and_the_engine_reach_an_apply_hook() -> None:
+    assert check_hooks(_sources()) == []
+
+
+def test_only_the_engine_references_the_capability_issuer() -> None:
+    assert check_issuer(_sources()) == []
+
+
+def test_the_capability_issuer_is_not_public() -> None:
+    from bladerunner.policy import actuators, engine
+
+    assert not any(name in actuators.__all__ for name in ISSUER_NAMES)
+    assert not hasattr(actuators, "issue_capability")
+    assert not hasattr(engine, "issue_capability")
+    assert hasattr(actuators, "_issue_capability")
+
+
 def test_nobody_calls_revert() -> None:
     assert check_revert(_sources()) == []
 
@@ -250,6 +338,20 @@ def test_the_process_killer_is_never_instantiated() -> None:
 # --- red proofs: each check reports a violating probe ---------------------------------
 
 OTHER = "src/bladerunner/other.py"
+
+ROUTE_ONE = """\
+from bladerunner.policy import engine
+
+
+def run(actuator, target):
+    cap = engine.issue_capability("dc-1", actuator.action, target)
+    return engine.PolicyEngine._apply(actuator, engine.ActionOrder("dc-1", target, cap))
+"""
+
+ROUTE_TWO = """\
+def run(actuator, target, ActionOrder):
+    return actuator._apply(ActionOrder("dc-1", target, None))
+"""
 
 
 @pytest.mark.parametrize(
@@ -330,6 +432,37 @@ OTHER = "src/bladerunner/other.py"
             "import m\nx = m.ProcessKillerActuator(1)\n",
             "ProcessKillerActuator is instantiated",
         ),
+        # Route 1 of the V1 review: the public issuer and the engine's apply step.
+        (check_issuer, "examples/x.py", ROUTE_ONE, "references issue_capability"),
+        (check_hooks, "examples/x.py", ROUTE_ONE, "engine.PolicyEngine._apply is not allowlisted"),
+        # Route 2: the hook itself, with no capability at all.
+        (check_hooks, OTHER, ROUTE_TWO, "actuator._apply is not allowlisted"),
+        (check_hooks, OTHER, "def f(a, o):\n    a._revert(o)\n", "a._revert is not allowlisted"),
+        (check_hooks, OTHER, "f = PolicyEngine._apply\n", "PolicyEngine._apply is not allowlisted"),
+        (
+            check_hooks,
+            "src/bladerunner/policy/doubles.py",
+            "def f(spy, o):\n    spy._apply(o)\n",
+            "spy._apply is not allowlisted",
+        ),
+        (
+            check_hooks,
+            "src/bladerunner/policy/engine.py",
+            "def f(actuator, o):\n    actuator._apply(o)\n",
+            "actuator._apply is not allowlisted",
+        ),
+        (
+            check_issuer,
+            OTHER,
+            "from bladerunner.policy.engine import _issue_capability\n",
+            "references _issue_capability",
+        ),
+        (
+            check_issuer,
+            OTHER,
+            "c = _issue_capability('dc-1', a, t)\n",
+            "references _issue_capability",
+        ),
     ],
 )
 def test_each_check_reports_a_violating_probe(check, rel: str, source: str, needle: str) -> None:  # type: ignore[no-untyped-def]
@@ -341,6 +474,7 @@ def test_a_stale_allowlist_entry_is_reported() -> None:
     assert any("stale apply" in p for p in check_apply([(OTHER, "x = 1\n")]))
     assert any("stale execute" in p for p in check_execute([(OTHER, "x = 1\n")]))
     assert _stale_modules(ACTUATORS_IMPORTERS, ACTUATORS_MODULE, [(OTHER, "x = 1\n")])
+    assert any("stale hook" in p for p in check_hooks([(OTHER, "x = 1\n")]))
 
 
 def test_definitions_and_allowed_sites_are_not_reported() -> None:
@@ -348,3 +482,12 @@ def test_definitions_and_allowed_sites_are_not_reported() -> None:
     assert check_process_killer([(OTHER, "class ProcessKillerActuator:\n    pass\n")]) == []
     ok = [("src/bladerunner/policy/engine.py", "def f(actuator, o):\n    actuator.apply(o)\n")]
     assert not any("not allowlisted" in p for p in check_apply(ok))
+    hooks = [("src/bladerunner/policy/engine.py", "def f(self, o):\n    self._apply(o)\n")]
+    assert not any("not allowlisted" in p for p in check_hooks(hooks))
+    assert check_hooks([(OTHER, "class A:\n    def _apply(self, o):\n        pass\n")]) != []
+    assert not any(
+        "not allowlisted" in p
+        for p in check_hooks([(OTHER, "class A:\n    def _apply(self, o):\n        pass\n")])
+    )
+    issuer = "def _issue_capability(d, a, t):\n    pass\n"
+    assert check_issuer([("src/bladerunner/policy/actuators.py", issuer)]) == []
