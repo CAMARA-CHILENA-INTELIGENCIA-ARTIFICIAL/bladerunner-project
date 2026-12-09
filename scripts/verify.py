@@ -301,7 +301,7 @@ BANDIT_PATHS = ("src", "scripts", "examples")
 
 
 def _bandit_check() -> Result:
-    proc = run_module("bandit", "-r", *BANDIT_PATHS, "-f", "json")
+    proc = run_module("bandit", "-r", *BANDIT_PATHS, "-f", "json", "-q")
     return _with_output(judge_bandit(proc), proc, stdout=False)
 
 
