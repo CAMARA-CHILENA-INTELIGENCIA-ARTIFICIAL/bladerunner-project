@@ -834,7 +834,11 @@ class PolicyEngine:
             raise DecisionRefused(SESSION_CLOSED) from exc
         target = entry.proposal.target
         shown = ActionOrder(decision.decision_id, target, None)  # what the checker will see
-        if session.state is State.CLOSED:
+        try:
+            closed = session.state is State.CLOSED  # may write a due abort
+        except EvidenceError as exc:  # that write failed and closed the session: nothing runs
+            raise DecisionRefused(SESSION_CLOSED) from exc
+        if closed:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
         capability = _issue_capability(decision.decision_id, action, target)
