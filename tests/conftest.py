@@ -3,11 +3,24 @@
 
 import shutil
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from bladerunner.approval import sshsig
 from bladerunner.core.events import Event, EventKind
+from tests.sshsig_fakes import plant_fake_ssh_keygen
+
+
+@pytest.fixture
+def untrusted_ssh_keygen(tmp_path: Path) -> Iterator[Path]:
+    """Configure a planted ``ssh-keygen`` that fails the trust check: on POSIX it is not owned by
+    root and sits in a temporary folder, on Windows it is outside the Windows directory."""
+    fake = plant_fake_ssh_keygen(tmp_path / "untrusted-bin")
+    sshsig.configure(fake)
+    yield fake
+    sshsig._forget_binary()
 
 
 @pytest.fixture

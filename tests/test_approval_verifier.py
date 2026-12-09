@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 import threading
 from datetime import datetime, timedelta
@@ -33,6 +34,7 @@ from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from tests.approval_bench import OTHER_UID, ROLES, TWO_PERSON, VALIDITY, Bench, stamp, target
 from tests.hunt_fakes import EngineDriver
+from tests.sshsig_fakes import plant_fake_ssh_keygen
 
 Keys = dict[str, Path]
 
@@ -40,6 +42,7 @@ ORDER = [
     "not_canonical",
     "bad_payload",
     "bad_signature",
+    "signer_tool_untrusted",
     "unknown_signer",
     "role_not_allowed",
     "two_person_missing",
@@ -162,6 +165,45 @@ def test_bad_signature_from_a_known_key_over_other_bytes(
     data = payload_bytes(bench.payload())
     other = payload_bytes(bench.payload(expires_at=stamp(after(bench, 4))))
     reject(bench, ApprovalRequest(data, bench.sign(other)), ReasonCode.BAD_SIGNATURE)
+
+
+GARBAGE = b"-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n"
+
+
+def test_signer_tool_untrusted_is_recorded_and_spends_no_nonce(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    (tmp_path / "evidence").mkdir()
+    spy = SpyNonces(NonceStore(tmp_path / "evidence"))
+    bench = Bench(tmp_path, approval_keys, nonces=spy)
+    request = signed(bench)  # signed while the default ssh-keygen is configured
+    sshsig.configure(plant_fake_ssh_keygen(tmp_path / "untrusted-bin"))
+    try:
+        reject(bench, request, ReasonCode.SIGNER_TOOL_UNTRUSTED)
+        assert bench.verifier.precheck(request, bench.session) is ReasonCode.SIGNER_TOOL_UNTRUSTED
+        garbage = ApprovalRequest(request.payload, (GARBAGE,))
+        reject(bench, garbage, ReasonCode.SIGNER_TOOL_UNTRUSTED)
+        assert spy.calls == []
+    finally:
+        sshsig._forget_binary()
+    # The nonce was not spent: with the trusted tool the same request is accepted.
+    bench.verifier.verify(request, bench.session)
+    assert len(spy.calls) == 1
+    assert len(bench.events("approval_accepted")) == 1
+
+
+def test_a_fake_ssh_keygen_first_on_path_accepts_nothing(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    data = payload_bytes(bench.payload())
+    fake = plant_fake_ssh_keygen(tmp_path / "evil", "alice@operator")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(fake.parent), os.environ.get("PATH", "")]))
+    sshsig._forget_binary()
+    try:
+        reject(bench, ApprovalRequest(data, (GARBAGE,)), ReasonCode.UNKNOWN_SIGNER)
+    finally:
+        sshsig._forget_binary()
 
 
 def after(bench: Bench, minutes: int = 0, seconds: int = 0) -> datetime:

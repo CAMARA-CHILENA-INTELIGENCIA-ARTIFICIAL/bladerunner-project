@@ -21,6 +21,7 @@ from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.proposals import ProposalDraft, TargetRef
 from bladerunner.hunt.session import HuntSession, Mode, Scope
 from tests.hunt_fakes import TEST_POLICY, open_proposal
+from tests.sshsig_fakes import HOSTILE_MARKER
 
 runner = CliRunner()
 START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -305,6 +306,18 @@ def test_approve_reports_a_missing_ssh_keygen(
     result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
     assert result.exit_code == 1
     assert "ssh-keygen was not found" in result.output
+
+
+def test_approve_fails_closed_with_an_untrusted_ssh_keygen(
+    request_file: Path, ed25519_key: Any, tmp_path: Path, untrusted_ssh_keygen: Path
+) -> None:
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    assert result.exit_code == 1
+    assert "signer_tool_untrusted" in result.output
+    assert HOSTILE_MARKER not in result.output
+    assert "Traceback" not in result.output
+    assert not request_file.with_name(request_file.name + ".sig").exists()
 
 
 def test_approve_reports_an_oserror_while_signing(
