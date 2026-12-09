@@ -44,6 +44,7 @@ from bladerunner.hunt.session import (
 from tests.hunt_fakes import TEST_POLICY, EngineDriver, fields, plain
 from tests.known_secrets import KNOWN_SECRETS
 
+WAIT = 60.0  # seconds a thread waits for the other before the test fails
 ID = "hs-0123456789abcdef"
 OTHER_ID = "hs-fedcba9876543210"
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -590,14 +591,23 @@ def propose(session: HuntSession) -> None:
 def test_hostile_data_does_not_hold_an_abort(tmp_path: Path, text: str) -> None:
     session = open_hunt(tmp_path)
     payload = {f"k{i}": text for i in range(8)}  # two million characters
+    redact = session._recorder._redactor.redact  # type: ignore[attr-defined]
+    reached = threading.Event()
+
+    def redacting(value: object) -> object:
+        reached.set()  # the observation is in the redactor: the abort lands in the middle of it
+        return redact(value)
+
+    session._recorder._redactor.redact = redacting  # type: ignore[attr-defined]
     recording = threading.Thread(target=session.record, args=("agent", "stdout", payload))
     recording.start()
-    time.sleep(0.5)
+    assert reached.wait(WAIT)
     began = time.perf_counter()
     assert session.apply(Event.ABORT, actor="ana") is State.CLOSED
     assert session.state is State.CLOSED
-    assert time.perf_counter() - began < 1
-    recording.join()
+    assert time.perf_counter() - began < 1  # wall clock: waiting costs no CPU
+    recording.join(WAIT)
+    assert not recording.is_alive()
     folder = tmp_path / session.info.session_id
     assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
     assert read(event_path(folder, 1))["payload"]["fields"].keys() == payload.keys()
@@ -679,10 +689,11 @@ def test_a_session_does_not_wait_for_the_redaction_of_another(
 ) -> None:
     slow, quick = open_hunt(tmp_path), open_hunt(tmp_path)
     redact = slow._recorder._redactor.redact  # type: ignore[attr-defined]
-    release = threading.Event()
+    release, held_in = threading.Event(), threading.Event()
 
     def held(value: object) -> object:
-        release.wait(10)
+        held_in.set()
+        assert release.wait(WAIT)
         return redact(value)
 
     slow._recorder._redactor.redact = held  # type: ignore[attr-defined]
@@ -691,17 +702,19 @@ def test_a_session_does_not_wait_for_the_redaction_of_another(
         threading.Thread(target=record_quietly, args=(quick, {"ok": 1})),
     ]
     try:
-        for thread in threads:
-            thread.start()
-            time.sleep(0.1)
+        threads[0].start()
+        assert held_in.wait(WAIT)  # the slow session is inside its redaction, and stays there
+        threads[1].start()
         began = time.perf_counter()
         assert quick.apply(Event.ABORT, actor="ana") is State.CLOSED
         assert wait_for_the_seal(quick, 2)
         assert time.perf_counter() - began < 2
+        assert slow.manifest_sha256 is None  # still held: the seal of the other did not wait for it
     finally:
         release.set()
         for thread in threads:
-            thread.join()
+            thread.join(WAIT)
+    assert not any(thread.is_alive() for thread in threads)
     folder = tmp_path / quick.info.session_id
     assert verify_evidence(folder, expected_manifest_sha256=quick.manifest_sha256) == []
 
@@ -1682,11 +1695,22 @@ def test_a_file_that_goes_away_while_it_is_read_is_not_a_prefix(
 
 
 @pytest.mark.parametrize("upto", [10**9, 10**12, 10**30])
-def test_a_huge_checkpoint_is_not_a_prefix_and_costs_nothing(tmp_path: Path, upto: int) -> None:
+def test_a_huge_checkpoint_is_not_a_prefix_and_costs_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upto: int
+) -> None:
     open_store(tmp_path, events=3)
+    real, reads = evidence._read, []
+
+    def counting(path: Path) -> tuple[str, dict[str, object]]:
+        reads.append(path)
+        return real(path)
+
+    monkeypatch.setattr(evidence, "_read", counting)
     started = time.monotonic()
     assert evidence.verify_prefix(tmp_path / ID, upto) is None
-    assert time.monotonic() - started < 1
+    # Structural: the cost follows the files that exist (the session and 3 events), not ``upto``.
+    assert len(reads) <= 4
+    assert time.monotonic() - started < 10
 
 
 def test_the_fake_recorder_rejects_a_bool_like_the_store() -> None:
