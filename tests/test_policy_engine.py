@@ -1635,6 +1635,28 @@ def test_execute_refuses_when_the_evidence_fails_at_authorize() -> None:
     assert rig.session.state is State.CLOSED
 
 
+def test_execute_refuses_when_the_evidence_fails_right_after_authorize() -> None:
+    """A deadline due after ``authorize`` makes reading the state write an abort; a failing write
+    there is the documented ``session_closed`` refusal, never a raw ``EvidenceError``."""
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = Rig()
+    record = rig.engine.propose(rig.proposal())
+    decision = rig.engine.decide(record.proposal_id)
+    original = rig.session.engine_authorize
+
+    def then_break(*args: Any, **kwargs: Any) -> Any:
+        reached = original(*args, **kwargs)
+        rig.clock.advance(timedelta(hours=2))  # past the containing deadline
+        rig.recorder.fail = True
+        return reached
+
+    rig.session.engine_authorize = then_break  # type: ignore[method-assign]
+    with pytest.raises(DecisionRefused, match="session_closed"):
+        rig.engine.execute(decision)
+    assert rig.calls() == []
+
+
 def test_verify_refuses_when_the_evidence_fails() -> None:
     from bladerunner.policy.engine import DecisionRefused
 
