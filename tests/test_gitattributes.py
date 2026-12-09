@@ -17,9 +17,51 @@ ROOT = Path(__file__).resolve().parent.parent
 NEW_PATH = "policies/x/new.json"
 
 
+def _run(root: Path, *args: str) -> str | list[str]:
+    """Stdout of ``git`` in ``root``, or a one-line violation list if git cannot answer."""
+    try:
+        done = subprocess.run(
+            ["git", *args], cwd=root, capture_output=True, text=True, check=False, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return [f"git could not run: {type(error).__name__}"]
+    if done.returncode != 0:
+        return [f"git {args[0]} failed in {root}: {done.stderr.strip()}"]
+    return done.stdout
+
+
 def lf_violations(root: Path) -> list[str]:
-    """Why a file under ``policies/`` of the repository at ``root`` would not be LF; empty if none."""
-    return []
+    """Why a file under ``policies/`` of the repository at ``root`` would not be LF; empty if none.
+
+    Fail-closed: when git is missing or ``root`` is not a repository, that is the violation.
+    Checks the tracked files under ``policies/`` plus a hypothetical new one: the attributes
+    must resolve to ``text`` and ``eol: lf`` for each, and the index must hold LF (``i/lf``).
+    """
+    listed = _run(root, "ls-files", "policies/")
+    if not isinstance(listed, str):
+        return listed
+    paths = [*listed.splitlines(), NEW_PATH]
+    attributes = _run(root, "check-attr", "text", "eol", "--", *paths)
+    if not isinstance(attributes, str):
+        return attributes
+    resolved: dict[tuple[str, str], str] = {}
+    for line in attributes.splitlines():
+        path, name, value = line.rsplit(": ", 2)
+        resolved[(path, name)] = value
+    problems = []
+    for path in paths:
+        for name, want in (("text", "set"), ("eol", "lf")):
+            got = resolved.get((path, name), "missing")
+            if got != want:
+                problems.append(f"{path}: {name} is {got}, expected {want}")
+    eol = _run(root, "ls-files", "--eol", "policies/")
+    if not isinstance(eol, str):
+        return problems + eol
+    for line in eol.splitlines():
+        info, _, path = line.partition("	")
+        if not info.startswith("i/lf"):
+            problems.append(f"{path}: the index holds {info.split()[0]}, expected i/lf")
+    return problems
 
 
 def _git(root: Path, *args: str) -> None:
