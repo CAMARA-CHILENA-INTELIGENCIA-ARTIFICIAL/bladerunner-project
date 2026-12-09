@@ -92,8 +92,7 @@ def _event_of(unit: str) -> dict[str, object]:
     return normalize("agent", "stdout", payload, fingerprint=fp).event
 
 
-@pytest.mark.parametrize("unit", WORST)
-def test_the_worst_event_of_256_ki_is_redacted_in_under_a_second(unit: str) -> None:
+def _check_redaction_cost(unit: str) -> None:
     redactor = Redactor(_KEY)
     plain, worst = _event_of("x" * 64 + "\n"), _event_of(unit)
     assert len(json.dumps(worst)) > LIMITS.event * 0.9
@@ -103,6 +102,26 @@ def test_the_worst_event_of_256_ki_is_redacted_in_under_a_second(unit: str) -> N
     assert took < 1
     # Over a plain event of the same size: about 4 times for the slowest unit when this was written.
     assert took < max(base, 1e-3) * 12
+
+
+@pytest.mark.parametrize("unit", WORST)
+def test_the_worst_event_of_256_ki_is_redacted_in_under_a_second(unit: str) -> None:
+    _check_redaction_cost(unit)
+
+
+def test_a_pause_of_the_machine_is_not_counted_as_the_cost_of_the_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulated preemption: every reading of the wall clock jumps 1.5 s, as if the process had
+    # been descheduled between the start and the end of each measure. The work did not grow.
+    real, jumps = time.perf_counter, [0]
+
+    def jumpy() -> float:
+        jumps[0] += 1
+        return real() + 1.5 * jumps[0]
+
+    monkeypatch.setattr(time, "perf_counter", jumpy)
+    _check_redaction_cost("-u,")
 
 
 class _GatedStore(EvidenceStore):
