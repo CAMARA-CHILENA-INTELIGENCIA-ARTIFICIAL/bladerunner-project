@@ -173,7 +173,12 @@ def test_bandit_scans_src_scripts_and_examples(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(v, "run_module", fake)
     assert v._bandit_check().status is Status.PASS
-    assert seen == [("bandit", "-r", "src", "scripts", "examples", "-f", "json")]
+    assert seen == [("bandit", "-r", "src", "scripts", "examples", "-f", "json", "-q")]
+
+
+def test_bandit_check_parses_the_real_report_of_the_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(v.ROOT)
+    assert v._bandit_check().status is Status.PASS
 
 
 def test_bandit_internal_errors_are_not_run() -> None:
