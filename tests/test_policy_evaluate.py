@@ -362,7 +362,7 @@ def test_step7_a_hand_built_threshold_on_an_unsigned_rung_is_ignored(rung: int) 
 
 def test_step7_lowers_to_the_highest_rung_whose_threshold_is_met() -> None:
     thresholds = MappingProxyType(
-        {Rung.SUSPEND: 0, Rung.ISOLATE: 2, Rung.REVOKE: 3, Rung.TERMINATE: 3}
+        {Rung.SUSPEND: 0, Rung.ISOLATE: 0, Rung.REVOKE: 2, Rung.TERMINATE: 3}
     )
     the_proposal = proposal(rung=3, corroborations=(verdict("a"),))
     decision = run(
@@ -371,28 +371,34 @@ def test_step7_lowers_to_the_highest_rung_whose_threshold_is_met() -> None:
         ladder=ladder(2),
         policy=with_policy(thresholds=thresholds),
     )
-    assert decision.eligible is Rung.SUSPEND
+    assert decision.eligible is Rung.ISOLATE
     assert decision.reasons == (engine.BELOW_THRESHOLD,)
 
 
-def test_step7_can_lower_to_observe_and_never_raises() -> None:
+def test_step7_never_lowers_below_the_rungs_that_run_unsigned_and_never_raises() -> None:
     thresholds = MappingProxyType(
-        {Rung.SUSPEND: 1, Rung.ISOLATE: 1, Rung.REVOKE: 1, Rung.TERMINATE: 1}
+        {Rung.SUSPEND: 5, Rung.ISOLATE: 5, Rung.REVOKE: 5, Rung.TERMINATE: 5}
     )
     decision = run(proposal(rung=1), policy=with_policy(thresholds=thresholds))
-    assert decision.eligible is Rung.OBSERVE
-    assert decision.reasons == (engine.BELOW_THRESHOLD,)
+    assert decision.eligible is Rung.SUSPEND
+    assert engine.BELOW_THRESHOLD not in decision.reasons
+    asked = proposal(rung=3, corroborations=(verdict("a"),))
+    lowered = run(
+        asked, approval(asked), ladder=ladder(2), policy=with_policy(thresholds=thresholds)
+    )
+    assert lowered.eligible is Rung.ISOLATE
+    assert lowered.reasons == (engine.BELOW_THRESHOLD,)
 
 
 def test_step7_repeated_verdicts_of_one_detector_count_once() -> None:
     thresholds = MappingProxyType(
-        {Rung.SUSPEND: 0, Rung.ISOLATE: 2, Rung.REVOKE: 1, Rung.TERMINATE: 1}
+        {Rung.SUSPEND: 0, Rung.ISOLATE: 0, Rung.REVOKE: 2, Rung.TERMINATE: 2}
     )
     policy = with_policy(thresholds=thresholds)
-    same = proposal(rung=2, corroborations=(verdict("a"), verdict("a", "ev-2")))
-    assert run(same, ladder=ladder(1), policy=policy).eligible is Rung.SUSPEND
-    two = proposal(rung=2, corroborations=(verdict("a"), verdict("b")))
-    assert run(two, ladder=ladder(1), policy=policy).outcome is Outcome.EXECUTE
+    same = proposal(rung=3, corroborations=(verdict("a"), verdict("a", "ev-2")))
+    assert run(same, approval(same), ladder=ladder(2), policy=policy).eligible is Rung.ISOLATE
+    two = proposal(rung=3, corroborations=(verdict("a"), verdict("b")))
+    assert run(two, approval(two), ladder=ladder(2), policy=policy).outcome is Outcome.EXECUTE
 
 
 # --- step 8: the ladder ----------------------------------------------------------------------
