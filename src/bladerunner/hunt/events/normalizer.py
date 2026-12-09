@@ -6,7 +6,10 @@ The payload comes from the observed agent, so nothing in it is trusted. The norm
 it once, measuring and copying together, and stores only the copy. It accepts the exact JSON
 types (``dict``, ``list``, ``str``, ``int``, finite ``float``, ``bool``, ``None``); any other
 value, including subclasses and custom mappings, is replaced by ``None`` and a note, and is
-never touched: no method of it runs, not even ``len`` or ``type(x).__name__``.
+never touched: no method of it runs, not even ``len`` or ``type(x).__name__``. The one exception
+is an exact pydantic ``SecretStr``: it is rejected the same way, but ``get_secret_value`` runs so
+that its length counts toward the event cap as a text of the same characters would; nothing of it
+is stored.
 
 Every string kept in ``fields`` is wrapped as an untrusted-text record, short or long, so a
 record in the output can only have been built here: a dict taken from the payload has its own
@@ -68,6 +71,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import islice
 from typing import Any
+
+from pydantic import SecretStr
 
 _MAX_NOTES = 64
 _MAX_NOTE = 256
@@ -321,12 +326,22 @@ def _omit(state: _State, kind: str, path: tuple[object, ...] | None) -> object:
     return _scalar(state, None, 4, path)
 
 
-def _record(state: _State, text: str, length: int, path: tuple[object, ...] | None) -> object:
+def _record(
+    state: _State,
+    text: str,
+    length: int,
+    path: tuple[object, ...] | None,
+    *,
+    secret: bool = False,
+) -> object:
     """The untrusted-text record of ``text`` up to the cap, cut to fit the field's ceiling.
 
     The cut keeps the start of the text, marks ``truncated`` and fingerprints what was kept.
     Only ``room + 1`` characters are read and measured: each escapes to at least one byte, so a
     longer prefix cannot fit. The value is dropped only when not even an empty record fits.
+
+    With ``secret`` the record is only measured and charged, never kept: the value stored is
+    ``None``, there is no ``text_truncated`` note, and the fingerprint is not taken of the text.
     """
     overhead = _RECORD_OVERHEAD + len(str(length))
     room = state.size_cap - state.size - overhead
@@ -337,18 +352,35 @@ def _record(state: _State, text: str, length: int, path: tuple[object, ...] | No
     if len(json.dumps(kept)) - 2 > room:
         kept = kept[: _fitting_prefix(kept, room)]
     truncated = length > len(kept)
-    if truncated:
+    if truncated and not secret:
         state.note("text_truncated", path)
     record = {
         "untrusted": True,
         "quoted": kept,
         "truncated": truncated,
         "length": length,
-        "fingerprint": state.fingerprint(kept),
+        "fingerprint": state.fingerprint("" if secret else kept),
     }
     if not state.charge(_size(record), path):
         return _OVER
+    if secret:
+        return None, None
     return record, kept
+
+
+def _secret(state: _State, value: SecretStr, path: tuple[object, ...] | None) -> object:
+    """An exact pydantic ``SecretStr``: rejected with a note, charged as the text it holds.
+
+    Its field becomes ``None``, but it costs the event budget what a text of the same characters
+    would (design 6.2: its length counts toward the cap), so an oversized secret runs out of room
+    the way that text would. Only ``get_secret_value`` runs, on the exact type; nothing of the
+    secret, not even its length, is stored or noted.
+    """
+    state.note("unsupported_type", path)
+    held = value.get_secret_value()
+    if type(held) is not str:
+        return _scalar(state, None, 4, path)
+    return _record(state, held, len(held), path, secret=True)
 
 
 def _fitting_prefix(text: str, room: int) -> int:
@@ -419,6 +451,8 @@ def _value(state: _State, value: object, path: tuple[object, ...] | None, depth:
         if kind is dict:
             return _mapping(state, value, path, depth)  # type: ignore[arg-type]
         return _sequence(state, value, path, depth)  # type: ignore[arg-type]
+    if kind is SecretStr:
+        return _secret(state, value, path)  # type: ignore[arg-type]
     return _omit(state, "unsupported_type", path)
 
 

@@ -124,7 +124,9 @@ written: values under sensitive keys (`password`, `token`, `api_key`, `authoriza
 keys, JWTs, `Bearer` tokens, the tokens of common services (AWS, GitHub, GitLab, Slack, Stripe,
 Google, OpenAI and others), `password=`, XML tags, `.netrc` files, and credentials in URLs and in
 `curl -u`. A value that is not a JSON type, such as a pydantic `SecretStr`, never reaches the
-redactor: the normalizer replaces it with `null` and a note. A payload that redaction refuses is
+redactor: the normalizer replaces it with `null` and a note. A `SecretStr` still costs the event
+size budget what a text of the same characters would, so an oversized one runs out of room like
+that text; neither its value nor its length is stored. A payload that redaction refuses is
 never stored, not even in part: its event is `unserializable`, and its payload says only the type it
 had and why (`redaction_refused`, `too_large` or `unserializable`).
 
