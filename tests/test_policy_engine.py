@@ -191,21 +191,26 @@ def test_one_actuator_per_action() -> None:
 
 
 def test_an_actuator_on_the_wrong_rung_is_refused() -> None:
-    class Wrong:
+    wrong = make_spies()[ActionName.SUSPEND]
+    wrong.rung = Rung.TERMINATE
+    with pytest.raises(ValueError, match="wrong rung"):
+        Rig(actuators=[wrong])
+
+
+def test_an_actuator_must_be_a_guarded_actuator() -> None:
+    class Duck:
         action = ActionName.SUSPEND
-        rung = Rung.TERMINATE
+        rung = Rung.SUSPEND
 
         def apply(self, order: Any) -> Any: ...
-
-    with pytest.raises(ValueError, match="wrong rung"):
-        Rig(actuators=[Wrong()])
 
     class NoApply:
         action = ActionName.SUSPEND
         rung = Rung.SUSPEND
 
-    with pytest.raises(TypeError, match="apply"):
-        Rig(actuators=[NoApply()])
+    for bad in (Duck(), NoApply(), object()):
+        with pytest.raises(TypeError, match="GuardedActuator"):
+            Rig(actuators=[bad])  # type: ignore[list-item]
 
 
 def test_the_engine_checks_what_it_is_given() -> None:
