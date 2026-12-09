@@ -23,6 +23,17 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - The `enforce` path of the v0.1 watcher is disabled and `ProcessKillerActuator` is wired nowhere.
   A static test fails if code outside the engine applies an actuator, calls `revert` or builds the
   process killer; its limits are in `SECURITY.md` (TASK-022).
+- The capability issuer is private (`_issue_capability`, out of `__all__` and of the engine's
+  public names). The static test also fails on any reference to the issuer outside the actuators
+  module and the engine, and on any reference to an actuator's `_apply` or `_revert` hook, or the
+  engine's `_apply`, outside `GuardedActuator` and the engine, so `engine.issue_capability(...)`
+  with `PolicyEngine._apply(...)` and `actuator._apply(order)` no longer pass it (TASK-022).
+- A two-person rung always needs two distinct principals, even when only one principal of
+  `allowed_signers` may sign it: a lone signature is refused with `two_person_missing`, and
+  `approval_accepted` records `two_person` as `not_required` or `satisfied` only (TASK-022).
+- A pydantic `SecretStr` in a sensor payload is still replaced by `null` and a note, but its length
+  counts toward the event size cap as a text of the same characters would; neither its value nor
+  its length is stored (TASK-023).
 - OpenSSH 8.2 or later is required for signed approvals (TASK-022).
 - Each action has a rung floor in the module (`ACTION_RUNGS`, read-only): a policy may move an
   action to a higher rung, never a lower one. `load_policy` refuses such a file, and `evaluate`
@@ -275,6 +286,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - `README.md`: project status note marking v0.1 as legacy.
 
 ### Fixed
+- `PolicyEngine.execute`: an evidence failure while it reads the session state after `authorize`
+  (a due abort that cannot be written) is the documented `session_closed` refusal, not a raw
+  `EvidenceError`; no actuator runs (TASK-022).
+- The policy loader's docstring says that thresholds count distinct corroborating detectors
+  (TASK-022).
 - Release workflow: image name lowercased, required by ghcr.io now that the
   repository lives under `CAMARA-CHILENA-INTELIGENCIA-ARTIFICIAL`.
 - Repository URLs updated after the move to the CCHIA organization
