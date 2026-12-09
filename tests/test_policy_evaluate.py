@@ -344,6 +344,22 @@ def test_step7_too_few_corroborations_lower_the_rung() -> None:
     assert engine.BELOW_THRESHOLD in decision.reasons
 
 
+@pytest.mark.parametrize("rung", [1, 2])
+def test_step7_a_hand_built_threshold_on_an_unsigned_rung_is_ignored(rung: int) -> None:
+    # Until TASK-026 a verdict is declared by the proposer: rungs 1 and 2 may not count one.
+    thresholds = MappingProxyType(
+        {Rung.SUSPEND: 2, Rung.ISOLATE: 2, Rung.REVOKE: 1, Rung.TERMINATE: 1}
+    )
+    decision = run(
+        proposal(rung=rung, corroborations=()),
+        ladder=ladder(rung - 1),
+        policy=with_policy(thresholds=thresholds),
+    )
+    assert decision.outcome is Outcome.EXECUTE
+    assert decision.eligible is Rung(rung)
+    assert engine.BELOW_THRESHOLD not in decision.reasons
+
+
 def test_step7_lowers_to_the_highest_rung_whose_threshold_is_met() -> None:
     thresholds = MappingProxyType(
         {Rung.SUSPEND: 0, Rung.ISOLATE: 2, Rung.REVOKE: 3, Rung.TERMINATE: 3}
