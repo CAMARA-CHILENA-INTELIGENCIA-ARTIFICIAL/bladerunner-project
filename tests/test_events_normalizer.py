@@ -164,6 +164,81 @@ def test_non_json_types_become_notes_and_siblings_stay() -> None:
     json.dumps(result.event, allow_nan=False)
 
 
+# --- A SecretStr is rejected, but its length counts toward the cap (design 6.2) -----------
+
+SECRET_LIMITS = Limits(event=MIN_EVENT + 3000)
+
+
+def _secret_or_text(value: object) -> Normalized:
+    return run({"blob": {"s": value, "after": "y"}, "exe": "x"}, limits=SECRET_LIMITS)
+
+
+def test_an_oversized_secret_hits_event_size_like_the_text_of_its_length() -> None:
+    length = 50_000
+    as_text = _secret_or_text("q" * length)
+    as_secret = _secret_or_text(SecretStr("q" * length))
+    sizes = [n for n in as_text.limits_hit if n.startswith("event_size")]
+    assert sizes  # the text fills the field, so its sibling no longer fits
+    assert [n for n in as_secret.limits_hit if n.startswith("event_size")] == sizes
+    for result in (as_text, as_secret):
+        assert "after" not in fields_of(result)["blob"]
+        assert fields_of(result)["exe"] == text("x")
+    assert fields_of(as_secret)["blob"] == {"s": None}
+    assert "unsupported_type: fields['blob']['s']" in as_secret.limits_hit
+    assert not any(n.startswith("text_truncated") for n in as_secret.limits_hit)
+
+
+def test_a_secret_with_no_room_left_is_dropped_like_its_text() -> None:
+    filler = "f" * 3080  # leaves less than an empty record needs
+    payload = {"blob": {"a": filler, "s": "q" * 5000}, "exe": "x"}
+    as_text = run(payload, limits=SECRET_LIMITS)
+    payload["blob"]["s"] = SecretStr("q" * 5000)  # type: ignore[index]
+    as_secret = run(payload, limits=SECRET_LIMITS)
+    sizes = [n for n in as_text.limits_hit if n.startswith("event_size")]
+    assert sizes
+    assert [n for n in as_secret.limits_hit if n.startswith("event_size")] == sizes
+    assert "s" not in fields_of(as_secret)["blob"]
+
+
+def test_a_small_secret_is_rejected_with_its_note_and_siblings_stay() -> None:
+    result = run({"secret": SecretStr("hunter2"), "keep": "kept", "n": 3})
+    assert fields_of(result) == {"secret": None, "keep": text("kept"), "n": 3}
+    assert result.limits_hit == ("unsupported_type: fields['secret']",)
+
+
+def test_neither_the_secret_nor_its_length_is_stored() -> None:
+    secret = "Zq" * 2173  # 4346 characters
+    result = _secret_or_text(SecretStr(secret))
+    small = run({"s": SecretStr(secret[:777])})
+    for out in (result, small):
+        dumped = json.dumps(out.event) + json.dumps(out.raw_view) + notes(out)
+        assert "Zq" not in dumped
+        assert "4346" not in dumped and "777" not in dumped
+        assert fp(secret) not in dumped and fp(secret[:777]) not in dumped
+
+
+def test_a_secret_counts_toward_the_event_budget() -> None:
+    """Without the charge, many small secrets would leave room that equal texts do not."""
+    payload = {"blob": {f"s{i}": SecretStr("q" * 400) for i in range(12)}, "exe": "x"}
+    as_secret = run(payload, limits=SECRET_LIMITS)
+    texts = {"blob": {f"s{i}": "q" * 400 for i in range(12)}, "exe": "x"}
+    as_text = run(texts, limits=SECRET_LIMITS)
+    assert len(fields_of(as_secret)["blob"]) == len(fields_of(as_text)["blob"]) < 12
+
+
+def test_a_secret_subclass_or_a_secret_of_another_type_is_never_measured() -> None:
+    class Hostile(SecretStr):
+        def get_secret_value(self) -> str:
+            raise AssertionError("a SecretStr subclass ran")
+
+    odd = SecretStr("x")
+    object.__setattr__(odd, "_secret_value", 12345)
+    result = run({"a": Hostile("x"), "b": odd, "keep": "kept"})
+    assert fields_of(result) == {"a": None, "b": None, "keep": text("kept")}
+    assert "unsupported_type: fields['a']" in result.limits_hit
+    assert "unsupported_type: fields['b']" in result.limits_hit
+
+
 def test_non_string_key_is_dropped_with_a_note() -> None:
     result = run({1: "x", "ok": "y"})
     assert fields_of(result) == {"ok": text("y")}
