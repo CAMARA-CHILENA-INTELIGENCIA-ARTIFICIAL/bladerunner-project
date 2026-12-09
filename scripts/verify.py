@@ -26,7 +26,7 @@ import sys
 import tempfile
 import tokenize
 import warnings
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as ET  # nosec B405 - parses only the JUnit file the gate itself wrote
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -62,7 +62,7 @@ LEGACY_COVERAGE_FLOOR = 65
 
 
 class Status(str, Enum):
-    PASS = "PASS"
+    PASS = "PASS"  # nosec B105 - a status label, not a password
     FAIL = "FAIL"
     NOT_RUN = "NOT RUN"
 

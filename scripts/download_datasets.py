@@ -14,7 +14,7 @@ def download_dendroaspis() -> None:
     from datasets import load_dataset
 
     print("Descargando Dendroaspis Tetragon HIDS...")
-    ds = load_dataset("rypow/dendroaspis-tetragon-hids")
+    ds = load_dataset("rypow/dendroaspis-tetragon-hids")  # nosec B615 - legacy ML-only helper, no revision to pin yet
     ds.save_to_disk(str(DATA_DIR / "dendroaspis"))
 
 
@@ -22,7 +22,7 @@ def download_cicids() -> None:
     from datasets import load_dataset
 
     print("Descargando CICIDS2017...")
-    ds = load_dataset("rdpahalavan/CIC-IDS2017")
+    ds = load_dataset("rdpahalavan/CIC-IDS2017")  # nosec B615 - legacy ML-only helper, no revision to pin yet
     ds.save_to_disk(str(DATA_DIR / "cicids2017"))
 
 
