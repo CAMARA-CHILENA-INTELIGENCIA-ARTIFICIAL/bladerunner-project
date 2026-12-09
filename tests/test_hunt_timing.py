@@ -211,8 +211,9 @@ def test_an_abort_during_a_hostile_record_takes_under_a_second_and_the_seal_unde
 ) -> None:
     base_abort, base_seal = _abort_while_recording(tmp_path / "base", _record_payload(BASE))
     abort, seal = _abort_while_recording(tmp_path / "hostile", _record_payload(size))
-    # Wall clock on purpose: a thread blocked on a lock spends no CPU. The floors keep a ratio
-    # between two near-zero readings from deciding the test.
+    # Wall clock on purpose: a thread blocked on a lock spends no CPU. The floor of 0.05 keeps a
+    # ratio between two near-zero readings from deciding the test, but it is mostly inert: the
+    # absolute bounds above (1 s and 2 s) are what carries the guarantee.
     assert abort < 1
     assert seal < 2
     assert abort < max(base_abort, 0.05) * RATIO
