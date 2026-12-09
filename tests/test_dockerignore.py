@@ -17,7 +17,7 @@ DOCKERIGNORE = ROOT / ".dockerignore"
 
 FORBIDDEN = [
     ".git/config",
-    ".ai/context/ESTADO.md",
+    ".ai/private/x.md",
     ".env",
     ".env.local",
     ".venv/x",
