@@ -5,18 +5,6 @@ Versioning: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Changed
-- ADR-014 (shape of the controller) accepted and ADR-013 (suspend mechanism) proposed for M1-C.
-- `docs/operators.md`: an operator guide, starting with how to build a valid two-signature request
-  for rung 4.
-- `approval_request` raises `ValueError`, not `KeyError`, for a proposal the session never opened
-  (TASK-015); the policy engine ignores a threshold on rungs 1 and 2 also for a hand-built `Policy`
-  (ceiling 0, ADR-012) (TASK-022).
-- Tests: `.gitattributes` keeps `policies/**` LF; the gate test checks that `main()` runs the bandit
-  check; the Windows end-to-end fake `ssh-keygen` test compares files by identity, not by text; the
-  static hook test loses an assertion that only passed through stale allow-list entries; timing tests
-  measure compute cost in thread CPU time and meet on events instead of sleeps.
-
 ### Security
 - Corroborations are no longer taken as proof (ADR-012): with invented detector names a proposer
   met any threshold, and on rungs 3 and 4 the signer never saw the verdicts. Each verdict in
@@ -273,6 +261,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
   it with the hunt session demo in its `demo` control (TASK-022).
 
 ### Changed
+- ADR-014 (shape of the controller) accepted and ADR-013 (suspend mechanism) proposed for M1-C.
+- `docs/operators.md`: an operator guide, starting with how to build a valid two-signature request
+  for rung 4.
+- `approval_request` raises `ValueError`, not `KeyError`, for a proposal the session never opened
+  (TASK-015); the policy engine ignores a threshold on rungs 1 and 2 also for a hand-built `Policy`
+  (ceiling 0, ADR-012) (TASK-022).
+- Tests: `.gitattributes` keeps `policies/**` LF; the gate test checks that `main()` runs the bandit
+  check; the Windows end-to-end fake `ssh-keygen` test compares files by identity, not by text; the
+  static hook test loses an assertion that only passed through stale allow-list entries; timing tests
+  measure compute cost in thread CPU time and meet on events instead of sleeps.
 - **Breaking:** `HuntSession` needs a `policy` (a `PolicyRef`) in every mode, and `apply` refuses
   `propose`, `authorize`, `action_finished`, `containment_held`, `containment_failed` and
   `continue_hunt`: they go through the policy engine (TASK-022).

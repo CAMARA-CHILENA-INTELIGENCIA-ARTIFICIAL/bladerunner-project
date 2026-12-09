@@ -30,7 +30,7 @@ two principals belong to the same human (see `SECURITY.md`).
    ```
 
 3. Hand both signatures to the verifier. There is no command for this yet; until there is, the
-   delivery is through the API, in the order the signatures were made:
+   delivery is through the API, in any order (the verifier sorts the principals):
    `ApprovalRequest(payload, (sig1, sig2))`, where `payload` is the bytes of `request.json`.
 
 What the verifier does with them:
@@ -40,5 +40,6 @@ What the verifier does with them:
 - It needs two distinct principals with the `@security` role. One signature, or the same
   principal twice, is rejected with `two_person_missing`. A request that was accepted records
   `two_person: satisfied`.
-- Both signatures must fall inside the one validity window of the request, whose maximum is
-  `approval_validity_s` (600 seconds in `policies/policy.json`). Sign both before it expires.
+- A signature carries no time. The verifier must receive the request, with both signatures,
+  inside the validity window of the request, whose maximum is `approval_validity_s` (600
+  seconds in `policies/policy.json`). Sign both and hand them over before it expires.

@@ -591,8 +591,9 @@ or do not mount a token.
 2. **Capabilities across processes.** Orders to the actuator and to the
    granter travel over in-cluster HTTP (standard library), restricted by a
    `NetworkPolicy` to the controller pod, and carry an HMAC-SHA256 over the
-   canonical JSON of `{order_id, kind, session_id, decision_id, action,
-   target{kind, namespace, name, uid}, exp, nonce}` with `exp` at most 60
+   canonical JSON of `{order_id, kind, session_id, decision_id?, action,
+   target{kind, namespace, name, uid}, exp, nonce}` (`decision_id` only in
+   actuator orders: granter orders have no decision) with `exp` at most 60
    seconds ahead. There are two keys: one shared only by the engine and the
    actuator, one only by the engine and the granter. The controller
    container mounts neither, so the process that parses hostile data cannot
@@ -601,10 +602,13 @@ or do not mount a token.
 3. **Cancellation.** Every actuator order names its `decision_id`. On
    abort the engine cancels the decision's token and sends
    `cancel(decision_id)`; the actuator checks its cancelled set right before
-   each mutating call. Every mutation carries the target UID as a
-   precondition: a JSON patch whose first operation is
+   each mutating call. Every mutation of the target pod carries its UID as
+   a precondition: a JSON patch whose first operation is
    `{"op": "test", "path": "/metadata/uid"}`, or `DELETE` with
-   `preconditions.uid`. The residual window is one HTTP call already sent.
+   `preconditions.uid`. The rung 2 `NetworkPolicy` is created by name and
+   selects only the quarantine label; that label is applied to the pod with
+   the same UID test, so the isolation is bound to the UID through the
+   label. The residual window is one HTTP call already sent.
 4. **Session bindings.** The engine orders the granter to create the
    observe binding when a session opens, to delete the session's bindings
    on close or abort, and to delete and recreate them when a signed TTL
@@ -614,8 +618,8 @@ or do not mount a token.
    `bladerunner-session-*` role whose expiry has passed, whose expiry is
    missing or unreadable, or whose `creationTimestamp` is older than the
    8-hour maximum lifetime. A `ValidatingAdmissionPolicy` rejects session
-   bindings without the session label, the expiry, the expected subject and
-   the target-pod annotation.
+   bindings without the session label, an expiry at most 8 hours ahead, the
+   expected subject and the target-pod annotation.
 5. **Sensors are rung 0.** The observe binding is granted to the
    controller's ServiceAccount and allows `patch` on
    `pods/ephemeralcontainers` and `get` on `pods/log`. A
@@ -657,7 +661,7 @@ or do not mount a token.
   roles) but it can delete other rolebindings there: a denial of service,
   declared in `SECURITY.md`.
 - After the controller dies a session binding lives at most until its
-  expiry plus 15 seconds.
+  expiry plus 15 seconds, while the granter is running.
 
 ## How to add an ADR
 
