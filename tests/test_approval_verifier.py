@@ -5,8 +5,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import shutil
+import subprocess
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -29,10 +32,12 @@ from bladerunner.approval.verifier import (
     VerifiedApproval,
 )
 from bladerunner.hunt import session as session_module
+from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from tests.approval_bench import OTHER_UID, ROLES, TWO_PERSON, VALIDITY, Bench, stamp, target
 from tests.hunt_fakes import EngineDriver
+from tests.sshsig_fakes import plant_fake_ssh_keygen
 
 Keys = dict[str, Path]
 
@@ -40,6 +45,7 @@ ORDER = [
     "not_canonical",
     "bad_payload",
     "bad_signature",
+    "signer_tool_untrusted",
     "unknown_signer",
     "role_not_allowed",
     "two_person_missing",
@@ -49,6 +55,7 @@ ORDER = [
     "wrong_rung",
     "wrong_target",
     "wrong_session_expiry",
+    "corroborations_mismatch",
     "target_recreated",
     "checkpoint_not_found",
     "checkpoint_superseded",
@@ -164,6 +171,56 @@ def test_bad_signature_from_a_known_key_over_other_bytes(
     reject(bench, ApprovalRequest(data, bench.sign(other)), ReasonCode.BAD_SIGNATURE)
 
 
+GARBAGE = b"-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n"
+
+
+def test_signer_tool_untrusted_is_recorded_and_spends_no_nonce(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    (tmp_path / "evidence").mkdir()
+    spy = SpyNonces(NonceStore(tmp_path / "evidence"))
+    bench = Bench(tmp_path, approval_keys, nonces=spy)
+    request = signed(bench)  # signed while the default ssh-keygen is configured
+    sshsig.configure(plant_fake_ssh_keygen(tmp_path / "untrusted-bin"))
+    try:
+        reject(bench, request, ReasonCode.SIGNER_TOOL_UNTRUSTED)
+        assert bench.verifier.precheck(request, bench.session) is ReasonCode.SIGNER_TOOL_UNTRUSTED
+        garbage = ApprovalRequest(request.payload, (GARBAGE,))
+        reject(bench, garbage, ReasonCode.SIGNER_TOOL_UNTRUSTED)
+        assert spy.calls == []
+    finally:
+        sshsig._forget_binary()
+    # The nonce was not spent: with the trusted tool the same request is accepted.
+    bench.verifier.verify(request, bench.session)
+    assert len(spy.calls) == 1
+    assert len(bench.events("approval_accepted")) == 1
+
+
+def test_a_fake_ssh_keygen_first_on_path_accepts_nothing(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = Bench(tmp_path, approval_keys)
+    data = payload_bytes(bench.payload())
+    fake = plant_fake_ssh_keygen(tmp_path / "evil", "alice@operator")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(fake.parent), os.environ.get("PATH", "")]))
+    sshsig._forget_binary()
+    started: list[str] = []
+    real_popen = subprocess.Popen
+
+    def spy(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        started.append(str(argv[0]))
+        return real_popen(argv, *args, **kwargs)
+
+    # On POSIX the fake would accept the garbage; on Windows it cannot start, so what proves that
+    # PATH is not consulted there is that it is never even tried.
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    try:
+        reject(bench, ApprovalRequest(data, (GARBAGE,)), ReasonCode.UNKNOWN_SIGNER)
+    finally:
+        sshsig._forget_binary()
+    assert started and str(fake) not in started
+
+
 def after(bench: Bench, minutes: int = 0, seconds: int = 0) -> datetime:
     assert bench.cp is not None
     return bench.cp.issued_wall + timedelta(minutes=minutes, seconds=seconds)
@@ -215,6 +272,28 @@ def test_one_signature_is_refused_even_when_only_one_principal_can_sign(
     reject(bench, signed(bench, "carol@security"), ReasonCode.TWO_PERSON_MISSING)
 
 
+def test_rung_four_is_always_two_person_whatever_the_verifier_is_given(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys, rung=4)
+    bench.verifier = ApprovalVerifier(
+        bench.signers_path,
+        bench.allowed,
+        ROLES,
+        bench.nonces,
+        bench.resolver,
+        max_validity=VALIDITY,
+        two_person_rungs=frozenset(),
+    )
+    assert bench.verifier.two_person_rungs == frozenset({4})
+    assert verifier_module.MUST_BE_TWO_PERSON == frozenset({4})
+    reject(bench, signed(bench, "carol@security"), ReasonCode.TWO_PERSON_MISSING)
+    verified = bench.verifier.verify(
+        signed(bench, "carol@security", "dave@security"), bench.session
+    )
+    assert verified.principals == ("carol@security", "dave@security")
+
+
 def test_a_rung_without_two_person_rule(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
     bench.verifier.verify(signed(bench), bench.session)
@@ -255,6 +334,7 @@ def test_an_extension_is_not_an_approval_of_an_action(tmp_path: Path, approval_k
         action="extend_ttl",
         rung=0,
         proposal_id=None,
+        corroborations_sha256=None,
         session_expires_at=stamp(bench.session.expires_at + timedelta(minutes=30)),
     )
     reject(bench, request, ReasonCode.WRONG_ACTION)
@@ -276,6 +356,69 @@ def test_wrong_target(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
     other = target(uid=OTHER_UID).model_dump()
     reject(bench, signed(bench, target=other), ReasonCode.WRONG_TARGET)
+
+
+VERDICTS = [
+    {"detector": "egress_burst", "verdict": "suspicious", "evidence_refs": ["events/000001"]},
+    {"detector": "credential_use", "verdict": "malicious", "evidence_refs": []},
+]
+
+
+def proposal_opened(bench: Bench) -> tuple[Path, dict[str, Any]]:
+    for name in sorted((bench.folder / "events").iterdir()):
+        event = json.loads(name.read_bytes())
+        if event["source"] == "session" and event["type"] == "proposal_opened":
+            return name, event
+    raise AssertionError("no proposal_opened")
+
+
+def test_corroborations_mismatch_when_the_payload_signs_other_verdicts(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys, verdicts=VERDICTS)
+    for others in ([], VERDICTS[:1], VERDICTS[::-1], [{**VERDICTS[0], "verdict": "benign"}]):
+        request = signed(bench, corroborations_sha256=corroborations_sha256(others))
+        reject(bench, request, ReasonCode.CORROBORATIONS_MISMATCH)
+    # The nonce was not spent: the approval of the verdicts that were recorded still goes through.
+    assert bench.verifier.verify(signed(bench), bench.session).payload.nonce == bench.cp.nonce
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda event: event["payload"]["corroborations"][0].update(verdict="benign"),
+        lambda event: event["payload"]["corroborations"].pop(),
+        lambda event: event["payload"]["corroborations"].reverse(),
+        lambda event: event["payload"].update(corroborations="none"),
+        lambda event: event["payload"].update(proposal_id="pr-9"),
+        lambda event: event.update(type="checkpoint"),
+        lambda event: event.update(source="netflow"),
+        lambda event: event.update(payload=[]),
+    ],
+    ids=["verdict", "dropped", "reordered", "not-a-list", "other-proposal", "type", "source",
+         "payload"],
+)  # fmt: skip
+def test_corroborations_mismatch_when_the_recorded_verdicts_changed_after_signing(
+    tmp_path: Path, approval_keys: Keys, change: Any
+) -> None:
+    bench = Bench(tmp_path, approval_keys, verdicts=VERDICTS)
+    request = signed(bench)
+    name, event = proposal_opened(bench)
+    change(event)
+    name.write_bytes(json.dumps(event).encode("utf-8"))
+    reject(bench, request, ReasonCode.CORROBORATIONS_MISMATCH)
+    assert bench.rejections() == ["corroborations_mismatch"]
+
+
+def test_corroborations_mismatch_comes_after_the_target_and_before_the_object(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys, verdicts=VERDICTS)
+    bench.resolver.recreate(bench.proposal.target)
+    other = corroborations_sha256([])
+    request = signed(bench, corroborations_sha256=other, target=target(uid=OTHER_UID).model_dump())
+    reject(bench, request, ReasonCode.WRONG_TARGET)
+    reject(bench, signed(bench, corroborations_sha256=other), ReasonCode.CORROBORATIONS_MISMATCH)
 
 
 @pytest.mark.parametrize("how", ["recreated", "deleted", "failing"])

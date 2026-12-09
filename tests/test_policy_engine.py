@@ -191,21 +191,26 @@ def test_one_actuator_per_action() -> None:
 
 
 def test_an_actuator_on_the_wrong_rung_is_refused() -> None:
-    class Wrong:
+    wrong = make_spies()[ActionName.SUSPEND]
+    wrong.rung = Rung.TERMINATE
+    with pytest.raises(ValueError, match="wrong rung"):
+        Rig(actuators=[wrong])
+
+
+def test_an_actuator_must_be_a_guarded_actuator() -> None:
+    class Duck:
         action = ActionName.SUSPEND
-        rung = Rung.TERMINATE
+        rung = Rung.SUSPEND
 
         def apply(self, order: Any) -> Any: ...
-
-    with pytest.raises(ValueError, match="wrong rung"):
-        Rig(actuators=[Wrong()])
 
     class NoApply:
         action = ActionName.SUSPEND
         rung = Rung.SUSPEND
 
-    with pytest.raises(TypeError, match="apply"):
-        Rig(actuators=[NoApply()])
+    for bad in (Duck(), NoApply(), object()):
+        with pytest.raises(TypeError, match="GuardedActuator"):
+            Rig(actuators=[bad])  # type: ignore[list-item]
 
 
 def test_the_engine_checks_what_it_is_given() -> None:
@@ -281,7 +286,8 @@ def test_propose_opens_the_whole_proposal() -> None:
     opened = rig.recorder.of_type("proposal_opened")[-1]
     assert opened["actor"] == ENGINE_ACTOR
     assert opened["target"] == TARGET.model_dump()
-    assert opened["corroborations"] == [rig.verdict().model_dump(mode="json")]
+    declared = {**rig.verdict().model_dump(mode="json"), "declared_by": "proposer"}
+    assert opened["corroborations"] == [declared]
     assert (opened["skip_justification"], opened["justification_sha256"]) == (WHY, WHY_SHA)
     assert rig.session.state is State.PROPOSAL
 
@@ -775,6 +781,28 @@ def test_execute_needs_the_approvals_that_decide_checked(
             rig.engine.execute(decision, approvals)
     assert rig.calls() == [] and rig.nonces.spent == set()
     # None of those spent the decision.
+    assert rig.engine.execute(decision, [both]).ok
+
+
+def test_execute_needs_two_principals_on_rung_4_whatever_the_policy_says(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    import dataclasses
+
+    from bladerunner.policy.engine import DecisionRefused
+
+    policy = dataclasses.replace(
+        signed_policy(tmp_path, approval_keys), two_person_rungs=frozenset()
+    )
+    rig = Rig(policy=policy, keys=approval_keys)
+    record = skip_to(rig, 4)
+    both = rig.approval(record, "carol@security", "dave@security")
+    decision = rig.engine.decide(record.proposal_id, [both])
+    assert decision.outcome is Outcome.EXECUTE
+    one = ApprovalRequest(both.payload, both.signatures[:1])
+    with pytest.raises(DecisionRefused, match="second_signer_missing"):
+        rig.engine.execute(decision, [one])
+    assert rig.calls() == [] and rig.nonces.spent == set()
     assert rig.engine.execute(decision, [both]).ok
 
 
@@ -1295,6 +1323,29 @@ def test_a_signed_rung_3_whose_target_was_recreated_spends_no_nonce(
     assert not [p for p in rig.recorder.of_type("transition") if p["event"] == "authorize"]
 
 
+def test_verdicts_changed_after_signing_are_not_executed(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    from bladerunner.policy.engine import SIGNATURE_MISSING, DecisionRefused
+
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 3)
+    approval = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    assert decision.outcome is Outcome.EXECUTE
+    # What the operator signed is no longer what the evidence holds for the proposal.
+    rig.recorder.of_type("proposal_opened")[-1]["corroborations"][0]["verdict"] = "benign"
+    with pytest.raises(DecisionRefused, match="not_authorized"):
+        rig.engine.execute(decision, [approval])
+    assert [p["reason"] for p in rig.recorder.of_type("approval_rejected")] == [
+        "corroborations_mismatch"
+    ]
+    assert rig.calls() == [] and rig.nonces.spent == set()
+    again = rig.engine.decide(record.proposal_id, [approval])
+    assert again.outcome is Outcome.PROPOSE_ONLY
+    assert SIGNATURE_MISSING in again.reasons
+
+
 def test_the_resolver_is_called_with_no_lock_held() -> None:
     import threading
 
@@ -1482,7 +1533,7 @@ def test_the_engine_refuses_a_verifier_that_enforces_another_policy(
     other = {
         "signers": signed_policy(tmp_path, approval_keys).signers,
         "roles": {**rig.policy.signer_roles, "operator": frozenset({3, 4, "extend_ttl"})},
-        "two_person_rungs": frozenset(),
+        "two_person_rungs": frozenset({3, 4}),
         "max_validity": rig.policy.approval_validity + timedelta(seconds=1),
     }
     verifier = verifier_with(rig, **{change: other[change]})

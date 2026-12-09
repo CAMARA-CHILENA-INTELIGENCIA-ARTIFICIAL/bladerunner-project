@@ -17,6 +17,7 @@ import pytest
 from bladerunner.approval import verifier as verifier_module
 from bladerunner.approval.payload import ApprovalPayload
 from bladerunner.approval.verifier import VerifiedApproval
+from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.proposals import ACTION, ProposalDraft, TargetRef
 from bladerunner.hunt.session import Mode, Scope
 from bladerunner.policy import engine
@@ -107,10 +108,14 @@ def session(**changes: Any) -> SessionView:
     return SessionView(**fields)
 
 
+def signed_hash(of: Proposal) -> str:
+    return corroborations_sha256([verdict.model_dump(mode="json") for verdict in of.corroborations])
+
+
 def approval(of: Proposal, *principals: str, **changes: Any) -> VerifiedApproval:
     """A ``VerifiedApproval`` as the verifier would return it, without running ssh-keygen."""
     fields: dict[str, Any] = {
-        "v": 1,
+        "v": 2,
         "session_id": SESSION_ID,
         "proposal_id": "pr-1",
         "action": of.action,
@@ -119,6 +124,7 @@ def approval(of: Proposal, *principals: str, **changes: Any) -> VerifiedApproval
         "evidence": {"seq": 3, "sha256": CHECKPOINT_SHA},
         "skip_from_rung": None,
         "justification_sha256": None,
+        "corroborations_sha256": signed_hash(of),
         "nonce": "0" * 32,
         "issued_at": stamp(NOW - timedelta(minutes=1)),
         "expires_at": stamp(NOW + timedelta(minutes=5)),
@@ -518,12 +524,26 @@ def test_step9_rung_three_without_corroboration_says_so() -> None:
         {"target": target(uid=OTHER_UID).model_dump()},
         {"issued_at": stamp(NOW + timedelta(seconds=1))},
         {"expires_at": stamp(NOW)},
+        {"corroborations_sha256": corroborations_sha256([])},
+        {"corroborations_sha256": signed_hash(proposal(rung=3, corroborations=(verdict("b"),)))},
     ],
-    ids=["session", "proposal", "action", "rung", "uid", "not-yet-valid", "expired"],
-)
+    ids=["session", "proposal", "action", "rung", "uid", "not-yet-valid", "expired", "no-verdicts",
+         "other-verdicts"],
+)  # fmt: skip
 def test_step9_an_approval_for_anything_else_does_not_count(change: dict[str, Any]) -> None:
     the_proposal = proposal(rung=3)
     decision = run(the_proposal, approval(the_proposal, **change), ladder=ladder(2))
+    assert decision.outcome is Outcome.PROPOSE_ONLY
+    assert decision.reasons == (engine.SIGNATURE_MISSING,)
+
+
+def test_step9_an_approval_counts_only_for_the_verdicts_it_signed() -> None:
+    # Defence in depth (ADR-012): the verifier checks the hash against the evidence, and the
+    # engine checks it again against the proposal it decides.
+    signed = proposal(rung=3, corroborations=(verdict("egress_burst"),))
+    changed = proposal(rung=3, corroborations=(verdict("egress_burst", "ev-2"),))
+    assert run(signed, approval(signed), ladder=ladder(2)).outcome is Outcome.EXECUTE
+    decision = run(changed, approval(signed), ladder=ladder(2))
     assert decision.outcome is Outcome.PROPOSE_ONLY
     assert decision.reasons == (engine.SIGNATURE_MISSING,)
 
@@ -541,11 +561,22 @@ def test_step9_rung_four_needs_two_distinct_principals() -> None:
     assert run(the_proposal, joint, ladder=ladder(3)).outcome is Outcome.EXECUTE
 
 
-def test_step9_rung_four_without_two_person_rule_takes_one_signer() -> None:
+def test_step9_rung_four_needs_two_whatever_the_policy_object_says() -> None:
     the_proposal = proposal(rung=4)
     policy = with_policy(two_person_rungs=frozenset())
-    decision = run(the_proposal, approval(the_proposal), ladder=ladder(3), policy=policy)
-    assert decision.outcome is Outcome.EXECUTE
+    one = run(the_proposal, approval(the_proposal), ladder=ladder(3), policy=policy)
+    assert one.outcome is Outcome.PROPOSE_ONLY
+    assert one.reasons == (engine.SECOND_SIGNER_MISSING,)
+    two = (approval(the_proposal, "alice@security"), approval(the_proposal, "bob@security"))
+    assert run(the_proposal, *two, ladder=ladder(3), policy=policy).outcome is Outcome.EXECUTE
+
+
+def test_step9_the_shipped_policy_refuses_rung_four_with_one_signature() -> None:
+    assert 4 in POLICY.two_person_rungs
+    the_proposal = proposal(rung=4)
+    decision = run(the_proposal, approval(the_proposal), ladder=ladder(3))
+    assert decision.outcome is Outcome.PROPOSE_ONLY
+    assert decision.reasons == (engine.SECOND_SIGNER_MISSING,)
 
 
 @pytest.mark.parametrize("rung", [3, 4])
@@ -556,7 +587,10 @@ def test_step9_rungs_three_and_four_need_a_signature_whatever_the_policy_object_
     decision = run(proposal(rung=rung), ladder=ladder(rung - 1), policy=policy)
     assert decision.outcome is Outcome.PROPOSE_ONLY
     assert decision.requires_signature is True
-    assert decision.reasons == (engine.SIGNATURE_MISSING,)
+    expected = (engine.SIGNATURE_MISSING,)
+    if rung == 4:
+        expected += (engine.SECOND_SIGNER_MISSING,)
+    assert decision.reasons == expected
 
 
 @pytest.mark.parametrize("rung", [3, 4])

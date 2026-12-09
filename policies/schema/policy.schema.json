@@ -28,7 +28,7 @@
       }
     },
     "signature_required_rungs": {"$ref": "#/$defs/rungs"},
-    "two_person_rungs": {"$ref": "#/$defs/rungs"},
+    "two_person_rungs": {"$ref": "#/$defs/rungs", "contains": {"const": 4}},
     "approval_validity_s": {"type": "integer", "minimum": 1, "maximum": 900},
     "deadlines": {
       "type": "object",

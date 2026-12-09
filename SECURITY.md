@@ -65,9 +65,25 @@ details, the `allowed_signers` format and the limits are in
   once it is closed, the rejection is only logged.
 - An approval is single-use, short-lived, tied to one session, one target UID and one checkpoint
   of the evidence.
+- "Two persons" (rung 4) means two distinct principals in `allowed_signers`, each with its own key.
+  Mapping principals to real people is a governance control of the `allowed_signers` file: the
+  engine cannot tell whether two principals belong to the same human.
 - Python is not a sandbox: these checks do not protect against code that runs inside the
   controller's own process. Keep private keys off the host that runs the controller.
-- `ssh-keygen` must be installed; without it nothing is signed or verified.
+- `ssh-keygen` must be installed; without it nothing is signed or verified. Its path is fixed per
+  OS and never looked up on `PATH`: `/usr/bin/ssh-keygen` on POSIX and
+  `System32\OpenSSH\ssh-keygen.exe` under the Windows directory (read from the OS API, not from
+  `SystemRoot`) on Windows. A deployment may set another absolute path with
+  `bladerunner.approval.sshsig.configure`. Before its first use the binary must be root-owned and
+  not writable by group or others, with every directory up to `/` (POSIX, also after resolving
+  symbolic links), or (Windows) the configured path itself must lie under the Windows directory
+  with no symbolic link, junction or other reparse point in any component; the path that was
+  checked, resolved, is the one that runs. It must also pass a probe for OpenSSH 8.2, run once
+  per configured path. Configure only a folder that only administrators can write to: on Windows
+  the check is about location, and some folders under the Windows directory (such as
+  `C:\Windows\Temp`) are writable by users. Otherwise nothing is signed (`bladerunner approve`
+  exits non-zero) and every approval is rejected with `signer_tool_untrusted`, without spending
+  its nonce.
 - Approving does not execute actions by itself: the policy engine does, after it settles the
   approval (see below).
 - OpenSSH 8.2 or later is required: signed approvals use `ssh-keygen -Y find-principals`, which
@@ -115,8 +131,10 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   two verdicts of one detector count once. It has no confidence field until the deterministic
   detectors exist (TASK-026).
 - Until those detectors exist, the corroborations are supplied by the proposer itself
-  (`Proposal.corroborations`): any detector name and verdict that cites stored evidence counts.
-  The corroboration floor of rungs 3 and 4 is therefore self-asserted, and the human signature is
-  the control on those rungs.
+  (`Proposal.corroborations`) and recorded as `declared_by: "proposer"` (ADR-012). So rungs 1
+  and 2 cannot ask for any (`min_corroborations` above 0 there does not load), and on rungs 3 and
+  4 the floor of one verdict is a claim the human signs: `bladerunner approve` shows each verdict
+  before signing, the signed payload (v2) carries `corroborations_sha256`, and the verifier and
+  the engine reject an approval whose hash is not that of the recorded verdicts.
 - The legacy `enforce` mode of the v0.1 watcher is disabled, so nothing in the repository kills a
   process on its own.

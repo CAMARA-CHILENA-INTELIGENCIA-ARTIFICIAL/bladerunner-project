@@ -435,10 +435,15 @@ The flow:
 2. `HuntSession.approval_request(...)` returns the canonical bytes to sign (RFC 8785 subset,
    `bladerunner.hunt.canonical`, re-exported by `bladerunner.approval.canonical`).
 3. The operator reads the request and signs exactly those bytes:
-   `bladerunner approve request.json --key ~/.ssh/id_ed25519`. It writes `request.json.sig` (or
-   `--out`), never overwrites a file, and signs nothing if the bytes are not canonical. It first
-   prints the proposal, any rung skip with its justification hash, and the new session expiry of
-   an extension.
+   `bladerunner approve request.json --key ~/.ssh/id_ed25519 --evidence <session folder>`. It
+   writes `request.json.sig` (or `--out`), never overwrites a file, and signs nothing if the bytes
+   are not canonical. It first prints the proposal, any rung skip with its justification hash, and
+   the new session expiry of an extension. For a proposal, `--evidence` is required: it reads the
+   proposal's `proposal_opened` from the session folder (intact up to the signed checkpoint),
+   refuses to sign unless its verdicts hash to the request's `corroborations_sha256`, and prints
+   each verdict (detector, verdict, evidence references) quoted and escaped to printable ASCII,
+   each value cut at 120 characters, or `corroborations: none` (ADR-012). An extension needs no
+   `--evidence`.
 4. `ApprovalVerifier.verify(ApprovalRequest(payload, signatures), session)` checks, just before
    acting, in the order of `ReasonCode`; the first failure wins. It records `approval_accepted`
    (with the signed head, the head at the time of acting and `two_person`: `not_required`, or
@@ -450,11 +455,18 @@ The flow:
 5. An extension of the TTL goes through `HuntSession.extend_ttl(extra, actor=..., approval=...)`,
    which asks `ApprovalVerifier.extension_verifier(session)`.
 
-Payload version 1 carries `v`, `session_id`, `proposal_id`, `action`, `rung`, `target`
-(`cluster`, `namespace`, `kind`, `name`, `uid`), `evidence` (`seq` of the checkpoint and the
-`sha256` of its file, which fixes the chain up to it), `skip_from_rung` and `justification_sha256`
-(both or neither: ADR-010), `nonce` (32 hex characters), `issued_at`, `expires_at` and, only for
-`extend_ttl`, `session_expires_at`. An extension uses rung 0, no proposal and the session's scope
+Payload version 2 (`"v": 2`; version 1 is refused) carries `v`, `session_id`, `proposal_id`,
+`action`, `rung`, `target` (`cluster`, `namespace`, `kind`, `name`, `uid`), `evidence` (`seq` of
+the checkpoint and the `sha256` of its file, which fixes the chain up to it), `skip_from_rung` and
+`justification_sha256` (both or neither: ADR-010), `corroborations_sha256`, `nonce` (32 hex
+characters), `issued_at`, `expires_at` and, only for `extend_ttl`, `session_expires_at`.
+`corroborations_sha256` is the SHA-256 of the canonical JSON of the proposal's verdicts, in
+proposal order, each reduced to `detector`, `verdict` and `evidence_refs`
+(`bladerunner.hunt.corroborations`; ADR-012): required for an approval of a proposal (an empty
+list hashes `[]`), `null` only for `extend_ttl`. The verifier rejects an approval whose hash is
+not that of the verdicts recorded in the proposal's `proposal_opened`
+(`corroborations_mismatch`), and the policy engine counts an approval only if its hash is that of
+the proposal it decides. An extension uses rung 0, no proposal and the session's scope
 as target. `action` is a lowercase identifier (`[a-z][a-z0-9_]{0,63}`). `Scope` has a `cluster`
 that defaults to `"local"`. The payload is strict: unknown keys, floats and anything that is not
 the exact canonical spelling are refused.
@@ -480,9 +492,10 @@ bob@security   namespaces="bladerunner-approval" sk-ssh-ed25519@openssh.com AAAA
 ### Roles and limits
 
 `ApprovalVerifier` takes `roles` (which rungs each role may sign, and `"extend_ttl"`), the rungs
-that need two people (two distinct principals), the maximum validity of an approval (at most 15
-minutes) and the clock skew (60 seconds by default). The policy engine builds those values from
-`policies/policy.json` ([Policy engine](#policy-engine)). Other limits: at most 4 signatures and 8 KiB of payload per request; at most 4
+that need two people (two distinct principals; rung 4 always does), the maximum validity of an
+approval (at most 15 minutes) and the clock skew (60 seconds by default). The policy engine builds
+those values from `policies/policy.json` ([Policy engine](#policy-engine)). Other limits: at most 4
+signatures and 8 KiB of payload per request; at most 4
 extensions per session, and a session never lives more than 8 hours from its creation.
 
 An approval is rejected when the evidence before its checkpoint changed, a state transition
@@ -500,8 +513,18 @@ the chain and the hashes of an approval pass through the evidence redactor uncha
 - Python is not a sandbox. The checks protect against a hostile agent's data and a mistaken
   operator, not against code running in the controller's own process.
 - `ssh-keygen` (OpenSSH 8.2 or later, for `-Y sign`, `-Y verify` and `-Y find-principals`) is a
-  system requirement, not a Python dependency. It is looked up only in absolute `PATH` entries, never in the current
-  directory. If it is missing, signing and verification fail closed.
+  system requirement, not a Python dependency. It is never looked up on `PATH`: its path is
+  `/usr/bin/ssh-keygen` on POSIX and `System32\OpenSSH\ssh-keygen.exe` under the Windows directory
+  (from `GetSystemWindowsDirectoryW`, not from the environment) on Windows, or the absolute path
+  that the deployment passes to `sshsig.configure`. Before its first use the path must pass a
+  trust check (POSIX: the file and every directory up to `/`, as given and resolved, owned by root
+  and not writable by group or others; Windows: the configured path itself under the Windows
+  directory, no component a symbolic link or reparse point such as a junction, and resolving to
+  itself) and a probe (`-Y find-principals` without arguments must answer "Too few arguments", as
+  OpenSSH 8.2 and later do). The path that runs is the one the trust check resolved. The probe's
+  result, pass or fail, is kept for the process until `configure` is called again; a failed trust
+  check (which starts no process) is checked again next time. If it is missing or fails, signing raises `SshKeygenUntrusted` and the
+  verifier rejects with `signer_tool_untrusted` without spending the nonce.
 - Approving does not execute anything by itself. The policy engine binds execution to the
   session's `authorize` transition together with the `approval_accepted` record
   ([Policy engine](#policy-engine)); the actuators arrive with TASK-016 and TASK-018.
@@ -540,8 +563,11 @@ they differ from the session's.
 
 The module has caps that a file cannot raise: an approval is valid for 15 minutes at most, a
 deadline lasts 1 hour at most, a session takes 4 TTL extensions at most, rungs 3 and 4 always need
-a signature, and they always need at least one corroborating detector. A value over a cap is an
-error, never clamped, and a loosened schema does not loosen a cap.
+a signature, and they always need at least one corroborating detector, and rungs 1 and 2 cannot
+ask for any (`min_corroborations` must be 0 there): until the deterministic detectors exist
+(TASK-026), a verdict is the proposer's claim, recorded as `declared_by: "proposer"`, and it can
+only count where a human signs it (ADR-012). A value over a cap is an error, never clamped, and a
+loosened schema does not loosen a cap.
 
 Each action has a rung of its own in the module (`ACTION_RUNGS`: `suspend` 1, `isolate_network` 2,
 `revoke_access` and `scale_to_zero` 3, `terminate` 4). `rung_actions` may move an action to a
@@ -584,10 +610,11 @@ identifiers, never free text) and whether a signature is required. It runs ten s
    the session forgets it when its proposal ends (`reject`, a close, or a new proposal).
 9. Rungs 3 and 4 need at least one corroborating detector and a verified approval that matches the
    session, proposal, action, rung, target UID and evidence. A rung in the policy's
-   `two_person_rungs` (rung 4 in the shipped policy) always needs two different people, even when
-   only one principal of `allowed_signers` may sign it: a lone signature is refused
-   (`two_person_missing`), so such a deployment cannot execute that rung until a second signer is
-   added.
+   `two_person_rungs` always needs two different people, even when only one principal of
+   `allowed_signers` may sign it: a lone signature is refused (`two_person_missing`), so such a
+   deployment cannot execute that rung until a second signer is added. Rung 4 is always in that
+   set: the module's floor (`MUST_BE_TWO_PERSON`) holds for the loader, the engine and the verifier,
+   and a policy cannot remove it.
 10. Rungs 1 and 2 execute in `enforce` mode, with a notice, unless the adopter's policy requires a
     signature for them.
 

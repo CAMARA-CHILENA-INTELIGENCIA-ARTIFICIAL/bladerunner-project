@@ -4,7 +4,8 @@
 
 It understands a fixed set of keywords (``SUPPORTED_KEYWORDS``) and refuses any other one, so a
 schema cannot quietly mean more than this module checks. There is no ``pattern``, ``format`` or
-combinator: nothing here can run a regular expression over hostile text. The only reference is a
+combinator: nothing here can run a regular expression over hostile text. ``contains`` holds if at
+least one item of an array matches its subschema (other values ignore it). The only reference is a
 local ``#/$defs/<name>``. Types are exact (``type(x) is dict``): a subclass, a tuple or a
 ``bool`` where an integer is expected is not valid. The depth of a schema, references included, is
 bounded, so a cyclic ``$ref`` or a deep schema cannot recurse without end, and the instance can only
@@ -45,6 +46,7 @@ SUPPORTED_KEYWORDS = frozenset(
         "description",
         "$defs",
         "$ref",
+        "contains",
     }
 )
 
@@ -167,8 +169,9 @@ def check_schema(schema: object, _depth: int = 1, _root: dict[str, Any] | None =
     for key in ("properties", "$defs"):
         for sub in node.get(key, {}).values():
             check_schema(sub, _depth + 1, root)
-    if "items" in node:
-        check_schema(node["items"], _depth + 1, root)
+    for key in ("items", "contains"):
+        if key in node:
+            check_schema(node[key], _depth + 1, root)
     if "$ref" in node:
         check_schema(_resolve(node, root), _depth + 1, root)
 
@@ -310,6 +313,13 @@ def _check_array(
             if len(errors) >= MAX_ERRORS:
                 return
             _walk(item, node["items"], root, f"{path}[{index}]", errors)
+    if "contains" in node:
+        for item in value:
+            found: list[str] = []
+            _walk(item, node["contains"], root, path, found)
+            if not found:
+                return
+        _add(errors, path, "no item matches the required subschema (contains)")
 
 
 def _check_object(

@@ -137,7 +137,7 @@ Extending the TTL requires a signature; a closed session is never reopened.
 | 1 · Suspend | Freeze the agent's processes | Resume | Policy in `enforce` + immediate notice |
 | 2 · Isolate network | `NetworkPolicy` denying ingress/egress except Bladerunner's channel | Delete the `NetworkPolicy` | Policy in `enforce` + immediate notice |
 | 3 · Revoke | Rotate/delete Secrets, remove RoleBindings, revoke workload identity, scale to zero | Not reversible | Human signature |
-| 4 · Terminate | Delete the pod (workload already at zero) | Not reversible | Human signature |
+| 4 · Terminate | Delete the pod (workload already at zero) | Not reversible | Two human signatures (distinct principals) |
 
 In `observe` mode every rung stays a proposal. Rungs 3–4 also require a
 deterministic or ML detector to corroborate the hunter. Skipping straight
@@ -243,7 +243,7 @@ signers and thresholds live as code in the repo (proposed path:
 | Hunter models | Open-weights 7–8B inside the cluster; commercial APIs only as an optional second opinion, off by default |
 | Cloud provider | None fixed; platform-agnostic |
 | Rungs 1–2 in `enforce` | Automatic by policy with immediate notice (adopter default; an adopter may require a signature) |
-| Two-person rule for rung 4 | On by default when there is a second operator |
+| Two-person rule for rung 4 | Always on: two distinct principals, whatever the policy says (ADR-010 note, 2026-12-08) |
 | Does abort revert containment? | No; revert is a separate command |
 | Agents to simulate | Own agent, LangGraph service and coding agent, on a mock model |
 | Definition of M1 | Phase 1 on kind/k3d plus two arena scenarios with deterministic detectors; no trained model |
@@ -383,6 +383,15 @@ session after rung 1.
 6. The TTL, its signed extensions and the per-session `RoleBinding` cover
    all the rungs of the session.
 
+### Note (2026-12-08): rung 4 always needs two distinct principals
+
+Decision of the lead maintainer: rung 4 (`terminate`) always requires two
+distinct signing principals. This is a code floor, `MUST_BE_TWO_PERSON`, that a
+policy cannot lower: `load_policy` refuses a policy whose `two_person_rungs`
+does not include 4 (the policy schema requires it too), and the policy engine
+and the approval verifier apply the floor to objects built by hand. A policy
+may add more rungs to `two_person_rungs`, never remove 4.
+
 ### Alternatives
 
 - **`containment_held → observing` plus a new `conclude` event to close**:
@@ -454,6 +463,76 @@ Both measures, in two stages.
   the TASK-023 block, after the normalizer guarantees are tested, and gets
   its own adversarial review.
 - Observations stop accepting YAML-only values; sensors send JSON.
+
+## ADR-012: Corroborations until TASK-026
+
+- **Date:** 2026-12-09
+- **Status:** accepted (2026-12-09, by the lead maintainer)
+- **Tasks:** TASK-022 (M1-B, policy engine), TASK-015 (signed approval),
+  TASK-026 (M1-D, deterministic detectors).
+
+### Context
+
+`thresholds.json` asks each rung for a number of distinct corroborating
+detectors, and the policy engine counts the distinct `detector` names in a
+proposal's `corroborations`. But those verdicts are written by whoever
+proposes: nothing proves that a detector produced them. With invented
+detector names a proposal meets any threshold, so a threshold of 2 on rung 1
+lets a proposer trigger an automatic suspension alone. On rungs 3 and 4 the
+human who signs does not see the verdicts, and they are not in the signed
+payload, so the corroboration requirement there is empty. The deterministic
+detectors that would produce real verdicts arrive with TASK-026 (M1-D).
+
+### Decision
+
+1. **Until TASK-026, a verdict in a proposal is a claim of the proposer,
+   not corroboration.** It is recorded as such: every verdict stored in
+   `proposal_opened` carries `declared_by: "proposer"`.
+2. **Rungs 1 and 2 do not count declared verdicts.** The loader rejects
+   `min_corroborations > 0` on rungs 1 and 2, so no policy can suggest that
+   a threshold protects an automatic action when nothing independent stands
+   behind it. Rungs 1 and 2 stay reversible and run on the engine's other
+   checks (scope, allow-list, evidence references, one rung at a time).
+3. **Rungs 3 and 4 put the verdicts in front of the signer.** The floor of
+   one verdict stays, as "the proposer must cite at least one finding with
+   evidence that exists in the session". `bladerunner approve` shows each
+   verdict (detector, verdict, evidence references) before signing, and the
+   signed payload carries `corroborations_sha256`, the SHA-256 of the
+   canonical JSON of the proposal's verdicts in order. The engine rejects
+   an approval whose hash does not match the proposal it decides. The
+   human signature is what makes them count; the number of detectors does
+   not.
+4. **The payload becomes `v: 2`.** `corroborations_sha256` is required for
+   an approval and `null` only for `extend_ttl`. A `v: 1` payload is
+   refused. No `v: 1` approval exists outside tests.
+5. **How real detectors bind later (TASK-026).** Detectors write their
+   verdicts as session events under a reserved source, `detectors`, which
+   the normalizer refuses from sensors and which no proposer can write: only
+   the in-process detector runner holds the capability, as only the engine
+   holds the actuator's. A verdict in a proposal then cites the event id of
+   that verdict; the engine checks that the event exists, comes from
+   `detectors` and says the same detector and verdict. Only such verdicts
+   count toward a threshold, and only then may rungs 1 and 2 have a
+   threshold above 0. `declared_by` becomes `detectors` for them. TASK-026
+   reopens this ADR to record the binding as built.
+
+### Alternatives
+
+- **Keep counting declared verdicts**: the threshold would promise a
+  protection it does not give.
+- **Drop corroborations until TASK-026**: simpler, but the signer of rungs
+  3–4 would lose the findings the proposer relies on, and the field would
+  have to come back with a new format.
+- **Build the `detectors` source now**: it needs the detectors and the
+  controller that runs them (TASK-024, TASK-026); built now it would have no
+  producer.
+
+### Consequences
+
+- The default `thresholds.json` already has 0 on rungs 1–2 and 1 on 3–4;
+  it does not change.
+- Policies with a threshold on rungs 1–2 stop loading until TASK-026.
+- The demo and every test that builds an approval change to `v: 2`.
 
 ## How to add an ADR
 

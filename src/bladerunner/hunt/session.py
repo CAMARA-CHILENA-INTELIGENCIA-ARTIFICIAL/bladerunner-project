@@ -90,6 +90,7 @@ from pydantic import BaseModel, StringConstraints
 
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
+from bladerunner.hunt.corroborations import DECLARED_BY, PROPOSER, corroborations_sha256
 from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.gate import (
@@ -391,13 +392,15 @@ class ApprovalContext:
     ``checkpoints`` lists every checkpoint written, as (seq, proposal_id), in order: it only says
     where they are, and the check reads their content from the evidence. ``pending_accepted`` has
     the ``accepted_seq`` of the observations that were accepted and are not stored yet. ``stored``
-    is the number of the last event written.
+    is the number of the last event written. ``proposal_seq`` is the event ``proposal_opened`` of
+    ``proposal``, whose verdicts an approval signs; the check reads it from the evidence.
     """
 
     info: SessionInfo
     state: State
     transitions: int
     proposal: ProposalRecord | None
+    proposal_seq: int
     checkpoints: tuple[tuple[int, str | None], ...]
     pending_accepted: tuple[int, ...]
     stored: int
@@ -523,7 +526,11 @@ def _proposal_extra(
             raise ValueError("skip_justification does not match the draft's justification_sha256")
     if isinstance(corroborations, (str, bytes, Mapping)):
         raise TypeError("corroborations must be a sequence of mappings")
-    plain = _plain_json([dict(item) for item in corroborations], "corroborations")
+    # Until the detectors write their own verdicts (TASK-026), each one is the proposer's claim,
+    # and the evidence says so whatever the caller wrote (ADR-012).
+    declared = [{**dict(item), DECLARED_BY: PROPOSER} for item in corroborations]
+    plain = _plain_json(declared, "corroborations")
+    corroborations_sha256(plain)  # raises ValueError for anything that is not a list of verdicts
     return {"corroborations": plain, "skip_justification": skip_justification}
 
 
@@ -684,6 +691,9 @@ class HuntSession:
         self._accepted = 0
         self._proposals = 0  # ids given, so that none is used twice
         self._proposal: ProposalRecord | None = None
+        self._proposal_seq = 0  # the ``proposal_opened`` of the current proposal
+        # The hash of the verdicts recorded with each proposal, as an approval signs it.
+        self._verdicts_sha256: dict[str, str] = {}
         self._checkpoints: list[tuple[int, str | None]] = []  # where each one is, and its proposal
         # ``approval_rejected`` written, per proposal id (None: no proposal) and in all, and those
         # that were not written because of a cap.
@@ -846,7 +856,8 @@ class HuntSession:
         only for the bound policy engine: without its ``binding`` it raises ``TransitionRejected``
         (``TypeError`` for something that is not a binding) and records why.
 
-        ``proposal_opened`` holds the draft with its id, its ``corroborations`` (plain JSON) and
+        ``proposal_opened`` holds the draft with its id, its ``corroborations`` (verdicts as plain
+        JSON, each marked ``declared_by: "proposer"``; anything else raises ``ValueError``) and
         the ``skip_justification`` whose SHA-256 the draft names; the session checks that hash and
         then counts the justification as stored. Ids are ``pr-1``, ``pr-2``, ... and are never
         reused in a session, not even after a reject.
@@ -1059,18 +1070,21 @@ class HuntSession:
 
         The session, the evidence, the nonce and the issue time come from the checkpoint; the
         approval is valid for ``valid_for`` after it. For ``extend_ttl`` pass the new expiry as
-        ``session_expires_at``. Nothing is validated beyond the encoding: the verifier refuses
-        a payload that does not fit its rules.
+        ``session_expires_at``. For a proposal, ``corroborations_sha256`` is the hash of the verdicts
+        recorded in its ``proposal_opened`` (ADR-012); an extension has none. Nothing else is
+        validated beyond the encoding: the verifier refuses a payload that does not fit its rules.
         """
         if proposal_id != checkpoint.proposal_id:
             raise ValueError("proposal_id must be the one the checkpoint names")
+        # A checkpoint names only a proposal that this session opened, so its hash is known.
+        verdicts = None if proposal_id is None else self._verdicts_sha256[proposal_id]
 
         def stamp(moment: datetime) -> str:
             return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         issued = checkpoint.issued_wall
         payload: dict[str, object] = {
-            "v": 1,
+            "v": 2,
             "session_id": self._info.session_id,
             "proposal_id": proposal_id,
             "action": action,
@@ -1079,6 +1093,7 @@ class HuntSession:
             "evidence": {"seq": checkpoint.seq, "sha256": checkpoint.sha256},
             "skip_from_rung": skip_from_rung,
             "justification_sha256": justification_sha256,
+            "corroborations_sha256": verdicts,
             "nonce": checkpoint.nonce,
             "issued_at": stamp(issued),
             "expires_at": stamp(issued + valid_for),
@@ -1195,6 +1210,7 @@ class HuntSession:
             state=self._current(),
             transitions=self._transitions,
             proposal=self._proposal,
+            proposal_seq=self._proposal_seq,
             checkpoints=tuple(self._checkpoints),
             pending_accepted=tuple(
                 cast(int, accepted["accepted_seq"]) for accepted, _ in self._observing.values()
@@ -1362,6 +1378,8 @@ class HuntSession:
         opened = {"actor": actor, **proposal.model_dump(mode="json"), **extra}
         redacted = self._storable(opened, actor)
         self._write(_SESSION, "proposal_opened", redacted)
+        self._proposal_seq = self._stored
+        self._verdicts_sha256[proposal.proposal_id] = corroborations_sha256(extra["corroborations"])
         if proposal.justification_sha256 is not None:
             self._justifications.add(proposal.justification_sha256)
         self._advance(Event.PROPOSE, actor, proposal.proposal_id)

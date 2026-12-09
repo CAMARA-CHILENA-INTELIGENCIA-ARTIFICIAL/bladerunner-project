@@ -100,14 +100,23 @@ python examples/signed_approval_demo.py
 
 An irreversible containment step needs a human signature. Sign a canonical approval request with
 an SSH key (`ssh-keygen` from OpenSSH 8.2 or later must be installed: it needs
-`-Y find-principals`):
+`-Y find-principals`). Its path is fixed per OS and never looked up on `PATH`:
+`/usr/bin/ssh-keygen` on Linux and macOS, `System32\OpenSSH\ssh-keygen.exe` under the Windows
+directory on Windows; a deployment may set another absolute path with
+`bladerunner.approval.sshsig.configure`. It must be owned by root and not writable by others,
+nor any directory above it (POSIX), or lie under the Windows directory with no link or junction
+in its path (Windows); otherwise
+nothing is signed or accepted (`signer_tool_untrusted`):
 
 ```bash
-bladerunner approve request.json --key ~/.ssh/id_ed25519
+bladerunner approve request.json --key ~/.ssh/id_ed25519 --evidence <session folder>
 ```
 
-It prints what is being signed and writes `request.json.sig`. How the request is built and
-verified is in [docs/architecture.md](docs/architecture.md#signed-approval). The policy engine
+It prints what is being signed and writes `request.json.sig`. For a proposal it reads the session
+folder given with `--evidence`, shows each verdict the proposer cites (detector, verdict, evidence
+references), and refuses to sign if they do not match the request's `corroborations_sha256`. How
+the request is built and verified is in
+[docs/architecture.md](docs/architecture.md#signed-approval). The policy engine
 executes an approved action only through an actuator, and none exists yet for rungs 3 and 4.
 
 ### Watch a real process

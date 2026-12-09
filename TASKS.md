@@ -559,7 +559,12 @@
         `tests/test_policy_evaluate.py::test_step6_observe_mode_only_proposes_at_every_rung` and
         `tests/test_policy_properties.py::test_policy_machine_observe`.
   - [x] Rungs 3–4 are ineligible without a corroborating detector verdict
-        and a verified signature:
+        and a verified signature. Rung 4 always needs two distinct principals
+        (a floor in code, not a threshold in the policy). Declared
+        corroborations guard no automatic rung: `min_corroborations` must be 0
+        for rungs 1–2 until TASK-026 supplies detectors, and the engine counts
+        an approval only if its `corroborations_sha256` binds the proposal's
+        verdicts (ADR-012):
         `tests/test_policy_evaluate.py::test_step9_rung_three_without_a_signature_only_proposes` and
         `tests/test_policy_evaluate.py::test_step9_rung_three_without_corroboration_says_so`.
   - [x] A target outside the allow-list or the session scope is rejected
@@ -657,8 +662,13 @@
         nonce, expiry, current target UID, the signed evidence snapshot
         `evidence: {seq, sha256}` (ADR-009: the checkpoint event and the hash
         of its file, which fixes the chain up to it), and session scope/TTL.
-        Payload v1 also carries `skip_from_rung` and `justification_sha256`
-        (ADR-010), and `Scope` gains `cluster` (default `"local"`). Proved by
+        Payload v2 also carries `skip_from_rung` and `justification_sha256`
+        (ADR-010) and `corroborations_sha256`, the hash of the verdicts the
+        operator was shown (ADR-012), and `Scope` gains `cluster` (default
+        `"local"`). Two rejection reasons were added: `signer_tool_untrusted`
+        (the signing tool is not the trusted `ssh-keygen`, nonce not spent) and
+        `corroborations_mismatch` (the hash is not that of the verdicts in
+        `proposal_opened`). Proved by
         `tests/test_approval_acceptance.py::test_a_valid_approval_is_accepted`,
         `tests/test_approval_verifier.py::test_role_not_allowed`,
         `tests/test_approval_verifier.py::test_evidence_changed_when_the_signed_hash_differs`,

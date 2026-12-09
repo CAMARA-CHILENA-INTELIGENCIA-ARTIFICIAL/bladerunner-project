@@ -26,7 +26,7 @@ import sys
 import tempfile
 import tokenize
 import warnings
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as ET  # nosec B405 - parses only the JUnit file the gate itself wrote
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -62,7 +62,7 @@ LEGACY_COVERAGE_FLOOR = 65
 
 
 class Status(str, Enum):
-    PASS = "PASS"
+    PASS = "PASS"  # nosec B105 - a status label, not a password
     FAIL = "FAIL"
     NOT_RUN = "NOT RUN"
 
@@ -295,6 +295,14 @@ def judge_approval_demo(proc: Proc) -> Result:
         "ran to the end; a signature opened rung 3, its replay was refused and recorded, the evidence "
         "was intact and a changed copy was detected",
     )
+
+
+BANDIT_PATHS = ("src", "scripts", "examples")
+
+
+def _bandit_check() -> Result:
+    proc = run_module("bandit", "-r", *BANDIT_PATHS, "-f", "json", "-q")
+    return _with_output(judge_bandit(proc), proc, stdout=False)
 
 
 def judge_bandit(proc: Proc) -> Result:
@@ -1086,8 +1094,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _step("pytest and coverage")
     results += _pytest_and_coverage()
     _step("bandit")
-    proc = run_module("bandit", "-r", "src", "-f", "json")
-    results.append(_with_output(judge_bandit(proc), proc, stdout=False))
+    results.append(_bandit_check())
     _step("suppressions")
     results.append(suppressions_check())
     _step("pip-audit")

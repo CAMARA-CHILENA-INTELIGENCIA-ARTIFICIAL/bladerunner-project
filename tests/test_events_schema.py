@@ -77,6 +77,7 @@ def test_supported_keywords_are_the_documented_set() -> None:
             "description",
             "$defs",
             "$ref",
+            "contains",
         }
     )
 
@@ -619,3 +620,45 @@ def test_a_cached_schema_is_never_handed_out() -> None:
     first["$defs"]["signal"]["properties"]["ngram"]["maxLength"] = 1
     assert load_schema("event.v1")["$defs"]["signal"]["properties"]["ngram"]["maxLength"] == 256
     assert events_schema.validate_event(_event()) == []
+
+
+# --- contains ---------------------------------------------------------------------------------
+
+
+def test_contains_needs_one_matching_item() -> None:
+    schema = {"type": "array", "contains": {"const": 4}}
+    assert validate([1, 4], schema) == []
+    assert validate([4], schema) == []
+    assert validate([1, 2, 3], schema) != []
+    assert validate([], schema) != []
+    assert validate([True, 4.0, "4"], schema) != []  # exact types: none of them is the integer 4
+
+
+def test_contains_is_ignored_for_what_is_not_an_array() -> None:
+    schema = {"contains": {"const": 4}}
+    for value in (4, "4", None, {"a": 4}, 1.5):
+        assert validate(value, schema) == []
+
+
+def test_contains_takes_a_subschema_and_its_errors_do_not_leak() -> None:
+    schema = {"type": "array", "contains": {"type": "object", "required": ["a"]}}
+    assert validate([{"b": 1}, {"a": 1}], schema) == []
+    errors = validate([{"b": 1}, 3], schema)
+    assert len(errors) == 1
+    assert "contains" in errors[0] or "matches" in errors[0]
+
+
+def test_contains_must_be_a_valid_schema_and_counts_towards_the_depth() -> None:
+    for bad in ({"contains": []}, {"contains": {"pattern": "x"}}, {"contains": 4}):
+        with pytest.raises(SchemaError):
+            check_schema(bad)
+    node: dict[str, Any] = {"type": "string"}
+    for _ in range(MAX_SCHEMA_DEPTH + 1):
+        node = {"contains": node}
+    with pytest.raises(SchemaError):
+        check_schema(node)
+    with pytest.raises(SchemaError):
+        validate([], node)
+    check_schema({"contains": {"$ref": "#/$defs/a"}, "$defs": {"a": {"type": "string"}}})
+    with pytest.raises(SchemaError):
+        check_schema({"contains": {"$ref": "#/$defs/missing"}})

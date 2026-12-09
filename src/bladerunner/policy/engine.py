@@ -18,8 +18,9 @@ give the same decision. It runs these steps, in this order:
 8. the ladder: one rung above the highest verified, or the rung whose containment just failed on
    this same proposal (a retry); any other rung only with a signed skip whose justification is
    stored in the evidence. A failed rung never makes a lower unverified rung reachable;
-9. corroboration for rungs 3 and 4, a matching approval wherever a signature is required, and
-   two distinct people for the rungs the policy names;
+9. corroboration for rungs 3 and 4, a matching approval (one that also signs the proposal's
+   verdicts, ``corroborations_sha256``) wherever a signature is required, and two distinct
+   people for the rungs the policy names and always for rung 4;
 10. rungs 1 and 2 execute with a notice.
 
 A failure in steps 1 to 5, or a signed skip with an empty or unstored justification, rejects the
@@ -59,6 +60,7 @@ from typing import Any, NoReturn, Protocol
 
 from bladerunner.approval.payload import ApprovalPayload
 from bladerunner.approval.verifier import (
+    MUST_BE_TWO_PERSON,
     ApprovalRejected,
     ApprovalVerifier,
     CheckedApproval,
@@ -66,6 +68,7 @@ from bladerunner.approval.verifier import (
     VerifiedApproval,
 )
 from bladerunner.hunt.clock import Clock
+from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.gate import EngineBinding, EngineView, decision_bytes
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import (
@@ -89,9 +92,14 @@ from bladerunner.policy.actuators import (
     ActionOrder,
     ActionResult,
     Actuator,
+    GuardedActuator,
     _issue_capability,
 )
-from bladerunner.policy.loader import MIN_CORROBORATIONS_FLOOR, MUST_BE_SIGNED, Policy
+from bladerunner.policy.loader import (
+    MIN_CORROBORATIONS_FLOOR,
+    MUST_BE_SIGNED,
+    Policy,
+)
 from bladerunner.policy.models import (
     _DECISION_ID,
     _SHA256,
@@ -317,14 +325,20 @@ Approval = CheckedApproval | VerifiedApproval
 def _approves(
     approval: Approval, proposal: Proposal, session: SessionView, now_wall: datetime
 ) -> bool:
-    """Whether a verified approval signs this proposal of this session, and is valid now."""
+    """Whether a verified approval signs this proposal of this session, and is valid now.
+
+    It must sign the proposal's verdicts too (ADR-012). The verifier already checked them against
+    the evidence; this checks them again against the proposal the engine decides.
+    """
     payload = approval.payload
+    verdicts = [verdict.model_dump(mode="json") for verdict in proposal.corroborations]
     return (
         payload.session_id == session.session_id
         and payload.proposal_id == session.proposal_id
         and payload.action == proposal.action
         and payload.rung == proposal.rung
         and payload.target == proposal.target
+        and payload.corroborations_sha256 == corroborations_sha256(verdicts)
         and _stamp(payload.issued_at) <= now_wall < _stamp(payload.expires_at)
     )
 
@@ -433,7 +447,7 @@ def evaluate(
         reasons.append(CORROBORATION_MISSING)
     if requires_signature and not matching:
         reasons.append(SIGNATURE_MISSING)
-    if int(requested) in policy.two_person_rungs:
+    if int(requested) in policy.two_person_rungs | MUST_BE_TWO_PERSON:
         principals = {principal for a in matching for principal in a.principals}
         if len(principals) < 2:
             reasons.append(SECOND_SIGNER_MISSING)
@@ -540,7 +554,10 @@ def _check_verifier(verifier: ApprovalVerifier, policy: Policy) -> None:
         for name, same in (
             ("signers", verifier.signers_text == policy.signers.text),
             ("roles", dict(verifier.roles) == dict(policy.signer_roles)),
-            ("two_person_rungs", verifier.two_person_rungs == policy.two_person_rungs),
+            (
+                "two_person_rungs",
+                verifier.two_person_rungs == policy.two_person_rungs | MUST_BE_TWO_PERSON,
+            ),
             ("max_validity", verifier.max_validity <= policy.approval_validity),
         )
         if not same
@@ -579,11 +596,11 @@ class PolicyEngine:
             raise TypeError("clock must have now() and monotonic()")
         by_action: dict[ActionName, Actuator] = {}
         for actuator in actuators:
+            if not isinstance(actuator, GuardedActuator):
+                raise TypeError("an actuator must be a GuardedActuator")
             action = ActionName(actuator.action)
             if ACTION_RUNGS[action] != actuator.rung:
                 raise ValueError(f"the actuator for {action.value} is on the wrong rung")
-            if not callable(getattr(actuator, "apply", None)):
-                raise TypeError(f"the actuator for {action.value} has no apply(order)")
             if action in by_action:
                 raise ValueError(f"two actuators for {action.value}: one per action")
             by_action[action] = actuator
@@ -872,7 +889,7 @@ class PolicyEngine:
             raise DecisionRefused("approval_mismatch")  # unparsed, or the same one twice
         if distinct != entry.approvals:
             raise DecisionRefused("approval_mismatch")
-        if int(decision.requested) in self._policy.two_person_rungs:
+        if int(decision.requested) in self._policy.two_person_rungs | MUST_BE_TWO_PERSON:
             principals = {principal for approval in prepared for principal in approval.principals}
             if len(principals) < 2:
                 raise DecisionRefused("second_signer_missing")

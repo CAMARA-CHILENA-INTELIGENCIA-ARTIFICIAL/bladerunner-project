@@ -11,8 +11,8 @@
       "additionalProperties": false,
       "required": ["1", "2", "3", "4"],
       "properties": {
-        "1": {"$ref": "#/$defs/threshold"},
-        "2": {"$ref": "#/$defs/threshold"},
+        "1": {"$ref": "#/$defs/declared_only"},
+        "2": {"$ref": "#/$defs/declared_only"},
         "3": {"$ref": "#/$defs/threshold"},
         "4": {"$ref": "#/$defs/threshold"}
       }
@@ -24,6 +24,13 @@
       "additionalProperties": false,
       "required": ["min_corroborations"],
       "properties": {"min_corroborations": {"type": "integer", "minimum": 0, "maximum": 64}}
+    },
+    "declared_only": {
+      "description": "Rungs 1 and 2 run unsigned and count no verdict a proposer declares (ADR-012).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min_corroborations"],
+      "properties": {"min_corroborations": {"type": "integer", "minimum": 0, "maximum": 0}}
     }
   }
 }

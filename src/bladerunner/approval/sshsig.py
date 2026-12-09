@@ -2,17 +2,28 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """Sign and verify with ``ssh-keygen -Y``.
 
-``ssh-keygen`` is a system requirement, outside the Python runtime. Every call is an argv
-list without a shell and with a timeout. Only exit code 0 is success; a timeout, an
-exception or a missing binary is a rejection. ``find_principals`` only proposes candidates:
-the decision is always ``verify`` for one named principal and namespace.
+``ssh-keygen`` is a system requirement, outside the Python runtime. Its path is fixed, never looked
+up on ``PATH``: ``/usr/bin/ssh-keygen`` on POSIX and ``System32\\OpenSSH\\ssh-keygen.exe`` under
+the Windows directory (read from the OS API, not from an environment variable) on Windows. A
+deployment may set another absolute path with ``configure``. Before its first use the path must
+pass a trust check: on POSIX the file and every directory up to ``/`` (also after resolving
+symbolic links) are owned by root and not writable by group or others; on Windows the path is
+under the Windows directory and no component of it is a link or reparse point (a junction). What
+runs is the path that was checked, resolved. Then a version probe runs once; its result, pass or
+fail, is kept until ``configure``. A path that fails either check is never run for a signature: ``sign`` raises ``SshKeygenUntrusted`` and the verifier
+rejects with ``signer_tool_untrusted``.
 
-This module requires OpenSSH >= 8.2 (-Y find-principals). An older ssh-keygen has ``-Y sign`` and
-``-Y verify`` but exits non-zero on every ``find-principals``, so every signature is then an unknown
-signer: fail-closed, and the first such exit is logged once per process (``find_principals``).
+Every call is an argv list without a shell and with a timeout. Only exit code 0 is success; a
+timeout, an exception or a missing binary is a rejection. ``find_principals`` only proposes
+candidates: the decision is always ``verify`` for one named principal and namespace.
+
+This module requires OpenSSH >= 8.2 (-Y find-principals). The probe runs ``-Y find-principals``
+without arguments, which OpenSSH 8.2 and later answer with "Too few arguments for
+find-principals"; an older ssh-keygen answers otherwise and is not trusted.
 """
 
 import contextlib
+import ctypes
 import logging
 import ntpath
 import os
@@ -21,17 +32,22 @@ import stat
 import subprocess  # nosec B404 - fixed argv lists, never a shell
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
-from typing import IO, cast
+from typing import IO, Protocol, cast
+
+from bladerunner.approval.reasons import ReasonCode
 
 NAMESPACE = "bladerunner-approval"
 TIMEOUT_S: float = 10
 MAX_SIGNATURE_BYTES = 64 * 1024
 MAX_PAYLOAD_BYTES = 64 * 1024  # an approval payload is a few hundred bytes
+DEFAULT_POSIX_PATH = "/usr/bin/ssh-keygen"
 _CLEANUP_S = 0.2
 _IS_WINDOWS = os.name == "nt"
+_MAX_PATH = 260
+_PROBE_MARK = "Too few arguments for find-principals"
 
 logger = logging.getLogger(__name__)
 # Set by the first non-zero ``find-principals``: the warning is logged once per process, so hostile
@@ -41,58 +57,226 @@ _warn_lock = threading.Lock()
 
 
 class SshKeygenMissing(RuntimeError):
-    """The ``ssh-keygen`` binary cannot be found."""
+    """The ``ssh-keygen`` binary cannot be used."""
+
+
+class SshKeygenUntrusted(SshKeygenMissing):
+    """The configured ``ssh-keygen`` is missing, failed the trust check or is older than 8.2."""
 
 
 class SshKeygenFailed(RuntimeError):
     """``sign`` ran ssh-keygen but it timed out, crashed or returned a non-zero code."""
 
 
-# The absolute path found, once found. A miss is never kept: a later PATH may have the binary.
-_found: list[str] = []
+class _StatResult(Protocol):
+    @property
+    def st_mode(self) -> int: ...
+
+    @property
+    def st_uid(self) -> int: ...
+
+
+_Stat = Callable[[str], _StatResult]
+_RealPath = Callable[[str], str]
+
+# The deployment's path (None: the default of this OS); the last probe of it as (configured path,
+# resolved path, passed); and a counter that ``configure`` bumps so that a check that was running
+# then is not cached.
+_state_lock = threading.Lock()
+_configured: str | None = None
+_probed: tuple[str, str, bool] | None = None
+_generation = 0
+_REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: junctions, symlinks, mount points
+
+
+def configure(path: Path) -> None:
+    """Use ``path`` as ssh-keygen from now on. It must be absolute; it is checked before its first
+    use, and any earlier result (pass or failed probe) is dropped. Raises ValueError for a
+    relative path."""
+    global _configured, _probed, _generation
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise ValueError("the ssh-keygen path must be absolute")
+    with _state_lock:
+        _configured = str(candidate)
+        _probed = None
+        _generation += 1
 
 
 def _forget_binary() -> None:
-    """Drop the path that was found; the next call searches again. For tests."""
-    _found.clear()
+    """Back to the default path, with nothing checked. For tests."""
+    global _configured, _probed, _generation
+    with _state_lock:
+        _configured = None
+        _probed = None
+        _generation += 1
 
 
-def _searchable(entry: str, pathmod: ModuleType) -> bool:
-    """Whether a ``PATH`` entry may be searched: absolute, and on Windows with a drive or share.
+def _windows_directory() -> str | None:
+    """The Windows directory from ``GetSystemWindowsDirectoryW``; None off Windows or on failure.
 
-    An empty or relative entry (``.``) resolves against the current directory, where a binary can
-    be planted. On Windows, Python 3.12 and older call a drive-less entry such as ``/tools/bin``
-    absolute, but it is relative to the current drive.
+    Never ``SystemRoot`` or ``windir``: the environment is the caller's to change.
     """
-    if not entry or not pathmod.isabs(entry):
+    windll = vars(ctypes).get("windll")  # only defined on Windows
+    if windll is None:
+        return None
+    buffer = ctypes.create_unicode_buffer(_MAX_PATH)
+    try:
+        length = int(windll.kernel32.GetSystemWindowsDirectoryW(buffer, _MAX_PATH))
+    except (AttributeError, OSError):
+        return None
+    if not 0 < length < _MAX_PATH:
+        return None
+    return str(buffer.value)
+
+
+def _default_path(windows: bool) -> str | None:
+    """The fixed path of this OS; None on Windows when the Windows directory cannot be read."""
+    if not windows:
+        return DEFAULT_POSIX_PATH
+    folder = _windows_directory()
+    if folder is None:
+        return None
+    return ntpath.join(folder, "System32", "OpenSSH", "ssh-keygen.exe")
+
+
+def configured_path() -> str | None:
+    """The configured path, or the default of this OS. What runs is the path that the trust
+    check resolves from it (on Windows, the same path)."""
+    with _state_lock:
+        configured = _configured
+    return configured if configured is not None else _default_path(_IS_WINDOWS)
+
+
+def _chain(
+    path: str, lstat: _Stat, pathmod: ModuleType, entry: Callable[[_StatResult, bool], bool]
+) -> bool:
+    """``entry`` holds for ``path`` (first) and every directory above it, up to the root."""
+    current, first = path, True
+    while True:
+        if not entry(lstat(current), first):
+            return False
+        parent = pathmod.dirname(current)
+        if parent == current:
+            return True
+        current, first = parent, False
+
+
+def _posix_entry(info: _StatResult, first: bool, links: bool) -> bool:
+    """Owned by root and, unless a link (only if ``links``), not writable by group or others: the
+    file (``first``) a regular executable, a parent a directory."""
+    mode = info.st_mode
+    if info.st_uid != 0:
         return False
-    return pathmod is not ntpath or bool(ntpath.splitdrive(entry)[0])
+    if stat.S_ISLNK(mode):
+        return links
+    if mode & 0o022:
+        return False
+    if first:
+        return stat.S_ISREG(mode) and bool(mode & 0o111)
+    return stat.S_ISDIR(mode)
+
+
+def _posix_trusted(path: str, lstat: _Stat, realpath: _RealPath) -> str | None:
+    """The resolved path to run, or None. The chain of ``path`` as given (root-owned links
+    allowed) and the chain of its resolved path (no links) must both pass ``_posix_entry``."""
+    if not posixpath.isabs(path) or posixpath.normpath(path) != path:
+        return None
+    try:
+        if not _chain(path, lstat, posixpath, lambda info, first: _posix_entry(info, first, True)):
+            return None
+        real = realpath(path)
+        if not posixpath.isabs(real):
+            return None
+        if not _chain(real, lstat, posixpath, lambda info, first: _posix_entry(info, first, False)):
+            return None
+    except (OSError, ValueError):
+        return None
+    return real
+
+
+def _windows_entry(info: _StatResult, first: bool) -> bool:
+    """No symlink and no reparse point (a junction); the file regular, a parent a directory."""
+    if stat.S_ISLNK(info.st_mode):
+        return False
+    if int(getattr(info, "st_file_attributes", 0)) & _REPARSE_POINT:
+        return False
+    return stat.S_ISREG(info.st_mode) if first else stat.S_ISDIR(info.st_mode)
+
+
+def _windows_trusted(
+    path: str, windows_dir: str | None, lstat: _Stat, realpath: _RealPath
+) -> str | None:
+    """The path to run, or None.
+
+    ``path`` itself must be normalized and under ``windows_dir`` (case-insensitive, on a separator
+    boundary: ``C:\\WindowsEvil`` is not under ``C:\\Windows``); no component of it, up to the
+    drive, may be a link or reparse point; and it must resolve to itself, so that what was checked
+    is what runs.
+    """
+    if not windows_dir:
+        return None
+    root = ntpath.normcase(ntpath.normpath(windows_dir)).rstrip("\\")
+    if not ntpath.splitdrive(root)[0] or not ntpath.isabs(root):
+        return None
+    if ntpath.normpath(path) != path or not ntpath.normcase(path).startswith(root + "\\"):
+        return None
+    try:
+        if not _chain(path, lstat, ntpath, _windows_entry):
+            return None
+        real = realpath(path)
+    except (OSError, ValueError):
+        return None
+    if ntpath.normcase(ntpath.normpath(real)) != ntpath.normcase(path):
+        return None
+    return real
+
+
+def _trusted(path: str, windows: bool = _IS_WINDOWS) -> str | None:
+    """The path to run if ``path`` passes the trust check of the OS, else None."""
+    if windows:
+        return _windows_trusted(path, _windows_directory(), os.lstat, os.path.realpath)
+    return _posix_trusted(path, os.lstat, os.path.realpath)
+
+
+def _probe(path: str) -> bool:
+    """OpenSSH >= 8.2: ``-Y find-principals`` without arguments says "Too few arguments"."""
+    done = _spawn([path, "-Y", "find-principals"], None)
+    return done is not None and _PROBE_MARK in done[2].decode("utf-8", errors="replace")
 
 
 def _binary() -> str | None:
-    """Resolve ``ssh-keygen``; a found path is kept, and ``_forget_binary`` drops it.
+    """The path to run: the configured ssh-keygen as resolved by the trust check, if it passed
+    that check and the probe; None otherwise.
 
-    Only ``<entry>/ssh-keygen`` (``ssh-keygen.exe`` on Windows) of each searchable ``PATH`` entry
-    is looked at, and it must be a regular file that may be executed. The current directory is
-    never consulted, so a file planted there can neither be chosen nor stop the search, and no
-    ``PATHEXT`` lookup is made: a ``.cmd``/``.bat`` would run through cmd.exe.
+    The trust check runs again on every call until the probe has passed (it starts no process).
+    The probe's result, pass or fail, is kept for this configured and resolved path until
+    ``configure``, so hostile requests cannot make it run again. Tests replace this function to
+    run a fake binary.
     """
-    if _found:
-        return _found[0]
-    pathmod = ntpath if _IS_WINDOWS else posixpath
-    name = "ssh-keygen.exe" if _IS_WINDOWS else "ssh-keygen"
-    for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if not _searchable(entry, pathmod):
-            continue
-        candidate: str = pathmod.join(entry, name)
-        try:
-            regular = stat.S_ISREG(os.stat(candidate).st_mode)
-        except (OSError, ValueError):
-            continue
-        if regular and os.access(candidate, os.X_OK):
-            _found[:] = [candidate]
-            return candidate
-    return None
+    global _probed
+    path = configured_path()
+    if path is None:
+        return None
+    with _state_lock:
+        probed, generation = _probed, _generation
+    if probed is not None and probed[0] == path and probed[2]:
+        return probed[1]
+    resolved = _trusted(path)
+    if resolved is None:
+        return None
+    if probed is not None and probed[:2] == (path, resolved):
+        return None  # this very path already failed the probe
+    passed = _probe(resolved)
+    with _state_lock:
+        if _generation == generation:
+            _probed = (path, resolved, passed)
+    return resolved if passed else None
+
+
+def tool_trusted() -> bool:
+    """Whether the configured ssh-keygen passed the trust check and the probe."""
+    return _binary() is not None
 
 
 def _stop(proc: "subprocess.Popen[bytes]") -> None:
@@ -111,18 +295,15 @@ def _stop(proc: "subprocess.Popen[bytes]") -> None:
         proc.wait(timeout=_CLEANUP_S)
 
 
-def _run(args: list[str], payload: bytes | None) -> tuple[int, bytes] | None:
-    """Run ssh-keygen; (returncode, stdout), or None on anything that is not a clean run.
+def _spawn(argv: list[str], payload: bytes | None) -> tuple[int, bytes, bytes] | None:
+    """Run ``argv``; (returncode, stdout, stderr), or None on anything that is not a clean run.
 
     The wall time is bounded by TIMEOUT_S plus a short cleanup, even if a descendant of
     the child keeps the pipes open after the kill.
     """
-    binary = _binary()
-    if binary is None:
-        return None
     try:
         proc = subprocess.Popen(  # nosec B603 - argv is a list built here, no shell
-            [binary, *args],
+            argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -131,22 +312,35 @@ def _run(args: list[str], payload: bytes | None) -> tuple[int, bytes] | None:
     except (OSError, ValueError):  # ValueError: NUL or lone surrogate in an argument
         return None
     try:
-        out, _ = proc.communicate(payload if payload is not None else b"", timeout=TIMEOUT_S)
+        out, err = proc.communicate(payload if payload is not None else b"", timeout=TIMEOUT_S)
     except (subprocess.TimeoutExpired, OSError, ValueError):
         _stop(proc)
         return None
-    return proc.returncode, out
+    return proc.returncode, out, err
+
+
+def _run(args: list[str], payload: bytes | None) -> tuple[int, bytes] | None:
+    """Run the trusted ssh-keygen; (returncode, stdout), or None if it is untrusted or the run
+    was not clean."""
+    binary = _binary()
+    if binary is None:
+        return None
+    done = _spawn([binary, *args], payload)
+    return None if done is None else (done[0], done[1])
 
 
 def sign(payload: bytes, key: Path) -> bytes:
     """Sign ``payload`` (stdin) with ``key`` in the approval namespace; the signature is stdout.
 
-    Raises SshKeygenMissing if the binary is missing and SshKeygenFailed on a timeout, an
-    OS error, an invalid argument (NUL), a payload over MAX_PAYLOAD_BYTES or a non-zero exit
-    code. It never returns empty bytes.
+    Raises SshKeygenUntrusted if the configured binary is missing or fails the trust check or the
+    probe, and SshKeygenFailed on a timeout, an OS error, an invalid argument (NUL), a payload
+    over MAX_PAYLOAD_BYTES or a non-zero exit code. It never returns empty bytes.
     """
     if _binary() is None:
-        raise SshKeygenMissing("ssh-keygen was not found on PATH")
+        raise SshKeygenUntrusted(
+            f"{ReasonCode.SIGNER_TOOL_UNTRUSTED.value}: the configured ssh-keygen"
+            f" ({configured_path()}) is missing, not trusted or older than OpenSSH 8.2"
+        )
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise SshKeygenFailed("payload is too large to sign")
     done = _run(["-Y", "sign", "-f", str(key), "-n", NAMESPACE], payload)

@@ -8,14 +8,16 @@ A policy is a directory of plain files, all of them read here and nowhere else:
 * ``namespaces.json``: the namespaces a hunt may be opened in;
 * ``thresholds.json``: how many distinct corroborating detectors each rung needs (verdicts from
   one detector count once). There is no confidence field: a ``Verdict`` carries none until the
-  deterministic detectors (TASK-026) exist;
+  deterministic detectors (TASK-026) exist. Until then a verdict is the proposer's claim
+  (ADR-012), so rungs 1 and 2, which run without a signature, must ask for none;
 * ``allowed_signers``: the public keys of the people who may approve;
 * ``schema/*.schema.json``: the schema each JSON file must match.
 
 The module's own caps (approval validity, deadlines, TTL extensions, the signature on rungs 3 and
-4, the corroboration floor) are checked in code as well as in the schemas. The schemas are policy
-data and are hashed with it, but a loosened schema must not loosen a cap. A value over a cap is an
-error and is never clamped.
+4, the two-person floor on rung 4, the corroboration floor of rungs 3 and 4 and its ceiling on
+rungs 1 and 2) are checked in code as well as in the
+schemas. The schemas are policy data and are hashed with it, but a loosened schema must not loosen
+a cap. A value over a cap is an error and is never clamped.
 
 ``Policy.sha256`` fingerprints every file read, in a fixed order, so any byte changed anywhere
 (the signers included) gives another hash. Files are normalized to LF first, so a CRLF checkout
@@ -37,7 +39,7 @@ from types import MappingProxyType
 from typing import Any
 
 from bladerunner.approval.signers import AllowedSigners, SignersError, load_allowed_signers
-from bladerunner.approval.verifier import EXTEND_TTL, MAX_VALIDITY
+from bladerunner.approval.verifier import EXTEND_TTL, MAX_VALIDITY, MUST_BE_TWO_PERSON
 from bladerunner.hunt.events.schema import SchemaError, validate
 from bladerunner.hunt.proposals import (
     MAX_DEADLINE_S,
@@ -50,6 +52,11 @@ from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
 MAX_FILE_BYTES = 1024 * 1024
 MAX_REPORTED_ERRORS = 3
 MIN_CORROBORATIONS_FLOOR: Mapping[Rung, int] = MappingProxyType({Rung.REVOKE: 1, Rung.TERMINATE: 1})
+# Until TASK-026 a verdict is declared by the proposer (ADR-012): no rung that runs without a
+# signature may count one, so a threshold there would promise a protection it does not give.
+MAX_DECLARED_CORROBORATIONS: Mapping[Rung, int] = MappingProxyType(
+    {Rung.SUSPEND: 0, Rung.ISOLATE: 0}
+)
 MUST_BE_SIGNED = frozenset({int(Rung.REVOKE), int(Rung.TERMINATE)})
 ROLES = ("operator", "security")
 SIGNERS_FILE = "allowed_signers"
@@ -255,6 +262,12 @@ def _thresholds(document: Any, name: str) -> dict[Rung, int]:
             raise PolicyError(
                 f"{name}: rung {int(rung)} needs min_corroborations of at least {floor}"
             )
+        ceiling = MAX_DECLARED_CORROBORATIONS.get(rung)
+        if ceiling is not None and count > ceiling:
+            raise PolicyError(
+                f"{name}: rung {int(rung)} takes min_corroborations of at most {ceiling}: until"
+                " the deterministic detectors exist, a verdict is the proposer's claim (ADR-012)"
+            )
         result[rung] = count
     return result
 
@@ -325,6 +338,9 @@ def load_policy(directory: Path) -> Policy:
     )
     if not MUST_BE_SIGNED <= required:
         raise PolicyError(f"{name}: signature_required_rungs must include rungs 3 and 4")
+    two_person = _rungs(_get(policy_json, "two_person_rungs", name), "two_person_rungs", name)
+    if not MUST_BE_TWO_PERSON <= two_person:
+        raise PolicyError(f"{name}: two_person_rungs must include rung 4")
     validity = timedelta(
         seconds=_whole(
             _get(policy_json, "approval_validity_s", name),
@@ -341,9 +357,7 @@ def load_policy(directory: Path) -> Policy:
         rung_actions=MappingProxyType(_rung_actions(policy_json, name)),
         signer_roles=MappingProxyType(roles),
         signature_required_rungs=required,
-        two_person_rungs=_rungs(
-            _get(policy_json, "two_person_rungs", name), "two_person_rungs", name
-        ),
+        two_person_rungs=two_person,
         approval_validity=validity,
         deadlines=MappingProxyType(_deadlines(policy_json, name)),
         max_ttl_extensions=_whole(

@@ -177,9 +177,11 @@ def draft_for(session: HuntSession, *, action: str = "suspend", rung: int = 1) -
     )
 
 
-def open_proposal(session: HuntSession, draft: Any, *, actor: str = ENGINE) -> ProposalRecord:
+def open_proposal(
+    session: HuntSession, draft: Any, *, actor: str = ENGINE, **options: Any
+) -> ProposalRecord:
     """Open ``draft`` as the policy engine does, through the session's binding."""
-    return session.open_proposal(draft, actor=actor, binding=binding_of(session))
+    return session.open_proposal(draft, actor=actor, binding=binding_of(session), **options)
 
 
 class EngineDriver:

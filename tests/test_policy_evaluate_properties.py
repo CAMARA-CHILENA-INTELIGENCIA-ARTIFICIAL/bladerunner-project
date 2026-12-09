@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,16 @@ def policy_for(rules: dict[str, Any]) -> Policy:
 
 def stamp(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def verdicts_sha256(verdicts: tuple[Verdict, ...]) -> str:
+    """What an approval signs of the verdicts (ADR-012), written out here rather than imported."""
+    listed = [
+        {"detector": v.detector, "evidence_refs": list(v.evidence_refs), "verdict": v.verdict}
+        for v in verdicts
+    ]
+    text = json.dumps(listed, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def usually(good: Any, *bad: Any) -> st.SearchStrategy[Any]:
@@ -135,7 +146,7 @@ def cases(draw: st.DrawFn) -> dict[str, Any]:
         )
         payload = ApprovalPayload.model_validate(
             {
-                "v": 1,
+                "v": 2,
                 "session_id": draw(usually(SID, "hs-0000000000000def")),
                 "proposal_id": draw(usually("pr-3", "pr-4")),
                 "action": draw(usually(action, *ACTIONS)),
@@ -144,6 +155,7 @@ def cases(draw: st.DrawFn) -> dict[str, Any]:
                 "evidence": {"seq": 1, "sha256": CHECKPOINT},
                 "skip_from_rung": None if signed_skip is None else signed_skip[0],
                 "justification_sha256": None if signed_skip is None else signed_skip[1],
+                "corroborations_sha256": draw(usually(verdicts_sha256(verdicts), BLANK)),
                 "nonce": "0" * 32,
                 "issued_at": stamp(NOW + timedelta(seconds=draw(usually(-60, 0, 1)))),
                 "expires_at": stamp(NOW + timedelta(seconds=draw(usually(300, 0)))),
@@ -167,6 +179,7 @@ MUTATIONS = (
     "no_verdicts", "one_detector", "no_approvals", "approval_session", "approval_proposal",
     "approval_action", "approval_rung", "approval_uid", "approval_early", "approval_late",
     "one_signer", "blank_skip", "unstored_skip", "skip_from", "ladder_down", "no_failure",
+    "approval_verdicts",
 )  # fmt: skip
 WRONG_ACTION = {1: "terminate", 2: "suspend", 3: "isolate_network", 4: "revoke_access"}
 
@@ -242,7 +255,7 @@ def coherent(draw: st.DrawFn) -> dict[str, Any]:
     elif broken == "no_failure":
         failed = None
     payload: dict[str, Any] = {
-        "v": 1,
+        "v": 2,
         "session_id": SID,
         "proposal_id": "pr-3",
         "action": proposal["action"],
@@ -251,6 +264,7 @@ def coherent(draw: st.DrawFn) -> dict[str, Any]:
         "evidence": {"seq": 1, "sha256": CHECKPOINT},
         "skip_from_rung": proposal["skip_from_rung"],
         "justification_sha256": proposal["justification_sha256"],
+        "corroborations_sha256": verdicts_sha256(proposal["corroborations"]),
         "nonce": "0" * 32,
         "issued_at": stamp(NOW - timedelta(seconds=60)),
         "expires_at": stamp(NOW + timedelta(seconds=300)),
@@ -264,6 +278,7 @@ def coherent(draw: st.DrawFn) -> dict[str, Any]:
         "approval_uid": {"target": {**target, "uid": "bbbb-2"}},
         "approval_early": {"issued_at": stamp(NOW + timedelta(seconds=1))},
         "approval_late": {"expires_at": stamp(NOW)},
+        "approval_verdicts": {"corroborations_sha256": verdicts_sha256(())},
         "blank_skip": {"skip_from_rung": highest, "justification_sha256": BLANK},
         "skip_from": {
             "skip_from_rung": (highest + 1) % 4,
@@ -330,6 +345,7 @@ def oracle(case: dict[str, Any]) -> tuple[str, int, bool, tuple[str, ...]]:
         and a.payload.action == p.action
         and a.payload.rung == p.rung
         and a.payload.target == p.target
+        and a.payload.corroborations_sha256 == verdicts_sha256(p.corroborations)
         and a.payload.issued_at <= stamp(NOW) < a.payload.expires_at
     ]
     for a in valid:
@@ -364,7 +380,8 @@ def oracle(case: dict[str, Any]) -> tuple[str, int, bool, tuple[str, ...]]:
         reasons.append("corroboration_missing")
     if needs_signature and len(valid) == 0:
         reasons.append("signature_missing")
-    if p.rung in rules["two"]:
+    # Rung 4 needs two people whatever the policy object says.
+    if p.rung in rules["two"] or p.rung == 4:
         people = set()
         for a in valid:
             people.update(a.principals)

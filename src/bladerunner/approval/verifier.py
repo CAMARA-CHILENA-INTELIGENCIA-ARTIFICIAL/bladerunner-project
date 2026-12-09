@@ -33,6 +33,7 @@ from bladerunner.approval.canonical import CanonicalError, canonical
 from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
 from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.signers import AllowedSigners
+from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.gate import Settlement
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import ApprovalRequest, NonceConsumer, TargetResolver
@@ -52,6 +53,9 @@ MAX_SIGNATURES = 4
 MAX_VALIDITY = timedelta(minutes=15)  # the module's cap; the policy sets a lower one
 MAX_SKEW = timedelta(minutes=5)
 EXTEND_TTL = "extend_ttl"
+# Rung 4 (terminate) always needs two distinct principals, whatever a policy lists. The policy
+# package enforces the same floor on what it loads and decides (``hunt <- approval <- policy``).
+MUST_BE_TWO_PERSON = frozenset({4})
 _ARMOR = b"-----BEGIN SSH SIGNATURE-----"
 _STAMP = "%Y-%m-%dT%H:%M:%SZ"
 _TOKEN = object()
@@ -165,7 +169,7 @@ class ApprovalVerifier:
         self._resolver = resolver
         self._max_validity = max_validity
         self._skew = skew
-        self._two_person = two_person_rungs
+        self._two_person = two_person_rungs | MUST_BE_TWO_PERSON
 
     @property
     def resolver(self) -> TargetResolver:
@@ -184,7 +188,7 @@ class ApprovalVerifier:
 
     @property
     def two_person_rungs(self) -> frozenset[int]:
-        """The rungs that need two distinct signers."""
+        """The rungs that need two distinct signers: the given ones and always rung 4."""
         return self._two_person
 
     @property
@@ -326,6 +330,9 @@ class ApprovalVerifier:
             for signature in signatures
         ):
             return _Signed(payload, ReasonCode.BAD_SIGNATURE)
+        if not sshsig.tool_trusted():
+            # Nothing that ssh-keygen would say can be believed: no signature is checked.
+            return _Signed(payload, ReasonCode.SIGNER_TOOL_UNTRUSTED)
         right = EXTEND_TTL if payload.action == EXTEND_TTL else payload.rung
         roles = frozenset(role for role, allowed in self._roles.items() if right in allowed)
         covering = tuple(dict.fromkeys(self._signers.principals_for(roles)))
@@ -459,6 +466,35 @@ def _proposal(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode 
         return ReasonCode.WRONG_RUNG
     if payload.target != proposal.target:
         return ReasonCode.WRONG_TARGET
+    return _corroborations(payload, context)
+
+
+def _corroborations(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
+    """Step 3, last: the signed hash is that of the verdicts recorded with the proposal.
+
+    They are read from the evidence on disk, the event ``proposal_opened`` of the proposal in
+    force, so what the operator was shown and what the session holds are the same (ADR-012).
+    """
+    seq = context.proposal_seq
+    try:
+        event = context.recorder.read_event(seq)[1]
+    except Exception:  # noqa: BLE001 - what cannot be read is not evidence
+        return ReasonCode.EVIDENCE_UNREADABLE
+    body = event.get("payload")
+    if (
+        event.get("source") != "session"
+        or event.get("type") != "proposal_opened"
+        or event.get("seq") != seq
+        or not isinstance(body, dict)
+        or body.get("proposal_id") != payload.proposal_id
+    ):
+        return ReasonCode.CORROBORATIONS_MISMATCH
+    try:
+        recorded = corroborations_sha256(body.get("corroborations"))
+    except ValueError:
+        return ReasonCode.CORROBORATIONS_MISMATCH
+    if recorded != payload.corroborations_sha256:
+        return ReasonCode.CORROBORATIONS_MISMATCH
     return None
 
 

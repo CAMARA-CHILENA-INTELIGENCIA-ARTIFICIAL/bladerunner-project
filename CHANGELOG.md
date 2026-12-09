@@ -6,6 +6,33 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Corroborations are no longer taken as proof (ADR-012): with invented detector names a proposer
+  met any threshold, and on rungs 3 and 4 the signer never saw the verdicts. Each verdict in
+  `proposal_opened` is recorded as `declared_by: "proposer"`; `load_policy` and the thresholds
+  schema refuse `min_corroborations` above 0 on rungs 1 and 2; the approval payload becomes v2
+  (v1 is refused) and carries `corroborations_sha256`, the hash of the proposal's verdicts, which
+  the verifier checks against `proposal_opened` (new reason `corroborations_mismatch`, nonce not
+  spent) and the policy engine against the proposal it decides; `bladerunner approve` takes
+  `--evidence <session folder>` for a proposal, shows each verdict escaped before signing, and
+  refuses to sign when they do not match (TASK-015, TASK-022).
+- `ssh-keygen` is no longer looked up on `PATH`, where a planted binary could accept any
+  signature. Its path is fixed per OS (`/usr/bin/ssh-keygen`; on Windows
+  `System32\OpenSSH\ssh-keygen.exe` under the Windows directory from the OS API) or set by the
+  deployment with `sshsig.configure`, and before its first use it must pass a trust check (POSIX:
+  the file and every directory up to `/`, also resolved, owned by root and not writable by group
+  or others; Windows: the path itself under the Windows directory, with no link or junction in
+  any component) and an OpenSSH >= 8.2 probe, run once per path; the checked, resolved path is the
+  one that runs. An untrusted tool
+  rejects every approval with the new reason `signer_tool_untrusted`, without spending its nonce,
+  and `bladerunner approve` fails closed (TASK-015).
+- The policy engine only accepts `GuardedActuator` instances as actuators; anything else (a
+  duck-typed object with an `apply`) is a `TypeError` at construction (TASK-022).
+- The verification gate runs bandit on `src`, `scripts` and `examples`, not only on `src`; the
+  findings in `scripts` are justified with `# nosec` and a reason.
+- Rung 4 always needs two distinct principals, whatever the policy says: `two_person_rungs` must
+  include 4 (`load_policy` and the policy schema refuse a policy without it), and the engine and
+  the approval verifier apply the floor (`MUST_BE_TWO_PERSON`) to objects built by hand. The event
+  schema validator gains `contains` for it (TASK-022).
 - The policy engine is the only path from a proposal to an actuator. The session accepts
   `propose`, `authorize`, `action_finished`, `containment_held`, `containment_failed` and
   `continue_hunt` only from the engine bound to it, with a decision that carries a MAC the session
