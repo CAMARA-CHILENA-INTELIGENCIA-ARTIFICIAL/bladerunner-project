@@ -297,6 +297,14 @@ def judge_approval_demo(proc: Proc) -> Result:
     )
 
 
+BANDIT_PATHS = ("src", "scripts", "examples")
+
+
+def _bandit_check() -> Result:
+    proc = run_module("bandit", "-r", *BANDIT_PATHS, "-f", "json")
+    return _with_output(judge_bandit(proc), proc, stdout=False)
+
+
 def judge_bandit(proc: Proc) -> Result:
     name = "bandit"
     early = _no_start(name, proc)
@@ -1086,8 +1094,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _step("pytest and coverage")
     results += _pytest_and_coverage()
     _step("bandit")
-    proc = run_module("bandit", "-r", "src", "-f", "json")
-    results.append(_with_output(judge_bandit(proc), proc, stdout=False))
+    results.append(_bandit_check())
     _step("suppressions")
     results.append(suppressions_check())
     _step("pip-audit")
