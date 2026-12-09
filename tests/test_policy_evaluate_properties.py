@@ -364,7 +364,8 @@ def oracle(case: dict[str, Any]) -> tuple[str, int, bool, tuple[str, ...]]:
         reasons.append("corroboration_missing")
     if needs_signature and len(valid) == 0:
         reasons.append("signature_missing")
-    if p.rung in rules["two"]:
+    # Rung 4 needs two people whatever the policy object says.
+    if p.rung in rules["two"] or p.rung == 4:
         people = set()
         for a in valid:
             people.update(a.principals)
