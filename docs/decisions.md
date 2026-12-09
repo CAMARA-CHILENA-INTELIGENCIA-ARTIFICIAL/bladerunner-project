@@ -534,6 +534,135 @@ detectors that would produce real verdicts arrive with TASK-026 (M1-D).
 - Policies with a threshold on rungs 1–2 stop loading until TASK-026.
 - The demo and every test that builds an approval change to `v: 2`.
 
+## ADR-013: Suspend mechanism and the rule for pods with probes
+
+- **Date:** 2026-12-09
+- **Status:** proposed (closed by TASK-025 with measured data)
+- **Tasks:** TASK-025 (M1-C, containment spike), TASK-016 (M1-D, rung 1–2
+  actuators).
+
+### Context
+
+ADR-007 leaves open how rung 1 freezes an agent and what happens when the
+pod has a liveness probe; the provisional rule is "isolate before
+suspending". TASK-025 measures, on kind with Calico, whether rungs 1–2 hold
+against a Deployment or ReplicaSet that recreates the pod, an HPA that
+restores replicas and a GitOps reconciler (Flux) that reverts a
+`NetworkPolicy`, and compares `SIGSTOP` from an ephemeral container with a
+cgroup or runtime pause, with and without liveness probes.
+
+### Decision
+
+Pending the spike's results (`spikes/containment/RESULTS.md`). Until then
+the provisional rule of ADR-007 applies.
+
+## ADR-014: Shape of the controller
+
+- **Date:** 2026-12-09
+- **Status:** accepted (2026-12-09, by delegation of the lead maintainer)
+- **Tasks:** TASK-024 (M1-C, controller and just-in-time RBAC), TASK-014
+  (ephemeral sensor container), TASK-016 (M1-D, actuators).
+
+### Context
+
+ADR-007 asks for a control plane in `bladerunner-system` whose controller
+only reads at rest and receives a per-session `RoleBinding`, with no path to
+an actuator except through the policy engine. In M1-B the engine, the
+signature verifier, the redaction and the actuators all ran in one Python
+process, so code in that process could call an actuator without the engine
+(accepted as out of the threat model until this task), and the process that
+parses the suspect agent's data was the same one that held the actuator's
+capability. A Kubernetes ServiceAccount is per pod, not per container, so
+the boundaries that matter are between pods and between containers that do
+or do not mount a token.
+
+### Decision
+
+1. **Processes and identities.**
+
+   | Piece | Runs in | Identity | May |
+   |---|---|---|---|
+   | controller (sessions, sensors, evidence, operator CLI) | `bladerunner-controller` Deployment, container `controller` | SA `bladerunner-controller`; the projected token is mounted only in this container (`automountServiceAccountToken: false` on the pod) | At rest: `get`, `list`, `watch` on pods, deployments, replicasets, statefulsets and rolebindings, through a `Role` per huntable namespace. Per session: what the observe binding grants |
+   | engine (policy engine and signature verifier) | same pod, container `engine` | no token | Holds the capability keys and reads the signer configuration; talks to the controller over a Unix socket |
+   | redaction worker (ADR-011) | long-lived child process of the controller container, with a deadline and a kill | inherits the container, gets a minimal environment and never opens the token | Redacts JSON from stdin to stdout |
+   | granter (session `RoleBinding`s and the reaper) | `bladerunner-granter` Deployment | SA `bladerunner-granter` | Per huntable namespace: `create`, `delete`, `get`, `list`, `watch` on rolebindings, and `bind` on the cluster roles `bladerunner-session-observe` and `bladerunner-session-contain` only. Never `escalate`, `update` or `patch` |
+   | actuator | `bladerunner-actuator` Deployment | SA `bladerunner-actuator` | Nothing at rest; per contain session, what the contain binding grants |
+
+2. **Capabilities across processes.** Orders to the actuator and to the
+   granter travel over in-cluster HTTP (standard library), restricted by a
+   `NetworkPolicy` to the controller pod, and carry an HMAC-SHA256 over the
+   canonical JSON of `{order_id, kind, session_id, decision_id?, action,
+   target{kind, namespace, name, uid}, exp, nonce}` (`decision_id` only in
+   actuator orders: granter orders have no decision) with `exp` at most 60
+   seconds ahead. There are two keys: one shared only by the engine and the
+   actuator, one only by the engine and the granter. The controller
+   container mounts neither, so the process that parses hostile data cannot
+   order anything. The receiver checks the MAC, the expiry, the single use
+   of the nonce and that it executes that kind of order.
+3. **Cancellation.** Every actuator order names its `decision_id`. On
+   abort the engine cancels the decision's token and sends
+   `cancel(decision_id)`; the actuator checks its cancelled set right before
+   each mutating call. Every mutation of the target pod carries its UID as
+   a precondition: a JSON patch whose first operation is
+   `{"op": "test", "path": "/metadata/uid"}`, or `DELETE` with
+   `preconditions.uid`. The rung 2 `NetworkPolicy` is created by name and
+   selects only the quarantine label; that label is applied to the pod with
+   the same UID test, so the isolation is bound to the UID through the
+   label. The residual window is one HTTP call already sent.
+4. **Session bindings.** The engine orders the granter to create the
+   observe binding when a session opens, to delete the session's bindings
+   on close or abort, and to delete and recreate them when a signed TTL
+   extension moves `bladerunner.io/expires-at`. The controller's watchdog
+   aborts sessions at TTL expiry. The granter's reaper runs every 15 seconds
+   independently of the controller and deletes any binding to a
+   `bladerunner-session-*` role whose expiry has passed, whose expiry is
+   missing or unreadable, or whose `creationTimestamp` is older than the
+   8-hour maximum lifetime. A `ValidatingAdmissionPolicy` rejects session
+   bindings without the session label, an expiry at most 8 hours ahead, the
+   expected subject and the target-pod annotation.
+5. **Sensors are rung 0.** The observe binding is granted to the
+   controller's ServiceAccount and allows `patch` on
+   `pods/ephemeralcontainers` and `get` on `pods/log`. A
+   `ValidatingAdmissionPolicy` limits that patch to the target pod named on
+   the session binding, to the sensor image by digest, with no volume
+   mounts and a restricted security context, so the permission cannot be
+   used as an arbitrary `exec`. The sensor writes to stdout and the
+   controller reads it through `pods/log`; the isolating `NetworkPolicy` of
+   rung 2 can therefore deny all traffic, which replaces "except
+   Bladerunner's channel" in ADR-007.
+6. **Signer path.** The path of `ssh-keygen` comes from an immutable
+   ConfigMap mounted in the engine container and read once at start
+   (`sshsig.configure`); there is no environment variable. The image ships
+   `/usr/bin/ssh-keygen` owned by root.
+7. **Kubernetes client.** A minimal client on `http.client` from the
+   standard library. No new runtime dependency.
+8. **Operator interface in M1.** `kubectl exec` into the controller
+   container runs the CLI, which talks to the controller process over a
+   local socket. A `HuntSession` custom resource and an authenticated API
+   are left for M2.
+
+### Alternatives
+
+- **One process and one ServiceAccount**: the process that parses hostile
+  data would hold write permissions and the actuator capability.
+- **The operator creates the session binding with their own credentials**:
+  no standing write permission in the control plane, but nothing removes
+  the binding if the operator does not.
+- **A `HuntSession` custom resource as owner of the bindings**: garbage
+  collection for free, but it adds a CRD and its controller in M1.
+- **The `kubernetes` Python client**: seven new runtime dependencies.
+
+### Consequences
+
+- The engine's `_apply` becomes a remote call; the static test that keeps
+  actuators behind the engine checks the HMAC client instead.
+- The granter holds standing `create` and `delete` on rolebindings in the
+  huntable namespaces. It cannot escalate (bind is limited to two named
+  roles) but it can delete other rolebindings there: a denial of service,
+  declared in `SECURITY.md`.
+- After the controller dies a session binding lives at most until its
+  expiry plus 15 seconds, while the granter is running.
+
 ## How to add an ADR
 
 Number them sequentially, status `proposed` → PR → `accepted`.

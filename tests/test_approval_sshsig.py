@@ -229,16 +229,35 @@ GARBAGE = b"-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n"
 
 
 def _spawned_binaries(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """argv[0] of every process started from now on."""
+    """The binary of every process started from now on: ``executable`` when given, else argv[0]."""
     started: list[str] = []
     real = subprocess.Popen
 
     def spy(argv: Any, *args: Any, **kwargs: Any) -> Any:
-        started.append(str(argv[0]))
+        started.append(str(kwargs.get("executable") or argv[0]))
         return real(argv, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", spy)
     return started
+
+
+def _same_file(left: str, right: str | Path) -> bool:
+    """Whether two paths are one file; a path that cannot be opened (a bare name) is not."""
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def _only_the_configured_binary_ran(started: list[str], configured: str, fake: Path) -> bool:
+    """True when something ran and every process was the configured binary, never the fake.
+
+    Files are compared by identity, not by text, so a case or alias spelling of the fake is still
+    the fake, and a bare name such as ``ssh-keygen`` (looked up on PATH) is not the configured one.
+    """
+    return bool(started) and all(
+        _same_file(binary, configured) and not _same_file(binary, fake) for binary in started
+    )
 
 
 # --- A fixed path, never PATH --------------------------------------------------------------
@@ -254,11 +273,23 @@ def test_a_fake_ssh_keygen_first_on_path_is_never_used(
     started = _spawned_binaries(monkeypatch)
     assert sshsig.verify(PAYLOAD, GARBAGE, signers, "alice@operator") is False
     assert sshsig.find_principals(GARBAGE, signers) == ()
-    assert started and str(fake) not in started
     configured = sshsig.configured_path()
     assert configured is not None
     # What runs is the resolved path, which on Windows may differ only in case.
-    assert {os.path.normcase(binary) for binary in started} == {os.path.normcase(configured)}
+    assert _only_the_configured_binary_ran(started, configured, fake)
+
+
+@pytest.mark.parametrize("spelling", ["case", "bare"])
+def test_the_spy_rule_tells_the_fake_by_file_identity(
+    spelling: str, tmp_path: Path, ssh_keygen: str
+) -> None:
+    """The fake, named in another case or by a bare name, is a violation; the real one is not."""
+    fake = plant_fake_ssh_keygen(tmp_path / "evil")
+    named = str(fake.with_suffix(".EXE")) if spelling == "case" else "ssh-keygen"
+    assert _only_the_configured_binary_ran([ssh_keygen], ssh_keygen, fake)
+    assert not _only_the_configured_binary_ran([named], ssh_keygen, fake)
+    assert not _only_the_configured_binary_ran([ssh_keygen, named], ssh_keygen, fake)
+    assert not _only_the_configured_binary_ran([], ssh_keygen, fake)
 
 
 def test_the_default_path_is_fixed_per_os(monkeypatch: pytest.MonkeyPatch) -> None:

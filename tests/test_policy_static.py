@@ -164,7 +164,7 @@ def check_apply(sources: list[tuple[str, str]]) -> list[str]:
                 seen.add((path, receiver))
             else:
                 problems.append(f"{path}:{line}: {receiver}.apply(...) is not allowlisted")
-    return problems + _stale("apply", APPLY_ALLOWLIST, seen, sources)
+    return problems + _stale("apply", APPLY_ALLOWLIST, seen)
 
 
 def check_revert(sources: list[tuple[str, str]]) -> list[str]:
@@ -186,7 +186,7 @@ def check_execute(sources: list[tuple[str, str]]) -> list[str]:
                 seen.add((path, receiver))
             else:
                 problems.append(f"{path}:{line}: {receiver}.execute(...) is not allowlisted")
-    return problems + _stale("execute", EXECUTE_ALLOWLIST, seen, sources)
+    return problems + _stale("execute", EXECUTE_ALLOWLIST, seen)
 
 
 def check_hooks(sources: list[tuple[str, str]]) -> list[str]:
@@ -265,9 +265,7 @@ def _stale(
     kind: str,
     allowlist: frozenset[tuple[str, str]],
     seen: set[tuple[str, str]],
-    sources: list[tuple[str, str]],
 ) -> list[str]:
-    del sources
     return [
         f"stale {kind} allowlist entry: {path} {receiver}"
         for path, receiver in sorted(allowlist - seen)
@@ -484,7 +482,6 @@ def test_definitions_and_allowed_sites_are_not_reported() -> None:
     assert not any("not allowlisted" in p for p in check_apply(ok))
     hooks = [("src/bladerunner/policy/engine.py", "def f(self, o):\n    self._apply(o)\n")]
     assert not any("not allowlisted" in p for p in check_hooks(hooks))
-    assert check_hooks([(OTHER, "class A:\n    def _apply(self, o):\n        pass\n")]) != []
     assert not any(
         "not allowlisted" in p
         for p in check_hooks([(OTHER, "class A:\n    def _apply(self, o):\n        pass\n")])

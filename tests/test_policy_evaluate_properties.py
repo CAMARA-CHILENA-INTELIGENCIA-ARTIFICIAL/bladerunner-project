@@ -54,6 +54,8 @@ RULES: tuple[dict[str, Any], ...] = (
     REPO_RULES,
     {"signed": {1, 2, 3, 4}, "two": {3, 4}, "min": {1: 0, 2: 1, 3: 2, 4: 2}},
     {"signed": set(), "two": set(), "min": {1: 0, 2: 0, 3: 0, 4: 0}},
+    # More detectors than any case has, on the rungs that run unsigned: ignored, ceiling 0.
+    {"signed": {3, 4}, "two": {4}, "min": {1: 3, 2: 3, 3: 1, 4: 1}},
 )
 
 
@@ -358,8 +360,9 @@ def oracle(case: dict[str, Any]) -> tuple[str, int, bool, tuple[str, ...]]:
         reasons.append("observe_mode")
     detectors = len({v.detector for v in p.corroborations})
     eligible = p.rung
-    # Rungs 3 and 4 need a corroboration whatever the policy object says.
-    while eligible > 0 and max(rules["min"][eligible], 1 if eligible >= 3 else 0) > detectors:
+    # Rungs 3 and 4 need a corroboration whatever the policy object says; rungs 1 and 2 count none
+    # whatever it says (a declared verdict is not evidence until TASK-026).
+    while eligible > 2 and max(rules["min"][eligible], 1) > detectors:
         eligible -= 1
     if eligible != p.rung:
         reasons.append("below_threshold")

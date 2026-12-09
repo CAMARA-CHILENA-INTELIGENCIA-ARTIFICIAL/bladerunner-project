@@ -1076,8 +1076,9 @@ class HuntSession:
         """
         if proposal_id != checkpoint.proposal_id:
             raise ValueError("proposal_id must be the one the checkpoint names")
-        # A checkpoint names only a proposal that this session opened, so its hash is known.
-        verdicts = None if proposal_id is None else self._verdicts_sha256[proposal_id]
+        verdicts = None if proposal_id is None else self._verdicts_sha256.get(proposal_id)
+        if proposal_id is not None and verdicts is None:
+            raise ValueError("proposal_id was not opened by this session")
 
         def stamp(moment: datetime) -> str:
             return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

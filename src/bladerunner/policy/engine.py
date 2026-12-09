@@ -96,6 +96,7 @@ from bladerunner.policy.actuators import (
     _issue_capability,
 )
 from bladerunner.policy.loader import (
+    MAX_DECLARED_CORROBORATIONS,
     MIN_CORROBORATIONS_FLOOR,
     MUST_BE_SIGNED,
     Policy,
@@ -344,7 +345,10 @@ def _approves(
 
 
 def _threshold(policy: Policy, rung: Rung) -> int:
-    return max(policy.thresholds[rung], MIN_CORROBORATIONS_FLOOR.get(rung, 0))
+    # The floors and the ceilings of the module hold even for a Policy built by hand: a rung that
+    # runs without a signature counts no declared verdict (ADR-012), whatever its threshold says.
+    count = max(policy.thresholds[rung], MIN_CORROBORATIONS_FLOOR.get(rung, 0))
+    return min(count, MAX_DECLARED_CORROBORATIONS.get(rung, count))
 
 
 def _signs_skip(approval: Approval, proposal: Proposal, ladder: LadderState) -> bool:

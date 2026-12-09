@@ -471,6 +471,9 @@ as target. `action` is a lowercase identifier (`[a-z][a-z0-9_]{0,63}`). `Scope` 
 that defaults to `"local"`. The payload is strict: unknown keys, floats and anything that is not
 the exact canonical spelling are refused.
 
+Rung 4 needs two signatures of one request: the steps are in
+[Rung 4: two signatures](operators.md#rung-4-two-signatures).
+
 ### `allowed_signers`
 
 One signer per line, in the format of `ssh-keygen`, restricted:
