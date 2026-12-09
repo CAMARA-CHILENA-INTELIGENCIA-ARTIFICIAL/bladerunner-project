@@ -306,11 +306,32 @@ def test_two_person_rungs_are_rungs_one_to_four(policy_dir: Path, rungs: list[ob
     refused(policy_dir, "policy.json")
 
 
-def test_two_person_rungs_may_be_empty_or_wider(policy_dir: Path) -> None:
-    edit(policy_dir, "policy.json", lambda d: d.update(two_person_rungs=[]))
-    assert load_policy(policy_dir).two_person_rungs == frozenset()
+def test_two_person_rungs_may_be_wider_but_not_narrower_than_rung_four(policy_dir: Path) -> None:
     edit(policy_dir, "policy.json", lambda d: d.update(two_person_rungs=[3, 4]))
     assert load_policy(policy_dir).two_person_rungs == frozenset({3, 4})
+
+
+@pytest.mark.parametrize("rungs", [[], [3], [1, 2, 3]])
+def test_a_policy_cannot_drop_two_persons_for_rung_four(policy_dir: Path, rungs: list[int]) -> None:
+    edit(policy_dir, "policy.json", lambda d: d.update(two_person_rungs=rungs))
+    assert "two_person_rungs" in refused(policy_dir, "policy.json")
+
+
+@pytest.mark.parametrize("rungs", [[], [3]])
+def test_the_code_floor_holds_when_the_schema_is_loosened(
+    policy_dir: Path, rungs: list[int]
+) -> None:
+    def loosen(schema: dict[str, Any]) -> None:
+        schema["properties"]["two_person_rungs"] = {"$ref": "#/$defs/rungs"}
+
+    edit(policy_dir, "schema/policy.schema.json", loosen)
+    edit(policy_dir, "policy.json", lambda d: d.update(two_person_rungs=rungs))
+    assert "two_person_rungs must include rung 4" in refused(policy_dir, "policy.json")
+
+
+def test_the_two_person_floor_is_rung_four() -> None:
+    assert loader_module.MUST_BE_TWO_PERSON == frozenset({int(Rung.TERMINATE)})
+    assert type(loader_module.MUST_BE_TWO_PERSON) is frozenset
 
 
 def test_caps_hold_even_if_the_schema_file_is_loosened(policy_dir: Path) -> None:

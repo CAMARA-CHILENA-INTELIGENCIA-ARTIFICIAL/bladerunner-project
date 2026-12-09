@@ -1482,7 +1482,7 @@ def test_the_engine_refuses_a_verifier_that_enforces_another_policy(
     other = {
         "signers": signed_policy(tmp_path, approval_keys).signers,
         "roles": {**rig.policy.signer_roles, "operator": frozenset({3, 4, "extend_ttl"})},
-        "two_person_rungs": frozenset(),
+        "two_person_rungs": frozenset({3, 4}),
         "max_validity": rig.policy.approval_validity + timedelta(seconds=1),
     }
     verifier = verifier_with(rig, **{change: other[change]})

@@ -541,11 +541,22 @@ def test_step9_rung_four_needs_two_distinct_principals() -> None:
     assert run(the_proposal, joint, ladder=ladder(3)).outcome is Outcome.EXECUTE
 
 
-def test_step9_rung_four_without_two_person_rule_takes_one_signer() -> None:
+def test_step9_rung_four_needs_two_whatever_the_policy_object_says() -> None:
     the_proposal = proposal(rung=4)
     policy = with_policy(two_person_rungs=frozenset())
-    decision = run(the_proposal, approval(the_proposal), ladder=ladder(3), policy=policy)
-    assert decision.outcome is Outcome.EXECUTE
+    one = run(the_proposal, approval(the_proposal), ladder=ladder(3), policy=policy)
+    assert one.outcome is Outcome.PROPOSE_ONLY
+    assert one.reasons == (engine.SECOND_SIGNER_MISSING,)
+    two = (approval(the_proposal, "alice@security"), approval(the_proposal, "bob@security"))
+    assert run(the_proposal, *two, ladder=ladder(3), policy=policy).outcome is Outcome.EXECUTE
+
+
+def test_step9_the_shipped_policy_refuses_rung_four_with_one_signature() -> None:
+    assert 4 in POLICY.two_person_rungs
+    the_proposal = proposal(rung=4)
+    decision = run(the_proposal, approval(the_proposal), ladder=ladder(3))
+    assert decision.outcome is Outcome.PROPOSE_ONLY
+    assert decision.reasons == (engine.SECOND_SIGNER_MISSING,)
 
 
 @pytest.mark.parametrize("rung", [3, 4])
@@ -556,7 +567,10 @@ def test_step9_rungs_three_and_four_need_a_signature_whatever_the_policy_object_
     decision = run(proposal(rung=rung), ladder=ladder(rung - 1), policy=policy)
     assert decision.outcome is Outcome.PROPOSE_ONLY
     assert decision.requires_signature is True
-    assert decision.reasons == (engine.SIGNATURE_MISSING,)
+    expected = (engine.SIGNATURE_MISSING,)
+    if rung == 4:
+        expected += (engine.SECOND_SIGNER_MISSING,)
+    assert decision.reasons == expected
 
 
 @pytest.mark.parametrize("rung", [3, 4])

@@ -215,6 +215,28 @@ def test_one_signature_is_refused_even_when_only_one_principal_can_sign(
     reject(bench, signed(bench, "carol@security"), ReasonCode.TWO_PERSON_MISSING)
 
 
+def test_rung_four_is_always_two_person_whatever_the_verifier_is_given(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys, rung=4)
+    bench.verifier = ApprovalVerifier(
+        bench.signers_path,
+        bench.allowed,
+        ROLES,
+        bench.nonces,
+        bench.resolver,
+        max_validity=VALIDITY,
+        two_person_rungs=frozenset(),
+    )
+    assert bench.verifier.two_person_rungs == frozenset({4})
+    assert verifier_module.MUST_BE_TWO_PERSON == frozenset({4})
+    reject(bench, signed(bench, "carol@security"), ReasonCode.TWO_PERSON_MISSING)
+    verified = bench.verifier.verify(
+        signed(bench, "carol@security", "dave@security"), bench.session
+    )
+    assert verified.principals == ("carol@security", "dave@security")
+
+
 def test_a_rung_without_two_person_rule(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
     bench.verifier.verify(signed(bench), bench.session)
