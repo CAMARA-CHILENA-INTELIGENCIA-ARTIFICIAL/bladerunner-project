@@ -241,10 +241,23 @@ def _spawned_binaries(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return started
 
 
+def _same_file(left: str, right: str | Path) -> bool:
+    """Whether two paths are one file; a path that cannot be opened (a bare name) is not."""
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
 def _only_the_configured_binary_ran(started: list[str], configured: str, fake: Path) -> bool:
-    """True when something ran and the fake was not among it (by its text)."""
-    del configured
-    return bool(started) and str(fake) not in started
+    """True when something ran and every process was the configured binary, never the fake.
+
+    Files are compared by identity, not by text, so a case or alias spelling of the fake is still
+    the fake, and a bare name such as ``ssh-keygen`` (looked up on PATH) is not the configured one.
+    """
+    return bool(started) and all(
+        _same_file(binary, configured) and not _same_file(binary, fake) for binary in started
+    )
 
 
 # --- A fixed path, never PATH --------------------------------------------------------------
