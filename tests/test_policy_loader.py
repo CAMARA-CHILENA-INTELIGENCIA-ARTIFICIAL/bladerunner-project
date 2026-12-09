@@ -422,8 +422,36 @@ def test_thresholds_for_rungs_three_and_four_cannot_go_below_one(policy_dir: Pat
 
 
 def test_thresholds_may_raise_the_bar(policy_dir: Path) -> None:
-    edit(policy_dir, "thresholds.json", lambda d: d["rungs"]["2"].update(min_corroborations=2))
-    assert load_policy(policy_dir).thresholds[Rung.ISOLATE] == 2
+    edit(policy_dir, "thresholds.json", lambda d: d["rungs"]["3"].update(min_corroborations=2))
+    assert load_policy(policy_dir).thresholds[Rung.REVOKE] == 2
+
+
+@pytest.mark.parametrize("rung", ["1", "2"])
+@pytest.mark.parametrize("count", [1, 2, 64])
+def test_rungs_one_and_two_count_no_declared_verdicts(
+    policy_dir: Path, rung: str, count: int
+) -> None:
+    # Until TASK-026 a verdict is the proposer's claim: it cannot guard an automatic action.
+    edit(policy_dir, "thresholds.json", lambda d: d["rungs"][rung].update(min_corroborations=count))
+    assert "thresholds.json" in refused(policy_dir, "thresholds.json")
+
+
+@pytest.mark.parametrize("rung", [Rung.SUSPEND, Rung.ISOLATE])
+def test_rungs_one_and_two_count_no_declared_verdicts_even_with_a_loosened_schema(
+    policy_dir: Path, rung: Rung
+) -> None:
+    def loosen(schema: dict[str, Any]) -> None:
+        for entry in schema["properties"]["rungs"]["properties"].values():
+            entry.clear()
+            entry["$ref"] = "#/$defs/threshold"
+
+    edit(policy_dir, "schema/thresholds.schema.json", loosen)
+    load_policy(policy_dir)  # the loosened schema alone is valid
+    key = str(int(rung))
+    edit(policy_dir, "thresholds.json", lambda d: d["rungs"][key].update(min_corroborations=1))
+    message = refused(policy_dir, "thresholds.json")
+    assert f"rung {key}" in message and "min_corroborations" in message
+    assert loader_module.MAX_DECLARED_CORROBORATIONS[rung] == 0
 
 
 def test_an_action_may_not_sit_under_two_rungs(policy_dir: Path) -> None:

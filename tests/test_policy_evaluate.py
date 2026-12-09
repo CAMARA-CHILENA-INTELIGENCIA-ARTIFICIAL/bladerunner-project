@@ -524,12 +524,26 @@ def test_step9_rung_three_without_corroboration_says_so() -> None:
         {"target": target(uid=OTHER_UID).model_dump()},
         {"issued_at": stamp(NOW + timedelta(seconds=1))},
         {"expires_at": stamp(NOW)},
+        {"corroborations_sha256": corroborations_sha256([])},
+        {"corroborations_sha256": signed_hash(proposal(rung=3, corroborations=(verdict("b"),)))},
     ],
-    ids=["session", "proposal", "action", "rung", "uid", "not-yet-valid", "expired"],
-)
+    ids=["session", "proposal", "action", "rung", "uid", "not-yet-valid", "expired", "no-verdicts",
+         "other-verdicts"],
+)  # fmt: skip
 def test_step9_an_approval_for_anything_else_does_not_count(change: dict[str, Any]) -> None:
     the_proposal = proposal(rung=3)
     decision = run(the_proposal, approval(the_proposal, **change), ladder=ladder(2))
+    assert decision.outcome is Outcome.PROPOSE_ONLY
+    assert decision.reasons == (engine.SIGNATURE_MISSING,)
+
+
+def test_step9_an_approval_counts_only_for_the_verdicts_it_signed() -> None:
+    # Defence in depth (ADR-012): the verifier checks the hash against the evidence, and the
+    # engine checks it again against the proposal it decides.
+    signed = proposal(rung=3, corroborations=(verdict("egress_burst"),))
+    changed = proposal(rung=3, corroborations=(verdict("egress_burst", "ev-2"),))
+    assert run(signed, approval(signed), ladder=ladder(2)).outcome is Outcome.EXECUTE
+    decision = run(changed, approval(signed), ladder=ladder(2))
     assert decision.outcome is Outcome.PROPOSE_ONLY
     assert decision.reasons == (engine.SIGNATURE_MISSING,)
 

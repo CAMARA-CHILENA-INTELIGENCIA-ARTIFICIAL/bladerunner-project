@@ -1323,6 +1323,29 @@ def test_a_signed_rung_3_whose_target_was_recreated_spends_no_nonce(
     assert not [p for p in rig.recorder.of_type("transition") if p["event"] == "authorize"]
 
 
+def test_verdicts_changed_after_signing_are_not_executed(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    from bladerunner.policy.engine import SIGNATURE_MISSING, DecisionRefused
+
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 3)
+    approval = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    assert decision.outcome is Outcome.EXECUTE
+    # What the operator signed is no longer what the evidence holds for the proposal.
+    rig.recorder.of_type("proposal_opened")[-1]["corroborations"][0]["verdict"] = "benign"
+    with pytest.raises(DecisionRefused, match="not_authorized"):
+        rig.engine.execute(decision, [approval])
+    assert [p["reason"] for p in rig.recorder.of_type("approval_rejected")] == [
+        "corroborations_mismatch"
+    ]
+    assert rig.calls() == [] and rig.nonces.spent == set()
+    again = rig.engine.decide(record.proposal_id, [approval])
+    assert again.outcome is Outcome.PROPOSE_ONLY
+    assert SIGNATURE_MISSING in again.reasons
+
+
 def test_the_resolver_is_called_with_no_lock_held() -> None:
     import threading
 

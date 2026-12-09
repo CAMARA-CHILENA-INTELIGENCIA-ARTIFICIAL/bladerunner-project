@@ -155,7 +155,7 @@ def cases(draw: st.DrawFn) -> dict[str, Any]:
                 "evidence": {"seq": 1, "sha256": CHECKPOINT},
                 "skip_from_rung": None if signed_skip is None else signed_skip[0],
                 "justification_sha256": None if signed_skip is None else signed_skip[1],
-                "corroborations_sha256": verdicts_sha256(verdicts),
+                "corroborations_sha256": draw(usually(verdicts_sha256(verdicts), BLANK)),
                 "nonce": "0" * 32,
                 "issued_at": stamp(NOW + timedelta(seconds=draw(usually(-60, 0, 1)))),
                 "expires_at": stamp(NOW + timedelta(seconds=draw(usually(300, 0)))),
@@ -179,6 +179,7 @@ MUTATIONS = (
     "no_verdicts", "one_detector", "no_approvals", "approval_session", "approval_proposal",
     "approval_action", "approval_rung", "approval_uid", "approval_early", "approval_late",
     "one_signer", "blank_skip", "unstored_skip", "skip_from", "ladder_down", "no_failure",
+    "approval_verdicts",
 )  # fmt: skip
 WRONG_ACTION = {1: "terminate", 2: "suspend", 3: "isolate_network", 4: "revoke_access"}
 
@@ -277,6 +278,7 @@ def coherent(draw: st.DrawFn) -> dict[str, Any]:
         "approval_uid": {"target": {**target, "uid": "bbbb-2"}},
         "approval_early": {"issued_at": stamp(NOW + timedelta(seconds=1))},
         "approval_late": {"expires_at": stamp(NOW)},
+        "approval_verdicts": {"corroborations_sha256": verdicts_sha256(())},
         "blank_skip": {"skip_from_rung": highest, "justification_sha256": BLANK},
         "skip_from": {
             "skip_from_rung": (highest + 1) % 4,
@@ -343,6 +345,7 @@ def oracle(case: dict[str, Any]) -> tuple[str, int, bool, tuple[str, ...]]:
         and a.payload.action == p.action
         and a.payload.rung == p.rung
         and a.payload.target == p.target
+        and a.payload.corroborations_sha256 == verdicts_sha256(p.corroborations)
         and a.payload.issued_at <= stamp(NOW) < a.payload.expires_at
     ]
     for a in valid:
