@@ -207,14 +207,14 @@ def test_a_small_secret_is_rejected_with_its_note_and_siblings_stay() -> None:
 
 
 def test_neither_the_secret_nor_its_length_is_stored() -> None:
-    secret = "Zq" * 2173  # 4346 characters
-    result = _secret_or_text(SecretStr(secret))
-    small = run({"s": SecretStr(secret[:777])})
+    hidden = "Zq" * 2173  # 4346 characters
+    result = _secret_or_text(SecretStr(hidden))
+    small = run({"s": SecretStr(hidden[:777])})
     for out in (result, small):
         dumped = json.dumps(out.event) + json.dumps(out.raw_view) + notes(out)
         assert "Zq" not in dumped
         assert "4346" not in dumped and "777" not in dumped
-        assert fp(secret) not in dumped and fp(secret[:777]) not in dumped
+        assert fp(hidden) not in dumped and fp(hidden[:777]) not in dumped
 
 
 def test_a_secret_counts_toward_the_event_budget() -> None:
