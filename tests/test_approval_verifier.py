@@ -207,14 +207,12 @@ def test_two_people_sign_a_two_person_rung(tmp_path: Path, approval_keys: Keys) 
     assert accepted["principals"] == ["carol@security", "dave@security"]
 
 
-def test_one_signature_is_enough_when_only_one_principal_can_sign(
+def test_one_signature_is_refused_even_when_only_one_principal_can_sign(
     tmp_path: Path, approval_keys: Keys
 ) -> None:
+    """A two-person rung always needs two distinct principals (ruling of 2026-12-08)."""
     bench = Bench(tmp_path, approval_keys, rung=3, signers=("alice@operator", "carol@security"))
-    verified = bench.verifier.verify(signed(bench, "carol@security"), bench.session)
-    assert verified.principals == ("carol@security",)
-    [accepted] = bench.events("approval_accepted")
-    assert accepted["two_person"] == "not_available"
+    reject(bench, signed(bench, "carol@security"), ReasonCode.TWO_PERSON_MISSING)
 
 
 def test_a_rung_without_two_person_rule(tmp_path: Path, approval_keys: Keys) -> None:

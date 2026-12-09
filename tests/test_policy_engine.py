@@ -15,6 +15,7 @@ import pytest
 
 from bladerunner.approval import sshsig
 from bladerunner.approval.doubles import StaticTargetResolver
+from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.verifier import ApprovalVerifier
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, timeline
@@ -62,12 +63,16 @@ class MemoryNonces:
         return True
 
 
-def signed_policy(tmp_path: Path, keys: Mapping[str, Path]) -> Policy:
+def signed_policy(
+    tmp_path: Path,
+    keys: Mapping[str, Path],
+    principals: Sequence[str] = ("alice@operator", "carol@security", "dave@security"),
+) -> Policy:
     """The shipped policy, with the test principals as its signers."""
     folder = tmp_path / "policies"
     shutil.copytree(REPO_POLICIES, folder)
     lines = []
-    for principal in ("alice@operator", "carol@security", "dave@security"):
+    for principal in principals:
         public = keys[principal].with_name(keys[principal].name + ".pub").read_text().split()
         lines.append(f'{principal} namespaces="{sshsig.NAMESPACE}" {public[0]} {public[1]}\n')
     (folder / "allowed_signers").write_text("".join(lines), encoding="utf-8")
@@ -418,6 +423,28 @@ def test_decide_checks_approvals_without_spending_them(
     assert [note["rejected"] for note in notes] == [None, "bad_signature"]
     # The nonce is still unspent: the verifier would accept it now.
     assert rig.verifier.precheck(good, rig.session) is None
+
+
+def test_a_two_person_rung_with_one_covering_signer_is_refused(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    """The two-person rule always needs two principals, even when only one can sign the rung."""
+    policy = signed_policy(tmp_path, approval_keys, ("alice@operator", "carol@security"))
+    assert 4 in policy.two_person_rungs
+    rig = Rig(policy=policy, keys=approval_keys)
+    record = skip_to(rig, 4)
+    approval = rig.approval(record, "carol@security")
+    assert rig.verifier.precheck(approval, rig.session) is ReasonCode.TWO_PERSON_MISSING
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    assert decision.outcome is not Outcome.EXECUTE
+    (note,) = rig.decisions()[-1]["approvals"]
+    assert note["rejected"] == "two_person_missing"
+    from bladerunner.policy.engine import DecisionRefused
+
+    with pytest.raises(DecisionRefused, match="not_executable"):
+        rig.engine.execute(decision, [approval])
+    assert rig.calls() == []
+    assert rig.nonces.spent == set()
 
 
 def test_decide_takes_only_signed_bytes() -> None:
