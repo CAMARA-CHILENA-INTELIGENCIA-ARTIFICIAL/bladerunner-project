@@ -90,6 +90,7 @@ from bladerunner.policy.actuators import (
     ActionOrder,
     ActionResult,
     Actuator,
+    GuardedActuator,
     _issue_capability,
 )
 from bladerunner.policy.loader import (
@@ -587,11 +588,11 @@ class PolicyEngine:
             raise TypeError("clock must have now() and monotonic()")
         by_action: dict[ActionName, Actuator] = {}
         for actuator in actuators:
+            if not isinstance(actuator, GuardedActuator):
+                raise TypeError("an actuator must be a GuardedActuator")
             action = ActionName(actuator.action)
             if ACTION_RUNGS[action] != actuator.rung:
                 raise ValueError(f"the actuator for {action.value} is on the wrong rung")
-            if not callable(getattr(actuator, "apply", None)):
-                raise TypeError(f"the actuator for {action.value} has no apply(order)")
             if action in by_action:
                 raise ValueError(f"two actuators for {action.value}: one per action")
             by_action[action] = actuator
