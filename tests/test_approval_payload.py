@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""The signed approval payload v1: what an operator signs, byte for byte."""
+"""The signed approval payload v2: what an operator signs, byte for byte."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from tests.hunt_fakes import TEST_POLICY
 SHA = "a" * 64
 OTHER_SHA = "b" * 64
 NONCE = "0123456789abcdef" * 2
+CORROBORATIONS_SHA = "c" * 64
 
 
 def target() -> dict[str, Any]:
@@ -48,7 +49,7 @@ def target() -> dict[str, Any]:
 
 def raw(**changes: Any) -> dict[str, Any]:
     data: dict[str, Any] = {
-        "v": 1,
+        "v": 2,
         "session_id": "hs-0123456789abcdef",
         "proposal_id": "pr-1",
         "action": "quarantine",
@@ -57,6 +58,7 @@ def raw(**changes: Any) -> dict[str, Any]:
         "evidence": {"seq": 7, "sha256": SHA},
         "skip_from_rung": None,
         "justification_sha256": None,
+        "corroborations_sha256": CORROBORATIONS_SHA,
         "nonce": NONCE,
         "issued_at": "2026-01-02T03:04:05Z",
         "expires_at": "2026-01-02T03:09:05Z",
@@ -87,6 +89,7 @@ def test_round_trip_with_skip_and_extend_ttl() -> None:
             action="extend_ttl",
             rung=0,
             proposal_id=None,
+            corroborations_sha256=None,
             session_expires_at="2026-01-02T04:04:05Z",
         )
     )
@@ -97,11 +100,11 @@ def test_round_trip_with_skip_and_extend_ttl() -> None:
     "mutate",
     [
         lambda b: b" " + b,
-        lambda b: b.replace(b'"v":1', b'"v": 1'),
+        lambda b: b.replace(b'"v":2', b'"v": 2'),
         lambda b: b"\xef\xbb\xbf" + b,
         lambda b: b + b"\r\n",
         lambda b: b + b"\n",
-        lambda b: b'{"v":1,' + b[1:].replace(b',"v":1}', b"}"),
+        lambda b: b'{"v":2,' + b[1:].replace(b',"v":2}', b"}"),
         lambda b: b.replace(b'"action":"quarantine"', b'"action":"quarantin\\u0065"'),
     ],
     ids=["leading-space", "spacing", "bom", "crlf", "lf", "key-order", "escape"],
@@ -131,7 +134,7 @@ def _text(**changes: Any) -> str:
 @pytest.mark.parametrize(
     "data",
     [
-        _text().replace('"v":1', '"v":1,"v":1').encode(),
+        _text().replace('"v":2', '"v":2,"v":2').encode(),
         _text().replace('"rung":3', '"rung":NaN').encode(),
         _text().replace('"rung":3', '"rung":9007199254740992').encode(),
         _text().replace('"rung":3', '"rung":99999999999999999999999').encode(),
@@ -221,7 +224,13 @@ def test_dates_must_be_utc_without_fraction(stamp: str) -> None:
         parse_payload(encode(raw(issued_at=stamp)))
     with pytest.raises(PayloadError):
         parse_payload(encode(raw(expires_at=stamp)))
-    extend = raw(action="extend_ttl", rung=0, proposal_id=None, session_expires_at=stamp)
+    extend = raw(
+        action="extend_ttl",
+        rung=0,
+        proposal_id=None,
+        corroborations_sha256=None,
+        session_expires_at=stamp,
+    )
     with pytest.raises(PayloadError):
         parse_payload(encode(extend))
 
@@ -231,6 +240,7 @@ def extend_data(**changes: Any) -> dict[str, Any]:
         action="extend_ttl",
         rung=0,
         proposal_id=None,
+        corroborations_sha256=None,
         session_expires_at="2026-01-02T04:04:05Z",
     )
     data.update(changes)
@@ -250,6 +260,31 @@ def test_extend_ttl_requires_rung_zero_null_proposal_and_session_expiry() -> Non
     for changes in ({"rung": 0}, {"proposal_id": None}):
         with pytest.raises(PayloadError):
             parse_payload(encode(raw(**changes)))
+
+
+def test_version_one_is_refused() -> None:
+    # A v1 payload has no corroborations_sha256: the signer never saw the verdicts (ADR-012).
+    old = raw(v=1)
+    del old["corroborations_sha256"]
+    for data in (old, raw(v=1), raw(v=3)):
+        with pytest.raises(PayloadError):
+            parse_payload(encode(data))
+
+
+def test_an_approval_carries_the_hash_of_its_verdicts() -> None:
+    assert parse_payload(encode(raw())).corroborations_sha256 == CORROBORATIONS_SHA
+    for changes in ({"corroborations_sha256": None}, {"corroborations_sha256": "C" * 64}):
+        with pytest.raises(PayloadError):
+            parse_payload(encode(raw(**changes)))
+    missing = raw()
+    del missing["corroborations_sha256"]
+    with pytest.raises(PayloadError):
+        parse_payload(encode(missing))
+
+
+def test_an_extension_has_no_verdicts_to_sign() -> None:
+    with pytest.raises(PayloadError):
+        parse_payload(encode(extend_data(corroborations_sha256=CORROBORATIONS_SHA)))
 
 
 def test_skip_fields_are_both_null_or_both_set() -> None:

@@ -17,6 +17,7 @@ import pytest
 from bladerunner.approval import verifier as verifier_module
 from bladerunner.approval.payload import ApprovalPayload
 from bladerunner.approval.verifier import VerifiedApproval
+from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.proposals import ACTION, ProposalDraft, TargetRef
 from bladerunner.hunt.session import Mode, Scope
 from bladerunner.policy import engine
@@ -107,10 +108,14 @@ def session(**changes: Any) -> SessionView:
     return SessionView(**fields)
 
 
+def signed_hash(of: Proposal) -> str:
+    return corroborations_sha256([verdict.model_dump(mode="json") for verdict in of.corroborations])
+
+
 def approval(of: Proposal, *principals: str, **changes: Any) -> VerifiedApproval:
     """A ``VerifiedApproval`` as the verifier would return it, without running ssh-keygen."""
     fields: dict[str, Any] = {
-        "v": 1,
+        "v": 2,
         "session_id": SESSION_ID,
         "proposal_id": "pr-1",
         "action": of.action,
@@ -119,6 +124,7 @@ def approval(of: Proposal, *principals: str, **changes: Any) -> VerifiedApproval
         "evidence": {"seq": 3, "sha256": CHECKPOINT_SHA},
         "skip_from_rung": None,
         "justification_sha256": None,
+        "corroborations_sha256": signed_hash(of),
         "nonce": "0" * 32,
         "issued_at": stamp(NOW - timedelta(minutes=1)),
         "expires_at": stamp(NOW + timedelta(minutes=5)),

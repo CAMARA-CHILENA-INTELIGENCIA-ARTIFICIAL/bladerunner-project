@@ -207,7 +207,8 @@ def test_proposal_opened_holds_the_corroborations_and_the_justification() -> Non
     record = gate.engine.propose(draft, corroborations=[verdict], skip_justification=WHY)
     opened = gate.recorder.of_type("proposal_opened")[-1]
     assert opened["proposal_id"] == record.proposal_id
-    assert opened["corroborations"] == [verdict]
+    # Until TASK-026 a verdict is the proposer's claim, and the evidence says so (ADR-012).
+    assert opened["corroborations"] == [{**verdict, "declared_by": "proposer"}]
     assert opened["skip_justification"] == WHY
     assert opened["justification_sha256"] == WHY_SHA
     assert opened["target"] == {**SCOPE.model_dump(), "uid": FAKE_UID}
@@ -228,9 +229,24 @@ def test_a_justification_must_match_its_hash() -> None:
     assert gate.recorder.of_type("proposal_opened") == []
 
 
+def test_a_proposer_cannot_claim_another_declarer() -> None:
+    gate = Gate()
+    claimed = {"detector": "d", "verdict": "v", "evidence_refs": [], "declared_by": "detectors"}
+    gate.engine.propose(corroborations=[claimed])
+    [verdict] = gate.recorder.of_type("proposal_opened")[-1]["corroborations"]
+    assert verdict["declared_by"] == "proposer"
+
+
 def test_corroborations_must_be_plain_json() -> None:
     gate = Gate()
-    for bad in ([{"n": 1.5}], [{"set": {1}}]):
+    good = {"detector": "d", "verdict": "v", "evidence_refs": []}
+    for bad in (
+        [{"n": 1.5}],
+        [{"set": {1}}],
+        [{"detector": "d", "verdict": "v"}],
+        [{**good, "confidence": 1}],
+        [{**good, "evidence_refs": [7]}],
+    ):
         with pytest.raises(ValueError):
             gate.engine.propose(corroborations=bad)
     for bad_type in ("text", {"a": 1}):

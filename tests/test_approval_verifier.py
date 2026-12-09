@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -31,6 +32,7 @@ from bladerunner.approval.verifier import (
     VerifiedApproval,
 )
 from bladerunner.hunt import session as session_module
+from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from tests.approval_bench import OTHER_UID, ROLES, TWO_PERSON, VALIDITY, Bench, stamp, target
@@ -53,6 +55,7 @@ ORDER = [
     "wrong_rung",
     "wrong_target",
     "wrong_session_expiry",
+    "corroborations_mismatch",
     "target_recreated",
     "checkpoint_not_found",
     "checkpoint_superseded",
@@ -331,6 +334,7 @@ def test_an_extension_is_not_an_approval_of_an_action(tmp_path: Path, approval_k
         action="extend_ttl",
         rung=0,
         proposal_id=None,
+        corroborations_sha256=None,
         session_expires_at=stamp(bench.session.expires_at + timedelta(minutes=30)),
     )
     reject(bench, request, ReasonCode.WRONG_ACTION)
@@ -352,6 +356,69 @@ def test_wrong_target(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
     other = target(uid=OTHER_UID).model_dump()
     reject(bench, signed(bench, target=other), ReasonCode.WRONG_TARGET)
+
+
+VERDICTS = [
+    {"detector": "egress_burst", "verdict": "suspicious", "evidence_refs": ["events/000001"]},
+    {"detector": "credential_use", "verdict": "malicious", "evidence_refs": []},
+]
+
+
+def proposal_opened(bench: Bench) -> tuple[Path, dict[str, Any]]:
+    for name in sorted((bench.folder / "events").iterdir()):
+        event = json.loads(name.read_bytes())
+        if event["source"] == "session" and event["type"] == "proposal_opened":
+            return name, event
+    raise AssertionError("no proposal_opened")
+
+
+def test_corroborations_mismatch_when_the_payload_signs_other_verdicts(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys, verdicts=VERDICTS)
+    for others in ([], VERDICTS[:1], VERDICTS[::-1], [{**VERDICTS[0], "verdict": "benign"}]):
+        request = signed(bench, corroborations_sha256=corroborations_sha256(others))
+        reject(bench, request, ReasonCode.CORROBORATIONS_MISMATCH)
+    # The nonce was not spent: the approval of the verdicts that were recorded still goes through.
+    assert bench.verifier.verify(signed(bench), bench.session).payload.nonce == bench.cp.nonce
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda event: event["payload"]["corroborations"][0].update(verdict="benign"),
+        lambda event: event["payload"]["corroborations"].pop(),
+        lambda event: event["payload"]["corroborations"].reverse(),
+        lambda event: event["payload"].update(corroborations="none"),
+        lambda event: event["payload"].update(proposal_id="pr-9"),
+        lambda event: event.update(type="checkpoint"),
+        lambda event: event.update(source="netflow"),
+        lambda event: event.update(payload=[]),
+    ],
+    ids=["verdict", "dropped", "reordered", "not-a-list", "other-proposal", "type", "source",
+         "payload"],
+)  # fmt: skip
+def test_corroborations_mismatch_when_the_recorded_verdicts_changed_after_signing(
+    tmp_path: Path, approval_keys: Keys, change: Any
+) -> None:
+    bench = Bench(tmp_path, approval_keys, verdicts=VERDICTS)
+    request = signed(bench)
+    name, event = proposal_opened(bench)
+    change(event)
+    name.write_bytes(json.dumps(event).encode("utf-8"))
+    reject(bench, request, ReasonCode.CORROBORATIONS_MISMATCH)
+    assert bench.rejections() == ["corroborations_mismatch"]
+
+
+def test_corroborations_mismatch_comes_after_the_target_and_before_the_object(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Bench(tmp_path, approval_keys, verdicts=VERDICTS)
+    bench.resolver.recreate(bench.proposal.target)
+    other = corroborations_sha256([])
+    request = signed(bench, corroborations_sha256=other, target=target(uid=OTHER_UID).model_dump())
+    reject(bench, request, ReasonCode.WRONG_TARGET)
+    reject(bench, signed(bench, corroborations_sha256=other), ReasonCode.CORROBORATIONS_MISMATCH)
 
 
 @pytest.mark.parametrize("how", ["recreated", "deleted", "failing"])

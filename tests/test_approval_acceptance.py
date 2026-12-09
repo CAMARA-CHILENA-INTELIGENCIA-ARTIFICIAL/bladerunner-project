@@ -225,9 +225,10 @@ def extension(bench: Bench, extra: timedelta = EXTRA, **changes: Any) -> Approva
     cp = bench.session.checkpoint(actor="alice")
     assert cp.proposal_id is None
     fields: dict[str, Any] = {
-        "v": 1,
+        "v": 2,
         "session_id": bench.session.info.session_id,
         "proposal_id": None,
+        "corroborations_sha256": None,
         "action": "extend_ttl",
         "rung": 0,
         "target": bench.proposal.target.model_dump(),

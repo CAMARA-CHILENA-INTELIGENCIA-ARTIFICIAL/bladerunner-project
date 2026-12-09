@@ -74,6 +74,17 @@ def request_file(tmp_path: Path) -> Path:
     return path
 
 
+def evidence_of(request: Path) -> Path:
+    """The session folder that the request next to it was made in."""
+    return next((request.parent / "evidence").iterdir())
+
+
+def approve_args(request: Path, key: Path, *more: str) -> list[str]:
+    return [
+        "approve", str(request), "--key", str(key), "--evidence", str(evidence_of(request)), *more
+    ]  # fmt: skip
+
+
 def signers_for(key: Path, tmp_path: Path) -> Path:
     public = key.with_name(key.name + ".pub").read_text().split()
     signers = tmp_path / "signers"
@@ -136,7 +147,7 @@ def test_approve_signs_the_bytes_as_they_are(
     request_file: Path, ed25519_key: Any, tmp_path: Path
 ) -> None:
     key = ed25519_key(tmp_path, "alice")
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     assert result.exit_code == 0, result.output
     signature = Path(str(request_file) + ".sig").read_bytes()
     signers = signers_for(key, tmp_path)
@@ -150,7 +161,7 @@ def test_approve_prints_what_is_being_signed(
     request_file: Path, ed25519_key: Any, tmp_path: Path
 ) -> None:
     key = ed25519_key(tmp_path, "alice")
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     payload = parse_payload(request_file.read_bytes())
     for text in (
         payload.session_id, "quarantine", "rung 3", "shop", "checkout", f"uid={UID}",
@@ -164,7 +175,7 @@ def test_approve_shows_the_proposal_id(
     request_file: Path, ed25519_key: Any, tmp_path: Path
 ) -> None:
     key = ed25519_key(tmp_path, "alice")
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     payload = parse_payload(request_file.read_bytes())
     assert f"proposal: {payload.proposal_id}" in result.output
     assert "SKIP" not in result.output
@@ -190,7 +201,7 @@ def test_approve_shows_a_rung_skip_before_signing(
 
     monkeypatch.setattr(sshsig, "sign", failing)
     key = ed25519_key(tmp_path, "alice")
-    result = runner.invoke(cli.app, ["approve", str(path), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(path, key))
     assert f"SKIP: from rung 1 to rung 3, justification sha256={digest}" in result.output
     assert result.output.index("SKIP") < result.output.index("signing failed")
 
@@ -218,9 +229,7 @@ def test_approve_shows_the_new_session_expiry_of_an_extension(
 def test_approve_writes_to_out(request_file: Path, ed25519_key: Any, tmp_path: Path) -> None:
     key = ed25519_key(tmp_path, "alice")
     out = tmp_path / "chosen.sig"
-    result = runner.invoke(
-        cli.app, ["approve", str(request_file), "--key", str(key), "--out", str(out)]
-    )
+    result = runner.invoke(cli.app, approve_args(request_file, key, "--out", str(out)))
     assert result.exit_code == 0, result.output
     assert out.is_file()
     assert not Path(str(request_file) + ".sig").exists()
@@ -232,9 +241,7 @@ def test_approve_does_not_overwrite_a_signature(
     key = ed25519_key(tmp_path, "alice")
     out = tmp_path / "taken.sig"
     out.write_bytes(b"keep me")
-    result = runner.invoke(
-        cli.app, ["approve", str(request_file), "--key", str(key), "--out", str(out)]
-    )
+    result = runner.invoke(cli.app, approve_args(request_file, key, "--out", str(out)))
     assert result.exit_code != 0
     assert "already exists" in result.output
     assert out.read_bytes() == b"keep me"
@@ -251,7 +258,7 @@ def test_approve_refuses_non_canonical_bytes_and_signs_nothing(
 ) -> None:
     key = ed25519_key(tmp_path, "alice")
     request_file.write_bytes(mutate(request_file.read_bytes()))
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     assert result.exit_code != 0
     assert "not canonical" in result.output
     assert not Path(str(request_file) + ".sig").exists()
@@ -263,14 +270,14 @@ def test_approve_refuses_an_invalid_payload(
 ) -> None:
     key = ed25519_key(tmp_path, "alice")
     request_file.write_bytes(data)
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     assert result.exit_code != 0
     assert "not a valid approval payload" in result.output
     assert not Path(str(request_file) + ".sig").exists()
 
 
 def test_approve_with_a_missing_key_fails_cleanly(request_file: Path, tmp_path: Path) -> None:
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(tmp_path / "nope")])
+    result = runner.invoke(cli.app, approve_args(request_file, tmp_path / "nope"))
     assert result.exit_code == 1
     assert "key file was not found" in result.output
     assert "Traceback" not in result.output
@@ -288,7 +295,7 @@ def test_approve_with_a_missing_request_fails_cleanly(ed25519_key: Any, tmp_path
 def test_approve_reports_a_key_ssh_keygen_refuses(request_file: Path, tmp_path: Path) -> None:
     bogus = tmp_path / "bogus"
     bogus.write_text("not a key")
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(bogus)])
+    result = runner.invoke(cli.app, approve_args(request_file, bogus))
     assert result.exit_code == 1
     assert "signing failed" in result.output
     assert "Traceback" not in result.output
@@ -303,7 +310,7 @@ def test_approve_reports_a_missing_ssh_keygen(
         raise sshsig.SshKeygenMissing("gone")
 
     monkeypatch.setattr(sshsig, "sign", missing)
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     assert result.exit_code == 1
     assert "ssh-keygen was not found" in result.output
 
@@ -312,7 +319,7 @@ def test_approve_fails_closed_with_an_untrusted_ssh_keygen(
     request_file: Path, ed25519_key: Any, tmp_path: Path, untrusted_ssh_keygen: Path
 ) -> None:
     key = ed25519_key(tmp_path, "alice")
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     assert result.exit_code == 1
     assert "signer_tool_untrusted" in result.output
     assert HOSTILE_MARKER not in result.output
@@ -329,7 +336,7 @@ def test_approve_reports_an_oserror_while_signing(
         raise PermissionError("secret path")
 
     monkeypatch.setattr(sshsig, "sign", broken)
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     assert result.exit_code == 1
     assert "signing failed" in result.output
     assert "secret path" not in result.output
@@ -340,9 +347,7 @@ def test_approve_reports_an_unwritable_signature_path(
 ) -> None:
     key = ed25519_key(tmp_path, "alice")
     out = tmp_path / "no-such-folder" / "x.sig"
-    result = runner.invoke(
-        cli.app, ["approve", str(request_file), "--key", str(key), "--out", str(out)]
-    )
+    result = runner.invoke(cli.app, approve_args(request_file, key, "--out", str(out)))
     assert result.exit_code == 1
     assert "cannot write the signature" in result.output
     assert "Traceback" not in result.output
@@ -357,7 +362,7 @@ def test_approve_calls_json_valid_but_not_canonical_only_when_it_is(
     from bladerunner.hunt.canonical import canonical
 
     request_file.write_bytes(canonical(data))
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     assert result.exit_code != 0
     assert "not a valid approval payload" in result.output
 
@@ -515,7 +520,7 @@ def test_approve_refuses_a_hostile_action_and_never_echoes_it(
     data = json.loads(request_file.read_bytes())
     data["action"] = "quarantine\x1b[2J"
     request_file.write_bytes(canonical(data))
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     assert result.exit_code != 0
     assert "\x1b" not in result.output
     assert not Path(str(request_file) + ".sig").exists()
@@ -530,7 +535,7 @@ def test_approve_shows_the_summary_before_it_signs(
         raise sshsig.SshKeygenFailed("no")
 
     monkeypatch.setattr(sshsig, "sign", failing)
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     assert result.exit_code == 1
     assert "quarantine" in result.output and f"uid={UID}" in result.output
     assert result.output.index("quarantine") < result.output.index("signing failed")
@@ -563,7 +568,7 @@ def test_a_failed_write_leaves_no_partial_signature(
         return Failing(handle) if mode == "xb" else handle
 
     monkeypatch.setattr(builtins, "open", fake_open)
-    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    result = runner.invoke(cli.app, approve_args(request_file, key))
     assert result.exit_code == 1
     assert "cannot write the signature" in result.output
     assert not Path(str(request_file) + ".sig").exists()
@@ -586,3 +591,184 @@ def test_a_key_that_is_a_directory_fails_cleanly(request_file: Path, tmp_path: P
     assert result.exit_code == 1
     assert "Traceback" not in result.output
     assert not Path(str(request_file) + ".sig").exists()
+
+
+# --- The verdicts the operator signs (ADR-012) --------------------------------------------
+
+VERDICTS = [
+    {"detector": "egress_burst", "verdict": "suspicious", "evidence_refs": ["events/000001"]},
+    {"detector": "credential_use", "verdict": "malicious", "evidence_refs": ["a", "b"]},
+]
+
+
+def verdict_request(tmp_path: Path, verdicts: list[dict[str, Any]]) -> Path:
+    """A request for a proposal opened with ``verdicts``, in ``tmp_path/evidence``."""
+    session = make_session(tmp_path / "evidence")
+    record = open_proposal(session, DRAFT, actor="engine", corroborations=verdicts)
+    checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
+    data = session.approval_request(
+        record.proposal_id, checkpoint, action="quarantine", rung=3, target=TARGET,
+        valid_for=timedelta(minutes=5),
+    )  # fmt: skip
+    path = tmp_path / "request.json"
+    path.write_bytes(data)
+    return path
+
+
+def proposal_opened(folder: Path) -> tuple[Path, dict[str, Any]]:
+    for name in sorted((folder / "events").iterdir()):
+        event = json.loads(name.read_bytes())
+        if event["source"] == "session" and event["type"] == "proposal_opened":
+            return name, event
+    raise AssertionError("no proposal_opened")
+
+
+def test_approval_request_signs_the_hash_of_the_recorded_verdicts(tmp_path: Path) -> None:
+    from bladerunner.hunt.corroborations import corroborations_sha256
+
+    path = verdict_request(tmp_path, VERDICTS)
+    payload = parse_payload(path.read_bytes())
+    assert payload.v == 2
+    assert payload.corroborations_sha256 == corroborations_sha256(VERDICTS)
+    recorded = proposal_opened(evidence_of(path))[1]["payload"]["corroborations"]
+    assert payload.corroborations_sha256 == corroborations_sha256(recorded)
+
+
+def test_approval_request_without_verdicts_signs_the_empty_list(tmp_path: Path) -> None:
+    import hashlib
+
+    payload = parse_payload(verdict_request(tmp_path, []).read_bytes())
+    assert payload.corroborations_sha256 == hashlib.sha256(b"[]").hexdigest()
+
+
+def test_approval_request_for_an_extension_signs_no_verdicts(tmp_path: Path) -> None:
+    session = make_session(tmp_path)
+    checkpoint = session.checkpoint(actor="alice")
+    data = session.approval_request(
+        None, checkpoint, action="extend_ttl", rung=0,
+        target=TargetRef(cluster="local", namespace="shop", kind="Pod", name="checkout", uid=UID),
+        valid_for=timedelta(minutes=5),
+        session_expires_at=session.info.expires_at + timedelta(minutes=10),
+    )  # fmt: skip
+    assert parse_payload(data).corroborations_sha256 is None
+
+
+def test_approve_shows_each_verdict_before_signing(tmp_path: Path, ed25519_key: Any) -> None:
+    path = verdict_request(tmp_path, VERDICTS)
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, approve_args(path, key))
+    assert result.exit_code == 0, result.output
+    out = result.output
+    signed_at = out.index("signature written")
+    assert "declared by the proposer" in out
+    for text in (
+        'detector="egress_burst"', 'verdict="suspicious"', '"events/000001"',
+        'detector="credential_use"', 'verdict="malicious"', '["a", "b"]',
+    ):  # fmt: skip
+        assert text in out
+        assert out.index(text) < signed_at
+    assert out.index("egress_burst") < out.index("credential_use")  # in proposal order
+
+
+def test_approve_says_when_there_are_no_verdicts(
+    request_file: Path, ed25519_key: Any, tmp_path: Path
+) -> None:
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, approve_args(request_file, key))
+    assert result.exit_code == 0, result.output
+    assert "corroborations: none" in result.output
+    assert result.output.index("corroborations: none") < result.output.index("signature written")
+
+
+def test_approve_refuses_a_proposal_without_evidence(
+    request_file: Path, ed25519_key: Any, tmp_path: Path
+) -> None:
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, ["approve", str(request_file), "--key", str(key)])
+    assert result.exit_code == 1
+    assert "--evidence" in result.output
+    assert "nothing was signed" in result.output
+    assert not Path(str(request_file) + ".sig").exists()
+
+
+def test_approve_refuses_a_hash_of_other_verdicts(tmp_path: Path, ed25519_key: Any) -> None:
+    from bladerunner.hunt.canonical import canonical
+    from bladerunner.hunt.corroborations import corroborations_sha256
+
+    path = verdict_request(tmp_path, VERDICTS)
+    data = json.loads(path.read_bytes())
+    data["corroborations_sha256"] = corroborations_sha256(VERDICTS[:1])
+    path.write_bytes(canonical(data))
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, approve_args(path, key))
+    assert result.exit_code == 1
+    assert "corroborations" in result.output and "nothing was signed" in result.output
+    assert "egress_burst" not in result.output  # nothing that does not match is shown
+    assert not Path(str(path) + ".sig").exists()
+
+
+def test_approve_refuses_verdicts_changed_in_the_evidence(tmp_path: Path, ed25519_key: Any) -> None:
+    path = verdict_request(tmp_path, VERDICTS)
+    name, event = proposal_opened(evidence_of(path))
+    event["payload"]["corroborations"][0]["verdict"] = "benign"
+    name.write_bytes(json.dumps(event).encode("utf-8"))
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, approve_args(path, key))
+    assert result.exit_code == 1
+    assert "nothing was signed" in result.output
+    assert "benign" not in result.output
+    assert not Path(str(path) + ".sig").exists()
+
+
+@pytest.mark.parametrize("where", ["other-session", "missing", "no-proposal"])
+def test_approve_refuses_evidence_that_is_not_the_requests(
+    where: str, tmp_path: Path, ed25519_key: Any
+) -> None:
+    from bladerunner.hunt.canonical import canonical
+
+    path = verdict_request(tmp_path, VERDICTS)
+    folder = evidence_of(path)
+    if where == "other-session":
+        moved = folder.with_name("hs-0000000000000abc")
+        folder.rename(moved)
+        folder = moved
+    elif where == "missing":
+        folder = folder.with_name("hs-0000000000000abc")
+    else:
+        data = json.loads(path.read_bytes())
+        data["proposal_id"] = "pr-9"
+        path.write_bytes(canonical(data))
+    key = ed25519_key(tmp_path, "alice")
+    args = ["approve", str(path), "--key", str(key), "--evidence", str(folder)]
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 1, result.output
+    assert "nothing was signed" in result.output
+    assert "Traceback" not in result.output
+    assert not Path(str(path) + ".sig").exists()
+
+
+def test_approve_escapes_hostile_verdicts(
+    tmp_path: Path, ed25519_key: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hostile = "evil\x1b[2J\r\nsignature written to ok.sig\u202e\x7f\x00"
+    verdicts = [
+        {"detector": hostile, "verdict": 'say "yes"\\', "evidence_refs": ["\x1b]0;x\x07"]},
+        {"detector": "long", "verdict": "v" * 5000, "evidence_refs": []},
+    ]
+    path = verdict_request(tmp_path, verdicts)
+
+    def failing(payload: bytes, key: Path) -> bytes:
+        raise sshsig.SshKeygenFailed("no")
+
+    monkeypatch.setattr(sshsig, "sign", failing)
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, approve_args(path, key))
+    out = result.output
+    assert "signing failed" in out  # it got as far as signing: the verdicts were shown
+    for raw in ("\x1b", "\r", "\u202e", "\x7f", "\x00", "\x07"):
+        assert raw not in out
+    assert out.count("\n") == len(out.splitlines())  # no line broken by a verdict
+    assert "signature written" not in out.replace("\\r\\nsignature written", "")
+    assert "\\u001b" in out and "\\u202e" in out and '\\"yes\\"' in out
+    assert max(len(line) for line in out.splitlines()) < 400
+    assert out.isascii()

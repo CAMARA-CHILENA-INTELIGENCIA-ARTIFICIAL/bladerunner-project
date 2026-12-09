@@ -19,6 +19,7 @@ from bladerunner.approval.payload import ApprovalPayload, payload_bytes
 from bladerunner.approval.signers import load_allowed_signers
 from bladerunner.approval.verifier import ApprovalRequest, ApprovalVerifier
 from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.evidence import EvidenceStore, timeline
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.proposals import ProposalDraft, ProposalRecord, TargetRef
@@ -83,9 +84,11 @@ class Bench:
         checkpoint: bool = True,
         verify_extension: ExtensionVerifier = deny_extension,
         late_extension: bool = False,
+        verdicts: list[dict[str, Any]] | None = None,
     ) -> None:
         """``late_extension`` wires the verifier's own extension verifier through the session's
-        ``extension_verifier_factory`` instead of ``verify_extension``."""
+        ``extension_verifier_factory`` instead of ``verify_extension``. ``verdicts`` are the
+        corroborations the proposal is opened with."""
         self.keys = keys
         self.clock = ManualClock(START, 1000.25)
         self.root = root if root is not None else tmp_path / "evidence"
@@ -130,7 +133,10 @@ class Bench:
         self.folder = self.root / self.session.info.session_id
         self.session.apply(Event.PREPARE, actor="alice")
         self.session.apply(Event.SENSORS_READY, actor="alice")
-        self.proposal: ProposalRecord = open_proposal(self.session, draft(rung, name), actor="eng")
+        self.verdicts: list[dict[str, Any]] = list(verdicts or [])
+        self.proposal: ProposalRecord = open_proposal(
+            self.session, draft(rung, name), actor="eng", corroborations=self.verdicts
+        )
         self.cp: Checkpoint | None = None
         if checkpoint:
             self.take_checkpoint()
@@ -143,7 +149,7 @@ class Bench:
         cp = self.cp
         assert cp is not None
         base: dict[str, Any] = {
-            "v": 1,
+            "v": 2,
             "session_id": self.session.info.session_id,
             "proposal_id": self.proposal.proposal_id,
             "action": self.proposal.action,
@@ -152,6 +158,7 @@ class Bench:
             "evidence": {"seq": cp.seq, "sha256": cp.sha256},
             "skip_from_rung": None,
             "justification_sha256": None,
+            "corroborations_sha256": corroborations_sha256(self.verdicts),
             "nonce": cp.nonce,
             "issued_at": stamp(cp.issued_wall),
             "expires_at": stamp(cp.issued_wall + timedelta(minutes=5)),
