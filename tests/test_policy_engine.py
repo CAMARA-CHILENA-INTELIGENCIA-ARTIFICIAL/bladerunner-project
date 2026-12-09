@@ -783,6 +783,28 @@ def test_execute_needs_the_approvals_that_decide_checked(
     assert rig.engine.execute(decision, [both]).ok
 
 
+def test_execute_needs_two_principals_on_rung_4_whatever_the_policy_says(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    import dataclasses
+
+    from bladerunner.policy.engine import DecisionRefused
+
+    policy = dataclasses.replace(
+        signed_policy(tmp_path, approval_keys), two_person_rungs=frozenset()
+    )
+    rig = Rig(policy=policy, keys=approval_keys)
+    record = skip_to(rig, 4)
+    both = rig.approval(record, "carol@security", "dave@security")
+    decision = rig.engine.decide(record.proposal_id, [both])
+    assert decision.outcome is Outcome.EXECUTE
+    one = ApprovalRequest(both.payload, both.signatures[:1])
+    with pytest.raises(DecisionRefused, match="second_signer_missing"):
+        rig.engine.execute(decision, [one])
+    assert rig.calls() == [] and rig.nonces.spent == set()
+    assert rig.engine.execute(decision, [both]).ok
+
+
 def test_an_unsigned_decision_takes_no_approval() -> None:
     from bladerunner.policy.engine import DecisionRefused
 
