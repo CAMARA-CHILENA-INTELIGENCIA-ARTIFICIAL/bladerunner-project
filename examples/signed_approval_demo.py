@@ -59,9 +59,12 @@ def _expect(condition: bool, message: str) -> None:
 
 def _make_key(folder: Path) -> Path:
     """An ed25519 key without a passphrase, made by the real ssh-keygen."""
-    keygen = shutil.which("ssh-keygen")
-    if keygen is None:
-        _fail("ssh-keygen was not found on PATH; the demo needs it to make an operator key")
+    keygen = sshsig.configured_path()  # the fixed, checked path: never PATH
+    if keygen is None or not sshsig.tool_trusted():
+        _fail(
+            f"ssh-keygen at {keygen} is missing, not trusted or older than OpenSSH 8.2; the demo"
+            " needs it to make an operator key"
+        )
     key = folder / "operator_key"
     done = subprocess.run(  # nosec B603 - fixed argv, no shell
         [keygen, "-q", "-t", "ed25519", "-N", "", "-C", SIGNER, "-f", str(key)],

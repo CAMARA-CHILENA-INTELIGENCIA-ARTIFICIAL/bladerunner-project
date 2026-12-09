@@ -70,7 +70,15 @@ details, the `allowed_signers` format and the limits are in
   engine cannot tell whether two principals belong to the same human.
 - Python is not a sandbox: these checks do not protect against code that runs inside the
   controller's own process. Keep private keys off the host that runs the controller.
-- `ssh-keygen` must be installed; without it nothing is signed or verified.
+- `ssh-keygen` must be installed; without it nothing is signed or verified. Its path is fixed per
+  OS and never looked up on `PATH`: `/usr/bin/ssh-keygen` on POSIX and
+  `System32\OpenSSH\ssh-keygen.exe` under the Windows directory (read from the OS API, not from
+  `SystemRoot`) on Windows. A deployment may set another absolute path with
+  `bladerunner.approval.sshsig.configure`. Before its first use the binary must be root-owned and
+  not writable by group or others, with every directory up to `/` (POSIX, also after resolving
+  symbolic links), or lie under the Windows directory (Windows), and it must pass a probe for
+  OpenSSH 8.2. Otherwise nothing is signed (`bladerunner approve` exits non-zero) and every
+  approval is rejected with `signer_tool_untrusted`, without spending its nonce.
 - Approving does not execute actions by itself: the policy engine does, after it settles the
   approval (see below).
 - OpenSSH 8.2 or later is required: signed approvals use `ssh-keygen -Y find-principals`, which

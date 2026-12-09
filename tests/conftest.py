@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 
-import shutil
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -45,10 +44,15 @@ def anomalous_event() -> Event:
 
 @pytest.fixture
 def ssh_keygen() -> str:
-    """Path of the real ssh-keygen. Fails (never skips) when the binary is missing."""
-    found = shutil.which("ssh-keygen")
-    if found is None:
-        pytest.fail("ssh-keygen is required for these tests and was not found on PATH")
+    """Path of the real, trusted ssh-keygen: the fixed path of this OS (never PATH). Fails (never
+    skips) when it is missing or fails the trust check or the version probe."""
+    return _trusted_ssh_keygen()
+
+
+def _trusted_ssh_keygen() -> str:
+    found = sshsig.configured_path()
+    if found is None or not sshsig.tool_trusted():
+        pytest.fail(f"ssh-keygen is required for these tests and {found} is missing or untrusted")
     return found
 
 
@@ -75,9 +79,7 @@ APPROVAL_PRINCIPALS = ("alice@operator", "carol@security", "dave@security", "mal
 @pytest.fixture(scope="session")
 def approval_keys(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     """One real ed25519 key per test principal, made once. Fails (never skips) without ssh-keygen."""
-    found = shutil.which("ssh-keygen")
-    if found is None:
-        pytest.fail("ssh-keygen is required for these tests and was not found on PATH")
+    found = _trusted_ssh_keygen()
     folder = tmp_path_factory.mktemp("approval-keys")
     keys = {}
     for principal in APPROVAL_PRINCIPALS:

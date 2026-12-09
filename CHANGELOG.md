@@ -6,6 +6,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- `ssh-keygen` is no longer looked up on `PATH`, where a planted binary could accept any
+  signature. Its path is fixed per OS (`/usr/bin/ssh-keygen`; on Windows
+  `System32\OpenSSH\ssh-keygen.exe` under the Windows directory from the OS API) or set by the
+  deployment with `sshsig.configure`, and before its first use it must pass a trust check (POSIX:
+  the file and every directory up to `/`, also resolved, owned by root and not writable by group
+  or others; Windows: under the Windows directory) and an OpenSSH >= 8.2 probe. An untrusted tool
+  rejects every approval with the new reason `signer_tool_untrusted`, without spending its nonce,
+  and `bladerunner approve` fails closed (TASK-015).
 - The policy engine only accepts `GuardedActuator` instances as actuators; anything else (a
   duck-typed object with an `apply`) is a `TypeError` at construction (TASK-022).
 - The verification gate runs bandit on `src`, `scripts` and `examples`, not only on `src`; the

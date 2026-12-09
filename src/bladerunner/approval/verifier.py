@@ -329,6 +329,9 @@ class ApprovalVerifier:
             for signature in signatures
         ):
             return _Signed(payload, ReasonCode.BAD_SIGNATURE)
+        if not sshsig.tool_trusted():
+            # Nothing that ssh-keygen would say can be believed: no signature is checked.
+            return _Signed(payload, ReasonCode.SIGNER_TOOL_UNTRUSTED)
         right = EXTEND_TTL if payload.action == EXTEND_TTL else payload.rung
         roles = frozenset(role for role, allowed in self._roles.items() if right in allowed)
         covering = tuple(dict.fromkeys(self._signers.principals_for(roles)))

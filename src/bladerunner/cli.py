@@ -18,6 +18,7 @@ from rich.console import Console
 from bladerunner.actuators.log_only import LogOnlyActuator
 from bladerunner.approval import sshsig
 from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
+from bladerunner.approval.reasons import ReasonCode
 from bladerunner.core.actuator import BaseActuator
 from bladerunner.core.events import ActionKind
 from bladerunner.core.orchestrator import Orchestrator
@@ -127,6 +128,12 @@ def approve(
         typer.echo(f"session expires: {payload.session_expires_at}")
     try:
         signature = sshsig.sign(data, key)
+    except sshsig.SshKeygenUntrusted:
+        raise _fail(
+            f"{ReasonCode.SIGNER_TOOL_UNTRUSTED.value}: ssh-keygen at {sshsig.configured_path()}"
+            " is missing, not trusted (POSIX: root-owned and not writable by others; Windows:"
+            " under the Windows directory) or older than OpenSSH 8.2; nothing was signed"
+        ) from None
     except sshsig.SshKeygenMissing:
         raise _fail("ssh-keygen was not found") from None
     except (sshsig.SshKeygenFailed, OSError) as error:
