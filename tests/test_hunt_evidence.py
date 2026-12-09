@@ -592,20 +592,26 @@ def test_hostile_data_does_not_hold_an_abort(tmp_path: Path, text: str) -> None:
     session = open_hunt(tmp_path)
     payload = {f"k{i}": text for i in range(8)}  # two million characters
     redact = session._recorder._redactor.redact  # type: ignore[attr-defined]
-    reached = threading.Event()
+    reached, release = threading.Event(), threading.Event()
 
     def redacting(value: object) -> object:
-        reached.set()  # the observation is in the redactor: the abort lands in the middle of it
+        reached.set()  # the observation is in the redactor, and stays there until released
+        assert release.wait(WAIT)
         return redact(value)
 
     session._recorder._redactor.redact = redacting  # type: ignore[attr-defined]
     recording = threading.Thread(target=session.record, args=("agent", "stdout", payload))
     recording.start()
-    assert reached.wait(WAIT)
-    began = time.perf_counter()
-    assert session.apply(Event.ABORT, actor="ana") is State.CLOSED
-    assert session.state is State.CLOSED
-    assert time.perf_counter() - began < 1  # wall clock: waiting costs no CPU
+    try:
+        assert reached.wait(WAIT)
+        assert recording.is_alive()  # the abort lands while the observation is being recorded
+        began = time.perf_counter()
+        assert session.apply(Event.ABORT, actor="ana") is State.CLOSED
+        assert session.state is State.CLOSED
+        assert time.perf_counter() - began < 1  # wall clock: waiting costs no CPU
+        assert recording.is_alive()  # and the abort did not wait for it
+    finally:
+        release.set()
     recording.join(WAIT)
     assert not recording.is_alive()
     folder = tmp_path / session.info.session_id
