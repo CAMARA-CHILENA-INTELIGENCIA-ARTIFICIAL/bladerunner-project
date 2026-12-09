@@ -3,8 +3,10 @@
 """Hostile input costs what the limits allow, not what the agent sends.
 
 Each cap is a ratio against a baseline read in the same run, so that a slower machine or coverage
-instrumentation slows both sides alike. Where the design states an absolute cap (the redactor, an
-abort, the seal that follows it), the test checks it too. No test sleeps: threads meet on events.
+instrumentation slows both sides alike. Where the design states an absolute cap, the test checks it
+too. The cost of computing (the redactor) is measured in CPU time of the thread, so that a pause of the machine does not count. How
+long an abort or a seal waits is measured on the wall clock: a blocked thread spends no CPU. No test
+sleeps: threads meet on events.
 """
 
 from __future__ import annotations
@@ -53,6 +55,16 @@ def best_of(action: Callable[[], object], runs: int = 3) -> float:
     return best
 
 
+def cpu_best_of(action: Callable[[], object], runs: int = 3) -> float:
+    """Best CPU time of the calling thread. A pause of the machine does not count as work."""
+    best = float("inf")
+    for _ in range(runs):
+        began = time.thread_time()
+        action()
+        best = min(best, time.thread_time() - began)
+    return best
+
+
 def _nested(size: int) -> object:
     deep: list[object] = ["-u,"]
     for _ in range(size // 64):
@@ -97,8 +109,8 @@ def _check_redaction_cost(unit: str) -> None:
     plain, worst = _event_of("x" * 64 + "\n"), _event_of(unit)
     assert len(json.dumps(worst)) > LIMITS.event * 0.9
     assert not redactor.redact(worst).refused
-    base = best_of(lambda: redactor.redact(plain))
-    took = best_of(lambda: redactor.redact(worst), runs=1)
+    base = cpu_best_of(lambda: redactor.redact(plain))
+    took = cpu_best_of(lambda: redactor.redact(worst))
     assert took < 1
     # Over a plain event of the same size: about 4 times for the slowest unit when this was written.
     assert took < max(base, 1e-3) * 12
@@ -199,10 +211,12 @@ def test_an_abort_during_a_hostile_record_takes_under_a_second_and_the_seal_unde
 ) -> None:
     base_abort, base_seal = _abort_while_recording(tmp_path / "base", _record_payload(BASE))
     abort, seal = _abort_while_recording(tmp_path / "hostile", _record_payload(size))
+    # Wall clock on purpose: a thread blocked on a lock spends no CPU. The floors keep a ratio
+    # between two near-zero readings from deciding the test.
     assert abort < 1
     assert seal < 2
-    assert abort < max(base_abort, 1e-3) * RATIO
-    assert seal < max(base_seal, 1e-3) * RATIO
+    assert abort < max(base_abort, 0.05) * RATIO
+    assert seal < max(base_seal, 0.05) * RATIO
 
 
 def test_the_gated_store_holds_the_observation_until_released(tmp_path: Path) -> None:
