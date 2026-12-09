@@ -30,7 +30,6 @@ __all__ = [
     "Capability",
     "CapabilityRefused",
     "GuardedActuator",
-    "issue_capability",
 ]
 
 
@@ -43,7 +42,7 @@ class CapabilityRefused(PermissionError):
 
 
 class Capability:
-    """A one-use permission for one (decision_id, action, target). Only ``issue_capability`` makes one."""
+    """A one-use permission for one (decision_id, action, target). Only the engine makes one."""
 
     __slots__ = ("_action", "_decision_id", "_lock", "_spent", "_target")
 
@@ -83,8 +82,12 @@ class Capability:
             self._spent = True
 
 
-def issue_capability(decision_id: str, action: ActionName, target: TargetRef) -> Capability:
-    """Issue a capability. The policy engine is the only caller."""
+def _issue_capability(decision_id: str, action: ActionName, target: TargetRef) -> Capability:
+    """Issue a capability. The policy engine is the only caller.
+
+    Private, and not in ``__all__``: ``tests/test_policy_static.py`` reports any reference to it
+    outside this module and the engine.
+    """
     if not isinstance(decision_id, str) or not _DECISION_ID.fullmatch(decision_id):
         raise ValueError("decision_id must look like dc-<n>")
     if not isinstance(target, TargetRef):

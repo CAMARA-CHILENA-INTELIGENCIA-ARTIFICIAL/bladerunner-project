@@ -668,7 +668,8 @@ that lands while an actuator runs does not stop it.
 The v0.1 `enforce` mode is disabled. `bladerunner watch --mode enforce` and
 `Orchestrator(mode="enforce")` fail, and any mode other than `observe` is refused as unknown.
 `ProcessKillerActuator` is not wired anywhere. A test fails if code outside the engine applies an
-actuator, calls `revert` or instantiates the process killer (`tests/test_policy_static.py`); its
+actuator, references the private capability issuer, reaches an actuator's `_apply` or `_revert`
+hook, calls `revert` or instantiates the process killer (`tests/test_policy_static.py`); its
 limits are in `SECURITY.md`.
 
 ## Overview

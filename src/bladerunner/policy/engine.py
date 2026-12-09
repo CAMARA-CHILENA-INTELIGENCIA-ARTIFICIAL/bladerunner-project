@@ -89,7 +89,7 @@ from bladerunner.policy.actuators import (
     ActionOrder,
     ActionResult,
     Actuator,
-    issue_capability,
+    _issue_capability,
 )
 from bladerunner.policy.loader import MIN_CORROBORATIONS_FLOOR, MUST_BE_SIGNED, Policy
 from bladerunner.policy.models import (
@@ -837,7 +837,7 @@ class PolicyEngine:
         if session.state is State.CLOSED:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
-        capability = issue_capability(decision.decision_id, action, target)
+        capability = _issue_capability(decision.decision_id, action, target)
         result = self._apply(actuator, ActionOrder(decision.decision_id, target, capability))
         try:
             session.engine_finish(
