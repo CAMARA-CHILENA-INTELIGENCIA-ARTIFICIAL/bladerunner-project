@@ -480,7 +480,7 @@ bob@security   namespaces="bladerunner-approval" sk-ssh-ed25519@openssh.com AAAA
 ### Roles and limits
 
 `ApprovalVerifier` takes `roles` (which rungs each role may sign, and `"extend_ttl"`), the rungs
-that need two people (two distinct principals), the maximum validity of an approval (at most 15
+that need two people (two distinct principals; rung 4 always does), the maximum validity of an approval (at most 15
 minutes) and the clock skew (60 seconds by default). The policy engine builds those values from
 `policies/policy.json` ([Policy engine](#policy-engine)). Other limits: at most 4 signatures and 8 KiB of payload per request; at most 4
 extensions per session, and a session never lives more than 8 hours from its creation.
@@ -584,10 +584,11 @@ identifiers, never free text) and whether a signature is required. It runs ten s
    the session forgets it when its proposal ends (`reject`, a close, or a new proposal).
 9. Rungs 3 and 4 need at least one corroborating detector and a verified approval that matches the
    session, proposal, action, rung, target UID and evidence. A rung in the policy's
-   `two_person_rungs` (rung 4 in the shipped policy) always needs two different people, even when
-   only one principal of `allowed_signers` may sign it: a lone signature is refused
-   (`two_person_missing`), so such a deployment cannot execute that rung until a second signer is
-   added.
+   `two_person_rungs` always needs two different people, even when only one principal of
+   `allowed_signers` may sign it: a lone signature is refused (`two_person_missing`), so such a
+   deployment cannot execute that rung until a second signer is added. Rung 4 is always in that
+   set: the module's floor (`MUST_BE_TWO_PERSON`) holds for the loader, the engine and the verifier,
+   and a policy cannot remove it.
 10. Rungs 1 and 2 execute in `enforce` mode, with a notice, unless the adopter's policy requires a
     signature for them.
 

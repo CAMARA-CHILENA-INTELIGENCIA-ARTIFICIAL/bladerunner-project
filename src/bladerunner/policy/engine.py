@@ -59,6 +59,7 @@ from typing import Any, NoReturn, Protocol
 
 from bladerunner.approval.payload import ApprovalPayload
 from bladerunner.approval.verifier import (
+    MUST_BE_TWO_PERSON,
     ApprovalRejected,
     ApprovalVerifier,
     CheckedApproval,
@@ -91,7 +92,11 @@ from bladerunner.policy.actuators import (
     Actuator,
     _issue_capability,
 )
-from bladerunner.policy.loader import MIN_CORROBORATIONS_FLOOR, MUST_BE_SIGNED, Policy
+from bladerunner.policy.loader import (
+    MIN_CORROBORATIONS_FLOOR,
+    MUST_BE_SIGNED,
+    Policy,
+)
 from bladerunner.policy.models import (
     _DECISION_ID,
     _SHA256,
@@ -433,7 +438,7 @@ def evaluate(
         reasons.append(CORROBORATION_MISSING)
     if requires_signature and not matching:
         reasons.append(SIGNATURE_MISSING)
-    if int(requested) in policy.two_person_rungs:
+    if int(requested) in policy.two_person_rungs | MUST_BE_TWO_PERSON:
         principals = {principal for a in matching for principal in a.principals}
         if len(principals) < 2:
             reasons.append(SECOND_SIGNER_MISSING)
@@ -540,7 +545,10 @@ def _check_verifier(verifier: ApprovalVerifier, policy: Policy) -> None:
         for name, same in (
             ("signers", verifier.signers_text == policy.signers.text),
             ("roles", dict(verifier.roles) == dict(policy.signer_roles)),
-            ("two_person_rungs", verifier.two_person_rungs == policy.two_person_rungs),
+            (
+                "two_person_rungs",
+                verifier.two_person_rungs == policy.two_person_rungs | MUST_BE_TWO_PERSON,
+            ),
             ("max_validity", verifier.max_validity <= policy.approval_validity),
         )
         if not same
@@ -872,7 +880,7 @@ class PolicyEngine:
             raise DecisionRefused("approval_mismatch")  # unparsed, or the same one twice
         if distinct != entry.approvals:
             raise DecisionRefused("approval_mismatch")
-        if int(decision.requested) in self._policy.two_person_rungs:
+        if int(decision.requested) in self._policy.two_person_rungs | MUST_BE_TWO_PERSON:
             principals = {principal for approval in prepared for principal in approval.principals}
             if len(principals) < 2:
                 raise DecisionRefused("second_signer_missing")

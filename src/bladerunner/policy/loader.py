@@ -37,7 +37,7 @@ from types import MappingProxyType
 from typing import Any
 
 from bladerunner.approval.signers import AllowedSigners, SignersError, load_allowed_signers
-from bladerunner.approval.verifier import EXTEND_TTL, MAX_VALIDITY
+from bladerunner.approval.verifier import EXTEND_TTL, MAX_VALIDITY, MUST_BE_TWO_PERSON
 from bladerunner.hunt.events.schema import SchemaError, validate
 from bladerunner.hunt.proposals import (
     MAX_DEADLINE_S,
@@ -325,6 +325,9 @@ def load_policy(directory: Path) -> Policy:
     )
     if not MUST_BE_SIGNED <= required:
         raise PolicyError(f"{name}: signature_required_rungs must include rungs 3 and 4")
+    two_person = _rungs(_get(policy_json, "two_person_rungs", name), "two_person_rungs", name)
+    if not MUST_BE_TWO_PERSON <= two_person:
+        raise PolicyError(f"{name}: two_person_rungs must include rung 4")
     validity = timedelta(
         seconds=_whole(
             _get(policy_json, "approval_validity_s", name),
@@ -341,9 +344,7 @@ def load_policy(directory: Path) -> Policy:
         rung_actions=MappingProxyType(_rung_actions(policy_json, name)),
         signer_roles=MappingProxyType(roles),
         signature_required_rungs=required,
-        two_person_rungs=_rungs(
-            _get(policy_json, "two_person_rungs", name), "two_person_rungs", name
-        ),
+        two_person_rungs=two_person,
         approval_validity=validity,
         deadlines=MappingProxyType(_deadlines(policy_json, name)),
         max_ttl_extensions=_whole(

@@ -243,7 +243,7 @@ signers and thresholds live as code in the repo (proposed path:
 | Hunter models | Open-weights 7–8B inside the cluster; commercial APIs only as an optional second opinion, off by default |
 | Cloud provider | None fixed; platform-agnostic |
 | Rungs 1–2 in `enforce` | Automatic by policy with immediate notice (adopter default; an adopter may require a signature) |
-| Two-person rule for rung 4 | On by default when there is a second operator |
+| Two-person rule for rung 4 | Always on: two distinct principals, whatever the policy says (ADR-010 note, 2026-12-08) |
 | Does abort revert containment? | No; revert is a separate command |
 | Agents to simulate | Own agent, LangGraph service and coding agent, on a mock model |
 | Definition of M1 | Phase 1 on kind/k3d plus two arena scenarios with deterministic detectors; no trained model |
@@ -382,6 +382,15 @@ session after rung 1.
    justification, which is also stored in the evidence.
 6. The TTL, its signed extensions and the per-session `RoleBinding` cover
    all the rungs of the session.
+
+### Note (2026-12-08): rung 4 always needs two distinct principals
+
+Decision of the lead maintainer: rung 4 (`terminate`) always requires two
+distinct signing principals. This is a code floor, `MUST_BE_TWO_PERSON`, that a
+policy cannot lower: `load_policy` refuses a policy whose `two_person_rungs`
+does not include 4 (the policy schema requires it too), and the policy engine
+and the approval verifier apply the floor to objects built by hand. A policy
+may add more rungs to `two_person_rungs`, never remove 4.
 
 ### Alternatives
 

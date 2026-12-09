@@ -52,6 +52,9 @@ MAX_SIGNATURES = 4
 MAX_VALIDITY = timedelta(minutes=15)  # the module's cap; the policy sets a lower one
 MAX_SKEW = timedelta(minutes=5)
 EXTEND_TTL = "extend_ttl"
+# Rung 4 (terminate) always needs two distinct principals, whatever a policy lists. The policy
+# package enforces the same floor on what it loads and decides (``hunt <- approval <- policy``).
+MUST_BE_TWO_PERSON = frozenset({4})
 _ARMOR = b"-----BEGIN SSH SIGNATURE-----"
 _STAMP = "%Y-%m-%dT%H:%M:%SZ"
 _TOKEN = object()
@@ -165,7 +168,7 @@ class ApprovalVerifier:
         self._resolver = resolver
         self._max_validity = max_validity
         self._skew = skew
-        self._two_person = two_person_rungs
+        self._two_person = two_person_rungs | MUST_BE_TWO_PERSON
 
     @property
     def resolver(self) -> TargetResolver:
@@ -184,7 +187,7 @@ class ApprovalVerifier:
 
     @property
     def two_person_rungs(self) -> frozenset[int]:
-        """The rungs that need two distinct signers."""
+        """The rungs that need two distinct signers: the given ones and always rung 4."""
         return self._two_person
 
     @property

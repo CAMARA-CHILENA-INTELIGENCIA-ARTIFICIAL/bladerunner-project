@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Rung 4 always needs two distinct principals, whatever the policy says: `two_person_rungs` must
+  include 4 (`load_policy` and the policy schema refuse a policy without it), and the engine and
+  the approval verifier apply the floor (`MUST_BE_TWO_PERSON`) to objects built by hand. The event
+  schema validator gains `contains` for it (TASK-022).
 - The policy engine is the only path from a proposal to an actuator. The session accepts
   `propose`, `authorize`, `action_finished`, `containment_held`, `containment_failed` and
   `continue_hunt` only from the engine bound to it, with a decision that carries a MAC the session
