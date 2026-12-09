@@ -10,7 +10,7 @@ import contextlib
 import json
 import logging
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 
 import typer
 from rich.console import Console
@@ -25,6 +25,8 @@ from bladerunner.core.orchestrator import Orchestrator
 from bladerunner.detectors.anomaly import AnomalyDetector
 from bladerunner.detectors.rule_based import RuleBasedDetector
 from bladerunner.hunt.canonical import CanonicalError, canonical
+from bladerunner.hunt.corroborations import corroborations_sha256, signed_verdicts
+from bladerunner.hunt.evidence import read_event, verify_prefix
 from bladerunner.sensors.process_sensor import ProcessSensor
 
 app = typer.Typer(help="Bladerunner — Open Source Agent Hunter")
@@ -94,6 +96,79 @@ def _read_payload(request: Path) -> tuple[bytes, ApprovalPayload]:
         raise _fail(f"the request is not a valid approval payload ({error})") from None
 
 
+# Characters of a value read from the evidence that are shown. The evidence holds what the hunted
+# agent did, so these values are hostile: each is quoted, escaped to printable ASCII, and cut.
+_SHOWN = 120
+_NOT_SIGNED = "nothing was signed"
+
+
+def _shown(value: object) -> str:
+    """A value from the evidence, safe for a terminal: one quoted line of printable ASCII."""
+    text = value if type(value) is str else repr(value)
+    quoted = json.dumps(text[:_SHOWN], ensure_ascii=True).replace("\x7f", "\\u007f")
+    return quoted if len(text) <= _SHOWN else f"{quoted}...(+{len(text) - _SHOWN} characters)"
+
+
+def _recorded_verdicts(folder: Path | None, payload: ApprovalPayload) -> list[dict[str, object]]:
+    """The verdicts of the request's proposal, read from its session's evidence (ADR-012).
+
+    The folder must be the session's, intact up to the signed checkpoint, and hold the
+    proposal's ``proposal_opened``, whose verdicts must hash to ``corroborations_sha256``.
+    Anything else refuses to sign: the operator signs only verdicts that were shown.
+    """
+    if folder is None:
+        raise _fail(
+            "an approval of a proposal needs --evidence <session folder>, to show the verdicts"
+            f" it signs: {_NOT_SIGNED}"
+        )
+    if folder.name != payload.session_id:
+        raise _fail(f"--evidence is not the folder of session {payload.session_id}: {_NOT_SIGNED}")
+    seq = payload.evidence.seq
+    if verify_prefix(folder, seq) != payload.evidence.sha256:
+        raise _fail(
+            f"the evidence does not hold, intact, the checkpoint the request names: {_NOT_SIGNED}"
+        )
+    for number in range(seq - 1, 0, -1):
+        try:
+            event = read_event(folder, number)[1]
+        except (OSError, ValueError):
+            break
+        body = event.get("payload")
+        if (
+            event.get("source") == "session"
+            and event.get("type") == "proposal_opened"
+            and isinstance(body, dict)
+            and body.get("proposal_id") == payload.proposal_id
+        ):
+            recorded = body.get("corroborations")
+            try:
+                same = corroborations_sha256(recorded) == payload.corroborations_sha256
+            except ValueError:
+                same = False
+            if not same:
+                raise _fail(
+                    "the corroborations recorded for the proposal do not match the request's"
+                    f" corroborations_sha256: {_NOT_SIGNED}"
+                )
+            return signed_verdicts(recorded)
+    raise _fail(f"the evidence does not record the request's proposal: {_NOT_SIGNED}")
+
+
+def _show_verdicts(verdicts: list[dict[str, object]]) -> None:
+    if not verdicts:
+        typer.echo("corroborations: none")
+        return
+    typer.echo(
+        f"corroborations: {len(verdicts)}, declared by the proposer (no detector checked them):"
+    )
+    for number, verdict in enumerate(verdicts, start=1):
+        refs = ", ".join(_shown(ref) for ref in cast(list[object], verdict["evidence_refs"]))
+        typer.echo(
+            f"  {number}. detector={_shown(verdict['detector'])}"
+            f" verdict={_shown(verdict['verdict'])} refs=[{refs}]"
+        )
+
+
 @app.command()
 def approve(
     request: Annotated[
@@ -101,14 +176,27 @@ def approve(
     ],
     key: Annotated[Path, typer.Option("--key", help="Private key of the operator (ssh-keygen -Y)")],
     out: Annotated[Path | None, typer.Option("--out", help="Where to write the signature")] = None,
+    evidence: Annotated[
+        Path | None,
+        typer.Option(
+            "--evidence",
+            help="The session's evidence folder: needed to approve a proposal, whose verdicts"
+            " are read from it and shown before signing",
+        ),
+    ] = None,
 ) -> None:
-    """Sign an approval request exactly as it is. It never rebuilds or reformats the payload."""
+    """Sign an approval request exactly as it is. It never rebuilds or reformats the payload.
+
+    For a proposal it first reads the verdicts recorded with it from ``--evidence``, refuses if
+    they do not hash to the request's ``corroborations_sha256``, and shows each one.
+    """
     data, payload = _read_payload(request)
     target_path = out if out is not None else request.with_name(request.name + ".sig")
     if target_path.exists():
         raise _fail(f"{target_path} already exists: it is not overwritten")
     if not key.is_file():
         raise _fail("the key file was not found")
+    verdicts = None if payload.proposal_id is None else _recorded_verdicts(evidence, payload)
     target = payload.target
     typer.echo(f"session:  {payload.session_id}")
     typer.echo(f"proposal: {payload.proposal_id if payload.proposal_id is not None else 'none'}")
@@ -123,6 +211,8 @@ def approve(
         f"uid={target.uid}"
     )
     typer.echo(f"evidence: seq={payload.evidence.seq} sha256={payload.evidence.sha256}")
+    if verdicts is not None:
+        _show_verdicts(verdicts)
     typer.echo(f"valid:    {payload.issued_at} -> {payload.expires_at}")
     if payload.session_expires_at is not None:
         typer.echo(f"session expires: {payload.session_expires_at}")

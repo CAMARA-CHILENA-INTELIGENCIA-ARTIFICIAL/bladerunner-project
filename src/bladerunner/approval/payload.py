@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""The signed approval payload v1: the exact bytes an operator signs.
+"""The signed approval payload v2: the exact bytes an operator signs.
+
+v2 adds ``corroborations_sha256``, the hash of the proposal's verdicts that the operator saw
+(``hunt.corroborations``, ADR-012): set for an approval, null only for ``extend_ttl``. A v1
+payload is refused.
 
 ``parse_payload`` accepts only canonical bytes, so the bytes that were signed and the bytes
 that were read are the same; any other spelling of the same JSON is refused.
@@ -55,7 +59,7 @@ class EvidenceRef(BaseModel, frozen=True, extra="forbid", strict=True):
 
 
 class ApprovalPayload(BaseModel, frozen=True, extra="forbid", strict=True):
-    v: Annotated[int, Field(ge=1, le=1)]
+    v: Annotated[int, Field(ge=2, le=2)]
     session_id: Annotated[str, StringConstraints(pattern=_SESSION_ID)]
     proposal_id: Annotated[str, StringConstraints(pattern=PROPOSAL_ID.pattern)] | None
     action: Annotated[str, StringConstraints(pattern=ACTION.pattern)]
@@ -64,6 +68,7 @@ class ApprovalPayload(BaseModel, frozen=True, extra="forbid", strict=True):
     evidence: EvidenceRef
     skip_from_rung: Rung | None
     justification_sha256: Hex256 | None
+    corroborations_sha256: Hex256 | None
     nonce: Annotated[str, StringConstraints(pattern=_NONCE.pattern)]
     issued_at: Stamp
     expires_at: Stamp
@@ -76,10 +81,22 @@ class ApprovalPayload(BaseModel, frozen=True, extra="forbid", strict=True):
         if extends != (self.rung == 0):
             raise ValueError("rung 0 is for extend_ttl, and only for it")
         if extends:
-            if self.proposal_id is not None or self.session_expires_at is None:
-                raise ValueError("extend_ttl has no proposal and names the new session expiry")
-        elif self.proposal_id is None or self.session_expires_at is not None:
-            raise ValueError("an approval names a proposal and no session expiry")
+            if (
+                self.proposal_id is not None
+                or self.corroborations_sha256 is not None
+                or self.session_expires_at is None
+            ):
+                raise ValueError(
+                    "extend_ttl has no proposal and no verdicts, and names the new session expiry"
+                )
+        elif (
+            self.proposal_id is None
+            or self.corroborations_sha256 is None
+            or self.session_expires_at is not None
+        ):
+            raise ValueError(
+                "an approval names a proposal and the hash of its verdicts, and no session expiry"
+            )
 
 
 def payload_bytes(payload: ApprovalPayload) -> bytes:

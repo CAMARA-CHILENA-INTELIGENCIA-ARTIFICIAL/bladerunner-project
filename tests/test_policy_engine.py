@@ -286,7 +286,8 @@ def test_propose_opens_the_whole_proposal() -> None:
     opened = rig.recorder.of_type("proposal_opened")[-1]
     assert opened["actor"] == ENGINE_ACTOR
     assert opened["target"] == TARGET.model_dump()
-    assert opened["corroborations"] == [rig.verdict().model_dump(mode="json")]
+    declared = {**rig.verdict().model_dump(mode="json"), "declared_by": "proposer"}
+    assert opened["corroborations"] == [declared]
     assert (opened["skip_justification"], opened["justification_sha256"]) == (WHY, WHY_SHA)
     assert rig.session.state is State.PROPOSAL
 

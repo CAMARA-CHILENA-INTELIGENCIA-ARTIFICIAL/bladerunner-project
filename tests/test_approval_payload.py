@@ -168,9 +168,12 @@ def test_missing_key_is_refused() -> None:
 @pytest.mark.parametrize(
     "changes",
     [
-        {"v": 2},
+        {"v": 1},
+        {"v": 3},
         {"v": True},
-        {"v": "1"},
+        {"v": "2"},
+        {"corroborations_sha256": "A" * 64},
+        {"corroborations_sha256": "a" * 63},
         {"rung": "3"},
         {"rung": True},
         {"rung": 5},

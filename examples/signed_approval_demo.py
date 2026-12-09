@@ -4,7 +4,8 @@
 
 A session in ``enforce`` mode climbs the containment ladder. Rungs 1 (suspend) and 2 (isolate the
 network) run by policy. Rung 3 (revoke access) is irreversible: the engine only proposes it, refuses
-it without a signature, and runs it after a person signs it with ``bladerunner approve``. The
+it without a signature, and runs it after a person signs it with ``bladerunner approve``, which
+reads the session's evidence and shows the verdicts the proposer cites before signing them. The
 same signature cannot be used twice. Then the evidence is sealed and checked, and a copy that was
 changed on purpose is caught.
 
@@ -87,12 +88,14 @@ def _trusting_policy(folder: Path, key: Path) -> Path:
     return copy
 
 
-def _sign(request: bytes, key: Path, folder: Path) -> bytes:
-    """The real ``bladerunner approve`` command signs the request, as an operator would."""
+def _sign(request: bytes, key: Path, folder: Path, evidence: Path) -> bytes:
+    """The real ``bladerunner approve`` command signs the request, as an operator would. It reads
+    the session's ``evidence`` to show the verdicts that it signs."""
     path = folder / "request.json"
     path.write_bytes(request)
+    argv = [sys.executable, "-m", "bladerunner.cli", "approve", str(path), "--key", str(key)]
     done = subprocess.run(  # nosec B603 - fixed argv, this interpreter, no shell
-        [sys.executable, "-m", "bladerunner.cli", "approve", str(path), "--key", str(key)],
+        [*argv, "--evidence", str(evidence)],
         capture_output=True,
         check=False,
         timeout=120,
@@ -217,7 +220,7 @@ def _run(folder: Path, clock: ManualClock) -> int:
     _climb(engine, session, spies, proposal(1))
     _climb(engine, session, spies, proposal(2))
 
-    print("4. Rung 3 (revoke access) is irreversible. Two detectors corroborate it:")
+    print("4. Rung 3 (revoke access) is irreversible. The proposer cites two verdicts for it:")
     verdicts = tuple(Verdict(detector=d, verdict="suspicious", evidence_refs=(seen,)) for d in
                      ("egress_burst", "credential_use"))  # fmt: skip
     record = engine.propose(proposal(3, corroborations=verdicts))
@@ -254,7 +257,7 @@ def _run(folder: Path, clock: ManualClock) -> int:
         target=record.target, skip_from_rung=None, justification_sha256=None,
         valid_for=timedelta(minutes=5),
     )  # fmt: skip
-    approval = ApprovalRequest(request, (_sign(request, key, folder),))
+    approval = ApprovalRequest(request, (_sign(request, key, folder, path),))
     nonce = str(json.loads(request)["nonce"])
     decision = engine.decide(record.proposal_id, [approval])
     _expect(decision.outcome is Outcome.EXECUTE, "the signed rung 3 was not left to execute")

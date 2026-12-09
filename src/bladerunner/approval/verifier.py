@@ -33,6 +33,7 @@ from bladerunner.approval.canonical import CanonicalError, canonical
 from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
 from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.signers import AllowedSigners
+from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.gate import Settlement
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import ApprovalRequest, NonceConsumer, TargetResolver
@@ -465,6 +466,35 @@ def _proposal(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode 
         return ReasonCode.WRONG_RUNG
     if payload.target != proposal.target:
         return ReasonCode.WRONG_TARGET
+    return _corroborations(payload, context)
+
+
+def _corroborations(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
+    """Step 3, last: the signed hash is that of the verdicts recorded with the proposal.
+
+    They are read from the evidence on disk, the event ``proposal_opened`` of the proposal in
+    force, so what the operator was shown and what the session holds are the same (ADR-012).
+    """
+    seq = context.proposal_seq
+    try:
+        event = context.recorder.read_event(seq)[1]
+    except Exception:  # noqa: BLE001 - what cannot be read is not evidence
+        return ReasonCode.EVIDENCE_UNREADABLE
+    body = event.get("payload")
+    if (
+        event.get("source") != "session"
+        or event.get("type") != "proposal_opened"
+        or event.get("seq") != seq
+        or not isinstance(body, dict)
+        or body.get("proposal_id") != payload.proposal_id
+    ):
+        return ReasonCode.CORROBORATIONS_MISMATCH
+    try:
+        recorded = corroborations_sha256(body.get("corroborations"))
+    except ValueError:
+        return ReasonCode.CORROBORATIONS_MISMATCH
+    if recorded != payload.corroborations_sha256:
+        return ReasonCode.CORROBORATIONS_MISMATCH
     return None
 
 
