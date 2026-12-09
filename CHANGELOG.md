@@ -11,7 +11,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `System32\OpenSSH\ssh-keygen.exe` under the Windows directory from the OS API) or set by the
   deployment with `sshsig.configure`, and before its first use it must pass a trust check (POSIX:
   the file and every directory up to `/`, also resolved, owned by root and not writable by group
-  or others; Windows: under the Windows directory) and an OpenSSH >= 8.2 probe. An untrusted tool
+  or others; Windows: the path itself under the Windows directory, with no link or junction in
+  any component) and an OpenSSH >= 8.2 probe, run once per path; the checked, resolved path is the
+  one that runs. An untrusted tool
   rejects every approval with the new reason `signer_tool_untrusted`, without spending its nonce,
   and `bladerunner approve` fails closed (TASK-015).
 - The policy engine only accepts `GuardedActuator` instances as actuators; anything else (a

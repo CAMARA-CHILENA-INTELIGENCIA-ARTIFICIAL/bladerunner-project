@@ -506,10 +506,12 @@ the chain and the hashes of an approval pass through the evidence redactor uncha
   (from `GetSystemWindowsDirectoryW`, not from the environment) on Windows, or the absolute path
   that the deployment passes to `sshsig.configure`. Before its first use the path must pass a
   trust check (POSIX: the file and every directory up to `/`, as given and resolved, owned by root
-  and not writable by group or others; Windows: the resolved file under the Windows directory) and
-  a probe (`-Y find-principals` without arguments must answer "Too few arguments", as OpenSSH 8.2
-  and later do). A pass is kept for the process until `configure` is called again; a failure is
-  checked again next time. If it is missing or fails, signing raises `SshKeygenUntrusted` and the
+  and not writable by group or others; Windows: the configured path itself under the Windows
+  directory, no component a symbolic link or reparse point such as a junction, and resolving to
+  itself) and a probe (`-Y find-principals` without arguments must answer "Too few arguments", as
+  OpenSSH 8.2 and later do). The path that runs is the one the trust check resolved. The probe's
+  result, pass or fail, is kept for the process until `configure` is called again; a failed trust
+  check (which starts no process) is checked again next time. If it is missing or fails, signing raises `SshKeygenUntrusted` and the
   verifier rejects with `signer_tool_untrusted` without spending the nonce.
 - Approving does not execute anything by itself. The policy engine binds execution to the
   session's `authorize` transition together with the `approval_accepted` record

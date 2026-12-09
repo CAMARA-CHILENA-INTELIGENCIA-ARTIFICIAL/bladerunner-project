@@ -76,9 +76,14 @@ details, the `allowed_signers` format and the limits are in
   `SystemRoot`) on Windows. A deployment may set another absolute path with
   `bladerunner.approval.sshsig.configure`. Before its first use the binary must be root-owned and
   not writable by group or others, with every directory up to `/` (POSIX, also after resolving
-  symbolic links), or lie under the Windows directory (Windows), and it must pass a probe for
-  OpenSSH 8.2. Otherwise nothing is signed (`bladerunner approve` exits non-zero) and every
-  approval is rejected with `signer_tool_untrusted`, without spending its nonce.
+  symbolic links), or (Windows) the configured path itself must lie under the Windows directory
+  with no symbolic link, junction or other reparse point in any component; the path that was
+  checked, resolved, is the one that runs. It must also pass a probe for OpenSSH 8.2, run once
+  per configured path. Configure only a folder that only administrators can write to: on Windows
+  the check is about location, and some folders under the Windows directory (such as
+  `C:\Windows\Temp`) are writable by users. Otherwise nothing is signed (`bladerunner approve`
+  exits non-zero) and every approval is rejected with `signer_tool_untrusted`, without spending
+  its nonce.
 - Approving does not execute actions by itself: the policy engine does, after it settles the
   approval (see below).
 - OpenSSH 8.2 or later is required: signed approvals use `ssh-keygen -Y find-principals`, which

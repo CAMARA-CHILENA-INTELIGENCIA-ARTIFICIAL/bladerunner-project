@@ -255,7 +255,10 @@ def test_a_fake_ssh_keygen_first_on_path_is_never_used(
     assert sshsig.verify(PAYLOAD, GARBAGE, signers, "alice@operator") is False
     assert sshsig.find_principals(GARBAGE, signers) == ()
     assert started and str(fake) not in started
-    assert set(started) == {sshsig.configured_path()}
+    configured = sshsig.configured_path()
+    assert configured is not None
+    # What runs is the resolved path, which on Windows may differ only in case.
+    assert {os.path.normcase(binary) for binary in started} == {os.path.normcase(configured)}
 
 
 def test_the_default_path_is_fixed_per_os(monkeypatch: pytest.MonkeyPatch) -> None:

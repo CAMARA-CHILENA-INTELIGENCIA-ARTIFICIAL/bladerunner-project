@@ -104,7 +104,8 @@ an SSH key (`ssh-keygen` from OpenSSH 8.2 or later must be installed: it needs
 `/usr/bin/ssh-keygen` on Linux and macOS, `System32\OpenSSH\ssh-keygen.exe` under the Windows
 directory on Windows; a deployment may set another absolute path with
 `bladerunner.approval.sshsig.configure`. It must be owned by root and not writable by others,
-nor any directory above it (POSIX), or lie under the Windows directory (Windows); otherwise
+nor any directory above it (POSIX), or lie under the Windows directory with no link or junction
+in its path (Windows); otherwise
 nothing is signed or accepted (`signer_tool_untrusted`):
 
 ```bash

@@ -7,9 +7,10 @@ up on ``PATH``: ``/usr/bin/ssh-keygen`` on POSIX and ``System32\\OpenSSH\\ssh-ke
 the Windows directory (read from the OS API, not from an environment variable) on Windows. A
 deployment may set another absolute path with ``configure``. Before its first use the path must
 pass a trust check: on POSIX the file and every directory up to ``/`` (also after resolving
-symbolic links) are owned by root and not writable by group or others; on Windows the resolved
-file is under the Windows directory. Then a version probe runs once. A path that fails either
-check is never run for a signature: ``sign`` raises ``SshKeygenUntrusted`` and the verifier
+symbolic links) are owned by root and not writable by group or others; on Windows the path is
+under the Windows directory and no component of it is a link or reparse point (a junction). What
+runs is the path that was checked, resolved. Then a version probe runs once; its result, pass or
+fail, is kept until ``configure``. A path that fails either check is never run for a signature: ``sign`` raises ``SshKeygenUntrusted`` and the verifier
 rejects with ``signer_tool_untrusted``.
 
 Every call is an argv list without a shell and with a timeout. Only exit code 0 is success; a
@@ -33,6 +34,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import ModuleType
 from typing import IO, Protocol, cast
 
 from bladerunner.approval.reasons import ReasonCode
@@ -77,33 +79,36 @@ class _StatResult(Protocol):
 _Stat = Callable[[str], _StatResult]
 _RealPath = Callable[[str], str]
 
-# The deployment's path (None: the default of this OS), the path that passed both checks, and a
-# counter that ``configure`` bumps so that a check that was running then is not cached.
+# The deployment's path (None: the default of this OS); the last probe of it as (configured path,
+# resolved path, passed); and a counter that ``configure`` bumps so that a check that was running
+# then is not cached.
 _state_lock = threading.Lock()
 _configured: str | None = None
-_verified: str | None = None
+_probed: tuple[str, str, bool] | None = None
 _generation = 0
+_REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: junctions, symlinks, mount points
 
 
 def configure(path: Path) -> None:
     """Use ``path`` as ssh-keygen from now on. It must be absolute; it is checked before its first
-    use, and any path checked before is checked again. Raises ValueError for a relative path."""
-    global _configured, _verified, _generation
+    use, and any earlier result (pass or failed probe) is dropped. Raises ValueError for a
+    relative path."""
+    global _configured, _probed, _generation
     candidate = Path(path)
     if not candidate.is_absolute():
         raise ValueError("the ssh-keygen path must be absolute")
     with _state_lock:
         _configured = str(candidate)
-        _verified = None
+        _probed = None
         _generation += 1
 
 
 def _forget_binary() -> None:
     """Back to the default path, with nothing checked. For tests."""
-    global _configured, _verified, _generation
+    global _configured, _probed, _generation
     with _state_lock:
         _configured = None
-        _verified = None
+        _probed = None
         _generation += 1
 
 
@@ -136,30 +141,30 @@ def _default_path(windows: bool) -> str | None:
 
 
 def configured_path() -> str | None:
-    """The path that will be checked and run: the configured one or the default of this OS."""
+    """The configured path, or the default of this OS. What runs is the path that the trust
+    check resolves from it (on Windows, the same path)."""
     with _state_lock:
         configured = _configured
     return configured if configured is not None else _default_path(_IS_WINDOWS)
 
 
-def _posix_chain(path: str, lstat: _Stat, links: bool) -> bool:
-    """``path`` and every directory up to ``/``: owned by root, no group or other write.
-
-    The file must be a regular executable and each parent a directory. A symbolic link (only if
-    ``links``) must be owned by root; what it points to is checked through the resolved chain.
-    """
+def _chain(
+    path: str, lstat: _Stat, pathmod: ModuleType, entry: Callable[[_StatResult, bool], bool]
+) -> bool:
+    """``entry`` holds for ``path`` (first) and every directory above it, up to the root."""
     current, first = path, True
     while True:
-        if not _posix_entry(lstat(current), first, links):
+        if not entry(lstat(current), first):
             return False
-        parent = posixpath.dirname(current)
+        parent = pathmod.dirname(current)
         if parent == current:
             return True
         current, first = parent, False
 
 
 def _posix_entry(info: _StatResult, first: bool, links: bool) -> bool:
-    """One entry of the chain: the file (``first``) or a directory, or a link if ``links``."""
+    """Owned by root and, unless a link (only if ``links``), not writable by group or others: the
+    file (``first``) a regular executable, a parent a directory."""
     mode = info.st_mode
     if info.st_uid != 0:
         return False
@@ -172,40 +177,65 @@ def _posix_entry(info: _StatResult, first: bool, links: bool) -> bool:
     return stat.S_ISDIR(mode)
 
 
-def _posix_trusted(path: str, lstat: _Stat, realpath: _RealPath) -> bool:
-    """The chain of ``path`` as given and the chain of its resolved path both pass."""
+def _posix_trusted(path: str, lstat: _Stat, realpath: _RealPath) -> str | None:
+    """The resolved path to run, or None. The chain of ``path`` as given (root-owned links
+    allowed) and the chain of its resolved path (no links) must both pass ``_posix_entry``."""
     if not posixpath.isabs(path) or posixpath.normpath(path) != path:
-        return False
+        return None
     try:
-        if not _posix_chain(path, lstat, links=True):
-            return False
+        if not _chain(path, lstat, posixpath, lambda info, first: _posix_entry(info, first, True)):
+            return None
         real = realpath(path)
-        return posixpath.isabs(real) and _posix_chain(real, lstat, links=False)
+        if not posixpath.isabs(real):
+            return None
+        if not _chain(real, lstat, posixpath, lambda info, first: _posix_entry(info, first, False)):
+            return None
     except (OSError, ValueError):
+        return None
+    return real
+
+
+def _windows_entry(info: _StatResult, first: bool) -> bool:
+    """No symlink and no reparse point (a junction); the file regular, a parent a directory."""
+    if stat.S_ISLNK(info.st_mode):
         return False
+    if int(getattr(info, "st_file_attributes", 0)) & _REPARSE_POINT:
+        return False
+    return stat.S_ISREG(info.st_mode) if first else stat.S_ISDIR(info.st_mode)
 
 
 def _windows_trusted(
-    path: str, windows_dir: str | None, realpath: _RealPath, stat_of: _Stat
-) -> bool:
-    """The resolved ``path`` is a regular file under ``windows_dir`` (case-insensitive, on a
-    separator boundary: ``C:\\WindowsEvil`` is not under ``C:\\Windows``)."""
+    path: str, windows_dir: str | None, lstat: _Stat, realpath: _RealPath
+) -> str | None:
+    """The path to run, or None.
+
+    ``path`` itself must be normalized and under ``windows_dir`` (case-insensitive, on a separator
+    boundary: ``C:\\WindowsEvil`` is not under ``C:\\Windows``); no component of it, up to the
+    drive, may be a link or reparse point; and it must resolve to itself, so that what was checked
+    is what runs.
+    """
     if not windows_dir:
-        return False
+        return None
     root = ntpath.normcase(ntpath.normpath(windows_dir)).rstrip("\\")
     if not ntpath.splitdrive(root)[0] or not ntpath.isabs(root):
-        return False
+        return None
+    if ntpath.normpath(path) != path or not ntpath.normcase(path).startswith(root + "\\"):
+        return None
     try:
+        if not _chain(path, lstat, ntpath, _windows_entry):
+            return None
         real = realpath(path)
-        regular = stat.S_ISREG(stat_of(real).st_mode)
     except (OSError, ValueError):
-        return False
-    return regular and ntpath.normcase(ntpath.normpath(real)).startswith(root + "\\")
+        return None
+    if ntpath.normcase(ntpath.normpath(real)) != ntpath.normcase(path):
+        return None
+    return real
 
 
-def _trusted(path: str, windows: bool = _IS_WINDOWS) -> bool:
+def _trusted(path: str, windows: bool = _IS_WINDOWS) -> str | None:
+    """The path to run if ``path`` passes the trust check of the OS, else None."""
     if windows:
-        return _windows_trusted(path, _windows_directory(), os.path.realpath, os.stat)
+        return _windows_trusted(path, _windows_directory(), os.lstat, os.path.realpath)
     return _posix_trusted(path, os.lstat, os.path.realpath)
 
 
@@ -216,25 +246,32 @@ def _probe(path: str) -> bool:
 
 
 def _binary() -> str | None:
-    """The configured ssh-keygen if it passed the trust check and the probe; None otherwise.
+    """The path to run: the configured ssh-keygen as resolved by the trust check, if it passed
+    that check and the probe; None otherwise.
 
-    A pass is kept for this path until ``configure``; a failure is not kept, so the next call
-    checks again. Tests replace this function to run a fake binary.
+    The trust check runs again on every call until the probe has passed (it starts no process).
+    The probe's result, pass or fail, is kept for this configured and resolved path until
+    ``configure``, so hostile requests cannot make it run again. Tests replace this function to
+    run a fake binary.
     """
-    global _verified
+    global _probed
     path = configured_path()
     if path is None:
         return None
     with _state_lock:
-        if _verified == path:
-            return path
-        generation = _generation
-    if not (_trusted(path) and _probe(path)):
+        probed, generation = _probed, _generation
+    if probed is not None and probed[0] == path and probed[2]:
+        return probed[1]
+    resolved = _trusted(path)
+    if resolved is None:
         return None
+    if probed is not None and probed[:2] == (path, resolved):
+        return None  # this very path already failed the probe
+    passed = _probe(resolved)
     with _state_lock:
         if _generation == generation:
-            _verified = path
-    return path
+            _probed = (path, resolved, passed)
+    return resolved if passed else None
 
 
 def tool_trusted() -> bool:
