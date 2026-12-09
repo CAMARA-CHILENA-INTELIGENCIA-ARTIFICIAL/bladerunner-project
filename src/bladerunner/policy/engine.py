@@ -18,8 +18,9 @@ give the same decision. It runs these steps, in this order:
 8. the ladder: one rung above the highest verified, or the rung whose containment just failed on
    this same proposal (a retry); any other rung only with a signed skip whose justification is
    stored in the evidence. A failed rung never makes a lower unverified rung reachable;
-9. corroboration for rungs 3 and 4, a matching approval wherever a signature is required, and
-   two distinct people for the rungs the policy names and always for rung 4;
+9. corroboration for rungs 3 and 4, a matching approval (one that also signs the proposal's
+   verdicts, ``corroborations_sha256``) wherever a signature is required, and two distinct
+   people for the rungs the policy names and always for rung 4;
 10. rungs 1 and 2 execute with a notice.
 
 A failure in steps 1 to 5, or a signed skip with an empty or unstored justification, rejects the
@@ -67,6 +68,7 @@ from bladerunner.approval.verifier import (
     VerifiedApproval,
 )
 from bladerunner.hunt.clock import Clock
+from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.gate import EngineBinding, EngineView, decision_bytes
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import (
@@ -323,14 +325,20 @@ Approval = CheckedApproval | VerifiedApproval
 def _approves(
     approval: Approval, proposal: Proposal, session: SessionView, now_wall: datetime
 ) -> bool:
-    """Whether a verified approval signs this proposal of this session, and is valid now."""
+    """Whether a verified approval signs this proposal of this session, and is valid now.
+
+    It must sign the proposal's verdicts too (ADR-012). The verifier already checked them against
+    the evidence; this checks them again against the proposal the engine decides.
+    """
     payload = approval.payload
+    verdicts = [verdict.model_dump(mode="json") for verdict in proposal.corroborations]
     return (
         payload.session_id == session.session_id
         and payload.proposal_id == session.proposal_id
         and payload.action == proposal.action
         and payload.rung == proposal.rung
         and payload.target == proposal.target
+        and payload.corroborations_sha256 == corroborations_sha256(verdicts)
         and _stamp(payload.issued_at) <= now_wall < _stamp(payload.expires_at)
     )
 

@@ -109,10 +109,12 @@ in its path (Windows); otherwise
 nothing is signed or accepted (`signer_tool_untrusted`):
 
 ```bash
-bladerunner approve request.json --key ~/.ssh/id_ed25519
+bladerunner approve request.json --key ~/.ssh/id_ed25519 --evidence <session folder>
 ```
 
-It prints what is being signed and writes `request.json.sig`. How the request is built and
+It prints what is being signed and writes `request.json.sig`. For a proposal it reads the session
+folder given with `--evidence`, shows each verdict the proposer cites (detector, verdict, evidence
+references), and refuses to sign if they do not match the request's `corroborations_sha256`. How the request is built and
 verified is in [docs/architecture.md](docs/architecture.md#signed-approval). The policy engine
 executes an approved action only through an actuator, and none exists yet for rungs 3 and 4.
 

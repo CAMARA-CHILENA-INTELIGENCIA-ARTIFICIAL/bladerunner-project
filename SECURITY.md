@@ -131,8 +131,10 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   two verdicts of one detector count once. It has no confidence field until the deterministic
   detectors exist (TASK-026).
 - Until those detectors exist, the corroborations are supplied by the proposer itself
-  (`Proposal.corroborations`): any detector name and verdict that cites stored evidence counts.
-  The corroboration floor of rungs 3 and 4 is therefore self-asserted, and the human signature is
-  the control on those rungs.
+  (`Proposal.corroborations`) and recorded as `declared_by: "proposer"` (ADR-012). So rungs 1
+  and 2 cannot ask for any (`min_corroborations` above 0 there does not load), and on rungs 3 and
+  4 the floor of one verdict is a claim the human signs: `bladerunner approve` shows each verdict
+  before signing, the signed payload (v2) carries `corroborations_sha256`, and the verifier and
+  the engine reject an approval whose hash is not that of the recorded verdicts.
 - The legacy `enforce` mode of the v0.1 watcher is disabled, so nothing in the repository kills a
   process on its own.

@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Corroborations are no longer taken as proof (ADR-012): with invented detector names a proposer
+  met any threshold, and on rungs 3 and 4 the signer never saw the verdicts. Each verdict in
+  `proposal_opened` is recorded as `declared_by: "proposer"`; `load_policy` and the thresholds
+  schema refuse `min_corroborations` above 0 on rungs 1 and 2; the approval payload becomes v2
+  (v1 is refused) and carries `corroborations_sha256`, the hash of the proposal's verdicts, which
+  the verifier checks against `proposal_opened` (new reason `corroborations_mismatch`, nonce not
+  spent) and the policy engine against the proposal it decides; `bladerunner approve` takes
+  `--evidence <session folder>` for a proposal, shows each verdict escaped before signing, and
+  refuses to sign when they do not match (TASK-015, TASK-022).
 - `ssh-keygen` is no longer looked up on `PATH`, where a planted binary could accept any
   signature. Its path is fixed per OS (`/usr/bin/ssh-keygen`; on Windows
   `System32\OpenSSH\ssh-keygen.exe` under the Windows directory from the OS API) or set by the
