@@ -8,6 +8,7 @@ import hashlib
 import logging
 import os
 import shutil
+import subprocess
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -200,10 +201,21 @@ def test_a_fake_ssh_keygen_first_on_path_accepts_nothing(
     fake = plant_fake_ssh_keygen(tmp_path / "evil", "alice@operator")
     monkeypatch.setenv("PATH", os.pathsep.join([str(fake.parent), os.environ.get("PATH", "")]))
     sshsig._forget_binary()
+    started: list[str] = []
+    real_popen = subprocess.Popen
+
+    def spy(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        started.append(str(argv[0]))
+        return real_popen(argv, *args, **kwargs)
+
+    # On POSIX the fake would accept the garbage; on Windows it cannot start, so what proves that
+    # PATH is not consulted there is that it is never even tried.
+    monkeypatch.setattr(subprocess, "Popen", spy)
     try:
         reject(bench, ApprovalRequest(data, (GARBAGE,)), ReasonCode.UNKNOWN_SIGNER)
     finally:
         sshsig._forget_binary()
+    assert started and str(fake) not in started
 
 
 def after(bench: Bench, minutes: int = 0, seconds: int = 0) -> datetime:

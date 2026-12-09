@@ -348,33 +348,37 @@ def test_the_real_windows_directory_is_absolute() -> None:
 class _Stat(NamedTuple):
     st_mode: int
     st_uid: int
+    st_file_attributes: int = 0
 
 
 _DIR = _Stat(stat.S_IFDIR | 0o755, 0)
 _EXE = _Stat(stat.S_IFREG | 0o755, 0)
 _LINK = _Stat(stat.S_IFLNK | 0o777, 0)
 _GOOD = {"/": _DIR, "/usr": _DIR, "/usr/bin": _DIR, "/usr/bin/ssh-keygen": _EXE}
+_KEYGEN = "/usr/bin/ssh-keygen"
 
 
-def _lstat(tree: dict[str, _Stat]) -> Callable[[str], _Stat]:
+def _lstat(tree: dict[str, _Stat], key: Callable[[str], str] = str) -> Callable[[str], _Stat]:
+    folded = {key(path): info for path, info in tree.items()}
+
     def lstat(path: str) -> _Stat:
-        if path not in tree:
+        if key(path) not in folded:
             raise FileNotFoundError(path)
-        return tree[path]
+        return folded[key(path)]
 
     return lstat
 
 
 def _posix(
-    path: str = "/usr/bin/ssh-keygen",
+    path: str = _KEYGEN,
     tree: dict[str, _Stat] | None = None,
     realpath: Callable[[str], str] = lambda path: path,
-) -> bool:
+) -> str | None:
     return sshsig._posix_trusted(path, _lstat(_GOOD if tree is None else tree), realpath)
 
 
 def test_a_root_owned_chain_is_trusted() -> None:
-    assert _posix() is True
+    assert _posix() == _KEYGEN
 
 
 @pytest.mark.parametrize("where", sorted(_GOOD))
@@ -390,7 +394,7 @@ def test_a_root_owned_chain_is_trusted() -> None:
 def test_a_writable_or_foreign_link_in_the_chain_is_untrusted(
     where: str, change: Callable[[_Stat], _Stat]
 ) -> None:
-    assert _posix(tree={**_GOOD, where: change(_GOOD[where])}) is False
+    assert _posix(tree={**_GOOD, where: change(_GOOD[where])}) is None
 
 
 @pytest.mark.parametrize(
@@ -403,11 +407,11 @@ def test_a_writable_or_foreign_link_in_the_chain_is_untrusted(
     ids=["not-executable", "directory", "fifo"],
 )
 def test_the_file_must_be_a_regular_executable(file: _Stat) -> None:
-    assert _posix(tree={**_GOOD, "/usr/bin/ssh-keygen": file}) is False
+    assert _posix(tree={**_GOOD, _KEYGEN: file}) is None
 
 
 def test_a_parent_that_is_not_a_directory_is_untrusted() -> None:
-    assert _posix(tree={**_GOOD, "/usr/bin": _EXE}) is False
+    assert _posix(tree={**_GOOD, "/usr/bin": _EXE}) is None
 
 
 @pytest.mark.parametrize(
@@ -422,76 +426,83 @@ def test_a_parent_that_is_not_a_directory_is_untrusted() -> None:
     ],
 )
 def test_a_missing_relative_or_unnormalized_path_is_untrusted(path: str) -> None:
-    assert _posix(path) is False
+    assert _posix(path) is None
 
 
-def test_a_root_owned_symlink_to_a_trusted_chain_is_trusted() -> None:
+def test_a_root_owned_symlink_to_a_trusted_chain_runs_the_resolved_path() -> None:
     tree = {**_GOOD, "/bin": _LINK, "/bin/ssh-keygen": _EXE}
-    real = {"/bin/ssh-keygen": "/usr/bin/ssh-keygen"}
-    assert _posix("/bin/ssh-keygen", tree, real.__getitem__) is True
+    real = {"/bin/ssh-keygen": _KEYGEN}
+    assert _posix("/bin/ssh-keygen", tree, real.__getitem__) == _KEYGEN
     tree = {**_GOOD, "/opt": _DIR, "/opt/ssh-keygen": _LINK}
-    real = {"/opt/ssh-keygen": "/usr/bin/ssh-keygen"}
-    assert _posix("/opt/ssh-keygen", tree, real.__getitem__) is True
+    real = {"/opt/ssh-keygen": _KEYGEN}
+    assert _posix("/opt/ssh-keygen", tree, real.__getitem__) == _KEYGEN
 
 
 def test_a_symlink_into_an_untrusted_chain_is_untrusted() -> None:
     writable = _Stat(stat.S_IFDIR | 0o777, 0)
     tree = {**_GOOD, "/tmp": writable, "/tmp/ssh-keygen": _EXE, "/opt": _DIR, "/opt/kg": _LINK}
-    assert _posix("/opt/kg", tree, lambda path: "/tmp/ssh-keygen") is False
+    assert _posix("/opt/kg", tree, lambda path: "/tmp/ssh-keygen") is None
 
 
 def test_a_symlink_not_owned_by_root_is_untrusted() -> None:
     tree = {**_GOOD, "/bin": _Stat(_LINK.st_mode, 1000), "/bin/ssh-keygen": _EXE}
-    assert _posix("/bin/ssh-keygen", tree, lambda path: "/usr/bin/ssh-keygen") is False
+    assert _posix("/bin/ssh-keygen", tree, lambda path: _KEYGEN) is None
 
 
 def test_a_resolved_path_must_be_absolute_and_without_links() -> None:
-    assert _posix(realpath=lambda path: "usr/bin/ssh-keygen") is False
+    assert _posix(realpath=lambda path: "usr/bin/ssh-keygen") is None
     tree = {**_GOOD, "/usr/bin": _LINK}
-    assert _posix(tree=tree) is False
+    assert _posix(tree=tree) is None
 
 
 def test_a_failing_realpath_is_untrusted() -> None:
     def broken(path: str) -> str:
         raise OSError("loop")
 
-    assert _posix(realpath=broken) is False
+    assert _posix(realpath=broken) is None
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uid and mode bits are POSIX")
 def test_a_file_in_a_user_folder_is_untrusted_on_the_real_filesystem(tmp_path: Path) -> None:
     fake = plant_fake_ssh_keygen(tmp_path / "bin")
-    assert sshsig._posix_trusted(str(fake), os.lstat, os.path.realpath) is False
-    assert sshsig._trusted(str(fake), False) is False
+    assert sshsig._posix_trusted(str(fake), os.lstat, os.path.realpath) is None
+    assert sshsig._trusted(str(fake), False) is None
 
 
-# --- Trust on Windows: under the Windows directory -----------------------------------------
+# --- Trust on Windows: under the Windows directory, no link anywhere ------------------------
 
 
 _WINDIR = "C:\\Windows"
-_REG = _Stat(stat.S_IFREG | 0o666, 0)
+_INSIDE = "C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe"
+_WDIR = _Stat(stat.S_IFDIR | 0o777, 0, 0x10)
+_REG = _Stat(stat.S_IFREG | 0o777, 0, 0x20)
+_REPARSE = 0x400
+_WIN_TREE = {
+    "C:\\": _WDIR,
+    "C:\\Windows": _WDIR,
+    "C:\\Windows\\System32": _WDIR,
+    "C:\\Windows\\System32\\OpenSSH": _WDIR,
+    _INSIDE: _REG,
+}
 
 
 def _windows(
     path: str,
     windir: str | None = _WINDIR,
     realpath: Callable[[str], str] = lambda path: path,
-    stat_of: Callable[[str], _Stat] = lambda path: _REG,
-) -> bool:
-    return sshsig._windows_trusted(path, windir, realpath, stat_of)
+    tree: dict[str, _Stat] | None = None,
+) -> str | None:
+    lstat = _lstat(_WIN_TREE if tree is None else tree, ntpath.normcase)
+    return sshsig._windows_trusted(path, windir, lstat, realpath)
 
 
 @pytest.mark.parametrize(
     "path",
-    [
-        "C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe",
-        "c:\\windows\\system32\\openssh\\SSH-KEYGEN.EXE",
-        "C:/Windows/System32/OpenSSH/ssh-keygen.exe",
-    ],
+    [_INSIDE, "c:\\windows\\system32\\openssh\\SSH-KEYGEN.EXE"],
 )
 def test_a_file_under_the_windows_directory_is_trusted(path: str) -> None:
-    assert _windows(path) is True
-    assert _windows(path, windir="C:\\WINDOWS\\") is True
+    assert _windows(path) == path
+    assert _windows(path, windir="C:\\WINDOWS\\") == path
 
 
 @pytest.mark.parametrize(
@@ -501,6 +512,8 @@ def test_a_file_under_the_windows_directory_is_trusted(path: str) -> None:
         "C:\\Windows.old\\ssh-keygen.exe",
         "C:\\Windows\\..\\Tools\\ssh-keygen.exe",
         "C:\\Windows\\System32\\..\\..\\Users\\x\\ssh-keygen.exe",
+        "C:\\Windows\\System32\\..\\System32\\OpenSSH\\ssh-keygen.exe",
+        "C:/Windows/System32/OpenSSH/ssh-keygen.exe",
         "D:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe",
         "C:\\Users\\x\\ssh-keygen.exe",
         "\\\\server\\share\\Windows\\ssh-keygen.exe",
@@ -508,42 +521,87 @@ def test_a_file_under_the_windows_directory_is_trusted(path: str) -> None:
         "Windows\\System32\\OpenSSH\\ssh-keygen.exe",
     ],
 )
-def test_a_file_outside_the_windows_directory_is_untrusted(path: str) -> None:
-    assert _windows(path) is False
+def test_a_file_outside_the_windows_directory_or_unnormalized_is_untrusted(path: str) -> None:
+    assert _windows(path) is None
 
 
-def test_the_resolved_path_decides_on_windows() -> None:
-    inside = "C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe"
-    assert _windows(inside, realpath=lambda path: "C:\\Temp\\ssh-keygen.exe") is False
-    assert _windows("C:\\Tools\\kg.exe", realpath=lambda path: inside) is True
+def test_the_configured_path_itself_must_be_under_the_windows_directory() -> None:
+    """A path outside that resolves inside (a junction in a user folder) is refused."""
+    assert _windows("C:\\Tools\\j\\ssh-keygen.exe", realpath=lambda path: _INSIDE) is None
 
 
-@pytest.mark.parametrize("windir", [None, "", "Windows", "\\Windows"])
+def test_a_path_that_resolves_elsewhere_is_untrusted() -> None:
+    assert _windows(_INSIDE, realpath=lambda path: "C:\\Temp\\ssh-keygen.exe") is None
+    assert _windows(_INSIDE, realpath=lambda path: "C:\\Windows\\Temp\\ssh-keygen.exe") is None
+
+
+@pytest.mark.parametrize("where", sorted(_WIN_TREE))
+@pytest.mark.parametrize(
+    "link",
+    [
+        lambda st: _Stat(st.st_mode, 0, st.st_file_attributes | _REPARSE),
+        lambda st: _Stat(stat.S_IFLNK | 0o777, 0, st.st_file_attributes),
+    ],
+    ids=["reparse-point", "symlink"],
+)
+def test_a_link_or_reparse_point_anywhere_in_the_path_is_untrusted(
+    where: str, link: Callable[[_Stat], _Stat]
+) -> None:
+    """Even when every component, as resolved, is under the Windows directory."""
+    assert _windows(_INSIDE, tree={**_WIN_TREE, where: link(_WIN_TREE[where])}) is None
+
+
+def test_every_component_must_be_a_directory_and_the_file_regular() -> None:
+    assert _windows(_INSIDE, tree={**_WIN_TREE, _INSIDE: _WDIR}) is None
+    assert _windows(_INSIDE, tree={**_WIN_TREE, "C:\\Windows\\System32": _REG}) is None
+    missing = dict(_WIN_TREE)
+    del missing["C:\\Windows\\System32\\OpenSSH"]
+    assert _windows(_INSIDE, tree=missing) is None
+
+
+@pytest.mark.parametrize("windir", [None, "", "Windows", "\\Windows", "C:\\"])
 def test_without_a_usable_windows_directory_nothing_is_trusted(windir: str | None) -> None:
-    assert _windows("C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe", windir=windir) is False
+    assert _windows(_INSIDE, windir=windir) is None
 
 
-def test_the_windows_file_must_exist_and_be_regular() -> None:
-    inside = "C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe"
-    assert _windows(inside, stat_of=lambda path: _Stat(stat.S_IFDIR | 0o777, 0)) is False
-
-    def missing(path: str) -> _Stat:
+def test_a_failing_lookup_is_untrusted_on_windows() -> None:
+    def missing(path: str) -> str:
         raise FileNotFoundError(path)
 
-    assert _windows(inside, stat_of=missing) is False
-    assert _windows(inside, realpath=missing) is False  # type: ignore[arg-type]
+    assert _windows(_INSIDE, realpath=missing) is None
+    assert _windows(_INSIDE, tree={}) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows feature")
+def test_a_junction_is_refused_on_the_real_filesystem(tmp_path: Path) -> None:
+    import _winapi
+
+    root = tmp_path / "root"
+    real = root / "real"
+    real.mkdir(parents=True)
+    exe = real / "ssh-keygen.exe"
+    exe.write_bytes(b"MZ")
+    checked = sshsig._windows_trusted(str(exe), str(root), os.lstat, os.path.realpath)
+    assert checked is not None and ntpath.normcase(checked) == ntpath.normcase(str(exe))
+    junction = root / "j"
+    _winapi.CreateJunction(str(real), str(junction))
+    through = str(junction / "ssh-keygen.exe")
+    assert sshsig._windows_trusted(through, str(root), os.lstat, os.path.realpath) is None
+    sshsig.configure(Path(through))
+    assert sshsig.tool_trusted() is False
 
 
 def test_the_trust_check_dispatches_on_the_os(tmp_path: Path) -> None:
     missing = str(tmp_path / "missing" / NAME)
-    assert sshsig._trusted(missing, False) is False
-    assert sshsig._trusted(missing, True) is False
+    assert sshsig._trusted(missing, False) is None
+    assert sshsig._trusted(missing, True) is None
 
 
 def test_the_default_path_is_trusted_on_this_machine(ssh_keygen: str) -> None:
     path = sshsig.configured_path()
     assert path is not None
-    assert sshsig._trusted(path) is True
+    checked = sshsig._trusted(path)
+    assert checked is not None and os.path.normcase(checked) == os.path.normcase(path)
 
 
 # --- The version probe: OpenSSH >= 8.2 ------------------------------------------------------
@@ -573,8 +631,8 @@ def test_the_probe_needs_find_principals(
         return done
 
     monkeypatch.setattr(sshsig, "_spawn", spawn)
-    assert sshsig._probe("/usr/bin/ssh-keygen") is passes
-    assert calls == [(["/usr/bin/ssh-keygen", "-Y", "find-principals"], None)]
+    assert sshsig._probe(_KEYGEN) is passes
+    assert calls == [([_KEYGEN, "-Y", "find-principals"], None)]
 
 
 def test_the_real_binary_passes_the_probe(ssh_keygen: str) -> None:
@@ -590,20 +648,20 @@ def test_a_probe_that_times_out_fails(tmp_path: Path, monkeypatch: pytest.Monkey
     assert time.monotonic() - started < sshsig.TIMEOUT_S + 1.5
 
 
-# --- The trusted path is checked once, and again after configure ---------------------------
+# --- The checked path is the one run; checked once, and again after configure ---------------
 
 
 def _count_checks(
-    monkeypatch: pytest.MonkeyPatch, trusted: list[bool], probed: list[bool]
+    monkeypatch: pytest.MonkeyPatch, trusted: list[str | None], probed: list[bool]
 ) -> list[str]:
     seen: list[str] = []
 
-    def trust(path: str, windows: bool = os.name == "nt") -> bool:
+    def trust(path: str, windows: bool = os.name == "nt") -> str | None:
         seen.append("trust")
         return trusted.pop(0)
 
     def probe(path: str) -> bool:
-        seen.append("probe")
+        seen.append(f"probe {path}")
         return probed.pop(0)
 
     monkeypatch.setattr(sshsig, "_trusted", trust)
@@ -611,36 +669,73 @@ def _count_checks(
     return seen
 
 
-def test_a_trusted_path_is_checked_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    seen = _count_checks(monkeypatch, [True], [True])
+def test_the_resolved_path_is_probed_and_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _count_checks(monkeypatch, ["resolved"], [True])
     sshsig.configure(tmp_path / NAME)
-    assert sshsig._binary() == str(tmp_path / NAME)
+    assert sshsig._binary() == "resolved"
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(sshsig, "_spawn", lambda argv, payload: spawned.append(argv))
+    sshsig._run(["-Y", "verify"], b"")
+    assert spawned == [["resolved", "-Y", "verify"]]
+    assert seen == ["trust", "probe resolved"]
+
+
+def test_a_trusted_path_is_checked_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _count_checks(monkeypatch, ["R"], [True])
+    sshsig.configure(tmp_path / NAME)
+    assert sshsig._binary() == "R"
     assert sshsig.tool_trusted() is True
-    assert seen == ["trust", "probe"]
+    assert seen == ["trust", "probe R"]
 
 
 def test_configure_clears_the_cached_trust(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    seen = _count_checks(monkeypatch, [True, False], [True])
+    seen = _count_checks(monkeypatch, ["R", None], [True])
     sshsig.configure(tmp_path / NAME)
-    assert sshsig._binary() == str(tmp_path / NAME)
+    assert sshsig._binary() == "R"
     sshsig.configure(tmp_path / NAME)
     assert sshsig._binary() is None
-    assert seen == ["trust", "probe", "trust"]
+    assert seen == ["trust", "probe R", "trust"]
 
 
-def test_a_failed_check_is_not_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    seen = _count_checks(monkeypatch, [False, True, True], [False, True])
+def test_a_failed_trust_check_is_checked_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _count_checks(monkeypatch, [None, "R"], [True])
+    sshsig.configure(tmp_path / NAME)
+    assert sshsig._binary() is None
+    assert sshsig._binary() == "R"
+    assert seen == ["trust", "trust", "probe R"]
+
+
+def test_a_failed_probe_is_not_run_again_until_configure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _count_checks(monkeypatch, ["R", "R", "R", "R"], [False, True])
     sshsig.configure(tmp_path / NAME)
     assert sshsig._binary() is None
     assert sshsig._binary() is None
-    assert sshsig._binary() == str(tmp_path / NAME)
-    assert seen == ["trust", "trust", "probe", "trust", "probe"]
+    assert sshsig.tool_trusted() is False
+    sshsig.configure(tmp_path / NAME)
+    assert sshsig._binary() == "R"
+    assert seen == ["trust", "probe R", "trust", "trust", "trust", "probe R"]
+
+
+def test_a_failed_probe_does_not_cover_another_resolved_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _count_checks(monkeypatch, ["R", "S"], [False, True])
+    sshsig.configure(tmp_path / NAME)
+    assert sshsig._binary() is None
+    assert sshsig._binary() == "S"
+    assert seen == ["trust", "probe R", "trust", "probe S"]
 
 
 def test_a_configure_during_the_check_is_not_overwritten(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen = _count_checks(monkeypatch, [True, False], [True])
+    seen = _count_checks(monkeypatch, ["A", None], [True])
     sshsig.configure(tmp_path / "a" / NAME)
     real_probe = sshsig._probe
 
@@ -649,9 +744,9 @@ def test_a_configure_during_the_check_is_not_overwritten(
         return real_probe(path)
 
     monkeypatch.setattr(sshsig, "_probe", probe_and_reconfigure)
-    assert sshsig._binary() == str(tmp_path / "a" / NAME)
+    assert sshsig._binary() == "A"
     assert sshsig._binary() is None  # the new path is checked, not taken from the cache
-    assert seen == ["trust", "probe", "trust"]
+    assert seen == ["trust", "probe A", "trust"]
 
 
 # --- An untrusted tool: every operation fails closed ---------------------------------------
