@@ -164,6 +164,18 @@ def test_ruff_with_no_python_files_is_not_run() -> None:
     assert v.judge_exit("ruff format", nothing).status is Status.NOT_RUN
 
 
+def test_bandit_scans_src_scripts_and_examples(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def fake(module: str, *args: str, **kwargs: object) -> object:
+        seen.append((module, *args))
+        return proc(0, _bandit([], 100, []))
+
+    monkeypatch.setattr(v, "run_module", fake)
+    assert v._bandit_check().status is Status.PASS
+    assert seen == [("bandit", "-r", "src", "scripts", "examples", "-f", "json")]
+
+
 def test_bandit_internal_errors_are_not_run() -> None:
     report = _bandit([], 100, [])
     crashed = "Bandit internal error running: B101 on file x.py at line 3: boom"
