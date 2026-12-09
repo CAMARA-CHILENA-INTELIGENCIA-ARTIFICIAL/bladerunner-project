@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -136,6 +137,18 @@ def test_approval_request_refuses_another_proposal_than_the_checkpoints(tmp_path
     with pytest.raises(ValueError):
         session.approval_request(
             None, checkpoint, action="quarantine", rung=3, target=TARGET,
+            valid_for=timedelta(minutes=5),
+        )  # fmt: skip
+
+
+def test_approval_request_refuses_a_proposal_this_session_never_opened(tmp_path: Path) -> None:
+    session = make_session(tmp_path)
+    record = open_proposal(session, DRAFT, actor="engine")
+    checkpoint = session.checkpoint(actor="alice", proposal_id=record.proposal_id)
+    forged = dataclasses.replace(checkpoint, proposal_id="p-never-opened")
+    with pytest.raises(ValueError, match="not opened by this session"):
+        session.approval_request(
+            "p-never-opened", forged, action="quarantine", rung=3, target=TARGET,
             valid_for=timedelta(minutes=5),
         )  # fmt: skip
 
