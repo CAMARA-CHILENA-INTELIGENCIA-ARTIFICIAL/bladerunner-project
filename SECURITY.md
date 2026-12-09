@@ -65,6 +65,9 @@ details, the `allowed_signers` format and the limits are in
   once it is closed, the rejection is only logged.
 - An approval is single-use, short-lived, tied to one session, one target UID and one checkpoint
   of the evidence.
+- "Two persons" (rung 4) means two distinct principals in `allowed_signers`, each with its own key.
+  Mapping principals to real people is a governance control of the `allowed_signers` file: the
+  engine cannot tell whether two principals belong to the same human.
 - Python is not a sandbox: these checks do not protect against code that runs inside the
   controller's own process. Keep private keys off the host that runs the controller.
 - `ssh-keygen` must be installed; without it nothing is signed or verified.

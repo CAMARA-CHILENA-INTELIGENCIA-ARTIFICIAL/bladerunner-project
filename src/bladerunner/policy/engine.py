@@ -19,7 +19,7 @@ give the same decision. It runs these steps, in this order:
    this same proposal (a retry); any other rung only with a signed skip whose justification is
    stored in the evidence. A failed rung never makes a lower unverified rung reachable;
 9. corroboration for rungs 3 and 4, a matching approval wherever a signature is required, and
-   two distinct people for the rungs the policy names;
+   two distinct people for the rungs the policy names and always for rung 4;
 10. rungs 1 and 2 execute with a notice.
 
 A failure in steps 1 to 5, or a signed skip with an empty or unstored justification, rejects the

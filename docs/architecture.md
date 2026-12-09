@@ -480,9 +480,10 @@ bob@security   namespaces="bladerunner-approval" sk-ssh-ed25519@openssh.com AAAA
 ### Roles and limits
 
 `ApprovalVerifier` takes `roles` (which rungs each role may sign, and `"extend_ttl"`), the rungs
-that need two people (two distinct principals; rung 4 always does), the maximum validity of an approval (at most 15
-minutes) and the clock skew (60 seconds by default). The policy engine builds those values from
-`policies/policy.json` ([Policy engine](#policy-engine)). Other limits: at most 4 signatures and 8 KiB of payload per request; at most 4
+that need two people (two distinct principals; rung 4 always does), the maximum validity of an
+approval (at most 15 minutes) and the clock skew (60 seconds by default). The policy engine builds
+those values from `policies/policy.json` ([Policy engine](#policy-engine)). Other limits: at most 4
+signatures and 8 KiB of payload per request; at most 4
 extensions per session, and a session never lives more than 8 hours from its creation.
 
 An approval is rejected when the evidence before its checkpoint changed, a state transition

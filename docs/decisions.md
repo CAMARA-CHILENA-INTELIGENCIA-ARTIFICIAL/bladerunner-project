@@ -137,7 +137,7 @@ Extending the TTL requires a signature; a closed session is never reopened.
 | 1 · Suspend | Freeze the agent's processes | Resume | Policy in `enforce` + immediate notice |
 | 2 · Isolate network | `NetworkPolicy` denying ingress/egress except Bladerunner's channel | Delete the `NetworkPolicy` | Policy in `enforce` + immediate notice |
 | 3 · Revoke | Rotate/delete Secrets, remove RoleBindings, revoke workload identity, scale to zero | Not reversible | Human signature |
-| 4 · Terminate | Delete the pod (workload already at zero) | Not reversible | Human signature |
+| 4 · Terminate | Delete the pod (workload already at zero) | Not reversible | Two human signatures (distinct principals) |
 
 In `observe` mode every rung stays a proposal. Rungs 3–4 also require a
 deterministic or ML detector to corroborate the hunter. Skipping straight

@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- The policy engine only accepts `GuardedActuator` instances as actuators; anything else (a
+  duck-typed object with an `apply`) is a `TypeError` at construction (TASK-022).
+- The verification gate runs bandit on `src`, `scripts` and `examples`, not only on `src`; the
+  findings in `scripts` are justified with `# nosec` and a reason.
 - Rung 4 always needs two distinct principals, whatever the policy says: `two_person_rungs` must
   include 4 (`load_policy` and the policy schema refuse a policy without it), and the engine and
   the approval verifier apply the floor (`MUST_BE_TWO_PERSON`) to objects built by hand. The event

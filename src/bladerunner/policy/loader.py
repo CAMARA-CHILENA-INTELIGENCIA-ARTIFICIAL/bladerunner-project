@@ -13,9 +13,9 @@ A policy is a directory of plain files, all of them read here and nowhere else:
 * ``schema/*.schema.json``: the schema each JSON file must match.
 
 The module's own caps (approval validity, deadlines, TTL extensions, the signature on rungs 3 and
-4, the corroboration floor) are checked in code as well as in the schemas. The schemas are policy
-data and are hashed with it, but a loosened schema must not loosen a cap. A value over a cap is an
-error and is never clamped.
+4, the two-person floor on rung 4, the corroboration floor) are checked in code as well as in the
+schemas. The schemas are policy data and are hashed with it, but a loosened schema must not loosen
+a cap. A value over a cap is an error and is never clamped.
 
 ``Policy.sha256`` fingerprints every file read, in a fixed order, so any byte changed anywhere
 (the signers included) gives another hash. Files are normalized to LF first, so a CRLF checkout
