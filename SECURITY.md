@@ -84,10 +84,17 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   Whoever holds the binding can MAC any decision: the binding is the root of trust of the
   session. The capability and the MAC stop a mistake or an unwired caller, not hostile code in the
   same process.
-- A static test (`tests/test_policy_static.py`) checks that only the engine applies an actuator,
-  that nothing calls `revert` and that the process killer is never instantiated. It is
-  syntactic. It does not catch aliasing, `getattr`, `importlib` or `__import__`, or
-  `from bladerunner import policy` followed by `policy.actuators`.
+- The capability issuer is private (`_issue_capability`, not in `__all__` and not re-exported
+  under a public name). A static test (`tests/test_policy_static.py`) checks that only the engine
+  applies an actuator, that nothing outside the actuators module and the engine references the
+  issuer, that nothing but `GuardedActuator` and the engine reaches an `_apply` or `_revert` hook
+  (so neither `actuator._apply(order)`, which needs no capability, nor
+  `PolicyEngine._apply(...)` passes), that nothing calls `revert` and that the process killer is
+  never instantiated. It is syntactic. It does not catch aliasing, `getattr`, `importlib` or
+  `__import__`, or `from bladerunner import policy` followed by `policy.actuators`.
+- The capability and the static test stop an unwired caller in `src/` and `examples/`. They do not
+  stop code running in the controller's process that uses Python's reflection: that is outside the
+  threat model, and hostile agent data cannot reach it.
 - `containment_active` lists every action the session authorized. The status `authorized` means
   the action may have been applied: an abort or a deadline that lands while an actuator runs does
   not stop it.

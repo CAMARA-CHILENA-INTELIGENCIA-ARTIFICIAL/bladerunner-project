@@ -346,9 +346,11 @@ class ApprovalVerifier:
         distinct = tuple(sorted(set(principals)))
         two_person = "not_required"
         if payload.rung in self._two_person:
-            two_person = "satisfied" if len(covering) >= 2 else "not_available"
-            if len(covering) >= 2 and len(distinct) < 2:
-                return _Signed(payload, ReasonCode.TWO_PERSON_MISSING, distinct, two_person)
+            # Always two distinct principals, even when only one can sign the rung: a lone
+            # signature never suffices (ruling of 2026-12-08).
+            if len(distinct) < 2:
+                return _Signed(payload, ReasonCode.TWO_PERSON_MISSING, distinct)
+            two_person = "satisfied"
         return _Signed(payload, None, distinct, two_person)
 
     def _signer_of(

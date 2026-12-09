@@ -124,7 +124,9 @@ written: values under sensitive keys (`password`, `token`, `api_key`, `authoriza
 keys, JWTs, `Bearer` tokens, the tokens of common services (AWS, GitHub, GitLab, Slack, Stripe,
 Google, OpenAI and others), `password=`, XML tags, `.netrc` files, and credentials in URLs and in
 `curl -u`. A value that is not a JSON type, such as a pydantic `SecretStr`, never reaches the
-redactor: the normalizer replaces it with `null` and a note. A payload that redaction refuses is
+redactor: the normalizer replaces it with `null` and a note. A `SecretStr` still costs the event
+size budget what a text of the same characters would, so an oversized one runs out of room like
+that text; neither its value nor its length is stored. A payload that redaction refuses is
 never stored, not even in part: its event is `unserializable`, and its payload says only the type it
 had and why (`redaction_refused`, `too_large` or `unserializable`).
 
@@ -439,7 +441,8 @@ The flow:
    an extension.
 4. `ApprovalVerifier.verify(ApprovalRequest(payload, signatures), session)` checks, just before
    acting, in the order of `ReasonCode`; the first failure wins. It records `approval_accepted`
-   (with the signed head and the head at the time of acting) or `approval_rejected` (with the
+   (with the signed head, the head at the time of acting and `two_person`: `not_required`, or
+   `satisfied` on a two-person rung) or `approval_rejected` (with the
    reason and the hashes of what was received, never the signature) in the session's evidence while
    the session is open. A rejection after it is closed, or from inside another session operation, is
    only logged.
@@ -580,8 +583,11 @@ identifiers, never free text) and whether a signature is required. It runs ten s
    is not allowed without one. A failed rung never makes a lower unverified rung reachable, and
    the session forgets it when its proposal ends (`reject`, a close, or a new proposal).
 9. Rungs 3 and 4 need at least one corroborating detector and a verified approval that matches the
-   session, proposal, action, rung, target UID and evidence. Rung 4 needs two different people
-   when the policy says so.
+   session, proposal, action, rung, target UID and evidence. A rung in the policy's
+   `two_person_rungs` (rung 4 in the shipped policy) always needs two different people, even when
+   only one principal of `allowed_signers` may sign it: a lone signature is refused
+   (`two_person_missing`), so such a deployment cannot execute that rung until a second signer is
+   added.
 10. Rungs 1 and 2 execute in `enforce` mode, with a notice, unless the adopter's policy requires a
     signature for them.
 
@@ -668,7 +674,8 @@ that lands while an actuator runs does not stop it.
 The v0.1 `enforce` mode is disabled. `bladerunner watch --mode enforce` and
 `Orchestrator(mode="enforce")` fail, and any mode other than `observe` is refused as unknown.
 `ProcessKillerActuator` is not wired anywhere. A test fails if code outside the engine applies an
-actuator, calls `revert` or instantiates the process killer (`tests/test_policy_static.py`); its
+actuator, references the private capability issuer, reaches an actuator's `_apply` or `_revert`
+hook, calls `revert` or instantiates the process killer (`tests/test_policy_static.py`); its
 limits are in `SECURITY.md`.
 
 ## Overview

@@ -6,8 +6,9 @@ A policy is a directory of plain files, all of them read here and nowhere else:
 
 * ``policy.json``: rung to action table, who may sign what, validity and deadlines;
 * ``namespaces.json``: the namespaces a hunt may be opened in;
-* ``thresholds.json``: how many corroborating verdicts each rung needs. There is no confidence
-  field: a ``Verdict`` carries none until the deterministic detectors (TASK-026) exist;
+* ``thresholds.json``: how many distinct corroborating detectors each rung needs (verdicts from
+  one detector count once). There is no confidence field: a ``Verdict`` carries none until the
+  deterministic detectors (TASK-026) exist;
 * ``allowed_signers``: the public keys of the people who may approve;
 * ``schema/*.schema.json``: the schema each JSON file must match.
 
