@@ -292,3 +292,70 @@ def test_a_stale_socket_is_replaced_but_another_file_is_not(tmp_path: Path) -> N
     regular.write_text("x")
     with pytest.raises(FileExistsError):
         unix_listener(regular, 0o600)
+
+
+# --- what the POSIX paths read, with stand-ins on any system ---------------------------------
+
+
+class _Conn:
+    def __init__(self, raw: bytes | None) -> None:
+        self.raw = raw
+
+    def getsockopt(self, level: int, option: int, size: int) -> bytes:
+        if self.raw is None:
+            raise OSError("not a Unix socket")
+        return self.raw
+
+
+def test_peer_uid_reads_the_credentials_of_the_peer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bladerunner.controller import server as server_module
+
+    monkeypatch.setattr(server_module.socket, "SO_PEERCRED", 17, raising=False)
+    conn = _Conn(struct.pack("3i", 42, 10001, 10001))
+    assert peer_uid(conn) == 10001  # type: ignore[arg-type]
+    assert allow_uids(frozenset({10001}))(conn) is True  # type: ignore[arg-type]
+    assert allow_uids(frozenset({10002}))(conn) is False  # type: ignore[arg-type]
+    assert peer_uid(_Conn(None)) is None  # type: ignore[arg-type]
+
+
+def test_the_server_checks_its_limits() -> None:
+    listener = socket.create_server(("127.0.0.1", 0))
+    with listener:
+        with pytest.raises(ValueError):
+            ControlServer(listener, {}, authorize=lambda c: True, timeout_s=0)
+        with pytest.raises(ValueError):
+            ControlServer(listener, {}, authorize=lambda c: True, max_connections=0)
+
+
+def test_an_accept_failure_that_is_not_a_close_is_raised() -> None:
+    class Broken:
+        def settimeout(self, value: float) -> None:
+            pass
+
+        def accept(self) -> tuple[socket.socket, object]:
+            raise OSError("broken")
+
+        def close(self) -> None:
+            pass
+
+    server = ControlServer(Broken(), {}, authorize=lambda c: True)  # type: ignore[arg-type]
+    with pytest.raises(OSError):
+        server.serve_forever()
+
+
+def test_a_peer_that_sends_nothing_is_dropped(
+    tcp_server: tuple[ControlServer, int, list[bool]],
+) -> None:
+    server, port, _ = tcp_server
+    socket.create_connection(("127.0.0.1", port), timeout=5).close()
+    threading.Event().wait(0.5)  # longer than one accept poll
+    for _ in range(300):
+        if server.active() == 0:
+            break
+        threading.Event().wait(0.01)
+    assert server.active() == 0
+    assert _ask(port) == "pong"
+
+
+def test_a_refusal_code_that_is_not_a_code_becomes_internal_error() -> None:
+    assert RequestRefused("Free text!").code == "internal_error"
