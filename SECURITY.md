@@ -67,14 +67,21 @@ details, the `allowed_signers` format and the limits are in
   of the evidence.
 - "Two persons" (rung 4) means two distinct principals in `allowed_signers`, each with its own key.
   Mapping principals to real people is a governance control of the `allowed_signers` file: the
-  engine cannot tell whether two principals belong to the same human.
+  engine cannot tell whether two principals belong to the same human. The rule for whoever
+  maintains that file is **one person, one principal**: each person has exactly one principal
+  and one key in it, a principal is never shared, and every change to the file is reviewed by
+  someone other than the person it adds or changes. A persona field that would let the engine
+  refuse two principals of the same person is proposed for M2 (D19); it is not implemented.
 - Python is not a sandbox: these checks do not protect against code that runs inside the
   controller's own process. Keep private keys off the host that runs the controller.
 - `ssh-keygen` must be installed; without it nothing is signed or verified. Its path is fixed per
   OS and never looked up on `PATH`: `/usr/bin/ssh-keygen` on POSIX and
   `System32\OpenSSH\ssh-keygen.exe` under the Windows directory (read from the OS API, not from
-  `SystemRoot`) on Windows. A deployment may set another absolute path with
-  `bladerunner.approval.sshsig.configure`. Before its first use the binary must be root-owned and
+  `SystemRoot`) on Windows. A deployment sets it in its signer configuration, a JSON file that
+  the engine process loads at startup with `bladerunner.config.start_signer` (in Kubernetes
+  `/etc/bladerunner/signer/config.json`, from an immutable ConfigMap; no environment variable): a
+  missing or malformed file stops the process, and the path is logged and recorded in
+  `session.json`. See [docs/operators.md](docs/operators.md#where-ssh-keygen-comes-from). Before its first use the binary must be root-owned and
   not writable by group or others, with every directory up to `/` (POSIX, also after resolving
   symbolic links), or (Windows) the configured path itself must lie under the Windows directory
   with no symbolic link, junction or other reparse point in any component; the path that was

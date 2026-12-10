@@ -12,7 +12,8 @@ between them.
 
 "Two persons" means two distinct principals in `allowed_signers`, each with its own key. Mapping
 principals to real people is a governance control of that file: the engine cannot tell whether
-two principals belong to the same human (see `SECURITY.md`).
+two principals belong to the same human (see `SECURITY.md`). See
+[Who may sign: `allowed_signers`](#who-may-sign-allowed_signers) for the rule.
 
 1. The first operator signs the request. The signature goes to `request.json.sig`:
 
@@ -43,3 +44,46 @@ What the verifier does with them:
 - A signature carries no time. The verifier must receive the request, with both signatures,
   inside the validity window of the request, whose maximum is `approval_validity_s` (600
   seconds in `policies/policy.json`). Sign both and hand them over before it expires.
+
+## Who may sign: `allowed_signers`
+
+The engine counts distinct principals, not people. Whoever maintains `allowed_signers` follows
+one rule: **one person, one principal**.
+
+- Each person has exactly one principal (`name@operator` or `name@security`) and one key in the
+  file. A principal is never shared, and nobody holds two.
+- Every change to the file is reviewed by someone other than the person it adds or changes.
+- When a person leaves or loses a key, their line is removed before a new key is added.
+
+A persona field, which would let the engine refuse two principals of the same person on a
+two-person rung, is proposed for M2 (D19). It is not implemented: until then the rule above is
+the only control.
+
+## Signing an approval
+
+`bladerunner approve` shows what is signed, then asks `Sign this request?` (default no).
+
+- `--yes` signs without asking. Without a terminal (a pipe, a script) and without `--yes`,
+  nothing is signed and the command exits non-zero.
+- It prints at most 64 verdict lines of at most 200 characters each. A request whose verdicts do
+  not fit is not signed: read them all with `--show-all`, then sign.
+- It reads the session's evidence once.
+
+## Where `ssh-keygen` comes from
+
+The engine and verifier process calls `bladerunner.config.start_signer(path)` at startup, before
+it builds an `ApprovalVerifier`. In Kubernetes `path` is
+`/etc/bladerunner/signer/config.json`, a file of the immutable ConfigMap `bladerunner-signer`:
+
+```json
+{"ssh_keygen": "/usr/bin/ssh-keygen"}
+```
+
+The path is always passed in; no environment variable is read. A missing or malformed file stops
+the process (fail closed). The configuration path is logged and recorded in each session's
+`session.json` (`signer_config`). A binary that fails the trust check does not stop the start,
+but every approval is then rejected with `signer_tool_untrusted`.
+
+On Windows the trust check of `ssh-keygen` is about location only: the path must be under the
+Windows directory with no link or junction in it, and its ACLs are not read. Configure only a
+folder that only administrators can write to (see `SECURITY.md`).
