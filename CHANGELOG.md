@@ -6,6 +6,33 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, batch c4a1 (ADR-014, D5 to D9): the deployment's processes, image and manifests.
+  Four console scripts, `bladerunner-controller`, `bladerunner-engine`, `bladerunner-granter` and
+  `bladerunner-actuator` (`bladerunner.controller.processes`; the `bladerunner` CLI is kept), each
+  reading one strict JSON config passed with `--config` and its keys from mounted files checked
+  by `fstat` (regular, owned by root or the process, not writable by group or others, not
+  readable by others); anything missing exits 2 with nothing served. The engine starts its signer
+  from the immutable ConfigMap file before anything else. On abort the engine's
+  `CancelSender` posts a signed `cancel(decision_id)` to the actuator from its own thread, at
+  most once per decision and within a timeout, and keeps the outcome: the abort path only flips
+  the token. The controller's resolver takes the cluster name from its config, and every
+  session's evidence store gets its own redaction worker (`controller.sessions`). Controller,
+  engine and CLI talk over length-prefixed JSON on local Unix sockets created with their mode and
+  answering only the allowed uid (`SO_PEERCRED`). The granter receiver verifies `K_grant`
+  orders (`grant_observe`, `grant_contain`, `revoke`, `regrant`) in huntable namespaces;
+  `revoke` deletes the session's bindings by uid, the binding shape is C17. The quarantine label
+  works on a pod with no labels map: a 422 is followed by one patch that adds the whole map after
+  the same uid test. The image `deploy/images/bladerunner` is `python:3.12-slim-trixie` by digest
+  with `openssh-client` 1:10.0p1-7+deb13u4, hashed Python packages that match the gate lock, no
+  setuptools left, user 10001 and no `vendor/` (pins in `deploy/pins.json`). The manifests in
+  `deploy/k8s/bladerunner-system/` replace the legacy `deploy/k8s/` (removed): a read-only
+  controller Role per huntable namespace, the `bladerunner-session-observe` and
+  `bladerunner-session-contain` cluster roles (contain with the Calico groups), a granter that
+  may only bind those two roles and never escalate, update or patch, admission policies for the
+  session binding shape and for the sensor attach (sensor digest a placeholder until TASK-014),
+  the controller pod with the token in the controller container only and the keys in the engine
+  only, and ingress to the granter and actuator from the controller pod only. The gate holds
+  `src/bladerunner/controller` to the 90 % floor.
 - TASK-024, batch c3 (ADR-014, ADR-011): `bladerunner.k8s.client`, a minimal Kubernetes API
   client on `http.client` and `ssl` (no new dependency): TLS always verified against the given CA
   with the host name checked (no option turns it off), the token file read again on every
