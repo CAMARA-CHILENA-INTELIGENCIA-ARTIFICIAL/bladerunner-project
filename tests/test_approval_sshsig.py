@@ -1221,3 +1221,83 @@ def test_a_tool_that_stops_being_trusted_during_a_run_is_untrusted_not_a_failed_
         sshsig.find_principals(signature, signers)
     with pytest.raises(sshsig.SshKeygenUntrusted):
         sshsig.sign(PAYLOAD, signers)
+
+
+# --- The slot comes first, then the re-check, then the start at once ------------------------
+
+
+class _RecordingSlots:
+    """Stands in for the process slots and records when one is taken and given back."""
+
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
+
+    def acquire(self, timeout: float | None = None) -> bool:
+        self.order.append("acquire")
+        return True
+
+    def release(self) -> None:
+        self.order.append("release")
+
+
+def test_the_binary_is_checked_again_after_the_slot_is_taken_and_started_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order: list[str] = []
+    monkeypatch.setattr(sshsig, "_EXEC_BY_HANDLE", False)
+    monkeypatch.setattr(sshsig, "_probe", lambda path: True)
+    sshsig.configure(tmp_path / NAME)
+
+    def trust(path: str, windows: bool = os.name == "nt") -> str | None:
+        order.append("check")
+        return "R"
+
+    monkeypatch.setattr(sshsig, "_trusted", trust)
+    assert sshsig._binary() == "R"
+    order.clear()
+    monkeypatch.setattr(sshsig, "_slots", _RecordingSlots(order))
+
+    def spawn(argv: list[str], payload: bytes | None, **_: Any) -> Any:
+        order.append("spawn")
+        return (0, b"", b"")
+
+    monkeypatch.setattr(sshsig, "_spawn", spawn)
+    assert sshsig._run(["-Y", "verify"], b"") == (0, b"")
+    assert order == ["acquire", "check", "spawn", "release"]
+
+
+def test_a_binary_moved_while_waiting_for_a_slot_is_never_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moved = threading.Event()
+    monkeypatch.setattr(sshsig, "_EXEC_BY_HANDLE", False)
+    monkeypatch.setattr(sshsig, "_probe", lambda path: True)
+    monkeypatch.setattr(
+        sshsig, "_trusted", lambda path, windows=False: None if moved.is_set() else "R"
+    )
+    sshsig.configure(tmp_path / NAME)
+    assert sshsig.tool_trusted() is True
+    started: list[list[str]] = []
+    monkeypatch.setattr(
+        sshsig, "_spawn", lambda argv, payload, **_: started.append(argv) or (0, b"", b"")
+    )
+    held = [sshsig._slots.acquire(timeout=1) for _ in range(sshsig.MAX_CONCURRENT_SSH_KEYGEN)]
+    assert all(held)
+    outcome: list[object] = []
+
+    def run() -> None:
+        try:
+            outcome.append(sshsig._run(["-Y", "verify"], b""))
+        except sshsig.SshKeygenUntrusted as exc:
+            outcome.append(exc)
+
+    waiting = threading.Thread(target=run)
+    waiting.start()
+    time.sleep(0.2)  # the run is waiting for a slot
+    moved.set()  # the binary leaves the trusted path during the wait
+    sshsig._slots.release()
+    waiting.join(timeout=10)
+    for _ in range(len(held) - 1):
+        sshsig._slots.release()
+    assert started == []
+    assert len(outcome) == 1 and isinstance(outcome[0], sshsig.SshKeygenUntrusted)
