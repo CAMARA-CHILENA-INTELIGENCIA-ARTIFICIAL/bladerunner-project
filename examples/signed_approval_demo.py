@@ -93,7 +93,16 @@ def _sign(request: bytes, key: Path, folder: Path, evidence: Path) -> bytes:
     the session's ``evidence`` to show the verdicts that it signs."""
     path = folder / "request.json"
     path.write_bytes(request)
-    argv = [sys.executable, "-m", "bladerunner.cli", "approve", str(path), "--key", str(key)]
+    argv = [
+        sys.executable,
+        "-m",
+        "bladerunner.cli",
+        "approve",
+        str(path),
+        "--key",
+        str(key),
+        "--yes",
+    ]
     done = subprocess.run(  # nosec B603 - fixed argv, this interpreter, no shell
         [*argv, "--evidence", str(evidence)],
         capture_output=True,

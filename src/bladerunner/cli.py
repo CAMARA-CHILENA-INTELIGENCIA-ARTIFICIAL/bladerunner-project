@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -26,7 +27,7 @@ from bladerunner.detectors.anomaly import AnomalyDetector
 from bladerunner.detectors.rule_based import RuleBasedDetector
 from bladerunner.hunt.canonical import CanonicalError, canonical
 from bladerunner.hunt.corroborations import corroborations_sha256, signed_verdicts
-from bladerunner.hunt.evidence import read_event, verify_prefix
+from bladerunner.hunt.evidence import verify_prefix
 from bladerunner.sensors.process_sensor import ProcessSensor
 
 app = typer.Typer(help="Bladerunner — Open Source Agent Hunter")
@@ -100,6 +101,11 @@ def _read_payload(request: Path) -> tuple[bytes, ApprovalPayload]:
 # agent did, so these values are hostile: each is quoted, escaped to printable ASCII, and cut.
 _SHOWN = 120
 _NOT_SIGNED = "nothing was signed"
+# What ``approve`` shows of the verdicts before signing (D18): at most this many lines, one per
+# verdict, of at most this many characters. A request that does not fit is not signed unless the
+# operator asks to see all of it (``--show-all``).
+MAX_VERDICT_LINES = 64
+MAX_VERDICT_CHARS = 200
 
 
 def _shown(value: object) -> str:
@@ -114,7 +120,8 @@ def _recorded_verdicts(folder: Path | None, payload: ApprovalPayload) -> list[di
 
     The folder must be the session's, intact up to the signed checkpoint, and hold the
     proposal's ``proposal_opened``, whose verdicts must hash to ``corroborations_sha256``.
-    Anything else refuses to sign: the operator signs only verdicts that were shown.
+    Anything else refuses to sign: the operator signs only verdicts that were shown. The
+    evidence is read once: the check of the chain also finds the event.
     """
     if folder is None:
         raise _fail(
@@ -124,49 +131,66 @@ def _recorded_verdicts(folder: Path | None, payload: ApprovalPayload) -> list[di
     if folder.name != payload.session_id:
         raise _fail(f"--evidence is not the folder of session {payload.session_id}: {_NOT_SIGNED}")
     seq = payload.evidence.seq
-    if verify_prefix(folder, seq) != payload.evidence.sha256:
-        raise _fail(
-            f"the evidence does not hold, intact, the checkpoint the request names: {_NOT_SIGNED}"
-        )
-    for number in range(seq - 1, 0, -1):
-        try:
-            event = read_event(folder, number)[1]
-        except (OSError, ValueError):
-            break
+    opened: list[dict[str, object]] = []
+
+    def visit(number: int, event: dict[str, object]) -> None:
         body = event.get("payload")
         if (
-            event.get("source") == "session"
+            number < seq
+            and event.get("source") == "session"
             and event.get("type") == "proposal_opened"
             and isinstance(body, dict)
             and body.get("proposal_id") == payload.proposal_id
         ):
-            recorded = body.get("corroborations")
-            try:
-                same = corroborations_sha256(recorded) == payload.corroborations_sha256
-            except ValueError:
-                same = False
-            if not same:
-                raise _fail(
-                    "the corroborations recorded for the proposal do not match the request's"
-                    f" corroborations_sha256: {_NOT_SIGNED}"
-                )
-            return signed_verdicts(recorded)
-    raise _fail(f"the evidence does not record the request's proposal: {_NOT_SIGNED}")
+            opened.append(body)
+
+    if verify_prefix(folder, seq, visit=visit) != payload.evidence.sha256:
+        raise _fail(
+            f"the evidence does not hold, intact, the checkpoint the request names: {_NOT_SIGNED}"
+        )
+    if not opened:
+        raise _fail(f"the evidence does not record the request's proposal: {_NOT_SIGNED}")
+    recorded = opened[-1].get("corroborations")
+    try:
+        same = corroborations_sha256(recorded) == payload.corroborations_sha256
+    except ValueError:
+        same = False
+    if not same:
+        raise _fail(
+            "the corroborations recorded for the proposal do not match the request's"
+            f" corroborations_sha256: {_NOT_SIGNED}"
+        )
+    return signed_verdicts(recorded)
 
 
-def _show_verdicts(verdicts: list[dict[str, object]]) -> None:
+def _show_verdicts(verdicts: list[dict[str, object]], show_all: bool) -> bool:
+    """Show the verdicts; False if some were cut (see ``MAX_VERDICT_LINES``) and not ``show_all``."""
     if not verdicts:
         typer.echo("corroborations: none")
-        return
+        return True
     typer.echo(
         f"corroborations: {len(verdicts)}, declared by the proposer (no detector checked them):"
     )
+    whole = True
     for number, verdict in enumerate(verdicts, start=1):
+        if number > MAX_VERDICT_LINES and not show_all:
+            typer.echo(f"  (+{len(verdicts) - MAX_VERDICT_LINES} more verdicts)")
+            return False
         refs = ", ".join(_shown(ref) for ref in cast(list[object], verdict["evidence_refs"]))
-        typer.echo(
+        line = (
             f"  {number}. detector={_shown(verdict['detector'])}"
             f" verdict={_shown(verdict['verdict'])} refs=[{refs}]"
         )
+        if len(line) > MAX_VERDICT_CHARS and not show_all:
+            line = f"{line[:MAX_VERDICT_CHARS]}...(+{len(line) - MAX_VERDICT_CHARS} characters)"
+            whole = False
+        typer.echo(line)
+    return whole
+
+
+def _interactive() -> bool:
+    """Whether a person can answer: stdin is a terminal."""
+    return sys.stdin.isatty()
 
 
 @app.command()
@@ -184,11 +208,23 @@ def approve(
             " are read from it and shown before signing",
         ),
     ] = None,
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Sign without asking for a confirmation")
+    ] = False,
+    show_all: Annotated[
+        bool,
+        typer.Option(
+            "--show-all",
+            help=f"Show every verdict in full: needed to sign when they do not fit in"
+            f" {MAX_VERDICT_LINES} lines of {MAX_VERDICT_CHARS} characters",
+        ),
+    ] = False,
 ) -> None:
     """Sign an approval request exactly as it is. It never rebuilds or reformats the payload.
 
     For a proposal it first reads the verdicts recorded with it from ``--evidence``, refuses if
-    they do not hash to the request's ``corroborations_sha256``, and shows each one.
+    they do not hash to the request's ``corroborations_sha256``, and shows each one. It asks for a
+    confirmation (default no) unless ``--yes``; without a terminal it needs ``--yes``.
     """
     data, payload = _read_payload(request)
     target_path = out if out is not None else request.with_name(request.name + ".sig")
@@ -211,11 +247,20 @@ def approve(
         f"uid={target.uid}"
     )
     typer.echo(f"evidence: seq={payload.evidence.seq} sha256={payload.evidence.sha256}")
-    if verdicts is not None:
-        _show_verdicts(verdicts)
+    whole = True if verdicts is None else _show_verdicts(verdicts, show_all)
     typer.echo(f"valid:    {payload.issued_at} -> {payload.expires_at}")
     if payload.session_expires_at is not None:
         typer.echo(f"session expires: {payload.session_expires_at}")
+    if not whole:
+        raise _fail(
+            f"the verdicts do not fit in {MAX_VERDICT_LINES} lines of {MAX_VERDICT_CHARS}"
+            f" characters; read them all with --show-all: {_NOT_SIGNED}"
+        )
+    if not yes:
+        if not _interactive():
+            raise _fail(f"no terminal to confirm on, and --yes was not given: {_NOT_SIGNED}")
+        if not typer.confirm("Sign this request?", default=False):
+            raise _fail(f"not confirmed: {_NOT_SIGNED}")
     try:
         signature = sshsig.sign(data, key)
     except sshsig.SshKeygenUntrusted:

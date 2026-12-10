@@ -504,8 +504,11 @@ The flow:
    proposal's `proposal_opened` from the session folder (intact up to the signed checkpoint),
    refuses to sign unless its verdicts hash to the request's `corroborations_sha256`, and prints
    each verdict (detector, verdict, evidence references) quoted and escaped to printable ASCII,
-   each value cut at 120 characters, or `corroborations: none` (ADR-012). An extension needs no
-   `--evidence`.
+   each value cut at 120 characters, or `corroborations: none` (ADR-012). It reads the evidence
+   once. It prints at most 64 verdict lines of at most 200 characters each (D18): a request whose
+   verdicts do not fit is not signed unless `--show-all` prints them all. Then it asks
+   `Sign this request?` (default no); `--yes` skips the question, and without a terminal and
+   without `--yes` nothing is signed. An extension needs no `--evidence`.
 4. The policy engine settles the approval, just before acting: `ApprovalVerifier.prepare` checks
    the signatures outside the session's lock, and the session runs the rest of the checks under it
    inside `engine_authorize`, in the order of `ReasonCode`; the first failure wins. The verifier

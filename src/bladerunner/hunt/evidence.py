@@ -31,7 +31,7 @@ import os
 import re
 import secrets
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import timezone
 from pathlib import Path
 from typing import Any
@@ -432,10 +432,15 @@ def chain_head(path: Path) -> tuple[int, str]:
         raise EvidenceError("cannot read the evidence") from exc
 
 
-def verify_prefix(path: Path, upto: int) -> str | None:
+def verify_prefix(
+    path: Path, upto: int, *, visit: Callable[[int, dict[str, object]], None] | None = None
+) -> str | None:
     """The SHA-256 of event ``upto`` if events 0..``upto`` are intact on disk, otherwise None.
 
-    Later events are not read. It never raises: whatever cannot be read is not intact.
+    Later events are not read, and each event is read once. ``visit``, if given, is called with the
+    number and content of each event as it is read, so a caller can look for one without reading
+    the evidence again; what it saw counts only if the result is the hash it expects. It never
+    raises: whatever cannot be read is not intact.
     None covers a missing, unreadable or altered event before ``upto``, and any broken link. An
     altered event ``upto`` still gives a hash, a different one: the caller MUST compare the result
     with the hash it expects, the one that was signed.
@@ -443,12 +448,14 @@ def verify_prefix(path: Path, upto: int) -> str | None:
     if type(upto) is not int or upto < 0:
         return None
     try:
-        return _verify_prefix(Path(os.path.abspath(path)), upto)
+        return _verify_prefix(Path(os.path.abspath(path)), upto, visit)
     except (OSError, ValueError, RecursionError):
         return None
 
 
-def _verify_prefix(path: Path, upto: int) -> str | None:
+def _verify_prefix(
+    path: Path, upto: int, visit: Callable[[int, dict[str, object]], None] | None = None
+) -> str | None:
     for folder in (path, path / _EVENTS):
         if _is_link(folder) or not folder.is_dir():
             return None
@@ -460,6 +467,8 @@ def _verify_prefix(path: Path, upto: int) -> str | None:
             return None
         previous = digest
         digest, event = _read(entry)
+        if visit is not None:
+            visit(seq, event)
         if seq == 0:
             if event.get("session_id") != session_id:
                 return None
