@@ -1,0 +1,36 @@
+# Containment spike (TASK-025): manual replica only. The ADR-013 figures come
+# from the workstation (WSL2); this run reproduces only the bring-up and the
+# sanity check (up.sh, sanity.sh, down.sh) on a hosted runner, not the
+# measurements. Not a required check. kind, kubectl and flux are
+# downloaded by spikes/containment/lib.sh and checked against pins.json.
+name: spike
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  containment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify pins
+        run: python3 scripts/k8s_pins.py spikes/containment/pins.json
+      - name: Bring up br-spike (KIND="" and KUBECTL="" force the pinned downloads)
+        env:
+          KIND: ""
+          KUBECTL: ""
+        run: bash spikes/containment/up.sh
+      - name: Sanity (agent, NetworkPolicy deny-all, node digests)
+        run: bash spikes/containment/sanity.sh
+      - name: Print the evidence
+        if: always()
+        run: cat spikes/containment/results/*.txt || true
+      - name: Tear down
+        if: always()
+        run: bash spikes/containment/down.sh

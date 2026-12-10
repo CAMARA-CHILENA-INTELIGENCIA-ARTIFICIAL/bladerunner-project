@@ -1,0 +1,26 @@
+{
+  "comment": "Third-party pins for the containment spike (TASK-025). Verified by scripts/k8s_pins.py. Vendored manifests are byte-for-byte upstream (-text in .gitattributes); images are rewritten to these digests by cluster/kustomization.yaml.",
+  "files": [
+    {"path": "cluster/vendor/calico.yaml", "sha256": "sha256:3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495", "url": "https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml"},
+    {"path": "cluster/vendor/metrics-server.yaml", "sha256": "sha256:3c7f57cdbee0f57fb0259a150e8f6d6cb4f29d72d1aa5dce8803151dd6d4c2a1", "url": "https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml"},
+    {"path": "cluster/vendor/flux-install.yaml", "sha256": "sha256:b7c5412f5771852e7b2e8b5282b154b743ff82e37d1470266b90dccbe3acf8e3", "url": "flux v2.10.1: flux install --export --components=source-controller,kustomize-controller --network-policy=false"}
+  ],
+  "images": [
+    "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5",
+    "quay.io/calico/calico:v3.33.1@sha256:fc7c26a079896ada2bea3b0bd7732430e0b095a9af726ed2150fe0894d748d4b",
+    "quay.io/calico/node:v3.33.1@sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337",
+    "quay.io/calico/third-party-cni-plugins:v3.33.1@sha256:3e1f07559df83c36cc3ff6db7d288e8893893ea9517434d5d9cf1e326737b6f3",
+    "ghcr.io/fluxcd/source-controller:v1.10.2@sha256:1405a9e460833df9aff920664243c0df271f42be05e0bf38db31d2b7e9ebbaab",
+    "ghcr.io/fluxcd/kustomize-controller:v1.10.2@sha256:e122808057ef0f6a3cb7fbd8e256b5a528d8a59f41d237f2d6664f54481c26d9",
+    "registry.k8s.io/metrics-server/metrics-server:v0.9.1@sha256:9b0ba1926e1d3089673f45461c3c1416109dea33b3ba3434048defd380df329b",
+    "registry:3@sha256:66d78699d82f4e3d727920a71d4eea2fca96629a9179a92e3e5374c93283fdf5",
+    "gcr.io/distroless/python3-debian13:nonroot@sha256:ea9e345788506e3b546f48ac256f461ab4c98bd08360878ae27fb1ec500304f0"
+  ],
+  "downloads": {
+    "kind-linux-amd64": {"url": "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64", "sha256": "sha256:aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"},
+    "kind-windows-amd64": {"url": "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-windows-amd64", "sha256": "sha256:4b22adaa135368c5a465d56bbd8e520cbea87272a06ca00b6078e7b81515c9fc"},
+    "flux-linux-amd64.tar.gz": {"url": "https://github.com/fluxcd/flux2/releases/download/v2.10.1/flux_2.10.1_linux_amd64.tar.gz", "sha256": "sha256:967365ff84aabc97871827ff33713ef0c09f62dd83c18759e3a5e39adcea9285"},
+    "flux-windows-amd64.zip": {"url": "https://github.com/fluxcd/flux2/releases/download/v2.10.1/flux_2.10.1_windows_amd64.zip", "sha256": "sha256:acb91b95222166bf0f2f62f81ea0bbbe7f271732700f5db164de306dd4efbdf3"},
+    "kubectl-linux-amd64": {"url": "https://dl.k8s.io/release/v1.36.1/bin/linux/amd64/kubectl", "sha256": "sha256:629d3f410e09bf49b64ae7079f7f0bda1191efed311f7d37fdbab0ad5b0ec2b7"}
+  }
+}

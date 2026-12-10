@@ -1,1 +1,5 @@
 policies/** text eol=lf
+spikes/containment/cluster/vendor/** -text
+spikes/**/*.sh text eol=lf
+deploy/images/** text eol=lf
+spikes/containment/gitops/** text eol=lf

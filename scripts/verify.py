@@ -297,7 +297,7 @@ def judge_approval_demo(proc: Proc) -> Result:
     )
 
 
-BANDIT_PATHS = ("src", "scripts", "examples")
+BANDIT_PATHS = ("src", "scripts", "examples", "spikes")
 
 
 def _bandit_check() -> Result:
