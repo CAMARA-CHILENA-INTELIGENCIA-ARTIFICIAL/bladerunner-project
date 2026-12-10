@@ -4,8 +4,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess  # nosec B404 - fixed argv lists, never a shell
+import sys
 from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover - the gate runs on 3.12
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 SUBMODULE = "vendor/cchia-security-skills"
@@ -56,3 +66,39 @@ def test_repo_notice_attributes_cchia_under_apache_2() -> None:
     assert "CCHIA Security Compiler" in text
     assert "Apache-2.0" in text
     assert f"{SUBMODULE}/NOTICE.md" in text
+
+
+def _load_gate() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "verify_gate_vendor", ROOT / "scripts" / "verify.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up while it loads
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_ruff_excludes_vendor() -> None:
+    config = tomllib.loads(_read(ROOT / "pyproject.toml"))
+    assert "vendor" in config["tool"]["ruff"]["extend-exclude"]
+
+
+def test_gate_runs_mypy_on_src_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = _load_gate()
+    calls: list[tuple[str, ...]] = []
+
+    def fake_module(module: str, *args: str, **kwargs: object) -> object:
+        calls.append((module, *args))
+        return gate.Proc(0, "", "")
+
+    passed = gate.Result("stub", gate.Status.PASS, "stub")
+    monkeypatch.setattr(gate, "run_module", fake_module)
+    monkeypatch.setattr(gate, "gate_tools_check", lambda: passed)
+    monkeypatch.setattr(gate, "suppressions_check", lambda: passed)
+    monkeypatch.setattr(gate, "_secrets_checks", lambda *a, **k: [passed])
+    monkeypatch.setattr(gate, "_demo_check", lambda: passed)
+    gate.main([])
+    mypy = [call[1:] for call in calls if call[0] == "mypy"]
+    assert mypy == [("src",)]
+    assert not any("vendor" in arg for call in calls for arg in call)
