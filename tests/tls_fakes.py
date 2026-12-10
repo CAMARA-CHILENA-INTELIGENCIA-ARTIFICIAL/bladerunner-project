@@ -170,7 +170,7 @@ def _identity(name: str) -> _Identity:
     return _Identity(seed, public_key(seed), name)
 
 
-def _certificate(subject: _Identity, issuer: _Identity, *, ca: bool) -> bytes:
+def _certificate(subject: _Identity, issuer: _Identity, *, ca: bool, ip: bool = True) -> bytes:
     now = datetime.now(timezone.utc)
     if ca:
         usage = _bits(b"\x06", 1)  # keyCertSign, cRLSign
@@ -185,7 +185,8 @@ def _certificate(subject: _Identity, issuer: _Identity, *, ca: bool) -> bytes:
         _extension(_AUTHORITY_KEY_ID, _seq(_tlv(0x80, issuer.key_id))),
     ]
     if not ca:
-        names = _seq(_tlv(0x82, b"localhost"), _tlv(0x87, bytes([127, 0, 0, 1])))
+        ips = [_tlv(0x87, bytes([127, 0, 0, 1]))] if ip else []
+        names = _seq(_tlv(0x82, b"localhost"), *ips)
         extensions.append(_extension(_SUBJECT_ALT_NAME, names))
     tbs = _seq(
         _tlv(0xA0, _int(2)),
@@ -213,14 +214,15 @@ class TlsFiles:
     key: Path
 
 
-def make_tls(folder: Path, ca_name: str = "bladerunner test CA") -> TlsFiles:
-    """A fresh CA and a ``localhost`` / ``127.0.0.1`` server certificate, written in ``folder``."""
+def make_tls(folder: Path, ca_name: str = "bladerunner test CA", *, ip: bool = True) -> TlsFiles:
+    """A fresh CA and a ``localhost`` / ``127.0.0.1`` server certificate, written in ``folder``.
+    With ``ip`` False the certificate names ``localhost`` only."""
     folder.mkdir(parents=True, exist_ok=True)
     ca, server = _identity(ca_name), _identity("localhost")
     files = TlsFiles(folder / "ca.crt", folder / "server.crt", folder / "server.key")
     files.ca.write_text(_pem("CERTIFICATE", _certificate(ca, ca, ca=True)), encoding="ascii")
     files.cert.write_text(
-        _pem("CERTIFICATE", _certificate(server, ca, ca=False)), encoding="ascii"
+        _pem("CERTIFICATE", _certificate(server, ca, ca=False, ip=ip)), encoding="ascii"
     )
     files.key.write_text(_pem("PRIVATE KEY", _private_key(server)), encoding="ascii")
     return files

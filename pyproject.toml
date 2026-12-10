@@ -78,6 +78,8 @@ module = [
     "bladerunner.approval.*",
     "bladerunner.policy",
     "bladerunner.policy.*",
+    "bladerunner.k8s",
+    "bladerunner.k8s.*",
 ]
 disallow_untyped_defs = true
 disallow_any_generics = true

@@ -97,7 +97,9 @@ class FakeApi:
         self._server.socket = context.wrap_socket(self._server.socket, server_side=True)
         self.port = self._server.server_address[1]
         self.url = f"https://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         self._thread.start()
 
     def close(self) -> None:
@@ -106,8 +108,8 @@ class FakeApi:
 
 
 @contextmanager
-def fake_api(folder: Path) -> Iterator[FakeApi]:
-    api = FakeApi(make_tls(folder / "tls"))
+def fake_api(folder: Path, *, ip: bool = True) -> Iterator[FakeApi]:
+    api = FakeApi(make_tls(folder / "tls", ip=ip))
     try:
         yield api
     finally:

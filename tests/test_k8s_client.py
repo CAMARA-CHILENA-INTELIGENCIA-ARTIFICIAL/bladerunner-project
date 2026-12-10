@@ -6,6 +6,7 @@ response bodies capped, and the statuses that matter mapped to typed errors."""
 from __future__ import annotations
 
 import inspect
+import socket
 import ssl
 import threading
 import time
@@ -142,16 +143,15 @@ def test_a_server_signed_by_another_ca_is_refused(api: FakeApi, tmp_path: Path) 
     assert api.requests == []
 
 
-def test_the_server_name_is_checked(api: FakeApi, tmp_path: Path) -> None:
-    # The certificate names localhost and 127.0.0.1 only.
+def test_the_server_name_is_checked(tmp_path: Path) -> None:
+    # This certificate names localhost only, and the client connects to 127.0.0.1.
     token = tmp_path / "token"
     token.write_text(TOKEN, encoding="ascii")
-    client = KubeClient(
-        ApiConfig(server=f"https://127.0.0.2:{api.port}", ca_file=api.tls.ca, token_file=token)
-    )
-    with pytest.raises((TlsError, TransportError)):
-        client.get("/api/v1/pods")
-    assert api.requests == []
+    with fake_api(tmp_path, ip=False) as named:
+        client = KubeClient(ApiConfig(server=named.url, ca_file=named.tls.ca, token_file=token))
+        with pytest.raises(TlsError):
+            client.get("/api/v1/pods")
+        assert named.requests == []
 
 
 def test_verification_cannot_be_turned_off(api: FakeApi, tmp_path: Path) -> None:
@@ -303,13 +303,40 @@ def test_a_server_that_does_not_answer_times_out(api: FakeApi, tmp_path: Path) -
     assert time.monotonic() - start < 5
 
 
-def test_a_closed_port_is_a_transport_error(tmp_path: Path) -> None:
+def test_a_connection_closed_before_tls_is_a_transport_error(tmp_path: Path) -> None:
     tls = make_tls(tmp_path / "tls")
     token = tmp_path / "token"
     token.write_text(TOKEN, encoding="ascii")
-    client = KubeClient(ApiConfig(server="https://127.0.0.1:9", ca_file=tls.ca, token_file=token))
-    with pytest.raises(TransportError):
-        client.get("/api/v1/pods")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+
+        def close_at_once() -> None:
+            conn, _ = listener.accept()
+            conn.close()
+
+        closer = threading.Thread(target=close_at_once, daemon=True)
+        closer.start()
+        client = KubeClient(
+            ApiConfig(server=f"https://127.0.0.1:{port}", ca_file=tls.ca, token_file=token)
+        )
+        with pytest.raises(TransportError):
+            client.get("/api/v1/pods")
+        closer.join(5)
+
+
+@pytest.mark.parametrize(
+    "options", [{"timeout_s": 0}, {"max_response_bytes": 0}, {"max_response_bytes": True}]
+)
+def test_limits_must_be_positive(tmp_path: Path, options: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        ApiConfig(
+            server="https://127.0.0.1:6443",
+            ca_file=tmp_path / "ca",
+            token_file=tmp_path / "t",
+            **options,  # type: ignore[arg-type]
+        )
 
 
 # --- in-cluster configuration ---------------------------------------------------------------
@@ -342,4 +369,3 @@ def test_in_cluster_without_a_usable_service_host_fails(
 ) -> None:
     with pytest.raises(KubeError):
         ApiConfig.in_cluster(env, root=tmp_path)
-
