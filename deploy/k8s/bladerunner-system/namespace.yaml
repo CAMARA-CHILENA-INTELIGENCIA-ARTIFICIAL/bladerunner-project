@@ -1,0 +1,10 @@
+# The control plane's namespace (ADR-007, ADR-014). Pods here run under the restricted Pod
+# Security Standard.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

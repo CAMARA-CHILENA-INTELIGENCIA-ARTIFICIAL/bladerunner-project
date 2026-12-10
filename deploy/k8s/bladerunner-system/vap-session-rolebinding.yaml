@@ -1,0 +1,80 @@
+# The shape of a session RoleBinding (ADR-014 4; diseño §4 item 5). It applies to every
+# rolebinding that refers to a bladerunner-session-* role, and to every rolebinding the granter
+# creates, whatever it refers to. Such a binding must:
+# - be created by the granter, and refer to one of the two session cluster roles;
+# - have one subject: the controller's ServiceAccount for observe, the actuator's for contain;
+# - carry the session label, the mode label of its role, the target-pod annotation, and an
+#   expires-at annotation (RFC 3339, UTC) at most 8 hours after its creation.
+# creationTimestamp is set before validating admission runs; the integration test of batch c4a2
+# confirms it on kind. An evaluation error denies (failurePolicy Fail).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-session-rolebinding
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["rolebindings"]
+  matchConditions:
+    - name: session-binding-or-granter
+      expression: >-
+        object.roleRef.name.startsWith('bladerunner-session-') ||
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
+  variables:
+    - name: role
+      expression: object.roleRef.name
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: annotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: subject
+      expression: >-
+        variables.role == 'bladerunner-session-observe' ? 'bladerunner-controller' : 'bladerunner-actuator'
+    - name: mode
+      expression: "variables.role == 'bladerunner-session-observe' ? 'observe' : 'contain'"
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
+      message: only the granter creates session bindings
+    - expression: >-
+        object.roleRef.kind == 'ClusterRole' &&
+        variables.role in ['bladerunner-session-observe', 'bladerunner-session-contain']
+      message: a session binding refers to bladerunner-session-observe or bladerunner-session-contain
+    - expression: >-
+        has(object.subjects) && size(object.subjects) == 1 &&
+        object.subjects[0].kind == 'ServiceAccount' &&
+        object.subjects[0].namespace == 'bladerunner-system' &&
+        object.subjects[0].name == variables.subject
+      message: observe binds the controller, contain binds the actuator, and nobody else
+    - expression: >-
+        'bladerunner.io/session' in variables.labels &&
+        variables.labels['bladerunner.io/session'].matches('^hs-[0-9a-f]{16}$') &&
+        'bladerunner.io/mode' in variables.labels &&
+        variables.labels['bladerunner.io/mode'] == variables.mode
+      message: a session binding carries its session and mode labels
+    - expression: >-
+        'bladerunner.io/target-pod' in variables.annotations &&
+        variables.annotations['bladerunner.io/target-pod'].matches('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
+      message: a session binding names its target pod
+    - expression: >-
+        'bladerunner.io/expires-at' in variables.annotations &&
+        variables.annotations['bladerunner.io/expires-at'].matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') &&
+        timestamp(variables.annotations['bladerunner.io/expires-at']) <=
+        timestamp(object.metadata.creationTimestamp) + duration('8h')
+      message: a session binding expires at most 8 hours after its creation
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-session-rolebinding
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-session-rolebinding
+  validationActions: ["Deny"]

@@ -1,0 +1,83 @@
+# What the observe binding's patch on pods/ephemeralcontainers may add (ADR-014 5; D6, D11).
+# Without this policy that patch would be an arbitrary exec. It applies to the controller's
+# requests. Each ephemeral container added must:
+# - go to the session's target pod, named by the observe binding of that namespace (the
+#   parameter: a RoleBinding labelled bladerunner.io/mode=observe; none means deny);
+# - be named br-sensor-<session>, use the sensor image by digest, mount no volume, take nothing
+#   from the environment's secrets, and run restricted (non-root, no privilege escalation,
+#   read-only root filesystem, every capability dropped and none added).
+# Declared: with two observe sessions in one namespace, each request is checked against both
+# bindings and is denied; M1 hunts one session per namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-sensor-attach
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/ephemeralcontainers"]
+  matchConditions:
+    - name: by-the-controller
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-controller'
+  variables:
+    # PLACEHOLDER until block e (TASK-014): the digest of the bladerunner-pod-sensor image. Until
+    # then no sensor can be attached, as no image has this digest.
+    - name: sensorImage
+      expression: "'bladerunner-pod-sensor@sha256:0000000000000000000000000000000000000000000000000000000000000000'"
+    - name: before
+      expression: >-
+        has(oldObject.spec.ephemeralContainers) ? oldObject.spec.ephemeralContainers.map(c, c.name) : []
+    - name: added
+      expression: >-
+        has(object.spec.ephemeralContainers) ?
+        object.spec.ephemeralContainers.filter(c, !(c.name in variables.before)) : []
+  validations:
+    - expression: >-
+        has(params.metadata.annotations) &&
+        'bladerunner.io/target-pod' in params.metadata.annotations &&
+        object.metadata.name == params.metadata.annotations['bladerunner.io/target-pod']
+      message: a sensor goes to the session's target pod only
+    - expression: >-
+        variables.added.all(c, c.name == 'br-sensor-' + params.metadata.labels['bladerunner.io/session'])
+      message: a sensor is named br-sensor-<session>
+    - expression: "variables.added.all(c, c.image == variables.sensorImage)"
+      message: a sensor runs the sensor image by digest
+    - expression: "variables.added.all(c, !has(c.volumeMounts) || size(c.volumeMounts) == 0)"
+      message: a sensor mounts no volume
+    - expression: >-
+        variables.added.all(c, !has(c.envFrom) && (!has(c.env) || c.env.all(e, !has(e.valueFrom))))
+      message: a sensor takes nothing from secrets or the downward API
+    - expression: >-
+        variables.added.all(c, has(c.securityContext) &&
+        has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot == true &&
+        has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false &&
+        has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true &&
+        (!has(c.securityContext.privileged) || c.securityContext.privileged == false) &&
+        has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) &&
+        c.securityContext.capabilities.drop == ['ALL'] && !has(c.securityContext.capabilities.add))
+      message: a sensor runs restricted
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-sensor-attach
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-sensor-attach
+  validationActions: ["Deny"]
+  paramRef:
+    selector:
+      matchLabels:
+        bladerunner.io/mode: observe
+    parameterNotFoundAction: Deny

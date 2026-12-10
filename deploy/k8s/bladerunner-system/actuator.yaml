@@ -1,0 +1,104 @@
+# The actuator (ADR-014 1 and 3; D5): it verifies each K_act order from the engine and acts with
+# its own ServiceAccount, which holds nothing at rest and, during a contain session, what the
+# session's binding grants. In M1-C its only action is the quarantine label test.
+# Only the controller pod reaches it (networkpolicies.yaml).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bladerunner-actuator
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/name: bladerunner-actuator
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bladerunner-actuator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bladerunner-actuator
+        app.kubernetes.io/part-of: bladerunner
+    spec:
+      serviceAccountName: bladerunner-actuator
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: actuator
+          image: bladerunner:0.1.0@sha256:2df0650acec710bd703801e5ee1ba10cba600d3defba1261a3e439123382ac2e
+          imagePullPolicy: IfNotPresent
+          command: ["bladerunner-actuator", "--config", "/etc/bladerunner/actuator/config.json"]
+          ports:
+            - name: orders
+              containerPort: 8080
+              protocol: TCP
+          securityContext:
+            runAsUser: 10004
+            runAsGroup: 10004
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: config
+              mountPath: /etc/bladerunner/actuator
+              readOnly: true
+            - name: k-act
+              mountPath: /etc/bladerunner/keys/act
+              readOnly: true
+      volumes:
+        - name: kube-api-access
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: config
+          configMap:
+            name: bladerunner-actuator-config
+        - name: k-act
+          secret:
+            secretName: bladerunner-k-act
+            defaultMode: 0440
+            items:
+              - key: k_act
+                path: k_act
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bladerunner-actuator
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/name: bladerunner-actuator
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  selector:
+    app.kubernetes.io/name: bladerunner-actuator
+  ports:
+    - name: orders
+      port: 8080
+      targetPort: orders
+      protocol: TCP

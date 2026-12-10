@@ -1,0 +1,55 @@
+# Ingress in bladerunner-system (ADR-014 2): nothing reaches its pods but the controller pod,
+# and only on the order port of the granter and the actuator. The orders carry their own MAC;
+# this policy narrows who can send them. Egress is not restricted in M1 (declared).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bladerunner-default-deny-ingress
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bladerunner-granter-from-controller
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: bladerunner-granter
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bladerunner-controller
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bladerunner-actuator-from-controller
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: bladerunner-actuator
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bladerunner-controller
+      ports:
+        - protocol: TCP
+          port: 8080
