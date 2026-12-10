@@ -20,6 +20,13 @@ has the same manifest as before (ADR-009, amended).
 A payload that redaction refuses (it was not normalized, or is over the limit of a normalized
 event) is never stored, not even in part: the event is ``unserializable``, and its payload says
 only the type it had and why (``reason``, one of ``_REASONS``).
+
+An observation is redacted by ``redact_observation``. With a ``RedactionWorker`` (ADR-011 stage
+2) that happens in the worker's process, with its deadline; when the deadline passes, the session
+is closing, or the worker fails, the payload stored is only ``{"evidence_lost": <marker>,
+"fingerprint": <fingerprint>}``: the marker says why, and the fingerprint is the one this store
+computes, with the key of the normalizer's fingerprints, over the compact JSON of the normalized
+event (sorted keys, ASCII escapes). Without a worker the observation is redacted here.
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ from typing import Any
 
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.redaction import Redacted, Redactor
+from bladerunner.hunt.redaction_worker import RedactionLost, RedactionWorker
 from bladerunner.hunt.session import SESSION_ID, EvidenceError, SessionInfo
 
 _VERSION = 1
@@ -93,7 +101,7 @@ class EvidenceStore:
         info: SessionInfo,
         *,
         clock: Clock | None = None,
-        redaction: object = None,
+        redaction: RedactionWorker | None = None,
     ) -> None:
         # The id becomes a directory name.
         if not SESSION_ID.fullmatch(info.session_id):
@@ -105,6 +113,7 @@ class EvidenceStore:
             32
         )  # of the fingerprints, in redaction and in the normalizer
         self._redactor = Redactor(self._key)
+        self._worker = redaction
         self._lock = threading.RLock()
         # Redaction of hostile data keeps the interpreter busy, so a session redacts one observation
         # at a time. Each one has its own lock: no session waits for another. Its cost is bounded by
@@ -137,13 +146,26 @@ class EvidenceStore:
         with self._redacting:
             return self._redactor.redact(payload)
 
-    def redact_observation(self, payload: object, stop: object = None) -> Redacted:
-        """Skeleton."""
-        return self.redact(payload)
+    def redact_observation(
+        self, payload: object, stop: Callable[[], bool] | None = None
+    ) -> Redacted:
+        """Redact an observation, in the worker if there is one. ``stop`` says the session is
+        closing: the worker is then given up at once. Never raises for the worker."""
+        if self._worker is None:
+            return self.redact(payload)
+        try:
+            return self._worker.redact(self._key, payload, stop=stop)
+        except RedactionLost as lost:
+            return self._lost(payload, lost.marker)
 
     def _lost(self, payload: object, marker: str) -> Redacted:
-        """Skeleton."""
-        return Redacted(None)
+        """What is stored for an observation that was not redacted: the marker and its
+        fingerprint, computed here."""
+        try:
+            text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        except (TypeError, ValueError, RecursionError):
+            text = ""
+        return Redacted({"evidence_lost": marker, "fingerprint": self.fingerprint(text)})
 
     def append(
         self,

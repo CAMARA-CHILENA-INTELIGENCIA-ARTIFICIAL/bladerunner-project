@@ -342,6 +342,10 @@ class Recorder(Protocol):
     def redact(self, payload: object) -> object:
         """Return what ``append`` takes as a payload. It can be slow, and several can run at once."""
 
+    def redact_observation(self, payload: object, stop: Callable[[], bool] | None = None) -> object:
+        """``redact`` for an observation, which may run out of process (ADR-011): ``stop`` says
+        the session is closing, and the redaction is then given up at once."""
+
     def append(
         self,
         source: str,
@@ -1070,12 +1074,17 @@ class HuntSession(_EngineGate, _ApprovalGate):
             event = self._normalize(source, type, payload)
             if source != _SENSORS:  # what the session writes about its sensors has no limits
                 event = self._run(lambda: self._charge(ticket, source, event), EvidenceError)
-            redacted = self._recorder.redact(event)
+            # No lock is held, and an abort or a due TTL gives the redaction up at once.
+            redacted = self._recorder.redact_observation(event, stop=self._redaction_stop)
             return self._run(lambda: self._store(ticket, source, type, redacted), EvidenceError)
         finally:
             if ticket in self._observing:
                 with suppress(EvidenceError):  # already logged; do not hide the first error
                     self._run(lambda: self._abandon(ticket, source, type), EvidenceError)
+
+    def _redaction_stop(self) -> bool:
+        """Whether an observation being redacted should be given up: the session is closing."""
+        return bool(self._closing) or self._is_due()
 
     def _normalize(self, source: str, type: str, payload: object) -> dict[str, object]:
         """The event to store, made without the lock. Nothing raised here loses the observation."""

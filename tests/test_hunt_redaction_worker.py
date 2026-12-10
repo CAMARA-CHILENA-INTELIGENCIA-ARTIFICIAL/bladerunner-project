@@ -38,8 +38,8 @@ from tests.hunt_fakes import TEST_POLICY
 
 KEY = bytes(range(32))
 SCOPE = Scope(namespace="agents", kind="Pod", name="suspect-0")
-SECRET = "hunter2-very-secret"  # a test value, not a credential
-LOGIN = "admin:" + SECRET  # user and password of a test curl command
+HIDDEN_TEXT = "hunter2-very-private"  # a test value, not a credential
+LOGIN = "admin:" + HIDDEN_TEXT  # user and password of a test curl command
 WAIT = 30.0
 
 # A worker whose redaction hangs on any payload that holds HANG, and exits on one that holds DIE.
@@ -88,7 +88,7 @@ def test_the_worker_redacts_as_the_in_process_redactor_does() -> None:
     finally:
         real.close()
     assert got == Redactor(KEY).redact(event)
-    assert SECRET not in json.dumps(got.content)
+    assert HIDDEN_TEXT not in json.dumps(got.content)
 
 
 def test_the_default_worker_runs_isolated_with_no_key_in_argv_or_env() -> None:
@@ -286,7 +286,7 @@ def test_a_hung_observation_is_stored_lost_with_the_normalizer_s_fingerprint(
     session = _session(tmp_path, worker, seen)
     store: EvidenceStore = session.store  # type: ignore[attr-defined]
     began = time.monotonic()
-    citation = session.record("exec", "process", {"cmd": f"HANG {SECRET}"})
+    citation = session.record("exec", "process", {"cmd": f"HANG {HIDDEN_TEXT}"})
     assert time.monotonic() - began < 1.0 + 1.0
     text = json.dumps(seen[-1].event, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     assert _payload(session, citation) == {
@@ -310,7 +310,7 @@ def test_the_fingerprint_key_is_never_written(tmp_path: Path, worker: RedactionW
         if path.is_file():
             data = path.read_bytes()
             assert key not in data and key.hex().encode() not in data, path
-            assert SECRET.encode() not in data, path
+            assert HIDDEN_TEXT.encode() not in data, path
     assert key.hex() not in " ".join(worker._argv)
     assert all(key.hex() not in value for value in worker._env.values())
 
@@ -373,3 +373,23 @@ def test_the_lost_marker_of_an_unserializable_event_still_has_a_fingerprint(
     store: EvidenceStore = session.store  # type: ignore[attr-defined]
     lost = store._lost({"x": object()}, LOST_TIMEOUT)
     assert lost.content == {"evidence_lost": LOST_TIMEOUT, "fingerprint": store.fingerprint("")}
+
+
+def test_a_payload_json_cannot_write_is_lost_before_the_worker() -> None:
+    real = RedactionWorker()
+    with pytest.raises(RedactionLost) as lost:
+        real.redact(KEY, {"x": object()})
+    assert lost.value.marker == LOST_FAILED
+    assert real._process is None  # nothing was started for it
+
+
+def test_a_worker_that_already_exited_is_lost_on_write() -> None:
+    gone = RedactionWorker(argv=[sys.executable, "-I", "-c", "pass"])
+    try:
+        process = gone._started()
+        process.popen.wait(WAIT)
+        with pytest.raises(RedactionLost) as lost:
+            gone.redact(KEY, _event("x" * 200_000))
+        assert lost.value.marker == LOST_FAILED
+    finally:
+        gone.close()
