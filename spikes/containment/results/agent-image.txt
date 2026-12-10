@@ -1,4 +1,6 @@
 build manifest digest: sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+build config digest (CRI image ID): sha256:639b8caa2b4ce0e992ae6216d030039704b0a335943075fc7717af6fa2fd6511
+per node: docker.io/bladerunner/test-agent:spike target == manifest digest, and image ID of docker.io/bladerunner/test-agent@sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c == docker.io/bladerunner/test-agent:spike == config digest: checked
 plan: A (kind load docker-image), plus a digest ref (ctr images tag) for the verified target
 containerd (ctr -n k8s.io images ls) on each node: node, ref, target digest
 br-spike-control-plane docker.io/bladerunner/test-agent:spike sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
