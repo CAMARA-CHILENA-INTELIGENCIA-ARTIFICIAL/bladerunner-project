@@ -1069,3 +1069,77 @@ def test_the_inode_that_was_checked_is_the_one_run(
 
     monkeypatch.setattr(sshsig, "_spawn", swap_then_spawn)
     assert sshsig._run([], None) == (0, b"original\n")
+
+
+class _Owned(NamedTuple):
+    st_mode: int
+    st_uid: int
+
+
+def _launch_by_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, info: _Owned | None
+) -> tuple[list[tuple[str, tuple[int, ...]] | None], list[int]]:
+    """``_launch`` as on Linux, with ``os.open`` and ``os.fstat`` simulated: ``info`` is what the
+    opened file looks like (None: the open fails). Returns what it yielded and what it closed."""
+    dummy = tmp_path / "dummy"
+    dummy.write_bytes(b"")
+    fd = os.open(dummy, os.O_RDONLY)
+    closed: list[int] = []
+    real_close = os.close
+    monkeypatch.setattr(sshsig, "_EXEC_BY_HANDLE", True)
+    monkeypatch.setattr(sshsig, "configured_path", lambda: "/usr/bin/ssh-keygen")
+    monkeypatch.setattr(sshsig, "_trusted", lambda path, windows=False: "/usr/bin/ssh-keygen")
+
+    def opened(path: str, flags: int) -> int:
+        if info is None:
+            raise OSError("ELOOP")
+        return fd
+
+    monkeypatch.setattr(sshsig.os, "open", opened)
+    monkeypatch.setattr(sshsig.os, "fstat", lambda handle: info)
+    monkeypatch.setattr(
+        sshsig.os, "close", lambda handle: (closed.append(handle), real_close(handle))
+    )
+    seen: list[tuple[str, tuple[int, ...]] | None] = []
+    with sshsig._launch("/usr/bin/ssh-keygen") as launch:
+        seen.append(launch)
+    monkeypatch.undo()
+    if info is None:
+        os.close(fd)
+    return seen, closed
+
+
+def test_the_handle_of_a_checked_file_is_what_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen, closed = _launch_by_handle(tmp_path, monkeypatch, _Owned(stat.S_IFREG | 0o755, 0))
+    [launch] = seen
+    assert launch is not None
+    fd = launch[1][0]
+    assert launch == (f"/proc/self/fd/{fd}", (fd,))
+    assert closed == [fd]  # closed once the run is over
+
+
+@pytest.mark.parametrize(
+    "info", [_Owned(stat.S_IFREG | 0o777, 0), _Owned(stat.S_IFREG | 0o755, 1000)]
+)
+def test_an_opened_file_that_fails_the_check_does_not_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, info: _Owned
+) -> None:
+    seen, closed = _launch_by_handle(tmp_path, monkeypatch, info)
+    assert seen == [None]
+    assert len(closed) == 1
+
+
+def test_a_file_that_cannot_be_opened_does_not_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen, closed = _launch_by_handle(tmp_path, monkeypatch, None)
+    assert seen == [None]
+    assert closed == []
+
+
+def test_nothing_starts_once_the_configured_path_is_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sshsig, "configured_path", lambda: None)
+    with sshsig._launch("/usr/bin/ssh-keygen") as launch:
+        assert launch is None

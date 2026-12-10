@@ -10,7 +10,10 @@ pass a trust check: on POSIX the file and every directory up to ``/`` (also afte
 symbolic links) are owned by root and not writable by group or others; on Windows the path is
 under the Windows directory and no component of it is a link or reparse point (a junction). What
 runs is the path that was checked, resolved. Then a version probe runs once; its result, pass or
-fail, is kept until ``configure``. A path that fails either check is never run for a signature: ``sign`` raises ``SshKeygenUntrusted`` and the verifier
+fail, is kept until ``configure``. Just before every run the trust check runs again and must still
+give the same path; on Linux the file is then opened (``O_PATH|O_NOFOLLOW``), the opened inode is
+checked again (``fstat``) and that inode is what runs (``/proc/self/fd/N``), so a file swapped in or
+hard-linked after the check never runs. A path that fails either check is never run for a signature: ``sign`` raises ``SshKeygenUntrusted`` and the verifier
 rejects with ``signer_tool_untrusted``.
 
 Every call is an argv list without a shell and with a timeout. Only exit code 0 is success; a
@@ -30,6 +33,7 @@ import os
 import posixpath
 import stat
 import subprocess  # nosec B404 - fixed argv lists, never a shell
+import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
@@ -53,6 +57,13 @@ _PROBE_MARK = "Too few arguments for find-principals"
 MAX_CONCURRENT_SSH_KEYGEN = 4
 SSH_KEYGEN_SLOT_WAIT_S: float = 5
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT_SSH_KEYGEN)
+# Linux runs the checked inode by its descriptor; elsewhere the path is checked again just before
+# the start, and the window between that check and the start remains.
+_EXEC_BY_HANDLE = sys.platform.startswith("linux") and hasattr(os, "O_PATH")
+_HANDLE_FLAGS = (
+    getattr(os, "O_PATH", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+_OWNER_UID = 0  # who must own the binary and its directories on POSIX: root
 
 logger = logging.getLogger(__name__)
 # Set by the first non-zero ``find-principals``: the warning is logged once per process, so hostile
@@ -179,7 +190,7 @@ def _posix_entry(info: _StatResult, first: bool, links: bool) -> bool:
     """Owned by root and, unless a link (only if ``links``), not writable by group or others: the
     file (``first``) a regular executable, a parent a directory."""
     mode = info.st_mode
-    if info.st_uid != 0:
+    if info.st_uid != _OWNER_UID:
         return False
     if stat.S_ISLNK(mode):
         return links
@@ -308,7 +319,13 @@ def _stop(proc: "subprocess.Popen[bytes]") -> None:
         proc.wait(timeout=_CLEANUP_S)
 
 
-def _spawn(argv: list[str], payload: bytes | None) -> tuple[int, bytes, bytes] | None:
+def _spawn(
+    argv: list[str],
+    payload: bytes | None,
+    *,
+    executable: str | None = None,
+    pass_fds: tuple[int, ...] = (),
+) -> tuple[int, bytes, bytes] | None:
     """Run ``argv``; (returncode, stdout, stderr), or None on anything that is not a clean run.
 
     The wall time is bounded by TIMEOUT_S plus a short cleanup, even if a descendant of
@@ -319,15 +336,19 @@ def _spawn(argv: list[str], payload: bytes | None) -> tuple[int, bytes, bytes] |
     if not _slots.acquire(timeout=SSH_KEYGEN_SLOT_WAIT_S):
         raise SshKeygenBusy("no ssh-keygen slot was free: nothing was started")
     try:
-        return _spawn_now(argv, payload)
+        return _spawn_now(argv, payload, executable, pass_fds)
     finally:
         _slots.release()
 
 
-def _spawn_now(argv: list[str], payload: bytes | None) -> tuple[int, bytes, bytes] | None:
+def _spawn_now(
+    argv: list[str], payload: bytes | None, executable: str | None, pass_fds: tuple[int, ...]
+) -> tuple[int, bytes, bytes] | None:
     try:
         proc = subprocess.Popen(  # nosec B603 - argv is a list built here, no shell
             argv,
+            executable=executable,
+            pass_fds=pass_fds,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -343,13 +364,47 @@ def _spawn_now(argv: list[str], payload: bytes | None) -> tuple[int, bytes, byte
     return proc.returncode, out, err
 
 
+@contextlib.contextmanager
+def _launch(binary: str) -> Iterator[tuple[str, tuple[int, ...]] | None]:
+    """What to start for ``binary``, checked again just before the start: (executable, descriptors
+    to pass), or None if it no longer passes.
+
+    The trust check of the configured path runs again (it starts no process) and must still give
+    ``binary``. On Linux the file is then opened with ``O_PATH|O_NOFOLLOW``, the opened inode must
+    pass the file check (root-owned, not writable by group or others, a regular executable), and
+    the executable is that inode, ``/proc/self/fd/N``, kept open until the run ends.
+    """
+    path = configured_path()
+    if path is None or _trusted(path) != binary:
+        yield None
+        return
+    if not _EXEC_BY_HANDLE:
+        yield binary, ()
+        return
+    try:
+        fd = os.open(binary, _HANDLE_FLAGS)
+    except OSError:
+        yield None
+        return
+    try:
+        checked = _posix_entry(os.fstat(fd), True, False)
+        yield (f"/proc/self/fd/{fd}", (fd,)) if checked else None
+    finally:
+        os.close(fd)
+
+
 def _run(args: list[str], payload: bytes | None) -> tuple[int, bytes] | None:
-    """Run the trusted ssh-keygen; (returncode, stdout), or None if it is untrusted or the run
-    was not clean."""
+    """Run the trusted ssh-keygen; (returncode, stdout), or None if it is untrusted (also when it
+    fails the check just before the start) or the run was not clean."""
     binary = _binary()
     if binary is None:
         return None
-    done = _spawn([binary, *args], payload)
+    with _launch(binary) as launch:
+        if launch is None:
+            return None
+        executable, fds = launch
+        handle = executable if executable != binary else None
+        done = _spawn([binary, *args], payload, executable=handle, pass_fds=fds)
     return None if done is None else (done[0], done[1])
 
 

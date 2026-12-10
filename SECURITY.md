@@ -79,7 +79,10 @@ details, the `allowed_signers` format and the limits are in
   symbolic links), or (Windows) the configured path itself must lie under the Windows directory
   with no symbolic link, junction or other reparse point in any component; the path that was
   checked, resolved, is the one that runs. It must also pass a probe for OpenSSH 8.2, run once
-  per configured path. Configure only a folder that only administrators can write to: on Windows
+  per configured path. Just before every run the trust check runs again. On Linux the binary is
+  then opened (`O_PATH|O_NOFOLLOW`), the opened inode is checked again and that inode is what
+  runs (`/proc/self/fd/N`), so a file swapped in or hard-linked after the check never runs; on
+  Windows and other systems a short window remains between that check and the start. Configure only a folder that only administrators can write to: on Windows
   the check is about location, and some folders under the Windows directory (such as
   `C:\Windows\Temp`) are writable by users. Otherwise nothing is signed (`bladerunner approve`
   exits non-zero) and every approval is rejected with `signer_tool_untrusted`, without spending
