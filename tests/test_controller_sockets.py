@@ -147,7 +147,7 @@ def test_call_returns_the_result_or_raises_the_code() -> None:
 def test_call_refuses_a_malformed_answer() -> None:
     left, right = _pair()
     with left, right:
-        right.sendall(_frame({"ok": "yes"}))
+        right.sendall(_frame({"v": 1, "ok": "yes"}))
         with pytest.raises(WireError):
             call(left, "ping")
 
@@ -216,7 +216,7 @@ def test_the_server_bounds_its_connections() -> None:
         with pytest.raises((WireError, OSError)):
             _ask(port)  # refused: one at a time
         hold.set()
-        assert recv_message(first) == {"ok": True, "result": "late"}
+        assert recv_message(first) == {"v": 1, "ok": True, "result": "late"}
         first.close()
     finally:
         server.close()
