@@ -80,6 +80,7 @@ def make_record(
     restart_count_before: int = 0,
     restart_count_after: int = 0,
     extra_step: str = "",
+    trigger_failed: bool = False,
     observations: Mapping[str, Any] | None = None,
     **extra_times: Any,
 ) -> dict[str, Any]:
@@ -88,6 +89,8 @@ def make_record(
     Every ``t_*`` is on the monotonic clock (``time.monotonic()``, shared by the
     host and the pods of the kind nodes); wall time is only a label in
     ``observations``. A time before ``t_action`` is impossible and raises.
+    ``trigger_failed`` states that the triggering action did not take place
+    (verdict ``inconclusive``).
     """
     for name, value in extra_times.items():
         if not name.startswith("t_") or name == "verdict":
@@ -110,6 +113,7 @@ def make_record(
         "restart_count_before": restart_count_before,
         "restart_count_after": restart_count_after,
         "extra_step": extra_step,
+        "trigger_failed": trigger_failed,
         **extra_times,
         "observations": dict(observations or {}),
     }
@@ -252,7 +256,10 @@ def markdown_report(doc: Mapping[str, Any]) -> str:
         f"# Containment spike results · {doc['date']} · {doc['host']}",
         "",
         "Times are seconds after the action, min / median / max (n = repetitions with a value).",
-        "Verdicts: holds | holds_with_step | does_not_hold (harness.py).",
+        (
+            "Verdicts: holds | holds_with_step | inconclusive | does_not_hold (harness.py); "
+            "inconclusive = the triggering action did not take place, containment not tested."
+        ),
     ]
     for case in sorted(doc["cases"]):
         entry = doc["cases"][case]

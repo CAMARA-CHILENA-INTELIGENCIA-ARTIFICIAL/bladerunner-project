@@ -4,7 +4,10 @@ One JSON record per repetition. A case (case, variant, probe) *holds* when no
 repetition saw the containment undone; *holds_with_step* when it held only with
 a declared extra step; *does_not_hold* when any repetition saw the pod
 replaced (UID changed), restarted (restart count up, or a restart timestamp),
-or the change reverted. Missing or malformed data never counts as "holds".
+or the change reverted. *inconclusive* when the record states that the
+triggering action did not take place (``trigger_failed: true``), so the
+containment was never tested; it is never inferred from timing and never counts
+as a hold. Missing or malformed data never counts as "holds".
 Standard library only.
 """
 
@@ -14,7 +17,7 @@ import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-VERDICTS = ("holds", "holds_with_step", "does_not_hold")
+VERDICTS = ("holds", "holds_with_step", "inconclusive", "does_not_hold")  # best to worst
 PROBES = ("none", "exec", "httpGet", "tcpSocket")
 MIN_REPS = 10
 TIMES = ("t_action", "t_first_probe_fail", "t_restart", "t_revert", "t_new_pod_ready")
@@ -62,6 +65,8 @@ def validate(record: Mapping[str, Any]) -> list[str]:
             errors.append(f"{name} must be an integer >= 0")
     if not isinstance(record["extra_step"], str):
         errors.append("extra_step must be a string")
+    if not isinstance(record.get("trigger_failed", False), bool):
+        errors.append("trigger_failed must be a boolean")
     return errors
 
 
@@ -70,6 +75,8 @@ def classify(record: Mapping[str, Any]) -> str:
     errors = validate(record)
     if errors:
         raise ValueError("; ".join(errors))
+    if record.get("trigger_failed", False):
+        return "inconclusive"
     undone = (
         record["uid_after"] != record["uid_before"]
         or record["restart_count_after"] > record["restart_count_before"]

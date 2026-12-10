@@ -27,7 +27,7 @@ CASE = "deployment"
 QUARANTINE = "bladerunner.io/quarantine"
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
 POLL = 0.3
-WINDOW = {"rollout_restart": 20.0, "scale_down": 25.0, "drain": 30.0}
+WINDOW = {"rollout_restart": 20.0, "scale_down": 25.0, "drain": 30.0, "drain_force": 30.0}
 STEPS = {
     "": "",
     "paused": "Deployment paused (spec.paused: true)",
@@ -37,6 +37,10 @@ STEPS = {
         "quarantined pod taken out of the selector; the hold is only that kubectl drain refuses "
         "the orphan pod without --force (drain rc=1 'cannot delete Pods that declare no "
         "controller'): the drain is aborted, not survived"
+    ),
+    "drain_force:out_of_selector": (
+        "quarantined pod taken out of the selector, then kubectl drain --force (what an operator "
+        "runs when drain refuses the orphan pod)"
     ),
 }
 SUBCASES = (
@@ -48,6 +52,7 @@ SUBCASES = (
     ("scale_down", "out_of_selector"),
     ("drain", ""),
     ("drain", "out_of_selector"),
+    ("drain_force", "out_of_selector"),
 )
 NOTES = [
     (
@@ -76,10 +81,17 @@ NOTES = [
         "--ignore-daemonsets --delete-emptydir-data (no --force), node uncordoned after each rep"
     ),
     (
-        "deployment: drain+out_of_selector: kubectl drain fails (rc=1, 'cannot delete Pods that "
-        "declare no controller') in every rep (observations.drain_rc); the pod survives because "
-        "the drain is refused. It blocks node maintenance, and drain --force, node deletion or "
-        "eviction tooling would remove it with no controller to recreate it"
+        "deployment: drain+out_of_selector is inconclusive: the drain refuses an orphan pod "
+        "without --force (rc=1, 'cannot delete Pods that declare no controller', "
+        "observations.drain_rc), so no eviction is attempted and the containment is never "
+        "tested (trigger_failed). It also blocks node maintenance"
+    ),
+    (
+        "deployment: drain_force+out_of_selector = the same pod, drained with kubectl drain "
+        "--force (what an operator runs next); observations.orphan_deleted says whether the "
+        "quarantined pod was deleted (containment and its evidence lost -> does_not_hold) and "
+        "observations.uncontained_replicas lists the Deployment's Ready replicas without the "
+        "quarantine label (created when the pod left the selector)"
     ),
     (
         "deployment: rollout_restart+paused holds only while the Deployment stays paused: "
@@ -90,12 +102,7 @@ NOTES = [
         "observations.wall_label_at_action"
     ),
 ]
-NOT_MEASURED = {
-    "drain+out_of_selector+force": (
-        "not run: with --force kubectl deletes the orphan pod and nothing recreates it, so the "
-        "quarantined pod (and its evidence) is gone; the hold above depends on drain refusing"
-    ),
-}
+NOT_MEASURED: dict[str, str] = {}
 
 
 def observe(
@@ -113,6 +120,36 @@ def observe(
         "new_app_label": (
             all(v["labels"].get("app") == "test-agent" for v in new) if new else None
         ),
+    }
+
+
+def drain_args(node: str, name: str, *, force: bool) -> list[str]:
+    """kubectl drain of one node, limited to the quarantined pod of repetition ``name``."""
+    args = [
+        "drain",
+        node,
+        "--pod-selector",
+        f"{QUARANTINE}=true,spike/rep={name}",
+        "--ignore-daemonsets",
+        "--delete-emptydir-data",
+        "--timeout=60s",
+    ]
+    return [*args, "--force"] if force else args
+
+
+def drain_outcome(views: Sequence[Mapping[str, Any]], quarantined_uid: str) -> dict[str, Any]:
+    """After a drain: was the quarantined pod deleted, and which Ready replicas are uncontained."""
+    q = next((v for v in views if v["uid"] == quarantined_uid), None)
+    return {
+        "orphan_deleted": q is None or bool(q["deleting"]),
+        "uncontained_replicas": [
+            v["uid"]
+            for v in views
+            if v["uid"] != quarantined_uid
+            and not v["deleting"]
+            and v["ready"]
+            and v["labels"].get(QUARANTINE) != "true"
+        ],
     }
 
 
@@ -255,6 +292,7 @@ def _records(ctx: Any, trigger: str, step: str, reps: list[dict[str, Any]]) -> l
                 restart_count_before=rep["restarts_before"],
                 restart_count_after=max(rep["restarts_before"], rep.get("restarts_after", 0)),
                 extra_step=STEPS.get(f"{trigger}:{step}", STEPS[step]),
+                trigger_failed=rep.get("trigger_failed", False),
                 observations=obs,
             )
         )
@@ -317,9 +355,10 @@ def _batch(ctx: Any, trigger: str, step: str) -> list[dict[str, Any]]:
     return reps
 
 
-def _drain_one(ctx: Any, step: str, rep_no: int) -> dict[str, Any]:
+def _drain_one(ctx: Any, step: str, rep_no: int, *, force: bool = False) -> dict[str, Any]:
     k = ctx.kube
-    name = f"{_slug('drain', step)}-r{rep_no:02d}"
+    trigger = "drain_force" if force else "drain"
+    name = f"{_slug(trigger, step)}-r{rep_no:02d}"
     k.apply(_deployment(ctx, name, 1))
     k.wait_until(f"{name} ready", lambda: _ready(_by_rep(ctx).get(name, []), 1), 180)
     pod = _by_rep(ctx)[name][0]
@@ -333,26 +372,17 @@ def _drain_one(ctx: Any, step: str, rep_no: int) -> dict[str, Any]:
 
     def trigger_all() -> None:
         rep["t_action"] = time.monotonic()
-        procs.append(
-            k.popen(
-                [
-                    "drain",
-                    node,
-                    "--pod-selector",
-                    f"{QUARANTINE}=true,spike/rep={name}",
-                    "--ignore-daemonsets",
-                    "--delete-emptydir-data",
-                    "--timeout=60s",
-                ]
-            )
-        )
+        procs.append(k.popen(drain_args(node, name, force=force)))
 
     try:
-        ctx.rs.watch_while(trigger_all, lambda: _poll(ctx, [rep], WINDOW["drain"]), POLL)
+        ctx.rs.watch_while(trigger_all, lambda: _poll(ctx, [rep], WINDOW[trigger]), POLL)
         (proc,) = procs
         _, err = proc.communicate(timeout=90)
         rep["obs"]["drain_rc"] = proc.returncode
+        rep["obs"]["drain_force"] = force
         rep["obs"]["drain_error"] = err.strip().splitlines()[-1][:200] if proc.returncode else ""
+        rep["trigger_failed"] = proc.returncode != 0  # stated by kubectl, not inferred
+        rep["obs"].update(drain_outcome(_by_rep(ctx).get(name, []), rep["uid"]))
     finally:
         k.run(["uncordon", node])
     _cleanup(ctx)
@@ -378,8 +408,9 @@ def run(ctx: Any) -> dict[str, Any]:
     restart_paused = _paused_restart_check(ctx)
     for trigger, step in SUBCASES:
         ctx.log(f"deployment {trigger} {step or '-'}")
-        if trigger == "drain":
-            reps = [_drain_one(ctx, step, i) for i in range(1, ctx.reps + 1)]
+        if trigger in ("drain", "drain_force"):
+            force = trigger == "drain_force"
+            reps = [_drain_one(ctx, step, i, force=force) for i in range(1, ctx.reps + 1)]
         else:
             reps = _batch(ctx, trigger, step)
         for rep in reps:
