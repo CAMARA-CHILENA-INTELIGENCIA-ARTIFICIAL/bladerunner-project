@@ -111,9 +111,14 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
 - The capability and the static test stop an unwired caller in `src/` and `examples/`. They do not
   stop code running in the controller's process that uses Python's reflection: that is outside the
   threat model, and hostile agent data cannot reach it.
-- `containment_active` lists every action the session authorized. The status `authorized` means
-  the action may have been applied: an abort or a deadline that lands while an actuator runs does
-  not stop it.
+- `containment_active` lists every action the session authorized. Each order carries a cancel
+  token (`hunt.gate.CancelToken`) that the session cancels when a close is requested (an abort,
+  at once and without a lock), when its TTL is due and when the action's deadline passes; the
+  token also refuses by itself past that deadline. The actuator asks it before the hook and must
+  ask it again just before each call that changes the cluster. The status `canceled` means that
+  the token was canceled before any attempt started: nothing was applied. The status `authorized`
+  still means that the action may have been applied. The window that remains is a call the
+  actuator already made (or passed the token for) when the cancel arrives: it is not undone.
 - The target is resolved again just before an action, but a window remains between that check and
   the action. The Kubernetes actuator of M1-C must apply its change with the UID as a precondition
   (`metadata.uid`) and let the cluster refuse a change to another object. On signed rungs the

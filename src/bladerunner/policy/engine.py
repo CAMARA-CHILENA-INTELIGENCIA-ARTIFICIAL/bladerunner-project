@@ -71,7 +71,7 @@ from bladerunner.approval.verifier import (
 )
 from bladerunner.hunt.clock import Clock
 from bladerunner.hunt.corroborations import corroborations_sha256
-from bladerunner.hunt.gate import EngineBinding, EngineView, decision_bytes
+from bladerunner.hunt.gate import CancelToken, EngineBinding, EngineView, decision_bytes
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import (
     PROPOSAL_ID,
@@ -811,7 +811,8 @@ class PolicyEngine:
         session goes on to ``verifying`` and its deadline still applies. The result is returned
         in every case. If the session closed while the actuator ran, ``action_finished`` cannot
         be recorded: the error is logged and ``containment_active`` lists the action as
-        authorized.
+        authorized. The order carries a ``CancelToken`` that the session cancels when it stops the
+        action; an actuator that sees it canceled applies nothing and reports ``canceled``.
 
         For every rung, signed or not, the target is resolved again just before that step, outside
         the session's lock: an object that is gone (``target_not_found``) or has another UID than
@@ -848,6 +849,7 @@ class PolicyEngine:
             if entry.used:
                 raise DecisionRefused("decision_used")
             entry.used = True
+        token = CancelToken()  # the session cancels it if it stops the action
         try:
             session.engine_authorize(
                 binding,
@@ -855,6 +857,7 @@ class PolicyEngine:
                 actor=ENGINE_ACTOR,
                 gate=self._gate(decision, prepared),
                 settlements=[approval.settlement for approval in prepared],
+                cancel=token,
             )
         except TransitionRejected as exc:
             raise DecisionRefused("not_authorized") from exc
@@ -870,7 +873,7 @@ class PolicyEngine:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
         capability = _issue_capability(decision.decision_id, action, target)
-        result = self._apply(actuator, ActionOrder(decision.decision_id, target, capability))
+        result = self._apply(actuator, ActionOrder(decision.decision_id, target, capability, token))
         try:
             session.engine_finish(
                 binding, decision, actor=ENGINE_ACTOR, ok=result.ok, detail=result.detail

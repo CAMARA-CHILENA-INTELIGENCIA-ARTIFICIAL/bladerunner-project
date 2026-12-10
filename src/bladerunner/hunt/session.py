@@ -96,7 +96,7 @@ from bladerunner.hunt.corroborations import DECLARED_BY, PROPOSER, corroboration
 from bladerunner.hunt.engine_gate import _EngineGate
 from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
-from bladerunner.hunt.gate import EngineBinding
+from bladerunner.hunt.gate import CancelToken, EngineBinding
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.redaction import Redacted, redact
 
@@ -251,6 +251,7 @@ class _Active:
     target_uid: str
     phase: str
     entry: dict[str, object]  # its line in ``containment_active``
+    cancel: CancelToken | None = None  # the order's token, canceled when the session stops it
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1037,6 +1038,7 @@ class HuntSession(_EngineGate, _ApprovalGate):
         request = (Event.ABORT, actor, detail)
         if self._position is not State.CLOSED:
             self._closing.append(request)  # closed from here on
+            self._cancel_action()  # no lock and no write: the actuator stops before it starts
         if not self._closing or self._closing[0] is not request:
             # Already closed, or closing: the close records it if it is not written yet.
             shown = _loggable(actor)
@@ -1483,6 +1485,8 @@ class HuntSession(_EngineGate, _ApprovalGate):
         if self._ttl_is_due():
             self._overdue = True  # setting a clock back does not undo it
         missed = self._missed_deadline()
+        if self._overdue or missed is not None:
+            self._cancel_action()
         if missed is not None:
             self._advance(Event.ABORT, actor="clock", detail=missed)
         elif self._overdue and (self._current(), Event.TTL_EXPIRED) in TRANSITIONS:
@@ -1546,6 +1550,7 @@ class HuntSession(_EngineGate, _ApprovalGate):
         if event is Event.ABORT and origin in (State.CONTAINING, State.VERIFYING):
             payload["unverified_action"] = True
         if target is State.CLOSED:
+            self._cancel_action()
             self._report_pending()
             if self._suppressed:
                 self._write_suppressed(final=True)

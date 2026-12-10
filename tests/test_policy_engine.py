@@ -917,7 +917,8 @@ def test_a_session_closed_right_after_authorize_calls_no_actuator() -> None:
     assert (result.ok, result.detail) == (False, "session_closed")
     assert rig.calls() == []
     (listed,) = rig.recorder.of_type("containment_active")
-    assert [entry["status"] for entry in listed["rungs"]] == ["authorized"]
+    # The abort canceled the order's token before any attempt: nothing was applied (C9).
+    assert [entry["status"] for entry in listed["rungs"]] == ["canceled"]
 
 
 def test_an_actuator_that_fails_still_finishes_the_action(caplog: pytest.LogCaptureFixture) -> None:

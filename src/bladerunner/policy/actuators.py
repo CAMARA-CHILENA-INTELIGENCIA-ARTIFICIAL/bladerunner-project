@@ -6,21 +6,30 @@ An actuator changes the cluster. It acts only on an ``ActionOrder`` that carries
 an opaque permission for one decision and one action, issued by the policy engine and spent once.
 Python is not a sandbox; the capability stops a mistake or an unwired caller, not hostile code
 running in the same process.
+
+An order also carries the ``CancelToken`` of its action (``hunt.gate``), which the session cancels
+when it stops the action (an abort, the TTL, the deadline). ``GuardedActuator.apply`` asks it once
+before the hook, and an actuator whose hook makes more than one call that changes the cluster
+must ask it (``order.cancel.proceed()``) again just before each of them. A canceled order is
+reported as ``canceled``, with nothing applied.
 """
 
 from __future__ import annotations
 
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final, NoReturn, Protocol
 
+from bladerunner.hunt.gate import CancelToken
 from bladerunner.hunt.proposals import TargetRef
 from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
 
 _TOKEN: Final = object()
 _DECISION_ID: Final = re.compile(r"^dc-[0-9]{1,9}$")
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+# What an actuator reports for an order whose token was canceled before it started.
+CANCELED: Final = "canceled"
 
 __all__ = [
     "ACTION_RUNGS",
@@ -97,11 +106,13 @@ def _issue_capability(decision_id: str, action: ActionName, target: TargetRef) -
 
 @dataclass(frozen=True)
 class ActionOrder:
-    """What to do to which object, on which decision, with which permission."""
+    """What to do to which object, on which decision, with which permission, and the token
+    that says whether the action may still start."""
 
     decision_id: str
     target: TargetRef
     capability: Capability | None
+    cancel: CancelToken = field(default_factory=CancelToken, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.decision_id, str) or not _DECISION_ID.fullmatch(self.decision_id):
@@ -110,6 +121,8 @@ class ActionOrder:
             raise TypeError("target must be a TargetRef")
         if self.capability is not None and not isinstance(self.capability, Capability):
             raise TypeError("capability must be a Capability or None")
+        if type(self.cancel) is not CancelToken:
+            raise TypeError("cancel must be a CancelToken")
 
 
 @dataclass(frozen=True)
@@ -155,6 +168,8 @@ class GuardedActuator:
 
     def apply(self, order: ActionOrder) -> ActionResult:
         self._guard(order)
+        if not order.cancel.proceed():
+            return ActionResult(order.decision_id, self.action, False, CANCELED)
         return self._apply(order)
 
     def revert(self, order: ActionOrder) -> ActionResult:

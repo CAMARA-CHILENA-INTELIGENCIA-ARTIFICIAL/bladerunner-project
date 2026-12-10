@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.gate import (
+    CancelToken,
     EngineBinding,
     EngineView,
     GatedDecision,
@@ -62,6 +63,8 @@ class _EngineGate:
         _justifications: set[str]
         _expires_at: datetime
         _deadline: float
+        _action: tuple[State, datetime, float] | None
+        _action_limits: dict[State, int]
 
         def _run(self, operation: Callable[[], T], rejection: type[Exception]) -> T: ...
         def _current(self) -> State: ...
@@ -179,6 +182,7 @@ class _EngineGate:
         actor: str,
         gate: ApprovalCheck,
         settlements: Sequence[Settlement] = (),
+        cancel: CancelToken | None = None,
     ) -> State:
         """Authorize ``decision``, in one step under the lock (M3).
 
@@ -191,6 +195,13 @@ class _EngineGate:
         of each ``approval_accepted`` and the transition count. Any failure raises
         ``TransitionRejected`` with nothing authorized, and the decision is spent once its MAC
         checks out.
+
+        ``cancel`` is the token of the order that the engine will give the actuator. The session
+        keeps it with the authorized decision, gives it the action's deadline (the earlier of the
+        TTL and the ``containing`` deadline, on the monotonic clock) and cancels it when it stops
+        the action: a close requested, the TTL due, the deadline passed. An entry of
+        ``containment_active`` whose token was canceled before the actuator started says
+        ``canceled``; ``authorized`` still means that the action may have been applied.
         """
         _session._require_text("actor", actor)
         actor = _session._recordable(actor)
@@ -199,9 +210,11 @@ class _EngineGate:
             raise TypeError("settlements must be Settlement")
         if not callable(gate):
             raise TypeError("gate must be callable")
+        if cancel is not None and type(cancel) is not CancelToken:
+            raise TypeError("cancel must be a CancelToken")
         with self._lock:
             reached = self._run(
-                lambda: self._engine_authorize(binding, decision, actor, gate, settled),
+                lambda: self._engine_authorize(binding, decision, actor, gate, settled, cancel),
                 _session.TransitionRejected,
             )
             if self._current() is State.CLOSED:
@@ -377,6 +390,7 @@ class _EngineGate:
         actor: str,
         gate: ApprovalCheck,
         settlements: tuple[Settlement, ...],
+        cancel: CancelToken | None = None,
     ) -> State:
         self._apply_ttl()
         self._check_binding(binding, actor, "authorize")
@@ -422,9 +436,24 @@ class _EngineGate:
         self._containment.append(entry)
         self._active = _session._Active(
             decision_id, cast(str, decision.mac), proposal.rung, proposal.action,
-            proposal.target.uid, _session._AUTHORIZED, entry,
+            proposal.target.uid, _session._AUTHORIZED, entry, cancel,
         )  # fmt: skip
+        if cancel is not None:
+            # ``authorize`` entered ``containing``, which set the action's entry on both clocks.
+            state, _, entered = cast("tuple[State, datetime, float]", self._action)
+            deadline = min(self._deadline, entered + self._action_limits[state])
+            cancel.set_deadline(self._clock.monotonic, deadline)
         return reached
+
+    def _cancel_action(self) -> None:
+        """Cancel the order of the authorized action that has not finished, if it has a token.
+        If no attempt of the actuator had started, its entry says ``canceled``. No lock, no
+        write: an abort runs it."""
+        active = self._active
+        if active is None or active.phase != _session._AUTHORIZED or active.cancel is None:
+            return
+        if active.cancel.cancel():
+            active.entry["status"] = "canceled"
 
     def _checked_active(
         self, decision: object, phase: str, actor: str, step: str

@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -146,6 +146,65 @@ def decision_fields(decision: GatedDecision) -> dict[str, object]:
 def decision_bytes(decision: GatedDecision) -> bytes:
     """The canonical bytes that the engine MACs and the session checks."""
     return canonical(decision_fields(decision))
+
+
+class CancelToken:
+    """Whether an authorized action may still start: one per order, cancelable by the session.
+
+    The policy engine makes one for each ``execute`` and hands it to the session with the
+    authorization (``engine_authorize``) and to the actuator in the ``ActionOrder``. The session
+    cancels it when a close is requested (an abort, at once and without a lock), when its TTL is
+    due, when the action's deadline passes, and when it closes. The actuator calls ``proceed``
+    just before each call that changes the cluster, and makes none once it returns False. The
+    token also refuses by itself past the deadline that the session gives it, on the session's
+    monotonic clock, so a late actuator stops even if nobody polls the session.
+
+    It takes no lock, so an abort from a signal handler never waits on it. ``proceed`` marks the
+    start and then reads the cancel; ``cancel`` marks the cancel and then reads the start. Each
+    store is atomic, so either the cancel sees the start (``cancel`` returns False: the action may
+    have been applied) or ``proceed`` sees the cancel and refuses; both can refuse, never both
+    proceed and report a clean cancel. ``cancel`` returns True only if no attempt had started:
+    then nothing was applied and nothing will be. The window that remains is that of a call the
+    actuator already made when the cancel arrives (``SECURITY.md``).
+    """
+
+    __slots__ = ("_canceled", "_clean", "_deadline", "_monotonic", "_started")
+
+    def __init__(self) -> None:
+        self._canceled = False
+        self._clean = False
+        self._started = False
+        self._monotonic: Callable[[], float] | None = None
+        self._deadline = math.inf
+
+    def __repr__(self) -> str:
+        return f"CancelToken(canceled={self._canceled})"
+
+    @property
+    def canceled(self) -> bool:
+        return self._canceled
+
+    def set_deadline(self, monotonic: Callable[[], float], deadline: float) -> None:
+        """For the session, once: past ``deadline`` on ``monotonic`` the token refuses."""
+        if self._monotonic is not None:
+            raise RuntimeError("the deadline of a CancelToken is set once")
+        self._monotonic, self._deadline = monotonic, float(deadline)
+
+    def proceed(self) -> bool:
+        """Before each call that changes the cluster: True if it may be made, never after a
+        cancel or past the deadline."""
+        monotonic = self._monotonic
+        if monotonic is not None and not monotonic() < self._deadline:
+            self.cancel()
+        self._started = True
+        return not self._canceled
+
+    def cancel(self) -> bool:
+        """Cancel. True if no attempt had started, so nothing was or will be applied."""
+        self._canceled = True
+        if not self._started:
+            self._clean = True
+        return self._clean
 
 
 @dataclass(frozen=True)
