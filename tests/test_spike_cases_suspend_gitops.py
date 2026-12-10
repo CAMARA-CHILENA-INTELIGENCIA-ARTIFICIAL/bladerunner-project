@@ -324,3 +324,21 @@ def test_sigstop_event_message_of_the_first_update_after_a_time() -> None:
     )
     assert sigstop.event_message(events, "p1", "Killing", 0.0) == ""
     assert sigstop.event_message(events, "p2", "Unhealthy", 0.0) is None
+
+
+def test_sigstop_live_events_drop_deletions_of_old_events() -> None:
+    raw = [
+        (1.0, "ADDED p1 Unhealthy 1 Liveness probe failed"),
+        (2.0, "DELETED p1 Killing 1 Stopping container agent"),  # an hour-old event expiring
+        (3.0, "MODIFIED p1 Unhealthy 2 Liveness probe failed"),
+        (4.0, "BOOKMARK"),
+        (5.0, "garbage"),
+    ]
+    live = sigstop.live_events(raw)
+    assert live == [
+        (1.0, "p1 Unhealthy 1 Liveness probe failed"),
+        (3.0, "p1 Unhealthy 2 Liveness probe failed"),
+    ]
+    assert sigstop.first_event(live, "p1", "Killing", 0.0) is None
+    assert "--output-watch-events" in sigstop.EVENT_WATCH
+    assert sigstop.EVENT_WATCH[-1].startswith("jsonpath={.type} {.object.involvedObject.name}")
