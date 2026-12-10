@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 
 MAX_PAYLOAD_BYTES = 8 * 1024
 MAX_SIGNATURES = 4
+# The most ``verify`` runs (one ssh-keygen process each) for one signature: so a request costs at
+# most MAX_SIGNATURES * (1 + MAX_FALLBACK_PRINCIPALS) processes, whatever the signers file holds.
+MAX_FALLBACK_PRINCIPALS = 8
 MAX_VALIDITY = timedelta(minutes=15)  # the module's cap; the policy sets a lower one
 MAX_SKEW = timedelta(minutes=5)
 EXTEND_TTL = "extend_ttl"
@@ -214,8 +217,9 @@ class ApprovalVerifier:
         layer, so no per-caller rate limit. The session records at most
         ``MAX_REJECTIONS_PER_PROPOSAL`` rejections per proposal and ``MAX_REJECTIONS_PER_SESSION``
         per session, and counts the rest; every rejection is still raised. A request costs at
-        most ``MAX_SIGNATURES`` ``find_principals`` runs, plus the ``verify`` runs of the
-        principals they name (or of every covering principal, if one could not run).
+        most ``MAX_SIGNATURES`` ``find_principals`` runs, plus at most ``MAX_FALLBACK_PRINCIPALS``
+        ``verify`` runs per signature; ssh-keygen runs at most ``MAX_CONCURRENT_SSH_KEYGEN`` at once
+        in the process, and a request that finds no slot is ``signer_busy``.
         """
         if type(binding) is not EngineBinding or binding.session_id != session.info.session_id:
             raise TypeError("only the policy engine verifies, with the session's binding")
@@ -344,14 +348,14 @@ class ApprovalVerifier:
             for signature in signatures
         ):
             return _Signed(payload, ReasonCode.BAD_SIGNATURE)
-        if not sshsig.tool_trusted():
-            # Nothing that ssh-keygen would say can be believed: no signature is checked.
-            return _Signed(payload, ReasonCode.SIGNER_TOOL_UNTRUSTED)
-        right = EXTEND_TTL if payload.action == EXTEND_TTL else payload.rung
-        roles = frozenset(role for role, allowed in self._roles.items() if right in allowed)
-        covering = tuple(dict.fromkeys(self._signers.principals_for(roles)))
         principals: list[str] = []
         try:
+            if not sshsig.tool_trusted():
+                # Nothing that ssh-keygen would say can be believed: no signature is checked.
+                return _Signed(payload, ReasonCode.SIGNER_TOOL_UNTRUSTED)
+            right = EXTEND_TTL if payload.action == EXTEND_TTL else payload.rung
+            roles = frozenset(role for role, allowed in self._roles.items() if right in allowed)
+            covering = tuple(dict.fromkeys(self._signers.principals_for(roles)))
             with self._signers_file() as path:
                 for signature in signatures:
                     principal, reason = self._signer_of(data, signature, path, covering)
@@ -359,6 +363,9 @@ class ApprovalVerifier:
                         found = tuple(sorted(set(principals)))
                         return _Signed(payload, reason or ReasonCode.BAD_SIGNATURE, found)
                     principals.append(principal)
+        except sshsig.SshKeygenBusy:
+            # No slot within the wait: fail closed, and stop here so the request costs no more.
+            return _Signed(payload, ReasonCode.SIGNER_BUSY, tuple(sorted(set(principals))))
         except OSError as exc:
             # No private copy of the signers, so no signature can be checked: not accepted. Only
             # the type is logged: the message names a temporary path.
@@ -382,16 +389,20 @@ class ApprovalVerifier:
 
         Each ``verify`` is one ssh-keygen process. When ``find_principals`` ran and named no
         principal of the parsed file, no known key made the signature: ``unknown_signer`` at once,
-        without a ``verify``. Only when it could not run is every covering principal tried.
+        without a ``verify``. Only when it could not run are the covering principals tried. Either
+        way at most ``MAX_FALLBACK_PRINCIPALS`` principals are tried, in the order of the file
+        (covering ones first): a signer past them is rejected, never accepted.
         """
         found = sshsig.find_principals(signature, path)
         if found is None:
-            for principal in covering:
+            for principal in covering[:MAX_FALLBACK_PRINCIPALS]:
                 if sshsig.verify(data, signature, path, principal):
                     return principal, None
             return None, ReasonCode.UNKNOWN_SIGNER
         everyone = dict.fromkeys(signer.principal for signer in self._signers.signers)
         known = [principal for principal in everyone if principal in found]
+        known = sorted(known, key=lambda principal: principal not in covering)
+        known = known[:MAX_FALLBACK_PRINCIPALS]
         if not known:
             return None, ReasonCode.UNKNOWN_SIGNER
         for principal in known:

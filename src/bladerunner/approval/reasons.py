@@ -10,7 +10,8 @@ The first failure wins, so an approval that fails several checks reports the ear
 2. The signatures: ``bad_signature`` (none, not an SSH signature, a known key that did not sign
    these bytes, or the signers could not be prepared for ssh-keygen), ``signer_tool_untrusted``
    (the configured ssh-keygen is missing, fails the trust check or is older than OpenSSH 8.2:
-   no signature is checked with it), ``unknown_signer``, ``role_not_allowed``,
+   no signature is checked with it), ``signer_busy`` (no ssh-keygen slot was free within the
+   wait: nothing more is run for the request), ``unknown_signer``, ``role_not_allowed``,
    ``two_person_missing``.
 3. The proposal: ``wrong_session``, ``wrong_proposal``, ``wrong_action`` (also an ``extend_ttl``
    payload, which only ``extend_ttl`` takes), ``wrong_rung`` (also ``skip_from_rung`` and its
@@ -41,6 +42,7 @@ class ReasonCode(str, Enum):
     BAD_PAYLOAD = "bad_payload"
     BAD_SIGNATURE = "bad_signature"
     SIGNER_TOOL_UNTRUSTED = "signer_tool_untrusted"
+    SIGNER_BUSY = "signer_busy"
     UNKNOWN_SIGNER = "unknown_signer"
     ROLE_NOT_ALLOWED = "role_not_allowed"
     TWO_PERSON_MISSING = "two_person_missing"

@@ -48,6 +48,11 @@ _CLEANUP_S = 0.2
 _IS_WINDOWS = os.name == "nt"
 _MAX_PATH = 260
 _PROBE_MARK = "Too few arguments for find-principals"
+# At most this many ssh-keygen processes run at once in this process, whatever the number of
+# requests; a run waits at most SSH_KEYGEN_SLOT_WAIT_S for a slot and is refused without one.
+MAX_CONCURRENT_SSH_KEYGEN = 4
+SSH_KEYGEN_SLOT_WAIT_S: float = 5
+_slots = threading.BoundedSemaphore(MAX_CONCURRENT_SSH_KEYGEN)
 
 logger = logging.getLogger(__name__)
 # Set by the first non-zero ``find-principals``: the warning is logged once per process, so hostile
@@ -66,6 +71,14 @@ class SshKeygenUntrusted(SshKeygenMissing):
 
 class SshKeygenFailed(RuntimeError):
     """``sign`` ran ssh-keygen but it timed out, crashed or returned a non-zero code."""
+
+
+class SshKeygenBusy(SshKeygenFailed):
+    """No ssh-keygen slot was free within ``SSH_KEYGEN_SLOT_WAIT_S``: nothing was started.
+
+    ``sign``, ``verify``, ``find_principals`` and ``tool_trusted`` raise it; the verifier rejects
+    with ``signer_busy``. A probe that found no slot is not kept: it said nothing of the binary.
+    """
 
 
 class _StatResult(Protocol):
@@ -251,8 +264,8 @@ def _binary() -> str | None:
 
     The trust check runs again on every call until the probe has passed (it starts no process).
     The probe's result, pass or fail, is kept for this configured and resolved path until
-    ``configure``, so hostile requests cannot make it run again. Tests replace this function to
-    run a fake binary.
+    ``configure``, so hostile requests cannot make it run again. A probe that found no free slot
+    raises SshKeygenBusy and is not kept. Tests replace this function to run a fake binary.
     """
     global _probed
     path = configured_path()
@@ -299,8 +312,19 @@ def _spawn(argv: list[str], payload: bytes | None) -> tuple[int, bytes, bytes] |
     """Run ``argv``; (returncode, stdout, stderr), or None on anything that is not a clean run.
 
     The wall time is bounded by TIMEOUT_S plus a short cleanup, even if a descendant of
-    the child keeps the pipes open after the kill.
+    the child keeps the pipes open after the kill. It holds one of MAX_CONCURRENT_SSH_KEYGEN slots
+    from before the start to after the cleanup, and raises SshKeygenBusy if none is free within
+    SSH_KEYGEN_SLOT_WAIT_S.
     """
+    if not _slots.acquire(timeout=SSH_KEYGEN_SLOT_WAIT_S):
+        raise SshKeygenBusy("no ssh-keygen slot was free: nothing was started")
+    try:
+        return _spawn_now(argv, payload)
+    finally:
+        _slots.release()
+
+
+def _spawn_now(argv: list[str], payload: bytes | None) -> tuple[int, bytes, bytes] | None:
     try:
         proc = subprocess.Popen(  # nosec B603 - argv is a list built here, no shell
             argv,
@@ -373,7 +397,9 @@ def verify(
     principal: str,
     namespace: str = NAMESPACE,
 ) -> bool:
-    """True only if ssh-keygen exits 0 for this principal and namespace. Never raises."""
+    """True only if ssh-keygen exits 0 for this principal and namespace.
+
+    It raises only SshKeygenBusy (no slot was free, nothing ran); anything else is False."""
     if len(signature) > MAX_SIGNATURE_BYTES or len(payload) > MAX_PAYLOAD_BYTES:
         return False
     try:
@@ -405,6 +431,8 @@ def find_principals(signature: bytes, signers: Path) -> tuple[str, ...] | None:
     a malformed signature). None means that it did not run or did not finish: no binary, a
     timeout, an OS error, an argument it cannot take, a signature over the cap, or a child killed
     by a signal.
+
+    It raises SshKeygenBusy when no slot was free: nothing ran.
 
     It ignores the namespace, so it never decides anything by itself. Its output may be a
     pattern or a list from the signers file: callers must only pass to ``verify -I`` principals

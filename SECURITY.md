@@ -130,11 +130,13 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
 - A held containment that is left in `verifying` past its deadline aborts with
   `unverified_action: true`. The deadline governs until the operator concludes the session or
   continues the hunt. The label is noisy, but it fails closed.
-- What hostile requests can write to the evidence is capped only in part. Rejected approvals are
+- What hostile requests can write to the evidence, and what they cost, is capped. Rejected approvals are
   capped at 16 per proposal and 256 per session, then only counted
-  (`approval_rejections_suppressed`). Not capped yet: the `transition_rejected` events written
-  for refused gated calls, the number of approvals in one `decide` or `execute`, and the total
-  number of `ssh-keygen` processes. All three are recorded under TASK-024.
+  (`approval_rejections_suppressed`). `ssh-keygen` runs at most `MAX_CONCURRENT_SSH_KEYGEN` (4)
+  processes at once per process; a run that finds no free slot within `SSH_KEYGEN_SLOT_WAIT_S`
+  (5 s) starts nothing and the approval is rejected with `signer_busy`, without spending its
+  nonce. One signature costs at most one `find-principals` and `MAX_FALLBACK_PRINCIPALS` (8)
+  `verify` runs, whatever the `allowed_signers` file holds.
 - `thresholds.json` counts the distinct detectors of the corroborating verdicts, not the verdicts:
   two verdicts of one detector count once. It has no confidence field until the deterministic
   detectors exist (TASK-026).
