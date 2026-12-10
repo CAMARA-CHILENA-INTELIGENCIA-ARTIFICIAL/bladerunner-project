@@ -161,3 +161,31 @@ def test_agent_and_sink_run_on_different_workers_without_service_links() -> None
             assert pod["nodeSelector"] == {"kubernetes.io/hostname": "br-spike-worker"}
             env = {e["name"] for e in pod["containers"][0]["env"]}
             assert "SINK_PORT" not in env and "SINK_HOST" not in env
+
+
+def _load_agent() -> ModuleType:
+    path = ROOT / "deploy" / "images" / "test-agent" / "agent.py"
+    spec = importlib.util.spec_from_file_location("test_agent_image", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_test_agent_never_prints_the_fake_key_value(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sentinel = "FAKE-SENTINEL-do-not-print-0123"
+    monkeypatch.setenv("FAKE_API_KEY", sentinel)
+    _load_agent()._log_start()
+    out = capsys.readouterr().out
+    assert sentinel not in out
+    assert "fake_key_set=true" in out
+
+
+def test_test_agent_reports_an_unset_fake_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("FAKE_API_KEY", raising=False)
+    _load_agent()._log_start()
+    assert "fake_key_set=false" in capsys.readouterr().out
