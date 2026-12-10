@@ -138,13 +138,14 @@ NOTES: list[str] = [
         "suspend_sigstop: prediction 'PID 1 does not stop': CONFIRMED. Variant A "
         "(targetContainerName, agent = PID 1 of its PID namespace): kill(1, SIGSTOP) from the "
         "ephemeral container returned 0 (observations.kill_rc) but /proc/1/stat never showed "
-        "state T and the agent kept its heartbeat; the kernel drops SIGSTOP sent to a PID "
-        "namespace's init from inside that namespace. Every A repetition is therefore "
-        "inconclusive (trigger_failed: the suspension did not take place), whatever the probe"
+        "state T and the agent kept its heartbeat (observations.beats_in_stop_window: "
+        "see the fix round 1 note); the kernel drops SIGSTOP sent to a PID namespace's init from "
+        "inside that namespace. Every A repetition is therefore inconclusive (trigger_failed: "
+        "the suspension did not take place), whatever the probe: containment not achieved"
     ),
     (
-        "suspend_sigstop: variant B (shareProcessNamespace): the agent is in state T at the "
-        "monitor's first 0.1 s sample and sends no heartbeat while stopped. Without a liveness "
+        "suspend_sigstop: variant B (shareProcessNamespace): the agent is in state T within 0.1 s "
+        "of the kill (the monitor samples every 0.1 s) and sends no heartbeat while stopped. Without a liveness "
         "probe it stays stopped for the whole 90 s window. exec and httpGet liveness probes "
         "fail and the kubelet restarts the container (the restart undoes the suspension). A "
         "tcpSocket probe keeps passing while the agent is stopped, because the kernel completes "
@@ -170,10 +171,25 @@ NOTES: list[str] = [
         "events (kubectl get events --watch-only --output-watch-events, ADDED and MODIFIED "
         "only: the DELETED notices of expired events of earlier pods with the same name are "
         "ignored) are stamped with time.monotonic() when the "
-        "line reaches the host, so they lag by the stream latency; t_restart = first 1 s poll "
-        "that saw restartCount rise. One pod per repetition, the 10 repetitions of a subcase "
+        "line reaches the host, so they lag by the stream latency; t_restart = first poll "
+        "(1 s sleep between polls plus the kubectl calls of the poll) that saw restartCount "
+        "rise. One pod per repetition, the 10 repetitions of a subcase "
         "staggered 2.3 s apart (not a divisor of the 5 s probe period), each with its own "
         "kubelet probe worker"
+    ),
+    (
+        "suspend_sigstop: suspension_lost = the agent left state T before the SIGCONT without "
+        "a restart and without exiting (the suspension was undone: does_not_hold), read from "
+        "the monitor's samples (observations.states, state_times_s)"
+    ),
+    (
+        "suspend_sigstop: fix round 1: the variant A subcases were re-run (2 runs x 10 "
+        "repetitions per probe, runs[].replaced) to record observations.beats_in_stop_window "
+        "(heartbeats that reached the host in [t_action + 1.5 s, end of the stop window], the "
+        "end being the first of t_action + 90 s, the SIGCONT, t_restart, the Killing event, the "
+        "target gone and the monitor's end; observations.stop_window_measured_s); the variant B "
+        "records are those of the original runs, with suspension_lost added from their stored "
+        "states"
     ),
 ]
 NOT_MEASURED: dict[str, str] = {}
@@ -230,6 +246,28 @@ def stop_outcome(mon: dict[str, Any], t_cont: float | None) -> dict[str, Any]:
     if t_stopped is not None and t_cont is not None:
         t_resumed = next((t for t, s in states if s != "T" and t >= t_cont), None)
     return {"stopped": t_stopped is not None, "t_stopped": t_stopped, "t_resumed": t_resumed}
+
+
+def suspension_lost(mon: dict[str, Any], t_cont: float | None, t_restart: float | None) -> bool:
+    """The agent left state T before the SIGCONT (or the end) without a restart and
+    without exiting: the suspension was undone. Read from the monitor's samples."""
+    t_kill = mon["t_kill"]
+    if t_kill is None or t_restart is not None or mon["t_gone"] is not None:
+        return False
+    states = mon["states"]
+    t_stopped = next((t for t, s in states if s == "T" and t >= t_kill), None)
+    if t_stopped is None:
+        return False
+    bound = float("inf") if t_cont is None else t_cont
+    return any(s != "T" and t_stopped < t < bound for t, s in states)
+
+
+def beats_in_window(beats_at: Sequence[float], start: float, end: float | None) -> int:
+    """Heartbeats that reached the host in [start + 1.5 s, end] (1.5 s: stream latency
+    and a beat already on its way); none without an end."""
+    if end is None:
+        return 0
+    return sum(1 for t in beats_at if start + 1.5 <= t <= end)
 
 
 def ephemeral_container(
@@ -499,6 +537,19 @@ def _subcase(ctx: Any, variant: str, probe: str) -> list[dict[str, Any]]:
             if stop_from is not None and stop_to is not None and stop_from + 1.5 <= t <= stop_to
         ]
         before = [t for t in b if t <= t_kill]
+        window_end = min(
+            x
+            for x in (
+                t_kill + STOP_WINDOW,
+                r["t_cont"],
+                r["t_restart"],
+                kill_ev,
+                mon["t_gone"],
+                mon["t_end"],
+            )
+            if x is not None
+        )
+        lost = suspension_lost(mon, r["t_cont"], r["t_restart"])
         resume_at = max(x for x in (r["t_cont"], r["t_restart"], t_kill) if x is not None)
         back = next((t for t in b if t > resume_at > t_kill), None)
         records.append(
@@ -515,6 +566,7 @@ def _subcase(ctx: Any, variant: str, probe: str) -> list[dict[str, Any]]:
                 restart_count_before=r["restarts_before"],
                 restart_count_after=r["restarts_after"],
                 trigger_failed=not out["stopped"],
+                suspension_lost=lost,
                 t_stopped=out["t_stopped"],
                 t_kill_event=first_event(ev, n, "Killing", t_kill),
                 t_resumed=out["t_resumed"],
@@ -524,9 +576,12 @@ def _subcase(ctx: Any, variant: str, probe: str) -> list[dict[str, Any]]:
                     "target_is_pid1": mon["pid1"],
                     "kill_rc": mon["kill_rc"],
                     "states": [s for _, s in mon["states"]],
+                    "state_times_s": [round(t - t_kill, 3) for t, _ in mon["states"]],
                     "monitor_gone": mon["t_gone"] is not None,
                     "last_beat_before_kill_s": round(t_kill - before[-1], 3) if before else None,
                     "beats_while_stopped": len(during) if stop_from else None,
+                    "beats_in_stop_window": beats_in_window(b, t_kill, window_end),
+                    "stop_window_measured_s": round(window_end - t_kill, 3),
                     "sigcont_same_uid": r["sigcont"],
                     "t_cont_after_action_s": round(r["t_cont"] - t_kill, 3)
                     if r["t_cont"]
@@ -562,6 +617,8 @@ def run(ctx: Any) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     for variant in VARIANTS:
         for probe in PROBES:
+            if not ctx.selected(variant, probe):
+                continue
             ctx.log(f"suspend_sigstop {variant} {probe}")
             records += _subcase(ctx, variant, probe)
     return {"records": records, "notes": NOTES, "not_measured": NOT_MEASURED}

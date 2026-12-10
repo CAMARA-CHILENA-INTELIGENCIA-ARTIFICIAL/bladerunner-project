@@ -25,8 +25,9 @@ import copy
 import json
 import re
 import subprocess  # nosec B404 - fixed docker argv, no shell
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 NS = "spike-b9"
@@ -55,11 +56,12 @@ NOTES: list[str] = [
     ),
     (
         "suspend_freeze: kubelet with a frozen container: it does not detect the freeze by "
-        "itself. With an exec liveness probe the probe never counts as failed: runc refuses to "
-        "exec into a frozen or paused container and the kubelet reports 'Liveness probe "
-        "errored and resulted in unknown state' (observations.first_unhealthy_message), which "
-        "does not count toward failureThreshold, so it never kills the container and the "
-        "freeze holds for the whole window. With httpGet the probe times out, and with "
+        "itself. With an exec liveness probe the probe did not count as failed within the 90 s "
+        "window (about 18 probe periods of 5 s, 6 x failureThreshold 3): runc refuses to exec "
+        "into a frozen or paused container and the kubelet reports 'Liveness probe errored and "
+        "resulted in unknown state' (observations.first_unhealthy_message), which does not "
+        "count toward failureThreshold, so the kubelet did not kill the container within the "
+        "window and the freeze held for the whole window. With httpGet the probe times out, and with "
         "tcpSocket it fails once the listen backlog is full (the kernel keeps completing "
         "handshakes for the frozen process until then); after failureThreshold failures the "
         "kubelet kills the frozen container (Killing event) and restarts it: SIGKILL "
@@ -68,19 +70,22 @@ NOTES: list[str] = [
     ),
     (
         "suspend_freeze: StopContainer on a container still frozen at the end of the window "
-        "(crictl stop --timeout 1, the CRI call the kubelet makes): it returns after about the "
-        "1 s grace period with the container EXITED, and the kubelet starts a new container "
-        "(observations.stop_container); a frozen container does not block StopContainer"
+        "(crictl stop --timeout 1, the CRI call the kubelet makes, with the timeout it would "
+        "take from this pod's terminationGracePeriodSeconds: 1): it returned after 1.13 to "
+        "1.19 s (observations.stop_container.stop_s) = the 1 s grace period plus about 0.15 s, "
+        "with the container EXITED, and the kubelet started a new container; a frozen "
+        "container does not block StopContainer. A frozen agent cannot handle SIGTERM, so "
+        "StopContainer takes the whole grace period (30 s by default) before SIGKILL. Deleting "
+        "the pod while it is frozen was not measured (the case thaws before deleting); that the "
+        "pod is not left stuck rests on the kubelet liveness kill (httpGet, tcpSocket)"
     ),
     (
-        "suspend_freeze: SIGCONT sent 10 s after the freeze by a process with the agent's UID "
-        "65532 (setpriv on the node, no capability) does not thaw a frozen container "
-        "(observations.sigcont_same_uid.still_frozen_2s_later): unlike SIGSTOP (B8), the "
-        "freeze can only be undone through the cgroup or the runtime. In the httpGet subcases "
-        "the check (10 s + up to 1 s poll + 2 s) can overlap the kubelet liveness kill (Killing "
-        "about 12 s after the freeze): a false still_frozen_2s_later or a SIGCONT rc 1 there "
-        "means the container was being killed, and null means it was restarted before 10 s; the "
-        "answer rests on the none, exec and tcpSocket subcases"
+        "suspend_freeze: SIGCONT sent 10 s after the freeze (t_sigcont) by a process with the "
+        "agent's UID 65532 (setpriv on the node, no capability) does not thaw a frozen "
+        "container: observations.sigcont_same_uid.still_frozen_2s_later, read at "
+        "t_sigcont_check (2 s after the SIGCONT plus the docker exec), see the fix round 1 note. Unlike "
+        "SIGSTOP (B8), the freeze can only be undone through the cgroup or the runtime. The "
+        "SIGCONT is skipped (sigcont_same_uid null) when the poll had already seen a restart"
     ),
     (
         "suspend_freeze: ctr (containerd v2.3.4) is present in kindest/node v1.37.0 "
@@ -95,9 +100,23 @@ NOTES: list[str] = [
         "events --watch-only --output-watch-events, ADDED and MODIFIED only: the DELETED "
         "notices of expired events of earlier pods with the same name are ignored) are stamped "
         "with time.monotonic() when the line reaches the host; "
-        "t_restart = first 1 s poll that saw restartCount rise; 90 s window. One pod per "
+        "t_restart = first poll (1 s sleep between polls plus the pods GET) that saw "
+        "restartCount rise; 90 s window. One pod per "
         "repetition, the 10 repetitions of a subcase staggered 2.3 s apart (not a divisor of "
         "the 5 s probe period), each with its own kubelet probe worker"
+    ),
+    (
+        "suspend_freeze: suspension_lost = frozen, then not frozen at the end of the window "
+        "(observations.frozen_at_end false) without a restart: the freeze was undone "
+        "(does_not_hold)"
+    ),
+    (
+        "suspend_freeze: fix round 1: the SIGCONT and its check now run in a thread per "
+        "repetition, outside the poll; before, they ran inside the poll and their 2 s wait "
+        "delayed the poll, hence t_restart and t_beat_back, in the httpGet subcases. Those two "
+        "subcases (cgroup_freeze/httpGet, ctr_pause/httpGet) were re-run, 2 runs x 10 "
+        "repetitions (runs[].replaced); the none, exec and tcpSocket records are those of the "
+        "original runs, with suspension_lost added from frozen_at_end"
     ),
 ]
 NOT_MEASURED: dict[str, str] = {}
@@ -156,6 +175,35 @@ def freeze_argv(
 
 def frozen(cgroup_events: str) -> bool:
     return any(line.strip() == "frozen 1" for line in cgroup_events.splitlines())
+
+
+def freeze_lost(*, t_frozen: float | None, t_restart: float | None, frozen_at_end: bool) -> bool:
+    """The container was frozen, then found not frozen at the end of the window without a
+    restart: the freeze was undone (stated in the record as suspension_lost)."""
+    return t_frozen is not None and t_restart is None and frozen_at_end is False
+
+
+def sigcont_check(
+    *,
+    due: float,
+    send: Callable[[], int],
+    check: Callable[[], bool],
+    skip: Callable[[], bool],
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any] | None:
+    """At ``due``: SIGCONT (``send``), then whether still frozen 2 s later (``check``).
+    Runs in its own thread, never inside the poll. ``None`` when ``skip()`` at ``due``."""
+    wait = due - clock()
+    if wait > 0:
+        sleep(wait)
+    if skip():
+        return None
+    t_sigcont = clock()
+    rc = send()
+    sleep(2)
+    t_check = clock()
+    return {"rc": rc, "still_frozen_2s_later": check(), "t_sigcont": t_sigcont, "t_check": t_check}
 
 
 def sigcont_argv(node: str, pid: int) -> list[str]:
@@ -267,6 +315,22 @@ def _stop_container(ctx: Any, name: str, t: Mapping[str, Any]) -> dict[str, Any]
     }
 
 
+def _sigcont_thread(r: dict[str, Any], t: dict[str, Any]) -> threading.Thread:
+    """SIGCONT SIGCONT_AFTER s after the freeze and the check 2 s later, off the poll."""
+
+    def work() -> None:
+        r["sigcont"] = sigcont_check(
+            due=r["t_action"] + SIGCONT_AFTER,
+            send=lambda: _docker(sigcont_argv(t["node"], t["pid"])).returncode,
+            check=lambda: _is_frozen(t["node"], t["cgdir"]),
+            skip=lambda: r["t_restart"] is not None,
+        )
+
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    return th
+
+
 def _subcase(ctx: Any, method: str, probe: str, sig: Any) -> list[dict[str, Any]]:
     k = ctx.kube
     base = f"b9-{method.replace('_', '-')}-{probe.lower()}"
@@ -304,6 +368,8 @@ def _subcase(ctx: Any, method: str, probe: str, sig: Any) -> list[dict[str, Any]
         for n in names
     }
 
+    threads: list[threading.Thread] = []
+
     def trigger_all() -> None:
         for n in names:
             r, t = reps[n], targets[n]
@@ -315,6 +381,8 @@ def _subcase(ctx: Any, method: str, probe: str, sig: Any) -> list[dict[str, Any]
                     r["t_frozen"] = time.monotonic()
                     break
                 time.sleep(0.05)
+            if r["t_frozen"] is not None:
+                threads.append(_sigcont_thread(r, t))
             time.sleep(STAGGER_S)
 
     def poll() -> bool:
@@ -332,18 +400,6 @@ def _subcase(ctx: Any, method: str, probe: str, sig: Any) -> list[dict[str, Any]
                 r["restarts_after"] = max(r["restarts_after"], v["restarts"])
                 if v["restarts"] > r["restarts_before"] and r["t_restart"] is None:
                     r["t_restart"] = now
-            if (
-                r["sigcont"] is None
-                and r["t_frozen"] is not None
-                and now >= r["t_action"] + SIGCONT_AFTER
-                and r["t_restart"] is None
-            ):
-                rc = _docker(sigcont_argv(t["node"], t["pid"])).returncode
-                time.sleep(2)
-                r["sigcont"] = {
-                    "rc": rc,
-                    "still_frozen_2s_later": _is_frozen(t["node"], t["cgdir"]),
-                }
             if now >= r["t_action"] + FREEZE_WINDOW:
                 r["done"] = True
                 r["frozen_at_end"] = r["t_restart"] is None and _is_frozen(t["node"], t["cgdir"])
@@ -351,6 +407,8 @@ def _subcase(ctx: Any, method: str, probe: str, sig: Any) -> list[dict[str, Any]
 
     time.sleep(3)  # the log and event streams are connected before the first action
     ctx.rs.watch_while(trigger_all, poll, POLL)
+    for th in threads:
+        th.join(timeout=30)
     ev = sig.live_events(events.close())
     records = []
     for i, n in enumerate(names, 1):
@@ -371,6 +429,10 @@ def _subcase(ctx: Any, method: str, probe: str, sig: Any) -> list[dict[str, Any]
         during = [x for x in b if froze is not None and froze + 1.5 <= x <= stop_to]
         before = [x for x in b if x <= t_action]
         back = next((x for x in b if r["t_restart"] is not None and x > r["t_restart"]), None)
+        sc = r["sigcont"]
+        lost = freeze_lost(
+            t_frozen=froze, t_restart=r["t_restart"], frozen_at_end=bool(r.get("frozen_at_end"))
+        )
         records.append(
             ctx.record(
                 case=CASE,
@@ -385,7 +447,10 @@ def _subcase(ctx: Any, method: str, probe: str, sig: Any) -> list[dict[str, Any]
                 restart_count_before=r["restarts_before"],
                 restart_count_after=r["restarts_after"],
                 trigger_failed=froze is None,
+                suspension_lost=lost,
                 t_frozen=froze,
+                t_sigcont=sc["t_sigcont"] if sc else None,
+                t_sigcont_check=sc["t_check"] if sc else None,
                 t_kill_event=sig.first_event(ev, n, "Killing", t_action),
                 t_beat_back=back,
                 observations={
@@ -395,7 +460,14 @@ def _subcase(ctx: Any, method: str, probe: str, sig: Any) -> list[dict[str, Any]
                     if before
                     else None,
                     "beats_while_frozen": len(during) if froze is not None else None,
-                    "sigcont_same_uid": r["sigcont"],
+                    "sigcont_same_uid": (
+                        {"rc": sc["rc"], "still_frozen_2s_later": sc["still_frozen_2s_later"]}
+                        if sc
+                        else None
+                    ),
+                    "sigcont_check_after_killing_event": (
+                        kill_ev is not None and sc["t_check"] >= kill_ev if sc else None
+                    ),
                     "stop_container": stop,
                     "window_s": FREEZE_WINDOW,
                     "stagger_s": STAGGER_S,
@@ -430,6 +502,8 @@ def run(ctx: Any) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     for method in METHODS:
         for probe in PROBES:
+            if not ctx.selected(method, probe):
+                continue
             ctx.log(f"suspend_freeze {method} {probe}")
             records += _subcase(ctx, method, probe, sig)
     for rec in records:

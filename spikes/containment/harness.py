@@ -8,7 +8,8 @@ or the change reverted. *inconclusive* when the record states that the
 triggering action did not take place (``trigger_failed: true``) and nothing
 was undone, so the containment was never tested (any undoing is still
 *does_not_hold*); it is never inferred from timing and never counts
-as a hold. Missing or malformed data never counts as "holds".
+as a hold. A suspension (SIGSTOP, freeze) that ended without a restart is
+stated in the record (``suspension_lost: true``) and is *does_not_hold*. Missing or malformed data never counts as "holds".
 Standard library only.
 """
 
@@ -66,8 +67,9 @@ def validate(record: Mapping[str, Any]) -> list[str]:
             errors.append(f"{name} must be an integer >= 0")
     if not isinstance(record["extra_step"], str):
         errors.append("extra_step must be a string")
-    if not isinstance(record.get("trigger_failed", False), bool):
-        errors.append("trigger_failed must be a boolean")
+    for name in ("trigger_failed", "suspension_lost"):
+        if not isinstance(record.get(name, False), bool):
+            errors.append(f"{name} must be a boolean")
     return errors
 
 
@@ -81,6 +83,7 @@ def classify(record: Mapping[str, Any]) -> str:
         or record["restart_count_after"] > record["restart_count_before"]
         or record["t_restart"] is not None
         or record["t_revert"] is not None
+        or record.get("suspension_lost", False)
     )
     if undone:  # evidence of undoing wins even when the trigger failed
         return "does_not_hold"

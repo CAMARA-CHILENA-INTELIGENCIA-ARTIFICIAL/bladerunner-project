@@ -26,6 +26,7 @@ reverts ``spec.suspend`` (with and without suspending that root too).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -34,7 +35,7 @@ import shutil
 import tempfile
 import time
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -97,7 +98,8 @@ NOTES: list[str] = [
         "(edit_app_policy@30s+flux_suspend+parent: does_not_hold); flux suspend of b7-root and "
         "then of b7-app kept the edit for the whole window "
         "(edit_app_policy@30s+flux_suspend+root_suspended: holds_with_step). Resuming both "
-        "restores the git state at once"
+        "restores the git state; how fast was not timed (the next repetition only waited, up "
+        "to 150 s, until app-allow was restored and traffic was back)"
     ),
     (
         "gitops: source = OCIRepository on the in-cluster registry:3 (spike-registry), pinned by "
@@ -141,6 +143,11 @@ NOTES: list[str] = [
         "window (contained_at_end). Removing the annotation and reconciling restores it"
     ),
 ]
+LABELS = {
+    "own_policy_not_in_git": (
+        "own policy is not pruned by Flux; it does not deny: unioned with app-allow"
+    ),
+}
 NOT_MEASURED: dict[str, str] = {}
 
 
@@ -178,6 +185,21 @@ def kustomization(name: str, source: str, interval: str, *, suspend: bool) -> di
             "wait": False,
         },
     }
+
+
+@contextlib.contextmanager
+def staging_copy(sources: Mapping[str, Path]) -> Iterator[dict[str, Path]]:
+    """Copies of the artifact folders in a fresh temp dir (flux writes its tarball beside
+    --path), removed afterwards even when the push fails."""
+    stage = Path(tempfile.mkdtemp(prefix="br-b7-"))
+    try:
+        folders = {}
+        for name, source in sources.items():
+            folders[name] = stage / name
+            shutil.copytree(source, folders[name])
+        yield folders
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def push_digest(output: str) -> str:
@@ -270,31 +292,33 @@ def _push(ctx: Any, flux: _Flux) -> dict[str, str]:
 
         k.wait_until("registry port-forward", up, 30)
         digests = {}
-        stage = Path(tempfile.mkdtemp(prefix="br-b7-"))  # flux writes its tarball beside --path
-        for name, source in (("b7-app", APP_DIR), ("b7-root", ROOT_DIR)):
-            folder = stage / name
-            shutil.copytree(source, folder)
-            proc = flux.run(
-                [
-                    "push",
-                    "artifact",
-                    f"oci://127.0.0.1:{PF_PORT}/spike/{name}:v1",
-                    f"--path={folder}",
-                    "--source=spikes/containment/gitops",
-                    f"--revision=spike@sha1:{_content_sha1(folder)}",
-                    "--reproducible",
-                    "--insecure-registry",
-                    "-o",
-                    "json",
-                ]
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"flux push {name}: {proc.stderr.strip()}")
-            digests[name] = push_digest(proc.stdout)
+        with staging_copy({"b7-app": APP_DIR, "b7-root": ROOT_DIR}) as folders:
+            for name, folder in folders.items():
+                digests[name] = _push_one(flux, name, folder)
         return digests
     finally:
         pf.terminate()
         pf.wait(timeout=10)
+
+
+def _push_one(flux: _Flux, name: str, folder: Path) -> str:
+    proc = flux.run(
+        [
+            "push",
+            "artifact",
+            f"oci://127.0.0.1:{PF_PORT}/spike/{name}:v1",
+            f"--path={folder}",
+            "--source=spikes/containment/gitops",
+            f"--revision=spike@sha1:{_content_sha1(folder)}",
+            "--reproducible",
+            "--insecure-registry",
+            "-o",
+            "json",
+        ]
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"flux push {name}: {proc.stderr.strip()}")
+    return push_digest(proc.stdout)
 
 
 def _pod(ctx: Any, name: str, node: str, args: Sequence[str]) -> dict[str, Any]:

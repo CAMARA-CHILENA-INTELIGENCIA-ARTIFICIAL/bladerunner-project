@@ -81,6 +81,7 @@ def make_record(
     restart_count_after: int = 0,
     extra_step: str = "",
     trigger_failed: bool = False,
+    suspension_lost: bool = False,
     observations: Mapping[str, Any] | None = None,
     **extra_times: Any,
 ) -> dict[str, Any]:
@@ -90,7 +91,8 @@ def make_record(
     host and the pods of the kind nodes); wall time is only a label in
     ``observations``. A time before ``t_action`` is impossible and raises.
     ``trigger_failed`` states that the triggering action did not take place
-    (verdict ``inconclusive``).
+    (verdict ``inconclusive``); ``suspension_lost`` states that a suspension ended
+    without a restart (verdict ``does_not_hold``).
     """
     for name, value in extra_times.items():
         if not name.startswith("t_") or name == "verdict":
@@ -114,6 +116,7 @@ def make_record(
         "restart_count_after": restart_count_after,
         "extra_step": extra_step,
         "trigger_failed": trigger_failed,
+        "suspension_lost": suspension_lost,
         **extra_times,
         "observations": dict(observations or {}),
     }
@@ -183,13 +186,7 @@ def add_run(
         raise ValueError(f"bad case name {case!r}")
     short = dict(short or {})
     _check_short(short)
-    for record in records:
-        if record.get("case") != case:
-            raise ValueError(f"record of case {record.get('case')!r} in a {case!r} run")
-        if record.get("verdict") != harness.classify(record):
-            raise ValueError(
-                f"record {record.get('variant')} rep {record.get('rep')}: verdict mismatch"
-            )
+    _check_records(case, records)
     out = copy.deepcopy(dict(doc))
     entry = out["cases"].get(case) if not fresh else None
     if entry is None:
@@ -205,6 +202,86 @@ def add_run(
     entry["short"] = {**entry["short"], **copy.deepcopy(short)}
     entry["not_measured"] = {**entry["not_measured"], **dict(not_measured or {})}
     out["cases"][case] = entry
+    return out
+
+
+_SUBCASE = re.compile(r"^[A-Za-z0-9_@+.-]+/[A-Za-z]+$")
+
+
+def parse_only(text: str) -> set[tuple[str, str]] | None:
+    """``variant/probe[,variant/probe...]`` -> the subcases to run (``None`` = all)."""
+    if not text:
+        return None
+    out = set()
+    for item in text.split(","):
+        if not _SUBCASE.match(item):
+            raise ValueError(f"subcase must be variant/probe: {item!r}")
+        variant, probe = item.split("/")
+        out.add((variant, probe))
+    return out
+
+
+def _check_records(case: str, records: Sequence[Mapping[str, Any]]) -> None:
+    for record in records:
+        if record.get("case") != case:
+            raise ValueError(f"record of case {record.get('case')!r} in a {case!r} run")
+        if record.get("verdict") != harness.classify(record):
+            raise ValueError(
+                f"record {record.get('variant')} rep {record.get('rep')}: verdict mismatch"
+            )
+
+
+def replace_records(
+    doc: Mapping[str, Any],
+    case: str,
+    run_no: int,
+    records: Sequence[Mapping[str, Any]],
+    *,
+    versions: Mapping[str, Any],
+    started: float,
+    notes: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """New document where run ``run_no`` of ``case`` holds ``records`` for the subcases
+    (variant, probe) they cover, instead of its earlier records of those subcases. The
+    run keeps its other records and lists the replacement under ``replaced``; ``notes``
+    (when given) replace the case's notes."""
+    entry0 = doc["cases"].get(case)
+    if entry0 is None:
+        raise ValueError(f"no runs of case {case!r}")
+    if not 1 <= run_no <= len(entry0["runs"]):
+        raise ValueError(f"case {case!r} has no run {run_no}")
+    _check_records(case, records)
+    keys = sorted({(r["variant"], r["probe"]) for r in records})
+    out = copy.deepcopy(dict(doc))
+    entry = out["cases"][case]
+    run = entry["runs"][run_no - 1]
+    run["records"] = [
+        r for r in run["records"] if (r["variant"], r["probe"]) not in keys
+    ] + copy.deepcopy(list(records))
+    run.setdefault("replaced", []).append(
+        {"subcases": [f"{v}/{p}" for v, p in keys], "started": started, "versions": dict(versions)}
+    )
+    if notes is not None:
+        entry["notes"] = list(notes)
+    return out
+
+
+def refresh_notes(
+    doc: Mapping[str, Any],
+    case: str,
+    notes: Sequence[str],
+    labels: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """New document whose ``case`` notes (and variant labels) are the given ones."""
+    if case not in doc["cases"]:
+        raise ValueError(f"no runs of case {case!r}")
+    out = copy.deepcopy(dict(doc))
+    entry = out["cases"][case]
+    entry["notes"] = list(notes)
+    if labels:
+        entry["labels"] = dict(labels)
+    else:
+        entry.pop("labels", None)
     return out
 
 
@@ -274,9 +351,11 @@ def markdown_report(doc: Mapping[str, Any]) -> str:
         header = ["variant", "probe", "reps", "verdict", "runs", "extra step", *times, *extras]
         lines.append("| " + " | ".join(header) + " |")
         lines.append("|" + "---|" * len(header))
+        labels = entry.get("labels", {})
         for row in rows:
+            label = labels.get(row["variant"])
             cells = [
-                row["variant"],
+                row["variant"] + (f" ({label})" if label else ""),
                 row["probe"],
                 str(row["reps"]),
                 row["verdict"],
@@ -469,6 +548,11 @@ class Context:
         self.workloads = load_sibling("workloads")
         self.image = kube.agent_image()
         self.rs = sys.modules[__name__]
+        self.only: set[tuple[str, str]] | None = None
+
+    def selected(self, variant: str, probe: str) -> bool:
+        """Whether the subcase is to be run (``--only``; all when not given)."""
+        return self.only is None or (variant, probe) in self.only
 
     def record(self, **fields: Any) -> dict[str, Any]:
         """Record with a wall-clock label of the action (label only, never an interval)."""
@@ -497,26 +581,54 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("--date", default=datetime.now(UTC).strftime("%Y-%m-%d"))
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--fresh", action="store_true", help="drop earlier runs of this case")
+    parser.add_argument("--only", default="", help="variant/probe[,...]: run only these")
+    parser.add_argument("--replace-run", type=int, default=0, help="with --only: run to update")
+    parser.add_argument(
+        "--notes-only", action="store_true", help="refresh notes and labels, no cluster"
+    )
     args = parser.parse_args(argv)
     if not _CASE.match(args.case) or not (SPIKE_DIR / "cases" / f"{args.case}.py").exists():
         parser.error(f"unknown case {args.case!r}")
+    only = parse_only(args.only)
+    if bool(only) != bool(args.replace_run) or (only and args.fresh):
+        parser.error("--only and --replace-run go together, without --fresh")
     json_path, md_path = result_paths(SPIKE_DIR / "results", args.date, args.host)
+    case = load_sibling(args.case, SPIKE_DIR / "cases")
+    doc = load_document(json_path, args.date, args.host)
+    if args.notes_only:
+        doc = refresh_notes(doc, args.case, case.NOTES, getattr(case, "LABELS", None))
+        write_report(doc, json_path, md_path)
+        return 0
     kube = Kube(_kubeconfig(), os.environ.get("KUBECTL", "kubectl"))
     ctx = Context(kube, args.reps, kube.versions())
-    case = load_sibling(args.case, SPIKE_DIR / "cases")
+    ctx.only = only
     started = time.time()
     out = case.run(ctx)
-    doc = add_run(
-        load_document(json_path, args.date, args.host),
-        args.case,
-        out["records"],
-        versions=ctx.versions,
-        started=started,
-        notes=out.get("notes", ()),
-        short=out.get("short"),
-        not_measured=out.get("not_measured"),
-        fresh=args.fresh,
-    )
+    if only:
+        doc = replace_records(
+            doc,
+            args.case,
+            args.replace_run,
+            out["records"],
+            versions=ctx.versions,
+            started=started,
+            notes=out.get("notes", ()),
+        )
+    else:
+        doc = add_run(
+            doc,
+            args.case,
+            out["records"],
+            versions=ctx.versions,
+            started=started,
+            notes=out.get("notes", ()),
+            short=out.get("short"),
+            not_measured=out.get("not_measured"),
+            fresh=args.fresh,
+        )
+    if hasattr(case, "LABELS"):
+        notes = doc["cases"][args.case]["notes"]
+        doc = refresh_notes(doc, args.case, notes, case.LABELS)
     write_report(doc, json_path, md_path)
     for row in case_rows(doc["cases"][args.case]):
         print(f"{args.case} {row['variant']} {row['probe']}: {row['verdict']} {row['verdicts']}")
