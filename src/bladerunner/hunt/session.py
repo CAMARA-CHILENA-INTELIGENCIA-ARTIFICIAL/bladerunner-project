@@ -140,6 +140,8 @@ _SESSION_TYPES = (
     "cchia_unavailable",
 )
 _CCHIA_TYPES = ("cchia_assessment", "cchia_unavailable")
+# An abort or an expiry waits for nobody: it never runs the assessment, it records why not.
+_NO_AFTER_PASS = {Event.ABORT: "aborted", Event.TTL_EXPIRED: "expired"}
 
 # Source of the events that the session writes about its sensors: that one gave no data
 # (``record_unavailable``) or went over a limit.
@@ -373,7 +375,9 @@ class Assessor(Protocol):
 
     It returns the type, ``cchia_assessment`` or ``cchia_unavailable``, and the payload of the
     session event. Whatever it raises or returns otherwise is recorded as ``cchia_unavailable``.
-    It runs with the session's lock held, so it must end: it bounds its own time.
+    It runs with the session's lock held, so it must end: it bounds its own time. ``before`` runs
+    when the session opens and ``after`` on a normal close only: an abort or an expiry never waits
+    for it, and records ``cchia_unavailable`` with ``reason`` ``aborted`` or ``expired``.
     """
 
     def __call__(
@@ -2067,7 +2071,10 @@ class HuntSession:
                 # it got, whichever way the session closes.
                 rungs = [dict(entry) for entry in self._containment]
                 self._write(_SESSION, "containment_active", {"rungs": rungs})
-            self._assess("after")
+            if event in _NO_AFTER_PASS:
+                self._skip_assess(_NO_AFTER_PASS[event])
+            else:
+                self._assess("after")
         others = [other for other in self._closing if other is not request]
         if target is State.CLOSED and others:
             payload["also_requested"] = [
@@ -2106,6 +2113,12 @@ class HuntSession:
             kind = "cchia_unavailable"
             payload = {"phase": phase, "status": "no_evidence", "reason": "assessor_failed"}
         self._write(_SESSION, kind, payload)
+
+    def _skip_assess(self, reason: str) -> None:
+        """Record that the after-pass did not run, if there is an assessor."""
+        if self._assessor is not None:
+            payload = {"phase": "after", "status": "no_evidence", "reason": reason}
+            self._write(_SESSION, "cchia_unavailable", payload)
 
     def _write(
         self,

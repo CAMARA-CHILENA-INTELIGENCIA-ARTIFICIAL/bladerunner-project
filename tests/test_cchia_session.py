@@ -45,6 +45,39 @@ def cchia_events(root: Path, session: HuntSession) -> list[tuple[str, dict[str, 
     return [(e["type"], e["payload"]) for e in events if str(e["type"]).startswith("cchia_")]
 
 
+def open_enforcing(root: Path, assessor: Any) -> HuntSession:
+    """A session that can reach a normal close, the only close that runs the after-pass."""
+    from tests.test_hunt_session import Mode
+
+    return HuntSession(
+        SCOPE,
+        timedelta(hours=1),
+        opened_by="ana",
+        open_recorder=lambda info: EvidenceStore(root, info),
+        policy=TEST_POLICY,
+        mode=Mode.ENFORCE,
+        assessor=assessor,
+    )
+
+
+def drive_to_a_normal_close(session: HuntSession) -> None:
+    from tests.hunt_fakes import EngineDriver
+    from tests.test_hunt_session import PATHS, State
+
+    engine = EngineDriver(session, actor="ana")
+    for event in PATHS[State.VERIFYING]:
+        engine.apply(event, actor="ana")
+    engine.verified(held=True)
+    engine.conclude()
+    assert session.state is State.CLOSED
+
+
+def close_normally(root: Path, session: HuntSession) -> None:
+    drive_to_a_normal_close(session)
+    folder = root / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+
+
 def close_and_verify(root: Path, session: HuntSession) -> None:
     session.apply(Event.ABORT, actor="ana")
     folder = root / session.info.session_id
@@ -65,8 +98,8 @@ def test_a_failing_cchia_opens_records_unavailable_and_seals_intact(tmp_path: Pa
 def test_an_evaluated_run_is_recorded_before_and_after_and_sealed(tmp_path: Path) -> None:
     data = assessment(result("CCHIA-K8S-001", "FAIL"))
     config = fake_config(tmp_path / "fake", "assessment", assessment=data)
-    session = open_session(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
-    close_and_verify(tmp_path / "ev", session)
+    session = open_enforcing(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
+    close_normally(tmp_path / "ev", session)
     events = cchia_events(tmp_path / "ev", session)
     assert [(kind, p["phase"], p["status"]) for kind, p in events] == [
         ("cchia_assessment", "before", "evidence"),
@@ -131,8 +164,8 @@ def test_the_real_cchia_without_collectors_leaves_valid_before_and_after(tmp_pat
     config = cchia.default_config(ROOT, deadline_s=300.0)
     if not config.python.is_file() or not config.entry.is_file():
         pytest.skip("the CCHIA venv (scripts/cchia_env.py) or the submodule is missing")
-    session = open_session(tmp_path, cchia.CchiaAssessor(config))
-    close_and_verify(tmp_path, session)
+    session = open_enforcing(tmp_path, cchia.CchiaAssessor(config))
+    close_normally(tmp_path, session)
     events = cchia_events(tmp_path, session)
     assert [(kind, p["phase"]) for kind, p in events] == [
         ("cchia_assessment", "before"),
@@ -201,8 +234,8 @@ def _creates_then_raises(config: Any, output: Path, namespace: str) -> Any:
 def test_a_runner_that_raises_after_creating_the_output_seals_intact(tmp_path: Path) -> None:
     config = fake_config(tmp_path / "fake", "env")
     assessor = cchia.CchiaAssessor(config, schema=SCHEMA, runner=_creates_then_raises)
-    session = open_session(tmp_path / "ev", assessor)
-    close_and_verify(tmp_path / "ev", session)
+    session = open_enforcing(tmp_path / "ev", assessor)
+    close_normally(tmp_path / "ev", session)
     events = cchia_events(tmp_path / "ev", session)
     assert [(k, p["reason"]) for k, p in events] == [
         ("cchia_unavailable", "error"),
@@ -216,8 +249,8 @@ def test_a_refused_output_is_removed_recorded_and_seals_intact(
     monkeypatch.setattr(evidence, "_MAX_CCHIA_FILES", 0)
     data = assessment(result("CCHIA-K8S-001", "PASS"))
     config = fake_config(tmp_path / "fake", "assessment", assessment=data)
-    session = open_session(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
-    close_and_verify(tmp_path / "ev", session)
+    session = open_enforcing(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
+    close_normally(tmp_path / "ev", session)
     events = cchia_events(tmp_path / "ev", session)
     assert [(k, p["reason"], p["output_removed"]) for k, p in events] == [
         ("cchia_unavailable", "output_refused", True),
@@ -242,10 +275,10 @@ def test_an_output_with_a_link_is_removed_without_following_it(tmp_path: Path) -
     except OSError:
         pytest.skip("this account cannot create symbolic links")
     config = fake_config(tmp_path / "fake", "env")
-    session = open_session(
+    session = open_enforcing(
         tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA, runner=with_link)
     )
-    close_and_verify(tmp_path / "ev", session)
+    close_normally(tmp_path / "ev", session)
     reasons = [p["reason"] for _, p in cchia_events(tmp_path / "ev", session)]
     assert reasons == ["output_refused", "output_refused"]
     assert (outside / "keep.txt").read_text(encoding="utf-8") == "kept"
@@ -262,8 +295,8 @@ def test_a_refused_output_that_cannot_be_removed_is_reported_and_not_intact(
     monkeypatch.setattr(cchia.shutil, "rmtree", stuck)
     data = assessment(result("CCHIA-K8S-001", "PASS"))
     config = fake_config(tmp_path / "fake", "assessment", assessment=data)
-    session = open_session(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
-    session.apply(Event.ABORT, actor="ana")
+    session = open_enforcing(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
+    drive_to_a_normal_close(session)
     folder = tmp_path / "ev" / session.info.session_id
     assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) != []
     events = cchia_events(tmp_path / "ev", session)
@@ -281,8 +314,8 @@ def _file_instead_of_output(config: Any, output: Path, namespace: str) -> Any:
 def test_an_output_that_is_not_a_directory_is_removed(tmp_path: Path) -> None:
     config = fake_config(tmp_path / "fake", "env")
     assessor = cchia.CchiaAssessor(config, schema=SCHEMA, runner=_file_instead_of_output)
-    session = open_session(tmp_path / "ev", assessor)
-    close_and_verify(tmp_path / "ev", session)
+    session = open_enforcing(tmp_path / "ev", assessor)
+    close_normally(tmp_path / "ev", session)
     events = cchia_events(tmp_path / "ev", session)
     assert [(p["reason"], p["output_removed"]) for _, p in events] == [
         ("output_refused", True),

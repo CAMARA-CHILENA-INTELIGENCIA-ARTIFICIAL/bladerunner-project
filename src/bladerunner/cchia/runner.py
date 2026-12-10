@@ -4,8 +4,9 @@ r"""Run the CCHIA Security Compiler in a subprocess, with a deadline that kills 
 
 CCHIA runs from its own venv (``.cchia-venv``, see ``scripts/cchia_env.py``) with ``-I``, never
 through a shell, from an empty working directory, over an empty ``--target``, and with an
-environment that holds only ``PATH``, ``PYTHONUTF8=1``, ``KUBECONFIG`` (if given), ``SYSTEMROOT``
-on Windows and ``LC_ALL=C.UTF-8`` on POSIX.
+environment that holds only ``PATH``, ``KUBECONFIG`` (if given), ``SYSTEMROOT`` on Windows,
+``LC_ALL=C.UTF-8`` on POSIX, and ``TMP``, ``TEMP`` and ``TMPDIR`` pointing at a private 0o700
+folder of the run (UTF-8 mode comes from ``-X utf8``: ``-I`` ignores ``PYTHONUTF8``).
 ``PATH`` is built here from absolute directories only: the directory of this interpreter (and
 ``%SystemRoot%\System32`` on Windows) and, when collectors run, a private 0o700 directory that
 holds a copy of the caller's ``kubectl`` whose sha256 matched the pin. Collectors without a pinned
@@ -81,7 +82,8 @@ class RunResult:
 
 
 def build_argv(config: CchiaConfig, output: Path, target: Path, namespace: str) -> list[str]:
-    argv = [str(config.python), "-I", str(config.entry), "compile"]
+    # -X utf8 is honoured under -I, which ignores every PYTHON* variable (PYTHONUTF8 included).
+    argv = [str(config.python), "-I", "-X", "utf8", str(config.entry), "compile"]
     argv += ["--target", str(target), "--output", str(output)]
     for name in config.collectors:
         argv += ["--collector", name]
@@ -98,11 +100,16 @@ def base_path() -> list[str]:
     return entries
 
 
-def child_env(config: CchiaConfig, kubectl_dir: Path | None = None) -> dict[str, str]:
+def child_env(
+    config: CchiaConfig, kubectl_dir: Path | None = None, temp_dir: Path | None = None
+) -> dict[str, str]:
     entries = ([str(kubectl_dir)] if kubectl_dir is not None else []) + base_path()
-    # A fixed encoding, and on POSIX a fixed locale: in the C locale the child interpreter would
-    # otherwise coerce it itself (PEP 538) and add LC_CTYPE to its own environment.
-    env = {"PATH": os.pathsep.join(entries), "PYTHONUTF8": "1"}
+    # On POSIX a fixed locale: in the C locale the child interpreter would otherwise coerce it
+    # itself (PEP 538) and add LC_CTYPE to its own environment. UTF-8 mode comes from -X utf8.
+    env = {"PATH": os.pathsep.join(entries)}
+    if temp_dir is not None:
+        # Never a shared system folder (C:\Windows\Temp would be the fallback without them).
+        env.update(dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(temp_dir)))
     if os.name != "nt":
         env["LC_ALL"] = "C.UTF-8"
     if config.kubeconfig is not None:
@@ -297,12 +304,16 @@ def run(
         with tempfile.TemporaryDirectory(prefix="cchia-", ignore_cleanup_errors=True) as work:
             target = Path(work) / "target"
             target.mkdir()
+            temp_dir = Path(work) / "tmp"
+            temp_dir.mkdir(0o700)
             kubectl_dir = None
             if config.collectors:
                 kubectl_dir = _stage_kubectl(config, Path(work) / "bin")
                 if kubectl_dir is None:
                     return RunResult("not_started", None, output, "kubectl_sha256_mismatch")
-            return _run_in(config, output, namespace, Path(work), target, kubectl_dir, tree_factory)
+            return _run_in(
+                config, output, namespace, Path(work), target, kubectl_dir, temp_dir, tree_factory
+            )
     except Exception:  # noqa: BLE001 - the output exists: the caller must get an outcome
         return RunResult("error", None, output)
 
@@ -326,6 +337,7 @@ def _run_in(
     work: Path,
     target: Path,
     kubectl_dir: Path | None,
+    temp_dir: Path,
     tree_factory: Callable[[], ProcessTree],
 ) -> RunResult:
     try:
@@ -337,7 +349,7 @@ def _run_in(
             process = subprocess.Popen(  # nosec B603 - argv built here, never a shell
                 build_argv(config, output, target, namespace),
                 cwd=work,
-                env=child_env(config, kubectl_dir),
+                env=child_env(config, kubectl_dir, temp_dir),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

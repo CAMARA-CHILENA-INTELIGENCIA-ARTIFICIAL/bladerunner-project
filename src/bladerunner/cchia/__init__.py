@@ -49,7 +49,9 @@ class CchiaAssessor:
         runner: Callable[[CchiaConfig, Path, str], RunResult] = run,
     ) -> None:
         self._config = config
-        self._schema = schema
+        # Loaded and checked once, before any run: CCHIA (or a changed worktree) cannot change
+        # the schema that its own output is validated against. ValueError if it is unusable.
+        self._schema = schema or _ingest.assessment_schema(config.entry.parent.parent)
         self._run = runner
 
     def __call__(
@@ -77,11 +79,7 @@ class CchiaAssessor:
             return refusal
         if done.outcome != "completed":
             return _unavailable(done.outcome)
-        try:
-            schema = self._schema or _ingest.assessment_schema(self._config.entry.parent.parent)
-        except ValueError:
-            return _unavailable("schema_unavailable")
-        return ASSESSMENT, _ingest.ingest(output, schema).payload(phase)
+        return ASSESSMENT, _ingest.ingest(output, self._schema).payload(phase)
 
 
 def _account(
