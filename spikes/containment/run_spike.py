@@ -258,7 +258,7 @@ def markdown_report(doc: Mapping[str, Any]) -> str:
         "Times are seconds after the action, min / median / max (n = repetitions with a value).",
         (
             "Verdicts: holds | holds_with_step | inconclusive | does_not_hold (harness.py); "
-            "inconclusive = the triggering action did not take place, containment not tested."
+            "inconclusive = the trigger did not take place and nothing was undone (not tested)."
         ),
     ]
     for case in sorted(doc["cases"]):

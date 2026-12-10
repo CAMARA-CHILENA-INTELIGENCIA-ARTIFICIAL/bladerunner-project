@@ -1,7 +1,7 @@
 # Containment spike results · 2026-12-10 · local-kind
 
 Times are seconds after the action, min / median / max (n = repetitions with a value).
-Verdicts: holds | holds_with_step | inconclusive | does_not_hold (harness.py); inconclusive = the triggering action did not take place, containment not tested.
+Verdicts: holds | holds_with_step | inconclusive | does_not_hold (harness.py); inconclusive = the trigger did not take place and nothing was undone (not tested).
 
 ## deployment
 

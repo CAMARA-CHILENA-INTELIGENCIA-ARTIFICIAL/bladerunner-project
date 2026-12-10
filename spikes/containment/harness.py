@@ -5,8 +5,9 @@ repetition saw the containment undone; *holds_with_step* when it held only with
 a declared extra step; *does_not_hold* when any repetition saw the pod
 replaced (UID changed), restarted (restart count up, or a restart timestamp),
 or the change reverted. *inconclusive* when the record states that the
-triggering action did not take place (``trigger_failed: true``), so the
-containment was never tested; it is never inferred from timing and never counts
+triggering action did not take place (``trigger_failed: true``) and nothing
+was undone, so the containment was never tested (any undoing is still
+*does_not_hold*); it is never inferred from timing and never counts
 as a hold. Missing or malformed data never counts as "holds".
 Standard library only.
 """
@@ -75,16 +76,16 @@ def classify(record: Mapping[str, Any]) -> str:
     errors = validate(record)
     if errors:
         raise ValueError("; ".join(errors))
-    if record.get("trigger_failed", False):
-        return "inconclusive"
     undone = (
         record["uid_after"] != record["uid_before"]
         or record["restart_count_after"] > record["restart_count_before"]
         or record["t_restart"] is not None
         or record["t_revert"] is not None
     )
-    if undone:
+    if undone:  # evidence of undoing wins even when the trigger failed
         return "does_not_hold"
+    if record.get("trigger_failed", False):
+        return "inconclusive"
     return "holds_with_step" if record["extra_step"].strip() else "holds"
 
 

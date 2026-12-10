@@ -26,7 +26,7 @@ Python standard library for everything with logic.
 | `load_agent.sh` | Reproducible build of the test agent, `kind load`, digest check on every node |
 | `sanity.sh` | Bring-up evidence and the deny-all `NetworkPolicy` sanity check |
 | `workloads.py` | Agent Deployments per variant (A: PID 1, B: `shareProcessNamespace`) and probe (none, exec, httpGet, tcpSocket; period 5, failure 3, timeout 1), sink, `agents` namespace with PSA restricted |
-| `harness.py` | Result record schema, min/median/max aggregation, verdict (`holds`, `holds_with_step`, `does_not_hold`), Markdown table |
+| `harness.py` | Result record schema, min/median/max aggregation, verdict (`holds`, `holds_with_step`, `inconclusive` when the trigger failed and nothing was undone, `does_not_hold`), Markdown table |
 | `run_spike.py` | Runner: one record per repetition (`harness` fields + verdict + extra `t_*` times + observations), `results/<date>-<host>.json` and `.md` (host label `local-kind`), runs per case and reproducibility across runs, shortened windows and NOT MEASURED declared |
 | `measure.sh` | `bash measure.sh <case> [--reps N] [--date D] [--fresh]`: pinned kubectl, guarded kubeconfig, then `run_spike.py` |
 | `cases/deployment.py` | B5: quarantine label vs rollout restart, scale 2 -> 1 and drain; extra steps paused, `pod-deletion-cost`, out of the selector |
