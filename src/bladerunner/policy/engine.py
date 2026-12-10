@@ -479,6 +479,7 @@ UNSIGNED_VALIDITY = timedelta(seconds=60)
 # What ``execute`` reports when the actuator raised, or returned something else than its result.
 ACTUATOR_ERROR = "actuator_error"
 ACTUATOR_BAD_RESULT = "actuator_bad_result"
+ACTUATOR_TAMPERED = "skeleton"
 SESSION_CLOSED = "session_closed"
 # ``execute`` could not sign the order for the actuator process: nothing was authorized.
 ORDER_UNSIGNABLE = "order_unsignable"

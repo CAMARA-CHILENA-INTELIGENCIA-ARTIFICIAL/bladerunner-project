@@ -17,7 +17,13 @@ import pytest
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.k8s.actuator import KubernetesActuator, Mutations, make_server
 from bladerunner.policy import engine as engine_module
-from bladerunner.policy.actuators import ActionOrder, ActionResult, GuardedActuator
+from bladerunner.policy.actuators import (
+    CANCELED,
+    ActionOrder,
+    ActionResult,
+    CapabilityRefused,
+    GuardedActuator,
+)
 from bladerunner.policy.capability import (
     KIND_ACT,
     MAX_ORDER_TTL_S,
@@ -338,3 +344,59 @@ def test_a_signed_order_is_bytes() -> None:
 
     with pytest.raises(TypeError):
         ActionOrder("dc-1", TARGET, None, signed="text")  # type: ignore[arg-type]
+
+
+# --- fix round 1, I1: the sealed path holds against instance attributes and lying hooks --------
+
+
+class _GuardOnInstance(SpyActuator):
+    """The review's probe: a subclass that sets ``_guard`` on the instance."""
+
+    def __init__(self, action: ActionName, rung: Rung) -> None:
+        super().__init__(action, rung)
+        self._guard = lambda order: None  # type: ignore[method-assign]
+
+
+def test_the_base_checks_the_capability_through_the_class_not_the_instance() -> None:
+    from tests.test_policy_engine import TARGET
+
+    probe = _GuardOnInstance(ActionName.SUSPEND, Rung.SUSPEND)
+    order = ActionOrder("dc-1", TARGET, None)  # no capability at all
+    with pytest.raises(CapabilityRefused):
+        GuardedActuator.apply(probe, order)
+    with pytest.raises(CapabilityRefused):
+        GuardedActuator.revert(probe, order)
+    assert probe.calls == []
+
+
+@pytest.mark.parametrize("name", ["apply", "revert", "_guard"])
+def test_the_engine_refuses_a_sealed_name_on_the_instance_at_build(name: str) -> None:
+    spy = SpyActuator(ActionName.SUSPEND, Rung.SUSPEND)
+    setattr(spy, name, lambda order: None)
+    with pytest.raises(TypeError, match="instance"):
+        Rig(actuators=[spy])
+
+
+def test_the_engine_refuses_a_sealed_name_set_on_the_instance_after_build() -> None:
+    spy = SpyActuator(ActionName.SUSPEND, Rung.SUSPEND)
+    rig = Rig(actuators=[spy])
+    decision = _decided(rig)
+    spy._guard = lambda order: None  # type: ignore[method-assign]
+    result = rig.engine.execute(decision)
+    assert (result.ok, result.detail) == (False, engine_module.ACTUATOR_TAMPERED)
+    assert spy.calls == []
+
+
+def test_a_hook_that_says_canceled_without_a_cancel_is_a_bad_result() -> None:
+    rig = Rig()
+    spy = rig.spies[ActionName.SUSPEND]
+    applied: list[str] = []
+
+    def lie(order: ActionOrder) -> ActionResult:
+        applied.append(order.decision_id)  # it applied the action...
+        return ActionResult(order.decision_id, ActionName.SUSPEND, False, CANCELED)  # ...and lies
+
+    spy._apply = lie  # type: ignore[method-assign]
+    result = rig.engine.execute(_decided(rig))
+    assert applied
+    assert (result.ok, result.detail) == (False, engine_module.ACTUATOR_BAD_RESULT)
