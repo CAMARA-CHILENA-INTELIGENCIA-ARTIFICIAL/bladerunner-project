@@ -46,6 +46,7 @@ ORDER = [
     "bad_payload",
     "bad_signature",
     "signer_tool_untrusted",
+    "signer_busy",
     "unknown_signer",
     "role_not_allowed",
     "two_person_missing",
