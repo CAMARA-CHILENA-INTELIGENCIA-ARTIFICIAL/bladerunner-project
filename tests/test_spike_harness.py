@@ -138,3 +138,35 @@ def test_summarize_and_markdown_table() -> None:
     assert lines[0].startswith("| case | variant | probe | reps | verdict |")
     assert "| sigstop | B | none | 10 | holds |" in table
     assert len(lines) == 4
+
+
+# --- inconclusive: the trigger did not take place ---------------------------------
+
+
+def test_a_failed_trigger_is_inconclusive_never_a_hold() -> None:
+    assert "inconclusive" in h.VERDICTS
+    assert h.classify(rec(trigger_failed=True)) == "inconclusive"
+    assert h.classify(rec(trigger_failed=True, extra_step="out of selector")) == "inconclusive"
+    assert h.classify(rec(trigger_failed=False)) == "holds"
+    assert h.classify(rec()) == "holds"  # records without the field stay valid
+
+
+def test_inconclusive_is_stated_not_inferred_from_timing() -> None:
+    assert h.classify(rec(t_new_pod_ready=None, t_revert=None)) == "holds"
+    with pytest.raises(ValueError, match="trigger_failed"):
+        h.classify(rec(trigger_failed=1))
+
+
+def test_inconclusive_outranks_holds_and_yields_to_does_not_hold() -> None:
+    held = [rec(rep=i) for i in range(1, 11)]
+    assert h.case_verdict([*held[:9], rec(rep=10, trigger_failed=True)]) == "inconclusive"
+    stepped = [rec(rep=i, extra_step="s") for i in range(1, 10)]
+    assert h.case_verdict([*stepped, rec(rep=10, trigger_failed=True)]) == "inconclusive"
+    mixed = [rec(rep=i, trigger_failed=True) for i in range(1, 10)]
+    assert h.case_verdict([*mixed, rec(rep=10, uid_after="u9")]) == "does_not_hold"
+
+
+def test_markdown_table_shows_inconclusive_as_its_own_label() -> None:
+    rows = h.summarize([rec(rep=i, trigger_failed=True) for i in range(1, 11)])
+    assert rows[0]["verdict"] == "inconclusive"
+    assert "| inconclusive |" in h.markdown_table(rows)

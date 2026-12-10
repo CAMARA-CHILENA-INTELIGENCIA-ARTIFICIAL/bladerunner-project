@@ -73,6 +73,24 @@ def test_record_keeps_extra_times_and_observations() -> None:
     assert r["observations"] == {"drain_rc": 1}
 
 
+def test_record_states_a_failed_trigger_as_inconclusive() -> None:
+    r = rec(trigger_failed=True, extra_step="out of selector")
+    assert r["trigger_failed"] is True
+    assert r["verdict"] == "inconclusive"
+    assert rec()["trigger_failed"] is False
+    with pytest.raises(ValueError, match="trigger_failed"):
+        rec(trigger_failed="yes")
+
+
+def test_report_lists_inconclusive_among_the_verdicts() -> None:
+    doc = rs.new_document("2026-12-10", "local-kind")
+    records = [rec(rep=i, trigger_failed=True) for i in range(1, 11)]
+    doc = rs.add_run(doc, "deployment", records, versions={}, started="t")
+    text = rs.markdown_report(doc)
+    assert "inconclusive" in text.splitlines()[3]
+    assert "| inconclusive |" in text
+
+
 def test_record_rejects_times_before_the_action() -> None:
     with pytest.raises(ValueError, match="before the action"):
         rec(t_revert=99.5)

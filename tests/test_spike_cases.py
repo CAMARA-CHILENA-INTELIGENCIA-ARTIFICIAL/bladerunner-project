@@ -199,9 +199,27 @@ def test_deployment_observe_reads_the_app_label_of_the_replacement() -> None:
 
 def test_deployment_notes_say_drain_refused_the_orphan_and_pause_is_conditional() -> None:
     notes = " ".join(dep.NOTES)
-    assert "drain fails" in notes and "rc=1" in notes
+    assert "drain refuses an orphan pod without --force" in notes
+    assert "inconclusive" in notes
     assert "only while the Deployment stays paused" in notes
     assert "drain refuses the orphan pod" in dep.STEPS["drain:out_of_selector"]
+
+
+def test_deployment_measures_drain_force_and_drops_its_not_measured_entry() -> None:
+    assert ("drain_force", "out_of_selector") in dep.SUBCASES
+    assert not any("force" in k for k in dep.NOT_MEASURED)
+    assert "--force" in " ".join(dep.drain_args("w1", "b5-x-r01", force=True))
+    assert "--force" not in dep.drain_args("w1", "b5-x-r01", force=False)
+
+
+def test_deployment_drain_outcome_reports_loss_and_uncontained_replicas() -> None:
+    replica = view("r1")
+    gone = dep.drain_outcome([replica], "q")
+    assert gone == {"orphan_deleted": True, "uncontained_replicas": ["r1"]}
+    deleting = dep.drain_outcome([view("q", quarantined=True, deleting=True), replica], "q")
+    assert deleting["orphan_deleted"] is True
+    kept = dep.drain_outcome([view("q", quarantined=True), view("r2", ready=False)], "q")
+    assert kept == {"orphan_deleted": False, "uncontained_replicas": []}
 
 
 # --- netpol: time-based outcome and the rung 2 answer ---------------------------
