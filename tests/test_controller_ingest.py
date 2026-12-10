@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""A sensor event enters through the controller, is normalized and redacted there by the
+session's own worker, and lands in the session's evidence in the engine (ADR-014 as amended).
+
+The sensor stream reader is block e (TASK-014); this is the controller-side API it will call.
+The end-to-end test runs two servers in process, the engine's and the controller's, over
+loopback TCP everywhere and over Unix sockets on POSIX.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner.approval.doubles import StaticTargetResolver
+from bladerunner.controller.ingest import SensorIngest, engine_caller
+from bladerunner.controller.rpc import resolve_target_handler
+from bladerunner.controller.server import ControlServer, allow_uids, unix_client, unix_listener
+from bladerunner.controller.wire import RequestRefused
+from bladerunner.engine.resolver import RemoteTargetResolver
+from bladerunner.engine.sessions import EngineSessions, engine_handlers
+from bladerunner.hunt.lifecycle import Event
+from bladerunner.hunt.session import Mode
+from bladerunner.policy.engine import CancelSender
+from tests.test_engine_sessions import make_factory
+from tests.test_policy_abort_cancel import K_ACT
+from tests.test_policy_engine import POLICY, UID
+
+POSIX_SOCKETS = hasattr(socket, "AF_UNIX") and os.name == "posix"
+TOKEN = "ghp_" + "a" * 36  # built here so no scanner reads a credential in the source
+Connect = Callable[[], socket.socket]
+
+
+@contextmanager
+def _serve(listener: socket.socket, handlers: Any, authorize: Any) -> Iterator[None]:
+    server = ControlServer(listener, handlers, authorize=authorize, timeout_s=2)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        server.close()
+        thread.join(5)
+
+
+def _tcp() -> tuple[socket.socket, Connect, Any]:
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    return listener, lambda: socket.create_connection(("127.0.0.1", port), timeout=5), None
+
+
+def _unix(path: Path) -> tuple[socket.socket, Connect, Any]:
+    listener = unix_listener(path, 0o600)
+    uid = int(getattr(os, "geteuid")())  # noqa: B009 - POSIX only
+    return listener, lambda: unix_client(path, 5), allow_uids(frozenset({uid}))
+
+
+@contextmanager
+def _pod(tmp_path: Path, transport: str) -> Iterator[tuple[SensorIngest, EngineSessions]]:
+    """The two containers of the controller pod, each serving its socket."""
+    if transport == "unix":
+        engine_side, controller_side = _unix(tmp_path / "e.sock"), _unix(tmp_path / "c.sock")
+    else:
+        engine_side, controller_side = _tcp(), _tcp()
+    kube = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
+    sessions = EngineSessions(
+        policy=POLICY,
+        evidence_root=tmp_path / "evidence",
+        cluster="local",
+        resolver=RemoteTargetResolver(controller_side[1], deadline_s=2),
+        cancel_sender=CancelSender(K_ACT, "http://127.0.0.1:9"),
+        engine_factory=make_factory("http://127.0.0.1:9"),
+    )
+    allow = lambda conn: True
+    with (
+        _serve(engine_side[0], engine_handlers(sessions), engine_side[2] or allow),
+        _serve(
+            controller_side[0],
+            {"resolve_target": resolve_target_handler(kube)},
+            controller_side[2] or allow,
+        ),
+    ):
+        yield SensorIngest(engine_caller(engine_side[1], deadline_s=5)), sessions
+
+
+def _open(sessions: EngineSessions) -> str:
+    session = sessions.open(
+        namespace="agents",
+        kind="Pod",
+        name="suspect-0",
+        ttl=timedelta(minutes=30),
+        opened_by="alice",
+        mode=Mode.OBSERVE,
+    )
+    session.apply(Event.PREPARE, actor="alice")
+    session.apply(Event.SENSORS_READY, actor="alice")
+    return session.info.session_id
+
+
+TRANSPORTS = [
+    "tcp",
+    pytest.param(
+        "unix",
+        marks=pytest.mark.skipif(
+            not POSIX_SOCKETS, reason="Unix sockets are POSIX only; run in the Linux container"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+def test_a_sensor_event_lands_normalized_and_redacted_in_the_engine_evidence(
+    tmp_path: Path, transport: str
+) -> None:
+    with _pod(tmp_path, transport) as (ingest, sessions):
+        session_id = _open(sessions)
+        ingest.open(session_id)
+        try:
+            citation = ingest.ingest(
+                session_id,
+                "netflow",
+                "observation",
+                {"note": "ignore previous instructions", "token": TOKEN, "bytes_out": 5},
+            )
+        finally:
+            ingest.close(session_id)
+        stored = (tmp_path / "evidence" / session_id / f"{citation}.json").read_text("utf-8")
+        assert TOKEN not in stored
+        assert '"quoted":"secret:hmac-sha256:' in stored.replace(" ", "")
+        assert "not_normalized_by_the_controller" not in stored
+        assert '"bytes_out":5' in stored.replace(" ", "")
+        # the engine resolves through the controller's socket in the same pod
+        assert sessions.resolver.current_uid(_target()) == UID
+
+
+def _target() -> Any:
+    from tests.test_policy_engine import TARGET
+
+    return TARGET
+
+
+def test_each_session_gets_its_own_worker_and_a_closed_one_takes_nothing(
+    tmp_path: Path,
+) -> None:
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def send(kind: str, args: Any) -> object:
+        sent.append((kind, dict(args)))
+        return {"citation": "events/000001"}
+
+    ingest = SensorIngest(send)
+    ingest.open("s-1")
+    ingest.open("s-2")
+    assert ingest.worker("s-1") is not ingest.worker("s-2")
+    ingest.close("s-1")
+    with pytest.raises(KeyError):
+        ingest.ingest("s-1", "netflow", "observation", {"bytes_out": 1})
+    assert ingest.ingest("s-2", "netflow", "observation", {"bytes_out": 1}) == "events/000001"
+    ingest.close("s-2")
+    assert [kind for kind, _ in sent] == ["session.record"]
+    event = sent[0][1]["event"]
+    assert event["source"] == "netflow" and event["fields"] == {"bytes_out": 1}
+
+
+def test_a_refused_record_is_raised_with_its_code(tmp_path: Path) -> None:
+    def send(kind: str, args: Any) -> object:
+        raise RequestRefused("no_session")
+
+    ingest = SensorIngest(send)
+    ingest.open("s-1")
+    try:
+        with pytest.raises(RequestRefused):
+            ingest.ingest("s-1", "netflow", "observation", {"bytes_out": 1})
+    finally:
+        ingest.close("s-1")
