@@ -6,6 +6,35 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, batch c3 (ADR-014, ADR-011): `bladerunner.k8s.client`, a minimal Kubernetes API
+  client on `http.client` and `ssl` (no new dependency): TLS always verified against the given CA
+  with the host name checked (no option turns it off), the token file read again on every
+  request, response bodies capped at `MAX_RESPONSE_BYTES` (4 MiB), and 401, 403, 404, 409 and 422
+  raised as `Unauthorized`, `Forbidden`, `NotFound`, `Conflict` and `Unprocessable`.
+  `bladerunner.k8s.resolver.KubeTargetResolver` reads the uid of a Pod, Deployment, ReplicaSet or
+  StatefulSet and asks nothing of the API for another kind, another cluster than the configured
+  one or a namespace that is not huntable; a 404 is `None`, any other failure raises.
+  `bladerunner.policy.capability`: orders across processes carry an HMAC-SHA256 over their
+  canonical JSON (`order_id`, `kind`, `session_id`, `decision_id`, `action`, `target` with its
+  uid, `exp` at most 60 s ahead, `nonce`), with two keys, `K_act` and `K_grant`; the receiver
+  checks the MAC (`hmac.compare_digest`), the shape, the kind, the action, the expiry and the
+  single use of the nonce (bounded table, `busy` when full). The engine signs each order with
+  `K_act` when it holds it (`ActionOrder.signed`), and `policy.remote.RemoteActuator` carries it
+  over HTTP. `bladerunner.k8s.actuator.KubernetesActuator` acts only on an order it verified:
+  every JSON patch starts with a `test` of `/metadata/uid`, every DELETE carries
+  `preconditions.uid`, a decision stays bound to one target uid, and its cancel table is read right
+  before each call; a canceled decision is `canceled` only if no call had started, otherwise
+  `canceled_partial`. Its only action is the test label `bladerunner.io/quarantine`, on no rung.
+  `GuardedActuator.apply`, `revert` and `_guard` are sealed (a subclass that redefines one is a
+  `TypeError`), the engine calls `GuardedActuator.apply(actuator, order)` and refuses an object
+  whose type is not a `GuardedActuator` subclass, whatever its `__class__` says, so the evidence
+  can no longer say `canceled` for an order a hook applied. Observations are redacted in a
+  long-lived worker process (`python -I -m bladerunner.hunt.redaction_worker`, empty
+  environment, the fingerprint key sent with each request over its stdin) when the evidence store
+  is given one (`EvidenceStore(..., redaction=RedactionWorker())`): past its deadline (2 s by
+  default), when the session is closing, or when the worker fails, it is killed and started again
+  and the observation is stored as `[evidence lost: redaction timeout]` (or `session closing`,
+  `redaction failed`) with the fingerprint the store computes; an abort never waits for it.
 - TASK-024, batch c2: at most `MAX_CONCURRENT_SSH_KEYGEN` (4) `ssh-keygen` processes run at once;
   a run that finds no slot within `SSH_KEYGEN_SLOT_WAIT_S` (5 s) starts nothing and the approval
   is rejected with the new reason `signer_busy`, without spending its nonce. A signature costs at

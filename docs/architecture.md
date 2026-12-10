@@ -422,9 +422,12 @@ point is `Redactor.redact(payload) -> Redacted`:
 
 The M1-A pieces that existed only to survive unbounded input are gone: the two-million-character
 limit, the `[evidence lost: ...]` notes, `[repeated]` and `[repeated key N]`, flattening below 32
-levels, overlapping parts and whole-input measuring. The M1-C stage of ADR-011, a separate
-redaction worker with a deadline, belongs to TASK-024. The limits of the redactor are in
-`SECURITY.md`.
+levels, overlapping parts and whole-input measuring. The M1-C stage of ADR-011 (TASK-024) is a
+long-lived redaction worker (`bladerunner.hunt.redaction_worker`) with a deadline and a kill: an
+evidence store given one redacts each observation there, and stores
+`[evidence lost: redaction timeout]` (or `session closing`, `redaction failed`) with the
+observation's fingerprint when the worker does not answer in time. The limits of the redactor are
+in `SECURITY.md`.
 
 ## CCHIA assessment (TASK-013)
 
@@ -735,7 +738,11 @@ decision outside `enforce`, a second line behind `evaluate`.
    object alone. An evidence failure here closes the session and is refused as `session_closed`.
 3. Outside the lock, the actuator of the action gets an `ActionOrder` with a one-use `Capability`
    issued by the engine. `GuardedActuator` refuses an order with no capability, with one made for
-   another decision, action or target, or with one already spent.
+   another decision, action or target, or with one already spent. The engine calls the sealed
+   `GuardedActuator.apply` itself. When it holds `K_act` (ADR-014) the order also carries its
+   signed form, which `RemoteActuator` sends to the actuator process; there
+   `KubernetesActuator` checks the MAC, the expiry, the nonce and the target before any call, and
+   every change it makes is conditioned on the target's uid.
 4. `action_finished` is recorded whatever the actuator did. If it raised, the result is
    `actuator_error` and the session still moves on to `verifying`, so its deadline applies.
 

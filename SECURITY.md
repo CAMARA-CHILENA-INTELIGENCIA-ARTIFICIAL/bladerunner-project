@@ -50,8 +50,14 @@ fingerprints. The details are in
   never written to disk. The same text has the same fingerprint everywhere in one session, so two
   events that hold it can be linked; fingerprints of different sessions cannot be compared.
 - In M1-B (ADR-011, first stage) redaction runs in the session process, and its cost is bounded by
-  the size of a normalized event. The second stage, a separate redaction worker with a deadline,
-  is recorded under TASK-024.
+  the size of a normalized event. The second stage (TASK-024) is a long-lived worker process
+  (`bladerunner.hunt.redaction_worker`, `python -I`, empty environment) that an evidence store
+  uses when it is given one: the session's fingerprint key travels with each request over the
+  worker's stdin, never in argv, the environment or a file. Past its deadline, when the session is
+  closing, or when it fails, the worker is killed and started again, and the observation is stored
+  only as `[evidence lost: ...]` with its fingerprint: an abort never waits for it. The worker
+  shares the controller container's user, so it can read what that user can read; it is not given
+  the token path and does not open it.
 
 ## Signed approval
 
@@ -116,7 +122,11 @@ deterministic and the model never holds the kill switch: rungs 3 and 4 need a hu
 How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine). Its limits:
 
 - Python is not a sandbox. Code that runs in the controller's own process can forge a capability
-  (`object.__new__`, a subclass), override `GuardedActuator.apply`, or reach the engine binding.
+  (`object.__new__`), reach the engine binding, or patch a class after the engine checked it.
+  A subclass that redefines `GuardedActuator.apply`, `revert` or `_guard` is refused when it is
+  created, the engine refuses an object whose type (not its `__class__`) is not a
+  `GuardedActuator` subclass or whose class carries another `apply`, and it calls the base's
+  `apply` itself, so an `apply` set on an instance never runs (TASK-024).
   Whoever holds the binding can MAC any decision: the binding is the root of trust of the
   session. The capability and the MAC stop a mistake or an unwired caller, not hostile code in the
   same process.
