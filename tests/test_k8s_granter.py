@@ -82,9 +82,9 @@ def test_revoke_deletes_the_session_bindings_with_their_uid() -> None:
             BINDINGS: {
                 "items": [
                     _binding(
-                        "br-hs-0123456789abcdef-observe", "bladerunner-session-observe", "u-1"
+                        "br-hs-0123456789abcdef-observe", "bladerunner-session-observe", "1111-0001"
                     ),
-                    _binding("someone-else", "admin", "u-2"),
+                    _binding("someone-else", "admin", "1111-0002"),
                 ]
             }
         }
@@ -97,7 +97,7 @@ def test_revoke_deletes_the_session_bindings_with_their_uid() -> None:
         (
             "DELETE",
             f"{BINDINGS}/br-hs-0123456789abcdef-observe",
-            {"uid": "u-1", "propagation": None},
+            {"uid": "1111-0001", "propagation": None},
         )
     ]
 
@@ -220,3 +220,18 @@ def test_the_receiver_refuses_other_paths_large_bodies_and_no_length(
     assert _post(port, "/v1/orders", b"x" * (17 * 1024))[0] == 413
     assert _post(port, "/v1/orders", None, length=False)[0] == 411
     assert spy.calls == []
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "x",
+        {"metadata": "x", "roleRef": {}},
+        {"metadata": {"name": "Bad Name", "uid": "1111"}, "roleRef": {"name": "r"}},
+        {"metadata": {"name": "b", "uid": "1111"}, "roleRef": {"name": 3}},
+    ],
+)
+def test_a_malformed_binding_in_the_list_is_refused(item: object) -> None:
+    spy = SpyClient({BINDINGS: {"items": [item]}})
+    assert _granter(spy).perform(_envelope()) == GrantOutcome(False, "malformed_answer")
+    assert [call[0] for call in spy.calls] == ["GET"]
