@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import logging
 import math
 import re
@@ -60,6 +61,7 @@ from typing import Any, NoReturn, Protocol
 
 from bladerunner.approval.payload import ApprovalPayload
 from bladerunner.approval.verifier import (
+    MAX_SIGNATURES,
     MUST_BE_TWO_PERSON,
     ApprovalRejected,
     ApprovalVerifier,
@@ -471,6 +473,10 @@ UNSIGNED_VALIDITY = timedelta(seconds=60)
 ACTUATOR_ERROR = "actuator_error"
 ACTUATOR_BAD_RESULT = "actuator_bad_result"
 SESSION_CLOSED = "session_closed"
+# Approvals that one ``decide`` or ``execute`` takes: as many as one request may carry signatures,
+# which covers the two people of a two-person rung.
+MAX_APPROVALS = MAX_SIGNATURES
+TOO_MANY_APPROVALS = "too_many_approvals"
 
 
 class ProposalRejected(ValueError):
@@ -1010,10 +1016,16 @@ class PolicyEngine:
 
 
 def _requests(approvals: Sequence[ApprovalRequest]) -> tuple[ApprovalRequest, ...]:
-    """Only signed bytes: an approval object, even a verified one, never stands for them."""
+    """Only signed bytes: an approval object, even a verified one, never stands for them.
+
+    At most ``MAX_APPROVALS`` per call: more is ``too_many_approvals``, before any signature is
+    checked, so a hostile list costs no ``ssh-keygen`` run. Only one past the cap is read.
+    """
     if isinstance(approvals, (str, bytes)):
         raise TypeError("approvals must be a sequence of ApprovalRequest")
-    requests = tuple(approvals)
+    requests = tuple(itertools.islice(approvals, MAX_APPROVALS + 1))
+    if len(requests) > MAX_APPROVALS:
+        raise DecisionRefused(TOO_MANY_APPROVALS)
     if any(type(request) is not ApprovalRequest for request in requests):
         raise TypeError("approvals must be ApprovalRequest: the signed bytes, not a result")
     return requests
