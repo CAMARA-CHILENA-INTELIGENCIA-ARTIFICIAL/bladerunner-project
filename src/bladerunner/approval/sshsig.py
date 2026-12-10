@@ -10,7 +10,8 @@ pass a trust check: on POSIX the file and every directory up to ``/`` (also afte
 symbolic links) are owned by root and not writable by group or others; on Windows the path is
 under the Windows directory and no component of it is a link or reparse point (a junction). What
 runs is the path that was checked, resolved. Then a version probe runs once; its result, pass or
-fail, is kept until ``configure``. Just before every run the trust check runs again and must still
+fail, is kept until ``configure``, except that a failed probe is run again once
+``NEGATIVE_PROBE_TTL_S`` have passed (one probe at a time, under the process cap). Just before every run the trust check runs again and must still
 give the same path; on Linux the file is then opened (``O_PATH|O_NOFOLLOW``), the opened inode is
 checked again (``fstat``) and that inode is what runs (``/proc/self/fd/N``), so a file swapped in or
 hard-linked after the check never runs. A path that fails either check is never run for a signature: ``sign`` raises ``SshKeygenUntrusted`` and the verifier
@@ -36,6 +37,7 @@ import subprocess  # nosec B404 - fixed argv lists, never a shell
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
@@ -64,6 +66,11 @@ _HANDLE_FLAGS = (
     getattr(os, "O_PATH", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 )
 _OWNER_UID = 0  # who must own the binary and its directories on POSIX: root
+# A failed probe is kept this long (monotonic seconds), then run again: a binary that timed out
+# once, under load, is not refused until the next ``configure``.
+NEGATIVE_PROBE_TTL_S: float = 60
+_clock: Callable[[], float] = time.monotonic
+_probe_lock = threading.Lock()  # one probe at a time: requests that need one wait for its result
 
 logger = logging.getLogger(__name__)
 # Set by the first non-zero ``find-principals``: the warning is logged once per process, so hostile
@@ -104,11 +111,11 @@ _Stat = Callable[[str], _StatResult]
 _RealPath = Callable[[str], str]
 
 # The deployment's path (None: the default of this OS); the last probe of it as (configured path,
-# resolved path, passed); and a counter that ``configure`` bumps so that a check that was running
+# resolved path, passed, monotonic time); and a counter that ``configure`` bumps so that a check that was running
 # then is not cached.
 _state_lock = threading.Lock()
 _configured: str | None = None
-_probed: tuple[str, str, bool] | None = None
+_probed: tuple[str, str, bool, float] | None = None
 _generation = 0
 _REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: junctions, symlinks, mount points
 
@@ -274,9 +281,11 @@ def _binary() -> str | None:
     that check and the probe; None otherwise.
 
     The trust check runs again on every call until the probe has passed (it starts no process).
-    The probe's result, pass or fail, is kept for this configured and resolved path until
-    ``configure``, so hostile requests cannot make it run again. A probe that found no free slot
-    raises SshKeygenBusy and is not kept. Tests replace this function to run a fake binary.
+    The probe's result is kept for this configured and resolved path until ``configure``; a failed
+    one only for ``NEGATIVE_PROBE_TTL_S``, then the probe runs again. One probe runs at a time and
+    the requests that need it wait for its result, so hostile requests cannot multiply probes. A
+    probe that found no free slot raises SshKeygenBusy and is not kept. Tests replace this function
+    to run a fake binary.
     """
     global _probed
     path = configured_path()
@@ -289,12 +298,18 @@ def _binary() -> str | None:
     resolved = _trusted(path)
     if resolved is None:
         return None
-    if probed is not None and probed[:2] == (path, resolved):
-        return None  # this very path already failed the probe
-    passed = _probe(resolved)
-    with _state_lock:
-        if _generation == generation:
-            _probed = (path, resolved, passed)
+    with _probe_lock:
+        with _state_lock:
+            probed = _probed
+        if probed is not None and probed[:2] == (path, resolved):
+            if probed[2]:
+                return resolved  # another request's probe just passed
+            if _clock() - probed[3] < NEGATIVE_PROBE_TTL_S:
+                return None  # this very path failed the probe a moment ago
+        passed = _probe(resolved)
+        with _state_lock:
+            if _generation == generation:
+                _probed = (path, resolved, passed, _clock())
     return resolved if passed else None
 
 
