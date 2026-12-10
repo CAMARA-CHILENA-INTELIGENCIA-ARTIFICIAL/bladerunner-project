@@ -5,8 +5,8 @@ ADR-013 fixes them: Deployment/ReplicaSet recreation, HPA, Flux reverting a
 `NetworkPolicy`, `SIGSTOP` from an ephemeral container (agent as PID 1 or
 with `shareProcessNamespace`), node-level freeze, liveness probes, and
 `NetworkPolicy` union / established connections. This directory holds the
-cluster, the pins, the benign test agent's workloads and the harness. The
-measurements and `RESULTS.md` come in the next batch.
+cluster, the pins, the benign test agent's workloads, the harness, the runner
+and the measurement cases (B5, B6 and B10 so far; Flux and suspension come next).
 
 Everything here is a spike: it is not part of the BladeRunner runtime and adds
 no runtime dependency. Bash for the cluster lifecycle (WSL2, Linux, CI),
@@ -27,7 +27,12 @@ Python standard library for everything with logic.
 | `sanity.sh` | Bring-up evidence and the deny-all `NetworkPolicy` sanity check |
 | `workloads.py` | Agent Deployments per variant (A: PID 1, B: `shareProcessNamespace`) and probe (none, exec, httpGet, tcpSocket; period 5, failure 3, timeout 1), sink, `agents` namespace with PSA restricted |
 | `harness.py` | Result record schema, min/median/max aggregation, verdict (`holds`, `holds_with_step`, `does_not_hold`), Markdown table |
-| `results/` | Saved command output |
+| `run_spike.py` | Runner: one record per repetition (`harness` fields + verdict + extra `t_*` times + observations), `results/<date>-<host>.json` and `.md` (host label `local-kind`), runs per case and reproducibility across runs, shortened windows and NOT MEASURED declared |
+| `measure.sh` | `bash measure.sh <case> [--reps N] [--date D] [--fresh]`: pinned kubectl, guarded kubeconfig, then `run_spike.py` |
+| `cases/deployment.py` | B5: quarantine label vs rollout restart, scale 2 -> 1 and drain; extra steps paused, `pod-deletion-cost`, out of the selector |
+| `cases/hpa.py`, `workloads/hpa.yaml` | B6: NotReady pod chosen on HPA scale-down (steps `pod-deletion-cost`, `selectPolicy: Disabled`, min = max), HPA restoring `scale --replicas=1`, and `replicas=0` for 600 s |
+| `cases/netpol.py` | B10: deny-all latency (100 ms new-connection probe), established TCP same node / cross node, union with a permissive app policy (steps Calico `Deny` with `order`, `ClusterNetworkPolicy` Admin tier), kubelet probes under isolation |
+| `results/` | Saved command output and the measurement results |
 
 The test agent image is `deploy/images/test-agent/` (distroless, non-root, no
 shell, stdlib only, fake credentials `FAKE-...`). It is shared with TASK-014.
@@ -37,6 +42,7 @@ shell, stdlib only, fake credentials `FAKE-...`). It is shared with TASK-014.
 ```bash
 bash spikes/containment/up.sh       # verify pins, create br-spike, install, wait
 bash spikes/containment/sanity.sh   # load the agent, evidence to results/
+bash spikes/containment/measure.sh deployment   # or hpa, netpol; run twice to check reproducibility
 bash spikes/containment/down.sh     # delete br-spike
 python3 scripts/k8s_pins.py spikes/containment/pins.json   # pins only
 ```

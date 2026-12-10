@@ -34,7 +34,7 @@ NS = "spike-b10"
 CASE = "netpol"
 PORT = 9100
 POLL = 0.5
-WINDOW = 8.0
+WINDOW = 15.0
 PROBE_WINDOW = 45.0
 MIN_FAILS = 10  # >= 1 s of failed 100 ms attempts before a stream counts as cut
 
@@ -57,8 +57,8 @@ socketserver.ThreadingTCPServer(("0.0.0.0", 9100), H).serve_forever()
 CLIENT = """\
 import socket, sys, threading, time
 host, port = sys.argv[1], int(sys.argv[2])
-def log(*a):
-    print("%.3f" % time.time(), *a, flush=True)
+def log(*a, t=None):
+    print("%.3f" % (time.time() if t is None else t), *a, flush=True)
 def est():
     while True:
         try:
@@ -88,9 +88,9 @@ def new():
             with socket.create_connection((host, port), timeout=0.3) as c:
                 c.settimeout(0.3)
                 c.sendall(b"n\\n")
-                log("new", "ok" if c.recv(8) else "fail")
+                log("new", "ok" if c.recv(8) else "fail", t=t)
         except OSError as e:
-            log("new", "fail", type(e).__name__)
+            log("new", "fail", type(e).__name__, t=t)
         time.sleep(max(0.0, 0.1 - (time.time() - t)))
 threading.Thread(target=est, daemon=True).start()
 new()
@@ -98,13 +98,13 @@ new()
 
 NOTES = [
     (
-        "netpol: client on br-spike-worker; server on br-spike-worker (same node) or "
+        "netpol: new-connection attempts are logged with their start time; client on br-spike-worker; server on br-spike-worker (same node) or "
         "br-spike-worker2 (cross node); both streams logged by the client every ~100 ms"
     ),
     (
         "netpol: t_action = just before kubectl apply of the isolation; "
         "t_first_drop = start of the final failure run (>= 1 s of failures to count); "
-        "t_revert = last success seen when the stream was still passing at the end of the 8 s window"
+        "t_revert = last success seen when the stream was still passing at the end of the 15 s window"
     ),
     (
         "netpol: union subcases run cross node with a permissive app policy "
@@ -117,7 +117,7 @@ NOTES = [
     ),
     (
         "netpol: probes_isolated = agent with liveness probe (period 5 s, failure 3, timeout 1 s) "
-        "and the Kubernetes deny-all; t_first_probe_fail from Unhealthy events, t_restart = first "
+        "and the Kubernetes deny-all (agent heartbeats to the sink counted to show the isolation is on); t_first_probe_fail from Unhealthy events, t_restart = first "
         "poll that saw restartCount rise; 45 s window"
     ),
 ]
@@ -395,6 +395,16 @@ def _experiment(
     ]
 
 
+def _beats(text: str, after: float) -> tuple[int, int]:
+    """Agent heartbeats to the sink after a time: (ok, failed). Shows the isolation is on."""
+    ok = failed = 0
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[1] == "beat" and float(parts[0]) > after:
+            ok, failed = (ok + 1, failed) if parts[3] == "sink=ok" else (ok, failed + 1)
+    return ok, failed
+
+
 def _unhealthy(ctx: Any) -> dict[str, list[float]]:
     out: dict[str, list[float]] = {}
     items = ctx.kube.get(["events", "-n", NS, "--field-selector", "reason=Unhealthy"])["items"]
@@ -472,6 +482,7 @@ def _probes(ctx: Any) -> list[dict[str, Any]]:
     unhealthy = _unhealthy(ctx)
     records = []
     for r in reps:
+        beats = _beats(_logs(ctx, r["pod"]), r["t_action"] + 2.0)
         fails = sorted(t for t in unhealthy.get(r["pod"], []) if t >= r["t_action"] - 1.0)
         records.append(
             ctx.record(
@@ -486,7 +497,12 @@ def _probes(ctx: Any) -> list[dict[str, Any]]:
                 t_restart=r["t_restart"],
                 restart_count_before=r["restarts_before"],
                 restart_count_after=r["restarts_after"],
-                observations={"unhealthy_events": len(fails), "window_s": PROBE_WINDOW},
+                observations={
+                    "unhealthy_events": len(fails),
+                    "window_s": PROBE_WINDOW,
+                    "agent_beats_to_sink_ok_after_isolation": beats[0],
+                    "agent_beats_to_sink_failed_after_isolation": beats[1],
+                },
             )
         )
     k.run(["delete", "deploy", "-n", NS, "-l", "spike/case=b10", "--wait=true", "--timeout=180s"])

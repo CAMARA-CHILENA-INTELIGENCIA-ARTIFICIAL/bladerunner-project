@@ -16,6 +16,7 @@ or gone) and ``t_new_pod_ready`` (first sight of an uncontained replacement Read
 from __future__ import annotations
 
 import copy
+import json
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -160,10 +161,8 @@ def _trigger(ctx: Any, trigger: str, name: str) -> None:
     k = ctx.kube
     if trigger == "rollout_restart":
         stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        patch = (
-            '{"spec":{"template":{"metadata":{"annotations":'
-            f'{{"kubectl.kubernetes.io/restartedAt":"{stamp}"}}}}}}}}'
-        )
+        annotations = {"kubectl.kubernetes.io/restartedAt": stamp}
+        patch = json.dumps({"spec": {"template": {"metadata": {"annotations": annotations}}}})
         k.run(["patch", "deploy", name, "-n", NS, "--type=merge", "-p", patch])
     elif trigger == "scale_down":
         k.run(["scale", "deploy", name, "-n", NS, "--replicas=1"])
