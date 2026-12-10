@@ -58,12 +58,15 @@ def isolated_kubeconfig(
 ) -> Path:
     if cluster not in ALLOWED_CLUSTERS:
         raise GuardError(f"refusing cluster {cluster!r}: only {ALLOWED_CLUSTERS} are allowed")
-    proc = run(
-        [kind, "get", "kubeconfig", "--name", cluster],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = run(
+            [kind, "get", "kubeconfig", "--name", cluster],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise GuardError(f"cannot run {kind!r}: {exc}") from exc
     if proc.returncode != 0 or not proc.stdout:
         raise GuardError(f"kind get kubeconfig failed for {cluster!r}: {proc.stderr.strip()}")
     require_context(current_context(proc.stdout))
