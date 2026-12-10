@@ -50,13 +50,23 @@ def view(
 
 def test_deployment_observe_contained_pod_untouched() -> None:
     o = dep.observe([view("q", quarantined=True), view("old")], "q", {"q", "old"})
-    assert o == {"contained": True, "new_ready": [], "new_quarantined": False}
+    assert o == {
+        "contained": True,
+        "new_ready": [],
+        "new_quarantined": False,
+        "new_app_label": None,
+    }
 
 
 def test_deployment_observe_replacement_without_the_quarantine_label() -> None:
     views = [view("q", deleting=True, quarantined=True), view("n1"), view("n2", ready=False)]
     o = dep.observe(views, "q", {"q"})
-    assert o == {"contained": False, "new_ready": ["n1"], "new_quarantined": False}
+    assert o == {
+        "contained": False,
+        "new_ready": ["n1"],
+        "new_quarantined": False,
+        "new_app_label": True,
+    }
     assert dep.observe([view("n1")], "q", {"q"})["contained"] is False  # gone
     unlabelled = dep.observe([view("q")], "q", {"q"})  # label removed: not contained
     assert unlabelled["contained"] is False
@@ -179,3 +189,46 @@ def test_netpol_app_policy_allows_all_traffic_of_the_app() -> None:
 def test_netpol_calico_selector_needs_exactly_one_label(bad: dict[str, str]) -> None:
     with pytest.raises(ValueError):
         net.calico_deny("iso", "ns", bad)
+
+
+def test_deployment_observe_reads_the_app_label_of_the_replacement() -> None:
+    bare = view("n1")
+    bare["labels"] = {}
+    assert dep.observe([bare], "q", {"q"})["new_app_label"] is False
+
+
+def test_deployment_notes_say_drain_refused_the_orphan_and_pause_is_conditional() -> None:
+    notes = " ".join(dep.NOTES)
+    assert "drain fails" in notes and "rc=1" in notes
+    assert "only while the Deployment stays paused" in notes
+    assert "drain refuses the orphan pod" in dep.STEPS["drain:out_of_selector"]
+
+
+# --- netpol: time-based outcome and the rung 2 answer ---------------------------
+
+
+def test_netpol_stream_outcome_needs_one_second_of_failures() -> None:
+    held = [(10.0, "new", True), (10.2, "new", False), (10.6, "new", False), (11.3, "new", False)]
+    assert net.stream_outcome(held, "new", 10.1) == (10.2, None)
+    short = [(10.0, "new", True), (10.2, "new", False), (10.6, "new", False), (10.9, "new", False)]
+    assert net.stream_outcome(short, "new", 10.1) == (None, 10.9)  # < 1 s of failures
+    passing = [(10.0, "est", True), (10.5, "est", True), (12.0, "est", True)]
+    assert net.stream_outcome(passing, "est", 10.1) == (None, 12.0)
+    assert net.stream_outcome([], "est", 10.1) == (None, None)
+
+
+def test_netpol_notes_carry_the_explicit_rung_2_answer() -> None:
+    notes = " ".join(net.NOTES)
+    assert "rung 2 answer: NO" in notes
+    assert "permissive" in notes and "established" in notes
+
+
+# --- hpa notes -------------------------------------------------------------------
+
+
+def test_hpa_notes_declare_the_shortened_window_and_no_stand_in_claim() -> None:
+    notes = " ".join(hpa.NOTES)
+    assert "15 s, shortened from the 300 s default" in notes
+    assert "stand-in for a suspended pod" not in notes
+    assert "staggered" in notes
+    assert hpa.STAGGER_S > 15

@@ -73,6 +73,14 @@ def test_record_keeps_extra_times_and_observations() -> None:
     assert r["observations"] == {"drain_rc": 1}
 
 
+def test_record_rejects_times_before_the_action() -> None:
+    with pytest.raises(ValueError, match="before the action"):
+        rec(t_revert=99.5)
+    with pytest.raises(ValueError, match="before the action"):
+        rec(t_first_drop=99.9)
+    assert rec(uid_after="u2", t_revert=100.0)["t_revert"] == 100.0  # equal is allowed
+
+
 def test_record_rejects_bad_extra_fields_and_invalid_data() -> None:
     with pytest.raises(ValueError):
         rec(first_drop=1.0)  # extra keys must be t_* times
