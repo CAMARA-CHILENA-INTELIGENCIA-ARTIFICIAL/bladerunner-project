@@ -159,6 +159,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `assessment.json` is validated against CCHIA's schema; only evaluated checks count, and
   everything else is "no evidence" (`cchia_unavailable` or `status: no_evidence`). Its output is
   sealed in the evidence manifest (ADR-009 amended); evidence without it is unchanged.
+- CCHIA's cluster collectors are refused before it starts unless a `kubectl` pinned by sha256 is
+  given (`kubectl_not_pinned`, `kubectl_sha256_mismatch`).
+- A CCHIA output the evidence refuses (a link, a special file, past the limits) is removed without
+  following links and recorded as `cchia_unavailable` / `output_refused` with `output_removed`.
+- An abort or a TTL expiry does not run the CCHIA after-pass: it records `cchia_unavailable` with
+  reason `aborted` or `expired` and seals at once.
+- The CCHIA tree kill has declared gaps: on macOS only the process group is killed, and on Linux
+  orphans left after a normal exit are not reaped (no child subreaper).
 - The schema validator reads `pattern` (an ECMA-262/`re` common subset), `format` (`date-time`,
   `date`, `uri`), `uniqueItems`, `allOf`, `if`/`then` and `additionalProperties` as a schema;
   anything else still fails closed.

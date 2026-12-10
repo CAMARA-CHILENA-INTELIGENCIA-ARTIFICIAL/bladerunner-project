@@ -357,8 +357,14 @@ Nothing in `EvidenceStore` exposes the chain head at event N, and
   `verify_prefix` are unchanged.
 - Anything else in `cchia/`, a link, a special file, more than 10 000 files
   or a depth over 16 is a problem of the evidence. Links are never followed.
-- A `cchia_assessment` (or `cchia_unavailable`) session event, in the chain,
-  records the sha256 of CCHIA's `manifest.json` and `assessment.json`.
+- A `cchia_assessment` session event, in the chain, records the sha256 of
+  CCHIA's `manifest.json` and `assessment.json`. A `cchia_unavailable` event
+  records `status`, `reason` and, when CCHIA left an output, `output_removed`.
+- An output the evidence refuses is removed without following links and
+  recorded as `cchia_unavailable` with reason `output_refused`; only a removal
+  that fails leaves the seal not intact.
+- The after-pass runs only on a normal close. An abort or a TTL expiry records
+  `cchia_unavailable` with reason `aborted` or `expired` and seals at once.
 - Evidence without `cchia/` has exactly the manifest it had before, so
   M1-A and M1-B evidence still verifies intact. The manifest version stays 1.
 
