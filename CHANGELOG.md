@@ -6,6 +6,29 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, batch c4a3 (ADR-014 amendment of 2026-12-10): the sessions live in the `engine`
+  container. `bladerunner.engine` holds the sessions, each with a `PolicyEngine` built from the
+  policy (verifier, nonce store, one `RemoteActuator` per action, `K_act`) that must carry the
+  process's `CancelSender`, or the session is refused; an abort cancels the decision's token and
+  returns without waiting for the signed `cancel` post (under 100 ms with an actuator that never
+  answers). The engine resolves targets only by asking the controller over `resolver.sock`
+  (`RemoteTargetResolver`, deadline-bound; any failure or late answer is `target_unresolved`,
+  outside the session lock) and accepts only a server running as the controller's uid. The
+  controller keeps everything hostile before it is an event: `controller.ingest` normalizes,
+  adds the directed-text signals and redacts each observation in the session's own worker, then
+  sends it to the engine's `session.record`; the engine stores it as it came and marks anything
+  without the normalizer's shape. Socket protocol version 1 (`controller.wire`): versioned typed
+  requests, a 1 MiB cap, a deadline over the whole exchange, fixed codes for malformed,
+  oversized, unknown-type or wrong-version messages, none of which stops the server. One entry
+  module per process (`controller_process`, `engine.engine_process`, `granter_process`,
+  `actuator_process`); only the actuator's module builds the k8s actuator and only the
+  granter's the granter. The controller's config names no key file. New `bladerunner-ctl`
+  (standard library) inside the image, with `status`. The quarantine fallback for a pod without
+  labels is now a JSON merge patch carrying `metadata.uid` and only the label, so it never drops
+  other labels. Manifests: evidence mounted in the `engine` only, a `resolver-socket` emptyDir
+  (read-only in the engine), new config fields. The gate holds `src/bladerunner/engine` to the
+  90 % floor. `controller.sessions` is removed (its registry moved to the engine).
+
 - TASK-024, batch c4a1 (ADR-014, D5 to D9): the deployment's processes, image and manifests.
   Four console scripts, `bladerunner-controller`, `bladerunner-engine`, `bladerunner-granter` and
   `bladerunner-actuator` (`bladerunner.controller.processes`; the `bladerunner` CLI is kept), each
