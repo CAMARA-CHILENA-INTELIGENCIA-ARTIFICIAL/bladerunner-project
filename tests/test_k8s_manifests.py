@@ -462,3 +462,35 @@ def test_the_kustomization_applies_every_manifest_but_the_examples() -> None:
     files = {p.name for p in SYSTEM.glob("*.yaml")} - {"kustomization.yaml"}
     assert set(kustomization["resources"]) == {f for f in files if not f.endswith(".example.yaml")}
     assert kustomization.get("namespace") in (None, NAMESPACE)
+
+
+def _volume_mounts(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {m["name"]: m for m in container.get("volumeMounts", [])}
+
+
+def test_the_sessions_evidence_lives_in_the_engine_and_the_controller_knows_no_key() -> None:
+    """ADR-014 as amended on 2026-12-10: sessions and evidence in the engine container."""
+    spec = _pod("bladerunner-controller")
+    volumes = {v["name"]: v for v in spec["volumes"]}
+    engine, controller = _container(spec, "engine"), _container(spec, "controller")
+    assert "evidence" in _mounts(engine)
+    assert "evidence" not in _mounts(controller)
+    resolver = _volume_mounts(engine)["resolver-socket"]
+    assert resolver.get("readOnly") is True  # the engine connects, it never writes there
+    assert _volume_mounts(controller)["resolver-socket"].get("readOnly", False) is False
+    assert "emptyDir" in volumes["resolver-socket"]
+    controller_config = json.loads(
+        _named("ConfigMap", "bladerunner-controller-config")["data"]["config.json"]
+    )
+    engine_config = json.loads(
+        _named("ConfigMap", "bladerunner-engine-config")["data"]["config.json"]
+    )
+    assert not [k for k in controller_config if "key" in k or k.startswith("k_")]
+    assert not [v for v in controller_config.values() if "/keys/" in str(v)]
+    assert "evidence_dir" not in controller_config
+    uids = {c["name"]: c["securityContext"]["runAsUser"] for c in spec["containers"]}
+    assert controller_config["engine_uid"] == uids["engine"]
+    assert engine_config["resolver_socket"] == controller_config["resolver_socket"]
+    assert engine_config["engine_socket"] == controller_config["engine_socket"]
+    assert engine_config["evidence_dir"] == "/var/lib/bladerunner/evidence"
+    assert engine_config["cluster"] == controller_config["cluster"]

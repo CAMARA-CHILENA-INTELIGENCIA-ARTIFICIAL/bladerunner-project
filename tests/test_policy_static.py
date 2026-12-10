@@ -100,7 +100,7 @@ SIGNER_MODULES = frozenset(
 # the actuator process, and it imports nothing of bladerunner but these.
 K8S_ACTUATOR_MODULE = "bladerunner.k8s.actuator"
 K8S_ACTUATOR_PATH = "src/bladerunner/k8s/actuator.py"
-K8S_ACTUATOR_IMPORTERS = frozenset({"src/bladerunner/controller/processes.py"})
+K8S_ACTUATOR_IMPORTERS = frozenset({"src/bladerunner/controller/actuator_process.py"})
 K8S_ACTUATOR_IMPORTS = frozenset(
     {"bladerunner.k8s.client", "bladerunner.k8s.resolver", "bladerunner.policy.capability"}
 )
