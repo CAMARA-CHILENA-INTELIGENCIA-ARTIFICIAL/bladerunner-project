@@ -125,13 +125,14 @@ _LIVE = ("ADDED", "MODIFIED")
 
 NOTES: list[str] = [
     (
-        "suspend_sigstop: concurrent load: measured while the gitops case (B7) was running at "
-        "the same time; they share no namespace, workload or node: spike-b7, the Flux "
-        "controllers and the registry ran on br-spike-worker2, spike-b8 and spike-b9 on br-"
-        "spike-worker; the Flux inventory holds only spike-b7 objects; the freeze targets only "
-        "the agent container's own cgroup scope. The times that depend on the API server or the"
-        " kubelet (t_first_probe_fail, t_kill_event, t_restart, t_beat_back and the event and "
-        "log stream latency) were measured under that concurrent load"
+        "suspend_sigstop: concurrent load: the gitops case (B7) was running on the cluster "
+        "during all or part of these runs (compare runs[].started of both cases); they share no"
+        " namespace, workload or node: spike-b7, the Flux controllers and the registry ran on "
+        "br-spike-worker2, spike-b8 and spike-b9 on br-spike-worker; the Flux inventory holds "
+        "only spike-b7 objects; the freeze targets only the agent container's own cgroup scope."
+        " The times that depend on the API server or the kubelet (t_first_probe_fail, "
+        "t_kill_event, t_restart, t_beat_back and the event and log stream latency) were, for "
+        "the overlapping part, measured under that concurrent load"
     ),
     (
         "suspend_sigstop: prediction 'PID 1 does not stop': CONFIRMED. Variant A "
