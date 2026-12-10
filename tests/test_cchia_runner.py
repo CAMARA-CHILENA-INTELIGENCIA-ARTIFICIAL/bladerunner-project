@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -61,12 +63,11 @@ def test_the_child_environment_holds_only_the_allowed_variables(
     monkeypatch.setenv("BR_PARENT_ONLY", "must-not-leak")
     kubeconfig = tmp_path / "kubeconfig"
     kubeconfig.write_text("", encoding="utf-8")
-    config = fake_config(tmp_path / "fake", "env", kubeconfig=kubeconfig, path="/nowhere")
+    config = fake_config(tmp_path / "fake", "env", kubeconfig=kubeconfig)
     output = tmp_path / "out"
     assert runner.run(config, output, "agents").outcome == "completed"
     env = json.loads((output / "seen.json").read_text(encoding="utf-8"))["env"]
     assert {key.upper() for key in env} <= ALLOWED
-    assert env["PATH"] == "/nowhere"
     assert env["KUBECONFIG"] == str(kubeconfig)
     assert "BR_PARENT_ONLY" not in env
 
@@ -280,3 +281,175 @@ def test_the_default_tree_matches_the_platform() -> None:
         assert isinstance(tree, expected)
     finally:
         tree.close()
+
+
+# --- Fix round 1: I1 (descendants in their own session), I2 (never raise), I3 (pinned kubectl) ---
+
+KUBECTL_NAME = "kubectl.exe" if os.name == "nt" else "kubectl"
+
+
+def _fake_kubectl(tmp_path: Path) -> tuple[Path, str]:
+    binary = tmp_path / "kubectl-src" / KUBECTL_NAME
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes(b"not a real kubectl")
+    return binary, hashlib.sha256(binary.read_bytes()).hexdigest()
+
+
+def _base_path() -> list[str]:
+    entries = [str(Path(sys.executable).parent)]
+    if os.name == "nt":
+        entries.append(str(Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"))
+    return entries
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the /proc sweep is Linux only")
+def test_a_deadline_kills_a_worker_that_left_the_group(tmp_path: Path) -> None:
+    deadline = 2.0
+    config = fake_config(tmp_path / "fake", "setsid_sleeper", deadline_s=deadline)
+    output = tmp_path / "out"
+    started = time.monotonic()
+    assert runner.run(config, output, "agents").outcome == "timeout"
+    pids = json.loads((output / "pids.json").read_text(encoding="utf-8"))
+    assert _wait_gone(pids, started + deadline + 1) == []
+
+
+def test_the_group_kill_first_kills_every_descendant_in_the_snapshot() -> None:
+    events: list[tuple[str, int]] = []
+    tables = iter([[(10, 1), (11, 10), (12, 11), (13, 99), (14, 12)], []])
+    group = runner.ProcessGroup(
+        killpg=lambda pid, sig: events.append(("killpg", pid)),
+        processes=lambda: next(tables, []),
+        kill=lambda pid, sig: events.append(("kill", pid)),
+    )
+    group.kill(_Process())  # type: ignore[arg-type]
+    assert ("killpg", 4242) in events
+    assert [pid for kind, pid in events if kind == "kill"] == []  # pid 4242 has no descendant
+    events.clear()
+
+    class Root:
+        pid = 10
+
+    tables = iter([[(10, 1), (11, 10), (12, 11), (13, 99), (14, 12)], []])
+    group.kill(Root())  # type: ignore[arg-type]
+    killed = [pid for kind, pid in events if kind == "kill"]
+    assert sorted(killed) == [11, 12, 14]
+    assert events.index(("killpg", 10)) > max(events.index(("kill", p)) for p in killed)
+
+
+def test_the_sweep_ends_after_a_bounded_number_of_passes() -> None:
+    scans = 0
+    fresh = iter(range(1000, 100000))
+
+    def endless() -> list[tuple[int, int]]:
+        nonlocal scans
+        scans += 1
+        return [(next(fresh), 10)]
+
+    group = runner.ProcessGroup(killpg=lambda p, s: None, processes=endless, kill=lambda p, s: None)
+
+    class Root:
+        pid = 10
+
+    group.kill(Root())  # type: ignore[arg-type]
+    assert 1 <= scans <= runner.MAX_KILL_PASSES
+
+
+def test_a_descendant_already_gone_is_ignored() -> None:
+    def gone(pid: int, sig: int) -> None:
+        raise ProcessLookupError(pid)
+
+    tables = iter([[(11, 10)], []])
+    group = runner.ProcessGroup(killpg=gone, processes=lambda: next(tables, []), kill=gone)
+
+    class Root:
+        pid = 10
+
+    group.kill(Root())  # type: ignore[arg-type]
+
+
+def test_the_proc_table_reads_each_parent_from_stat(tmp_path: Path) -> None:
+    (tmp_path / "123").mkdir()
+    (tmp_path / "123" / "stat").write_text("123 (a) b) c) S 45 123 123 0", encoding="utf-8")
+    (tmp_path / "124").mkdir()
+    (tmp_path / "124" / "stat").write_text("garbage", encoding="utf-8")
+    (tmp_path / "125").mkdir()  # gone before its stat was read
+    (tmp_path / "self").mkdir()
+    assert runner.proc_table(tmp_path) == [(123, 45)]
+
+
+def test_the_proc_table_of_a_system_without_proc_is_empty(tmp_path: Path) -> None:
+    assert runner.proc_table(tmp_path / "missing") == []
+
+
+def test_the_runner_never_raises_once_the_output_exists(tmp_path: Path) -> None:
+    class Failing:
+        def __init__(self) -> None:
+            self.popen_kwargs: dict[str, object] = {}
+
+        def attach(self, process: object) -> None:
+            pass
+
+        def kill(self, process: object) -> None:
+            raise PermissionError("held open")
+
+        def close(self) -> None:
+            pass
+
+    output = tmp_path / "out"
+    config = fake_config(tmp_path / "fake", "env")
+    result = runner.run(config, output, "agents", tree_factory=Failing)
+    assert result.outcome == "error"
+    assert output.is_dir()
+
+
+def test_collectors_without_a_pinned_kubectl_are_refused(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env", collectors=("kubectl-rbac",))
+    result = runner.run(config, tmp_path / "out", "agents")
+    assert (result.outcome, result.reason) == ("not_started", "kubectl_not_pinned")
+    assert not (tmp_path / "out" / "seen.json").exists()
+
+
+def test_a_kubectl_with_another_sha256_is_refused(tmp_path: Path) -> None:
+    binary, _ = _fake_kubectl(tmp_path)
+    config = fake_config(
+        tmp_path / "fake",
+        "env",
+        collectors=("kubectl-rbac",),
+        kubectl=binary,
+        kubectl_sha256="0" * 64,
+    )
+    result = runner.run(config, tmp_path / "out", "agents")
+    assert (result.outcome, result.reason) == ("not_started", "kubectl_sha256_mismatch")
+    assert not (tmp_path / "out" / "seen.json").exists()
+
+
+def test_with_collectors_path_is_the_private_kubectl_copy_and_the_interpreter(
+    tmp_path: Path,
+) -> None:
+    binary, digest = _fake_kubectl(tmp_path)
+    config = fake_config(
+        tmp_path / "fake",
+        "env",
+        collectors=("kubectl-rbac",),
+        kubectl=binary,
+        kubectl_sha256=digest,
+    )
+    output = tmp_path / "out"
+    assert runner.run(config, output, "agents").outcome == "completed"
+    entries = json.loads((output / "seen.json").read_text(encoding="utf-8"))["env"]["PATH"]
+    entries = entries.split(os.pathsep)
+    assert entries[1:] == _base_path()
+    copy = Path(entries[0]) / KUBECTL_NAME
+    assert Path(entries[0]).is_absolute() and Path(entries[0]) != binary.parent
+    assert all(e and e != "." and Path(e).is_absolute() for e in entries)
+    assert r"C:\bin" not in entries
+    assert not copy.exists()  # private to the run, removed with it
+
+
+def test_without_collectors_path_is_only_the_interpreter(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    assert (
+        runner.run(fake_config(tmp_path / "fake", "env"), output, "agents").outcome == "completed"
+    )
+    env = json.loads((output / "seen.json").read_text(encoding="utf-8"))["env"]
+    assert env["PATH"].split(os.pathsep) == _base_path()

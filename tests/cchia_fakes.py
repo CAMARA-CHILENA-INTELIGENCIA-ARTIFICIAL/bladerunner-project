@@ -41,6 +41,14 @@ time.sleep(120)
 grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
 (output / "pids.json").write_text(json.dumps([os.getpid(), grandchild.pid]))
 """,
+    # Starts a grandchild that leaves the group with setsid, as CCHIA's check workers do.
+    "setsid_sleeper": _PROLOGUE
+    + """
+code = "import os, time; os.setsid(); time.sleep(120)"
+grandchild = subprocess.Popen([sys.executable, "-c", code])
+(output / "pids.json").write_text(json.dumps([os.getpid(), grandchild.pid]))
+time.sleep(120)
+""",
     # Fails without writing anything.
     "fail": _PROLOGUE + "sys.exit(3)\n",
     # Writes the assessment and manifest given in the FAKE_ASSESSMENT file next to it.

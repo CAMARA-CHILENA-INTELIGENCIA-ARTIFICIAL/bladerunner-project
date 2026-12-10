@@ -43,6 +43,8 @@ class CchiaConfig:
     collectors: tuple[str, ...] = ()
     kubeconfig: Path | None = None
     path: str = ""  # PATH of the child; empty means os.defpath
+    kubectl: Path | None = None
+    kubectl_sha256: str | None = None
 
     def __post_init__(self) -> None:
         unknown = [name for name in self.collectors if name not in COLLECTORS]
@@ -61,6 +63,7 @@ class RunResult:
     outcome: str
     returncode: int | None
     output: Path
+    reason: str = ""
 
 
 def build_argv(config: CchiaConfig, output: Path, target: Path, namespace: str) -> list[str]:
@@ -97,7 +100,12 @@ class ProcessTree(Protocol):
 class ProcessGroup:
     """POSIX: the child leads a new session, and the whole group is killed."""
 
-    def __init__(self, killpg: Callable[[int, int], None] | None = None) -> None:
+    def __init__(
+        self,
+        killpg: Callable[[int, int], None] | None = None,
+        processes: Callable[[], Any] | None = None,
+        kill: Callable[[int, int], None] | None = None,
+    ) -> None:
         self.popen_kwargs: dict[str, Any] = {"start_new_session": True}
         self._killpg = killpg or getattr(os, "killpg")  # noqa: B009 - absent on Windows
         self._signal = int(getattr(signal, "SIGKILL", 9))
@@ -250,3 +258,11 @@ def _run_in(
         return RunResult("completed" if code == 0 else "failed", code, output)
     finally:
         tree.close()
+
+
+MAX_KILL_PASSES = 0
+
+
+def proc_table(root: Path = Path("/proc")) -> list[tuple[int, int]]:
+    """Skeleton."""
+    return []

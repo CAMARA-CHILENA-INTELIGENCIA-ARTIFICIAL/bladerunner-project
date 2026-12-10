@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
@@ -194,3 +195,87 @@ def test_the_default_config_points_at_the_venv_and_the_submodule() -> None:
     assert config.entry == ROOT / cchia.SUBMODULE / "scripts" / "cchia.py"
     assert config.python.parent.parent == ROOT / ".cchia-venv"
     assert config.collectors == ()
+
+
+# --- Fix round 1, I2: every output CCHIA leaves is sealed or removed ---
+
+
+def _creates_then_raises(config: Any, output: Path, namespace: str) -> Any:
+    output.mkdir()
+    (output / "partial.json").write_text("{}", encoding="utf-8")
+    raise PermissionError("cleanup of the working directory failed")
+
+
+def test_a_runner_that_raises_after_creating_the_output_seals_intact(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")
+    assessor = cchia.CchiaAssessor(config, schema=SCHEMA, runner=_creates_then_raises)
+    session = open_session(tmp_path / "ev", assessor)
+    close_and_verify(tmp_path / "ev", session)
+    events = cchia_events(tmp_path / "ev", session)
+    assert [(k, p["reason"]) for k, p in events] == [
+        ("cchia_unavailable", "error"),
+        ("cchia_unavailable", "error"),
+    ]
+
+
+def test_a_refused_output_is_removed_recorded_and_seals_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(evidence, "_MAX_CCHIA_FILES", 0)
+    data = assessment(result("CCHIA-K8S-001", "PASS"))
+    config = fake_config(tmp_path / "fake", "assessment", assessment=data)
+    session = open_session(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
+    close_and_verify(tmp_path / "ev", session)
+    events = cchia_events(tmp_path / "ev", session)
+    assert [(k, p["reason"], p["output_removed"]) for k, p in events] == [
+        ("cchia_unavailable", "output_refused", True),
+        ("cchia_unavailable", "output_refused", True),
+    ]
+    assert not (tmp_path / "ev" / session.info.session_id / "cchia" / "before").exists()
+
+
+def test_an_output_with_a_link_is_removed_without_following_it(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("kept", encoding="utf-8")
+
+    def with_link(config: Any, output: Path, namespace: str) -> Any:
+        output.mkdir()
+        os.symlink(outside, output / "link", target_is_directory=True)
+        return cchia.RunResult("completed", 0, output)
+
+    probe = tmp_path / "probe"
+    try:
+        os.symlink(outside, probe, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account cannot create symbolic links")
+    config = fake_config(tmp_path / "fake", "env")
+    session = open_session(
+        tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA, runner=with_link)
+    )
+    close_and_verify(tmp_path / "ev", session)
+    reasons = [p["reason"] for _, p in cchia_events(tmp_path / "ev", session)]
+    assert reasons == ["output_refused", "output_refused"]
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "kept"
+
+
+def test_a_refused_output_that_cannot_be_removed_is_reported_and_not_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(evidence, "_MAX_CCHIA_FILES", 0)
+
+    def stuck(path: object, *args: object, **kwargs: object) -> None:
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(cchia.shutil, "rmtree", stuck)
+    data = assessment(result("CCHIA-K8S-001", "PASS"))
+    config = fake_config(tmp_path / "fake", "assessment", assessment=data)
+    session = open_session(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
+    session.apply(Event.ABORT, actor="ana")
+    folder = tmp_path / "ev" / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) != []
+    events = cchia_events(tmp_path / "ev", session)
+    assert [(p["reason"], p["output_removed"]) for _, p in events] == [
+        ("output_refused", False),
+        ("output_refused", False),
+    ]

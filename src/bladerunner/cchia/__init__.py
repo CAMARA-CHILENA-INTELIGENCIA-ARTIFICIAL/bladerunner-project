@@ -11,6 +11,7 @@ CCHIA only observes: nothing it writes reaches the policy engine or any actuator
 
 from __future__ import annotations
 
+import shutil  # noqa: F401 - used by the fix that follows
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
