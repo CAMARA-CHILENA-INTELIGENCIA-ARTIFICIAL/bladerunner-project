@@ -139,7 +139,8 @@ NOTES: list[str] = [
         "(targetContainerName, agent = PID 1 of its PID namespace): kill(1, SIGSTOP) from the "
         "ephemeral container returned 0 (observations.kill_rc) but /proc/1/stat never showed "
         "state T and the agent kept its heartbeat (observations.beats_in_stop_window: "
-        "see the fix round 1 note); the kernel drops SIGSTOP sent to a PID namespace's init from "
+        "88 to 89 heartbeats reached the host in the 88.5 s from t_action + 1.5 s to t_action + "
+        "90 s in all 80 A repetitions of both runs, one a second as when running); the kernel drops SIGSTOP sent to a PID namespace's init from "
         "inside that namespace. Every A repetition is therefore inconclusive (trigger_failed: "
         "the suspension did not take place), whatever the probe: containment not achieved"
     ),
@@ -180,7 +181,7 @@ NOTES: list[str] = [
     (
         "suspend_sigstop: suspension_lost = the agent left state T before the SIGCONT without "
         "a restart and without exiting (the suspension was undone: does_not_hold), read from "
-        "the monitor's samples (observations.states, state_times_s)"
+        "the monitor's samples (observations.states, state_times_s); false in all 160 repetitions of both runs"
     ),
     (
         "suspend_sigstop: fix round 1: the variant A subcases were re-run (2 runs x 10 "
@@ -188,8 +189,9 @@ NOTES: list[str] = [
         "(heartbeats that reached the host in [t_action + 1.5 s, end of the stop window], the "
         "end being the first of t_action + 90 s, the SIGCONT, t_restart, the Killing event, the "
         "target gone and the monitor's end; observations.stop_window_measured_s); the variant B "
-        "records are those of the original runs, with suspension_lost added from their stored "
-        "states"
+        "records are those of the original runs, whose states were stored without times: "
+        "suspension_lost was added as true when heartbeats arrived while stopped "
+        "(beats_while_stopped > 0) or the agent left T with no SIGCONT; 0 of 80"
     ),
 ]
 NOT_MEASURED: dict[str, str] = {}

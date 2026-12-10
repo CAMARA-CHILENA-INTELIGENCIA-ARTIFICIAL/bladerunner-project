@@ -83,7 +83,12 @@ NOTES: list[str] = [
         "suspend_freeze: SIGCONT sent 10 s after the freeze (t_sigcont) by a process with the "
         "agent's UID 65532 (setpriv on the node, no capability) does not thaw a frozen "
         "container: observations.sigcont_same_uid.still_frozen_2s_later, read at "
-        "t_sigcont_check (2 s after the SIGCONT plus the docker exec), see the fix round 1 note. Unlike "
+        "t_sigcont_check (2 s after the SIGCONT plus the docker exec), was true with SIGCONT rc 0 "
+        "in all 160 repetitions of both runs (every probe; in the httpGet subcases the SIGCONT "
+        "went at 10.0 s and the check at 12.07 to 12.12 s, and in 18 of those 40 the check "
+        "came after the Killing event reached the host, "
+        "observations.sigcont_check_after_killing_event, with the container still frozen). "
+        "Unlike "
         "SIGSTOP (B8), the freeze can only be undone through the cgroup or the runtime. The "
         "SIGCONT is skipped (sigcont_same_uid null) when the poll had already seen a restart"
     ),
@@ -108,7 +113,7 @@ NOTES: list[str] = [
     (
         "suspend_freeze: suspension_lost = frozen, then not frozen at the end of the window "
         "(observations.frozen_at_end false) without a restart: the freeze was undone "
-        "(does_not_hold)"
+        "(does_not_hold); false in all 160 repetitions of both runs"
     ),
     (
         "suspend_freeze: fix round 1: the SIGCONT and its check now run in a thread per "
