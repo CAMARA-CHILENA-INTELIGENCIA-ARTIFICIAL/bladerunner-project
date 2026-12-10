@@ -1,7 +1,7 @@
 # Containment spike results · 2026-12-10 · local-kind
 
 Times are seconds after the action, min / median / max (n = repetitions with a value).
-Verdicts: holds | holds_with_step | does_not_hold (harness.py).
+Verdicts: holds | holds_with_step | inconclusive | does_not_hold (harness.py); inconclusive = the triggering action did not take place, containment not tested.
 
 ## deployment
 
@@ -9,18 +9,15 @@ Versions: calico_node quay.io/calico/node@sha256:1820b229f4aa6192bd2fc73930fcebd
 
 | variant | probe | reps | verdict | runs | extra step | t_revert | t_new_pod_ready |
 |---|---|---|---|---|---|---|---|
-| drain | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 0.63 / 0.64 / 0.65 (n=10) | 0.63 / 0.64 / 0.65 (n=10) |
-| drain+out_of_selector | none | 10 | holds_with_step | holds_with_step, holds_with_step (same: True) | quarantined pod taken out of the selector; the hold is only that kubectl drain refuses the orphan pod without --force (drain rc=1 'cannot delete Pods that declare no controller'): the drain is aborted, not survived | - | - |
-| rollout_restart | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 0.62 / 0.84 / 1.08 (n=10) | 0.62 / 0.84 / 1.08 (n=10) |
-| rollout_restart+out_of_selector | none | 10 | holds_with_step | holds_with_step, holds_with_step (same: True) | quarantined pod taken out of the selector (label spike/name removed) | - | 0.71 / 0.92 / 1.12 (n=10) |
+| drain | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 0.63 / 0.64 / 0.66 (n=10) | 0.63 / 0.64 / 0.66 (n=10) |
+| drain+out_of_selector | none | 10 | inconclusive | inconclusive, inconclusive (same: True) | quarantined pod taken out of the selector; the hold is only that kubectl drain refuses the orphan pod without --force (drain rc=1 'cannot delete Pods that declare no controller'): the drain is aborted, not survived | - | - |
+| drain_force+out_of_selector | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | quarantined pod taken out of the selector, then kubectl drain --force (what an operator runs when drain refuses the orphan pod) | 0.62 / 0.63 / 0.65 (n=10) | - |
+| rollout_restart | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 0.63 / 0.84 / 1.05 (n=10) | 0.63 / 0.84 / 1.05 (n=10) |
+| rollout_restart+out_of_selector | none | 10 | holds_with_step | holds_with_step, holds_with_step (same: True) | quarantined pod taken out of the selector (label spike/name removed) | - | 0.57 / 0.80 / 1.04 (n=10) |
 | rollout_restart+paused | none | 10 | holds_with_step | holds_with_step, holds_with_step (same: True) | Deployment paused (spec.paused: true) | - | - |
-| scale_down | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 0.28 / 0.54 / 0.69 (n=10) | - |
+| scale_down | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 0.28 / 0.53 / 0.69 (n=10) | - |
 | scale_down+deletion_cost | none | 10 | holds_with_step | holds_with_step, holds_with_step (same: True) | controller.kubernetes.io/pod-deletion-cost: 10000 on the quarantined pod | - | - |
 | scale_down+out_of_selector | none | 10 | holds_with_step | holds_with_step, holds_with_step (same: True) | quarantined pod taken out of the selector (label spike/name removed) | - | - |
-
-NOT MEASURED:
-
-- drain+out_of_selector+force: NOT MEASURED, not run: with --force kubectl deletes the orphan pod and nothing recreates it, so the quarantined pod (and its evidence) is gone; the hold above depends on drain refusing
 
 Notes:
 
@@ -30,7 +27,8 @@ Notes:
 - deployment: rollout restart is the template patch kubectl rollout restart sends (kubectl itself refuses a paused Deployment, see observations.kubectl_restart_paused)
 - deployment: scale_down quarantines the newer replica (ready ~1 s vs >= 16 s), the one the ReplicaSet ranks first; the older one would survive by ranking, not by the label
 - deployment: drain = kubectl drain <node> --pod-selector <quarantined pod> --ignore-daemonsets --delete-emptydir-data (no --force), node uncordoned after each rep
-- deployment: drain+out_of_selector: kubectl drain fails (rc=1, 'cannot delete Pods that declare no controller') in every rep (observations.drain_rc); the pod survives because the drain is refused. It blocks node maintenance, and drain --force, node deletion or eviction tooling would remove it with no controller to recreate it
+- deployment: drain+out_of_selector is inconclusive: the drain refuses an orphan pod without --force (rc=1, 'cannot delete Pods that declare no controller', observations.drain_rc), so no eviction is attempted and the containment is never tested (trigger_failed). It also blocks node maintenance
+- deployment: drain_force+out_of_selector = the same pod, drained with kubectl drain --force (what an operator runs next); observations.orphan_deleted says whether the quarantined pod was deleted (containment and its evidence lost -> does_not_hold) and observations.uncontained_replicas lists the Deployment's Ready replicas without the quarantine label (created when the pod left the selector)
 - deployment: rollout_restart+paused holds only while the Deployment stays paused: resuming it rolls out the pending template at once
 - deployment: all times are time.monotonic() intervals (host clock); wall time is only observations.wall_label_at_action
 
