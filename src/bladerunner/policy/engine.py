@@ -55,6 +55,8 @@ import logging
 import math
 import re
 import threading
+import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -123,6 +125,7 @@ from bladerunner.policy.models import (
     Proposal,
     Rung,
 )
+from bladerunner.policy.remote import parse_url, post_envelope
 
 logger = logging.getLogger(__name__)
 
@@ -594,26 +597,144 @@ def _check_verifier(verifier: ApprovalVerifier, policy: Policy) -> None:
         raise ValueError(f"the verifier does not enforce this policy: {', '.join(mismatches)}")
 
 
+# The action of a cancel order, which every actuator process executes (``k8s.actuator``).
+CANCEL_ORDER = "cancel"
+MAX_WATCHED = 4096
+MAX_CANCEL_OUTCOMES = 256
+SEND_FAILED = "send_failed"
+
+
+@dataclass
+class _Watch:
+    session_id: str
+    decision_id: str
+    target: OrderTarget
+
+
 class CancelSender:
-    """Skeleton (red): sends nothing yet."""
+    """Sends ``cancel(decision_id)``, signed with ``K_act``, to the actuator process for each
+    order whose ``CancelToken`` is canceled while its action runs (ADR-014 3, D7.2).
 
-    def __init__(self, key: OrderKey, url: str, **options: Any) -> None:
-        self._post = options.get("post")
+    The abort path never calls it: an abort only flips the token, which takes no lock. The
+    engine ``watch``es each signed order just before the actuator is called and ``unwatch``es it
+    when the call returns; a thread of this sender (``start``) polls the watched tokens every
+    ``poll_s`` and, for each one canceled, signs a fresh cancel order and posts it, at most
+    ``timeout_s`` per post, once per decision. An action that finished uncanceled is forgotten.
+    The outcome of each send, the actuator's detail (``canceled_late``, ``canceled_clean``) or
+    ``send_failed``, is logged and kept, the last ``MAX_CANCEL_OUTCOMES`` (``outcomes``): the
+    session is closed by then and records nothing more. At most ``MAX_WATCHED`` orders are
+    watched at a time; past it an order is not watched (logged), and the actuator still stops at
+    the order's expiry and the token's own deadline.
+    """
 
-    def poll_once(self) -> None:
-        return None
+    def __init__(
+        self,
+        key: OrderKey,
+        url: str,
+        *,
+        timeout_s: float = 2.0,
+        poll_s: float = 0.05,
+        clock: Callable[[], float] = time.time,
+        post: Callable[[str, bytes, float], tuple[bool, str]] | None = None,
+    ) -> None:
+        if type(key) is not OrderKey:
+            raise TypeError("key must be an OrderKey")
+        host, port = parse_url(url)
+        if not timeout_s > 0 or not poll_s > 0:
+            raise ValueError("timeout_s and poll_s must be positive")
 
-    def outcomes(self) -> list[tuple[str, str]]:
-        return []
+        def post_http(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+            return post_envelope(host, port, envelope, timeout_s)
+
+        self._key = key
+        self._url = url
+        self._timeout_s = timeout_s
+        self._poll_s = poll_s
+        self._clock = clock
+        self._post = post if post is not None else post_http
+        self._lock = threading.Lock()
+        self._watched: dict[CancelToken, _Watch] = {}
+        self._outcomes: deque[tuple[str, str]] = deque(maxlen=MAX_CANCEL_OUTCOMES)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def watch(
+        self, token: CancelToken, session_id: str, decision_id: str, target: TargetRef
+    ) -> None:
+        """For the engine: watch ``token`` from just before the actuator is called."""
+        watch = _Watch(
+            session_id,
+            decision_id,
+            OrderTarget(
+                kind=target.kind, namespace=target.namespace, name=target.name, uid=target.uid
+            ),
+        )
+        with self._lock:
+            if len(self._watched) >= MAX_WATCHED:
+                logger.error("%s: too many orders watched; no cancel will be sent", decision_id)
+                return
+            self._watched[token] = watch
+
+    def unwatch(self, token: CancelToken) -> None:
+        """For the engine, once the actuator returned: forget an order that was not canceled."""
+        with self._lock:
+            if not token.canceled:
+                self._watched.pop(token, None)
 
     def watched(self) -> int:
-        return 0
+        with self._lock:
+            return len(self._watched)
+
+    def outcomes(self) -> list[tuple[str, str]]:
+        """``(decision_id, outcome)`` of the last sends, oldest first."""
+        with self._lock:
+            return list(self._outcomes)
+
+    def poll_once(self) -> None:
+        """Send the cancel of every watched order whose token is canceled."""
+        with self._lock:
+            due = [token for token in self._watched if token.canceled]
+            sends = [self._watched.pop(token) for token in due]
+        for watch in sends:
+            self._send(watch)
+
+    def _send(self, watch: _Watch) -> None:
+        try:
+            order = new_order(
+                kind=KIND_ACT,
+                session_id=watch.session_id,
+                decision_id=watch.decision_id,
+                action=CANCEL_ORDER,
+                target=watch.target,
+                now=self._clock(),
+            )
+            _, outcome = self._post(self._url, sign_order(self._key, order), self._timeout_s)
+        except Exception as exc:  # noqa: BLE001 - a failed send is recorded, never raised
+            logger.error("%s: the cancel was not sent: %s", watch.decision_id, type(exc).__name__)
+            outcome = SEND_FAILED
+        else:
+            logger.info("%s: cancel sent, the actuator answered %s", watch.decision_id, outcome)
+        with self._lock:
+            self._outcomes.append((watch.decision_id, outcome))
 
     def start(self) -> None:
-        return None
+        """Poll in a daemon thread until ``close``."""
+        with self._lock:
+            if self._thread is not None:
+                raise RuntimeError("the sender is started once")
+            self._thread = threading.Thread(target=self._loop, name="cancel-sender", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._poll_s):
+            self.poll_once()
 
     def close(self) -> None:
-        return None
+        """Stop polling; a post in progress ends within its timeout."""
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(self._timeout_s + 1)
 
 
 class PolicyEngine:
@@ -652,6 +773,11 @@ class PolicyEngine:
             raise TypeError("clock must have now() and monotonic()")
         if order_key is not None and type(order_key) is not OrderKey:
             raise TypeError("order_key must be an OrderKey")
+        if cancel_sender is not None:
+            if type(cancel_sender) is not CancelSender:
+                raise TypeError("cancel_sender must be a CancelSender")
+            if order_key is None:
+                raise ValueError("a cancel sender needs the engine to sign its orders (order_key)")
         by_action: dict[ActionName, Actuator] = {}
         for actuator in actuators:
             kind = type(actuator)  # not __class__, which an object may fake
@@ -673,6 +799,7 @@ class PolicyEngine:
         self._checker = checker
         self._clock = clock
         self._order_key = order_key
+        self._cancel_sender = cancel_sender
         self._lock = threading.Lock()
         self._session: HuntSession | None = None
         self._binding: EngineBinding | None = None
@@ -942,7 +1069,14 @@ class PolicyEngine:
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
         capability = _issue_capability(decision.decision_id, action, target)
         order = ActionOrder(decision.decision_id, target, capability, token, signed)
-        result = self._apply(actuator, order)
+        sender = self._cancel_sender
+        if sender is not None and signed is not None:
+            sender.watch(token, binding.session_id, decision.decision_id, target)
+        try:
+            result = self._apply(actuator, order)
+        finally:
+            if sender is not None and signed is not None:
+                sender.unwatch(token)
         try:
             session.engine_finish(
                 binding, decision, actor=ENGINE_ACTOR, ok=result.ok, detail=result.detail

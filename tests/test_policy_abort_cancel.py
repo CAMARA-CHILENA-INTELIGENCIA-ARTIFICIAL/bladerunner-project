@@ -157,3 +157,67 @@ def test_the_sender_checks_what_it_is_given() -> None:
         PolicyEngine(*args, order_key=K_ACT, cancel_sender=object())  # type: ignore[arg-type]
     with pytest.raises(ValueError):  # a cancel needs the engine to sign its orders
         PolicyEngine(*args, cancel_sender=CancelSender(K_ACT, URL))
+
+
+def test_the_sender_posts_over_http_to_the_actuator_process() -> None:
+    import http.server
+
+    seen: list[bytes] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            seen.append(self.rfile.read(int(self.headers["Content-Length"])))
+            body = b'{"ok": true, "detail": "canceled_clean"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+    try:
+        rig = Rig(order_key=K_ACT)
+        sender = CancelSender(K_ACT, f"http://127.0.0.1:{server.server_address[1]}")
+        rig.engine._cancel_sender = sender
+        _abort_during_the_action(rig)
+        decision = _decided(rig)
+        rig.engine.execute(decision)
+        sender.poll_once()
+    finally:
+        thread.join(5)
+        server.server_close()
+    assert len(seen) == 1
+    assert sender.outcomes() == [(decision.decision_id, "canceled_clean")]
+
+
+def test_the_watch_table_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bladerunner.hunt.gate import CancelToken
+    from bladerunner.policy import engine as engine_module
+
+    monkeypatch.setattr(engine_module, "MAX_WATCHED", 1)
+    rig, sender = _rig(Posts())
+    target = rig.proposal().target
+    first, second = CancelToken(), CancelToken()
+    sender.watch(first, "hs-0123456789abcdef", "dc-1", target)
+    sender.watch(second, "hs-0123456789abcdef", "dc-2", target)
+    assert sender.watched() == 1
+    sender.unwatch(first)
+    assert sender.watched() == 0
+
+
+def test_the_sender_starts_once_and_closes_without_a_start() -> None:
+    sender = CancelSender(K_ACT, URL, poll_s=0.01)
+    sender.close()  # never started: nothing to join
+    other = CancelSender(K_ACT, URL, poll_s=0.01)
+    other.start()
+    try:
+        with pytest.raises(RuntimeError):
+            other.start()
+    finally:
+        other.close()
+    with pytest.raises(ValueError):
+        CancelSender(K_ACT, URL, poll_s=0)

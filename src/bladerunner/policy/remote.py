@@ -36,51 +36,62 @@ MAX_ANSWER_BYTES: Final = 4096
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
+def parse_url(url: str) -> tuple[str, int]:
+    """``(host, port)`` of a plain ``http://host:port`` base URL, or ``ValueError``."""
+    parts = urlsplit(url)
+    if (
+        parts.scheme != "http"
+        or not parts.hostname
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+        or parts.username is not None
+    ):
+        raise ValueError("url must be http://host:port")
+    return parts.hostname, parts.port or 80
+
+
+def post_envelope(host: str, port: int, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+    """POST a signed envelope to ``/v1/orders`` and return the receiver's ``(ok, detail)``.
+
+    Raises for no answer within ``timeout_s``, a status other than 200, an answer over
+    ``MAX_ANSWER_BYTES`` or one that is not ``{"ok": bool, "detail": <code>}``.
+    """
+    connection = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    try:
+        connection.request(
+            "POST", ORDERS_PATH, body=envelope, headers={"Content-Type": "application/json"}
+        )
+        response = connection.getresponse()
+        status = response.status
+        raw = response.read(MAX_ANSWER_BYTES + 1)
+    finally:
+        connection.close()
+    if status != 200 or len(raw) > MAX_ANSWER_BYTES:
+        raise ConnectionError(f"the receiver answered {status}")
+    answer = json.loads(raw)
+    if (
+        type(answer) is not dict
+        or type(answer.get("ok")) is not bool
+        or type(answer.get("detail")) is not str
+        or not _DETAIL.fullmatch(answer["detail"])
+    ):
+        raise ValueError("the receiver's answer is malformed")
+    return answer["ok"], answer["detail"]
+
+
 class RemoteActuator(GuardedActuator):
     """Carries the engine's signed orders of one action to the actuator process at ``url``."""
 
     def __init__(self, action: ActionName, rung: Rung, url: str, *, timeout_s: float = 5.0) -> None:
         super().__init__(action, rung)
-        parts = urlsplit(url)
-        if (
-            parts.scheme != "http"
-            or not parts.hostname
-            or parts.path not in ("", "/")
-            or parts.query
-            or parts.fragment
-            or parts.username is not None
-        ):
-            raise ValueError("url must be http://host:port")
+        self._host, self._port = parse_url(url)
         if not timeout_s > 0:
             raise ValueError("timeout_s must be positive")
-        self._host = parts.hostname
-        self._port = parts.port or 80
         self._timeout_s = timeout_s
 
     def _apply(self, order: ActionOrder) -> ActionResult:
         if order.signed is None:
             raise CapabilityRefused("no_signed_order")
-        connection = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout_s)
-        try:
-            connection.request(
-                "POST",
-                ORDERS_PATH,
-                body=order.signed,
-                headers={"Content-Type": "application/json"},
-            )
-            response = connection.getresponse()
-            status = response.status
-            raw = response.read(MAX_ANSWER_BYTES + 1)
-        finally:
-            connection.close()
-        if status != 200 or len(raw) > MAX_ANSWER_BYTES:
-            raise ConnectionError(f"the actuator answered {status}")
-        answer = json.loads(raw)
-        if (
-            type(answer) is not dict
-            or type(answer.get("ok")) is not bool
-            or type(answer.get("detail")) is not str
-            or not _DETAIL.fullmatch(answer["detail"])
-        ):
-            raise ValueError("the actuator's answer is malformed")
-        return ActionResult(order.decision_id, self.action, answer["ok"], answer["detail"])
+        ok, detail = post_envelope(self._host, self._port, order.signed, self._timeout_s)
+        return ActionResult(order.decision_id, self.action, ok, detail)
