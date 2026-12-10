@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Sessions live in the engine container, each with a policy engine wired to the process's
+``CancelSender`` and remote resolver (ADR-014 as amended on 2026-12-10).
+
+An abort cancels the decision's token and the sender posts the signed ``cancel``; the abort
+never waits for the post, even when the actuator does not answer.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import threading
+import time
+from collections.abc import Iterator
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner.approval.doubles import StaticTargetResolver
+from bladerunner.approval.verifier import ApprovalVerifier
+from bladerunner.controller.wire import RequestRefused
+from bladerunner.engine.sessions import EngineParts, EngineSessions, engine_handlers
+from bladerunner.hunt.events.normalizer import normalize
+from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.session import Mode
+from bladerunner.policy.doubles import FakeContainmentChecker
+from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
+from bladerunner.policy.models import Proposal
+from bladerunner.policy.remote import RemoteActuator
+from tests.test_policy_abort_cancel import K_ACT
+from tests.test_policy_engine import ACTION_OF, POLICY, TARGET, UID, MemoryNonces
+
+FINGERPRINT = "secret:hmac-sha256:" + "0" * 16
+
+
+def controller_event(source: str = "netflow", payload: object = None) -> dict[str, object]:
+    """What the controller sends: the normalizer's event (redaction leaves this one alone)."""
+    body = {"bytes_out": 10_000_000} if payload is None else payload
+    return normalize(source, "observation", body, fingerprint=lambda text: FINGERPRINT).event
+
+
+def make_factory(url: str, *, actuator_timeout_s: float = 1.0, wire_sender: bool = True) -> Any:
+    def make(parts: EngineParts) -> PolicyEngine:
+        verifier = ApprovalVerifier(
+            parts.policy.signers_path,
+            parts.policy.signers,
+            parts.policy.signer_roles,
+            MemoryNonces(),
+            parts.resolver,
+            max_validity=parts.policy.approval_validity,
+            two_person_rungs=parts.policy.two_person_rungs,
+        )
+        actuators = [
+            RemoteActuator(action, rung, url, timeout_s=actuator_timeout_s)
+            for rung, actions in parts.policy.rung_actions.items()
+            for action in actions
+        ]
+        return PolicyEngine(
+            parts.policy,
+            actuators,
+            verifier,
+            FakeContainmentChecker(),
+            parts.clock,
+            order_key=K_ACT,
+            cancel_sender=parts.cancel_sender if wire_sender else None,
+        )
+
+    return make
+
+
+@pytest.fixture
+def silent_actuator() -> Iterator[str]:
+    """An actuator address that accepts connections and never answers."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    try:
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        listener.close()
+
+
+def _sessions(tmp_path: Path, url: str, **options: Any) -> tuple[EngineSessions, CancelSender]:
+    sender = CancelSender(K_ACT, url, timeout_s=0.3, poll_s=0.01)
+    resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
+    sessions = EngineSessions(
+        policy=POLICY,
+        evidence_root=tmp_path / "evidence",
+        cluster="local",
+        resolver=resolver,
+        cancel_sender=sender,
+        engine_factory=make_factory(url, **options),
+    )
+    return sessions, sender
+
+
+def _open(sessions: EngineSessions, mode: Mode = Mode.ENFORCE) -> str:
+    session = sessions.open(
+        namespace="agents",
+        kind="Pod",
+        name="suspect-0",
+        ttl=timedelta(minutes=30),
+        opened_by="alice",
+        mode=mode,
+    )
+    session.apply(Event.PREPARE, actor="alice")
+    session.apply(Event.SENSORS_READY, actor="alice")
+    return session.info.session_id
+
+
+def test_every_session_engine_has_the_process_sender_and_resolver(
+    tmp_path: Path, silent_actuator: str
+) -> None:
+    sessions, sender = _sessions(tmp_path, silent_actuator)
+    first, second = _open(sessions), _open(sessions)
+    engines = [sessions.engine(first), sessions.engine(second)]
+    assert engines[0] is not engines[1]
+    for engine in engines:
+        assert engine is not None
+        assert engine._cancel_sender is sender
+        assert engine._verifier.resolver is sessions.resolver
+
+
+def test_an_engine_without_the_sender_is_refused(tmp_path: Path, silent_actuator: str) -> None:
+    sessions, _ = _sessions(tmp_path, silent_actuator, wire_sender=False)
+    with pytest.raises(EngineError):
+        _open(sessions)
+    assert sessions.summary() == []
+
+
+def test_the_abort_does_not_wait_for_a_silent_actuator(
+    tmp_path: Path, silent_actuator: str
+) -> None:
+    sessions, sender = _sessions(tmp_path, silent_actuator)
+    sender.start()
+    try:
+        session_id = _open(sessions)
+        citation = sessions.record(session_id, "netflow", "observation", controller_event())
+        engine = sessions.engine(session_id)
+        assert engine is not None
+        proposal = Proposal(
+            action=ACTION_OF[1],
+            rung=1,
+            target=TARGET,
+            evidence_refs=(citation,),
+            skip_from_rung=None,
+            justification_sha256=None,
+            corroborations=(),
+            skip_justification=None,
+        )
+        decision = engine.decide(engine.propose(proposal).proposal_id)
+        worker = threading.Thread(target=lambda: _swallow(lambda: engine.execute(decision)))
+        worker.start()
+        deadline = time.monotonic() + 5
+        while not sender._watched and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert sender._watched, "the order was never watched"
+        started = time.monotonic()
+        state = sessions.abort(session_id, "bob")
+        elapsed = time.monotonic() - started
+        assert state is State.CLOSED
+        assert elapsed < 0.1
+        deadline = time.monotonic() + 5
+        while not sender.outcomes() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert sender.outcomes() == [(decision.decision_id, "send_failed")]
+        worker.join(5)
+    finally:
+        sender.close()
+
+
+def _swallow(call: Any) -> None:
+    try:
+        call()
+    except Exception:  # noqa: BLE001, S110 - only the abort's timing counts here
+        pass
+
+
+def _stored(tmp_path: Path, session_id: str, citation: str) -> dict[str, Any]:
+    data = (tmp_path / "evidence" / session_id / f"{citation}.json").read_text("utf-8")
+    return dict(json.loads(data))
+
+
+def test_the_engine_stores_the_controller_event_as_it_came(
+    tmp_path: Path, silent_actuator: str
+) -> None:
+    sessions, _ = _sessions(tmp_path, silent_actuator)
+    session_id = _open(sessions, Mode.OBSERVE)
+    event = controller_event()
+    citation = sessions.record(session_id, "netflow", "observation", event)
+    assert _stored(tmp_path, session_id, citation)["payload"] == event
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"v": 1, "source": "other", "type": "observation", "fields": {}, "signals": []},
+        {"v": 2, "source": "netflow", "type": "observation", "fields": {}, "signals": []},
+        {"raw": "not what the controller makes"},
+    ],
+)
+def test_an_event_the_controller_did_not_make_is_not_stored(
+    tmp_path: Path, silent_actuator: str, event: dict[str, object]
+) -> None:
+    sessions, _ = _sessions(tmp_path, silent_actuator)
+    session_id = _open(sessions, Mode.OBSERVE)
+    citation = sessions.record(session_id, "netflow", "observation", event)
+    stored = _stored(tmp_path, session_id, citation)["payload"]
+    assert stored["fields"] == {}
+    assert stored["limits_hit"] == ["not_normalized_by_the_controller"]
+
+
+def test_the_engine_socket_records_and_aborts(tmp_path: Path, silent_actuator: str) -> None:
+    sessions, _ = _sessions(tmp_path, silent_actuator)
+    handlers = engine_handlers(sessions)
+    session_id = _open(sessions, Mode.OBSERVE)
+    record = handlers["session.record"]
+    args = {"session_id": session_id, "source": "netflow", "type": "observation"}
+    citation = record({**args, "event": controller_event()})
+    assert citation == {"citation": "events/000001"} or "citation" in dict(citation)  # type: ignore[arg-type]
+    for bad, code in [
+        ({**args, "session_id": "nope", "event": {}}, "no_session"),
+        ({**args, "event": []}, "bad_request"),
+        ({"session_id": session_id}, "bad_request"),
+        ({**args, "source": "_session", "event": {}}, "bad_request"),
+    ]:
+        with pytest.raises(RequestRefused) as refused:
+            record(bad)
+        assert refused.value.code == code
+    assert handlers["session.abort"]({"session_id": session_id, "actor": "bob"}) == {
+        "state": "closed"
+    }
+    with pytest.raises(RequestRefused) as refused:
+        handlers["session.abort"]({"session_id": session_id, "actor": 3})
+    assert refused.value.code == "bad_request"
