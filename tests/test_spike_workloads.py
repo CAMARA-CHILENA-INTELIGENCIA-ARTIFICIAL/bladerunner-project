@@ -101,9 +101,7 @@ def test_test_agent_image_has_no_shell_and_is_not_root() -> None:
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("docker is not installed")
-    info = subprocess.run(
-        [docker, "info"], capture_output=True, text=True, timeout=60, check=False
-    )
+    info = subprocess.run([docker, "info"], capture_output=True, text=True, timeout=60, check=False)
     if info.returncode != 0:
         pytest.skip("docker daemon is not reachable")
     tag = "bladerunner/test-agent:pytest"

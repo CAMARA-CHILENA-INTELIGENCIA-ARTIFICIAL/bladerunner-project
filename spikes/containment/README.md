@@ -1,0 +1,78 @@
+# Containment spike (TASK-025)
+
+Measures whether the M1 containment rungs hold on a real cluster before
+ADR-013 fixes them: Deployment/ReplicaSet recreation, HPA, Flux reverting a
+`NetworkPolicy`, `SIGSTOP` from an ephemeral container (agent as PID 1 or
+with `shareProcessNamespace`), node-level freeze, liveness probes, and
+`NetworkPolicy` union / established connections. This directory holds the
+cluster, the pins, the benign test agent's workloads and the harness. The
+measurements and `RESULTS.md` come in the next batch.
+
+Everything here is a spike: it is not part of the BladeRunner runtime and adds
+no runtime dependency. Bash for the cluster lifecycle (WSL2, Linux, CI),
+Python standard library for everything with logic.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `pins.json` | sha256 of the vendored manifests, image digests, download URLs + sha256 of kind, kubectl and flux |
+| `cluster/vendor/` | Upstream manifests byte for byte (`-text` in `.gitattributes`) |
+| `cluster/kind.yaml` | `br-spike`: 1 control-plane + 2 workers, `disableDefaultCNI`, `podSubnet: 192.168.0.0/16`, node by digest |
+| `cluster/kustomization.yaml` | Calico + metrics-server (`--kubelet-insecure-tls`) + Flux + registry, every image rewritten to its digest |
+| `cluster/registry.yaml` | In-cluster `registry:3` (Flux `OCIRepository` source, populated with `flux push artifact`) |
+| `guard.py` | Context guard (D4): isolated kubeconfig from `kind get kubeconfig`, only `kind-br-spike` / `kind-bladerunner` |
+| `lib.sh`, `up.sh`, `down.sh` | Verified tools, guard, cluster lifecycle |
+| `load_agent.sh` | Reproducible build of the test agent, `kind load`, digest check on every node |
+| `sanity.sh` | Bring-up evidence and the deny-all `NetworkPolicy` sanity check |
+| `workloads.py` | Agent Deployments per variant (A: PID 1, B: `shareProcessNamespace`) and probe (none, exec, httpGet, tcpSocket; period 5, failure 3, timeout 1), sink, `agents` namespace with PSA restricted |
+| `harness.py` | Result record schema, min/median/max aggregation, verdict (`holds`, `holds_with_step`, `does_not_hold`), Markdown table |
+| `results/` | Saved command output |
+
+The test agent image is `deploy/images/test-agent/` (distroless, non-root, no
+shell, stdlib only, fake credentials `FAKE-...`). It is shared with TASK-014.
+
+## Run (WSL2 or Linux, Docker running)
+
+```bash
+bash spikes/containment/up.sh       # verify pins, create br-spike, install, wait
+bash spikes/containment/sanity.sh   # load the agent, evidence to results/
+bash spikes/containment/down.sh     # delete br-spike
+python3 scripts/k8s_pins.py spikes/containment/pins.json   # pins only
+```
+
+`lib.sh` uses `.tools/linux/kind` and the `kubectl` on `PATH` when their
+sha256 matches `pins.json`; otherwise it downloads the pinned release into a
+temporary directory and checks it. No script reads or writes `~/.kube/config`:
+kind writes its bootstrap kubeconfig to a temporary directory and every later
+call uses the guarded, isolated one.
+
+## Pinned versions
+
+| Component | Version | Pin |
+|---|---|---|
+| kind | v0.33.0 | linux `aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d`, windows `4b22adaa135368c5a465d56bbd8e520cbea87272a06ca00b6078e7b81515c9fc` |
+| kindest/node | v1.37.0 | `sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5` |
+| kubectl | v1.36.1 | linux `629d3f410e09bf49b64ae7079f7f0bda1191efed311f7d37fdbab0ad5b0ec2b7` |
+| Calico `manifests/calico.yaml` | v3.33.1 | `3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495` |
+| quay.io/calico/calico | v3.33.1 | `sha256:fc7c26a079896ada2bea3b0bd7732430e0b095a9af726ed2150fe0894d748d4b` |
+| quay.io/calico/node | v3.33.1 | `sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337` |
+| quay.io/calico/third-party-cni-plugins | v3.33.1 | `sha256:3e1f07559df83c36cc3ff6db7d288e8893893ea9517434d5d9cf1e326737b6f3` |
+| metrics-server `components.yaml` | v0.9.1 | `3c7f57cdbee0f57fb0259a150e8f6d6cb4f29d72d1aa5dce8803151dd6d4c2a1` |
+| registry.k8s.io/metrics-server/metrics-server | v0.9.1 | `sha256:9b0ba1926e1d3089673f45461c3c1416109dea33b3ba3434048defd380df329b` |
+| flux CLI | v2.10.1 | linux tgz `967365ff84aabc97871827ff33713ef0c09f62dd83c18759e3a5e39adcea9285`, windows zip `acb91b95222166bf0f2f62f81ea0bbbe7f271732700f5db164de306dd4efbdf3` |
+| `flux install --export` (source + kustomize, `--network-policy=false`) | v2.10.1 | `b7c5412f5771852e7b2e8b5282b154b743ff82e37d1470266b90dccbe3acf8e3` (deterministic: two exports, same hash) |
+| ghcr.io/fluxcd/source-controller | v1.10.2 | `sha256:1405a9e460833df9aff920664243c0df271f42be05e0bf38db31d2b7e9ebbaab` |
+| ghcr.io/fluxcd/kustomize-controller | v1.10.2 | `sha256:e122808057ef0f6a3cb7fbd8e256b5a528d8a59f41d237f2d6664f54481c26d9` |
+| registry (CNCF Distribution) | 3 | `sha256:66d78699d82f4e3d727920a71d4eea2fca96629a9179a92e3e5374c93283fdf5` |
+| gcr.io/distroless/python3-debian13:nonroot | Python 3.13.5 | `sha256:ea9e345788506e3b546f48ac256f461ab4c98bd08360878ae27fb1ec500304f0` |
+
+Image digests are the multi-arch index digests (`docker buildx imagetools
+inspect`). Licenses: Apache-2.0 for all of the above; distroless images carry
+the Debian package licenses.
+
+## Test agent image in kind
+
+See `results/agent-image.txt` for the build digest, the plan that preserved
+it (A: `kind load docker-image`, B: `kind load image-archive`) and what
+`crictl images --digests` shows on each node.
