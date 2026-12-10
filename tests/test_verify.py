@@ -297,6 +297,10 @@ def test_the_controller_package_is_gated() -> None:
     assert "src/bladerunner/controller" in v.GATED_PACKAGES
 
 
+def test_the_engine_package_is_gated() -> None:
+    assert "src/bladerunner/engine" in v.GATED_PACKAGES
+
+
 def test_listed_package_missing_or_empty_is_not_run() -> None:
     other = _cov({"src/bladerunner/cli.py": (10, 10, 0, 0)})
     assert _hunt(other).status is Status.NOT_RUN
