@@ -257,6 +257,14 @@ class QuarantineLabelActuator(KubernetesActuator):
     """The M1-C test action: label a pod ``bladerunner.io/quarantine=<session>``, uid-tested.
 
     On no rung of the ladder; only an order signed with ``K_act`` reaches it.
+
+    A pod with no labels map answers 422 to ``add /metadata/labels/<key>`` (JSON patch cannot
+    add under a missing member), the same code as a failed uid test. So a 422 is followed by one
+    more patch, also after the uid test, that adds the whole map: on a pod without labels it
+    applies; on a recreated pod its uid test fails again and nothing is applied (the outcome is
+    ``precondition_failed_422``). The cancel table is read before each of the two calls. What
+    remains is a race: labels added to that pod between the two calls would be replaced by the
+    map. The integration test against kind (batch c4a2) records the codes the API answers.
     """
 
     actions = frozenset({QUARANTINE_ACTION})
@@ -265,9 +273,20 @@ class QuarantineLabelActuator(KubernetesActuator):
         if order.target.kind != "Pod":
             raise ActionRefused("unsupported_target")
         label = QUARANTINE_LABEL.replace("~", "~0").replace("/", "~1")
-        mutations.patch(
-            [{"op": "add", "path": f"/metadata/labels/{label}", "value": order.session_id}]
-        )
+        try:
+            mutations.patch(
+                [{"op": "add", "path": f"/metadata/labels/{label}", "value": order.session_id}]
+            )
+        except Unprocessable:  # no labels map, or another uid: the uid test decides again
+            mutations.patch(
+                [
+                    {
+                        "op": "add",
+                        "path": "/metadata/labels",
+                        "value": {QUARANTINE_LABEL: order.session_id},
+                    }
+                ]
+            )
         return "quarantined"
 
 
