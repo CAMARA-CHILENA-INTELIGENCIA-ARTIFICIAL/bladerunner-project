@@ -147,3 +147,17 @@ def test_test_agent_image_has_no_shell_and_is_not_root() -> None:
         check=False,
     )
     assert readable.returncode == 0, readable.stderr
+
+
+def test_agent_and_sink_run_on_different_workers_without_service_links() -> None:
+    manifests = w.all_manifests(_IMAGE)
+    deployments = [m for m in manifests if m["kind"] == "Deployment"]
+    sink = next(m for m in deployments if m["metadata"]["name"] == "sink")
+    assert _pod(sink)["nodeSelector"] == {"kubernetes.io/hostname": "br-spike-worker2"}
+    for manifest in deployments:
+        pod = _pod(manifest)
+        assert pod["enableServiceLinks"] is False
+        if manifest is not sink:
+            assert pod["nodeSelector"] == {"kubernetes.io/hostname": "br-spike-worker"}
+            env = {e["name"] for e in pod["containers"][0]["env"]}
+            assert "SINK_PORT" not in env and "SINK_HOST" not in env
