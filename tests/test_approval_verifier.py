@@ -197,6 +197,32 @@ def test_signer_tool_untrusted_is_recorded_and_spends_no_nonce(
     assert len(bench.events("approval_accepted")) == 1
 
 
+def test_a_tool_untrusted_between_two_signatures_is_signer_tool_untrusted(
+    tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "evidence").mkdir()
+    spy = SpyNonces(NonceStore(tmp_path / "evidence"))
+    bench = Bench(tmp_path, approval_keys, nonces=spy)
+    request = signed(bench, "alice@operator", "carol@security")
+    assert sshsig.tool_trusted()
+    real = sshsig._trusted
+    checks: list[str] = []
+
+    def moved_after_the_first_signature(path: str, windows: bool = os.name == "nt") -> str | None:
+        checks.append(path)
+        # find-principals and verify of the first signature: trusted; then the binary is gone.
+        return real(path, windows) if len(checks) <= 2 else None
+
+    monkeypatch.setattr(sshsig, "_trusted", moved_after_the_first_signature)
+    reject(bench, request, ReasonCode.SIGNER_TOOL_UNTRUSTED)
+    assert len(checks) == 3
+    assert spy.calls == []
+    monkeypatch.setattr(sshsig, "_trusted", real)
+    # The nonce was not spent: once the tool is trusted again the same request is accepted.
+    verify_approval(bench.verifier, request, bench.session)
+    assert len(spy.calls) == 1
+
+
 def test_a_fake_ssh_keygen_first_on_path_accepts_nothing(
     tmp_path: Path, approval_keys: Keys, monkeypatch: pytest.MonkeyPatch
 ) -> None:

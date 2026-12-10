@@ -200,8 +200,10 @@ def test_argv_without_shell(signed: tuple[Path, bytes], monkeypatch: pytest.Monk
 def test_missing_binary_rejects(signed: tuple[Path, bytes], tmp_path: Path) -> None:
     signers, signature = signed
     sshsig.configure(tmp_path / "empty" / NAME)
-    assert sshsig.verify(PAYLOAD, signature, signers, "alice@operator") is False
-    assert sshsig.find_principals(signature, signers) is None
+    with pytest.raises(sshsig.SshKeygenUntrusted):
+        sshsig.verify(PAYLOAD, signature, signers, "alice@operator")
+    with pytest.raises(sshsig.SshKeygenUntrusted):
+        sshsig.find_principals(signature, signers)
     with pytest.raises(sshsig.SshKeygenMissing):
         sshsig.sign(PAYLOAD, tmp_path / "id")
 
@@ -812,9 +814,12 @@ def test_an_untrusted_tool_signs_and_verifies_nothing(
     signers, signature = signed
     started = _spawned_binaries(monkeypatch)
     assert sshsig.tool_trusted() is False
-    assert sshsig.verify(PAYLOAD, signature, signers, "alice@operator") is False
-    assert sshsig.verify(PAYLOAD, GARBAGE, signers, "alice@operator") is False
-    assert sshsig.find_principals(signature, signers) is None
+    # "Untrusted" is not "ran and said no": the caller must be able to tell (signer_tool_untrusted).
+    for found in (signature, GARBAGE):
+        with pytest.raises(sshsig.SshKeygenUntrusted):
+            sshsig.verify(PAYLOAD, found, signers, "alice@operator")
+    with pytest.raises(sshsig.SshKeygenUntrusted):
+        sshsig.find_principals(signature, signers)
     with pytest.raises(sshsig.SshKeygenUntrusted) as caught:
         sshsig.sign(PAYLOAD, tmp_path / "id")
     assert isinstance(caught.value, sshsig.SshKeygenMissing)
@@ -1017,7 +1022,8 @@ def test_a_binary_moved_out_of_the_trusted_path_after_the_probe_is_never_run(
     assert sshsig.tool_trusted() is True
     spawned: list[object] = []
     monkeypatch.setattr(sshsig, "_spawn", lambda *args, **kwargs: spawned.append(args))
-    assert not sshsig._run(["-Y", "verify"], b"")
+    with pytest.raises(sshsig.SshKeygenUntrusted):
+        sshsig._run(["-Y", "verify"], b"")
     assert spawned == []
     assert len(checks) == 2
 
@@ -1051,7 +1057,8 @@ def test_a_binary_replaced_after_the_probe_is_not_run(
     count = len(started)
     # The trust check of the path still passes (it is patched): only the opened file tells.
     os.replace(_script(path.parent / "planted", "planted", 0o777), path)
-    assert not sshsig._run([], None)
+    with pytest.raises(sshsig.SshKeygenUntrusted):
+        sshsig._run([], None)
     assert len(started) == count
 
 
@@ -1199,3 +1206,18 @@ def test_hostile_requests_at_the_expiry_start_one_probe(
         thread.join(timeout=30)
     assert results == [True] * 16
     assert len(started) == 2
+
+
+def test_a_tool_that_stops_being_trusted_during_a_run_is_untrusted_not_a_failed_run(
+    signed: tuple[Path, bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signers, signature = signed
+    assert sshsig.tool_trusted() is True
+    monkeypatch.setattr(sshsig, "_trusted", lambda path, windows=False: None)
+    with pytest.raises(sshsig.SshKeygenUntrusted) as caught:
+        sshsig.verify(PAYLOAD, signature, signers, "alice@operator")
+    assert "signer_tool_untrusted" in str(caught.value)
+    with pytest.raises(sshsig.SshKeygenUntrusted):
+        sshsig.find_principals(signature, signers)
+    with pytest.raises(sshsig.SshKeygenUntrusted):
+        sshsig.sign(PAYLOAD, signers)
