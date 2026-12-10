@@ -209,8 +209,12 @@ def test_a_remote_actuator_carries_the_signed_order(
     ((method, path, ops),) = spy.calls
     assert (method, path) == ("PATCH", POD_PATH)
     assert ops[0] == {"op": "test", "path": "/metadata/uid", "value": UID}
-    finished = rig.recorder.of_type("action_finished")
-    assert [(f["ok"], f["detail"]) for f in finished] == [(True, "suspended_test")]
+    finished = [
+        (t["ok"], t["result"])
+        for t in rig.recorder.of_type("transition")
+        if t["event"] == "action_finished"
+    ]
+    assert finished == [(True, "suspended_test")]
 
 
 def test_a_remote_refusal_is_a_failed_action(
@@ -322,3 +326,15 @@ def test_an_unreachable_actuator_is_an_actuator_error() -> None:
 def test_a_remote_actuator_takes_a_plain_http_base_url(url: str) -> None:
     with pytest.raises(ValueError):
         RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)
+
+
+def test_a_remote_actuator_needs_a_positive_timeout() -> None:
+    with pytest.raises(ValueError):
+        RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, "http://127.0.0.1:1", timeout_s=0)
+
+
+def test_a_signed_order_is_bytes() -> None:
+    from tests.test_policy_engine import TARGET
+
+    with pytest.raises(TypeError):
+        ActionOrder("dc-1", TARGET, None, signed="text")  # type: ignore[arg-type]

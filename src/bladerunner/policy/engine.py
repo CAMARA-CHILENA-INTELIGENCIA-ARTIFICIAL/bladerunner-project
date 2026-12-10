@@ -38,7 +38,8 @@ goes through the session's gated methods, which check its MAC'd decisions:
   recorded and records the decision (a ``reject`` also closes the proposal);
 * ``execute`` checks the decision again, settles its approvals and authorizes in one step under
   the session's lock, then calls the one actuator of the action, outside the lock, with a one-use
-  capability, and records ``action_finished`` whatever the actuator did;
+  capability (and, when the engine holds ``K_act``, the order signed for the actuator process,
+  ADR-014), and records ``action_finished`` whatever the actuator did;
 * ``verify`` asks the ``ContainmentChecker`` whether the containment held and records it;
 * ``conclude`` closes with the containment in place, ``continue_hunt`` keeps hunting.
 
@@ -90,14 +91,15 @@ from bladerunner.hunt.session import (
     Scope,
     TransitionRejected,
 )
-from bladerunner.policy.capability import Order, new_order  # noqa: F401 - skeleton
 from bladerunner.policy.actuators import (
+    SEALED,
     ActionOrder,
     ActionResult,
     Actuator,
     GuardedActuator,
     _issue_capability,
 )
+from bladerunner.policy.capability import KIND_ACT, OrderKey, OrderTarget, new_order, sign_order
 from bladerunner.policy.loader import (
     MAX_DECLARED_CORROBORATIONS,
     MIN_CORROBORATIONS_FLOOR,
@@ -478,6 +480,8 @@ UNSIGNED_VALIDITY = timedelta(seconds=60)
 ACTUATOR_ERROR = "actuator_error"
 ACTUATOR_BAD_RESULT = "actuator_bad_result"
 SESSION_CLOSED = "session_closed"
+# ``execute`` could not sign the order for the actuator process: nothing was authorized.
+ORDER_UNSIGNABLE = "order_unsignable"
 # Approvals that one ``decide`` or ``execute`` takes: as many as one request may carry signatures,
 # which covers the two people of a two-person rung.
 MAX_APPROVALS = MAX_SIGNATURES
@@ -585,7 +589,10 @@ class PolicyEngine:
     """The deterministic policy engine of one hunt session: the only caller of an actuator.
 
     ``actuators`` holds one actuator per action, each on the rung of its action; they are given
-    here and nowhere else. ``verifier`` must enforce ``policy``: the same signers, roles and
+    here and nowhere else. Each must be an instance of a ``GuardedActuator`` subclass (its type,
+    not what its ``__class__`` claims) that keeps the sealed ``apply``, ``revert`` and ``_guard``
+    of the base. ``order_key`` is ``K_act``: with it, every order also carries its signed form
+    (``ActionOrder.signed``) for the actuator process. ``verifier`` must enforce ``policy``: the same signers, roles and
     two-person rungs, and approvals valid no longer than the policy allows (``ValueError``). ``clock`` must be the session's clock (``bind`` checks it), so the
     engine and the session measure time alike.
     """
@@ -598,7 +605,7 @@ class PolicyEngine:
         checker: ContainmentChecker,
         clock: Clock,
         *,
-        order_key: object = None,
+        order_key: OrderKey | None = None,
     ) -> None:
         if not isinstance(policy, Policy):
             raise TypeError("policy must be a loaded Policy")
@@ -611,10 +618,15 @@ class PolicyEngine:
             getattr(clock, "monotonic", None)
         ):
             raise TypeError("clock must have now() and monotonic()")
+        if order_key is not None and type(order_key) is not OrderKey:
+            raise TypeError("order_key must be an OrderKey")
         by_action: dict[ActionName, Actuator] = {}
         for actuator in actuators:
-            if not isinstance(actuator, GuardedActuator):
+            kind = type(actuator)  # not __class__, which an object may fake
+            if not issubclass(kind, GuardedActuator):
                 raise TypeError("an actuator must be a GuardedActuator")
+            if any(getattr(kind, name) is not getattr(GuardedActuator, name) for name in SEALED):
+                raise TypeError("an actuator may not redefine apply, revert or _guard")
             action = ActionName(actuator.action)
             if ACTION_RUNGS[action] != actuator.rung:
                 raise ValueError(f"the actuator for {action.value} is on the wrong rung")
@@ -626,6 +638,7 @@ class PolicyEngine:
         self._verifier = verifier
         self._checker = checker
         self._clock = clock
+        self._order_key = order_key
         self._lock = threading.Lock()
         self._session: HuntSession | None = None
         self._binding: EngineBinding | None = None
@@ -865,6 +878,7 @@ class PolicyEngine:
             raise DecisionRefused(TARGET_NOT_FOUND)
         if current != entry.proposal.target.uid:
             raise DecisionRefused(TARGET_UID_MISMATCH)
+        signed = self._signed(binding, decision.decision_id, action, entry.proposal.target)
         with self._lock:  # the look that counts, taken with the mark
             if entry.used:
                 raise DecisionRefused("decision_used")
@@ -893,7 +907,8 @@ class PolicyEngine:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
         capability = _issue_capability(decision.decision_id, action, target)
-        result = self._apply(actuator, ActionOrder(decision.decision_id, target, capability, token))
+        order = ActionOrder(decision.decision_id, target, capability, token, signed)
+        result = self._apply(actuator, order)
         try:
             session.engine_finish(
                 binding, decision, actor=ENGINE_ACTOR, ok=result.ok, detail=result.detail
@@ -954,11 +969,40 @@ class PolicyEngine:
 
         return gate
 
+    def _signed(
+        self, binding: EngineBinding, decision_id: str, action: ActionName, target: TargetRef
+    ) -> bytes | None:
+        """The order signed with ``K_act`` for the actuator process, if the engine holds it.
+
+        Made before ``authorize``: an order that cannot be signed refuses the decision with
+        nothing authorized (``order_unsignable``). It expires ``DEFAULT_ORDER_TTL_S`` later.
+        """
+        if self._order_key is None:
+            return None
+        try:
+            order = new_order(
+                kind=KIND_ACT,
+                session_id=binding.session_id,
+                decision_id=decision_id,
+                action=action.value,
+                target=OrderTarget(
+                    kind=target.kind,
+                    namespace=target.namespace,
+                    name=target.name,
+                    uid=target.uid,
+                ),
+                now=self._clock.now().timestamp(),
+            )
+        except ValueError as exc:
+            raise DecisionRefused(ORDER_UNSIGNABLE) from exc
+        return sign_order(self._order_key, order)
+
     @staticmethod
     def _apply(actuator: Actuator, order: ActionOrder) -> ActionResult:
         action = ActionName(actuator.action)
         try:
-            result = actuator.apply(order)
+            # The sealed path of the base, never an ``apply`` the instance carries.
+            result = GuardedActuator.apply(actuator, order)  # type: ignore[arg-type]
         except Exception as exc:  # noqa: BLE001 - any failure is a failed action, never a crash
             logger.error(
                 "%s: the %s actuator failed: %s",

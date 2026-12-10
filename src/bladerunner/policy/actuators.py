@@ -12,6 +12,16 @@ when it stops the action (an abort, the TTL, the deadline). ``GuardedActuator.ap
 before the hook, and an actuator whose hook makes more than one call that changes the cluster
 must ask it (``order.cancel.proceed()``) again just before each of them. A canceled order is
 reported as ``canceled``, with nothing applied.
+
+``apply``, ``revert`` and ``_guard`` are sealed: a subclass that redefines one is refused when
+the class is created, and the engine calls ``GuardedActuator.apply(actuator, order)``, never an
+``apply`` that an instance carries. So the capability is always spent and the token always asked
+before a hook runs, and the evidence cannot say ``canceled`` for an order a hook applied (M4 of
+the c1 review).
+
+Since ADR-014 the actuator that changes the cluster runs in its own process: the engine also
+signs each order with ``K_act`` (``ActionOrder.signed``, ``policy.capability``), and
+``policy.remote.RemoteActuator`` carries it there.
 """
 
 from __future__ import annotations
@@ -30,6 +40,8 @@ _DECISION_ID: Final = re.compile(r"^dc-[0-9]{1,9}$")
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 # What an actuator reports for an order whose token was canceled before it started.
 CANCELED: Final = "canceled"
+# What a subclass of GuardedActuator may not redefine.
+SEALED: Final = frozenset({"apply", "revert", "_guard"})
 
 __all__ = [
     "ACTION_RUNGS",
@@ -107,7 +119,8 @@ def _issue_capability(decision_id: str, action: ActionName, target: TargetRef) -
 @dataclass(frozen=True)
 class ActionOrder:
     """What to do to which object, on which decision, with which permission, and the token
-    that says whether the action may still start."""
+    that says whether the action may still start. ``signed`` is the same order signed with
+    ``K_act`` for the actuator process, when the engine holds that key."""
 
     decision_id: str
     target: TargetRef
@@ -124,6 +137,8 @@ class ActionOrder:
             raise TypeError("capability must be a Capability or None")
         if type(self.cancel) is not CancelToken:
             raise TypeError("cancel must be a CancelToken")
+        if self.signed is not None and type(self.signed) is not bytes:
+            raise TypeError("signed must be bytes or None")
 
 
 @dataclass(frozen=True)
@@ -152,7 +167,17 @@ class Actuator(Protocol):
 
 
 class GuardedActuator:
-    """Base class: refuses an order without a valid capability before calling the hooks."""
+    """Base class: refuses an order without a valid capability before calling the hooks.
+
+    A subclass implements ``_apply`` and ``_revert``; it cannot redefine ``apply``, ``revert`` or
+    ``_guard`` (``TypeError`` when the class is created).
+    """
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        redefined = SEALED & set(vars(cls))
+        if redefined:
+            raise TypeError(f"{cls.__name__} redefines sealed {sorted(redefined)}")
 
     def __init__(self, action: ActionName, rung: Rung) -> None:
         action = ActionName(action)
