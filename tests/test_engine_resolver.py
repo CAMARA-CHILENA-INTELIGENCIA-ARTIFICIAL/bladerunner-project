@@ -17,10 +17,10 @@ from typing import Any
 
 import pytest
 
+from bladerunner.approval.doubles import StaticTargetResolver
 from bladerunner.controller.rpc import resolve_target_handler
 from bladerunner.controller.server import ControlServer
 from bladerunner.engine.resolver import RemoteTargetResolver, ResolverUnavailable
-from bladerunner.approval.doubles import StaticTargetResolver
 from bladerunner.hunt.proposals import TargetRef
 from tests.test_policy_engine import UID, Rig
 
