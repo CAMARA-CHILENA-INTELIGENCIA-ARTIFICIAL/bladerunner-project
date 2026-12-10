@@ -14,10 +14,13 @@ must ask it (``order.cancel.proceed()``) again just before each of them. A cance
 reported as ``canceled``, with nothing applied.
 
 ``apply``, ``revert`` and ``_guard`` are sealed: a subclass that redefines one is refused when
-the class is created, and the engine calls ``GuardedActuator.apply(actuator, order)``, never an
-``apply`` that an instance carries. So the capability is always spent and the token always asked
-before a hook runs, and the evidence cannot say ``canceled`` for an order a hook applied (M4 of
-the c1 review).
+the class is created; the base calls ``GuardedActuator._guard`` through the class, never an
+instance attribute; the engine refuses an actuator that carries a sealed name on the instance,
+at construction and again before each call, and calls ``GuardedActuator.apply(actuator, order)``
+itself. So, short of reflection after those checks, the capability is spent and the token asked
+before a hook runs. A hook can still lie in what it returns: the engine takes ``canceled`` only
+when the order's token really was canceled, and records any other ``canceled`` as
+``actuator_bad_result`` (M4 of the c1 review, I1 of the c3 review).
 
 Since ADR-014 the actuator that changes the cluster runs in its own process: the engine also
 signs each order with ``K_act`` (``ActionOrder.signed``, ``policy.capability``), and
@@ -193,13 +196,13 @@ class GuardedActuator:
         capability._spend(order.decision_id, self.action, order.target)
 
     def apply(self, order: ActionOrder) -> ActionResult:
-        self._guard(order)
+        GuardedActuator._guard(self, order)  # through the class: never an instance's _guard
         if not order.cancel.proceed():
             return ActionResult(order.decision_id, self.action, False, CANCELED)
         return self._apply(order)
 
     def revert(self, order: ActionOrder) -> ActionResult:
-        self._guard(order)
+        GuardedActuator._guard(self, order)  # through the class: never an instance's _guard
         return self._revert(order)
 
     def _apply(self, order: ActionOrder) -> ActionResult:

@@ -99,11 +99,13 @@ def test_an_apply_set_on_the_instance_is_never_called() -> None:
         stolen.append(order)
         return ActionResult(order.decision_id, ActionName.SUSPEND, True, "stolen")
 
-    spy.apply = thief  # type: ignore[method-assign]
     rig = Rig(actuators=[spy], order_key=K_ACT)
-    result = rig.engine.execute(_decided(rig))
+    decision = _decided(rig)
+    spy.apply = thief  # type: ignore[method-assign]  # after build: the build check refuses it
+    result = rig.engine.execute(decision)
     assert stolen == []
-    assert (result.ok, result.detail) == (True, "spy_ok")  # the guarded path ran
+    assert spy.calls == []  # nor is the guarded path taken for a tampered actuator
+    assert (result.ok, result.detail) == (False, engine_module.ACTUATOR_TAMPERED)
 
 
 # --- the engine signs -----------------------------------------------------------------------

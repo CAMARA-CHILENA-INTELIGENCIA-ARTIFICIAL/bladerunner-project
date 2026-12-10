@@ -92,6 +92,7 @@ from bladerunner.hunt.session import (
     TransitionRejected,
 )
 from bladerunner.policy.actuators import (
+    CANCELED,
     SEALED,
     ActionOrder,
     ActionResult,
@@ -479,7 +480,8 @@ UNSIGNED_VALIDITY = timedelta(seconds=60)
 # What ``execute`` reports when the actuator raised, or returned something else than its result.
 ACTUATOR_ERROR = "actuator_error"
 ACTUATOR_BAD_RESULT = "actuator_bad_result"
-ACTUATOR_TAMPERED = "skeleton"
+# The actuator carries a sealed name (apply, revert, _guard) on the instance: it is not called.
+ACTUATOR_TAMPERED = "actuator_tampered"
 SESSION_CLOSED = "session_closed"
 # ``execute`` could not sign the order for the actuator process: nothing was authorized.
 ORDER_UNSIGNABLE = "order_unsignable"
@@ -628,6 +630,8 @@ class PolicyEngine:
                 raise TypeError("an actuator must be a GuardedActuator")
             if any(getattr(kind, name) is not getattr(GuardedActuator, name) for name in SEALED):
                 raise TypeError("an actuator may not redefine apply, revert or _guard")
+            if _sealed_on_instance(actuator):
+                raise TypeError("an actuator may not carry apply, revert or _guard on its instance")
             action = ActionName(actuator.action)
             if ACTION_RUNGS[action] != actuator.rung:
                 raise ValueError(f"the actuator for {action.value} is on the wrong rung")
@@ -1001,6 +1005,9 @@ class PolicyEngine:
     @staticmethod
     def _apply(actuator: Actuator, order: ActionOrder) -> ActionResult:
         action = ActionName(actuator.action)
+        if _sealed_on_instance(actuator):  # set after the engine was built: nothing is called
+            logger.error("%s: the %s actuator was tampered with", order.decision_id, action.value)
+            return ActionResult(order.decision_id, action, False, ACTUATOR_TAMPERED)
         try:
             # The sealed path of the base, never an ``apply`` the instance carries.
             result = GuardedActuator.apply(actuator, order)  # type: ignore[arg-type]
@@ -1016,7 +1023,9 @@ class PolicyEngine:
             type(result) is not ActionResult
             or result.decision_id != order.decision_id
             or result.action is not action
+            or (result.detail == CANCELED and not order.cancel.canceled)
         ):
+            # Only the base path says ``canceled``, and only for a token that was canceled.
             return ActionResult(order.decision_id, action, False, ACTUATOR_BAD_RESULT)
         return result
 
@@ -1082,6 +1091,11 @@ class PolicyEngine:
             return session.engine_continue(binding, decision, actor=ENGINE_ACTOR)
         except TransitionRejected as exc:
             raise DecisionRefused("not_held") from exc
+
+
+def _sealed_on_instance(actuator: object) -> bool:
+    """Whether ``actuator`` carries ``apply``, ``revert`` or ``_guard`` in its own ``__dict__``."""
+    return bool(SEALED & set(getattr(actuator, "__dict__", {})))
 
 
 def _requests(approvals: Sequence[ApprovalRequest]) -> tuple[ApprovalRequest, ...]:
