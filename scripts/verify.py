@@ -58,6 +58,7 @@ GATED_PACKAGES: tuple[str, ...] = (
     "src/bladerunner/approval",
     "src/bladerunner/policy",
     "src/bladerunner/cchia",
+    "src/bladerunner/k8s",
 )
 PACKAGE_MINIMUM = 90
 # Combined (lines + branches) percentage of all code not listed above, as
