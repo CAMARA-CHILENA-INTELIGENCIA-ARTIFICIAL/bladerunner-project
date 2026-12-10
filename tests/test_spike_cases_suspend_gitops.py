@@ -148,35 +148,37 @@ def test_gitops_notes_carry_the_explicit_root_kustomization_verdict() -> None:
 
 MONITOR_LOG = """\
 100.000 target pid=1 state=S pid1=1
-100.050 http ok
 101.000 action
 101.001 kill sig=SIGSTOP rc=0
 101.100 state T
-101.700 http fail
 noise
 131.500 cont
 131.600 state S
-131.700 http ok
 140.000 end
 """
 
 
-def test_sigstop_parse_monitor_reads_pid_kill_states_and_http() -> None:
+def test_sigstop_parse_monitor_reads_pid_kill_and_states() -> None:
     mon = sigstop.parse_monitor(MONITOR_LOG)
     assert mon["pid"] == 1 and mon["pid1"] is True
     assert mon["t_kill"] == 101.0 and mon["kill_rc"] == "0"
     assert mon["states"] == [(100.0, "S"), (101.1, "T"), (131.6, "S")]
-    assert mon["http"] == [(100.05, True), (101.7, False), (131.7, True)]
     assert mon["t_gone"] is None and mon["t_end"] == 140.0
 
 
 def test_sigstop_stop_outcome_times_the_stop_and_the_resume() -> None:
     out = sigstop.stop_outcome(sigstop.parse_monitor(MONITOR_LOG), t_cont=131.5)
     assert out["t_stopped"] == 101.1
-    assert out["t_unresponsive"] == 101.7
     assert out["t_resumed"] == 131.6
-    assert out["t_responsive_again"] == 131.7
     assert out["stopped"] is True
+
+
+def test_sigstop_target_gone_ends_the_stop_without_a_resume() -> None:
+    log = "1.0 target pid=9 state=S pid1=0\n2.0 action\n2.0 kill sig=SIGSTOP rc=0\n2.1 state T\n30.0 gone\n"
+    mon = sigstop.parse_monitor(log)
+    assert mon["pid"] == 9 and mon["pid1"] is False and mon["t_gone"] == 30.0
+    out = sigstop.stop_outcome(mon, t_cont=None)
+    assert out["stopped"] is True and out["t_stopped"] == 2.1 and out["t_resumed"] is None
 
 
 def test_sigstop_pid1_never_stopped_is_reported_as_not_stopped() -> None:
@@ -301,3 +303,11 @@ def test_freeze_notes_record_the_kubelet_behaviour() -> None:
     notes = " ".join(freeze.NOTES)
     assert "kubelet with a frozen container: " in notes
     assert "StopContainer" in notes and "staggered" in notes
+
+
+def test_sigstop_count_events_counts_watch_updates_after_a_time() -> None:
+    events = [(1.0, "p1 Unhealthy 1"), (5.0, "p1 Unhealthy 2"), (6.0, "p1 Unhealthy 3")]
+    events += [(6.5, "p2 Unhealthy 1"), (7.0, "p1 Killing 1")]
+    assert sigstop.count_events(events, "p1", "Unhealthy", 2.0) == 2
+    assert sigstop.count_events(events, "p1", "Killing", 0.0) == 1
+    assert sigstop.count_events(events, "p3", "Killing", 0.0) == 0
