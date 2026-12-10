@@ -298,3 +298,49 @@ def test_pod_view_extracts_what_the_cases_need() -> None:
     assert rs.pod_view(pod("p", "u1", deleting=True))["deleting"] is True
     bare = {"metadata": {"name": "p", "uid": "u"}, "spec": {}, "status": {}}
     assert rs.pod_view(bare)["ready"] is False and rs.pod_view(bare)["restarts"] == 0
+
+
+# --- watch_while: polling covers the trigger loop -------------------------------
+
+
+def test_watch_while_polls_during_and_after_the_triggers() -> None:
+    import threading
+    import time as _time
+
+    seen: list[int] = []
+    fired: list[int] = []
+    lock = threading.Lock()
+
+    def trigger_all() -> None:
+        for i in range(3):
+            with lock:
+                fired.append(i)
+            _time.sleep(0.05)
+
+    def poll() -> bool:
+        with lock:
+            seen.append(len(fired))
+            return len(fired) == 3
+
+    rs.watch_while(trigger_all, poll, 0.01)
+    assert seen[0] < 3  # a poll ran while the triggers were still being sent
+    assert seen[-1] == 3
+
+
+def test_watch_while_keeps_polling_until_the_poll_is_satisfied() -> None:
+    calls = {"n": 0}
+
+    def poll() -> bool:
+        calls["n"] += 1
+        return calls["n"] >= 5
+
+    rs.watch_while(lambda: None, poll, 0.0)
+    assert calls["n"] == 5
+
+
+def test_watch_while_reraises_a_trigger_failure() -> None:
+    def boom() -> None:
+        raise RuntimeError("kubectl failed")
+
+    with pytest.raises(RuntimeError, match="kubectl failed"):
+        rs.watch_while(boom, lambda: True, 0.0)
