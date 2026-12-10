@@ -745,8 +745,9 @@ decision outside `enforce`, a second line behind `evaluate`.
    another decision, action or target, or with one already spent. The engine calls the sealed
    `GuardedActuator.apply` itself, and the base calls `_guard` through the class; an actuator
    that carries `apply`, `revert` or `_guard` on its instance is refused at construction and, if
-   set later, gets `actuator_tampered` with nothing called. A hook's `canceled` counts only when
-   the order's token was canceled; any other one is `actuator_bad_result`. When it holds `K_act` (ADR-014) the order also carries its
+   set later, gets `actuator_tampered` with nothing called. A hook's `canceled` (or the remote
+   actuator's) counts only when the order's token was canceled before the base started the hook;
+   any other one is `canceled_after_start`, and the entry stays `authorized`. When it holds `K_act` (ADR-014) the order also carries its
    signed form, which `RemoteActuator` sends to the actuator process; there
    `KubernetesActuator` checks the MAC, the expiry, the nonce and the target before any call, and
    every change it makes is conditioned on the target's uid.

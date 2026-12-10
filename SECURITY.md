@@ -133,8 +133,11 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   instance carries one of them (at construction, and again before each call: `actuator_tampered`).
   It calls the base's `apply` itself, and the base calls `_guard` through the class, so neither an
   `apply` nor a `_guard` set on an instance runs. A hook can still lie in what it returns: the
-  engine records `canceled` only when the order's token was canceled, and any other `canceled` as
-  `actuator_bad_result` (TASK-024).
+  engine records `canceled` only when the order's token was canceled before the base started the
+  hook, or sent the order for `RemoteActuator` (`CancelToken.canceled_before_start`). Any other
+  `canceled`, from a hook that canceled its own token or with an abort that landed while the hook
+  ran, is recorded as `canceled_after_start` with the entry left `authorized`: it may have been
+  applied (TASK-024).
   Whoever holds the binding can MAC any decision: the binding is the root of trust of the
   session. The capability and the MAC stop a mistake or an unwired caller, not hostile code in the
   same process.

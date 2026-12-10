@@ -19,8 +19,12 @@ instance attribute; the engine refuses an actuator that carries a sealed name on
 at construction and again before each call, and calls ``GuardedActuator.apply(actuator, order)``
 itself. So, short of reflection after those checks, the capability is spent and the token asked
 before a hook runs. A hook can still lie in what it returns: the engine takes ``canceled`` only
-when the order's token really was canceled, and records any other ``canceled`` as
-``actuator_bad_result`` (M4 of the c1 review, I1 of the c3 review).
+when the order's token was canceled before the base started the hook
+(``CancelToken.canceled_before_start``), and records any other ``canceled``, including one after
+the hook canceled the token itself or after an abort while it ran, as ``canceled_after_start``:
+the action may have been applied, and its entry stays ``authorized`` (M4 of the c1 review; I1
+and N1 of the c3 review). The same rule covers ``RemoteActuator``: its hook sends the order, so a
+remote ``canceled`` counts only for a cancel before the send.
 
 Since ADR-014 the actuator that changes the cluster runs in its own process: the engine also
 signs each order with ``K_act`` (``ActionOrder.signed``, ``policy.capability``), and

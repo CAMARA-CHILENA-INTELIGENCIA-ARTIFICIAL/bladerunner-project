@@ -30,8 +30,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   engine calls `GuardedActuator.apply(actuator, order)` and refuses an object whose type is not a
   `GuardedActuator` subclass, whatever its `__class__` says, or that carries `apply`, `revert` or
   `_guard` on its instance: at construction (`TypeError`) and again before each call (the new
-  result `actuator_tampered`, nothing called). A hook's `canceled` is recorded as
-  `actuator_bad_result` unless the order's token was really canceled. Python is not a sandbox, so
+  result `actuator_tampered`, nothing called). An actuator's `canceled` (in process or
+  from the remote actuator) counts only when the order's token was canceled before the base
+  started the hook (`CancelToken.canceled_before_start`); any other, a hook that canceled its own
+  token or an abort that landed while the hook ran, is recorded as `canceled_after_start` and its
+  `containment_active` entry stays `authorized`: it may have been applied. Python is not a sandbox, so
   these hold against a careless or unwired actuator, not hostile code in the controller's process.
   Observations are redacted in a long-lived worker process
   (`python -I -m bladerunner.hunt.redaction_worker`, empty environment, the fingerprint key sent

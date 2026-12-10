@@ -237,6 +237,6 @@ def test_an_abort_before_the_start_is_still_recorded_as_canceled(
     result = rig.engine.execute(decision)
     assert rig.calls() == []
     assert (result.ok, result.detail) == (False, CANCELED)
-    assert getattr(orders[0].cancel, "canceled_before_start", None) is True
+    assert getattr(orders[-1].cancel, "canceled_before_start", None) is True  # the one applied
     (listed,) = rig.recorder.of_type("containment_active")
     assert [rung["status"] for rung in listed["rungs"]] == ["canceled"]

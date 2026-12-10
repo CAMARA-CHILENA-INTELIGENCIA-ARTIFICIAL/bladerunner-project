@@ -72,7 +72,13 @@ from bladerunner.approval.verifier import (
 )
 from bladerunner.hunt.clock import Clock
 from bladerunner.hunt.corroborations import corroborations_sha256
-from bladerunner.hunt.gate import CancelToken, EngineBinding, EngineView, decision_bytes
+from bladerunner.hunt.gate import (
+    CANCELED_AFTER_START,
+    CancelToken,
+    EngineBinding,
+    EngineView,
+    decision_bytes,
+)
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import (
     PROPOSAL_ID,
@@ -1023,10 +1029,13 @@ class PolicyEngine:
             type(result) is not ActionResult
             or result.decision_id != order.decision_id
             or result.action is not action
-            or (result.detail == CANCELED and not order.cancel.canceled)
         ):
-            # Only the base path says ``canceled``, and only for a token that was canceled.
             return ActionResult(order.decision_id, action, False, ACTUATOR_BAD_RESULT)
+        if result.detail == CANCELED and not order.cancel.canceled_before_start:
+            # A ``canceled`` counts only for a cancel before the base started the hook (or sent
+            # the order, for a remote actuator). A hook's own cancel, or an abort while it ran,
+            # may have come after a change: the action may have been applied.
+            return ActionResult(order.decision_id, action, False, CANCELED_AFTER_START)
         return result
 
     # --- verify, conclude, continue_hunt ---

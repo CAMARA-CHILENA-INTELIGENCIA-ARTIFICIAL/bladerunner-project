@@ -29,6 +29,10 @@ if TYPE_CHECKING:  # proposals and session import this module
     from bladerunner.hunt.session import ApprovalCheck, Mode, Scope
 
 _TOKEN: Final = object()
+# The result of an action whose actuator said ``canceled`` although its token was not canceled
+# before the actuator started: the action may have been applied, and its entry stays
+# ``authorized``.
+CANCELED_AFTER_START: Final = "canceled_after_start"
 
 
 class EngineBinding:
@@ -166,6 +170,15 @@ class CancelToken:
     proceed and report a clean cancel. ``cancel`` returns True only if no attempt had started:
     then nothing was applied and nothing will be. The window that remains is that of a call the
     actuator already made when the cancel arrives (``SECURITY.md``).
+
+    The two flags are one-way: ``_started`` and ``_canceled`` are only ever set, never cleared.
+    ``GuardedActuator.apply``, the base's sealed path, calls ``proceed`` after the capability check
+    and immediately before the hook: that call sets ``_started`` and then makes the last cancel
+    check, in that order, so a cancel that lands between the check and the hook still sees the
+    start. ``canceled_before_start`` (the clean cancel) is therefore true only if ``cancel`` ran
+    while ``_started`` was still false; a cancel by the hook itself, or by an abort while the hook
+    runs, is never clean. The engine takes an actuator's ``canceled`` only when it is
+    (``CANCELED_AFTER_START`` otherwise).
     """
 
     __slots__ = ("_canceled", "_clean", "_deadline", "_monotonic", "_started")
@@ -183,6 +196,11 @@ class CancelToken:
     @property
     def canceled(self) -> bool:
         return self._canceled
+
+    @property
+    def canceled_before_start(self) -> bool:
+        """Canceled while no attempt had started: nothing was applied and nothing will be."""
+        return self._clean
 
     def set_deadline(self, monotonic: Callable[[], float], deadline: float) -> None:
         """For the session, once: past ``deadline`` on ``monotonic`` the token refuses."""
