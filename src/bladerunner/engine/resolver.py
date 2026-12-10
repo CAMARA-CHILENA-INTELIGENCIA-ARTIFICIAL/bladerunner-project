@@ -19,7 +19,7 @@ from typing import Final
 
 from pydantic import ValidationError
 
-from bladerunner.controller.wire import WireError, call
+from bladerunner.controller.wire import RequestRefused, WireError, call
 from bladerunner.hunt.proposals import TargetRef
 
 logger = logging.getLogger(__name__)
@@ -48,7 +48,7 @@ class RemoteTargetResolver:
         try:
             with self._connect() as conn:
                 reply = call(conn, "resolve_target", query, deadline_s=self._deadline_s)
-        except (WireError, OSError) as exc:
+        except (WireError, RequestRefused, OSError) as exc:
             logger.warning("the controller did not resolve a target: %s", type(exc).__name__)
             raise ResolverUnavailable(type(exc).__name__) from None
         if type(reply) is not dict or set(reply) != {"uid"}:
