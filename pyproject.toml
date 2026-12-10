@@ -50,6 +50,10 @@ ml = [
 
 [project.scripts]
 bladerunner = "bladerunner.cli:app"
+bladerunner-controller = "bladerunner.controller.processes:controller_main"
+bladerunner-engine = "bladerunner.controller.processes:engine_main"
+bladerunner-granter = "bladerunner.controller.processes:granter_main"
+bladerunner-actuator = "bladerunner.controller.processes:actuator_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -80,6 +84,8 @@ module = [
     "bladerunner.policy.*",
     "bladerunner.k8s",
     "bladerunner.k8s.*",
+    "bladerunner.controller",
+    "bladerunner.controller.*",
 ]
 disallow_untyped_defs = true
 disallow_any_generics = true

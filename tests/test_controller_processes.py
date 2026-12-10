@@ -15,12 +15,12 @@ import json
 import os
 import socket
 import sys
-import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
+import tomllib
 
 from bladerunner.approval import sshsig
 from bladerunner.controller import processes
@@ -78,8 +78,12 @@ def _write(tmp_path: Path, name: str, value: object) -> Path:
     return path
 
 
+def _ssh_keygen(tmp_path: Path) -> str:
+    return str(tmp_path / "bin" / "ssh-keygen")  # absolute on every system; checked at first use
+
+
 def _signer(tmp_path: Path) -> Path:
-    return _write(tmp_path, "signer.json", {"ssh_keygen": "/usr/bin/ssh-keygen"})
+    return _write(tmp_path, "signer.json", {"ssh_keygen": _ssh_keygen(tmp_path)})
 
 
 def _engine_settings(tmp_path: Path, **changes: object) -> EngineSettings:
@@ -130,7 +134,7 @@ def test_the_engine_starts_its_signer_first_from_the_configmap_file(
     runtime = build_engine(settings, load_key=load_key)
     assert steps == ["signer", "policy", "k_act", "k_grant"]
     assert runtime.signer.config_path == Path(settings.signer_config)
-    assert sshsig.configured_path() == "/usr/bin/ssh-keygen"
+    assert sshsig.configured_path() == _ssh_keygen(tmp_path)
     assert type(runtime.cancel_sender) is CancelSender
 
 
@@ -360,3 +364,77 @@ def test_the_engine_cannot_serve_off_posix(tmp_path: Path) -> None:
     engine = build_engine(_engine_settings(tmp_path), load_key=_keys)
     assert run(engine, wait=lambda: None) == 2
     assert sys.platform == "win32" or not POSIX_SOCKETS
+
+
+# --- the services' lifecycle, with a TCP listener standing for the Unix socket ------------------
+
+
+class _PosixView:
+    name = "posix"
+
+    def geteuid(self) -> int:
+        return 10001
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(os, name)
+
+
+def test_the_socket_services_start_and_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.controller import server as server_module
+
+    listeners: list[tuple[str, int]] = []
+
+    def tcp_listener(path: Path, mode: int) -> socket.socket:
+        listeners.append((path.name, mode))
+        return socket.create_server(("127.0.0.1", 0))
+
+    monkeypatch.setattr(processes, "unix_listener", tcp_listener)
+    monkeypatch.setattr(processes, "os", _PosixView())
+    monkeypatch.setattr(server_module, "peer_uid", lambda conn: 10001)
+    engine = build_engine(_engine_settings(tmp_path, controller_uid=10001), load_key=_keys)
+    controller = build_controller(
+        _controller_settings(tmp_path), env={}, client_factory=lambda env: SpyClient()
+    )
+    assert run(engine, wait=lambda: None) == 0
+    assert run(controller, wait=lambda: None) == 0
+    assert listeners == [("engine.sock", 0o660), ("control.sock", 0o600)]
+    assert engine.cancel_sender._stop.is_set()  # stopped with the engine
+    assert engine.handlers["ping"]({})["process"] == "engine"  # type: ignore[index]
+
+
+def test_a_runtime_never_started_stops_quietly(tmp_path: Path) -> None:
+    build_engine(_engine_settings(tmp_path), load_key=_keys).stop()
+    build_controller(
+        _controller_settings(tmp_path), env={}, client_factory=lambda env: SpyClient()
+    ).stop()
+
+
+def test_the_wait_ends_on_sigterm(monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal as signal_module
+
+    installed: dict[int, Any] = {}
+
+    def install(signum: int, handler: Any) -> None:
+        installed[signum] = handler
+        if signum == signal_module.SIGINT:
+            installed[signal_module.SIGTERM](signal_module.SIGTERM, None)
+
+    monkeypatch.setattr(processes.signal, "signal", install)
+    processes._wait_for_signal()
+    assert set(installed) == {signal_module.SIGTERM, signal_module.SIGINT}
+
+
+def test_a_main_that_starts_runs_until_its_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(processes, "load_order_key", _keys)
+    monkeypatch.setattr(processes, "in_cluster_client", lambda env: SpyClient())
+    monkeypatch.setattr(processes, "_wait_for_signal", lambda: None)
+    config = _write(
+        tmp_path,
+        "actuator.json",
+        {"k_act_file": "/keys/k_act", "listen_host": "127.0.0.1", "listen_port": _free_port()},
+    )
+    assert actuator_main(["--config", str(config)]) == 0

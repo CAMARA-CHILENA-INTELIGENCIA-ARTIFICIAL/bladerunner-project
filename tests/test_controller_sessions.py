@@ -77,8 +77,9 @@ def test_the_number_of_open_sessions_is_bounded(tmp_path: Path) -> None:
 
 
 def test_the_store_factory_is_the_production_one(tmp_path: Path) -> None:
-    from bladerunner.hunt.session import Scope, SessionInfo, Trigger
     from datetime import datetime, timezone
+
+    from bladerunner.hunt.session import Scope, SessionInfo, Trigger
 
     now = datetime(2026, 12, 10, tzinfo=timezone.utc)
     info = SessionInfo(

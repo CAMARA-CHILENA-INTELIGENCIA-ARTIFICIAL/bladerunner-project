@@ -96,11 +96,11 @@ SIGNER_MODULES = frozenset(
     }
 )
 
-# The actuator process's module. Nothing in src/ or examples/ imports it until its entry point
-# (batch c4), and it imports nothing of bladerunner but these.
+# The actuator process's module. Nothing in src/ or examples/ imports it but the entry point of
+# the actuator process, and it imports nothing of bladerunner but these.
 K8S_ACTUATOR_MODULE = "bladerunner.k8s.actuator"
 K8S_ACTUATOR_PATH = "src/bladerunner/k8s/actuator.py"
-K8S_ACTUATOR_IMPORTERS: frozenset[str] = frozenset()
+K8S_ACTUATOR_IMPORTERS = frozenset({"src/bladerunner/controller/processes.py"})
 K8S_ACTUATOR_IMPORTS = frozenset(
     {"bladerunner.k8s.client", "bladerunner.k8s.resolver", "bladerunner.policy.capability"}
 )
