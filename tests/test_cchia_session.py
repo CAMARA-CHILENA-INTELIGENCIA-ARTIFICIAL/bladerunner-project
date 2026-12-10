@@ -8,11 +8,13 @@ import json
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from bladerunner import cchia
+from bladerunner.hunt import evidence
 from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.session import HuntSession, Recorder, SessionInfo
@@ -117,8 +119,8 @@ def test_a_sensor_cannot_write_the_cchia_events(tmp_path: Path, kind: str) -> No
         session.record("process", kind, {})
 
 
-def test_a_recorder_that_is_not_the_evidence_store_gives_no_evidence() -> None:
-    assessor = cchia.CchiaAssessor(fake_config(Path("unused"), "env"), schema=SCHEMA)
+def test_a_recorder_that_is_not_the_evidence_store_gives_no_evidence(tmp_path: Path) -> None:
+    assessor = cchia.CchiaAssessor(fake_config(tmp_path, "env"), schema=SCHEMA)
     kind, payload = assessor("before", None, object())  # type: ignore[arg-type]
     assert (kind, payload["reason"]) == ("cchia_unavailable", "no_evidence_store")
 
@@ -139,3 +141,56 @@ def test_the_real_cchia_without_collectors_leaves_valid_before_and_after(tmp_pat
     folder = tmp_path / session.info.session_id / "cchia"
     for phase in ("before", "after"):
         assert (folder / phase / "assessment.json").is_file()
+
+
+def _store(root: Path) -> EvidenceStore:
+    from tests.test_hunt_evidence import make_info
+
+    return EvidenceStore(root, make_info())
+
+
+def _never(config: Any, output: Path, namespace: str) -> Any:
+    raise AssertionError("CCHIA must not run")
+
+
+def test_a_phase_the_store_refuses_gives_no_evidence(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.seal()
+    assessor = cchia.CchiaAssessor(fake_config(tmp_path, "env"), schema=SCHEMA, runner=_never)
+    kind, payload = assessor("before", None, store)  # type: ignore[arg-type]
+    assert (kind, payload["reason"]) == ("cchia_unavailable", "output_unavailable")
+
+
+def test_a_run_that_never_started_gives_its_outcome(tmp_path: Path) -> None:
+    def not_started(config: Any, output: Path, namespace: str) -> Any:
+        return cchia.RunResult("not_started", None, output)
+
+    assessor = cchia.CchiaAssessor(fake_config(tmp_path, "env"), schema=SCHEMA, runner=not_started)
+    kind, payload = assessor("after", SimpleNamespace(scope=SCOPE), _store(tmp_path))  # type: ignore[arg-type]
+    assert (kind, payload["reason"]) == ("cchia_unavailable", "not_started")
+
+
+def test_an_output_the_evidence_refuses_gives_no_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(evidence, "_MAX_CCHIA_FILES", 0)
+    data = assessment(result("CCHIA-K8S-001", "PASS"))
+    config = fake_config(tmp_path / "fake", "assessment", assessment=data)
+    assessor = cchia.CchiaAssessor(config, schema=SCHEMA)
+    kind, payload = assessor("before", SimpleNamespace(scope=SCOPE), _store(tmp_path / "ev"))  # type: ignore[arg-type]
+    assert (kind, payload["reason"]) == ("cchia_unavailable", "output_rejected")
+
+
+def test_a_missing_schema_gives_no_evidence(tmp_path: Path) -> None:
+    data = assessment(result("CCHIA-K8S-001", "PASS"))
+    config = fake_config(tmp_path / "fake", "assessment", assessment=data)
+    assessor = cchia.CchiaAssessor(config)  # the fake's folder has no schemas/
+    kind, payload = assessor("before", SimpleNamespace(scope=SCOPE), _store(tmp_path / "ev"))  # type: ignore[arg-type]
+    assert (kind, payload["reason"]) == ("cchia_unavailable", "schema_unavailable")
+
+
+def test_the_default_config_points_at_the_venv_and_the_submodule() -> None:
+    config = cchia.default_config(ROOT)
+    assert config.entry == ROOT / cchia.SUBMODULE / "scripts" / "cchia.py"
+    assert config.python.parent.parent == ROOT / ".cchia-venv"
+    assert config.collectors == ()

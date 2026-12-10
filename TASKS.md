@@ -90,14 +90,14 @@
   pinned to a commit, run it as a subprocess before and after each hunt,
   and ingest its `assessment.json`.
 - **Acceptance criteria:**
-  - [ ] Submodule pinned to a commit; its `LICENSE` and `NOTICE.md` are
+  - [x] Submodule pinned to a commit; its `LICENSE` and `NOTICE.md` are
         kept.
-  - [ ] Every run uses a fresh `--output` directory under
+  - [x] Every run uses a fresh `--output` directory under
         `evidence/.../cchia/before` or `after`.
-  - [ ] `assessment.json` is validated against CCHIA's JSON Schemas.
-  - [ ] `NOT_ASSESSED`, `UNAVAILABLE` and `ERROR` are treated as "no
+  - [x] `assessment.json` is validated against CCHIA's JSON Schemas.
+  - [x] `NOT_ASSESSED`, `UNAVAILABLE` and `ERROR` are treated as "no
         evidence".
-  - [ ] CCHIA code is excluded from ruff and mypy.
+  - [x] CCHIA code is excluded from ruff and mypy.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
   `NOTICE`.
 
