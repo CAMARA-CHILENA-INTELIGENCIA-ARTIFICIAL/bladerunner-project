@@ -87,7 +87,14 @@ _NO_OUTSIDE_HASH: Any = object()
 class EvidenceStore:
     """The only writer of a session's evidence. It can be used from several threads."""
 
-    def __init__(self, root: Path, info: SessionInfo, *, clock: Clock | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        info: SessionInfo,
+        *,
+        clock: Clock | None = None,
+        redaction: object = None,
+    ) -> None:
         # The id becomes a directory name.
         if not SESSION_ID.fullmatch(info.session_id):
             raise ValueError("invalid session_id")
@@ -129,6 +136,14 @@ class EvidenceStore:
         """Do the slow part of ``append`` before it, without the lock that writes take."""
         with self._redacting:
             return self._redactor.redact(payload)
+
+    def redact_observation(self, payload: object, stop: object = None) -> Redacted:
+        """Skeleton."""
+        return self.redact(payload)
+
+    def _lost(self, payload: object, marker: str) -> Redacted:
+        """Skeleton."""
+        return Redacted(None)
 
     def append(
         self,
