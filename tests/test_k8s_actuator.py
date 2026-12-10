@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import http.client
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any, ClassVar
 
 import pytest
@@ -425,14 +425,30 @@ class _NoLabelsSpy(SpyClient):
         return {}
 
 
-def test_a_pod_without_labels_gets_the_whole_map_after_the_uid_test() -> None:
+def test_a_pod_without_labels_gets_a_merge_patch_with_its_uid_and_only_the_label() -> None:
+    """M2 of the c4a1 review: the fallback never replaces the labels map. A merge patch keeps
+    every other label, and Kubernetes treats its ``metadata.uid`` as a precondition."""
     spy = _NoLabelsSpy()
     assert _quarantine(spy).perform(_envelope()) == Outcome(True, "quarantined")
     assert len(spy.calls) == 2
-    assert spy.calls[1][2] == [
-        {"op": "test", "path": "/metadata/uid", "value": UID},
-        {"op": "add", "path": "/metadata/labels", "value": {QUARANTINE_LABEL: SESSION}},
-    ]
+    assert spy.calls[1] == (
+        "MERGE",
+        POD_PATH,
+        {"metadata": {"uid": UID, "labels": {QUARANTINE_LABEL: SESSION}}},
+    )
+
+
+def test_a_recreated_pod_refuses_the_merge_patch_and_nothing_is_applied() -> None:
+    from bladerunner.k8s.client import Conflict
+
+    class Recreated(_NoLabelsSpy):
+        def merge_patch(self, path: str, obj: Mapping[str, object]) -> dict[str, Any]:
+            self.calls.append(("MERGE", path, obj))
+            raise Conflict(409, "PATCH")
+
+    spy = Recreated()
+    assert _quarantine(spy).perform(_envelope()) == Outcome(False, "precondition_failed_409")
+    assert [call[0] for call in spy.calls] == ["PATCH", "MERGE"]
 
 
 def test_a_recreated_pod_fails_both_forms_and_nothing_is_applied() -> None:
