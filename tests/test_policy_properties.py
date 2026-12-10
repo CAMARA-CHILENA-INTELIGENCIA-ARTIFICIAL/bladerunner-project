@@ -343,9 +343,17 @@ class PolicyMachine(RuleBasedStateMachine):
         assert decision.eligible <= decision.requested
         if self.mode is Mode.OBSERVE:
             assert decision.outcome is not Outcome.EXECUTE
+            if decision.outcome is Outcome.REJECT:
+                # A hard failure (steps 1 to 5) rejects before OBSERVE_MODE is added, in every mode.
+                assert OBSERVE_MODE not in decision.reasons
             if record is not None and record.rung >= Rung.REVOKE:
-                assert decision.outcome is Outcome.PROPOSE_ONLY
-                REACHED["observe rung 3 or 4 propose_only"] += 1
+                if decision.outcome is Outcome.PROPOSE_ONLY:
+                    REACHED["observe rung 3 or 4 propose_only"] += 1
+                else:
+                    assert decision.outcome is Outcome.REJECT, decision
+                    assert len(decision.reasons) == 1, decision
+                    assert decision.reasons[0] in REJECT_REASONS, decision
+                    REACHED["observe rung 3 or 4 hard-failure reject"] += 1
         if decision.outcome is Outcome.REJECT:
             assert rig.session.state in (State.OBSERVING, State.CLOSED)
         if record is not None and record.rung >= Rung.REVOKE and approvals:
@@ -807,16 +815,20 @@ def test_policy_machine_observe(signed: Policy, approval_keys: dict[str, Path]) 
     run(ObservePolicyMachine, signed, approval_keys, examples=30)
     # Not vacuous: rungs 3 and 4 were decided, and only proposed.
     assert REACHED["observe rung 3 or 4 propose_only"] > 0, dict(REACHED)
+    # The hard-failure branch is counted but not required here: whether hypothesis draws an
+    # action outside its rung depends on what it harvests from the loaded modules. The direct
+    # test below forces that case.
 
 
 def test_observe_rejects_an_action_outside_its_rung_at_rung_3(
-    signed: Policy, approval_keys: dict[str, Path]
+    signed: Policy, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A hard failure rejects in every mode, observe included: it never reaches OBSERVE_MODE.
 
     Forced directly, so it does not depend on the examples hypothesis harvests from the modules
     loaded in the same process.
     """
+    monkeypatch.setattr(f"{__name__}.event", lambda label: None)  # outside a hypothesis test
     ObservePolicyMachine.policy, ObservePolicyMachine.keys = signed, approval_keys
     machine = ObservePolicyMachine()
     try:
