@@ -342,3 +342,116 @@ def test_sigstop_live_events_drop_deletions_of_old_events() -> None:
     assert sigstop.first_event(live, "p1", "Killing", 0.0) is None
     assert "--output-watch-events" in sigstop.EVENT_WATCH
     assert sigstop.EVENT_WATCH[-1].startswith("jsonpath={.type} {.object.involvedObject.name}")
+
+
+# --- fix round 1 ------------------------------------------------------------------
+
+
+def test_gitops_resume_note_makes_no_timing_claim_and_own_policy_is_labelled() -> None:
+    notes = " ".join(gitops.NOTES)
+    assert "at once" not in notes
+    assert "not timed" in notes
+    label = getattr(gitops, "LABELS", {}).get("own_policy_not_in_git", "")
+    assert "not pruned by Flux" in label and "does not deny" in label
+
+
+def test_gitops_staging_dir_is_removed_even_on_failure(tmp_path: Path) -> None:
+    assert hasattr(gitops, "staging_copy")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.yaml").write_text("{}", encoding="utf-8")
+    seen: list[Path] = []
+    with gitops.staging_copy({"b7-app": src}) as folders:
+        seen.append(folders["b7-app"])
+        assert (folders["b7-app"] / "a.yaml").read_text(encoding="utf-8") == "{}"
+    assert not seen[0].exists() and not seen[0].parent.exists()
+    with pytest.raises(RuntimeError), gitops.staging_copy({"b7-app": src}) as folders:
+        seen.append(folders["b7-app"])
+        raise RuntimeError("push failed")
+    assert not seen[1].parent.exists()
+    assert src.exists()
+
+
+def test_sigstop_suspension_lost_when_the_agent_leaves_t_before_sigcont() -> None:
+    assert hasattr(sigstop, "suspension_lost")
+    early = sigstop.parse_monitor(
+        "1.0 target pid=9 state=S pid1=0\n2.0 action\n2.0 kill sig=SIGSTOP rc=0\n"
+        "2.1 state T\n40.0 state S\n95.0 end\n"
+    )
+    assert sigstop.suspension_lost(early, t_cont=92.0, t_restart=None) is True
+    assert sigstop.suspension_lost(early, t_cont=None, t_restart=None) is True
+    clean = sigstop.parse_monitor(MONITOR_LOG)  # leaves T only after the SIGCONT at 131.5
+    assert sigstop.suspension_lost(clean, t_cont=131.5, t_restart=None) is False
+    assert sigstop.suspension_lost(early, t_cont=92.0, t_restart=41.0) is False  # a restart
+    gone = sigstop.parse_monitor(
+        "1.0 target pid=9 state=S pid1=0\n2.0 action\n2.0 kill sig=SIGSTOP rc=0\n"
+        "2.1 state T\n30.0 state R\n30.1 gone\n"
+    )
+    assert sigstop.suspension_lost(gone, t_cont=None, t_restart=None) is False  # killed
+    never = sigstop.parse_monitor(
+        "1.0 target pid=1 state=S pid1=1\n2.0 action\n2.0 kill sig=SIGSTOP rc=0\n"
+        "3.0 state R\n9.0 end\n"
+    )
+    assert sigstop.suspension_lost(never, t_cont=None, t_restart=None) is False  # never stopped
+
+
+def test_sigstop_beats_in_window_counts_after_the_settle_time() -> None:
+    assert hasattr(sigstop, "beats_in_window")
+    b = [1.0, 2.0, 3.4, 3.5, 10.0, 20.0, 20.5]
+    assert sigstop.beats_in_window(b, start=2.0, end=20.0) == 3  # [3.5, 20.0]
+    assert sigstop.beats_in_window(b, start=2.0, end=None) == 0
+
+
+def test_sigstop_notes_state_measured_heartbeat_and_within() -> None:
+    notes = " ".join(sigstop.NOTES)
+    assert "beats_in_stop_window" in notes
+    assert "within 0.1 s" in notes and "first 0.1 s sample" not in notes
+    assert "suspension_lost" in notes
+
+
+def test_freeze_lost_only_without_a_restart_and_not_frozen_at_the_end() -> None:
+    assert hasattr(freeze, "freeze_lost")
+    assert freeze.freeze_lost(t_frozen=1.0, t_restart=None, frozen_at_end=False) is True
+    assert freeze.freeze_lost(t_frozen=1.0, t_restart=None, frozen_at_end=True) is False
+    assert freeze.freeze_lost(t_frozen=1.0, t_restart=15.0, frozen_at_end=False) is False
+    assert freeze.freeze_lost(t_frozen=None, t_restart=None, frozen_at_end=False) is False
+
+
+def test_freeze_sigcont_check_waits_sends_and_checks_outside_the_poll() -> None:
+    assert hasattr(freeze, "sigcont_check")
+    now = [0.0]
+    calls: list[tuple[str, float]] = []
+
+    def clock() -> float:
+        return now[0]
+
+    def sleep(s: float) -> None:
+        now[0] += s
+
+    def send() -> int:
+        calls.append(("send", now[0]))
+        return 0
+
+    def check() -> bool:
+        calls.append(("check", now[0]))
+        return True
+
+    out = freeze.sigcont_check(
+        due=10.0, send=send, check=check, skip=lambda: False, clock=clock, sleep=sleep
+    )
+    assert calls == [("send", 10.0), ("check", 12.0)]
+    assert out == {"rc": 0, "still_frozen_2s_later": True, "t_sigcont": 10.0, "t_check": 12.0}
+    now[0] = 0.0
+    skipped = freeze.sigcont_check(
+        due=10.0, send=send, check=check, skip=lambda: True, clock=clock, sleep=sleep
+    )
+    assert skipped is None and len(calls) == 2
+
+
+def test_freeze_notes_are_literal_about_sigcont_restart_and_stop() -> None:
+    notes = " ".join(freeze.NOTES)
+    assert "restarted before 10 s" not in notes and "first 1 s poll" not in notes
+    assert "t_sigcont_check" in notes
+    assert "within the 90 s window" in notes and "never kills" not in notes
+    assert "terminationGracePeriodSeconds" in notes
+    assert "suspension_lost" in notes

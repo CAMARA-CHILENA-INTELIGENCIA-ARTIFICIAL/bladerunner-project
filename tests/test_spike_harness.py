@@ -179,3 +179,16 @@ def test_evidence_of_undoing_wins_over_a_failed_trigger() -> None:
     assert h.classify(rec(trigger_failed=True, t_revert=12.5)) == "does_not_hold"
     assert h.classify(rec(trigger_failed=True, extra_step="s", t_revert=1.0)) == "does_not_hold"
     assert h.classify(rec(trigger_failed=True)) == "inconclusive"
+
+
+def test_a_lost_suspension_does_not_hold() -> None:
+    # stated in the record (suspension_lost), never inferred from timing
+    assert h.classify(rec(suspension_lost=True)) == "does_not_hold"
+    assert h.classify(rec(suspension_lost=True, trigger_failed=True)) == "does_not_hold"
+    assert h.classify(rec(suspension_lost=True, extra_step="pause")) == "does_not_hold"
+    assert h.classify(rec(suspension_lost=False)) == "holds"
+    assert h.classify(rec()) == "holds"  # older records without the field
+
+
+def test_suspension_lost_must_be_a_boolean() -> None:
+    assert "suspension_lost must be a boolean" in h.validate(rec(suspension_lost="yes"))

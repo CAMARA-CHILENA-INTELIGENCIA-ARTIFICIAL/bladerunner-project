@@ -91,6 +91,16 @@ def test_report_lists_inconclusive_among_the_verdicts() -> None:
     assert "| inconclusive |" in text
 
 
+def test_record_states_a_lost_suspension_as_undone() -> None:
+    import inspect
+
+    assert "suspension_lost" in inspect.signature(rs.make_record).parameters
+    r = rec(suspension_lost=True)
+    assert r["suspension_lost"] is True
+    assert r["verdict"] == "does_not_hold"
+    assert rec()["suspension_lost"] is False
+
+
 def test_record_rejects_times_before_the_action() -> None:
     with pytest.raises(ValueError, match="before the action"):
         rec(t_revert=99.5)
@@ -370,3 +380,70 @@ def test_watch_while_reraises_a_trigger_failure() -> None:
 
     with pytest.raises(RuntimeError, match="kubectl failed"):
         rs.watch_while(boom, lambda: True, 0.0)
+
+
+# --- re-running chosen subcases and refreshing notes ---------------------------
+
+
+def test_parse_only_reads_variant_probe_pairs() -> None:
+    assert hasattr(rs, "parse_only")
+    assert rs.parse_only("A/none,B/httpGet") == {("A", "none"), ("B", "httpGet")}
+    assert rs.parse_only("") is None
+    for bad in ("A", "A/", "/none", "A/none,,B/exec"):
+        with pytest.raises(ValueError):
+            rs.parse_only(bad)
+
+
+def test_replace_records_swaps_only_the_rerun_subcases_of_one_run() -> None:
+    assert hasattr(rs, "replace_records")
+    doc = rs.new_document("2026-12-10", "local-kind")
+    first = reps(10) + reps(10, variant="scale_to_0")
+    doc = rs.add_run(doc, "deployment", first, versions=VERSIONS, started=1.0, notes=["old"])
+    doc = rs.add_run(doc, "deployment", first, versions=VERSIONS, started=2.0)
+    new = reps(10, variant="scale_to_0", uid_after="u2")
+    out = rs.replace_records(
+        doc, "deployment", 2, new, versions=VERSIONS, started=5.0, notes=["new"]
+    )
+    run1, run2 = out["cases"]["deployment"]["runs"]
+    assert run1 == doc["cases"]["deployment"]["runs"][0]  # other runs untouched
+    kept = [r for r in run2["records"] if r["variant"] == "rollout_restart"]
+    swapped = [r for r in run2["records"] if r["variant"] == "scale_to_0"]
+    assert len(kept) == 10 and all(r["verdict"] == "holds" for r in kept)
+    assert len(swapped) == 10 and all(r["verdict"] == "does_not_hold" for r in swapped)
+    assert run2["started"] == 2.0
+    assert run2["replaced"] == [
+        {"subcases": ["scale_to_0/none"], "started": 5.0, "versions": VERSIONS}
+    ]
+    assert out["cases"]["deployment"]["notes"] == ["new"]  # notes replaced, not merged
+    assert len(doc["cases"]["deployment"]["runs"][1]["records"]) == 20  # input not mutated
+    with pytest.raises(ValueError):
+        rs.replace_records(doc, "deployment", 3, new, versions=VERSIONS, started=5.0)
+    with pytest.raises(ValueError):
+        rs.replace_records(doc, "hpa", 1, new, versions=VERSIONS, started=5.0)
+    tampered = reps(10, variant="scale_to_0")
+    tampered[0]["verdict"] = "does_not_hold"
+    with pytest.raises(ValueError):
+        rs.replace_records(doc, "deployment", 1, tampered, versions=VERSIONS, started=5.0)
+
+
+def test_refresh_notes_replaces_notes_and_labels_the_variants() -> None:
+    assert hasattr(rs, "refresh_notes")
+    doc = rs.add_run(
+        rs.new_document("2026-12-10", "local-kind"),
+        "deployment",
+        reps(10),
+        versions=VERSIONS,
+        started=1.0,
+        notes=["stale"],
+    )
+    out = rs.refresh_notes(
+        doc, "deployment", ["fresh"], labels={"rollout_restart": "not containment"}
+    )
+    entry = out["cases"]["deployment"]
+    assert entry["notes"] == ["fresh"] and entry["labels"] == {"rollout_restart": "not containment"}
+    assert entry["runs"] == doc["cases"]["deployment"]["runs"]
+    md = rs.markdown_report(out)
+    assert "| rollout_restart (not containment) | none | 10 | holds |" in md
+    assert "stale" not in md
+    with pytest.raises(ValueError):
+        rs.refresh_notes(doc, "hpa", ["x"])
