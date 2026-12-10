@@ -46,7 +46,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Final, Protocol
 
@@ -93,6 +93,8 @@ class MutatingClient(Protocol):
     """What the actuator needs of ``KubeClient``."""
 
     def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]: ...
+
+    def merge_patch(self, path: str, obj: Mapping[str, object]) -> dict[str, Any]: ...
 
     def delete(
         self, path: str, *, uid: str | None = None, propagation: str | None = None
@@ -148,6 +150,16 @@ class Mutations:
             *ops,
         ]
         return self._client.patch(self._path, body)
+
+    def merge_labels(self, labels: Mapping[str, str]) -> dict[str, Any]:
+        """A JSON merge patch of the target that sets ``labels`` and carries its uid, which the
+        API server treats as a precondition (a recreated object is not changed). A merge patch
+        never drops the labels it does not name."""
+        if type(labels) is not dict or not labels:
+            raise ValueError("labels must be a non-empty dict")
+        self._proceed()  # right before the call
+        body = {"metadata": {"uid": self._uid, "labels": dict(labels)}}
+        return self._client.merge_patch(self._path, body)
 
     def delete(self, *, propagation: str | None = None) -> dict[str, Any]:
         """Delete the target, on the condition that its uid is the order's."""
@@ -260,11 +272,12 @@ class QuarantineLabelActuator(KubernetesActuator):
 
     A pod with no labels map answers 422 to ``add /metadata/labels/<key>`` (JSON patch cannot
     add under a missing member), the same code as a failed uid test. So a 422 is followed by one
-    more patch, also after the uid test, that adds the whole map: on a pod without labels it
-    applies; on a recreated pod its uid test fails again and nothing is applied (the outcome is
-    ``precondition_failed_422``). The cancel table is read before each of the two calls. What
-    remains is a race: labels added to that pod between the two calls would be replaced by the
-    map. The integration test against kind (batch c4a2) records the codes the API answers.
+    JSON merge patch ``{"metadata": {"uid": <uid>, "labels": {<label>: <session>}}}``: the API
+    server treats the uid as a precondition, so a recreated pod is not changed (409, the outcome
+    ``precondition_failed_409``), and a merge never drops a label it does not name, so labels
+    added between the two calls are kept (M2 of the c4a1 review). The cancel table is read
+    before each of the two calls. The integration test against kind (batch c4a2) records the
+    codes the API answers.
     """
 
     actions = frozenset({QUARANTINE_ACTION})
@@ -277,16 +290,8 @@ class QuarantineLabelActuator(KubernetesActuator):
             mutations.patch(
                 [{"op": "add", "path": f"/metadata/labels/{label}", "value": order.session_id}]
             )
-        except Unprocessable:  # no labels map, or another uid: the uid test decides again
-            mutations.patch(
-                [
-                    {
-                        "op": "add",
-                        "path": "/metadata/labels",
-                        "value": {QUARANTINE_LABEL: order.session_id},
-                    }
-                ]
-            )
+        except Unprocessable:  # no labels map, or another uid: the uid precondition decides again
+            mutations.merge_labels({QUARANTINE_LABEL: order.session_id})
         return "quarantined"
 
 

@@ -454,9 +454,21 @@ def test_a_recreated_pod_refuses_the_merge_patch_and_nothing_is_applied() -> Non
 def test_a_recreated_pod_fails_both_forms_and_nothing_is_applied() -> None:
     spy = SpyClient({POD_PATH: Unprocessable(422, "PATCH")})  # the uid test fails each time
     assert _quarantine(spy).perform(_envelope()) == Outcome(False, "precondition_failed_422")
-    assert [call[2][0] for call in spy.calls] == [
-        {"op": "test", "path": "/metadata/uid", "value": UID}
-    ] * 2
+    assert [call[0] for call in spy.calls] == ["PATCH", "MERGE"]
+    assert spy.calls[0][2][0] == {"op": "test", "path": "/metadata/uid", "value": UID}
+    assert spy.calls[1][2]["metadata"]["uid"] == UID
+
+
+def test_a_merge_of_no_labels_is_refused_before_any_call() -> None:
+    from bladerunner.k8s.actuator import Mutations
+    from bladerunner.policy.capability import OrderTarget
+
+    spy = SpyClient()
+    target = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
+    mutations = Mutations(spy, target, lambda: None)
+    with pytest.raises(ValueError):
+        mutations.merge_labels({})
+    assert spy.calls == []
 
 
 def test_the_retry_reads_the_cancel_table_again() -> None:
