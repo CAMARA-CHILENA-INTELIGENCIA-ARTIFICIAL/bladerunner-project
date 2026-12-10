@@ -31,7 +31,7 @@ def _lock(tmp_path: Path, content: bytes = b"kind: List\n", **extra: object) -> 
         "files": [
             {
                 "path": "vendor.yaml",
-                "sha256": hashlib.sha256(b"kind: List\n").hexdigest(),
+                "sha256": "sha256:" + hashlib.sha256(b"kind: List\n").hexdigest(),
                 "url": "https://example.invalid/vendor.yaml",
             }
         ],
@@ -116,3 +116,11 @@ def test_allowed_images_accept_the_digest_without_the_tag() -> None:
     assert f"quay.io/calico/node:v3.33.1@{_DIGEST}" in allowed
     assert p.rendered_errors(f"  image: quay.io/calico/node@{_DIGEST}\n", allowed) == []
     assert p.allowed_images([f"localhost:5000/x:1@{_DIGEST}"]) >= {f"localhost:5000/x@{_DIGEST}"}
+
+
+def test_file_pin_without_the_sha256_prefix_fails(tmp_path: Path) -> None:
+    lock = _lock(tmp_path)
+    data = json.loads(lock.read_text(encoding="utf-8"))
+    data["files"][0]["sha256"] = data["files"][0]["sha256"].removeprefix("sha256:")
+    lock.write_text(json.dumps(data), encoding="utf-8")
+    assert p.verify(lock)
