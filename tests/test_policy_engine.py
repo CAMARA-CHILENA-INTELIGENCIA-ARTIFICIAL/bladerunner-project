@@ -1105,6 +1105,40 @@ def test_a_failed_containment_retries_the_same_rung_unsigned() -> None:
     assert rig.engine.verify(retry).held
 
 
+def test_retrying_a_failed_signed_skip_needs_a_new_signature(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    """D17: an approval is good for one attempt. The retry of a signed skip to rung 2 that failed
+    is a skip again, so it needs a new signature, never the one already spent."""
+    import json
+
+    signed_policy(tmp_path, approval_keys)
+    folder = tmp_path / "policies"
+    document = json.loads((folder / "policy.json").read_text(encoding="utf-8"))
+    document["signer_roles"]["security"] = [2, 3, 4, "extend_ttl"]
+    (folder / "policy.json").write_text(json.dumps(document), encoding="utf-8")
+    rig = Rig(policy=load_policy(folder), keys=approval_keys)
+    record = skip_to(rig, 2)
+    approval = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    assert decision.outcome is Outcome.EXECUTE and decision.requires_signature
+    assert rig.engine.execute(decision, [approval]).ok
+    rig.checker.held = False
+    assert not rig.engine.verify(decision).held
+    assert rig.session.state is State.PROPOSAL
+    retry = rig.engine.decide(record.proposal_id, [approval])
+    assert retry.outcome is Outcome.PROPOSE_ONLY
+    assert retry.requires_signature
+    assert _refusal(lambda: rig.engine.execute(retry)) == "not_executable"
+    assert _refusal(lambda: rig.engine.execute(retry, [approval])) == "not_executable"
+    assert len(rig.calls()) == 1
+    fresh = rig.approval(record, "carol@security")
+    again = rig.engine.decide(record.proposal_id, [fresh])
+    assert again.outcome is Outcome.EXECUTE
+    assert rig.engine.execute(again, [fresh]).ok
+    assert len(rig.calls()) == 2
+
+
 def test_continue_hunt_only_after_a_containment_that_held() -> None:
     from bladerunner.policy.engine import DecisionRefused
 
