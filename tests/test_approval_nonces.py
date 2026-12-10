@@ -28,7 +28,7 @@ NONCE_2 = "b" * 32
 
 def _consume_in_process(root: str, barrier: object, results: object) -> None:
     store = NonceStore(Path(root))
-    barrier.wait(timeout=10)  # type: ignore[attr-defined]
+    barrier.wait(timeout=120)  # type: ignore[attr-defined]
     results.put(store.consume(SESSION_A, NONCE_1))  # type: ignore[attr-defined]
 
 
@@ -260,3 +260,65 @@ def test_patterns_take_linear_time(pattern: re.Pattern[str]) -> None:
                 break
         else:
             pytest.fail(f"{unit!r} took {times} seconds")
+
+
+_POSIX_DIR_FD = os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY")
+
+
+@pytest.mark.skipif(not _POSIX_DIR_FD, reason="dir_fd and O_DIRECTORY are POSIX only")
+def test_a_directory_swapped_for_a_symlink_before_the_write_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    store = NonceStore(root)
+    assert store.consume(SESSION_A, NONCE_1) is True
+    real = NonceStore._ensure_dir
+
+    def checked_then_swapped(self: NonceStore) -> None:
+        real(self)  # the check passes on the real directory...
+        os.rename(root / ".approval-nonces", root / "moved")  # ...which is then swapped
+        os.symlink(elsewhere, root / ".approval-nonces", target_is_directory=True)
+
+    monkeypatch.setattr(NonceStore, "_ensure_dir", checked_then_swapped)
+    with pytest.raises(OSError):
+        store.consume(SESSION_A, NONCE_2)
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_fifty_threads_consume_exactly_once(tmp_path: Path) -> None:
+    store = NonceStore(tmp_path)
+    barrier = threading.Barrier(50)
+    results: list[bool] = []
+    lock = threading.Lock()
+
+    def work() -> None:
+        barrier.wait(timeout=30)
+        got = store.consume(SESSION_A, NONCE_1)
+        with lock:
+            results.append(got)
+
+    threads = [threading.Thread(target=work) for _ in range(50)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(results) == [False] * 49 + [True]
+
+
+def test_thirty_processes_consume_exactly_once(tmp_path: Path) -> None:
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(30)
+    results = ctx.Queue()
+    procs = [
+        ctx.Process(target=_consume_in_process, args=(str(tmp_path), barrier, results))
+        for _ in range(30)
+    ]
+    for proc in procs:
+        proc.start()
+    got = [results.get(timeout=120) for _ in procs]
+    for proc in procs:
+        proc.join(timeout=120)
+        assert proc.exitcode == 0
+    assert sorted(got) == [False] * 29 + [True]
