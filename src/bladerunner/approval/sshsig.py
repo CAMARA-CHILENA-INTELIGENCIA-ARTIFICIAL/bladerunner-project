@@ -11,11 +11,12 @@ symbolic links) are owned by root and not writable by group or others; on Window
 under the Windows directory and no component of it is a link or reparse point (a junction). What
 runs is the path that was checked, resolved. Then a version probe runs once; its result, pass or
 fail, is kept until ``configure``, except that a failed probe is run again once
-``NEGATIVE_PROBE_TTL_S`` have passed (one probe at a time, under the process cap). Just before every run the trust check runs again and must still
-give the same path; on Linux the file is then opened (``O_PATH|O_NOFOLLOW``), the opened inode is
-checked again (``fstat``) and that inode is what runs (``/proc/self/fd/N``), so a file swapped in or
-hard-linked after the check never runs. A path that fails either check is never run for a signature: ``sign`` raises ``SshKeygenUntrusted`` and the verifier
-rejects with ``signer_tool_untrusted``.
+``NEGATIVE_PROBE_TTL_S`` have passed (one probe at a time, under the process cap). Just before
+every run, once the run holds its process slot, the trust check runs again and must still give the
+same path; on Linux the file is then opened (``O_PATH|O_NOFOLLOW``), the opened inode is checked
+again (``fstat``) and that inode is what runs (``/proc/self/fd/N``), so a file swapped in or
+hard-linked after the check never runs. A path that fails either check is never run for a signature:
+``sign`` raises ``SshKeygenUntrusted`` and the verifier rejects with ``signer_tool_untrusted``.
 
 Every call is an argv list without a shell and with a timeout. Only exit code 0 is success; a
 timeout, an exception or a missing binary is a rejection. ``find_principals`` only proposes
@@ -272,7 +273,8 @@ def _trusted(path: str, windows: bool = _IS_WINDOWS) -> str | None:
 
 def _probe(path: str) -> bool:
     """OpenSSH >= 8.2: ``-Y find-principals`` without arguments says "Too few arguments"."""
-    done = _spawn([path, "-Y", "find-principals"], None)
+    with _slot():
+        done = _spawn([path, "-Y", "find-principals"], None)
     return done is not None and _PROBE_MARK in done[2].decode("utf-8", errors="replace")
 
 
@@ -334,6 +336,18 @@ def _stop(proc: "subprocess.Popen[bytes]") -> None:
         proc.wait(timeout=_CLEANUP_S)
 
 
+@contextlib.contextmanager
+def _slot() -> Iterator[None]:
+    """Hold one of MAX_CONCURRENT_SSH_KEYGEN slots, from before the check that precedes a start to
+    after its cleanup; raise SshKeygenBusy if none is free within SSH_KEYGEN_SLOT_WAIT_S."""
+    if not _slots.acquire(timeout=SSH_KEYGEN_SLOT_WAIT_S):
+        raise SshKeygenBusy("no ssh-keygen slot was free: nothing was started")
+    try:
+        yield
+    finally:
+        _slots.release()
+
+
 def _spawn(
     argv: list[str],
     payload: bytes | None,
@@ -341,24 +355,12 @@ def _spawn(
     executable: str | None = None,
     pass_fds: tuple[int, ...] = (),
 ) -> tuple[int, bytes, bytes] | None:
-    """Run ``argv``; (returncode, stdout, stderr), or None on anything that is not a clean run.
+    """Run ``argv`` at once; (returncode, stdout, stderr), or None on anything that is not a clean
+    run. The caller holds a slot (``_slot``).
 
     The wall time is bounded by TIMEOUT_S plus a short cleanup, even if a descendant of
-    the child keeps the pipes open after the kill. It holds one of MAX_CONCURRENT_SSH_KEYGEN slots
-    from before the start to after the cleanup, and raises SshKeygenBusy if none is free within
-    SSH_KEYGEN_SLOT_WAIT_S.
+    the child keeps the pipes open after the kill.
     """
-    if not _slots.acquire(timeout=SSH_KEYGEN_SLOT_WAIT_S):
-        raise SshKeygenBusy("no ssh-keygen slot was free: nothing was started")
-    try:
-        return _spawn_now(argv, payload, executable, pass_fds)
-    finally:
-        _slots.release()
-
-
-def _spawn_now(
-    argv: list[str], payload: bytes | None, executable: str | None, pass_fds: tuple[int, ...]
-) -> tuple[int, bytes, bytes] | None:
     try:
         proc = subprocess.Popen(  # nosec B603 - argv is a list built here, no shell
             argv,
@@ -423,7 +425,8 @@ def _run(args: list[str], payload: bytes | None) -> tuple[int, bytes] | None:
     binary = _binary()
     if binary is None:
         raise _untrusted()
-    with _launch(binary) as launch:
+    # The slot first: nothing that can wait sits between the check of ``_launch`` and the start.
+    with _slot(), _launch(binary) as launch:
         if launch is None:
             raise _untrusted()
         executable, fds = launch

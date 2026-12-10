@@ -87,10 +87,12 @@ details, the `allowed_signers` format and the limits are in
   with no symbolic link, junction or other reparse point in any component; the path that was
   checked, resolved, is the one that runs. It must also pass a probe for OpenSSH 8.2, run once
   per configured path (a failed probe is run again after `NEGATIVE_PROBE_TTL_S`, 60 s, one at a
-  time). Just before every run the trust check runs again. On Linux the binary is
+  time). Just before every run, once the run holds its process slot (so no wait for a slot
+  sits between the check and the start), the trust check runs again. On Linux the binary is
   then opened (`O_PATH|O_NOFOLLOW`), the opened inode is checked again and that inode is what
   runs (`/proc/self/fd/N`), so a file swapped in or hard-linked after the check never runs; on
-  Windows and other systems a short window remains between that check and the start. Configure
+  Windows and other systems a short window remains between that check and the start (no wait
+  for a slot is in it). Configure
   only a folder that only administrators can write to: on Windows the check is about location
   (it does not read ACLs), and some folders under the Windows directory (such as
   `C:\Windows\Temp`) are writable by users. Otherwise nothing is signed (`bladerunner approve`
