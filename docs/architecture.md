@@ -667,12 +667,13 @@ identifiers, never free text) and whether a signature is required. It runs ten s
 5. The action belongs to the rung in the policy, and the rung is not below the action's own.
 6. In `observe`, every rung is only a proposal.
 7. Thresholds may lower the rung, never raise it (`eligible <= requested`).
-8. The ladder: a rung is eligible one above the highest rung verified so far, or the same rung
-   again after its containment failed, on that same proposal (a retry). Any other rung needs a
-   valid approval whose payload signs the skip (`skip_from_rung` and the hash of a non-empty
+8. The ladder: a rung is eligible one above the highest rung verified so far. Any other rung needs
+   a valid approval whose payload signs the skip (`skip_from_rung` and the hash of a non-empty
    justification that is stored in the evidence). Every skip needs a signature: going from 0 to 2
-   is not allowed without one. A failed rung never makes a lower unverified rung reachable, and
-   the session forgets it when its proposal ends (`reject`, a close, or a new proposal).
+   is not allowed without one. An approval is good for one attempt (D17): when the containment of
+   a signed skip fails, retrying it on the same proposal is a skip again and needs a new signed
+   approval, never the one already spent. A failed rung never makes any rung reachable, and the
+   session forgets it when its proposal ends (`reject`, a close, or a new proposal).
 9. Rungs 3 and 4 need at least one corroborating detector and a verified approval that matches the
    session, proposal, action, rung, target UID and evidence. A rung in the policy's
    `two_person_rungs` always needs two different people, even when only one principal of

@@ -17,7 +17,7 @@ spies' call logs and the session's evidence:
 * every approval kind that must fail is refused with its own reason, never accepted and never
   executed; each nonce is accepted at most once;
 * no rung above the highest verified + 1 without a signed skip from the highest verified whose
-  justification is stored, except a retry of the rung that failed on that same proposal;
+  justification is stored; a retry of a failed skip needs a new one (D17);
 * in ``observe``, rungs 3 and 4 are decided and only proposed;
 * every decision has ``eligible <= requested``;
 * in ``observe`` no spy is ever called;
@@ -694,35 +694,30 @@ class PolicyMachine(RuleBasedStateMachine):
 
     @invariant()
     def no_rung_is_skipped_without_a_signed_justified_skip(self) -> None:
-        """ADR-010: one rung above the highest verified, or a retry of the rung that failed on
-        that same proposal; anything else is a skip from the highest verified, signed with its
-        stored justification."""
+        """ADR-010: one rung above the highest verified; anything else is a skip from the highest
+        verified, signed with its stored justification. D17: an approval is good for one attempt,
+        so each authorize of a skip needs one accepted after the last authorize of its proposal."""
         highest = 0
-        failed: tuple[str, int] | None = None  # the proposal and rung whose containment failed
+        tried: dict[str, int] = {}  # the seq of the last authorize of each proposal
         for seq, kind, payload in self.events():
-            if kind == "containment_verified":
-                if payload["held"] is True:
-                    highest = max(highest, payload["rung"])
-                elif payload["rung"] > highest:
-                    verified = self._decision_of(payload["decision_id"], seq)
-                    assert verified is not None
-                    failed = (verified["proposal_id"], payload["rung"])
+            if kind == "containment_verified" and payload["held"] is True:
+                highest = max(highest, payload["rung"])
             if not (kind == "transition" and payload["event"] == "authorize"):
                 continue
             decision = self._decision_of(payload["decision_id"], seq)
             assert decision is not None
             proposal = self._proposal_of(decision["proposal_id"], seq)
+            since = tried.get(proposal["proposal_id"], 0)
+            tried[proposal["proposal_id"]] = seq
             if proposal["rung"] <= highest + 1:
                 continue
-            if failed == (proposal["proposal_id"], proposal["rung"]):
-                continue  # the retry of the same rung, on the proposal where it failed
             text, digest = proposal["skip_justification"], proposal["justification_sha256"]
             assert text and text.strip() and proposal["skip_from_rung"] == highest
             assert hashlib.sha256(text.encode("utf-8")).hexdigest() == digest
             signing = [
                 self._signed_fields(p)
                 for s, k, p in self.events()
-                if s < seq and k == "approval_accepted"
+                if since < s < seq and k == "approval_accepted"
                 and p["proposal_id"] == proposal["proposal_id"]
             ]  # fmt: skip
             assert any(

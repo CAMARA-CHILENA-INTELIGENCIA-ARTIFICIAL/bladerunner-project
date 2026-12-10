@@ -479,10 +479,15 @@ def test_step8_a_skip_signed_for_another_start_or_reason_does_not_count(
     assert engine.SKIP_NOT_SIGNED in decision.reasons
 
 
-def test_step8_after_containment_failed_the_same_rung_is_eligible_again() -> None:
-    decision = run(proposal(rung=2), ladder=ladder(0, failed=2))
-    assert decision.outcome is Outcome.EXECUTE
-    assert decision.eligible is Rung.ISOLATE
+def test_step8_after_a_failed_skip_the_retry_needs_a_new_signed_skip() -> None:
+    # D17: rung 2 failed from rung 0, so it was a signed skip; its retry is a skip again.
+    the_proposal = skipping(2, skip_from=0)
+    unsigned = run(the_proposal, ladder=ladder(0, failed=2))
+    assert unsigned.outcome is Outcome.PROPOSE_ONLY
+    assert unsigned.requires_signature is True
+    assert unsigned.eligible is Rung.SUSPEND
+    signed = skip_approval(the_proposal, skip_from_rung=0)
+    assert run(the_proposal, signed, ladder=ladder(0, failed=2)).outcome is Outcome.EXECUTE
 
 
 def test_step8_after_containment_failed_a_higher_rung_needs_a_signed_skip() -> None:

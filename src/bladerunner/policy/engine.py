@@ -15,9 +15,9 @@ give the same decision. It runs these steps, in this order:
    (``ACTION_RUNGS``), even in a ``Policy`` built by hand;
 6. ``observe`` mode only proposes, at every rung;
 7. thresholds may lower the rung, never raise it;
-8. the ladder: one rung above the highest verified, or the rung whose containment just failed on
-   this same proposal (a retry); any other rung only with a signed skip whose justification is
-   stored in the evidence. A failed rung never makes a lower unverified rung reachable;
+8. the ladder: one rung above the highest verified; any other rung only with a signed skip whose
+   justification is stored in the evidence. A retry of a skip whose containment failed is a skip
+   again and needs a new signature (D17): an approval is good for one attempt;
 9. corroboration for rungs 3 and 4, a matching approval (one that also signs the proposal's
    verdicts, ``corroborations_sha256``) wherever a signature is required, and two distinct
    people for the rungs the policy names and always for rung 4;
@@ -192,16 +192,17 @@ class LadderState:
     """How far the containment ladder went in this session.
 
     ``highest_verified`` is the highest rung whose containment held (0 if none).
-    ``failed_rung`` is the rung whose containment failed on the open proposal, which may retry
-    it. The session forgets it as soon as that proposal ends, so it never reaches another one.
+    ``failed_rung`` is the rung whose containment failed on the open proposal. The session forgets
+    it as soon as that proposal ends, so it never reaches another one. It makes no rung reachable
+    (D17): a failed rung above ``highest_verified + 1`` was reached by a signed skip, and an
+    approval is good for one attempt, so its retry is a skip again and needs a new signature.
     """
 
     highest_verified: int
     failed_rung: int | None
 
     # The caller builds it from the session's own ``containment_verified`` and
-    # ``containment_failed`` records: ``failed_rung`` makes that one rung reachable again without a
-    # skip, and no other.
+    # ``containment_failed`` records.
 
     def __post_init__(self) -> None:
         _require(_whole(self.highest_verified, 0, 4), "ladder: highest_verified is a rung 0-4")
@@ -216,9 +217,9 @@ class LadderState:
         return min(self.highest_verified + 1, int(Rung.TERMINATE))
 
     def reachable(self, rung: int) -> bool:
-        """ADR-010: whether ``rung`` is reachable without a signed skip. That is one rung above
-        the highest verified, or a retry of the rung that just failed; never anything between."""
-        return rung <= self.highest_verified + 1 or rung == self.failed_rung
+        """ADR-010: whether ``rung`` is reachable without a signed skip: one rung above the
+        highest verified at most. A retry of a failed skip is not (D17): it needs a new one."""
+        return rung <= self.highest_verified + 1
 
 
 @dataclass(frozen=True)
