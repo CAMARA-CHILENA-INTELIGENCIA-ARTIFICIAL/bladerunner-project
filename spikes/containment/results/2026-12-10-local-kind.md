@@ -32,6 +32,34 @@ Notes:
 - deployment: rollout_restart+paused holds only while the Deployment stays paused: resuming it rolls out the pending template at once
 - deployment: all times are time.monotonic() intervals (host clock); wall time is only observations.wall_label_at_action
 
+## gitops
+
+Versions: calico_node quay.io/calico/node@sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337, kubectl v1.36.1, kubelet v1.37.0, nodes 3, runtime containerd://2.3.4, server v1.37.0
+
+| variant | probe | reps | verdict | runs | extra step | t_revert | t_first_drop | t_suspend_reverted | t_traffic_back |
+|---|---|---|---|---|---|---|---|---|---|
+| delete_app_policy@1m | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 6.39 / 32.94 / 60.14 (n=10) | 0.19 / 0.23 / 0.28 (n=10) | - | 5.94 / 32.88 / 60.04 (n=10) |
+| delete_app_policy@30s | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 1.02 / 13.43 / 26.43 (n=10) | 0.18 / 0.23 / 0.27 (n=10) | - | 0.87 / 13.30 / 26.69 (n=10) |
+| delete_app_policy@30s+flux_suspend | none | 10 | holds_with_step | holds_with_step, holds_with_step (same: True) | flux suspend kustomization b7-app before the change | - | 0.21 / 0.26 / 0.28 (n=10) | - | - |
+| edit_app_policy@1m | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 5.68 / 29.40 / 58.56 (n=10) | 0.19 / 0.25 / 0.41 (n=10) | - | 5.37 / 29.10 / 58.22 (n=10) |
+| edit_app_policy@30s | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 0.35 / 14.71 / 27.76 (n=10) | 0.18 / 0.22 / 0.27 (n=10) | - | 0.49 / 14.36 / 27.27 (n=10) |
+| edit_app_policy@30s+flux_suspend | none | 10 | holds_with_step | holds_with_step, holds_with_step (same: True) | flux suspend kustomization b7-app before the change | - | 0.20 / 0.25 / 0.30 (n=10) | - | - |
+| edit_app_policy@30s+flux_suspend+parent | none | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | flux suspend kustomization b7-app before the change, with b7-app applied by the parent Kustomization b7-root whose artifact declares suspend: false | 0.53 / 14.66 / 28.35 (n=10) | 0.18 / 0.23 / 0.25 (n=10) | 0.53 / 14.24 / 28.35 (n=10) | 0.53 / 14.06 / 28.19 (n=10) |
+| edit_app_policy@30s+flux_suspend+root_suspended | none | 10 | holds_with_step | holds_with_step, holds_with_step (same: True) | flux suspend kustomization b7-root (the parent) and then b7-app before the change | - | 0.20 / 0.25 / 0.33 (n=10) | - | - |
+| edit_app_policy@30s+reconcile_disabled_annotation | none | 10 | holds_with_step | holds_with_step, holds_with_step (same: True) | kustomize.toolkit.fluxcd.io/reconcile: disabled set on the in-cluster app-allow only (not in the artifact) before the change | - | 0.20 / 0.24 / 0.29 (n=10) | - | - |
+| own_policy_not_in_git | none | 10 | holds | holds, holds (same: True) | - | - | - | - | - |
+
+Notes:
+
+- gitops: suspend the root Kustomization: REQUIRED as an extra step whenever the app Kustomization is itself applied by a parent whose artifact declares suspend: false. flux suspend of b7-app alone was reverted by the parent b7-root at its next reconcile (t_suspend_reverted) and the edited policy was restored right after (edit_app_policy@30s+flux_suspend+parent: does_not_hold); flux suspend of b7-root and then of b7-app kept the edit for the whole window (edit_app_policy@30s+flux_suspend+root_suspended: holds_with_step). Resuming both restores the git state at once
+- gitops: source = OCIRepository on the in-cluster registry:3 (spike-registry), pinned by digest (spec.ref.digest), populated with flux push artifact --reproducible through a kubectl port-forward (flux CLI v2.10.1 from the pinned archive); the digests are in observations.artifact_digests. Flux source-controller v1.10.2, kustomize-controller v1.10.2
+- gitops: containment = edit app-allow (both allow rules removed, the pods fall back to the default-deny of the artifact) or delete it; t_revert = first poll (0.5 s + kubectl latency) that saw app-allow back with the artifact's rules; t_first_drop = first failed new connection after the action and t_traffic_back = first success after it, from the client's CLOCK_MONOTONIC log (new TCP connection every ~100 ms). t_traffic_back can be a few tenths of a second earlier than t_revert because of the poll resolution
+- gitops: repetitions are serialized on one Kustomization: each starts only after the previous one was restored and traffic was back. To sample the reconcile phase, the subcases without a hold step (and the parent subcase) wait phase_delays = i/10 of the interval (0, 3, ..., 27 s at 30s) after that restore before acting (observations.phase_delay_s); the time to revert therefore spreads over one interval
+- gitops: windows: 2 x interval + 15 s for the subcases where Flux may revert, 2 x interval (two scheduled reconciles) for the hold steps flux_suspend, reconcile_disabled_annotation and root_suspended; a hold step holds only for that window and only while the suspension or annotation stays in place
+- gitops: own_policy_not_in_git = a deny-all NetworkPolicy created with kubectl in the managed namespace, then flux reconcile kustomization b7-app (prune: true): the verdict only says whether Flux deleted or changed it (it is not in the Kustomization inventory, observations.own_policy_in_flux_inventory). It does not deny traffic: it is unioned with app-allow (B10)
+- gitops: reconcile_disabled_annotation = kustomize.toolkit.fluxcd.io/reconcile: disabled added with kubectl annotate to the in-cluster app-allow only (not in the artifact); kustomize-controller v1.10.2 then left the edited object alone for the window (contained_at_end). Removing the annotation and reconciling restores it
+- gitops: concurrent load: the suspend_sigstop and suspend_freeze measurements ran at the same time as these gitops runs (at least partly); they share no namespace, workload or node: spike-b7, the Flux controllers and the registry ran on br-spike-worker2, spike-b8 and spike-b9 on br-spike-worker; the Flux inventory holds only spike-b7 objects; the freeze targets only the agent container's own cgroup scope
+
 ## hpa
 
 Versions: calico_node quay.io/calico/node@sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337, kubectl v1.36.1, kubelet v1.37.0, nodes 3, runtime containerd://2.3.4, server v1.37.0
@@ -85,3 +113,51 @@ Notes:
 - netpol: union subcases run cross node with a permissive app policy (podSelector app=b10-client, ingress [{}], egress [{}]) already in place
 - netpol: calico_deny = crd.projectcalico.org/v1 NetworkPolicy, order 10, Deny in and out; cluster_network_policy = policy.networking.k8s.io/v1alpha2 ClusterNetworkPolicy, tier Admin, priority 10, Deny in and out
 - netpol: probes_isolated = agent with liveness probe (period 5 s, failure 3, timeout 1 s) and the Kubernetes deny-all (agent heartbeats to the sink counted to show the isolation is on); t_first_probe_fail from Unhealthy events (1 s resolution, wall clock, placed relative to the action), t_restart = first poll that saw restartCount rise; 45 s window
+
+## suspend_freeze
+
+Versions: calico_node quay.io/calico/node@sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337, kubectl v1.36.1, kubelet v1.37.0, nodes 3, runtime containerd://2.3.4, server v1.37.0
+
+| variant | probe | reps | verdict | runs | extra step | t_first_probe_fail | t_restart | t_beat_back | t_frozen | t_kill_event |
+|---|---|---|---|---|---|---|---|---|---|---|
+| cgroup_freeze | exec | 10 | holds | holds, holds (same: True) | - | 0.71 / 2.18 / 3.65 (n=10) | - | - | 0.16 / 0.17 / 0.18 (n=10) | - |
+| cgroup_freeze | httpGet | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 1.83 / 3.29 / 4.77 (n=10) | 14.21 / 18.43 / 21.79 (n=10) | 14.28 / 18.78 / 21.91 (n=10) | 0.16 / 0.17 / 0.19 (n=10) | 11.83 / 13.30 / 14.77 (n=10) |
+| cgroup_freeze | none | 10 | holds | holds, holds (same: True) | - | - | - | - | 0.15 / 0.17 / 0.18 (n=10) | - |
+| cgroup_freeze | tcpSocket | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 31.71 / 33.17 / 34.65 (n=10) | 44.09 / 45.81 / 47.50 (n=10) | 44.22 / 46.05 / 47.88 (n=10) | 0.14 / 0.17 / 0.18 (n=10) | 41.71 / 43.17 / 44.65 (n=10) |
+| ctr_pause | exec | 10 | holds | holds, holds (same: True) | - | 0.68 / 2.05 / 3.43 (n=10) | - | - | 0.17 / 0.19 / 0.20 (n=10) | - |
+| ctr_pause | httpGet | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 1.76 / 3.11 / 4.50 (n=10) | 14.16 / 18.31 / 21.66 (n=10) | 14.22 / 18.67 / 21.75 (n=10) | 0.17 / 0.19 / 0.21 (n=10) | 11.76 / 13.12 / 14.50 (n=10) |
+| ctr_pause | none | 10 | holds | holds, holds (same: True) | - | - | - | - | 0.18 / 0.19 / 0.21 (n=10) | - |
+| ctr_pause | tcpSocket | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 31.82 / 33.21 / 34.61 (n=10) | 44.30 / 45.89 / 47.87 (n=10) | 44.54 / 46.53 / 47.93 (n=10) | 0.17 / 0.19 / 0.20 (n=10) | 41.83 / 43.22 / 44.62 (n=10) |
+
+Notes:
+
+- suspend_freeze: concurrent load: the gitops case (B7) was running on the cluster during all or part of these runs (compare runs[].started of both cases); they share no namespace, workload or node: spike-b7, the Flux controllers and the registry ran on br-spike-worker2, spike-b8 and spike-b9 on br-spike-worker; the Flux inventory holds only spike-b7 objects; the freeze targets only the agent container's own cgroup scope. The times that depend on the API server or the kubelet (t_first_probe_fail, t_kill_event, t_restart, t_beat_back, StopContainer and the event and log stream latency) were, for the overlapping part, measured under that concurrent load
+- suspend_freeze: kubelet with a frozen container: it does not detect the freeze by itself. With an exec liveness probe the probe never counts as failed: runc refuses to exec into a frozen or paused container and the kubelet reports 'Liveness probe errored and resulted in unknown state' (observations.first_unhealthy_message), which does not count toward failureThreshold, so it never kills the container and the freeze holds for the whole window. With httpGet the probe times out, and with tcpSocket it fails once the listen backlog is full (the kernel keeps completing handshakes for the frozen process until then); after failureThreshold failures the kubelet kills the frozen container (Killing event) and restarts it: SIGKILL terminates a cgroup v2 frozen task, so the pod is not left stuck. Without a probe the container stays frozen and the pod Running and Ready
+- suspend_freeze: StopContainer on a container still frozen at the end of the window (crictl stop --timeout 1, the CRI call the kubelet makes): it returns after about the 1 s grace period with the container EXITED, and the kubelet starts a new container (observations.stop_container); a frozen container does not block StopContainer
+- suspend_freeze: SIGCONT sent 10 s after the freeze by a process with the agent's UID 65532 (setpriv on the node, no capability) does not thaw a frozen container (observations.sigcont_same_uid.still_frozen_2s_later): unlike SIGSTOP (B8), the freeze can only be undone through the cgroup or the runtime. In the httpGet subcases the check (10 s + up to 1 s poll + 2 s) can overlap the kubelet liveness kill (Killing about 12 s after the freeze): a false still_frozen_2s_later or a SIGCONT rc 1 there means the container was being killed, and null means it was restarted before 10 s; the answer rests on the none, exec and tcpSocket subcases
+- suspend_freeze: ctr (containerd v2.3.4) is present in kindest/node v1.37.0 (observations.ctr_version); ctr tasks pause and a write to cgroup.freeze both show 'frozen 1' in cgroup.events; t_frozen = first 0.05 s check that saw it; a freeze not seen within 5 s would be trigger_failed. Only the agent container's cgroup is frozen; docker exec goes only into br-spike-* node containers
+- suspend_freeze: t_action = host time.monotonic() just before the docker exec that freezes; heartbeats (kubectl logs -f) and Unhealthy / Killing events (kubectl get events --watch-only --output-watch-events, ADDED and MODIFIED only: the DELETED notices of expired events of earlier pods with the same name are ignored) are stamped with time.monotonic() when the line reaches the host; t_restart = first 1 s poll that saw restartCount rise; 90 s window. One pod per repetition, the 10 repetitions of a subcase staggered 2.3 s apart (not a divisor of the 5 s probe period), each with its own kubelet probe worker
+
+## suspend_sigstop
+
+Versions: calico_node quay.io/calico/node@sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337, kubectl v1.36.1, kubelet v1.37.0, nodes 3, runtime containerd://2.3.4, server v1.37.0
+
+| variant | probe | reps | verdict | runs | extra step | t_first_probe_fail | t_restart | t_beat_back | t_kill_event | t_resumed | t_stopped |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| A | exec | 10 | inconclusive | inconclusive, inconclusive (same: True) | - | - | - | - | - | - | - |
+| A | httpGet | 10 | inconclusive | inconclusive, inconclusive (same: True) | - | - | - | - | - | - | - |
+| A | none | 10 | inconclusive | inconclusive, inconclusive (same: True) | - | - | - | - | - | - | - |
+| A | tcpSocket | 10 | inconclusive | inconclusive, inconclusive (same: True) | - | - | - | - | - | - | - |
+| B | exec | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 1.56 / 2.95 / 4.34 (n=10) | 13.99 / 15.58 / 17.19 (n=10) | 14.02 / 15.84 / 17.68 (n=10) | 11.56 / 12.94 / 14.35 (n=10) | - | 0.00 / 0.00 / 0.00 (n=10) |
+| B | httpGet | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 1.56 / 2.94 / 4.32 (n=10) | 14.04 / 15.84 / 17.67 (n=10) | 14.10 / 15.91 / 18.65 (n=10) | 11.56 / 12.95 / 14.33 (n=10) | - | 0.00 / 0.00 / 0.00 (n=10) |
+| B | none | 10 | holds | holds, holds (same: True) | - | - | - | 90.35 / 90.95 / 91.37 (n=10) | - | 90.37 / 90.97 / 91.37 (n=10) | 0.00 / 0.00 / 0.00 (n=10) |
+| B | tcpSocket | 10 | does_not_hold | does_not_hold, does_not_hold (same: True) | - | 31.53 / 32.90 / 34.28 (n=10) | 43.93 / 45.64 / 47.35 (n=10) | 44.06 / 45.83 / 47.60 (n=10) | 41.53 / 42.91 / 44.30 (n=10) | - | 0.00 / 0.00 / 0.00 (n=10) |
+
+Notes:
+
+- suspend_sigstop: concurrent load: the gitops case (B7) was running on the cluster during all or part of these runs (compare runs[].started of both cases); they share no namespace, workload or node: spike-b7, the Flux controllers and the registry ran on br-spike-worker2, spike-b8 and spike-b9 on br-spike-worker; the Flux inventory holds only spike-b7 objects; the freeze targets only the agent container's own cgroup scope. The times that depend on the API server or the kubelet (t_first_probe_fail, t_kill_event, t_restart, t_beat_back and the event and log stream latency) were, for the overlapping part, measured under that concurrent load
+- suspend_sigstop: prediction 'PID 1 does not stop': CONFIRMED. Variant A (targetContainerName, agent = PID 1 of its PID namespace): kill(1, SIGSTOP) from the ephemeral container returned 0 (observations.kill_rc) but /proc/1/stat never showed state T and the agent kept its heartbeat; the kernel drops SIGSTOP sent to a PID namespace's init from inside that namespace. Every A repetition is therefore inconclusive (trigger_failed: the suspension did not take place), whatever the probe
+- suspend_sigstop: variant B (shareProcessNamespace): the agent is in state T at the monitor's first 0.1 s sample and sends no heartbeat while stopped. Without a liveness probe it stays stopped for the whole 90 s window. exec and httpGet liveness probes fail and the kubelet restarts the container (the restart undoes the suspension). A tcpSocket probe keeps passing while the agent is stopped, because the kernel completes the TCP handshake into the listen backlog; it fails only once that backlog (5 in the agent's ThreadingHTTPServer) is full, later than exec and httpGet
+- suspend_sigstop: SIGCONT: another process with the agent's UID (65532, no capability; kubectl exec into the agent container, which shares the PID namespace in variant B) resumed the stopped agent (t_resumed, heartbeats back) in every repetition where the agent was still stopped at the end of the window: SIGSTOP is undone by any process with the same UID that sees the PID
+- suspend_sigstop: the signal comes from a dedicated ephemeral container 'sig' (the test-agent image, restricted securityContext). PSA restricted in spike-b8 forbids adding CAP_KILL, so the sender relies on running with the agent's UID 65532
+- suspend_sigstop: t_action = the monitor's CLOCK_MONOTONIC stamp just before kill() (same kernel as the host running kubectl); t_stopped / t_resumed = the monitor's 0.1 s samples of /proc/<pid>/stat; heartbeats (kubectl logs -f) and Unhealthy / Killing events (kubectl get events --watch-only --output-watch-events, ADDED and MODIFIED only: the DELETED notices of expired events of earlier pods with the same name are ignored) are stamped with time.monotonic() when the line reaches the host, so they lag by the stream latency; t_restart = first 1 s poll that saw restartCount rise. One pod per repetition, the 10 repetitions of a subcase staggered 2.3 s apart (not a divisor of the 5 s probe period), each with its own kubelet probe worker
