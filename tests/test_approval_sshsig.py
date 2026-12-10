@@ -1143,3 +1143,59 @@ def test_nothing_starts_once_the_configured_path_is_gone(monkeypatch: pytest.Mon
     monkeypatch.setattr(sshsig, "configured_path", lambda: None)
     with sshsig._launch("/usr/bin/ssh-keygen") as launch:
         assert launch is None
+
+
+# --- A failed probe expires ----------------------------------------------------------------
+
+
+def _probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: list[tuple[int, bytes, bytes] | None]
+) -> tuple[list[float], list[list[str]]]:
+    """A configured, trusted ssh-keygen whose probe processes answer ``answers`` in turn, and a
+    clock the test moves. Returns the clock and the processes started."""
+    now = [1000.0]
+    monkeypatch.setattr(sshsig, "_clock", lambda: now[0], raising=False)
+    monkeypatch.setattr(sshsig, "_trusted", lambda path, windows=False: "R")
+    started: list[list[str]] = []
+
+    def spawn(argv: list[str], payload: bytes | None, **_: Any) -> Any:
+        started.append(argv)
+        time.sleep(0.05)
+        return answers.pop(0) if answers else None
+
+    monkeypatch.setattr(sshsig, "_spawn", spawn)
+    sshsig.configure(tmp_path / NAME)
+    return now, started
+
+
+def test_a_failed_probe_is_run_again_after_the_expiry_and_not_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert getattr(sshsig, "NEGATIVE_PROBE_TTL_S", None) == 60
+    now, started = _probes(tmp_path, monkeypatch, [None, (1, b"", _TOO_FEW)])  # a timeout, then ok
+    assert sshsig.tool_trusted() is False
+    now[0] += 59.9
+    assert sshsig.tool_trusted() is False
+    assert len(started) == 1  # within the expiry: no new process
+    now[0] += 0.2
+    assert sshsig.tool_trusted() is True
+    assert sshsig._binary() == "R"
+    assert len(started) == 2
+
+
+def test_hostile_requests_at_the_expiry_start_one_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now, started = _probes(tmp_path, monkeypatch, [None, (1, b"", _TOO_FEW)])
+    assert sshsig.tool_trusted() is False
+    now[0] += 61
+    results: list[bool] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(sshsig.tool_trusted())) for _ in range(16)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert results == [True] * 16
+    assert len(started) == 2
