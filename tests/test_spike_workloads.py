@@ -129,3 +129,21 @@ def test_test_agent_image_has_no_shell_and_is_not_root() -> None:
         check=False,
     )
     assert shell.returncode != 0
+    readable = subprocess.run(
+        [
+            docker,
+            "run",
+            "--rm",
+            "--entrypoint",
+            "/usr/bin/python3",
+            tag,
+            "-I",
+            "-c",
+            "open('/app/agent.py').read()",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert readable.returncode == 0, readable.stderr
