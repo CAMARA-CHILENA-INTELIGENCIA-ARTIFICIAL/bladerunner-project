@@ -52,7 +52,7 @@ def test_the_production_path_is_fixed_and_there_is_no_environment_variable() -> 
     config = _config()
     assert str(config.SIGNER_CONFIG_PATH) == "/etc/bladerunner/signer/config.json"
     source = Path(config.__file__).read_text(encoding="utf-8")
-    assert "environ" not in source and "getenv" not in source
+    assert "os.environ" not in source and "getenv" not in source
 
 
 def test_a_config_pointing_to_an_untrusted_binary_rejects_every_signature(

@@ -323,6 +323,9 @@ class SessionInfo(BaseModel, frozen=True):
     expires_at: datetime
     policy_version: str
     policy_sha256: str
+    # Where the signer configuration of the deployment was loaded from (``bladerunner.config``);
+    # None when the process loaded none.
+    signer_config: str | None = None
 
 
 class Recorder(Protocol):
@@ -638,6 +641,7 @@ class HuntSession(_EngineGate, _ApprovalGate):
         on_normalized: Callable[[Normalized], None] | None = None,
         limits: SensorLimits | None = None,
         assessor: Assessor | None = None,
+        signer_config: str | None = None,
     ) -> None:
         """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them.
 
@@ -654,6 +658,9 @@ class HuntSession(_EngineGate, _ApprovalGate):
         read here, capped at ``MAX_ACTION_DEADLINE_S``: each entry into ``containing`` or
         ``verifying`` gets that long on both clocks, and the first poll past it aborts the session
         with ``unverified_action``.
+
+        ``signer_config`` is the path the process loaded its signer configuration from
+        (``bladerunner.config.start_signer``); it is recorded in ``session.json``.
 
         An extension is checked by ``verify_extension`` or, when the verifier needs the session
         (``ApprovalVerifier.extension_verifier``), by what ``extension_verifier_factory`` returns:
@@ -759,6 +766,7 @@ class HuntSession(_EngineGate, _ApprovalGate):
             expires_at=self._expires_at,
             policy_version=policy.version,
             policy_sha256=policy.sha256,
+            signer_config=signer_config,
         )
         namespace = self._info.scope.namespace  # a validated label: safe to log
         if namespace not in policy.huntable:
