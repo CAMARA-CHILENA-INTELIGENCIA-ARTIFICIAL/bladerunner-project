@@ -93,6 +93,22 @@ def verify(lock_path: Path) -> list[str]:
     return errors
 
 
+def allowed_images(refs: list[str]) -> set[str]:
+    """Locked references plus the same digests without their tag (kustomize drops it)."""
+    allowed: set[str] = set()
+    for ref in refs:
+        allowed.add(ref)
+        name, sep, digest = ref.partition("@")
+        if not sep:
+            continue
+        slash = name.rfind("/")
+        colon = name.rfind(":")
+        if colon > slash:
+            name = name[:colon]
+        allowed.add(f"{name}@{digest}")
+    return allowed
+
+
 def rendered_errors(text: str, allowed: set[str]) -> list[str]:
     """Every ``image:`` in a rendered manifest must be a locked digest."""
     found = [m.group(1) for line in text.splitlines() if (m := _IMAGE_LINE.match(line))]
@@ -114,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     errors = verify(args.lock)
     if not errors:
         data, _ = _load_lock(args.lock)
-        allowed = set(data["images"]) if data else set()  # type: ignore[call-overload]
+        allowed = allowed_images(list(data["images"])) if data else set()  # type: ignore[call-overload]
         for rendered in args.rendered:
             try:
                 text = rendered.read_text(encoding="utf-8")
