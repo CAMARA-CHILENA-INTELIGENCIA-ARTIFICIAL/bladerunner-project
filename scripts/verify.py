@@ -37,6 +37,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT_DIST = "bladerunner-agent-hunter"
 GATE_LOCK = ROOT / "requirements-gate.txt"
+# The lock of the isolated CCHIA venv (.cchia-venv): audited in its own row, never installed here.
+CCHIA_LOCK = ROOT / "requirements-cchia.txt"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _TRACEBACK = "Traceback (most recent call last)"
 # Tracked files that are not text; every other tracked file must be readable as UTF-8,
@@ -55,6 +57,7 @@ GATED_PACKAGES: tuple[str, ...] = (
     "src/bladerunner/hunt",
     "src/bladerunner/approval",
     "src/bladerunner/policy",
+    "src/bladerunner/cchia",
 )
 PACKAGE_MINIMUM = 90
 # Combined (lines + branches) percentage of all code not listed above, as
@@ -372,6 +375,38 @@ def judge_pip_audit(proc: Proc) -> Result:
     if proc.returncode != 0:
         return _not_run(name, f"exit {proc.returncode} without a clean report")
     return Result(name, Status.PASS, f"{len(audited)} dependencies audited, none vulnerable")
+
+
+def judge_cchia_audit(proc: Proc, locked: Mapping[str, str]) -> Result:
+    """pip-audit of the CCHIA lock: like the main row, and every pin of the lock must be audited."""
+    result = replace(judge_pip_audit(proc), name="pip-audit (cchia)")
+    if result.status is not Status.PASS:
+        return result
+    data = _json(proc.stdout)
+    audited = {
+        (_normalize(str(d.get("name"))), str(d.get("version")))
+        for d in data["dependencies"]
+        if isinstance(d, dict)
+    }
+    missing = [
+        f"{name}=={ver}" for name, ver in sorted(locked.items()) if (name, ver) not in audited
+    ]
+    if missing:
+        return _not_run(result.name, f"pins not audited: {', '.join(missing)}")
+    return result
+
+
+def _cchia_audit_check() -> Result:
+    name = "pip-audit (cchia)"
+    try:
+        locked = parse_lock(CCHIA_LOCK.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ImportError, ValueError) as exc:
+        return _not_run(name, f"could not read {CCHIA_LOCK.name}: {type(exc).__name__}")
+    if not locked:
+        return _not_run(name, f"{CCHIA_LOCK.name} pins no package")
+    args = ["-r", str(CCHIA_LOCK), "--require-hashes", "--disable-pip"]
+    proc = run_module("pip_audit", *args, "-f", "json", "--progress-spinner", "off")
+    return _with_output(judge_cchia_audit(proc, locked), proc, stdout=False)
 
 
 def _gitleaks_findings(report: str) -> str:
@@ -1184,6 +1219,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _step("pip-audit")
     proc = run_module("pip_audit", "--skip-editable", "-f", "json", "--progress-spinner", "off")
     results.append(_with_output(judge_pip_audit(proc), proc, stdout=False))
+    results.append(_cchia_audit_check())
     _step("secrets")
     results += _secrets_checks(args.require_gitleaks)
     _step("demo")
