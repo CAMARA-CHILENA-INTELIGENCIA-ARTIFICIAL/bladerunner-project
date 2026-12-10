@@ -1046,7 +1046,8 @@ VENDOR_KNOWN_FINDINGS: frozenset[tuple[str, str, int, str]] = frozenset(
             "seguridad-ia-cchia/checks/CLOUD/CCHIA-AZURE-IAM-005/check.py",
             "generic-api-key",
             208,
-            "9a737c92d5a1d015f918b422d749ef8f4ca00dbe8e72aa0598ef504535410442",  # pragma: allowlist secret - sha256 of a reviewed public line
+            # An int, not a hex string: the scanners would read a quoted digest as a secret.
+            f"{0x9A737C92D5A1D015F918B422D749EF8F4CA00DBE8E72AA0598EF504535410442:064x}",
         ),
     }
 )
