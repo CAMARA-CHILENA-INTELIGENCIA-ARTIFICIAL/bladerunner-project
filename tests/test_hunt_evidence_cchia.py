@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from bladerunner.hunt import evidence
 from bladerunner.hunt.evidence import EvidenceStore, verify_evidence
 from bladerunner.hunt.session import EvidenceError
 from tests.test_hunt_evidence import ID, open_store
@@ -120,3 +121,37 @@ def test_a_link_in_the_cchia_output_is_refused(tmp_path: Path) -> None:
         pytest.skip("this account cannot create symbolic links")
     with pytest.raises(EvidenceError):
         store.add_cchia("after")
+
+
+def test_cchia_cannot_be_created_over_a_file(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    (tmp_path / ID / "cchia").write_text("x", encoding="utf-8")
+    with pytest.raises(EvidenceError):
+        store.cchia_output("before")
+
+
+def test_adding_a_phase_that_never_ran_is_an_evidence_error(tmp_path: Path) -> None:
+    store = open_store(tmp_path)
+    store.cchia_output("before")
+    with pytest.raises(EvidenceError):
+        store.add_cchia("before")
+
+
+def test_a_link_found_in_cchia_is_never_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, digest = sealed(tmp_path)
+    real = evidence._is_link
+    monkeypatch.setattr(evidence, "_is_link", lambda p: p.name == "e.json" or real(p))
+    problems = verify_evidence(path, expected_manifest_sha256=digest)
+    assert any("e.json': unexpected" in p for p in problems)
+
+
+@pytest.mark.parametrize("limit", ["_MAX_CCHIA_FILES", "_MAX_CCHIA_DEPTH"])
+def test_an_output_past_the_limits_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    store = open_store(tmp_path)
+    monkeypatch.setattr(evidence, limit, 0)
+    with pytest.raises(EvidenceError):
+        run_fake_cchia(store, "after")

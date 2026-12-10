@@ -12,6 +12,11 @@ and ``timeline`` puts it there.
 A session without ``manifest_sha256`` has no confirmed seal. Files are not synced to disk: a power
 cut can lose the last events.
 
+CCHIA's output, when a session runs it, lives in ``cchia/before`` and ``cchia/after``: every file
+under them is hashed into the manifest (``files``, by its relative path), so a changed, added or
+removed byte there breaks the seal. Nothing else may be in ``cchia/``. Evidence without ``cchia/``
+has the same manifest as before (ADR-009, amended).
+
 A payload that redaction refuses (it was not normalized, or is over the limit of a normalized
 event) is never stored, not even in part: the event is ``unserializable``, and its payload says
 only the type it had and why (``reason``, one of ``_REASONS``).
@@ -40,6 +45,11 @@ _SESSION = "session.json"
 _MANIFEST = "manifest.json"
 _PARTIAL_MANIFEST = "manifest.partial"
 _EVENTS = "events"
+_CCHIA = "cchia"
+CCHIA_PHASES = ("before", "after")
+# A hostile CCHIA output cannot make verification walk without end.
+_MAX_CCHIA_FILES = 10_000
+_MAX_CCHIA_DEPTH = 16
 
 _EVENT_FILE = re.compile(rf"{_EVENTS}/([0-9]{{6}}|[1-9][0-9]{{6,}})\.json")
 
@@ -95,6 +105,7 @@ class EvidenceStore:
         self._redacting = threading.RLock()
         self._hashes: dict[str, str] = {}  # of every file, in the order they were written
         self._head = ""  # the last of them
+        self._cchia: dict[str, str] = {}  # of CCHIA's files: in the manifest, not in the chain
 
         redacted = self._redactor.redact(info.model_dump(mode="json"))
         if redacted.refused:
@@ -171,7 +182,7 @@ class EvidenceStore:
         """Write the manifest, accept no more events and return the manifest's SHA-256."""
         with self._lock:
             self._begin()
-            manifest = _manifest(self._session_id, self._head, self._hashes)
+            manifest = _manifest(self._session_id, self._head, {**self._hashes, **self._cchia})
             digest = self._write(_PARTIAL_MANIFEST, _encode(manifest))
             # Renaming is the last step, so an interrupted seal never looks like a finished one.
             try:
@@ -183,13 +194,37 @@ class EvidenceStore:
             return digest
 
     def cchia_output(self, phase: str) -> Path:
-        """Skeleton."""
-        (self._path / "cchia").mkdir(exist_ok=True)
-        return self._path / "cchia" / phase
+        """Where CCHIA writes its ``phase`` run (``before`` or ``after``). It is not created here:
+        the runner creates it, and refuses one that exists. ``cchia/`` itself is."""
+        _check_phase(phase)
+        with self._lock:
+            if not self._ready:
+                raise EvidenceError("the evidence is sealed, or a write is in progress or failed")
+            try:
+                (self._path / _CCHIA).mkdir(_FOLDER_MODE, exist_ok=True)
+            except OSError as exc:
+                raise EvidenceError(f"cannot create {_CCHIA}/") from exc
+            return self._path / _CCHIA / phase
 
     def add_cchia(self, phase: str) -> dict[str, str]:
-        """Skeleton."""
-        return {}
+        """Hash every file CCHIA left in ``cchia/<phase>`` into the manifest, and return them.
+
+        A link, a special file or an output over the limits raises ``EvidenceError``: such an
+        output can never verify, and the caller records that CCHIA gave no evidence.
+        """
+        _check_phase(phase)
+        with self._lock:
+            if not self._ready:
+                raise EvidenceError("the evidence is sealed, or a write is in progress or failed")
+            problems: list[str] = []
+            try:
+                found = _cchia_phase(self._path, self._path / _CCHIA / phase, problems)
+            except OSError as exc:
+                raise EvidenceError(f"cannot read {_CCHIA}/{phase}") from exc
+            if problems:
+                raise EvidenceError(f"{_CCHIA}/{phase}: not only regular files, or too many")
+            self._cchia.update(found)
+            return dict(found)
 
     def chain_head(self) -> tuple[int, str]:
         """The number and SHA-256 of the last event written. Event 0 is ``session.json``."""
@@ -279,11 +314,14 @@ def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> N
 
     # Only files found on disk are opened, never a path taken from their content.
     found = set()
+    cchia: dict[str, str] = {}
     for entry in sorted([*path.iterdir(), *(path / _EVENTS).iterdir()]):
         name = entry.relative_to(path).as_posix()
         is_known = name in (_SESSION, _MANIFEST) or _EVENT_FILE.fullmatch(name)
         if is_known and entry.is_file() and not _is_link(entry):
             found.add(name)
+        elif name == _CCHIA and entry.is_dir() and not _is_link(entry):
+            cchia = _cchia_files(path, problems)
         elif name != _EVENTS:
             problems.append(f"{name!r}: unexpected")
 
@@ -314,13 +352,58 @@ def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> N
         problems.append(f"{_MANIFEST}: missing, the session is not sealed")
         return
     # Its only valid content is known, so it is compared and never parsed.
-    valid = _encode(_manifest(session_id, head, hashes))
+    valid = _encode(_manifest(session_id, head, {**hashes, **cchia}))
     manifest = _read_up_to(len(valid), path / _MANIFEST)
     if manifest != valid:
         problems.append(f"{_MANIFEST}: damaged, or does not match the files")
     digest = hashlib.sha256(manifest).hexdigest()
     if expected_manifest not in (None, _NO_OUTSIDE_HASH, digest):
         problems.append(f"{_MANIFEST}: does not have the expected hash")
+
+
+def _check_phase(phase: object) -> None:
+    if phase not in CCHIA_PHASES:
+        raise ValueError(f"phase must be one of {', '.join(CCHIA_PHASES)}")
+
+
+def _cchia_files(path: Path, problems: list[str]) -> dict[str, str]:
+    """The hashes of the files under ``cchia/before`` and ``cchia/after``; anything else there is
+    unexpected."""
+    hashes: dict[str, str] = {}
+    for entry in sorted((path / _CCHIA).iterdir()):
+        if entry.name in CCHIA_PHASES and entry.is_dir() and not _is_link(entry):
+            hashes.update(_cchia_phase(path, entry, problems))
+        else:
+            problems.append(f"{entry.relative_to(path).as_posix()!r}: unexpected")
+    return hashes
+
+
+def _cchia_phase(path: Path, folder: Path, problems: list[str]) -> dict[str, str]:
+    """Hash every regular file under ``folder``, by its path relative to ``path``. Links, special
+    files and whatever goes past the limits are problems; links are never followed."""
+    hashes: dict[str, str] = {}
+    pending = [(folder, 0)]
+    while pending:
+        current, depth = pending.pop()
+        for entry in sorted(current.iterdir()):
+            name = entry.relative_to(path).as_posix()
+            if _is_link(entry):
+                problems.append(f"{name!r}: unexpected")
+            elif entry.is_dir() and depth < _MAX_CCHIA_DEPTH:
+                pending.append((entry, depth + 1))
+            elif entry.is_file() and len(hashes) < _MAX_CCHIA_FILES:
+                hashes[name] = _hash_file(entry)
+            else:
+                problems.append(f"{name!r}: unexpected")
+    return hashes
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for block in iter(lambda: file.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _follows(event: dict[str, object], seq: int, session_id: str, prev_hash: object) -> bool:
