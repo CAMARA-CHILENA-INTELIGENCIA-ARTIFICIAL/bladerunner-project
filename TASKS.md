@@ -80,29 +80,6 @@
 
 ### M1 — Phase 1: safety core
 
-### [TASK-013] CCHIA assessment ingestion and validation
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** TASK-011
-- **Description:** add the CCHIA Security Compiler as a git submodule
-  pinned to a commit, run it as a subprocess before and after each hunt,
-  and ingest its `assessment.json`. The after-pass runs only on a normal
-  close: an abort or a TTL expiry records `cchia_unavailable` instead, so
-  an `observe` session gets the `before` assessment only.
-- **Acceptance criteria:**
-  - [x] Submodule pinned to a commit; its `LICENSE` and `NOTICE.md` are
-        kept.
-  - [x] Every run uses a fresh `--output` directory under
-        `evidence/.../cchia/before` or `after`.
-  - [x] `assessment.json` is validated against CCHIA's JSON Schemas.
-  - [x] `NOT_ASSESSED`, `UNAVAILABLE` and `ERROR` are treated as "no
-        evidence".
-  - [x] CCHIA code is excluded from ruff and mypy.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
-  `NOTICE`.
-
 ### [TASK-014] Ephemeral container with sensors in a target pod
 - **Type:** feature
 - **Milestone:** M1 (Phase 1 — safety core)
@@ -511,6 +488,31 @@
 ---
 
 ## Completed
+
+### [TASK-013] CCHIA assessment ingestion and validation
+> Completed on 2026-12-10.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-011
+- **Description:** add the CCHIA Security Compiler as a git submodule
+  pinned to a commit, run it as a subprocess before and after each hunt,
+  and ingest its `assessment.json`. The after-pass runs only on a normal
+  close: an abort or a TTL expiry records `cchia_unavailable` instead, so
+  an `observe` session gets the `before` assessment only.
+- **Acceptance criteria:**
+  - [x] Submodule pinned to a commit; its `LICENSE` and `NOTICE.md` are
+        kept.
+  - [x] Every run uses a fresh `--output` directory under
+        `evidence/.../cchia/before` or `after`.
+  - [x] `assessment.json` is validated against CCHIA's JSON Schemas.
+  - [x] `NOT_ASSESSED`, `UNAVAILABLE` and `ERROR` are treated as "no
+        evidence".
+  - [x] CCHIA code is excluded from ruff and mypy.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
+  `NOTICE`.
 
 ### [TASK-025] Spike: does containment hold? (reconcilers, probes, suspend)
 > Completed on 2026-12-10.
