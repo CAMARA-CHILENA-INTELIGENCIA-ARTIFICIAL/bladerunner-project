@@ -198,3 +198,52 @@ def test_the_assessment_schema_is_loaded_from_the_submodule() -> None:
     assert ing.assessment_schema(skill) == SCHEMA
     with pytest.raises(ValueError):
         ing.assessment_schema(skill / "missing")
+
+
+def test_a_schema_the_validator_refuses_means_schema_invalid(tmp_path: Path) -> None:
+    got = ing.ingest(write(tmp_path, assessment()), {"pattern": "(?=x)"})
+    assert (got.status, got.reason) == (ing.NO_EVIDENCE, "schema_invalid")
+
+
+def test_malformed_collector_and_applicability_entries_are_ignored(tmp_path: Path) -> None:
+    data = assessment(
+        result("CCHIA-K8S-RBAC-002", "PASS"),
+        collectors=[{"collector_id": "Bad Name!", "status": "AVAILABLE"}, {"status": "AVAILABLE"}],
+        applicability=[
+            {"control_id": 3, "reasons": ["any_of=collector-kubectl-rbac-requested"]},
+            {"control_id": "CCHIA-K8S-RBAC-002", "reasons": "not a list"},
+            {"control_id": "CCHIA-K8S-RBAC-002", "reasons": [7, "x" * 5000]},
+        ],
+    )
+    got = ing.ingest(write(tmp_path, data), SCHEMA)
+    assert got.status == ing.EVIDENCE  # no collector requested: nothing it depends on
+
+
+def test_a_collector_reported_both_ways_is_not_available(tmp_path: Path) -> None:
+    data = assessment(
+        result("CCHIA-K8S-RBAC-002", "PASS"),
+        collectors=[{"collector_id": "kubectl-rbac", "status": "AVAILABLE"}],
+        applicability=[
+            {
+                "control_id": "CCHIA-K8S-RBAC-002",
+                "reasons": ["any_of=collector-kubectl-rbac-requested"],
+            }
+        ],
+    )
+    data["collector_evidence"] = [{"collector_id": "kubectl-rbac", "status": "ERROR"}]
+    assert ing.ingest(write(tmp_path, data), SCHEMA).status == ing.NO_EVIDENCE
+
+
+def test_a_file_that_grows_while_read_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "f").write_bytes(b"x" * 20)
+    monkeypatch.setattr(ing, "MAX_ASSESSMENT_BYTES", 10)
+    with pytest.raises(ValueError):
+        ing._read_limited(tmp_path / "f")
+
+
+def test_an_oversized_manifest_has_no_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = write(tmp_path, "{}")
+    monkeypatch.setattr(ing, "MAX_ASSESSMENT_BYTES", 5)
+    assert ing.ingest(folder, SCHEMA).manifest_sha256 is None
