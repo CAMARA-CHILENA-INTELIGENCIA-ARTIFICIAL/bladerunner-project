@@ -389,7 +389,7 @@ def test_the_engine_refuses_a_sealed_name_set_on_the_instance_after_build() -> N
     assert spy.calls == []
 
 
-def test_a_hook_that_says_canceled_without_a_cancel_is_a_bad_result() -> None:
+def test_a_hook_that_says_canceled_without_a_cancel_is_recorded_as_maybe_applied() -> None:
     rig = Rig()
     spy = rig.spies[ActionName.SUSPEND]
     applied: list[str] = []
@@ -401,4 +401,24 @@ def test_a_hook_that_says_canceled_without_a_cancel_is_a_bad_result() -> None:
     spy._apply = lie  # type: ignore[method-assign]
     result = rig.engine.execute(_decided(rig))
     assert applied
-    assert (result.ok, result.detail) == (False, engine_module.ACTUATOR_BAD_RESULT)
+    assert (result.ok, result.detail) == (False, "canceled_after_start")
+
+
+def test_a_remote_canceled_answer_counts_only_for_a_cancel_before_the_send() -> None:
+    reply = json.dumps({"ok": False, "detail": "canceled"}).encode()
+    handler = type("Canceled", (_Odd,), {"reply": reply, "status": 200})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        rig = Rig(
+            actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)], order_key=K_ACT
+        )
+        result = rig.engine.execute(_decided(rig))  # sent: the local token was not canceled
+        assert (result.ok, result.detail) == (False, "canceled_after_start")
+    finally:
+        server.shutdown()
+        server.server_close()
