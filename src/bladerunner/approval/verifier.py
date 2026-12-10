@@ -363,6 +363,12 @@ class ApprovalVerifier:
                         found = tuple(sorted(set(principals)))
                         return _Signed(payload, reason or ReasonCode.BAD_SIGNATURE, found)
                     principals.append(principal)
+        except sshsig.SshKeygenUntrusted:
+            # The tool stopped being trusted in the middle of the request: what it said before
+            # cannot be believed either, and this is not an unknown signer.
+            return _Signed(
+                payload, ReasonCode.SIGNER_TOOL_UNTRUSTED, tuple(sorted(set(principals)))
+            )
         except sshsig.SshKeygenBusy:
             # No slot within the wait: fail closed, and stop here so the request costs no more.
             return _Signed(payload, ReasonCode.SIGNER_BUSY, tuple(sorted(set(principals))))

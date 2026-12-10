@@ -408,15 +408,24 @@ def _launch(binary: str) -> Iterator[tuple[str, tuple[int, ...]] | None]:
         os.close(fd)
 
 
+def _untrusted() -> SshKeygenUntrusted:
+    return SshKeygenUntrusted(
+        f"{ReasonCode.SIGNER_TOOL_UNTRUSTED.value}: the configured ssh-keygen"
+        f" ({configured_path()}) is missing, not trusted or older than OpenSSH 8.2"
+    )
+
+
 def _run(args: list[str], payload: bytes | None) -> tuple[int, bytes] | None:
-    """Run the trusted ssh-keygen; (returncode, stdout), or None if it is untrusted (also when it
-    fails the check just before the start) or the run was not clean."""
+    """Run the trusted ssh-keygen; (returncode, stdout), or None if the run was not clean.
+
+    An untrusted tool is not a run that failed: it raises SshKeygenUntrusted, also when the tool
+    fails the check just before the start, in the middle of a request."""
     binary = _binary()
     if binary is None:
-        return None
+        raise _untrusted()
     with _launch(binary) as launch:
         if launch is None:
-            return None
+            raise _untrusted()
         executable, fds = launch
         handle = executable if executable != binary else None
         done = _spawn([binary, *args], payload, executable=handle, pass_fds=fds)
@@ -431,10 +440,7 @@ def sign(payload: bytes, key: Path) -> bytes:
     over MAX_PAYLOAD_BYTES or a non-zero exit code. It never returns empty bytes.
     """
     if _binary() is None:
-        raise SshKeygenUntrusted(
-            f"{ReasonCode.SIGNER_TOOL_UNTRUSTED.value}: the configured ssh-keygen"
-            f" ({configured_path()}) is missing, not trusted or older than OpenSSH 8.2"
-        )
+        raise _untrusted()
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise SshKeygenFailed("payload is too large to sign")
     done = _run(["-Y", "sign", "-f", str(key), "-n", NAMESPACE], payload)
@@ -469,7 +475,9 @@ def verify(
 ) -> bool:
     """True only if ssh-keygen exits 0 for this principal and namespace.
 
-    It raises only SshKeygenBusy (no slot was free, nothing ran); anything else is False."""
+    It raises SshKeygenUntrusted when the tool is not trusted (also when it stops being trusted
+    just before the run) and SshKeygenBusy when no slot was free: nothing ran in either case. Any
+    other failure is False."""
     if len(signature) > MAX_SIGNATURE_BYTES or len(payload) > MAX_PAYLOAD_BYTES:
         return False
     try:
@@ -498,11 +506,12 @@ def find_principals(signature: bytes, signers: Path) -> tuple[str, ...] | None:
     """Candidate principals whose key made ``signature``; None if ssh-keygen could not run.
 
     ``()`` means that it ran and matched no key (ssh-keygen exits non-zero then, as it does for
-    a malformed signature). None means that it did not run or did not finish: no binary, a
+    a malformed signature). None means that it did not run or did not finish: a missing file, a
     timeout, an OS error, an argument it cannot take, a signature over the cap, or a child killed
     by a signal.
 
-    It raises SshKeygenBusy when no slot was free: nothing ran.
+    It raises SshKeygenUntrusted when the tool is not trusted, and SshKeygenBusy when no slot was
+    free: nothing ran in either case.
 
     It ignores the namespace, so it never decides anything by itself. Its output may be a
     pattern or a list from the signers file: callers must only pass to ``verify -I`` principals
