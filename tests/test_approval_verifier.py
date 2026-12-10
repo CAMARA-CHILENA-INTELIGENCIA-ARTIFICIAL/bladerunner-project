@@ -36,7 +36,7 @@ from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from tests.approval_bench import OTHER_UID, ROLES, TWO_PERSON, VALIDITY, Bench, stamp, target
-from tests.hunt_fakes import EngineDriver
+from tests.hunt_fakes import EngineDriver, binding_of
 from tests.sshsig_fakes import plant_fake_ssh_keygen
 
 Keys = dict[str, Path]
@@ -1303,3 +1303,31 @@ def test_the_verifier_shows_what_it_enforces_read_only(tmp_path: Path, approval_
     for name in ("signers_text", "roles", "two_person_rungs", "max_validity"):
         with pytest.raises(AttributeError):
             setattr(verifier, name, None)
+
+
+# --- Only the engine settles an approval through the verifier (ADR-014, decision D) --------
+
+
+def test_verify_is_private_and_needs_the_engine_binding(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    from bladerunner.hunt.gate import EngineBinding
+
+    (tmp_path / "evidence").mkdir()
+    spy = SpyNonces(NonceStore(tmp_path / "evidence"))
+    bench = Bench(tmp_path, approval_keys, nonces=spy)
+    other = Bench(tmp_path / "other", approval_keys)
+    request = signed(bench)
+    assert not hasattr(ApprovalVerifier, "verify")
+    foreign = binding_of(other.session)
+    for binding in (None, object(), foreign):
+        with pytest.raises(TypeError):
+            bench.verifier._verify(request, bench.session, binding)  # type: ignore[arg-type]
+    assert isinstance(foreign, EngineBinding)
+    assert spy.calls == []
+    assert bench.events("approval_accepted") == []
+    assert bench.events("approval_rejected") == []
+    # The nonce was kept: with the session's own binding the same request is accepted once.
+    verified = bench.verifier._verify(request, bench.session, binding_of(bench.session))
+    assert verified.payload.nonce == bench.cp.nonce
+    assert len(bench.events("approval_accepted")) == 1
