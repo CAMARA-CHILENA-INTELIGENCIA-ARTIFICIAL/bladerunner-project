@@ -32,8 +32,15 @@ _CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 Handler = Callable[[Mapping[str, object]], object]
 
 
+PROTOCOL_VERSION: Final = 1
+
+
 class WireError(Exception):
     """The peer closed early or sent something that is not a message."""
+
+
+class DeadlineExceeded(WireError):
+    """The request's deadline passed before its answer arrived."""
 
 
 class RequestRefused(Exception):
@@ -111,7 +118,13 @@ def answer(sock: socket.socket, handlers: Mapping[str, Handler]) -> None:
     send_message(sock, _dispatch(recv_message(sock), handlers))
 
 
-def call(sock: socket.socket, op: str, args: Mapping[str, object] | None = None) -> object:
+def call(
+    sock: socket.socket,
+    op: str,
+    args: Mapping[str, object] | None = None,
+    *,
+    deadline_s: float = 5.0,
+) -> object:
     """Send one request and return its result; ``RequestRefused`` with the peer's code."""
     send_message(sock, {"op": op, "args": dict(args or {})})
     reply = recv_message(sock)

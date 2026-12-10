@@ -53,8 +53,8 @@ def _pair() -> tuple[socket.socket, socket.socket]:
 def test_a_message_is_one_length_prefixed_json_object() -> None:
     left, right = _pair()
     with left, right:
-        send_message(left, {"op": "ping", "args": {}})
-        assert recv_message(right) == {"op": "ping", "args": {}}
+        send_message(left, {"v": 1, "type": "ping", "args": {}})
+        assert recv_message(right) == {"v": 1, "type": "ping", "args": {}}
 
 
 @pytest.mark.parametrize(
@@ -98,7 +98,8 @@ def _frame(value: object) -> bytes:
 
 def test_answer_dispatches_to_the_handler_of_the_op() -> None:
     handlers = {"echo": lambda args: {"seen": args["x"]}}
-    assert _served(handlers, {"op": "echo", "args": {"x": 1}}) == {
+    assert _served(handlers, {"v": 1, "type": "echo", "args": {"x": 1}}) == {
+        "v": 1,
         "ok": True,
         "result": {"seen": 1},
     }
@@ -107,12 +108,12 @@ def test_answer_dispatches_to_the_handler_of_the_op() -> None:
 @pytest.mark.parametrize(
     ("request_", "error"),
     [
-        ({"op": "nope", "args": {}}, "unknown_op"),
-        ({"op": 3, "args": {}}, "bad_request"),
-        ({"op": "echo", "args": []}, "bad_request"),
-        ({"op": "echo", "args": {}, "extra": 1}, "bad_request"),
-        ({"op": "refuse", "args": {}}, "not_now"),
-        ({"op": "crash", "args": {}}, "internal_error"),
+        ({"v": 1, "type": "nope", "args": {}}, "unknown_type"),
+        ({"v": 1, "type": 3, "args": {}}, "bad_request"),
+        ({"v": 1, "type": "echo", "args": []}, "bad_request"),
+        ({"v": 1, "type": "echo", "args": {}, "extra": 1}, "bad_request"),
+        ({"v": 1, "type": "refuse", "args": {}}, "not_now"),
+        ({"v": 1, "type": "crash", "args": {}}, "internal_error"),
     ],
 )
 def test_answer_refuses_with_a_code(request_: object, error: str) -> None:
@@ -123,7 +124,7 @@ def test_answer_refuses_with_a_code(request_: object, error: str) -> None:
         raise RuntimeError("secret detail")
 
     handlers = {"echo": lambda args: args, "refuse": refuse, "crash": crash}
-    assert _served(handlers, request_) == {"ok": False, "error": error}
+    assert _served(handlers, request_) == {"v": 1, "ok": False, "error": error}
 
 
 def test_call_returns_the_result_or_raises_the_code() -> None:
@@ -139,7 +140,7 @@ def test_call_returns_the_result_or_raises_the_code() -> None:
         thread.start()
         with pytest.raises(RequestRefused) as refused:
             call(left, "ping", {"a": 1})
-        assert refused.value.code == "unknown_op"
+        assert refused.value.code == "unknown_type"
         thread.join(5)
 
 
@@ -207,7 +208,7 @@ def test_the_server_bounds_its_connections() -> None:
     port = listener.getsockname()[1]
     try:
         first = socket.create_connection(("127.0.0.1", port), timeout=5)
-        send_message(first, {"op": "slow", "args": {}})
+        send_message(first, {"v": 1, "type": "slow", "args": {}})
         for _ in range(200):  # until the first one is being served
             if server.active() == 1:
                 break
