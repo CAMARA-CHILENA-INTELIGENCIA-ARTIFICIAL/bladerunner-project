@@ -170,3 +170,12 @@ def test_markdown_table_shows_inconclusive_as_its_own_label() -> None:
     rows = h.summarize([rec(rep=i, trigger_failed=True) for i in range(1, 11)])
     assert rows[0]["verdict"] == "inconclusive"
     assert "| inconclusive |" in h.markdown_table(rows)
+
+
+def test_evidence_of_undoing_wins_over_a_failed_trigger() -> None:
+    assert h.classify(rec(trigger_failed=True, uid_after="u2")) == "does_not_hold"
+    assert h.classify(rec(trigger_failed=True, restart_count_after=1)) == "does_not_hold"
+    assert h.classify(rec(trigger_failed=True, t_restart=20.0)) == "does_not_hold"
+    assert h.classify(rec(trigger_failed=True, t_revert=12.5)) == "does_not_hold"
+    assert h.classify(rec(trigger_failed=True, extra_step="s", t_revert=1.0)) == "does_not_hold"
+    assert h.classify(rec(trigger_failed=True)) == "inconclusive"
