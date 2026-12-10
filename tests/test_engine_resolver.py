@@ -164,3 +164,19 @@ def test_the_controller_refuses_a_bad_resolve_request(args: dict[str, object]) -
     with pytest.raises(RequestRefused) as refused:
         handler(args)
     assert refused.value.code == "bad_request"
+
+
+def test_a_failed_cluster_lookup_is_a_code_without_its_text() -> None:
+    from bladerunner.controller.wire import RequestRefused
+
+    class Broken:
+        def current_uid(self, target: TargetRef) -> str | None:
+            raise ConnectionError("token=abc")
+
+    handler = resolve_target_handler(Broken())
+    args = {"cluster": "local", "namespace": "agents", "kind": "Pod", "name": "a"}
+    with pytest.raises(RequestRefused) as refused:
+        handler(args)
+    assert refused.value.code == "unresolved"
+    with pytest.raises(ValueError):
+        RemoteTargetResolver(lambda: socket.socket(), deadline_s=0)
