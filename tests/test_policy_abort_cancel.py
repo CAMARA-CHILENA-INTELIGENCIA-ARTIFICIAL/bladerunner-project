@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""On abort the engine sends a signed ``cancel(decision_id)`` to the actuator process (D7.2),
+off the abort path: an abort waits for nobody, and the outcome of the send is recorded."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+import pytest
+
+from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.policy.actuators import ActionOrder, ActionResult
+from bladerunner.policy.capability import KIND_ACT, OrderKey, OrderVerifier
+from bladerunner.policy.engine import CancelSender, PolicyEngine
+from bladerunner.policy.models import ActionName
+from tests.test_policy_engine import UID, Rig
+
+K_ACT = OrderKey(b"a" * 32)
+URL = "http://actuator.bladerunner-system:8080"
+
+
+class Posts:
+    """Stands for the HTTP post: records each envelope and answers ``answer``."""
+
+    def __init__(self, answer: tuple[bool, str] = (True, "canceled_late")) -> None:
+        self.sent: list[tuple[str, bytes, float]] = []
+        self.answer = answer
+        self.hang: threading.Event | None = None
+
+    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+        self.sent.append((url, envelope, timeout_s))
+        if self.hang is not None:
+            self.hang.wait(10)
+        return self.answer
+
+
+def _rig(posts: Posts) -> tuple[Rig, CancelSender]:
+    rig = Rig(order_key=K_ACT)
+    sender = CancelSender(
+        K_ACT, URL, clock=lambda: rig.clock.now().timestamp(), post=posts, timeout_s=1.5
+    )
+    rig.engine._cancel_sender = sender  # what the engine process passes at build
+    return rig, sender
+
+
+def _abort_during_the_action(rig: Rig, after: Any = None) -> None:
+    spy = rig.spies[ActionName.SUSPEND]
+    real = spy._apply
+
+    def abort_mid_call(order: ActionOrder) -> ActionResult:
+        rig.session.apply(Event.ABORT, actor="alice", detail="operator")
+        if after is not None:
+            after()
+        return real(order)
+
+    spy._apply = abort_mid_call  # type: ignore[method-assign]
+
+
+def _decided(rig: Rig) -> Any:
+    record = rig.engine.propose(rig.proposal())
+    return rig.engine.decide(record.proposal_id)
+
+
+def test_an_abort_during_the_action_sends_a_signed_cancel_of_its_decision() -> None:
+    posts = Posts()
+    rig, sender = _rig(posts)
+    _abort_during_the_action(rig)
+    decision = _decided(rig)
+    rig.engine.execute(decision)
+    assert rig.session.state is State.CLOSED
+    assert posts.sent == []  # nothing on the abort path
+    sender.poll_once()
+    assert len(posts.sent) == 1
+    ((url, envelope, timeout_s),) = posts.sent
+    assert (url, timeout_s) == (URL, 1.5)
+    verifier = OrderVerifier(
+        K_ACT,
+        kind=KIND_ACT,
+        actions=frozenset({"cancel"}),
+        clock=lambda: rig.clock.now().timestamp(),
+    )
+    order = verifier.verify(envelope)
+    assert (order.action, order.decision_id) == ("cancel", decision.decision_id)
+    assert order.session_id == rig.session.info.session_id
+    assert (order.target.name, order.target.uid) == ("suspect-0", UID)
+    assert sender.outcomes() == [(decision.decision_id, "canceled_late")]
+    sender.poll_once()
+    assert len(posts.sent) == 1  # once per decision
+
+
+def test_an_action_that_finishes_without_an_abort_sends_no_cancel() -> None:
+    posts = Posts()
+    rig, sender = _rig(posts)
+    assert rig.engine.execute(_decided(rig)).ok
+    sender.poll_once()
+    assert posts.sent == []
+    assert sender.outcomes() == []
+    assert sender.watched() == 0
+
+
+def test_a_failed_send_is_recorded_and_not_raised() -> None:
+    posts = Posts()
+
+    def refuse(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+        raise ConnectionRefusedError("down")
+
+    rig, sender = _rig(posts)
+    sender._post = refuse
+    _abort_during_the_action(rig)
+    decision = _decided(rig)
+    rig.engine.execute(decision)
+    sender.poll_once()
+    assert sender.outcomes() == [(decision.decision_id, "send_failed")]
+
+
+def test_the_abort_does_not_wait_for_a_hung_actuator() -> None:
+    posts = Posts()
+    posts.hang = threading.Event()
+    rig, sender = _rig(posts)
+    sender.start()
+    try:
+        times: list[float] = []
+
+        def wait_for_the_send() -> None:
+            deadline = time.monotonic() + 5
+            while not posts.sent and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+        _abort_during_the_action(rig, after=wait_for_the_send)
+        started = time.monotonic()
+        rig.engine.execute(_decided(rig))
+        times.append(time.monotonic() - started)
+        assert posts.sent  # the sender thread is stuck in the post
+        started = time.monotonic()
+        rig.session.apply(Event.ABORT, actor="bob")  # a second abort: closed already, at once
+        times.append(time.monotonic() - started)
+        assert all(t < 5 for t in times)
+    finally:
+        posts.hang.set()
+        sender.close()
+    assert sender.outcomes()[-1][1] == "canceled_late"
+
+
+def test_the_sender_checks_what_it_is_given() -> None:
+    with pytest.raises(TypeError):
+        CancelSender(b"a" * 32, URL)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        CancelSender(K_ACT, "https://actuator:8443")
+    with pytest.raises(ValueError):
+        CancelSender(K_ACT, URL, timeout_s=0)
+    rig = Rig()
+    args = (rig.policy, list(rig.spies.values()), rig.verifier, rig.checker, rig.clock)
+    with pytest.raises(TypeError):
+        PolicyEngine(*args, order_key=K_ACT, cancel_sender=object())  # type: ignore[arg-type]
+    with pytest.raises(ValueError):  # a cancel needs the engine to sign its orders
+        PolicyEngine(*args, cancel_sender=CancelSender(K_ACT, URL))

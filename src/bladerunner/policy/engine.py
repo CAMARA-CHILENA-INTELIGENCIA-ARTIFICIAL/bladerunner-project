@@ -594,6 +594,28 @@ def _check_verifier(verifier: ApprovalVerifier, policy: Policy) -> None:
         raise ValueError(f"the verifier does not enforce this policy: {', '.join(mismatches)}")
 
 
+class CancelSender:
+    """Skeleton (red): sends nothing yet."""
+
+    def __init__(self, key: OrderKey, url: str, **options: Any) -> None:
+        self._post = options.get("post")
+
+    def poll_once(self) -> None:
+        return None
+
+    def outcomes(self) -> list[tuple[str, str]]:
+        return []
+
+    def watched(self) -> int:
+        return 0
+
+    def start(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
 class PolicyEngine:
     """The deterministic policy engine of one hunt session: the only caller of an actuator.
 
@@ -615,6 +637,7 @@ class PolicyEngine:
         clock: Clock,
         *,
         order_key: OrderKey | None = None,
+        cancel_sender: CancelSender | None = None,
     ) -> None:
         if not isinstance(policy, Policy):
             raise TypeError("policy must be a loaded Policy")
