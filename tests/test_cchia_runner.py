@@ -73,11 +73,14 @@ def test_the_child_environment_holds_only_the_allowed_variables(
 
 
 def test_the_argv_is_isolated_and_names_the_scope(tmp_path: Path) -> None:
+    binary, digest = _fake_kubectl(tmp_path)
     config = fake_config(
         tmp_path / "fake",
         "env",
         collectors=("kubectl-rbac", "kubectl-workloads"),
         collector_timeout_s=7,
+        kubectl=binary,
+        kubectl_sha256=digest,
     )
     output = tmp_path / "out"
     assert runner.run(config, output, "agents").outcome == "completed"
@@ -453,3 +456,7 @@ def test_without_collectors_path_is_only_the_interpreter(tmp_path: Path) -> None
     )
     env = json.loads((output / "seen.json").read_text(encoding="utf-8"))["env"]
     assert env["PATH"].split(os.pathsep) == _base_path()
+
+
+def test_a_cycle_in_the_process_table_ends() -> None:
+    assert runner._descendants(10, [(11, 10), (10, 11), (12, 11), (12, 11)]) == {11, 12}

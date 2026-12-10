@@ -1,27 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""Run the CCHIA Security Compiler in a subprocess, with a deadline that kills its whole tree.
+r"""Run the CCHIA Security Compiler in a subprocess, with a deadline that kills its whole tree.
 
 CCHIA runs from its own venv (``.cchia-venv``, see ``scripts/cchia_env.py``) with ``-I``, never
 through a shell, from an empty working directory, over an empty ``--target``, and with an
 environment that holds only ``PATH``, ``KUBECONFIG`` (if given) and, on Windows, ``SYSTEMROOT``.
+``PATH`` is built here from absolute directories only: the directory of this interpreter (and
+``%SystemRoot%\System32`` on Windows) and, when collectors run, a private 0o700 directory that
+holds a copy of the caller's ``kubectl`` whose sha256 matched the pin. Collectors without a pinned
+``kubectl`` are refused before anything starts (``not_started``, ``kubectl_not_pinned``).
 Its ``--output`` must be a directory that does not exist yet: it is created here, empty, owner
 only, so a run never mixes with an earlier one. Nothing it prints is read; what it writes is
 hostile data that ``bladerunner.cchia.ingest`` validates.
 
 The deadline covers the whole run. When it passes, or when CCHIA exits, every process it started
-is killed: on POSIX its process group (it runs in a new session), on Windows the job object it is
-assigned to right after it starts. A grandchild started in the instant before that assignment
-could escape the job (Windows); CCHIA starts none that early.
+is killed: on Windows the job object it is assigned to right after it starts; on POSIX its process
+group (it runs in a new session) and, on Linux, every descendant found in ``/proc`` (CCHIA starts
+its check workers in sessions of their own, out of the group). The descendants are listed before
+anything is killed, killed, and listed again, a bounded number of times. Known gaps, declared:
+on Windows a grandchild started in the instant before the job assignment could escape the job;
+on Linux a worker whose parent dies before the sweep (a double fork) is re-parented away and the
+sweep cannot see it, and after a normal exit of CCHIA its orphaned workers are out of the tree
+(``PR_SET_CHILD_SUBREAPER`` would catch them, but it is process-wide and would also re-parent
+other orphans to this process, so it is not set); on other POSIX systems (macOS) only the group
+is killed. Once the output directory exists the runner never raises: any failure is an outcome.
 """
 
 from __future__ import annotations
 
 import ctypes
 import dataclasses
+import hashlib
 import os
+import shutil
 import signal
 import subprocess  # nosec B404 - fixed argv lists, never a shell
+import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import suppress
@@ -42,8 +56,7 @@ class CchiaConfig:
     collector_timeout_s: int = 30
     collectors: tuple[str, ...] = ()
     kubeconfig: Path | None = None
-    path: str = ""  # PATH of the child; empty means os.defpath
-    kubectl: Path | None = None
+    kubectl: Path | None = None  # required with collectors, with its sha256
     kubectl_sha256: str | None = None
 
     def __post_init__(self) -> None:
@@ -58,7 +71,7 @@ class CchiaConfig:
 
 @dataclasses.dataclass(frozen=True)
 class RunResult:
-    """``outcome``: completed, failed, timeout, output_exists or not_started."""
+    """``outcome``: completed, failed, timeout, error, output_exists or not_started."""
 
     outcome: str
     returncode: int | None
@@ -76,8 +89,17 @@ def build_argv(config: CchiaConfig, output: Path, target: Path, namespace: str) 
     return argv
 
 
-def child_env(config: CchiaConfig) -> dict[str, str]:
-    env = {"PATH": config.path or os.defpath}
+def base_path() -> list[str]:
+    """The directories every run's ``PATH`` holds: this interpreter's, and System32 on Windows."""
+    entries = [str(Path(sys.executable).parent)]
+    if os.name == "nt":
+        entries.append(str(Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"))
+    return entries
+
+
+def child_env(config: CchiaConfig, kubectl_dir: Path | None = None) -> dict[str, str]:
+    entries = ([str(kubectl_dir)] if kubectl_dir is not None else []) + base_path()
+    env = {"PATH": os.pathsep.join(entries)}
     if config.kubeconfig is not None:
         env["KUBECONFIG"] = str(config.kubeconfig)
     if os.name == "nt":
@@ -97,8 +119,44 @@ class ProcessTree(Protocol):
     def close(self) -> None: ...
 
 
+MAX_KILL_PASSES = 8
+
+
+def proc_table(root: Path = Path("/proc")) -> list[tuple[int, int]]:
+    """(pid, parent pid) of every process listed in ``root`` (Linux ``/proc``); empty elsewhere."""
+    table = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            text = (root / name / "stat").read_text(encoding="ascii", errors="replace")
+            fields = text[text.rindex(")") + 1 :].split()
+            table.append((int(name), int(fields[1])))
+        except (OSError, ValueError, IndexError):
+            continue  # gone, or not a stat line
+    return table
+
+
+def _descendants(root: int, table: list[tuple[int, int]]) -> set[int]:
+    children: dict[int, list[int]] = {}
+    for pid, parent in table:
+        children.setdefault(parent, []).append(pid)
+    found: set[int] = set()
+    pending = [root]
+    while pending:
+        for child in children.get(pending.pop(), []):
+            if child not in found and child != root:
+                found.add(child)
+                pending.append(child)
+    return found
+
+
 class ProcessGroup:
-    """POSIX: the child leads a new session, and the whole group is killed."""
+    """POSIX: the child leads a new session; every descendant in ``/proc`` and the group die."""
 
     def __init__(
         self,
@@ -108,14 +166,26 @@ class ProcessGroup:
     ) -> None:
         self.popen_kwargs: dict[str, Any] = {"start_new_session": True}
         self._killpg = killpg or getattr(os, "killpg")  # noqa: B009 - absent on Windows
+        self._processes = processes or (proc_table if sys.platform.startswith("linux") else list)
+        self._kill = kill or os.kill
         self._signal = int(getattr(signal, "SIGKILL", 9))
 
     def attach(self, process: subprocess.Popen[bytes]) -> None:
         """Nothing to do: the group exists from the start."""
 
     def kill(self, process: subprocess.Popen[bytes]) -> None:
-        with suppress(ProcessLookupError, PermissionError):
-            self._killpg(process.pid, self._signal)
+        killed: set[int] = set()
+        for _ in range(MAX_KILL_PASSES):
+            # Listed before any kill: a killed parent's children are re-parented out of sight.
+            found = _descendants(process.pid, list(self._processes())) - killed
+            for pid in found:
+                with suppress(ProcessLookupError, PermissionError):
+                    self._kill(pid, self._signal)
+            with suppress(ProcessLookupError, PermissionError):
+                self._killpg(process.pid, self._signal)
+            if not found:
+                return
+            killed |= found
 
     def close(self) -> None:
         """Nothing to release."""
@@ -205,17 +275,43 @@ def run(
     *,
     tree_factory: Callable[[], ProcessTree] = default_tree,
 ) -> RunResult:
-    """Run CCHIA once into ``output``, which must not exist; its parent must."""
+    """Run CCHIA once into ``output``, which must not exist; its parent must.
+
+    It never raises once ``output`` exists: every failure is an outcome, so the caller can always
+    account for what is in it.
+    """
+    if config.collectors and (config.kubectl is None or not config.kubectl_sha256):
+        return RunResult("not_started", None, output, "kubectl_not_pinned")
     try:
         output.mkdir(_OUTPUT_MODE)
     except FileExistsError:
         return RunResult("output_exists", None, output)
     except OSError:
         return RunResult("not_started", None, output)
-    with tempfile.TemporaryDirectory(prefix="cchia-") as work:
-        target = Path(work) / "target"
-        target.mkdir()
-        return _run_in(config, output, namespace, Path(work), target, tree_factory)
+    try:
+        with tempfile.TemporaryDirectory(prefix="cchia-", ignore_cleanup_errors=True) as work:
+            target = Path(work) / "target"
+            target.mkdir()
+            kubectl_dir = None
+            if config.collectors:
+                kubectl_dir = _stage_kubectl(config, Path(work) / "bin")
+                if kubectl_dir is None:
+                    return RunResult("not_started", None, output, "kubectl_sha256_mismatch")
+            return _run_in(config, output, namespace, Path(work), target, kubectl_dir, tree_factory)
+    except Exception:  # noqa: BLE001 - the output exists: the caller must get an outcome
+        return RunResult("error", None, output)
+
+
+def _stage_kubectl(config: CchiaConfig, folder: Path) -> Path | None:
+    """Copy the pinned kubectl into a private folder; None unless the copy has the pinned sha256."""
+    assert config.kubectl is not None  # nosec B101 - checked by run() before
+    folder.mkdir(0o700)
+    name = "kubectl.exe" if os.name == "nt" else "kubectl"
+    copy = folder / name
+    shutil.copyfile(config.kubectl, copy)
+    os.chmod(copy, 0o700)
+    digest = hashlib.sha256(copy.read_bytes()).hexdigest()
+    return folder if digest == str(config.kubectl_sha256).lower() else None
 
 
 def _run_in(
@@ -224,6 +320,7 @@ def _run_in(
     namespace: str,
     work: Path,
     target: Path,
+    kubectl_dir: Path | None,
     tree_factory: Callable[[], ProcessTree],
 ) -> RunResult:
     try:
@@ -235,7 +332,7 @@ def _run_in(
             process = subprocess.Popen(  # nosec B603 - argv built here, never a shell
                 build_argv(config, output, target, namespace),
                 cwd=work,
-                env=child_env(config),
+                env=child_env(config, kubectl_dir),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -252,17 +349,11 @@ def _run_in(
         except OSError:
             return RunResult("not_started", None, output)
         finally:
-            tree.kill(process)
-            process.kill()
-            process.wait()
+            try:
+                tree.kill(process)
+            finally:
+                process.kill()
+                process.wait()
         return RunResult("completed" if code == 0 else "failed", code, output)
     finally:
         tree.close()
-
-
-MAX_KILL_PASSES = 0
-
-
-def proc_table(root: Path = Path("/proc")) -> list[tuple[int, int]]:
-    """Skeleton."""
-    return []

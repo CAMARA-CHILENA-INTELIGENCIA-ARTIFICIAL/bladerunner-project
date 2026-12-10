@@ -11,7 +11,8 @@ CCHIA only observes: nothing it writes reaches the policy engine or any actuator
 
 from __future__ import annotations
 
-import shutil  # noqa: F401 - used by the fix that follows
+import os
+import shutil
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -60,12 +61,20 @@ class CchiaAssessor:
             output = recorder.cchia_output(phase)
         except (EvidenceError, ValueError):
             return _unavailable("output_unavailable")
-        done = self._run(self._config, output, info.scope.namespace)
-        if output.is_dir() and done.outcome != "output_exists":
-            try:
-                recorder.add_cchia(phase)
-            except EvidenceError:
-                return _unavailable("output_rejected")
+        done: RunResult | None = None
+        try:
+            done = self._run(self._config, output, info.scope.namespace)
+        except Exception:  # noqa: BLE001 - a runner failure is no evidence, never a broken seal
+            done = RunResult("error", None, output)
+        finally:
+            # Whatever CCHIA left is either sealed into the manifest or removed: never left over.
+            refusal = (
+                None
+                if done and done.outcome == "output_exists"
+                else _account(recorder, phase, output)
+            )
+        if refusal is not None:
+            return refusal
         if done.outcome != "completed":
             return _unavailable(done.outcome)
         try:
@@ -73,6 +82,45 @@ class CchiaAssessor:
         except ValueError:
             return _unavailable("schema_unavailable")
         return ASSESSMENT, _ingest.ingest(output, schema).payload(phase)
+
+
+def _account(
+    recorder: EvidenceStore, phase: str, output: Path
+) -> tuple[str, Mapping[str, object]] | None:
+    """Hash the output into the manifest; if the evidence refuses it, remove it and say so."""
+    if not os.path.lexists(output):
+        return None
+    try:
+        if _is_link(output) or not output.is_dir():
+            raise EvidenceError("the output is not a plain directory")
+        recorder.add_cchia(phase)
+    except EvidenceError:
+        kind, payload = _unavailable("output_refused")
+        return kind, {**payload, "output_removed": _discard(output)}
+    return None
+
+
+def _discard(output: Path) -> bool:
+    """Remove a refused output without following any link in it; False if anything is left."""
+    try:
+        if _is_link(output) or not output.is_dir():
+            try:
+                os.unlink(output)
+            except OSError:
+                os.rmdir(output)  # a Windows junction
+        else:
+            shutil.rmtree(output)  # never follows links (or junctions) inside the tree
+    except OSError:
+        return False
+    return not os.path.lexists(output)
+
+
+def _is_link(path: Path) -> bool:
+    try:
+        os.readlink(path)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _unavailable(reason: str) -> tuple[str, Mapping[str, object]]:

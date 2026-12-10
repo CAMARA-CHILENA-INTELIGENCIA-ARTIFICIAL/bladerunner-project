@@ -179,7 +179,7 @@ def test_an_output_the_evidence_refuses_gives_no_evidence(
     config = fake_config(tmp_path / "fake", "assessment", assessment=data)
     assessor = cchia.CchiaAssessor(config, schema=SCHEMA)
     kind, payload = assessor("before", SimpleNamespace(scope=SCOPE), _store(tmp_path / "ev"))  # type: ignore[arg-type]
-    assert (kind, payload["reason"]) == ("cchia_unavailable", "output_rejected")
+    assert (kind, payload["reason"]) == ("cchia_unavailable", "output_refused")
 
 
 def test_a_missing_schema_gives_no_evidence(tmp_path: Path) -> None:
@@ -279,3 +279,54 @@ def test_a_refused_output_that_cannot_be_removed_is_reported_and_not_intact(
         ("output_refused", False),
         ("output_refused", False),
     ]
+
+
+def _file_instead_of_output(config: Any, output: Path, namespace: str) -> Any:
+    output.write_text("not a directory", encoding="utf-8")
+    return cchia.RunResult("completed", 0, output)
+
+
+def test_an_output_that_is_not_a_directory_is_removed(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")
+    assessor = cchia.CchiaAssessor(config, schema=SCHEMA, runner=_file_instead_of_output)
+    session = open_session(tmp_path / "ev", assessor)
+    close_and_verify(tmp_path / "ev", session)
+    events = cchia_events(tmp_path / "ev", session)
+    assert [(p["reason"], p["output_removed"]) for _, p in events] == [
+        ("output_refused", True),
+        ("output_refused", True),
+    ]
+
+
+def test_an_output_that_cannot_be_unlinked_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def stuck(path: object) -> None:
+        raise PermissionError("in use")
+
+    config = fake_config(tmp_path / "fake", "env")
+    assessor = cchia.CchiaAssessor(config, schema=SCHEMA, runner=_file_instead_of_output)
+    monkeypatch.setattr(cchia.os, "unlink", stuck)
+    _, payload = assessor("before", SimpleNamespace(scope=SCOPE), _store(tmp_path / "ev"))  # type: ignore[arg-type]
+    assert (payload["reason"], payload["output_removed"]) == ("output_refused", False)
+
+
+def test_an_output_replaced_by_a_link_is_unlinked_not_followed(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("kept", encoding="utf-8")
+
+    def as_link(config: Any, output: Path, namespace: str) -> Any:
+        os.symlink(outside, output, target_is_directory=True)
+        return cchia.RunResult("completed", 0, output)
+
+    try:
+        os.symlink(outside, tmp_path / "probe", target_is_directory=True)
+    except OSError:
+        pytest.skip("this account cannot create symbolic links")
+    assessor = cchia.CchiaAssessor(
+        fake_config(tmp_path / "fake", "env"), schema=SCHEMA, runner=as_link
+    )
+    _, payload = assessor("before", SimpleNamespace(scope=SCOPE), _store(tmp_path / "ev"))  # type: ignore[arg-type]
+    assert (payload["reason"], payload["output_removed"]) == ("output_refused", True)
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "kept"
