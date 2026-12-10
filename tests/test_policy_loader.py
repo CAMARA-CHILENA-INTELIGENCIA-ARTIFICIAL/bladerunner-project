@@ -651,7 +651,7 @@ def test_a_huge_integer_is_refused(policy_dir: Path) -> None:
 
 @pytest.mark.parametrize("name", FILES[4:])
 def test_a_schema_the_validator_does_not_accept_is_refused(policy_dir: Path, name: str) -> None:
-    (policy_dir / name).write_text('{"pattern": "^a$"}', encoding="utf-8")
+    (policy_dir / name).write_text('{"oneOf": []}', encoding="utf-8")
     refused(policy_dir, name)
 
 

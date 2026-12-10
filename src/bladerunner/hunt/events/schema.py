@@ -3,24 +3,32 @@
 """A minimal JSON Schema validator, and the loader of the event and window schemas.
 
 It understands a fixed set of keywords (``SUPPORTED_KEYWORDS``) and refuses any other one, so a
-schema cannot quietly mean more than this module checks. There is no ``pattern``, ``format`` or
-combinator: nothing here can run a regular expression over hostile text. ``contains`` holds if at
-least one item of an array matches its subschema (other values ignore it). The only reference is a
-local ``#/$defs/<name>``. Types are exact (``type(x) is dict``): a subclass, a tuple or a
-``bool`` where an integer is expected is not valid. The depth of a schema, references included, is
-bounded, so a cyclic ``$ref`` or a deep schema cannot recurse without end, and the instance can only
-be walked as deep as the schema is.
+schema cannot quietly mean more than this module checks. ``contains`` holds if at least one item of
+an array matches its subschema (other values ignore it). The only reference is a local
+``#/$defs/<name>``. Types are exact (``type(x) is dict``): a subclass, a tuple or a ``bool`` where an
+integer is expected is not valid. The depth of a schema, references included, is bounded, so a
+cyclic ``$ref`` or a deep schema cannot recurse without end, and the instance can only be walked as
+deep as the schema is.
+
+For the CCHIA schemas it also reads ``pattern``, ``format``, ``uniqueItems``, ``allOf``, ``if`` with
+``then`` (never ``else``) and ``additionalProperties`` as a schema. A ``pattern`` must stay inside a
+small subset whose meaning is the same in ECMA-262 and in Python's ``re`` (``_PATTERN_TOKEN``);
+anything else fails closed. It is searched (``re.search``, ASCII), never over a string longer than
+``MAX_PATTERN_INPUT``, and ``$`` is the end of the string only. ``format`` knows ``date-time`` and
+``date`` (RFC 3339) and ``uri`` (an absolute URI, RFC 3986 characters only); any other fails closed.
 
 ``event.v1`` describes normalized events only, never the raw payload of a sensor. Its envelope
-cannot tell the pairs of source and type apart (there is no combinator), so the closed fields
-schema of each registered pair lives in ``$defs`` and ``validate_event`` applies it.
+cannot tell the pairs of source and type apart, so the closed fields schema of each registered pair
+lives in ``$defs`` and ``validate_event`` applies it.
 """
 
 from __future__ import annotations
 
 import copy
+import datetime
 import json
 import math
+import re
 from collections.abc import Mapping
 from importlib import resources
 from typing import Any
@@ -47,11 +55,19 @@ SUPPORTED_KEYWORDS = frozenset(
         "$defs",
         "$ref",
         "contains",
+        "pattern",
+        "format",
+        "uniqueItems",
+        "allOf",
+        "if",
+        "then",
     }
 )
 
 MAX_SCHEMA_DEPTH = 8  # nesting of subschemas, references included
 MAX_ERRORS = 100  # a hostile instance cannot make the list of errors grow without bound
+MAX_PATTERN_INPUT = 4096  # the longest string a pattern is run over
+FORMATS = frozenset({"date-time", "date", "uri"})
 SCHEMA_NAMES = frozenset({"event.v1", "window.v1"})
 
 # Registered pairs of (source, type) and the ``$defs`` entry of event.v1 that closes their fields.
@@ -72,6 +88,111 @@ _REF_PREFIX = "#/$defs/"
 
 class SchemaError(ValueError):
     """The schema itself is not one this validator accepts (not a problem of the instance)."""
+
+
+# One token of the pattern subset: an escaped metacharacter or ``\d``; a character class of plain
+# characters, ranges and such escapes; a group opener ``(`` or ``(?:``; ``)``, ``|``, ``^``, ``$``;
+# a quantifier ``*``, ``+``, ``?`` or ``{n}``, ``{n,}``, ``{n,m}``; or a plain character. Lazy,
+# possessive and repeated quantifiers, lookarounds, named groups, backreferences, flags, ``.``,
+# ``\w``, ``\s``, ``\b`` and nested classes are not in it: their meaning differs or they cost.
+_ESCAPED = r"\\[\\^$.|?*+()\[\]{}/\-d]"
+_CLASS_ITEM = r"(?:\\[\\\]\[^\-/.d]|[^\\\[\]])"
+_PATTERN_TOKEN = re.compile(
+    rf"(?P<escape>{_ESCAPED})"
+    rf"|(?P<cls>\[\^?{_CLASS_ITEM}+\])"
+    r"|(?P<open>\((?:\?:)?)|(?P<close>\))|(?P<alt>\|)|(?P<anchor>[\^$])"
+    r"|(?P<quant>[*+?]|\{[0-9]{1,4}(?:,[0-9]{0,4})?\})"
+    r"|(?P<char>[^\\^$.|?*+()\[\]{}])",
+    re.ASCII,
+)
+_SET_OPERATORS = ("&&", "--", "~~", "||")
+_PATTERNS: dict[str, re.Pattern[str]] = {}
+_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+_DATE_TIME = re.compile(
+    rf"({_DATE})[Tt]([0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}})(\.[0-9]{{1,9}})?([Zz]|[+-][0-9]{{2}}:[0-9]{{2}})",
+    re.ASCII,
+)
+_FULL_DATE = re.compile(_DATE, re.ASCII)
+_URI = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.ASCII)
+
+
+def _compile_pattern(pattern: object) -> re.Pattern[str]:
+    """The pattern compiled as ``re`` must read it to mean what ECMA-262 means, or SchemaError."""
+    if type(pattern) is not str:
+        raise SchemaError("pattern must be a string")
+    cached = _PATTERNS.get(pattern)
+    if cached is not None:
+        return cached
+    parts: list[str] = []
+    position, depth, quantifiable = 0, 0, False
+    while position < len(pattern):
+        token = _PATTERN_TOKEN.match(pattern, position)
+        if token is None:
+            raise SchemaError("pattern uses a construction outside the common subset")
+        kind, text = token.lastgroup, token.group()
+        if kind == "cls" and any(op in text for op in _SET_OPERATORS):
+            raise SchemaError("pattern uses a class set operator")
+        if kind == "quant" and not quantifiable:
+            raise SchemaError("pattern has a quantifier with nothing to repeat")
+        if kind == "open":
+            depth += 1
+        elif kind == "close":
+            depth -= 1
+            if depth < 0:
+                raise SchemaError("pattern has an unbalanced parenthesis")
+        parts.append(r"\Z" if text == "$" else text)
+        quantifiable = kind in ("escape", "cls", "close", "char")
+        position = token.end()
+    if depth:
+        raise SchemaError("pattern has an unbalanced parenthesis")
+    try:
+        compiled = re.compile("".join(parts), re.ASCII)
+    except re.error as exc:
+        raise SchemaError("pattern does not compile") from exc
+    _PATTERNS[pattern] = compiled
+    return compiled
+
+
+def _has_format(value: str, name: str) -> bool:
+    if name == "uri":
+        return _URI.fullmatch(value) is not None
+    if name == "date":
+        found = _FULL_DATE.fullmatch(value)
+        stamp = value
+    else:
+        found = _DATE_TIME.fullmatch(value)
+        stamp = ""
+        if found is not None:
+            # Python 3.10 reads 3 or 6 digits of fraction only: pad or cut to microseconds.
+            fraction = (found[3] or "")[1:]
+            zone = "+00:00" if found[4] in ("Z", "z") else found[4]
+            stamp = f"{found[1]}T{found[2]}" + (f".{(fraction + '000000')[:6]}" if fraction else "")
+            stamp += zone
+    if found is None:
+        return False
+    try:
+        if name == "date":
+            datetime.date.fromisoformat(stamp)
+        else:
+            datetime.datetime.fromisoformat(stamp)
+    except ValueError:
+        return False
+    return True
+
+
+def _unique_key(value: object) -> object:
+    """A hashable form in which two values are equal exactly when JSON Schema calls them equal."""
+    if type(value) is bool or value is None:
+        return ("b", value)
+    if type(value) in (int, float):
+        return ("n", value)
+    if type(value) is str:
+        return ("s", value)
+    if type(value) is list:
+        return ("l", tuple(_unique_key(item) for item in value))
+    if type(value) is dict:
+        return ("o", frozenset((key, _unique_key(item)) for key, item in value.items()))
+    return ("x", id(value))
 
 
 def _is_int(value: object) -> bool:
@@ -140,8 +261,18 @@ def _shallow_check(schema: object) -> dict[str, Any]:
             table = schema[key]
             if type(table) is not dict or any(type(k) is not str for k in table):
                 raise SchemaError(f"{key} must be an object of schemas")
-    if "additionalProperties" in schema and type(schema["additionalProperties"]) is not bool:
-        raise SchemaError("additionalProperties must be true or false")
+    if "pattern" in schema:
+        _compile_pattern(schema["pattern"])
+    if "format" in schema and (
+        type(schema["format"]) is not str or schema["format"] not in FORMATS
+    ):
+        raise SchemaError("format must be one of " + ", ".join(sorted(FORMATS)))
+    if "uniqueItems" in schema and type(schema["uniqueItems"]) is not bool:
+        raise SchemaError("uniqueItems must be true or false")
+    if "allOf" in schema and (type(schema["allOf"]) is not list or not schema["allOf"]):
+        raise SchemaError("allOf must be a non-empty list of schemas")
+    if ("if" in schema) is not ("then" in schema):
+        raise SchemaError("if and then go together")
     if "$ref" in schema:
         ref = schema["$ref"]
         if (
@@ -169,9 +300,13 @@ def check_schema(schema: object, _depth: int = 1, _root: dict[str, Any] | None =
     for key in ("properties", "$defs"):
         for sub in node.get(key, {}).values():
             check_schema(sub, _depth + 1, root)
-    for key in ("items", "contains"):
+    for key in ("items", "contains", "if", "then"):
         if key in node:
             check_schema(node[key], _depth + 1, root)
+    for sub in node.get("allOf", ()):
+        check_schema(sub, _depth + 1, root)
+    if type(node.get("additionalProperties")) is not bool and "additionalProperties" in node:
+        check_schema(node["additionalProperties"], _depth + 1, root)
     if "$ref" in node:
         check_schema(_resolve(node, root), _depth + 1, root)
 
@@ -272,17 +407,35 @@ def _walk(
         _add(errors, path, "does not equal the required constant")
     if "enum" in node and not any(_same(value, option) for option in node["enum"]):
         _add(errors, path, "not one of the allowed values")
+    for sub in node.get("allOf", ()):
+        _walk(value, sub, root, path, errors)
+    if "if" in node:
+        trial: list[str] = []
+        _walk(value, node["if"], root, path, trial)
+        if not trial:
+            _walk(value, node["then"], root, path, errors)
     if type(value) is str:
         if "maxLength" in node and len(value) > node["maxLength"]:
             _add(errors, path, f"longer than {node['maxLength']} characters")
         if "minLength" in node and len(value) < node["minLength"]:
             _add(errors, path, f"shorter than {node['minLength']} characters")
+        _check_string(value, node, path, errors)
     elif type(value) in (int, float):
         _check_number(value, node, path, errors)
     elif type(value) is list:
         _check_array(value, node, root, path, errors)
     elif type(value) is dict:
         _check_object(value, node, root, path, errors)
+
+
+def _check_string(value: str, node: dict[str, Any], path: str, errors: list[str]) -> None:
+    if "pattern" in node:
+        if len(value) > MAX_PATTERN_INPUT:
+            _add(errors, path, f"longer than {MAX_PATTERN_INPUT} characters to match a pattern")
+        elif _compile_pattern(node["pattern"]).search(value) is None:
+            _add(errors, path, "does not match the required pattern")
+    if "format" in node and not _has_format(value, node["format"]):
+        _add(errors, path, f"not a valid {node['format']}")
 
 
 def _check_number(value: Any, node: dict[str, Any], path: str, errors: list[str]) -> None:
@@ -313,6 +466,14 @@ def _check_array(
             if len(errors) >= MAX_ERRORS:
                 return
             _walk(item, node["items"], root, f"{path}[{index}]", errors)
+    if node.get("uniqueItems") is True:
+        try:
+            keys = [_unique_key(item) for item in value]
+        except RecursionError:
+            _add(errors, path, "items too deep to compare (uniqueItems)")
+            return
+        if len(set(keys)) != len(keys):
+            _add(errors, path, "items are not unique")
     if "contains" in node:
         for item in value:
             found: list[str] = []
@@ -336,11 +497,16 @@ def _check_object(
         if name not in value:
             _add(errors, path, f"{name} is required")
     properties = node.get("properties", {})
-    if node.get("additionalProperties") is False:
+    extra = node.get("additionalProperties", True)
+    if extra is False:
         for key in value:
             if key not in properties:
                 _add(errors, path, f"unexpected property {key[:64]!r}")
                 return
+    elif extra is not True:
+        for key, item in value.items():
+            if key not in properties:
+                _walk(item, extra, root, f"{path}.{key[:64]}", errors)
     for key, sub in properties.items():
         if key in value:
             _walk(value[key], sub, root, f"{path}.{key}", errors)

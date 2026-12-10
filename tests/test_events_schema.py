@@ -78,11 +78,17 @@ def test_supported_keywords_are_the_documented_set() -> None:
             "$defs",
             "$ref",
             "contains",
+            "pattern",
+            "format",
+            "uniqueItems",
+            "allOf",
+            "if",
+            "then",
         }
     )
 
 
-@pytest.mark.parametrize("keyword", ["pattern", "oneOf", "format", "anyOf", "patternProperties"])
+@pytest.mark.parametrize("keyword", ["oneOf", "anyOf", "patternProperties", "not", "else"])
 def test_unsupported_keyword_is_refused(keyword: str) -> None:
     with pytest.raises(SchemaError):
         check_schema({"type": "string", keyword: "x"})
@@ -171,10 +177,10 @@ def test_additional_properties_false_rejects_extra_keys() -> None:
     assert validate({"zzz": 2}, {"additionalProperties": False}) != []
 
 
-def test_additional_properties_only_false_or_true() -> None:
+def test_additional_properties_only_a_boolean_or_a_schema() -> None:
     assert validate({"x": 1}, {"additionalProperties": True}) == []
     with pytest.raises(SchemaError):
-        validate({"x": 1}, {"additionalProperties": {"type": "string"}})
+        validate({"x": 1}, {"additionalProperties": 3})
 
 
 def test_non_string_keys_are_rejected() -> None:
@@ -478,7 +484,7 @@ def test_non_string_type_names_are_schema_errors() -> None:
 
 def test_validate_checks_the_whole_schema_first() -> None:
     with pytest.raises(SchemaError):
-        validate({"a": 1}, {"type": "object", "properties": {"b": {"pattern": "x"}}})
+        validate({"a": 1}, {"type": "object", "properties": {"b": {"pattern": "(?=x)"}}})
     with pytest.raises(SchemaError):
         validate({}, {"properties": {"b": {"$ref": "#/$defs/missing"}}})
 
@@ -649,7 +655,7 @@ def test_contains_takes_a_subschema_and_its_errors_do_not_leak() -> None:
 
 
 def test_contains_must_be_a_valid_schema_and_counts_towards_the_depth() -> None:
-    for bad in ({"contains": []}, {"contains": {"pattern": "x"}}, {"contains": 4}):
+    for bad in ({"contains": []}, {"contains": {"pattern": "(?=x)"}}, {"contains": 4}):
         with pytest.raises(SchemaError):
             check_schema(bad)
     node: dict[str, Any] = {"type": "string"}

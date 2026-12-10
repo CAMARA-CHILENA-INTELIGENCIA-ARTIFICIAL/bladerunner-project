@@ -211,3 +211,31 @@ def test_the_depth_limit_still_holds_through_the_new_keywords() -> None:
         node = {"allOf": [copy.deepcopy(node)]}
     with pytest.raises(s.SchemaError):
         s.check_schema(node)
+
+
+def test_a_pattern_that_re_refuses_is_a_schema_error() -> None:
+    with pytest.raises(s.SchemaError):
+        s.check_schema({"pattern": "a{2,1}"})
+
+
+def test_a_pattern_is_compiled_once_and_reused() -> None:
+    node = {"type": "string", "pattern": "^z[0-9]$"}
+    assert s.validate("z1", node) == [] and s.validate("z2", node) == []
+
+
+def test_unique_items_on_values_json_never_gives_compares_by_identity() -> None:
+    item = object()
+    assert s.validate([item, item], {"uniqueItems": True})
+    assert s.validate([object(), object()], {"uniqueItems": True}) == []
+
+
+def test_unique_items_over_a_too_deep_item_is_an_error_not_a_crash() -> None:
+    deep: list[object] = []
+    for _ in range(5000):
+        deep = [deep]
+    assert s.validate([deep], {"type": "array", "uniqueItems": True})
+
+
+def test_a_pattern_must_be_a_string() -> None:
+    with pytest.raises(s.SchemaError):
+        s.check_schema({"pattern": 3})
