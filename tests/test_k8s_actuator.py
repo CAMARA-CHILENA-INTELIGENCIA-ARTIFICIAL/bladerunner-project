@@ -409,3 +409,51 @@ def test_the_receiver_needs_a_length(served: tuple[SpyClient, int]) -> None:
     finally:
         connection.close()
     assert spy.calls == []
+
+
+# --- a pod with no labels map (c3 review M7) ---------------------------------------------------
+
+
+class _NoLabelsSpy(SpyClient):
+    """A pod with no ``metadata.labels``: adding a key under it fails with 422, as the API does;
+    adding the whole map works."""
+
+    def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
+        self.calls.append(("PATCH", path, ops))
+        if any(str(op["path"]).startswith("/metadata/labels/") for op in ops):
+            raise Unprocessable(422, "PATCH")
+        return {}
+
+
+def test_a_pod_without_labels_gets_the_whole_map_after_the_uid_test() -> None:
+    spy = _NoLabelsSpy()
+    assert _quarantine(spy).perform(_envelope()) == Outcome(True, "quarantined")
+    assert len(spy.calls) == 2
+    assert spy.calls[1][2] == [
+        {"op": "test", "path": "/metadata/uid", "value": UID},
+        {"op": "add", "path": "/metadata/labels", "value": {QUARANTINE_LABEL: SESSION}},
+    ]
+
+
+def test_a_recreated_pod_fails_both_forms_and_nothing_is_applied() -> None:
+    spy = SpyClient({POD_PATH: Unprocessable(422, "PATCH")})  # the uid test fails each time
+    assert _quarantine(spy).perform(_envelope()) == Outcome(False, "precondition_failed_422")
+    assert [call[2][0] for call in spy.calls] == [
+        {"op": "test", "path": "/metadata/uid", "value": UID}
+    ] * 2
+
+
+def test_the_retry_reads_the_cancel_table_again() -> None:
+    spy = _NoLabelsSpy()
+    actuator = _quarantine(spy)
+    original = spy.patch
+
+    def patch_then_cancel(path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
+        try:
+            return original(path, ops)
+        finally:
+            actuator.perform(_envelope(CANCEL_ACTION))
+
+    spy.patch = patch_then_cancel  # type: ignore[method-assign]
+    assert actuator.perform(_envelope()) == Outcome(False, "canceled_partial")
+    assert len(spy.calls) == 1
