@@ -1018,8 +1018,14 @@ def test_secrets_runs_both_tools_when_required(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(
         v, "_detect_secrets_check", lambda: v.Result("secrets (detect-secrets)", Status.PASS, "ok")
     )
+    vendor = v.Result("secrets (gitleaks vendor)", Status.PASS, "ok")
+    monkeypatch.setattr(v, "_vendor_secrets_check", lambda gitleaks: vendor)
     results = v._secrets_checks(require_gitleaks=True)
-    assert [r.name for r in results] == ["secrets (gitleaks)", "secrets (detect-secrets)"]
+    assert [r.name for r in results] == [
+        "secrets (gitleaks)",
+        "secrets (detect-secrets)",
+        "secrets (gitleaks vendor)",
+    ]
     assert all(r.status is Status.PASS for r in results)
 
 

@@ -30,7 +30,7 @@ def _read(path: Path) -> str:
 
 def _gitlink() -> str:
     """The commit that HEAD records for the submodule, or "" if it records none."""
-    done = subprocess.run(  # nosec B603 B607 - fixed argv, git from PATH as the repo's tooling
+    done = subprocess.run(  # nosec B603, B607 - fixed argv, git found on PATH
         ["git", "ls-tree", "HEAD", SUBMODULE],
         cwd=ROOT,
         capture_output=True,
