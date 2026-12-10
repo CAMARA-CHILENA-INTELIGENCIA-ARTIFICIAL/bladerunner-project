@@ -6,6 +6,24 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, batch c2: at most `MAX_CONCURRENT_SSH_KEYGEN` (4) `ssh-keygen` processes run at once;
+  a run that finds no slot within `SSH_KEYGEN_SLOT_WAIT_S` (5 s) starts nothing and the approval
+  is rejected with the new reason `signer_busy`, without spending its nonce. A signature costs at
+  most `MAX_FALLBACK_PRINCIPALS` (8) `verify` runs. The engine process loads the signer
+  configuration at startup (`bladerunner.config.start_signer`, JSON, in Kubernetes
+  `/etc/bladerunner/signer/config.json`; no environment variable): a missing or malformed file
+  stops it, and the path is logged and recorded in `session.json` (`signer_config`).
+  `ssh-keygen` is checked again just before every run, and on Linux the checked inode runs by its
+  descriptor (`O_PATH|O_NOFOLLOW`, `/proc/self/fd/N`). A failed probe is run again after 60 s,
+  once. A tool that stops being trusted in the middle of a request raises `SshKeygenUntrusted`
+  (`verify` and `find_principals` included) and the request is `signer_tool_untrusted`, not
+  `unknown_signer`. On POSIX nonce files are created relative to the opened directory (`dir_fd`,
+  `O_DIRECTORY|O_NOFOLLOW`); Windows keeps the path and its window, documented in `SECURITY.md`.
+  `bladerunner approve` asks for a confirmation (default no) unless `--yes`, signs nothing without
+  a terminal and without `--yes`, prints at most 64 verdict lines of 200 characters (more needs
+  `--show-all`) and reads the evidence once (`verify_prefix(..., visit=)`). `SECURITY.md` and
+  `docs/operators.md` state the `allowed_signers` rule, one person, one principal; a persona field
+  is proposed for M2 (D19).
 - TASK-024, batch c1: an abort, a due TTL or a passed deadline cancels the order of an authorized
   action (`CancelToken` in `ActionOrder`): `GuardedActuator` asks it before the hook and reports
   `canceled`, and `containment_active` says `canceled` when no attempt had started (`authorized`
