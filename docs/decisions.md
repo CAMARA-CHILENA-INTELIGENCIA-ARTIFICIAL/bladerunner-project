@@ -973,6 +973,58 @@ or do not mount a token.
 - After the controller dies a session binding lives at most until its
   expiry plus 15 seconds, while the granter is running.
 
+### Amendment (2026-12-10): where the sessions live
+
+- **Status:** accepted (2026-12-10, by delegation of the lead maintainer)
+- **Task:** TASK-024 (batch c4a3)
+
+**What changed against design D5 and item 1 above.** The sessions (`HuntSession`), their
+`PolicyEngine`, the signature verifier, the nonce store, the evidence and the `CancelSender` move
+from the `controller` container to the `engine` container. The `controller` container keeps
+everything that touches the suspect agent's data before it is an event: the sensor stream
+reader (`pods/log`, TASK-014), the normalizer, the redaction worker of each session, the
+Kubernetes `TargetResolver` and the operator's socket.
+
+**Why.** A `PolicyEngine` binds to its `HuntSession` in one process: it needs the session's
+lock for its settlements, the engine binding's MAC, the shared cancel token and a resolver
+called outside that lock. With the sessions in the controller and the keys in the engine,
+every engine step would have to cross the socket as a session proxy. The engine container is
+the only one that can hold both the state and the keys; what it gives up is the token, so the
+resolver becomes a request to the controller.
+
+**How the two containers talk.** Two Unix sockets in memory-backed `emptyDir` volumes, each
+served by one container and answered only to the other's uid (`SO_PEERCRED`):
+
+| Socket | Served by | Carries |
+|---|---|---|
+| `engine.sock` | engine | from the controller: normalized and redacted events per session (`session.record`), operator commands (`session.abort`, `status`) |
+| `resolver.sock` | controller | from the engine: target lookups (`resolve_target`: kind, namespace, name to a uid or none) |
+
+The engine mounts the resolver folder read-only and connects only to a server running as the
+controller's uid. Every message is a 4-byte length and one JSON object with a protocol version
+and a type, at most 1 MiB; every request has a deadline; a malformed, oversized, unknown-type or
+wrong-version message gets a fixed code and never stops the server. Every message from the
+controller is untrusted input to the engine: it is checked field by field, and an event that
+does not have the normalizer's shape is stored empty and marked. A lookup that fails or misses
+its deadline is a `target_unresolved` refusal (C10), never a held lock.
+
+**Consequences.**
+
+- The controller container still mounts no key and the engine container still mounts no
+  token; the static manifest test checks both, and that the evidence volume is mounted in the
+  engine only. The controller's config names no key file.
+- An abort in the engine cancels the decision's token at once; the `CancelSender` wired into
+  every session's engine posts the signed `cancel(decision_id)` from its own thread, so an
+  abort waits for nobody, not even an actuator that does not answer.
+- The normalizer and the redaction worker never run in the engine: the engine stores the
+  controller's events as they came. A compromised controller can forge or drop observations,
+  as it could before; it still cannot order anything, since it holds no key.
+- The fingerprint key of a session's observations is the controller's, generated per session
+  in the controller; the engine's evidence store keeps its own for the session's own records.
+- Each process has its own entry module (`bladerunner-controller`, `bladerunner-engine`,
+  `bladerunner-granter`, `bladerunner-actuator`), and the operator's command inside the image
+  is the standard-library `bladerunner-ctl`.
+
 ## How to add an ADR
 
 Number them sequentially, status `proposed` → PR → `accepted`.

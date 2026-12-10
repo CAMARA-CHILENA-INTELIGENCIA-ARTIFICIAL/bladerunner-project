@@ -35,7 +35,7 @@ What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerf
 
 | Deployment | Containers | ServiceAccount and token | Keys |
 |---|---|---|---|
-| `bladerunner-controller` (1 replica, `Recreate`) | `controller` (sessions, sensors, evidence, CLI socket) and `engine` (policy engine, signature verifier) | `bladerunner-controller`; the token is projected into the `controller` container only | the `engine` mounts `K_act`, `K_grant` and the immutable `bladerunner-signer` ConfigMap; the `controller` mounts none |
+| `bladerunner-controller` (1 replica, `Recreate`) | `controller` (target resolver, sensor ingest: normalizer and one redaction worker per session, operator socket) and `engine` (sessions, policy engines, signature verifier, nonce store, evidence, cancel sender) | `bladerunner-controller`; the token is projected into the `controller` container only | the `engine` mounts `K_act`, `K_grant` and the immutable `bladerunner-signer` ConfigMap; the `controller` mounts none |
 | `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings, binds only the two session roles | `K_grant` |
 | `bladerunner-actuator` | `actuator` | `bladerunner-actuator`: nothing at rest | `K_act` |
 
@@ -46,6 +46,16 @@ session gets its permissions through a RoleBinding to `bladerunner-session-obser
 `ValidatingAdmissionPolicy` objects limit the shape of those bindings and what the sensor attach
 may add to a pod. A `NetworkPolicy` admits only the controller pod to the granter and the
 actuator. Each process reads one JSON file (`--config`) and fails closed on anything missing.
+
+Inside the controller pod (ADR-014 as amended on 2026-12-10) the two containers talk over two
+Unix sockets in memory-backed `emptyDir` volumes, with a versioned, length-prefixed JSON protocol
+(1 MiB cap, a deadline per request) and `SO_PEERCRED` checks: the `engine` serves
+`engine.sock` to the controller's uid (normalized and redacted sensor events, operator
+commands), and the `controller` serves `resolver.sock` to the engine's uid (target lookups,
+which need the ServiceAccount token). The engine mounts the resolver folder read-only and
+accepts only a server running as the controller's uid. A resolver lookup that does not answer
+in time refuses the decision (`target_unresolved`). The evidence `emptyDir` is mounted in the
+`engine` container only.
 
 ```bash
 # 1. The image (from the repository root), then load it into the cluster.
@@ -64,13 +74,13 @@ kubectl -n bladerunner-system create secret generic bladerunner-k-act --from-fil
 kubectl -n bladerunner-system create secret generic bladerunner-k-grant --from-file=k_grant=<key file>
 ```
 
-The manifests reference the image by the digest of the build recorded in the c4a1 report; a new
-build has a new digest, which the cluster script of the integration tests (batch c4a2) writes
-into the manifests. The sensor image digest in `vap-sensor-attach.yaml` is a placeholder until
+The manifests reference the image by the digest of a local build; every build has a new digest,
+which the cluster script of the integration tests writes into the manifests. The sensor image digest in `vap-sensor-attach.yaml` is a placeholder until
 TASK-014. Each new huntable namespace needs its own controller and granter Role and RoleBinding.
-Operators reach the controller with
-`kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner <cmd>`
-(the commands come with TASK-024's CLI work).
+Operators reach the controller with the standard-library command shipped in the image:
+`kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner-ctl status`.
+`status` is the only command so far; the session commands come with the rest of TASK-024. The
+`bladerunner approve` CLI (typer) runs on the operator's workstation, not in the image.
 
 ## Build & push
 
