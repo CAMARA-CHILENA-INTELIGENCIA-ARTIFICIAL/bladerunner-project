@@ -25,8 +25,9 @@ import os
 import re
 import subprocess  # nosec B404 - fixed argv, no shell
 import sys
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -318,6 +319,37 @@ def pod_view(item: Mapping[str, Any]) -> dict[str, Any]:
         "node": item.get("spec", {}).get("nodeName", ""),
         "restarts": restarts,
     }
+
+
+def watch_while(trigger_all: Callable[[], None], poll: Callable[[], bool], interval: float) -> None:
+    """Send the triggers in a thread and poll from before the first until poll() is satisfied.
+
+    Batched repetitions are triggered one after another; polling during that loop
+    keeps every repetition's timings at poll resolution instead of starting after
+    the last trigger. A trigger failure is re-raised here.
+    """
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            trigger_all()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
+            errors.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    while True:
+        finished = done.is_set()
+        if errors:
+            thread.join()
+            raise errors[0]
+        if poll() and finished:
+            break
+        time.sleep(interval)
+    thread.join()
 
 
 # --- cluster I/O ----------------------------------------------------------------

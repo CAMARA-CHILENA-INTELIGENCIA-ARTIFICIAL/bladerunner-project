@@ -170,28 +170,29 @@ def _trigger(ctx: Any, trigger: str, name: str) -> None:
         raise ValueError(trigger)
 
 
-def _watch(ctx: Any, reps: list[dict[str, Any]], window: float) -> None:
-    """Poll every rep until its revert and replacement were seen or its window ended."""
-    pending = list(reps)
-    while pending:
-        now = time.time()
-        pods = _by_rep(ctx)
-        for rep in list(pending):
-            o = observe(pods.get(rep["name"], []), rep["uid"], rep["known"])
-            if not o["contained"] and rep["t_revert"] is None:
-                rep["t_revert"] = now
-            if o["new_ready"] and rep["t_new"] is None:
-                rep["t_new"] = now
-                rep["new_uid"] = o["new_ready"][0]
-                rep["new_quarantined"] = o["new_quarantined"]
-            q = next((v for v in pods.get(rep["name"], []) if v["uid"] == rep["uid"]), None)
-            if q is not None:
-                rep["restarts_after"] = q["restarts"]
-            rep["contained_end"] = o["contained"]
-            done = rep["t_revert"] is not None and rep["t_new"] is not None
-            if done or now - rep["t_action"] >= window:
-                pending.remove(rep)
-        time.sleep(POLL)
+def _poll(ctx: Any, reps: list[dict[str, Any]], window: float) -> bool:
+    """One poll of every unresolved rep; True when all are resolved (revert and
+    replacement seen, or window over). Runs during the trigger loop (watch_while)."""
+    now = time.time()
+    pods = _by_rep(ctx)
+    for rep in list(reps):
+        if rep.get("resolved"):
+            continue
+        o = observe(pods.get(rep["name"], []), rep["uid"], rep["known"])
+        if not o["contained"] and rep["t_revert"] is None:
+            rep["t_revert"] = now
+        if o["new_ready"] and rep["t_new"] is None:
+            rep["t_new"] = now
+            rep["new_uid"] = o["new_ready"][0]
+            rep["new_quarantined"] = o["new_quarantined"]
+        q = next((v for v in pods.get(rep["name"], []) if v["uid"] == rep["uid"]), None)
+        if q is not None:
+            rep["restarts_after"] = q["restarts"]
+        rep["contained_end"] = o["contained"]
+        done = rep["t_revert"] is not None and rep["t_new"] is not None
+        if done or now - rep["t_action"] >= window:
+            rep["resolved"] = True
+    return all(rep.get("resolved") for rep in reps)
 
 
 def _records(ctx: Any, trigger: str, step: str, reps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -258,22 +259,25 @@ def _batch(ctx: Any, trigger: str, step: str) -> list[dict[str, Any]]:
         k.wait_until(
             f"{base} 2 ready", lambda: all(_ready(_by_rep(ctx).get(n, []), 2) for n in names), 180
         )
-    reps = []
-    for i, n in enumerate(names, 1):
-        views = _by_rep(ctx)[n]
-        target = (
-            next(v for v in views if v["uid"] != first[n]["uid"])
-            if trigger == "scale_down"
-            else first[n]
-        )
-        k.run(["label", "pod", target["name"], "-n", NS, f"{QUARANTINE}=true"])
-        rep = _start(ctx, n, i, target, set())
-        rep["obs"] = _apply_step(ctx, n, target["name"], step)
-        rep["known"] = {v["uid"] for v in _by_rep(ctx)[n]}
-        rep["t_action"] = time.time()
-        _trigger(ctx, trigger, n)
-        reps.append(rep)
-    _watch(ctx, reps, WINDOW[trigger])
+    reps: list[dict[str, Any]] = []
+
+    def trigger_all() -> None:
+        for i, n in enumerate(names, 1):
+            views = _by_rep(ctx)[n]
+            target = (
+                next(v for v in views if v["uid"] != first[n]["uid"])
+                if trigger == "scale_down"
+                else first[n]
+            )
+            k.run(["label", "pod", target["name"], "-n", NS, f"{QUARANTINE}=true"])
+            rep = _start(ctx, n, i, target, set())
+            rep["obs"] = _apply_step(ctx, n, target["name"], step)
+            rep["known"] = {v["uid"] for v in _by_rep(ctx)[n]}
+            rep["t_action"] = time.time()
+            reps.append(rep)  # watched from here on, before the trigger is sent
+            _trigger(ctx, trigger, n)
+
+    ctx.rs.watch_while(trigger_all, lambda: _poll(ctx, reps, WINDOW[trigger]), POLL)
     _cleanup(ctx)
     return reps
 
@@ -289,20 +293,28 @@ def _drain_one(ctx: Any, step: str, rep_no: int) -> dict[str, Any]:
     rep["obs"] = _apply_step(ctx, name, pod["name"], step)
     rep["known"] = {v["uid"] for v in _by_rep(ctx)[name]}
     node = pod["node"]
-    try:
+    procs: list[Any] = []
+    rep["t_action"] = time.time()  # reset when drain starts
+
+    def trigger_all() -> None:
         rep["t_action"] = time.time()
-        proc = k.popen(
-            [
-                "drain",
-                node,
-                "--pod-selector",
-                f"{QUARANTINE}=true,spike/rep={name}",
-                "--ignore-daemonsets",
-                "--delete-emptydir-data",
-                "--timeout=60s",
-            ]
+        procs.append(
+            k.popen(
+                [
+                    "drain",
+                    node,
+                    "--pod-selector",
+                    f"{QUARANTINE}=true,spike/rep={name}",
+                    "--ignore-daemonsets",
+                    "--delete-emptydir-data",
+                    "--timeout=60s",
+                ]
+            )
         )
-        _watch(ctx, [rep], WINDOW["drain"])
+
+    try:
+        ctx.rs.watch_while(trigger_all, lambda: _poll(ctx, [rep], WINDOW["drain"]), POLL)
+        (proc,) = procs
         _, err = proc.communicate(timeout=90)
         rep["obs"]["drain_rc"] = proc.returncode
         rep["obs"]["drain_error"] = err.strip().splitlines()[-1][:200] if proc.returncode else ""

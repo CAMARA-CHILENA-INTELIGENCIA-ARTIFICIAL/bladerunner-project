@@ -243,38 +243,46 @@ def _scale_down(ctx: Any, step: str, tpl: Mapping[str, Any]) -> list[dict[str, A
                 "t_scaled": None,
             }
         )
-    for rep in reps:
-        rep["t_action"] = time.time()
-        patch = json.dumps(
-            {
-                "spec": {
-                    "metrics": [
-                        {
-                            "type": "Resource",
-                            "resource": {
-                                "name": "cpu",
-                                "target": {"type": "Utilization", "averageUtilization": 90},
-                            },
-                        }
-                    ]
-                }
+    patch = json.dumps(
+        {
+            "spec": {
+                "metrics": [
+                    {
+                        "type": "Resource",
+                        "resource": {
+                            "name": "cpu",
+                            "target": {"type": "Utilization", "averageUtilization": 90},
+                        },
+                    }
+                ]
             }
-        )
-        k.run(["patch", "hpa", rep["name"], "-n", NS, "--type=merge", "-p", patch])
-    end = reps[-1]["t_action"] + SCALE_DOWN_WINDOW
-    while time.time() < end:
+        }
+    )
+    active: list[dict[str, Any]] = []
+
+    def trigger_all() -> None:
+        for rep in reps:
+            rep["t_action"] = time.time()
+            active.append(rep)
+            k.run(["patch", "hpa", rep["name"], "-n", NS, "--type=merge", "-p", patch])
+
+    def poll() -> bool:
         now = time.time()
         views, deps = _views(ctx), _deploys(ctx)
-        for rep in reps:
+        for rep in list(active):  # noqa: PERF101 - snapshot, the trigger thread appends
             live = {v["uid"] for v in views.get(rep["name"], []) if not v["deleting"]}
             if rep["uid"] not in live and rep["t_revert"] is None:
                 rep["t_revert"] = now
             if deps[rep["name"]]["spec"]["replicas"] == 1 and rep["t_scaled"] is None:
                 rep["t_scaled"] = now
             rep["survivors"] = sorted(live)
-        if all(r["t_revert"] is not None and r["t_scaled"] is not None for r in reps):
-            break
-        time.sleep(POLL)
+        return len(active) == len(reps) and all(
+            (r["t_revert"] is not None and r["t_scaled"] is not None)
+            or now - r["t_action"] >= SCALE_DOWN_WINDOW
+            for r in active
+        )
+
+    ctx.rs.watch_while(trigger_all, poll, POLL)
     hpas = _hpas(ctx)
     records = []
     for rep in reps:
@@ -339,22 +347,28 @@ def _scale_to(
     time.sleep(20)  # past the startup CPU burst and one HPA sync
     k.wait_until(f"{base} still steady at 2", steady, 120, 2.0)
     deps = _deploys(ctx)
-    reps = []
-    for i, n in enumerate(names, 1):
-        rep = {"name": n, "rep": i, "uid": deps[n]["metadata"]["uid"], "samples": []}
-        rep["t_action"] = time.time()
-        k.run(["scale", "deploy", n, "-n", NS, f"--replicas={replicas}"])
-        reps.append(rep)
+    reps: list[dict[str, Any]] = []
     floor = 2 if replicas else 1
-    end = reps[-1]["t_action"] + window
-    while time.time() < end:
+
+    def trigger_all() -> None:
+        for i, n in enumerate(names, 1):
+            rep = {"name": n, "rep": i, "uid": deps[n]["metadata"]["uid"], "samples": []}
+            rep["t_action"] = time.time()
+            k.run(["scale", "deploy", n, "-n", NS, f"--replicas={replicas}"])
+            reps.append(rep)  # sampled only once the scale is in the API
+
+    def poll() -> bool:
         now = time.time()
-        deps = _deploys(ctx)
-        for rep in reps:
-            rep["samples"].append((now, deps[rep["name"]]["spec"]["replicas"]))
-        if all(first_at_least(r["samples"], r["t_action"], floor) for r in reps) and replicas:
-            break
-        time.sleep(POLL if replicas else 5.0)
+        current = _deploys(ctx)
+        for rep in list(reps):  # noqa: PERF101 - snapshot, the trigger thread appends
+            rep["samples"].append((now, current[rep["name"]]["spec"]["replicas"]))
+        return len(reps) == len(names) and all(
+            (replicas and first_at_least(r["samples"], r["t_action"], floor) is not None)
+            or now - r["t_action"] >= window
+            for r in reps
+        )
+
+    ctx.rs.watch_while(trigger_all, poll, POLL if replicas else 5.0)
     hpas = _hpas(ctx)
     records = []
     for rep in reps:

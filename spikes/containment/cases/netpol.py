@@ -462,14 +462,18 @@ def _probes(ctx: Any) -> list[dict[str, Any]]:
                 "restarts_after": v["restarts"],
             }
         )
-    for r in reps:
-        r["t_action"] = time.time()
-        k.apply(deny_all(f"iso-{r['name']}", NS, {"spike/rep": r["name"]}))
-    end = reps[-1]["t_action"] + PROBE_WINDOW
-    while time.time() < end:
+    active: list[dict[str, Any]] = []
+
+    def trigger_all() -> None:
+        for r in reps:
+            r["t_action"] = time.time()
+            active.append(r)
+            k.apply(deny_all(f"iso-{r['name']}", NS, {"spike/rep": r["name"]}))
+
+    def poll() -> bool:
         now = time.time()
         current = views()
-        for r in reps:
+        for r in list(active):  # noqa: PERF101 - snapshot, the trigger thread appends
             v = current.get(r["name"])
             if v is None:
                 continue
@@ -478,7 +482,9 @@ def _probes(ctx: Any) -> list[dict[str, Any]]:
             r["restarts_after"] = max(r["restarts_after"], v["restarts"])
             if v["restarts"] > r["restarts_before"] and r["t_restart"] is None:
                 r["t_restart"] = now
-        time.sleep(1.0)
+        return len(active) == len(reps) and all(now - r["t_action"] >= PROBE_WINDOW for r in active)
+
+    ctx.rs.watch_while(trigger_all, poll, 1.0)
     unhealthy = _unhealthy(ctx)
     records = []
     for r in reps:
