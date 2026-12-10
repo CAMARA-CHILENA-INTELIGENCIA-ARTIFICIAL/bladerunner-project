@@ -97,3 +97,11 @@ def test_check_kubeconfig_file(tmp_path: Path) -> None:
         g.check_kubeconfig(bad)
     with pytest.raises(g.GuardError):
         g.check_kubeconfig(tmp_path / "absent")
+
+
+def test_missing_kind_binary_fails_closed(tmp_path: Path) -> None:
+    def run(cmd: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError(cmd[0])
+
+    with pytest.raises(g.GuardError):
+        g.isolated_kubeconfig("br-spike", kind="no-such-kind", run=run, tmpdir=tmp_path)
