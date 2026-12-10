@@ -9,12 +9,13 @@ from __future__ import annotations
 import http.client
 import json
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
 from bladerunner.k8s.actuator import (
     CANCEL_ACTION,
+    DECISION_RETENTION_S,
     QUARANTINE_ACTION,
     QUARANTINE_LABEL,
     KubernetesActuator,
@@ -115,8 +116,8 @@ def test_a_kind_outside_the_allow_list_is_refused_before_the_hook() -> None:
 
 class _Sequence(KubernetesActuator):
     actions = frozenset({"sequence_test"})
-    script: list[str] = []
-    seen: list[Mutations] = []
+    script: ClassVar[list[str]] = []
+    seen: ClassVar[list[Mutations]] = []
 
     def _run(self, order: Order, mutations: Mutations) -> str:
         self.seen.append(mutations)
@@ -219,6 +220,24 @@ def test_the_decision_table_is_bounded() -> None:
     assert len(spy.calls) == 1
 
 
+def test_a_decision_is_forgotten_after_its_retention() -> None:
+    spy = SpyClient()
+    now = [NOW]
+    actuator = QuarantineLabelActuator(spy, K_ACT, clock=lambda: now[0])
+    actuator._max_decisions = 1  # type: ignore[attr-defined]
+    assert actuator.perform(_envelope(decision_id="dc-1")).ok
+    now[0] = NOW + DECISION_RETENTION_S
+    later = new_order(
+        kind=KIND_ACT,
+        session_id=SESSION,
+        decision_id="dc-2",
+        action=QUARANTINE_ACTION,
+        target=POD,
+        now=now[0],
+    )
+    assert actuator.perform(sign_order(K_ACT, later)).ok
+
+
 # --- cancellation ---------------------------------------------------------------------------
 
 
@@ -250,20 +269,21 @@ def test_the_cancel_table_is_read_right_before_each_mutating_call() -> None:
 
 def test_a_hook_that_swallows_the_cancel_is_still_reported_canceled() -> None:
     spy = SpyClient()
+    actuators: list[KubernetesActuator] = []
 
     class Stubborn(KubernetesActuator):
         actions = frozenset({"stubborn_test"})
 
         def _run(self, order: Order, mutations: Mutations) -> str:
+            assert actuators[0].perform(_envelope(CANCEL_ACTION)).ok  # the cancel arrives now
             try:
                 mutations.patch([{"op": "add", "path": "/metadata/labels/x", "value": "y"}])
-            except Exception:  # noqa: BLE001 - what a hostile hook would do
+            except Exception:  # noqa: BLE001, S110 - what a careless hook would do
                 pass
             return "done"
 
-    actuator = Stubborn(spy, K_ACT, clock=_clock)
-    actuator.perform(_envelope(CANCEL_ACTION))
-    assert actuator.perform(_envelope("stubborn_test")) == Outcome(False, "canceled")
+    actuators.append(Stubborn(spy, K_ACT, clock=_clock))
+    assert actuators[0].perform(_envelope("stubborn_test")) == Outcome(False, "canceled")
     assert spy.calls == []
 
 
