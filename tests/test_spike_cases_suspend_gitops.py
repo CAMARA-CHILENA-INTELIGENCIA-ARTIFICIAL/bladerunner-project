@@ -311,3 +311,16 @@ def test_sigstop_count_events_counts_watch_updates_after_a_time() -> None:
     assert sigstop.count_events(events, "p1", "Unhealthy", 2.0) == 2
     assert sigstop.count_events(events, "p1", "Killing", 0.0) == 1
     assert sigstop.count_events(events, "p3", "Killing", 0.0) == 0
+
+
+def test_sigstop_event_message_of_the_first_update_after_a_time() -> None:
+    events = [
+        (1.0, "p1 Unhealthy 1 Liveness probe failed: old"),
+        (5.0, "p1 Unhealthy 2 Liveness probe errored: timeout"),
+        (6.0, "p1 Killing 1"),
+    ]
+    assert sigstop.event_message(events, "p1", "Unhealthy", 2.0) == (
+        "Liveness probe errored: timeout"
+    )
+    assert sigstop.event_message(events, "p1", "Killing", 0.0) == ""
+    assert sigstop.event_message(events, "p2", "Unhealthy", 0.0) is None
