@@ -83,6 +83,13 @@ STEPS = {
 }
 NOTES: list[str] = [
     (
+        "gitops: concurrent load: the suspend_sigstop and suspend_freeze measurements ran at "
+        "the same time as these gitops runs (at least partly); they share no namespace, "
+        "workload or node: spike-b7, the Flux controllers and the registry ran on br-spike-"
+        "worker2, spike-b8 and spike-b9 on br-spike-worker; the Flux inventory holds only "
+        "spike-b7 objects; the freeze targets only the agent container's own cgroup scope"
+    ),
+    (
         "gitops: suspend the root Kustomization: REQUIRED as an extra step whenever the app "
         "Kustomization is itself applied by a parent whose artifact declares suspend: false. "
         "flux suspend of b7-app alone was reverted by the parent b7-root at its next reconcile "
