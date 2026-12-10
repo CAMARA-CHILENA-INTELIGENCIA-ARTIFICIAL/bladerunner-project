@@ -182,6 +182,15 @@ class EvidenceStore:
                 raise EvidenceError(f"cannot write {_MANIFEST}") from exc
             return digest
 
+    def cchia_output(self, phase: str) -> Path:
+        """Skeleton."""
+        (self._path / "cchia").mkdir(exist_ok=True)
+        return self._path / "cchia" / phase
+
+    def add_cchia(self, phase: str) -> dict[str, str]:
+        """Skeleton."""
+        return {}
+
     def chain_head(self) -> tuple[int, str]:
         """The number and SHA-256 of the last event written. Event 0 is ``session.json``."""
         with self._lock:
