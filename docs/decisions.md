@@ -244,6 +244,7 @@ signers and thresholds live as code in the repo (proposed path:
 | Cloud provider | None fixed; platform-agnostic |
 | Rungs 1–2 in `enforce` | Automatic by policy with immediate notice (adopter default; an adopter may require a signature) |
 | Two-person rule for rung 4 | Always on: two distinct principals, whatever the policy says (ADR-010 note, 2026-12-08) |
+| Suspend mechanism and liveness probes | Isolate first, always; suspend only where measured to hold: `SIGSTOP` in M1 (agent not PID 1, no liveness probe), cgroup freeze in M2 (also with an exec probe); never with an httpGet or tcpSocket liveness probe (ADR-013, 2026-12-10) |
 | Does abort revert containment? | No; revert is a separate command |
 | Agents to simulate | Own agent, LangGraph service and coding agent, on a mock model |
 | Definition of M1 | Phase 1 on kind/k3d plus two arena scenarios with deterministic detectors; no trained model |
@@ -254,7 +255,6 @@ Until each is closed, the system behaves with the most conservative option:
 
 | Decision | Provisional | Closed by |
 |---|---|---|
-| Suspend mechanism and liveness probes | `SIGSTOP` or runtime pause; with probes, isolate first | TASK-025 |
 | Default session TTL and approval validity | Short values, measured in the arena | TASK-027 |
 | Inference server (vLLM or Ollama) | Benchmark cold start and latency | TASK-017 |
 | Base model (Qwen, Llama or Gemma) | Choose by acceptance gates | TASK-029 |
@@ -537,24 +537,237 @@ detectors that would produce real verdicts arrive with TASK-026 (M1-D).
 ## ADR-013: Suspend mechanism and the rule for pods with probes
 
 - **Date:** 2026-12-09
-- **Status:** proposed (closed by TASK-025 with measured data)
+- **Status:** accepted (2026-12-10, by delegation of the lead maintainer)
 - **Tasks:** TASK-025 (M1-C, containment spike), TASK-016 (M1-D, rung 1–2
-  actuators).
+  actuators), TASK-019 (M2, node agent).
 
 ### Context
 
 ADR-007 leaves open how rung 1 freezes an agent and what happens when the
 pod has a liveness probe; the provisional rule is "isolate before
-suspending". TASK-025 measures, on kind with Calico, whether rungs 1–2 hold
+suspending". TASK-025 measured, on kind with Calico, whether rungs 1–2 hold
 against a Deployment or ReplicaSet that recreates the pod, an HPA that
 restores replicas and a GitOps reconciler (Flux) that reverts a
-`NetworkPolicy`, and compares `SIGSTOP` from an ephemeral container with a
+`NetworkPolicy`, and compared `SIGSTOP` from an ephemeral container with a
 cgroup or runtime pause, with and without liveness probes.
+
+Every figure below is `min / median / max (n)` in seconds after the action,
+from run 1 of `spikes/containment/results/2026-12-10-local-kind.md`. Each
+subcase ran twice with 10 repetitions per run, and every verdict was the
+same in both runs; counts such as "80 of 80" cover both runs. The
+environment is in Evidence.
 
 ### Decision
 
-Pending the spike's results (`spikes/containment/RESULTS.md`). Until then
-the provisional rule of ADR-007 applies.
+1. **Order of action for rungs 1–2 on a pod managed by a controller.**
+   Containment applied without pinning the controllers is undone within
+   seconds, or within about one reconcile interval for Flux: a `rollout restart` deleted the quarantined pod in
+   0.63 / 0.84 / 1.05 (n=10), a scale from 2 to 1 in
+   0.28 / 0.53 / 0.69 (n=10), a `kubectl drain` in 0.63 / 0.64 / 0.66
+   (n=10); an HPA restored a `kubectl scale --replicas=1` in
+   1.76 / 8.52 / 15.18 (n=10); Flux restored an edited app `NetworkPolicy`
+   in 0.35 / 14.71 / 27.76 (n=10) at a 30s interval and
+   5.68 / 29.40 / 58.56 (n=10) at 1m, and a deleted one in
+   1.02 / 13.43 / 26.43 (n=10) and 6.39 / 32.94 / 60.14 (n=10); a parent
+   Kustomization set a suspended app's `spec.suspend` back to false in
+   0.53 / 14.24 / 28.35 (n=10). The actuator therefore acts in this order:
+
+   1. **Pin the controllers first**, with the mechanisms measured to hold:
+      - Deployment: `spec.paused: true`. It holds only while paused;
+        resuming rolls out the pending template at once.
+      - ReplicaSet scale-down of a Ready pod:
+        `controller.kubernetes.io/pod-deletion-cost`.
+      - HPA: `minReplicas = maxReplicas`, or
+        `behavior.scaleDown.selectPolicy: Disabled`. Deletion cost does not
+        protect a NotReady pod, because readiness ranks first: with it the
+        quarantined NotReady pod was still removed in
+        2.20 / 8.13 / 15.38 (n=10).
+      - Flux: suspend the Kustomization that owns the object, or annotate
+        the in-cluster object `kustomize.toolkit.fluxcd.io/reconcile:
+        disabled`. If a parent Kustomization declares `suspend: false`,
+        suspend the root as well. Verify by reading `spec.suspend` again
+        after one interval.
+   2. **Quarantine label and isolation (rung 2).**
+   3. **Verify** (item 4).
+   4. **Suspend (rung 1), only where achievable** (item 3).
+
+   Taking the pod out of the controller's selector keeps that pod, but the
+   controller creates a new replica without the quarantine label at once
+   (in 80 of 80 repetitions; Ready 0.996 to 1.122 s after the label was
+   removed in run 1). It is not used as a containment step.
+
+2. **How rung 2 denies.** A Kubernetes `NetworkPolicy` deny-all does not
+   deny when a permissive policy also selects the pod: policies are unioned
+   and the allow wins (new connections still passing at the end of the 15 s
+   window in every repetition, `union_app_allow`).
+   - The product mechanism is a `ClusterNetworkPolicy` in the Admin tier
+     (`policy.networking.k8s.io/v1alpha2`, action Deny): CNI-neutral and
+     evaluated before namespaced policies. It cut new connections in
+     0.24 / 0.28 / 0.37 (n=10), the `kubectl apply` included.
+   - The fallback, for CNIs that do not implement it, is a Calico
+     `NetworkPolicy` with `action: Deny` and a low `order` (10 in the
+     spike): 0.27 / 0.30 / 0.31 (n=10).
+   - `ClusterNetworkPolicy` is v1alpha2; its API may change. The spike wrote
+     the Calico policy through the `crd.projectcalico.org/v1` backend CRDs,
+     which Calico discourages; the product uses `projectcalico.org/v3`. No
+     separate ADR is needed now; revisit this item if
+     `ClusterNetworkPolicy` changes API.
+   - Established TCP connections survive isolation, same node and cross
+     node, under all three policy types: they were still passing data at the
+     end of the 15 s window (last success 15.31 / 15.33 / 15.41 (n=10) same
+     node, 15.32 / 15.37 / 15.41 (n=10) cross node with a Kubernetes
+     deny-all; 15.31 / 15.36 / 15.41 (n=10) with Calico Deny;
+     15.33 / 15.37 / 15.41 (n=10) with `ClusterNetworkPolicy`). Rung 2 alone
+     does not cut an existing exfiltration channel. Its post-verification
+     reports "established connections may persist" as a known limit. A
+     conntrack flush is a node-level action, not measured, and goes to M2
+     with the node agent (TASK-019). Until then rung 2 is always followed by
+     a proposal of rung 1 when rung 1 is achievable.
+   - Kubelet probes keep passing on an isolated pod: exec, httpGet and
+     tcpSocket liveness probes had no Unhealthy event and no restart in 60
+     of 60 repetitions (45 s window). Isolating before suspending is safe
+     for the probes.
+
+3. **Suspend mechanism and the probe rule (rung 1).**
+   - `SIGSTOP` from an ephemeral container with `targetContainerName`, when
+     the agent is PID 1 of its PID namespace, does not stop the agent:
+     `kill` returned 0 in 80 of 80 repetitions, the agent never entered
+     state T, and 88 to 89 heartbeats reached the host in 88.5 s. The
+     kernel drops a `SIGSTOP` sent to a PID namespace's init from inside it.
+     Containment is not achieved.
+   - `SIGSTOP` works only when the agent is not PID 1
+     (`shareProcessNamespace: true`): state T within one 0.1 s sample, and
+     it held for the 90 s window without a liveness probe. With a liveness
+     probe the kubelet restarts the container, which undoes the suspension:
+     exec 13.99 / 15.58 / 17.19 (n=10), httpGet 14.04 / 15.84 / 17.67
+     (n=10), tcpSocket 43.93 / 45.64 / 47.35 (n=10). Any process with the
+     same UID that can see the PID resumes the agent with `SIGCONT`
+     (measured in every repetition still stopped), so a stopped agent is
+     not a boundary against its own sidecars.
+   - A cgroup freeze or a runtime pause (`ctr tasks pause`) from the node
+     holds without a probe and with an exec probe: the kubelet reports the
+     exec probe as "errored", which does not count toward the failure
+     threshold, and did not kill the container within the 90 s window
+     (about 18 probe periods). `SIGCONT` from the agent's UID does not undo
+     it (160 of 160). With httpGet or tcpSocket probes the kubelet kills and
+     restarts the frozen container: cgroup freeze 14.16 / 15.86 / 17.58
+     (n=10) and 44.09 / 45.81 / 47.50 (n=10), runtime pause
+     14.10 / 15.80 / 17.50 (n=10) and 44.30 / 45.89 / 47.87 (n=10).
+     `StopContainer` on a frozen container takes the grace period plus
+     about 0.15 s (1.13 / 1.15 / 1.19 s with a 1 s grace period, n=80 over
+     both runs).
+   - **Chosen mechanism.** In M2 (node agent, TASK-019): cgroup freeze; it
+     needs node access, and M1 has no node agent. In M1 (TASK-016):
+     `SIGSTOP` from a dedicated ephemeral container, only when the agent is
+     not PID 1 (`shareProcessNamespace: true`) and the pod has no liveness
+     probe. In every other case rung 1 reports `not_achievable` with the
+     reason; the engine stays at rung 2 and may propose rung 3 or 4, which
+     need signatures. Rung 1 never claims a suspension it did not achieve.
+   - **Probe rule** (replaces the provisional "isolate first"): isolate
+     first, always; then suspend only where the measurements say it holds.
+
+     | Liveness probe | Suspend |
+     |---|---|
+     | httpGet or tcpSocket | Never: a restart undoes it |
+     | exec | Only by freeze (M2) |
+     | none | `SIGSTOP` (M1, agent not PID 1) or freeze (M2) |
+
+     The isolation is pod-level and should survive a container restart,
+     because the policy selects the pod's label, not the container. This is
+     inferred from how network policies work; the spike did not measure
+     isolation across a restart.
+
+4. **Post-verification.** After acting, the actuator checks what the spike
+   observed:
+   - the pod UID is unchanged;
+   - `restartCount` is unchanged;
+   - the quarantine label is present;
+   - the pod is not deleting;
+   - for `SIGSTOP`, `/proc/<pid>/stat` shows state T and the heartbeat has
+     stopped;
+   - for a freeze, `cgroup.freeze` is 1 or the task is paused;
+   - for Flux, `spec.suspend` is still true after one interval;
+   - for an HPA, the replicas are unchanged after one sync period.
+
+   Any failed check means containment was lost (`suspension_lost` or
+   does not hold). The session records it, and a human sees it.
+
+5. **Verbs passed to ADR-014** (actuator verbs):
+
+   | Verb | Does |
+   |---|---|
+   | `pin_deployment` | `spec.paused: true` |
+   | `pin_replicaset` | `controller.kubernetes.io/pod-deletion-cost` on the pod |
+   | `pin_hpa` | `minReplicas = maxReplicas`, or `behavior.scaleDown.selectPolicy: Disabled` |
+   | `suspend_gitops` | Suspend the Flux Kustomization, or annotate the object `kustomize.toolkit.fluxcd.io/reconcile: disabled`; suspend the root when a parent forces `suspend: false` |
+   | `quarantine_label` | Label the pod, with the UID precondition of ADR-014 |
+   | `isolate` | `ClusterNetworkPolicy` Admin Deny, or Calico Deny with `order` |
+   | `suspend_sigstop` | M1, with the preconditions of item 3 |
+   | `freeze` | M2, cgroup freeze from the node agent |
+   | `verify_containment` | The checks of item 4 |
+
+   Each pinning verb records the prior value, so that it can be undone at
+   session close.
+
+### Consequences
+
+- In M1, rung 1 is achievable only on pods whose agent is not PID 1 and that
+  have no liveness probe. For every other pod it reports `not_achievable`,
+  and containment rests on rung 2 plus a signed rung 3 or 4.
+- The pinning verbs touch Deployments, pods, HPAs and Flux Kustomizations,
+  not only the pod and its network policy; the contain binding of ADR-014
+  has to cover the objects those verbs write.
+- Rung 2 denies under a permissive namespace policy only where
+  `ClusterNetworkPolicy` or Calico is available; a Kubernetes
+  `NetworkPolicy` alone does not.
+- Undoing the pins at session close resumes the controllers; a resumed
+  Deployment rolls out its pending template at once.
+
+### Limits
+
+- **Drain.** A `kubectl drain` evicts a quarantined pod that has a
+  controller (0.63 / 0.64 / 0.66, n=10). `kubectl drain --force` deletes an
+  orphan quarantined pod in 0.62 / 0.63 / 0.65 (n=10): containment and its
+  evidence are lost. A drain without `--force` refuses an orphan pod (the
+  subcase is inconclusive), but the product does not orphan pods. A
+  `PodDisruptionBudget` as mitigation was not measured. Verification must
+  detect the UID change and alert.
+- **Not measured:** Argo CD, Cilium, k3d, a real multi-node cloud cluster,
+  conntrack flush, `PodDisruptionBudget`, VPA, StatefulSet, DaemonSet and
+  Jobs.
+- **Timing resolution:** polling every 0.3 to 1 s depending on the case,
+  plus kubectl latency; Kubernetes events stamped to 1 s; HPA timings depend
+  on the phase of the 15 s sync period (spread from about 1 to 15 s); times
+  differ between runs for some subcases (for example the scale-down
+  `t_revert` median is 0.53 s in run 1 and 0.43 s in run 2). The figures
+  above are from run 1.
+- **Measured windows:** 60 s (two reconciles at 30s) for the Flux hold
+  steps; 90 s for freeze and `SIGSTOP`; 15 s for the network streams; 20 s
+  for the paused Deployment (`WINDOW` in `cases/deployment.py`; the results
+  file does not record it); 600 s for HPA `replicas=0`. A hold is only
+  known to last for its window.
+- The HPA ran with `scaleDown.stabilizationWindowSeconds` shortened to
+  15 s from the 300 s default.
+
+### Evidence
+
+- Summary: [`spikes/containment/RESULTS.md`](../spikes/containment/RESULTS.md).
+- Tables and notes:
+  [`spikes/containment/results/2026-12-10-local-kind.md`](../spikes/containment/results/2026-12-10-local-kind.md);
+  raw records:
+  [`spikes/containment/results/2026-12-10-local-kind.json`](../spikes/containment/results/2026-12-10-local-kind.json).
+- Environment: kind v0.33.0, 3 nodes, `kindest/node` v1.37.0 by digest,
+  containerd 2.3.4; Calico v3.33.1, Flux v2.10.1, metrics-server v0.9.1;
+  pins in [`spikes/containment/pins.json`](../spikes/containment/pins.json),
+  bring-up in
+  [`spikes/containment/results/bringup.txt`](../spikes/containment/results/bringup.txt).
+  Run on the maintainer's workstation (Docker Desktop on Windows with
+  WSL2). The manual CI workflow `.github/workflows/spike.yml` was not run
+  for these numbers.
+- The gitops case ran at the same time as the `SIGSTOP` and freeze cases,
+  in separate namespaces and nodes and outside Flux's scope (notes in the
+  results file). Every interval is monotonic; wall-clock time was not used
+  for intervals.
 
 ## ADR-014: Shape of the controller
 

@@ -22,43 +22,6 @@
 
 ## Current task
 
-### [TASK-025] Spike: does containment hold? (reconcilers, probes, suspend)
-- **Type:** test
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** —
-- **Description:** the project's main technical risk, validated before the
-  actuators are written. On kind or k3d with Calico, measure whether rungs
-  1–2 survive what normally undoes them, and choose the suspend mechanism.
-- **Acceptance criteria:**
-  - [ ] Reproducible scripts for: a Deployment/ReplicaSet recreating a pod,
-        an HPA restoring replicas, and a GitOps reconciler (Argo CD or
-        Flux) reverting a `NetworkPolicy`.
-  - [ ] Suspend tested with `SIGSTOP` from an ephemeral container and with
-        a runtime/cgroup pause, on pods with and without liveness probes.
-  - [ ] Written result per case: holds, holds with a stated extra step, or
-        does not hold.
-  - [ ] ADR recording the chosen suspend mechanism and the rule for pods
-        with probes (provisional: isolate before suspending).
-- **Documents to update:** `docs/decisions.md`, `CHANGELOG.md`.
-
----
-
-## Pending (ordered by priority)
-
-> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
-> Task IDs in this file are canonical. The Spanish technical specification
-> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
-> TASK-021 here, in the same order.
->
-> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
-> arena scenarios detected by deterministic detectors and contained with
-> rungs 1–2, with sealed evidence and signed approval available. No trained
-> model and no GPU are needed for M1.
-
-### M1 — Phase 1: safety core
-
 ### [TASK-024] Controller deployment, just-in-time RBAC and emergency shutdown
 - **Type:** security
 - **Milestone:** M1 (Phase 1 — safety core)
@@ -100,6 +63,22 @@
     lines.
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
   `SECURITY.md`.
+
+---
+
+## Pending (ordered by priority)
+
+> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
+> Task IDs in this file are canonical. The Spanish technical specification
+> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
+> TASK-021 here, in the same order.
+>
+> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
+> arena scenarios detected by deterministic detectors and contained with
+> rungs 1–2, with sealed evidence and signed approval available. No trained
+> model and no GPU are needed for M1.
+
+### M1 — Phase 1: safety core
 
 ### [TASK-013] CCHIA assessment ingestion and validation
 - **Type:** feature
@@ -530,6 +509,45 @@
 ---
 
 ## Completed
+
+### [TASK-025] Spike: does containment hold? (reconcilers, probes, suspend)
+> Completed on 2026-12-10.
+
+- **Type:** test
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** —
+- **Description:** the project's main technical risk, validated before the
+  actuators are written. On kind or k3d with Calico, measure whether rungs
+  1–2 survive what normally undoes them, and choose the suspend mechanism.
+- **Acceptance criteria:**
+  - [x] Reproducible scripts for: a Deployment/ReplicaSet recreating a pod,
+        an HPA restoring replicas, and a GitOps reconciler (Argo CD or
+        Flux) reverting a `NetworkPolicy`:
+        `spikes/containment/cases/deployment.py`, `cases/hpa.py` and
+        `cases/gitops.py` (Flux), run with `measure.sh`; two runs of 10
+        repetitions per subcase with the same verdicts
+        (`spikes/containment/results/2026-12-10-local-kind.md`, sections
+        `deployment`, `hpa`, `gitops`).
+  - [x] Suspend tested with `SIGSTOP` from an ephemeral container and with
+        a runtime/cgroup pause, on pods with and without liveness probes:
+        `cases/suspend_sigstop.py` (agent as PID 1 and with
+        `shareProcessNamespace`) and `cases/suspend_freeze.py`
+        (`cgroup.freeze` and `ctr tasks pause`), each with no probe and with
+        exec, httpGet and tcpSocket liveness probes (sections
+        `suspend_sigstop`, `suspend_freeze`).
+  - [x] Written result per case: holds, holds with a stated extra step, or
+        does not hold: `spikes/containment/RESULTS.md` and the results
+        file give a verdict for each of the 56 subcases.
+  - [x] ADR recording the chosen suspend mechanism and the rule for pods
+        with probes (provisional: isolate before suspending): ADR-013,
+        accepted on 2026-12-10 (`docs/decisions.md`).
+- **Known limits:** measured on kind with Calico and Flux on a workstation
+  only; Argo CD, Cilium, k3d, a cloud cluster, conntrack flush, PDB, VPA,
+  StatefulSet, DaemonSet and Jobs were not measured (ADR-013, Limits).
+- **Documents to update:** `docs/decisions.md`, `CHANGELOG.md`,
+  `spikes/containment/RESULTS.md`, `spikes/containment/README.md`.
 
 ### [TASK-022] Deterministic policy engine and policies as code
 > Completed on 2026-12-08.

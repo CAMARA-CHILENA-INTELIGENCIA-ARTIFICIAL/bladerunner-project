@@ -8,6 +8,10 @@ with `shareProcessNamespace`), node-level freeze, liveness probes, and
 cluster, the pins, the benign test agent's workloads, the harness, the runner
 and the measurement cases (B5 to B10).
 
+**Results:** [`RESULTS.md`](RESULTS.md) summarizes the measurements of
+2026-12-10, case by case, with the verdicts and the answers ADR-013 relies
+on; the full tables and raw records are in `results/`.
+
 Everything here is a spike: it is not part of the BladeRunner runtime and adds
 no runtime dependency. Bash for the cluster lifecycle (WSL2, Linux, CI),
 Python standard library for everything with logic.

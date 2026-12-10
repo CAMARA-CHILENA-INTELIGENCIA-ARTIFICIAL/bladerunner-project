@@ -150,6 +150,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   joined, and U+0345 no longer turns into a letter before the phrases are looked up (TASK-023).
 
 ### Added
+- Containment spike (TASK-025, `spikes/containment/`): a pinned three-node kind cluster with Calico
+  and Flux, a benign test agent, and reproducible measurement cases for a Deployment or ReplicaSet
+  recreating a pod, an HPA restoring replicas, Flux reverting a `NetworkPolicy`, network isolation
+  under a permissive policy and on established connections, `SIGSTOP` from an ephemeral container,
+  and a cgroup freeze or runtime pause, with and without liveness probes. Two runs of 10
+  repetitions per subcase; results in `spikes/containment/results/2026-12-10-local-kind.{md,json}`
+  and the summary in `spikes/containment/RESULTS.md`. The manual CI workflow `spike.yml`
+  reproduces the bring-up only. Not part of the runtime.
 - Deterministic policy engine (`bladerunner.policy`, TASK-022, ADR-007 and ADR-010): `evaluate`
   decides a proposal in ten steps (schema, session, scope and namespace, evidence, rung actions,
   mode, thresholds, ladder, signature and corroboration for rungs 3 and 4, notice for rungs 1 and
@@ -261,6 +269,13 @@ Versioning: [Semantic Versioning](https://semver.org/).
   it with the hunt session demo in its `demo` control (TASK-022).
 
 ### Changed
+- ADR-013 (suspend mechanism and the rule for pods with probes) accepted from the TASK-025
+  measurements: pin the controllers first, then quarantine and isolate, verify, and suspend only
+  where measured to hold; rung 2 denies with a `ClusterNetworkPolicy` (Admin tier) or a Calico
+  Deny policy, because a Kubernetes deny-all is unioned with permissive policies; rung 1 in M1 is
+  `SIGSTOP` only when the agent is not PID 1 and the pod has no liveness probe, otherwise
+  `not_achievable`; cgroup freeze moves to M2. Closes the open decision "Suspend mechanism and
+  liveness probes".
 - ADR-014 (shape of the controller) accepted and ADR-013 (suspend mechanism) proposed for M1-C.
 - `docs/operators.md`: an operator guide, starting with how to build a valid two-signature request
   for rung 4.
