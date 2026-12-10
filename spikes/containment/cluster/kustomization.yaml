@@ -1,0 +1,31 @@
+# Rendered with `kubectl kustomize`; every image is rewritten to the digest
+# pinned in ../pins.json and checked by scripts/k8s_pins.py --rendered.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - vendor/calico.yaml
+  - vendor/metrics-server.yaml
+  - vendor/flux-install.yaml
+  - registry.yaml
+patches:
+  # kind's kubelets serve self-signed certificates.
+  - target: {kind: Deployment, name: metrics-server, namespace: kube-system}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --kubelet-insecure-tls
+images:
+  - name: quay.io/calico/calico
+    digest: sha256:fc7c26a079896ada2bea3b0bd7732430e0b095a9af726ed2150fe0894d748d4b
+  - name: quay.io/calico/node
+    digest: sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337
+  - name: quay.io/calico/third-party-cni-plugins
+    digest: sha256:3e1f07559df83c36cc3ff6db7d288e8893893ea9517434d5d9cf1e326737b6f3
+  - name: ghcr.io/fluxcd/source-controller
+    digest: sha256:1405a9e460833df9aff920664243c0df271f42be05e0bf38db31d2b7e9ebbaab
+  - name: ghcr.io/fluxcd/kustomize-controller
+    digest: sha256:e122808057ef0f6a3cb7fbd8e256b5a528d8a59f41d237f2d6664f54481c26d9
+  - name: registry.k8s.io/metrics-server/metrics-server
+    digest: sha256:9b0ba1926e1d3089673f45461c3c1416109dea33b3ba3434048defd380df329b
+  - name: registry
+    digest: sha256:66d78699d82f4e3d727920a71d4eea2fca96629a9179a92e3e5374c93283fdf5
