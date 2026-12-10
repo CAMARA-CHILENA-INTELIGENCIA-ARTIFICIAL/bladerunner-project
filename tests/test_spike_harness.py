@@ -103,34 +103,38 @@ def test_aggregation_against_known_values() -> None:
     }
 
 
+def test_ten_repetitions_per_case() -> None:
+    assert h.MIN_REPS == 10
+
+
 def test_case_verdict_is_the_worst_repetition() -> None:
-    held = [rec(rep=i) for i in range(1, 6)]
+    held = [rec(rep=i) for i in range(1, 11)]
     assert h.case_verdict(held) == "holds"
-    assert h.case_verdict([*held[:4], rec(rep=5, uid_after="u9")]) == "does_not_hold"
-    step = [rec(rep=i, extra_step="pause HPA") for i in range(1, 6)]
+    assert h.case_verdict([*held[:9], rec(rep=10, uid_after="u9")]) == "does_not_hold"
+    step = [rec(rep=i, extra_step="pause HPA") for i in range(1, 11)]
     assert h.case_verdict(step) == "holds_with_step"
 
 
 def test_case_verdict_needs_enough_repetitions_of_one_case() -> None:
     with pytest.raises(ValueError):
-        h.case_verdict([rec(rep=i) for i in range(1, 5)])
+        h.case_verdict([rec(rep=i) for i in range(1, 10)])
     with pytest.raises(ValueError):
-        h.case_verdict([rec(rep=i, probe="exec" if i == 1 else "none") for i in range(1, 6)])
+        h.case_verdict([rec(rep=i, probe="exec" if i == 1 else "none") for i in range(1, 11)])
     with pytest.raises(ValueError):
-        h.case_verdict([rec(rep=1) for _ in range(5)])
+        h.case_verdict([rec(rep=1) for _ in range(10)])
 
 
 def test_summarize_and_markdown_table() -> None:
-    records = [rec(rep=i, t_first_probe_fail=float(i)) for i in range(1, 6)]
-    records += [rec(case="deployment", probe="exec", rep=i, uid_after="u2") for i in range(1, 6)]
+    records = [rec(rep=i, t_first_probe_fail=float(i)) for i in range(1, 11)]
+    records += [rec(case="deployment", probe="exec", rep=i, uid_after="u2") for i in range(1, 11)]
     rows = h.summarize(records)
     assert [(r["case"], r["verdict"]) for r in rows] == [
         ("deployment", "does_not_hold"),
         ("sigstop", "holds"),
     ]
-    assert rows[1]["t_first_probe_fail"]["median"] == 3.0
+    assert rows[1]["t_first_probe_fail"]["median"] == 5.5
     table = h.markdown_table(rows)
     lines = table.splitlines()
     assert lines[0].startswith("| case | variant | probe | reps | verdict |")
-    assert "| sigstop | B | none | 5 | holds |" in table
+    assert "| sigstop | B | none | 10 | holds |" in table
     assert len(lines) == 4
