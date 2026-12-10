@@ -17,7 +17,11 @@ import pytest
 from bladerunner.cchia import runner
 from tests.cchia_fakes import fake_config
 
-ALLOWED = {"PATH", "SYSTEMROOT", "KUBECONFIG"}
+# PYTHONUTF8 fixes the child's encoding; on POSIX an explicit LC_ALL keeps the child interpreter
+# from coercing the C locale itself (PEP 538 would add LC_CTYPE).
+ALLOWED = {"PATH", "SYSTEMROOT", "KUBECONFIG", "PYTHONUTF8"} | (
+    set() if os.name == "nt" else {"LC_ALL"}
+)
 
 
 def _alive(pids: list[int]) -> list[int]:
@@ -69,6 +73,9 @@ def test_the_child_environment_holds_only_the_allowed_variables(
     env = json.loads((output / "seen.json").read_text(encoding="utf-8"))["env"]
     assert {key.upper() for key in env} <= ALLOWED
     assert env["KUBECONFIG"] == str(kubeconfig)
+    assert env.get("PYTHONUTF8") == "1"
+    if os.name != "nt":
+        assert env.get("LC_ALL") == "C.UTF-8"
     assert "BR_PARENT_ONLY" not in env
 
 
