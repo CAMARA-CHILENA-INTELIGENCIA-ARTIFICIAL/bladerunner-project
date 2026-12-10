@@ -20,7 +20,7 @@ else:  # pragma: no cover - the gate runs on 3.12
 ROOT = Path(__file__).resolve().parent.parent
 SUBMODULE = "vendor/cchia-security-skills"
 PIN_FILE = ROOT / "vendor" / "cchia-security-skills.pin"
-PINNED = "e44981d13161b9535f942d22a1fc105a84b787e7"
+PINNED = "e44981d13161b9535f942d22a1fc105a84b787e7"  # pragma: allowlist secret - public git commit id of the pin
 UPSTREAM = "https://github.com/argorixlabs/cchia-security-skills.git"
 
 

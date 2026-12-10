@@ -37,7 +37,7 @@ def _gate(name: str):  # type: ignore[no-untyped-def]
 
 
 def _finding(path: str, rule: str, line: int) -> dict[str, object]:
-    return {"File": path, "RuleID": rule, "StartLine": line, "Secret": "REDACTED"}
+    return {"File": path, "RuleID": rule, "StartLine": line, "Match": "REDACTED"}
 
 
 def _hash_of(expected: str | None):  # type: ignore[no-untyped-def]
