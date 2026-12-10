@@ -1,0 +1,4 @@
+# CodeQL scans BladeRunner only: the vendored CCHIA submodule is third-party code.
+name: bladerunner
+paths-ignore:
+  - vendor/**

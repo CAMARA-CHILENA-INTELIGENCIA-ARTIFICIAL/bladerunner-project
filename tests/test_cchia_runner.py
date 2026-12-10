@@ -1,0 +1,495 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The CCHIA runner: a new --output, a minimal environment and a deadline that kills the tree."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import psutil
+import pytest
+
+from bladerunner.cchia import runner
+from tests.cchia_fakes import fake_config
+
+# On POSIX an explicit LC_ALL keeps the child interpreter from coercing the C locale itself
+# (PEP 538 would add LC_CTYPE). TMP, TEMP and TMPDIR point at the run's private temp dir.
+ALLOWED = {"PATH", "SYSTEMROOT", "KUBECONFIG", "TMP", "TEMP", "TMPDIR"} | (
+    set() if os.name == "nt" else {"LC_ALL"}
+)
+
+
+def _alive(pids: list[int]) -> list[int]:
+    found = []
+    for pid in pids:
+        try:
+            if psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+                found.append(pid)
+        except psutil.NoSuchProcess:
+            pass
+    return found
+
+
+def _wait_gone(pids: list[int], until: float) -> list[int]:
+    while time.monotonic() < until and _alive(pids):
+        time.sleep(0.05)
+    return _alive(pids)
+
+
+def test_an_existing_output_aborts_without_running(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")
+    output = tmp_path / "out"
+    output.mkdir()
+    result = runner.run(config, output, "agents")
+    assert result.outcome == "output_exists"
+    assert list(output.iterdir()) == []
+
+
+def test_each_run_creates_its_output_new(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")
+    output = tmp_path / "out"
+    result = runner.run(config, output, "agents")
+    assert result.outcome == "completed"
+    assert result.returncode == 0
+    assert (output / "seen.json").is_file()
+    if os.name != "nt":
+        assert output.stat().st_mode & 0o777 == 0o700
+
+
+def test_the_child_environment_holds_only_the_allowed_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BR_PARENT_ONLY", "must-not-leak")
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("", encoding="utf-8")
+    config = fake_config(tmp_path / "fake", "env", kubeconfig=kubeconfig)
+    output = tmp_path / "out"
+    assert runner.run(config, output, "agents").outcome == "completed"
+    env = json.loads((output / "seen.json").read_text(encoding="utf-8"))["env"]
+    assert {key.upper() for key in env} <= ALLOWED
+    assert env["KUBECONFIG"] == str(kubeconfig)
+    assert "PYTHONUTF8" not in env
+    if os.name != "nt":
+        assert env.get("LC_ALL") == "C.UTF-8"
+    assert "BR_PARENT_ONLY" not in env
+
+
+def test_the_argv_is_isolated_and_names_the_scope(tmp_path: Path) -> None:
+    binary, digest = _fake_kubectl(tmp_path)
+    config = fake_config(
+        tmp_path / "fake",
+        "env",
+        collectors=("kubectl-rbac", "kubectl-workloads"),
+        collector_timeout_s=7,
+        kubectl=binary,
+        kubectl_sha256=digest,
+    )
+    output = tmp_path / "out"
+    assert runner.run(config, output, "agents").outcome == "completed"
+    seen = json.loads((output / "seen.json").read_text(encoding="utf-8"))
+    argv = seen["argv"][1:]
+    assert argv[0] == "compile"
+    target = Path(argv[argv.index("--target") + 1])
+    assert Path(argv[argv.index("--output") + 1]) == output
+    assert argv[argv.index("--kube-namespace") + 1] == "agents"
+    assert argv[argv.index("--collector-timeout") + 1] == "7"
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--collector"] == [
+        "kubectl-rbac",
+        "kubectl-workloads",
+    ]
+    assert Path(seen["cwd"]).resolve() == target.parent.resolve()
+    assert Path(seen["cwd"]).resolve() not in (output.resolve(), Path.cwd().resolve())
+
+
+def test_no_collector_runs_unless_asked(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    assert (
+        runner.run(fake_config(tmp_path / "fake", "env"), output, "agents").outcome == "completed"
+    )
+    argv = json.loads((output / "seen.json").read_text(encoding="utf-8"))["argv"]
+    assert "--collector" not in argv
+
+
+def test_the_argv_starts_with_an_isolated_interpreter(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")
+    argv = runner.build_argv(config, tmp_path / "out", tmp_path / "target", "agents")
+    assert argv[:5] == [str(config.python), "-I", "-X", "utf8", str(config.entry)]
+
+
+@pytest.mark.parametrize("collector", ["gh-repo-security", "kubectl-rbac --all", ""])
+def test_an_unknown_collector_is_refused(tmp_path: Path, collector: str) -> None:
+    with pytest.raises(ValueError):
+        fake_config(tmp_path / "fake", "env", collectors=(collector,))
+
+
+def test_a_deadline_kills_the_whole_tree(tmp_path: Path) -> None:
+    deadline = 2.0
+    config = fake_config(tmp_path / "fake", "sleeper", deadline_s=deadline)
+    output = tmp_path / "out"
+    started = time.monotonic()
+    result = runner.run(config, output, "agents")
+    assert result.outcome == "timeout"
+    pids = json.loads((output / "pids.json").read_text(encoding="utf-8"))
+    assert len(pids) == 2
+    assert _wait_gone(pids, started + deadline + 1) == []
+
+
+def test_a_finished_run_leaves_no_straggler(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    result = runner.run(fake_config(tmp_path / "fake", "straggler"), output, "agents")
+    assert result.outcome == "completed"
+    pids = json.loads((output / "pids.json").read_text(encoding="utf-8"))
+    assert _wait_gone(pids, time.monotonic() + 1) == []
+
+
+def test_a_failing_cchia_is_reported_as_failed(tmp_path: Path) -> None:
+    result = runner.run(fake_config(tmp_path / "fake", "fail"), tmp_path / "out", "agents")
+    assert result.outcome == "failed"
+    assert result.returncode == 3
+
+
+def test_an_interpreter_that_cannot_start_is_not_started(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env", python=tmp_path / "missing-python")
+    assert runner.run(config, tmp_path / "out", "agents").outcome == "not_started"
+
+
+def test_an_output_whose_parent_is_missing_is_not_started(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")
+    assert runner.run(config, tmp_path / "no" / "out", "agents").outcome == "not_started"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"collector_timeout_s": 0}, {"collector_timeout_s": 301}, {"deadline_s": 0.0}],
+)
+def test_limits_out_of_range_are_refused(tmp_path: Path, overrides: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        fake_config(tmp_path / "fake", "env", **overrides)
+
+
+class _Process:
+    pid = 4242
+    _handle = 77
+
+
+def test_the_process_group_kills_the_group_with_sigkill() -> None:
+    calls: list[tuple[int, int]] = []
+    group = runner.ProcessGroup(killpg=lambda pid, sig: calls.append((pid, sig)))
+    assert group.popen_kwargs == {"start_new_session": True}
+    group.attach(_Process())  # type: ignore[arg-type]
+    group.kill(_Process())  # type: ignore[arg-type]
+    group.close()
+    assert calls == [(4242, int(getattr(runner.signal, "SIGKILL", 9)))]
+
+
+def test_the_process_group_ignores_a_group_already_gone() -> None:
+    def gone(pid: int, sig: int) -> None:
+        raise ProcessLookupError(pid)
+
+    runner.ProcessGroup(killpg=gone).kill(_Process())  # type: ignore[arg-type]
+
+
+class _Kernel32:
+    """Records the calls a JobObject makes; each result can be set to fail."""
+
+    def __init__(self, **results: int) -> None:
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+        defaults = {"CreateJobObjectW": 5, "SetInformationJobObject": 1}
+        defaults |= {"AssignProcessToJobObject": 1, "TerminateJobObject": 1, "CloseHandle": 1}
+        for name, value in {**defaults, **results}.items():
+            setattr(self, name, self._recorder(name, value))
+
+    def _recorder(self, name: str, value: int):  # type: ignore[no-untyped-def]
+        def call(*args: object) -> int:
+            self.calls.append((name, args))
+            return value
+
+        return call
+
+    def names(self) -> list[str]:
+        return [name for name, _ in self.calls]
+
+
+def test_the_job_object_kills_on_close_and_on_kill() -> None:
+    kernel = _Kernel32()
+    job = runner.JobObject(kernel)
+    assert job.popen_kwargs == {}
+    job.attach(_Process())  # type: ignore[arg-type]
+    job.kill(_Process())  # type: ignore[arg-type]
+    job.close()
+    job.close()
+    assert kernel.names() == [
+        "CreateJobObjectW",
+        "SetInformationJobObject",
+        "AssignProcessToJobObject",
+        "TerminateJobObject",
+        "CloseHandle",
+    ]
+    assert kernel.calls[1][1][1] == 9  # JobObjectExtendedLimitInformation
+    assert kernel.calls[2][1] == (5, 77)
+
+
+def test_a_job_object_that_cannot_be_created_raises() -> None:
+    with pytest.raises(OSError):
+        runner.JobObject(_Kernel32(CreateJobObjectW=0))
+
+
+def test_a_job_object_without_its_limits_is_closed_and_raises() -> None:
+    kernel = _Kernel32(SetInformationJobObject=0)
+    with pytest.raises(OSError):
+        runner.JobObject(kernel)
+    assert kernel.names()[-1] == "CloseHandle"
+
+
+def test_a_process_that_cannot_join_the_job_raises() -> None:
+    job = runner.JobObject(_Kernel32(AssignProcessToJobObject=0))
+    with pytest.raises(OSError):
+        job.attach(_Process())  # type: ignore[arg-type]
+
+
+def test_a_tree_that_cannot_be_built_means_not_started(tmp_path: Path) -> None:
+    def broken() -> runner.ProcessTree:
+        raise OSError("no job")
+
+    config = fake_config(tmp_path / "fake", "env")
+    result = runner.run(config, tmp_path / "out", "agents", tree_factory=broken)
+    assert result.outcome == "not_started"
+    assert not (tmp_path / "out" / "seen.json").exists()
+
+
+def test_a_child_that_cannot_join_the_tree_is_killed_and_not_trusted(tmp_path: Path) -> None:
+    killed: list[int] = []
+
+    class Refusing:
+        def __init__(self) -> None:
+            self.popen_kwargs: dict[str, object] = {}
+
+        def attach(self, process: object) -> None:
+            raise OSError("cannot attach")
+
+        def kill(self, process: object) -> None:
+            killed.append(1)
+
+        def close(self) -> None:
+            killed.append(2)
+
+    config = fake_config(tmp_path / "fake", "sleeper")
+    result = runner.run(config, tmp_path / "out", "agents", tree_factory=Refusing)
+    assert result.outcome == "not_started"
+    assert killed == [1, 2]
+
+
+def test_the_default_tree_matches_the_platform() -> None:
+    tree = runner.default_tree()
+    try:
+        expected = runner.JobObject if os.name == "nt" else runner.ProcessGroup
+        assert isinstance(tree, expected)
+    finally:
+        tree.close()
+
+
+# --- Fix round 1: I1 (descendants in their own session), I2 (never raise), I3 (pinned kubectl) ---
+
+KUBECTL_NAME = "kubectl.exe" if os.name == "nt" else "kubectl"
+
+
+def _fake_kubectl(tmp_path: Path) -> tuple[Path, str]:
+    binary = tmp_path / "kubectl-src" / KUBECTL_NAME
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes(b"not a real kubectl")
+    return binary, hashlib.sha256(binary.read_bytes()).hexdigest()
+
+
+def _base_path() -> list[str]:
+    entries = [str(Path(sys.executable).parent)]
+    if os.name == "nt":
+        entries.append(str(Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"))
+    return entries
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the /proc sweep is Linux only")
+def test_a_deadline_kills_a_worker_that_left_the_group(tmp_path: Path) -> None:
+    deadline = 2.0
+    config = fake_config(tmp_path / "fake", "setsid_sleeper", deadline_s=deadline)
+    output = tmp_path / "out"
+    started = time.monotonic()
+    assert runner.run(config, output, "agents").outcome == "timeout"
+    pids = json.loads((output / "pids.json").read_text(encoding="utf-8"))
+    assert _wait_gone(pids, started + deadline + 1) == []
+
+
+def test_the_group_kill_first_kills_every_descendant_in_the_snapshot() -> None:
+    events: list[tuple[str, int]] = []
+    tables = iter([[(10, 1), (11, 10), (12, 11), (13, 99), (14, 12)], []])
+    group = runner.ProcessGroup(
+        killpg=lambda pid, sig: events.append(("killpg", pid)),
+        processes=lambda: next(tables, []),
+        kill=lambda pid, sig: events.append(("kill", pid)),
+    )
+    group.kill(_Process())  # type: ignore[arg-type]
+    assert ("killpg", 4242) in events
+    assert [pid for kind, pid in events if kind == "kill"] == []  # pid 4242 has no descendant
+    events.clear()
+
+    class Root:
+        pid = 10
+
+    tables = iter([[(10, 1), (11, 10), (12, 11), (13, 99), (14, 12)], []])
+    group.kill(Root())  # type: ignore[arg-type]
+    killed = [pid for kind, pid in events if kind == "kill"]
+    assert sorted(killed) == [11, 12, 14]
+    assert events.index(("killpg", 10)) > max(events.index(("kill", p)) for p in killed)
+
+
+def test_the_sweep_ends_after_a_bounded_number_of_passes() -> None:
+    scans = 0
+    fresh = iter(range(1000, 100000))
+
+    def endless() -> list[tuple[int, int]]:
+        nonlocal scans
+        scans += 1
+        return [(next(fresh), 10)]
+
+    group = runner.ProcessGroup(killpg=lambda p, s: None, processes=endless, kill=lambda p, s: None)
+
+    class Root:
+        pid = 10
+
+    group.kill(Root())  # type: ignore[arg-type]
+    assert 1 <= scans <= runner.MAX_KILL_PASSES
+
+
+def test_a_descendant_already_gone_is_ignored() -> None:
+    def gone(pid: int, sig: int) -> None:
+        raise ProcessLookupError(pid)
+
+    tables = iter([[(11, 10)], []])
+    group = runner.ProcessGroup(killpg=gone, processes=lambda: next(tables, []), kill=gone)
+
+    class Root:
+        pid = 10
+
+    group.kill(Root())  # type: ignore[arg-type]
+
+
+def test_the_proc_table_reads_each_parent_from_stat(tmp_path: Path) -> None:
+    (tmp_path / "123").mkdir()
+    (tmp_path / "123" / "stat").write_text("123 (a) b) c) S 45 123 123 0", encoding="utf-8")
+    (tmp_path / "124").mkdir()
+    (tmp_path / "124" / "stat").write_text("garbage", encoding="utf-8")
+    (tmp_path / "125").mkdir()  # gone before its stat was read
+    (tmp_path / "self").mkdir()
+    assert runner.proc_table(tmp_path) == [(123, 45)]
+
+
+def test_the_proc_table_of_a_system_without_proc_is_empty(tmp_path: Path) -> None:
+    assert runner.proc_table(tmp_path / "missing") == []
+
+
+def test_the_runner_never_raises_once_the_output_exists(tmp_path: Path) -> None:
+    class Failing:
+        def __init__(self) -> None:
+            self.popen_kwargs: dict[str, object] = {}
+
+        def attach(self, process: object) -> None:
+            pass
+
+        def kill(self, process: object) -> None:
+            raise PermissionError("held open")
+
+        def close(self) -> None:
+            pass
+
+    output = tmp_path / "out"
+    config = fake_config(tmp_path / "fake", "env")
+    result = runner.run(config, output, "agents", tree_factory=Failing)
+    assert result.outcome == "error"
+    assert output.is_dir()
+
+
+def test_collectors_without_a_pinned_kubectl_are_refused(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env", collectors=("kubectl-rbac",))
+    result = runner.run(config, tmp_path / "out", "agents")
+    assert (result.outcome, result.reason) == ("not_started", "kubectl_not_pinned")
+    assert not (tmp_path / "out" / "seen.json").exists()
+
+
+def test_a_kubectl_with_another_sha256_is_refused(tmp_path: Path) -> None:
+    binary, _ = _fake_kubectl(tmp_path)
+    config = fake_config(
+        tmp_path / "fake",
+        "env",
+        collectors=("kubectl-rbac",),
+        kubectl=binary,
+        kubectl_sha256="0" * 64,
+    )
+    result = runner.run(config, tmp_path / "out", "agents")
+    assert (result.outcome, result.reason) == ("not_started", "kubectl_sha256_mismatch")
+    assert not (tmp_path / "out" / "seen.json").exists()
+
+
+def test_with_collectors_path_is_the_private_kubectl_copy_and_the_interpreter(
+    tmp_path: Path,
+) -> None:
+    binary, digest = _fake_kubectl(tmp_path)
+    config = fake_config(
+        tmp_path / "fake",
+        "env",
+        collectors=("kubectl-rbac",),
+        kubectl=binary,
+        kubectl_sha256=digest,
+    )
+    output = tmp_path / "out"
+    assert runner.run(config, output, "agents").outcome == "completed"
+    entries = json.loads((output / "seen.json").read_text(encoding="utf-8"))["env"]["PATH"]
+    entries = entries.split(os.pathsep)
+    assert entries[1:] == _base_path()
+    copy = Path(entries[0]) / KUBECTL_NAME
+    assert Path(entries[0]).is_absolute() and Path(entries[0]) != binary.parent
+    assert all(e and e != "." and Path(e).is_absolute() for e in entries)
+    assert r"C:\bin" not in entries
+    assert not copy.exists()  # private to the run, removed with it
+
+
+def test_without_collectors_path_is_only_the_interpreter(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    assert (
+        runner.run(fake_config(tmp_path / "fake", "env"), output, "agents").outcome == "completed"
+    )
+    env = json.loads((output / "seen.json").read_text(encoding="utf-8"))["env"]
+    assert env["PATH"].split(os.pathsep) == _base_path()
+
+
+def test_a_cycle_in_the_process_table_ends() -> None:
+    assert runner._descendants(10, [(11, 10), (10, 11), (12, 11), (12, 11)]) == {11, 12}
+
+
+# --- Final-review wave: I-2 (a private temp dir), N1 (-X utf8, not PYTHONUTF8) ---
+
+TEMP_VARS = ("TMP", "TEMP", "TMPDIR")
+
+
+def test_the_child_temp_dir_is_private_to_the_run(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    assert (
+        runner.run(fake_config(tmp_path / "fake", "env"), output, "agents").outcome == "completed"
+    )
+    seen = json.loads((output / "seen.json").read_text(encoding="utf-8"))
+    work = Path(seen["cwd"]).resolve()
+    for name in TEMP_VARS:
+        value = Path(seen["env"][name]).resolve()
+        assert value.parent == work, name
+        assert value != Path(tempfile.gettempdir()).resolve()
+    assert not work.exists()  # removed with the run
+
+
+def test_utf8_mode_comes_from_the_argv_not_the_environment(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")
+    argv = runner.build_argv(config, tmp_path / "out", tmp_path / "target", "agents")
+    assert argv[:5] == [str(config.python), "-I", "-X", "utf8", str(config.entry)]

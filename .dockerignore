@@ -27,3 +27,5 @@ models/
 dist/
 build/
 **/*.egg-info
+.cchia-venv/
+vendor/

@@ -12,6 +12,7 @@ the gate: the absence of data is never read as "clean".
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import importlib.util
 import io
@@ -36,6 +37,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT_DIST = "bladerunner-agent-hunter"
 GATE_LOCK = ROOT / "requirements-gate.txt"
+# The lock of the isolated CCHIA venv (.cchia-venv): audited in its own row, never installed here.
+CCHIA_LOCK = ROOT / "requirements-cchia.txt"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _TRACEBACK = "Traceback (most recent call last)"
 # Tracked files that are not text; every other tracked file must be readable as UTF-8,
@@ -54,6 +57,7 @@ GATED_PACKAGES: tuple[str, ...] = (
     "src/bladerunner/hunt",
     "src/bladerunner/approval",
     "src/bladerunner/policy",
+    "src/bladerunner/cchia",
 )
 PACKAGE_MINIMUM = 90
 # Combined (lines + branches) percentage of all code not listed above, as
@@ -371,6 +375,38 @@ def judge_pip_audit(proc: Proc) -> Result:
     if proc.returncode != 0:
         return _not_run(name, f"exit {proc.returncode} without a clean report")
     return Result(name, Status.PASS, f"{len(audited)} dependencies audited, none vulnerable")
+
+
+def judge_cchia_audit(proc: Proc, locked: Mapping[str, str]) -> Result:
+    """pip-audit of the CCHIA lock: like the main row, and every pin of the lock must be audited."""
+    result = replace(judge_pip_audit(proc), name="pip-audit (cchia)")
+    if result.status is not Status.PASS:
+        return result
+    data = _json(proc.stdout)
+    audited = {
+        (_normalize(str(d.get("name"))), str(d.get("version")))
+        for d in data["dependencies"]
+        if isinstance(d, dict)
+    }
+    missing = [
+        f"{name}=={ver}" for name, ver in sorted(locked.items()) if (name, ver) not in audited
+    ]
+    if missing:
+        return _not_run(result.name, f"pins not audited: {', '.join(missing)}")
+    return result
+
+
+def _cchia_audit_check() -> Result:
+    name = "pip-audit (cchia)"
+    try:
+        locked = parse_lock(CCHIA_LOCK.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ImportError, ValueError) as exc:
+        return _not_run(name, f"could not read {CCHIA_LOCK.name}: {type(exc).__name__}")
+    if not locked:
+        return _not_run(name, f"{CCHIA_LOCK.name} pins no package")
+    args = ["-r", str(CCHIA_LOCK), "--require-hashes", "--disable-pip"]
+    proc = run_module("pip_audit", *args, "-f", "json", "--progress-spinner", "off")
+    return _with_output(judge_cchia_audit(proc, locked), proc, stdout=False)
 
 
 def _gitleaks_findings(report: str) -> str:
@@ -972,6 +1008,7 @@ def _demo_check() -> Result:
 # a .gitleaksignore in the target or in the folder given by -i (default "."). With any of them
 # the scan is not the default-rules scan the gate defines, so the row is NOT RUN.
 _GITLEAKS_ENV = ("GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML")
+_GITLEAKS_FILES = (".gitleaks.toml", ".gitleaksignore")
 
 
 def _gitleaks_overrides() -> list[str]:
@@ -998,6 +1035,89 @@ def _gitleaks_check(gitleaks: str) -> Result:
     return _with_output(judge_gitleaks(proc, report), proc, stdout=False)
 
 
+VENDOR_DIR = ROOT / "vendor" / "cchia-security-skills"
+# Findings in the pinned CCHIA submodule, reviewed by hand: (path in the submodule, gitleaks rule,
+# line, sha256 of that line). Each is accepted only while its line is byte for byte the reviewed
+# one, so a bump of the pin that touches it fails the row until it is reviewed again.
+VENDOR_KNOWN_FINDINGS: frozenset[tuple[str, str, int, str]] = frozenset(
+    {
+        # The public id of Azure's built-in "User Access Administrator" role definition.
+        (
+            "seguridad-ia-cchia/checks/CLOUD/CCHIA-AZURE-IAM-005/check.py",
+            "generic-api-key",
+            208,
+            # An int, not a hex string: the scanners would read a quoted digest as a secret.
+            f"{0x9A737C92D5A1D015F918B422D749EF8F4CA00DBE8E72AA0598EF504535410442:064x}",
+        ),
+    }
+)
+_SCANNED_BYTES = re.compile(r"scanned ~(\d+) bytes")
+
+
+def _vendor_line_hash(path: str, line: int) -> str | None:
+    """The sha256 of line ``line`` of a file of the submodule, or None if it cannot be read."""
+    target = (VENDOR_DIR / path).resolve()
+    if not target.is_relative_to(VENDOR_DIR.resolve()) or not target.is_file() or line < 1:
+        return None
+    lines = target.read_bytes().splitlines()
+    return hashlib.sha256(lines[line - 1]).hexdigest() if line <= len(lines) else None
+
+
+def judge_gitleaks_dir(
+    proc: Proc, report: str, line_hash: Callable[[str, int], str | None]
+) -> Result:
+    """gitleaks over the submodule's files (``gitleaks dir``, no git history): PASS needs bytes
+    scanned and no finding outside ``VENDOR_KNOWN_FINDINGS``."""
+    name = "secrets (gitleaks vendor)"
+    early = _no_start(name, proc)
+    if early:
+        return early
+    log = _ANSI.sub("", proc.stderr)
+    if proc.returncode not in (0, 10) or re.search(r"\bERR\b", log):
+        return _not_run(name, f"error (exit {proc.returncode}): {_last_line(proc)}")
+    match = _SCANNED_BYTES.search(log)
+    scanned = int(match.group(1)) if match else 0
+    if scanned == 0:
+        return _not_run(name, "0 bytes scanned")
+    data = _json(report) if report.strip() else []
+    if not isinstance(data, list) or (proc.returncode == 10 and not data):
+        return _not_run(name, "no readable report")
+    reviewed, unknown = 0, []
+    for item in data:
+        found = item if isinstance(item, dict) else {}
+        path = str(found.get("File", "")).replace("\\", "/").removeprefix("./")
+        rule, line = str(found.get("RuleID")), found.get("StartLine")
+        key = (path, rule, line, line_hash(path, line) if type(line) is int else None)
+        if key in VENDOR_KNOWN_FINDINGS:
+            reviewed += 1
+        else:
+            unknown.append(f"{path}:{line} {rule}")
+    if unknown:
+        return Result(name, Status.FAIL, f"{len(unknown)} unreviewed finding(s)", _bounded(unknown))
+    return Result(name, Status.PASS, f"~{scanned} bytes scanned, {reviewed} reviewed finding(s)")
+
+
+def _vendor_secrets_check(gitleaks: str) -> Result:
+    name = "secrets (gitleaks vendor)"
+    if not (VENDOR_DIR / "LICENSE").is_file():
+        return _not_run(
+            name, "the CCHIA submodule is not initialized (git submodule update --init)"
+        )
+    overrides = _gitleaks_overrides()
+    overrides += [f"{n} in the submodule" for n in _GITLEAKS_FILES if (VENDOR_DIR / n).exists()]
+    if overrides:
+        why = "gitleaks would not use its default rules and no allowlist: "
+        return _not_run(name, why + "; ".join(overrides))
+    with tempfile.TemporaryDirectory() as tmp:
+        report_path = Path(tmp) / "gitleaks.json"
+        argv = [gitleaks, "dir", "--no-banner", "--no-color", "--redact", "--exit-code", "10"]
+        argv += ["--ignore-gitleaks-allow"]
+        argv += ["--report-format", "json", "--report-path", str(report_path), "."]
+        proc = _run(argv, 900, cwd=VENDOR_DIR)
+        report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
+    return _with_output(judge_gitleaks_dir(proc, report, _vendor_line_hash), proc, stdout=False)
+
+
 def _secrets_check() -> Result:
     return _secrets_checks(False)[0]
 
@@ -1016,7 +1136,7 @@ def _secrets_checks(require_gitleaks: bool = False) -> list[Result]:
                 "secrets (gitleaks)", "gitleaks is required (--require-gitleaks) but not installed"
             )
         ]
-    return [_gitleaks_check(gitleaks), _detect_secrets_check()]
+    return [_gitleaks_check(gitleaks), _detect_secrets_check(), _vendor_secrets_check(gitleaks)]
 
 
 def _pytest_and_coverage() -> list[Result]:
@@ -1100,6 +1220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _step("pip-audit")
     proc = run_module("pip_audit", "--skip-editable", "-f", "json", "--progress-spinner", "off")
     results.append(_with_output(judge_pip_audit(proc), proc, stdout=False))
+    results.append(_cchia_audit_check())
     _step("secrets")
     results += _secrets_checks(args.require_gitleaks)
     _step("demo")

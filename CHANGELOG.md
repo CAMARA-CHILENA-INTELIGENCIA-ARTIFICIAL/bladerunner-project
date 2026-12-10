@@ -150,6 +150,30 @@ Versioning: [Semantic Versioning](https://semver.org/).
   joined, and U+0345 no longer turns into a letter before the phrases are looked up (TASK-023).
 
 ### Added
+- TASK-013: the CCHIA Security Compiler, vendored as the git submodule
+  `vendor/cchia-security-skills` pinned to `e44981d13161b9535f942d22a1fc105a84b787e7`
+  (Apache-2.0, attributed in `NOTICE`), runs before and after a hunt session
+  (`HuntSession(assessor=bladerunner.cchia.CchiaAssessor(...))`). It runs from its own venv
+  (`scripts/cchia_env.py`, `requirements-cchia.txt` pinned by hash) with a deadline that kills its
+  process tree, a minimal environment and a new `--output` under `cchia/before|after`. Its
+  `assessment.json` is validated against CCHIA's schema; only evaluated checks count, and
+  everything else is "no evidence" (`cchia_unavailable` or `status: no_evidence`). Its output is
+  sealed in the evidence manifest (ADR-009 amended); evidence without it is unchanged.
+- CCHIA's cluster collectors are refused before it starts unless a `kubectl` pinned by sha256 is
+  given (`kubectl_not_pinned`, `kubectl_sha256_mismatch`).
+- A CCHIA output the evidence refuses (a link, a special file, past the limits) is removed without
+  following links and recorded as `cchia_unavailable` / `output_refused` with `output_removed`.
+- An abort or a TTL expiry does not run the CCHIA after-pass: it records `cchia_unavailable` with
+  reason `aborted` or `expired` and seals at once. An `observe` session can only end that way, so
+  it gets the `before` assessment only.
+- The CCHIA tree kill has declared gaps: on macOS only the process group is killed, and on Linux
+  orphans left after a normal exit are not reaped (no child subreaper).
+- The schema validator reads `pattern` (an ECMA-262/`re` common subset), `format` (`date-time`,
+  `date`, `uri`), `uniqueItems`, `allOf`, `if`/`then` and `additionalProperties` as a schema;
+  anything else still fails closed.
+- Gate: `secrets (gitleaks vendor)` scans the submodule under `--require-gitleaks`,
+  `pip-audit (cchia)` audits the CCHIA lock, and `src/bladerunner/cchia` is gated at 90 %.
+  Workflows other than the review and the spike fetch the submodule.
 - Containment spike (TASK-025, `spikes/containment/`): a pinned three-node kind cluster with Calico
   and Flux, a benign test agent, and reproducible measurement cases for a Deployment or ReplicaSet
   recreating a pod, an HPA restoring replicas, Flux reverting a `NetworkPolicy`, network isolation

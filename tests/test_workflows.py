@@ -54,3 +54,61 @@ def test_ci_installs_the_project_without_build_isolation_in_both_jobs() -> None:
     installs = _ci_installs()
     assert installs.count("pip install --no-deps --no-build-isolation -e .") == 2
     assert installs.count("pip install --require-hashes --no-deps -r requirements-gate.txt") == 2
+
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+# Workflows whose checkout fetches the CCHIA submodule (vendor/), and those that must not: the
+# review job holds secrets, and the spike workflow only reads its own pins.
+WITH_SUBMODULES = frozenset({"ci.yml", "security.yml", "codeql.yml", "release.yml"})
+WITHOUT_SUBMODULES = frozenset({"claude-review.yml", "spike.yml"})
+
+
+def _checkout_steps(path: Path) -> list[list[str]]:
+    """The lines of every ``actions/checkout`` step, its ``with:`` block included."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    steps = []
+    for index, line in enumerate(lines):
+        if "uses: actions/checkout@" not in line:
+            continue
+        indent = len(line) - len(line.lstrip())
+        block = [line.strip()]
+        for following in lines[index + 1 :]:
+            stripped = following.strip()
+            if not stripped:
+                continue
+            if len(following) - len(following.lstrip()) <= indent:
+                break
+            block.append(stripped)
+        steps.append(block)
+    return steps
+
+
+def test_every_workflow_is_classified_for_submodules() -> None:
+    names = {path.name for path in WORKFLOWS.glob("*.yml")}
+    assert names == WITH_SUBMODULES | WITHOUT_SUBMODULES
+
+
+def test_checkouts_fetch_submodules_without_persisting_credentials() -> None:
+    for name in sorted(WITH_SUBMODULES):
+        steps = _checkout_steps(WORKFLOWS / name)
+        assert steps, name
+        for step in steps:
+            assert "submodules: true" in step, name
+            assert "persist-credentials: false" in step, name
+
+
+def test_review_and_spike_never_fetch_submodules() -> None:
+    for name in sorted(WITHOUT_SUBMODULES):
+        assert "submodules" not in (WORKFLOWS / name).read_text(encoding="utf-8"), name
+
+
+CODEQL_CONFIG = WORKFLOWS.parent / "codeql" / "codeql-config.yml"
+
+
+def test_codeql_ignores_the_vendored_submodule() -> None:
+    assert CODEQL_CONFIG.is_file()
+    lines = [line.strip() for line in CODEQL_CONFIG.read_text(encoding="utf-8").splitlines()]
+    assert "paths-ignore:" in lines
+    assert "- vendor/**" in lines
+    workflow = (WORKFLOWS / "codeql.yml").read_text(encoding="utf-8")
+    assert "config-file: ./.github/codeql/codeql-config.yml" in workflow

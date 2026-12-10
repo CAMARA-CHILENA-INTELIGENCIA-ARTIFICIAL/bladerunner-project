@@ -296,13 +296,19 @@ top-level field with 1,024 fields and are not affected.
 ### The schema validator
 
 `events/schema.py` is an own validator that refuses any keyword outside a fixed set:
-`type`, `properties`, `required`, `additionalProperties`, `items`, `maxLength`, `minLength`,
-`maxItems`, `minItems`, `enum`, `const`, `minimum`, `maximum`, and the annotations `$schema`, `$id`,
-`title`, `description`, `$defs` and a local `$ref` (`#/$defs/<name>`). There is no `pattern`,
-`format` or combinator: no regular expression runs over hostile text, and formats (namespace labels,
-hashes, window and session ids) are checked in code without one. Types are exact (`bool` is not an
-integer), lengths count code points, and the depth of a schema, references included, is bounded.
-No dependency on `jsonschema`.
+`type`, `properties`, `required`, `additionalProperties` (a boolean or a schema), `items`,
+`maxLength`, `minLength`, `maxItems`, `minItems`, `uniqueItems`, `enum`, `const`, `minimum`,
+`maximum`, `contains`, `allOf`, `if` with `then` (never `else`), `pattern`, `format`, and the
+annotations `$schema`, `$id`, `title`, `description`, `$defs` and a local `$ref` (`#/$defs/<name>`).
+The event and window schemas use no `pattern` or `format`; those keywords exist to read CCHIA's
+schemas (TASK-013). A `pattern` must stay in a small subset that means the same in ECMA-262 and in
+Python's `re` (literals, escaped metacharacters, `\d`, classes, `(…)`, `(?:…)`, `|`, `^`, `$` and
+greedy quantifiers); anything else (lookarounds, backreferences, flags, `.`, `\w`, `\s`, `\b`, lazy
+or possessive quantifiers) fails closed. It is searched with `re.ASCII`, `$` is the end of the
+string only, and never over a string longer than 4096 characters. `format` knows `date-time` and
+`date` (RFC 3339) and `uri`; any other fails closed. Types are exact (`bool` is not an integer),
+lengths count code points, and the depth of a schema, references and combinators included, is
+bounded. No dependency on `jsonschema`.
 
 ### Directed text
 
@@ -419,6 +425,62 @@ limit, the `[evidence lost: ...]` notes, `[repeated]` and `[repeated key N]`, fl
 levels, overlapping parts and whole-input measuring. The M1-C stage of ADR-011, a separate
 redaction worker with a deadline, belongs to TASK-024. The limits of the redactor are in
 `SECURITY.md`.
+
+## CCHIA assessment (TASK-013)
+
+A session can run the CCHIA Security Compiler (`vendor/cchia-security-skills`, Apache-2.0, a git
+submodule pinned by commit; see `NOTICE`) right after it opens and right before it seals. CCHIA
+only observes: what it writes is hostile data, it never reaches the policy engine or an actuator,
+and it never makes a session "clean".
+
+- **Where it runs.** `bladerunner.cchia.runner` starts `scripts/cchia.py compile` from its own
+  venv (`.cchia-venv`, built by `scripts/cchia_env.py` from `requirements-cchia.txt`, pinned by
+  hash; none of it enters BladeRunner's runtime) with `-I -X utf8`, no shell, an empty `--target`,
+  an empty working directory and an environment of `PATH`, `KUBECONFIG` (if given), `SYSTEMROOT` on
+  Windows, `LC_ALL=C.UTF-8` on POSIX, and `TMP`, `TEMP` and `TMPDIR` pointing at a private 0o700
+  folder inside the run's working directory (never a shared system folder such as
+  `C:\Windows\Temp`), removed with the run. `PATH` holds only absolute directories: the interpreter's, `System32` on Windows,
+  and, when collectors run, a private 0o700 directory with a copy of the caller's `kubectl` whose
+  sha256 matched the pin (collectors without a pinned `kubectl` are refused before CCHIA starts). `--output` is `evidence/<session>/cchia/before` or `after`, created new and
+  owner-only: an existing one aborts the run before it starts. A global deadline kills the whole
+  process tree (a job object on Windows; on POSIX the process group and, on Linux, every
+  descendant listed in `/proc`, since CCHIA starts its workers in sessions of their own), and
+  stragglers are killed after a normal exit too. Declared gaps: a double-forked worker whose
+  parent died before the sweep, and orphans after a normal exit on Linux (no child subreaper, it
+  is process-wide); on macOS only the group is killed. The read-only collectors `kubectl-rbac` and `kubectl-workloads` are
+  off unless asked, and refused before CCHIA starts unless a `kubectl` pinned by sha256 is given.
+  No session runs them yet: the read-only service account and a kind run with both collectors
+  are tracked in a later M1-C step (E7b).
+- **When.** `HuntSession(assessor=CchiaAssessor(config))` records a `cchia_assessment` or
+  `cchia_unavailable` session event for `before` (after `session.json`) and for `after` (just
+  before the closing transition and the seal). The after-pass runs only on a normal close: an
+  abort or a TTL expiry waits for nobody, so it records `cchia_unavailable` with reason `aborted`
+  or `expired` and seals at once. An `observe` session (the default) can only end by abort or
+  TTL, so it gets the `before` assessment only; an explicit observe close with an after-pass is
+  an open question. CCHIA's `assessment.schema.json` is loaded and checked once,
+  when the assessor is built, before any run. Any failure (no start, deadline, exit code, an
+  output the evidence refuses, an invalid assessment, an assessor that raises) is
+  `cchia_unavailable` with a reason, and the session goes on. Whatever CCHIA left is hashed into
+  the manifest or, if the evidence refuses it (a link, a special file, past the limits), removed
+  without following links and recorded as `output_refused` with `output_removed`; only a removal
+  that fails leaves the seal not intact, and the event says so. The assessor runs with the session's
+  lock held; the deadline bounds it.
+- **What counts.** `bladerunner.cchia.ingest` validates `assessment.json` against CCHIA's own
+  `assessment.schema.json` with the validator above (CCHIA is not trusted to validate itself).
+  Only `PASS`, `FAIL` and `PARTIAL` are evidence, and only if every collector whose request
+  selected the check is `AVAILABLE`. `NOT_ASSESSED`, `NOT_APPLICABLE`, `ERROR`, an unknown status,
+  a collector `UNAVAILABLE` or `ERROR`, and an invalid, missing, oversized or unreadable
+  assessment are "no evidence". The event keeps control ids by shape, statuses by enum, counts and
+  the sha256 of CCHIA's `assessment.json` and `manifest.json`; no other text of CCHIA is copied.
+- **Sealed.** Every regular file under `cchia/before` and `cchia/after` is hashed into the
+  session manifest (ADR-009, amended): a changed, added or removed byte there makes the evidence
+  TAMPERED; anything else in `cchia/` is unexpected; links are never followed. Evidence without
+  `cchia/` keeps its manifest.
+- **Gate.** `vendor/` is outside ruff, mypy, bandit and coverage. Under `--require-gitleaks` a
+  separate row scans the submodule's files with `gitleaks dir`; its only accepted finding is a
+  reviewed false positive pinned by line hash. `pip-audit (cchia)` audits `requirements-cchia.txt`.
+  `src/bladerunner/cchia` is gated at 90 %.
+- **Not yet.** CCHIA inside the deployed image (M1-D).
 
 ## Signed approval
 

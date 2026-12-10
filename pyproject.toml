@@ -60,8 +60,8 @@ where = ["src"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-# Legacy build notes: their code snippets are not maintained.
-extend-exclude = ["BUILD_INSTRUCTIONS.md"]
+# Legacy build notes: their code snippets are not maintained. vendor/: third-party submodules.
+extend-exclude = ["BUILD_INSTRUCTIONS.md", "vendor"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -347,6 +347,27 @@ Nothing in `EvidenceStore` exposes the chain head at event N, and
 - The external copy of the seal hash (a known limit of M1-A) stays out of
   scope; the signed checkpoint heads are a partial external anchor.
 
+### Amendment (2026-12-10, TASK-013): CCHIA output in the sealed evidence
+
+- A session that runs the CCHIA Security Compiler keeps its output in
+  `cchia/before/` and `cchia/after/` inside the session's evidence
+  directory. Every regular file under them is hashed into the manifest's
+  `files`, keyed by its relative path (`cchia/after/assessment.json`). The
+  files are not events: they are outside the hash chain, so checkpoints and
+  `verify_prefix` are unchanged.
+- Anything else in `cchia/`, a link, a special file, more than 10 000 files
+  or a depth over 16 is a problem of the evidence. Links are never followed.
+- A `cchia_assessment` session event, in the chain, records the sha256 of
+  CCHIA's `manifest.json` and `assessment.json`. A `cchia_unavailable` event
+  records `status`, `reason` and, when CCHIA left an output, `output_removed`.
+- An output the evidence refuses is removed without following links and
+  recorded as `cchia_unavailable` with reason `output_refused`; only a removal
+  that fails leaves the seal not intact.
+- The after-pass runs only on a normal close. An abort or a TTL expiry records
+  `cchia_unavailable` with reason `aborted` or `expired` and seals at once.
+- Evidence without `cchia/` has exactly the manifest it had before, so
+  M1-A and M1-B evidence still verifies intact. The manifest version stays 1.
+
 ## ADR-010: Containment rungs within one session
 
 - **Date:** 2026-12-05

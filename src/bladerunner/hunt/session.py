@@ -136,7 +136,12 @@ _SESSION_TYPES = (
     "policy_decision",
     "containment_verified",
     "containment_active",
+    "cchia_assessment",
+    "cchia_unavailable",
 )
+_CCHIA_TYPES = ("cchia_assessment", "cchia_unavailable")
+# An abort or an expiry waits for nobody: it never runs the assessment, it records why not.
+_NO_AFTER_PASS = {Event.ABORT: "aborted", Event.TTL_EXPIRED: "expired"}
 
 # Source of the events that the session writes about its sensors: that one gave no data
 # (``record_unavailable``) or went over a limit.
@@ -363,6 +368,21 @@ class Recorder(Protocol):
         """The SHA-256 of event ``seq`` and its content, read from the same bytes on disk.
 
         It checks nothing else. It raises ``OSError`` if the event cannot be read."""
+
+
+class Assessor(Protocol):
+    """Runs the CCHIA assessment of ``phase`` (``before`` or ``after``) and says what to record.
+
+    It returns the type, ``cchia_assessment`` or ``cchia_unavailable``, and the payload of the
+    session event. Whatever it raises or returns otherwise is recorded as ``cchia_unavailable``.
+    It runs with the session's lock held, so it must end: it bounds its own time. ``before`` runs
+    when the session opens and ``after`` on a normal close only: an abort or an expiry never waits
+    for it, and records ``cchia_unavailable`` with ``reason`` ``aborted`` or ``expired``.
+    """
+
+    def __call__(
+        self, phase: str, info: SessionInfo, recorder: Recorder
+    ) -> tuple[str, Mapping[str, object]]: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -619,6 +639,7 @@ class HuntSession:
         max_extension: timedelta = MAX_EXTENSION,
         on_normalized: Callable[[Normalized], None] | None = None,
         limits: SensorLimits | None = None,
+        assessor: Assessor | None = None,
     ) -> None:
         """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them.
 
@@ -757,6 +778,8 @@ class HuntSession:
             raise EvidenceError("cannot open the evidence; the session was not created") from exc
         if self._recorder is None:
             raise EvidenceError("open_recorder returned no recorder; the session was not created")
+        self._assessor = assessor
+        self._assess("before")
         if extension_verifier_factory is not None:
             self._bind_extension_verifier(extension_verifier_factory)
 
@@ -2048,6 +2071,10 @@ class HuntSession:
                 # it got, whichever way the session closes.
                 rungs = [dict(entry) for entry in self._containment]
                 self._write(_SESSION, "containment_active", {"rungs": rungs})
+            if event in _NO_AFTER_PASS:
+                self._skip_assess(_NO_AFTER_PASS[event])
+            else:
+                self._assess("after")
         others = [other for other in self._closing if other is not request]
         if target is State.CLOSED and others:
             payload["also_requested"] = [
@@ -2066,6 +2093,32 @@ class HuntSession:
         if target in (State.OBSERVING, State.CLOSED):
             self._proposal = None  # a proposal is over whichever way the session leaves it
             self._failed_rung = None  # a failed rung is retried on its own proposal only
+
+    def _assess(self, phase: str) -> None:
+        """Run the assessor, if there is one, and record what it found or that it gave nothing."""
+        if self._assessor is None:
+            return
+        try:
+            kind, found = self._assessor(phase, self._info, self._recorder)
+            if kind not in _CCHIA_TYPES:
+                raise ValueError("the assessor returned another event type")
+            payload: dict[str, object] = {**dict(found), "phase": phase}
+        except Exception as exc:  # noqa: BLE001 - CCHIA never stops a session: it is no evidence
+            logger.warning(
+                "%s: CCHIA %s gave no evidence (%s)",
+                self._info.session_id,
+                phase,
+                exc.__class__.__name__,
+            )
+            kind = "cchia_unavailable"
+            payload = {"phase": phase, "status": "no_evidence", "reason": "assessor_failed"}
+        self._write(_SESSION, kind, payload)
+
+    def _skip_assess(self, reason: str) -> None:
+        """Record that the after-pass did not run, if there is an assessor."""
+        if self._assessor is not None:
+            payload = {"phase": "after", "status": "no_evidence", "reason": reason}
+            self._write(_SESSION, "cchia_unavailable", payload)
 
     def _write(
         self,

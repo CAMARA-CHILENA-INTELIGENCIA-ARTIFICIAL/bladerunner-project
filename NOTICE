@@ -7,3 +7,12 @@ maintainer of Bladerunner.
 
 Licensed under the Apache License, Version 2.0. See the LICENSE file for
 the full license text.
+
+This product includes, as a git submodule in vendor/cchia-security-skills, the
+CCHIA Security Compiler (https://github.com/argorixlabs/cchia-security-skills),
+pinned to commit e44981d13161b9535f942d22a1fc105a84b787e7.
+Copyright 2026 CCHIA contributors. Licensed under Apache-2.0 (the Apache
+License, Version 2.0). Its own notices are in
+vendor/cchia-security-skills/NOTICE.md and its license in
+vendor/cchia-security-skills/LICENSE. It runs in a separate virtual
+environment (.cchia-venv) and is not part of BladeRunner's runtime.
