@@ -24,13 +24,14 @@ from bladerunner.hunt import session as session_module
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.session import ExtensionRejected
 from tests.approval_bench import ROLES, TTL, Bench, stamp
+from tests.hunt_fakes import verify_approval
 
 Keys = dict[str, Path]
 
 
 def rejected(bench: Bench, request: ApprovalRequest, reason: ReasonCode) -> None:
     with pytest.raises(ApprovalRejected) as caught:
-        bench.verifier.verify(request, bench.session)
+        verify_approval(bench.verifier, request, bench.session)
     assert caught.value.reason is reason
     assert bench.rejections()[-1] == reason.value
     assert bench.events("approval_accepted") == []
@@ -38,7 +39,7 @@ def rejected(bench: Bench, request: ApprovalRequest, reason: ReasonCode) -> None
 
 def test_a_valid_approval_is_accepted(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
-    verified = bench.verifier.verify(bench.request(), bench.session)
+    verified = verify_approval(bench.verifier, bench.request(), bench.session)
     assert isinstance(verified, VerifiedApproval)
     assert verified.principals == ("alice@operator",)
     assert bench.cp is not None and verified.checkpoint_seq == bench.cp.seq
@@ -50,9 +51,9 @@ def test_a_valid_approval_is_accepted(tmp_path: Path, approval_keys: Keys) -> No
 def test_replay_is_rejected(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
     request = bench.request()
-    bench.verifier.verify(request, bench.session)
+    verify_approval(bench.verifier, request, bench.session)
     with pytest.raises(ApprovalRejected) as caught:
-        bench.verifier.verify(request, bench.session)
+        verify_approval(bench.verifier, request, bench.session)
     assert caught.value.reason is ReasonCode.NONCE_REUSED
     assert bench.rejections() == ["nonce_reused"]
     assert len(bench.events("approval_accepted")) == 1
@@ -130,7 +131,7 @@ def test_parallel_reuse_has_one_winner(tmp_path: Path, approval_keys: Keys) -> N
     def attempt() -> None:
         barrier.wait()
         try:
-            results.append(bench.verifier.verify(request, bench.session))
+            results.append(verify_approval(bench.verifier, request, bench.session))
         except ApprovalRejected as exc:
             results.append(exc.reason)
 
@@ -157,7 +158,7 @@ def test_event_after_checkpoint_is_accepted(tmp_path: Path, approval_keys: Keys)
     bench = Bench(tmp_path, approval_keys)
     request = bench.request()
     bench.session.record("ebpf", "exec", {"argv": ["sh"]})
-    assert isinstance(bench.verifier.verify(request, bench.session), VerifiedApproval)
+    assert isinstance(verify_approval(bench.verifier, request, bench.session), VerifiedApproval)
     assert bench.rejections() == []
 
 
@@ -320,7 +321,7 @@ def test_an_approval_of_an_action_does_not_extend(tmp_path: Path, approval_keys:
         bench.session.extend_ttl(EXTRA, actor="alice", approval=action)
     assert bench.rejections() == ["wrong_action"]
     # Its nonce was not spent: the action can still be approved.
-    assert isinstance(bench.verifier.verify(action, bench.session), VerifiedApproval)
+    assert isinstance(verify_approval(bench.verifier, action, bench.session), VerifiedApproval)
 
 
 def test_an_operator_cannot_sign_an_extension(tmp_path: Path, approval_keys: Keys) -> None:

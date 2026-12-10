@@ -163,6 +163,16 @@ def binding_of(session: HuntSession) -> EngineBinding:
     return binding
 
 
+def verify_approval(
+    verifier: Any, request: Any, session: HuntSession, binding: EngineBinding | None = None
+) -> Any:
+    """Settle ``request`` as the policy engine does, with the session's binding (or ``binding``,
+    for a session that an engine bound). ``ApprovalVerifier.verify`` is private since C7."""
+    return verifier._verify(
+        request, session, binding if binding is not None else binding_of(session)
+    )
+
+
 def draft_for(session: HuntSession, *, action: str = "suspend", rung: int = 1) -> ProposalDraft:
     """A draft whose target is the session's scope object."""
     scope = session.info.scope

@@ -3,7 +3,7 @@
 """Verify a signed approval just before acting.
 
 An irreversible action runs only with a fresh human signature over canonical bytes that name a
-checkpoint of this session's evidence. ``ApprovalVerifier.verify`` checks, in order, the payload,
+checkpoint of this session's evidence. The verifier checks, in order, the payload,
 the signatures, the proposal, the object, the evidence, the time, the session and the nonce (see
 ``reasons``); the first failure wins and the session records ``approval_rejected``. ``ssh-keygen``
 runs outside the session's lock; the rest runs under it, through ``HuntSession.settle_approval``,
@@ -34,7 +34,7 @@ from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_pa
 from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.signers import AllowedSigners
 from bladerunner.hunt.corroborations import corroborations_sha256
-from bladerunner.hunt.gate import Settlement
+from bladerunner.hunt.gate import EngineBinding, Settlement
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import ApprovalRequest, NonceConsumer, TargetResolver
 from bladerunner.hunt.session import (
@@ -196,8 +196,16 @@ class ApprovalVerifier:
         """The longest an approval may be valid for."""
         return self._max_validity
 
-    def verify(self, request: ApprovalRequest, session: HuntSession) -> VerifiedApproval:
-        """Accept the approval and record it, or raise ``ApprovalRejected``.
+    def _verify(
+        self, request: ApprovalRequest, session: HuntSession, binding: EngineBinding
+    ) -> VerifiedApproval:
+        """Accept the approval and record it, or raise ``ApprovalRejected``. For the policy
+        engine only, with the binding of ``session`` (ADR-014, decision D).
+
+        Anything that is not the binding of ``session`` raises ``TypeError`` before a signature is
+        checked or the session is touched, so no nonce is spent and nothing is written. A session
+        makes one binding at most (``bind_engine``), and only it can make one, so a binding whose
+        ``session_id`` is the session's is that binding.
 
         While the session is open a rejection is recorded before it is raised. Once the session
         is closed, or when this is called inside another session operation, it is only logged.
@@ -209,10 +217,12 @@ class ApprovalVerifier:
         most ``MAX_SIGNATURES`` ``find_principals`` runs, plus the ``verify`` runs of the
         principals they name (or of every covering principal, if one could not run).
         """
-        return self._verify(request, session, None)
+        if type(binding) is not EngineBinding or binding.session_id != session.info.session_id:
+            raise TypeError("only the policy engine verifies, with the session's binding")
+        return self._settle_signed(request, session, None)
 
     def extension_verifier(self, session: HuntSession) -> ExtensionVerifier:
-        """What ``session`` calls to accept an extension: the checks of ``verify``, for a payload
+        """What ``session`` calls to accept an extension: the checks of ``_verify``, for a payload
         ``extend_ttl`` on a checkpoint without proposal that signs the resulting expiry."""
 
         def verify_extension(
@@ -221,14 +231,14 @@ class ApprovalVerifier:
             if info.session_id != session.info.session_id:
                 return False  # another session's: nothing is checked or written
             try:
-                self._verify(request, session, expires_at)
+                self._settle_signed(request, session, expires_at)
             except ApprovalRejected:
                 return False
             return True
 
         return verify_extension
 
-    def _verify(
+    def _settle_signed(
         self, request: ApprovalRequest, session: HuntSession, extension: datetime | None
     ) -> VerifiedApproval:
         """``extension`` is the expiry an extension would give, or None for an action."""
@@ -261,7 +271,7 @@ class ApprovalVerifier:
         """Steps 1 to 7, without spending the nonce or writing evidence. None if they pass.
 
         Advisory: it runs outside the session's operation lock, so a caller in a signal handler
-        may see a state that an operation in progress is about to change. Only ``verify`` decides.
+        may see a state that an operation in progress is about to change. Only a settlement decides.
         """
         try:
             self.check(request, session)
@@ -289,7 +299,7 @@ class ApprovalVerifier:
 
         The settlement runs steps 3 to 7 under the session's lock, spends the nonce and writes
         ``approval_accepted``, or writes ``approval_rejected`` with the first reason, exactly as
-        ``verify`` does. Its nonce store is this verifier's.
+        ``_verify`` does. Its nonce store is this verifier's.
         """
         signed = self._signatures(request)
         payload = signed.payload

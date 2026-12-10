@@ -506,8 +506,11 @@ The flow:
    each verdict (detector, verdict, evidence references) quoted and escaped to printable ASCII,
    each value cut at 120 characters, or `corroborations: none` (ADR-012). An extension needs no
    `--evidence`.
-4. `ApprovalVerifier.verify(ApprovalRequest(payload, signatures), session)` checks, just before
-   acting, in the order of `ReasonCode`; the first failure wins. It records `approval_accepted`
+4. The policy engine settles the approval, just before acting: `ApprovalVerifier.prepare` checks
+   the signatures outside the session's lock, and the session runs the rest of the checks under it
+   inside `engine_authorize`, in the order of `ReasonCode`; the first failure wins. The verifier
+   has no public `verify` (ADR-014, decision D): its `_verify` refuses, with `TypeError` and before
+   anything is checked, spent or written, a caller without the session's engine binding. It records `approval_accepted`
    (with the signed head, the head at the time of acting and `two_person`: `not_required`, or
    `satisfied` on a two-person rung) or `approval_rejected` (with the
    reason and the hashes of what was received, never the signature) in the session's evidence while

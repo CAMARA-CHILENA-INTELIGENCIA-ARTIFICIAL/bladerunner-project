@@ -36,7 +36,7 @@ from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from tests.approval_bench import OTHER_UID, ROLES, TWO_PERSON, VALIDITY, Bench, stamp, target
-from tests.hunt_fakes import EngineDriver, binding_of
+from tests.hunt_fakes import EngineDriver, binding_of, verify_approval
 from tests.sshsig_fakes import plant_fake_ssh_keygen
 
 Keys = dict[str, Path]
@@ -87,7 +87,7 @@ class SpyNonces:
 
 def reject(bench: Bench, request: ApprovalRequest, reason: ReasonCode) -> None:
     with pytest.raises(ApprovalRejected) as caught:
-        bench.verifier.verify(request, bench.session)
+        verify_approval(bench.verifier, request, bench.session)
     assert caught.value.reason is reason
     assert bench.rejections()[-1] == reason.value
     assert bench.events("approval_accepted") == []
@@ -191,7 +191,7 @@ def test_signer_tool_untrusted_is_recorded_and_spends_no_nonce(
     finally:
         sshsig._forget_binary()
     # The nonce was not spent: with the trusted tool the same request is accepted.
-    bench.verifier.verify(request, bench.session)
+    verify_approval(bench.verifier, request, bench.session)
     assert len(spy.calls) == 1
     assert len(bench.events("approval_accepted")) == 1
 
@@ -255,8 +255,8 @@ def test_two_person_missing_with_two_security_principals(
 
 def test_two_people_sign_a_two_person_rung(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys, rung=3)
-    verified = bench.verifier.verify(
-        signed(bench, "dave@security", "carol@security"), bench.session
+    verified = verify_approval(
+        bench.verifier, signed(bench, "dave@security", "carol@security"), bench.session
     )
     assert verified.principals == ("carol@security", "dave@security")
     [accepted] = bench.events("approval_accepted")
@@ -288,15 +288,15 @@ def test_rung_four_is_always_two_person_whatever_the_verifier_is_given(
     assert bench.verifier.two_person_rungs == frozenset({4})
     assert verifier_module.MUST_BE_TWO_PERSON == frozenset({4})
     reject(bench, signed(bench, "carol@security"), ReasonCode.TWO_PERSON_MISSING)
-    verified = bench.verifier.verify(
-        signed(bench, "carol@security", "dave@security"), bench.session
+    verified = verify_approval(
+        bench.verifier, signed(bench, "carol@security", "dave@security"), bench.session
     )
     assert verified.principals == ("carol@security", "dave@security")
 
 
 def test_a_rung_without_two_person_rule(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
-    bench.verifier.verify(signed(bench), bench.session)
+    verify_approval(bench.verifier, signed(bench), bench.session)
     assert bench.events("approval_accepted")[0]["two_person"] == "not_required"
 
 
@@ -380,7 +380,10 @@ def test_corroborations_mismatch_when_the_payload_signs_other_verdicts(
         request = signed(bench, corroborations_sha256=corroborations_sha256(others))
         reject(bench, request, ReasonCode.CORROBORATIONS_MISMATCH)
     # The nonce was not spent: the approval of the verdicts that were recorded still goes through.
-    assert bench.verifier.verify(signed(bench), bench.session).payload.nonce == bench.cp.nonce
+    assert (
+        verify_approval(bench.verifier, signed(bench), bench.session).payload.nonce
+        == bench.cp.nonce
+    )
 
 
 @pytest.mark.parametrize(
@@ -503,7 +506,7 @@ def test_evidence_unreadable_when_the_session_folder_is_deleted(
     request = signed(bench)
     shutil.rmtree(bench.folder)
     with pytest.raises(ApprovalRejected) as caught:
-        bench.verifier.verify(request, bench.session)
+        verify_approval(bench.verifier, request, bench.session)
     # The rejection cannot be written either, so the session closes; the caller gets the reason.
     assert caught.value.reason is ReasonCode.EVIDENCE_UNREADABLE
     assert bench.session.state is State.CLOSED
@@ -627,7 +630,7 @@ def test_issued_too_early(tmp_path: Path, approval_keys: Keys) -> None:
     early = stamp(after(bench) - timedelta(seconds=61))
     reject(bench, signed(bench, issued_at=early), ReasonCode.ISSUED_TOO_EARLY)
     within = stamp(after(bench) - timedelta(seconds=60))
-    bench.verifier.verify(signed(bench, issued_at=within), bench.session)
+    verify_approval(bench.verifier, signed(bench, issued_at=within), bench.session)
 
 
 @pytest.mark.parametrize(
@@ -656,7 +659,7 @@ def test_the_longest_validity_is_accepted(tmp_path: Path, approval_keys: Keys) -
         issued_at=stamp(after(bench, seconds=60)),
         expires_at=stamp(after(bench, seconds=660)),
     )
-    bench.verifier.verify(request, bench.session)
+    verify_approval(bench.verifier, request, bench.session)
 
 
 def test_session_closed_while_a_close_waits_for_an_observation(
@@ -687,7 +690,7 @@ def test_session_closed_while_a_close_waits_for_an_observation(
         assert started.wait(10)
         bench.session.apply(Event.ABORT, actor="alice")  # waits for the observation
         with caplog.at_level(logging.WARNING), pytest.raises(ApprovalRejected) as caught:
-            bench.verifier.verify(request, bench.session)
+            verify_approval(bench.verifier, request, bench.session)
         assert caught.value.reason is ReasonCode.SESSION_CLOSED
         # A closed session takes no more evidence: the rejection is only logged.
         assert bench.rejections() == []
@@ -714,9 +717,9 @@ def test_out_of_scope(tmp_path: Path, approval_keys: Keys) -> None:
 def test_nonce_reused(tmp_path: Path, approval_keys: Keys) -> None:
     bench = Bench(tmp_path, approval_keys)
     request = signed(bench)
-    bench.verifier.verify(request, bench.session)
+    verify_approval(bench.verifier, request, bench.session)
     with pytest.raises(ApprovalRejected) as caught:
-        bench.verifier.verify(request, bench.session)
+        verify_approval(bench.verifier, request, bench.session)
     assert caught.value.reason is ReasonCode.NONCE_REUSED
     assert bench.rejections() == ["nonce_reused"]
     assert len(bench.events("approval_accepted")) == 1
@@ -772,7 +775,7 @@ def test_ssh_keygen_runs_outside_the_session_lock(
         return real(*args, **kwargs)
 
     monkeypatch.setattr(verifier_module.sshsig, "verify", spy)
-    bench.verifier.verify(signed(bench), bench.session)
+    verify_approval(bench.verifier, signed(bench), bench.session)
     assert free and all(free)
 
 
@@ -791,8 +794,8 @@ def test_ssh_keygen_gets_a_temporary_lf_copy_and_exact_principals(
 
     monkeypatch.setattr(verifier_module.sshsig, "verify", spy)
     with pytest.raises(ApprovalRejected):
-        bench.verifier.verify(signed(bench, "mallory@operator"), bench.session)
-    bench.verifier.verify(signed(bench), bench.session)
+        verify_approval(bench.verifier, signed(bench, "mallory@operator"), bench.session)
+    verify_approval(bench.verifier, signed(bench), bench.session)
     principals = {s.principal for s in bench.allowed.signers}
     assert seen
     for path, content, principal in seen:
@@ -838,7 +841,7 @@ def test_only_parsed_principals_named_by_find_principals_reach_verify(
     bench = Bench(tmp_path, approval_keys)
     monkeypatch.setattr(verifier_module.sshsig, "find_principals", lambda signature, signers: found)
     tried = _count_verify(monkeypatch)
-    verified = bench.verifier.verify(signed(bench), bench.session)
+    verified = verify_approval(bench.verifier, signed(bench), bench.session)
     assert verified.principals == ("alice@operator",)
     assert tried == ["alice@operator"]
     assert set(tried) <= {s.principal for s in bench.allowed.signers}
@@ -882,7 +885,7 @@ def test_a_known_signer_is_found_when_find_principals_failed(
     bench = Bench(tmp_path, approval_keys)
     monkeypatch.setattr(verifier_module.sshsig, "find_principals", lambda signature, signers: None)
     tried = _count_verify(monkeypatch)
-    verified = bench.verifier.verify(signed(bench), bench.session)
+    verified = verify_approval(bench.verifier, signed(bench), bench.session)
     assert verified.principals == ("alice@operator",)
     assert tried == ["alice@operator"]
 
@@ -921,7 +924,7 @@ def test_a_failed_acceptance_write_leaves_the_nonce_burned(
     )
     request = signed(bench)
     with pytest.raises(ApprovalRejected) as caught:
-        bench.verifier.verify(request, bench.session)
+        verify_approval(bench.verifier, request, bench.session)
     assert caught.value.reason is ReasonCode.SESSION_CLOSED
     assert bench.session.state is State.CLOSED
     payload = bench.payload()
@@ -954,8 +957,8 @@ def test_two_sessions_with_the_same_nonce_text_each_consume_their_own(
     # A signature for the first session, shown to the second: refused before the nonce store.
     reject(second, signed(first), ReasonCode.WRONG_SESSION)
     assert spy.calls == []
-    first.verifier.verify(signed(first), first.session)
-    second.verifier.verify(signed(second), second.session)
+    verify_approval(first.verifier, signed(first), first.session)
+    verify_approval(second.verifier, signed(second), second.session)
     assert spy.calls == [
         (first.session.info.session_id, "5" * 32),
         (second.session.info.session_id, "5" * 32),
@@ -981,7 +984,7 @@ def test_precheck_consumes_nothing_and_writes_nothing(tmp_path: Path, approval_k
     )
     assert sorted((bench.folder / "events").iterdir()) == before
     assert spy.calls == []
-    bench.verifier.verify(signed(bench), bench.session)
+    verify_approval(bench.verifier, signed(bench), bench.session)
 
 
 def test_precheck_sees_an_expired_session(tmp_path: Path, approval_keys: Keys) -> None:
@@ -1000,7 +1003,7 @@ def test_a_verified_approval_cannot_be_made_outside_the_verifier(
     bench = Bench(tmp_path, approval_keys)
     with pytest.raises(TypeError):
         VerifiedApproval(object(), bench.payload(), ("alice@operator",), 1)  # type: ignore[arg-type]
-    verified = bench.verifier.verify(signed(bench), bench.session)
+    verified = verify_approval(bench.verifier, signed(bench), bench.session)
     assert verified.payload == bench.payload()
     with pytest.raises(AttributeError):
         verified.principals = ()  # type: ignore[misc]
@@ -1012,7 +1015,7 @@ def test_an_accepted_approval_records_the_signed_and_current_heads(
     bench = Bench(tmp_path, approval_keys)
     request = signed(bench)
     bench.session.record("ebpf", "exec", {"a": 1})
-    bench.verifier.verify(request, bench.session)
+    verify_approval(bench.verifier, request, bench.session)
     [accepted] = bench.events("approval_accepted")
     assert bench.cp is not None
     assert accepted["signed_head"] == {"seq": bench.cp.seq, "sha256": bench.cp.sha256}
@@ -1270,7 +1273,7 @@ def test_hostile_requests_past_the_cap_are_still_refused_but_not_recorded(
     cap = session_module.MAX_REJECTIONS_PER_PROPOSAL
     for _ in range(cap + 4):
         with pytest.raises(ApprovalRejected) as caught:
-            bench.verifier.verify(ApprovalRequest(b"not json", (b"sig",)), bench.session)
+            verify_approval(bench.verifier, ApprovalRequest(b"not json", (b"sig",)), bench.session)
         assert caught.value.reason is ReasonCode.BAD_PAYLOAD
     assert len(bench.rejections()) == cap
     [notice] = bench.events("approval_rejections_suppressed")
@@ -1278,7 +1281,7 @@ def test_hostile_requests_past_the_cap_are_still_refused_but_not_recorded(
 
 
 def test_the_verifier_says_that_the_caps_are_its_rate_limit() -> None:
-    doc = " ".join((ApprovalVerifier.verify.__doc__ or "").split())
+    doc = " ".join((ApprovalVerifier._verify.__doc__ or "").split())
     assert "no caller identity" in doc
 
 

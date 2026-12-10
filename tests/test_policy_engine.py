@@ -38,7 +38,7 @@ from bladerunner.policy.engine import (
 )
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.models import ActionName, Decision, Outcome, Proposal, Rung, Verdict
-from tests.hunt_fakes import FakeRecorder
+from tests.hunt_fakes import FakeRecorder, verify_approval
 
 REPO_POLICIES = Path(__file__).resolve().parent.parent / "policies"
 POLICY = load_policy(REPO_POLICIES)
@@ -785,7 +785,7 @@ def test_a_replaced_verified_approval_never_authorizes(
     record = skip_to(rig, 3)
     # A real approval of another proposal, verified and recorded, then rewritten for this one.
     approval = rig.approval(record, "carol@security")
-    verified = rig.verifier.verify(approval, rig.session)
+    verified = verify_approval(rig.verifier, approval, rig.session, rig.engine._binding)
     forged = dataclasses.replace(
         verified, payload=verified.payload.model_copy(update={"nonce": "f" * 32})
     )

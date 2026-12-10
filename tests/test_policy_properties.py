@@ -69,6 +69,7 @@ from bladerunner.policy.engine import (
 )
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.models import ActionName, Decision, Outcome, Proposal, Rung, Verdict
+from tests.hunt_fakes import verify_approval
 from tests.test_policy_engine import ACTION_OF, TARGET, WHY, WHY_SHA, Rig, signed_policy
 
 OTHER_UID = "0f6c2b1e-9999-4a2b-9c3d-0123456789ab"
@@ -230,7 +231,7 @@ class PolicyMachine(RuleBasedStateMachine):
         if kind == "reused":
             # Everything matches; only its nonce is spent, by a verify that writes no transition.
             try:
-                self.rig.verifier.verify(request, session)
+                verify_approval(self.rig.verifier, request, session, self.rig.engine._binding)
             except ApprovalRejected:
                 pass  # rungs 1 and 2: no role may sign them
             else:
