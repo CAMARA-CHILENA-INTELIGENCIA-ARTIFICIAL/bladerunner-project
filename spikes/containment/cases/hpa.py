@@ -358,9 +358,12 @@ def _scale_to(
             reps.append(rep)  # sampled only once the scale is in the API
 
     def poll() -> bool:
+        # Snapshot first: a rep joins only after its scale is in the API, so the
+        # GET below can never return its pre-scale replica count.
+        snapshot = list(reps)
         now = time.time()
         current = _deploys(ctx)
-        for rep in list(reps):  # noqa: PERF101 - snapshot, the trigger thread appends
+        for rep in snapshot:
             rep["samples"].append((now, current[rep["name"]]["spec"]["replicas"]))
         return len(reps) == len(names) and all(
             (replicas and first_at_least(r["samples"], r["t_action"], floor) is not None)
