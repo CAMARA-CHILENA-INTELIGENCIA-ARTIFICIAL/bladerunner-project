@@ -274,3 +274,33 @@ def test_a_key_is_read_from_a_mounted_file(tmp_path: Path) -> None:
         OrderKey.from_file(path)
     with pytest.raises(ValueError):
         OrderKey.from_file(tmp_path / "missing")
+
+
+def test_a_float_in_the_order_is_malformed() -> None:
+    fields = json.loads(sign_order(K_ACT, _order()))["order"]
+    fields["exp"] = 1.5
+    envelope = json.dumps({"order": fields, "mac": "0" * 64}).encode()
+    assert _refused(_verifier(), envelope) == "malformed"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"key": b"a" * 32},
+        {"kind": "other"},
+        {"actions": {"x"}},
+        {"actions": frozenset({"Bad"})},
+        {"max_nonces": 0},
+    ],
+)
+def test_the_verifier_configuration_is_checked(options: dict[str, object]) -> None:
+    arguments: dict[str, object] = {"kind": KIND_ACT, "actions": frozenset({"x"})}
+    key = options.pop("key", K_ACT)
+    arguments.update(options)
+    with pytest.raises((TypeError, ValueError)):
+        OrderVerifier(key, **arguments)  # type: ignore[arg-type]
+
+
+def test_a_malformed_target_is_refused_at_construction() -> None:
+    with pytest.raises(ValueError):
+        OrderTarget(kind="Pod", namespace="Agents", name="a", uid=UID)
