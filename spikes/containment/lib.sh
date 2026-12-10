@@ -12,7 +12,7 @@ PY="${PYTHON:-python3}"
 die() { echo "FAIL: $*" >&2; exit 1; }
 
 pin_sha() {  # pin_sha <downloads key>
-  "$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["downloads"][sys.argv[2]]["sha256"])' "$PINS" "$1"
+  "$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["downloads"][sys.argv[2]]["sha256"].removeprefix("sha256:"))' "$PINS" "$1"
 }
 pin_url() {
   "$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["downloads"][sys.argv[2]]["url"])' "$PINS" "$1"

@@ -4,7 +4,9 @@ Usage::
 
     python scripts/k8s_pins.py spikes/containment/pins.json [--rendered FILE ...]
 
-The lock is JSON: ``{"files": [{"path", "sha256", "url"}], "images": [ref, ...]}``.
+The lock is JSON: ``{"files": [{"path", "sha256", "url"}], "images": [ref, ...]}``,
+with every hash written ``sha256:<hex>`` (a bare hex string reads as a secret to
+detect-secrets).
 Paths are relative to the lock's directory and may not leave it. ``--rendered``
 checks a rendered manifest (``kubectl kustomize`` output): every ``image:`` must
 be one of the locked digests. Anything unreadable, empty or unexpected is an
@@ -27,7 +29,7 @@ _IMAGE_REF = re.compile(
     r"@sha256:[0-9a-f]{64}$"
 )
 _IMAGE_LINE = re.compile(r"^\s*(?:-\s+)?image:\s*['\"]?([^'\"\s#]+)['\"]?\s*(?:#.*)?$")
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def image_ref_errors(ref: str) -> list[str]:
@@ -86,7 +88,7 @@ def verify(lock_path: Path) -> list[str]:
         except OSError as exc:
             errors.append(f"{rel}: cannot read: {exc}")
             continue
-        if actual != expected:
+        if f"sha256:{actual}" != expected:
             errors.append(f"{rel}: sha256 {actual} != pinned {expected}")
     for ref in images:
         errors.extend(image_ref_errors(ref))
