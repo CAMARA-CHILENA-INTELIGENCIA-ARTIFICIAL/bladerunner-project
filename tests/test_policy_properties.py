@@ -60,6 +60,9 @@ from bladerunner.hunt.session import EvidenceError, Mode, TransitionRejected
 from bladerunner.policy.actuators import ACTION_RUNGS, ActionOrder, ActionResult
 from bladerunner.policy.doubles import SpyActuator
 from bladerunner.policy.engine import (
+    ACTION_NOT_IN_RUNG,
+    OBSERVE_MODE,
+    REJECT_REASONS,
     DecisionRefused,
     NoOpenProposal,
     ProposalRejected,
@@ -804,3 +807,30 @@ def test_policy_machine_observe(signed: Policy, approval_keys: dict[str, Path]) 
     run(ObservePolicyMachine, signed, approval_keys, examples=30)
     # Not vacuous: rungs 3 and 4 were decided, and only proposed.
     assert REACHED["observe rung 3 or 4 propose_only"] > 0, dict(REACHED)
+
+
+def test_observe_rejects_an_action_outside_its_rung_at_rung_3(
+    signed: Policy, approval_keys: dict[str, Path]
+) -> None:
+    """A hard failure rejects in every mode, observe included: it never reaches OBSERVE_MODE.
+
+    Forced directly, so it does not depend on the examples hypothesis harvests from the modules
+    loaded in the same process.
+    """
+    ObservePolicyMachine.policy, ObservePolicyMachine.keys = signed, approval_keys
+    machine = ObservePolicyMachine()
+    try:
+        machine.propose(
+            rung=3,
+            odd_action=ActionName.SUSPEND,
+            skip="none",
+            verdicts=2,
+            target_kind="scope",
+        )
+        decision = machine._decide("none")
+        assert decision is not None
+        assert decision.outcome is Outcome.REJECT
+        assert decision.reasons == (ACTION_NOT_IN_RUNG,)
+        assert OBSERVE_MODE not in decision.reasons
+    finally:
+        machine.teardown()
