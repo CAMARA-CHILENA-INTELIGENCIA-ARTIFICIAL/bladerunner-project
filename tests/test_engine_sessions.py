@@ -279,3 +279,52 @@ def test_unknown_sessions_and_status(tmp_path: Path, silent_actuator: str) -> No
     with pytest.raises(KeyError):
         sessions.abort("nope", "bob")
     assert sessions.engine("nope") is None
+
+
+def test_the_socket_refusals_and_closed_sessions(
+    tmp_path: Path, silent_actuator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.hunt.session import LimitExceeded
+
+    sessions, _ = _sessions(tmp_path, silent_actuator)
+    handlers = engine_handlers(sessions)
+    session_id = _open(sessions, Mode.OBSERVE)
+    citation = sessions.record(session_id, "netflow", "observation", ["not", "a", "dict"])  # type: ignore[arg-type]
+    assert _stored(tmp_path, session_id, citation)["payload"]["limits_hit"] == [
+        "not_normalized_by_the_controller"
+    ]
+    with pytest.raises(RequestRefused) as refused:
+        handlers["session.abort"]({"session_id": session_id, "actor": "bad actor!"})
+    assert refused.value.code == "bad_request"
+
+    def over(*args: Any) -> str:
+        raise LimitExceeded("netflow")
+
+    monkeypatch.setattr(sessions, "record", over)
+    args = {"session_id": session_id, "source": "netflow", "type": "observation", "event": {}}
+    with pytest.raises(RequestRefused) as refused:
+        handlers["session.record"](args)
+    assert refused.value.code == "limit_exceeded"
+    monkeypatch.undo()
+    sessions.abort(session_id, "bob")
+    assert sessions.summary() == []  # a closed session is dropped
+    assert sessions.engine(session_id) is None
+
+
+def test_the_engine_refuses_a_resolver_server_of_another_uid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bladerunner.engine import engine_process
+
+    closed: list[bool] = []
+
+    class Conn:
+        def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(engine_process, "unix_client", lambda path, timeout: Conn())
+    monkeypatch.setattr(engine_process, "peer_uid", lambda conn: 10001)
+    assert isinstance(engine_process.controller_connector(Path("/r.sock"), 10001)(), Conn)
+    with pytest.raises(ConnectionRefusedError):
+        engine_process.controller_connector(Path("/r.sock"), 10003)()
+    assert closed == [True]
