@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess  # nosec B404 - runs the docker CLI with fixed arguments
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +68,7 @@ def _locked(path: Path) -> dict[str, str]:
     """``name -> version`` of each ``name==version`` requirement of a pip lock."""
     assert path.is_file()
     found = re.findall(
-        r"^([a-z0-9][a-z0-9._-]*)==([^\s\\;]+)", path.read_text(encoding="utf-8"), re.M
+        r"^([a-z0-9][a-z0-9._-]*)==([^\s\\;]+)", path.read_text(encoding="utf-8"), re.MULTILINE
     )
     return dict(found)
 
@@ -129,22 +130,24 @@ def test_the_image_builds_and_holds_what_the_processes_need() -> None:
         [docker, "build", "-f", str(DOCKERFILE), "-t", tag, str(ROOT)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=900,
         check=False,
     )
     assert build.returncode == 0, build.stderr[-4000:]
-    script = "\n".join(
-        [
-            "import importlib.metadata, importlib.util, os, stat",
-            "info = os.stat('/usr/bin/ssh-keygen')",
-            "print(os.getuid())",
-            "print(info.st_uid, oct(stat.S_IMODE(info.st_mode)))",
-            "names = importlib.metadata.entry_points(group='console_scripts').names",
-            "print(sorted(n for n in names if n.startswith('bladerunner-')))",
-            "print(importlib.util.find_spec('setuptools') is None)",
-            "import bladerunner.controller.processes, bladerunner.hunt.redaction_worker",
-            "print(any('vendor' in name for name in os.listdir('/')))",
-        ]
+    script = textwrap.dedent(
+        """
+        import importlib.metadata, importlib.util, os, stat
+        info = os.stat("/usr/bin/ssh-keygen")
+        print(os.getuid())
+        print(info.st_uid, oct(stat.S_IMODE(info.st_mode)))
+        names = importlib.metadata.entry_points(group="console_scripts").names
+        print(sorted(n for n in names if n.startswith("bladerunner-")))
+        print(importlib.util.find_spec("setuptools") is None)
+        import bladerunner.controller.processes, bladerunner.hunt.redaction_worker
+        print(any("vendor" in name for name in os.listdir("/")))
+        """
     )
     inside = subprocess.run(  # nosec B603 - fixed arguments
         [docker, "run", "--rm", "--entrypoint", "python", tag, "-I", "-c", script],
