@@ -1617,3 +1617,7 @@ def test_gate_lock_targets_python_311_and_later() -> None:
     assert "python_full_version < '3.11'" not in (root / "requirements-gate.txt").read_text(
         encoding="utf-8"
     )
+
+
+def test_bandit_scans_the_spikes_but_mypy_does_not() -> None:
+    assert "spikes" in v.BANDIT_PATHS
