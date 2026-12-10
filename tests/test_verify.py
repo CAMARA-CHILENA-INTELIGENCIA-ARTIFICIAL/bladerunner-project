@@ -289,6 +289,10 @@ def test_package_coverage_thresholds(sep: str) -> None:
     assert _hunt(_cov({path("a.py"): (10, 10, 0, 0)})).status is Status.PASS
 
 
+def test_the_kubernetes_package_is_gated() -> None:
+    assert "src/bladerunner/k8s" in v.GATED_PACKAGES
+
+
 def test_listed_package_missing_or_empty_is_not_run() -> None:
     other = _cov({"src/bladerunner/cli.py": (10, 10, 0, 0)})
     assert _hunt(other).status is Status.NOT_RUN
