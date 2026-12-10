@@ -4,7 +4,8 @@ r"""Run the CCHIA Security Compiler in a subprocess, with a deadline that kills 
 
 CCHIA runs from its own venv (``.cchia-venv``, see ``scripts/cchia_env.py``) with ``-I``, never
 through a shell, from an empty working directory, over an empty ``--target``, and with an
-environment that holds only ``PATH``, ``KUBECONFIG`` (if given) and, on Windows, ``SYSTEMROOT``.
+environment that holds only ``PATH``, ``PYTHONUTF8=1``, ``KUBECONFIG`` (if given), ``SYSTEMROOT``
+on Windows and ``LC_ALL=C.UTF-8`` on POSIX.
 ``PATH`` is built here from absolute directories only: the directory of this interpreter (and
 ``%SystemRoot%\System32`` on Windows) and, when collectors run, a private 0o700 directory that
 holds a copy of the caller's ``kubectl`` whose sha256 matched the pin. Collectors without a pinned
@@ -99,7 +100,11 @@ def base_path() -> list[str]:
 
 def child_env(config: CchiaConfig, kubectl_dir: Path | None = None) -> dict[str, str]:
     entries = ([str(kubectl_dir)] if kubectl_dir is not None else []) + base_path()
-    env = {"PATH": os.pathsep.join(entries)}
+    # A fixed encoding, and on POSIX a fixed locale: in the C locale the child interpreter would
+    # otherwise coerce it itself (PEP 538) and add LC_CTYPE to its own environment.
+    env = {"PATH": os.pathsep.join(entries), "PYTHONUTF8": "1"}
+    if os.name != "nt":
+        env["LC_ALL"] = "C.UTF-8"
     if config.kubeconfig is not None:
         env["KUBECONFIG"] = str(config.kubeconfig)
     if os.name == "nt":
