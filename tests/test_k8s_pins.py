@@ -108,3 +108,11 @@ def test_rendered_manifest_must_use_only_locked_digests() -> None:
 def test_main_exit_codes(tmp_path: Path) -> None:
     assert p.main([str(_lock(tmp_path))]) == 0
     assert p.main([str(_lock(tmp_path, content=b"x"))]) == 1
+
+
+def test_allowed_images_accept_the_digest_without_the_tag() -> None:
+    allowed = p.allowed_images([f"quay.io/calico/node:v3.33.1@{_DIGEST}"])
+    assert f"quay.io/calico/node@{_DIGEST}" in allowed
+    assert f"quay.io/calico/node:v3.33.1@{_DIGEST}" in allowed
+    assert p.rendered_errors(f"  image: quay.io/calico/node@{_DIGEST}\n", allowed) == []
+    assert p.allowed_images([f"localhost:5000/x:1@{_DIGEST}"]) >= {f"localhost:5000/x@{_DIGEST}"}
