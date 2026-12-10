@@ -1,0 +1,3 @@
+[submodule "vendor/cchia-security-skills"]
+	path = vendor/cchia-security-skills
+	url = https://github.com/argorixlabs/cchia-security-skills.git

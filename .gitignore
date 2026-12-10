@@ -46,3 +46,4 @@ coverage.xml
 
 # Evidence of hunt sessions
 /evidence/
+.cchia-venv/
