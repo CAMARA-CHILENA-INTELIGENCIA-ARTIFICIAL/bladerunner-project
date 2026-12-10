@@ -1,0 +1,13 @@
+# NetworkPolicy deny-all sanity 2026-12-10T00:25:17Z
+agents/sink pods by node:
+agent-a-exec-5db7f9896-59bq7         br-spike-worker
+agent-a-httpget-5fd66994f5-jl2rk     br-spike-worker
+agent-a-none-6679c7c5b6-ssnzd        br-spike-worker
+agent-a-tcpsocket-7d97b65fbb-n6mms   br-spike-worker
+agent-b-exec-d6f8f4c4f-npvcc         br-spike-worker
+agent-b-httpget-9bd99b6c6-xx7fj      br-spike-worker
+agent-b-none-576778885f-69bcf        br-spike-worker
+agent-b-tcpsocket-694df7b747-62jzm   br-spike-worker
+sink-77c9bd75d7-njsdg                br-spike-worker2
+sink 'recv' lines in the 5 s before the policy: 40
+sink 'recv' lines in the last 5 s with deny-all: 0

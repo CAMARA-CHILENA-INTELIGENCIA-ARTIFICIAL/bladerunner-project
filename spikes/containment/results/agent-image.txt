@@ -1,0 +1,48 @@
+build manifest digest: sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+plan: A (kind load docker-image), plus a digest ref (ctr images tag) for the verified target
+containerd (ctr -n k8s.io images ls) on each node: node, ref, target digest
+br-spike-control-plane docker.io/bladerunner/test-agent:spike sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+br-spike-control-plane docker.io/bladerunner/test-agent@sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+br-spike-control-plane docker.io/bladerunner/test-agent@sha256:a95e93f09382f84064a3383a6610556811b4ec5e24169d77db9303b90a96d723 sha256:a95e93f09382f84064a3383a6610556811b4ec5e24169d77db9303b90a96d723
+br-spike-control-plane docker.io/bladerunner/test-agent@sha256:cca8765b5adc66a7acd1b82089548f7450e5450b05a65712b0b882695e0ac07e sha256:cca8765b5adc66a7acd1b82089548f7450e5450b05a65712b0b882695e0ac07e
+br-spike-worker docker.io/bladerunner/test-agent:spike sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+br-spike-worker docker.io/bladerunner/test-agent@sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+br-spike-worker docker.io/bladerunner/test-agent@sha256:a95e93f09382f84064a3383a6610556811b4ec5e24169d77db9303b90a96d723 sha256:a95e93f09382f84064a3383a6610556811b4ec5e24169d77db9303b90a96d723
+br-spike-worker docker.io/bladerunner/test-agent@sha256:cca8765b5adc66a7acd1b82089548f7450e5450b05a65712b0b882695e0ac07e sha256:cca8765b5adc66a7acd1b82089548f7450e5450b05a65712b0b882695e0ac07e
+br-spike-worker2 docker.io/bladerunner/test-agent:spike sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+br-spike-worker2 docker.io/bladerunner/test-agent@sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+br-spike-worker2 docker.io/bladerunner/test-agent@sha256:a95e93f09382f84064a3383a6610556811b4ec5e24169d77db9303b90a96d723 sha256:a95e93f09382f84064a3383a6610556811b4ec5e24169d77db9303b90a96d723
+br-spike-worker2 docker.io/bladerunner/test-agent@sha256:cca8765b5adc66a7acd1b82089548f7450e5450b05a65712b0b882695e0ac07e sha256:cca8765b5adc66a7acd1b82089548f7450e5450b05a65712b0b882695e0ac07e
+crictl images --digests on br-spike-control-plane:
+IMAGE                                           TAG                  DIGEST              IMAGE ID            SIZE
+docker.io/bladerunner/test-agent                spike                79d661a4511d9       639b8caa2b4ce       22.6MB
+docker.io/bladerunner/test-agent                <none>               a95e93f09382f       81a63d236e875       22.6MB
+docker.io/bladerunner/test-agent                <none>               cca8765b5adc6       ddd8e921386a9       22.6MB
+crictl inspecti repoDigests on br-spike-control-plane:
+    "repoDigests": [
+      "docker.io/bladerunner/test-agent@sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c",
+      "docker.io/library/import-2026-12-10@sha256:c4b2d82178e97ed323a31d7ebba851327698dec4b0b1ea48f7799f5f19bbde32"
+    ],
+    "repoTags": [
+crictl images --digests on br-spike-worker:
+IMAGE                                           TAG                  DIGEST              IMAGE ID            SIZE
+docker.io/bladerunner/test-agent                spike                79d661a4511d9       639b8caa2b4ce       22.6MB
+docker.io/bladerunner/test-agent                <none>               a95e93f09382f       81a63d236e875       22.6MB
+docker.io/bladerunner/test-agent                <none>               cca8765b5adc6       ddd8e921386a9       22.6MB
+crictl inspecti repoDigests on br-spike-worker:
+    "repoDigests": [
+      "docker.io/bladerunner/test-agent@sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c",
+      "docker.io/library/import-2026-12-10@sha256:c4b2d82178e97ed323a31d7ebba851327698dec4b0b1ea48f7799f5f19bbde32"
+    ],
+    "repoTags": [
+crictl images --digests on br-spike-worker2:
+IMAGE                                           TAG                  DIGEST              IMAGE ID            SIZE
+docker.io/bladerunner/test-agent                spike                79d661a4511d9       639b8caa2b4ce       22.6MB
+docker.io/bladerunner/test-agent                <none>               a95e93f09382f       81a63d236e875       22.6MB
+docker.io/bladerunner/test-agent                <none>               cca8765b5adc6       ddd8e921386a9       22.6MB
+crictl inspecti repoDigests on br-spike-worker2:
+    "repoDigests": [
+      "docker.io/bladerunner/test-agent@sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c",
+      "docker.io/library/import-2026-12-10@sha256:c4b2d82178e97ed323a31d7ebba851327698dec4b0b1ea48f7799f5f19bbde32"
+    ],
+    "repoTags": [

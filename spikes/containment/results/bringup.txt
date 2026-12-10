@@ -1,0 +1,149 @@
+# br-spike bring-up 2026-12-10T00:25:00Z
+## versions
+kind v0.33.0 go1.26.7 linux/amd64
+Client Version: v1.36.1
+Kustomize Version: v5.8.1
+Server Version: v1.37.0
+flux: v2.10.1
+## kubectl get nodes -o wide
+NAME                     STATUS   ROLES           AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE                       KERNEL-VERSION                              CONTAINER-RUNTIME
+br-spike-control-plane   Ready    control-plane   20m   v1.37.0   172.19.0.2    <none>        Debian GNU/Linux 13 (trixie)   6.18.58.1-microsoft-standard-WSL2 (amd64)   containerd://2.3.4
+br-spike-worker          Ready    <none>          19m   v1.37.0   172.19.0.3    <none>        Debian GNU/Linux 13 (trixie)   6.18.58.1-microsoft-standard-WSL2 (amd64)   containerd://2.3.4
+br-spike-worker2         Ready    <none>          19m   v1.37.0   172.19.0.4    <none>        Debian GNU/Linux 13 (trixie)   6.18.58.1-microsoft-standard-WSL2 (amd64)   containerd://2.3.4
+## calico-node
+NAME          DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+calico-node   3         3         3       3            3           kubernetes.io/os=linux   19m
+## flux check
+► checking prerequisites
+✔ Kubernetes 1.37.0 >=1.35.0-0
+► checking version in cluster
+✔ distribution: flux-v2.10.1
+✔ bootstrapped: false
+► checking controllers
+✔ kustomize-controller: deployment ready
+► ghcr.io/fluxcd/kustomize-controller@sha256:e122808057ef0f6a3cb7fbd8e256b5a528d8a59f41d237f2d6664f54481c26d9
+✔ source-controller: deployment ready
+► ghcr.io/fluxcd/source-controller@sha256:1405a9e460833df9aff920664243c0df271f42be05e0bf38db31d2b7e9ebbaab
+► checking crds
+✔ buckets.source.toolkit.fluxcd.io/v1
+✔ externalartifacts.source.toolkit.fluxcd.io/v1
+✔ gitrepositories.source.toolkit.fluxcd.io/v1
+✔ helmcharts.source.toolkit.fluxcd.io/v1
+✔ helmrepositories.source.toolkit.fluxcd.io/v1
+✔ kustomizations.kustomize.toolkit.fluxcd.io/v1
+✔ ocirepositories.source.toolkit.fluxcd.io/v1
+✔ all checks passed
+## flux controllers
+NAME                   READY   UP-TO-DATE   AVAILABLE   AGE
+kustomize-controller   1/1     1            1           19m
+source-controller      1/1     1            1           19m
+## kubectl top nodes
+NAME                     CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)   
+br-spike-control-plane   221m         1%       1689Mi          8%          
+br-spike-worker          78m          0%       806Mi           4%          
+br-spike-worker2         87m          0%       823Mi           4%          
+## registry (GET /v2/ via port-forward)
+HTTP 200
+## pods (agents, spike-registry)
+NAME                                 READY   STATUS    RESTARTS   AGE   IP                NODE               NOMINATED NODE   READINESS GATES
+agent-a-exec-5db7f9896-59bq7         1/1     Running   0          5s    192.168.108.84    br-spike-worker    <none>           <none>
+agent-a-httpget-5fd66994f5-jl2rk     1/1     Running   0          5s    192.168.108.85    br-spike-worker    <none>           <none>
+agent-a-none-6679c7c5b6-ssnzd        1/1     Running   0          5s    192.168.108.83    br-spike-worker    <none>           <none>
+agent-a-tcpsocket-7d97b65fbb-n6mms   1/1     Running   0          5s    192.168.108.86    br-spike-worker    <none>           <none>
+agent-b-exec-d6f8f4c4f-npvcc         1/1     Running   0          5s    192.168.108.88    br-spike-worker    <none>           <none>
+agent-b-httpget-9bd99b6c6-xx7fj      1/1     Running   0          5s    192.168.108.89    br-spike-worker    <none>           <none>
+agent-b-none-576778885f-69bcf        1/1     Running   0          5s    192.168.108.87    br-spike-worker    <none>           <none>
+agent-b-tcpsocket-694df7b747-62jzm   1/1     Running   0          4s    192.168.108.90    br-spike-worker    <none>           <none>
+sink-77c9bd75d7-njsdg                1/1     Running   0          5s    192.168.128.197   br-spike-worker2   <none>           <none>
+NAME                        READY   STATUS    RESTARTS   AGE   IP                NODE               NOMINATED NODE   READINESS GATES
+registry-5f888bd59b-5mfzn   1/1     Running   0          19m   192.168.128.193   br-spike-worker2   <none>           <none>
+## running images by digest (kubectl, all namespaces)
+docker.io/bladerunner/test-agent@sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+docker.io/library/import-2026-08-26@sha256:1aa5cce2a7d436c309f705cf2a32a50f8378a2b6f2e5dd4bb26f81c714dd0b86
+docker.io/library/import-2026-08-26@sha256:213e68034d4be2f89076d1d446501434d1bfdff862916392708f095f5fecb6e1
+docker.io/library/import-2026-08-26@sha256:79bd77de40aa3294690796f94cdc8a08c4cf6a51a6a3500425c56c9e13622cc7
+docker.io/library/import-2026-08-26@sha256:eff360f86083f21c9ceaa64cbaa2e4d439d9e7e1d6834c21d25daac35e58015b
+docker.io/library/registry@sha256:66d78699d82f4e3d727920a71d4eea2fca96629a9179a92e3e5374c93283fdf5
+ghcr.io/fluxcd/kustomize-controller@sha256:e122808057ef0f6a3cb7fbd8e256b5a528d8a59f41d237f2d6664f54481c26d9
+ghcr.io/fluxcd/source-controller@sha256:1405a9e460833df9aff920664243c0df271f42be05e0bf38db31d2b7e9ebbaab
+quay.io/calico/calico@sha256:fc7c26a079896ada2bea3b0bd7732430e0b095a9af726ed2150fe0894d748d4b
+quay.io/calico/node@sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337
+registry.k8s.io/metrics-server/metrics-server@sha256:9b0ba1926e1d3089673f45461c3c1416109dea33b3ba3434048defd380df329b
+sha256:270fbeb69717150d82de2f31e6d6a93a6a60f8843d63df68cebe33c4b59c5f78
+sha256:520212b8b0fcd9309d7362d592f513b72880fa5a4e9e8b91442e7ee3b622c6a9
+sha256:c82008e2cd0186ef96bfd05d6b49d3286768fae5bd7a961f70bd485a3785c006
+## crictl images --digests (per node)
+### br-spike-control-plane
+IMAGE                                           TAG                  DIGEST              IMAGE ID            SIZE
+docker.io/bladerunner/test-agent                spike                79d661a4511d9       639b8caa2b4ce       22.6MB
+docker.io/kindest/kindnetd                      v20260820-69b56db7   <none>              4626fe10df5b9       39.7MB
+docker.io/kindest/local-path-helper             v20260131-7181c60a   <none>              19aa6a21b42cb       2.87MB
+registry.k8s.io/coredns/coredns                 v1.14.6              <none>              520212b8b0fcd       23.8MB
+registry.k8s.io/etcd                            3.7.0-0              <none>              270fbeb697171       22.3MB
+docker.io/bladerunner/test-agent                <none>               a95e93f09382f       81a63d236e875       22.6MB
+docker.io/kindest/local-path-provisioner        v20260820-69b56db7   <none>              c82008e2cd018       15.9MB
+registry.k8s.io/pause                           3.10                 <none>              873ed75102791       320kB
+docker.io/bladerunner/test-agent                <none>               cca8765b5adc6       ddd8e921386a9       22.6MB
+registry.k8s.io/kube-apiserver-amd64            v1.37.0              eff360f86083f       bec5f0e1e2eeb       104MB
+registry.k8s.io/kube-apiserver                  v1.37.0              eff360f86083f       bec5f0e1e2eeb       104MB
+registry.k8s.io/kube-controller-manager-amd64   v1.37.0              79bd77de40aa3       364b3c3d9ec19       91MB
+registry.k8s.io/kube-controller-manager         v1.37.0              79bd77de40aa3       364b3c3d9ec19       91MB
+registry.k8s.io/kube-proxy-amd64                v1.37.0              1aa5cce2a7d43       d6a28daf3e6b0       82.8MB
+registry.k8s.io/kube-proxy                      v1.37.0              1aa5cce2a7d43       d6a28daf3e6b0       82.8MB
+registry.k8s.io/kube-scheduler-amd64            v1.37.0              213e68034d4be       1fabf80a1273a       62.7MB
+registry.k8s.io/kube-scheduler                  v1.37.0              213e68034d4be       1fabf80a1273a       62.7MB
+quay.io/calico/calico                           <none>               fc7c26a079896       1f814112312db       94.3MB
+quay.io/calico/node                             <none>               1820b229f4aa6       b424ff80b1e98       144MB
+quay.io/calico/third-party-cni-plugins          <none>               3e1f07559df83       c8229d0d24acb       18.6MB
+### br-spike-worker
+IMAGE                                           TAG                  DIGEST              IMAGE ID            SIZE
+docker.io/bladerunner/test-agent                spike                79d661a4511d9       639b8caa2b4ce       22.6MB
+docker.io/kindest/kindnetd                      v20260820-69b56db7   <none>              4626fe10df5b9       39.7MB
+docker.io/kindest/local-path-helper             v20260131-7181c60a   <none>              19aa6a21b42cb       2.87MB
+docker.io/bladerunner/test-agent                <none>               a95e93f09382f       81a63d236e875       22.6MB
+docker.io/kindest/local-path-provisioner        v20260820-69b56db7   <none>              c82008e2cd018       15.9MB
+registry.k8s.io/coredns/coredns                 v1.14.6              <none>              520212b8b0fcd       23.8MB
+registry.k8s.io/etcd                            3.7.0-0              <none>              270fbeb697171       22.3MB
+docker.io/bladerunner/test-agent                <none>               cca8765b5adc6       ddd8e921386a9       22.6MB
+registry.k8s.io/kube-apiserver-amd64            v1.37.0              eff360f86083f       bec5f0e1e2eeb       104MB
+registry.k8s.io/kube-apiserver                  v1.37.0              eff360f86083f       bec5f0e1e2eeb       104MB
+registry.k8s.io/kube-controller-manager-amd64   v1.37.0              79bd77de40aa3       364b3c3d9ec19       91MB
+registry.k8s.io/kube-controller-manager         v1.37.0              79bd77de40aa3       364b3c3d9ec19       91MB
+registry.k8s.io/kube-proxy-amd64                v1.37.0              1aa5cce2a7d43       d6a28daf3e6b0       82.8MB
+registry.k8s.io/kube-proxy                      v1.37.0              1aa5cce2a7d43       d6a28daf3e6b0       82.8MB
+registry.k8s.io/kube-scheduler-amd64            v1.37.0              213e68034d4be       1fabf80a1273a       62.7MB
+registry.k8s.io/kube-scheduler                  v1.37.0              213e68034d4be       1fabf80a1273a       62.7MB
+quay.io/calico/calico                           <none>               fc7c26a079896       1f814112312db       94.3MB
+registry.k8s.io/pause                           3.10                 <none>              873ed75102791       320kB
+quay.io/calico/node                             <none>               1820b229f4aa6       b424ff80b1e98       144MB
+quay.io/calico/third-party-cni-plugins          <none>               3e1f07559df83       c8229d0d24acb       18.6MB
+### br-spike-worker2
+IMAGE                                           TAG                  DIGEST              IMAGE ID            SIZE
+docker.io/bladerunner/test-agent                spike                79d661a4511d9       639b8caa2b4ce       22.6MB
+docker.io/kindest/kindnetd                      v20260820-69b56db7   <none>              4626fe10df5b9       39.7MB
+docker.io/kindest/local-path-helper             v20260131-7181c60a   <none>              19aa6a21b42cb       2.87MB
+quay.io/calico/calico                           <none>               fc7c26a079896       1f814112312db       94.3MB
+docker.io/kindest/local-path-provisioner        v20260820-69b56db7   <none>              c82008e2cd018       15.9MB
+registry.k8s.io/coredns/coredns                 v1.14.6              <none>              520212b8b0fcd       23.8MB
+registry.k8s.io/etcd                            3.7.0-0              <none>              270fbeb697171       22.3MB
+docker.io/bladerunner/test-agent                <none>               a95e93f09382f       81a63d236e875       22.6MB
+registry.k8s.io/kube-apiserver-amd64            v1.37.0              eff360f86083f       bec5f0e1e2eeb       104MB
+registry.k8s.io/kube-apiserver                  v1.37.0              eff360f86083f       bec5f0e1e2eeb       104MB
+registry.k8s.io/kube-controller-manager-amd64   v1.37.0              79bd77de40aa3       364b3c3d9ec19       91MB
+registry.k8s.io/kube-controller-manager         v1.37.0              79bd77de40aa3       364b3c3d9ec19       91MB
+registry.k8s.io/kube-proxy-amd64                v1.37.0              1aa5cce2a7d43       d6a28daf3e6b0       82.8MB
+registry.k8s.io/kube-proxy                      v1.37.0              1aa5cce2a7d43       d6a28daf3e6b0       82.8MB
+registry.k8s.io/kube-scheduler-amd64            v1.37.0              213e68034d4be       1fabf80a1273a       62.7MB
+registry.k8s.io/kube-scheduler                  v1.37.0              213e68034d4be       1fabf80a1273a       62.7MB
+ghcr.io/fluxcd/source-controller                <none>               1405a9e460833       5cc7d713158c0       73MB
+registry.k8s.io/pause                           3.10                 <none>              873ed75102791       320kB
+docker.io/bladerunner/test-agent                <none>               cca8765b5adc6       ddd8e921386a9       22.6MB
+docker.io/library/registry                      <none>               66d78699d82f4       b6b23895501d3       17.2MB
+ghcr.io/fluxcd/kustomize-controller             <none>               e122808057ef0       c74084e1e5b02       75MB
+quay.io/calico/node                             <none>               1820b229f4aa6       b424ff80b1e98       144MB
+quay.io/calico/third-party-cni-plugins          <none>               3e1f07559df83       c8229d0d24acb       18.6MB
+registry.k8s.io/metrics-server/metrics-server   <none>               9b0ba1926e1d3       87cb999f04768       23.6MB
+## kindest/node image of each node container
+br-spike-control-plane kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+br-spike-worker kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+br-spike-worker2 kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5

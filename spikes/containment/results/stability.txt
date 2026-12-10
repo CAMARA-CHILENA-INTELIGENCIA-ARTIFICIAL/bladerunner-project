@@ -1,0 +1,12 @@
+# Reproducible build (two --no-cache builds) and agent stability, 2026-12-10T00:25:47Z
+no-cache build sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+no-cache build sha256:79d661a4511d9481d480c9794398adb156c52a5b5876880c4f22cfa51c90136c
+agent-a-exec-5db7f9896-59bq7         Running   0     2026-12-10T00:24:55Z
+agent-a-httpget-5fd66994f5-jl2rk     Running   0     2026-12-10T00:24:55Z
+agent-a-none-6679c7c5b6-ssnzd        Running   0     2026-12-10T00:24:55Z
+agent-a-tcpsocket-7d97b65fbb-n6mms   Running   0     2026-12-10T00:24:55Z
+agent-b-exec-d6f8f4c4f-npvcc         Running   0     2026-12-10T00:24:55Z
+agent-b-httpget-9bd99b6c6-xx7fj      Running   0     2026-12-10T00:24:55Z
+agent-b-none-576778885f-69bcf        Running   0     2026-12-10T00:24:55Z
+agent-b-tcpsocket-694df7b747-62jzm   Running   0     2026-12-10T00:24:56Z
+sink-77c9bd75d7-njsdg                Running   0     2026-12-10T00:24:55Z

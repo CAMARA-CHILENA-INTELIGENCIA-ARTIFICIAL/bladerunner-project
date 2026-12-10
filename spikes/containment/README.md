@@ -73,6 +73,14 @@ the Debian package licenses.
 
 ## Test agent image in kind
 
-See `results/agent-image.txt` for the build digest, the plan that preserved
-it (A: `kind load docker-image`, B: `kind load image-archive`) and what
-`crictl images --digests` shows on each node.
+The image is built as an OCI archive with `SOURCE_DATE_EPOCH=0` and
+`rewrite-timestamp=true`; two `--no-cache` builds give the same manifest
+digest (`results/stability.txt`). Plan A (`kind load docker-image`) keeps that
+digest as the containerd target on every node, but kind imports with `ctr
+import`, so the CRI lists only `import-<date>@sha256:...` repo digests and a
+pod referencing `docker.io/bladerunner/test-agent@sha256:<digest>` with
+`imagePullPolicy: Never` fails with `ErrImageNeverPull`. Plan B
+(`kind load image-archive`) imports the same way and does not change that.
+`load_agent.sh` therefore checks the target digest on every node first and only
+then adds the digest reference for that same target (`ctr images tag`), and
+checks that `crictl inspecti` lists it. See `results/agent-image.txt`.
