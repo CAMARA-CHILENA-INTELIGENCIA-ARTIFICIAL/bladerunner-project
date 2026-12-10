@@ -140,14 +140,14 @@ spec:
               - {key: thresholds.schema.json, path: schema/thresholds.schema.json}
         - name: k-act
           secret:
-            secretName: bladerunner-k-act
+            secretName: bladerunner-k-act  # pragma: allowlist secret - the name of a Secret, not its value
             defaultMode: 0440
             items:
               - key: k_act
                 path: k_act
         - name: k-grant
           secret:
-            secretName: bladerunner-k-grant
+            secretName: bladerunner-k-grant  # pragma: allowlist secret - the name of a Secret, not its value
             defaultMode: 0440
             items:
               - key: k_grant

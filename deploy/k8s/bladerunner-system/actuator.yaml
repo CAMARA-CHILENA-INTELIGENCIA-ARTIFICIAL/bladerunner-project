@@ -80,7 +80,7 @@ spec:
             name: bladerunner-actuator-config
         - name: k-act
           secret:
-            secretName: bladerunner-k-act
+            secretName: bladerunner-k-act  # pragma: allowlist secret - the name of a Secret, not its value
             defaultMode: 0440
             items:
               - key: k_act

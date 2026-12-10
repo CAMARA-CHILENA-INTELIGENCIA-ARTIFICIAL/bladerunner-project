@@ -80,7 +80,7 @@ spec:
             name: bladerunner-granter-config
         - name: k-grant
           secret:
-            secretName: bladerunner-k-grant
+            secretName: bladerunner-k-grant  # pragma: allowlist secret - the name of a Secret, not its value
             defaultMode: 0440
             items:
               - key: k_grant
