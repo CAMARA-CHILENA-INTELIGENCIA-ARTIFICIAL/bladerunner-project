@@ -336,7 +336,7 @@ def _simulated_dir_fd(
 ) -> list[int]:
     """The ``dir_fd`` path on any OS: the nonce directory "opens" as a stand-in descriptor that
     ``fstat`` reports with ``mode``, and files opened relative to it go into the real directory.
-    Returns the descriptors closed."""
+    Returns the closes of the stand-in."""
     stand_in = os.open(tmp_path / "stand-in", os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0))
     real_open, real_fstat, real_close = os.open, os.fstat, os.close
     folder = tmp_path / ".approval-nonces"
@@ -357,7 +357,9 @@ def _simulated_dir_fd(
         nonces_module.os, "fstat", lambda fd: _Dir(mode) if fd == stand_in else real_fstat(fd)
     )
     monkeypatch.setattr(
-        nonces_module.os, "close", lambda fd: (closed.append(fd), real_close(fd))[1]
+        nonces_module.os,
+        "close",
+        lambda fd: (closed.extend([fd] if fd == stand_in else []), real_close(fd))[1],
     )
     return closed
 
