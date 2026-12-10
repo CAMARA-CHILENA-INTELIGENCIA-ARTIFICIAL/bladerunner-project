@@ -63,7 +63,9 @@ What hostile approval requests can write is capped: at most ``MAX_REJECTIONS_PER
 and ``MAX_REJECTIONS_PER_SESSION`` in all. ``extension_rejected`` events draw on the same session
 budget and on the cap of the no-proposal key, so hostile extensions write at most
 ``MAX_REJECTIONS_PER_PROPOSAL`` events and cannot use up the budget that the rejections of a real
-proposal need; ``recorded`` counts both kinds. A rejection past a cap is not written but counted;
+proposal need. ``transition_rejected`` events (a refused ``apply``, a gated step without the
+engine's binding, ...) draw on the session budget and on a key of their own, with the same
+per-key cap; ``recorded`` counts all three kinds. A rejection past a cap is not written but counted;
 the first one writes ``approval_rejections_suppressed`` with the counts, and the final count is
 written in another ``approval_rejections_suppressed`` event (``final: true``) just before the
 transition that closes the session. The caller sees every rejection: only its evidence is capped.
@@ -211,6 +213,9 @@ SESSION_CLOSED = "session_closed"
 # caller identity at this layer, so these caps are the limit on what hostile requests cost.
 MAX_REJECTIONS_PER_PROPOSAL = 16
 MAX_REJECTIONS_PER_SESSION = 256
+# The key of ``transition_rejected``: its own per-key cap, and the session cap. No proposal id
+# (``pr-<n>``) can be this text, so refused transitions never use up a proposal's count.
+_TRANSITIONS_KEY = "~transitions"
 
 # Events that only the bound policy engine can cause, each through its own method. ``apply``
 # refuses them; ``open_proposal`` (PROPOSE) needs the binding as well.
@@ -1656,4 +1661,10 @@ class HuntSession(_EngineGate, _ApprovalGate):
             shown = _loggable(actor)
             logger.warning("%s: %s by %r: %s", self._info.session_id, type, shown, reason)
             return
+        capped = type == "transition_rejected"
+        if capped and not self._within_caps(_TRANSITIONS_KEY):
+            self._suppress_rejection()
+            return
         self._write(_SESSION, type, {"reason": reason, "actor": actor, "detail": detail})
+        if capped:
+            self._charge_rejection(_TRANSITIONS_KEY)
