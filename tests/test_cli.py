@@ -80,9 +80,11 @@ def evidence_of(request: Path) -> Path:
     return next((request.parent / "evidence").iterdir())
 
 
-def approve_args(request: Path, key: Path, *more: str) -> list[str]:
+def approve_args(request: Path, key: Path, *more: str, yes: bool = True) -> list[str]:
+    """``approve`` with the request's evidence, confirmed with ``--yes`` unless ``yes`` is False."""
     return [
-        "approve", str(request), "--key", str(key), "--evidence", str(evidence_of(request)), *more
+        "approve", str(request), "--key", str(key), "--evidence", str(evidence_of(request)),
+        *(["--yes"] if yes else []), *more,
     ]  # fmt: skip
 
 
@@ -233,7 +235,7 @@ def test_approve_shows_the_new_session_expiry_of_an_extension(
     path = tmp_path / "extend.json"
     path.write_bytes(data)
     key = ed25519_key(tmp_path, "alice")
-    result = runner.invoke(cli.app, ["approve", str(path), "--key", str(key)])
+    result = runner.invoke(cli.app, ["approve", str(path), "--key", str(key), "--yes"])
     assert result.exit_code == 0, result.output
     assert "session expires: 2026-01-02T03:44:05Z" in result.output
     assert "proposal: none" in result.output
@@ -785,3 +787,136 @@ def test_approve_escapes_hostile_verdicts(
     assert "\\u001b" in out and "\\u202e" in out and '\\"yes\\"' in out
     assert max(len(line) for line in out.splitlines()) < 400
     assert out.isascii()
+
+
+# --- Confirmation, the display cap and one read of the evidence (D18) ----------------------
+
+
+YES, NO = "y" + chr(10), "n" + chr(10)
+
+
+def _signature_of(request: Path) -> Path:
+    return Path(str(request) + ".sig")
+
+
+def test_approve_answered_no_signs_nothing(
+    request_file: Path, ed25519_key: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = ed25519_key(tmp_path, "alice")
+    monkeypatch.setattr(cli, "_interactive", lambda: True, raising=False)
+    signed: list[bytes] = []
+    monkeypatch.setattr(sshsig, "sign", lambda payload, key: signed.append(payload) or b"sig")
+    result = runner.invoke(cli.app, approve_args(request_file, key, yes=False), input=NO)
+    assert result.exit_code != 0
+    assert "nothing was signed" in result.output
+    assert signed == []
+    assert not _signature_of(request_file).exists()
+
+
+def test_approve_answered_yes_signs(
+    request_file: Path, ed25519_key: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = ed25519_key(tmp_path, "alice")
+    monkeypatch.setattr(cli, "_interactive", lambda: True, raising=False)
+    result = runner.invoke(cli.app, approve_args(request_file, key, yes=False), input=YES)
+    assert result.exit_code == 0, result.output
+    assert _signature_of(request_file).exists()
+
+
+def test_approve_without_a_terminal_and_without_yes_signs_nothing(
+    request_file: Path, ed25519_key: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = ed25519_key(tmp_path, "alice")
+    signed: list[bytes] = []
+    monkeypatch.setattr(sshsig, "sign", lambda payload, key: signed.append(payload) or b"sig")
+    # CliRunner gives no terminal; "y" on a pipe is not a confirmation.
+    result = runner.invoke(cli.app, approve_args(request_file, key, yes=False), input=YES)
+    assert result.exit_code != 0
+    assert "nothing was signed" in result.output
+    assert "--yes" in result.output
+    assert signed == []
+    assert not _signature_of(request_file).exists()
+
+
+def test_interactive_means_a_terminal_on_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Stdin:
+        def __init__(self, tty: bool) -> None:
+            self.tty = tty
+
+        def isatty(self) -> bool:
+            return self.tty
+
+    for tty in (True, False):
+        monkeypatch.setattr(cli.sys, "stdin", Stdin(tty))
+        assert cli._interactive() is tty
+
+
+def _verdict_lines(output: str) -> list[str]:
+    return [line for line in output.splitlines() if line.startswith("  ")]
+
+
+def test_a_verdict_with_64_refs_is_cut_and_not_signed_without_show_all(
+    tmp_path: Path, ed25519_key: Any
+) -> None:
+    refs = [f"events/{n:06d}" for n in range(1, 65)]
+    path = verdict_request(tmp_path, [{"detector": "d", "verdict": "v", "evidence_refs": refs}])
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, approve_args(path, key))
+    assert result.exit_code != 0
+    lines = _verdict_lines(result.output)
+    assert 0 < len(lines) <= 64
+    assert all(len(line) <= 200 + len("...(+9999 characters)") for line in lines)
+    assert "(+" in lines[0]
+    assert "--show-all" in result.output and "nothing was signed" in result.output
+    assert not _signature_of(path).exists()
+
+
+def test_show_all_prints_every_ref_and_signs(tmp_path: Path, ed25519_key: Any) -> None:
+    refs = [f"events/{n:06d}" for n in range(1, 65)]
+    path = verdict_request(tmp_path, [{"detector": "d", "verdict": "v", "evidence_refs": refs}])
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, approve_args(path, key, "--show-all"))
+    assert result.exit_code == 0, result.output
+    assert all(f'"{ref}"' in result.output for ref in refs)
+    assert _signature_of(path).exists()
+
+
+def test_more_than_64_verdicts_show_64_lines_and_are_not_signed_without_show_all(
+    tmp_path: Path, ed25519_key: Any
+) -> None:
+    verdicts = [
+        {"detector": f"d{n}", "verdict": "suspicious", "evidence_refs": []} for n in range(70)
+    ]
+    path = verdict_request(tmp_path, verdicts)
+    key = ed25519_key(tmp_path, "alice")
+    result = runner.invoke(cli.app, approve_args(path, key))
+    assert result.exit_code != 0
+    lines = _verdict_lines(result.output)
+    assert len(lines) <= 65
+    assert lines[-1].strip() == "(+6 more verdicts)"
+    assert "nothing was signed" in result.output
+    assert not _signature_of(path).exists()
+    shown = runner.invoke(cli.app, approve_args(path, key, "--show-all"))
+    assert shown.exit_code == 0, shown.output
+    assert 'detector="d69"' in shown.output
+
+
+def test_the_evidence_is_read_in_one_pass(
+    tmp_path: Path, ed25519_key: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.hunt import evidence as evidence_module
+
+    path = verdict_request(tmp_path, VERDICTS)
+    key = ed25519_key(tmp_path, "alice")
+    reads: list[str] = []
+    real = evidence_module._read
+
+    def spy(file: Path) -> Any:
+        reads.append(Path(file).name)
+        return real(file)
+
+    monkeypatch.setattr(evidence_module, "_read", spy)
+    result = runner.invoke(cli.app, approve_args(path, key))
+    assert result.exit_code == 0, result.output
+    assert reads, "the evidence was not read"
+    assert len(reads) == len(set(reads)), f"read twice: {sorted(reads)}"
