@@ -18,6 +18,12 @@ guard and the engine.
 
 They stop an unwired caller in ``src/`` and ``examples/``, not code running in the controller's
 process that uses Python's reflection: that is outside the threat model.
+
+Since ADR-014 the actuator that changes the cluster runs in another process and acts only on an
+order signed with ``K_act`` (``policy.capability``). These checks follow it: only the engine
+references the signer (``sign_order``); only the HTTP receiver of ``k8s.actuator`` calls
+``perform``; nothing in ``src/`` or ``examples/`` imports ``k8s.actuator``; and ``k8s.actuator``
+imports nothing of ``bladerunner`` but the client, the resolver and the capability module.
 """
 
 from __future__ import annotations
@@ -34,12 +40,13 @@ ACTUATORS_MODULE = "bladerunner.policy.actuators"
 DOUBLES_MODULE = "bladerunner.policy.doubles"
 
 # (relative path, receiver source) of every allowed ``<receiver>.apply(...)``.
-# ``GuardedActuator.apply`` calls ``self._apply``, a different attribute, so it
-# needs no entry. ``session.apply`` is the HuntSession lifecycle method, not an
-# actuator.
+# The engine calls the sealed base path, ``GuardedActuator.apply(actuator, order)``, never the
+# ``apply`` an instance might carry; a subclass cannot redefine it (ADR-014, M4 of the c1
+# review). ``GuardedActuator.apply`` calls ``self._apply``, a different attribute, so it needs no
+# entry. ``session.apply`` is the HuntSession lifecycle method, not an actuator.
 APPLY_ALLOWLIST = frozenset(
     {
-        ("src/bladerunner/policy/engine.py", "actuator"),
+        ("src/bladerunner/policy/engine.py", "GuardedActuator"),
         ("src/bladerunner/hunt/session.py", "self"),
         ("examples/hunt_session_demo.py", "session"),
         ("examples/signed_approval_demo.py", "session"),
@@ -69,13 +76,38 @@ ISSUER_MODULES = frozenset(
     }
 )
 
-# Modules allowed to import ``bladerunner.policy.actuators``.
+# Modules allowed to import ``bladerunner.policy.actuators``. ``remote`` is the engine's client of
+# the actuator process: a ``GuardedActuator`` that sends the engine's signed order.
 ACTUATORS_IMPORTERS = frozenset(
     {
         "src/bladerunner/policy/engine.py",
         "src/bladerunner/policy/doubles.py",
+        "src/bladerunner/policy/remote.py",
     }
 )
+
+# The signer of the orders across processes. Only the engine signs; the capability module
+# defines it.
+SIGNER_NAMES = frozenset({"sign_order"})
+SIGNER_MODULES = frozenset(
+    {
+        "src/bladerunner/policy/capability.py",
+        "src/bladerunner/policy/engine.py",
+    }
+)
+
+# The actuator process's module. Nothing in src/ or examples/ imports it until its entry point
+# (batch c4), and it imports nothing of bladerunner but these.
+K8S_ACTUATOR_MODULE = "bladerunner.k8s.actuator"
+K8S_ACTUATOR_PATH = "src/bladerunner/k8s/actuator.py"
+K8S_ACTUATOR_IMPORTERS: frozenset[str] = frozenset()
+K8S_ACTUATOR_IMPORTS = frozenset(
+    {"bladerunner.k8s.client", "bladerunner.k8s.resolver", "bladerunner.policy.capability"}
+)
+
+# (relative path, receiver source) of every allowed ``<receiver>.perform(...)``: the HTTP
+# receiver of the actuator process, which hands it the body it was posted.
+PERFORM_ALLOWLIST = frozenset({(K8S_ACTUATOR_PATH, "actuator")})
 
 # Modules allowed to import ``bladerunner.policy.doubles`` from src/ or examples/.
 # The demo needs a fake containment checker.
@@ -231,6 +263,54 @@ def check_issuer(sources: list[tuple[str, str]]) -> list[str]:
     return problems
 
 
+def check_signer(sources: list[tuple[str, str]]) -> list[str]:
+    """Any reference to the order signer outside the capability module and the engine."""
+    problems: list[str] = []
+    for rel, src in sources:
+        if rel in SIGNER_MODULES:
+            continue
+        for node in ast.walk(ast.parse(src)):
+            if isinstance(node, ast.Attribute) and node.attr in SIGNER_NAMES:
+                name = node.attr
+            elif isinstance(node, ast.Name) and node.id in SIGNER_NAMES:
+                name = node.id
+            elif isinstance(node, ast.alias) and node.name in SIGNER_NAMES:
+                name = node.name
+            else:
+                continue
+            problems.append(f"{rel}:{getattr(node, 'lineno', 0)}: references {name}")
+    return problems
+
+
+def check_perform(sources: list[tuple[str, str]]) -> list[str]:
+    """``.perform`` calls outside the exact allowlist, plus stale entries."""
+    problems: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for rel, src in sources:
+        for path, line, receiver in attribute_calls(rel, src, "perform"):
+            if (path, receiver) in PERFORM_ALLOWLIST:
+                seen.add((path, receiver))
+            else:
+                problems.append(f"{path}:{line}: {receiver}.perform(...) is not allowlisted")
+    return problems + _stale("perform", PERFORM_ALLOWLIST, seen)
+
+
+def check_k8s_actuator(sources: list[tuple[str, str]]) -> list[str]:
+    """Who imports the actuator process's module, and what of bladerunner it imports."""
+    problems: list[str] = []
+    for rel, src in sources:
+        for line, module in imported_modules(rel, src):
+            if _under(module, K8S_ACTUATOR_MODULE) and rel not in K8S_ACTUATOR_IMPORTERS:
+                problems.append(f"{rel}:{line}: imports {K8S_ACTUATOR_MODULE}")
+            if (
+                rel == K8S_ACTUATOR_PATH
+                and _under(module, "bladerunner")
+                and not any(_under(module, allowed) for allowed in K8S_ACTUATOR_IMPORTS)
+            ):
+                problems.append(f"{rel}:{line}: the actuator process imports {module}")
+    return problems
+
+
 def _under(module: str, base: str) -> bool:
     return module == base or module.startswith(base + ".")
 
@@ -331,6 +411,20 @@ def test_no_new_legacy_execute_call_sites() -> None:
 
 def test_the_process_killer_is_never_instantiated() -> None:
     assert check_process_killer(_sources()) == []
+
+
+def test_only_the_engine_signs_orders() -> None:
+    assert check_signer(_sources()) == []
+
+
+def test_only_the_receiver_performs_an_order() -> None:
+    assert check_perform(_sources()) == []
+
+
+def test_the_actuator_process_keeps_to_its_own_imports() -> None:
+    sources = _sources()
+    assert K8S_ACTUATOR_PATH in {rel for rel, _ in sources}
+    assert check_k8s_actuator(sources) == []
 
 
 # --- where the session's gates live ---------------------------------------------------
@@ -486,6 +580,45 @@ def run(actuator, target, ActionOrder):
             "c = _issue_capability('dc-1', a, t)\n",
             "references _issue_capability",
         ),
+        # ADR-014: the signer, the receiver and the actuator process's imports.
+        (
+            check_signer,
+            OTHER,
+            "from bladerunner.policy.capability import sign_order\n",
+            "references sign_order",
+        ),
+        (check_signer, "examples/x.py", "e = capability.sign_order(k, o)\n", "references"),
+        (check_perform, OTHER, "def f(a, e):\n    a.perform(e)\n", "a.perform"),
+        (
+            check_perform,
+            K8S_ACTUATOR_PATH,
+            "def f(other, e):\n    other.perform(e)\n",
+            "other.perform",
+        ),
+        (
+            check_k8s_actuator,
+            "src/bladerunner/policy/engine.py",
+            "from bladerunner.k8s.actuator import QuarantineLabelActuator\n",
+            "imports bladerunner.k8s.actuator",
+        ),
+        (
+            check_k8s_actuator,
+            "src/bladerunner/k8s/other.py",
+            "from . import actuator\n",
+            "imports bladerunner.k8s.actuator",
+        ),
+        (
+            check_k8s_actuator,
+            K8S_ACTUATOR_PATH,
+            "from bladerunner.policy.engine import PolicyEngine\n",
+            "the actuator process imports bladerunner.policy.engine",
+        ),
+        (
+            check_k8s_actuator,
+            K8S_ACTUATOR_PATH,
+            "import bladerunner.hunt.session\n",
+            "the actuator process imports bladerunner.hunt.session",
+        ),
     ],
 )
 def test_each_check_reports_a_violating_probe(check, rel: str, source: str, needle: str) -> None:  # type: ignore[no-untyped-def]
@@ -498,12 +631,18 @@ def test_a_stale_allowlist_entry_is_reported() -> None:
     assert any("stale execute" in p for p in check_execute([(OTHER, "x = 1\n")]))
     assert _stale_modules(ACTUATORS_IMPORTERS, ACTUATORS_MODULE, [(OTHER, "x = 1\n")])
     assert any("stale hook" in p for p in check_hooks([(OTHER, "x = 1\n")]))
+    assert any("stale perform" in p for p in check_perform([(OTHER, "x = 1\n")]))
 
 
 def test_definitions_and_allowed_sites_are_not_reported() -> None:
     assert check_revert([(OTHER, "class A:\n    def revert(self, o):\n        pass\n")]) == []
     assert check_process_killer([(OTHER, "class ProcessKillerActuator:\n    pass\n")]) == []
-    ok = [("src/bladerunner/policy/engine.py", "def f(actuator, o):\n    actuator.apply(o)\n")]
+    ok = [
+        (
+            "src/bladerunner/policy/engine.py",
+            "def f(actuator, o):\n    GuardedActuator.apply(actuator, o)\n",
+        )
+    ]
     assert not any("not allowlisted" in p for p in check_apply(ok))
     hooks = [("src/bladerunner/policy/engine.py", "def f(self, o):\n    self._apply(o)\n")]
     assert not any("not allowlisted" in p for p in check_hooks(hooks))
@@ -513,3 +652,7 @@ def test_definitions_and_allowed_sites_are_not_reported() -> None:
     )
     issuer = "def _issue_capability(d, a, t):\n    pass\n"
     assert check_issuer([("src/bladerunner/policy/actuators.py", issuer)]) == []
+    signer = "def sign_order(k, o):\n    pass\n"
+    assert check_signer([("src/bladerunner/policy/capability.py", signer)]) == []
+    own = "from bladerunner.k8s.client import KubeClient\nimport bladerunner.policy.capability\n"
+    assert check_k8s_actuator([(K8S_ACTUATOR_PATH, own)]) == []

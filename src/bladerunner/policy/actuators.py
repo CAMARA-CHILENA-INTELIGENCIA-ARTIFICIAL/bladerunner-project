@@ -113,6 +113,7 @@ class ActionOrder:
     target: TargetRef
     capability: Capability | None
     cancel: CancelToken = field(default_factory=CancelToken, compare=False, repr=False)
+    signed: bytes | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.decision_id, str) or not _DECISION_ID.fullmatch(self.decision_id):

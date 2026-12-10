@@ -90,6 +90,7 @@ from bladerunner.hunt.session import (
     Scope,
     TransitionRejected,
 )
+from bladerunner.policy.capability import Order, new_order  # noqa: F401 - skeleton
 from bladerunner.policy.actuators import (
     ActionOrder,
     ActionResult,
@@ -596,6 +597,8 @@ class PolicyEngine:
         verifier: ApprovalVerifier,
         checker: ContainmentChecker,
         clock: Clock,
+        *,
+        order_key: object = None,
     ) -> None:
         if not isinstance(policy, Policy):
             raise TypeError("policy must be a loaded Policy")

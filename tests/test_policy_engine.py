@@ -90,6 +90,7 @@ class Rig:
         checker: Any = None,
         actuators: Sequence[Any] | None = None,
         evidence: Path | None = None,
+        order_key: Any = None,
     ) -> None:
         from bladerunner.policy.doubles import FakeContainmentChecker
 
@@ -116,6 +117,7 @@ class Rig:
             self.verifier,
             self.checker,
             self.clock,
+            order_key=order_key,
         )
         self.session = HuntSession(
             SCOPE,
