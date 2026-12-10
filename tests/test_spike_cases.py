@@ -158,7 +158,7 @@ def test_netpol_last_ok_after_the_action() -> None:
     assert net.count(events, "new", 100.45) == (0, 3)
 
 
-def test_netpol_policies_deny_everything_for_the_selected_pod() -> None:
+def test_netpol_policies_deny_the_selected_pod_with_the_measured_peers() -> None:
     sel = {"spike/rep": "r01"}
     k8s = net.deny_all("iso", "spike-b10", sel)
     assert k8s["spec"] == {
@@ -175,8 +175,15 @@ def test_netpol_policies_deny_everything_for_the_selected_pod() -> None:
     assert cnp["apiVersion"] == "policy.networking.k8s.io/v1alpha2"
     assert cnp["spec"]["tier"] == "Admin"
     assert cnp["spec"]["subject"]["pods"]["podSelector"] == {"matchLabels": sel}
-    assert cnp["spec"]["egress"][0]["action"] == "Deny"
-    assert cnp["spec"]["ingress"][0]["action"] == "Deny"
+    # Peers as measured (ADR-013): Kubernetes and Calico policies have no peer
+    # restriction, so they cover every source and destination; the ClusterNetworkPolicy
+    # names pod peers in any namespace only, not networks (external CIDRs) or nodes.
+    assert cnp["spec"]["ingress"] == [
+        {"name": "deny-in", "action": "Deny", "from": [{"namespaces": {}}]}
+    ]
+    assert cnp["spec"]["egress"] == [
+        {"name": "deny-out", "action": "Deny", "to": [{"namespaces": {}}]}
+    ]
 
 
 def test_netpol_app_policy_allows_all_traffic_of_the_app() -> None:
