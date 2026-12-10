@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The granter's receiver (ADR-014, D5; C16 skeleton): it acts only on an order signed with
+``K_grant``, of a kind it executes, once and before it expires, in a huntable namespace. In this
+batch ``revoke`` deletes the session's bindings; the binding shape of ``grant_*`` and ``regrant``
+is C17 and they answer ``not_implemented``."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import threading
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from bladerunner.k8s.client import Forbidden, TransportError
+from bladerunner.k8s.granter import (
+    GRANT_ACTIONS,
+    SESSION_LABEL,
+    Granter,
+    GrantOutcome,
+    make_server,
+)
+from bladerunner.policy.capability import (
+    KIND_ACT,
+    KIND_GRANT,
+    OrderKey,
+    OrderTarget,
+    new_order,
+    sign_order,
+)
+from tests.k8s_fakes import SpyClient
+
+K_ACT = OrderKey(b"a" * 32)
+K_GRANT = OrderKey(b"g" * 32)
+NOW = 1_800_000_000.0
+UID = "0b5e7f9a-1111-4222-8333-944455556666"
+POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
+SESSION = "hs-0123456789abcdef"
+BINDINGS = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents/rolebindings"
+
+
+def _envelope(
+    action: str = "revoke",
+    *,
+    kind: str = KIND_GRANT,
+    target: OrderTarget = POD,
+    key: OrderKey = K_GRANT,
+    now: float = NOW,
+) -> bytes:
+    order = new_order(
+        kind=kind,
+        session_id=SESSION,
+        decision_id="dc-1" if kind == KIND_ACT else None,
+        action=action,
+        target=target,
+        now=now,
+    )
+    return sign_order(key, order)
+
+
+def _binding(name: str, role: str, uid: str = "1111-2222") -> dict[str, Any]:
+    return {
+        "metadata": {"name": name, "uid": uid, "labels": {SESSION_LABEL: SESSION}},
+        "roleRef": {"kind": "ClusterRole", "name": role},
+    }
+
+
+def _granter(spy: SpyClient, now: float = NOW) -> Granter:
+    return Granter(spy, K_GRANT, namespaces=frozenset({"agents"}), clock=lambda: now)
+
+
+def test_the_granter_executes_the_four_grant_actions() -> None:
+    assert frozenset({"grant_observe", "grant_contain", "revoke", "regrant"}) == GRANT_ACTIONS
+
+
+def test_revoke_deletes_the_session_bindings_with_their_uid() -> None:
+    spy = SpyClient(
+        {
+            BINDINGS: {
+                "items": [
+                    _binding(
+                        "br-hs-0123456789abcdef-observe", "bladerunner-session-observe", "u-1"
+                    ),
+                    _binding("someone-else", "admin", "u-2"),
+                ]
+            }
+        }
+    )
+    assert _granter(spy).perform(_envelope()) == GrantOutcome(True, "revoked")
+    method, path, query = spy.calls[0]
+    assert (method, path) == ("GET", BINDINGS)
+    assert query == {"labelSelector": f"{SESSION_LABEL}={SESSION}"}
+    assert spy.calls[1:] == [
+        (
+            "DELETE",
+            f"{BINDINGS}/br-hs-0123456789abcdef-observe",
+            {"uid": "u-1", "propagation": None},
+        )
+    ]
+
+
+@pytest.mark.parametrize("action", ["grant_observe", "grant_contain", "regrant"])
+def test_the_binding_shape_is_left_to_c17(action: str) -> None:
+    spy = SpyClient()
+    assert _granter(spy).perform(_envelope(action)) == GrantOutcome(False, "not_implemented")
+    assert spy.calls == []
+
+
+@pytest.mark.parametrize(
+    ("envelope", "reason"),
+    [
+        (_envelope(key=K_ACT), "bad_mac"),
+        (_envelope(kind=KIND_ACT, key=K_GRANT), "wrong_kind"),
+        (_envelope("delete_everything"), "unknown_action"),
+        (_envelope(now=NOW - 3600), "expired"),
+        (b"{}", "malformed"),
+    ],
+)
+def test_an_order_that_does_not_verify_calls_nothing(envelope: bytes, reason: str) -> None:
+    spy = SpyClient()
+    assert _granter(spy).perform(envelope) == GrantOutcome(False, reason)
+    assert spy.calls == []
+
+
+def test_a_replayed_order_calls_nothing_the_second_time() -> None:
+    spy = SpyClient({BINDINGS: {"items": []}})
+    granter = _granter(spy)
+    envelope = _envelope()
+    assert granter.perform(envelope).ok
+    calls = len(spy.calls)
+    assert granter.perform(envelope) == GrantOutcome(False, "replayed")
+    assert len(spy.calls) == calls
+
+
+def test_a_namespace_outside_the_huntable_ones_is_refused() -> None:
+    spy = SpyClient()
+    other = OrderTarget(kind="Pod", namespace="kube-system", name="x", uid=UID)
+    assert _granter(spy).perform(_envelope(target=other)) == GrantOutcome(
+        False, "namespace_not_huntable"
+    )
+    assert spy.calls == []
+
+
+def test_a_target_that_is_not_a_pod_is_refused() -> None:
+    spy = SpyClient()
+    deployment = OrderTarget(kind="Deployment", namespace="agents", name="x", uid=UID)
+    assert _granter(spy).perform(_envelope(target=deployment)) == GrantOutcome(
+        False, "unsupported_target"
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [(Forbidden(403, "GET"), "api_error_403"), (TransportError("x"), "api_unreachable")],
+)
+def test_api_failures_are_coded(error: Exception, detail: str) -> None:
+    spy = SpyClient({BINDINGS: error})
+    assert _granter(spy).perform(_envelope()) == GrantOutcome(False, detail)
+
+
+def test_a_malformed_list_is_refused() -> None:
+    spy = SpyClient({BINDINGS: {"items": "nope"}})
+    assert _granter(spy).perform(_envelope()) == GrantOutcome(False, "malformed_answer")
+
+
+def test_the_granter_checks_what_it_is_given() -> None:
+    with pytest.raises(ValueError):
+        Granter(SpyClient(), K_GRANT, namespaces=frozenset())
+    with pytest.raises(ValueError):
+        Granter(SpyClient(), K_GRANT, namespaces=frozenset({"Not_A_Label"}))
+    with pytest.raises(ValueError):
+        GrantOutcome(True, "Free text")
+
+
+# --- the HTTP receiver ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def served() -> Iterator[tuple[SpyClient, int]]:
+    spy = SpyClient({BINDINGS: {"items": []}})
+    server = make_server(_granter(spy), ("127.0.0.1", 0))
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
+    thread.start()
+    try:
+        yield spy, server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _post(port: int, path: str, body: bytes | None, length: bool = True) -> tuple[int, Any]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.putrequest("POST", path)
+        if length:
+            connection.putheader("Content-Length", str(len(body or b"")))
+        connection.endheaders(body)
+        response = connection.getresponse()
+        raw = response.read()
+        return response.status, json.loads(raw) if raw else None
+    finally:
+        connection.close()
+
+
+def test_the_receiver_performs_a_posted_order(served: tuple[SpyClient, int]) -> None:
+    _, port = served
+    assert _post(port, "/v1/orders", _envelope()) == (200, {"ok": True, "detail": "revoked"})
+
+
+def test_the_receiver_refuses_other_paths_large_bodies_and_no_length(
+    served: tuple[SpyClient, int],
+) -> None:
+    spy, port = served
+    assert _post(port, "/v1/other", b"{}")[0] == 404
+    assert _post(port, "/v1/orders", b"x" * (17 * 1024))[0] == 413
+    assert _post(port, "/v1/orders", None, length=False)[0] == 411
+    assert spy.calls == []
