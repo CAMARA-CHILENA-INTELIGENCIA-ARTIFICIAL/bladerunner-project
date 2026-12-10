@@ -219,3 +219,49 @@ def test_a_config_file_that_is_not_one_small_json_object_fails_closed(
 def test_a_missing_config_file_fails_closed(tmp_path: Path) -> None:
     with pytest.raises(ConfigError):
         read_config(tmp_path / "absent.json")
+
+
+class _PosixView:
+    """``os`` as a POSIX system shows it, over the real one: the read path runs on any system."""
+
+    name = "posix"
+
+    def __init__(self, mode: int, uid: int = 1000) -> None:
+        self._stat = _stat(mode, uid)
+
+    def geteuid(self) -> int:
+        return 1000
+
+    def fstat(self, fd: int) -> Any:
+        return self._stat
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(os, name)
+
+
+def test_the_read_path_checks_what_it_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.controller import files
+
+    path = tmp_path / "k_act"
+    path.write_bytes(b"k" * 32 + b"\r\n")
+    monkeypatch.setattr(files, "os", _PosixView(REG | 0o400))
+    assert type(load_order_key(path)) is OrderKey
+    with pytest.raises(FileTrustError, match="too_large"):
+        read_private_file(path, 8)
+    with pytest.raises(FileTrustError, match="unreadable"):
+        read_private_file(tmp_path / "absent", 8)
+    monkeypatch.setattr(files, "os", _PosixView(REG | 0o644))
+    with pytest.raises(FileTrustError, match="readable_by_others"):
+        load_order_key(path)
+    monkeypatch.setattr(files, "os", _PosixView(REG | 0o400))
+    short = tmp_path / "short"
+    short.write_bytes(b"k" * 8)
+    with pytest.raises(FileTrustError, match="bad_key"):
+        load_order_key(short)
+
+
+def test_a_url_field_must_be_text(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError):
+        EngineSettings.load(_write(tmp_path, {**ENGINE, "actuator_url": 80}))
