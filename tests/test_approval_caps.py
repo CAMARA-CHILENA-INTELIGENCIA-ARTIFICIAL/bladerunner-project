@@ -6,6 +6,7 @@ request, and a request that finds no free slot is refused (fail closed)."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import struct
 import threading
@@ -37,9 +38,15 @@ def _fresh_binary_cache() -> Iterator[None]:
     sshsig._forget_binary()
 
 
+@contextlib.contextmanager
+def _as_is(binary: str) -> Iterator[tuple[str, tuple[int, ...]]]:
+    yield binary, ()
+
+
 def _fake_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every ssh-keygen run goes to ``fake-ssh-keygen``, trusted without a check."""
     monkeypatch.setattr(sshsig, "_binary", lambda: "fake-ssh-keygen")
+    monkeypatch.setattr(sshsig, "_launch", _as_is, raising=False)
 
 
 class _Processes:
