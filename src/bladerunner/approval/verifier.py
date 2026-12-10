@@ -244,12 +244,13 @@ class ApprovalVerifier:
         """``extension`` is the expiry an extension would give, or None for an action."""
         signed = self._signatures(request)  # ssh-keygen: outside the session's lock
         payload = signed.payload
+        uid = self._resolved(signed)  # the resolver's I/O: outside the session's lock too
         outcome: list[ReasonCode | None] = []
 
         def check(context: ApprovalContext) -> ReasonCode | None:
             reason = signed.reason
             if reason is None and payload is not None:
-                reason = self._session_checks(payload, context, extension)
+                reason = self._session_checks(payload, context, extension, uid)
             outcome.append(reason)
             return reason
 
@@ -286,8 +287,9 @@ class ApprovalVerifier:
         if signed.reason is not None or signed.payload is None:
             raise ApprovalRejected(signed.reason or ReasonCode.BAD_PAYLOAD)
         payload = signed.payload
+        uid = self._resolved(signed)
         reason = session.inspect_approval(
-            lambda context: self._session_checks(payload, context, None)
+            lambda context: self._session_checks(payload, context, None, uid)
         )
         if reason is not None:
             raise ApprovalRejected(ReasonCode(reason))
@@ -297,17 +299,19 @@ class ApprovalVerifier:
         """Check the signatures now (ssh-keygen, outside any lock) and return what settles the
         approval later, inside the session step that also authorizes (``engine_authorize``).
 
+        The target's UID is read now too, outside any lock, and the settlement checks that value.
         The settlement runs steps 3 to 7 under the session's lock, spends the nonce and writes
         ``approval_accepted``, or writes ``approval_rejected`` with the first reason, exactly as
         ``_verify`` does. Its nonce store is this verifier's.
         """
         signed = self._signatures(request)
         payload = signed.payload
+        uid = self._resolved(signed)
 
         def check(context: ApprovalContext) -> ReasonCode | None:
             if signed.reason is not None or payload is None:
                 return signed.reason or ReasonCode.BAD_PAYLOAD
-            return self._session_checks(payload, context, None)
+            return self._session_checks(payload, context, None, uid)
 
         nonce = payload.nonce if payload is not None else ""
         settlement = Settlement(check, nonce, self._nonces, _summary(request, signed))
@@ -417,8 +421,27 @@ class ApprovalVerifier:
 
     # --- Steps 3 to 7: under the session's lock ---
 
+    def _resolved(self, signed: _Signed) -> str | None:
+        """The current UID of the signed target, read outside the session's lock, or None.
+
+        Only for a request whose signatures passed: a refused one costs no I/O. A resolver that
+        fails gives None: an unknown UID is never the signed one (``target_recreated``).
+        """
+        if signed.reason is not None or signed.payload is None:
+            return None
+        try:
+            uid = self._resolver.current_uid(signed.payload.target)
+        except Exception as exc:  # noqa: BLE001 - an unknown uid is never the signed one
+            logger.warning("the target resolver failed: %s", type(exc).__name__)
+            return None
+        return uid if type(uid) is str else None
+
     def _session_checks(
-        self, payload: ApprovalPayload, context: ApprovalContext, extension: datetime | None
+        self,
+        payload: ApprovalPayload,
+        context: ApprovalContext,
+        extension: datetime | None,
+        uid: str | None,
     ) -> ReasonCode | None:
         if payload.session_id != context.info.session_id:
             return ReasonCode.WRONG_SESSION
@@ -428,15 +451,13 @@ class ApprovalVerifier:
             reason = _extension(payload, context, extension)
         else:
             reason = _proposal(payload, context)
-        return reason or self._object(payload, context)
+        return reason or self._object(payload, context, uid)
 
-    def _object(self, payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
-        """Steps 4 to 7."""
-        try:
-            uid = self._resolver.current_uid(payload.target)
-        except Exception:  # noqa: BLE001 - an unknown uid is never the signed one
-            uid = None
-        if type(uid) is not str or uid != payload.target.uid:
+    def _object(
+        self, payload: ApprovalPayload, context: ApprovalContext, uid: str | None
+    ) -> ReasonCode | None:
+        """Steps 4 to 7. ``uid`` was read before the lock was taken: no I/O runs under it."""
+        if uid is None or uid != payload.target.uid:
             return ReasonCode.TARGET_RECREATED
         issued = _checkpoint(payload, context)
         if not isinstance(issued, _Issued):

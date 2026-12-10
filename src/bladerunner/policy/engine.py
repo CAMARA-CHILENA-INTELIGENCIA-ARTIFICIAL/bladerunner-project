@@ -125,6 +125,8 @@ NAMESPACE_NOT_HUNTABLE = "namespace_not_huntable"
 EVIDENCE_MISSING = "evidence_missing"
 TARGET_NOT_FOUND = "target_not_found"
 TARGET_UID_MISMATCH = "target_uid_mismatch"
+# The resolver failed (not a 404, which is ``target_not_found``): nothing is opened or authorized.
+TARGET_UNRESOLVED = "target_unresolved"
 ACTION_NOT_IN_RUNG = "action_not_in_rung"
 SKIP_JUSTIFICATION_INVALID = "skip_justification_invalid"
 # Reasons that leave it as a proposal.
@@ -147,6 +149,7 @@ REJECT_REASONS = frozenset(
         EVIDENCE_MISSING,
         TARGET_NOT_FOUND,
         TARGET_UID_MISMATCH,
+        TARGET_UNRESOLVED,
         ACTION_NOT_IN_RUNG,
         SKIP_JUSTIFICATION_INVALID,
     }
@@ -681,7 +684,17 @@ class PolicyEngine:
         failure = _scope_failure(valid, view, self._policy)
         if failure is not None:
             self._reject_draft(failure, valid.model_dump(mode="json"))
-        current = self._verifier.resolver.current_uid(valid.target)
+        try:
+            current = self._verifier.resolver.current_uid(valid.target)
+        except Exception as exc:  # any failure of the resolver is a refusal
+            logger.error("the target resolver failed at propose: %s", type(exc).__name__)
+            session.engine_reject_draft(
+                binding,
+                actor=ENGINE_ACTOR,
+                reason=TARGET_UNRESOLVED,
+                proposal=valid.model_dump(mode="json"),
+            )
+            raise DecisionRefused(TARGET_UNRESOLVED) from exc
         if current is None:
             self._reject_draft(TARGET_NOT_FOUND, valid.model_dump(mode="json"))
         if current != valid.target.uid:
@@ -840,7 +853,11 @@ class PolicyEngine:
                 raise DecisionRefused("decision_used")
         prepared = tuple(self._verifier.prepare(request) for request in requests)  # ssh-keygen
         self._match_approvals(decision, entry, prepared)
-        current = self._verifier.resolver.current_uid(entry.proposal.target)  # I/O: no lock held
+        try:
+            current = self._verifier.resolver.current_uid(entry.proposal.target)  # I/O: no lock
+        except Exception as exc:  # any failure of the resolver is a refusal
+            logger.error("the target resolver failed at execute: %s", type(exc).__name__)
+            raise DecisionRefused(TARGET_UNRESOLVED) from exc
         if current is None:
             raise DecisionRefused(TARGET_NOT_FOUND)
         if current != entry.proposal.target.uid:

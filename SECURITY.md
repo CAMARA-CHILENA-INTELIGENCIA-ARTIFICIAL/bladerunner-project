@@ -121,9 +121,12 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   actuator already made (or passed the token for) when the cancel arrives: it is not undone.
 - The target is resolved again just before an action, but a window remains between that check and
   the action. The Kubernetes actuator of M1-C must apply its change with the UID as a precondition
-  (`metadata.uid`) and let the cluster refuse a change to another object. On signed rungs the
-  verifier calls the resolver while the session's lock is held, so a resolver that talks to
-  Kubernetes would do I/O under that lock; this is recorded under TASK-024.
+  (`metadata.uid`) and let the cluster refuse a change to another object. The resolver never
+  runs under the session's lock: the verifier reads the UID in `check`, `prepare` and its own
+  settlement before it takes the lock, and the check under the lock compares that value. A
+  resolver that fails is a refusal: `target_unresolved` (`DecisionRefused`) at `propose`, where
+  it is recorded as a `policy_decision` reject, and at `execute`, before the decision is used;
+  `target_recreated` for an approval.
 - A held containment that is left in `verifying` past its deadline aborts with
   `unverified_action: true`. The deadline governs until the operator concludes the session or
   continues the hunt. The label is noisy, but it fails closed.

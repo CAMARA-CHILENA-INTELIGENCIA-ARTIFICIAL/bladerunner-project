@@ -746,8 +746,12 @@ at `propose`: an unknown object is rejected as `target_not_found` and a differen
 `target_uid_mismatch`, so `proposal_opened` always holds the resolved UID. It resolves the target
 again in `execute` for every rung, just before the atomic step and outside the session's lock; an
 object that is gone or has another UID is refused with nothing authorized and no nonce spent. A
-window remains between that check and the action. Until the Kubernetes actuator exists (M1-C), only
-the test double `StaticTargetResolver` implements the resolver.
+window remains between that check and the action. A resolver that fails (anything but "not
+found") is refused as `target_unresolved` (`DecisionRefused`): at `propose` the refusal is recorded
+as a `policy_decision` reject and nothing is opened; at `execute` the decision stays unused. The
+verifier reads the UID of an approval's target before it takes the session's lock (`check`,
+`prepare`), so no resolver I/O ever runs under that lock. Until the Kubernetes actuator exists
+(M1-C), only the test double `StaticTargetResolver` implements the resolver.
 
 ### Containment, deadlines and `containment_active`
 
