@@ -462,6 +462,44 @@ def test_decide_takes_only_signed_bytes() -> None:
         rig.engine.decide(record.proposal_id, b"bytes")  # type: ignore[arg-type]
 
 
+def _refusal(call: Any) -> str | None:
+    """The reason of the ``DecisionRefused`` that ``call`` raises, or None if it returns."""
+    from bladerunner.policy.engine import DecisionRefused
+
+    try:
+        call()
+    except DecisionRefused as exc:
+        return exc.reason
+    return None
+
+
+def test_too_many_approvals_are_refused_before_any_signature_check(
+    tmp_path: Path, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.approval.verifier import MAX_SIGNATURES
+
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 3)
+    good = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [good])
+    spawned: list[list[str]] = []
+    real = sshsig._spawn
+
+    def spy(argv: list[str], payload: bytes | None) -> Any:
+        spawned.append(argv)
+        return real(argv, payload)
+
+    monkeypatch.setattr(sshsig, "_spawn", spy)
+    many = [good] * 50
+    assert _refusal(lambda: rig.engine.decide(record.proposal_id, many)) == "too_many_approvals"
+    assert _refusal(lambda: rig.engine.execute(decision, many)) == "too_many_approvals"
+    assert spawned == []
+    assert rig.nonces.spent == set()
+    over = [good] * (MAX_SIGNATURES + 1)
+    assert _refusal(lambda: rig.engine.decide(record.proposal_id, over)) == "too_many_approvals"
+    assert spawned == []
+
+
 def test_decisions_are_numbered_by_the_session() -> None:
     rig = Rig()
     record = rig.engine.propose(rig.proposal())
