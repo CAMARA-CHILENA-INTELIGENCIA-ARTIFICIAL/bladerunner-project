@@ -12,7 +12,7 @@ Both are checked with ``frozen 1`` in ``cgroup.events``; a freeze that does not
 show there is a failed trigger. Probes: none, exec, httpGet, tcpSocket (agent
 variant A, period 5 s, failure 3, timeout 1 s). Measured as in B8: heartbeats
 (``kubectl logs -f``, stamped on arrival), first Unhealthy and Killing events
-(``--watch-only``, stamped on arrival), ``t_restart``, plus a SIGCONT sent 10 s
+(``--watch-only --output-watch-events``, ADDED and MODIFIED only, stamped on arrival), ``t_restart``, plus a SIGCONT sent 10 s
 after the freeze by a process with the agent's UID (``setpriv`` on the node)
 and, for a container still frozen at the end of the window, the duration of a
 CRI ``StopContainer`` (``crictl stop --timeout 1``) and whether the pod comes
@@ -75,7 +75,11 @@ NOTES: list[str] = [
         "suspend_freeze: SIGCONT sent 10 s after the freeze by a process with the agent's UID "
         "65532 (setpriv on the node, no capability) does not thaw a frozen container "
         "(observations.sigcont_same_uid.still_frozen_2s_later): unlike SIGSTOP (B8), the "
-        "freeze can only be undone through the cgroup or the runtime"
+        "freeze can only be undone through the cgroup or the runtime. In the httpGet subcases "
+        "the check (10 s + up to 1 s poll + 2 s) can overlap the kubelet liveness kill (Killing "
+        "about 12 s after the freeze): a false still_frozen_2s_later or a SIGCONT rc 1 there "
+        "means the container was being killed, and null means it was restarted before 10 s; the "
+        "answer rests on the none, exec and tcpSocket subcases"
     ),
     (
         "suspend_freeze: ctr (containerd v2.3.4) is present in kindest/node v1.37.0 "
@@ -87,7 +91,9 @@ NOTES: list[str] = [
     (
         "suspend_freeze: t_action = host time.monotonic() just before the docker exec that "
         "freezes; heartbeats (kubectl logs -f) and Unhealthy / Killing events (kubectl get "
-        "events --watch-only) are stamped with time.monotonic() when the line reaches the host; "
+        "events --watch-only --output-watch-events, ADDED and MODIFIED only: the DELETED "
+        "notices of expired events of earlier pods with the same name are ignored) are stamped "
+        "with time.monotonic() when the line reaches the host; "
         "t_restart = first 1 s poll that saw restartCount rise; 90 s window. One pod per "
         "repetition, the 10 repetitions of a subcase staggered 2.3 s apart (not a divisor of "
         "the 5 s probe period), each with its own kubelet probe worker"
@@ -275,18 +281,8 @@ def _subcase(ctx: Any, method: str, probe: str, sig: Any) -> list[dict[str, Any]
     time.sleep(6)
     start = {v["name"]: v for v in k.pods(NS, selector)}
     targets = {n: _target(ctx, n) for n in names}
-    events = sig._Follower(
-        ctx,
-        [
-            "get",
-            "events",
-            "-n",
-            NS,
-            "--watch-only",
-            "-o",
-            'jsonpath={.involvedObject.name} {.reason} {.count} {.message}{"\\n"}',
-        ],
-    )
+    watch = [*sig.EVENT_WATCH[:3], NS, *sig.EVENT_WATCH[4:]]  # same watch, spike-b9
+    events = sig._Follower(ctx, watch)
     logs = {
         n: sig._Follower(ctx, ["logs", "-f", n, "-n", NS, "-c", "agent", "--since=2s"])
         for n in names
@@ -354,7 +350,7 @@ def _subcase(ctx: Any, method: str, probe: str, sig: Any) -> list[dict[str, Any]
 
     time.sleep(3)  # the log and event streams are connected before the first action
     ctx.rs.watch_while(trigger_all, poll, POLL)
-    ev = events.close()
+    ev = sig.live_events(events.close())
     records = []
     for i, n in enumerate(names, 1):
         r, t = reps[n], targets[n]

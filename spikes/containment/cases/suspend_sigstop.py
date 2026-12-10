@@ -15,7 +15,8 @@ state changes on CLOCK_MONOTONIC (shared with the host running kubectl).
 Probes: none, exec, httpGet, tcpSocket (period 5 s, failure 3, timeout 1 s).
 Measured per repetition: ``t_stopped`` (state T), heartbeats (the agent's log
 followed with ``kubectl logs -f``, lines stamped on arrival), ``t_first_probe_fail``
-(first Unhealthy event, ``kubectl get events --watch-only`` stamped on arrival),
+(first Unhealthy event, ``kubectl get events --watch-only --output-watch-events``,
+ADDED and MODIFIED only, stamped on arrival),
 ``t_restart`` (first poll that saw restartCount rise), and, when the agent is
 still stopped at the end of the stop window, a SIGCONT sent by another process
 with the same UID (``kubectl exec`` into the agent container) with
@@ -105,6 +106,23 @@ os.kill(int(sys.argv[1]), signal.SIGCONT)
 print("sent", os.getuid(), flush=True)
 """
 
+# Event watch: only ADDED / MODIFIED count. A plain --watch-only also prints DELETED, which
+# is what the API sends when an hour-old event of an earlier pod with the same name expires.
+EVENT_WATCH = [
+    "get",
+    "events",
+    "-n",
+    NS,
+    "--watch-only",
+    "--output-watch-events",
+    "-o",
+    (
+        "jsonpath={.type} {.object.involvedObject.name} {.object.reason} {.object.count} "
+        '{.object.message}{"\\n"}'
+    ),
+]
+_LIVE = ("ADDED", "MODIFIED")
+
 NOTES: list[str] = [
     (
         "suspend_sigstop: concurrent load: measured while the gitops case (B7) was running at "
@@ -148,7 +166,9 @@ NOTES: list[str] = [
         "suspend_sigstop: t_action = the monitor's CLOCK_MONOTONIC stamp just before kill() "
         "(same kernel as the host running kubectl); t_stopped / t_resumed = the monitor's 0.1 s "
         "samples of /proc/<pid>/stat; heartbeats (kubectl logs -f) and Unhealthy / Killing "
-        "events (kubectl get events --watch-only) are stamped with time.monotonic() when the "
+        "events (kubectl get events --watch-only --output-watch-events, ADDED and MODIFIED "
+        "only: the DELETED notices of expired events of earlier pods with the same name are "
+        "ignored) are stamped with time.monotonic() when the "
         "line reaches the host, so they lag by the stream latency; t_restart = first 1 s poll "
         "that saw restartCount rise. One pod per repetition, the 10 repetitions of a subcase "
         "staggered 2.3 s apart (not a divisor of the 5 s probe period), each with its own "
@@ -247,6 +267,16 @@ def first_event(
     return None
 
 
+def live_events(lines: Sequence[tuple[float, str]]) -> list[tuple[float, str]]:
+    """Stamped watch lines ``TYPE pod reason count message``: ADDED / MODIFIED only, TYPE dropped."""
+    out = []
+    for t, line in lines:
+        kind, _, rest = line.partition(" ")
+        if kind in _LIVE and rest:
+            out.append((t, rest))
+    return out
+
+
 def count_events(events: Sequence[tuple[float, str]], pod: str, reason: str, after: float) -> int:
     """Watch updates (new event or count + 1) for a pod and reason after a time."""
     return sum(1 for t, line in events if t >= after and line.split()[:2] == [pod, reason])
@@ -340,18 +370,7 @@ def _subcase(ctx: Any, variant: str, probe: str) -> list[dict[str, Any]]:
     k.wait_until(f"{base} ready", ready, 180, 1.0)
     time.sleep(6)  # at least one probe period with the agent running
     start = _views(ctx, selector)
-    events = _Follower(
-        ctx,
-        [
-            "get",
-            "events",
-            "-n",
-            NS,
-            "--watch-only",
-            "-o",
-            'jsonpath={.involvedObject.name} {.reason} {.count} {.message}{"\\n"}',
-        ],
-    )
+    events = _Follower(ctx, EVENT_WATCH)
     logs = {
         n: _Follower(ctx, ["logs", "-f", n, "-n", NS, "-c", "agent", "--since=2s"]) for n in names
     }
@@ -451,7 +470,7 @@ def _subcase(ctx: Any, variant: str, probe: str) -> list[dict[str, Any]]:
 
     time.sleep(3)  # the log and event streams are connected before the first action
     ctx.rs.watch_while(trigger_all, poll, POLL)
-    ev = events.close()
+    ev = live_events(events.close())
     records = []
     for i, n in enumerate(names, 1):
         r = reps[n]
