@@ -103,3 +103,64 @@ def test_require_gitleaks_adds_the_vendor_row(monkeypatch: pytest.MonkeyPatch) -
     )
     names = [r.name for r in v._secrets_checks(True)]
     assert names == ["x", "x", "vendor"]
+
+
+LOCKED = {"attrs": "26.1.0", "pyyaml": "6.0.4"}
+
+
+def _audit(*deps: dict[str, object]) -> object:
+    return v.Proc(0, json.dumps({"dependencies": list(deps), "fixes": []}), "")
+
+
+def test_the_cchia_package_is_gated() -> None:
+    assert "src/bladerunner/cchia" in v.GATED_PACKAGES
+
+
+def test_cchia_audit_passes_when_every_pin_is_audited_clean() -> None:
+    proc = _audit(
+        {"name": "attrs", "version": "26.1.0", "vulns": []},
+        {"name": "PyYAML", "version": "6.0.4", "vulns": []},
+    )
+    result = _gate("judge_cchia_audit")(proc, LOCKED)
+    assert result.name == "pip-audit (cchia)"
+    assert result.status is Status.PASS
+
+
+def test_cchia_audit_with_a_pin_left_out_is_not_run() -> None:
+    proc = _audit({"name": "attrs", "version": "26.1.0", "vulns": []})
+    assert _gate("judge_cchia_audit")(proc, LOCKED).status is Status.NOT_RUN
+
+
+def test_cchia_audit_with_a_vulnerability_fails() -> None:
+    proc = _audit(
+        {"name": "attrs", "version": "26.1.0", "vulns": [{"id": "PYSEC-0"}]},
+        {"name": "pyyaml", "version": "6.0.4", "vulns": []},
+    )
+    assert _gate("judge_cchia_audit")(proc, LOCKED).status is Status.FAIL
+
+
+def test_cchia_audit_without_its_lock_is_not_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(v, "CCHIA_LOCK", tmp_path / "missing.txt", raising=False)
+    assert _gate("_cchia_audit_check")().status is Status.NOT_RUN
+
+
+def test_the_gate_audits_the_cchia_lock_with_hashes(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def fake_module(module: str, *args: str, **kwargs: object) -> object:
+        calls.append((module, *args))
+        return v.Proc(0, "", "")
+
+    passed = v.Result("stub", Status.PASS, "stub")
+    monkeypatch.setattr(v, "run_module", fake_module)
+    monkeypatch.setattr(v, "gate_tools_check", lambda: passed)
+    monkeypatch.setattr(v, "suppressions_check", lambda: passed)
+    monkeypatch.setattr(v, "_secrets_checks", lambda *a, **k: [passed])
+    monkeypatch.setattr(v, "_demo_check", lambda: passed)
+    v.main([])
+    audits = [call for call in calls if call[0] == "pip_audit" and "-r" in call]
+    assert len(audits) == 1
+    assert audits[0][audits[0].index("-r") + 1].endswith("requirements-cchia.txt")
+    assert "--require-hashes" in audits[0]
