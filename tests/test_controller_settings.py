@@ -116,11 +116,15 @@ def _write(tmp_path: Path, value: object, raw: bytes | None = None) -> Path:
 CONTROLLER = {
     "cluster": "kind-bladerunner",
     "policy_dir": "/etc/bladerunner/policy",
-    "evidence_dir": "/var/lib/bladerunner/evidence",
     "control_socket": "/run/bladerunner/control/control.sock",
     "engine_socket": "/run/bladerunner/engine/engine.sock",
+    "resolver_socket": "/run/bladerunner/resolver/resolver.sock",
+    "engine_uid": 10002,
 }
 ENGINE = {
+    "cluster": "kind-bladerunner",
+    "evidence_dir": "/var/lib/bladerunner/evidence",
+    "resolver_socket": "/run/bladerunner/resolver/resolver.sock",
     "policy_dir": "/etc/bladerunner/policy",
     "signer_config": "/etc/bladerunner/signer/config.json",
     "k_act_file": "/etc/bladerunner/keys/act/k_act",

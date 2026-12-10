@@ -50,10 +50,11 @@ ml = [
 
 [project.scripts]
 bladerunner = "bladerunner.cli:app"
-bladerunner-controller = "bladerunner.controller.processes:controller_main"
-bladerunner-engine = "bladerunner.controller.processes:engine_main"
-bladerunner-granter = "bladerunner.controller.processes:granter_main"
-bladerunner-actuator = "bladerunner.controller.processes:actuator_main"
+bladerunner-controller = "bladerunner.controller.controller_process:main"
+bladerunner-engine = "bladerunner.engine.engine_process:main"
+bladerunner-granter = "bladerunner.controller.granter_process:main"
+bladerunner-actuator = "bladerunner.controller.actuator_process:main"
+bladerunner-ctl = "bladerunner.controller.ctl:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

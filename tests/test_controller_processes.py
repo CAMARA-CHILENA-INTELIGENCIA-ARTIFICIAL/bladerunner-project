@@ -24,23 +24,22 @@ import tomllib
 
 from bladerunner.approval import sshsig
 from bladerunner.controller import processes
-from bladerunner.controller.processes import (
-    actuator_main,
-    build_actuator,
-    build_controller,
-    build_engine,
-    build_granter,
-    controller_main,
-    engine_main,
-    granter_main,
-    run,
-)
+from bladerunner.controller.actuator_process import build_actuator
+from bladerunner.controller.actuator_process import main as actuator_main
+from bladerunner.controller.controller_process import build_controller
+from bladerunner.controller.controller_process import main as controller_main
+from bladerunner.controller.granter_process import build_granter
+from bladerunner.controller.granter_process import main as granter_main
+from bladerunner.controller.processes import run
 from bladerunner.controller.settings import (
     ActuatorSettings,
     ControllerSettings,
     EngineSettings,
     GranterSettings,
 )
+from bladerunner.engine import engine_process
+from bladerunner.engine.engine_process import build_engine
+from bladerunner.engine.engine_process import main as engine_main
 from bladerunner.hunt.proposals import TargetRef
 from bladerunner.policy.capability import (
     KIND_ACT,
@@ -95,6 +94,9 @@ def _engine_settings(tmp_path: Path, **changes: object) -> EngineSettings:
         "actuator_url": "http://127.0.0.1:9",
         "granter_url": "http://127.0.0.1:9",
         "engine_socket": str(tmp_path / "engine.sock"),
+        "cluster": "kind-bladerunner",
+        "evidence_dir": str(tmp_path / "evidence"),
+        "resolver_socket": str(tmp_path / "resolver.sock"),
         "controller_uid": os.getuid() if hasattr(os, "getuid") and os.getuid() else 10001,
         **changes,
     }
@@ -114,7 +116,7 @@ def test_the_engine_starts_its_signer_first_from_the_configmap_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     steps: list[str] = []
-    real_start, real_policy = processes.start_signer, processes.load_policy
+    real_start, real_policy = engine_process.start_signer, engine_process.load_policy
 
     def start_signer(path: Path) -> Any:
         steps.append("signer")
@@ -128,8 +130,8 @@ def test_the_engine_starts_its_signer_first_from_the_configmap_file(
         steps.append(path.name)
         return _keys(path)
 
-    monkeypatch.setattr(processes, "start_signer", start_signer)
-    monkeypatch.setattr(processes, "load_policy", load_policy)
+    monkeypatch.setattr(engine_process, "start_signer", start_signer)
+    monkeypatch.setattr(engine_process, "load_policy", load_policy)
     settings = _engine_settings(tmp_path)
     runtime = build_engine(settings, load_key=load_key)
     assert steps == ["signer", "policy", "k_act", "k_grant"]
@@ -172,9 +174,10 @@ def _controller_settings(tmp_path: Path, cluster: str = "kind-bladerunner") -> C
     fields = {
         "cluster": cluster,
         "policy_dir": str(POLICIES),
-        "evidence_dir": str(tmp_path / "evidence"),
         "control_socket": str(tmp_path / "control.sock"),
         "engine_socket": str(tmp_path / "engine.sock"),
+        "resolver_socket": str(tmp_path / "resolver.sock"),
+        "engine_uid": 10002,
     }
     return ControllerSettings.load(_write(tmp_path, "controller.json", fields))
 
@@ -187,9 +190,9 @@ def test_the_resolver_takes_the_cluster_name_from_the_config(tmp_path: Path) -> 
     elsewhere = TargetRef(cluster="local", namespace="agents", kind="Pod", name="a", uid=UID)
     assert runtime.resolver.current_uid(elsewhere) is None
     assert spy.calls == []  # another cluster: nothing is asked
-    assert runtime.registry.summary() == []
     assert runtime.handlers["ping"]({}) == {"process": "controller", "cluster": "prod-east"}
-    assert runtime.handlers["sessions"]({}) == []
+    status = runtime.handlers["status"]({})  # no engine listening: unreachable, not a crash
+    assert status == {"process": "controller", "cluster": "prod-east", "engine": "unreachable"}
 
 
 def test_the_controller_fails_closed_without_the_service_account(tmp_path: Path) -> None:
@@ -316,21 +319,13 @@ def test_run_exits_2_when_the_runtime_cannot_start(capsys: pytest.CaptureFixture
     assert "refusing to start" in capsys.readouterr().err
 
 
-def test_the_four_entry_points_are_console_scripts() -> None:
+def test_the_existing_cli_is_kept_next_to_the_process_scripts() -> None:
     scripts = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
         "scripts"
     ]
-    expected = {
-        "bladerunner-controller": "controller_main",
-        "bladerunner-engine": "engine_main",
-        "bladerunner-granter": "granter_main",
-        "bladerunner-actuator": "actuator_main",
-    }
-    for script, function in expected.items():
-        assert script in scripts
-        assert scripts[script] == f"bladerunner.controller.processes:{function}"
-        assert callable(getattr(processes, function))
-    assert scripts["bladerunner"] == "bladerunner.cli:app"  # the existing CLI is kept
+    assert scripts["bladerunner"] == "bladerunner.cli:app"
+    for main in (controller_main, engine_main, granter_main, actuator_main):
+        assert callable(main)
 
 
 # --- POSIX only: the Unix sockets of the controller pod ----------------------------------------
@@ -391,7 +386,9 @@ def test_the_socket_services_start_and_stop(
         return socket.create_server(("127.0.0.1", 0))
 
     monkeypatch.setattr(processes, "unix_listener", tcp_listener)
-    monkeypatch.setattr(processes, "os", _PosixView())
+    from bladerunner.controller import controller_process
+
+    monkeypatch.setattr(controller_process, "os", _PosixView())
     monkeypatch.setattr(server_module, "peer_uid", lambda conn: 10001)
     engine = build_engine(_engine_settings(tmp_path, controller_uid=10001), load_key=_keys)
     controller = build_controller(
@@ -399,7 +396,7 @@ def test_the_socket_services_start_and_stop(
     )
     assert run(engine, wait=lambda: None) == 0
     assert run(controller, wait=lambda: None) == 0
-    assert listeners == [("engine.sock", 0o660), ("control.sock", 0o600)]
+    assert listeners == [("engine.sock", 0o660), ("resolver.sock", 0o660), ("control.sock", 0o600)]
     assert engine.cancel_sender._stop.is_set()  # stopped with the engine
     assert engine.handlers["ping"]({})["process"] == "engine"  # type: ignore[index]
 
@@ -429,8 +426,10 @@ def test_the_wait_ends_on_sigterm(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_main_that_starts_runs_until_its_signal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(processes, "load_order_key", _keys)
-    monkeypatch.setattr(processes, "in_cluster_client", lambda env: SpyClient())
+    from bladerunner.controller import actuator_process
+
+    monkeypatch.setattr(actuator_process, "load_order_key", _keys)
+    monkeypatch.setattr(actuator_process, "in_cluster_client", lambda env: SpyClient())
     monkeypatch.setattr(processes, "_wait_for_signal", lambda: None)
     config = _write(
         tmp_path,

@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""``bladerunner-engine``: container ``engine`` of the ``bladerunner-controller`` pod, without a
+token (ADR-014 as amended on 2026-12-10).
+
+It starts the signer from the immutable ConfigMap file before anything else, so a missing or
+malformed file stops it; then loads the policy and reads ``K_act`` and ``K_grant``. It holds the
+sessions (``engine.sessions``), each with a policy engine built here: the approval verifier over
+the policy's signers and a nonce store under the evidence folder, one ``RemoteActuator`` per
+action of the policy, ``K_act`` for the orders, the process's ``CancelSender`` and the remote
+resolver, which asks the controller on ``resolver_socket`` and accepts only a server whose uid
+is ``controller_uid`` (the engine mounts that folder read-only). Until TASK-016 brings the
+containment checker no containment is confirmed (``UnconfirmedContainment``): absence of a check
+is never "held". It serves the engine socket, answered only to ``controller_uid``.
+"""
+
+from __future__ import annotations
+
+import socket
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from bladerunner.approval.nonces import NonceStore
+from bladerunner.approval.verifier import ApprovalVerifier
+from bladerunner.config import SignerConfig, start_signer
+from bladerunner.controller.files import load_order_key
+from bladerunner.controller.processes import ENGINE_SOCKET_MODE, SocketService, _main
+from bladerunner.controller.server import peer_uid, unix_client
+from bladerunner.controller.settings import EngineSettings
+from bladerunner.controller.wire import Handler
+from bladerunner.engine.resolver import RemoteTargetResolver
+from bladerunner.engine.sessions import EngineFactory, EngineParts, EngineSessions, engine_handlers
+from bladerunner.policy.capability import OrderKey
+from bladerunner.policy.engine import CancelSender, PolicyEngine
+from bladerunner.policy.loader import Policy, load_policy
+from bladerunner.policy.remote import RemoteActuator
+
+KeyLoader = Callable[[Path], OrderKey]
+CONNECT_TIMEOUT_S = 2.0
+
+
+class UnconfirmedContainment:
+    """No containment checker until TASK-016: no containment is ever confirmed as held."""
+
+    def check(self, order: object) -> bool:
+        return False
+
+
+def controller_connector(path: Path, controller_uid: int) -> Callable[[], socket.socket]:
+    """Connections to the controller's resolver socket, refused unless its server runs as
+    ``controller_uid`` (``SO_PEERCRED``)."""
+
+    def connect() -> socket.socket:
+        conn = unix_client(path, CONNECT_TIMEOUT_S)
+        if peer_uid(conn) != controller_uid:
+            conn.close()
+            raise ConnectionRefusedError("the resolver socket is not the controller's")
+        return conn
+
+    return connect
+
+
+def production_engines(
+    policy: Policy, k_act: OrderKey, actuator_url: str, nonces: Path
+) -> EngineFactory:
+    """The policy engine of each session of the deployment."""
+    store = NonceStore(nonces)
+
+    def make(parts: EngineParts) -> PolicyEngine:
+        verifier = ApprovalVerifier(
+            policy.signers_path,
+            policy.signers,
+            policy.signer_roles,
+            store,
+            parts.resolver,
+            max_validity=policy.approval_validity,
+            two_person_rungs=policy.two_person_rungs,
+        )
+        actuators = [
+            RemoteActuator(action, rung, actuator_url)
+            for rung, actions in policy.rung_actions.items()
+            for action in actions
+        ]
+        return PolicyEngine(
+            parts.policy,
+            actuators,
+            verifier,
+            UnconfirmedContainment(),
+            parts.clock,
+            order_key=k_act,
+            cancel_sender=parts.cancel_sender,
+        )
+
+    return make
+
+
+@dataclass
+class EngineRuntime:
+    settings: EngineSettings
+    signer: SignerConfig
+    policy: Policy
+    k_act: OrderKey
+    k_grant: OrderKey
+    cancel_sender: CancelSender
+    sessions: EngineSessions
+    handlers: dict[str, Handler]
+    _socket: SocketService | None = field(default=None, init=False)
+
+    def start(self) -> None:
+        self._socket = SocketService(
+            self.settings.engine_socket,
+            ENGINE_SOCKET_MODE,
+            self.handlers,
+            frozenset({self.settings.controller_uid}),
+        )
+        self._socket.start()
+        self.cancel_sender.start()
+
+    def stop(self) -> None:
+        if self._socket is not None:
+            self._socket.stop()
+        self.cancel_sender.close()
+
+
+def build_engine(
+    settings: EngineSettings,
+    *,
+    load_key: KeyLoader | None = None,
+    connect_controller: Callable[[], socket.socket] | None = None,
+) -> EngineRuntime:
+    """The engine process: its signer first, then the policy, the keys and the sessions."""
+    load_key = load_key or load_order_key
+    signer = start_signer(Path(settings.signer_config))  # before any verifier: fail closed
+    policy = load_policy(Path(settings.policy_dir))
+    k_act = load_key(Path(settings.k_act_file))
+    k_grant = load_key(Path(settings.k_grant_file))
+    sender = CancelSender(k_act, settings.actuator_url)
+    connect = connect_controller or controller_connector(
+        Path(settings.resolver_socket), settings.controller_uid
+    )
+    evidence = Path(settings.evidence_dir)
+    sessions = EngineSessions(
+        policy=policy,
+        evidence_root=evidence,
+        cluster=settings.cluster,
+        resolver=RemoteTargetResolver(connect),
+        cancel_sender=sender,
+        engine_factory=production_engines(policy, k_act, settings.actuator_url, evidence),
+    )
+
+    def ping(args: object) -> object:
+        return {"process": "engine", "policy_version": policy.version}
+
+    handlers: dict[str, Handler] = {**engine_handlers(sessions), "ping": ping}
+    return EngineRuntime(settings, signer, policy, k_act, k_grant, sender, sessions, handlers)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return _main(argv, "bladerunner-engine", EngineSettings.load, build_engine)

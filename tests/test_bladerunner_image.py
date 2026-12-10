@@ -164,6 +164,7 @@ def test_the_image_builds_and_holds_what_the_processes_need() -> None:
         [
             "bladerunner-actuator",
             "bladerunner-controller",
+            "bladerunner-ctl",
             "bladerunner-engine",
             "bladerunner-granter",
         ]

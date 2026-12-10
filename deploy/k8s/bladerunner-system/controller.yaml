@@ -1,12 +1,15 @@
-# The controller pod (ADR-014 1; D5): two containers that share no process namespace and run as
-# different users.
-# - controller: sessions, sensors, evidence and the operator's CLI socket. The only container
-#   with a ServiceAccount token (projected below; the pod mounts none by default). It mounts no
-#   capability key. Its redaction workers are child processes with an empty environment that
-#   never open the token.
-# - engine: the policy engine and the signature verifier. No token. It mounts K_act, K_grant and
-#   the immutable signer ConfigMap, and serves a Unix socket in the engine-socket emptyDir that
-#   answers the controller's uid only.
+# The controller pod (ADR-014 1; D5, as amended on 2026-12-10): two containers that share no
+# process namespace and run as different users.
+# - controller: everything hostile before it is an event: the target resolver, the sensor
+#   ingest (normalizer and a redaction worker per session), and the operator's socket for
+#   bladerunner-ctl. The only container with a ServiceAccount token (projected below; the pod
+#   mounts none by default). It mounts no capability key. Its redaction workers are child
+#   processes with an empty environment that never open the token. It serves the resolver
+#   socket, answered to the engine's uid only.
+# - engine: the sessions, their policy engines, the signature verifier, the nonce store, the
+#   evidence and the cancel sender. No token. It mounts K_act, K_grant and the immutable signer
+#   ConfigMap, serves a Unix socket in the engine-socket emptyDir that answers the controller's
+#   uid only, and mounts the resolver-socket emptyDir read-only to reach the controller.
 # One replica, recreated rather than rolled, so two controllers never run at once.
 # The evidence folder is an emptyDir in M1: it does not outlive the pod (declared).
 apiVersion: apps/v1
@@ -65,8 +68,8 @@ spec:
               mountPath: /run/bladerunner/engine
             - name: control-socket
               mountPath: /run/bladerunner/control
-            - name: evidence
-              mountPath: /var/lib/bladerunner/evidence
+            - name: resolver-socket
+              mountPath: /run/bladerunner/resolver
             - name: controller-tmp
               mountPath: /tmp
         - name: engine
@@ -98,6 +101,12 @@ spec:
               readOnly: true
             - name: engine-socket
               mountPath: /run/bladerunner/engine
+            # The engine connects to the controller's resolver socket and never writes there.
+            - name: resolver-socket
+              mountPath: /run/bladerunner/resolver
+              readOnly: true
+            - name: evidence
+              mountPath: /var/lib/bladerunner/evidence
             - name: engine-tmp
               mountPath: /tmp
       volumes:
@@ -157,6 +166,10 @@ spec:
             medium: Memory
             sizeLimit: 1Mi
         - name: control-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: resolver-socket
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi

@@ -50,6 +50,7 @@ APPLY_ALLOWLIST = frozenset(
         ("src/bladerunner/hunt/session.py", "self"),
         ("examples/hunt_session_demo.py", "session"),
         ("examples/signed_approval_demo.py", "session"),
+        ("src/bladerunner/engine/sessions.py", "session"),  # abort: the lifecycle, not an actuator
     }
 )
 

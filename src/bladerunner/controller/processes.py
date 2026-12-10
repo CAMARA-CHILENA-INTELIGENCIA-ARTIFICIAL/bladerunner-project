@@ -1,39 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""The entry points of the deployment's processes (ADR-014, D5 to D9).
+"""What the deployment's processes share (ADR-014, D5 to D9, as amended on 2026-12-10).
 
-Four console scripts, one per process, all in the one ``bladerunner`` image:
+Each process has its own entry module, so the static checks can tell who builds what:
 
-* ``bladerunner-controller``: container ``controller`` of the ``bladerunner-controller`` pod,
-  the only one that mounts the ServiceAccount token. It reads the cluster (``get``, ``list``,
-  ``watch`` at rest) through the resolver, whose cluster name comes from its config; holds the
-  sessions, each with its own redaction worker (``controller.sessions``); and serves the local
-  socket the operator's CLI reaches with ``kubectl exec`` (D9; the commands are C18). It mounts
-  no capability key.
-* ``bladerunner-engine``: container ``engine`` of the same pod, without a token. It starts the
-  signer from the immutable ConfigMap file (``bladerunner.config.start_signer``) before
-  anything else, so a missing or malformed file stops it; then loads the policy, reads ``K_act``
-  and ``K_grant`` from their mounted files, and runs the ``CancelSender`` that posts a signed
-  ``cancel`` to the actuator for each order an abort cancels (D7). It serves a Unix socket in
-  an ``emptyDir`` that answers the controller's uid only.
-* ``bladerunner-granter``: its own Deployment; the ``K_grant`` receiver (``k8s.granter``).
-* ``bladerunner-actuator``: its own Deployment; the ``K_act`` receiver (``k8s.actuator``), with
-  the quarantine label test action only.
+* ``bladerunner-controller`` -> ``bladerunner.controller.controller_process``: the container
+  with the ServiceAccount token and no key. Resolver, sensor ingest (normalizer and the
+  per-session redaction worker), the operator's socket.
+* ``bladerunner-engine`` -> ``bladerunner.engine.engine_process``: the container with the keys
+  and no token. Sessions, policy engines, verifier, nonces, evidence and ``CancelSender``.
+* ``bladerunner-granter`` -> ``bladerunner.controller.granter_process`` (``K_grant``).
+* ``bladerunner-actuator`` -> ``bladerunner.controller.actuator_process`` (``K_act``).
+* ``bladerunner-ctl`` -> ``bladerunner.controller.ctl``: the operator's stdlib command inside
+  the controller container.
 
-Each takes ``--config <file>`` and nothing from the environment but the API server's address,
-which Kubernetes sets for every pod. Anything missing or malformed (config, key, signer config,
-policy, ServiceAccount files) prints why and exits 2 with nothing served: fail closed. The
-running process stops on SIGTERM or SIGINT.
-
-What is still to come: binding a policy engine to each session over the controller-engine
-socket and the operator commands (C18), the binding shape and reaper of the granter (C17).
+Each main takes ``--config <file>`` and nothing from the environment but the API server's
+address, which Kubernetes sets for every pod. Anything missing or malformed (config, key, signer
+config, policy, ServiceAccount files) prints why and exits 2 with nothing served: fail closed.
+The running process stops on SIGTERM or SIGINT.
 """
 
 from __future__ import annotations
 
 import argparse
 import http.server
-import os
 import signal
 import sys
 import threading
@@ -42,32 +32,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
-from bladerunner.config import SignerConfig, start_signer
-from bladerunner.controller.files import load_order_key
 from bladerunner.controller.server import ControlServer, allow_uids, unix_listener
-from bladerunner.controller.sessions import SessionRegistry
-from bladerunner.controller.settings import (
-    ActuatorSettings,
-    ControllerSettings,
-    EngineSettings,
-    GranterSettings,
-)
 from bladerunner.controller.wire import Handler
-from bladerunner.k8s.actuator import QuarantineLabelActuator
-from bladerunner.k8s.actuator import make_server as actuator_server
 from bladerunner.k8s.client import ApiConfig, KubeClient
-from bladerunner.k8s.granter import Granter
-from bladerunner.k8s.granter import make_server as granter_server
-from bladerunner.k8s.resolver import KubeTargetResolver
-from bladerunner.policy.capability import OrderKey
-from bladerunner.policy.engine import CancelSender
-from bladerunner.policy.loader import Policy, load_policy
 
-# The engine's socket is shared with the controller container through the pod's fsGroup.
+# The engine's and the resolver's sockets are shared between the two containers of the
+# controller pod through its fsGroup; each answers only the other container's uid.
 ENGINE_SOCKET_MODE = 0o660
+RESOLVER_SOCKET_MODE = 0o660
 CONTROL_SOCKET_MODE = 0o600
 
-KeyLoader = Callable[[Path], OrderKey]
 ClientFactory = Callable[[Mapping[str, str]], Any]
 S = TypeVar("S")
 
@@ -83,7 +57,7 @@ class Runtime(Protocol):
 
 
 @dataclass
-class _SocketService:
+class SocketService:
     """A ``ControlServer`` on a Unix socket, in a thread."""
 
     path: str
@@ -107,94 +81,6 @@ class _SocketService:
 
 
 @dataclass
-class EngineRuntime:
-    settings: EngineSettings
-    signer: SignerConfig
-    policy: Policy
-    k_act: OrderKey
-    k_grant: OrderKey
-    cancel_sender: CancelSender
-    handlers: dict[str, Handler]
-    _socket: _SocketService | None = field(default=None, init=False)
-
-    def start(self) -> None:
-        self._socket = _SocketService(
-            self.settings.engine_socket,
-            ENGINE_SOCKET_MODE,
-            self.handlers,
-            frozenset({self.settings.controller_uid}),
-        )
-        self._socket.start()
-        self.cancel_sender.start()
-
-    def stop(self) -> None:
-        if self._socket is not None:
-            self._socket.stop()
-        self.cancel_sender.close()
-
-
-def build_engine(settings: EngineSettings, *, load_key: KeyLoader | None = None) -> EngineRuntime:
-    """The engine process: its signer first, then the policy and the keys."""
-    load_key = load_key or load_order_key
-    signer = start_signer(Path(settings.signer_config))  # before any verifier: fail closed
-    policy = load_policy(Path(settings.policy_dir))
-    k_act = load_key(Path(settings.k_act_file))
-    k_grant = load_key(Path(settings.k_grant_file))
-    sender = CancelSender(k_act, settings.actuator_url)
-
-    def ping(args: Mapping[str, object]) -> object:
-        return {"process": "engine", "policy_version": policy.version}
-
-    return EngineRuntime(settings, signer, policy, k_act, k_grant, sender, {"ping": ping})
-
-
-@dataclass
-class ControllerRuntime:
-    settings: ControllerSettings
-    policy: Policy
-    resolver: KubeTargetResolver
-    registry: SessionRegistry
-    handlers: dict[str, Handler]
-    _socket: _SocketService | None = field(default=None, init=False)
-
-    def start(self) -> None:
-        euid = int(getattr(os, "geteuid")())  # noqa: B009 - POSIX only, as the socket
-        self._socket = _SocketService(
-            self.settings.control_socket, CONTROL_SOCKET_MODE, self.handlers, frozenset({euid})
-        )
-        self._socket.start()
-
-    def stop(self) -> None:
-        if self._socket is not None:
-            self._socket.stop()
-
-
-def build_controller(
-    settings: ControllerSettings,
-    *,
-    env: Mapping[str, str],
-    client_factory: ClientFactory | None = None,
-) -> ControllerRuntime:
-    """The controller process: the resolver on the configured cluster, the session registry
-    with a redaction worker per session, and the CLI socket's handlers."""
-    policy = load_policy(Path(settings.policy_dir))
-    client = (client_factory or in_cluster_client)(env)
-    resolver = KubeTargetResolver(client, cluster=settings.cluster, namespaces=policy.huntable)
-    registry = SessionRegistry(
-        policy=policy, evidence_root=Path(settings.evidence_dir), cluster=settings.cluster
-    )
-
-    def ping(args: Mapping[str, object]) -> object:
-        return {"process": "controller", "cluster": settings.cluster}
-
-    def sessions(args: Mapping[str, object]) -> object:
-        return registry.summary()
-
-    handlers: dict[str, Handler] = {"ping": ping, "sessions": sessions}
-    return ControllerRuntime(settings, policy, resolver, registry, handlers)
-
-
-@dataclass
 class HttpRuntime:
     """A receiver (granter or actuator) served over HTTP in a thread."""
 
@@ -210,33 +96,6 @@ class HttpRuntime:
         self.server.server_close()
         if self._thread is not None:
             self._thread.join(5)
-
-
-def build_granter(
-    settings: GranterSettings,
-    *,
-    env: Mapping[str, str],
-    load_key: KeyLoader | None = None,
-    client_factory: ClientFactory | None = None,
-) -> HttpRuntime:
-    """The granter process: ``K_grant`` and its ServiceAccount's client."""
-    key = (load_key or load_order_key)(Path(settings.k_grant_file))
-    client = (client_factory or in_cluster_client)(env)
-    granter = Granter(client, key, namespaces=settings.namespaces)
-    return HttpRuntime(granter_server(granter, (settings.listen_host, settings.listen_port)))
-
-
-def build_actuator(
-    settings: ActuatorSettings,
-    *,
-    env: Mapping[str, str],
-    load_key: KeyLoader | None = None,
-    client_factory: ClientFactory | None = None,
-) -> HttpRuntime:
-    """The actuator process: ``K_act`` and its ServiceAccount's client."""
-    key = (load_key or load_order_key)(Path(settings.k_act_file))
-    actuator = QuarantineLabelActuator((client_factory or in_cluster_client)(env), key)
-    return HttpRuntime(actuator_server(actuator, (settings.listen_host, settings.listen_port)))
 
 
 def _refuse(error: BaseException) -> int:
@@ -259,7 +118,7 @@ def run(runtime: Runtime, *, wait: Callable[[], None] | None = None) -> int:
     """Start ``runtime``, wait for the signal to stop, and stop it. 2 if it cannot start."""
     try:
         runtime.start()
-    except OSError as exc:
+    except Exception as exc:  # noqa: BLE001 - anything at start is a refusal to start (M9)
         return _refuse(exc)
     try:
         (wait or _wait_for_signal)()
@@ -282,34 +141,3 @@ def _main(
     except Exception as exc:  # noqa: BLE001 - anything at startup is a refusal to start
         return _refuse(exc)
     return run(runtime)
-
-
-def controller_main(argv: Sequence[str] | None = None) -> int:
-    return _main(
-        argv,
-        "bladerunner-controller",
-        ControllerSettings.load,
-        lambda settings: build_controller(settings, env=os.environ),
-    )
-
-
-def engine_main(argv: Sequence[str] | None = None) -> int:
-    return _main(argv, "bladerunner-engine", EngineSettings.load, build_engine)
-
-
-def granter_main(argv: Sequence[str] | None = None) -> int:
-    return _main(
-        argv,
-        "bladerunner-granter",
-        GranterSettings.load,
-        lambda settings: build_granter(settings, env=os.environ),
-    )
-
-
-def actuator_main(argv: Sequence[str] | None = None) -> int:
-    return _main(
-        argv,
-        "bladerunner-actuator",
-        ActuatorSettings.load,
-        lambda settings: build_actuator(settings, env=os.environ),
-    )

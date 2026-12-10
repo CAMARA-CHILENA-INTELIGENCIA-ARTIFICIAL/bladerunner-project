@@ -130,28 +130,40 @@ class _Settings:
 
 @dataclass(frozen=True)
 class ControllerSettings(_Settings):
-    """``cluster`` is the name the resolver accepts in ``TargetRef.cluster`` (diseño §5)."""
+    """``cluster`` is the name the resolver accepts in ``TargetRef.cluster`` (diseño §5).
+
+    The controller container holds the ServiceAccount token and no key: nothing here names a
+    key file. It serves ``control_socket`` (the operator's ``bladerunner-ctl``) and
+    ``resolver_socket`` (the engine's target lookups, answered only to ``engine_uid``), and
+    connects to the engine's ``engine_socket``."""
 
     cluster: str
     policy_dir: str
-    evidence_dir: str
     control_socket: str
     engine_socket: str
+    resolver_socket: str
+    engine_uid: int
 
     _CHECKS: ClassVar[dict[str, Any]] = {
         "cluster": _label,
         "policy_dir": _absolute,
-        "evidence_dir": _absolute,
         "control_socket": _absolute,
         "engine_socket": _absolute,
+        "resolver_socket": _absolute,
+        "engine_uid": _uid,
     }
 
 
 @dataclass(frozen=True)
 class EngineSettings(_Settings):
     """``signer_config`` is the immutable ConfigMap file (``bladerunner.config``);
-    ``controller_uid`` the only peer the engine socket answers."""
+    ``controller_uid`` the only peer the engine socket answers, and the only server the engine
+    accepts on ``resolver_socket``. The sessions and their evidence (``evidence_dir``) live in
+    the engine container (ADR-014 as amended on 2026-12-10)."""
 
+    cluster: str
+    evidence_dir: str
+    resolver_socket: str
     policy_dir: str
     signer_config: str
     k_act_file: str
@@ -162,6 +174,9 @@ class EngineSettings(_Settings):
     controller_uid: int
 
     _CHECKS: ClassVar[dict[str, Any]] = {
+        "cluster": _label,
+        "evidence_dir": _absolute,
+        "resolver_socket": _absolute,
         "policy_dir": _absolute,
         "signer_config": _absolute,
         "k_act_file": _absolute,
