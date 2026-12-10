@@ -619,6 +619,7 @@ class HuntSession:
         max_extension: timedelta = MAX_EXTENSION,
         on_normalized: Callable[[Normalized], None] | None = None,
         limits: SensorLimits | None = None,
+        assessor: object = None,
     ) -> None:
         """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them.
 

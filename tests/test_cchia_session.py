@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""A session runs CCHIA right after it opens and right before it seals."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner import cchia
+from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
+from bladerunner.hunt.lifecycle import Event
+from bladerunner.hunt.session import HuntSession, Recorder, SessionInfo
+from tests.cchia_fakes import fake_config
+from tests.hunt_fakes import TEST_POLICY
+from tests.test_cchia_ingest import assessment, result
+from tests.test_events_schema_cchia import CCHIA_SCHEMAS
+from tests.test_hunt_evidence import SCOPE
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = json.loads((CCHIA_SCHEMAS / "assessment.schema.json").read_text(encoding="utf-8"))
+
+
+def open_session(root: Path, assessor: Any) -> HuntSession:
+    return HuntSession(
+        SCOPE,
+        timedelta(hours=1),
+        opened_by="ana",
+        open_recorder=lambda info: EvidenceStore(root, info),
+        policy=TEST_POLICY,
+        assessor=assessor,
+    )
+
+
+def cchia_events(root: Path, session: HuntSession) -> list[tuple[str, dict[str, Any]]]:
+    events = timeline(root / session.info.session_id, source="session")
+    return [(e["type"], e["payload"]) for e in events if str(e["type"]).startswith("cchia_")]
+
+
+def close_and_verify(root: Path, session: HuntSession) -> None:
+    session.apply(Event.ABORT, actor="ana")
+    folder = root / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+
+
+def test_a_failing_cchia_opens_records_unavailable_and_seals_intact(tmp_path: Path) -> None:
+    assessor = cchia.CchiaAssessor(fake_config(tmp_path / "fake", "fail"), schema=SCHEMA)
+    session = open_session(tmp_path / "ev", assessor)
+    assert cchia_events(tmp_path / "ev", session) == [
+        ("cchia_unavailable", {"phase": "before", "status": "no_evidence", "reason": "failed"})
+    ]
+    close_and_verify(tmp_path / "ev", session)
+    types = [kind for kind, _ in cchia_events(tmp_path / "ev", session)]
+    assert types == ["cchia_unavailable", "cchia_unavailable"]
+
+
+def test_an_evaluated_run_is_recorded_before_and_after_and_sealed(tmp_path: Path) -> None:
+    data = assessment(result("CCHIA-K8S-001", "FAIL"))
+    config = fake_config(tmp_path / "fake", "assessment", assessment=data)
+    session = open_session(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
+    close_and_verify(tmp_path / "ev", session)
+    events = cchia_events(tmp_path / "ev", session)
+    assert [(kind, p["phase"], p["status"]) for kind, p in events] == [
+        ("cchia_assessment", "before", "evidence"),
+        ("cchia_assessment", "after", "evidence"),
+    ]
+    folder = tmp_path / "ev" / session.info.session_id
+    for phase in ("before", "after"):
+        assert (folder / "cchia" / phase / "assessment.json").is_file()
+    files = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))["files"]
+    assert "cchia/after/evidence/x.json" in files
+
+
+def test_an_assessor_that_raises_is_unavailable_and_the_session_goes_on(tmp_path: Path) -> None:
+    def broken(
+        phase: str, info: SessionInfo, recorder: Recorder
+    ) -> tuple[str, Mapping[str, object]]:
+        raise RuntimeError("boom")
+
+    session = open_session(tmp_path, broken)
+    assert cchia_events(tmp_path, session) == [
+        (
+            "cchia_unavailable",
+            {"phase": "before", "status": "no_evidence", "reason": "assessor_failed"},
+        )
+    ]
+    session.record("process", "log", {"n": 1})
+    close_and_verify(tmp_path, session)
+
+
+def test_an_assessor_cannot_choose_another_event_type(tmp_path: Path) -> None:
+    def forger(
+        phase: str, info: SessionInfo, recorder: Recorder
+    ) -> tuple[str, Mapping[str, object]]:
+        return "transition", {"to": "closed"}
+
+    session = open_session(tmp_path, forger)
+    assert [kind for kind, _ in cchia_events(tmp_path, session)] == ["cchia_unavailable"]
+
+
+def test_without_an_assessor_nothing_about_cchia_is_recorded(tmp_path: Path) -> None:
+    session = open_session(tmp_path, None)
+    close_and_verify(tmp_path, session)
+    assert cchia_events(tmp_path, session) == []
+    assert not (tmp_path / session.info.session_id / "cchia").exists()
+
+
+@pytest.mark.parametrize("kind", ["cchia_assessment", "cchia_unavailable"])
+def test_a_sensor_cannot_write_the_cchia_events(tmp_path: Path, kind: str) -> None:
+    session = open_session(tmp_path, None)
+    with pytest.raises(ValueError):
+        session.record("process", kind, {})
+
+
+def test_a_recorder_that_is_not_the_evidence_store_gives_no_evidence() -> None:
+    assessor = cchia.CchiaAssessor(fake_config(Path("unused"), "env"), schema=SCHEMA)
+    kind, payload = assessor("before", None, object())  # type: ignore[arg-type]
+    assert (kind, payload["reason"]) == ("cchia_unavailable", "no_evidence_store")
+
+
+@pytest.mark.e2e
+def test_the_real_cchia_without_collectors_leaves_valid_before_and_after(tmp_path: Path) -> None:
+    config = cchia.default_config(ROOT, deadline_s=300.0)
+    if not config.python.is_file() or not config.entry.is_file():
+        pytest.skip("the CCHIA venv (scripts/cchia_env.py) or the submodule is missing")
+    session = open_session(tmp_path, cchia.CchiaAssessor(config))
+    close_and_verify(tmp_path, session)
+    events = cchia_events(tmp_path, session)
+    assert [(kind, p["phase"]) for kind, p in events] == [
+        ("cchia_assessment", "before"),
+        ("cchia_assessment", "after"),
+    ]
+    assert all(p["reason"] != "schema_invalid" for _, p in events)
+    folder = tmp_path / session.info.session_id / "cchia"
+    for phase in ("before", "after"):
+        assert (folder / phase / "assessment.json").is_file()
