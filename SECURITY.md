@@ -83,11 +83,18 @@ details, the `allowed_signers` format and the limits are in
   time). Just before every run the trust check runs again. On Linux the binary is
   then opened (`O_PATH|O_NOFOLLOW`), the opened inode is checked again and that inode is what
   runs (`/proc/self/fd/N`), so a file swapped in or hard-linked after the check never runs; on
-  Windows and other systems a short window remains between that check and the start. Configure only a folder that only administrators can write to: on Windows
-  the check is about location, and some folders under the Windows directory (such as
+  Windows and other systems a short window remains between that check and the start. Configure
+  only a folder that only administrators can write to: on Windows the check is about location
+  (it does not read ACLs), and some folders under the Windows directory (such as
   `C:\Windows\Temp`) are writable by users. Otherwise nothing is signed (`bladerunner approve`
   exits non-zero) and every approval is rejected with `signer_tool_untrusted`, without spending
   its nonce.
+- Single-use nonces are files under `<evidence root>/.approval-nonces/`. On POSIX the directory is
+  opened once per consumption (`O_DIRECTORY|O_NOFOLLOW`), checked with `fstat`, and the nonce file
+  is created relative to that descriptor (`dir_fd`): a directory swapped for a symbolic link
+  fails closed. Windows has no `dir_fd`: the directory is checked (no symbolic link, junction or
+  other reparse point) just before the file is created by its path, so a short window remains.
+  Keep the evidence root writable only by the service account.
 - Approving does not execute actions by itself: the policy engine does, after it settles the
   approval (see below).
 - OpenSSH 8.2 or later is required: signed approvals use `ssh-keygen -Y find-principals`, which

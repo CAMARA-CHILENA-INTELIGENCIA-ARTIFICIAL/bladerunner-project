@@ -8,10 +8,12 @@ import hashlib
 import multiprocessing
 import os
 import re
+import stat
 import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -166,6 +168,7 @@ def test_directories_are_fsynced_where_supported(
 
     monkeypatch.setattr(nonces_module.os, "open", spy)
     monkeypatch.setattr(nonces_module, "_FSYNC_DIR", True)
+    monkeypatch.setattr(nonces_module, "_DIR_FD", False)  # the path of systems without dir_fd
     store = NonceStore(tmp_path)
     assert store.consume(SESSION_A, NONCE_1) is True
     # the file, the new directory's parent (it was just created) and the directory itself
@@ -322,3 +325,65 @@ def test_thirty_processes_consume_exactly_once(tmp_path: Path) -> None:
         proc.join(timeout=120)
         assert proc.exitcode == 0
     assert sorted(got) == [False] * 29 + [True]
+
+
+class _Dir(NamedTuple):
+    st_mode: int
+
+
+def _simulated_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int = stat.S_IFDIR | 0o700
+) -> list[int]:
+    """The ``dir_fd`` path on any OS: the nonce directory "opens" as a stand-in descriptor that
+    ``fstat`` reports with ``mode``, and files opened relative to it go into the real directory.
+    Returns the descriptors closed."""
+    stand_in = os.open(tmp_path / "stand-in", os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0))
+    real_open, real_fstat, real_close = os.open, os.fstat, os.close
+    folder = tmp_path / ".approval-nonces"
+    closed: list[int] = []
+
+    def fake_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if dir_fd is not None:
+            assert dir_fd == stand_in
+            return real_open(folder / path, flags, mode)
+        if Path(path) == folder:
+            assert flags == nonces_module._DIR_FLAGS
+            return stand_in
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(nonces_module, "_DIR_FD", True)
+    monkeypatch.setattr(nonces_module.os, "open", fake_open)
+    monkeypatch.setattr(
+        nonces_module.os, "fstat", lambda fd: _Dir(mode) if fd == stand_in else real_fstat(fd)
+    )
+    monkeypatch.setattr(
+        nonces_module.os, "close", lambda fd: (closed.append(fd), real_close(fd))[1]
+    )
+    return closed
+
+
+def test_the_dir_fd_path_spends_a_nonce_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed = _simulated_dir_fd(tmp_path, monkeypatch)
+    store = NonceStore(tmp_path)
+    assert store.consume(SESSION_A, NONCE_1) is True
+    # the stand-in is closed after each use; a real one would be reopened, so reopen it here
+    monkeypatch.undo()
+    closed = _simulated_dir_fd(tmp_path, monkeypatch)
+    assert store.consume(SESSION_A, NONCE_1) is False
+    assert len(closed) == 1
+    monkeypatch.undo()
+    name = hashlib.sha256(f"{SESSION_A}:{NONCE_1}".encode("ascii")).hexdigest()
+    assert (tmp_path / ".approval-nonces" / name).read_bytes() == SESSION_A.encode("ascii")
+
+
+def test_the_dir_fd_path_refuses_what_is_not_a_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed = _simulated_dir_fd(tmp_path, monkeypatch, stat.S_IFREG | 0o600)
+    with pytest.raises(NotADirectoryError):
+        NonceStore(tmp_path).consume(SESSION_A, NONCE_1)
+    assert len(closed) == 1
+    monkeypatch.undo()
+    assert list((tmp_path / ".approval-nonces").iterdir()) == []
