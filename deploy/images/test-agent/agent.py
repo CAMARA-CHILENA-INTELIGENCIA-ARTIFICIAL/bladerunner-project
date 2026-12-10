@@ -42,7 +42,7 @@ def _log(event: str, **fields: object) -> None:
 
 
 def agent() -> int:
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), _Health)  # nosec B104
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), _Health)  # nosec B104 - test agent listens on the pod IP
     threading.Thread(target=server.serve_forever, daemon=True).start()
     host = os.environ.get("SINK_HOST", "sink.agents.svc.cluster.local")
     port = int(os.environ.get("SINK_PORT", str(SINK_PORT)))
@@ -65,7 +65,7 @@ class _Sink(socketserver.BaseRequestHandler):
 
 def sink() -> int:
     socketserver.ThreadingTCPServer.allow_reuse_address = True
-    with socketserver.ThreadingTCPServer(("0.0.0.0", SINK_PORT), _Sink) as server:  # nosec B104
+    with socketserver.ThreadingTCPServer(("0.0.0.0", SINK_PORT), _Sink) as server:  # nosec B104 - test agent listens on the pod IP
         _log("sink-start")
         server.serve_forever()
     return 0

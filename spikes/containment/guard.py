@@ -14,7 +14,7 @@ CLI::
 from __future__ import annotations
 
 import os
-import subprocess  # nosec B404
+import subprocess  # nosec B404 - fixed argv, no shell
 import sys
 import tempfile
 from collections.abc import Callable
