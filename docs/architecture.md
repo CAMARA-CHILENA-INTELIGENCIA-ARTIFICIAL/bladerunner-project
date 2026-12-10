@@ -437,16 +437,24 @@ and it never makes a session "clean".
   venv (`.cchia-venv`, built by `scripts/cchia_env.py` from `requirements-cchia.txt`, pinned by
   hash; none of it enters BladeRunner's runtime) with `-I`, no shell, an empty `--target`, an
   empty working directory and an environment of `PATH`, `KUBECONFIG` (if given) and, on Windows,
-  `SYSTEMROOT`. `--output` is `evidence/<session>/cchia/before` or `after`, created new and
+  `SYSTEMROOT`. `PATH` holds only absolute directories: the interpreter's, `System32` on Windows,
+  and, when collectors run, a private 0o700 directory with a copy of the caller's `kubectl` whose
+  sha256 matched the pin (collectors without a pinned `kubectl` are refused before CCHIA starts). `--output` is `evidence/<session>/cchia/before` or `after`, created new and
   owner-only: an existing one aborts the run before it starts. A global deadline kills the whole
-  process tree (a process group on POSIX, a job object on Windows), and stragglers are killed
-  after a normal exit too. The read-only collectors `kubectl-rbac` and `kubectl-workloads` are
+  process tree (a job object on Windows; on POSIX the process group and, on Linux, every
+  descendant listed in `/proc`, since CCHIA starts its workers in sessions of their own), and
+  stragglers are killed after a normal exit too. Declared gaps: a double-forked worker whose
+  parent died before the sweep, and orphans after a normal exit on Linux (no child subreaper, it
+  is process-wide); on macOS only the group is killed. The read-only collectors `kubectl-rbac` and `kubectl-workloads` are
   off unless asked; in M1-C they run only in the kind integration.
 - **When.** `HuntSession(assessor=CchiaAssessor(config))` records a `cchia_assessment` or
   `cchia_unavailable` session event for `before` (after `session.json`) and for `after` (just
   before the closing transition and the seal). Any failure (no start, deadline, exit code, an
   output the evidence refuses, an invalid assessment, an assessor that raises) is
-  `cchia_unavailable` with a reason, and the session goes on. The assessor runs with the session's
+  `cchia_unavailable` with a reason, and the session goes on. Whatever CCHIA left is hashed into
+  the manifest or, if the evidence refuses it (a link, a special file, past the limits), removed
+  without following links and recorded as `output_refused` with `output_removed`; only a removal
+  that fails leaves the seal not intact, and the event says so. The assessor runs with the session's
   lock held; the deadline bounds it.
 - **What counts.** `bladerunner.cchia.ingest` validates `assessment.json` against CCHIA's own
   `assessment.schema.json` with the validator above (CCHIA is not trusted to validate itself).
