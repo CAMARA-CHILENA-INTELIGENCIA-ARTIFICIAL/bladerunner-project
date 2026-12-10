@@ -88,7 +88,9 @@
 - **Depends on:** TASK-011
 - **Description:** add the CCHIA Security Compiler as a git submodule
   pinned to a commit, run it as a subprocess before and after each hunt,
-  and ingest its `assessment.json`.
+  and ingest its `assessment.json`. The after-pass runs only on a normal
+  close: an abort or a TTL expiry records `cchia_unavailable` instead, so
+  an `observe` session gets the `before` assessment only.
 - **Acceptance criteria:**
   - [x] Submodule pinned to a commit; its `LICENSE` and `NOTICE.md` are
         kept.

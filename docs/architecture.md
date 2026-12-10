@@ -455,7 +455,9 @@ and it never makes a session "clean".
   `cchia_unavailable` session event for `before` (after `session.json`) and for `after` (just
   before the closing transition and the seal). The after-pass runs only on a normal close: an
   abort or a TTL expiry waits for nobody, so it records `cchia_unavailable` with reason `aborted`
-  or `expired` and seals at once. CCHIA's `assessment.schema.json` is loaded and checked once,
+  or `expired` and seals at once. An `observe` session (the default) can only end by abort or
+  TTL, so it gets the `before` assessment only; an explicit observe close with an after-pass is
+  an open question. CCHIA's `assessment.schema.json` is loaded and checked once,
   when the assessor is built, before any run. Any failure (no start, deadline, exit code, an
   output the evidence refuses, an invalid assessment, an assessor that raises) is
   `cchia_unavailable` with a reason, and the session goes on. Whatever CCHIA left is hashed into

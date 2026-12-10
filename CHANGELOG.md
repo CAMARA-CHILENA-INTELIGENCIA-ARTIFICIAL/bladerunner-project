@@ -164,7 +164,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - A CCHIA output the evidence refuses (a link, a special file, past the limits) is removed without
   following links and recorded as `cchia_unavailable` / `output_refused` with `output_removed`.
 - An abort or a TTL expiry does not run the CCHIA after-pass: it records `cchia_unavailable` with
-  reason `aborted` or `expired` and seals at once.
+  reason `aborted` or `expired` and seals at once. An `observe` session can only end that way, so
+  it gets the `before` assessment only.
 - The CCHIA tree kill has declared gaps: on macOS only the process group is killed, and on Linux
   orphans left after a normal exit are not reaped (no child subreaper).
 - The schema validator reads `pattern` (an ECMA-262/`re` common subset), `format` (`date-time`,
