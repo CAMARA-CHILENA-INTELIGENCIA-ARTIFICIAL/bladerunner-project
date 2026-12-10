@@ -164,7 +164,7 @@ def test_ruff_with_no_python_files_is_not_run() -> None:
     assert v.judge_exit("ruff format", nothing).status is Status.NOT_RUN
 
 
-def test_bandit_scans_src_scripts_and_examples(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bandit_scans_src_scripts_examples_and_spikes(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[tuple[str, ...]] = []
 
     def fake(module: str, *args: str, **kwargs: object) -> object:
@@ -173,7 +173,7 @@ def test_bandit_scans_src_scripts_and_examples(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(v, "run_module", fake)
     assert v._bandit_check().status is Status.PASS
-    assert seen == [("bandit", "-r", "src", "scripts", "examples", "-f", "json", "-q")]
+    assert seen == [("bandit", "-r", "src", "scripts", "examples", "spikes", "-f", "json", "-q")]
 
 
 def test_bandit_check_parses_the_real_report_of_the_repo(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1619,5 +1619,5 @@ def test_gate_lock_targets_python_311_and_later() -> None:
     )
 
 
-def test_bandit_scans_the_spikes_but_mypy_does_not() -> None:
+def test_bandit_scans_the_spikes() -> None:
     assert "spikes" in v.BANDIT_PATHS
