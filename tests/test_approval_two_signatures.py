@@ -19,7 +19,7 @@ runner = CliRunner()
 def approve(request: Path, key: Path, evidence: Path, *more: str) -> None:
     result = runner.invoke(
         cli.app,
-        ["approve", str(request), "--key", str(key), "--evidence", str(evidence), *more],
+        ["approve", str(request), "--key", str(key), "--evidence", str(evidence), "--yes", *more],
     )
     assert result.exit_code == 0, result.output
 
