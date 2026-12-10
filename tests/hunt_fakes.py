@@ -65,6 +65,9 @@ class FakeRecorder:
     def redact_observation(self, payload: object, stop: Callable[[], bool] | None = None) -> object:
         return self.redact(payload)
 
+    def stop_redaction(self) -> None:
+        self.redaction_stops = getattr(self, "redaction_stops", 0) + 1
+
     def append(
         self, source: str, type: str, payload: Any, observed: Mapping[str, object] | None = None
     ) -> str:

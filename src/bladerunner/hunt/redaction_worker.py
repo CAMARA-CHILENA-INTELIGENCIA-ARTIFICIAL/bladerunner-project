@@ -12,11 +12,18 @@ The protocol is one JSON line per request, ``{"key": <hex>, "payload": <normaliz
 and one line per answer, ``{"content": ..., "refused": bool}`` (``Redactor.redact``), or
 ``{"error": "bad_request"}``. A line over ``MAX_LINE_BYTES`` ends the worker.
 
-``RedactionWorker`` is the controller's side. One request at a time; each has a deadline
-(``deadline_s``) and an optional ``stop``, which the session sets when it is closing (an abort,
-the TTL): the caller polls both while it waits, takes no lock that an abort needs, and an abort
-never waits for the worker. When the deadline passes, ``stop`` says so, or the worker fails, the
-worker is killed and started again at once, and ``redact`` raises ``RedactionLost`` with the
+``RedactionWorker`` is the controller's side, and each session owns its own (I2 of the c3
+review): the c4 wiring gives every ``EvidenceStore`` a new ``RedactionWorker()``, and a worker
+handed to a second store is refused, so a hostile event in one session can delay or lose only
+that session's observations. Its process starts with the session's first observation, and
+``close`` kills it without waiting when the session is sealed, aborted or past its TTL.
+
+One request at a time; each has a deadline (``deadline_s``) that starts when the worker receives
+it, never while it waits for the one before, and an optional ``stop``, which the session sets
+when it is closing (an abort, the TTL): the caller polls both while it waits, takes no lock that
+an abort needs, and an abort never waits for the worker. When the deadline passes or the worker
+fails, the worker is killed and started again at once; when ``stop`` says so or the worker was
+closed, it is killed and not started again. ``redact`` then raises ``RedactionLost`` with the
 marker to store: ``LOST_TIMEOUT``, ``LOST_CLOSING`` or ``LOST_FAILED``. The evidence then holds
 the marker and the fingerprint of the observation that the controller computes itself
 (``EvidenceStore.redact_observation``).
@@ -77,11 +84,13 @@ class _Process:
         )
         self.requests: queue.Queue[bytes | None] = queue.Queue()
         self.answers: queue.Queue[bytes] = queue.Queue()
+        self.received: float | None = None  # when the request in progress was handed over
         threading.Thread(target=self._pump, daemon=True).start()
 
     def _pump(self) -> None:
         stdin, stdout = cast(IO[bytes], self.popen.stdin), cast(IO[bytes], self.popen.stdout)
         while (line := self.requests.get()) is not None:
+            self.received = time.monotonic()  # its deadline starts here, not while it waited
             try:
                 stdin.write(line)
                 stdin.flush()
@@ -100,7 +109,8 @@ class _Process:
 
 
 class RedactionWorker:
-    """The controller's side of the worker. Shared by sessions: one request at a time."""
+    """The controller's side of the worker. One per session, never shared (``_claim``): one
+    request at a time, and its process starts with the first one."""
 
     def __init__(
         self, *, deadline_s: float = DEFAULT_DEADLINE_S, argv: list[str] | None = None
@@ -112,43 +122,64 @@ class RedactionWorker:
         self._env = _environment()
         self._process: _Process | None = None
         self._lock = threading.Lock()
+        self._claimed = False
+        self._closed = False
+
+    def _claim(self) -> None:
+        """Make this worker one session's own: a second claim is refused."""
+        if self._claimed:
+            raise ValueError("this redaction worker belongs to another session")
+        self._claimed = True
 
     def redact(
         self, key: bytes, payload: object, *, stop: Callable[[], bool] | None = None
     ) -> Redacted:
-        """``payload`` redacted with ``key`` in the worker, or ``RedactionLost``."""
-        deadline = time.monotonic() + self._deadline_s
+        """``payload`` redacted with ``key`` in the worker, or ``RedactionLost``. Its deadline
+        starts when the worker receives it; while it waits for the one before, only ``stop``
+        counts, and that one is killed by its own deadline."""
         try:
             request = json.dumps({"key": key.hex(), "payload": payload}).encode() + b"\n"
         except (TypeError, ValueError):
             raise RedactionLost(LOST_FAILED) from None
         while not self._lock.acquire(timeout=_POLL_S):
-            self._check(stop, deadline, None)
+            self._check(stop, None)
         try:
+            self._check(stop, None)
             process = self._started()
+            process.received = None
             process.requests.put(request)
             while True:
                 try:
                     answer = process.answers.get(timeout=_POLL_S)
                 except queue.Empty:
-                    self._check(stop, deadline, process)
+                    self._check(stop, process)
                     continue
                 return self._read(answer, process)
         finally:
             self._lock.release()
 
     def close(self) -> None:
-        """Kill the worker. A later ``redact`` starts another."""
+        """Kill the worker for good, without waiting for it: the session is sealed, aborted or
+        past its TTL. It takes no lock, so an abort waits for nobody; a request in progress, and
+        any later one, is ``LOST_CLOSING``."""
+        self._closed = True
         process, self._process = self._process, None
         if process is not None:
             process.kill()
 
     def _started(self) -> _Process:
+        if self._closed:
+            raise RedactionLost(LOST_CLOSING)
         if self._process is None:
             try:
-                self._process = _Process(self._argv, self._env)
+                process = _Process(self._argv, self._env)
             except OSError:
                 raise RedactionLost(LOST_FAILED) from None
+            self._process = process
+            if self._closed:  # closed while it started: ``close`` may not have seen it
+                self._process = None
+                process.kill()
+                raise RedactionLost(LOST_CLOSING)
         return self._process
 
     def _restart(self, process: _Process) -> None:
@@ -158,18 +189,22 @@ class RedactionWorker:
         with contextlib.suppress(RedactionLost):
             self._started()
 
-    def _check(
-        self, stop: Callable[[], bool] | None, deadline: float, process: _Process | None
-    ) -> None:
+    def _check(self, stop: Callable[[], bool] | None, process: _Process | None) -> None:
         marker = None
-        if stop is not None and stop():
+        if self._closed or (stop is not None and stop()):
             marker = LOST_CLOSING
-        elif not time.monotonic() < deadline:
-            marker = LOST_TIMEOUT
+        elif process is not None and process.received is not None:
+            received = process.received
+            marker = None if time.monotonic() < received + self._deadline_s else LOST_TIMEOUT
         if marker is None:
             return
         if process is not None:  # it is redacting what was given up: it is killed
-            self._restart(process)
+            if marker == LOST_CLOSING:  # the session is closing: nothing is started again
+                process.kill()
+                if self._process is process:
+                    self._process = None
+            else:
+                self._restart(process)
         raise RedactionLost(marker)
 
     def _read(self, answer: bytes, process: _Process) -> Redacted:
@@ -184,6 +219,8 @@ class RedactionWorker:
             ):
                 raise ValueError("malformed answer")
         except ValueError:
+            if self._closed:  # ``close`` killed it under the request
+                raise RedactionLost(LOST_CLOSING) from None
             self._restart(process)
             raise RedactionLost(LOST_FAILED) from None
         return Redacted(value["content"], refused=value["refused"])

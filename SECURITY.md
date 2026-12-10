@@ -53,9 +53,13 @@ fingerprints. The details are in
   the size of a normalized event. The second stage (TASK-024) is a long-lived worker process
   (`bladerunner.hunt.redaction_worker`, `python -I`, empty environment) that an evidence store
   uses when it is given one: the session's fingerprint key travels with each request over the
-  worker's stdin, never in argv, the environment or a file. Past its deadline, when the session is
-  closing, or when it fails, the worker is killed and started again, and the observation is stored
-  only as `[evidence lost: ...]` with its fingerprint: an abort never waits for it. The worker
+  worker's stdin, never in argv, the environment or a file. Each session owns its own worker (a
+  worker handed to a second evidence store is refused), so one session's hostile events cannot
+  delay or lose another session's observations; a request's deadline starts when the worker
+  receives it. Past its deadline, or when it fails, the worker is killed and started again; when
+  the session is sealed, aborted or past its TTL it is killed without waiting and not started
+  again. The observation is then stored only as `[evidence lost: ...]` with its fingerprint: an
+  abort never waits for it. The worker
   shares the controller container's user, so it can read what that user can read; it is not given
   the token path and does not open it.
 
@@ -125,8 +129,12 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   (`object.__new__`), reach the engine binding, or patch a class after the engine checked it.
   A subclass that redefines `GuardedActuator.apply`, `revert` or `_guard` is refused when it is
   created, the engine refuses an object whose type (not its `__class__`) is not a
-  `GuardedActuator` subclass or whose class carries another `apply`, and it calls the base's
-  `apply` itself, so an `apply` set on an instance never runs (TASK-024).
+  `GuardedActuator` subclass, whose class carries another `apply`, `revert` or `_guard`, or whose
+  instance carries one of them (at construction, and again before each call: `actuator_tampered`).
+  It calls the base's `apply` itself, and the base calls `_guard` through the class, so neither an
+  `apply` nor a `_guard` set on an instance runs. A hook can still lie in what it returns: the
+  engine records `canceled` only when the order's token was canceled, and any other `canceled` as
+  `actuator_bad_result` (TASK-024).
   Whoever holds the binding can MAC any decision: the binding is the root of trust of the
   session. The capability and the MAC stop a mistake or an unwired caller, not hostile code in the
   same process.

@@ -26,15 +26,25 @@ Versioning: [Semantic Versioning](https://semver.org/).
   before each call; a canceled decision is `canceled` only if no call had started, otherwise
   `canceled_partial`. Its only action is the test label `bladerunner.io/quarantine`, on no rung.
   `GuardedActuator.apply`, `revert` and `_guard` are sealed (a subclass that redefines one is a
-  `TypeError`), the engine calls `GuardedActuator.apply(actuator, order)` and refuses an object
-  whose type is not a `GuardedActuator` subclass, whatever its `__class__` says, so the evidence
-  can no longer say `canceled` for an order a hook applied. Observations are redacted in a
-  long-lived worker process (`python -I -m bladerunner.hunt.redaction_worker`, empty
-  environment, the fingerprint key sent with each request over its stdin) when the evidence store
-  is given one (`EvidenceStore(..., redaction=RedactionWorker())`): past its deadline (2 s by
-  default), when the session is closing, or when the worker fails, it is killed and started again
-  and the observation is stored as `[evidence lost: redaction timeout]` (or `session closing`,
-  `redaction failed`) with the fingerprint the store computes; an abort never waits for it.
+  `TypeError`), the base calls `_guard` through the class, never through the instance, and the
+  engine calls `GuardedActuator.apply(actuator, order)` and refuses an object whose type is not a
+  `GuardedActuator` subclass, whatever its `__class__` says, or that carries `apply`, `revert` or
+  `_guard` on its instance: at construction (`TypeError`) and again before each call (the new
+  result `actuator_tampered`, nothing called). A hook's `canceled` is recorded as
+  `actuator_bad_result` unless the order's token was really canceled. Python is not a sandbox, so
+  these hold against a careless or unwired actuator, not hostile code in the controller's process.
+  Observations are redacted in a long-lived worker process
+  (`python -I -m bladerunner.hunt.redaction_worker`, empty environment, the fingerprint key sent
+  with each request over its stdin) when the evidence store is given one. Each session owns its
+  own worker (`EvidenceStore(..., redaction=RedactionWorker())`, one new worker per store; a worker
+  handed to a second store is refused), so a hostile event in one session never loses another
+  session's observations. Its process starts with the first observation and is killed, without
+  waiting, when the session is sealed, aborted or past its TTL. A request's deadline (2 s by
+  default) starts when the worker receives it, never while it waits for the one before. Past its
+  deadline or when the worker fails, the worker is killed and started again; when the session is
+  closing it is killed and not started again. The observation is stored as
+  `[evidence lost: redaction timeout]` (or `session closing`, `redaction failed`) with the
+  fingerprint the store computes; an abort never waits for it.
 - TASK-024, batch c2: at most `MAX_CONCURRENT_SSH_KEYGEN` (4) `ssh-keygen` processes run at once;
   a run that finds no slot within `SSH_KEYGEN_SLOT_WAIT_S` (5 s) starts nothing and the approval
   is rejected with the new reason `signer_busy`, without spending its nonce. A signature costs at

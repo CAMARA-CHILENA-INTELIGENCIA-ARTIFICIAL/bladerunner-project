@@ -346,6 +346,9 @@ class Recorder(Protocol):
         """``redact`` for an observation, which may run out of process (ADR-011): ``stop`` says
         the session is closing, and the redaction is then given up at once."""
 
+    def stop_redaction(self) -> None:
+        """Kill the session's redaction worker, if any, without waiting (abort, TTL, close)."""
+
     def append(
         self,
         source: str,
@@ -1051,6 +1054,7 @@ class HuntSession(_EngineGate, _ApprovalGate):
         if self._position is not State.CLOSED:
             self._closing.append(request)  # closed from here on
             self._cancel_action()  # no lock and no write: the actuator stops before it starts
+            self._recorder.stop_redaction()  # a kill, never a wait
         if not self._closing or self._closing[0] is not request:
             # Already closed, or closing: the close records it if it is not written yet.
             shown = _loggable(actor)
@@ -1504,6 +1508,7 @@ class HuntSession(_EngineGate, _ApprovalGate):
         missed = self._missed_deadline()
         if self._overdue or missed is not None:
             self._cancel_action()
+            self._recorder.stop_redaction()
         if missed is not None:
             self._advance(Event.ABORT, actor="clock", detail=missed)
         elif self._overdue and (self._current(), Event.TTL_EXPIRED) in TRANSITIONS:
@@ -1568,6 +1573,7 @@ class HuntSession(_EngineGate, _ApprovalGate):
             payload["unverified_action"] = True
         if target is State.CLOSED:
             self._cancel_action()
+            self._recorder.stop_redaction()
             self._report_pending()
             if self._suppressed:
                 self._write_suppressed(final=True)

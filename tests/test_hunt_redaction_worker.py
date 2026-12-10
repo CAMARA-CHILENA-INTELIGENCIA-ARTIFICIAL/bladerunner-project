@@ -33,7 +33,7 @@ from bladerunner.hunt.redaction_worker import (
     RedactionWorker,
     serve,
 )
-from bladerunner.hunt.session import HuntSession, Mode, Scope, SessionInfo
+from bladerunner.hunt.session import EvidenceError, HuntSession, Mode, Scope, SessionInfo
 from tests.hunt_fakes import TEST_POLICY
 
 KEY = bytes(range(32))
@@ -408,8 +408,10 @@ def test_a_hostile_event_in_session_a_does_not_change_session_b_s_redaction(
         seen_b: list[Normalized] = []
         session_a = _session(tmp_path / "a", mine, seen_a)
         # Session B cannot be handed session A's worker: each session owns its own.
-        with pytest.raises(ValueError, match="another session"):
+        with pytest.raises(EvidenceError) as shared:
             _session(tmp_path / "b-shared", mine, [])
+        assert isinstance(shared.value.__cause__, ValueError)
+        assert "another session" in str(shared.value.__cause__)
         session_b = _session(tmp_path / "b", theirs, seen_b)
         theirs.redact(KEY, _event("warm up"))
         hostile = threading.Thread(target=lambda: _record_quietly(session_a, "HANG"), daemon=True)
@@ -466,3 +468,38 @@ def test_an_abort_with_a_hung_worker_returns_at_once_and_kills_it(tmp_path: Path
         assert lost.value.marker == LOST_CLOSING
     finally:
         slow.close()
+
+
+def test_a_closed_worker_starts_nothing(worker: RedactionWorker) -> None:
+    worker.redact(KEY, _event("warm up"))
+    process = worker._process
+    assert process is not None
+    worker.close()
+    with pytest.raises(RedactionLost) as lost:
+        worker._started()
+    assert lost.value.marker == LOST_CLOSING
+    with pytest.raises(RedactionLost) as given_up:  # a request that close already let go of
+        worker._check(None, process)
+    assert given_up.value.marker == LOST_CLOSING
+    assert worker._process is None
+
+
+def test_a_worker_closed_while_its_process_starts_kills_that_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    racing = RedactionWorker(argv=HANGING)
+    started: list[Any] = []
+    real = worker_module._Process
+
+    def start_then_close(argv: list[str], env: dict[str, str]) -> Any:
+        process = real(argv, env)
+        started.append(process)
+        racing.close()  # an abort lands between the spawn and the assignment
+        return process
+
+    monkeypatch.setattr(worker_module, "_Process", start_then_close)
+    with pytest.raises(RedactionLost) as lost:
+        racing.redact(KEY, _event("ls"))
+    assert lost.value.marker == LOST_CLOSING
+    assert racing._process is None
+    assert started[0].popen.wait(WAIT) is not None

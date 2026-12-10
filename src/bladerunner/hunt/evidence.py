@@ -22,8 +22,10 @@ event) is never stored, not even in part: the event is ``unserializable``, and i
 only the type it had and why (``reason``, one of ``_REASONS``).
 
 An observation is redacted by ``redact_observation``. With a ``RedactionWorker`` (ADR-011 stage
-2) that happens in the worker's process, with its deadline; when the deadline passes, the session
-is closing, or the worker fails, the payload stored is only ``{"evidence_lost": <marker>,
+2) that happens in the worker's process, with its deadline. The worker is this session's own: the
+store claims it, and a worker already claimed by another store is refused, so the c4 wiring gives
+each store a new one. ``stop_redaction`` (an abort, the TTL, the seal) kills it without waiting.
+When the deadline passes, the session is closing, or the worker fails, the payload stored is only ``{"evidence_lost": <marker>,
 "fingerprint": <fingerprint>}``: the marker says why, and the fingerprint is the one this store
 computes, with the key of the normalizer's fingerprints, over the compact JSON of the normalized
 event (sorted keys, ASCII escapes). Without a worker the observation is redacted here.
@@ -113,6 +115,8 @@ class EvidenceStore:
             32
         )  # of the fingerprints, in redaction and in the normalizer
         self._redactor = Redactor(self._key)
+        if redaction is not None:
+            redaction._claim()  # one worker per session: a worker of another one is refused
         self._worker = redaction
         self._lock = threading.RLock()
         # Redaction of hostile data keeps the interpreter busy, so a session redacts one observation
@@ -157,6 +161,12 @@ class EvidenceStore:
             return self._worker.redact(self._key, payload, stop=stop)
         except RedactionLost as lost:
             return self._lost(payload, lost.marker)
+
+    def stop_redaction(self) -> None:
+        """Kill this session's redaction worker, without waiting: it is sealed, aborted or past
+        its TTL. No lock: an abort calls it."""
+        if self._worker is not None:
+            self._worker.close()
 
     def _lost(self, payload: object, marker: str) -> Redacted:
         """What is stored for an observation that was not redacted: the marker and its
@@ -217,6 +227,7 @@ class EvidenceStore:
 
     def seal(self) -> str:
         """Write the manifest, accept no more events and return the manifest's SHA-256."""
+        self.stop_redaction()
         with self._lock:
             self._begin()
             manifest = _manifest(self._session_id, self._head, {**self._hashes, **self._cchia})
