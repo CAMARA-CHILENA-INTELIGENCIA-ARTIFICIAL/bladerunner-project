@@ -44,6 +44,11 @@ STEPS = {
     "min_eq_max": "HPA minReplicas = maxReplicas = 2",
 }
 NOTES = [
+    (
+        "hpa: poll times are taken when the kubectl GET returns (repetitions join the poll "
+        "before that GET starts); resolution = poll interval + kubectl latency (~0.3-0.6 s), "
+        "so a value near 0.5 s means already undone at the first poll"
+    ),
     "hpa: HPA template workloads/hpa.yaml, scaleDown.stabilizationWindowSeconds 15 declared",
     (
         "hpa: NotReady = readiness gate spike.bladerunner.io/ready set to False on the quarantined "
@@ -267,9 +272,10 @@ def _scale_down(ctx: Any, step: str, tpl: Mapping[str, Any]) -> list[dict[str, A
             k.run(["patch", "hpa", rep["name"], "-n", NS, "--type=merge", "-p", patch])
 
     def poll() -> bool:
-        now = time.time()
+        snapshot = list(active)  # before the GETs
         views, deps = _views(ctx), _deploys(ctx)
-        for rep in list(active):  # noqa: PERF101 - snapshot, the trigger thread appends
+        now = time.time()  # when the GETs returned
+        for rep in snapshot:
             live = {v["uid"] for v in views.get(rep["name"], []) if not v["deleting"]}
             if rep["uid"] not in live and rep["t_revert"] is None:
                 rep["t_revert"] = now
@@ -361,8 +367,8 @@ def _scale_to(
         # Snapshot first: a rep joins only after its scale is in the API, so the
         # GET below can never return its pre-scale replica count.
         snapshot = list(reps)
-        now = time.time()
         current = _deploys(ctx)
+        now = time.time()  # when the GET returned
         for rep in snapshot:
             rep["samples"].append((now, current[rep["name"]]["spec"]["replicas"]))
         return len(reps) == len(names) and all(

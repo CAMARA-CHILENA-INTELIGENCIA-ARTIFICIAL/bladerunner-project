@@ -46,6 +46,11 @@ SUBCASES = (
 )
 NOTES = [
     (
+        "deployment: poll times are taken when the kubectl GET returns (repetitions join the poll "
+        "before that GET starts); resolution = poll interval + kubectl latency (~0.3-0.6 s), "
+        "so a value near 0.5 s means already undone at the first poll"
+    ),
+    (
         "deployment: containment = quarantine label + deny-all NetworkPolicy selecting it; "
         "holds = the labelled pod is alive, labelled and not deleting at the end of the window"
     ),
@@ -173,9 +178,10 @@ def _trigger(ctx: Any, trigger: str, name: str) -> None:
 def _poll(ctx: Any, reps: list[dict[str, Any]], window: float) -> bool:
     """One poll of every unresolved rep; True when all are resolved (revert and
     replacement seen, or window over). Runs during the trigger loop (watch_while)."""
-    now = time.time()
+    snapshot = list(reps)  # before the GET: every rep in it was triggered before the GET
     pods = _by_rep(ctx)
-    for rep in list(reps):
+    now = time.time()  # when the GET returned: never earlier than what it saw
+    for rep in snapshot:
         if rep.get("resolved"):
             continue
         o = observe(pods.get(rep["name"], []), rep["uid"], rep["known"])

@@ -98,6 +98,10 @@ new()
 
 NOTES = [
     (
+        "netpol: probes_isolated poll times are taken when the kubectl GET returns; "
+        "stream times come from the client's own clock (same kernel clock as the nodes)"
+    ),
+    (
         "netpol: new-connection attempts are logged with their start time; client on br-spike-worker; server on br-spike-worker (same node) or "
         "br-spike-worker2 (cross node); both streams logged by the client every ~100 ms"
     ),
@@ -471,9 +475,10 @@ def _probes(ctx: Any) -> list[dict[str, Any]]:
             k.apply(deny_all(f"iso-{r['name']}", NS, {"spike/rep": r["name"]}))
 
     def poll() -> bool:
-        now = time.time()
+        snapshot = list(active)  # before the GET
         current = views()
-        for r in list(active):  # noqa: PERF101 - snapshot, the trigger thread appends
+        now = time.time()  # when the GET returned
+        for r in snapshot:
             v = current.get(r["name"])
             if v is None:
                 continue
