@@ -11,6 +11,10 @@ Paths are relative to the lock's directory and may not leave it. ``--rendered``
 checks a rendered manifest (``kubectl kustomize`` output): every ``image:`` must
 be one of the locked digests. Anything unreadable, empty or unexpected is an
 error: the verifier fails closed. Standard library only.
+
+The lock's ``downloads`` section (kind, kubectl and flux release URLs with their
+sha256) is not checked here: ``spikes/containment/tools.sh`` (``check_sha``)
+verifies each download against it when it is used, and fails closed there.
 """
 
 from __future__ import annotations

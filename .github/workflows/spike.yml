@@ -1,6 +1,7 @@
 # Containment spike (TASK-025): manual replica only. The ADR-013 figures come
-# from the workstation (WSL2); this run reproduces the bring-up and the
-# harness on a hosted runner. Not a required check. kind, kubectl and flux are
+# from the workstation (WSL2); this run reproduces only the bring-up and the
+# sanity check (up.sh, sanity.sh, down.sh) on a hosted runner, not the
+# measurements. Not a required check. kind, kubectl and flux are
 # downloaded by spikes/containment/lib.sh and checked against pins.json.
 name: spike
 

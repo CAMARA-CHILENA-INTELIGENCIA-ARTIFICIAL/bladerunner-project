@@ -75,7 +75,11 @@ window.
 | `kubectl drain --force` | pod taken out of the selector | does_not_hold | 0.62 / 0.63 / 0.65 (n=10) |
 
 - The paused Deployment holds only while it stays paused: resuming it rolls
-  out the pending template at once.
+  out the pending template at once. It was measured only against a template
+  rollout; pausing does not block a change to `spec.replicas`.
+- Hold windows (from `WINDOW` in `cases/deployment.py`, not recorded in the
+  results file): 20 s for rollout restart, 25 s for scale-down, 30 s for
+  drain.
 - Taking the pod out of the selector keeps that pod, but the ReplicaSet
   creates a new replica without the quarantine label: in every repetition
   with that step (`observations.replica_created_on_release`, 80 of 80),
@@ -104,7 +108,11 @@ becomes.
 | `kubectl scale --replicas=0` | none | holds (600 s window) | - |
 
 - Deletion cost does not protect a NotReady pod: readiness ranks before
-  deletion cost when the ReplicaSet picks the pod to remove.
+  deletion cost when the ReplicaSet picks the pod to remove. A suspended pod
+  with a readiness probe becomes NotReady, so only an HPA or replicas pin
+  protects it, and a scale-down from neither is not covered.
+- The hold steps were watched for 75 s (`SCALE_DOWN_WINDOW` in
+  `cases/hpa.py`; the results file does not record it).
 - With the quarantined pod Ready and no step, the ReplicaSet removed the
   quarantined pod in 6 of the 10 repetitions of run 1 and the other pod in
   4 (`observations.removed`); hence n=6 for `t_revert`. One removal is
@@ -127,7 +135,7 @@ action.
 | delete | 1m | none | does_not_hold | 6.39 / 32.94 / 60.14 (n=10) | 5.94 / 32.88 / 60.04 (n=10) |
 | edit | 30s | `flux suspend kustomization` of the app | holds_with_step | - | - |
 | delete | 30s | `flux suspend kustomization` of the app | holds_with_step | - | - |
-| edit | 30s | `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the in-cluster object | holds_with_step | - | - |
+| edit | 30s | `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the in-cluster object (no parent Kustomization) | holds_with_step | - | - |
 | edit | 30s | app suspended, but applied by a parent whose artifact declares `suspend: false` | does_not_hold | 0.53 / 14.66 / 28.35 (n=10) | 0.53 / 14.06 / 28.19 (n=10) |
 | edit | 30s | parent (root) suspended, then the app | holds_with_step | - | - |
 | own deny-all policy created outside git | - | none | holds (not pruned; it does not deny, see below) | - | - |
@@ -161,11 +169,19 @@ subcases run cross node with a permissive app policy (`ingress: [{}]`,
 | liveness tcpSocket on an isolated pod | Kubernetes deny-all | holds | - | - |
 
 - `t_first_drop` includes the `kubectl apply` of the isolation.
+- Peers of the measured policies: the Kubernetes deny-all and the Calico
+  Deny (`ingress: [{action: Deny}]`, `egress: [{action: Deny}]`, no source
+  or destination) match every peer. The `ClusterNetworkPolicy` named only
+  `namespaces: {}` as peers, that is pods in any namespace; it did not name
+  `networks` (external addresses) or nodes. The server was always a pod, so
+  denying external destinations (`0.0.0.0/0`, `::/0`) was not measured with
+  any policy.
 - For established connections `t_revert` is the last success seen: the
   stream was still passing data at the end of the 15 s window.
-- On the isolated pods the kubelet recorded no Unhealthy event and no
-  restart in any of the 60 repetitions (`observations.unhealthy_events`,
-  `restart_count_*`, 45 s window).
+- On the pods isolated with a Kubernetes deny-all the kubelet recorded no
+  Unhealthy event and no restart in any of the 60 repetitions
+  (`observations.unhealthy_events`, `restart_count_*`, 45 s window). Probes
+  under the Calico Deny or a `ClusterNetworkPolicy` were not measured.
 
 ## Suspend with SIGSTOP (B8)
 
@@ -186,10 +202,14 @@ timeout 1 s. Stop window 90 s.
 - Variant A: `kill(1, SIGSTOP)` returned 0 in all 80 repetitions of both
   runs (`observations.kill_rc`), the agent never entered state T, and 88 to
   89 heartbeats reached the host in the 88.5 s from 1.5 s after the action
-  to 90 s (`observations.beats_in_stop_window`). The kernel drops a SIGSTOP
-  sent to a PID namespace's init from inside that namespace. The harness
+  to 90 s (`observations.beats_in_stop_window`). This matches documented
+  kernel behaviour (`pid_namespaces(7)`): the init of a PID namespace
+  ignores SIGSTOP sent from inside that namespace; from an ancestor
+  namespace (the node) it would stop, which was not measured. The harness
   labels this `inconclusive` because the suspension never took place; for
   the product it means containment was not achieved.
+- Variant B was measured only with `shareProcessNamespace: true`; an agent
+  that is not PID 1 because of an init wrapper was not measured.
 - Variant B: the agent is in state T within one 0.1 s sample of the kill
   (`t_stopped` 0.00) and sends no heartbeat while stopped. A restart undoes
   the suspension. A tcpSocket probe keeps passing until the listen backlog
@@ -235,8 +255,9 @@ the allow wins: new connections kept passing for the whole 15 s window in
 all repetitions of both runs. A Calico `NetworkPolicy` with `action: Deny`
 and `order: 10`, or a `ClusterNetworkPolicy` (v1alpha2) in the Admin tier,
 cut new connections in 0.30 s and 0.28 s (medians, n=10 each), the
-`kubectl apply` included. No variant cut an established TCP connection
-within 15 s.
+`kubectl apply` included; the measured `ClusterNetworkPolicy` named pod
+peers only, and denying external destinations was not measured. No variant
+cut an established TCP connection within 15 s.
 
 **Must the root Kustomization be suspended?** Yes, whenever the app
 Kustomization is applied by a parent whose artifact declares
@@ -251,8 +272,11 @@ for the whole 60 s window.
 **What does the kubelet do with a frozen container?** It does not detect
 the freeze by itself. With an exec probe, runc refuses to exec into a frozen
 container and the kubelet reports "Liveness probe errored and resulted in
-unknown state", which does not count toward the failure threshold: the
-container was not killed within the 90 s window (about 18 probe periods).
+unknown state"; the container was not killed within the 90 s window (about
+18 probe periods). That an errored probe does not count toward the failure
+threshold is inferred from that message and the absence of a kill; it
+depends on the runtime and kubelet versions (containerd 2.3.4, kubelet
+v1.37.0).
 With httpGet or tcpSocket the probe fails and the kubelet kills and restarts
 the frozen container (median 15.86 s and 45.81 s with cgroup freeze). A
 frozen container does not block `StopContainer`, and without a probe the pod
@@ -261,5 +285,9 @@ stays Running and Ready.
 ## Not measured
 
 Argo CD, Cilium, k3d, a real multi-node cloud cluster, conntrack flush, a
-`PodDisruptionBudget`, VPA, StatefulSet, DaemonSet and Jobs. Deleting a pod
-while it is frozen was not measured either.
+`PodDisruptionBudget`, VPA, StatefulSet, DaemonSet and Jobs. Also: kubelet
+probes under the Calico Deny or a `ClusterNetworkPolicy`; denying external
+destinations (`0.0.0.0/0`, `::/0`); Flux reverting an HPA or Deployment pin;
+`spec.paused` against a scale (it was measured only against a template
+rollout); `SIGSTOP` on an agent behind an init wrapper or from the node;
+deleting a pod while it is frozen.
