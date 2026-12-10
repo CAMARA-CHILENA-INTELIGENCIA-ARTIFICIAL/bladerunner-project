@@ -1,0 +1,362 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The process entry points (C16; ADR-014, D5 to D9): ``bladerunner-controller``,
+``bladerunner-engine``, ``bladerunner-granter`` and ``bladerunner-actuator``.
+
+Each reads one JSON config whose path it is given, reads its keys from mounted files, and fails
+closed (exit 2, nothing served) on anything missing. The engine starts its signer from the
+immutable ConfigMap file before anything else; the controller's resolver takes the cluster name
+from its config."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import socket
+import sys
+import tomllib
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner.approval import sshsig
+from bladerunner.controller import processes
+from bladerunner.controller.processes import (
+    actuator_main,
+    build_actuator,
+    build_controller,
+    build_engine,
+    build_granter,
+    controller_main,
+    engine_main,
+    granter_main,
+    run,
+)
+from bladerunner.controller.settings import (
+    ActuatorSettings,
+    ControllerSettings,
+    EngineSettings,
+    GranterSettings,
+)
+from bladerunner.hunt.proposals import TargetRef
+from bladerunner.policy.capability import (
+    KIND_ACT,
+    KIND_GRANT,
+    OrderKey,
+    OrderTarget,
+    new_order,
+    sign_order,
+)
+from bladerunner.policy.engine import CancelSender
+from tests.k8s_fakes import SpyClient
+
+ROOT = Path(__file__).resolve().parents[1]
+POLICIES = ROOT / "policies"
+POSIX_SOCKETS = hasattr(socket, "AF_UNIX") and os.name == "posix"
+K_ACT = OrderKey(b"a" * 32)
+K_GRANT = OrderKey(b"g" * 32)
+UID = "0b5e7f9a-1111-4222-8333-944455556666"
+POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
+
+
+@pytest.fixture(autouse=True)
+def _forget_signer() -> Any:
+    yield
+    sshsig._forget_binary()
+
+
+def _keys(path: Path) -> OrderKey:
+    return {"k_act": K_ACT, "k_grant": K_GRANT}[path.name]
+
+
+def _write(tmp_path: Path, name: str, value: object) -> Path:
+    path = tmp_path / name
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return path
+
+
+def _signer(tmp_path: Path) -> Path:
+    return _write(tmp_path, "signer.json", {"ssh_keygen": "/usr/bin/ssh-keygen"})
+
+
+def _engine_settings(tmp_path: Path, **changes: object) -> EngineSettings:
+    fields = {
+        "policy_dir": str(POLICIES),
+        "signer_config": str(_signer(tmp_path)),
+        "k_act_file": str(tmp_path / "k_act"),
+        "k_grant_file": str(tmp_path / "k_grant"),
+        "actuator_url": "http://127.0.0.1:9",
+        "granter_url": "http://127.0.0.1:9",
+        "engine_socket": str(tmp_path / "engine.sock"),
+        "controller_uid": os.getuid() if hasattr(os, "getuid") and os.getuid() else 10001,
+        **changes,
+    }
+    return EngineSettings.load(_write(tmp_path, "engine.json", fields))
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+# --- the engine ------------------------------------------------------------------------------
+
+
+def test_the_engine_starts_its_signer_first_from_the_configmap_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps: list[str] = []
+    real_start, real_policy = processes.start_signer, processes.load_policy
+
+    def start_signer(path: Path) -> Any:
+        steps.append("signer")
+        return real_start(path)
+
+    def load_policy(path: Path) -> Any:
+        steps.append("policy")
+        return real_policy(path)
+
+    def load_key(path: Path) -> OrderKey:
+        steps.append(path.name)
+        return _keys(path)
+
+    monkeypatch.setattr(processes, "start_signer", start_signer)
+    monkeypatch.setattr(processes, "load_policy", load_policy)
+    settings = _engine_settings(tmp_path)
+    runtime = build_engine(settings, load_key=load_key)
+    assert steps == ["signer", "policy", "k_act", "k_grant"]
+    assert runtime.signer.config_path == Path(settings.signer_config)
+    assert sshsig.configured_path() == "/usr/bin/ssh-keygen"
+    assert type(runtime.cancel_sender) is CancelSender
+
+
+def test_the_engine_refuses_to_start_without_its_signer_config(tmp_path: Path) -> None:
+    loaded: list[Path] = []
+    settings = _engine_settings(tmp_path, signer_config=str(tmp_path / "absent.json"))
+    with pytest.raises(ValueError):  # SignerConfigError
+        build_engine(settings, load_key=lambda path: loaded.append(path) or K_ACT)
+    assert loaded == []  # no key was read
+
+
+def test_the_engine_main_exits_2_on_a_malformed_signer_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = tmp_path / "bad-signer.json"
+    bad.write_text('{"ssh_keygen": "relative"}', encoding="utf-8")
+    settings = _engine_settings(tmp_path, signer_config=str(bad))
+    config = _write(tmp_path, "engine2.json", {**_fields(settings)})
+    assert engine_main(["--config", str(config)]) == 2
+    assert "refusing to start" in capsys.readouterr().err
+
+
+def _fields(settings: Any) -> dict[str, object]:
+    values = dict(vars(settings))
+    for name, value in values.items():
+        if isinstance(value, frozenset):
+            values[name] = sorted(value)
+    return values
+
+
+# --- the controller --------------------------------------------------------------------------
+
+
+def _controller_settings(tmp_path: Path, cluster: str = "kind-bladerunner") -> ControllerSettings:
+    fields = {
+        "cluster": cluster,
+        "policy_dir": str(POLICIES),
+        "evidence_dir": str(tmp_path / "evidence"),
+        "control_socket": str(tmp_path / "control.sock"),
+        "engine_socket": str(tmp_path / "engine.sock"),
+    }
+    return ControllerSettings.load(_write(tmp_path, "controller.json", fields))
+
+
+def test_the_resolver_takes_the_cluster_name_from_the_config(tmp_path: Path) -> None:
+    spy = SpyClient()
+    runtime = build_controller(
+        _controller_settings(tmp_path, "prod-east"), env={}, client_factory=lambda env: spy
+    )
+    elsewhere = TargetRef(cluster="local", namespace="agents", kind="Pod", name="a", uid=UID)
+    assert runtime.resolver.current_uid(elsewhere) is None
+    assert spy.calls == []  # another cluster: nothing is asked
+    assert runtime.registry.summary() == []
+    assert runtime.handlers["ping"]({}) == {"process": "controller", "cluster": "prod-east"}
+    assert runtime.handlers["sessions"]({}) == []
+
+
+def test_the_controller_fails_closed_without_the_service_account(tmp_path: Path) -> None:
+    with pytest.raises(Exception) as raised:
+        build_controller(_controller_settings(tmp_path), env={})
+    assert type(raised.value).__name__ == "KubeError"
+
+
+# --- the granter and the actuator --------------------------------------------------------------
+
+
+def _post(port: int, envelope: bytes) -> Any:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("POST", "/v1/orders", body=envelope)
+        return json.loads(connection.getresponse().read())
+    finally:
+        connection.close()
+
+
+def test_the_actuator_process_serves_orders_signed_with_k_act(tmp_path: Path) -> None:
+    port = _free_port()
+    settings = ActuatorSettings.load(
+        _write(
+            tmp_path,
+            "actuator.json",
+            {"k_act_file": "/keys/k_act", "listen_host": "127.0.0.1", "listen_port": port},
+        )
+    )
+    spy = SpyClient()
+    runtime = build_actuator(settings, env={}, load_key=_keys, client_factory=lambda env: spy)
+    runtime.start()
+    try:
+        order = new_order(
+            kind=KIND_ACT,
+            session_id="hs-0123456789abcdef",
+            decision_id="dc-1",
+            action="quarantine_label_test",
+            target=POD,
+            now=__import__("time").time(),
+        )
+        assert _post(port, sign_order(K_ACT, order)) == {"ok": True, "detail": "quarantined"}
+    finally:
+        runtime.stop()
+    assert [call[0] for call in spy.calls] == ["PATCH"]
+
+
+def test_the_granter_process_serves_orders_signed_with_k_grant(tmp_path: Path) -> None:
+    port = _free_port()
+    settings = GranterSettings.load(
+        _write(
+            tmp_path,
+            "granter.json",
+            {
+                "k_grant_file": "/keys/k_grant",
+                "namespaces": ["agents"],
+                "listen_host": "127.0.0.1",
+                "listen_port": port,
+            },
+        )
+    )
+    spy = SpyClient(
+        {"/apis/rbac.authorization.k8s.io/v1/namespaces/agents/rolebindings": {"items": []}}
+    )
+    runtime = build_granter(settings, env={}, load_key=_keys, client_factory=lambda env: spy)
+    runtime.start()
+    try:
+        order = new_order(
+            kind=KIND_GRANT,
+            session_id="hs-0123456789abcdef",
+            decision_id=None,
+            action="revoke",
+            target=POD,
+            now=__import__("time").time(),
+        )
+        assert _post(port, sign_order(K_GRANT, order)) == {"ok": True, "detail": "revoked"}
+        assert _post(port, sign_order(K_ACT, order)) == {"ok": False, "detail": "bad_mac"}
+    finally:
+        runtime.stop()
+
+
+# --- the mains -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("main", [controller_main, engine_main, granter_main, actuator_main])
+def test_each_main_fails_closed_on_a_missing_or_bad_config(
+    main: Callable[[list[str]], int], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--config", str(tmp_path / "absent.json")]) == 2
+    assert main(["--config", str(_write(tmp_path, "empty.json", {}))]) == 2
+    err = capsys.readouterr().err
+    assert err.count("refusing to start") == 2
+
+
+def test_a_main_needs_its_config_argument() -> None:
+    with pytest.raises(SystemExit) as raised:
+        granter_main([])
+    assert raised.value.code == 2
+
+
+def test_run_starts_waits_and_stops(tmp_path: Path) -> None:
+    events: list[str] = []
+
+    class Runtime:
+        def start(self) -> None:
+            events.append("start")
+
+        def stop(self) -> None:
+            events.append("stop")
+
+    assert run(Runtime(), wait=lambda: events.append("wait")) == 0
+    assert events == ["start", "wait", "stop"]
+
+
+def test_run_exits_2_when_the_runtime_cannot_start(capsys: pytest.CaptureFixture[str]) -> None:
+    class Runtime:
+        def start(self) -> None:
+            raise OSError("Unix sockets are POSIX only")
+
+        def stop(self) -> None:
+            raise AssertionError("never started")
+
+    assert run(Runtime(), wait=lambda: None) == 2
+    assert "refusing to start" in capsys.readouterr().err
+
+
+def test_the_four_entry_points_are_console_scripts() -> None:
+    scripts = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+        "scripts"
+    ]
+    expected = {
+        "bladerunner-controller": "controller_main",
+        "bladerunner-engine": "engine_main",
+        "bladerunner-granter": "granter_main",
+        "bladerunner-actuator": "actuator_main",
+    }
+    for script, function in expected.items():
+        assert script in scripts
+        assert scripts[script] == f"bladerunner.controller.processes:{function}"
+        assert callable(getattr(processes, function))
+    assert scripts["bladerunner"] == "bladerunner.cli:app"  # the existing CLI is kept
+
+
+# --- POSIX only: the Unix sockets of the controller pod ----------------------------------------
+
+
+@pytest.mark.skipif(not POSIX_SOCKETS, reason="Unix sockets: run in the Linux container")
+def test_the_engine_and_controller_serve_their_unix_sockets(tmp_path: Path) -> None:
+    from bladerunner.controller.server import unix_client
+    from bladerunner.controller.wire import call
+
+    engine = build_engine(_engine_settings(tmp_path, controller_uid=os.geteuid()), load_key=_keys)
+    controller = build_controller(
+        _controller_settings(tmp_path), env={}, client_factory=lambda env: SpyClient()
+    )
+    engine.start()
+    controller.start()
+    try:
+        with unix_client(tmp_path / "engine.sock", 5.0) as conn:
+            assert call(conn, "ping")["process"] == "engine"  # type: ignore[index]
+        with unix_client(tmp_path / "control.sock", 5.0) as conn:
+            assert call(conn, "sessions") == []
+        assert (os.stat(tmp_path / "control.sock").st_mode & 0o777) == 0o600
+        assert (os.stat(tmp_path / "engine.sock").st_mode & 0o777) == 0o660
+    finally:
+        controller.stop()
+        engine.stop()
+
+
+@pytest.mark.skipif(POSIX_SOCKETS, reason="the refusal off POSIX")
+def test_the_engine_cannot_serve_off_posix(tmp_path: Path) -> None:
+    engine = build_engine(_engine_settings(tmp_path), load_key=_keys)
+    assert run(engine, wait=lambda: None) == 2
+    assert sys.platform == "win32" or not POSIX_SOCKETS
