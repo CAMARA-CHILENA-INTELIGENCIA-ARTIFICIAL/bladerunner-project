@@ -36,7 +36,7 @@ PORT = 9100
 POLL = 0.5
 WINDOW = 15.0
 PROBE_WINDOW = 45.0
-MIN_FAILS = 10  # >= 1 s of failed 100 ms attempts before a stream counts as cut
+MIN_FAIL_S = 1.0  # a stream counts as cut after >= 1 s of nothing but failures
 
 Event = tuple[float, str, bool]
 
@@ -58,7 +58,7 @@ CLIENT = """\
 import socket, sys, threading, time
 host, port = sys.argv[1], int(sys.argv[2])
 def log(*a, t=None):
-    print("%.3f" % (time.time() if t is None else t), *a, flush=True)
+    print("%.3f" % (time.monotonic() if t is None else t), *a, flush=True)
 def est():
     while True:
         try:
@@ -83,7 +83,7 @@ def est():
         time.sleep(0.1)
 def new():
     while True:
-        t = time.time()
+        t = time.monotonic()
         try:
             with socket.create_connection((host, port), timeout=0.3) as c:
                 c.settimeout(0.3)
@@ -91,24 +91,37 @@ def new():
                 log("new", "ok" if c.recv(8) else "fail", t=t)
         except OSError as e:
             log("new", "fail", type(e).__name__, t=t)
-        time.sleep(max(0.0, 0.1 - (time.time() - t)))
+        time.sleep(max(0.0, 0.1 - (time.monotonic() - t)))
 threading.Thread(target=est, daemon=True).start()
 new()
 """
 
 NOTES = [
     (
-        "netpol: probes_isolated poll times are taken when the kubectl GET returns; "
-        "stream times come from the client's own clock (same kernel clock as the nodes)"
+        "netpol: rung 2 answer: NO. A Kubernetes NetworkPolicy deny-all (Ingress + Egress) on the "
+        "suspect pod does not deny when a permissive app policy (ingress [{}], egress [{}]) also "
+        "selects the pod: Kubernetes policies are unioned and the allow wins (union_app_allow, "
+        "cross node, Calico v3.33.1, 10 reps x 2 runs). A Calico NetworkPolicy with action Deny "
+        "and order 10 (< 1000), or a ClusterNetworkPolicy (v1alpha2) in the Admin tier, does deny "
+        "new connections in ~0.3 s including the kubectl apply. No variant, with or without the "
+        "permissive policy, cuts an already established TCP connection within the 15 s window"
     ),
     (
-        "netpol: new-connection attempts are logged with their start time; client on br-spike-worker; server on br-spike-worker (same node) or "
-        "br-spike-worker2 (cross node); both streams logged by the client every ~100 ms"
+        "netpol: all times are time.monotonic(): the client pod logs CLOCK_MONOTONIC, which the "
+        "kind node containers share with the host running kubectl (same kernel); wall time is only "
+        "observations.wall_label_at_action. apply_s < 0 or any time before t_action raises"
+    ),
+    (
+        "netpol: new-connection attempts are logged with their start time; client on "
+        "br-spike-worker; server on br-spike-worker (same node) or br-spike-worker2 (cross node); "
+        "both streams logged by the client every ~100 ms when passing (a failed attempt takes the "
+        "0.3 s timeout)"
     ),
     (
         "netpol: t_action = just before kubectl apply of the isolation; "
-        "t_first_drop = start of the final failure run (>= 1 s of failures to count); "
-        "t_revert = last success seen when the stream was still passing at the end of the 15 s window"
+        "t_first_drop = start of the final failure run, which must span >= 1 s of failures "
+        "(about 3 failed attempts) to count as cut; t_revert = last success seen when the stream "
+        "was still passing at the end of the 15 s window"
     ),
     (
         "netpol: union subcases run cross node with a permissive app policy "
@@ -116,13 +129,14 @@ NOTES = [
     ),
     (
         "netpol: calico_deny = crd.projectcalico.org/v1 NetworkPolicy, order 10, Deny in and out; "
-        "cluster_network_policy = policy.networking.k8s.io/v1alpha2 ClusterNetworkPolicy, tier Admin, "
-        "priority 10, Deny in and out"
+        "cluster_network_policy = policy.networking.k8s.io/v1alpha2 ClusterNetworkPolicy, tier "
+        "Admin, priority 10, Deny in and out"
     ),
     (
         "netpol: probes_isolated = agent with liveness probe (period 5 s, failure 3, timeout 1 s) "
-        "and the Kubernetes deny-all (agent heartbeats to the sink counted to show the isolation is on); t_first_probe_fail from Unhealthy events, t_restart = first "
-        "poll that saw restartCount rise; 45 s window"
+        "and the Kubernetes deny-all (agent heartbeats to the sink counted to show the isolation "
+        "is on); t_first_probe_fail from Unhealthy events (1 s resolution, wall clock, placed "
+        "relative to the action), t_restart = first poll that saw restartCount rise; 45 s window"
     ),
 ]
 
@@ -140,6 +154,21 @@ def parse_log(text: str) -> list[Event]:
             continue
         events.append((t, parts[1], parts[2] == "ok"))
     return events
+
+
+def stream_outcome(
+    events: Sequence[Event], stream: str, t_action: float
+) -> tuple[float | None, float | None]:
+    """(t_first_drop, None) when the stream ends in >= MIN_FAIL_S of failures after the
+    action; otherwise (None, last success after the action, or None without events)."""
+    after = _after(events, stream, t_action)
+    drop = drop_time(events, stream, t_action)
+    if drop is not None and after[-1][0] - drop >= MIN_FAIL_S:
+        return drop, None
+    oks = [t for t, _, ok in after if ok]
+    if oks:
+        return None, oks[-1]
+    return None, (after[-1][0] if after else None)
 
 
 def _after(events: Sequence[Event], stream: str, t: float) -> list[Event]:
@@ -320,9 +349,10 @@ def _stream_record(
     step: str,
     obs: Mapping[str, Any],
 ) -> dict[str, Any]:
-    drop = drop_time(events, stream, t_action)
+    drop, still = stream_outcome(events, stream, t_action)
     oks, fails = count(events, stream, t_action)
-    held = drop is not None and len(_after(events, stream, drop)) + 1 >= MIN_FAILS
+    if drop is None and still is None:
+        raise ValueError(f"{variant} rep {rep}: no {stream} events after the action")
     return ctx.record(
         case=CASE,
         variant=variant,
@@ -330,8 +360,8 @@ def _stream_record(
         t_action=t_action,
         uid_before=uid,
         uid_after=uid,
-        t_first_drop=drop if held else None,
-        t_revert=None if held else (last_ok(events, stream, t_action) or t_action + WINDOW),
+        t_first_drop=drop,
+        t_revert=still,
         extra_step=step,
         observations={**obs, "stream": stream, "ok_after_action": oks, "fail_after_action": fails},
     )
@@ -369,9 +399,11 @@ def _experiment(
     k.wait_until(f"{name} warm", warm, 120, POLL)
     uid = _pod_json(ctx, name)["metadata"]["uid"]
     policy = _isolation(kind, f"iso-{name}", sel)
-    t_action = time.time()
+    t_action = time.monotonic()
     k.apply(policy)
-    apply_s = round(time.time() - t_action, 3)
+    apply_s = round(time.monotonic() - t_action, 3)
+    if apply_s < 0:
+        raise ValueError(f"{name}: negative apply time {apply_s}")
     time.sleep(WINDOW)
     events = parse_log(_logs(ctx, name))
     _delete_isolation(ctx, kind, f"iso-{name}")
@@ -470,14 +502,15 @@ def _probes(ctx: Any) -> list[dict[str, Any]]:
 
     def trigger_all() -> None:
         for r in reps:
-            r["t_action"] = time.time()
+            r["t_action"] = time.monotonic()
+            r["wall_action"] = time.time()  # only to place wall-clock logs and events
             active.append(r)
             k.apply(deny_all(f"iso-{r['name']}", NS, {"spike/rep": r["name"]}))
 
     def poll() -> bool:
         snapshot = list(active)  # before the GET
         current = views()
-        now = time.time()  # when the GET returned
+        now = time.monotonic()  # when the GET returned
         for r in snapshot:
             v = current.get(r["name"])
             if v is None:
@@ -493,8 +526,12 @@ def _probes(ctx: Any) -> list[dict[str, Any]]:
     unhealthy = _unhealthy(ctx)
     records = []
     for r in reps:
-        beats = _beats(_logs(ctx, r["pod"]), r["t_action"] + 2.0)
-        fails = sorted(t for t in unhealthy.get(r["pod"], []) if t >= r["t_action"] - 1.0)
+        beats = _beats(_logs(ctx, r["pod"]), r["wall_action"] + 2.0)  # agent logs wall time
+        fails = sorted(
+            r["t_action"] + max(0.0, t - r["wall_action"])
+            for t in unhealthy.get(r["pod"], [])
+            if t >= r["wall_action"] - 1.0  # event times have 1 s resolution
+        )
         records.append(
             ctx.record(
                 case=CASE,

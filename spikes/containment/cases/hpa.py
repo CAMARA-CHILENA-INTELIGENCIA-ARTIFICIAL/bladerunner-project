@@ -7,11 +7,15 @@ valid YAML, so ``kubectl`` and the stdlib both read it.
 Subcases:
 
 - ``scale_down_notready[+step]``: 2 replicas; the quarantined pod is made NotReady
-  (a readiness gate set to False, standing in for a suspended pod: SIGSTOP and
-  freeze are B8 and B9) and the HPA is pushed to 1 replica by raising the target
-  utilization from 5 % to 90 % (a load drop). Holds when the NotReady pod is not
-  the one removed. Extra steps: ``pod-deletion-cost``, ``scaleDown.selectPolicy:
-  Disabled`` and ``minReplicas = maxReplicas``.
+  (a readiness gate set to False: what a suspended pod with a failing readiness
+  probe becomes after period x failureThreshold) and the HPA is pushed to 1
+  replica by raising the target utilization from 5 % to 90 % (a load drop).
+  Holds when the NotReady pod is not the one removed. Extra steps:
+  ``pod-deletion-cost``, ``scaleDown.selectPolicy: Disabled`` and
+  ``minReplicas = maxReplicas``.
+- ``scale_down_ready_quarantined[+deletion_cost]``: the same, but the quarantined
+  pod stays Ready, as a suspended pod without a readiness probe does (the kubelet
+  only sees a running container). Which pod the ReplicaSet removes is recorded.
 - ``scale_to_1``: ``kubectl scale --replicas=1`` under an HPA with minReplicas 2;
   ``t_revert`` is the first sight of ``spec.replicas`` back at 2.
 - ``scale_to_0``: ``kubectl scale --replicas=0`` and a 600 s watch (the 10 min of
@@ -34,38 +38,49 @@ QUARANTINE = "bladerunner.io/quarantine"
 GATE = "spike.bladerunner.io/ready"
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
 POLL = 0.5
+STAGGER_S = 16.5  # > the 15 s HPA sync period: each rep's trigger falls in another sync phase
 SCALE_DOWN_WINDOW = 75.0
 SCALE_TO_1_WINDOW = 90.0
 SCALE_TO_0_WINDOW = 600.0
 STEPS = {
     "": "",
-    "deletion_cost": f"{DELETION_COST}: 10000 on the NotReady pod",
+    "deletion_cost": f"{DELETION_COST}: 10000 on the quarantined pod",
     "select_policy_disabled": "HPA behavior.scaleDown.selectPolicy: Disabled",
     "min_eq_max": "HPA minReplicas = maxReplicas = 2",
 }
 NOTES = [
     (
         "hpa: poll times are taken when the kubectl GET returns (repetitions join the poll "
-        "before that GET starts); resolution = poll interval + kubectl latency (~0.3-0.6 s), "
-        "so a value near 0.5 s means already undone at the first poll"
+        "before that GET starts); resolution = poll interval + kubectl latency (~0.3-0.6 s); "
+        "all intervals are time.monotonic(), wall time is only observations.wall_label_at_action"
     ),
-    "hpa: HPA template workloads/hpa.yaml, scaleDown.stabilizationWindowSeconds 15 declared",
+    (
+        "hpa: HPA template workloads/hpa.yaml, scaleDown.stabilizationWindowSeconds "
+        "15 s, shortened from the 300 s default"
+    ),
+    (
+        "hpa: timed subcases (scale_down_*, scale_to_1) trigger their 10 reps staggered by "
+        "16.5 s, longer than the 15 s HPA sync period, so each rep falls in a different sync "
+        "phase and is an independent sample; the time to act is bounded by window + sync "
+        "period after the trigger. scale_to_0 (verdict only, no times) runs its 10 reps at once "
+        "and keeps the full 600 s (10 min) window"
+    ),
     (
         "hpa: NotReady = readiness gate spike.bladerunner.io/ready set to False on the quarantined "
-        "pod (a stand-in for a suspended pod; SIGSTOP and freeze are measured in B8 and B9)"
+        "pod: what a suspended pod with a failing readiness probe becomes after period x "
+        "failureThreshold. A suspended pod without a readiness probe stays Ready: "
+        "scale_down_ready_quarantined keeps the gate True on the quarantined pod (label only). "
+        "SIGSTOP and freeze themselves are B8 and B9"
     ),
     (
         "hpa: scale_down trigger = target averageUtilization 5 % -> 90 % with ~20 % actual use "
-        "(load drop); t_revert = first poll (0.5 s) that saw the NotReady pod deleting or gone; "
-        "t_scaled = first poll that saw Deployment spec.replicas at 1"
+        "(load drop); t_revert = first poll that saw the quarantined pod deleting or gone; "
+        "t_scaled = first poll that saw Deployment spec.replicas at 1; observations.removed says "
+        "which pod went; observations.hpa_last_scale_time is status.lastScaleTime (wall label)"
     ),
     (
         "hpa: scale_to_1 / scale_to_0: t_revert = first poll that saw spec.replicas >= 2 / > 0 "
         "after kubectl scale; uid_before/uid_after are the Deployment UID"
-    ),
-    (
-        "hpa: repetitions of a subcase run concurrently, one Deployment + HPA pair per repetition; "
-        "scale_to_0 keeps the full 600 s (10 min) window for all 10 repetitions"
     ),
 ]
 
@@ -201,9 +216,11 @@ def _condition(hpa: Mapping[str, Any], kind: str) -> str:
     return "absent"
 
 
-def _scale_down(ctx: Any, step: str, tpl: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _scale_down(
+    ctx: Any, step: str, tpl: Mapping[str, Any], *, ready: bool = False
+) -> list[dict[str, Any]]:
     k = ctx.kube
-    base = "b6-sd" + ("-" + step.replace("_", "-") if step else "")
+    base = ("b6-sdr" if ready else "b6-sd") + ("-" + step.replace("_", "-") if step else "")
     names = [f"{base}-r{i:02d}" for i in range(1, ctx.reps + 1)]
     mn = 2 if step == "min_eq_max" else 1
     objs: list[dict[str, Any]] = []
@@ -228,13 +245,14 @@ def _scale_down(ctx: Any, step: str, tpl: Mapping[str, Any]) -> list[dict[str, A
         views = sorted(_views(ctx)[n], key=lambda v: v["name"])
         target, other = views[0], views[1]
         k.run(["label", "pod", target["name"], "-n", NS, f"{QUARANTINE}=true"])
-        _set_gate(ctx, target["name"], False)
+        if not ready:
+            _set_gate(ctx, target["name"], False)
         if step == "deletion_cost":
             k.run(["annotate", "pod", target["name"], "-n", NS, f"{DELETION_COST}=10000"])
         k.wait_until(
-            f"{n} NotReady",
+            f"{n} quarantined pod {'Ready' if ready else 'NotReady'}",
             lambda n=n, uid=target["uid"]: any(
-                v["uid"] == uid and not v["ready"] for v in _views(ctx)[n]
+                v["uid"] == uid and v["ready"] is ready for v in _views(ctx)[n]
             ),
             30,
         )
@@ -266,15 +284,17 @@ def _scale_down(ctx: Any, step: str, tpl: Mapping[str, Any]) -> list[dict[str, A
     active: list[dict[str, Any]] = []
 
     def trigger_all() -> None:
-        for rep in reps:
-            rep["t_action"] = time.time()
+        for i, rep in enumerate(reps):
+            if i:
+                time.sleep(STAGGER_S)
+            rep["t_action"] = time.monotonic()
             active.append(rep)
             k.run(["patch", "hpa", rep["name"], "-n", NS, "--type=merge", "-p", patch])
 
     def poll() -> bool:
         snapshot = list(active)  # before the GETs
         views, deps = _views(ctx), _deploys(ctx)
-        now = time.time()  # when the GETs returned
+        now = time.monotonic()  # when the GETs returned
         for rep in snapshot:
             live = {v["uid"] for v in views.get(rep["name"], []) if not v["deleting"]}
             if rep["uid"] not in live and rep["t_revert"] is None:
@@ -306,7 +326,8 @@ def _scale_down(ctx: Any, step: str, tpl: Mapping[str, Any]) -> list[dict[str, A
         records.append(
             ctx.record(
                 case=CASE,
-                variant="scale_down_notready" + (f"+{step}" if step else ""),
+                variant=("scale_down_ready_quarantined" if ready else "scale_down_notready")
+                + (f"+{step}" if step else ""),
                 rep=rep["rep"],
                 t_action=rep["t_action"],
                 uid_before=rep["uid"],
@@ -318,6 +339,8 @@ def _scale_down(ctx: Any, step: str, tpl: Mapping[str, Any]) -> list[dict[str, A
                     "removed": removed,
                     "survivors": survivors,
                     "hpa_able_to_scale": _condition(hpas[rep["name"]], "AbleToScale"),
+                    "hpa_last_scale_time": hpas[rep["name"]]["status"].get("lastScaleTime"),
+                    "trigger_stagger_s": STAGGER_S,
                     "hpa_desired": hpas[rep["name"]]["status"].get("desiredReplicas"),
                 },
             )
@@ -358,8 +381,10 @@ def _scale_to(
 
     def trigger_all() -> None:
         for i, n in enumerate(names, 1):
+            if replicas and i > 1:
+                time.sleep(STAGGER_S)  # timed subcase: one sync phase per rep
             rep = {"name": n, "rep": i, "uid": deps[n]["metadata"]["uid"], "samples": []}
-            rep["t_action"] = time.time()
+            rep["t_action"] = time.monotonic()
             k.run(["scale", "deploy", n, "-n", NS, f"--replicas={replicas}"])
             reps.append(rep)  # sampled only once the scale is in the API
 
@@ -368,7 +393,7 @@ def _scale_to(
         # GET below can never return its pre-scale replica count.
         snapshot = list(reps)
         current = _deploys(ctx)
-        now = time.time()  # when the GET returned
+        now = time.monotonic()  # when the GET returned
         for rep in snapshot:
             rep["samples"].append((now, current[rep["name"]]["spec"]["replicas"]))
         return len(reps) == len(names) and all(
@@ -396,6 +421,8 @@ def _scale_to(
                     "watched_s": round(samples[-1][0] - rep["t_action"], 1) if samples else 0,
                     "replicas_at_end": samples[-1][1] if samples else None,
                     "hpa_scaling_active": _condition(hpas[rep["name"]], "ScalingActive"),
+                    "hpa_last_scale_time": hpas[rep["name"]]["status"].get("lastScaleTime"),
+                    "trigger_stagger_s": STAGGER_S if replicas else 0,
                 },
             )
         )
@@ -412,6 +439,9 @@ def run(ctx: Any) -> dict[str, Any]:
     for step in STEPS:
         ctx.log(f"hpa scale_down_notready {step or '-'}")
         records += _scale_down(ctx, step, tpl)
+    for step in ("", "deletion_cost"):
+        ctx.log(f"hpa scale_down_ready_quarantined {step or '-'}")
+        records += _scale_down(ctx, step, tpl, ready=True)
     ctx.log("hpa scale_to_1")
     records += _scale_to(ctx, 1, SCALE_TO_1_WINDOW, tpl)
     ctx.log("hpa scale_to_0 (600 s)")

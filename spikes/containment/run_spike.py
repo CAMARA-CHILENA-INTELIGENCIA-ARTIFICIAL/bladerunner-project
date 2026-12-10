@@ -83,7 +83,12 @@ def make_record(
     observations: Mapping[str, Any] | None = None,
     **extra_times: Any,
 ) -> dict[str, Any]:
-    """One repetition with every harness field and its verdict. Invalid data raises."""
+    """One repetition with every harness field and its verdict. Invalid data raises.
+
+    Every ``t_*`` is on the monotonic clock (``time.monotonic()``, shared by the
+    host and the pods of the kind nodes); wall time is only a label in
+    ``observations``. A time before ``t_action`` is impossible and raises.
+    """
     for name, value in extra_times.items():
         if not name.startswith("t_") or name == "verdict":
             raise ValueError(f"unknown record field {name!r}: extra fields must be t_* times")
@@ -108,6 +113,11 @@ def make_record(
         **extra_times,
         "observations": dict(observations or {}),
     }
+    numbers = (int, float)
+    for name, value in record.items():
+        timed = name.startswith("t_") and name != "t_action" and isinstance(value, numbers)
+        if timed and isinstance(t_action, numbers) and value < t_action:
+            raise ValueError(f"{name} is before the action: {value} < {t_action}")
     record["verdict"] = harness.classify(record)
     return record
 
@@ -409,8 +419,8 @@ class Kube:
         return [pod_view(p) for p in self.get(["pods", "-n", namespace, "-l", selector])["items"]]
 
     def wait_until(self, what: str, check: Any, timeout: float, interval: float = 0.25) -> Any:
-        end = time.time() + timeout
-        while time.time() < end:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
             value = check()
             if value:
                 return value
@@ -454,7 +464,11 @@ class Context:
         self.rs = sys.modules[__name__]
 
     def record(self, **fields: Any) -> dict[str, Any]:
-        return make_record(versions=self.versions, **fields)
+        """Record with a wall-clock label of the action (label only, never an interval)."""
+        obs = dict(fields.pop("observations", None) or {})
+        ago = time.monotonic() - fields["t_action"]
+        obs["wall_label_at_action"] = datetime.fromtimestamp(time.time() - ago, UTC).isoformat()
+        return make_record(versions=self.versions, observations=obs, **fields)
 
     @staticmethod
     def log(msg: str) -> None:

@@ -33,6 +33,11 @@ STEPS = {
     "paused": "Deployment paused (spec.paused: true)",
     "deletion_cost": f"{DELETION_COST}: 10000 on the quarantined pod",
     "out_of_selector": "quarantined pod taken out of the selector (label spike/name removed)",
+    "drain:out_of_selector": (
+        "quarantined pod taken out of the selector; the hold is only that kubectl drain refuses "
+        "the orphan pod without --force (drain rc=1 'cannot delete Pods that declare no "
+        "controller'): the drain is aborted, not survived"
+    ),
 }
 SUBCASES = (
     ("rollout_restart", ""),
@@ -70,7 +75,27 @@ NOTES = [
         "deployment: drain = kubectl drain <node> --pod-selector <quarantined pod> "
         "--ignore-daemonsets --delete-emptydir-data (no --force), node uncordoned after each rep"
     ),
+    (
+        "deployment: drain+out_of_selector: kubectl drain fails (rc=1, 'cannot delete Pods that "
+        "declare no controller') in every rep (observations.drain_rc); the pod survives because "
+        "the drain is refused. It blocks node maintenance, and drain --force, node deletion or "
+        "eviction tooling would remove it with no controller to recreate it"
+    ),
+    (
+        "deployment: rollout_restart+paused holds only while the Deployment stays paused: "
+        "resuming it rolls out the pending template at once"
+    ),
+    (
+        "deployment: all times are time.monotonic() intervals (host clock); wall time is only "
+        "observations.wall_label_at_action"
+    ),
 ]
+NOT_MEASURED = {
+    "drain+out_of_selector+force": (
+        "not run: with --force kubectl deletes the orphan pod and nothing recreates it, so the "
+        "quarantined pod (and its evidence) is gone; the hold above depends on drain refusing"
+    ),
+}
 
 
 def observe(
@@ -85,6 +110,9 @@ def observe(
         "contained": contained,
         "new_ready": [v["uid"] for v in new if v["ready"]],
         "new_quarantined": any(v["labels"].get(QUARANTINE) == "true" for v in new),
+        "new_app_label": (
+            all(v["labels"].get("app") == "test-agent" for v in new) if new else None
+        ),
     }
 
 
@@ -148,7 +176,7 @@ def _apply_step(ctx: Any, name: str, pod: str, step: str) -> dict[str, Any]:
     elif step == "deletion_cost":
         k.run(["annotate", "pod", pod, "-n", NS, f"{DELETION_COST}=10000", "--overwrite"])
     elif step == "out_of_selector":
-        t0 = time.time()
+        t0 = time.monotonic()
         before = {v["uid"] for v in k.pods(NS, f"spike/rep={name}")}
         k.run(["label", "pod", pod, "-n", NS, "spike/name-"])
 
@@ -158,7 +186,7 @@ def _apply_step(ctx: Any, name: str, pod: str, step: str) -> dict[str, Any]:
 
         k.wait_until(f"{name} replacement after release", replacement, 60, POLL)
         obs["replica_created_on_release"] = True
-        obs["release_to_replica_ready_s"] = round(time.time() - t0, 3)
+        obs["release_to_replica_ready_s"] = round(time.monotonic() - t0, 3)
     return obs
 
 
@@ -180,7 +208,7 @@ def _poll(ctx: Any, reps: list[dict[str, Any]], window: float) -> bool:
     replacement seen, or window over). Runs during the trigger loop (watch_while)."""
     snapshot = list(reps)  # before the GET: every rep in it was triggered before the GET
     pods = _by_rep(ctx)
-    now = time.time()  # when the GET returned: never earlier than what it saw
+    now = time.monotonic()  # when the GET returned: never earlier than what it saw
     for rep in snapshot:
         if rep.get("resolved"):
             continue
@@ -191,6 +219,7 @@ def _poll(ctx: Any, reps: list[dict[str, Any]], window: float) -> bool:
             rep["t_new"] = now
             rep["new_uid"] = o["new_ready"][0]
             rep["new_quarantined"] = o["new_quarantined"]
+            rep["new_app_label"] = o["new_app_label"]
         q = next((v for v in pods.get(rep["name"], []) if v["uid"] == rep["uid"]), None)
         if q is not None:
             rep["restarts_after"] = q["restarts"]
@@ -210,7 +239,7 @@ def _records(ctx: Any, trigger: str, step: str, reps: list[dict[str, Any]]) -> l
             "node_before": rep["node"],
             "replacement_uid": rep.get("new_uid"),
             "replacement_has_quarantine_label": rep.get("new_quarantined"),
-            "replacement_has_app_label": True if rep.get("new_uid") else None,
+            "replacement_has_app_label": rep.get("new_app_label"),
             "contained_at_end": rep["contained_end"],
         }
         out.append(
@@ -225,7 +254,7 @@ def _records(ctx: Any, trigger: str, step: str, reps: list[dict[str, Any]]) -> l
                 t_new_pod_ready=rep["t_new"],
                 restart_count_before=rep["restarts_before"],
                 restart_count_after=max(rep["restarts_before"], rep.get("restarts_after", 0)),
-                extra_step=STEPS[step],
+                extra_step=STEPS.get(f"{trigger}:{step}", STEPS[step]),
                 observations=obs,
             )
         )
@@ -279,7 +308,7 @@ def _batch(ctx: Any, trigger: str, step: str) -> list[dict[str, Any]]:
             rep = _start(ctx, n, i, target, set())
             rep["obs"] = _apply_step(ctx, n, target["name"], step)
             rep["known"] = {v["uid"] for v in _by_rep(ctx)[n]}
-            rep["t_action"] = time.time()
+            rep["t_action"] = time.monotonic()
             reps.append(rep)  # watched from here on, before the trigger is sent
             _trigger(ctx, trigger, n)
 
@@ -300,10 +329,10 @@ def _drain_one(ctx: Any, step: str, rep_no: int) -> dict[str, Any]:
     rep["known"] = {v["uid"] for v in _by_rep(ctx)[name]}
     node = pod["node"]
     procs: list[Any] = []
-    rep["t_action"] = time.time()  # reset when drain starts
+    rep["t_action"] = time.monotonic()  # reset when drain starts
 
     def trigger_all() -> None:
-        rep["t_action"] = time.time()
+        rep["t_action"] = time.monotonic()
         procs.append(
             k.popen(
                 [
@@ -356,4 +385,4 @@ def run(ctx: Any) -> dict[str, Any]:
         for rep in reps:
             rep["obs"]["kubectl_restart_paused"] = restart_paused
         records += _records(ctx, trigger, step, reps)
-    return {"records": records, "notes": NOTES}
+    return {"records": records, "notes": NOTES, "not_measured": NOT_MEASURED}
