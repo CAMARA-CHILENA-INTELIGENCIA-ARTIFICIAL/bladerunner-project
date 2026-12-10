@@ -235,3 +235,47 @@ def test_the_engine_socket_records_and_aborts(tmp_path: Path, silent_actuator: s
     with pytest.raises(RequestRefused) as refused:
         handlers["session.abort"]({"session_id": session_id, "actor": 3})
     assert refused.value.code == "bad_request"
+
+
+def test_the_registry_checks_its_limits_and_its_factory(
+    tmp_path: Path, silent_actuator: str
+) -> None:
+    sessions, sender = _sessions(tmp_path, silent_actuator)
+    options: dict[str, Any] = {
+        "policy": POLICY,
+        "evidence_root": tmp_path,
+        "cluster": "local",
+        "resolver": sessions.resolver,
+        "engine_factory": make_factory(silent_actuator),
+    }
+    with pytest.raises(TypeError):
+        EngineSessions(cancel_sender=object(), **options)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        EngineSessions(cancel_sender=sender, max_sessions=0, **options)
+    one = EngineSessions(cancel_sender=sender, max_sessions=1, **options)
+    _open(one)
+    with pytest.raises(EngineError):
+        _open(one)
+
+    def broken(parts: EngineParts) -> PolicyEngine:
+        raise RuntimeError("no engine")
+
+    failing = EngineSessions(cancel_sender=sender, **{**options, "engine_factory": broken})
+    with pytest.raises(RuntimeError):
+        _open(failing)
+    assert failing.summary() == []
+
+
+def test_unknown_sessions_and_status(tmp_path: Path, silent_actuator: str) -> None:
+    sessions, _ = _sessions(tmp_path, silent_actuator)
+    handlers = engine_handlers(sessions)
+    session_id = _open(sessions, Mode.OBSERVE)
+    assert handlers["status"]({}) == {
+        "sessions": [{"session_id": session_id, "state": "observing"}]
+    }
+    for bad in [{"session_id": "nope", "actor": "bob"}, {"session_id": session_id}]:
+        with pytest.raises(RequestRefused):
+            handlers["session.abort"](bad)
+    with pytest.raises(KeyError):
+        sessions.abort("nope", "bob")
+    assert sessions.engine("nope") is None
