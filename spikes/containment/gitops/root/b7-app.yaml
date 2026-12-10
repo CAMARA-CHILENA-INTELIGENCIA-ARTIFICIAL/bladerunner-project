@@ -1,0 +1,14 @@
+{
+ "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+ "kind": "Kustomization",
+ "metadata": {"name": "b7-app", "namespace": "flux-system"},
+ "spec": {
+  "interval": "30s",
+  "path": "./",
+  "prune": true,
+  "suspend": false,
+  "sourceRef": {"kind": "OCIRepository", "name": "b7-app"},
+  "timeout": "60s",
+  "wait": false
+ }
+}
