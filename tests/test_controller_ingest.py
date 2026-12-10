@@ -182,3 +182,69 @@ def test_a_refused_record_is_raised_with_its_code(tmp_path: Path) -> None:
             ingest.ingest("s-1", "netflow", "observation", {"bytes_out": 1})
     finally:
         ingest.close("s-1")
+
+
+class FakeWorker:
+    """A worker whose answer the test sets: lost, refused, or the event."""
+
+    def __init__(self, outcome: str) -> None:
+        self.outcome = outcome
+        self.closed = False
+
+    def _claim(self) -> None:
+        pass
+
+    def redact(self, key: bytes, payload: object, *, stop: Any = None) -> Any:
+        from bladerunner.hunt.redaction import Redacted
+        from bladerunner.hunt.redaction_worker import RedactionLost
+
+        if self.outcome == "lost":
+            raise RedactionLost("redaction_timeout")
+        return Redacted(None, refused=True)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason"), [("lost", "evidence_lost"), ("refused", "redaction_refused")]
+)
+def test_a_lost_or_refused_redaction_sends_no_field_of_the_event(outcome: str, reason: str) -> None:
+    sent: list[Any] = []
+
+    def send(kind: str, args: Any) -> object:
+        sent.append(args["event"])
+        return {"citation": "events/000001"}
+
+    ingest = SensorIngest(send, worker_factory=lambda: FakeWorker(outcome))  # type: ignore[arg-type,return-value]
+    ingest.open("s-1")
+    ingest.ingest("s-1", "netflow", "observation", {"token": TOKEN})
+    ingest.close("s-1")
+    assert sent[0]["limits_hit"] == [reason]
+    assert TOKEN not in repr(sent[0])
+    if outcome == "lost":
+        assert sent[0]["fields"]["evidence_lost"] == "redaction_timeout"
+        assert sent[0]["fields"]["fingerprint"].startswith("secret:hmac-sha256:")
+    else:
+        assert sent[0]["fields"] == {}
+
+
+def test_the_ingest_checks_its_limits_and_the_engine_answer() -> None:
+    with pytest.raises(ValueError):
+        SensorIngest(lambda kind, args: None, max_sessions=0)
+    ingest = SensorIngest(
+        lambda kind, args: {"nope": 1},
+        worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
+        max_sessions=1,
+    )
+    ingest.open("s-1")
+    with pytest.raises(ValueError):
+        ingest.open("s-1")
+    with pytest.raises(ValueError):
+        ingest.open("s-2")
+    from bladerunner.controller.wire import WireError
+
+    with pytest.raises(WireError):
+        ingest.ingest("s-1", "netflow", "observation", {"bytes_out": 1})
+    ingest.close("s-1")
+    ingest.close("s-1")  # closing twice is harmless
