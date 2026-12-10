@@ -170,14 +170,16 @@ def _fields(settings: Any) -> dict[str, object]:
 # --- the controller --------------------------------------------------------------------------
 
 
-def _controller_settings(tmp_path: Path, cluster: str = "kind-bladerunner") -> ControllerSettings:
+def _controller_settings(
+    tmp_path: Path, cluster: str = "kind-bladerunner", engine_uid: int = 10002
+) -> ControllerSettings:
     fields = {
         "cluster": cluster,
         "policy_dir": str(POLICIES),
         "control_socket": str(tmp_path / "control.sock"),
         "engine_socket": str(tmp_path / "engine.sock"),
         "resolver_socket": str(tmp_path / "resolver.sock"),
-        "engine_uid": 10002,
+        "engine_uid": engine_uid,
     }
     return ControllerSettings.load(_write(tmp_path, "controller.json", fields))
 
@@ -335,10 +337,14 @@ def test_the_existing_cli_is_kept_next_to_the_process_scripts() -> None:
 def test_the_engine_and_controller_serve_their_unix_sockets(tmp_path: Path) -> None:
     from bladerunner.controller.server import unix_client
     from bladerunner.controller.wire import call
+    from bladerunner.engine.resolver import ResolverUnavailable
 
-    engine = build_engine(_engine_settings(tmp_path, controller_uid=os.geteuid()), load_key=_keys)
+    euid = os.geteuid()
+    engine = build_engine(_engine_settings(tmp_path, controller_uid=euid), load_key=_keys)
+    pod = {"kind": "Pod", "metadata": {"name": "agent-0", "namespace": "agents", "uid": UID}}
+    spy = SpyClient({"/api/v1/namespaces/agents/pods/agent-0": pod})
     controller = build_controller(
-        _controller_settings(tmp_path), env={}, client_factory=lambda env: SpyClient()
+        _controller_settings(tmp_path, engine_uid=euid), env={}, client_factory=lambda env: spy
     )
     engine.start()
     controller.start()
@@ -346,9 +352,23 @@ def test_the_engine_and_controller_serve_their_unix_sockets(tmp_path: Path) -> N
         with unix_client(tmp_path / "engine.sock", 5.0) as conn:
             assert call(conn, "ping")["process"] == "engine"  # type: ignore[index]
         with unix_client(tmp_path / "control.sock", 5.0) as conn:
-            assert call(conn, "sessions") == []
+            assert call(conn, "status") == {
+                "process": "controller",
+                "cluster": "kind-bladerunner",
+                "engine": {"sessions": []},
+            }
         assert (os.stat(tmp_path / "control.sock").st_mode & 0o777) == 0o600
         assert (os.stat(tmp_path / "engine.sock").st_mode & 0o777) == 0o660
+        assert (os.stat(tmp_path / "resolver.sock").st_mode & 0o777) == 0o660
+        target = TargetRef(
+            cluster="kind-bladerunner", namespace="agents", kind="Pod", name="agent-0", uid=UID
+        )
+        assert engine.sessions.resolver.current_uid(target) == UID  # over resolver.sock
+        impostor = engine_process.controller_connector(tmp_path / "resolver.sock", euid + 1)
+        with pytest.raises(ConnectionRefusedError):
+            impostor()
+        with pytest.raises(ResolverUnavailable):
+            engine_process.RemoteTargetResolver(impostor).current_uid(target)
     finally:
         controller.stop()
         engine.stop()
@@ -437,3 +457,25 @@ def test_a_main_that_starts_runs_until_its_signal(
         {"k_act_file": "/keys/k_act", "listen_host": "127.0.0.1", "listen_port": _free_port()},
     )
     assert actuator_main(["--config", str(config)]) == 0
+
+
+def test_the_engine_builds_each_session_engine_from_the_policy_and_its_sender(
+    tmp_path: Path,
+) -> None:
+    from datetime import timedelta
+
+    engine = build_engine(_engine_settings(tmp_path), load_key=_keys)
+    session = engine.sessions.open(
+        namespace="agents",
+        kind="Pod",
+        name="agent-0",
+        ttl=timedelta(minutes=5),
+        opened_by="alice",
+    )
+    policy_engine = engine.sessions.engine(session.info.session_id)
+    assert policy_engine is not None
+    assert policy_engine._cancel_sender is engine.cancel_sender
+    assert engine_process.UnconfirmedContainment().check(object()) is False
+    assert engine.handlers["status"]({}) == {
+        "sessions": [{"session_id": session.info.session_id, "state": session.state.value}]
+    }

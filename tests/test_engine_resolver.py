@@ -180,3 +180,25 @@ def test_a_failed_cluster_lookup_is_a_code_without_its_text() -> None:
     assert refused.value.code == "unresolved"
     with pytest.raises(ValueError):
         RemoteTargetResolver(lambda: socket.socket(), deadline_s=0)
+
+
+def test_a_refusal_of_the_controller_is_unavailable() -> None:
+    """The controller's ``unresolved`` (its cluster lookup failed) is not a uid either."""
+    from bladerunner.controller.wire import RequestRefused
+
+    def refuse(args: object) -> object:
+        raise RequestRefused("unresolved")
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    server = ControlServer(
+        listener, {"resolve_target": refuse}, authorize=lambda c: True, timeout_s=2
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        remote = RemoteTargetResolver(_connector(listener.getsockname()[1]), deadline_s=2)
+        with pytest.raises(ResolverUnavailable):
+            remote.current_uid(TARGET)
+    finally:
+        server.close()
+        thread.join(5)
