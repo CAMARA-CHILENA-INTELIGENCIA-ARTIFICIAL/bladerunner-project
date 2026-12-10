@@ -100,3 +100,15 @@ def test_checkouts_fetch_submodules_without_persisting_credentials() -> None:
 def test_review_and_spike_never_fetch_submodules() -> None:
     for name in sorted(WITHOUT_SUBMODULES):
         assert "submodules" not in (WORKFLOWS / name).read_text(encoding="utf-8"), name
+
+
+CODEQL_CONFIG = WORKFLOWS.parent / "codeql" / "codeql-config.yml"
+
+
+def test_codeql_ignores_the_vendored_submodule() -> None:
+    assert CODEQL_CONFIG.is_file()
+    lines = [line.strip() for line in CODEQL_CONFIG.read_text(encoding="utf-8").splitlines()]
+    assert "paths-ignore:" in lines
+    assert "- vendor/**" in lines
+    workflow = (WORKFLOWS / "codeql.yml").read_text(encoding="utf-8")
+    assert "config-file: ./.github/codeql/codeql-config.yml" in workflow

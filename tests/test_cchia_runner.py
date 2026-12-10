@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -17,9 +18,9 @@ import pytest
 from bladerunner.cchia import runner
 from tests.cchia_fakes import fake_config
 
-# PYTHONUTF8 fixes the child's encoding; on POSIX an explicit LC_ALL keeps the child interpreter
-# from coercing the C locale itself (PEP 538 would add LC_CTYPE).
-ALLOWED = {"PATH", "SYSTEMROOT", "KUBECONFIG", "PYTHONUTF8"} | (
+# On POSIX an explicit LC_ALL keeps the child interpreter from coercing the C locale itself
+# (PEP 538 would add LC_CTYPE). TMP, TEMP and TMPDIR point at the run's private temp dir.
+ALLOWED = {"PATH", "SYSTEMROOT", "KUBECONFIG", "TMP", "TEMP", "TMPDIR"} | (
     set() if os.name == "nt" else {"LC_ALL"}
 )
 
@@ -73,7 +74,7 @@ def test_the_child_environment_holds_only_the_allowed_variables(
     env = json.loads((output / "seen.json").read_text(encoding="utf-8"))["env"]
     assert {key.upper() for key in env} <= ALLOWED
     assert env["KUBECONFIG"] == str(kubeconfig)
-    assert env.get("PYTHONUTF8") == "1"
+    assert "PYTHONUTF8" not in env
     if os.name != "nt":
         assert env.get("LC_ALL") == "C.UTF-8"
     assert "BR_PARENT_ONLY" not in env
@@ -118,7 +119,7 @@ def test_no_collector_runs_unless_asked(tmp_path: Path) -> None:
 def test_the_argv_starts_with_an_isolated_interpreter(tmp_path: Path) -> None:
     config = fake_config(tmp_path / "fake", "env")
     argv = runner.build_argv(config, tmp_path / "out", tmp_path / "target", "agents")
-    assert argv[:3] == [str(config.python), "-I", str(config.entry)]
+    assert argv[:5] == [str(config.python), "-I", "-X", "utf8", str(config.entry)]
 
 
 @pytest.mark.parametrize("collector", ["gh-repo-security", "kubectl-rbac --all", ""])
@@ -467,3 +468,28 @@ def test_without_collectors_path_is_only_the_interpreter(tmp_path: Path) -> None
 
 def test_a_cycle_in_the_process_table_ends() -> None:
     assert runner._descendants(10, [(11, 10), (10, 11), (12, 11), (12, 11)]) == {11, 12}
+
+
+# --- Final-review wave: I-2 (a private temp dir), N1 (-X utf8, not PYTHONUTF8) ---
+
+TEMP_VARS = ("TMP", "TEMP", "TMPDIR")
+
+
+def test_the_child_temp_dir_is_private_to_the_run(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    assert (
+        runner.run(fake_config(tmp_path / "fake", "env"), output, "agents").outcome == "completed"
+    )
+    seen = json.loads((output / "seen.json").read_text(encoding="utf-8"))
+    work = Path(seen["cwd"]).resolve()
+    for name in TEMP_VARS:
+        value = Path(seen["env"][name]).resolve()
+        assert value.parent == work, name
+        assert value != Path(tempfile.gettempdir()).resolve()
+    assert not work.exists()  # removed with the run
+
+
+def test_utf8_mode_comes_from_the_argv_not_the_environment(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")
+    argv = runner.build_argv(config, tmp_path / "out", tmp_path / "target", "agents")
+    assert argv[:5] == [str(config.python), "-I", "-X", "utf8", str(config.entry)]

@@ -182,14 +182,6 @@ def test_an_output_the_evidence_refuses_gives_no_evidence(
     assert (kind, payload["reason"]) == ("cchia_unavailable", "output_refused")
 
 
-def test_a_missing_schema_gives_no_evidence(tmp_path: Path) -> None:
-    data = assessment(result("CCHIA-K8S-001", "PASS"))
-    config = fake_config(tmp_path / "fake", "assessment", assessment=data)
-    assessor = cchia.CchiaAssessor(config)  # the fake's folder has no schemas/
-    kind, payload = assessor("before", SimpleNamespace(scope=SCOPE), _store(tmp_path / "ev"))  # type: ignore[arg-type]
-    assert (kind, payload["reason"]) == ("cchia_unavailable", "schema_unavailable")
-
-
 def test_the_default_config_points_at_the_venv_and_the_submodule() -> None:
     config = cchia.default_config(ROOT)
     assert config.entry == ROOT / cchia.SUBMODULE / "scripts" / "cchia.py"
@@ -330,3 +322,92 @@ def test_an_output_replaced_by_a_link_is_unlinked_not_followed(tmp_path: Path) -
     _, payload = assessor("before", SimpleNamespace(scope=SCOPE), _store(tmp_path / "ev"))  # type: ignore[arg-type]
     assert (payload["reason"], payload["output_removed"]) == ("output_refused", True)
     assert (outside / "keep.txt").read_text(encoding="utf-8") == "kept"
+
+
+# --- Final-review wave: I-1 (abort and expiry never wait for CCHIA), N5 (schema loaded once) ---
+
+
+class SpyAssessor:
+    """Records the phases it was asked to run."""
+
+    def __init__(self) -> None:
+        self.phases: list[str] = []
+
+    def __call__(
+        self, phase: str, info: SessionInfo, recorder: Recorder
+    ) -> tuple[str, Mapping[str, object]]:
+        self.phases.append(phase)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+
+def _closing_cchia(hunt: Any) -> dict[str, object]:
+    return hunt.recorder.of_type("cchia_unavailable")[-1]  # type: ignore[no-any-return]
+
+
+def test_an_abort_seals_without_running_the_after_pass() -> None:
+    from tests.test_hunt_session import Hunt, State
+
+    spy = SpyAssessor()
+    hunt = Hunt(State.OBSERVING, assessor=spy)
+    hunt.apply(Event.ABORT)
+    assert spy.phases == ["before"]
+    assert _closing_cchia(hunt) == {"phase": "after", "status": "no_evidence", "reason": "aborted"}
+    assert hunt.session.manifest_sha256 is not None
+
+
+def test_an_expired_ttl_seals_without_running_the_after_pass() -> None:
+    from tests.test_hunt_session import TTL, Hunt, State
+
+    spy = SpyAssessor()
+    hunt = Hunt(State.OBSERVING, assessor=spy)
+    hunt.clock.advance(TTL + timedelta(seconds=1))
+    assert hunt.session.state is State.CLOSED
+    assert spy.phases == ["before"]
+    assert _closing_cchia(hunt) == {"phase": "after", "status": "no_evidence", "reason": "expired"}
+
+
+def test_a_normal_close_still_runs_the_after_pass() -> None:
+    from tests.test_hunt_session import Hunt, State
+
+    spy = SpyAssessor()
+    hunt = Hunt(State.VERIFYING, assessor=spy)
+    hunt.engine.verified(held=True)
+    hunt.engine.conclude()
+    assert hunt.session.state is State.CLOSED
+    assert spy.phases == ["before", "after"]
+
+
+def test_an_abort_never_starts_the_cchia_runner(tmp_path: Path) -> None:
+    calls: list[Path] = []
+
+    def spy_runner(config: Any, output: Path, namespace: str) -> Any:
+        calls.append(output)
+        if len(calls) > 1:
+            raise AssertionError("CCHIA ran on an abort")
+        output.mkdir()
+        return cchia.RunResult("failed", 1, output)
+
+    config = fake_config(tmp_path / "fake", "env")
+    session = open_session(
+        tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA, runner=spy_runner)
+    )
+    close_and_verify(tmp_path / "ev", session)
+    assert len(calls) == 1
+    assert [p["reason"] for _, p in cchia_events(tmp_path / "ev", session)] == ["failed", "aborted"]
+
+
+def test_the_schema_is_loaded_once_before_any_run(tmp_path: Path) -> None:
+    (tmp_path / "schemas").mkdir()  # the skill root is the parent of the fake's folder
+    schema_file = tmp_path / "schemas" / "assessment.schema.json"
+    schema_file.write_text(json.dumps(SCHEMA), encoding="utf-8")
+    data = assessment(result("CCHIA-K8S-001", "PASS"))
+    assessor = cchia.CchiaAssessor(fake_config(tmp_path / "fake", "assessment", assessment=data))
+    schema_file.write_text(json.dumps({"type": "string"}), encoding="utf-8")  # changed after
+    _, payload = assessor("before", SimpleNamespace(scope=SCOPE), _store(tmp_path / "ev"))  # type: ignore[arg-type]
+    assert payload["status"] == "evidence"
+
+
+def test_an_unusable_schema_is_refused_when_the_assessor_is_built(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")  # its folder has no schemas/
+    with pytest.raises(ValueError):
+        cchia.CchiaAssessor(config)
