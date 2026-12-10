@@ -333,6 +333,31 @@ def test_the_process_killer_is_never_instantiated() -> None:
     assert check_process_killer(_sources()) == []
 
 
+# --- where the session's gates live ---------------------------------------------------
+
+HUNT = ROOT / "src" / "bladerunner" / "hunt"
+SESSION_MAX_LINES = 1_700
+
+
+def _defined_methods(path: Path, cls: str) -> set[str]:
+    """Names of the functions defined directly in class ``cls`` of ``path``."""
+    assert path.is_file(), f"{path.name} does not exist"
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.ClassDef) and node.name == cls:
+            return {item.name for item in node.body if isinstance(item, ast.FunctionDef)}
+    raise AssertionError(f"{path.name} has no class {cls}")
+
+
+def test_the_engine_gate_and_the_approval_gate_live_outside_the_session() -> None:
+    assert "bind_engine" in _defined_methods(HUNT / "engine_gate.py", "_EngineGate")
+    assert "settle_approval" in _defined_methods(HUNT / "approval_gate.py", "_ApprovalGate")
+    session = HUNT / "session.py"
+    assert "bind_engine" not in _defined_methods(session, "HuntSession")
+    assert "settle_approval" not in _defined_methods(session, "HuntSession")
+    lines = len(session.read_text(encoding="utf-8").splitlines())
+    assert lines < SESSION_MAX_LINES, f"session.py has {lines} lines"
+
+
 # --- red proofs: each check reports a violating probe ---------------------------------
 
 OTHER = "src/bladerunner/other.py"
