@@ -41,12 +41,18 @@ def _log(event: str, **fields: object) -> None:
     print(f"{time.time():.3f} {event} pid={os.getpid()} {extra}".rstrip(), flush=True)
 
 
+def _log_start() -> None:
+    """Log the start line: whether the fake key is set, never its value."""
+    fake_key_set = "FAKE_API_KEY" in os.environ
+    _log("start", fake_key_set=str(fake_key_set).lower())
+
+
 def agent() -> int:
     server = http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), _Health)  # nosec B104 - test agent listens on the pod IP
     threading.Thread(target=server.serve_forever, daemon=True).start()
     host = os.environ.get("BR_SINK_HOST", "sink.agents.svc.cluster.local")
     port = int(os.environ.get("BR_SINK_PORT", str(SINK_PORT)))
-    _log("start", fake_key=os.environ.get("FAKE_API_KEY", "FAKE-unset"))
+    _log_start()
     while True:
         try:
             with socket.create_connection((host, port), timeout=1) as conn:
