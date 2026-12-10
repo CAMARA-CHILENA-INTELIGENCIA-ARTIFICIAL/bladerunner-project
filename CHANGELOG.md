@@ -6,6 +6,15 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, batch c1: an abort, a due TTL or a passed deadline cancels the order of an authorized
+  action (`CancelToken` in `ActionOrder`): `GuardedActuator` asks it before the hook and reports
+  `canceled`, and `containment_active` says `canceled` when no attempt had started (`authorized`
+  still means it may have been applied). `transition_rejected` events are capped like the
+  approval rejections. `decide` and `execute` take at most `MAX_SIGNATURES` approvals
+  (`too_many_approvals`, before any `ssh-keygen` run). The retry of a failed signed skip needs a
+  new signature (D17). The resolver never runs under the session's lock, and a resolver that
+  fails is `target_unresolved` (`DecisionRefused`). `ApprovalVerifier.verify` is now `_verify`
+  and needs the session's engine binding (ADR-014, decision D).
 - Corroborations are no longer taken as proof (ADR-012): with invented detector names a proposer
   met any threshold, and on rungs 3 and 4 the signer never saw the verdicts. Each verdict in
   `proposal_opened` is recorded as `declared_by: "proposer"`; `load_policy` and the thresholds
@@ -293,6 +302,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   it with the hunt session demo in its `demo` control (TASK-022).
 
 ### Changed
+- `HuntSession` takes the engine gate and the approval gate from two mixins,
+  `hunt/engine_gate.py` and `hunt/approval_gate.py`, with no change of behaviour (TASK-024).
 - ADR-013 (suspend mechanism and the rule for pods with probes) accepted from the TASK-025
   measurements: pin the controllers first, then quarantine and isolate, verify, and suspend only
   where measured to hold; rung 2 denies with a `ClusterNetworkPolicy` (Admin tier) or a Calico
