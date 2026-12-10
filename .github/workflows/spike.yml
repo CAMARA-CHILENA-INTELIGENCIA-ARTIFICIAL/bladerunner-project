@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - name: Verify pins
         run: python3 scripts/k8s_pins.py spikes/containment/pins.json
-      - name: Bring up br-spike
+      - name: Bring up br-spike (KIND="" and KUBECTL="" force the pinned downloads)
         env:
           KIND: ""
           KUBECTL: ""

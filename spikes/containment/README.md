@@ -22,7 +22,7 @@ Python standard library for everything with logic.
 | `cluster/kustomization.yaml` | Calico + metrics-server (`--kubelet-insecure-tls`) + Flux + registry, every image rewritten to its digest |
 | `cluster/registry.yaml` | In-cluster `registry:3` (Flux `OCIRepository` source, populated with `flux push artifact`) |
 | `guard.py` | Context guard (D4): isolated kubeconfig from `kind get kubeconfig`, only `kind-br-spike` / `kind-bladerunner` |
-| `lib.sh`, `up.sh`, `down.sh` | Verified tools, guard, cluster lifecycle |
+| `tools.sh`, `lib.sh`, `up.sh`, `down.sh` | Pinned-tool resolver (an unpinned or empty KIND/KUBECTL means the pinned download), guard, cluster lifecycle |
 | `load_agent.sh` | Reproducible build of the test agent, `kind load`, digest check on every node |
 | `sanity.sh` | Bring-up evidence and the deny-all `NetworkPolicy` sanity check |
 | `workloads.py` | Agent Deployments per variant (A: PID 1, B: `shareProcessNamespace`) and probe (none, exec, httpGet, tcpSocket; period 5, failure 3, timeout 1), sink, `agents` namespace with PSA restricted |
@@ -66,6 +66,8 @@ call uses the guarded, isolated one.
 | ghcr.io/fluxcd/kustomize-controller | v1.10.2 | `sha256:e122808057ef0f6a3cb7fbd8e256b5a528d8a59f41d237f2d6664f54481c26d9` |
 | registry (CNCF Distribution) | 3 | `sha256:66d78699d82f4e3d727920a71d4eea2fca96629a9179a92e3e5374c93283fdf5` |
 | gcr.io/distroless/python3-debian13:nonroot | Python 3.13.5 | `sha256:ea9e345788506e3b546f48ac256f461ab4c98bd08360878ae27fb1ec500304f0` |
+
+The Calico `manifests/calico.yaml` hash was cross-checked once, at planning time, against the copy inside `release-v3.33.1.tgz` listed in that release's `SHA256SUMS` (see the M1-C design, D2).
 
 Image digests are the multi-arch index digests (`docker buildx imagetools
 inspect`). Licenses: Apache-2.0 for all of the above; distroless images carry

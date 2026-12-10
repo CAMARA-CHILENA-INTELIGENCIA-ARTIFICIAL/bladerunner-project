@@ -16,7 +16,7 @@ from typing import Any
 
 VERDICTS = ("holds", "holds_with_step", "does_not_hold")
 PROBES = ("none", "exec", "httpGet", "tcpSocket")
-MIN_REPS = 5
+MIN_REPS = 10
 TIMES = ("t_action", "t_first_probe_fail", "t_restart", "t_revert", "t_new_pod_ready")
 FIELDS = (
     "case",

@@ -11,8 +11,8 @@ mkdir -p "$RESULTS"
 if ! "$KIND" get clusters | grep -qx "$CLUSTER"; then
   bootstrap="$(mktemp -d "${TMPDIR:-/tmp}/br-kind-XXXXXX")"
   # kind writes its kubeconfig here, never to ~/.kube/config.
-  "$KIND" create cluster --config "$SPIKE_DIR/cluster/kind.yaml" \
-    --kubeconfig "$bootstrap/kubeconfig" --wait 0s
+  "$KIND" create cluster --kubeconfig "$bootstrap/kubeconfig" \
+    --config "$SPIKE_DIR/cluster/kind.yaml" --wait 0s
 fi
 use_cluster
 

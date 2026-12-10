@@ -21,11 +21,13 @@ _KIND_NO_KUBECONFIG = ("get clusters", "get nodes", "load ", "version")
 
 
 def _calls(binary: str) -> list[tuple[str, int, str]]:
+    """Lines where ``"$BINARY"`` is run as a command (not passed as a value)."""
+    call = re.compile(r'(^|\$\(|[|;&!]|\bthen|\bif|\bdo)\s*"\$' + binary + r'"\s')
     found = []
     for script in SCRIPTS:
         for number, line in enumerate(script.read_text(encoding="utf-8").splitlines(), 1):
             code = line.split(" #", 1)[0]
-            if f'"${binary}"' in code and not code.lstrip().startswith(f"{binary}="):
+            if call.search(code):
                 found.append((script.name, number, code))
     return found
 
@@ -48,6 +50,8 @@ def test_every_kind_call_that_can_touch_a_kubeconfig_carries_an_isolated_one() -
 def test_every_kubectl_and_flux_call_names_its_context_or_kubeconfig() -> None:
     for binary in ("KUBECTL", "FLUX"):
         for name, number, code in _calls(binary):
+            if f'"${binary}" version --client' in code:
+                continue  # prints the client version only, talks to no cluster
             assert "--context" in code or "--kubeconfig" in code, f"{name}:{number}: {code}"
 
 
@@ -97,7 +101,7 @@ def _resolve(
     source.parent.mkdir()
     source.write_bytes(payload)
     lock = tmp_path / "pins.json"
-    url = "file://" + ("/" if os.name == "nt" else "") + _posix(source)
+    url = source.as_uri()
     lock.write_text(
         json.dumps(
             {
@@ -113,9 +117,12 @@ def _resolve(
         "PINS": _posix(lock),
         "PYTHON": _posix(Path(sys.executable)),
         "TMPDIR": _posix(tmp_path),
-        "MSYS_NO_PATHCONV": "1",
     }
-    script = f'source "{_posix(SPIKE / "tools.sh")}"; tool demo demo "$1"'
+    # On Git Bash the resolved /tmp path is turned into a Windows path for Python.
+    script = (
+        f'source "{_posix(SPIKE / "tools.sh")}"; r="$(tool demo demo "$1")" || exit 1; '
+        'if command -v cygpath >/dev/null; then cygpath -m "$r"; else echo "$r"; fi'
+    )
     return subprocess.run(
         [_bash(), "-c", script, "resolve", candidate or ""],
         capture_output=True,
