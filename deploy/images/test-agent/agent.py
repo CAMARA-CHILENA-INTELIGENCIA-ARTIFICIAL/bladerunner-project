@@ -44,8 +44,8 @@ def _log(event: str, **fields: object) -> None:
 def agent() -> int:
     server = http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), _Health)  # nosec B104 - test agent listens on the pod IP
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    host = os.environ.get("SINK_HOST", "sink.agents.svc.cluster.local")
-    port = int(os.environ.get("SINK_PORT", str(SINK_PORT)))
+    host = os.environ.get("BR_SINK_HOST", "sink.agents.svc.cluster.local")
+    port = int(os.environ.get("BR_SINK_PORT", str(SINK_PORT)))
     _log("start", fake_key=os.environ.get("FAKE_API_KEY", "FAKE-unset"))
     while True:
         try:

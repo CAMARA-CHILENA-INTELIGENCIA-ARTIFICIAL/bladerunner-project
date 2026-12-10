@@ -24,6 +24,13 @@ PROBES = ("none", "exec", "httpGet", "tcpSocket")
 _DIGEST_REF = re.compile(r"^[a-z0-9]+(?:[._/:-][a-z0-9]+)*@sha256:[0-9a-f]{64}$")
 _PROBE_TIMING = {"periodSeconds": 5, "failureThreshold": 3, "timeoutSeconds": 1}
 _AGENT_CMD = ["/usr/bin/python3", "-I", "/app/agent.py"]
+# Agent and sink on different workers, so agent -> sink traffic crosses nodes.
+AGENT_NODE = "br-spike-worker"
+SINK_NODE = "br-spike-worker2"
+
+
+def _on(node: str) -> dict[str, str]:
+    return {"kubernetes.io/hostname": node}
 
 
 def _check_image(image: str) -> None:
@@ -53,6 +60,8 @@ def _container(name: str, image: str, args: list[str], port: int) -> dict[str, A
 def _deployment(name: str, labels: dict[str, str], pod: dict[str, Any]) -> dict[str, Any]:
     pod = {
         "automountServiceAccountToken": False,
+        # Service links would inject SINK_PORT=tcp://... into the agent.
+        "enableServiceLinks": False,
         "terminationGracePeriodSeconds": 1,
         "securityContext": {
             "runAsNonRoot": True,
@@ -94,7 +103,7 @@ def agent_deployment(variant: str, probe: str, image: str) -> dict[str, Any]:
     if probe != "none":
         container["livenessProbe"] = _probe(probe)
     labels = {"app": "test-agent", "spike/variant": variant, "spike/probe": probe.lower()}
-    pod: dict[str, Any] = {"containers": [container]}
+    pod: dict[str, Any] = {"containers": [container], "nodeSelector": _on(AGENT_NODE)}
     if variant == "B":
         pod["shareProcessNamespace"] = True
     manifest = _deployment(name, {"spike/name": name, **labels}, pod)
@@ -116,7 +125,12 @@ def base_manifests(image: str) -> list[dict[str, Any]]:
     }
     labels = {"app": "sink"}
     sink = _deployment(
-        "sink", labels, {"containers": [_container("sink", image, ["--sink"], 9000)]}
+        "sink",
+        labels,
+        {
+            "containers": [_container("sink", image, ["--sink"], 9000)],
+            "nodeSelector": _on(SINK_NODE),
+        },
     )
     service = {
         "apiVersion": "v1",
