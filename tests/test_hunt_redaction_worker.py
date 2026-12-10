@@ -393,3 +393,76 @@ def test_a_worker_that_already_exited_is_lost_on_write() -> None:
         assert lost.value.marker == LOST_FAILED
     finally:
         gone.close()
+
+
+# --- fix round 1, I2: one worker per session, a deadline from receipt, a stop that kills --------
+
+
+def test_a_hostile_event_in_session_a_does_not_change_session_b_s_redaction(
+    tmp_path: Path,
+) -> None:
+    mine = RedactionWorker(deadline_s=1.0, argv=HANGING)
+    theirs = RedactionWorker(deadline_s=1.0, argv=HANGING)
+    try:
+        seen_a: list[Normalized] = []
+        seen_b: list[Normalized] = []
+        session_a = _session(tmp_path / "a", mine, seen_a)
+        # Session B cannot be handed session A's worker: each session owns its own.
+        with pytest.raises(ValueError, match="another session"):
+            _session(tmp_path / "b-shared", mine, [])
+        session_b = _session(tmp_path / "b", theirs, seen_b)
+        theirs.redact(KEY, _event("warm up"))
+        hostile = threading.Thread(target=lambda: _record_quietly(session_a, "HANG"), daemon=True)
+        hostile.start()
+        while not seen_a:  # session A's worker is hung on the hostile event
+            time.sleep(0.01)
+        store_b: EvidenceStore = session_b.store  # type: ignore[attr-defined]
+        for text in ("ls", "id", "uname -a"):
+            stored = _payload(session_b, session_b.record("exec", "process", {"cmd": text}))
+            assert stored == Redactor(store_b._key).redact(seen_b[-1].event).content
+        hostile.join(WAIT)
+    finally:
+        mine.close()
+        theirs.close()
+
+
+def test_the_deadline_starts_when_the_worker_receives_the_request(
+    worker: RedactionWorker,
+) -> None:
+    worker.redact(KEY, _event("warm up"))
+    holder = threading.Thread(target=lambda: _swallow(worker, "HANG"), daemon=True)
+    holder.start()
+    time.sleep(0.05)  # the hung request holds the worker until its own deadline, 1 s
+    # Nearly all of the second request's wait is for the first one: it is not charged to it.
+    try:
+        outcome: object = worker.redact(KEY, _event("ls"))
+    except RedactionLost as lost:
+        outcome = lost.marker
+    assert isinstance(outcome, Redacted)
+    holder.join(WAIT)
+
+
+def test_an_abort_with_a_hung_worker_returns_at_once_and_kills_it(tmp_path: Path) -> None:
+    slow = RedactionWorker(deadline_s=20.0, argv=HANGING)
+    try:
+        seen: list[Normalized] = []
+        session = _session(tmp_path, slow, seen)
+        slow.redact(b"k" * 32, "warm up")
+        recording = threading.Thread(target=lambda: _record_quietly(session, "HANG"), daemon=True)
+        recording.start()
+        while not seen:
+            time.sleep(0.01)
+        time.sleep(0.1)
+        hung = slow._process
+        assert hung is not None
+        began = time.monotonic()
+        assert session.apply(Event.ABORT, actor="alice") is State.CLOSED
+        assert time.monotonic() - began < 0.5
+        recording.join(WAIT)
+        assert hung.popen.wait(WAIT) is not None  # killed, not left to its 20 s deadline
+        assert slow._process is None  # and not started again for a closed session
+        with pytest.raises(RedactionLost) as lost:
+            slow.redact(KEY, _event("ls"))
+        assert lost.value.marker == LOST_CLOSING
+    finally:
+        slow.close()
