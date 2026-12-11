@@ -535,3 +535,38 @@ def test_every_session_the_engine_opens_records_its_signer_config(tmp_path: Path
         (Path(settings.evidence_dir) / session.info.session_id / "session.json").read_text("utf-8")
     )
     assert recorded["signer_config"] == settings.signer_config
+
+
+def test_the_controller_talks_only_to_an_engine_socket_served_by_engine_uid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final review CR M7: as the engine checks the controller's uid on resolver.sock, the
+    controller checks the engine's on engine.sock (``SO_PEERCRED``) before it sends anything."""
+    from bladerunner.controller import controller_process
+    from bladerunner.controller import server as server_module
+
+    far_ends: list[socket.socket] = []
+
+    def client(path: Path, timeout_s: float) -> socket.socket:
+        near, far = socket.socketpair()
+        near.settimeout(timeout_s)
+        far_ends.append(far)
+        return near
+
+    monkeypatch.setattr(server_module, "unix_client", client)
+    monkeypatch.setattr(controller_process, "unix_client", client)
+    monkeypatch.setattr(server_module, "peer_uid", lambda conn: 4242)  # not engine_uid
+    controller = build_controller(
+        _controller_settings(tmp_path, engine_uid=10002),
+        env={},
+        client_factory=lambda env: SpyClient(),
+    )
+    try:
+        assert controller.handlers["status"]({})["engine"] == "unreachable"  # type: ignore[index]
+        assert far_ends
+        for far in far_ends:
+            far.settimeout(1.0)
+            assert far.recv(1024) == b"", "a request reached a server that is not the engine"
+    finally:
+        for far in far_ends:
+            far.close()
