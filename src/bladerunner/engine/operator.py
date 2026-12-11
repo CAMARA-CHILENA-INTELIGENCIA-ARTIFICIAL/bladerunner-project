@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""What the engine answers the operator's commands (C18), relayed by the controller.
+
+``bladerunner-ctl`` runs in the controller container and talks to the controller's operator
+socket; the controller relays each command to the engine socket (``controller.operator``). The
+controller holds no key, so nothing it relays is trusted here: every argument is hostile input,
+checked field by field, and every signature is verified by the engine itself, with the session's
+verifier over the policy's ``allowed_signers`` (the same trust root as every approval). A
+compromised controller can open, close and abort sessions and read what the operator reads; it
+cannot make the engine act or extend a session without a human signature the engine verified.
+
+* ``session.open``: a session on one object of the configured cluster, ``observe`` unless
+  ``enforce`` is asked for **with** the version of the policy the engine runs (``policy``), so
+  enforcement is never declared by default or under another policy. The session takes
+  ``prepare`` at once; ``session.sensors_ready`` takes it to ``observing`` once the controller's
+  sensor ingest is open.
+* ``session.status``, ``session.abort`` (in ``engine.sessions``) and ``session.close``. A close is
+  orderly: with a containment that held it concludes (``containment_held``); with no action in
+  progress it closes the session (an ``abort`` event, detail ``operator_close``, the only way the
+  lifecycle closes an open session on a person's request); with an action in progress or a
+  containment not verified it is refused (``not_closable``): ``abort`` stops anything.
+* ``session.extension_request`` writes a checkpoint and returns the bytes to sign for an
+  extension; ``session.extend`` takes those bytes and their signatures.
+* ``proposals.list``, ``proposals.show`` (writes the checkpoint of what was shown and returns the
+  bytes to sign) and ``proposals.submit_approval``: the engine decides with the approval it
+  verified, and executes only a decision that **required** a signature and found it; the action
+  runs on the engine's own thread (``run``), then its verification. ``decide`` and ``execute``
+  are not commands.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from collections.abc import Callable, Mapping
+from datetime import timedelta
+from typing import Final
+
+from pydantic import ValidationError
+
+from bladerunner.approval.verifier import MAX_PAYLOAD_BYTES, MAX_SIGNATURES
+from bladerunner.controller.wire import Handler, RequestRefused
+from bladerunner.engine.sessions import EngineSessions
+from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.proposals import PROPOSAL_ID, ApprovalRequest, TargetRef
+from bladerunner.hunt.session import (
+    MAX_EXTENSION,
+    MAX_TTL,
+    SESSION_ID,
+    ExtensionRejected,
+    HuntSession,
+    Mode,
+    ScopeNotHuntable,
+    TransitionRejected,
+)
+from bladerunner.policy.engine import (
+    DecisionRefused,
+    EngineError,
+    NoOpenProposal,
+    PolicyEngine,
+)
+from bladerunner.policy.models import Decision, Outcome
+
+logger = logging.getLogger(__name__)
+
+ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
+MAX_SIGNATURE_TEXT: Final = 64 * 1024
+CLOSE_DETAIL: Final = "operator_close"
+_ANY_UID: Final = "00000000-0000-0000-0000-000000000000"
+_MODES: Final = {mode.value: mode for mode in Mode}
+
+Runner = Callable[[Callable[[], None]], None]
+
+
+def _in_thread(job: Callable[[], None]) -> None:
+    threading.Thread(target=job, name="operator-action", daemon=True).start()
+
+
+def _keys(args: Mapping[str, object], *names: str) -> None:
+    if set(args) != set(names):
+        raise RequestRefused("bad_request")
+
+
+def _text(args: Mapping[str, object], name: str, pattern: re.Pattern[str] | None = None) -> str:
+    value = args[name]
+    if type(value) is not str or (pattern is not None and not pattern.fullmatch(value)):
+        raise RequestRefused("bad_request")
+    return value
+
+
+def _seconds(args: Mapping[str, object], name: str, most: timedelta) -> timedelta:
+    value = args[name]
+    if type(value) is not int or not 0 < value <= most.total_seconds():
+        raise RequestRefused("bad_request")
+    return timedelta(seconds=value)
+
+
+def _approval(args: Mapping[str, object]) -> ApprovalRequest:
+    """The signed bytes and their signatures, as text: bounded before anything is encoded."""
+    request, signatures = args["request"], args["signatures"]
+    if type(request) is not str or not 0 < len(request) <= MAX_PAYLOAD_BYTES:
+        raise RequestRefused("bad_request")
+    if type(signatures) is not list or not 0 < len(signatures) <= MAX_SIGNATURES:
+        raise RequestRefused("bad_request")
+    if any(type(s) is not str or not 0 < len(s) <= MAX_SIGNATURE_TEXT for s in signatures):
+        raise RequestRefused("bad_request")
+    try:
+        return ApprovalRequest(
+            request.encode("ascii"), tuple(s.encode("ascii") for s in signatures)
+        )
+    except UnicodeEncodeError:
+        raise RequestRefused("bad_request") from None
+
+
+def _decision(decision: Decision) -> dict[str, object]:
+    return {
+        "decision_id": decision.decision_id,
+        "outcome": decision.outcome.value,
+        "requested": int(decision.requested),
+        "eligible": int(decision.eligible),
+        "reasons": list(decision.reasons),
+        "requires_signature": decision.requires_signature,
+    }
+
+
+class Operations:
+    """The operator's commands on the engine's sessions. See the module."""
+
+    def __init__(self, sessions: EngineSessions, *, run: Runner | None = None) -> None:
+        self._sessions = sessions
+        self._run = run or _in_thread
+        self._lock = threading.Lock()
+        # Per session: what each submitted approval led to, by proposal id.
+        self._outcomes: dict[str, dict[str, dict[str, object]]] = {}
+        self._held: dict[str, Decision] = {}  # a decision whose containment held, per session
+
+    def _open(self, args: Mapping[str, object]) -> tuple[str, HuntSession, PolicyEngine]:
+        session_id = _text(args, "session_id", SESSION_ID)
+        session = self._sessions.session(session_id)
+        engine = self._sessions.engine(session_id)
+        if session is None or engine is None:
+            raise RequestRefused("no_session")
+        return session_id, session, engine
+
+    def _outcome(self, session_id: str, proposal_id: str, **values: object) -> None:
+        with self._lock:
+            found = self._outcomes.setdefault(session_id, {}).setdefault(proposal_id, {})
+            found.update(values)
+
+    # --- sessions ---
+
+    def open(self, args: Mapping[str, object]) -> object:
+        _keys(args, "namespace", "kind", "name", "ttl_s", "mode", "policy", "actor")
+        namespace, kind, name = (_text(args, n) for n in ("namespace", "kind", "name"))
+        actor = _text(args, "actor", ACTOR)
+        ttl = _seconds(args, "ttl_s", MAX_TTL)
+        mode = _MODES.get(_text(args, "mode"))
+        if mode is None:
+            raise RequestRefused("bad_request")
+        policy = args["policy"]
+        if policy is not None and type(policy) is not str:
+            raise RequestRefused("bad_request")
+        loaded = self._sessions.policy.version
+        if mode is Mode.ENFORCE and policy is None:
+            raise RequestRefused("enforce_needs_policy")
+        if policy is not None and policy != loaded:
+            raise RequestRefused("policy_mismatch")
+        try:
+            session = self._sessions.open(
+                namespace=namespace, kind=kind, name=name, ttl=ttl, opened_by=actor, mode=mode
+            )
+        except ScopeNotHuntable:
+            raise RequestRefused("not_huntable") from None
+        except EngineError:
+            raise RequestRefused("not_opened") from None
+        except (ValueError, ValidationError):
+            raise RequestRefused("bad_request") from None
+        session.apply(Event.PREPARE, actor=actor)
+        return self._status(session)
+
+    def sensors_ready(self, args: Mapping[str, object]) -> object:
+        _keys(args, "session_id")
+        _, session, _ = self._open(args)
+        try:
+            session.apply(Event.SENSORS_READY, actor="controller")
+        except TransitionRejected:
+            raise RequestRefused("bad_state") from None
+        return self._status(session)
+
+    def _status(self, session: HuntSession) -> dict[str, object]:
+        info = session.info
+        proposal = session.current_proposal
+        with self._lock:
+            outcomes = dict(self._outcomes.get(info.session_id, {}))
+        return {
+            "session_id": info.session_id,
+            "state": session.state.value,
+            "mode": info.mode.value,
+            "scope": info.scope.model_dump(),
+            "opened_by": info.opened_by,
+            "created_at": info.created_at.isoformat(),
+            "expires_at": session.expires_at.isoformat(),
+            "policy_version": info.policy_version,
+            "proposal_id": None if proposal is None else proposal.proposal_id,
+            "outcomes": outcomes,
+        }
+
+    def status(self, args: Mapping[str, object]) -> object:
+        _keys(args, "session_id")
+        _, session, _ = self._open(args)
+        return self._status(session)
+
+    def close(self, args: Mapping[str, object]) -> object:
+        _keys(args, "session_id", "actor")
+        session_id, session, engine = self._open(args)
+        actor = _text(args, "actor", ACTOR)
+        state = session.state
+        if state is State.VERIFYING:
+            with self._lock:
+                held = self._held.get(session_id)
+            if held is None:
+                raise RequestRefused("not_closable")
+            try:
+                engine.conclude(held)
+            except DecisionRefused:
+                raise RequestRefused("not_closable") from None
+            self._sessions.sweep()  # forgets it and asks for its revoke now
+            return {"state": State.CLOSED.value, "closed_by": "conclude"}
+        if state is State.CONTAINING:
+            raise RequestRefused("not_closable")
+        try:
+            closed = self._sessions.abort(session_id, actor, detail=CLOSE_DETAIL)
+        except KeyError:
+            raise RequestRefused("no_session") from None
+        return {"state": closed.value, "closed_by": "close"}
+
+    def extension_request(self, args: Mapping[str, object]) -> object:
+        _keys(args, "session_id", "actor", "extra_s")
+        _, session, _ = self._open(args)
+        actor = _text(args, "actor", ACTOR)
+        extra = _seconds(args, "extra_s", MAX_EXTENSION)
+        scope = session.info.scope
+        try:
+            uid = self._sessions.resolver.current_uid(TargetRef(**scope.model_dump(), uid=_ANY_UID))
+        except Exception as exc:  # noqa: BLE001 - the operator sees a code, never the text
+            logger.error("the resolver failed at an extension request: %s", type(exc).__name__)
+            raise RequestRefused("unresolved") from None
+        if uid is None:
+            raise RequestRefused("target_not_found")
+        expires = session.expires_at + extra
+        try:
+            checkpoint = session.checkpoint(actor=actor)
+        except TransitionRejected:
+            raise RequestRefused("bad_state") from None
+        data = session.approval_request(
+            None,
+            checkpoint,
+            action="extend_ttl",
+            rung=0,
+            target=TargetRef(**scope.model_dump(), uid=uid),
+            valid_for=self._sessions.policy.approval_validity,
+            session_expires_at=expires,
+        )
+        return {"request": data.decode("ascii"), "session_expires_at": expires.isoformat()}
+
+    def extend(self, args: Mapping[str, object]) -> object:
+        _keys(args, "session_id", "actor", "extra_s", "request", "signatures")
+        session_id, session, _ = self._open(args)
+        actor = _text(args, "actor", ACTOR)
+        extra = _seconds(args, "extra_s", MAX_EXTENSION)
+        approval = _approval(args)
+        try:
+            self._sessions.extend(session_id, extra, actor=actor, approval=approval)
+        except KeyError:
+            raise RequestRefused("no_session") from None
+        except ExtensionRejected:
+            raise RequestRefused("extension_rejected") from None
+        return {"expires_at": session.expires_at.isoformat()}
+
+    # --- proposals ---
+
+    def proposals(self, args: Mapping[str, object]) -> object:
+        _keys(args, "session_id")
+        session_id, session, _ = self._open(args)
+        proposal = session.current_proposal
+        with self._lock:
+            outcomes = {k: dict(v) for k, v in self._outcomes.get(session_id, {}).items()}
+        found: dict[str, dict[str, object]] = {
+            proposal_id: {"proposal_id": proposal_id, "open": False, **outcome}
+            for proposal_id, outcome in outcomes.items()
+        }
+        if proposal is not None:
+            found[proposal.proposal_id] = {
+                **found.get(proposal.proposal_id, {}),
+                **proposal.model_dump(mode="json"),
+                "open": True,
+            }
+        return {"proposals": [found[key] for key in sorted(found)]}
+
+    def show(self, args: Mapping[str, object]) -> object:
+        _keys(args, "session_id", "proposal_id", "actor")
+        _, session, _ = self._open(args)
+        proposal_id = _text(args, "proposal_id", PROPOSAL_ID)
+        actor = _text(args, "actor", ACTOR)
+        record = session.current_proposal
+        if record is None or record.proposal_id != proposal_id:
+            raise RequestRefused("no_proposal")
+        try:
+            checkpoint = session.checkpoint(actor=actor, proposal_id=proposal_id)
+        except TransitionRejected:
+            raise RequestRefused("no_proposal") from None
+        data = session.approval_request(
+            proposal_id,
+            checkpoint,
+            action=record.action,
+            rung=record.rung,
+            target=record.target,
+            valid_for=self._sessions.policy.approval_validity,
+            skip_from_rung=record.skip_from_rung,
+            justification_sha256=record.justification_sha256,
+        )
+        return {
+            "proposal": record.model_dump(mode="json"),
+            "checkpoint_seq": checkpoint.seq,
+            "request": data.decode("ascii"),
+        }
+
+    def submit_approval(self, args: Mapping[str, object]) -> object:
+        _keys(args, "session_id", "proposal_id", "request", "signatures")
+        session_id, _, engine = self._open(args)
+        proposal_id = _text(args, "proposal_id", PROPOSAL_ID)
+        approvals = [_approval(args)]
+        try:
+            decision = engine.decide(proposal_id, approvals)
+        except NoOpenProposal:
+            raise RequestRefused("no_proposal") from None
+        except DecisionRefused as exc:
+            raise RequestRefused(exc.reason) from None
+        executing = decision.outcome is Outcome.EXECUTE and decision.requires_signature
+        summary = _decision(decision)
+        self._outcome(session_id, proposal_id, decision=summary, action=None)
+        if executing:
+            self._outcome(session_id, proposal_id, action={"status": "running"})
+            self._run(lambda: self._act(session_id, engine, decision, approvals))
+        return {**summary, "executing": executing}
+
+    def _act(
+        self,
+        session_id: str,
+        engine: PolicyEngine,
+        decision: Decision,
+        approvals: list[ApprovalRequest],
+    ) -> None:
+        """Execute ``decision`` with the approvals it was decided on, then verify it."""
+        proposal_id = decision.proposal_id
+        try:
+            result = engine.execute(decision, approvals)
+        except DecisionRefused as exc:
+            self._outcome(
+                session_id, proposal_id, action={"status": "refused", "detail": exc.reason}
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 - the action's thread must report, never die
+            logger.error("%s: execute failed: %s", session_id, type(exc).__name__)
+            self._outcome(session_id, proposal_id, action={"status": "error"})
+            return
+        action: dict[str, object] = {
+            "status": "finished",
+            "ok": result.ok,
+            "detail": result.detail,
+            "action": result.action.value,
+        }
+        try:
+            verified = engine.verify(decision)
+        except DecisionRefused as exc:
+            action["verification"] = exc.reason
+        except Exception as exc:  # noqa: BLE001
+            logger.error("%s: verify failed: %s", session_id, type(exc).__name__)
+            action["verification"] = "error"
+        else:
+            action["verification"] = (
+                "unverified" if not verified.checked else "held" if verified.held else "failed"
+            )
+            if verified.held:
+                with self._lock:
+                    self._held[session_id] = decision
+        self._outcome(session_id, proposal_id, action=action)
+
+
+def operator_handlers(operations: Operations) -> dict[str, Handler]:
+    """The operator's commands, as the engine socket answers them."""
+    return {
+        "session.open": operations.open,
+        "session.sensors_ready": operations.sensors_ready,
+        "session.status": operations.status,
+        "session.close": operations.close,
+        "session.extension_request": operations.extension_request,
+        "session.extend": operations.extend,
+        "proposals.list": operations.proposals,
+        "proposals.show": operations.show,
+        "proposals.submit_approval": operations.submit_approval,
+    }

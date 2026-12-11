@@ -195,6 +195,11 @@ class EngineSessions:
     def resolver(self) -> TargetResolver:
         return self._resolver
 
+    @property
+    def policy(self) -> Policy:
+        """The policy every session of the process is opened under."""
+        return self._policy
+
     def _store(self, info: SessionInfo) -> EvidenceStore:
         return _ControllerRedacted(self._root, info, clock=self._clock)
 
@@ -272,6 +277,10 @@ class EngineSessions:
             self._grants.grant_observe(session_id, int(session.expires_at.timestamp()))
         return session
 
+    def session(self, session_id: str) -> HuntSession | None:
+        """The open session ``session_id``, or None."""
+        return self._session(session_id)
+
     def _session(self, session_id: str) -> HuntSession | None:
         with self._lock:
             found = self._open_ones().get(session_id)
@@ -290,12 +299,12 @@ class EngineSessions:
             raise KeyError(session_id)
         return session.record(source, type, event)
 
-    def abort(self, session_id: str, actor: str) -> State:
+    def abort(self, session_id: str, actor: str, *, detail: str = "operator") -> State:
         """Abort the session; it never waits for an action, the cancel's post or the revoke's."""
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
-        state = session.apply(Event.ABORT, actor=actor, detail="operator")
+        state = session.apply(Event.ABORT, actor=actor, detail=detail)
         with self._revoke_lock:  # never the registry's lock, which an open may hold
             self._revoke_asked.add(session_id)
         self._grants.revoke(session_id)
