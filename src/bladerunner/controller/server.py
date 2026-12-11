@@ -10,8 +10,12 @@
   commands themselves are C18.
 
 ``ControlServer`` runs on any listening stream socket: one request per connection
-(``controller.wire``), a thread per connection, at most ``max_connections`` at a time (a
-connection past it is closed unanswered), each with a timeout over its whole request. A
+(``controller.wire``), a thread per connection, at most ``max_connections`` at a time, each with
+a timeout over its whole request. ``RESERVED_SLOTS`` more are kept for an abort
+(``RESERVED_OPS``), so that slow commands (a signed one may take 25-30 s) never keep it waiting: a
+connection that finds the general slots full takes a reserved one, and is answered only if its
+request is an abort (anything else gets ``busy``). Past those too, a connection is closed
+unanswered. A
 connection the authorizer refuses is closed unanswered. ``unix_listener`` and ``unix_client`` are POSIX only, and the
 peer's uid is read on Linux only: elsewhere ``peer_uid`` is None and ``allow_uids`` refuses.
 """
@@ -35,6 +39,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_S: Final = 5.0
 DEFAULT_MAX_CONNECTIONS: Final = 8
+RESERVED_OPS: Final = frozenset({"session.abort"})
+RESERVED_SLOTS: Final = 2
 _ACCEPT_POLL_S: Final = 0.2
 _CREDENTIALS: Final = struct.Struct("3i")  # struct ucred: pid, uid, gid
 
@@ -58,6 +64,7 @@ class ControlServer:
         self._authorize = authorize
         self._timeout_s = timeout_s
         self._slots = threading.BoundedSemaphore(max_connections)
+        self._reserved = threading.BoundedSemaphore(RESERVED_SLOTS)
         self._max = max_connections
         self._lock = threading.Lock()
         self._active = 0
@@ -80,32 +87,41 @@ class ControlServer:
                 if self._closed.is_set():
                     return
                 raise
-            if not self._slots.acquire(blocking=False):
+            if self._slots.acquire(blocking=False):
+                slots = self._slots
+            elif self._reserved.acquire(blocking=False):
+                slots = self._reserved  # answered only if it is an abort
+            else:
                 conn.close()  # too many at once: unanswered
                 continue
             with self._lock:
                 self._active += 1
-            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+            threading.Thread(target=self._serve, args=(conn, slots), daemon=True).start()
 
-    def _serve(self, conn: socket.socket) -> None:
+    def _serve(self, conn: socket.socket, slots: threading.BoundedSemaphore) -> None:
+        admit = None if slots is self._slots else _is_reserved
         try:
             with conn:
                 deadline = time.monotonic() + self._timeout_s  # the whole request, not a read
                 conn.settimeout(self._timeout_s)
                 if not self._authorize(conn):
                     return
-                answer(conn, self._handlers, deadline=deadline)
+                answer(conn, self._handlers, deadline=deadline, admit=admit)
         except (WireError, OSError) as exc:
             logger.warning("a local connection failed: %s", type(exc).__name__)
         finally:
             with self._lock:
                 self._active -= 1
-            self._slots.release()
+            slots.release()
 
     def close(self) -> None:
         """Stop accepting; connections in progress end within their timeout."""
         self._closed.set()
         self._listener.close()
+
+
+def _is_reserved(kind: object) -> bool:
+    return type(kind) is str and kind in RESERVED_OPS
 
 
 def peer_uid(conn: socket.socket) -> int | None:
@@ -160,7 +176,7 @@ def unix_listener(path: Path, mode: int) -> socket.socket:
     finally:
         os.umask(previous)
     os.chmod(path, mode)
-    listener.listen(DEFAULT_MAX_CONNECTIONS)
+    listener.listen(DEFAULT_MAX_CONNECTIONS + RESERVED_SLOTS)
     return listener
 
 

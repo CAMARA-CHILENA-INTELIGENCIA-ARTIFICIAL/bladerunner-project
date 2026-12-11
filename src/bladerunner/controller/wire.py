@@ -152,12 +152,17 @@ def _dispatch(request: dict[str, Any], handlers: Mapping[str, Handler]) -> dict[
 
 
 def answer(
-    sock: socket.socket, handlers: Mapping[str, Handler], *, deadline: float | None = None
+    sock: socket.socket,
+    handlers: Mapping[str, Handler],
+    *,
+    deadline: float | None = None,
+    admit: Callable[[object], bool] | None = None,
 ) -> None:
     """Read one request from ``sock`` by ``deadline`` (``time.monotonic``) and send its answer.
     The deadline bounds the whole request, so a peer that trickles it cannot hold the
     connection longer (``DeadlineExceeded``). A frame over the cap is answered and then raised
-    (``FrameTooLarge``): its body is never read."""
+    (``FrameTooLarge``): its body is never read. A request whose type ``admit`` refuses is
+    answered ``busy`` and not dispatched."""
     try:
         request = recv_message(sock, deadline=deadline)
     except FrameTooLarge:
@@ -165,6 +170,9 @@ def answer(
         raise
     except BadMessage:
         send_message(sock, _error("bad_request"))
+        return
+    if admit is not None and not admit(request.get("type")):
+        send_message(sock, _error("busy"))
         return
     reply = _dispatch(request, handlers)
     try:
