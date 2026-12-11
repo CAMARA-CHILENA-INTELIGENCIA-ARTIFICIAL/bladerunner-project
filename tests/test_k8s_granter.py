@@ -373,6 +373,7 @@ def test_a_contain_grant_that_already_exists_with_the_same_shape_is_already_gran
         {"metadata.annotations.bladerunner.io/target-pod": "agent-1"},
         {"metadata.annotations": "x"},
         {"subjects": []},
+        {"metadata": "x"},
     ],
 )
 def test_an_existing_contain_binding_of_another_shape_is_refused(change: dict[str, Any]) -> None:

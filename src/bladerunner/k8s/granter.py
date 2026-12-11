@@ -17,7 +17,11 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
 
 * ``grant_observe`` and ``grant_contain``: create the session's binding of that mode in the
   order's namespace, annotated with the order's target pod and with the order's ``expires_at``,
-  which must be in the future and at most ``MAX_LIFETIME`` (8 h) ahead;
+  which must be in the future and at most ``MAX_LIFETIME`` (8 h) ahead. ``grant_contain`` is
+  idempotent for its session, since the engine asks for it before every action: if the binding
+  exists (409) and its role, subject, session and mode labels and target-pod annotation are the
+  order's, it answers ``already_granted`` and leaves it as it is (its ``expires-at`` is extended
+  only by ``regrant``); any other shape is refused (``binding_mismatch``);
 * ``regrant`` (a signed TTL extension): for each binding of the session, delete it with its uid
   as a precondition and create it again with the order's ``expires_at``. Never a patch: the
   granter holds no ``update`` or ``patch``;
@@ -44,14 +48,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
-from bladerunner.k8s.client import ApiError, KubeError
+from bladerunner.k8s.client import ApiError, Conflict, KubeError
 from bladerunner.k8s.reaper import MAX_LIFETIME
 from bladerunner.k8s.session_rbac import (
     CONTAIN,
+    MODE_LABEL,
     OBSERVE,
     SESSION_LABEL,
     SESSION_ROLE_PREFIX,
+    TARGET_POD_ANNOTATION,
     ListedBinding,
+    binding_name,
     bindings_path,
     mode_of,
     read_binding,
@@ -76,6 +83,8 @@ GRANT_ACTIONS: Final = frozenset({GRANT_OBSERVE, GRANT_CONTAIN, REVOKE, REGRANT}
 GRANT_MODES: Final = {GRANT_OBSERVE: OBSERVE, GRANT_CONTAIN: CONTAIN}
 ORDERS_PATH: Final = "/v1/orders"
 NOTHING_TO_REGRANT: Final = "nothing_to_regrant"
+ALREADY_GRANTED: Final = "already_granted"
+BINDING_MISMATCH: Final = "binding_mismatch"
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
@@ -153,7 +162,7 @@ class Granter:
             return GrantOutcome(False, f"api_error_{exc.status}")
         except KubeError:
             return GrantOutcome(False, "api_unreachable")
-        return GrantOutcome(detail != NOTHING_TO_REGRANT, detail)
+        return GrantOutcome(detail not in (NOTHING_TO_REGRANT, BINDING_MISMATCH), detail)
 
     def _expiry_refusal(self, expires_at: int | None) -> str | None:
         if expires_at is None:
@@ -181,8 +190,42 @@ class Granter:
                 self._create(order, mode, expires_at)
                 regranted = True
             return "regranted" if regranted else NOTHING_TO_REGRANT
-        self._create(order, GRANT_MODES[order.action], expires_at)
+        mode = GRANT_MODES[order.action]
+        try:
+            self._create(order, mode, expires_at)
+        except Conflict:
+            if mode != CONTAIN:
+                raise
+            return self._existing_contain(order)
         return "granted"
+
+    def _existing_contain(self, order: Order) -> str:
+        """``already_granted`` if the session's contain binding is the one this order would
+        make (but for its expiry), else ``binding_mismatch``. Nothing is changed."""
+        name = binding_name(order.session_id, CONTAIN)
+        found = self._client.get(f"{bindings_path(order.target.namespace)}/{name}")
+        expected = session_binding(
+            session_id=order.session_id,
+            mode=CONTAIN,
+            namespace=order.target.namespace,
+            target_pod=order.target.name,
+            expires_at=1,
+        )
+        metadata = found.get("metadata")
+        if type(metadata) is not dict:
+            return BINDING_MISMATCH
+        labels, annotations = metadata.get("labels"), metadata.get("annotations")
+        want = expected["metadata"]
+        same = (
+            found.get("roleRef") == expected["roleRef"]
+            and found.get("subjects") == expected["subjects"]
+            and type(labels) is dict
+            and labels.get(SESSION_LABEL) == want["labels"][SESSION_LABEL]
+            and labels.get(MODE_LABEL) == want["labels"][MODE_LABEL]
+            and type(annotations) is dict
+            and annotations.get(TARGET_POD_ANNOTATION) == want["annotations"][TARGET_POD_ANNOTATION]
+        )
+        return ALREADY_GRANTED if same else BINDING_MISMATCH
 
     def _create(self, order: Order, mode: str, expires_at: int) -> None:
         body = session_binding(
