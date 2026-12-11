@@ -109,6 +109,7 @@ from bladerunner.policy.actuators import (
     _issue_capability,
 )
 from bladerunner.policy.capability import KIND_ACT, OrderKey, OrderTarget, new_order, sign_order
+from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import (
     MAX_DECLARED_CORROBORATIONS,
     MIN_CORROBORATIONS_FLOOR,
@@ -494,6 +495,10 @@ ACTUATOR_TAMPERED = "actuator_tampered"
 SESSION_CLOSED = "session_closed"
 # ``execute`` could not sign the order for the actuator process: nothing was authorized.
 ORDER_UNSIGNABLE = "order_unsignable"
+# The granter did not grant the session's contain binding in time: the actuator is not called.
+CONTAIN_NOT_GRANTED = "contain_not_granted"
+# How long ``execute`` waits for the granter's answer to ``grant_contain``.
+GRANT_WAIT_S = 5.0
 # Approvals that one ``decide`` or ``execute`` takes: as many as one request may carry signatures,
 # which covers the two people of a two-person rung.
 MAX_APPROVALS = MAX_SIGNATURES
@@ -746,7 +751,9 @@ class PolicyEngine:
     of the base. ``order_key`` is ``K_act``: with it, every order also carries its signed form
     (``ActionOrder.signed``) for the actuator process. ``verifier`` must enforce ``policy``: the same signers, roles and
     two-person rungs, and approvals valid no longer than the policy allows (``ValueError``). ``clock`` must be the session's clock (``bind`` checks it), so the
-    engine and the session measure time alike.
+    engine and the session measure time alike. With a ``grant_sender`` (the engine process's),
+    ``execute`` asks the granter for the session's contain binding before the actuator is called
+    (C17), and calls it only if the granter granted it.
     """
 
     def __init__(
@@ -759,6 +766,7 @@ class PolicyEngine:
         *,
         order_key: OrderKey | None = None,
         cancel_sender: CancelSender | None = None,
+        grant_sender: GrantSender | None = None,
     ) -> None:
         if not isinstance(policy, Policy):
             raise TypeError("policy must be a loaded Policy")
@@ -778,6 +786,8 @@ class PolicyEngine:
                 raise TypeError("cancel_sender must be a CancelSender")
             if order_key is None:
                 raise ValueError("a cancel sender needs the engine to sign its orders (order_key)")
+        if grant_sender is not None and type(grant_sender) is not GrantSender:
+            raise TypeError("grant_sender must be a GrantSender")
         by_action: dict[ActionName, Actuator] = {}
         for actuator in actuators:
             kind = type(actuator)  # not __class__, which an object may fake
@@ -800,6 +810,7 @@ class PolicyEngine:
         self._clock = clock
         self._order_key = order_key
         self._cancel_sender = cancel_sender
+        self._grant_sender = grant_sender
         self._lock = threading.Lock()
         self._session: HuntSession | None = None
         self._binding: EngineBinding | None = None
@@ -1067,16 +1078,19 @@ class PolicyEngine:
         if closed:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
-        capability = _issue_capability(decision.decision_id, action, target)
-        order = ActionOrder(decision.decision_id, target, capability, token, signed)
-        sender = self._cancel_sender
-        if sender is not None and signed is not None:
-            sender.watch(token, binding.session_id, decision.decision_id, target)
-        try:
-            result = self._apply(actuator, order)
-        finally:
+        if self._contain_granted(session, binding.session_id):
+            capability = _issue_capability(decision.decision_id, action, target)
+            order = ActionOrder(decision.decision_id, target, capability, token, signed)
+            sender = self._cancel_sender
             if sender is not None and signed is not None:
-                sender.unwatch(token)
+                sender.watch(token, binding.session_id, decision.decision_id, target)
+            try:
+                result = self._apply(actuator, order)
+            finally:
+                if sender is not None and signed is not None:
+                    sender.unwatch(token)
+        else:
+            result = ActionResult(decision.decision_id, action, False, CONTAIN_NOT_GRANTED)
         try:
             session.engine_finish(
                 binding, decision, actor=ENGINE_ACTOR, ok=result.ok, detail=result.detail
@@ -1090,6 +1104,18 @@ class PolicyEngine:
             return result
         entry.order = shown  # only now can the containment be verified
         return result
+
+    def _contain_granted(self, session: HuntSession, session_id: str) -> bool:
+        """With a grant sender, whether the granter granted the contain binding (outside every
+        lock); without one, True: nothing to grant in this deployment."""
+        grants = self._grant_sender
+        if grants is None:
+            return True
+        until = int(session.expires_at.timestamp())
+        granted = grants.grant_contain(session_id, until, wait_s=GRANT_WAIT_S)
+        if not granted:
+            logger.error("%s: the contain binding was not granted", session_id)
+        return granted
 
     def _match_approvals(
         self, decision: Decision, entry: _Entry, prepared: tuple[PreparedApproval, ...]
