@@ -169,9 +169,11 @@ class EngineSessions:
         clock: Clock | None = None,
         max_sessions: int = MAX_SESSIONS,
         extension_verifiers: Callable[[HuntSession], ExtensionVerifier] | None = None,
+        signer_config: str | None = None,
     ) -> None:
         """``extension_verifiers`` gives each session its extension verifier; without it every
-        extension is denied."""
+        extension is denied. ``signer_config`` is the path the process loaded its signer
+        configuration from: every session records it in ``session.json``."""
         if type(cancel_sender) is not CancelSender:
             raise TypeError("cancel_sender must be a CancelSender")
         if type(grant_sender) is not GrantSender:
@@ -185,6 +187,7 @@ class EngineSessions:
         self._sender = cancel_sender
         self._grants = grant_sender
         self._extensions = extension_verifiers
+        self._signer_config = signer_config
         self._factory = engine_factory
         self._clock = clock or SystemClock()
         self._max = max_sessions
@@ -260,6 +263,7 @@ class EngineSessions:
                 mode=mode,
                 clock=self._clock,
                 extension_verifier_factory=self._extensions,
+                signer_config=self._signer_config,
             )
             try:
                 engine = self._factory(

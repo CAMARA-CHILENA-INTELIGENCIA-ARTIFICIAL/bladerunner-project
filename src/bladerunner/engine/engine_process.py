@@ -176,6 +176,7 @@ def build_engine(
         grant_sender=grants,
         engine_factory=production_engines(policy, k_act, settings.actuator_url, nonces),
         extension_verifiers=production_extensions(policy, nonces, resolver),
+        signer_config=str(signer.config_path),
     )
 
     def ping(args: object) -> object:
