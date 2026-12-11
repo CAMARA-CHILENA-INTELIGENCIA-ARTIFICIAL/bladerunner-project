@@ -10,6 +10,7 @@ import io
 import json
 import socket
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -368,4 +369,51 @@ def test_a_start_that_fails_partway_closes_the_session_on_the_record(tmp_path: P
         moves = [(e["event"], e["actor"]) for e in rig.events(session_id, "transition")]
         assert moves == [("prepare", "alice"), ("abort", "controller")]
     finally:
+        deployment.close()
+
+
+# --- an abort is never kept waiting -------------------------------------------------------
+
+
+def test_an_abort_is_answered_while_every_slot_holds_a_slow_signed_command(tmp_path: Path) -> None:
+    """Each socket answers ``DEFAULT_MAX_CONNECTIONS`` connections at once, and a signed command
+    may hold one for up to 25-30 s. With all of them held, on the controller and on the engine, an
+    abort is still answered within the protocol's deadline: it has slots of its own."""
+    from bladerunner.controller.server import DEFAULT_MAX_CONNECTIONS
+    from bladerunner.controller.wire import DEFAULT_DEADLINE_S, RequestRefused, call
+
+    rig = OperatorRig(tmp_path)
+    held, entered = threading.Event(), threading.Semaphore(0)
+
+    def slow(args: Any) -> object:
+        entered.release()
+        held.wait(30)
+        raise RequestRefused("extension_rejected")
+
+    rig.handlers["session.extend"] = slow
+    deployment = Deployment(rig)
+    port = deployment._controller[2]
+
+    def extend() -> None:
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as conn:
+            try:
+                call(conn, "session.extend", {"session_id": "hs-0"}, deadline_s=30)
+            except RequestRefused:
+                pass
+
+    workers = [threading.Thread(target=extend, daemon=True) for _ in range(DEFAULT_MAX_CONNECTIONS)]
+    try:
+        session_id = deployment.json(*START)["session_id"]
+        for worker in workers:
+            worker.start()
+        for _ in workers:  # every slot, on both sockets, is held in the engine's handler
+            assert entered.acquire(timeout=10)
+        started = time.monotonic()
+        answer = deployment.json("hunt", "abort", session_id, "--actor", "alice")
+        assert answer == {"state": "closed"}
+        assert time.monotonic() - started < DEFAULT_DEADLINE_S
+    finally:
+        held.set()
+        for worker in workers:
+            worker.join(10)
         deployment.close()

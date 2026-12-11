@@ -214,8 +214,8 @@ def test_the_server_bounds_its_connections() -> None:
             if server.active() == 1:
                 break
             threading.Event().wait(0.01)
-        with pytest.raises((WireError, OSError)):
-            _ask(port)  # refused: one at a time
+        with pytest.raises(RequestRefused, match="busy"):
+            _ask(port)  # one at a time: the reserved slot answers only an abort
         hold.set()
         assert recv_message(first) == {"v": 1, "ok": True, "result": "late"}
         first.close()
@@ -393,3 +393,56 @@ def test_the_server_bounds_the_whole_request_not_each_read() -> None:
         thread.join(5)
     assert dropped_after is not None, "the trickling peer was served for 3 s"
     assert dropped_after < 1.5
+
+
+def test_an_abort_has_slots_of_its_own() -> None:
+    """With every general slot held by a slow command, ``session.abort`` is still answered on a
+    reserved slot (``RESERVED_SLOTS``); anything else that lands there is answered ``busy``."""
+    from bladerunner.controller.server import RESERVED_OPS, RESERVED_SLOTS
+
+    assert RESERVED_OPS == frozenset({"session.abort"})
+    assert RESERVED_SLOTS >= 1
+    listener = socket.create_server(("127.0.0.1", 0))
+    hold = threading.Event()
+
+    def slow(args: Mapping[str, object]) -> object:
+        hold.wait(10)
+        return "late"
+
+    def abort(args: Mapping[str, object]) -> object:
+        return {"state": "closed"}
+
+    server = ControlServer(
+        listener,
+        {"slow": slow, "session.abort": abort},
+        authorize=lambda c: True,
+        max_connections=2,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = listener.getsockname()[1]
+    held: list[socket.socket] = []
+    try:
+        for _ in range(2):
+            conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+            send_message(conn, {"v": 1, "type": "slow", "args": {}})
+            held.append(conn)
+        for _ in range(500):
+            if server.active() == 2:
+                break
+            threading.Event().wait(0.01)
+        started = time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            assert call(conn, "session.abort", {}) == {"state": "closed"}
+        assert time.monotonic() - started < 5
+        with pytest.raises(RequestRefused, match="busy"):
+            _ask(port)
+        hold.set()
+        for conn in held:
+            assert recv_message(conn) == {"v": 1, "ok": True, "result": "late"}
+    finally:
+        hold.set()
+        for conn in held:
+            conn.close()
+        server.close()
+        thread.join(5)
