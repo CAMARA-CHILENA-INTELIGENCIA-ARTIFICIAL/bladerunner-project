@@ -1814,3 +1814,20 @@ def test_integration_tests_are_deselected_by_default() -> None:
     pytest_config = config["tool"]["pytest"]["ini_options"]
     assert any(m.startswith("integration:") for m in pytest_config["markers"])
     assert pytest_config["addopts"] == ["-m", "not integration"]
+
+
+def test_the_cluster_tools_come_from_the_variable_then_tools_then_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("KUBECTL", "/opt/pinned/kubectl")
+    assert v._cluster_tool("kubectl") == "/opt/pinned/kubectl"
+    monkeypatch.delenv("KUBECTL")
+    exe = ".exe" if os.name == "nt" else ""
+    local = tmp_path / ("win" if os.name == "nt" else "linux") / f"kubectl{exe}"
+    local.parent.mkdir()
+    local.write_bytes(b"")
+    monkeypatch.setattr(v, "_TOOLS", tmp_path)
+    assert v._cluster_tool("kubectl") == str(local)
+    local.unlink()
+    monkeypatch.setattr(v.shutil, "which", lambda name: f"/usr/bin/{name}")
+    assert v._cluster_tool("kubectl") == "/usr/bin/kubectl"
