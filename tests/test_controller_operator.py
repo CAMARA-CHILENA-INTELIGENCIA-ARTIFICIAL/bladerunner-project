@@ -77,7 +77,11 @@ def test_a_start_whose_ingest_cannot_open_is_aborted() -> None:
     engine.open_ids = [SID]
     with pytest.raises(RequestRefused, match="ingest_unavailable"):
         handlers["session.open"](dict(OPEN))
-    assert engine.calls[-1] == ("plain", "session.abort", {"session_id": SID, "actor": "controller"})
+    assert engine.calls[-1] == (
+        "plain",
+        "session.abort",
+        {"session_id": SID, "actor": "controller"},
+    )
 
 
 def test_a_start_closes_the_ingest_of_the_sessions_the_engine_no_longer_has() -> None:
@@ -177,3 +181,12 @@ def test_the_controller_process_serves_them_next_to_ping_and_status(tmp_path: An
     assert set(runtime.handlers) == {"ping", "status", *OPERATOR_COMMANDS}
     with pytest.raises(RequestRefused, match="engine_unreachable"):
         runtime.handlers["session.status"]({"session_id": SID})
+
+
+def test_a_close_the_engine_refuses_keeps_the_ingest() -> None:
+    engine, ingest, handlers = rig()
+    ingest.open(SID)
+    engine.answers["session.close"] = RequestRefused("not_closable")
+    with pytest.raises(RequestRefused, match="not_closable"):
+        handlers["session.close"]({"session_id": SID, "actor": "alice"})
+    assert ingest.sessions() == [SID]

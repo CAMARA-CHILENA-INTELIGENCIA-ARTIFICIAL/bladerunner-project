@@ -111,6 +111,11 @@ class SensorIngest:
             worker._claim()  # one worker per session, as the evidence store claims it
             self._sessions[session_id] = _Session(worker)
 
+    def sessions(self) -> list[str]:
+        """The ids of the open sessions, in the order they were opened."""
+        with self._lock:
+            return list(self._sessions)
+
     def worker(self, session_id: str) -> RedactionWorker:
         """The redaction worker of the open session ``session_id``."""
         with self._lock:

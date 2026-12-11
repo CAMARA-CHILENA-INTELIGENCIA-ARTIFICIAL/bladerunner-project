@@ -12,7 +12,8 @@ suspect agent's data before it is an event:
 * the sensor ingest (``controller.ingest``): normalizer and a redaction worker per session,
   sending each event to the engine's socket; the sensor stream reader that calls it is block e;
 * the operator's socket (``control_socket``, its own uid only), which ``bladerunner-ctl``
-  reaches with ``kubectl exec``; in this batch it answers ``ping`` and ``status``.
+  reaches with ``kubectl exec``: ``ping``, ``status`` and the operator's commands, relayed to the
+  engine (``controller.operator``).
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bladerunner.controller.ingest import Send, SensorIngest, engine_caller
+from bladerunner.controller.operator import SIGNED_DEADLINE_S, operator_handlers
 from bladerunner.controller.processes import (
     CONTROL_SOCKET_MODE,
     RESOLVER_SOCKET_MODE,
@@ -98,12 +100,14 @@ def build_controller(
             engine = "unreachable"
         return {"process": "controller", "cluster": settings.cluster, "engine": engine}
 
+    ingest = SensorIngest(to_engine)
+    commands = operator_handlers(to_engine, engine_caller(connect, SIGNED_DEADLINE_S), ingest)
     return ControllerRuntime(
         settings,
         policy,
         resolver,
-        SensorIngest(to_engine),
-        {"ping": ping, "status": status},
+        ingest,
+        {"ping": ping, "status": status, **commands},
         {"resolve_target": resolve_target_handler(resolver)},
     )
 
