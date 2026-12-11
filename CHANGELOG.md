@@ -379,6 +379,19 @@ Versioning: [Semantic Versioning](https://semver.org/).
   joined, and U+0345 no longer turns into a letter before the phrases are looked up (TASK-023).
 
 ### Added
+- TASK-024 (ADR-014, block c) in one place; the details are in the batch entries under
+  Security above. The control plane is deployed to `bladerunner-system`
+  (`deploy/k8s/bladerunner-system/`, one image pinned by digest) as a controller pod with two
+  containers (`controller` and `engine`, joined by two Unix sockets speaking wire protocol v1),
+  a `granter` and an `actuator`; the controller only reads at rest, and the granter creates and
+  deletes per-session RoleBindings (observe, contain) that the reaper also removes at their
+  expiry. `bladerunner-ctl` drives sessions and proposals through `kubectl exec`.
+  `deploy/kind/up.sh` builds the `kind-bladerunner` cluster, integration tests and the
+  `integration` CI job run on it (`scripts/verify.py --require-integration`), and
+  `docs/runbooks/emergency-shutdown.md` stops everything with `kubectl` and `bash` only. ADR-014
+  has amendments of 2026-12-10 (process split) and 2026-12-11 (operator commands and the bounds
+  of an unsigned open). What moves on: the containment checker (TASK-016) and the sensor stream
+  reader and sensor image (TASK-014).
 - TASK-013: the CCHIA Security Compiler, vendored as the git submodule
   `vendor/cchia-security-skills` pinned to `e44981d13161b9535f942d22a1fc105a84b787e7`
   (Apache-2.0, attributed in `NOTICE`), runs before and after a hunt session
