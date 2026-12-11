@@ -1816,18 +1816,63 @@ def test_integration_tests_are_deselected_by_default() -> None:
     assert pytest_config["addopts"] == ["-m", "not integration"]
 
 
-def test_the_cluster_tools_come_from_the_variable_then_tools_then_path(
+def test_the_cluster_tools_are_the_pinned_ones_from_the_variable_tools_or_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("KUBECTL", "/opt/pinned/kubectl")
-    assert v._cluster_tool("kubectl") == "/opt/pinned/kubectl"
-    monkeypatch.delenv("KUBECTL")
+    """c4a2 review M2: kind and kubectl are used only if their sha256 is the pin of this OS
+    (spikes/containment/pins.json), wherever they are found; otherwise NOT RUN."""
+    import hashlib
+
+    tool_os = "windows" if os.name == "nt" else "linux"
+    pins = tmp_path / "pins.json"
+    pinned = hashlib.sha256(b"the pinned kubectl").hexdigest()
+    pins.write_text(
+        json.dumps({"downloads": {f"kubectl-{tool_os}-amd64": {"sha256": f"sha256:{pinned}"}}}),
+        encoding="utf-8",
+    )
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    good.write_bytes(b"the pinned kubectl")
+    bad.write_bytes(b"another kubectl")
     exe = ".exe" if os.name == "nt" else ""
-    local = tmp_path / ("win" if os.name == "nt" else "linux") / f"kubectl{exe}"
-    local.parent.mkdir()
-    local.write_bytes(b"")
-    monkeypatch.setattr(v, "_TOOLS", tmp_path)
+    local = tmp_path / "tools" / ("win" if os.name == "nt" else "linux") / f"kubectl{exe}"
+    local.parent.mkdir(parents=True)
+    monkeypatch.setattr(v, "_TOOL_PINS", pins)
+    monkeypatch.setattr(v, "_TOOLS", tmp_path / "tools")
+    monkeypatch.setattr(v.shutil, "which", lambda name: None)
+    monkeypatch.setenv("KUBECTL", str(bad))
+    assert v._cluster_tool("kubectl") is None  # the variable is not the pinned binary
+    monkeypatch.setenv("KUBECTL", str(good))
+    assert v._cluster_tool("kubectl") == str(good)
+    monkeypatch.delenv("KUBECTL")
+    local.write_bytes(b"another kubectl")
+    monkeypatch.setattr(v.shutil, "which", lambda name: str(good))
+    assert v._cluster_tool("kubectl") == str(good)  # the copy under .tools/ is not the pin
+    local.write_bytes(b"the pinned kubectl")
     assert v._cluster_tool("kubectl") == str(local)
     local.unlink()
-    monkeypatch.setattr(v.shutil, "which", lambda name: f"/usr/bin/{name}")
-    assert v._cluster_tool("kubectl") == "/usr/bin/kubectl"
+    monkeypatch.setattr(v.shutil, "which", lambda name: str(tmp_path / "absent"))
+    assert v._cluster_tool("kubectl") is None
+    assert v._cluster_tool("kind") is None  # no pin for it in this pins file
+
+
+def test_integration_only_runs_the_integration_check_and_nothing_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """c4a2 review M4: the CI job judges the integration run as the gate does (all skipped or
+    none collected is NOT RUN, a failure)."""
+
+    def no_other_check(*args: object, **kwargs: object) -> object:
+        raise AssertionError("only the integration check runs")
+
+    monkeypatch.setattr(v, "run_module", no_other_check)
+    monkeypatch.setattr(v, "gate_tools_check", no_other_check)
+    monkeypatch.setattr(
+        v, "integration_check", lambda: v.Result("integration", Status.PASS, "3 passed")
+    )
+    assert v.main(["--integration-only"]) == 0
+    monkeypatch.setattr(
+        v,
+        "integration_check",
+        lambda: v._not_run("integration", "no tests executed (3 collected, 3 skipped)"),
+    )
+    assert v.main(["--integration-only"]) == 1

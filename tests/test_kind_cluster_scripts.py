@@ -164,3 +164,54 @@ def test_every_integration_module_is_marked_and_deselected_by_default() -> None:
     for module in modules:
         lines = module.read_text(encoding="utf-8").splitlines()
         assert "pytestmark = pytest.mark.integration" in lines, module.name
+
+
+def _up_lines() -> list[str]:
+    return [code.strip() for _, code in _code_lines(KIND_DIR / "up.sh")]
+
+
+def test_up_restarts_the_controller_and_the_granter_after_the_policy() -> None:
+    """c4a2 review M1: the policy files are mounted with subPath, which never sees a ConfigMap
+    update, so a policy change needs a rollout restart."""
+    lines = _up_lines()
+    policy = max(i for i, line in enumerate(lines) if "policy.yaml" in line and " apply " in line)
+    restarts = [i for i, line in enumerate(lines) if "rollout restart" in line]
+    assert restarts and min(restarts) > policy
+    restart = " ".join(lines[i] for i in restarts)
+    assert "deploy/bladerunner-controller" in restart
+    assert "deploy/bladerunner-granter" in restart
+    deployment = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
+    assert "rollout restart" in deployment
+
+
+def test_up_removes_its_temporary_folder_on_exit_whatever_happens() -> None:
+    """c4a2 review M3: the trap is set as soon as the folder exists, before any key is
+    written to it, so a failed Secret creation removes the key too."""
+    lines = _up_lines()
+    made = next(i for i, line in enumerate(lines) if line.startswith('work="$(scratch)"'))
+    assert lines[made + 1] == "trap 'rm -rf \"$work\"' EXIT"
+    first_key = next(i for i, line in enumerate(lines) if "token_hex" in line)
+    assert made + 1 < first_key
+
+
+def test_up_keeps_only_the_isolated_kubeconfig_at_its_documented_path() -> None:
+    lib = (KIND_DIR / "lib.sh").read_text(encoding="utf-8")
+    assert 'KEPT_KUBECONFIG="$REPO_DIR/.tools/kind-bladerunner/kubeconfig"' in lib
+    up = "\n".join(_up_lines())
+    assert "keep_kubeconfig" in up
+    deployment = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
+    assert ".tools/kind-bladerunner/kubeconfig" in deployment
+    assert ".tools/" in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+
+
+def test_the_integration_tests_use_the_gates_pinned_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """c4a2 review M2: a kubectl that is not the pinned one is never used by the tests."""
+    from tests.integration import cluster
+
+    impostor = tmp_path / "kubectl"
+    impostor.write_bytes(b"not kubectl")
+    monkeypatch.setenv("KUBECTL", str(impostor))
+    found = cluster.tool("kubectl")
+    assert found != str(impostor)

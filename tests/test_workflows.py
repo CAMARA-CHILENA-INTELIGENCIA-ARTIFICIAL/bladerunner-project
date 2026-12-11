@@ -132,11 +132,13 @@ def _job(path: Path, name: str) -> list[str]:
 
 def test_ci_has_an_integration_job_on_kind_bladerunner() -> None:
     """C22: the integration job brings up kind-bladerunner with the same script as the
-    workstation and runs the marked tests; pytest exits 5 (a failure) when it collects none."""
+    workstation and runs the marked tests through the gate's judge, so all skipped or none
+    collected fails the job as it fails the gate (c4a2 review M4)."""
     job = [line.strip() for line in _job(CI, "integration")]
     assert "runs-on: ubuntu-latest" in job
     assert "run: bash deploy/kind/up.sh" in job
-    assert "run: python -m pytest -m integration -v -p no:cacheprovider" in job
+    assert "run: python scripts/verify.py --integration-only" in job
+    assert not [line for line in job if "pytest" in line and line.startswith("run:")]
     assert "if: always()" in job and "run: bash deploy/kind/down.sh" in job
     assert not [line for line in job if line.startswith("permissions:")]
 
