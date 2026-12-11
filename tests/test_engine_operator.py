@@ -616,3 +616,75 @@ def test_a_step_that_fails_is_reported_never_raised_from_the_actions_thread(
         assert action == expected
     else:
         assert action["verification"] == expected
+
+
+# --- what the controller alone can reach (ADR-014, amendment of 2026-12-11) -----------------
+
+
+def _grant_actions(rig: OperatorRig) -> set[str]:
+    rig.grants.send_pending()
+    return {action for _, action, _ in rig.grants.outcomes()}
+
+
+def test_what_the_controller_relays_unsigned_only_ever_grants_observe(signed: OperatorRig) -> None:
+    """Every command the controller can relay without a human signature the engine verifies:
+    the only grant it leads to is observe, never contain, and never a regrant."""
+    session_id = signed.start()
+    proposal_id = signed.propose(session_id)
+    signed.call("session.status", session_id=session_id)
+    signed.call("proposals.list", session_id=session_id)
+    request = signed.call(
+        "proposals.show", session_id=session_id, proposal_id=proposal_id, actor="mallory"
+    )["request"]
+    junk = ["-----BEGIN SSH SIGNATURE-----\nnot one\n-----END SSH SIGNATURE-----\n"]
+    signed.call(
+        "proposals.submit_approval",
+        session_id=session_id,
+        proposal_id=proposal_id,
+        request=request,
+        signatures=junk,
+    )
+    extension = signed.call(
+        "session.extension_request", session_id=session_id, extra_s=600, actor="mallory"
+    )["request"]
+    refused(
+        signed,
+        "session.extend",
+        session_id=session_id,
+        extra_s=600,
+        request=extension,
+        signatures=junk,
+        actor="mallory",
+    )
+    signed.call("session.close", session_id=session_id, actor="mallory")
+    assert _grant_actions(signed) == {"grant_observe", "revoke"}
+    assert not [c for spy in signed.spies.values() for c in spy.calls]
+
+
+@pytest.mark.parametrize("kind", ["Deployment", "Namespace", "pod", "Node"])
+def test_an_open_on_anything_but_a_pod_is_refused(rig: OperatorRig, kind: str) -> None:
+    args = {**OPEN, "kind": kind, "mode": "observe", "policy": None}
+    assert refused(rig, "session.open", **args) == "not_a_pod"
+    assert rig.call("status") == {"sessions": [], "pending_revokes": []}
+    assert _grant_actions(rig) == set()
+
+
+def test_open_sessions_are_capped_at_a_small_constant(tmp_path: Path) -> None:
+    from bladerunner.engine.sessions import MAX_SESSIONS
+
+    assert MAX_SESSIONS == 8
+    rig = OperatorRig(tmp_path)
+    try:
+        for _ in range(MAX_SESSIONS):
+            rig.start("observe")
+        args = {**OPEN, "mode": "observe", "policy": None}
+        assert refused(rig, "session.open", **args) == "too_many_sessions"
+        assert len(rig.call("status")["sessions"]) == MAX_SESSIONS
+    finally:
+        rig.close()
+
+
+def test_every_open_is_recorded_with_its_actor_and_channel(rig: OperatorRig) -> None:
+    session_id = rig.start("observe", actor="alice")
+    prepare = [e for e in rig.events(session_id, "transition") if e["event"] == "prepare"]
+    assert [(e["actor"], e["detail"]) for e in prepare] == [("alice", "operator_socket")]
