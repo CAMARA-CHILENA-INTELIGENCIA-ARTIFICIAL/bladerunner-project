@@ -19,12 +19,20 @@ container, which sends the engine each observation already normalized and redact
   ``not_normalized_by_the_controller``.
 * ``abort`` flips the session to closed: the decision's token is cancelled at once and the
   sender posts the signed ``cancel`` from its own thread. The abort waits for nobody.
+* The session's RoleBindings (C17), through the process's ``GrantSender``, which every session's
+  engine must also carry (it asks for ``grant_contain`` before an action): ``grant_observe`` when
+  the session opens, until its expiry, on the pod the resolver reports; ``revoke`` when it is
+  aborted (asked for at once, sent from the sender's thread) and when ``sweep`` finds it closed
+  in any other way (its TTL, a conclusion), which the sweep thread does every
+  ``SWEEP_PERIOD_S``; ``regrant`` until the new expiry when ``extend`` is accepted. The granter's
+  reaper deletes whatever these orders miss at its ``expires-at``.
 * ``engine_handlers`` answers the controller on the engine socket: ``session.record`` and
   ``session.abort``, each argument checked as hostile input.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from collections.abc import Callable, Mapping
@@ -37,13 +45,26 @@ from bladerunner.controller.wire import Handler, RequestRefused
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
-from bladerunner.hunt.proposals import TargetResolver
+from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
 from bladerunner.hunt.redaction import Redacted
-from bladerunner.hunt.session import HuntSession, LimitExceeded, Mode, Scope, SessionInfo
+from bladerunner.hunt.session import (
+    ExtensionVerifier,
+    HuntSession,
+    LimitExceeded,
+    Mode,
+    Scope,
+    SessionInfo,
+)
+from bladerunner.policy.capability import OrderTarget
 from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
+from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy
 
+logger = logging.getLogger(__name__)
+
 MAX_SESSIONS: Final = 16
+SWEEP_PERIOD_S: Final = 1.0
+_ANY_UID: Final = "0"  # the resolver ignores a target's uid
 NOT_NORMALIZED: Final = "not_normalized_by_the_controller"
 _EVENT_KEYS: Final = frozenset({"v", "source", "type", "fields", "signals", "limits_hit"})
 _OPTIONAL_KEYS: Final = frozenset({"observed_at"})
@@ -60,6 +81,7 @@ class EngineParts:
     resolver: TargetResolver
     cancel_sender: CancelSender
     clock: Clock
+    grant_sender: GrantSender
 
 
 EngineFactory = Callable[[EngineParts], PolicyEngine]
@@ -138,12 +160,18 @@ class EngineSessions:
         cluster: str,
         resolver: TargetResolver,
         cancel_sender: CancelSender,
+        grant_sender: GrantSender,
         engine_factory: EngineFactory,
         clock: Clock | None = None,
         max_sessions: int = MAX_SESSIONS,
+        extension_verifiers: Callable[[HuntSession], ExtensionVerifier] | None = None,
     ) -> None:
+        """``extension_verifiers`` gives each session its extension verifier; without it every
+        extension is denied."""
         if type(cancel_sender) is not CancelSender:
             raise TypeError("cancel_sender must be a CancelSender")
+        if type(grant_sender) is not GrantSender:
+            raise TypeError("grant_sender must be a GrantSender")
         if type(max_sessions) is not int or max_sessions <= 0:
             raise ValueError("max_sessions must be a positive integer")
         self._policy = policy
@@ -151,11 +179,17 @@ class EngineSessions:
         self._cluster = cluster
         self._resolver = resolver
         self._sender = cancel_sender
+        self._grants = grant_sender
+        self._extensions = extension_verifiers
         self._factory = engine_factory
         self._clock = clock or SystemClock()
         self._max = max_sessions
         self._lock = threading.Lock()
         self._sessions: dict[str, tuple[HuntSession, PolicyEngine]] = {}
+        self._revoke_lock = threading.Lock()
+        self._revoke_asked: set[str] = set()  # aborted here, revoke already asked for
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
     @property
     def resolver(self) -> TargetResolver:
@@ -165,9 +199,33 @@ class EngineSessions:
         return _ControllerRedacted(self._root, info, clock=self._clock)
 
     def _open_ones(self) -> dict[str, tuple[HuntSession, PolicyEngine]]:
+        """The open sessions. Each one found closed is forgotten and its bindings revoked."""
         for session_id in [i for i, (s, _) in self._sessions.items() if s.state is State.CLOSED]:
             del self._sessions[session_id]
+            with self._revoke_lock:
+                asked = session_id in self._revoke_asked
+                self._revoke_asked.discard(session_id)
+            if not asked:
+                self._grants.revoke(session_id)
         return self._sessions
+
+    def _target_of(self, scope: Scope) -> Callable[[], OrderTarget | None]:
+        """The session's object as the granter's orders name it, resolved when first needed."""
+
+        def resolve() -> OrderTarget | None:
+            ref = TargetRef(
+                cluster=scope.cluster,
+                namespace=scope.namespace,
+                kind=scope.kind,
+                name=scope.name,
+                uid=_ANY_UID,
+            )
+            uid = self._resolver.current_uid(ref)
+            if uid is None:
+                return None
+            return OrderTarget(kind=scope.kind, namespace=scope.namespace, name=scope.name, uid=uid)
+
+        return resolve
 
     def open(
         self,
@@ -192,18 +250,26 @@ class EngineSessions:
                 policy=self._policy.ref(),
                 mode=mode,
                 clock=self._clock,
+                extension_verifier_factory=self._extensions,
             )
             try:
                 engine = self._factory(
-                    EngineParts(self._policy, self._resolver, self._sender, self._clock)
+                    EngineParts(
+                        self._policy, self._resolver, self._sender, self._clock, self._grants
+                    )
                 )
                 if getattr(engine, "_cancel_sender", None) is not self._sender:
                     raise EngineError("the session's engine does not carry the cancel sender")
+                if getattr(engine, "_grant_sender", None) is not self._grants:
+                    raise EngineError("the session's engine does not carry the grant sender")
                 engine.bind(session)
             except Exception:
                 session.apply(Event.ABORT, actor="engine", detail="engine_not_built")
                 raise
-            self._sessions[session.info.session_id] = (session, engine)
+            session_id = session.info.session_id
+            self._sessions[session_id] = (session, engine)
+            self._grants.register(session_id, self._target_of(scope))
+            self._grants.grant_observe(session_id, int(session.expires_at.timestamp()))
         return session
 
     def _session(self, session_id: str) -> HuntSession | None:
@@ -225,11 +291,55 @@ class EngineSessions:
         return session.record(source, type, event)
 
     def abort(self, session_id: str, actor: str) -> State:
-        """Abort the session; it never waits for an action or the cancel's post."""
+        """Abort the session; it never waits for an action, the cancel's post or the revoke's."""
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
-        return session.apply(Event.ABORT, actor=actor, detail="operator")
+        state = session.apply(Event.ABORT, actor=actor, detail="operator")
+        with self._revoke_lock:  # never the registry's lock, which an open may hold
+            self._revoke_asked.add(session_id)
+        self._grants.revoke(session_id)
+        return state
+
+    def extend(
+        self, session_id: str, extra: timedelta, *, actor: str, approval: ApprovalRequest
+    ) -> None:
+        """Extend the session's TTL (``ExtensionRejected`` if refused), then regrant its
+        bindings until the new expiry."""
+        session = self._session(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        session.extend_ttl(extra, actor=actor, approval=approval)
+        self._grants.regrant(session_id, int(session.expires_at.timestamp()))
+
+    def sweep(self) -> None:
+        """Forget the sessions that are closed, and ask for their revoke."""
+        with self._lock:
+            self._open_ones()
+
+    def start(self, period_s: float = SWEEP_PERIOD_S) -> None:
+        """Sweep every ``period_s`` in a daemon thread until ``close``."""
+        if not period_s > 0:
+            raise ValueError("period_s must be positive")
+        if self._thread is not None:
+            raise RuntimeError("the sweep is started once")
+        self._thread = threading.Thread(
+            target=self._loop, args=(period_s,), name="session-sweep", daemon=True
+        )
+        self._thread.start()
+
+    def _loop(self, period_s: float) -> None:
+        while not self._stop.wait(period_s):
+            try:
+                self.sweep()
+            except Exception as exc:  # noqa: BLE001 - the sweep must go on
+                logger.error("the session sweep failed: %s", type(exc).__name__)
+
+    def close(self) -> None:
+        """Stop the sweep thread."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(5)
 
     def summary(self) -> list[dict[str, str]]:
         """The id and state of each open session."""

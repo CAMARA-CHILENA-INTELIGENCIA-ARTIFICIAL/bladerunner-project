@@ -28,13 +28,16 @@ from bladerunner.engine.sessions import EngineParts, EngineSessions, engine_hand
 from bladerunner.hunt.events.normalizer import normalize
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.session import Mode
+from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.doubles import FakeContainmentChecker
 from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
+from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.models import Proposal
 from bladerunner.policy.remote import RemoteActuator
 from tests.test_policy_abort_cancel import K_ACT
 from tests.test_policy_engine import ACTION_OF, POLICY, TARGET, UID, MemoryNonces
 
+K_GRANT = OrderKey(b"g" * 32)
 FINGERPRINT = "secret:hmac-sha256:" + "0" * 16
 
 
@@ -68,6 +71,7 @@ def make_factory(url: str, *, actuator_timeout_s: float = 1.0, wire_sender: bool
             parts.clock,
             order_key=K_ACT,
             cancel_sender=parts.cancel_sender if wire_sender else None,
+            grant_sender=parts.grant_sender,
         )
 
     return make
@@ -83,6 +87,13 @@ def silent_actuator() -> Iterator[str]:
         listener.close()
 
 
+def _granting_sender() -> GrantSender:
+    """A grant sender whose granter grants everything: these tests are about the actuator."""
+    sender = GrantSender(K_GRANT, "http://granter:8080", post=lambda url, e, t: (True, "granted"))
+    sender.start()  # a daemon thread
+    return sender
+
+
 def _sessions(tmp_path: Path, url: str, **options: Any) -> tuple[EngineSessions, CancelSender]:
     sender = CancelSender(K_ACT, url, timeout_s=0.3, poll_s=0.01)
     resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
@@ -92,6 +103,7 @@ def _sessions(tmp_path: Path, url: str, **options: Any) -> tuple[EngineSessions,
         cluster="local",
         resolver=resolver,
         cancel_sender=sender,
+        grant_sender=_granting_sender(),
         engine_factory=make_factory(url, **options),
     )
     return sessions, sender
@@ -311,6 +323,7 @@ def test_the_registry_checks_its_limits_and_its_factory(
         "evidence_root": tmp_path,
         "cluster": "local",
         "resolver": sessions.resolver,
+        "grant_sender": GrantSender(K_GRANT, silent_actuator),
         "engine_factory": make_factory(silent_actuator),
     }
     with pytest.raises(TypeError):

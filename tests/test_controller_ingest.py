@@ -30,7 +30,9 @@ from bladerunner.engine.resolver import RemoteTargetResolver
 from bladerunner.engine.sessions import EngineSessions, engine_handlers
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.session import Mode
+from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.engine import CancelSender
+from bladerunner.policy.grants import GrantSender
 from tests.test_engine_sessions import make_factory
 from tests.test_policy_abort_cancel import K_ACT
 from tests.test_policy_engine import POLICY, UID
@@ -78,6 +80,7 @@ def _pod(tmp_path: Path, transport: str) -> Iterator[tuple[SensorIngest, EngineS
         cluster="local",
         resolver=RemoteTargetResolver(controller_side[1], deadline_s=2),
         cancel_sender=CancelSender(K_ACT, "http://127.0.0.1:9"),
+        grant_sender=GrantSender(OrderKey(b"g" * 32), "http://127.0.0.1:9"),
         engine_factory=make_factory("http://127.0.0.1:9"),
     )
     allow = lambda conn: True

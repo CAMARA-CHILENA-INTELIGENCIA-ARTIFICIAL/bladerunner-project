@@ -65,8 +65,8 @@ class Rig:
 
         def factory(parts: EngineParts) -> PolicyEngine:
             engine = base(parts)
-            if wire_grants:
-                engine._grant_sender = parts.grant_sender
+            if not wire_grants:
+                engine._grant_sender = None
             return engine
 
         self.sessions = EngineSessions(

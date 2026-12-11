@@ -33,6 +33,7 @@ from bladerunner.engine.resolver import RemoteTargetResolver
 from bladerunner.engine.sessions import EngineFactory, EngineParts, EngineSessions, engine_handlers
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.engine import CancelSender, PolicyEngine
+from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.remote import RemoteActuator
 
@@ -90,6 +91,7 @@ def production_engines(
             parts.clock,
             order_key=k_act,
             cancel_sender=parts.cancel_sender,
+            grant_sender=parts.grant_sender,
         )
 
     return make
@@ -103,6 +105,7 @@ class EngineRuntime:
     k_act: OrderKey
     k_grant: OrderKey
     cancel_sender: CancelSender
+    grant_sender: GrantSender
     sessions: EngineSessions
     handlers: dict[str, Handler]
     _socket: SocketService | None = field(default=None, init=False)
@@ -116,11 +119,15 @@ class EngineRuntime:
         )
         self._socket.start()
         self.cancel_sender.start()
+        self.grant_sender.start()
+        self.sessions.start()
 
     def stop(self) -> None:
         if self._socket is not None:
             self._socket.stop()
+        self.sessions.close()
         self.cancel_sender.close()
+        self.grant_sender.close()
 
 
 def build_engine(
@@ -136,6 +143,7 @@ def build_engine(
     k_act = load_key(Path(settings.k_act_file))
     k_grant = load_key(Path(settings.k_grant_file))
     sender = CancelSender(k_act, settings.actuator_url)
+    grants = GrantSender(k_grant, settings.granter_url)
     connect = connect_controller or controller_connector(
         Path(settings.resolver_socket), settings.controller_uid
     )
@@ -146,6 +154,7 @@ def build_engine(
         cluster=settings.cluster,
         resolver=RemoteTargetResolver(connect),
         cancel_sender=sender,
+        grant_sender=grants,
         engine_factory=production_engines(policy, k_act, settings.actuator_url, evidence),
     )
 
@@ -153,7 +162,9 @@ def build_engine(
         return {"process": "engine", "policy_version": policy.version}
 
     handlers: dict[str, Handler] = {**engine_handlers(sessions), "ping": ping}
-    return EngineRuntime(settings, signer, policy, k_act, k_grant, sender, sessions, handlers)
+    return EngineRuntime(
+        settings, signer, policy, k_act, k_grant, sender, grants, sessions, handlers
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

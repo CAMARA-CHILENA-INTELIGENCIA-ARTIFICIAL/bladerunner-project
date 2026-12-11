@@ -74,7 +74,7 @@ def test_the_contain_binding_is_granted_before_the_actuator_is_called() -> None:
 
 
 def test_a_contain_binding_not_granted_stops_the_action() -> None:
-    rig, sender, granter = _rig((False, "api_error_403"))
+    rig, sender, _ = _rig((False, "api_error_403"))
     sender.start()
     try:
         result = rig.engine.execute(_decided(rig))
