@@ -88,12 +88,13 @@ ACTUATORS_IMPORTERS = frozenset(
 )
 
 # The signer of the orders across processes. Only the engine signs; the capability module
-# defines it.
+# defines it. The engine's grant sender (C17) signs the K_grant orders, in the engine container.
 SIGNER_NAMES = frozenset({"sign_order"})
 SIGNER_MODULES = frozenset(
     {
         "src/bladerunner/policy/capability.py",
         "src/bladerunner/policy/engine.py",
+        "src/bladerunner/policy/grants.py",
     }
 )
 
