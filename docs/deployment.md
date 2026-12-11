@@ -44,7 +44,11 @@ pods, deployments, replicasets, statefulsets and rolebindings in each huntable n
 session gets its permissions through a RoleBinding to `bladerunner-session-observe` or
 `bladerunner-session-contain` that the granter creates and deletes; two
 `ValidatingAdmissionPolicy` objects limit the shape of those bindings and what the sensor attach
-may add to a pod. A `NetworkPolicy` admits only the controller pod to the granter and the
+may add to a pod. The engine orders `grant_observe` when a session opens, `grant_contain` just
+before an action, `regrant` on a signed extension and `revoke` when the session closes, is
+aborted or expires. Every binding carries its `bladerunner.io/expires-at`, and the granter's
+reaper deletes each session binding past that time, or 8 hours after its creation, every 15 s,
+even when the controller is down. A `NetworkPolicy` admits only the controller pod to the granter and the
 actuator. Each process reads one JSON file (`--config`) and fails closed on anything missing.
 
 Inside the controller pod (ADR-014 as amended on 2026-12-10) the two containers talk over two

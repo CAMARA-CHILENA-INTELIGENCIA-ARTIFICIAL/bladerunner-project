@@ -6,6 +6,38 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, batch c4b1 (C17): per-session RoleBindings. A `K_grant` order now carries
+  `expires_at`, the expiry of the binding it grants (null for `revoke`; an actuator order has no
+  such field). The granter creates `br-<session>-<mode>` in the target's namespace
+  (`k8s.session_rbac`): `observe` binds `bladerunner-session-observe` to the controller's
+  ServiceAccount, `contain` binds `bladerunner-session-contain` to the actuator's, with the
+  session and mode labels and the target-pod and `expires-at` annotations, which must be in the
+  future and at most 8 hours ahead. `regrant` deletes and creates each binding of the session
+  again with the new expiry, never a patch. The granter's reaper (`k8s.reaper`), a thread of
+  the granter process, sweeps every 15 s and deletes, with the uid as a precondition, every
+  rolebinding that refers to a `bladerunner-session-*` role and is past its `expires-at`, or was
+  created 8 hours ago or more whatever its `expires-at` says, or lacks a readable one of either;
+  there is no CronJob. In the engine, `policy.grants.GrantSender` signs and sends the orders in
+  order from its own thread: `grant_observe` when a session opens (on the pod the resolver
+  reports, until the session's expiry), `revoke` on abort (asked for at once, never waited for)
+  and when the session sweep (every second) finds a session closed by its TTL or a conclusion,
+  `regrant` when `EngineSessions.extend` accepts a signed extension. Before an action the policy
+  engine asks for `grant_contain` and waits at most 5 s; without the granter's `granted` the
+  actuator is not called and the session records `contain_not_granted`. Every session's engine
+  must carry the process's grant sender. Integration tests on `kind-bladerunner`, with the real
+  granter acting on the engine's orders: the binding is present while the session is open and
+  gone after an abort, a close, the TTL, and the TTL with the controller scaled to 0 and the
+  engine stopped (the reaper); an extension recreates it with a new uid and expiry; a binding
+  with `expires-at` 7 h 59 min ahead goes at the (lowered) lifetime cap, and nobody but the
+  granter can update its annotations; `can-i` gives the session's rights in `agents` only, and
+  the actuator's only with a contain binding. c4a2 review minors: `up.sh` restarts the controller
+  and the granter after the policy ConfigMap (subPath mounts never see an update), removes its
+  temporary folder on exit (trap) and keeps only the isolated kubeconfig at
+  `.tools/kind-bladerunner/kubeconfig`; the gate and the integration tests use kind and kubectl
+  only if their sha256 is this OS's pin; the CI integration job runs
+  `scripts/verify.py --integration-only`, so all skipped or none run fails it as it fails the
+  gate.
+
 - TASK-024, batch c4a2 (C16, C22, C12 and C13 on a real cluster): `deploy/kind/` brings up
   `kind-bladerunner` from Git Bash on Windows or Linux (`up.sh`, `down.sh`): one node by digest,
   the spike's pinned Calico, this OS's kind and kubectl checked by sha256 (kubectl for Windows is
