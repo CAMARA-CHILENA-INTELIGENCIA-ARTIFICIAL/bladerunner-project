@@ -30,9 +30,10 @@ evidence can never say ``canceled`` for something that was applied.
 engine sends it; only an order signed with ``K_act`` reaches it (diseño §12). The rung 1-2
 actuators are TASK-016.
 
-``make_server`` is the receiver: plain HTTP from the standard library, ``POST /v1/orders`` with
-the envelope as the body, inside the cluster behind a ``NetworkPolicy`` that admits the
-controller pod only. The MAC gives the integrity; the orders are not secret.
+``make_server`` is the receiver (``k8s.receiver``): plain HTTP from the standard library,
+``POST /v1/orders`` with the envelope as the body, inside the cluster behind a ``NetworkPolicy``
+that admits the controller pod only, each request bounded in time and the handlers in number,
+with handlers kept for ``cancel``. The MAC gives the integrity; the orders are not secret.
 
 Python is not a sandbox: the sealed methods and the private client stop a subclass that was
 written carelessly, not hostile code loaded into this process.
@@ -40,8 +41,6 @@ written carelessly, not hostile code loaded into this process.
 
 from __future__ import annotations
 
-import http.server
-import json
 import logging
 import re
 import threading
@@ -51,10 +50,16 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Final, Protocol
 
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, Unprocessable
+from bladerunner.k8s.receiver import (
+    MAX_HANDLERS,
+    READ_DEADLINE_S,
+    RESERVED_HANDLERS,
+    OrderServer,
+    make_order_server,
+)
 from bladerunner.k8s.resolver import KINDS, object_path
 from bladerunner.policy.capability import (
     KIND_ACT,
-    MAX_ENVELOPE_BYTES,
     Order,
     OrderKey,
     OrderRefused,
@@ -70,7 +75,6 @@ CANCEL_ACTION: Final = "cancel"
 MAX_DECISIONS: Final = 4096
 # How long a decision is remembered (its target and whether it was canceled), in seconds.
 DECISION_RETENTION_S: Final = 600
-ORDERS_PATH: Final = "/v1/orders"
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _PATCH_OPS: Final = frozenset({"add", "remove", "replace", "test"})
@@ -293,40 +297,21 @@ class QuarantineLabelActuator(KubernetesActuator):
 
 
 def make_server(
-    actuator: KubernetesActuator, address: tuple[str, int]
-) -> http.server.ThreadingHTTPServer:
-    """The HTTP receiver of ``actuator`` on ``address``: ``POST /v1/orders``. Not started."""
+    actuator: KubernetesActuator,
+    address: tuple[str, int],
+    *,
+    read_deadline_s: float = READ_DEADLINE_S,
+    max_handlers: int = MAX_HANDLERS,
+    reserved_handlers: int = RESERVED_HANDLERS,
+) -> OrderServer:
+    """The HTTP receiver of ``actuator`` on ``address``: ``POST /v1/orders``. Not started.
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def do_POST(self) -> None:
-            if self.path != ORDERS_PATH:
-                self._answer(404, None)
-                return
-            declared = self.headers.get("Content-Length")
-            if declared is None or not declared.isdecimal():
-                self._answer(411, None)
-                return
-            if int(declared) > MAX_ENVELOPE_BYTES:
-                self._answer(413, None)
-                return
-            body = self.rfile.read(int(declared))
-            outcome = actuator.perform(body)
-            self._answer(200, {"ok": outcome.ok, "detail": outcome.detail})
-
-        def _answer(self, status: int, value: object) -> None:
-            data = json.dumps(value).encode() if value is not None else b""
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(data)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            pass  # nothing of a request reaches the log
-
-    server = http.server.ThreadingHTTPServer(address, Handler)
-    server.daemon_threads = True
-    return server
+    Its reserved handlers answer only ``cancel`` (``k8s.receiver``)."""
+    return make_order_server(
+        actuator.perform,
+        address,
+        read_deadline_s=read_deadline_s,
+        max_handlers=max_handlers,
+        reserved_handlers=reserved_handlers,
+        reserved_action=CANCEL_ACTION,
+    )

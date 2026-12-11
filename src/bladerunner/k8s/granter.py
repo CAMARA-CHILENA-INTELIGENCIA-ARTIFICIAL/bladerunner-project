@@ -32,15 +32,13 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
 The reaper (``k8s.reaper``) runs in the same process and deletes what is due even if no
 ``revoke`` ever arrives.
 
-``make_server`` is the receiver: plain HTTP from the standard library, ``POST /v1/orders``,
-inside the cluster behind a ``NetworkPolicy`` that admits the controller pod only. The MAC gives
-the integrity. An outcome is a fixed code, never free text.
+``make_server`` is the receiver (``k8s.receiver``): plain HTTP from the standard library,
+``POST /v1/orders``, inside the cluster behind a ``NetworkPolicy`` that admits the controller pod
+only, each request bounded in time and the handlers in number. The MAC gives the integrity. An outcome is a fixed code, never free text.
 """
 
 from __future__ import annotations
 
-import http.server
-import json
 import logging
 import re
 import time
@@ -50,6 +48,12 @@ from typing import Any, Final, Protocol
 
 from bladerunner.k8s.client import ApiError, Conflict, KubeError
 from bladerunner.k8s.reaper import MAX_LIFETIME
+from bladerunner.k8s.receiver import (
+    MAX_HANDLERS,
+    READ_DEADLINE_S,
+    OrderServer,
+    make_order_server,
+)
 from bladerunner.k8s.session_rbac import (
     CONTAIN,
     MODE_LABEL,
@@ -66,7 +70,6 @@ from bladerunner.k8s.session_rbac import (
 )
 from bladerunner.policy.capability import (
     KIND_GRANT,
-    MAX_ENVELOPE_BYTES,
     Order,
     OrderKey,
     OrderRefused,
@@ -81,7 +84,6 @@ REVOKE: Final = "revoke"
 REGRANT: Final = "regrant"
 GRANT_ACTIONS: Final = frozenset({GRANT_OBSERVE, GRANT_CONTAIN, REVOKE, REGRANT})
 GRANT_MODES: Final = {GRANT_OBSERVE: OBSERVE, GRANT_CONTAIN: CONTAIN}
-ORDERS_PATH: Final = "/v1/orders"
 NOTHING_TO_REGRANT: Final = "nothing_to_regrant"
 ALREADY_GRANTED: Final = "already_granted"
 BINDING_MISMATCH: Final = "binding_mismatch"
@@ -261,40 +263,14 @@ class Granter:
         return session
 
 
-def make_server(granter: Granter, address: tuple[str, int]) -> http.server.ThreadingHTTPServer:
+def make_server(
+    granter: Granter,
+    address: tuple[str, int],
+    *,
+    read_deadline_s: float = READ_DEADLINE_S,
+    max_handlers: int = MAX_HANDLERS,
+) -> OrderServer:
     """The HTTP receiver of ``granter`` on ``address``: ``POST /v1/orders``. Not started."""
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-        timeout = 10  # seconds a client may take to send its request
-
-        def do_POST(self) -> None:
-            if self.path != ORDERS_PATH:
-                self._answer(404, None)
-                return
-            declared = self.headers.get("Content-Length")
-            if declared is None or not declared.isdecimal():
-                self._answer(411, None)
-                return
-            if int(declared) > MAX_ENVELOPE_BYTES:
-                self._answer(413, None)
-                return
-            body = self.rfile.read(int(declared))
-            outcome = granter.perform(body)
-            self._answer(200, {"ok": outcome.ok, "detail": outcome.detail})
-
-        def _answer(self, status: int, value: object) -> None:
-            data = json.dumps(value).encode() if value is not None else b""
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(data)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            pass  # nothing of a request reaches the log
-
-    server = http.server.ThreadingHTTPServer(address, Handler)
-    server.daemon_threads = True
-    return server
+    return make_order_server(
+        granter.perform, address, read_deadline_s=read_deadline_s, max_handlers=max_handlers
+    )
