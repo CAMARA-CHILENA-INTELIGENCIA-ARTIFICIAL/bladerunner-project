@@ -1,0 +1,414 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""C17 on kind-bladerunner: the session RoleBindings that the real granter creates and deletes
+on the engine's orders, and that its reaper deletes when nobody else does.
+
+The engine runs here, in the test: its sessions (``EngineSessions``), its ``GrantSender`` with the
+cluster's ``K_grant`` (read from the Secret ``deploy/kind/up.sh`` made) and its sweep. No session
+opener exists in the controller yet (the CLI is C18), so the test opens the sessions through the
+engine API. The orders reach the granter Deployment through ``kubectl port-forward``, which goes
+past its NetworkPolicy (it only admits the controller pod). The bindings are made by the granter's
+ServiceAccount in the cluster, checked by the ``bladerunner-session-rolebinding`` admission
+policy, and read back with ``kubectl`` and ``auth can-i``.
+"""
+
+from __future__ import annotations
+
+import secrets
+import time
+from collections.abc import Callable, Iterator
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner.engine.engine_process import production_engines
+from bladerunner.engine.sessions import EngineParts, EngineSessions
+from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.proposals import ApprovalRequest, TargetRef
+from bladerunner.hunt.session import HuntSession, Mode
+from bladerunner.k8s.reaper import Reaper
+from bladerunner.k8s.resolver import KubeTargetResolver
+from bladerunner.k8s.session_rbac import (
+    EXPIRES_AT_ANNOTATION,
+    MODE_LABEL,
+    SESSION_LABEL,
+    TARGET_POD_ANNOTATION,
+    binding_name,
+    parse_stamp,
+    stamp,
+)
+from bladerunner.policy.capability import OrderKey, OrderTarget
+from bladerunner.policy.doubles import FakeContainmentChecker
+from bladerunner.policy.engine import CancelSender, PolicyEngine
+from bladerunner.policy.grants import GrantSender
+from bladerunner.policy.loader import Policy, load_policy
+from bladerunner.policy.models import Proposal
+from tests.integration.cluster import AGENTS, CONTEXT, ROOT, SYSTEM, Cluster
+from tests.integration.conftest import Pods
+from tests.test_engine_sessions import controller_event
+from tests.test_policy_engine import make_spies
+
+pytestmark = pytest.mark.integration
+
+CLUSTER_NAME = CONTEXT  # the cluster name the controller config gives the resolver
+CONTROLLER = f"system:serviceaccount:{SYSTEM}:bladerunner-controller"
+ACTUATOR = f"system:serviceaccount:{SYSTEM}:bladerunner-actuator"
+K_ACT = OrderKey(secrets.token_bytes(32))  # no actuator order reaches the cluster here
+NOWHERE = "http://127.0.0.1:9"
+REAPER_PERIOD_S = 15
+
+
+def _until(check: Callable[[], bool], timeout_s: float, what: str) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not check():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.5)
+
+
+def _binding(cluster: Cluster, session_id: str, mode: str = "observe") -> dict[str, Any] | None:
+    done = cluster.kubectl(
+        "get",
+        "rolebinding",
+        binding_name(session_id, mode),
+        "-n",
+        AGENTS,
+        "-o",
+        "json",
+        "--ignore-not-found",
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    if not done.stdout.strip():
+        return None
+    import json
+
+    value = json.loads(done.stdout)
+    assert type(value) is dict
+    return value
+
+
+def _can_i(cluster: Cluster, user: str, verb: str, resource: str, namespace: str) -> bool:
+    done = cluster.kubectl(
+        "auth", "can-i", verb, resource, "-n", namespace, f"--as={user}", check=False
+    )
+    answer = done.stdout.strip()
+    assert answer in ("yes", "no"), done.stderr
+    return answer == "yes"
+
+
+@pytest.fixture(scope="module")
+def policy() -> Policy:
+    return load_policy(ROOT / "policies")
+
+
+@pytest.fixture(scope="module")
+def granter_url(cluster: Cluster) -> Iterator[str]:
+    with cluster.port_forward("deploy/bladerunner-granter", 8080) as url:
+        yield url
+
+
+@pytest.fixture(scope="module")
+def k_grant(cluster: Cluster) -> OrderKey:
+    return OrderKey(cluster.secret("bladerunner-k-grant", "k_grant").rstrip(b"\r\n"))
+
+
+@pytest.fixture(autouse=True)
+def no_session_bindings_left(cluster: Cluster) -> Iterator[None]:
+    yield
+    cluster.kubectl(
+        "delete", "rolebinding", "-n", AGENTS, "-l", SESSION_LABEL, "--ignore-not-found"
+    )
+
+
+class Engine:
+    """The engine's side of the sessions: registry, grant sender and sweep, started."""
+
+    def __init__(
+        self,
+        cluster: Cluster,
+        policy: Policy,
+        granter_url: str,
+        k_grant: OrderKey,
+        evidence: Path,
+        *,
+        factory: Callable[[EngineParts], PolicyEngine] | None = None,
+        accept_extensions: bool = False,
+    ) -> None:
+        self.grants = GrantSender(k_grant, granter_url, timeout_s=5.0, poll_s=0.05)
+        resolver = KubeTargetResolver(
+            cluster.client("bladerunner-controller", SYSTEM),
+            cluster=CLUSTER_NAME,
+            namespaces=frozenset({AGENTS}),
+        )
+
+        def accept(session: HuntSession) -> Any:
+            return lambda info, expires_at, actor, request: True
+
+        self.sessions = EngineSessions(
+            policy=policy,
+            evidence_root=evidence,
+            cluster=CLUSTER_NAME,
+            resolver=resolver,
+            cancel_sender=CancelSender(K_ACT, NOWHERE),
+            grant_sender=self.grants,
+            engine_factory=factory or production_engines(policy, K_ACT, NOWHERE, evidence),
+            extension_verifiers=accept if accept_extensions else None,
+        )
+        self.grants.start()
+        self.sessions.start(period_s=0.5)
+
+    def open(self, pod: str, ttl: timedelta, mode: Mode = Mode.OBSERVE) -> HuntSession:
+        return self.sessions.open(
+            namespace=AGENTS, kind="Pod", name=pod, ttl=ttl, opened_by="it", mode=mode
+        )
+
+    def stop(self) -> None:
+        """What the engine's death looks like from the granter: no order ever again."""
+        self.sessions.close()
+        self.grants.close()
+
+
+@pytest.fixture
+def engine(
+    cluster: Cluster, policy: Policy, granter_url: str, k_grant: OrderKey, tmp_path: Path
+) -> Iterator[Callable[..., Engine]]:
+    made: list[Engine] = []
+
+    def make(**options: Any) -> Engine:
+        found = Engine(cluster, policy, granter_url, k_grant, tmp_path / f"e{len(made)}", **options)
+        made.append(found)
+        return found
+
+    try:
+        yield make
+    finally:
+        for found in made:
+            found.stop()
+
+
+def _granted(cluster: Cluster, found: Engine, session: HuntSession, pod: str) -> dict[str, Any]:
+    session_id = session.info.session_id
+
+    def answered() -> list[str]:
+        return [o for s, a, o in found.grants.outcomes() if (s, a) == (session_id, "grant_observe")]
+
+    _until(lambda: bool(answered()), 30, "the granter's answer")
+    assert answered() == ["granted"]
+    _until(lambda: _binding(cluster, session_id) is not None, 30, "the observe binding")
+    binding = _binding(cluster, session_id)
+    assert binding is not None
+    assert binding["metadata"]["labels"][SESSION_LABEL] == session_id
+    assert binding["metadata"]["labels"][MODE_LABEL] == "observe"
+    annotations = binding["metadata"]["annotations"]
+    assert annotations[TARGET_POD_ANNOTATION] == pod
+    assert annotations[EXPIRES_AT_ANNOTATION] == stamp(int(session.expires_at.timestamp()))
+    return binding
+
+
+def test_the_binding_is_present_while_open_and_absent_after_an_abort(
+    cluster: Cluster, pods: Pods, engine: Callable[..., Engine]
+) -> None:
+    pod = f"it-{secrets.token_hex(4)}"
+    pods.create(pod)
+    found = engine()
+    session = found.open(pod, timedelta(minutes=10))
+    session_id = session.info.session_id
+    _granted(cluster, found, session, pod)
+    # Limited to the target's namespace and to the mode.
+    assert _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS)
+    assert _can_i(cluster, CONTROLLER, "get", "pods/log", AGENTS)
+    assert not _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", "default")
+    assert not _can_i(cluster, CONTROLLER, "get", "pods/log", "default")
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)  # observe binds no actuator
+    started = time.monotonic()
+    assert found.sessions.abort(session_id, "it") is State.CLOSED
+    assert time.monotonic() - started < 1  # the abort does not wait for the granter
+    _until(lambda: _binding(cluster, session_id) is None, 30, "the revoke after the abort")
+    assert not _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS)
+
+
+def test_the_bindings_are_absent_after_a_close(
+    cluster: Cluster, pods: Pods, engine: Callable[..., Engine], policy: Policy, tmp_path: Path
+) -> None:
+    """A session that closes with its containment held (``conclude``): the engine had granted
+    the contain binding to the actuator before calling it, and revokes both."""
+    pod = f"it-{secrets.token_hex(4)}"
+    uid = pods.create(pod)
+    spies = make_spies()
+
+    def factory(parts: EngineParts) -> PolicyEngine:
+        base = production_engines(policy, K_ACT, NOWHERE, tmp_path / "nonces")(parts)
+        return PolicyEngine(
+            parts.policy,
+            list(spies.values()),
+            base._verifier,
+            FakeContainmentChecker(),
+            parts.clock,
+            order_key=K_ACT,
+            cancel_sender=parts.cancel_sender,
+            grant_sender=parts.grant_sender,
+        )
+
+    found = engine(factory=factory)
+    session = found.open(pod, timedelta(minutes=10), mode=Mode.ENFORCE)
+    session_id = session.info.session_id
+    _granted(cluster, found, session, pod)
+    session.apply(Event.PREPARE, actor="it")
+    session.apply(Event.SENSORS_READY, actor="it")
+    seen = found.sessions.record(session_id, "netflow", "observation", controller_event())
+    policy_engine = found.sessions.engine(session_id)
+    assert policy_engine is not None
+    target = TargetRef(cluster=CLUSTER_NAME, namespace=AGENTS, kind="Pod", name=pod, uid=uid)
+    record = policy_engine.propose(
+        Proposal(
+            action="suspend",
+            rung=1,
+            target=target,
+            evidence_refs=(seen,),
+            skip_from_rung=None,
+            justification_sha256=None,
+            corroborations=(),
+            skip_justification=None,
+        )
+    )
+    decision = policy_engine.decide(record.proposal_id)
+    result = policy_engine.execute(decision)
+    assert result.ok, result
+    contain = _binding(cluster, session_id, "contain")
+    assert contain is not None  # granted before the actuator was called
+    assert contain["subjects"][0]["name"] == "bladerunner-actuator"
+    assert _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", "default")
+    assert policy_engine.verify(decision).held
+    assert policy_engine.conclude(decision) is State.CLOSED
+    _until(
+        lambda: (
+            _binding(cluster, session_id) is None
+            and _binding(cluster, session_id, "contain") is None
+        ),
+        30,
+        "the revoke after the close",
+    )
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
+
+
+def test_the_binding_is_absent_after_the_ttl(
+    cluster: Cluster, pods: Pods, engine: Callable[..., Engine]
+) -> None:
+    pod = f"it-{secrets.token_hex(4)}"
+    pods.create(pod)
+    found = engine()
+    session = found.open(pod, timedelta(seconds=20))
+    session_id = session.info.session_id
+    _granted(cluster, found, session, pod)
+    _until(lambda: _binding(cluster, session_id) is None, 20 + 30, "the revoke after the TTL")
+
+
+def test_with_the_controller_dead_the_granters_reaper_deletes_the_binding_after_the_ttl(
+    cluster: Cluster, pods: Pods, engine: Callable[..., Engine]
+) -> None:
+    pod = f"it-{secrets.token_hex(4)}"
+    pods.create(pod)
+    found = engine()
+    session = found.open(pod, timedelta(seconds=25))
+    session_id = session.info.session_id
+    _granted(cluster, found, session, pod)
+    found.stop()  # the engine sends nothing more: no revoke will come
+    cluster.kubectl("scale", "deployment/bladerunner-controller", "-n", SYSTEM, "--replicas=0")
+    try:
+        cluster.kubectl(
+            "wait",
+            "--for=delete",
+            "pod",
+            "-l",
+            "app.kubernetes.io/name=bladerunner-controller",
+            "-n",
+            SYSTEM,
+            "--timeout=120s",
+        )
+        expires = parse_stamp(
+            (_binding(cluster, session_id) or {})["metadata"]["annotations"][EXPIRES_AT_ANNOTATION]
+        )
+        assert expires is not None
+        _until(
+            lambda: _binding(cluster, session_id) is None,
+            max(0.0, expires - time.time()) + REAPER_PERIOD_S + 30,
+            "the reaper",
+        )
+        assert time.time() >= expires  # not before its expiry
+    finally:
+        cluster.kubectl("scale", "deployment/bladerunner-controller", "-n", SYSTEM, "--replicas=1")
+        cluster.kubectl(
+            "rollout", "status", "deployment/bladerunner-controller", "-n", SYSTEM, "--timeout=300s"
+        )
+
+
+def test_a_signed_extension_deletes_and_creates_the_binding_until_the_new_expiry(
+    cluster: Cluster, pods: Pods, engine: Callable[..., Engine]
+) -> None:
+    pod = f"it-{secrets.token_hex(4)}"
+    pods.create(pod)
+    found = engine(accept_extensions=True)
+    session = found.open(pod, timedelta(minutes=5))
+    session_id = session.info.session_id
+    before = _granted(cluster, found, session, pod)
+    old_until = parse_stamp(before["metadata"]["annotations"][EXPIRES_AT_ANNOTATION])
+    assert old_until is not None
+    found.sessions.extend(
+        session_id, timedelta(minutes=10), actor="carol", approval=ApprovalRequest(b"{}", ())
+    )
+
+    def regranted() -> bool:
+        now = _binding(cluster, session_id)
+        return now is not None and now["metadata"]["uid"] != before["metadata"]["uid"]
+
+    _until(regranted, 30, "the regrant")
+    after = _binding(cluster, session_id)
+    assert after is not None
+    assert after["metadata"]["annotations"][EXPIRES_AT_ANNOTATION] == stamp(old_until + 600)
+    assert int(session.expires_at.timestamp()) == old_until + 600
+
+
+def test_a_binding_whose_expiry_reaches_eight_hours_ahead_is_still_reaped_at_the_lifetime(
+    cluster: Cluster, pods: Pods, k_grant: OrderKey, granter_url: str
+) -> None:
+    """The granter's lifetime cap over its creation: with the cap lowered (only in a test, never
+    through an order) the reaper deletes a binding whose ``expires-at`` is 7 h 59 min ahead. Nobody
+    else can push that annotation: the admission policy refuses any update not made by the
+    granter, and the granter has no update or patch."""
+    pod = f"it-{secrets.token_hex(4)}"
+    uid = pods.create(pod)
+    session_id = f"hs-{secrets.token_hex(8)}"
+    grants = GrantSender(k_grant, granter_url, timeout_s=5.0)
+    grants.register(
+        session_id, lambda: OrderTarget(kind="Pod", namespace=AGENTS, name=pod, uid=uid)
+    )
+    far = int(time.time()) + 8 * 3600 - 60
+    grants.grant_observe(session_id, far)
+    grants.send_pending()
+    assert grants.outcomes() == [(session_id, "grant_observe", "granted")]
+    binding = _binding(cluster, session_id)
+    assert binding is not None
+    assert binding["metadata"]["annotations"][EXPIRES_AT_ANNOTATION] == stamp(far)
+    pushed = cluster.kubectl(
+        "annotate",
+        "--overwrite",
+        "rolebinding",
+        binding_name(session_id, "observe"),
+        "-n",
+        AGENTS,
+        f"{EXPIRES_AT_ANNOTATION}={stamp(far + 30)}",
+        check=False,
+    )
+    assert pushed.returncode != 0
+    assert "only the granter creates session bindings" in pushed.stderr
+    reaper = Reaper(
+        cluster.client("bladerunner-granter", SYSTEM),
+        frozenset({AGENTS}),
+        max_lifetime=timedelta(seconds=3),
+    )
+    time.sleep(4)
+    assert f"{AGENTS}/{binding_name(session_id, 'observe')}" in reaper.sweep()
+    assert _binding(cluster, session_id) is None

@@ -14,11 +14,13 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess  # nosec B404 - fixed argv lists, never a shell
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -106,6 +108,40 @@ class Cluster:
         if check and done.returncode != 0:
             raise AssertionError(f"kubectl {' '.join(args)} failed: {done.stderr.strip()}")
         return done
+
+    @contextmanager
+    def port_forward(self, target: str, port: int, namespace: str = SYSTEM) -> Iterator[str]:
+        """``kubectl port-forward`` of ``target`` (``deploy/<name>``): ``http://127.0.0.1:<p>``
+        while the block runs. It reaches the pod from the API server, past its NetworkPolicy."""
+        argv = [
+            self._kubectl,
+            "--kubeconfig",
+            str(self.kubeconfig),
+            "--context",
+            CONTEXT,
+            "port-forward",
+            "-n",
+            namespace,
+            target,
+            f":{port}",
+        ]
+        proc = subprocess.Popen(  # nosec B603 - argv built here, no shell
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        try:
+            assert proc.stdout is not None
+            line = proc.stdout.readline()
+            found = re.search(r"127\.0\.0\.1:(\d+) -> ", line)
+            assert found, f"port-forward did not start: {line!r}"
+            yield f"http://127.0.0.1:{found.group(1)}"
+        finally:
+            proc.terminate()
+            proc.wait(10)
+
+    def secret(self, name: str, key: str, namespace: str = SYSTEM) -> bytes:
+        """The value of ``key`` in the Secret ``name``."""
+        data = self.get("secret", name, "-n", namespace)["data"]
+        return base64.b64decode(data[key])
 
     def get(self, *args: str) -> dict[str, Any]:
         value = json.loads(self.kubectl("get", *args, "-o", "json").stdout)
