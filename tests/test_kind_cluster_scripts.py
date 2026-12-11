@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The kind-bladerunner scripts (deploy/kind, design D3 and D4), read as text and, for the tool
+selection, run in bash: pinned tools of this OS, isolated kubeconfig, one cluster only."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess  # nosec B404 - runs bash on the repo's own helper with fixed arguments
+from pathlib import Path
+
+import pytest
+
+from tests.test_spike_scripts import _bash, _posix
+
+ROOT = Path(__file__).resolve().parents[1]
+KIND_DIR = ROOT / "deploy" / "kind"
+SCRIPTS = sorted(KIND_DIR.glob("*.sh"))
+SPIKE_PINS = ROOT / "spikes" / "containment" / "pins.json"
+
+
+def _code_lines(script: Path) -> list[tuple[int, str]]:
+    lines = []
+    for number, line in enumerate(script.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.lstrip().startswith("#"):
+            lines.append((number, line.split(" #", 1)[0]))
+    return lines
+
+
+def _calls(binary: str) -> list[tuple[str, int, str]]:
+    call = re.compile(r'(^|\$\(|[|;&!]|\bthen|\bif|\bdo)\s*"\$' + binary + r'"\s')
+    return [
+        (script.name, number, code)
+        for script in SCRIPTS
+        for number, code in _code_lines(script)
+        if call.search(code)
+    ]
+
+
+def test_the_scripts_exist() -> None:
+    assert {"lib.sh", "up.sh", "down.sh"} <= {s.name for s in SCRIPTS}
+
+
+def test_every_kind_call_that_can_touch_a_kubeconfig_carries_an_isolated_one() -> None:
+    calls = _calls("KIND")
+    assert calls
+    for name, number, code in calls:
+        after = code.split('"$KIND"', 1)[1].strip()
+        if after.startswith(("get clusters", "load ", "version")):
+            continue
+        assert "--kubeconfig" in after, f"{name}:{number}: {code.strip()}"
+
+
+def test_every_kubectl_call_names_the_context() -> None:
+    calls = _calls("KUBECTL")
+    assert calls
+    for name, number, code in calls:
+        if '"$KUBECTL" kustomize' in code:
+            continue  # renders files, talks to no cluster
+        assert '--context "$CONTEXT"' in code, f"{name}:{number}: {code}"
+
+
+def test_no_script_calls_kind_kubectl_or_docker_tools_bare() -> None:
+    bare = re.compile(r"(^|[;&|]\s*|\$\()\s*(kind|kubectl|kind\.exe|kubectl\.exe)\s")
+    for script in SCRIPTS:
+        for number, code in _code_lines(script):
+            assert not bare.search(code), f"{script.name}:{number}: {code}"
+
+
+def test_the_cluster_is_kind_bladerunner_and_nothing_else() -> None:
+    lib = (KIND_DIR / "lib.sh").read_text(encoding="utf-8")
+    assert re.search(r"^CLUSTER=bladerunner$", lib, re.MULTILINE)
+    assert re.search(r'^CONTEXT="kind-\$CLUSTER"$', lib, re.MULTILINE)
+    down = (KIND_DIR / "down.sh").read_text(encoding="utf-8")
+    deletes = [code for _, code in _code_lines(KIND_DIR / "down.sh") if " delete " in code]
+    assert len(deletes) == 1
+    assert 'delete cluster --name "$CLUSTER"' in deletes[0]
+    assert "CLUSTER=" not in down  # the name comes from lib.sh only
+
+
+def test_the_kubeconfig_comes_from_the_guard() -> None:
+    lib = (KIND_DIR / "lib.sh").read_text(encoding="utf-8")
+    assert "guard.py" in lib
+    assert "~/.kube" not in lib
+    for script in SCRIPTS:
+        assert ".kube/config" not in script.read_text(encoding="utf-8"), script.name
+
+
+def _platform(uname: str) -> dict[str, str]:
+    script = (
+        f"uname() {{ echo {uname}; }}; "
+        f'source "{_posix(KIND_DIR / "lib.sh")}"; '
+        'echo "KIND_KEY=$KIND_KEY"; echo "KUBECTL_KEY=$KUBECTL_KEY"; '
+        'echo "TOOLS=$TOOLS_DIR"; echo "EXE=$EXE"'
+    )
+    proc = subprocess.run(
+        [_bash(), "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+
+
+@pytest.mark.parametrize(
+    ("uname", "key_os", "folder", "exe"),
+    [
+        ("MINGW64_NT-10.0-19045", "windows", "win", ".exe"),
+        ("MSYS_NT-10.0-19045", "windows", "win", ".exe"),
+        ("Linux", "linux", "linux", ""),
+    ],
+)
+def test_the_tools_are_those_of_this_os(uname: str, key_os: str, folder: str, exe: str) -> None:
+    found = _platform(uname)
+    assert found["KIND_KEY"] == f"kind-{key_os}-amd64"
+    assert found["KUBECTL_KEY"] == f"kubectl-{key_os}-amd64"
+    assert found["TOOLS"].endswith(f"/.tools/{folder}")
+    assert found["EXE"] == exe
+
+
+def test_every_tool_of_both_oses_is_pinned() -> None:
+    downloads = json.loads(SPIKE_PINS.read_text(encoding="utf-8"))["downloads"]
+    for key in ("kind", "kubectl"):
+        for key_os in ("windows", "linux"):
+            entry = downloads[f"{key}-{key_os}-amd64"]
+            assert "/v0.33.0/" in entry["url"] or "/v1.36.1/" in entry["url"]
+            assert re.fullmatch(r"sha256:[0-9a-f]{64}", entry["sha256"])
+
+
+def test_the_node_and_calico_are_the_pinned_ones() -> None:
+    images = set(json.loads(SPIKE_PINS.read_text(encoding="utf-8"))["images"])
+    nodes = [
+        m.group(1)
+        for line in (KIND_DIR / "kind.yaml").read_text(encoding="utf-8").splitlines()
+        if (m := re.match(r"^\s*image:\s*(\S+)\s*$", line))
+    ]
+    assert len(nodes) == 1  # one node (design D3)
+    assert nodes[0] in images
+    calico = (KIND_DIR / "calico" / "kustomization.yaml").read_text(encoding="utf-8")
+    digests = re.findall(r"digest: (sha256:[0-9a-f]{64})", calico)
+    assert len(digests) == 3
+    assert all(any(ref.endswith("@" + d) for ref in images) for d in digests)
+    assert "spikes/containment/cluster/vendor/calico.yaml" in calico
+
+
+def test_the_repo_manifests_keep_their_digest() -> None:
+    """up.sh rewrites the bladerunner image in a temporary overlay, never in the repo."""
+    up = (KIND_DIR / "up.sh").read_text(encoding="utf-8")
+    assert "sed -i" not in up
+    assert "mktemp" in up
+    assert "images:" in up
