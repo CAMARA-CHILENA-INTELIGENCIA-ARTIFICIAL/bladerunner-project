@@ -494,3 +494,18 @@ def test_the_sessions_evidence_lives_in_the_engine_and_the_controller_knows_no_k
     assert engine_config["engine_socket"] == controller_config["engine_socket"]
     assert engine_config["evidence_dir"] == "/var/lib/bladerunner/evidence"
     assert engine_config["cluster"] == controller_config["cluster"]
+
+
+def test_every_policy_file_is_mounted_as_a_regular_file() -> None:
+    """A ConfigMap volume serves each key as a symlink into ``..data``, and the policy loader
+    refuses a symlink (``not a regular file``): found on kind-bladerunner in batch c4a2. Each
+    file of the policy is mounted on its own with ``subPath``, which binds the file itself."""
+    spec = _pod("bladerunner-controller")
+    (volume,) = [v for v in spec["volumes"] if v["name"] == "policy"]
+    paths = sorted(item["path"] for item in volume["configMap"]["items"])
+    for container in spec["containers"]:
+        mounts = [m for m in container["volumeMounts"] if m["name"] == "policy"]
+        assert sorted(m.get("subPath", "") for m in mounts) == paths, container["name"]
+        for mount in mounts:
+            assert mount["mountPath"] == f"/etc/bladerunner/policy/{mount['subPath']}"
+            assert mount["readOnly"] is True
