@@ -10,7 +10,8 @@ suspect agent's data before it is an event:
 * the ``KubeTargetResolver`` on the configured cluster, served to the engine on
   ``resolver_socket`` (answered only to ``engine_uid``);
 * the sensor ingest (``controller.ingest``): normalizer and a redaction worker per session,
-  sending each event to the engine's socket; the sensor stream reader that calls it is block e;
+  sending each event to the engine's socket, whose server must run as ``engine_uid``
+  (``engine_connector``); the sensor stream reader that calls it is block e;
 * the operator's socket (``control_socket``, its own uid only), which ``bladerunner-ctl``
   reaches with ``kubectl exec``: ``ping``, ``status`` and the operator's commands, relayed to the
   engine (``controller.operator``).
@@ -35,13 +36,20 @@ from bladerunner.controller.processes import (
     in_cluster_client,
 )
 from bladerunner.controller.rpc import resolve_target_handler
-from bladerunner.controller.server import unix_client
+from bladerunner.controller.server import checked_unix_client
 from bladerunner.controller.settings import ControllerSettings
 from bladerunner.controller.wire import Handler, RequestRefused, WireError
 from bladerunner.k8s.resolver import KubeTargetResolver
 from bladerunner.policy.loader import Policy, load_policy
 
 STATUS_DEADLINE_S = 2.0
+CONNECT_TIMEOUT_S = 5.0
+
+
+def engine_connector(path: Path, engine_uid: int) -> Callable[[], socket.socket]:
+    """Connections to the engine socket, refused unless its server runs as ``engine_uid``
+    (``SO_PEERCRED``), as the engine checks the controller on ``resolver_socket``."""
+    return lambda: checked_unix_client(path, engine_uid, CONNECT_TIMEOUT_S)
 
 
 @dataclass
@@ -87,7 +95,7 @@ def build_controller(
     policy = load_policy(Path(settings.policy_dir))
     client = (client_factory or in_cluster_client)(env)
     resolver = KubeTargetResolver(client, cluster=settings.cluster, namespaces=policy.huntable)
-    connect = connect_engine or (lambda: unix_client(Path(settings.engine_socket), 5.0))
+    connect = connect_engine or engine_connector(Path(settings.engine_socket), settings.engine_uid)
     to_engine: Send = engine_caller(connect)
 
     def ping(args: Mapping[str, object]) -> object:

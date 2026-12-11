@@ -554,7 +554,7 @@ def test_the_controller_talks_only_to_an_engine_socket_served_by_engine_uid(
         return near
 
     monkeypatch.setattr(server_module, "unix_client", client)
-    monkeypatch.setattr(controller_process, "unix_client", client)
+    monkeypatch.setattr(controller_process, "unix_client", client, raising=False)
     monkeypatch.setattr(server_module, "peer_uid", lambda conn: 4242)  # not engine_uid
     controller = build_controller(
         _controller_settings(tmp_path, engine_uid=10002),

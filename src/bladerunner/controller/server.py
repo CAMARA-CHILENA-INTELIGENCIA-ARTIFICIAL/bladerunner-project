@@ -190,3 +190,13 @@ def unix_client(path: Path, timeout_s: float) -> socket.socket:
         conn.close()
         raise
     return conn
+
+
+def checked_unix_client(path: Path, uid: int, timeout_s: float) -> socket.socket:
+    """A connection to the Unix socket at ``path`` whose server runs as ``uid``
+    (``SO_PEERCRED``), checked before anything is sent; ``ConnectionRefusedError`` otherwise."""
+    conn = unix_client(path, timeout_s)
+    if peer_uid(conn) != uid:
+        conn.close()
+        raise ConnectionRefusedError(f"the server of {path.name} does not run as uid {uid}")
+    return conn

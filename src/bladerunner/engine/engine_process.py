@@ -28,7 +28,7 @@ from bladerunner.approval.verifier import ApprovalVerifier
 from bladerunner.config import SignerConfig, start_signer
 from bladerunner.controller.files import load_order_key
 from bladerunner.controller.processes import ENGINE_SOCKET_MODE, SocketService, _main
-from bladerunner.controller.server import peer_uid, unix_client
+from bladerunner.controller.server import checked_unix_client
 from bladerunner.controller.settings import EngineSettings
 from bladerunner.controller.wire import Handler
 from bladerunner.engine.operator import Operations, operator_handlers
@@ -50,14 +50,7 @@ def controller_connector(path: Path, controller_uid: int) -> Callable[[], socket
     """Connections to the controller's resolver socket, refused unless its server runs as
     ``controller_uid`` (``SO_PEERCRED``)."""
 
-    def connect() -> socket.socket:
-        conn = unix_client(path, CONNECT_TIMEOUT_S)
-        if peer_uid(conn) != controller_uid:
-            conn.close()
-            raise ConnectionRefusedError("the resolver socket is not the controller's")
-        return conn
-
-    return connect
+    return lambda: checked_unix_client(path, controller_uid, CONNECT_TIMEOUT_S)
 
 
 def session_verifier(
