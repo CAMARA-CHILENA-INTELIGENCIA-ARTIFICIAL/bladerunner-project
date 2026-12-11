@@ -94,8 +94,8 @@ class OperatorRig:
     def close(self) -> None:
         self.grants.close()
 
-    def call(self, kind: str, **args: object) -> Any:
-        return self.handlers[kind](args)
+    def call(self, op: str, /, **args: object) -> Any:
+        return self.handlers[op](args)
 
     def start(self, mode: str = "enforce", **changes: object) -> str:
         args: dict[str, object] = {

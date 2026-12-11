@@ -31,9 +31,9 @@ def signed(tmp_path: Path, approval_keys: dict[str, Path]) -> Iterator[OperatorR
     made.close()
 
 
-def refused(rig: OperatorRig, kind: str, **args: object) -> str:
+def refused(rig: OperatorRig, op: str, /, **args: object) -> str:
     with pytest.raises(RequestRefused) as caught:
-        rig.call(kind, **args)
+        rig.call(op, **args)
     return caught.value.code
 
 
@@ -51,7 +51,11 @@ OPEN = {
 
 def test_a_session_opens_in_observe_and_prepares(rig: OperatorRig) -> None:
     opened = rig.call("session.open", **OPEN, mode="observe", policy=None)
-    assert (opened["mode"], opened["state"], opened["opened_by"]) == ("observe", "preparing", "alice")
+    assert (opened["mode"], opened["state"], opened["opened_by"]) == (
+        "observe",
+        "preparing",
+        "alice",
+    )
     ready = rig.call("session.sensors_ready", session_id=opened["session_id"])
     assert ready["state"] == "observing"
     assert rig.call("session.status", session_id=opened["session_id"])["mode"] == "observe"
@@ -110,9 +114,7 @@ def test_opening_grants_observe_on_the_target(rig: OperatorRig) -> None:
 # --- hunt status, abort and close ---------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "kind", ["session.status", "proposals.list", "session.sensors_ready"]
-)
+@pytest.mark.parametrize("kind", ["session.status", "proposals.list", "session.sensors_ready"])
 def test_an_unknown_or_malformed_session_is_refused(rig: OperatorRig, kind: str) -> None:
     assert refused(rig, kind, session_id="hs-0000000000000000") == "no_session"
     assert refused(rig, kind, session_id="../etc") == "bad_request"
@@ -204,9 +206,10 @@ def test_list_and_show_the_open_proposal_with_the_bytes_to_sign(signed: Operator
     assert f'"proposal_id":"{proposal_id}"' in request and '"rung":4' in request
     (checkpoint,) = signed.events(session_id, "checkpoint")
     assert checkpoint["proposal_id"] == proposal_id
-    assert refused(
-        signed, "proposals.show", session_id=session_id, proposal_id="pr-9", actor="carol"
-    ) == "no_proposal"
+    assert (
+        refused(signed, "proposals.show", session_id=session_id, proposal_id="pr-9", actor="carol")
+        == "no_proposal"
+    )
 
 
 def test_submit_with_two_rung_four_signatures_executes_with_two_person_satisfied(
@@ -305,8 +308,8 @@ def test_a_malformed_submission_is_refused(
 
 
 def test_an_extension_needs_its_signature(tmp_path: Path, approval_keys: dict[str, Path]) -> None:
-    from bladerunner.approval.verifier import ApprovalVerifier
     from bladerunner.approval.doubles import StaticTargetResolver
+    from bladerunner.approval.verifier import ApprovalVerifier
     from tests.test_policy_engine import MemoryNonces, signed_policy
 
     policy = signed_policy(tmp_path / "p", approval_keys)
@@ -335,15 +338,18 @@ def test_an_extension_needs_its_signature(tmp_path: Path, approval_keys: dict[st
         )
         request = asked["request"]
         assert '"action":"extend_ttl"' in request and '"rung":0' in request
-        assert refused(
-            rig,
-            "session.extend",
-            session_id=session_id,
-            actor="carol",
-            extra_s=600,
-            request=request,
-            signatures=["-----BEGIN SSH SIGNATURE-----\nforged\n-----END SSH SIGNATURE-----\n"],
-        ) == "extension_rejected"
+        assert (
+            refused(
+                rig,
+                "session.extend",
+                session_id=session_id,
+                actor="carol",
+                extra_s=600,
+                request=request,
+                signatures=["-----BEGIN SSH SIGNATURE-----\nforged\n-----END SSH SIGNATURE-----\n"],
+            )
+            == "extension_rejected"
+        )
         assert rig.call("session.status", session_id=session_id)["expires_at"] == before
         extended = rig.call(
             "session.extend",
@@ -362,17 +368,21 @@ def test_an_extension_needs_its_signature(tmp_path: Path, approval_keys: dict[st
 @pytest.mark.parametrize("extra", [0, 3601, "600", None])
 def test_a_malformed_extension_is_refused(rig: OperatorRig, extra: object) -> None:
     session_id = rig.start("observe")
-    assert refused(
-        rig, "session.extension_request", session_id=session_id, actor="carol", extra_s=extra
-    ) == "bad_request"
+    assert (
+        refused(
+            rig, "session.extension_request", session_id=session_id, actor="carol", extra_s=extra
+        )
+        == "bad_request"
+    )
 
 
 def test_an_extension_of_a_gone_target_is_refused(rig: OperatorRig) -> None:
     session_id = rig.start("observe")
     rig.resolver._uids.clear()  # type: ignore[attr-defined]
-    assert refused(
-        rig, "session.extension_request", session_id=session_id, actor="carol", extra_s=600
-    ) == "target_not_found"
+    assert (
+        refused(rig, "session.extension_request", session_id=session_id, actor="carol", extra_s=600)
+        == "target_not_found"
+    )
 
 
 def test_decide_and_execute_are_not_commands(rig: OperatorRig) -> None:

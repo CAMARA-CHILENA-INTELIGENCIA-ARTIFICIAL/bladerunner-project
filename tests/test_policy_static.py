@@ -51,6 +51,8 @@ APPLY_ALLOWLIST = frozenset(
         ("examples/hunt_session_demo.py", "session"),
         ("examples/signed_approval_demo.py", "session"),
         ("src/bladerunner/engine/sessions.py", "session"),  # abort: the lifecycle, not an actuator
+        # prepare and sensors_ready of an operator's session (C18): the lifecycle, not an actuator
+        ("src/bladerunner/engine/operator.py", "session"),
     }
 )
 
@@ -120,11 +122,13 @@ DOUBLES_IMPORTERS = frozenset({"examples/hunt_session_demo.py", "examples/signed
 # (relative path, receiver source) of every allowed ``<receiver>.execute(...)``.
 # The legacy orchestrator is observe-only since the legacy close (LOG/ALERT
 # only); it is the single documented exception. The signed-approval demo calls
-# ``PolicyEngine.execute``, the engine's own entry point, never an actuator.
+# ``PolicyEngine.execute``, the engine's own entry point, never an actuator. The engine's
+# operator commands (C18) call it on a decision that required a signature and found it.
 EXECUTE_ALLOWLIST = frozenset(
     {
         ("src/bladerunner/core/orchestrator.py", "actuator"),
         ("examples/signed_approval_demo.py", "engine"),
+        ("src/bladerunner/engine/operator.py", "engine"),
     }
 )
 
