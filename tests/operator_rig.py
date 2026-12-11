@@ -16,7 +16,12 @@ from bladerunner.approval import sshsig
 from bladerunner.approval.doubles import StaticTargetResolver
 from bladerunner.approval.verifier import ApprovalVerifier
 from bladerunner.engine.operator import Operations, operator_handlers
-from bladerunner.engine.sessions import EngineParts, EngineSessions, engine_handlers
+from bladerunner.engine.sessions import (
+    MAX_SESSIONS,
+    EngineParts,
+    EngineSessions,
+    engine_handlers,
+)
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.doubles import FakeContainmentChecker, make_spies
 from bladerunner.policy.engine import CancelSender, NoContainmentChecker, PolicyEngine
@@ -46,7 +51,7 @@ class OperatorRig:
         checker: Any = None,
         run: Callable[[Callable[[], None]], None] | None = None,
         extension_verifiers: Any = None,
-        max_sessions: int = 16,
+        max_sessions: int = MAX_SESSIONS,
     ) -> None:
         self.keys = dict(keys or {})
         self.policy: Policy = signed_policy(tmp_path, self.keys) if keys else _plain_policy()

@@ -62,7 +62,7 @@ from bladerunner.policy.loader import Policy
 
 logger = logging.getLogger(__name__)
 
-MAX_SESSIONS: Final = 16
+MAX_SESSIONS: Final = 8  # open at once: bounds what a compromised controller holds (ADR-014)
 SWEEP_PERIOD_S: Final = 1.0
 _ANY_UID: Final = "0"  # the resolver ignores a target's uid
 NOT_NORMALIZED: Final = "not_normalized_by_the_controller"
@@ -147,6 +147,10 @@ class _ControllerRedacted(EvidenceStore):
         self, payload: object, stop: Callable[[], bool] | None = None
     ) -> Redacted:
         return Redacted(payload)
+
+
+class TooManySessions(EngineError):
+    """``MAX_SESSIONS`` (or the process's ``max_sessions``) sessions are open already."""
 
 
 class EngineSessions:
@@ -246,7 +250,7 @@ class EngineSessions:
         scope = Scope(cluster=self._cluster, namespace=namespace, kind=kind, name=name)
         with self._lock:
             if len(self._open_ones()) >= self._max:
-                raise EngineError(f"{self._max} sessions are open")
+                raise TooManySessions(f"{self._max} sessions are open")
             session = _EngineSession(
                 scope,
                 ttl,

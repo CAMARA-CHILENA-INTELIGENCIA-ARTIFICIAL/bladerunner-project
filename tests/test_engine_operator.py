@@ -411,7 +411,7 @@ def test_an_open_past_the_cap_is_refused(tmp_path: Path) -> None:
     try:
         rig.start("observe")
         args = {**OPEN, "mode": "observe", "policy": None}
-        assert refused(rig, "session.open", **args) == "not_opened"
+        assert refused(rig, "session.open", **args) == "too_many_sessions"
     finally:
         rig.close()
 

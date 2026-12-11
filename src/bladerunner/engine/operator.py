@@ -42,7 +42,7 @@ from pydantic import ValidationError
 
 from bladerunner.approval.verifier import MAX_PAYLOAD_BYTES, MAX_SIGNATURES
 from bladerunner.controller.wire import Handler, RequestRefused
-from bladerunner.engine.sessions import EngineSessions
+from bladerunner.engine.sessions import EngineSessions, TooManySessions
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import PROPOSAL_ID, ApprovalRequest, TargetRef
 from bladerunner.hunt.session import (
@@ -68,6 +68,8 @@ logger = logging.getLogger(__name__)
 ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
 MAX_SIGNATURE_TEXT: Final = 64 * 1024
 CLOSE_DETAIL: Final = "operator_close"
+CHANNEL: Final = "operator_socket"  # how an open came: the detail of its ``prepare``
+HUNTED_KIND: Final = "Pod"
 _ANY_UID: Final = "00000000-0000-0000-0000-000000000000"
 _MODES: Final = {mode.value: mode for mode in Mode}
 
@@ -154,6 +156,8 @@ class Operations:
     def open(self, args: Mapping[str, object]) -> object:
         _keys(args, "namespace", "kind", "name", "ttl_s", "mode", "policy", "actor")
         namespace, kind, name = (_text(args, n) for n in ("namespace", "kind", "name"))
+        if kind != HUNTED_KIND:
+            raise RequestRefused("not_a_pod")
         actor = _text(args, "actor", ACTOR)
         ttl = _seconds(args, "ttl_s", MAX_TTL)
         mode = _MODES.get(_text(args, "mode"))
@@ -173,11 +177,13 @@ class Operations:
             )
         except ScopeNotHuntable:
             raise RequestRefused("not_huntable") from None
+        except TooManySessions:
+            raise RequestRefused("too_many_sessions") from None
         except EngineError:
             raise RequestRefused("not_opened") from None
         except (ValueError, ValidationError):
             raise RequestRefused("bad_request") from None
-        session.apply(Event.PREPARE, actor=actor)
+        session.apply(Event.PREPARE, actor=actor, detail=CHANNEL)
         return self._status(session)
 
     def sensors_ready(self, args: Mapping[str, object]) -> object:
