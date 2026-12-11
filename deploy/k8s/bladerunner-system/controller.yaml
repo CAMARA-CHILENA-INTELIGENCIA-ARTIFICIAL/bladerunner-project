@@ -10,6 +10,8 @@
 #   evidence and the cancel sender. No token. It mounts K_act, K_grant and the immutable signer
 #   ConfigMap, serves a Unix socket in the engine-socket emptyDir that answers the controller's
 #   uid only, and mounts the resolver-socket emptyDir read-only to reach the controller.
+# The policy files are mounted one by one with subPath: a ConfigMap volume serves each key as a
+# symlink, which the policy loader refuses (not a regular file).
 # One replica, recreated rather than rolled, so two controllers never run at once.
 # The evidence folder is an emptyDir in M1: it does not outlive the pod (declared).
 apiVersion: apps/v1
@@ -62,7 +64,32 @@ spec:
               mountPath: /etc/bladerunner/controller
               readOnly: true
             - name: policy
-              mountPath: /etc/bladerunner/policy
+              mountPath: /etc/bladerunner/policy/policy.json
+              subPath: policy.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/namespaces.json
+              subPath: namespaces.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/thresholds.json
+              subPath: thresholds.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/allowed_signers
+              subPath: allowed_signers
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/policy.schema.json
+              subPath: schema/policy.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/namespaces.schema.json
+              subPath: schema/namespaces.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/thresholds.schema.json
+              subPath: schema/thresholds.schema.json
               readOnly: true
             - name: engine-socket
               mountPath: /run/bladerunner/engine
@@ -88,7 +115,32 @@ spec:
               mountPath: /etc/bladerunner/engine
               readOnly: true
             - name: policy
-              mountPath: /etc/bladerunner/policy
+              mountPath: /etc/bladerunner/policy/policy.json
+              subPath: policy.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/namespaces.json
+              subPath: namespaces.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/thresholds.json
+              subPath: thresholds.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/allowed_signers
+              subPath: allowed_signers
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/policy.schema.json
+              subPath: schema/policy.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/namespaces.schema.json
+              subPath: schema/namespaces.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/thresholds.schema.json
+              subPath: schema/thresholds.schema.json
               readOnly: true
             - name: signer
               mountPath: /etc/bladerunner/signer
