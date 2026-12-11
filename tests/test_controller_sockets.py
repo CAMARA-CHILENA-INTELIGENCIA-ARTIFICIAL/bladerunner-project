@@ -15,6 +15,7 @@ import socket
 import stat
 import struct
 import threading
+import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
@@ -360,3 +361,35 @@ def test_a_peer_that_sends_nothing_is_dropped(
 
 def test_a_refusal_code_that_is_not_a_code_becomes_internal_error() -> None:
     assert RequestRefused("Free text!").code == "internal_error"
+
+
+def test_the_server_bounds_the_whole_request_not_each_read() -> None:
+    """A peer that trickles its frame, one byte inside each read's timeout, is dropped once the
+    request's time is up (M3 of the c4a3 review)."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    server = ControlServer(
+        listener, {"ping": lambda args: "pong"}, authorize=lambda c: True, timeout_s=0.5
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = listener.getsockname()[1]
+    dropped_after = None
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as peer:
+            peer.sendall(struct.pack(">I", 64))
+            start = time.monotonic()
+            while time.monotonic() - start < 3.0:
+                try:
+                    peer.sendall(b" ")
+                except OSError:
+                    dropped_after = time.monotonic() - start
+                    break
+                if server.active() == 0:
+                    dropped_after = time.monotonic() - start
+                    break
+                time.sleep(0.2)
+    finally:
+        server.close()
+        thread.join(5)
+    assert dropped_after is not None, "the trickling peer was served for 3 s"
+    assert dropped_after < 1.5
