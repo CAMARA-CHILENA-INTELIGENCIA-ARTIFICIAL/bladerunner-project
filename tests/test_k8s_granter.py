@@ -167,6 +167,7 @@ def test_regrant_deletes_and_creates_each_session_binding_with_the_new_expiry() 
                     _binding(f"br-{SESSION}-observe", "bladerunner-session-observe", "1111-0001"),
                     _binding(f"br-{SESSION}-contain", "bladerunner-session-contain", "1111-0002"),
                     _binding("someone-else", "admin", "1111-0003"),
+                    _binding("br-other", "bladerunner-session-other", "1111-0004"),
                 ]
             }
         }

@@ -382,3 +382,7 @@ def test_a_sweep_that_raises_does_not_stop_the_loop(caplog: pytest.LogCaptureFix
     assert "RuntimeError" in caplog.text
     with pytest.raises(ValueError):
         Reaper(SpyClient(), frozenset({"agents"})).start(period_s=0)
+
+
+def test_a_reaper_never_started_closes() -> None:
+    Reaper(SpyClient(), frozenset({"agents"})).close()

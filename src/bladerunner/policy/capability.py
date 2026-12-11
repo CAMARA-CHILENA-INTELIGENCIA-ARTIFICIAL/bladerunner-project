@@ -193,7 +193,7 @@ class Order:
     def fields(self) -> dict[str, object]:
         """The order as plain JSON values: what the MAC covers."""
         target = self.target
-        return {
+        fields: dict[str, object] = {
             "order_id": self.order_id,
             "kind": self.kind,
             "session_id": self.session_id,
@@ -207,7 +207,10 @@ class Order:
             },
             "exp": self.exp,
             "nonce": self.nonce,
-        } | ({"expires_at": self.expires_at} if self.kind == KIND_GRANT else {})
+        }
+        if self.kind == KIND_GRANT:
+            fields["expires_at"] = self.expires_at
+        return fields
 
 
 def new_order(

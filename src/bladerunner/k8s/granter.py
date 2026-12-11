@@ -13,14 +13,20 @@ with it. ``Granter.perform`` checks, for every envelope:
 2. that the order's namespace is one of the huntable namespaces it was configured with;
 3. that the target is a Pod: a session binding names its target pod (D11).
 
-What it executes in this batch (C16, the deployment skeleton):
+What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
 
+* ``grant_observe`` and ``grant_contain``: create the session's binding of that mode in the
+  order's namespace, annotated with the order's target pod and with the order's ``expires_at``,
+  which must be in the future and at most ``MAX_LIFETIME`` (8 h) ahead;
+* ``regrant`` (a signed TTL extension): for each binding of the session, delete it with its uid
+  as a precondition and create it again with the order's ``expires_at``. Never a patch: the
+  granter holds no ``update`` or ``patch``;
 * ``revoke``: lists the rolebindings of the namespace with the session's label and deletes each
   one whose ``roleRef`` is a ``bladerunner-session-*`` cluster role, with its uid as a
-  precondition;
-* ``grant_observe``, ``grant_contain`` and ``regrant`` answer ``not_implemented``: the binding
-  shape (subject, expiry annotation, target-pod annotation), the reaper loop and the extension
-  are C17. An order carries no expiry today; C17 adds what the binding needs.
+  precondition.
+
+The reaper (``k8s.reaper``) runs in the same process and deletes what is due even if no
+``revoke`` ever arrives.
 
 ``make_server`` is the receiver: plain HTTP from the standard library, ``POST /v1/orders``,
 inside the cluster behind a ``NetworkPolicy`` that admits the controller pod only. The MAC gives
@@ -39,6 +45,18 @@ from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
 from bladerunner.k8s.client import ApiError, KubeError
+from bladerunner.k8s.reaper import MAX_LIFETIME
+from bladerunner.k8s.session_rbac import (
+    CONTAIN,
+    OBSERVE,
+    SESSION_LABEL,
+    SESSION_ROLE_PREFIX,
+    ListedBinding,
+    bindings_path,
+    mode_of,
+    read_binding,
+    session_binding,
+)
 from bladerunner.policy.capability import (
     KIND_GRANT,
     MAX_ENVELOPE_BYTES,
@@ -55,15 +73,12 @@ GRANT_CONTAIN: Final = "grant_contain"
 REVOKE: Final = "revoke"
 REGRANT: Final = "regrant"
 GRANT_ACTIONS: Final = frozenset({GRANT_OBSERVE, GRANT_CONTAIN, REVOKE, REGRANT})
-SESSION_LABEL: Final = "bladerunner.io/session"
-SESSION_ROLE_PREFIX: Final = "bladerunner-session-"
+GRANT_MODES: Final = {GRANT_OBSERVE: OBSERVE, GRANT_CONTAIN: CONTAIN}
 ORDERS_PATH: Final = "/v1/orders"
-RBAC_BASE: Final = "/apis/rbac.authorization.k8s.io/v1"
+NOTHING_TO_REGRANT: Final = "nothing_to_regrant"
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
-_NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
-_UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
 
 
 @dataclass(frozen=True)
@@ -82,6 +97,8 @@ class BindingClient(Protocol):
     """What the granter needs of ``KubeClient``."""
 
     def get(self, path: str, query: Mapping[str, str] | None = None) -> dict[str, Any]: ...
+
+    def create(self, path: str, obj: Mapping[str, object]) -> dict[str, Any]: ...
 
     def delete(
         self, path: str, *, uid: str | None = None, propagation: str | None = None
@@ -109,6 +126,7 @@ class Granter:
             raise ValueError("namespaces must be DNS labels")
         self._client = client
         self._namespaces = namespaces
+        self._clock = clock
         self._verifier = OrderVerifier(key, kind=KIND_GRANT, actions=GRANT_ACTIONS, clock=clock)
 
     def perform(self, envelope: bytes) -> GrantOutcome:
@@ -121,51 +139,83 @@ class Granter:
             return GrantOutcome(False, "namespace_not_huntable")
         if order.target.kind != "Pod":
             return GrantOutcome(False, "unsupported_target")
+        expires_at = 0
         if order.action != REVOKE:
-            return GrantOutcome(False, "not_implemented")  # the binding shape is C17
+            refusal = self._expiry_refusal(order.expires_at)
+            if refusal is not None:
+                return GrantOutcome(False, refusal)
+            expires_at = order.expires_at or 0
         try:
-            self._revoke(order)
+            detail = self._carry_out(order, expires_at)
         except _Malformed:
             return GrantOutcome(False, "malformed_answer")
         except ApiError as exc:
             return GrantOutcome(False, f"api_error_{exc.status}")
         except KubeError:
             return GrantOutcome(False, "api_unreachable")
-        return GrantOutcome(True, "revoked")
+        return GrantOutcome(detail != NOTHING_TO_REGRANT, detail)
 
-    def _revoke(self, order: Order) -> None:
-        collection = f"{RBAC_BASE}/namespaces/{order.target.namespace}/rolebindings"
+    def _expiry_refusal(self, expires_at: int | None) -> str | None:
+        if expires_at is None:
+            return "no_expiry"
+        now = self._clock()
+        if not expires_at > now:
+            return "expiry_past"
+        if expires_at > now + MAX_LIFETIME.total_seconds():
+            return "expiry_too_long"
+        return None
+
+    def _carry_out(self, order: Order, expires_at: int) -> str:
+        collection = bindings_path(order.target.namespace)
+        if order.action == REVOKE:
+            for binding in self._session_bindings(order):
+                self._client.delete(f"{collection}/{binding.name}", uid=binding.uid)
+            return "revoked"
+        if order.action == REGRANT:
+            regranted = False
+            for binding in self._session_bindings(order):
+                mode = mode_of(binding.role)
+                if mode is None:
+                    continue
+                self._client.delete(f"{collection}/{binding.name}", uid=binding.uid)
+                self._create(order, mode, expires_at)
+                regranted = True
+            return "regranted" if regranted else NOTHING_TO_REGRANT
+        self._create(order, GRANT_MODES[order.action], expires_at)
+        return "granted"
+
+    def _create(self, order: Order, mode: str, expires_at: int) -> None:
+        body = session_binding(
+            session_id=order.session_id,
+            mode=mode,
+            namespace=order.target.namespace,
+            target_pod=order.target.name,
+            expires_at=expires_at,
+        )
+        self._client.create(bindings_path(order.target.namespace), body)
+
+    def _session_bindings(self, order: Order) -> list[ListedBinding]:
+        """The bindings labelled with the order's session that refer to a session role."""
         found = self._client.get(
-            collection, {"labelSelector": f"{SESSION_LABEL}={order.session_id}"}
+            bindings_path(order.target.namespace),
+            {"labelSelector": f"{SESSION_LABEL}={order.session_id}"},
         )
         items = found.get("items")
         if type(items) is not list:
             raise _Malformed
-        for item in items:
-            name, uid, role = _binding_fields(item)
-            if not role.startswith(SESSION_ROLE_PREFIX):
-                logger.warning("%s: binding %s is not a session binding", order.session_id, name)
+        try:
+            bindings = [read_binding(item) for item in items]
+        except ValueError:
+            raise _Malformed from None
+        session = []
+        for binding in bindings:
+            if not binding.role.startswith(SESSION_ROLE_PREFIX):
+                logger.warning(
+                    "%s: binding %s is not a session binding", order.session_id, binding.name
+                )
                 continue
-            self._client.delete(f"{collection}/{name}", uid=uid)
-
-
-def _binding_fields(item: object) -> tuple[str, str, str]:
-    """``(name, uid, roleRef.name)`` of one listed rolebinding, or ``_Malformed``."""
-    if type(item) is not dict:
-        raise _Malformed
-    metadata, role_ref = item.get("metadata"), item.get("roleRef")
-    if type(metadata) is not dict or type(role_ref) is not dict:
-        raise _Malformed
-    name, uid, role = metadata.get("name"), metadata.get("uid"), role_ref.get("name")
-    if (
-        type(name) is not str
-        or not _NAME.fullmatch(name)
-        or type(uid) is not str
-        or not _UID.fullmatch(uid)
-        or type(role) is not str
-    ):
-        raise _Malformed
-    return name, uid, role
+            session.append(binding)
+        return session
 
 
 def make_server(granter: Granter, address: tuple[str, int]) -> http.server.ThreadingHTTPServer:
