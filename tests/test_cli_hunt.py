@@ -343,3 +343,29 @@ def test_a_signed_request_over_the_cap_is_a_usage_error(deployment: Deployment) 
     )
     assert (code, out) == (2, "")
     assert "too large" in err
+
+
+# --- a start that fails partway ----------------------------------------------------------
+
+
+def test_a_start_that_fails_partway_closes_the_session_on_the_record(tmp_path: Path) -> None:
+    from bladerunner.controller.wire import RequestRefused
+
+    rig = OperatorRig(tmp_path)
+
+    def not_ready(args: Any) -> object:
+        raise RequestRefused("bad_state")
+
+    rig.handlers["session.sensors_ready"] = not_ready
+    deployment = Deployment(rig)
+    try:
+        code, out, err = deployment.ctl(*START)
+        assert (code, out) == (1, "")
+        assert "refused: not_started" in err
+        assert deployment.json("status")["engine"]["sessions"] == []
+        assert deployment.ingest.sessions() == []
+        (session_id,) = [p.name for p in rig.root.iterdir()]
+        moves = [(e["event"], e["actor"]) for e in rig.events(session_id, "transition")]
+        assert moves == [("prepare", "alice"), ("abort", "controller")]
+    finally:
+        deployment.close()

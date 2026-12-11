@@ -217,3 +217,41 @@ def test_a_close_without_a_session_id_is_relayed_and_closes_nothing() -> None:
     with pytest.raises(RequestRefused, match="no_session"):
         handlers["session.close"]({})
     assert ingest.sessions() == [SID]
+
+
+# --- a start that fails partway leaves nothing half open ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error", [RequestRefused("bad_state"), DeadlineExceeded("late"), OSError("gone")]
+)
+def test_a_start_whose_sensors_are_not_marked_ready_is_rolled_back(error: BaseException) -> None:
+    engine, ingest, handlers = rig()
+    engine.answers["session.sensors_ready"] = error
+    with pytest.raises(RequestRefused, match="not_started"):
+        handlers["session.open"](dict(OPEN))
+    assert engine.calls[-1] == (
+        "plain",
+        "session.abort",
+        {"session_id": SID, "actor": "controller"},
+    )
+    assert ingest.sessions() == []
+
+
+def test_a_rollback_whose_abort_is_refused_still_closes_the_ingest() -> None:
+    engine, ingest, handlers = rig()
+    engine.answers["session.sensors_ready"] = RequestRefused("bad_state")
+    engine.answers["session.abort"] = DeadlineExceeded("late")
+    with pytest.raises(RequestRefused, match="not_started"):
+        handlers["session.open"](dict(OPEN))
+    assert ingest.sessions() == []
+
+
+def test_the_ctl_waits_for_every_step_of_a_start_and_its_rollback() -> None:
+    """status, open, sensors_ready and the rollback's abort: four engine calls of at most
+    ``DEFAULT_DEADLINE_S`` each, plus a margin; the operator never sees "unreachable" for a start
+    the controller is still finishing."""
+    from bladerunner.controller import ctl
+    from bladerunner.controller.wire import DEFAULT_DEADLINE_S
+
+    assert ctl.START_DEADLINE_S >= 4 * DEFAULT_DEADLINE_S + 5
