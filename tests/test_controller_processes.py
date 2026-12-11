@@ -519,3 +519,19 @@ def test_the_engine_builds_each_session_engine_from_the_policy_and_its_sender(
         "sessions": [{"session_id": session.info.session_id, "state": session.state.value}],
         "pending_revokes": [],
     }
+
+
+def test_every_session_the_engine_opens_records_its_signer_config(tmp_path: Path) -> None:
+    """The plan (C6a), docs/operators.md and SECURITY.md: the signer path is in session.json."""
+    from datetime import timedelta
+
+    settings = _engine_settings(tmp_path)
+    engine = build_engine(settings, load_key=_keys)
+    session = engine.sessions.open(
+        namespace="agents", kind="Pod", name="agent-0", ttl=timedelta(minutes=5), opened_by="alice"
+    )
+    assert session.info.signer_config == settings.signer_config
+    recorded = json.loads(
+        (Path(settings.evidence_dir) / session.info.session_id / "session.json").read_text("utf-8")
+    )
+    assert recorded["signer_config"] == settings.signer_config
