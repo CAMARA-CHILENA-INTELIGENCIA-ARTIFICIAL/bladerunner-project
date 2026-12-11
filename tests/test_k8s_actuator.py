@@ -483,3 +483,126 @@ def test_the_retry_reads_the_cancel_table_again() -> None:
     spy.patch = patch_then_cancel  # type: ignore[method-assign]
     assert actuator.perform(_envelope()) == Outcome(False, "canceled_partial")
     assert len(spy.calls) == 1
+
+
+# --- the receiver's bounds (c3 M2, final review CR M2 / SR M1) ---------------------------------
+
+
+def _serve(server: Any) -> Any:
+    import threading
+
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
+    return server
+
+
+def _stalled(port: int, length: int = 100) -> Any:
+    """A peer that sends its headers and never its body."""
+    import socket
+
+    peer = socket.create_connection(("127.0.0.1", port), timeout=5)
+    peer.sendall(
+        b"POST /v1/orders HTTP/1.1\r\nHost: x\r\nContent-Length: "
+        + str(length).encode()
+        + b"\r\n\r\n"
+    )
+    return peer
+
+
+def _closed_within(peer: Any, seconds: float) -> bool:
+    import time
+
+    peer.settimeout(seconds)
+    start = time.monotonic()
+    try:
+        data = peer.recv(1024)
+    except TimeoutError:
+        return False
+    finally:
+        peer.close()
+    return data == b"" and time.monotonic() - start < seconds
+
+
+def test_the_receiver_defaults_bound_each_request_and_its_threads() -> None:
+    from bladerunner.k8s import actuator, granter
+
+    assert actuator.READ_DEADLINE_S == granter.READ_DEADLINE_S == 10
+    assert 0 < actuator.RESERVED_HANDLERS < actuator.MAX_HANDLERS <= 32
+
+
+def test_the_receiver_drops_a_peer_that_never_sends_its_body() -> None:
+    server = _serve(make_server(_quarantine(SpyClient()), ("127.0.0.1", 0), read_deadline_s=0.5))
+    try:
+        assert _closed_within(_stalled(server.server_address[1]), 3.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_receiver_bounds_the_whole_request_not_each_read() -> None:
+    import time
+
+    spy = SpyClient()
+    server = _serve(make_server(_quarantine(spy), ("127.0.0.1", 0), read_deadline_s=0.6))
+    peer = _stalled(server.server_address[1], length=50)
+    try:
+        start = time.monotonic()
+        cut = False
+        while time.monotonic() - start < 3.0:
+            try:
+                peer.sendall(b"x")  # one byte at a time, each well inside any per-read timeout
+            except OSError:
+                cut = True
+                break
+            time.sleep(0.1)
+        if not cut:
+            peer.settimeout(0.5)
+            try:
+                cut = peer.recv(1024) == b""
+            except (TimeoutError, OSError):
+                cut = False
+        assert cut, "the trickling peer was served past its deadline"
+        assert time.monotonic() - start < 3.0
+        assert spy.calls == []
+    finally:
+        peer.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_cancel_is_served_while_every_general_handler_is_held() -> None:
+    """The peers that hold the general handlers cannot starve a cancel: it takes a reserved one,
+    which answers only cancel orders. Past every slot a connection is closed at once."""
+    spy = SpyClient()
+    actuator = _quarantine(spy)
+    server = _serve(
+        make_server(
+            actuator,
+            ("127.0.0.1", 0),
+            read_deadline_s=5.0,
+            max_handlers=2,
+            reserved_handlers=1,
+        )
+    )
+    port = server.server_address[1]
+    held = [_stalled(port), _stalled(port)]
+    try:
+        import time
+
+        time.sleep(0.2)  # both general handlers are taken
+        assert _post(port, "/v1/orders", _envelope(action=CANCEL_ACTION, decision_id="dc-9")) == (
+            200,
+            {"ok": True, "detail": "canceled_clean"},
+        )
+        status, _ = _post(port, "/v1/orders", _envelope(decision_id="dc-8"))
+        assert status == 503  # the reserved handler answers only a cancel
+        assert spy.calls == []
+        held.append(_stalled(port))  # the reserved handler, held
+        time.sleep(0.2)
+        assert _closed_within(_stalled(port), 2.0)  # past every slot: closed, not queued
+    finally:
+        for peer in held:
+            peer.close()
+        server.shutdown()
+        server.server_close()
