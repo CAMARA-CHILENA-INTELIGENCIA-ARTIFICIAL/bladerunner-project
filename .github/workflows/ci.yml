@@ -60,6 +60,48 @@ jobs:
           echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
       - run: python scripts/verify.py --require-gitleaks
 
+  integration:
+    # C22 (design D14): the integration tests against kind-bladerunner, brought up by the same
+    # script as on a workstation (deploy/kind/up.sh: node by digest, the spike's pinned Calico,
+    # the bladerunner image). Informative in the PR that adds it; made required in the ruleset
+    # of main by the maintainers.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - run: pip install --require-hashes --no-deps -r requirements-gate.txt
+      - run: pip install --no-deps --no-build-isolation -e .
+      - run: pip check
+      - name: Install kind v0.33.0 and kubectl v1.36.1 (pinned by sha256, spikes/containment/pins.json)
+        env:
+          KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  # pragma: allowlist secret - public sha256 of the kind release binary
+          KUBECTL_SHA256: 629d3f410e09bf49b64ae7079f7f0bda1191efed311f7d37fdbab0ad5b0ec2b7  # pragma: allowlist secret - public sha256 of the kubectl release binary
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/k8s-bin"
+          mkdir -p "$bin"
+          curl --fail --silent --show-error --location --output "$bin/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64"
+          echo "$KIND_SHA256  $bin/kind" | sha256sum -c -
+          curl --fail --silent --show-error --location --output "$bin/kubectl" \
+            "https://dl.k8s.io/release/v1.36.1/bin/linux/amd64/kubectl"
+          echo "$KUBECTL_SHA256  $bin/kubectl" | sha256sum -c -
+          chmod 0755 "$bin/kind" "$bin/kubectl"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Bring up kind-bladerunner
+        run: bash deploy/kind/up.sh
+      - name: Integration tests (pytest exits 5, a failure, when it collects none)
+        run: python -m pytest -m integration -v -p no:cacheprovider
+      - name: Tear down
+        if: always()
+        run: bash deploy/kind/down.sh
+
   dco:
     # Check name must stay "DCO": it is the required status check on main.
     name: DCO
