@@ -77,7 +77,10 @@ kubectl -n bladerunner-system create secret generic bladerunner-k-grant --from-f
 The manifests reference the image by the digest of a local build; every build has a new digest,
 which the cluster script of the integration tests writes into the manifests.
 The policy files are mounted one by one with `subPath`: a ConfigMap volume serves each key as a
-symlink, and the policy loader refuses symlinks.
+symlink, and the policy loader refuses symlinks. A `subPath` mount never sees an update of the
+ConfigMap, so a policy change takes effect only after
+`kubectl -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bladerunner-granter`
+(`deploy/kind/up.sh` always does it).
 
 ### Local cluster: kind-bladerunner
 
@@ -86,9 +89,15 @@ one-node kind cluster: kind and kubectl of this OS checked against `spikes/conta
 (and kept under `.tools/`), the node by digest, Calico from the spike's pinned manifest, the image
 built and loaded, the policy ConfigMap and two freshly generated keys, and the manifests applied
 through a temporary overlay with the real digest. Every call uses an isolated kubeconfig whose
-context must be `kind-bladerunner`. `bash deploy/kind/down.sh` deletes that cluster only. The
-integration tests run against it with `pytest -m integration` (deselected by default) or
-`python scripts/verify.py --require-integration`, which is NOT RUN without the cluster. The sensor image digest in `vap-sensor-attach.yaml` is a placeholder until
+context must be `kind-bladerunner`. The script removes its temporary folder when it exits,
+whether it succeeds or fails, and keeps one file: that kubeconfig, at
+`.tools/kind-bladerunner/kubeconfig` (mode 0600, excluded from git), which can be given to the
+integration tests as `BLADERUNNER_IT_KUBECONFIG`. `bash deploy/kind/down.sh` deletes that cluster
+only. The integration tests run against it with `pytest -m integration` (deselected by default)
+or `python scripts/verify.py --require-integration`, which is NOT RUN without the cluster;
+`python scripts/verify.py --integration-only` runs that check alone (the CI job). The gate and the
+tests use kind and kubectl only if their sha256 is the pin of this OS in
+`spikes/containment/pins.json`. The sensor image digest in `vap-sensor-attach.yaml` is a placeholder until
 TASK-014. Each new huntable namespace needs its own controller and granter Role and RoleBinding.
 Operators reach the controller with the standard-library command shipped in the image:
 `kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner-ctl status`.

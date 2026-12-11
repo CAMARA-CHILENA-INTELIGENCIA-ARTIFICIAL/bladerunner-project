@@ -8,6 +8,7 @@ resolve_tools
 "$PYTHON" -I "$REPO_DIR/scripts/k8s_pins.py" "$(native "$PINS")"
 "$PYTHON" -I "$REPO_DIR/scripts/k8s_pins.py" "$(native "$REPO_DIR/deploy/pins.json")"
 work="$(scratch)"
+trap 'rm -rf "$work"' EXIT
 
 # 1. The cluster and Calico.
 if ! cluster_exists; then
@@ -16,6 +17,7 @@ if ! cluster_exists; then
     --config "$(native "$KIND_DIR/kind.yaml")" --wait 0s
 fi
 use_cluster
+keep_kubeconfig
 "$KUBECTL" kustomize --load-restrictor LoadRestrictionsNone "$(native "$KIND_DIR/calico")" \
   > "$work/calico.yaml"
 "$PYTHON" -I "$REPO_DIR/scripts/k8s_pins.py" "$(native "$PINS")" --rendered "$(native "$work/calico.yaml")"
@@ -97,7 +99,10 @@ YAML
 images="$(grep -E '^\s*(- )?image:' "$work/bladerunner-system.yaml" | awk '{print $NF}' | sort -u)"
 [ "$images" = "$IMAGE_NAME@$digest" ] || die "rendered images are not $IMAGE_NAME@$digest: $images"
 k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.yaml")"
+# The policy files are mounted with subPath, which never sees a ConfigMap update: restart the
+# pods that read it so a policy change takes effect (docs/deployment.md).
+k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bladerunner-granter
 for deploy in bladerunner-controller bladerunner-granter bladerunner-actuator; do
   k -n bladerunner-system rollout status "deploy/$deploy" --timeout=300s
 done
-echo "kind-bladerunner is up (context $CONTEXT)"
+echo "kind-bladerunner is up (context $CONTEXT, kubeconfig $KEPT_KUBECONFIG)"

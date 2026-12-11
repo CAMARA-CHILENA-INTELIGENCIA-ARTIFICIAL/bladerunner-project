@@ -9,6 +9,9 @@ CONTEXT="kind-$CLUSTER"
 # The third-party pins are the spike's: kind, kubectl, the node and Calico (scripts/k8s_pins.py).
 PINS="$REPO_DIR/spikes/containment/pins.json"
 GUARD="$REPO_DIR/spikes/containment/guard.py"
+# The one file up.sh keeps: the isolated kubeconfig the integration tests can be given
+# (BLADERUNNER_IT_KUBECONFIG). .tools/ is excluded from git.
+KEPT_KUBECONFIG="$REPO_DIR/.tools/kind-bladerunner/kubeconfig"
 
 if [ -z "${PYTHON:-}" ]; then
   for candidate in "$REPO_DIR/.venv/Scripts/python.exe" "$REPO_DIR/.venv/bin/python"; do
@@ -66,6 +69,23 @@ use_cluster() {
   [ "$("$PYTHON" -I "$GUARD" check "$KUBECONFIG" | tr -d '\r')" = "$CONTEXT" ] || die "context guard"
   [ "$("$KUBECTL" --context "$CONTEXT" --kubeconfig "$KUBECONFIG" config current-context | tr -d '\r')" = "$CONTEXT" ] \
     || die "kubectl context mismatch"
+}
+
+# keep_kubeconfig: move the guard's kubeconfig to KEPT_KUBECONFIG (mode 0600) and remove the
+# guard's temporary folder.
+keep_kubeconfig() {
+  local from folder
+  if [ "$TOOL_OS" = windows ]; then from="$(cygpath -u "$KUBECONFIG")"; else from="$KUBECONFIG"; fi
+  folder="$(dirname "$from")"
+  case "$(basename "$folder")" in
+    br-kubeconfig-"$CLUSTER"-*) ;;
+    *) die "not the guard's kubeconfig folder: $folder" ;;
+  esac
+  mkdir -p "$(dirname "$KEPT_KUBECONFIG")"
+  install -m 0600 "$from" "$KEPT_KUBECONFIG"
+  rm -rf "$folder"
+  KUBECONFIG="$(native "$KEPT_KUBECONFIG")"
+  export KUBECONFIG
 }
 
 k() { "$KUBECTL" --context "$CONTEXT" --kubeconfig "$KUBECONFIG" "$@"; }

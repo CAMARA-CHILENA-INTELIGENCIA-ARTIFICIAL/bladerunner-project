@@ -1182,19 +1182,42 @@ INTEGRATION_CONTEXT = f"kind-{INTEGRATION_CLUSTER}"
 INTEGRATION_KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
 # The pinned copies deploy/kind/lib.sh keeps (excluded from git), one folder per OS.
 _TOOLS = ROOT / ".tools"
+# The sha256 of kind and kubectl for each OS (downloads ``<tool>-<os>-amd64``).
+_TOOL_PINS = ROOT / "spikes" / "containment" / "pins.json"
+
+
+def _tool_pin(name: str) -> str | None:
+    tool_os = "windows" if os.name == "nt" else "linux"
+    try:
+        downloads = json.loads(_TOOL_PINS.read_text(encoding="utf-8"))["downloads"]
+        pin = downloads[f"{name}-{tool_os}-amd64"]["sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return pin.removeprefix("sha256:") if type(pin) is str else None
+
+
+def _sha256_of(path: str) -> str | None:
+    try:
+        with open(path, "rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
+    except OSError:
+        return None
 
 
 def _cluster_tool(name: str) -> str | None:
-    """``kind`` or ``kubectl``: the ``KIND`` or ``KUBECTL`` variable, the local pinned copy of
-    this OS under ``.tools/``, or the one on PATH. The scripts that create the cluster check
-    the sha256 of each (deploy/kind)."""
-    named = os.environ.get(name.upper())
-    if named:
-        return named
+    """``kind`` or ``kubectl`` whose sha256 is the pin of this OS (c4a2 review M2): the first of
+    the ``KIND`` or ``KUBECTL`` variable, the local copy under ``.tools/`` (deploy/kind/lib.sh
+    keeps it) and the one on PATH that matches; None if none does, and the check is NOT RUN."""
+    pin = _tool_pin(name)
+    if pin is None:
+        return None
     local = _TOOLS / "win" / f"{name}.exe" if os.name == "nt" else _TOOLS / "linux" / name
-    if local.is_file():
-        return str(local)
-    return shutil.which(name)
+    named = os.environ.get(name.upper())
+    candidates = [named] if named else [str(local), shutil.which(name)]
+    for candidate in candidates:
+        if candidate and _sha256_of(candidate) == pin:
+            return candidate
+    return None
 
 
 def _kubeconfig_context(text: str) -> str:
@@ -1210,7 +1233,7 @@ def integration_kubeconfig(folder: Path) -> tuple[Path | None, str]:
     API server answers ``/readyz``; else ``None`` and why (fail closed)."""
     kind, kubectl = _cluster_tool("kind"), _cluster_tool("kubectl")
     if not kind or not kubectl:
-        return None, "kind and kubectl are required (--require-integration)"
+        return None, "kind and kubectl pinned by sha256 are required (--require-integration)"
     proc = _run([kind, "get", "kubeconfig", "--name", INTEGRATION_CLUSTER], 60)
     if proc.returncode != 0 or not proc.stdout.strip():
         return None, f"no {INTEGRATION_CONTEXT} cluster: {_last_line(proc)}"
@@ -1298,7 +1321,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="run the integration tests against kind-bladerunner; NOT RUN without it",
     )
+    parser.add_argument(
+        "--integration-only",
+        action="store_true",
+        help="run only the integration check, judged as the gate judges it (the CI job)",
+    )
     args = parser.parse_args(argv)
+    if args.integration_only:
+        _step("integration")
+        return _finish([integration_check()], args.report)
     if args.report:  # if the gate crashes, the report of an earlier run must not remain
         write_report(args.report, [_not_run("gate", "the gate did not finish")])
     _step("gate tools")
@@ -1325,6 +1356,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.require_integration:
         _step("integration")
         results.append(integration_check())
+    return _finish(results, args.report)
+
+
+def _finish(results: list[Result], report: Path | None) -> int:
     print()
     print(_table(results))
     notes = _diagnostics(results)
@@ -1332,8 +1367,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("\n" + notes)
     code = exit_code(results)
     print(f"\nGate: {'PASS' if code == 0 else 'FAIL (NOT RUN counts as failure)'}")
-    if args.report:
-        write_report(args.report, results)
+    if report:
+        write_report(report, results)
     return code
 
 

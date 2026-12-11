@@ -16,7 +16,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess  # nosec B404 - fixed argv lists, never a shell
 import sys
 from collections.abc import Iterator, Mapping
@@ -52,14 +51,16 @@ def _guard() -> ModuleType:
 
 
 def tool(name: str) -> str | None:
-    """``kind`` or ``kubectl``: the ``KIND`` / ``KUBECTL`` variable, the pinned copy that
-    deploy/kind/lib.sh keeps under ``.tools/``, or the one on PATH."""
-    named = os.environ.get(name.upper())
-    if named:
-        return named
-    tools = ROOT / ".tools"
-    local = tools / "win" / f"{name}.exe" if os.name == "nt" else tools / "linux" / name
-    return str(local) if local.is_file() else shutil.which(name)
+    """``kind`` or ``kubectl`` as the gate finds it (``scripts/verify.py``): the ``KIND`` /
+    ``KUBECTL`` variable, the copy deploy/kind/lib.sh keeps under ``.tools/`` or the one on
+    PATH, and only if its sha256 is the pin of this OS (c4a2 review M2)."""
+    spec = importlib.util.spec_from_file_location("br_verify_gate", ROOT / "scripts" / "verify.py")
+    assert spec is not None and spec.loader is not None
+    gate = importlib.util.module_from_spec(spec)
+    sys.modules["br_verify_gate"] = gate  # its dataclasses look themselves up there
+    spec.loader.exec_module(gate)
+    found = gate._cluster_tool(name)
+    return None if found is None else str(found)
 
 
 def isolated_kubeconfig() -> Path:

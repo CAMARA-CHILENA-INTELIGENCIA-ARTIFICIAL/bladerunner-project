@@ -96,8 +96,8 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
       - name: Bring up kind-bladerunner
         run: bash deploy/kind/up.sh
-      - name: Integration tests (pytest exits 5, a failure, when it collects none)
-        run: python -m pytest -m integration -v -p no:cacheprovider
+      - name: Integration tests (judged as the gate does; none run or all skipped is NOT RUN)
+        run: python scripts/verify.py --integration-only
       - name: Tear down
         if: always()
         run: bash deploy/kind/down.sh
