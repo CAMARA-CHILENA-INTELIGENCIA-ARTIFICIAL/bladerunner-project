@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     T = TypeVar("T")
 
 D = TypeVar("D", bound=GatedDecision)
+# The phase of an action whose containment no checker could verify: neither held nor failed.
+_UNVERIFIED = "unverified"
 
 
 class _EngineGate:
@@ -246,6 +248,16 @@ class _EngineGate:
         if type(held) is not bool:
             raise TypeError("held must be a bool")
         return self._engine_step(lambda: self._engine_verified(binding, decision, actor, held))
+
+    def engine_unverified(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str
+    ) -> State:
+        """Write ``containment_unverified`` for the action of ``decision``, which finished, when
+        there is no containment checker. The session stays in ``verifying``: nothing is reached
+        or failed, and its verifying deadline closes it with ``unverified_action``."""
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        return self._engine_step(lambda: self._engine_unverified(binding, decision, actor))
 
     def engine_conclude(
         self, binding: EngineBinding, decision: GatedDecision, *, actor: str
@@ -516,6 +528,24 @@ class _EngineGate:
         self._advance(Event.CONTAINMENT_FAILED, actor, active.decision_id, extra=extra)
         self._apply_ttl()
         return self._reached(Event.CONTAINMENT_FAILED)
+
+    def _engine_unverified(self, binding: object, decision: GatedDecision, actor: str) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "containment_unverified")
+        self._check_transition(Event.CONTAINMENT_FAILED, actor)  # only from verifying
+        active = self._checked_active(decision, _session._FINISHED, actor, "containment_unverified")
+        unverified = {
+            "actor": actor,
+            "decision_id": active.decision_id,
+            "rung": active.rung,
+            "action": active.action,
+            "target_uid": active.target_uid,
+            "reason": "no_containment_checker",
+        }
+        self._write(_session._SESSION, "containment_unverified", unverified)
+        active.phase = _UNVERIFIED
+        active.entry["status"] = "unverified"
+        return self._position
 
     def _engine_after_held(
         self, binding: object, decision: GatedDecision, actor: str, event: Event

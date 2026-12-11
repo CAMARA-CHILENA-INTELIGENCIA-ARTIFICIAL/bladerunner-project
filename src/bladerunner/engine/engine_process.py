@@ -10,8 +10,8 @@ the policy's signers and a nonce store under the evidence folder, one ``RemoteAc
 action of the policy, ``K_act`` for the orders, the process's ``CancelSender`` and the remote
 resolver, which asks the controller on ``resolver_socket`` and accepts only a server whose uid
 is ``controller_uid`` (the engine mounts that folder read-only). Until TASK-016 brings the
-containment checker no containment is confirmed (``UnconfirmedContainment``): absence of a check
-is never "held". It serves the engine socket, answered only to ``controller_uid``.
+containment checker there is none (``NoContainmentChecker``): a containment is recorded as
+unverified, never as held or failed. It serves the engine socket, answered only to ``controller_uid``.
 """
 
 from __future__ import annotations
@@ -32,20 +32,13 @@ from bladerunner.controller.wire import Handler
 from bladerunner.engine.resolver import RemoteTargetResolver
 from bladerunner.engine.sessions import EngineFactory, EngineParts, EngineSessions, engine_handlers
 from bladerunner.policy.capability import OrderKey
-from bladerunner.policy.engine import CancelSender, PolicyEngine
+from bladerunner.policy.engine import CancelSender, NoContainmentChecker, PolicyEngine
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.remote import RemoteActuator
 
 KeyLoader = Callable[[Path], OrderKey]
 CONNECT_TIMEOUT_S = 2.0
-
-
-class UnconfirmedContainment:
-    """No containment checker until TASK-016: no containment is ever confirmed as held."""
-
-    def check(self, order: object) -> bool:
-        return False
 
 
 def controller_connector(path: Path, controller_uid: int) -> Callable[[], socket.socket]:
@@ -87,7 +80,7 @@ def production_engines(
             parts.policy,
             actuators,
             verifier,
-            UnconfirmedContainment(),
+            NoContainmentChecker(),
             parts.clock,
             order_key=k_act,
             cancel_sender=parts.cancel_sender,

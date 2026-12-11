@@ -531,9 +531,18 @@ class ContainmentChecker(Protocol):
     def check(self, order: ActionOrder) -> bool: ...
 
 
+class NoContainmentChecker:
+    """There is no containment checker (until TASK-016 brings it). ``verify`` never calls it: it
+    records the containment as unverified, never as held or failed (c4a3 review M2, rule 5)."""
+
+    def check(self, order: ActionOrder) -> bool:
+        raise NotImplementedError("there is no containment checker")
+
+
 @dataclass(frozen=True)
 class VerificationResult:
-    """What ``verify`` found and recorded (``containment_verified``)."""
+    """What ``verify`` found and recorded (``containment_verified``, or
+    ``containment_unverified`` when there is no checker: ``checked`` is then False)."""
 
     decision_id: str
     rung: Rung
@@ -541,6 +550,7 @@ class VerificationResult:
     target_uid: str
     held: bool
     state: State
+    checked: bool = True
 
 
 # What identifies an approval between ``decide`` and ``execute``.
@@ -1232,6 +1242,10 @@ class PolicyEngine:
         and one that raises is a failure. ``containment_verified`` is written; a failure takes ``containment_failed`` back
         to ``proposal``, a containment that held stays in ``verifying`` for ``conclude`` or
         ``continue_hunt``.
+
+        With a ``NoContainmentChecker`` nothing is asked: ``containment_unverified`` is written,
+        the session stays in ``verifying`` (no rung is reached or failed, and it cannot be
+        concluded), and its verifying deadline closes it with ``unverified_action``.
         """
         session, binding = self._bound()
         entry = self._checked(decision)
@@ -1240,6 +1254,8 @@ class PolicyEngine:
             if order is None or entry.verified or entry.verifying:
                 raise DecisionRefused("not_verifiable")
             entry.verifying = True
+        if type(self._checker) is NoContainmentChecker:
+            return self._unverified(session, binding, entry, decision)
         try:
             try:
                 held = self._checker.check(order) is True
@@ -1264,6 +1280,31 @@ class PolicyEngine:
             proposal.target.uid,
             held,
             state,
+        )
+
+    def _unverified(
+        self, session: HuntSession, binding: EngineBinding, entry: _Entry, decision: Decision
+    ) -> VerificationResult:
+        try:
+            try:
+                state = session.engine_unverified(binding, decision, actor=ENGINE_ACTOR)
+            except TransitionRejected as exc:
+                raise DecisionRefused("not_verifiable") from exc
+            except EvidenceError as exc:
+                raise DecisionRefused(SESSION_CLOSED) from exc
+            entry.verified = True  # recorded: never asked again
+        finally:
+            with self._lock:
+                entry.verifying = False
+        proposal = entry.proposal
+        return VerificationResult(
+            decision.decision_id,
+            Rung(proposal.rung),
+            ActionName(proposal.action),
+            proposal.target.uid,
+            False,
+            state,
+            checked=False,
         )
 
     def conclude(self, decision: Decision) -> State:

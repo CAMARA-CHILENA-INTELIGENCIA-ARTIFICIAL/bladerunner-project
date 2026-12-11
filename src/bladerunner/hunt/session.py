@@ -129,6 +129,7 @@ _SESSION_TYPES = (
     "approval_rejections_suppressed",
     "policy_decision",
     "containment_verified",
+    "containment_unverified",
     "containment_active",
     "cchia_assessment",
     "cchia_unavailable",
