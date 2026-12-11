@@ -52,6 +52,7 @@ class OperatorRig:
         run: Callable[[Callable[[], None]], None] | None = None,
         extension_verifiers: Any = None,
         max_sessions: int = MAX_SESSIONS,
+        **session_options: Any,
     ) -> None:
         self.keys = dict(keys or {})
         self.policy: Policy = signed_policy(tmp_path, self.keys) if keys else _plain_policy()
@@ -94,6 +95,7 @@ class OperatorRig:
             engine_factory=factory,
             extension_verifiers=extension_verifiers,
             max_sessions=max_sessions,
+            **session_options,
         )
         self.operations = Operations(self.sessions, run=run or (lambda job: job()))
         self.handlers = {**engine_handlers(self.sessions), **operator_handlers(self.operations)}
