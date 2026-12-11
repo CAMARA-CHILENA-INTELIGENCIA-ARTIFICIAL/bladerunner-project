@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import http.client
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from typing import Any, ClassVar
 
 import pytest
@@ -425,50 +425,48 @@ class _NoLabelsSpy(SpyClient):
         return {}
 
 
-def test_a_pod_without_labels_gets_a_merge_patch_with_its_uid_and_only_the_label() -> None:
-    """M2 of the c4a1 review: the fallback never replaces the labels map. A merge patch keeps
-    every other label, and Kubernetes treats its ``metadata.uid`` as a precondition."""
+NULL_TEST_FALLBACK = [
+    {"op": "test", "path": "/metadata/uid", "value": UID},
+    {"op": "test", "path": "/metadata/labels", "value": None},
+    {"op": "add", "path": "/metadata/labels", "value": {QUARANTINE_LABEL: SESSION}},
+]
+
+
+def test_a_pod_without_labels_gets_the_map_only_while_it_has_none() -> None:
+    """c4a1 concern 8, checked on kind in batch c4a2: the second call is a JSON patch that tests
+    the uid and that ``/metadata/labels`` is still missing (null) before it adds the map, so a
+    labels map that appears between the two calls is never replaced."""
     spy = _NoLabelsSpy()
     assert _quarantine(spy).perform(_envelope()) == Outcome(True, "quarantined")
-    assert len(spy.calls) == 2
-    assert spy.calls[1] == (
-        "MERGE",
-        POD_PATH,
-        {"metadata": {"uid": UID, "labels": {QUARANTINE_LABEL: SESSION}}},
-    )
+    assert [call[0] for call in spy.calls] == ["PATCH", "PATCH"]
+    assert spy.calls[1] == ("PATCH", POD_PATH, NULL_TEST_FALLBACK)
 
 
-def test_a_recreated_pod_refuses_the_merge_patch_and_nothing_is_applied() -> None:
-    from bladerunner.k8s.client import Conflict
+def test_labels_that_appear_between_the_calls_fail_the_action_and_are_kept() -> None:
+    class LabelsAppear(_NoLabelsSpy):
+        def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
+            self.calls.append(("PATCH", path, ops))
+            raise Unprocessable(422, "PATCH")  # the add under the map, then the null test
 
-    class Recreated(_NoLabelsSpy):
-        def merge_patch(self, path: str, obj: Mapping[str, object]) -> dict[str, Any]:
-            self.calls.append(("MERGE", path, obj))
-            raise Conflict(409, "PATCH")
-
-    spy = Recreated()
-    assert _quarantine(spy).perform(_envelope()) == Outcome(False, "precondition_failed_409")
-    assert [call[0] for call in spy.calls] == ["PATCH", "MERGE"]
+    spy = LabelsAppear()
+    assert _quarantine(spy).perform(_envelope()) == Outcome(False, "precondition_failed_422")
+    assert spy.calls[1] == ("PATCH", POD_PATH, NULL_TEST_FALLBACK)
 
 
-def test_a_recreated_pod_fails_both_forms_and_nothing_is_applied() -> None:
+def test_a_recreated_pod_fails_both_calls_and_nothing_is_applied() -> None:
     spy = SpyClient({POD_PATH: Unprocessable(422, "PATCH")})  # the uid test fails each time
     assert _quarantine(spy).perform(_envelope()) == Outcome(False, "precondition_failed_422")
-    assert [call[0] for call in spy.calls] == ["PATCH", "MERGE"]
-    assert spy.calls[0][2][0] == {"op": "test", "path": "/metadata/uid", "value": UID}
-    assert spy.calls[1][2]["metadata"]["uid"] == UID
+    assert [call[0] for call in spy.calls] == ["PATCH", "PATCH"]
+    for _, _, ops in spy.calls:
+        assert ops[0] == {"op": "test", "path": "/metadata/uid", "value": UID}
 
 
-def test_a_merge_of_no_labels_is_refused_before_any_call() -> None:
-    from bladerunner.k8s.actuator import Mutations
-    from bladerunner.policy.capability import OrderTarget
+def test_the_actuator_never_sends_a_merge_patch() -> None:
+    """Every PATCH the actuator sends is a JSON patch that starts with the uid test (C13)."""
+    from bladerunner.k8s import actuator as module
 
-    spy = SpyClient()
-    target = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
-    mutations = Mutations(spy, target, lambda: None)
-    with pytest.raises(ValueError):
-        mutations.merge_labels({})
-    assert spy.calls == []
+    assert not hasattr(module.Mutations, "merge_labels")
+    assert "merge_patch" not in vars(module.MutatingClient)
 
 
 def test_the_retry_reads_the_cancel_table_again() -> None:
