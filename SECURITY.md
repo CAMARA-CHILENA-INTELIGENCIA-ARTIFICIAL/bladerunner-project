@@ -91,7 +91,8 @@ details, the `allowed_signers` format and the limits are in
   the engine process loads at startup with `bladerunner.config.start_signer` (in Kubernetes
   `/etc/bladerunner/signer/config.json`, from an immutable ConfigMap; no environment variable): a
   missing or malformed file stops the process, and the path is logged and recorded in
-  `session.json`. See [docs/operators.md](docs/operators.md#where-ssh-keygen-comes-from). Before its first use the binary must be root-owned and
+  `session.json`. See [docs/operators.md](docs/operators.md#where-ssh-keygen-comes-from).
+  Before its first use the binary must be root-owned and
   not writable by group or others, with every directory up to `/` (POSIX, also after resolving
   symbolic links), or (Windows) the configured path itself must lie under the Windows directory
   with no symbolic link, junction or other reparse point in any component; the path that was
@@ -189,3 +190,45 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   the engine reject an approval whose hash is not that of the recorded verdicts.
 - The legacy `enforce` mode of the v0.1 watcher is disabled, so nothing in the repository kills a
   process on its own.
+
+## Control-plane deployment
+
+The controller, engine, granter and actuator processes and their two sockets are described in
+[docs/architecture.md](docs/architecture.md#control-plane-processes-task-024-adr-014); the
+decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain:
+
+- **`session.open` is not signed.** A compromised controller can open observe sessions on
+  huntable pods without a person. It gets observe rights only, on one Pod per session, in a
+  huntable namespace, for at most 4 hours, with at most 8 sessions open; every open is recorded
+  with its actor (declared, not authenticated) and the channel `operator_socket`. The sensor
+  attach admission policy limits what those rights can do to the pinned sensor image. It cannot
+  obtain contain rights, extend, approve, decide or execute: each needs signatures the engine
+  verifies and the controller holds no key. Opening a second session in a namespace denies the
+  sensor of the first (a denial of service on observation, not a gain in rights).
+- **A revoke can be lost.** The engine retries a revoke with backoff (0.5 s up to 15 s) until the
+  granter acknowledges it, or until the binding's expiry. If the engine dies first, the backstop
+  is the granter's reaper: it deletes a session binding at its `expires-at` (the session's TTL,
+  at most 4 hours, longer with signed extensions) or 8 hours after its creation, checking every
+  15 s, and works with the controller down. The window between a lost revoke and the reaper is
+  not small.
+- **The contain binding outlives the action** until the session closes, is aborted or expires.
+- **An abort or the emergency-shutdown runbook does not revert containment.** A suspended or
+  isolated pod stays so until a person reverts it.
+- **Containment is unverified until TASK-016.** There is no containment checker yet, so `verify`
+  records `containment_unverified` and the session stays in `verifying` until its deadline closes
+  it with `unverified_action`. Absence of a check is never "held".
+- **No sensor stream reader yet** (block e). `sensors_ready` is declared when the controller's
+  ingest opens; absence of observations is "no evidence", not "clean".
+- **Secrets and policy are out of band.** `K_act`, `K_grant` and the policy ConfigMap are created
+  by hand and never committed. The policy files are `subPath` mounts, so a policy change needs a
+  rollout restart of the controller and the granter. Rotating a key is a manual step.
+- **The local sockets trust the peer's uid.** `SO_PEERCRED` is Linux only. The sockets and the
+  processes run in the Linux image; on Windows the tests of the sockets are skipped, and
+  `deploy/kind/up.sh` runs in Git Bash and drives the cluster only with `kind` and `kubectl`
+  whose sha256 is the pin of the OS. All containers share one group (fsGroup), so the socket's
+  mode alone does not tell the controller from the engine; the uid check does. A uid outside
+  that group was not tried (it needs a separate pod).
+- **Single-use nonces** are shared by approvals and extensions in the engine process and are
+  files under the evidence root (see above): they live in the `engine` container's evidence
+  volume, which is an `emptyDir`, so they do not survive a restart of the pod. A restarted
+  engine has no sessions either, and an approval is tied to one session and short-lived.

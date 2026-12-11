@@ -796,6 +796,46 @@ actuator, references the private capability issuer, reaches an actuator's `_appl
 hook, calls `revert` or instantiates the process killer (`tests/test_policy_static.py`); its
 limits are in `SECURITY.md`.
 
+## Control-plane processes (TASK-024, ADR-014)
+
+The hunt code above runs in four processes of one image, deployed in `bladerunner-system`
+(manifests in `deploy/k8s/bladerunner-system/`; the steps are in
+[deployment.md](deployment.md)). The split keeps each key and each Kubernetes right in the one
+process that needs it.
+
+| Process | Runs | Holds |
+|---|---|---|
+| `controller` (container) | the target resolver, the sensor ingest (normalizer and one redaction worker per session) and the operator socket | the ServiceAccount token (read-only at rest); no key |
+| `engine` (container, same pod) | the sessions, one policy engine each, the signature verifier, the nonce store, the evidence and the cancel sender | `K_act`, `K_grant`, the signer ConfigMap and the evidence volume; no token |
+| `granter` | creates and deletes the per-session RoleBindings, and reaps the ones past their expiry | its own ServiceAccount and `K_grant` |
+| `actuator` | applies a rung 1-2 change with the target UID as a precondition | `K_act`; nothing at rest |
+
+The `controller` and the `engine` talk over two Unix sockets in memory-backed volumes. Both use
+wire protocol v1: one JSON request and one JSON answer per connection, length-prefixed, 1 MiB
+cap, one deadline for the whole request, and an `SO_PEERCRED` check of the peer's uid. Each
+socket keeps two connections free for `session.abort`.
+
+- `engine.sock` (served by the engine): the controller sends normalized and redacted events
+  (`session.record`) and relays the operator's commands (`session.open`, `session.status`,
+  `session.abort`, `session.close`, `session.extend`, `proposals.*`, ...). The engine checks every
+  argument as hostile and verifies every signature itself. `decide` and `execute` are not
+  commands.
+- `resolver.sock` (served by the controller): the engine asks it to resolve a target to its UID,
+  which needs the ServiceAccount token. A lookup that does not answer in time refuses the
+  decision (`target_unresolved`).
+
+Rights are just in time. At rest the controller only reads. When a session opens the engine
+orders the granter (signed with `K_grant`) to create a RoleBinding to `bladerunner-session-observe`
+in the target's namespace; `grant_contain` comes just before an action, and `revoke` when the
+session closes, is aborted or expires. A revoke is retried until the granter acknowledges it,
+and the granter's reaper deletes any binding past its `bladerunner.io/expires-at` (or 8 hours
+old) even with the controller down. A change to a pod goes to the actuator as a `K_act` order
+through `RemoteActuator`. Operators use `bladerunner-ctl` through `kubectl exec` into the
+controller container ([operators.md](operators.md#the-operators-command-bladerunner-ctl)); to
+stop everything without Bladerunner's code, see
+[the emergency-shutdown runbook](runbooks/emergency-shutdown.md). The residual risks of this
+design are in [SECURITY.md](../SECURITY.md#control-plane-deployment).
+
 ## Overview
 
 Four decoupled layers connected by an event bus:
