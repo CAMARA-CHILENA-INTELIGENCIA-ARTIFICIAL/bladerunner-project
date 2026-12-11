@@ -12,7 +12,9 @@ cannot order anything. An order is the canonical JSON (``hunt.canonical``) of
 ``{order_id, kind, session_id, decision_id, action, target{kind, namespace, name, uid}, exp,
 nonce}``, with ``decision_id`` null in granter orders, and travels as ``{"order": ..., "mac":
 <hex>}``. ``exp`` is a whole number of seconds since the epoch, at most ``MAX_ORDER_TTL_S`` (60)
-ahead of the receiver's clock.
+ahead of the receiver's clock. A granter order also carries ``expires_at``: the expiry of the
+session binding it grants, in whole seconds since the epoch (C17), or null (``revoke``); an
+actuator order has no such field.
 
 The receiver (``OrderVerifier``) checks, in this order and before anything else: the size and
 shape of the envelope, the MAC (``hmac.compare_digest``), the shape of the order, that it
@@ -67,6 +69,7 @@ _KINDS: Final = frozenset({KIND_ACT, KIND_GRANT})
 _ORDER_FIELDS: Final = frozenset(
     {"order_id", "kind", "session_id", "decision_id", "action", "target", "exp", "nonce"}
 )
+_GRANT_FIELDS: Final = _ORDER_FIELDS | {"expires_at"}
 _TARGET_FIELDS: Final = frozenset({"kind", "namespace", "name", "uid"})
 
 
@@ -142,7 +145,8 @@ class OrderTarget:
 
 @dataclass(frozen=True)
 class Order:
-    """One order. Granter orders (``KIND_GRANT``) have no ``decision_id``; actuator orders must."""
+    """One order. Granter orders (``KIND_GRANT``) have no ``decision_id``; actuator orders must.
+    Only a granter order may carry ``expires_at``, the expiry of the binding it grants."""
 
     order_id: str
     kind: str
@@ -152,6 +156,7 @@ class Order:
     target: OrderTarget
     exp: int
     nonce: str
+    expires_at: int | None = None
 
     def __post_init__(self) -> None:
         ok = bool(
@@ -176,6 +181,12 @@ class Order:
             )
         else:
             ok = ok and self.decision_id is None
+        if self.expires_at is not None:
+            ok = ok and (
+                self.kind == KIND_GRANT
+                and type(self.expires_at) is int
+                and 0 < self.expires_at < 2**53
+            )
         if not ok:
             raise ValueError("malformed order")
 
@@ -196,7 +207,7 @@ class Order:
             },
             "exp": self.exp,
             "nonce": self.nonce,
-        }
+        } | ({"expires_at": self.expires_at} if self.kind == KIND_GRANT else {})
 
 
 def new_order(
@@ -208,8 +219,10 @@ def new_order(
     target: OrderTarget,
     now: float,
     ttl_s: int = DEFAULT_ORDER_TTL_S,
+    expires_at: int | None = None,
 ) -> Order:
-    """A fresh order with a random id and nonce, valid ``ttl_s`` seconds from ``now``."""
+    """A fresh order with a random id and nonce, valid ``ttl_s`` seconds from ``now``.
+    ``expires_at`` is the expiry of the binding a granter order grants."""
     if type(ttl_s) is not int or not 0 < ttl_s <= MAX_ORDER_TTL_S:
         raise ValueError(f"ttl_s must be in (0, {MAX_ORDER_TTL_S}]")
     return Order(
@@ -221,6 +234,7 @@ def new_order(
         target=target,
         exp=int(now) + ttl_s,
         nonce=secrets.token_hex(16),
+        expires_at=expires_at,
     )
 
 
@@ -234,7 +248,7 @@ def sign_order(key: OrderKey, order: Order) -> bytes:
 
 
 def _parse(fields: Mapping[str, object]) -> Order:
-    if set(fields) != _ORDER_FIELDS:
+    if set(fields) != (_GRANT_FIELDS if fields.get("kind") == KIND_GRANT else _ORDER_FIELDS):
         raise ValueError("order fields")
     target = fields["target"]
     if type(target) is not dict or set(target) != _TARGET_FIELDS:
@@ -248,6 +262,7 @@ def _parse(fields: Mapping[str, object]) -> Order:
         target=OrderTarget(**target),
         exp=fields["exp"],  # type: ignore[arg-type]
         nonce=fields["nonce"],  # type: ignore[arg-type]
+        expires_at=fields.get("expires_at"),  # type: ignore[arg-type]
     )
 
 

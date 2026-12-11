@@ -347,7 +347,7 @@ def test_an_actuator_order_has_no_expiry_field() -> None:
         (KIND_GRANT, {"expires_at": "later"}),
         (KIND_GRANT, {"expires_at": True}),
         (KIND_GRANT, {"expires_at": 0}),
-        (KIND_GRANT, {"expires_at": 2**53}),
+        (KIND_GRANT, {"expires_at": -5}),
         (KIND_GRANT, "drop"),
         (KIND_ACT, {"expires_at": None}),
         (KIND_ACT, {"expires_at": 1}),
