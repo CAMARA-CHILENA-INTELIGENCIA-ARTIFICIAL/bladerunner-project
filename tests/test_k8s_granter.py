@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""The granter's receiver (ADR-014, D5; C16 skeleton): it acts only on an order signed with
-``K_grant``, of a kind it executes, once and before it expires, in a huntable namespace. In this
-batch ``revoke`` deletes the session's bindings; the binding shape of ``grant_*`` and ``regrant``
-is C17 and they answer ``not_implemented``."""
+"""The granter's receiver (ADR-014, D5; C16 and C17): it acts only on an order signed with
+``K_grant``, of a kind it executes, once and before it expires, in a huntable namespace.
+``grant_observe`` and ``grant_contain`` create the session's binding of that mode, ``regrant``
+deletes and creates each one again with the order's expiry, and ``revoke`` deletes them."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from bladerunner.k8s.client import Forbidden, TransportError
+from bladerunner.k8s.client import Conflict, Forbidden, TransportError
 from bladerunner.k8s.granter import (
     GRANT_ACTIONS,
     SESSION_LABEL,
@@ -23,6 +23,7 @@ from bladerunner.k8s.granter import (
     GrantOutcome,
     make_server,
 )
+from bladerunner.k8s.session_rbac import session_binding
 from bladerunner.policy.capability import (
     KIND_ACT,
     KIND_GRANT,
@@ -49,6 +50,7 @@ def _envelope(
     target: OrderTarget = POD,
     key: OrderKey = K_GRANT,
     now: float = NOW,
+    expires_at: int | None = None,
 ) -> bytes:
     order = new_order(
         kind=kind,
@@ -57,6 +59,7 @@ def _envelope(
         action=action,
         target=target,
         now=now,
+        expires_at=expires_at,
     )
     return sign_order(key, order)
 
@@ -102,11 +105,100 @@ def test_revoke_deletes_the_session_bindings_with_their_uid() -> None:
     ]
 
 
-@pytest.mark.parametrize("action", ["grant_observe", "grant_contain", "regrant"])
-def test_the_binding_shape_is_left_to_c17(action: str) -> None:
+UNTIL = int(NOW) + 1800
+
+
+@pytest.mark.parametrize("mode", ["observe", "contain"])
+def test_a_grant_creates_the_session_binding_of_its_mode(mode: str) -> None:
     spy = SpyClient()
-    assert _granter(spy).perform(_envelope(action)) == GrantOutcome(False, "not_implemented")
+    outcome = _granter(spy).perform(_envelope(f"grant_{mode}", expires_at=UNTIL))
+    assert outcome == GrantOutcome(True, "granted")
+    assert spy.calls == [
+        (
+            "POST",
+            BINDINGS,
+            session_binding(
+                session_id=SESSION,
+                mode=mode,
+                namespace="agents",
+                target_pod="agent-0",
+                expires_at=UNTIL,
+            ),
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("expires_at", "detail"),
+    [
+        (None, "no_expiry"),
+        (int(NOW), "expiry_past"),
+        (int(NOW) - 60, "expiry_past"),
+        (int(NOW) + 8 * 3600 + 1, "expiry_too_long"),
+    ],
+)
+@pytest.mark.parametrize("action", ["grant_observe", "grant_contain", "regrant"])
+def test_a_grant_needs_an_expiry_within_eight_hours(
+    action: str, expires_at: int | None, detail: str
+) -> None:
+    spy = SpyClient()
+    outcome = _granter(spy).perform(_envelope(action, expires_at=expires_at))
+    assert outcome == GrantOutcome(False, detail)
     assert spy.calls == []
+
+
+def test_a_grant_up_to_eight_hours_ahead_is_created() -> None:
+    spy = SpyClient()
+    envelope = _envelope("grant_observe", expires_at=int(NOW) + 8 * 3600)
+    assert _granter(spy).perform(envelope) == GrantOutcome(True, "granted")
+
+
+def test_a_grant_the_api_refuses_is_coded() -> None:
+    spy = SpyClient({BINDINGS: Conflict(409, "POST")})
+    outcome = _granter(spy).perform(_envelope("grant_observe", expires_at=UNTIL))
+    assert outcome == GrantOutcome(False, "api_error_409")
+
+
+def test_regrant_deletes_and_creates_each_session_binding_with_the_new_expiry() -> None:
+    spy = SpyClient(
+        {
+            BINDINGS: {
+                "items": [
+                    _binding(f"br-{SESSION}-observe", "bladerunner-session-observe", "1111-0001"),
+                    _binding(f"br-{SESSION}-contain", "bladerunner-session-contain", "1111-0002"),
+                    _binding("someone-else", "admin", "1111-0003"),
+                ]
+            }
+        }
+    )
+    outcome = _granter(spy).perform(_envelope("regrant", expires_at=UNTIL))
+    assert outcome == GrantOutcome(True, "regranted")
+    assert spy.calls[0] == ("GET", BINDINGS, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
+
+    def created(mode: str) -> tuple[str, str, object]:
+        body = session_binding(
+            session_id=SESSION,
+            mode=mode,
+            namespace="agents",
+            target_pod="agent-0",
+            expires_at=UNTIL,
+        )
+        return ("POST", BINDINGS, body)
+
+    assert spy.calls[1:] == [
+        ("DELETE", f"{BINDINGS}/br-{SESSION}-observe", {"uid": "1111-0001", "propagation": None}),
+        created("observe"),
+        ("DELETE", f"{BINDINGS}/br-{SESSION}-contain", {"uid": "1111-0002", "propagation": None}),
+        created("contain"),
+    ]
+    assert not any(call[0] in ("PATCH", "MERGE") for call in spy.calls)  # never a patch
+
+
+def test_regrant_without_a_binding_creates_nothing() -> None:
+    spy = SpyClient({BINDINGS: {"items": [_binding("someone-else", "admin", "1111-0003")]}})
+    outcome = _granter(spy).perform(_envelope("regrant", expires_at=UNTIL))
+    assert outcome == GrantOutcome(False, "nothing_to_regrant")
+    assert [call[0] for call in spy.calls] == ["GET"]
 
 
 @pytest.mark.parametrize(

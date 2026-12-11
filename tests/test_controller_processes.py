@@ -276,6 +276,45 @@ def test_the_granter_process_serves_orders_signed_with_k_grant(tmp_path: Path) -
         runtime.stop()
 
 
+def test_the_granter_process_reaps_the_session_bindings_of_its_namespaces(tmp_path: Path) -> None:
+    settings = GranterSettings.load(
+        _write(
+            tmp_path,
+            "granter.json",
+            {
+                "k_grant_file": "/keys/k_grant",
+                "namespaces": ["agents"],
+                "listen_host": "127.0.0.1",
+                "listen_port": _free_port(),
+            },
+        )
+    )
+    collection = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents/rolebindings"
+    expired = {
+        "metadata": {
+            "name": "br-hs-0123456789abcdef-observe",
+            "uid": "1111-0001",
+            "creationTimestamp": "2020-01-01T00:00:00Z",
+            "annotations": {"bladerunner.io/expires-at": "2020-01-01T01:00:00Z"},
+        },
+        "roleRef": {"kind": "ClusterRole", "name": "bladerunner-session-observe"},
+    }
+    spy = SpyClient({collection: {"items": [expired]}})
+    runtime = build_granter(settings, env={}, load_key=_keys, client_factory=lambda env: spy)
+    assert runtime.reaper.period_s == 15  # type: ignore[attr-defined]
+    runtime.start()  # the first sweep runs at start, then every 15 s
+    try:
+        deadline = __import__("time").monotonic() + 5
+        while not any(call[0] == "DELETE" for call in spy.calls):
+            assert __import__("time").monotonic() < deadline, spy.calls
+            __import__("time").sleep(0.01)
+    finally:
+        runtime.stop()
+    assert ("DELETE", f"{collection}/br-hs-0123456789abcdef-observe") in [
+        call[:2] for call in spy.calls
+    ]
+
+
 # --- the mains -------------------------------------------------------------------------------
 
 
