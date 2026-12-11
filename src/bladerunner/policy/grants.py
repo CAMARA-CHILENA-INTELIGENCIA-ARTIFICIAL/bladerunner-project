@@ -234,6 +234,8 @@ class GrantSender:
                 self.send_pending()
 
     def close(self) -> None:
-        """Stop sending; an order in progress ends within its timeout."""
+        """Stop sending; an order in progress ends within its timeout first."""
         self._stop.set()
         self._wake.set()
+        if self._thread is not None:
+            self._thread.join(self._timeout_s + 5)

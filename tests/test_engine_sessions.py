@@ -87,10 +87,23 @@ def silent_actuator() -> Iterator[str]:
         listener.close()
 
 
+_STARTED: list[GrantSender] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_grant_senders() -> Iterator[None]:
+    """No sender thread outlives its test (a thread left running breaks the tests that trace
+    every bytecode)."""
+    yield
+    while _STARTED:
+        _STARTED.pop().close()
+
+
 def _granting_sender() -> GrantSender:
     """A grant sender whose granter grants everything: these tests are about the actuator."""
     sender = GrantSender(K_GRANT, "http://granter:8080", post=lambda url, e, t: (True, "granted"))
-    sender.start()  # a daemon thread
+    sender.start()
+    _STARTED.append(sender)
     return sender
 
 
