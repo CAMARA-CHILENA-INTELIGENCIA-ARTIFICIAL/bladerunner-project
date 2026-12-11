@@ -10,6 +10,7 @@ never waits for the post, even when the actuator does not answer.
 from __future__ import annotations
 
 import json
+import re
 import socket
 import threading
 import time
@@ -212,6 +213,69 @@ def test_an_event_the_controller_did_not_make_is_not_stored(
     assert stored["limits_hit"] == ["not_normalized_by_the_controller"]
 
 
+def _stamped(observed_at: object) -> dict[str, object]:
+    event = normalize(
+        "netflow",
+        "observation",
+        {"bytes_out": 1},
+        fingerprint=lambda text: FINGERPRINT,
+        observed_at="2026-12-11T10:00:00Z",
+    ).event
+    if observed_at is not _KEEP:
+        event["observed_at"] = observed_at
+    return event
+
+
+_KEEP = object()
+_STAMP = {
+    "untrusted": True,
+    "quoted": "2026-12-11T10:00:00Z",
+    "truncated": False,
+    "length": 20,
+    "fingerprint": FINGERPRINT,
+}
+
+
+def test_the_engine_keeps_the_normalizers_observed_at(tmp_path: Path, silent_actuator: str) -> None:
+    sessions, _ = _sessions(tmp_path, silent_actuator)
+    session_id = _open(sessions, Mode.OBSERVE)
+    event = _stamped(_KEEP)
+    citation = sessions.record(session_id, "netflow", "observation", event)
+    stored = _stored(tmp_path, session_id, citation)["payload"]
+    assert stored["observed_at"] == event["observed_at"]
+    assert stored["limits_hit"] == []
+
+
+@pytest.mark.parametrize(
+    "observed_at",
+    [
+        5,
+        "2026-12-11T10:00:00Z",
+        None,
+        [],
+        {},
+        {**_STAMP, "untrusted": False},
+        {**_STAMP, "quoted": 7},
+        {**_STAMP, "truncated": 0},
+        {**_STAMP, "length": True},
+        {**_STAMP, "length": -1},
+        {**_STAMP, "fingerprint": None},
+        {**_STAMP, "extra": 1},
+        {k: v for k, v in _STAMP.items() if k != "length"},
+    ],
+)
+def test_an_observed_at_not_in_the_normalizers_shape_is_not_stored(
+    tmp_path: Path, silent_actuator: str, observed_at: object
+) -> None:
+    sessions, _ = _sessions(tmp_path, silent_actuator)
+    session_id = _open(sessions, Mode.OBSERVE)
+    citation = sessions.record(session_id, "netflow", "observation", _stamped(observed_at))
+    stored = _stored(tmp_path, session_id, citation)["payload"]
+    assert "observed_at" not in stored
+    assert stored["fields"] == {}
+    assert stored["limits_hit"] == ["not_normalized_by_the_controller"]
+
+
 def test_the_engine_socket_records_and_aborts(tmp_path: Path, silent_actuator: str) -> None:
     sessions, _ = _sessions(tmp_path, silent_actuator)
     handlers = engine_handlers(sessions)
@@ -219,7 +283,8 @@ def test_the_engine_socket_records_and_aborts(tmp_path: Path, silent_actuator: s
     record = handlers["session.record"]
     args = {"session_id": session_id, "source": "netflow", "type": "observation"}
     citation = record({**args, "event": controller_event()})
-    assert citation == {"citation": "events/000001"} or "citation" in dict(citation)  # type: ignore[arg-type]
+    assert type(citation) is dict and set(citation) == {"citation"}
+    assert re.fullmatch(r"events/[0-9]{6}", citation["citation"])
     for bad, code in [
         ({**args, "session_id": "nope", "event": {}}, "no_session"),
         ({**args, "event": []}, "bad_request"),
