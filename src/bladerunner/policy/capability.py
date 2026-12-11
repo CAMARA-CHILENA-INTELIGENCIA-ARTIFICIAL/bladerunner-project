@@ -305,7 +305,7 @@ class OrderVerifier:
             raise OrderRefused("malformed")
         try:
             data = json.loads(envelope)
-        except ValueError:
+        except (ValueError, RecursionError):  # deep nesting fits under the cap
             raise OrderRefused("malformed") from None
         if type(data) is not dict or set(data) != {"order", "mac"}:
             raise OrderRefused("malformed")
@@ -314,7 +314,7 @@ class OrderVerifier:
             raise OrderRefused("malformed")
         try:
             expected = self._key._mac(canonical(fields))
-        except CanonicalError:
+        except (CanonicalError, RecursionError):
             raise OrderRefused("malformed") from None
         if not hmac.compare_digest(expected, mac):
             raise OrderRefused("bad_mac")
