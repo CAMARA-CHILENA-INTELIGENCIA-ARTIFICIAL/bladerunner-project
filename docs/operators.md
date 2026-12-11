@@ -15,13 +15,33 @@ principals to real people is a governance control of that file: the engine canno
 two principals belong to the same human (see `SECURITY.md`). See
 [Who may sign: `allowed_signers`](#who-may-sign-allowed_signers) for the rule.
 
-1. The first operator signs the request. The signature goes to `request.json.sig`:
+In a deployment the request comes from the engine and goes back to it through
+`bladerunner-ctl`, which runs in the `controller` container of the `bladerunner-controller` pod
+(see [The operator's command](#the-operators-command-bladerunner-ctl)). `$SESSION` and
+`$PROPOSAL` are the ids that `bladerunner-ctl proposals list` shows.
+
+1. Fetch the request to sign. This records a checkpoint of what was shown:
+
+   ```bash
+   kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller -- \
+     bladerunner-ctl proposals show "$SESSION" "$PROPOSAL" --actor carol --request > request.json
+   ```
+
+   `bladerunner approve` reads the proposal from the session's evidence, which lives in the
+   `engine` container. Copy the session folder to the workstation first:
+
+   ```bash
+   pod="$(kubectl get pod -n bladerunner-system -l app.kubernetes.io/name=bladerunner-controller -o name | head -n 1)"
+   kubectl cp -n bladerunner-system -c engine "${pod#pod/}:/var/lib/bladerunner/evidence/$SESSION" "$SESSION"
+   ```
+
+2. The first operator signs the request. The signature goes to `request.json.sig`:
 
    ```bash
    bladerunner approve request.json --key ~/.ssh/carol_ed25519 --evidence <session folder>
    ```
 
-2. The second operator signs the same `request.json` with their own key. The default
+3. The second operator signs the same `request.json` with their own key. The default
    `request.json.sig` already exists and is never overwritten, so the second signature goes
    somewhere else with `--out`:
 
@@ -30,9 +50,22 @@ two principals belong to the same human (see `SECURITY.md`). See
      --out request.json.sig2
    ```
 
-3. Hand both signatures to the verifier. There is no command for this yet; until there is, the
-   delivery is through the API, in any order (the verifier sorts the principals):
-   `ApprovalRequest(payload, (sig1, sig2))`, where `payload` is the bytes of `request.json`.
+4. Hand the request and both signatures to the engine, in one stream on standard input: the
+   request first, exactly as it was signed, then the signatures in any order (the verifier sorts
+   the principals):
+
+   ```bash
+   cat request.json request.json.sig request.json.sig2 | \
+     kubectl exec -i -n bladerunner-system deploy/bladerunner-controller -c controller -- \
+     bladerunner-ctl proposals submit-approval "$SESSION" "$PROPOSAL"
+   ```
+
+   In the engine they become one `ApprovalRequest(payload, (sig1, sig2))`, where `payload` is the
+   bytes of `request.json`. The engine verifies the signatures itself and decides. It acts only on a decision that
+   required a signature and found it: the answer says `"executing": true`, and
+   `bladerunner-ctl hunt status "$SESSION"` shows the action and its verification once it ends.
+   A decision that falls short (`propose_only`, for example `second_signer_missing`) is
+   recorded and nothing runs.
 
 What the verifier does with them:
 
@@ -44,6 +77,39 @@ What the verifier does with them:
 - A signature carries no time. The verifier must receive the request, with both signatures,
   inside the validity window of the request, whose maximum is `approval_validity_s` (600
   seconds in `policies/policy.json`). Sign both and hand them over before it expires.
+
+## The operator's command: `bladerunner-ctl`
+
+`bladerunner-ctl` runs inside the `controller` container. It reaches the controller's operator
+socket, and the controller relays each command to the engine, which checks it and verifies every
+signature itself. It prints JSON, or the bytes to sign with `--request`; it exits 1 when the
+command is refused (the reason is on stderr) and 2 on a usage error.
+
+```bash
+ctl() { kubectl exec -i -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner-ctl "$@"; }
+ctl hunt start --namespace agents --name agent-0 --actor alice          # observe, 30 minutes
+ctl hunt start --namespace agents --name agent-0 --actor alice \
+  --mode enforce --policy 2026.12.0 --ttl 3600                           # enforce names the policy
+ctl hunt status [SESSION]
+ctl hunt abort SESSION --actor alice     # stops everything now; it does not revert a containment
+ctl hunt close SESSION --actor alice     # an idle session, or one whose containment held
+ctl hunt extend SESSION --seconds 600 --actor carol --request > extend.json
+bladerunner approve extend.json --key ~/.ssh/carol_ed25519
+cat extend.json extend.json.sig | ctl hunt extend SESSION --seconds 600 --actor carol --signed
+ctl proposals list SESSION
+ctl proposals show SESSION PROPOSAL --actor carol [--request]
+ctl proposals submit-approval SESSION PROPOSAL < bundle
+```
+
+- `hunt start` opens in `observe`. `--mode enforce` is refused (`enforce_needs_policy`) unless
+  `--policy` names the version of the policy the engine runs (`policy_mismatch` otherwise).
+- `hunt close` refuses a session with an action in progress or a containment that was not
+  verified (`not_closable`): use `hunt abort`. Until TASK-016 brings the containment checker, a
+  containment is recorded as unverified, and the session closes at its verifying deadline.
+- `hunt extend` needs a signature of a role allowed to extend (`extend_ttl`); the engine checks
+  it with the same verifier, signers and nonces as an approval.
+- There is no `decide` or `execute` command: the engine decides, and acts only on what a person
+  signed.
 
 ## Who may sign: `allowed_signers`
 

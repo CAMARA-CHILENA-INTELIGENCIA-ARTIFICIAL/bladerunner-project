@@ -58,6 +58,8 @@ class Deployment:
             engine_caller(to_engine, SIGNED_DEADLINE_S),
             self.ingest,
         )
+        ask = engine_caller(to_engine)
+        handlers["status"] = lambda args: {"process": "controller", "engine": ask("status", {})}
         self._controller = _serve(handlers)
 
     def ctl(self, *argv: str, stdin: bytes = b"") -> tuple[int, str, str]:
@@ -114,7 +116,7 @@ def test_hunt_start_with_mode_enforce_and_no_policy_is_refused(deployment: Deplo
     code, out, err = deployment.ctl(*START, "--mode", "enforce")
     assert (code, out) == (1, "")
     assert "refused: enforce_needs_policy" in err
-    assert deployment.json("status") == {"sessions": [], "pending_revokes": []}
+    assert deployment.json("status")["engine"] == {"sessions": [], "pending_revokes": []}
     assert deployment.ingest.sessions() == []
 
 
@@ -151,7 +153,7 @@ def test_hunt_close_closes_an_idle_session(deployment: Deployment) -> None:
 def test_hunt_status_without_a_session_is_the_controllers_status(deployment: Deployment) -> None:
     session_id = deployment.json(*START)["session_id"]
     listed = deployment.json("hunt", "status")
-    assert [s["session_id"] for s in listed["sessions"]] == [session_id]
+    assert [s["session_id"] for s in listed["engine"]["sessions"]] == [session_id]
 
 
 # --- proposals ----------------------------------------------------------------------------

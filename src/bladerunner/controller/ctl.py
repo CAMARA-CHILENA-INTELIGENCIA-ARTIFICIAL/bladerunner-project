@@ -4,12 +4,24 @@
 in c4a3). Standard library only, since the image does not ship the typer CLI:
 
     kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller \\
-        -- bladerunner-ctl status
+        -- bladerunner-ctl hunt start --namespace agents --name agent-0 --actor alice
 
-It talks to the controller's operator socket, which answers only the controller's own uid. In
-this batch it has ``status`` only; the other commands are C18. The ``bladerunner approve`` CLI
-stays on the operator's workstation. Exit 0 with the answer as JSON on stdout, 1 if the
-controller cannot be reached or refuses, 2 on a usage error (argparse).
+It talks to the controller's operator socket, which answers only the controller's own uid; the
+controller relays each command to the engine, which checks it and verifies every signature
+(``controller.operator``, ``engine.operator``). Commands:
+
+* ``status``; ``hunt start`` (``observe`` unless ``--mode enforce --policy <version>``),
+  ``hunt status [SESSION]``, ``hunt abort``, ``hunt close``, and ``hunt extend`` (``--request``
+  prints the bytes to sign; ``--signed`` reads them back with their signatures);
+* ``proposals list``, ``proposals show`` (``--request`` prints the bytes to sign) and
+  ``proposals submit-approval``.
+
+``decide`` and ``execute`` are not commands: the engine decides, and acts only on what a person
+signed. A signed request is read from standard input, with ``kubectl exec -i``: the request's
+bytes exactly as they were signed, then each signature, as ``cat request.json request.json.sig
+request.json.sig2`` gives them. The ``bladerunner approve`` CLI stays on the operator's
+workstation. Exit 0 with the answer as JSON on stdout (or the bytes to sign, with
+``--request``), 1 if the controller cannot be reached or refuses, 2 on a usage error.
 """
 
 from __future__ import annotations
@@ -20,25 +32,145 @@ import socket
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import BinaryIO
 
 from bladerunner.controller.server import unix_client
 from bladerunner.controller.wire import RequestRefused, WireError, call
 
 DEFAULT_SOCKET = "/run/bladerunner/control/control.sock"
 DEADLINE_S = 5.0
+START_DEADLINE_S = 15.0  # the engine opens, the ingest starts its worker, the sensors are ready
+SIGNED_DEADLINE_S = 30.0  # the engine checks the signatures with ssh-keygen
+MAX_STDIN_BYTES = 1024 * 1024
+ARMOR = b"-----BEGIN SSH SIGNATURE-----"
+
+
+class UsageError(Exception):
+    """What the operator gave cannot be sent."""
+
+
+def split_signed(data: bytes) -> tuple[str, list[str]]:
+    """The request's bytes and each signature after them: ``request.json`` then its ``.sig``
+    files, concatenated. The request is kept exactly as it was signed."""
+    head, *rest = data.split(ARMOR)
+    if not head or not rest:
+        raise UsageError("expected the signed request, then one signature or more")
+    try:
+        return head.decode("ascii"), [(ARMOR + part).decode("ascii") for part in rest]
+    except UnicodeDecodeError:
+        raise UsageError("the request and its signatures are ASCII text") from None
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="bladerunner-ctl")
+    parser.add_argument("--socket", default=DEFAULT_SOCKET, type=Path)
+    top = parser.add_subparsers(dest="group", required=True)
+    top.add_parser("status", help="the controller and the engine's sessions")
+
+    hunt = top.add_parser("hunt", help="hunt sessions").add_subparsers(
+        dest="command", required=True
+    )
+    start = hunt.add_parser("start", help="open a session (observe by default)")
+    start.add_argument("--namespace", required=True)
+    start.add_argument("--name", required=True)
+    start.add_argument("--kind", default="Pod")
+    start.add_argument("--ttl", type=int, default=1800, help="seconds (at most 4 hours)")
+    start.add_argument("--mode", choices=["observe", "enforce"], default="observe")
+    start.add_argument("--policy", help="the policy version enforce runs under (required)")
+    start.add_argument("--actor", required=True)
+    status = hunt.add_parser("status", help="one session, or all of them")
+    status.add_argument("session", nargs="?")
+    for name, text in (("abort", "stop everything now"), ("close", "close an idle session")):
+        command = hunt.add_parser(name, help=text)
+        command.add_argument("session")
+        command.add_argument("--actor", required=True)
+    extend = hunt.add_parser("extend", help="extend the TTL, with a signature")
+    extend.add_argument("session")
+    extend.add_argument("--seconds", type=int, required=True)
+    extend.add_argument("--actor", required=True)
+    how = extend.add_mutually_exclusive_group(required=True)
+    how.add_argument("--request", action="store_true", help="print the bytes to sign")
+    how.add_argument("--signed", action="store_true", help="read them signed from stdin")
+
+    proposals = top.add_parser("proposals", help="the engine's proposals")
+    verbs = proposals.add_subparsers(dest="command", required=True)
+    listing = verbs.add_parser("list")
+    listing.add_argument("session")
+    show = verbs.add_parser("show", help="show a proposal and record that it was shown")
+    show.add_argument("session")
+    show.add_argument("proposal")
+    show.add_argument("--actor", required=True)
+    show.add_argument("--request", action="store_true", help="print only the bytes to sign")
+    submit = verbs.add_parser("submit-approval", help="the signed request, read from stdin")
+    submit.add_argument("session")
+    submit.add_argument("proposal")
+    return parser
+
+
+def _signed(stdin: BinaryIO) -> dict[str, object]:
+    data = stdin.read(MAX_STDIN_BYTES + 1)
+    if len(data) > MAX_STDIN_BYTES:
+        raise UsageError("the signed request is too large")
+    request, signatures = split_signed(data)
+    return {"request": request, "signatures": signatures}
+
+
+def _request(args: argparse.Namespace, stdin: BinaryIO) -> tuple[str, dict[str, object], float]:
+    """The operator socket's command, its arguments and its deadline."""
+    group, command = args.group, getattr(args, "command", None)
+    if group == "status" or (command == "status" and args.session is None):
+        return "status", {}, DEADLINE_S
+    if group == "hunt":
+        if command == "start":
+            return (
+                "session.open",
+                {
+                    "namespace": args.namespace,
+                    "kind": args.kind,
+                    "name": args.name,
+                    "ttl_s": args.ttl,
+                    "mode": args.mode,
+                    "policy": args.policy,
+                    "actor": args.actor,
+                },
+                START_DEADLINE_S,
+            )
+        if command == "status":
+            return "session.status", {"session_id": args.session}, DEADLINE_S
+        if command in ("abort", "close"):
+            return (
+                f"session.{command}",
+                {"session_id": args.session, "actor": args.actor},
+                DEADLINE_S,
+            )
+        extension = {"session_id": args.session, "actor": args.actor, "extra_s": args.seconds}
+        if args.request:
+            return "session.extension_request", extension, DEADLINE_S
+        return "session.extend", {**extension, **_signed(stdin)}, SIGNED_DEADLINE_S
+    if command == "list":
+        return "proposals.list", {"session_id": args.session}, DEADLINE_S
+    ids = {"session_id": args.session, "proposal_id": args.proposal}
+    if command == "show":
+        return "proposals.show", {**ids, "actor": args.actor}, DEADLINE_S
+    return "proposals.submit_approval", {**ids, **_signed(stdin)}, SIGNED_DEADLINE_S
 
 
 def main(
-    argv: Sequence[str] | None = None, *, connect: Callable[[], socket.socket] | None = None
+    argv: Sequence[str] | None = None,
+    *,
+    connect: Callable[[], socket.socket] | None = None,
+    stdin: BinaryIO | None = None,
 ) -> int:
-    parser = argparse.ArgumentParser(prog="bladerunner-ctl")
-    parser.add_argument("--socket", default=DEFAULT_SOCKET, type=Path)
-    parser.add_argument("command", choices=["status"])
-    args = parser.parse_args(argv)
-    opener = connect or (lambda: unix_client(args.socket, DEADLINE_S))
+    args = _parser().parse_args(argv)
+    try:
+        kind, request, deadline = _request(args, stdin or sys.stdin.buffer)
+    except UsageError as exc:
+        print(f"bladerunner-ctl: {exc}", file=sys.stderr)
+        return 2
+    opener = connect or (lambda: unix_client(args.socket, deadline))
     try:
         with opener() as conn:
-            result = call(conn, args.command, {}, deadline_s=DEADLINE_S)
+            result = call(conn, kind, request, deadline_s=deadline)
     except RequestRefused as exc:
         print(f"bladerunner-ctl: refused: {exc.code}", file=sys.stderr)
         return 1
@@ -47,5 +179,8 @@ def main(
             f"bladerunner-ctl: the controller is unreachable: {type(exc).__name__}", file=sys.stderr
         )
         return 1
+    if getattr(args, "request", False) and isinstance(result, dict):
+        sys.stdout.write(str(result.get("request", "")))  # the exact bytes to sign
+        return 0
     print(json.dumps(result, sort_keys=True))
     return 0
