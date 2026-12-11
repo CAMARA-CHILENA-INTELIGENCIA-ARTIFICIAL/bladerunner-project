@@ -70,3 +70,30 @@ def test_the_verifying_deadline_closes_an_unverified_session_as_unverified_actio
 def test_the_absence_of_a_checker_is_never_called() -> None:
     with pytest.raises(NotImplementedError):
         NoContainmentChecker().check(object())  # type: ignore[arg-type]
+
+
+def test_verify_without_a_checker_of_a_closed_session_is_refused() -> None:
+    from bladerunner.hunt.lifecycle import Event
+
+    rig = Rig(checker=NoContainmentChecker())
+    decision = _executed(rig)
+    rig.session.apply(Event.ABORT, actor="alice")
+    with pytest.raises(DecisionRefused, match="not_verifiable"):
+        rig.engine.verify(decision)  # type: ignore[arg-type]
+    assert rig.recorder.of_type("containment_unverified") == []
+
+
+def test_an_evidence_failure_without_a_checker_is_session_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bladerunner.hunt.session import EvidenceError
+
+    rig = Rig(checker=NoContainmentChecker())
+    decision = _executed(rig)
+
+    def fail(*args: object, **kwargs: object) -> object:
+        raise EvidenceError("disk full")
+
+    monkeypatch.setattr(rig.session, "engine_unverified", fail)
+    with pytest.raises(DecisionRefused, match="session_closed"):
+        rig.engine.verify(decision)  # type: ignore[arg-type]

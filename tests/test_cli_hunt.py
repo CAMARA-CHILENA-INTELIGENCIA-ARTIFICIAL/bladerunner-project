@@ -334,3 +334,12 @@ def test_an_unreachable_controller_is_exit_1() -> None:
     with redirect_stderr(err), redirect_stdout(io.StringIO()):
         assert ctl.main(["hunt", "status"], connect=refuse) == 1
     assert "unreachable" in err.getvalue()
+
+
+def test_a_signed_request_over_the_cap_is_a_usage_error(deployment: Deployment) -> None:
+    big = b"x" * (ctl.MAX_STDIN_BYTES + 1)
+    code, out, err = deployment.ctl(
+        "proposals", "submit-approval", "hs-0123456789abcdef", "pr-1", stdin=big
+    )
+    assert (code, out) == (2, "")
+    assert "too large" in err

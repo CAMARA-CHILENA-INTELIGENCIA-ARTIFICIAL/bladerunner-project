@@ -190,3 +190,30 @@ def test_a_close_the_engine_refuses_keeps_the_ingest() -> None:
     with pytest.raises(RequestRefused, match="not_closable"):
         handlers["session.close"]({"session_id": SID, "actor": "alice"})
     assert ingest.sessions() == [SID]
+
+
+def test_a_status_out_of_shape_is_an_unreachable_engine() -> None:
+    engine, _, handlers = rig()
+    engine.answers["status"] = {"sessions": "all"}
+    with pytest.raises(RequestRefused, match="engine_unreachable"):
+        handlers["session.open"](dict(OPEN))
+    assert engine.kinds() == ["status"]
+
+
+def test_an_ingest_failure_is_refused_even_if_the_abort_is() -> None:
+    engine, ingest, handlers = rig()
+    ingest.open(SID)
+    engine.open_ids = [SID]
+    engine.answers["session.abort"] = RequestRefused("no_session")
+    with pytest.raises(RequestRefused, match="ingest_unavailable"):
+        handlers["session.open"](dict(OPEN))
+
+
+def test_a_close_without_a_session_id_is_relayed_and_closes_nothing() -> None:
+    engine, ingest, handlers = rig()
+    ingest.open(SID)
+    assert handlers["session.abort"]({"session_id": 7}) == {"relayed": "session.abort"}
+    engine.answers["session.close"] = RequestRefused("no_session")
+    with pytest.raises(RequestRefused, match="no_session"):
+        handlers["session.close"]({})
+    assert ingest.sessions() == [SID]

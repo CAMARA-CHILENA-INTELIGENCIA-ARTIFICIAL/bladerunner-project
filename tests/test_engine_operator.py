@@ -396,3 +396,223 @@ def test_decide_and_execute_are_not_commands(rig: OperatorRig) -> None:
         "proposals.show",
         "proposals.submit_approval",
     } <= names
+
+
+# --- races and failures the operator sees as codes -----------------------------------------
+
+
+def test_sensors_ready_twice_is_refused(rig: OperatorRig) -> None:
+    session_id = rig.start("observe")
+    assert refused(rig, "session.sensors_ready", session_id=session_id) == "bad_state"
+
+
+def test_an_open_past_the_cap_is_refused(tmp_path: Path) -> None:
+    rig = OperatorRig(tmp_path, max_sessions=1)
+    try:
+        rig.start("observe")
+        args = {**OPEN, "mode": "observe", "policy": None}
+        assert refused(rig, "session.open", **args) == "not_opened"
+    finally:
+        rig.close()
+
+
+def test_the_default_runner_acts_on_its_own_thread(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    import time
+
+    from bladerunner.engine.operator import Operations, operator_handlers
+
+    rig = OperatorRig(tmp_path, approval_keys)
+    try:
+        rig.handlers.update(operator_handlers(Operations(rig.sessions)))
+        session_id = rig.start()
+        proposal_id = rig.propose(session_id)
+        request = rig.call(
+            "proposals.show", session_id=session_id, proposal_id=proposal_id, actor="carol"
+        )["request"]
+        rig.call(
+            "proposals.submit_approval",
+            session_id=session_id,
+            proposal_id=proposal_id,
+            request=request,
+            signatures=rig.sign(request, "carol@security", "dave@security"),
+        )
+        deadline = time.monotonic() + 10
+        while True:
+            outcome = rig.call("session.status", session_id=session_id)["outcomes"][proposal_id]
+            if outcome["action"]["status"] == "finished":
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert outcome["action"]["verification"] == "unverified"
+    finally:
+        rig.close()
+
+
+def test_a_close_during_the_action_is_refused(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    from bladerunner.policy.doubles import SpyActuator
+    from bladerunner.policy.models import ActionName
+
+    rig = OperatorRig(tmp_path, approval_keys)
+    seen: list[str] = []
+    spy = rig.spies[ActionName.TERMINATE]
+
+    def during(order: Any) -> Any:
+        seen.append(refused(rig, "session.close", session_id=session_id, actor="alice"))
+        return SpyActuator._apply(spy, order)
+
+    spy._apply = during  # type: ignore[method-assign]
+    try:
+        session_id = rig.start()
+        proposal_id = rig.propose(session_id)
+        request = rig.call(
+            "proposals.show", session_id=session_id, proposal_id=proposal_id, actor="carol"
+        )["request"]
+        rig.call(
+            "proposals.submit_approval",
+            session_id=session_id,
+            proposal_id=proposal_id,
+            request=request,
+            signatures=rig.sign(request, "carol@security", "dave@security"),
+        )
+        assert seen == ["not_closable"]
+    finally:
+        rig.close()
+
+
+def _boom(error: BaseException) -> Any:
+    def fail(*args: object, **kwargs: object) -> Any:
+        raise error
+
+    return fail
+
+
+def test_a_session_that_vanishes_mid_command_is_no_session(
+    rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = rig.start("observe")
+    monkeypatch.setattr(rig.sessions, "abort", _boom(KeyError(session_id)))
+    monkeypatch.setattr(rig.sessions, "extend", _boom(KeyError(session_id)))
+    assert refused(rig, "session.close", session_id=session_id, actor="alice") == "no_session"
+    assert (
+        refused(
+            rig,
+            "session.extend",
+            session_id=session_id,
+            actor="carol",
+            extra_s=60,
+            request="{}",
+            signatures=["sig"],
+        )
+        == "no_session"
+    )
+
+
+def test_a_checkpoint_refused_mid_command_is_a_code(
+    signed: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.hunt.session import TransitionRejected
+
+    session_id = signed.start()
+    proposal_id = signed.propose(session_id)
+    session = signed.sessions.session(session_id)
+    monkeypatch.setattr(session, "checkpoint", _boom(TransitionRejected("closed meanwhile")))
+    assert (
+        refused(
+            signed, "proposals.show", session_id=session_id, proposal_id=proposal_id, actor="carol"
+        )
+        == "no_proposal"
+    )
+    assert (
+        refused(
+            signed, "session.extension_request", session_id=session_id, actor="carol", extra_s=60
+        )
+        == "bad_state"
+    )
+
+
+def test_a_failing_resolver_is_unresolved(
+    rig: OperatorRig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session_id = rig.start("observe")
+    monkeypatch.setattr(rig.resolver, "current_uid", _boom(RuntimeError("secret text")))
+    assert (
+        refused(rig, "session.extension_request", session_id=session_id, actor="carol", extra_s=60)
+        == "unresolved"
+    )
+    assert "RuntimeError" in caplog.text and "secret text" not in caplog.text
+
+
+def test_a_conclude_refused_mid_close_is_not_closable(
+    tmp_path: Path, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    rig = OperatorRig(tmp_path, approval_keys, checker=FakeContainmentChecker())
+    try:
+        session_id = rig.start()
+        proposal_id = rig.propose(session_id)
+        request = rig.call(
+            "proposals.show", session_id=session_id, proposal_id=proposal_id, actor="carol"
+        )["request"]
+        rig.call(
+            "proposals.submit_approval",
+            session_id=session_id,
+            proposal_id=proposal_id,
+            request=request,
+            signatures=rig.sign(request, "carol@security", "dave@security"),
+        )
+        engine = rig.sessions.engine(session_id)
+        monkeypatch.setattr(engine, "conclude", _boom(DecisionRefused("not_held")))
+        assert refused(rig, "session.close", session_id=session_id, actor="alice") == (
+            "not_closable"
+        )
+    finally:
+        rig.close()
+
+
+@pytest.mark.parametrize(
+    ("step", "error", "expected"),
+    [
+        ("decide", "refused", None),
+        ("execute", "refused", {"status": "refused", "detail": "bad_mac"}),
+        ("execute", "error", {"status": "error"}),
+        ("verify", "refused", "bad_mac"),
+        ("verify", "error", "error"),
+    ],
+)
+def test_a_step_that_fails_is_reported_never_raised_from_the_actions_thread(
+    signed: OperatorRig,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    error: str,
+    expected: object,
+) -> None:
+    from bladerunner.policy.engine import DecisionRefused
+
+    session_id = signed.start()
+    proposal_id = signed.propose(session_id)
+    request = signed.call(
+        "proposals.show", session_id=session_id, proposal_id=proposal_id, actor="carol"
+    )["request"]
+    engine = signed.sessions.engine(session_id)
+    raised = DecisionRefused("bad_mac") if error == "refused" else RuntimeError("boom")
+    monkeypatch.setattr(engine, step, _boom(raised))
+    args = {
+        "session_id": session_id,
+        "proposal_id": proposal_id,
+        "request": request,
+        "signatures": signed.sign(request, "carol@security", "dave@security"),
+    }
+    if step == "decide":
+        assert refused(signed, "proposals.submit_approval", **args) == "bad_mac"
+        return
+    signed.call("proposals.submit_approval", **args)
+    action = signed.call("session.status", session_id=session_id)["outcomes"][proposal_id]["action"]
+    if step == "execute":
+        assert action == expected
+    else:
+        assert action["verification"] == expected
