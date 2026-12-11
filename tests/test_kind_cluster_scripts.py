@@ -154,3 +154,13 @@ def test_the_repo_manifests_keep_their_digest() -> None:
     assert "mktemp" in (KIND_DIR / "lib.sh").read_text(encoding="utf-8")
     assert 'cat > "$work/overlay/kustomization.yaml"' in up
     assert "images:" in up
+
+
+def test_every_integration_module_is_marked_and_deselected_by_default() -> None:
+    """A test under tests/integration without the marker would run in the default suite, and
+    fail there without a cluster; one with it never runs without -m integration."""
+    modules = sorted((ROOT / "tests" / "integration").glob("test_*.py"))
+    assert modules
+    for module in modules:
+        lines = module.read_text(encoding="utf-8").splitlines()
+        assert "pytestmark = pytest.mark.integration" in lines, module.name
