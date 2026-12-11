@@ -10,6 +10,7 @@ sender fails to send, the granter's reaper still deletes at the binding's expiry
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import threading
@@ -265,19 +266,26 @@ def test_a_revoke_never_waits_for_a_hung_granter() -> None:
         sender.close()
 
 
-def test_the_queue_is_bounded_and_a_dropped_revoke_still_stops_the_grants(
+def test_the_queue_is_bounded_but_a_revoke_is_always_accepted(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Fix round 1, I2: a full queue drops a grant, never a revoke."""
     assert MAX_PENDING == 1024
     granter = Granter()
-    sender = _registered(granter, S1, S2, max_pending=2)
+    sender = _registered(granter, S1, S2, max_pending=1)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    sender.grant_observe(S2, UNTIL)  # the queue is full now
     with caplog.at_level(logging.ERROR):
-        sender.grant_observe(S1, UNTIL)
-        sender.grant_observe(S2, UNTIL)
-        sender.revoke(S1)  # the queue is full: not sent, the reaper deletes at expiry
+        sender.regrant(S2, UNTIL)  # dropped
+        sender.revoke(S1)  # accepted
     assert "not sent" in caplog.text
     sender.send_pending()
-    assert granter.sent() == [(S2, "grant_observe", UNTIL)]
+    assert granter.sent() == [
+        (S1, "grant_observe", UNTIL),
+        (S2, "grant_observe", UNTIL),
+        (S1, "revoke", None),
+    ]
 
 
 def test_the_outcomes_are_bounded() -> None:
@@ -358,3 +366,129 @@ def test_grant_contain_is_false_when_the_queue_is_full() -> None:
     sender = _registered(granter, S1, max_pending=1)
     sender.grant_observe(S1, UNTIL)
     assert sender.grant_contain(S1, UNTIL, wait_s=5) is False
+
+
+# --- a revoke is retried until the granter answers (fix round 1, I2) ---------------------------
+
+
+class Flaky(Granter):
+    """Fails the first ``failures`` revokes, then answers ``revoked``."""
+
+    def __init__(self, failures: int, failure: object = ConnectionError("down")) -> None:
+        super().__init__((True, "granted"))
+        self.failures = failures
+        self.failure = failure
+        self.revoke_attempts = 0
+
+    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+        if json.loads(envelope)["order"]["action"] == "revoke":
+            self.revoke_attempts += 1
+            if self.revoke_attempts <= self.failures:
+                if isinstance(self.failure, Exception):
+                    raise self.failure
+                return self.failure  # type: ignore[return-value]
+            self.answer = (True, "revoked")
+        else:
+            self.answer = (True, "granted")
+        return super().__call__(url, envelope, timeout_s)
+
+
+class Mono:
+    def __init__(self) -> None:
+        self.t = 100.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _granted_then_revoked(granter: Granter, mono: Mono, **options: Any) -> GrantSender:
+    sender = _registered(granter, S1, monotonic=mono, **options)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    sender.revoke(S1)
+    sender.send_pending()
+    return sender
+
+
+@pytest.mark.parametrize("failure", [ConnectionError("down"), (False, "api_error_503")])
+def test_a_failed_revoke_is_retried_until_the_granter_answers_revoked(failure: object) -> None:
+    granter, mono = Flaky(1, failure), Mono()
+    sender = _granted_then_revoked(granter, mono)
+    assert sender.pending_revokes() == [S1]
+    sender.send_pending()  # not before its backoff
+    assert granter.revoke_attempts == 1
+    mono.t += 0.5
+    sender.send_pending()
+    assert granter.revoke_attempts == 2
+    assert sender.pending_revokes() == []
+    revokes = [o for s, a, o in sender.outcomes() if a == "revoke"]
+    assert revokes[-1] == "revoked" and len(revokes) == 2
+    sender.send_pending()
+    mono.t += 60
+    sender.send_pending()
+    assert granter.revoke_attempts == 2  # acknowledged: never sent again
+
+
+def test_the_backoff_doubles_from_half_a_second_up_to_fifteen() -> None:
+    granter, mono = Flaky(10**6), Mono()
+    sender = _granted_then_revoked(granter, mono)
+    attempts = [mono.t]
+    seen = granter.revoke_attempts
+    while mono.t < 100 + 90:
+        mono.t += 0.25
+        sender.send_pending()
+        if granter.revoke_attempts != seen:
+            seen = granter.revoke_attempts
+            attempts.append(mono.t)
+    gaps = [round(b - a, 2) for a, b in itertools.pairwise(attempts)]
+    assert gaps[:7] == [0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 15.0]
+    assert sender.pending_revokes() == [S1]
+
+
+def test_a_revoke_is_given_up_once_the_binding_has_expired() -> None:
+    granter, mono = Flaky(10**6), Mono()
+    wall = [NOW]
+    sender = GrantSender(K_GRANT, URL, post=granter, clock=lambda: wall[0], monotonic=mono)
+    sender.register(S1, lambda: POD)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    sender.revoke(S1)
+    sender.send_pending()
+    wall[0] = float(UNTIL)
+    mono.t += 1
+    sender.send_pending()
+    assert sender.pending_revokes() == []
+    assert sender.outcomes()[-1] == (S1, "revoke", "binding_expired")
+
+
+def test_revokes_of_a_session_are_coalesced() -> None:
+    granter, mono = Flaky(0), Mono()
+    sender = _registered(granter, S1, monotonic=mono)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    sender.revoke(S1)
+    sender.revoke(S1)
+    sender.send_pending()
+    assert granter.revoke_attempts == 1
+
+
+def test_close_drains_the_pending_revokes_within_a_bound() -> None:
+    granter = Flaky(2)
+    sender = _registered(granter, S1, poll_s=0.01)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    sender.revoke(S1)
+    sender.send_pending()  # the first attempt fails
+    sender.close(drain_s=5)
+    assert sender.pending_revokes() == []
+    assert granter.revoke_attempts == 3
+
+    stuck = Flaky(10**6)
+    other = _registered(stuck, S1, poll_s=0.01)
+    other.grant_observe(S1, UNTIL)
+    other.send_pending()
+    other.revoke(S1)
+    started = time.monotonic()
+    other.close(drain_s=0.3)
+    assert time.monotonic() - started < 3
+    assert other.pending_revokes() == [S1]

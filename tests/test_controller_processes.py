@@ -394,7 +394,7 @@ def test_the_engine_and_controller_serve_their_unix_sockets(tmp_path: Path) -> N
             assert call(conn, "status") == {
                 "process": "controller",
                 "cluster": "kind-bladerunner",
-                "engine": {"sessions": []},
+                "engine": {"sessions": [], "pending_revokes": []},
             }
         assert (os.stat(tmp_path / "control.sock").st_mode & 0o777) == 0o600
         assert (os.stat(tmp_path / "engine.sock").st_mode & 0o777) == 0o660

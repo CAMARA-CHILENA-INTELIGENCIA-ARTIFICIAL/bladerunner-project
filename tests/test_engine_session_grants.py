@@ -37,10 +37,14 @@ URL = "http://127.0.0.1:9"
 class Granter:
     def __init__(self) -> None:
         self.orders: list[dict[str, Any]] = []
+        self.fail = False
 
     def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
-        self.orders.append(json.loads(envelope)["order"])
-        return True, "ok"
+        if self.fail:
+            raise ConnectionError("down")
+        order = json.loads(envelope)["order"]
+        self.orders.append(order)
+        return True, "revoked" if order["action"] == "revoke" else "granted"
 
     def sent(self) -> list[tuple[str, str, int | None]]:
         return [(o["session_id"], o["action"], o["expires_at"]) for o in self.orders]
@@ -245,3 +249,19 @@ def test_the_registry_takes_only_a_grant_sender(tmp_path: Path) -> None:
             grant_sender=object(),  # type: ignore[arg-type]
             engine_factory=make_factory(URL),
         )
+
+
+def test_the_engine_status_shows_the_revokes_not_yet_acknowledged(tmp_path: Path) -> None:
+    """Fix round 1, I2."""
+    from bladerunner.engine.sessions import engine_handlers
+
+    rig = Rig(tmp_path)
+    session_id = rig.open().info.session_id
+    rig.send()
+    status = engine_handlers(rig.sessions)["status"]
+    assert status({})["pending_revokes"] == []
+    rig.granter.fail = True
+    rig.sessions.abort(session_id, "alice")
+    assert status({})["pending_revokes"] == [session_id]
+    rig.send()
+    assert status({})["pending_revokes"] == [session_id]

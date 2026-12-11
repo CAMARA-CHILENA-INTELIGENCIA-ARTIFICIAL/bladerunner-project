@@ -107,4 +107,7 @@ def test_another_uid_is_not_answered_on_either_socket(cluster: Cluster) -> None:
         # The server closes without reading the request: the client sees the end of the stream
         # or, when its request is still unread, a reset.
         assert answer in ({"dropped": "WireError"}, {"dropped": "ConnectionResetError"}), answer
-    assert _ask(cluster, "controller", ENGINE_SOCKET, "status", {})["result"] == {"sessions": []}
+    assert _ask(cluster, "controller", ENGINE_SOCKET, "status", {})["result"] == {
+        "sessions": [],
+        "pending_revokes": [],
+    }
