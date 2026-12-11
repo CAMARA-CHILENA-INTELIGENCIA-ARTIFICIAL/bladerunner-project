@@ -386,3 +386,102 @@ def test_a_sweep_that_raises_does_not_stop_the_loop(caplog: pytest.LogCaptureFix
 
 def test_a_reaper_never_started_closes() -> None:
     Reaper(SpyClient(), frozenset({"agents"})).close()
+
+
+# --- the reaper reads the list in pages (final review SR M2) ---------------------------------
+
+
+class _Pages(SpyClient):
+    """Answers the rolebinding list of ``agents`` page by page, by the ``continue`` token asked.
+
+    ``pages`` maps a token ("" for the first page) to its answer; an answer that is a list of
+    answers is given in turn, one per request, the last one repeated."""
+
+    def __init__(self, pages: dict[str, Any]) -> None:
+        super().__init__()
+        self.pages = pages
+        self.queries: list[dict[str, str]] = []
+
+    def get(self, path: str, query: Any = None) -> dict[str, Any]:
+        self.calls.append(("GET", path, query))
+        assert path == BINDINGS
+        self.queries.append(dict(query or {}))
+        answer = self.pages[(query or {}).get("continue", "")]
+        if isinstance(answer, list):
+            answer = answer.pop(0) if len(answer) > 1 else answer[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer  # type: ignore[no-any-return]
+
+
+def _page(*items: dict[str, Any], token: object = None) -> dict[str, Any]:
+    page: dict[str, Any] = {"items": list(items)}
+    if token is not None:
+        page["metadata"] = {"continue": token}
+    return page
+
+
+def test_the_reaper_reads_every_page_of_the_list() -> None:
+    from bladerunner.k8s import reaper as reaper_module
+
+    spy = _Pages(
+        {
+            "": _page(_item("br-a-observe", expires=None), token="t1"),
+            "t1": _page(_item("br-b-observe", expires=None), token=""),
+        }
+    )
+    assert _reaper(spy).sweep() == ["agents/br-a-observe", "agents/br-b-observe"]
+    limit = str(reaper_module.PAGE_SIZE)
+    assert spy.queries == [{"limit": limit}, {"limit": limit, "continue": "t1"}]
+    assert 0 < reaper_module.PAGE_SIZE <= 500
+
+
+def test_a_page_that_fails_once_is_retried_in_the_same_sweep() -> None:
+    spy = _Pages(
+        {
+            "": _page(_item("br-a-observe", expires=None), token="t1"),
+            "t1": [TransportError("x"), _page(_item("br-b-observe", expires=None))],
+        }
+    )
+    reaper = _reaper(spy)
+    assert sorted(reaper.sweep()) == ["agents/br-a-observe", "agents/br-b-observe"]
+    assert reaper.failed_lists == {}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [TransportError("x"), {"items": "nope"}, _page(token=7), {"metadata": {"continue": "t2"}}],
+    ids=["error", "items", "token", "no_items"],
+)
+def test_a_list_that_cannot_be_read_whole_is_logged_as_an_error_and_counted(
+    bad: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Never silently skipped: the namespace is logged at ERROR, its consecutive failed lists are
+    counted, and what the pages read did hold is still reaped."""
+    spy = _Pages({"": _page(_item("br-a-observe", expires=None), token="t1"), "t1": bad})
+    reaper = _reaper(spy)
+    with caplog.at_level(logging.ERROR):
+        assert reaper.sweep() == ["agents/br-a-observe"]
+        assert reaper.failed_lists == {"agents": 1}
+        reaper.sweep()
+    assert reaper.failed_lists == {"agents": 2}
+    assert any(r.levelno == logging.ERROR and "agents" in r.getMessage() for r in caplog.records)
+
+
+def test_a_list_that_never_ends_is_cut_and_counted() -> None:
+    from bladerunner.k8s import reaper as reaper_module
+
+    spy = _Pages({"": _page(token="t"), "t": _page(token="t")})
+    reaper = _reaper(spy)
+    assert reaper.sweep() == []
+    assert reaper.failed_lists == {"agents": 1}
+    assert len(spy.queries) <= reaper_module.LIST_ATTEMPTS * reaper_module.MAX_PAGES
+
+
+def test_a_list_read_whole_again_clears_the_count() -> None:
+    spy = _Pages({"": [TransportError("x")] * 3 + [_page()]})
+    reaper = _reaper(spy)
+    reaper.sweep()
+    assert reaper.failed_lists == {"agents": 1}
+    reaper.sweep()
+    assert reaper.failed_lists == {}
