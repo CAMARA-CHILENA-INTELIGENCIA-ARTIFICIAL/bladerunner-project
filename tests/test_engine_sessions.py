@@ -362,7 +362,8 @@ def test_unknown_sessions_and_status(tmp_path: Path, silent_actuator: str) -> No
     handlers = engine_handlers(sessions)
     session_id = _open(sessions, Mode.OBSERVE)
     assert handlers["status"]({}) == {
-        "sessions": [{"session_id": session_id, "state": "observing"}]
+        "sessions": [{"session_id": session_id, "state": "observing"}],
+        "pending_revokes": [],
     }
     for bad in [{"session_id": "nope", "actor": "bob"}, {"session_id": session_id}]:
         with pytest.raises(RequestRefused):

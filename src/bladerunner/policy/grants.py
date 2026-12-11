@@ -12,13 +12,19 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
 * ``revoke`` when the session closes, is aborted or its TTL expires.
 
 Orders leave one at a time, in the order they were asked for, from the sender's thread
-(``start``), each signed when it leaves so its 60 s do not run while it waits. A ``revoke``
-never waits: it marks the session revoked at once, and no grant of that session still waiting is
-sent after it. The session's target is resolved in the sender's thread the first time an order
-needs it (``register``), and kept: a session whose target was never resolved was never granted,
-so its revoke has nothing to send. At most ``max_pending`` orders wait; past it an order is not
-sent (logged). What is not sent, or fails, is logged and kept in ``outcomes``; the granter's
-reaper deletes every session binding at its ``expires-at`` whatever the sender did.
+(``start``), each signed when it leaves so its 60 s do not run while it waits. The session's
+target is resolved in the sender's thread the first time an order needs it (``register``), and
+kept: a session whose target was never resolved was never granted, so its revoke has nothing to
+send. At most ``max_pending`` grant orders wait; past it a grant is not sent (logged).
+
+A ``revoke`` never waits and is never dropped (fix round 1, I2): it marks the session revoked at
+once, so no grant of that session still waiting is sent after it, and it is kept, one per
+session, apart from the queue. The sender's thread sends it after the grants waiting, and again
+after each failure (no answer, or any answer but ``revoked``) with a backoff of 0.5 s doubling up
+to 15 s, until the granter answers ``revoked`` or, after the first attempt, the latest expiry granted
+to the session has passed (``binding_expired``: the granter's reaper deletes it then). ``pending_revokes`` lists the
+sessions whose revoke is not yet acknowledged; ``close`` tries them again for at most
+``drain_s``. Every attempt is kept in ``outcomes``.
 """
 
 from __future__ import annotations
@@ -44,6 +50,11 @@ MAX_PENDING: Final = 1024
 MAX_GRANT_OUTCOMES: Final = 256
 MAX_REVOKED: Final = 4096  # sessions remembered as revoked
 SEND_FAILED: Final = "send_failed"
+REVOKED: Final = "revoked"
+BINDING_EXPIRED: Final = "binding_expired"
+FIRST_BACKOFF_S: Final = 0.5
+MAX_BACKOFF_S: Final = 15.0
+DRAIN_S: Final = 3.0
 SESSION_REVOKED: Final = "session_revoked"
 TARGET_UNRESOLVED: Final = "target_unresolved"
 NOTHING_GRANTED: Final = "nothing_granted"
@@ -55,9 +66,16 @@ TargetSource = Callable[[], "OrderTarget | None"]
 class _Pending:
     session_id: str
     action: str
-    expires_at: int | None
+    expires_at: int
     done: threading.Event | None = None
     ok: list[bool] = field(default_factory=list)
+
+
+@dataclass
+class _Revoke:
+    next_at: float = 0.0  # on the monotonic clock
+    delay: float = 0.0
+    attempts: int = 0
 
 
 class GrantSender:
@@ -73,6 +91,7 @@ class GrantSender:
         clock: Callable[[], float] = time.time,
         post: Callable[[str, bytes, float], tuple[bool, str]] | None = None,
         max_pending: int = MAX_PENDING,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if type(key) is not OrderKey:
             raise TypeError("key must be an OrderKey")
@@ -90,6 +109,7 @@ class GrantSender:
         self._timeout_s = timeout_s
         self._poll_s = poll_s
         self._clock = clock
+        self._monotonic = monotonic
         self._post = post if post is not None else post_http
         self._max_pending = max_pending
         self._lock = threading.Lock()
@@ -98,6 +118,8 @@ class GrantSender:
         self._sources: dict[str, TargetSource] = {}
         self._targets: dict[str, OrderTarget] = {}
         self._revoked: OrderedDict[str, None] = OrderedDict()
+        self._revokes: dict[str, _Revoke] = {}  # not yet acknowledged, one per session
+        self._expiry: dict[str, int] = {}  # the latest expiry sent for each session
         self._outcomes: deque[tuple[str, str, str]] = deque(maxlen=MAX_GRANT_OUTCOMES)
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -123,12 +145,19 @@ class GrantSender:
         return self._enqueue(pending) and done.wait(wait_s) and pending.ok == [True]
 
     def revoke(self, session_id: str) -> None:
-        """Revoke the session's bindings. Never waits: no later grant of it is sent."""
+        """Revoke the session's bindings. Never waits and is never dropped: no later grant of it
+        is sent, and it is sent again until acknowledged."""
         with self._lock:
             self._revoked[session_id] = None
             while len(self._revoked) > MAX_REVOKED:
                 self._revoked.popitem(last=False)
-        self._enqueue(_Pending(session_id, REVOKE, None))
+            self._revokes.setdefault(session_id, _Revoke())
+        self._wake.set()
+
+    def pending_revokes(self) -> list[str]:
+        """The sessions whose revoke the granter has not acknowledged yet."""
+        with self._lock:
+            return sorted(self._revokes)
 
     def outcomes(self) -> list[tuple[str, str, str]]:
         """``(session_id, action, outcome)`` of the last orders, oldest first."""
@@ -148,15 +177,49 @@ class GrantSender:
 
     # --- the sender's thread ---
 
-    def send_pending(self) -> None:
-        """Send every order waiting, in order."""
+    def send_pending(self, *, force: bool = False) -> None:
+        """Send every grant waiting, in order, then each revoke that is due (all if ``force``)."""
         with self._send_lock:
             while True:
                 with self._lock:
                     if not self._pending:
-                        return
+                        break
                     pending = self._pending.popleft()
                 self._send(pending)
+            now = self._monotonic()
+            with self._lock:
+                due = [s for s, r in self._revokes.items() if force or r.next_at <= now]
+            for session_id in due:
+                self._send_revoke(session_id)
+
+    def _send_revoke(self, session_id: str) -> None:
+        outcome = self._carry_revoke(session_id)
+        with self._lock:
+            self._outcomes.append((session_id, REVOKE, outcome))
+            if outcome in (REVOKED, NOTHING_GRANTED, BINDING_EXPIRED):
+                self._revokes.pop(session_id, None)
+                self._targets.pop(session_id, None)
+                self._sources.pop(session_id, None)
+                self._expiry.pop(session_id, None)
+                return
+            revoke = self._revokes[session_id]
+            revoke.delay = min(revoke.delay * 2, MAX_BACKOFF_S) or FIRST_BACKOFF_S
+            revoke.next_at = self._monotonic() + revoke.delay
+        logger.warning("%s: the revoke was not acknowledged (%s); retrying", session_id, outcome)
+
+    def _carry_revoke(self, session_id: str) -> str:
+        with self._lock:
+            target = self._targets.get(session_id)
+            expiry = self._expiry.get(session_id)
+            revoke = self._revokes[session_id]
+            retry = revoke.attempts > 0
+            revoke.attempts += 1
+        if target is None:
+            return NOTHING_GRANTED
+        if retry and expiry is not None and self._clock() >= expiry:
+            return BINDING_EXPIRED  # the reaper deletes it; the first attempt is always sent
+        ok, outcome = self._post_order(session_id, REVOKE, target, None)
+        return REVOKED if ok and outcome == REVOKED else outcome
 
     def _send(self, pending: _Pending) -> None:
         ok, outcome = False, SEND_FAILED
@@ -171,35 +234,36 @@ class GrantSender:
 
     def _carry(self, pending: _Pending) -> tuple[bool, str]:
         session_id = pending.session_id
-        if pending.action == REVOKE:
-            with self._lock:
-                target = self._targets.pop(session_id, None)
-                self._sources.pop(session_id, None)
-            if target is None:
-                return False, NOTHING_GRANTED
-        else:
-            with self._lock:
-                revoked = session_id in self._revoked
-            if revoked:
-                return False, SESSION_REVOKED
-            target = self._target(session_id)
-            if target is None:
-                return False, TARGET_UNRESOLVED
+        with self._lock:
+            revoked = session_id in self._revoked
+        if revoked:
+            return False, SESSION_REVOKED
+        target = self._target(session_id)
+        if target is None:
+            return False, TARGET_UNRESOLVED
+        with self._lock:
+            latest = self._expiry.get(session_id, 0)
+            self._expiry[session_id] = max(latest, pending.expires_at)
+        return self._post_order(session_id, pending.action, target, pending.expires_at)
+
+    def _post_order(
+        self, session_id: str, action: str, target: OrderTarget, expires_at: int | None
+    ) -> tuple[bool, str]:
         try:
             order = new_order(
                 kind=KIND_GRANT,
                 session_id=session_id,
                 decision_id=None,
-                action=pending.action,
+                action=action,
                 target=target,
                 now=self._clock(),
-                expires_at=pending.expires_at,
+                expires_at=expires_at,
             )
             ok, outcome = self._post(self._url, sign_order(self._key, order), self._timeout_s)
         except Exception as exc:  # noqa: BLE001 - a failed send is recorded, never raised
-            logger.error("%s: %s was not sent: %s", session_id, pending.action, type(exc).__name__)
+            logger.error("%s: %s was not sent: %s", session_id, action, type(exc).__name__)
             return False, SEND_FAILED
-        logger.info("%s: %s sent, the granter answered %s", session_id, pending.action, outcome)
+        logger.info("%s: %s sent, the granter answered %s", session_id, action, outcome)
         return ok, outcome
 
     def _target(self, session_id: str) -> OrderTarget | None:
@@ -233,9 +297,15 @@ class GrantSender:
             if not self._stop.is_set():
                 self.send_pending()
 
-    def close(self) -> None:
-        """Stop sending; an order in progress ends within its timeout first."""
+    def close(self, *, drain_s: float = DRAIN_S) -> None:
+        """Stop the thread (an order in progress ends within its timeout first), then try the
+        revokes not yet acknowledged again for at most ``drain_s``."""
         self._stop.set()
         self._wake.set()
         if self._thread is not None:
             self._thread.join(self._timeout_s + 5)
+        deadline = time.monotonic() + drain_s
+        while self.pending_revokes() and time.monotonic() < deadline:
+            self.send_pending(force=True)
+            if self.pending_revokes():
+                time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))

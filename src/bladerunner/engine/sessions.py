@@ -341,6 +341,10 @@ class EngineSessions:
         if self._thread is not None:
             self._thread.join(5)
 
+    def pending_revokes(self) -> list[str]:
+        """The sessions whose revoke the granter has not acknowledged yet."""
+        return self._grants.pending_revokes()
+
     def summary(self) -> list[dict[str, str]]:
         """The id and state of each open session."""
         with self._lock:
@@ -390,6 +394,6 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
         return {"state": state.value}
 
     def status(args: Mapping[str, object]) -> object:
-        return {"sessions": sessions.summary()}
+        return {"sessions": sessions.summary(), "pending_revokes": sessions.pending_revokes()}
 
     return {"session.record": record, "session.abort": abort, "status": status}

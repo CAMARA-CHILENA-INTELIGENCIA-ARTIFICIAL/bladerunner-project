@@ -516,5 +516,6 @@ def test_the_engine_builds_each_session_engine_from_the_policy_and_its_sender(
     assert policy_engine._cancel_sender is engine.cancel_sender
     assert engine_process.UnconfirmedContainment().check(object()) is False
     assert engine.handlers["status"]({}) == {
-        "sessions": [{"session_id": session.info.session_id, "state": session.state.value}]
+        "sessions": [{"session_id": session.info.session_id, "state": session.state.value}],
+        "pending_revokes": [],
     }

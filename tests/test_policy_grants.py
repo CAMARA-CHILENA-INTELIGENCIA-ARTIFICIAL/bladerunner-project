@@ -56,7 +56,10 @@ class Granter:
             self.hang.wait(10)
         if self.error is not None:
             raise self.error
-        self.orders.append(self._verifier.verify(envelope))
+        order = self._verifier.verify(envelope)
+        self.orders.append(order)
+        if order.action == "revoke" and self.answer == (True, "granted"):
+            return True, "revoked"  # what the granter answers a revoke
         return self.answer
 
     def sent(self) -> list[tuple[str, str, int | None]]:
@@ -115,9 +118,9 @@ def test_no_grant_is_sent_once_the_session_is_revoked() -> None:
     assert granter.orders == []  # nothing left, so nothing to revoke
     assert sender.outcomes() == [
         (S1, "grant_observe", "session_revoked"),
-        (S1, "revoke", "nothing_granted"),
         (S1, "regrant", "session_revoked"),
         (S1, "grant_contain", "session_revoked"),
+        (S1, "revoke", "nothing_granted"),  # revokes go after the grants waiting
     ]
 
 
