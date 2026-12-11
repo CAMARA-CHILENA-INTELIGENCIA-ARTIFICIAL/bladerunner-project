@@ -304,3 +304,70 @@ def test_the_verifier_configuration_is_checked(options: dict[str, object]) -> No
 def test_a_malformed_target_is_refused_at_construction() -> None:
     with pytest.raises(ValueError):
         OrderTarget(kind="Pod", namespace="Agents", name="a", uid=UID)
+
+
+# --- the expiry a grant order carries (C17) ---------------------------------------------------
+
+
+def _grant_verifier(clock: Clock | None = None) -> OrderVerifier:
+    return OrderVerifier(
+        K_GRANT,
+        kind=KIND_GRANT,
+        actions=frozenset({"grant_observe", "revoke"}),
+        clock=clock or Clock(),
+    )
+
+
+def test_a_grant_order_carries_the_expiry_of_its_binding() -> None:
+    until = int(NOW) + 3600
+    order = _order(kind=KIND_GRANT, decision_id=None, action="grant_observe", expires_at=until)
+    envelope = sign_order(K_GRANT, order)
+    assert json.loads(envelope)["order"]["expires_at"] == until
+    assert _grant_verifier().verify(envelope).expires_at == until
+
+
+def test_a_revoke_carries_no_expiry_and_its_key_is_still_signed() -> None:
+    order = _order(kind=KIND_GRANT, decision_id=None, action="revoke")
+    envelope = sign_order(K_GRANT, order)
+    assert json.loads(envelope)["order"]["expires_at"] is None
+    assert _grant_verifier().verify(envelope).expires_at is None
+    assert _refused(_grant_verifier(), _tamper(envelope, {"expires_at": 1})) == "bad_mac"
+
+
+def test_an_actuator_order_has_no_expiry_field() -> None:
+    envelope = sign_order(K_ACT, _order())
+    assert "expires_at" not in json.loads(envelope)["order"]
+    with pytest.raises(ValueError):
+        _order(expires_at=int(NOW) + 60)
+
+
+@pytest.mark.parametrize(
+    ("kind", "change"),
+    [
+        (KIND_GRANT, {"expires_at": "later"}),
+        (KIND_GRANT, {"expires_at": True}),
+        (KIND_GRANT, {"expires_at": 0}),
+        (KIND_GRANT, {"expires_at": 2**53}),
+        (KIND_GRANT, "drop"),
+        (KIND_ACT, {"expires_at": None}),
+        (KIND_ACT, {"expires_at": 1}),
+    ],
+)
+def test_a_well_signed_order_with_a_wrong_expiry_field_is_refused(
+    kind: str, change: object
+) -> None:
+    from bladerunner.hunt.canonical import canonical
+
+    if kind == KIND_GRANT:
+        key = K_GRANT
+        order = _order(kind=KIND_GRANT, decision_id=None, action="grant_observe", expires_at=1)
+        verifier = _grant_verifier()
+    else:
+        key, order, verifier = K_ACT, _order(), _verifier()
+    fields = json.loads(sign_order(key, order))["order"]
+    if change == "drop":
+        del fields["expires_at"]
+    else:
+        fields.update(change)  # type: ignore[call-overload]
+    envelope = json.dumps({"order": fields, "mac": key._mac(canonical(fields))}).encode()
+    assert _refused(verifier, envelope) == "malformed"
