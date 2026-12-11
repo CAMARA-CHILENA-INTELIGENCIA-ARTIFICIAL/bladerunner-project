@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from bladerunner.approval.nonces import NonceStore
 from bladerunner.engine.engine_process import production_engines
 from bladerunner.engine.sessions import EngineParts, EngineSessions
 from bladerunner.hunt.lifecycle import Event, State
@@ -156,7 +157,8 @@ class Engine:
             resolver=resolver,
             cancel_sender=CancelSender(K_ACT, NOWHERE),
             grant_sender=self.grants,
-            engine_factory=factory or production_engines(policy, K_ACT, NOWHERE, evidence),
+            engine_factory=factory
+            or production_engines(policy, K_ACT, NOWHERE, NonceStore(evidence)),
             extension_verifiers=accept if accept_extensions else None,
         )
         self.grants.start()
@@ -242,7 +244,7 @@ def test_the_bindings_are_absent_after_a_close(
     spies = make_spies()
 
     def factory(parts: EngineParts) -> PolicyEngine:
-        base = production_engines(policy, K_ACT, NOWHERE, tmp_path / "nonces")(parts)
+        base = production_engines(policy, K_ACT, NOWHERE, NonceStore(tmp_path / "nonces"))(parts)
         return PolicyEngine(
             parts.policy,
             list(spies.values()),

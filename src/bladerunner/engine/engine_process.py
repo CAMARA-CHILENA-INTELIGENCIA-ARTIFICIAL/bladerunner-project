@@ -6,10 +6,12 @@ token (ADR-014 as amended on 2026-12-10).
 It starts the signer from the immutable ConfigMap file before anything else, so a missing or
 malformed file stops it; then loads the policy and reads ``K_act`` and ``K_grant``. It holds the
 sessions (``engine.sessions``), each with a policy engine built here: the approval verifier over
-the policy's signers and a nonce store under the evidence folder, one ``RemoteActuator`` per
+the policy's signers and a nonce store under the evidence folder (the same verifier checks a
+session's signed extension), one ``RemoteActuator`` per
 action of the policy, ``K_act`` for the orders, the process's ``CancelSender`` and the remote
 resolver, which asks the controller on ``resolver_socket`` and accepts only a server whose uid
-is ``controller_uid`` (the engine mounts that folder read-only). Until TASK-016 brings the
+is ``controller_uid`` (the engine mounts that folder read-only). It answers the operator's
+commands the controller relays (``engine.operator``). Until TASK-016 brings the
 containment checker there is none (``NoContainmentChecker``): a containment is recorded as
 unverified, never as held or failed. It serves the engine socket, answered only to ``controller_uid``.
 """
@@ -29,8 +31,11 @@ from bladerunner.controller.processes import ENGINE_SOCKET_MODE, SocketService, 
 from bladerunner.controller.server import peer_uid, unix_client
 from bladerunner.controller.settings import EngineSettings
 from bladerunner.controller.wire import Handler
+from bladerunner.engine.operator import Operations, operator_handlers
 from bladerunner.engine.resolver import RemoteTargetResolver
 from bladerunner.engine.sessions import EngineFactory, EngineParts, EngineSessions, engine_handlers
+from bladerunner.hunt.proposals import TargetResolver
+from bladerunner.hunt.session import ExtensionVerifier, HuntSession
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.engine import CancelSender, NoContainmentChecker, PolicyEngine
 from bladerunner.policy.grants import GrantSender
@@ -55,22 +60,29 @@ def controller_connector(path: Path, controller_uid: int) -> Callable[[], socket
     return connect
 
 
+def session_verifier(
+    policy: Policy, nonces: NonceStore, resolver: TargetResolver
+) -> ApprovalVerifier:
+    """The approval verifier of a session: the policy's signers and roles, its validity and
+    two-person rungs, and the process's nonce store."""
+    return ApprovalVerifier(
+        policy.signers_path,
+        policy.signers,
+        policy.signer_roles,
+        nonces,
+        resolver,
+        max_validity=policy.approval_validity,
+        two_person_rungs=policy.two_person_rungs,
+    )
+
+
 def production_engines(
-    policy: Policy, k_act: OrderKey, actuator_url: str, nonces: Path
+    policy: Policy, k_act: OrderKey, actuator_url: str, nonces: NonceStore
 ) -> EngineFactory:
     """The policy engine of each session of the deployment."""
-    store = NonceStore(nonces)
 
     def make(parts: EngineParts) -> PolicyEngine:
-        verifier = ApprovalVerifier(
-            policy.signers_path,
-            policy.signers,
-            policy.signer_roles,
-            store,
-            parts.resolver,
-            max_validity=policy.approval_validity,
-            two_person_rungs=policy.two_person_rungs,
-        )
+        verifier = session_verifier(policy, nonces, parts.resolver)
         actuators = [
             RemoteActuator(action, rung, actuator_url)
             for rung, actions in policy.rung_actions.items()
@@ -86,6 +98,18 @@ def production_engines(
             cancel_sender=parts.cancel_sender,
             grant_sender=parts.grant_sender,
         )
+
+    return make
+
+
+def production_extensions(
+    policy: Policy, nonces: NonceStore, resolver: TargetResolver
+) -> Callable[[HuntSession], ExtensionVerifier]:
+    """What checks a session's signed extension: the same verifier, signers and nonces as its
+    approvals (``ApprovalVerifier.extension_verifier``)."""
+
+    def make(session: HuntSession) -> ExtensionVerifier:
+        return session_verifier(policy, nonces, resolver).extension_verifier(session)
 
     return make
 
@@ -141,20 +165,27 @@ def build_engine(
         Path(settings.resolver_socket), settings.controller_uid
     )
     evidence = Path(settings.evidence_dir)
+    nonces = NonceStore(evidence)  # one store for the approvals and extensions of every session
+    resolver = RemoteTargetResolver(connect)
     sessions = EngineSessions(
         policy=policy,
         evidence_root=evidence,
         cluster=settings.cluster,
-        resolver=RemoteTargetResolver(connect),
+        resolver=resolver,
         cancel_sender=sender,
         grant_sender=grants,
-        engine_factory=production_engines(policy, k_act, settings.actuator_url, evidence),
+        engine_factory=production_engines(policy, k_act, settings.actuator_url, nonces),
+        extension_verifiers=production_extensions(policy, nonces, resolver),
     )
 
     def ping(args: object) -> object:
         return {"process": "engine", "policy_version": policy.version}
 
-    handlers: dict[str, Handler] = {**engine_handlers(sessions), "ping": ping}
+    handlers: dict[str, Handler] = {
+        **engine_handlers(sessions),
+        **operator_handlers(Operations(sessions)),
+        "ping": ping,
+    }
     return EngineRuntime(
         settings, signer, policy, k_act, k_grant, sender, grants, sessions, handlers
     )
