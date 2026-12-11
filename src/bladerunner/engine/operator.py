@@ -7,8 +7,11 @@ socket; the controller relays each command to the engine socket (``controller.op
 controller holds no key, so nothing it relays is trusted here: every argument is hostile input,
 checked field by field, and every signature is verified by the engine itself, with the session's
 verifier over the policy's ``allowed_signers`` (the same trust root as every approval). A
-compromised controller can open, close and abort sessions and read what the operator reads; it
-cannot make the engine act or extend a session without a human signature the engine verified.
+compromised controller can open, close and abort sessions and read what the operator reads, and
+each open grants its own ServiceAccount observe rights on the target (ADR-014, amendment of
+2026-12-11: a Pod in a huntable namespace, at most ``MAX_TTL``, at most ``MAX_SESSIONS`` open);
+it cannot make the engine act, grant contain or extend a session without a human signature the
+engine verified.
 
 * ``session.open``: a session on one object of the configured cluster, ``observe`` unless
   ``enforce`` is asked for **with** the version of the policy the engine runs (``policy``), so
