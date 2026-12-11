@@ -74,12 +74,23 @@ def operator_handlers(send: Send, signed: Send, ingest: SensorIngest) -> dict[st
             ingest.open(session_id)
         except Exception as exc:  # noqa: BLE001 - no ingest, no session
             logger.error("%s: the sensor ingest did not open: %s", session_id, type(exc).__name__)
-            try:
-                _relay(send, "session.abort", {"session_id": session_id, "actor": CONTROLLER_ACTOR})
-            except RequestRefused:
-                pass  # the engine's sweep and the granter's reaper still close it
+            roll_back(session_id)
             raise RequestRefused("ingest_unavailable") from None
-        return _relay(send, "session.sensors_ready", {"session_id": session_id})
+        try:
+            return _relay(send, "session.sensors_ready", {"session_id": session_id})
+        except RequestRefused as refused:
+            logger.error("%s: the sensors were not marked ready: %s", session_id, refused.code)
+            ingest.close(session_id)
+            roll_back(session_id)
+            raise RequestRefused("not_started") from None
+
+    def roll_back(session_id: str) -> None:
+        """Abort a session the engine opened and the start could not finish: on the record, as
+        an abort by the controller. Nothing is left half open."""
+        try:
+            _relay(send, "session.abort", {"session_id": session_id, "actor": CONTROLLER_ACTOR})
+        except RequestRefused:
+            pass  # the engine's sweep and the granter's reaper still close it
 
     def closing(kind: str) -> Handler:
         def handle(args: Mapping[str, object]) -> object:
