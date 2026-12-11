@@ -556,6 +556,13 @@ def _normalize(name: str) -> str:
 _LOCK_INCLUDES = frozenset({"-r", "--requirement", "-c", "--constraint", "-e", "--editable"})
 
 
+def _abbreviates(option: str) -> bool:
+    """Whether ``option`` is a prefix pip would expand to a long include option (``--req``)."""
+    return len(option) > 2 and any(
+        full.startswith(option) for full in _LOCK_INCLUDES if full.startswith("--")
+    )
+
+
 def parse_lock(text: str) -> dict[str, str]:
     """Read ``name==version`` pins from a pip-compile style lock (hashes are ignored).
 
@@ -564,7 +571,8 @@ def parse_lock(text: str) -> dict[str, str]:
     evaluated with ``packaging``, which the lock itself pins (pytest needs it). Any other
     line that is not a comment, an option or a continuation raises ``ValueError``, and so
     does an option that pulls in other requirements (``-r``, ``-c``) or an editable install
-    (``-e``). pip strips leading blanks, so an indented line is read like any other.
+    (``-e``), written in full or abbreviated as pip accepts it (``--req``). pip strips
+    leading blanks, so an indented line is read like any other.
     """
     pins: dict[str, str] = {}
     for raw in text.splitlines():
@@ -573,7 +581,7 @@ def parse_lock(text: str) -> dict[str, str]:
             continue
         if line[0] == "-":
             option = re.split(r"[\s=]", line, maxsplit=1)[0]
-            if option in _LOCK_INCLUDES or option[:2] in _LOCK_INCLUDES:
+            if option in _LOCK_INCLUDES or option[:2] in _LOCK_INCLUDES or _abbreviates(option):
                 raise ValueError(f"include or editable line: {line[:40]}")
             continue
         spec, _, marker = line.rstrip(" \\").partition(";")
