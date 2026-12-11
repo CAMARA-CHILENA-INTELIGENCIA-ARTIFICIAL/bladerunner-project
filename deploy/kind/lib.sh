@@ -1,0 +1,77 @@
+# Shared helpers of the kind-bladerunner scripts (sourced, not executed). Design D3 and D4.
+# shellcheck shell=bash
+set -euo pipefail
+
+KIND_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$KIND_DIR/../.." && pwd)"
+CLUSTER=bladerunner
+CONTEXT="kind-$CLUSTER"
+# The third-party pins are the spike's: kind, kubectl, the node and Calico (scripts/k8s_pins.py).
+PINS="$REPO_DIR/spikes/containment/pins.json"
+GUARD="$REPO_DIR/spikes/containment/guard.py"
+
+if [ -z "${PYTHON:-}" ]; then
+  for candidate in "$REPO_DIR/.venv/Scripts/python.exe" "$REPO_DIR/.venv/bin/python"; do
+    if [ -x "$candidate" ]; then PYTHON="$candidate"; break; fi
+  done
+fi
+PYTHON="${PYTHON:-python3}"
+PY="$PYTHON"
+source "$REPO_DIR/spikes/containment/tools.sh"
+
+# The tools of this OS: Git Bash on Windows runs the Windows binaries, Linux (CI) the Linux ones.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) TOOL_OS=windows TOOLS_DIR="$REPO_DIR/.tools/win" EXE=.exe ;;
+  Linux) TOOL_OS=linux TOOLS_DIR="$REPO_DIR/.tools/linux" EXE= ;;
+  *) die "unsupported OS: $(uname -s)" ;;
+esac
+KIND_KEY="kind-$TOOL_OS-amd64"
+KUBECTL_KEY="kubectl-$TOOL_OS-amd64"
+
+# A path the native tools read (C:/... on Windows).
+native() {
+  if [ "$TOOL_OS" = windows ]; then cygpath -m "$1"; else echo "$1"; fi
+}
+
+# pinned <name> <downloads key> <candidate>: a binary whose sha256 is the pinned one. The
+# candidate (a variable, the copy under .tools/ or the one on PATH) is used only if it matches;
+# otherwise the pinned download, kept under .tools/<os>/ for the next run (excluded from git).
+pinned() {
+  local name="$1" key="$2" candidate="$3" cached="$TOOLS_DIR/$1$EXE" got
+  if [ -z "$candidate" ]; then
+    if [ -x "$cached" ]; then candidate="$cached"; else candidate="$(command -v "$name$EXE" || true)"; fi
+  fi
+  got="$(tool "$name" "$key" "$candidate")"
+  if [ "$got" != "$candidate" ]; then
+    mkdir -p "$TOOLS_DIR"
+    cp "$got" "$cached.partial" && chmod 0755 "$cached.partial" && mv -f "$cached.partial" "$cached"
+    got="$cached"
+  fi
+  native "$got"
+}
+
+resolve_tools() {
+  KIND="$(pinned kind "$KIND_KEY" "${KIND:-}")"
+  KUBECTL="$(pinned kubectl "$KUBECTL_KEY" "${KUBECTL:-}")"
+  export KIND KUBECTL
+}
+
+# An isolated kubeconfig of kind-bladerunner, from the guard: in a temporary folder, never the
+# user's own kubeconfig, and only if its context is kind-bladerunner.
+use_cluster() {
+  KUBECONFIG="$(KIND="$KIND" "$PYTHON" -I "$GUARD" kubeconfig "$CLUSTER")" \
+    || die "context guard refused cluster $CLUSTER"
+  KUBECONFIG="$(printf '%s' "$KUBECONFIG" | tr -d '\r')"
+  export KUBECONFIG
+  [ "$("$PYTHON" -I "$GUARD" check "$KUBECONFIG" | tr -d '\r')" = "$CONTEXT" ] || die "context guard"
+  [ "$("$KUBECTL" --context "$CONTEXT" --kubeconfig "$KUBECONFIG" config current-context | tr -d '\r')" = "$CONTEXT" ] \
+    || die "kubectl context mismatch"
+}
+
+k() { "$KUBECTL" --context "$CONTEXT" --kubeconfig "$KUBECONFIG" "$@"; }
+
+cluster_exists() {
+  "$KIND" get clusters | tr -d '\r' | grep -qx "$CLUSTER"
+}
+
+scratch() { mktemp -d "${TMPDIR:-/tmp}/br-kind-XXXXXX"; }

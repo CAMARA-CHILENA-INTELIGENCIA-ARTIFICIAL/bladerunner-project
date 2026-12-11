@@ -47,7 +47,7 @@ def test_every_kind_call_that_can_touch_a_kubeconfig_carries_an_isolated_one() -
     assert calls
     for name, number, code in calls:
         after = code.split('"$KIND"', 1)[1].strip()
-        if after.startswith(("get clusters", "load ", "version")):
+        if after.startswith(("get clusters", "get nodes", "load ", "version")):
             continue
         assert "--kubeconfig" in after, f"{name}:{number}: {code.strip()}"
 
@@ -150,5 +150,7 @@ def test_the_repo_manifests_keep_their_digest() -> None:
     """up.sh rewrites the bladerunner image in a temporary overlay, never in the repo."""
     up = (KIND_DIR / "up.sh").read_text(encoding="utf-8")
     assert "sed -i" not in up
-    assert "mktemp" in up
+    assert 'work="$(scratch)"' in up
+    assert "mktemp" in (KIND_DIR / "lib.sh").read_text(encoding="utf-8")
+    assert 'cat > "$work/overlay/kustomization.yaml"' in up
     assert "images:" in up
