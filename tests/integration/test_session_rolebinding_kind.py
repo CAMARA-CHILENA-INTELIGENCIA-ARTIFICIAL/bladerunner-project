@@ -90,8 +90,11 @@ def _binding(cluster: Cluster, session_id: str, mode: str = "observe") -> dict[s
 
 
 def _can_i(cluster: Cluster, user: str, verb: str, resource: str, namespace: str) -> bool:
+    """``kubectl auth can-i``; ``pods/log`` is the resource ``pods``, subresource ``log``."""
+    kind, _, sub = resource.partition("/")
+    extra = [f"--subresource={sub}"] if sub else []
     done = cluster.kubectl(
-        "auth", "can-i", verb, resource, "-n", namespace, f"--as={user}", check=False
+        "auth", "can-i", verb, kind, *extra, "-n", namespace, f"--as={user}", check=False
     )
     answer = done.stdout.strip()
     assert answer in ("yes", "no"), done.stderr
