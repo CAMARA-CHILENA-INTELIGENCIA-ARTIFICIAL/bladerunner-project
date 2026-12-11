@@ -151,11 +151,15 @@ def _dispatch(request: dict[str, Any], handlers: Mapping[str, Handler]) -> dict[
     return {"v": PROTOCOL_VERSION, "ok": True, "result": result}
 
 
-def answer(sock: socket.socket, handlers: Mapping[str, Handler]) -> None:
-    """Read one request from ``sock`` and send its answer. A frame over the cap is answered and
-    then raised (``FrameTooLarge``): its body is never read."""
+def answer(
+    sock: socket.socket, handlers: Mapping[str, Handler], *, deadline: float | None = None
+) -> None:
+    """Read one request from ``sock`` by ``deadline`` (``time.monotonic``) and send its answer.
+    The deadline bounds the whole request, so a peer that trickles it cannot hold the
+    connection longer (``DeadlineExceeded``). A frame over the cap is answered and then raised
+    (``FrameTooLarge``): its body is never read."""
     try:
-        request = recv_message(sock)
+        request = recv_message(sock, deadline=deadline)
     except FrameTooLarge:
         send_message(sock, _error("too_large"))
         raise

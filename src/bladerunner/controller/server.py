@@ -11,8 +11,8 @@
 
 ``ControlServer`` runs on any listening stream socket: one request per connection
 (``controller.wire``), a thread per connection, at most ``max_connections`` at a time (a
-connection past it is closed unanswered), each with a timeout. A connection the authorizer
-refuses is closed unanswered. ``unix_listener`` and ``unix_client`` are POSIX only, and the
+connection past it is closed unanswered), each with a timeout over its whole request. A
+connection the authorizer refuses is closed unanswered. ``unix_listener`` and ``unix_client`` are POSIX only, and the
 peer's uid is read on Linux only: elsewhere ``peer_uid`` is None and ``allow_uids`` refuses.
 """
 
@@ -24,6 +24,7 @@ import socket
 import stat
 import struct
 import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final
@@ -89,10 +90,11 @@ class ControlServer:
     def _serve(self, conn: socket.socket) -> None:
         try:
             with conn:
+                deadline = time.monotonic() + self._timeout_s  # the whole request, not a read
                 conn.settimeout(self._timeout_s)
                 if not self._authorize(conn):
                     return
-                answer(conn, self._handlers)
+                answer(conn, self._handlers, deadline=deadline)
         except (WireError, OSError) as exc:
             logger.warning("a local connection failed: %s", type(exc).__name__)
         finally:
