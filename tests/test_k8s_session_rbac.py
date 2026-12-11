@@ -216,7 +216,8 @@ def test_the_reaper_deletes_a_binding_past_its_expiry_with_its_uid() -> None:
         }
     )
     assert _reaper(spy).sweep() == ["agents/br-a-observe", "agents/br-b-observe"]
-    assert spy.calls[0] == ("GET", BINDINGS, None)  # every binding, not only the labelled ones
+    # every binding, not only the labelled ones, in pages
+    assert spy.calls[0] == ("GET", BINDINGS, {"limit": "100"})
     assert _deleted(spy) == [
         (f"{BINDINGS}/br-a-observe", "1111-0001"),
         (f"{BINDINGS}/br-b-observe", "1111-0002"),
