@@ -22,7 +22,7 @@ from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.evidence import EvidenceStore, timeline
 from bladerunner.hunt.lifecycle import Event
-from bladerunner.hunt.proposals import ProposalDraft, ProposalRecord, TargetRef
+from bladerunner.hunt.proposals import ProposalDraft, ProposalRecord, TargetRef, TargetResolver
 from bladerunner.hunt.session import (
     Checkpoint,
     ExtensionVerifier,
@@ -52,11 +52,11 @@ def target(name: str = "suspect-0", uid: str = UID) -> TargetRef:
     return TargetRef(cluster="local", namespace="agents", kind="Pod", name=name, uid=uid)
 
 
-def draft(rung: int = 1, name: str = "suspect-0") -> ProposalDraft:
+def draft(rung: int = 1, name: str = "suspect-0", ref: TargetRef | None = None) -> ProposalDraft:
     return ProposalDraft(
         action="isolate_network",
         rung=rung,
-        target=target(name),
+        target=ref or target(name),
         evidence_refs=("events/000001",),
         skip_from_rung=None,
         justification_sha256=None,
@@ -85,15 +85,18 @@ class Bench:
         verify_extension: ExtensionVerifier = deny_extension,
         late_extension: bool = False,
         verdicts: list[dict[str, Any]] | None = None,
+        resolver: TargetResolver | None = None,
+        target_ref: TargetRef | None = None,
     ) -> None:
         """``late_extension`` wires the verifier's own extension verifier through the session's
         ``extension_verifier_factory`` instead of ``verify_extension``. ``verdicts`` are the
-        corroborations the proposal is opened with."""
+        corroborations the proposal is opened with. ``resolver`` and ``target_ref`` replace the
+        static resolver and the proposal's target (the integration test on kind)."""
         self.keys = keys
         self.clock = ManualClock(START, 1000.25)
         self.root = root if root is not None else tmp_path / "evidence"
         self.root.mkdir(parents=True, exist_ok=True)
-        self.resolver = FakeTargetResolver(
+        self.resolver: Any = resolver or FakeTargetResolver(
             {("local", "agents", "Pod", "suspect-0"): UID, ("local", "agents", "Pod", "other"): UID}
         )
         self.signers_path = tmp_path / "policies" / "allowed_signers"
@@ -120,8 +123,9 @@ class Bench:
             if late_extension
             else {"verify_extension": verify_extension}
         )
+        scope = SCOPE if target_ref is None else Scope(**target_ref.model_dump(exclude={"uid"}))
         self.session = HuntSession(
-            SCOPE,
+            scope,
             ttl,
             opened_by="alice",
             open_recorder=lambda info: make(self.root, info, self.clock),
@@ -135,7 +139,7 @@ class Bench:
         self.session.apply(Event.SENSORS_READY, actor="alice")
         self.verdicts: list[dict[str, Any]] = list(verdicts or [])
         self.proposal: ProposalRecord = open_proposal(
-            self.session, draft(rung, name), actor="eng", corroborations=self.verdicts
+            self.session, draft(rung, name, target_ref), actor="eng", corroborations=self.verdicts
         )
         self.cp: Checkpoint | None = None
         if checkpoint:
