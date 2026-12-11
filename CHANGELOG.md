@@ -6,6 +6,29 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, batch c4a2 (C16, C22, C12 and C13 on a real cluster): `deploy/kind/` brings up
+  `kind-bladerunner` from Git Bash on Windows or Linux (`up.sh`, `down.sh`): one node by digest,
+  the spike's pinned Calico, this OS's kind and kubectl checked by sha256 (kubectl for Windows is
+  now pinned too), an isolated kubeconfig from the context guard, the `bladerunner` image built,
+  loaded and bound to a digest ref the CRI resolves, the `agents` namespace, the policy ConfigMap
+  and the two key Secrets (generated in a temporary folder), and the manifests applied through a
+  temporary overlay with the real digest. The `integration` pytest marker is deselected by
+  default; `scripts/verify.py --require-integration` runs it against `kind-bladerunner` and is
+  NOT RUN without that context, without `/readyz` or with 0 tests; CI has an `integration` job.
+  Found on the cluster and fixed: the policy files are mounted one by one with `subPath` (a
+  ConfigMap volume serves symlinks, which the policy loader refuses, so the controller and the
+  engine could not start); the quarantine fallback is a JSON patch that tests the uid and that
+  the pod still has no labels (`test /metadata/labels` null), since a merge patch with another
+  uid answers 422 and every PATCH now starts with the uid test. Integration tests: the
+  controller at rest only gets, lists and watches in `agents`; the session binding policy refuses
+  the granter's binding with another subject or role and sees `creationTimestamp` at validation;
+  the three Deployments run and `bladerunner-ctl status` reaches the engine; the resolver socket
+  works from the engine's read-only mount, is 0660 in the pod's fsGroup and answers only the
+  engine's uid; a recreated pod is `target_recreated` and answers 422 to the actuator, and
+  nothing is applied. Also: the local socket server bounds a whole request, not each read; the
+  engine refuses an `observed_at` outside the normalizer's shape; `parse_lock` refuses an
+  abbreviated include option (`--req`); the spike's scripts pick this OS's kind.
+
 - TASK-024, batch c4a3 (ADR-014 amendment of 2026-12-10): the sessions live in the `engine`
   container. `bladerunner.engine` holds the sessions, each with a `PolicyEngine` built from the
   policy (verifier, nonce store, one `RemoteActuator` per action, `K_act`) that must carry the
@@ -25,7 +48,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   granter's the granter. The controller's config names no key file. New `bladerunner-ctl`
   (standard library) inside the image, with `status`. The quarantine fallback for a pod without
   labels is now a JSON merge patch carrying `metadata.uid` and only the label, so it never drops
-  other labels. Manifests: evidence mounted in the `engine` only, a `resolver-socket` emptyDir
+  other labels (replaced in batch c4a2 by a JSON patch with a null test of the labels). Manifests: evidence mounted in the `engine` only, a `resolver-socket` emptyDir
   (read-only in the engine), new config fields. The gate holds `src/bladerunner/engine` to the
   90 % floor. `controller.sessions` is removed (its registry moved to the engine).
 

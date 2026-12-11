@@ -75,7 +75,20 @@ kubectl -n bladerunner-system create secret generic bladerunner-k-grant --from-f
 ```
 
 The manifests reference the image by the digest of a local build; every build has a new digest,
-which the cluster script of the integration tests writes into the manifests. The sensor image digest in `vap-sensor-attach.yaml` is a placeholder until
+which the cluster script of the integration tests writes into the manifests.
+The policy files are mounted one by one with `subPath`: a ConfigMap volume serves each key as a
+symlink, and the policy loader refuses symlinks.
+
+### Local cluster: kind-bladerunner
+
+`bash deploy/kind/up.sh` (Git Bash on Windows, or Linux with Docker) does all of the above on a
+one-node kind cluster: kind and kubectl of this OS checked against `spikes/containment/pins.json`
+(and kept under `.tools/`), the node by digest, Calico from the spike's pinned manifest, the image
+built and loaded, the policy ConfigMap and two freshly generated keys, and the manifests applied
+through a temporary overlay with the real digest. Every call uses an isolated kubeconfig whose
+context must be `kind-bladerunner`. `bash deploy/kind/down.sh` deletes that cluster only. The
+integration tests run against it with `pytest -m integration` (deselected by default) or
+`python scripts/verify.py --require-integration`, which is NOT RUN without the cluster. The sensor image digest in `vap-sensor-attach.yaml` is a placeholder until
 TASK-014. Each new huntable namespace needs its own controller and granter Role and RoleBinding.
 Operators reach the controller with the standard-library command shipped in the image:
 `kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner-ctl status`.
