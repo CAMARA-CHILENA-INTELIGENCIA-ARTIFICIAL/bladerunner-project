@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The engine's sessions and the granter (C17): ``grant_observe`` when a session opens, ``revoke``
+when it is aborted (without waiting), when its TTL expires and when it closes in any other way,
+``regrant`` when a signed extension is accepted. The sweep finds the closed sessions on its own
+thread, every ``SWEEP_PERIOD_S``."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner.approval.doubles import StaticTargetResolver
+from bladerunner.engine.sessions import SWEEP_PERIOD_S, EngineParts, EngineSessions
+from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.proposals import ApprovalRequest
+from bladerunner.hunt.session import ExtensionRejected, HuntSession, Mode, SessionInfo
+from bladerunner.policy.capability import OrderKey
+from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
+from bladerunner.policy.grants import GrantSender
+from tests.test_engine_sessions import make_factory
+from tests.test_policy_abort_cancel import K_ACT
+from tests.test_policy_engine import POLICY, UID
+
+K_GRANT = OrderKey(b"g" * 32)
+START = datetime(2027, 1, 15, 8, 0, 0, tzinfo=timezone.utc)
+URL = "http://127.0.0.1:9"
+
+
+class Granter:
+    def __init__(self) -> None:
+        self.orders: list[dict[str, Any]] = []
+
+    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+        self.orders.append(json.loads(envelope)["order"])
+        return True, "ok"
+
+    def sent(self) -> list[tuple[str, str, int | None]]:
+        return [(o["session_id"], o["action"], o["expires_at"]) for o in self.orders]
+
+
+def accept_extension(session: HuntSession) -> Any:
+    def verify(info: SessionInfo, expires_at: datetime, actor: str, request: Any) -> bool:
+        return True
+
+    return verify
+
+
+class Rig:
+    def __init__(self, tmp_path: Path, *, wire_grants: bool = True, **options: Any) -> None:
+        self.clock = ManualClock(START, 1000.0)
+        self.granter = Granter()
+        self.grants = GrantSender(
+            K_GRANT, URL, post=self.granter, clock=lambda: self.clock.now().timestamp()
+        )
+        self.resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
+        base = make_factory(URL)
+
+        def factory(parts: EngineParts) -> PolicyEngine:
+            engine = base(parts)
+            if wire_grants:
+                engine._grant_sender = parts.grant_sender
+            return engine
+
+        self.sessions = EngineSessions(
+            policy=POLICY,
+            evidence_root=tmp_path / "evidence",
+            cluster="local",
+            resolver=self.resolver,
+            cancel_sender=CancelSender(K_ACT, URL),
+            grant_sender=self.grants,
+            engine_factory=factory,
+            clock=self.clock,
+            **options,
+        )
+
+    def open(self, ttl: timedelta = timedelta(minutes=30), name: str = "suspect-0") -> HuntSession:
+        return self.sessions.open(
+            namespace="agents",
+            kind="Pod",
+            name=name,
+            ttl=ttl,
+            opened_by="alice",
+            mode=Mode.OBSERVE,
+        )
+
+    def send(self) -> list[tuple[str, str, int | None]]:
+        self.grants.send_pending()
+        return self.granter.sent()
+
+
+def test_opening_a_session_grants_observe_until_its_expiry_on_the_resolved_pod(
+    tmp_path: Path,
+) -> None:
+    rig = Rig(tmp_path)
+    session = rig.open()
+    session_id = session.info.session_id
+    until = int(session.expires_at.timestamp())
+    assert until == int((START + timedelta(minutes=30)).timestamp())
+    assert rig.send() == [(session_id, "grant_observe", until)]
+    (order,) = rig.granter.orders
+    assert order["target"] == {
+        "kind": "Pod",
+        "namespace": "agents",
+        "name": "suspect-0",
+        "uid": UID,
+    }
+
+
+def test_a_session_whose_pod_is_gone_is_not_granted(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    session = rig.open(name="suspect-9")  # the resolver knows no such pod
+    assert rig.send() == []
+    assert rig.grants.outcomes() == [
+        (session.info.session_id, "grant_observe", "target_unresolved")
+    ]
+
+
+def test_an_abort_revokes_without_waiting(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    session_id = rig.open().info.session_id
+    rig.send()
+    assert rig.sessions.abort(session_id, "alice") is State.CLOSED
+    assert rig.granter.sent()[-1][1] == "grant_observe"  # the abort sent nothing itself
+    assert rig.send()[-1] == (session_id, "revoke", None)
+
+
+def test_an_expired_ttl_revokes_at_the_next_sweep(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    session_id = rig.open(ttl=timedelta(minutes=1)).info.session_id
+    rig.send()
+    rig.sessions.sweep()
+    assert rig.send() == [(session_id, "grant_observe", rig.granter.orders[0]["expires_at"])]
+    rig.clock.advance(timedelta(minutes=2))
+    rig.sessions.sweep()
+    assert rig.send()[-1] == (session_id, "revoke", None)
+    assert rig.sessions.summary() == []
+    rig.sessions.sweep()
+    assert [s[1] for s in rig.send()].count("revoke") == 1  # once
+
+
+def test_a_session_closed_in_any_other_way_is_revoked_at_the_next_sweep(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    session = rig.open()
+    rig.send()
+    session.apply(Event.ABORT, actor="engine", detail="any_close")  # not through EngineSessions
+    rig.sessions.sweep()
+    assert rig.send()[-1] == (session.info.session_id, "revoke", None)
+
+
+def test_the_sweep_runs_on_its_own_thread_until_closed(tmp_path: Path) -> None:
+    assert SWEEP_PERIOD_S == 1.0
+    rig = Rig(tmp_path)
+    session_id = rig.open(ttl=timedelta(minutes=1)).info.session_id
+    rig.clock.advance(timedelta(minutes=2))
+    rig.sessions.start(period_s=0.01)
+    try:
+        with pytest.raises(RuntimeError):
+            rig.sessions.start(period_s=0.01)
+        deadline = time.monotonic() + 5
+        while (session_id, "revoke", None) not in rig.send():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    finally:
+        rig.sessions.close()
+    with pytest.raises(ValueError):
+        Rig(tmp_path / "other").sessions.start(period_s=0)
+    Rig(tmp_path / "third").sessions.close()  # never started
+
+
+def test_a_sweep_that_fails_does_not_stop_the_thread(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig = Rig(tmp_path)
+    calls: list[int] = []
+    done = threading.Event()
+
+    def failing() -> None:
+        calls.append(1)
+        if len(calls) >= 2:
+            done.set()
+        raise RuntimeError("boom")
+
+    rig.sessions.sweep = failing  # type: ignore[method-assign]
+    rig.sessions.start(period_s=0.01)
+    try:
+        assert done.wait(5)
+    finally:
+        rig.sessions.close()
+    assert "RuntimeError" in caplog.text
+
+
+def test_an_accepted_extension_regrants_until_the_new_expiry(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, extension_verifiers=accept_extension)
+    session = rig.open()
+    session_id = session.info.session_id
+    rig.send()
+    request = ApprovalRequest(b"{}", ())
+    rig.sessions.extend(session_id, timedelta(minutes=10), actor="carol", approval=request)
+    until = int((START + timedelta(minutes=40)).timestamp())
+    assert rig.send()[-1] == (session_id, "regrant", until)
+
+
+def test_a_rejected_extension_regrants_nothing(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)  # no extension verifier: every extension is denied
+    session_id = rig.open().info.session_id
+    rig.send()
+    with pytest.raises(ExtensionRejected):
+        rig.sessions.extend(
+            session_id, timedelta(minutes=10), actor="carol", approval=ApprovalRequest(b"{}", ())
+        )
+    assert [s[1] for s in rig.send()] == ["grant_observe"]
+    with pytest.raises(KeyError):
+        rig.sessions.extend(
+            "hs-0000000000000000",
+            timedelta(minutes=1),
+            actor="c",
+            approval=ApprovalRequest(b"{}", ()),
+        )
+
+
+def test_an_engine_without_the_grant_sender_is_refused(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, wire_grants=False)
+    with pytest.raises(EngineError):
+        rig.open()
+    assert rig.sessions.summary() == []
+    assert rig.send() == []
+
+
+def test_the_registry_takes_only_a_grant_sender(tmp_path: Path) -> None:
+    with pytest.raises(TypeError):
+        EngineSessions(
+            policy=POLICY,
+            evidence_root=tmp_path,
+            cluster="local",
+            resolver=StaticTargetResolver({}),
+            cancel_sender=CancelSender(K_ACT, URL),
+            grant_sender=object(),  # type: ignore[arg-type]
+            engine_factory=make_factory(URL),
+        )
