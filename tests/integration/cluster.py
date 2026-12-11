@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The kind-bladerunner cluster, as the integration tests reach it (design D4).
+
+Every call goes through an isolated kubeconfig whose context must be ``kind-bladerunner``: the
+one the gate hands over (``BLADERUNNER_IT_KUBECONFIG``), checked again, or one written here by
+the spike's context guard with ``kind get kubeconfig``. Nothing reads ``~/.kube/config``, and
+every ``kubectl`` call names the context. The cluster is brought up by ``deploy/kind/up.sh``.
+"""
+
+from __future__ import annotations
+
+import base64
+import importlib.util
+import json
+import os
+import secrets
+import shutil
+import subprocess  # nosec B404 - fixed argv lists, never a shell
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import yaml
+
+from bladerunner.k8s.client import ApiConfig, KubeClient
+
+ROOT = Path(__file__).resolve().parents[2]
+CLUSTER = "bladerunner"
+CONTEXT = f"kind-{CLUSTER}"
+KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
+SYSTEM = "bladerunner-system"
+AGENTS = "agents"
+
+
+class ClusterUnavailable(RuntimeError):
+    """kind-bladerunner cannot be reached, or the context is another one."""
+
+
+def _guard() -> ModuleType:
+    path = ROOT / "spikes" / "containment" / "guard.py"
+    spec = importlib.util.spec_from_file_location("br_context_guard", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["br_context_guard"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def tool(name: str) -> str | None:
+    """``kind`` or ``kubectl``: the ``KIND`` / ``KUBECTL`` variable, the pinned copy that
+    deploy/kind/lib.sh keeps under ``.tools/``, or the one on PATH."""
+    named = os.environ.get(name.upper())
+    if named:
+        return named
+    tools = ROOT / ".tools"
+    local = tools / "win" / f"{name}.exe" if os.name == "nt" else tools / "linux" / name
+    return str(local) if local.is_file() else shutil.which(name)
+
+
+def isolated_kubeconfig() -> Path:
+    """The kubeconfig of kind-bladerunner, or ``ClusterUnavailable`` (fail closed)."""
+    guard = _guard()
+    given = os.environ.get(KUBECONFIG_ENV)
+    try:
+        if given:
+            path = Path(given)
+            context = guard.check_kubeconfig(path)
+        else:
+            kind = tool("kind")
+            if kind is None:
+                raise ClusterUnavailable("kind is not installed")
+            path = guard.isolated_kubeconfig(CLUSTER, kind=kind)
+            context = guard.check_kubeconfig(path)
+    except guard.GuardError as exc:
+        raise ClusterUnavailable(str(exc)) from exc
+    if context != CONTEXT:
+        raise ClusterUnavailable(f"refusing context {context!r}: only {CONTEXT} is allowed")
+    return path
+
+
+class Cluster:
+    """kubectl and API clients bound to kind-bladerunner."""
+
+    def __init__(self, kubeconfig: Path, kubectl: str, scratch: Path) -> None:
+        self.kubeconfig = kubeconfig
+        self._kubectl = kubectl
+        self._scratch = scratch
+        config = yaml.safe_load(kubeconfig.read_text(encoding="utf-8"))
+        (entry,) = [c for c in config["contexts"] if c["name"] == CONTEXT]
+        (cluster,) = [c for c in config["clusters"] if c["name"] == entry["context"]["cluster"]]
+        self.server = str(cluster["cluster"]["server"])
+        self.ca_file = scratch / "ca.crt"
+        self.ca_file.write_bytes(base64.b64decode(cluster["cluster"]["certificate-authority-data"]))
+
+    def kubectl(
+        self, *args: str, input: str | None = None, check: bool = True, timeout: float = 180
+    ) -> subprocess.CompletedProcess[str]:
+        """``kubectl`` with the isolated kubeconfig and the kind-bladerunner context."""
+        argv = [self._kubectl, "--kubeconfig", str(self.kubeconfig), "--context", CONTEXT, *args]
+        done = subprocess.run(  # nosec B603 - argv built here, no shell
+            argv, input=input, capture_output=True, text=True, timeout=timeout, check=False
+        )
+        if check and done.returncode != 0:
+            raise AssertionError(f"kubectl {' '.join(args)} failed: {done.stderr.strip()}")
+        return done
+
+    def get(self, *args: str) -> dict[str, Any]:
+        value = json.loads(self.kubectl("get", *args, "-o", "json").stdout)
+        assert type(value) is dict
+        return value
+
+    def create(
+        self, obj: Mapping[str, Any], *, as_user: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """``kubectl create`` of ``obj`` (the created object as JSON on stdout), impersonating
+        ``as_user`` if given. Not checked: a refusal is the caller's to read."""
+        extra = [f"--as={as_user}"] if as_user else []
+        return self.kubectl(
+            "create", *extra, "-o", "json", "-f", "-", input=json.dumps(obj), check=False
+        )
+
+    def client(self, service_account: str, namespace: str) -> KubeClient:
+        """A ``KubeClient`` that acts as ``service_account``, with a token from the TokenRequest
+        API (one hour) and the cluster's CA: the same client the processes use in the pod."""
+        token = self.kubectl(
+            "create", "token", service_account, "-n", namespace, "--duration=1h"
+        ).stdout.strip()
+        path = self._scratch / f"token-{service_account}-{secrets.token_hex(4)}"
+        path.write_text(token, encoding="ascii")
+        return KubeClient(ApiConfig(self.server, self.ca_file, path))
+
+    def image(self) -> str:
+        """The bladerunner image the control plane runs (its real digest, set by up.sh)."""
+        deployment = self.get("deployment", "bladerunner-controller", "-n", SYSTEM)
+        return str(deployment["spec"]["template"]["spec"]["containers"][0]["image"])
+
+    def exec(
+        self, container: str, *command: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        """Run ``command`` in ``container`` of the controller pod."""
+        return self.kubectl(
+            "exec",
+            "-n",
+            SYSTEM,
+            "deploy/bladerunner-controller",
+            "-c",
+            container,
+            "--",
+            *command,
+            check=check,
+        )
+
+
+def agent_pod(name: str, image: str, labels: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """A pod for the huntable namespace that passes the restricted Pod Security Standard. It
+    never needs to run: the tests act on its API object."""
+    metadata: dict[str, Any] = {"name": name, "namespace": AGENTS}
+    if labels is not None:
+        metadata["labels"] = dict(labels)
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": metadata,
+        "spec": {
+            "terminationGracePeriodSeconds": 0,
+            "automountServiceAccountToken": False,
+            "enableServiceLinks": False,
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 10010,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+            "containers": [
+                {
+                    "name": "agent",
+                    "image": image,
+                    "imagePullPolicy": "IfNotPresent",
+                    "command": ["python", "-c", "import time; time.sleep(3600)"],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "readOnlyRootFilesystem": True,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
+                }
+            ],
+        },
+    }
