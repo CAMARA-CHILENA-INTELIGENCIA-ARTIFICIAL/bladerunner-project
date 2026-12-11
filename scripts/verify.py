@@ -1180,10 +1180,8 @@ INTEGRATION_CLUSTER = "bladerunner"
 INTEGRATION_CONTEXT = f"kind-{INTEGRATION_CLUSTER}"
 # The isolated kubeconfig the integration tests are given (tests/integration/conftest.py).
 INTEGRATION_KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
-_LOCAL_TOOLS = {
-    "kind": (ROOT / ".tools" / "win" / "kind.exe", ROOT / ".tools" / "linux" / "kind"),
-    "kubectl": (),
-}
+# The pinned copies deploy/kind/lib.sh keeps (excluded from git), one folder per OS.
+_TOOLS = ROOT / ".tools"
 
 
 def _cluster_tool(name: str) -> str | None:
@@ -1193,9 +1191,9 @@ def _cluster_tool(name: str) -> str | None:
     named = os.environ.get(name.upper())
     if named:
         return named
-    for path in _LOCAL_TOOLS[name]:
-        if path.is_file() and (path.suffix == ".exe") == (os.name == "nt"):
-            return str(path)
+    local = _TOOLS / "win" / f"{name}.exe" if os.name == "nt" else _TOOLS / "linux" / name
+    if local.is_file():
+        return str(local)
     return shutil.which(name)
 
 
