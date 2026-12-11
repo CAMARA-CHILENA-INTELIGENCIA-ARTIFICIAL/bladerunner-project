@@ -29,6 +29,7 @@ from bladerunner.engine.sessions import EngineParts, EngineSessions
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef
 from bladerunner.hunt.session import HuntSession, Mode
+from bladerunner.k8s.client import ApiError
 from bladerunner.k8s.reaper import Reaper
 from bladerunner.k8s.resolver import KubeTargetResolver
 from bladerunner.k8s.session_rbac import (
@@ -232,6 +233,67 @@ def test_the_binding_is_present_while_open_and_absent_after_an_abort(
     assert time.monotonic() - started < 1  # the abort does not wait for the granter
     _until(lambda: _binding(cluster, session_id) is None, 30, "the revoke after the abort")
     assert not _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS)
+
+
+def _pinned_sensor_image() -> str:
+    """The sensor image the ``bladerunner-sensor-attach`` admission policy admits."""
+    import yaml
+
+    path = ROOT / "deploy" / "k8s" / "bladerunner-system" / "vap-sensor-attach.yaml"
+    (policy, _) = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
+    (variable,) = [v for v in policy["spec"]["variables"] if v["name"] == "sensorImage"]
+    expression = str(variable["expression"])
+    assert expression[0] == expression[-1] == "'"
+    return expression[1:-1]
+
+
+def _attach(client: Any, pod: str, session_id: str, image: str) -> object:
+    """What a compromised controller would send with its observe binding: one ephemeral container
+    on the target, as the controller's ServiceAccount (a JSON patch, as its client sends). The
+    API's status code, or None if admitted."""
+    container = {
+        "name": f"br-sensor-{session_id}",
+        "image": image,
+        "securityContext": {
+            "runAsNonRoot": True,
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        },
+    }
+    path = f"/api/v1/namespaces/{AGENTS}/pods/{pod}/ephemeralcontainers"
+    try:
+        client.patch(
+            path, [{"op": "add", "path": "/spec/ephemeralContainers", "value": [container]}]
+        )
+    except ApiError as exc:
+        return exc.status
+    return None
+
+
+def test_the_observe_binding_admits_only_the_pinned_sensor(
+    cluster: Cluster, pods: Pods, engine: Callable[..., Engine]
+) -> None:
+    """ADR-014, amendment of 2026-12-11: with its observe binding in place, the controller's
+    ServiceAccount may add an ephemeral container to the target only in the pinned sensor's
+    shape; the same container with any other image is refused by the sensor-attach admission
+    policy (422), not by RBAC (403)."""
+    pod = f"it-{secrets.token_hex(4)}"
+    pods.create(pod)
+    found = engine()
+    session = found.open(pod, timedelta(minutes=10))
+    session_id = session.info.session_id
+    _granted(cluster, found, session, pod)
+    assert _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS)
+    controller = cluster.client("bladerunner-controller", SYSTEM)
+    for image in (cluster.image(), "busybox:1.36", "bladerunner-pod-sensor:latest"):
+        assert _attach(controller, pod, session_id, image) == 422, image
+    assert "ephemeralContainers" not in cluster.get("pod", pod, "-n", AGENTS)["spec"]
+    assert _attach(controller, pod, session_id, _pinned_sensor_image()) is None
+    containers = cluster.get("pod", pod, "-n", AGENTS)["spec"]["ephemeralContainers"]
+    assert [(c["name"], c["image"]) for c in containers] == [
+        (f"br-sensor-{session_id}", _pinned_sensor_image())
+    ]
 
 
 def test_the_bindings_are_absent_after_a_close(
