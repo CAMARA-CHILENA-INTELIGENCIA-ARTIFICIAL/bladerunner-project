@@ -202,6 +202,22 @@ def test_a_malformed_envelope_is_refused(envelope: bytes) -> None:
 
 
 @pytest.mark.parametrize(
+    "envelope",
+    [
+        b"[" * 3000,
+        b'{"order": {"a": ' + b"[" * 3000 + b"]" * 3000 + b'}, "mac": "' + b"0" * 64 + b'"}',
+    ],
+    ids=["nested_brackets", "nested_order"],
+)
+def test_a_deeply_nested_envelope_under_the_cap_is_malformed_never_an_error(
+    envelope: bytes,
+) -> None:
+    """c3 M1: deep JSON under the 16 KiB cap raised RecursionError out of ``verify``."""
+    assert len(envelope) <= MAX_ENVELOPE_BYTES
+    assert _refused(_verifier(), envelope) == "malformed"
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"kind": "other"},
