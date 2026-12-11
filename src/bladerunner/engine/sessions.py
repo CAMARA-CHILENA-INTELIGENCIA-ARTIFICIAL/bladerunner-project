@@ -47,6 +47,8 @@ MAX_SESSIONS: Final = 16
 NOT_NORMALIZED: Final = "not_normalized_by_the_controller"
 _EVENT_KEYS: Final = frozenset({"v", "source", "type", "fields", "signals", "limits_hit"})
 _OPTIONAL_KEYS: Final = frozenset({"observed_at"})
+_UNTRUSTED_KEYS: Final = frozenset({"untrusted", "quoted", "truncated", "length", "fingerprint"})
+_MAX_TEXT_LENGTH: Final = 1024 * 1024 * 1024  # as event.v1.json bounds it
 _ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
 
 
@@ -76,6 +78,22 @@ def _is_controller_event(source: str, kind: str, event: object) -> bool:
         and _exact(event["fields"], dict)
         and _exact(event["signals"], list)
         and _exact(event["limits_hit"], list)
+        and ("observed_at" not in keys or _is_untrusted_text(event["observed_at"]))
+    )
+
+
+def _is_untrusted_text(value: object) -> bool:
+    """The normalizer's quoted copy of a sensor's text (``untrusted_text`` in event.v1.json)."""
+    if type(value) is not dict or set(value) != _UNTRUSTED_KEYS:
+        return False
+    length = value["length"]
+    return (
+        value["untrusted"] is True
+        and _exact(value["quoted"], str)
+        and _exact(value["truncated"], bool)
+        and _exact(length, int)
+        and 0 <= length <= _MAX_TEXT_LENGTH
+        and _exact(value["fingerprint"], str)
     )
 
 
