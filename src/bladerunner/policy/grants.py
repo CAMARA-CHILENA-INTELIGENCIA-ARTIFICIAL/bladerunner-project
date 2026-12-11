@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The engine's sender of ``K_grant`` orders to the granter (C17; ADR-014, D5).
+
+The engine container holds ``K_grant``; the granter creates and deletes the session RoleBindings.
+``GrantSender`` turns what the engine asks for into signed orders (``policy.capability``):
+
+* ``grant_observe`` when a session opens (``engine.sessions``);
+* ``grant_contain`` when the policy engine authorizes containment, just before the actuator is
+  called: the only call that waits for the granter's answer, at most ``wait_s``;
+* ``regrant`` when a signed extension is accepted;
+* ``revoke`` when the session closes, is aborted or its TTL expires.
+
+Orders leave one at a time, in the order they were asked for, from the sender's thread
+(``start``), each signed when it leaves so its 60 s do not run while it waits. A ``revoke``
+never waits: it marks the session revoked at once, and no grant of that session still waiting is
+sent after it. The session's target is resolved in the sender's thread the first time an order
+needs it (``register``), and kept: a session whose target was never resolved was never granted,
+so its revoke has nothing to send. At most ``max_pending`` orders wait; past it an order is not
+sent (logged). What is not sent, or fails, is logged and kept in ``outcomes``; the granter's
+reaper deletes every session binding at its ``expires-at`` whatever the sender did.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import OrderedDict, deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Final
+
+from bladerunner.policy.capability import KIND_GRANT, OrderKey, OrderTarget, new_order, sign_order
+from bladerunner.policy.remote import parse_url, post_envelope
+
+logger = logging.getLogger(__name__)
+
+GRANT_OBSERVE: Final = "grant_observe"
+GRANT_CONTAIN: Final = "grant_contain"
+REGRANT: Final = "regrant"
+REVOKE: Final = "revoke"
+MAX_PENDING: Final = 1024
+MAX_GRANT_OUTCOMES: Final = 256
+MAX_REVOKED: Final = 4096  # sessions remembered as revoked
+SEND_FAILED: Final = "send_failed"
+SESSION_REVOKED: Final = "session_revoked"
+TARGET_UNRESOLVED: Final = "target_unresolved"
+NOTHING_GRANTED: Final = "nothing_granted"
+
+TargetSource = Callable[[], "OrderTarget | None"]
+
+
+@dataclass
+class _Pending:
+    session_id: str
+    action: str
+    expires_at: int | None
+    done: threading.Event | None = None
+    ok: list[bool] = field(default_factory=list)
+
+
+class GrantSender:
+    """Sends the engine's grant orders to the granter at ``url``. See the module."""
+
+    def __init__(
+        self,
+        key: OrderKey,
+        url: str,
+        *,
+        timeout_s: float = 2.0,
+        poll_s: float = 0.05,
+        clock: Callable[[], float] = time.time,
+        post: Callable[[str, bytes, float], tuple[bool, str]] | None = None,
+        max_pending: int = MAX_PENDING,
+    ) -> None:
+        if type(key) is not OrderKey:
+            raise TypeError("key must be an OrderKey")
+        host, port = parse_url(url)
+        if not timeout_s > 0 or not poll_s > 0:
+            raise ValueError("timeout_s and poll_s must be positive")
+        if type(max_pending) is not int or max_pending <= 0:
+            raise ValueError("max_pending must be a positive integer")
+
+        def post_http(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+            return post_envelope(host, port, envelope, timeout_s)
+
+        self._key = key
+        self._url = url
+        self._timeout_s = timeout_s
+        self._poll_s = poll_s
+        self._clock = clock
+        self._post = post if post is not None else post_http
+        self._max_pending = max_pending
+        self._lock = threading.Lock()
+        self._send_lock = threading.Lock()  # one order at a time, in order
+        self._pending: deque[_Pending] = deque()
+        self._sources: dict[str, TargetSource] = {}
+        self._targets: dict[str, OrderTarget] = {}
+        self._revoked: OrderedDict[str, None] = OrderedDict()
+        self._outcomes: deque[tuple[str, str, str]] = deque(maxlen=MAX_GRANT_OUTCOMES)
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # --- what the engine asks for ---
+
+    def register(self, session_id: str, target: TargetSource) -> None:
+        """Where the target of ``session_id`` comes from: called in the sender's thread."""
+        with self._lock:
+            self._sources[session_id] = target
+
+    def grant_observe(self, session_id: str, expires_at: int) -> None:
+        self._enqueue(_Pending(session_id, GRANT_OBSERVE, expires_at))
+
+    def regrant(self, session_id: str, expires_at: int) -> None:
+        self._enqueue(_Pending(session_id, REGRANT, expires_at))
+
+    def grant_contain(self, session_id: str, expires_at: int, *, wait_s: float) -> bool:
+        """Grant containment and wait for the granter, at most ``wait_s``: True if granted."""
+        done = threading.Event()
+        pending = _Pending(session_id, GRANT_CONTAIN, expires_at, done)
+        return self._enqueue(pending) and done.wait(wait_s) and pending.ok == [True]
+
+    def revoke(self, session_id: str) -> None:
+        """Revoke the session's bindings. Never waits: no later grant of it is sent."""
+        with self._lock:
+            self._revoked[session_id] = None
+            while len(self._revoked) > MAX_REVOKED:
+                self._revoked.popitem(last=False)
+        self._enqueue(_Pending(session_id, REVOKE, None))
+
+    def outcomes(self) -> list[tuple[str, str, str]]:
+        """``(session_id, action, outcome)`` of the last orders, oldest first."""
+        with self._lock:
+            return list(self._outcomes)
+
+    def _enqueue(self, pending: _Pending) -> bool:
+        with self._lock:
+            if len(self._pending) >= self._max_pending:
+                logger.error(
+                    "%s: %s not sent: too many orders wait", pending.session_id, pending.action
+                )
+                return False
+            self._pending.append(pending)
+        self._wake.set()
+        return True
+
+    # --- the sender's thread ---
+
+    def send_pending(self) -> None:
+        """Send every order waiting, in order."""
+        with self._send_lock:
+            while True:
+                with self._lock:
+                    if not self._pending:
+                        return
+                    pending = self._pending.popleft()
+                self._send(pending)
+
+    def _send(self, pending: _Pending) -> None:
+        ok, outcome = False, SEND_FAILED
+        try:
+            ok, outcome = self._carry(pending)
+        finally:
+            pending.ok.append(ok)
+            with self._lock:
+                self._outcomes.append((pending.session_id, pending.action, outcome))
+            if pending.done is not None:
+                pending.done.set()
+
+    def _carry(self, pending: _Pending) -> tuple[bool, str]:
+        session_id = pending.session_id
+        if pending.action == REVOKE:
+            with self._lock:
+                target = self._targets.pop(session_id, None)
+                self._sources.pop(session_id, None)
+            if target is None:
+                return False, NOTHING_GRANTED
+        else:
+            with self._lock:
+                revoked = session_id in self._revoked
+            if revoked:
+                return False, SESSION_REVOKED
+            target = self._target(session_id)
+            if target is None:
+                return False, TARGET_UNRESOLVED
+        try:
+            order = new_order(
+                kind=KIND_GRANT,
+                session_id=session_id,
+                decision_id=None,
+                action=pending.action,
+                target=target,
+                now=self._clock(),
+                expires_at=pending.expires_at,
+            )
+            ok, outcome = self._post(self._url, sign_order(self._key, order), self._timeout_s)
+        except Exception as exc:  # noqa: BLE001 - a failed send is recorded, never raised
+            logger.error("%s: %s was not sent: %s", session_id, pending.action, type(exc).__name__)
+            return False, SEND_FAILED
+        logger.info("%s: %s sent, the granter answered %s", session_id, pending.action, outcome)
+        return ok, outcome
+
+    def _target(self, session_id: str) -> OrderTarget | None:
+        with self._lock:
+            target = self._targets.get(session_id)
+            source = self._sources.get(session_id)
+        if target is not None or source is None:
+            return target
+        try:
+            target = source()
+        except Exception as exc:  # noqa: BLE001 - an unresolved target is never granted
+            logger.warning("%s: the target was not resolved: %s", session_id, type(exc).__name__)
+            return None
+        if target is not None:
+            with self._lock:
+                self._targets[session_id] = target
+        return target
+
+    def start(self) -> None:
+        """Send in a daemon thread until ``close``."""
+        with self._lock:
+            if self._thread is not None:
+                raise RuntimeError("the sender is started once")
+            self._thread = threading.Thread(target=self._loop, name="grant-sender", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait(self._poll_s)
+            self._wake.clear()
+            if not self._stop.is_set():
+                self.send_pending()
+
+    def close(self) -> None:
+        """Stop sending; an order in progress ends within its timeout."""
+        self._stop.set()
+        self._wake.set()

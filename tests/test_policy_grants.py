@@ -92,6 +92,7 @@ def test_orders_leave_in_the_order_they_were_asked_for() -> None:
     sender.grant_observe(S1, UNTIL)
     sender.grant_observe(S2, UNTIL)
     sender.regrant(S1, UNTIL + 60)
+    sender.send_pending()
     sender.revoke(S2)
     sender.send_pending()
     assert granter.sent() == [
@@ -110,8 +111,24 @@ def test_no_grant_is_sent_once_the_session_is_revoked() -> None:
     sender.regrant(S1, UNTIL)
     assert sender.grant_contain(S1, UNTIL, wait_s=0.01) is False
     sender.send_pending()
-    assert granter.sent() == [(S1, "revoke", None)]
-    assert (S1, "grant_observe", "session_revoked") in sender.outcomes()
+    assert granter.orders == []  # nothing left, so nothing to revoke
+    assert sender.outcomes() == [
+        (S1, "grant_observe", "session_revoked"),
+        (S1, "revoke", "nothing_granted"),
+        (S1, "regrant", "session_revoked"),
+        (S1, "grant_contain", "session_revoked"),
+    ]
+
+
+def test_a_grant_that_left_is_revoked() -> None:
+    granter = Granter()
+    sender = _registered(granter, S1)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    sender.revoke(S1)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    assert granter.sent() == [(S1, "grant_observe", UNTIL), (S1, "revoke", None)]
 
 
 def test_the_target_is_resolved_once_in_the_senders_thread() -> None:
@@ -127,6 +144,7 @@ def test_the_target_is_resolved_once_in_the_senders_thread() -> None:
     assert calls == []
     sender.grant_observe(S1, UNTIL)
     sender.regrant(S1, UNTIL)
+    sender.send_pending()
     sender.revoke(S1)
     sender.send_pending()
     assert len(calls) == 1
@@ -147,9 +165,10 @@ def test_an_unresolved_target_is_not_granted_and_has_nothing_to_revoke(
 
     sender.register(S1, resolve)
     sender.grant_observe(S1, UNTIL)
-    sender.revoke(S1)
     with caplog.at_level(logging.WARNING):
         sender.send_pending()
+    sender.revoke(S1)
+    sender.send_pending()
     assert granter.orders == []
     assert sender.outcomes() == [
         (S1, "grant_observe", "target_unresolved"),
@@ -172,6 +191,7 @@ def test_a_session_never_registered_gets_nothing() -> None:
     granter = Granter()
     sender = _sender(granter)
     sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
     sender.revoke(S1)
     sender.send_pending()
     assert granter.orders == []
@@ -316,3 +336,25 @@ def test_the_default_post_goes_to_the_granters_orders_path(monkeypatch: pytest.M
     ((host, port, envelope, timeout_s),) = seen
     assert (host, port, timeout_s) == ("granter", 8080, 1.5)
     assert json.loads(envelope)["order"]["action"] == "grant_observe"
+
+
+def test_the_revoked_sessions_remembered_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bladerunner.policy import grants
+
+    monkeypatch.setattr(grants, "MAX_REVOKED", 1)
+    granter = Granter()
+    sender = _registered(granter, S1, S2)
+    sender.revoke(S1)
+    sender.revoke(S2)  # S1 is forgotten: a new grant of it would leave
+    sender.send_pending()
+    sender.register(S1, lambda: POD)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    assert granter.sent() == [(S1, "grant_observe", UNTIL)]
+
+
+def test_grant_contain_is_false_when_the_queue_is_full() -> None:
+    granter = Granter()
+    sender = _registered(granter, S1, max_pending=1)
+    sender.grant_observe(S1, UNTIL)
+    assert sender.grant_contain(S1, UNTIL, wait_s=5) is False
