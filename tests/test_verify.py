@@ -1558,6 +1558,11 @@ INCLUDE_LINES = [
     "-e .",
     "--editable ./src",
     "    -e .",
+    # pip reads a long option by any unambiguous prefix (optparse).
+    "--req other.txt",
+    "--requirem=other.txt",
+    "--constr constraints.txt",
+    "--edit ./src",
 ]
 
 
