@@ -6,6 +6,38 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, batch c4b2 (C18, C21): the operator's commands and the emergency-shutdown runbook.
+  `bladerunner-ctl` (standard library, in the image) gains `hunt start|status|abort|close|extend`
+  and `proposals list|show|submit-approval`; `decide` and `execute` are not commands. Each goes
+  to the controller's operator socket, which relays it to the engine socket as it came
+  (`controller.operator`): new engine commands `session.open`, `session.sensors_ready`,
+  `session.status`, `session.close`, `session.extension_request`, `session.extend`,
+  `proposals.list`, `proposals.show` and `proposals.submit_approval` (`engine.operator`). The
+  engine checks every argument as hostile and verifies every signature itself with the session's
+  verifier over the policy's `allowed_signers`; it executes only a decision that required a
+  signature and found it, on its own thread, then verifies it, so the controller cannot make it
+  act without a person's signature. `hunt start` opens in `observe`; `--mode enforce` is refused
+  without `--policy` naming the version the engine runs (`enforce_needs_policy`,
+  `policy_mismatch`). The controller opens the session's sensor ingest after the engine opens the
+  session, aborts the session if the ingest cannot open, and closes the ingest of sessions the
+  engine no longer has. `hunt close` concludes a containment that held, closes an idle session
+  (an `abort` event with detail `operator_close`) and refuses one with an action in progress or a
+  containment not verified (`not_closable`). `proposals show` records a checkpoint and prints the
+  bytes to sign; `submit-approval` and `hunt extend --signed` read the request and its
+  signatures from standard input (`kubectl exec -i`). The engine process now verifies a signed
+  extension with the same verifier, signers and nonce store as an approval (production denied
+  every extension before). Until TASK-016 brings the containment checker, the engine has a
+  `NoContainmentChecker`: `verify` writes `containment_unverified` and the session stays in
+  `verifying` until its deadline closes it with `unverified_action`, instead of recording a
+  failure (c4a3 review M2). New `docs/runbooks/emergency-shutdown.md`, kubectl and bash only:
+  suspend Flux if it deploys Bladerunner, scale the controller, granter and actuator to 0 and
+  wait, delete every RoleBinding whose roleRef is `bladerunner-session-*` in every namespace
+  until none is left, and check with `auth can-i`; it keeps the ServiceAccounts and the bootstrap
+  bindings and does not revert containment. Integration tests on `kind-bladerunner`: an abort
+  from `bladerunner-ctl` in the pod removes the session's binding (the engine container reaches
+  the granter Service in the cluster), and the runbook, run as written against a loop that
+  recreates the binding while a controller pod runs, leaves no session binding and no session
+  right.
 - TASK-024, batch c4b1 (C17): per-session RoleBindings. A `K_grant` order now carries
   `expires_at`, the expiry of the binding it grants (null for `revoke`; an actuator order has no
   such field). The granter creates `br-<session>-<mode>` in the target's namespace

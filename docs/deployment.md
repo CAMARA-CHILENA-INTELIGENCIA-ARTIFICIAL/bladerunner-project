@@ -108,8 +108,13 @@ tests use kind and kubectl only if their sha256 is the pin of this OS in
 TASK-014. Each new huntable namespace needs its own controller and granter Role and RoleBinding.
 Operators reach the controller with the standard-library command shipped in the image:
 `kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner-ctl status`.
-`status` is the only command so far; the session commands come with the rest of TASK-024. The
-`bladerunner approve` CLI (typer) runs on the operator's workstation, not in the image.
+It also opens, closes, aborts and extends hunt sessions and lists, shows and approves the
+engine's proposals (`hunt start|status|abort|close|extend`, `proposals
+list|show|submit-approval`); see [the operator guide](operators.md#the-operators-command-bladerunner-ctl).
+The controller relays each command to the engine, which checks it and verifies every signature
+itself. The `bladerunner approve` CLI (typer) runs on the operator's workstation, not in the
+image. To stop Bladerunner at once, follow the
+[emergency-shutdown runbook](runbooks/emergency-shutdown.md): `kubectl` and `bash` only.
 
 ## Build & push
 
