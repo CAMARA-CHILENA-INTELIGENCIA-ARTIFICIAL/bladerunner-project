@@ -1025,6 +1025,66 @@ its deadline is a `target_unresolved` refusal (C10), never a held lock.
   `bladerunner-granter`, `bladerunner-actuator`), and the operator's command inside the image
   is the standard-library `bladerunner-ctl`.
 
+### Amendment (2026-12-11): what the controller can order on its own
+
+- **Status:** accepted (2026-12-11, by delegation of the lead maintainer)
+- **Task:** TASK-024 (batch c4b2, fix round 1)
+
+**What changed.** The operator's commands (C18) go from `bladerunner-ctl` to the controller's
+operator socket, which relays them to `engine.sock`. The `engine.sock` row of the table in the
+amendment of 2026-12-10 now reads:
+
+| Socket | Served by | Carries |
+|---|---|---|
+| `engine.sock` | engine | from the controller: normalized and redacted events per session (`session.record`); the operator's commands as the controller relays them: `session.open`, `session.sensors_ready`, `session.status`, `session.extension_request`, `session.extend`, `session.close`, `session.abort`, `proposals.list`, `proposals.show`, `proposals.submit_approval`; and `status`, `ping` |
+
+`decide` and `execute` are not commands on any socket.
+
+**The guarantee, restated.** The consequence of the amendment of 2026-12-10 that a compromised
+controller "still cannot order anything" is replaced by this one. A compromised controller can
+open observe sessions, and each open makes the engine order the granter to bind
+`bladerunner-session-observe` (`get` on `pods/log`, `patch` on `pods/ephemeralcontainers`) to the
+controller's own ServiceAccount on the session's target. It cannot obtain contain rights, extend a
+session, approve, decide or execute: each of those needs a human signature that the engine
+verifies against the policy's `allowed_signers`, and the controller holds no key. `session.open`
+itself is not signed: in M2 a tripwire opens observe sessions without a person, and the bound
+below is what holds instead.
+
+**The residual risk and its bounds.** With the controller compromised, an attacker holds observe
+rights on huntable pods without a person. They are bounded as follows, and each bound has a test:
+
+- **Observe only.** No unsigned command leads to a `grant_contain` or a `regrant`
+  (`tests/test_engine_operator.py::test_what_the_controller_relays_unsigned_only_ever_grants_observe`).
+- **One Pod in a huntable namespace.** The engine refuses any kind other than `Pod`
+  (`not_a_pod`), a namespace outside the policy's `huntable` list (`not_huntable`) and a TTL
+  above `MAX_TTL`, 4 hours (`bad_request`)
+  (`tests/test_engine_operator.py::test_an_open_on_anything_but_a_pod_is_refused`,
+  `::test_a_malformed_open_is_refused`).
+- **At most 8 open sessions.** `MAX_SESSIONS` in `bladerunner.engine.sessions` is 8; an open past
+  it is refused with `too_many_sessions`
+  (`tests/test_engine_operator.py::test_open_sessions_are_capped_at_a_small_constant`).
+- **The sensor image, nothing else.** The `bladerunner-sensor-attach` admission policy limits the
+  patch on `pods/ephemeralcontainers` to the session's target pod, the sensor image by digest, no
+  volume and a restricted security context, so the binding cannot be used as an arbitrary `exec`
+  (`tests/integration/test_session_rolebinding_kind.py::test_the_observe_binding_admits_only_the_pinned_sensor`).
+  While the sensor digest is a placeholder (until TASK-014) the only image admitted is one no
+  registry serves, so nothing the controller attaches can run.
+- **Time.** Every binding carries the session's expiry; the granter's reaper deletes it at most
+  15 seconds after it, and the admission policy refuses an expiry more than 8 hours ahead.
+  Reopening renews the rights, within the cap above.
+- **On the record.** Every open writes its `prepare` transition in the session's evidence with
+  the actor the operator gave and the channel, `operator_socket`
+  (`tests/test_engine_operator.py::test_every_open_is_recorded_with_its_actor_and_channel`). The
+  actor is declared, not authenticated: the authenticated identity of a person is the Kubernetes
+  audit record of their `pods/exec` into the controller container.
+
+What the attacker gains is reading the target pod's logs and attaching the sensor to it, which the
+controller could already observe through its sensors; and, because the admission policy denies
+any sensor attach in a namespace with two observe bindings, opening a second session in a
+namespace denies the sensor of the first (a denial of service on observation, not a gain in
+rights). The emergency-shutdown runbook (`docs/runbooks/emergency-shutdown.md`) removes every
+session binding without the controller.
+
 ## How to add an ADR
 
 Number them sequentially, status `proposed` → PR → `accepted`.
