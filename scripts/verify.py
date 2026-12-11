@@ -1174,6 +1174,89 @@ def _pytest_and_coverage() -> list[Result]:
     return results
 
 
+# --- integration: the kind-bladerunner cluster (C22, design D4 and D14) -----------------------
+
+INTEGRATION_CLUSTER = "bladerunner"
+INTEGRATION_CONTEXT = f"kind-{INTEGRATION_CLUSTER}"
+# The isolated kubeconfig the integration tests are given (tests/integration/conftest.py).
+INTEGRATION_KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
+_LOCAL_TOOLS = {
+    "kind": (ROOT / ".tools" / "win" / "kind.exe", ROOT / ".tools" / "linux" / "kind"),
+    "kubectl": (),
+}
+
+
+def _cluster_tool(name: str) -> str | None:
+    """``kind`` or ``kubectl``: the ``KIND`` or ``KUBECTL`` variable, the local pinned copy of
+    this OS under ``.tools/``, or the one on PATH. The scripts that create the cluster check
+    the sha256 of each (deploy/kind)."""
+    named = os.environ.get(name.upper())
+    if named:
+        return named
+    for path in _LOCAL_TOOLS[name]:
+        if path.is_file() and (path.suffix == ".exe") == (os.name == "nt"):
+            return str(path)
+    return shutil.which(name)
+
+
+def _kubeconfig_context(text: str) -> str:
+    for line in text.splitlines():
+        if line.startswith("current-context:"):
+            return line.split(":", 1)[1].strip().strip("'\"")
+    return ""
+
+
+def integration_kubeconfig(folder: Path) -> tuple[Path | None, str]:
+    """An isolated kubeconfig of kind-bladerunner in ``folder``, written by ``kind get
+    kubeconfig`` (never ``~/.kube/config``) and only if its context is kind-bladerunner and the
+    API server answers ``/readyz``; else ``None`` and why (fail closed)."""
+    kind, kubectl = _cluster_tool("kind"), _cluster_tool("kubectl")
+    if not kind or not kubectl:
+        return None, "kind and kubectl are required (--require-integration)"
+    proc = _run([kind, "get", "kubeconfig", "--name", INTEGRATION_CLUSTER], 60)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None, f"no {INTEGRATION_CONTEXT} cluster: {_last_line(proc)}"
+    context = _kubeconfig_context(proc.stdout)
+    if context != INTEGRATION_CONTEXT:
+        return None, f"refusing context {context!r}: only {INTEGRATION_CONTEXT} is allowed"
+    path = folder / "kubeconfig"
+    path.write_text(proc.stdout, encoding="utf-8")
+    path.chmod(0o600)
+    ready = _run(
+        [kubectl, "--kubeconfig", str(path), "--context", context, "get", "--raw", "/readyz"], 60
+    )
+    if ready.returncode != 0 or ready.stdout.strip() != "ok":
+        return None, f"{INTEGRATION_CONTEXT} does not answer: {_last_line(ready)}"
+    return path, ""
+
+
+def judge_integration(proc: Proc, junit_xml: str) -> Result:
+    """The integration tests are judged as pytest is: 0 executed (exit 5 included) is NOT RUN."""
+    return replace(judge_pytest(proc, junit_xml), name="integration")
+
+
+def integration_check() -> Result:
+    """``pytest -m integration`` against kind-bladerunner, or NOT RUN without it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        kubeconfig, why = integration_kubeconfig(Path(tmp))
+        if kubeconfig is None:
+            return _not_run("integration", why)
+        junit = Path(tmp) / "junit.xml"
+        proc = run_module(
+            "pytest",
+            "-m",
+            "integration",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            f"--junitxml={junit}",
+            timeout=1800,
+            env={INTEGRATION_KUBECONFIG_ENV: str(kubeconfig)},
+        )
+        xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
+    return _with_output(judge_integration(proc, xml_text), proc)
+
+
 def _ascii(text: str) -> str:
     return text.encode("ascii", errors="replace").decode("ascii")
 
@@ -1212,6 +1295,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="NOT RUN if gitleaks is missing; run it over the history and detect-secrets over the tree",
     )
+    parser.add_argument(
+        "--require-integration",
+        action="store_true",
+        help="run the integration tests against kind-bladerunner; NOT RUN without it",
+    )
     args = parser.parse_args(argv)
     if args.report:  # if the gate crashes, the report of an earlier run must not remain
         write_report(args.report, [_not_run("gate", "the gate did not finish")])
@@ -1236,6 +1324,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     results += _secrets_checks(args.require_gitleaks)
     _step("demo")
     results.append(_demo_check())
+    if args.require_integration:
+        _step("integration")
+        results.append(integration_check())
     print()
     print(_table(results))
     notes = _diagnostics(results)

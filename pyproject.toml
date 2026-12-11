@@ -73,7 +73,9 @@ testpaths = ["tests"]
 markers = [
     "e2e: test end-to-end (lento, lanza subprocesos)",
     "docker: builds a real image; skipped when Docker is not available",
+    "integration: needs the kind-bladerunner cluster (deploy/kind/up.sh); run with -m integration",
 ]
+addopts = ["-m", "not integration"]
 
 [[tool.mypy.overrides]]
 module = [
