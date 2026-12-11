@@ -102,7 +102,18 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
 ```
 
 - `hunt start` opens in `observe`. `--mode enforce` is refused (`enforce_needs_policy`) unless
-  `--policy` names the version of the policy the engine runs (`policy_mismatch` otherwise).
+  `--policy` names the version of the policy the engine runs (`policy_mismatch` otherwise). Only
+  a Pod is hunted (`not_a_pod`), in a namespace the policy lists as huntable (`not_huntable`),
+  for at most 4 hours, and at most 8 sessions are open at once (`too_many_sessions`). A start
+  that fails after the engine opened the session (the sensor ingest or the sensors are not
+  ready) is aborted by the controller and leaves nothing open (`ingest_unavailable`,
+  `not_started`).
+- `--actor` is declared, not authenticated: it is what the session's evidence records. The
+  authenticated identity of the person is the Kubernetes audit record of their `pods/exec` into
+  the controller container.
+- `hunt abort` is never kept waiting by other commands: each local socket keeps two connections
+  for an abort, so a burst of signed commands (each may take up to 30 seconds) cannot fill it.
+  If the controller does not answer at all, use the emergency-shutdown runbook.
 - `hunt close` refuses a session with an action in progress or a containment that was not
   verified (`not_closable`): use `hunt abort`. Until TASK-016 brings the containment checker, a
   containment is recorded as unverified, and the session closes at its verifying deadline.

@@ -6,6 +6,23 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, batch c4b2, fix round 1. ADR-014 gains an amendment (2026-12-11): the `engine.sock`
+  table lists the operator's commands, and the guarantee that a compromised controller "cannot
+  order anything" is replaced by the precise one: it can open observe sessions, which bind
+  observe rights to its own ServiceAccount, and cannot obtain contain rights, extend, approve,
+  decide or execute without signatures the engine verifies. The bounds of that residual risk are
+  pinned by tests: no unsigned command leads to `grant_contain` or `regrant`; the engine opens
+  only a Pod (`not_a_pod`), in a huntable namespace, for at most 4 hours; at most 8 sessions are
+  open at once (`MAX_SESSIONS`, refused with `too_many_sessions`); every open records its actor
+  and its channel (`operator_socket`) on its `prepare`; and on `kind-bladerunner` the observe
+  binding lets the controller's ServiceAccount add only the pinned sensor (any other image is
+  refused by the sensor-attach admission policy). Every local socket keeps two connections for
+  `session.abort` (`RESERVED_SLOTS`; anything else on them is answered `busy`), so slow signed
+  commands never keep an abort waiting. A `hunt start` whose sensors are not marked ready after
+  the engine opened the session is aborted by the controller and its ingest closed
+  (`not_started`); `bladerunner-ctl` waits 25 seconds for a start. The runbook's integration test
+  now recreates the session binding during the deletion block as well, and the block still
+  finishes clean.
 - TASK-024, batch c4b2 (C18, C21): the operator's commands and the emergency-shutdown runbook.
   `bladerunner-ctl` (standard library, in the image) gains `hunt start|status|abort|close|extend`
   and `proposals list|show|submit-approval`; `decide` and `execute` are not commands. Each goes
