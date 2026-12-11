@@ -96,3 +96,71 @@ def test_the_engine_takes_only_a_grant_sender() -> None:
             rig.clock,
             grant_sender=object(),  # type: ignore[arg-type]
         )
+
+
+def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> None:
+    """Fix round 1, I1: the second execute of a session asks for grant_contain again; the
+    granter finds the binding it made and answers already_granted, so the rung-2 action runs."""
+    from bladerunner.k8s.client import Conflict
+    from bladerunner.k8s.granter import Granter as RealGranter
+    from tests.k8s_fakes import SpyClient
+
+    rig = Rig(order_key=K_ACT)
+    session_id = rig.session.info.session_id
+    spy = SpyClient()
+    granter = RealGranter(
+        spy, K_GRANT, namespaces=frozenset({"agents"}), clock=lambda: rig.clock.now().timestamp()
+    )
+
+    class Api(SpyClient):
+        """The binding is created once; the next POST answers 409 and a GET returns it."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.made: dict[str, Any] = {}
+
+        def create(self, path: str, obj: Any) -> dict[str, Any]:
+            super().create(path, obj)
+            name = obj["metadata"]["name"]
+            if name in self.made:
+                raise Conflict(409, "POST")
+            self.made[name] = obj
+            return obj
+
+        def get(self, path: str, query: Any = None) -> dict[str, Any]:
+            super().get(path, query)
+            return self.made[path.rsplit("/", 1)[1]]
+
+    api = Api()
+    granter._client = api
+
+    def post(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+        outcome = granter.perform(envelope)
+        return outcome.ok, outcome.detail
+
+    sender = GrantSender(
+        K_GRANT,
+        "http://granter:8080",
+        post=post,
+        clock=lambda: rig.clock.now().timestamp(),
+        poll_s=0.01,
+    )
+    sender.register(session_id, lambda: POD)
+    rig.engine._grant_sender = sender
+    sender.start()
+    try:
+        first = _decided(rig)
+        assert rig.engine.execute(first).ok
+        assert rig.engine.verify(first).held
+        rig.engine.continue_hunt(first)
+        record = rig.engine.propose(rig.proposal(rung=2))
+        second = rig.engine.decide(record.proposal_id)
+        result = rig.engine.execute(second)
+    finally:
+        sender.close()
+    assert result.ok, result
+    assert [o for s, a, o in sender.outcomes() if a == "grant_contain"] == [
+        "granted",
+        "already_granted",
+    ]
+    assert list(api.made) == [f"br-{session_id}-contain"]

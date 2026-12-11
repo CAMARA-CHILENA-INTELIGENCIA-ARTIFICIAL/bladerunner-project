@@ -285,6 +285,32 @@ def test_the_bindings_are_absent_after_a_close(
     assert _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
     assert not _can_i(cluster, ACTUATOR, "patch", "pods", "default")
     assert policy_engine.verify(decision).held
+    # Fix round 1, I1: the next rung in the same session asks for grant_contain again, and the
+    # granter answers already_granted for the binding it made (409, same shape).
+    policy_engine.continue_hunt(decision)
+    second = policy_engine.decide(
+        policy_engine.propose(
+            Proposal(
+                action="isolate_network",
+                rung=2,
+                target=target,
+                evidence_refs=(seen,),
+                skip_from_rung=None,
+                justification_sha256=None,
+                corroborations=(),
+                skip_justification=None,
+            )
+        ).proposal_id
+    )
+    again = policy_engine.execute(second)
+    assert again.ok, again
+    contains = [o for s, a, o in found.grants.outcomes() if a == "grant_contain"]
+    assert contains == ["granted", "already_granted"]
+    still = _binding(cluster, session_id, "contain")
+    assert still is not None
+    assert still["metadata"]["uid"] == contain["metadata"]["uid"]  # left as it was
+    decision = second
+    assert policy_engine.verify(decision).held
     assert policy_engine.conclude(decision) is State.CLOSED
     _until(
         lambda: (

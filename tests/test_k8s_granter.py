@@ -328,3 +328,77 @@ def test_a_malformed_binding_in_the_list_is_refused(item: object) -> None:
     spy = SpyClient({BINDINGS: {"items": [item]}})
     assert _granter(spy).perform(_envelope()) == GrantOutcome(False, "malformed_answer")
     assert [call[0] for call in spy.calls] == ["GET"]
+
+
+# --- grant_contain is idempotent for its session (fix round 1, I1) ------------------------------
+
+
+def _existing(**changes: Any) -> dict[str, Any]:
+    body = session_binding(
+        session_id=SESSION,
+        mode="contain",
+        namespace="agents",
+        target_pod="agent-0",
+        expires_at=UNTIL - 600,  # an earlier expiry: never extended on this path
+    )
+    body["metadata"]["uid"] = "1111-0009"
+    for path, value in changes.items():
+        *parents, leaf = path.split(".")
+        node = body
+        for part in parents:
+            node = node[int(part)] if part.isdigit() else node[part]
+        node[leaf] = value
+    return body
+
+
+CONTAIN = f"{BINDINGS}/br-{SESSION}-contain"
+
+
+def test_a_contain_grant_that_already_exists_with_the_same_shape_is_already_granted() -> None:
+    spy = SpyClient({BINDINGS: Conflict(409, "POST"), CONTAIN: _existing()})
+    outcome = _granter(spy).perform(_envelope("grant_contain", expires_at=UNTIL))
+    assert outcome == GrantOutcome(True, "already_granted")
+    assert [call[:2] for call in spy.calls] == [("POST", BINDINGS), ("GET", CONTAIN)]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"roleRef.name": "bladerunner-session-observe"},
+        {"roleRef.kind": "Role"},
+        {"subjects.0.name": "bladerunner-controller"},
+        {"subjects.0.namespace": "default"},
+        {"metadata.labels.bladerunner.io/session": "hs-ffffffffffffffff"},
+        {"metadata.labels.bladerunner.io/mode": "observe"},
+        {"metadata.annotations.bladerunner.io/target-pod": "agent-1"},
+        {"metadata.annotations": "x"},
+        {"subjects": []},
+    ],
+)
+def test_an_existing_contain_binding_of_another_shape_is_refused(change: dict[str, Any]) -> None:
+    ((path, value),) = change.items()
+    if "bladerunner.io/" in path:  # a key with dots: set it by hand
+        head, key = path.split(".bladerunner.io/", 1)
+        existing = _existing()
+        node = existing
+        for part in head.split("."):
+            node = node[part]
+        node[f"bladerunner.io/{key}"] = value
+    else:
+        existing = _existing(**{path: value})
+    spy = SpyClient({BINDINGS: Conflict(409, "POST"), CONTAIN: existing})
+    outcome = _granter(spy).perform(_envelope("grant_contain", expires_at=UNTIL))
+    assert outcome == GrantOutcome(False, "binding_mismatch")
+    assert [call[0] for call in spy.calls] == ["POST", "GET"]  # nothing deleted or changed
+
+
+def test_an_existing_binding_that_cannot_be_read_is_coded() -> None:
+    spy = SpyClient({BINDINGS: Conflict(409, "POST"), CONTAIN: Forbidden(403, "GET")})
+    outcome = _granter(spy).perform(_envelope("grant_contain", expires_at=UNTIL))
+    assert outcome == GrantOutcome(False, "api_error_403")
+
+
+def test_an_observe_grant_that_already_exists_is_still_a_conflict() -> None:
+    spy = SpyClient({BINDINGS: Conflict(409, "POST")})
+    outcome = _granter(spy).perform(_envelope("grant_observe", expires_at=UNTIL))
+    assert outcome == GrantOutcome(False, "api_error_409")
