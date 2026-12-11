@@ -5,10 +5,13 @@
 - Local (dev)
 - Docker Compose
 - Kubernetes
-- Cloud
-- On-premise
+- Cloud (not yet documented)
+- On-premise (not yet documented)
 
 ## Local
+
+This and the Docker Compose mode below run the v0.1 host watcher (legacy, ADR-007). The hunt
+control plane (ADR-014) is deployed only to Kubernetes.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
