@@ -45,8 +45,11 @@ session gets its permissions through a RoleBinding to `bladerunner-session-obser
 `bladerunner-session-contain` that the granter creates and deletes; two
 `ValidatingAdmissionPolicy` objects limit the shape of those bindings and what the sensor attach
 may add to a pod. The engine orders `grant_observe` when a session opens, `grant_contain` just
-before an action, `regrant` on a signed extension and `revoke` when the session closes, is
-aborted or expires. Every binding carries its `bladerunner.io/expires-at`, and the granter's
+before an action (a later action of the same session finds its binding `already_granted`),
+`regrant` on a signed extension and `revoke` when the session closes, is aborted or expires. A
+revoke the granter does not acknowledge is retried with backoff (0.5 s up to 15 s) until it is,
+or until the binding's expiry; the engine's `status` shows those still pending
+(`pending_revokes`). Every binding carries its `bladerunner.io/expires-at`, and the granter's
 reaper deletes each session binding past that time, or 8 hours after its creation, every 15 s,
 even when the controller is down. A `NetworkPolicy` admits only the controller pod to the granter and the
 actuator. Each process reads one JSON file (`--config`) and fails closed on anything missing.

@@ -22,8 +22,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   reports, until the session's expiry), `revoke` on abort (asked for at once, never waited for)
   and when the session sweep (every second) finds a session closed by its TTL or a conclusion,
   `regrant` when `EngineSessions.extend` accepts a signed extension. Before an action the policy
-  engine asks for `grant_contain` and waits at most 5 s; without the granter's `granted` the
-  actuator is not called and the session records `contain_not_granted`. Every session's engine
+  engine asks for `grant_contain` and waits at most 5 s; without the granter's `granted` (or
+  `already_granted`, for a later action of the same session whose contain binding exists with the
+  same role, subject, labels and target pod, left unchanged; any other shape is refused with
+  `binding_mismatch`) the actuator is not called and the session records `contain_not_granted`.
+  A revoke is never dropped: it is kept per session and retried with a backoff of 0.5 s doubling
+  up to 15 s until the granter answers `revoked` or, after the first attempt, the binding's expiry
+  passes; the engine's `status` lists the revokes not yet acknowledged (`pending_revokes`), and
+  closing the sender tries them again for at most 3 s. Every session's engine
   must carry the process's grant sender. Integration tests on `kind-bladerunner`, with the real
   granter acting on the engine's orders: the binding is present while the session is open and
   gone after an abort, a close, the TTL, and the TTL with the controller scaled to 0 and the
