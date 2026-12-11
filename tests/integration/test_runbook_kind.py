@@ -3,13 +3,19 @@
 """C21 on kind-bladerunner: docs/runbooks/emergency-shutdown.md, run as written.
 
 A session is open (its observe binding made by the granter in the cluster), and a "compromised
-controller" recreates that binding in a loop for as long as a controller pod runs: here a thread
-of the test that impersonates the granter's ServiceAccount, the only identity the admission
-policy lets create a session binding. The runbook's blocks, extracted from the document, run in
-Git Bash or bash with ``bash -euo pipefail``, with the pinned kubectl first on ``PATH`` and the
-isolated kubeconfig of kind-bladerunner (checked by the context guard). Afterwards no RoleBinding
-has a ``bladerunner-session-*`` roleRef in any namespace, and ``can-i`` says no for the
-ServiceAccounts. The deployment is scaled back up whatever happens.
+controller" recreates that binding, impersonating the granter's ServiceAccount (the only identity
+the admission policy lets create a session binding):
+
+* while a controller pod runs, a thread of the test puts it back whenever it is gone;
+* during the deletion block too: ``kubectl`` on the runbook's ``PATH`` is a wrapper of the pinned
+  kubectl that, right after each of the first ``LINGER`` deletions of that binding, creates it
+  again before the runbook's next pass looks (a request already in flight when the pod went, or a
+  straggler). The runbook has to delete it ``LINGER + 1`` times and still finish clean.
+
+The runbook's blocks, extracted from the document, run in Git Bash or bash with
+``bash -euo pipefail``, with the isolated kubeconfig of kind-bladerunner (checked by the context
+guard). Afterwards no RoleBinding has a ``bladerunner-session-*`` roleRef in any namespace, and
+``can-i`` says no for the ServiceAccounts. The deployment is scaled back up whatever happens.
 """
 
 from __future__ import annotations
@@ -36,6 +42,7 @@ pytestmark = pytest.mark.integration
 
 DEPLOYMENTS = ("bladerunner-controller", "bladerunner-granter", "bladerunner-actuator")
 GRANTER = f"system:serviceaccount:{SYSTEM}:bladerunner-granter"
+LINGER = 2  # recreations during the deletion block; the block makes at most 5 passes
 
 
 def _session_bindings(cluster: Cluster) -> list[str]:
@@ -62,7 +69,7 @@ class Recreator:
         metadata = binding["metadata"]
         self._cluster = cluster
         self._name, self._namespace = metadata["name"], metadata["namespace"]
-        self._copy = {
+        self.copy = {
             "apiVersion": binding["apiVersion"],
             "kind": binding["kind"],
             "metadata": {
@@ -86,7 +93,7 @@ class Recreator:
         return bool(done.stdout.strip())
 
     def _create(self) -> bool:
-        return self._cluster.create(self._copy, as_user=GRANTER).returncode == 0
+        return self._cluster.create(self.copy, as_user=GRANTER).returncode == 0
 
     def _loop(self) -> None:
         while not self._stop.is_set() and _controller_runs(self._cluster):
@@ -120,14 +127,42 @@ def restored(cluster: Cluster) -> Iterator[None]:
         )  # fmt: skip
 
 
-def _runbook_env(cluster: Cluster) -> dict[str, str]:
+def _lingering_kubectl(folder: Path, kubectl: str, binding: dict[str, Any]) -> Path:
+    """A ``kubectl`` that runs the pinned one and, after each of the first ``LINGER`` deletions
+    of ``binding``, creates it again as the granter. Returns the file that counts them."""
+    copy, count = folder / "binding.json", folder / "recreated"
+    copy.write_text(json.dumps(binding), encoding="utf-8")
+    count.write_text("0", encoding="ascii")
+    name = binding["metadata"]["name"]
+    wrapper = folder / "kubectl"
+    wrapper.write_text(
+        f"""#!/usr/bin/env bash
+real='{Path(kubectl).as_posix()}'
+"$real" "$@"
+status=$?
+n="$(cat '{count.as_posix()}')"
+if [[ "$status" -eq 0 && " $* " == *" delete rolebinding {name} "* && "$n" -lt {LINGER} ]]; then
+  "$real" create --as='{GRANTER}' -f '{copy.as_posix()}' >/dev/null
+  echo "$((n + 1))" > '{count.as_posix()}'
+fi
+exit "$status"
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    wrapper.chmod(0o755)
+    return count
+
+
+def _runbook_env(cluster: Cluster, wrapper_folder: Path) -> dict[str, str]:
     kubectl = tool("kubectl")
     assert kubectl is not None
     config = yaml.safe_load(cluster.kubeconfig.read_text(encoding="utf-8"))
     assert config["current-context"] == CONTEXT  # the guard: only kind-bladerunner
     env = dict(os.environ)
     env["KUBECONFIG"] = str(cluster.kubeconfig)
-    env["PATH"] = str(Path(kubectl).parent) + os.pathsep + env.get("PATH", "")
+    path = [str(wrapper_folder), str(Path(kubectl).parent), env.get("PATH", "")]
+    env["PATH"] = os.pathsep.join(path)
     env.pop("BR_NS", None)
     return env
 
@@ -146,6 +181,11 @@ def test_the_runbook_leaves_no_session_binding_and_no_session_right(
     _until(lambda: f"{AGENTS}/{binding}" in _session_bindings(cluster), 30, "the observe binding")
     found = cluster.get("rolebinding", binding, "-n", AGENTS)
     recreator = Recreator(cluster, found)
+    kubectl = tool("kubectl")
+    assert kubectl is not None
+    wrapper_folder = tmp_path / "bin"
+    wrapper_folder.mkdir()
+    lingered = _lingering_kubectl(wrapper_folder, kubectl, recreator.copy)
     cluster.kubectl("delete", "rolebinding", binding, "-n", AGENTS)
     recreator.start()
     _until(lambda: recreator.recreated >= 1, 30, "the compromised controller to recreate it")
@@ -154,7 +194,7 @@ def test_the_runbook_leaves_no_session_binding_and_no_session_right(
     try:
         done = subprocess.run(  # nosec B603 - bash on the runbook's blocks
             [_bash(), "-euo", "pipefail", path.as_posix()],
-            env=_runbook_env(cluster),
+            env=_runbook_env(cluster, wrapper_folder),
             capture_output=True,
             text=True,
             timeout=900,
@@ -163,6 +203,9 @@ def test_the_runbook_leaves_no_session_binding_and_no_session_right(
     finally:
         recreator.stop()
     assert done.returncode == 0, done.stdout + done.stderr
+    # The deletion block ran against the recreations: one pass for each, then a clean one.
+    assert lingered.read_text(encoding="ascii").strip() == str(LINGER)
+    assert f"no session RoleBinding is left (pass {LINGER + 2})" in done.stdout
     assert "no session right is left" in done.stdout
     assert _session_bindings(cluster) == []
     for name in DEPLOYMENTS:
