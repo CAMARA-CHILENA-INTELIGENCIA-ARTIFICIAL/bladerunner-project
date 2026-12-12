@@ -153,3 +153,34 @@ def test_the_subresource_path() -> None:
         ephemeral.ephemeral_path("Agents", "agent-0")
     with pytest.raises(ValueError):
         ephemeral.ephemeral_path("agents", "../x")
+
+
+# --- fix round 1 --------------------------------------------------------------------------------
+
+OTHER_SID = "hs-fedcba9876543210"
+
+
+def test_a_pod_hunted_before_is_accepted_for_a_new_session() -> None:
+    earlier = ephemeral.sensor_container(
+        session_id=OTHER_SID, image=IMAGE, target_container="agent"
+    )
+    pod = _pod(ephemeralContainers=[earlier])
+    ops = ephemeral.attach_patch(pod, session_id=SID, image=IMAGE, target_container="agent")
+    assert ops[1] == {"op": "add", "path": "/spec/ephemeralContainers/-", "value": _container()}
+
+
+def test_a_real_sensor_of_the_same_session_answers_already_attached() -> None:
+    assert _refused(_pod(ephemeralContainers=[_container()])) == ephemeral.REFUSED_ALREADY_ATTACHED
+
+
+@pytest.mark.parametrize(
+    "impostor",
+    [
+        {"name": f"br-sensor-{OTHER_SID}", "image": "busybox@sha256:" + "e" * 64},
+        {"name": "br-sensor-x", "image": IMAGE},
+        {"name": "agent-debug", "image": IMAGE},
+    ],
+)
+def test_only_an_exact_sensor_is_exempt_from_the_uid_check(impostor: dict[str, Any]) -> None:
+    impostor = dict(impostor, securityContext={"runAsUser": 61000})
+    assert _refused(_pod(ephemeralContainers=[impostor])) == ephemeral.REFUSED_SENSOR_UID

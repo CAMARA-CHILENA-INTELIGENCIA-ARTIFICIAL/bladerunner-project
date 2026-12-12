@@ -263,3 +263,114 @@ def test_it_never_reads_environ_exe_cwd_or_fd() -> None:
     text = SOURCE.read_text(encoding="utf-8")
     for name in ('"environ"', '"exe"', '"cwd"', '"fd"', '"root"', '"mem"'):
         assert name not in text
+
+
+# --- fix round 1 --------------------------------------------------------------------------------
+
+
+def _statuses(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [e["data"] for e in events if e["kind"] == "sensor_status"]  # type: ignore[misc]
+
+
+def test_a_scan_over_the_process_cap_is_declared_every_time_and_keeps_the_newest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+    for pid in (5, 6, 7):
+        _process(proc, pid, [f"p{pid}".encode()])
+    monkeypatch.setattr(sensor, "MAX_PROCS_PER_SCAN", 2)
+    _, events = _run(proc, tmp_path, ticks=2)
+    capped = [s for s in _statuses(events) if s["status"] == "DEGRADED"]
+    assert (
+        capped
+        == [
+            {
+                "sensor": "pod",
+                "status": "DEGRADED",
+                "reason": "process cap reached: 3 seen, 2 scanned",
+            }
+        ]
+        * 3
+    )
+    assert sorted(e["data"]["argv"][0] for e in events if e["kind"] == "exec") == ["p6", "p7"]
+
+
+def test_the_dedupe_key_is_a_fixed_size_digest() -> None:
+    small = sensor._proc_key(6, b"a\0")
+    huge = sensor._proc_key(6, b"x" * 1_000_000)
+    assert len(small) == len(huge) == 16
+    assert small != sensor._proc_key(7, b"a\0")
+
+
+def test_a_full_dedupe_set_forgets_the_oldest_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+    (proc / "net" / "tcp").write_text("header\n", encoding="ascii")
+    for pid in (5, 6, 7):
+        _process(proc, pid, [f"p{pid}".encode()])
+    monkeypatch.setattr(sensor, "MAX_SEEN", 2)
+    _, events = _run(proc, tmp_path)
+    reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]
+    assert reasons == ["dedupe cap reached: oldest entries forgotten, repeats possible"]
+
+
+def test_a_proc_listing_error_mid_run_ends_with_a_declared_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+
+    def broken(_proc: Path, _own: str) -> list[dict[str, object]]:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(sensor, "_processes", broken)
+    code, events = _run(proc, tmp_path)
+    assert code == sensor.EXIT_FS_ERROR
+    assert events[-1]["data"] == {
+        "sensor": "pod",
+        "status": "UNAVAILABLE",
+        "reason": "cannot read /proc: PermissionError",
+    }
+
+
+def test_an_unsearchable_token_folder_ends_with_a_declared_status(tmp_path: Path) -> None:
+    class Unsearchable(type(tmp_path)):  # type: ignore[misc]
+        def exists(self, *args: object, **kwargs: object) -> bool:
+            raise PermissionError("denied")
+
+    code, events = _run(_proc(tmp_path), tmp_path, sa_dir=Unsearchable(tmp_path / "sa"))
+    assert code == sensor.EXIT_FS_ERROR
+    assert [e["data"] for e in events] == [
+        {
+            "sensor": "pod",
+            "status": "UNAVAILABLE",
+            "reason": "cannot check for a service account token",
+        }
+    ]
+
+
+def test_the_available_reason_declares_what_polling_cannot_see(tmp_path: Path) -> None:
+    _, events = _run(_proc(tmp_path), tmp_path)
+    reason = str(events[0]["data"]["reason"])
+    assert "shorter-lived processes: no evidence" in reason
+    assert "file events: no evidence" in reason
+
+
+def test_the_line_cap_counts_the_newline(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 9, [b"\x01" * 3000] * 40)
+    out = io.StringIO()
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: 0.0,
+        sleep=lambda s: None,
+        until=0.0,
+        sa_dir=tmp_path / "no",
+    )
+    assert all(len(line) + 1 <= sensor.MAX_LINE_BYTES for line in out.getvalue().splitlines())
+    assert all(
+        len(line) > sensor.MAX_LINE_BYTES - 200
+        for line in out.getvalue().splitlines()
+        if '"exec"' in line
+    )

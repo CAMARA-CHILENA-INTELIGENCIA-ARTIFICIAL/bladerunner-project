@@ -121,7 +121,8 @@ def test_two_builds_give_the_policy_digest_and_the_image_holds_no_shell(tmp_path
                 names.update(name.lstrip("./") for name in inner.getnames())
     assert "opt/bladerunner/podsensor.py" in names
     assert "usr/bin/python3.13" in names
-    assert not {"bin/sh", "usr/bin/sh", "bin/bash", "bin/busybox"} & names
+    shells = {"sh", "bash", "dash", "ash", "zsh", "busybox"}
+    assert not [n for n in names if "bin/" in n and n.rsplit("/", 1)[-1] in shells]
     assert not [name for name in names if name.endswith(WEIGHTS)]
     assert config["config"]["User"] == "61000:61000"
     assert config["config"]["Entrypoint"][0] == "/usr/bin/python3.13"
@@ -132,3 +133,47 @@ def _blob(archive: tarfile.TarFile, digest: str) -> dict[str, Any]:
     assert handle is not None
     data: dict[str, Any] = json.load(handle)
     return data
+
+
+# --- fix round 1 --------------------------------------------------------------------------------
+
+
+def test_kind_load_refuses_a_digest_the_policy_does_not_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _build_images()
+    loaded: list[str] = []
+    monkeypatch.setattr(module, "build", lambda archive: "sha256:" + "b" * 64)
+    monkeypatch.setattr(module, "kind_load", lambda *a: loaded.append("loaded"))
+    assert module.main(["--kind-load", "bladerunner"]) == 1
+    assert loaded == []
+    with pytest.raises(ValueError, match="not the pinned"):
+        module.require_pinned("sha256:" + "b" * 64, VAP.read_text(encoding="utf-8"))
+    pinned = module.policy_image(VAP.read_text(encoding="utf-8")).split("@")[1]
+    module.require_pinned(pinned, VAP.read_text(encoding="utf-8"))
+
+
+def test_kind_load_checks_the_digest_name_is_the_same_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _build_images()
+    digest = "sha256:" + "c" * 64
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        calls.append(command)
+        out = ""
+        if command[1:3] == ["get", "nodes"]:
+            out = "node-a\n"
+        elif "inspecti" in command:
+            out = json.dumps(
+                {"status": {"id": "sha256:one" if command[-1].endswith(":build") else "sha256:two"}}
+            )
+        return subprocess.CompletedProcess(command, 0, stdout=out, stderr="")
+
+    monkeypatch.setenv("KIND", "kind")
+    monkeypatch.setattr(module, "_tool", lambda name: name)
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="not the same image"):
+        module.kind_load(tmp_path / "a.tar", "bladerunner", digest)
+    assert any("tag" in c for c in calls)
