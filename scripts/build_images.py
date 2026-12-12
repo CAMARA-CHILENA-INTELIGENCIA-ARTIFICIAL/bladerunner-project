@@ -71,7 +71,7 @@ def build(archive: Path) -> str:
         "--platform", "linux/amd64", "-f", str(DOCKERFILE), "-t", TAG,
         "--output", f"type=oci,dest={archive},rewrite-timestamp=true", str(ROOT),
     ]  # fmt: skip
-    subprocess.run(command, check=True, env=env, capture_output=True)  # nosec B603
+    subprocess.run(command, check=True, env=env, capture_output=True)  # nosec B603 - fixed docker or kind arguments, no shell
     return digest_of(archive)
 
 
@@ -110,22 +110,22 @@ def kind_load(archive: Path, cluster: str, digest: str) -> None:
         raise ValueError(f"bad digest: {digest!r}")
     kind = os.environ.get("KIND") or _tool("kind")  # deploy/kind/lib.sh exports the pinned kind
     run = [kind, "load", "image-archive", str(archive), "--name", cluster]
-    subprocess.run(run, check=True, capture_output=True)  # nosec B603
+    subprocess.run(run, check=True, capture_output=True)  # nosec B603 - fixed docker or kind arguments, no shell
     listed = [kind, "get", "nodes", "--name", cluster]
-    nodes = subprocess.run(listed, check=True, capture_output=True, text=True).stdout.split()  # nosec B603
+    nodes = subprocess.run(listed, check=True, capture_output=True, text=True).stdout.split()  # nosec B603 - fixed docker or kind arguments, no shell
     if not nodes:
         raise RuntimeError(f"kind cluster {cluster} has no nodes")
     for node in nodes:
         named = f"docker.io/library/{IMAGE}@{digest}"
         listing = [_tool("docker"), "exec", node, "ctr", "-n", "k8s.io", "images", "ls", "-q"]
-        held = subprocess.run(listing, check=True, capture_output=True, text=True).stdout  # nosec B603
+        held = subprocess.run(listing, check=True, capture_output=True, text=True).stdout  # nosec B603 - fixed docker or kind arguments, no shell
         if named in held.split():
             continue  # never --force: a name already there stays as it is
         tag = [
             _tool("docker"), "exec", node, "ctr", "-n", "k8s.io", "images", "tag",
             f"docker.io/library/{TAG}", named,
         ]  # fmt: skip
-        subprocess.run(tag, check=True, capture_output=True)  # nosec B603
+        subprocess.run(tag, check=True, capture_output=True)  # nosec B603 - fixed docker or kind arguments, no shell
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -94,7 +94,7 @@ def _docker() -> str:
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("docker is not available")
-    probe = subprocess.run([docker, "info"], capture_output=True, check=False)  # nosec B603
+    probe = subprocess.run([docker, "info"], capture_output=True, check=False)  # nosec B603 - fixed docker or kind arguments, no shell
     if probe.returncode != 0:
         pytest.skip("the docker daemon is not running")
     return docker
