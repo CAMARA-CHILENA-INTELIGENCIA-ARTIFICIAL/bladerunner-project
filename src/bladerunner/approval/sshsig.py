@@ -10,8 +10,13 @@ pass a trust check: on POSIX the file and every directory up to ``/`` (also afte
 symbolic links) are owned by root and not writable by group or others; on Windows the path is
 under the Windows directory and no component of it is a link or reparse point (a junction). What
 runs is the path that was checked, resolved. Then a version probe runs once; its result, pass or
-fail, is kept until ``configure``. A path that fails either check is never run for a signature: ``sign`` raises ``SshKeygenUntrusted`` and the verifier
-rejects with ``signer_tool_untrusted``.
+fail, is kept until ``configure``, except that a failed probe is run again once
+``NEGATIVE_PROBE_TTL_S`` have passed (one probe at a time, under the process cap). Just before
+every run, once the run holds its process slot, the trust check runs again and must still give the
+same path; on Linux the file is then opened (``O_PATH|O_NOFOLLOW``), the opened inode is checked
+again (``fstat``) and that inode is what runs (``/proc/self/fd/N``), so a file swapped in or
+hard-linked after the check never runs. A path that fails either check is never run for a signature:
+``sign`` raises ``SshKeygenUntrusted`` and the verifier rejects with ``signer_tool_untrusted``.
 
 Every call is an argv list without a shell and with a timeout. Only exit code 0 is success; a
 timeout, an exception or a missing binary is a rejection. ``find_principals`` only proposes
@@ -30,8 +35,10 @@ import os
 import posixpath
 import stat
 import subprocess  # nosec B404 - fixed argv lists, never a shell
+import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
@@ -48,6 +55,23 @@ _CLEANUP_S = 0.2
 _IS_WINDOWS = os.name == "nt"
 _MAX_PATH = 260
 _PROBE_MARK = "Too few arguments for find-principals"
+# At most this many ssh-keygen processes run at once in this process, whatever the number of
+# requests; a run waits at most SSH_KEYGEN_SLOT_WAIT_S for a slot and is refused without one.
+MAX_CONCURRENT_SSH_KEYGEN = 4
+SSH_KEYGEN_SLOT_WAIT_S: float = 5
+_slots = threading.BoundedSemaphore(MAX_CONCURRENT_SSH_KEYGEN)
+# Linux runs the checked inode by its descriptor; elsewhere the path is checked again just before
+# the start, and the window between that check and the start remains.
+_EXEC_BY_HANDLE = sys.platform.startswith("linux") and hasattr(os, "O_PATH")
+_HANDLE_FLAGS = (
+    getattr(os, "O_PATH", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+_OWNER_UID = 0  # who must own the binary and its directories on POSIX: root
+# A failed probe is kept this long (monotonic seconds), then run again: a binary that timed out
+# once, under load, is not refused until the next ``configure``.
+NEGATIVE_PROBE_TTL_S: float = 60
+_clock: Callable[[], float] = time.monotonic
+_probe_lock = threading.Lock()  # one probe at a time: requests that need one wait for its result
 
 logger = logging.getLogger(__name__)
 # Set by the first non-zero ``find-principals``: the warning is logged once per process, so hostile
@@ -68,6 +92,14 @@ class SshKeygenFailed(RuntimeError):
     """``sign`` ran ssh-keygen but it timed out, crashed or returned a non-zero code."""
 
 
+class SshKeygenBusy(SshKeygenFailed):
+    """No ssh-keygen slot was free within ``SSH_KEYGEN_SLOT_WAIT_S``: nothing was started.
+
+    ``sign``, ``verify``, ``find_principals`` and ``tool_trusted`` raise it; the verifier rejects
+    with ``signer_busy``. A probe that found no slot is not kept: it said nothing of the binary.
+    """
+
+
 class _StatResult(Protocol):
     @property
     def st_mode(self) -> int: ...
@@ -80,11 +112,11 @@ _Stat = Callable[[str], _StatResult]
 _RealPath = Callable[[str], str]
 
 # The deployment's path (None: the default of this OS); the last probe of it as (configured path,
-# resolved path, passed); and a counter that ``configure`` bumps so that a check that was running
+# resolved path, passed, monotonic time); and a counter that ``configure`` bumps so that a check that was running
 # then is not cached.
 _state_lock = threading.Lock()
 _configured: str | None = None
-_probed: tuple[str, str, bool] | None = None
+_probed: tuple[str, str, bool, float] | None = None
 _generation = 0
 _REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: junctions, symlinks, mount points
 
@@ -166,7 +198,7 @@ def _posix_entry(info: _StatResult, first: bool, links: bool) -> bool:
     """Owned by root and, unless a link (only if ``links``), not writable by group or others: the
     file (``first``) a regular executable, a parent a directory."""
     mode = info.st_mode
-    if info.st_uid != 0:
+    if info.st_uid != _OWNER_UID:
         return False
     if stat.S_ISLNK(mode):
         return links
@@ -241,7 +273,8 @@ def _trusted(path: str, windows: bool = _IS_WINDOWS) -> str | None:
 
 def _probe(path: str) -> bool:
     """OpenSSH >= 8.2: ``-Y find-principals`` without arguments says "Too few arguments"."""
-    done = _spawn([path, "-Y", "find-principals"], None)
+    with _slot():
+        done = _spawn([path, "-Y", "find-principals"], None)
     return done is not None and _PROBE_MARK in done[2].decode("utf-8", errors="replace")
 
 
@@ -250,9 +283,11 @@ def _binary() -> str | None:
     that check and the probe; None otherwise.
 
     The trust check runs again on every call until the probe has passed (it starts no process).
-    The probe's result, pass or fail, is kept for this configured and resolved path until
-    ``configure``, so hostile requests cannot make it run again. Tests replace this function to
-    run a fake binary.
+    The probe's result is kept for this configured and resolved path until ``configure``; a failed
+    one only for ``NEGATIVE_PROBE_TTL_S``, then the probe runs again. One probe runs at a time and
+    the requests that need it wait for its result, so hostile requests cannot multiply probes. A
+    probe that found no free slot raises SshKeygenBusy and is not kept. Tests replace this function
+    to run a fake binary.
     """
     global _probed
     path = configured_path()
@@ -265,12 +300,18 @@ def _binary() -> str | None:
     resolved = _trusted(path)
     if resolved is None:
         return None
-    if probed is not None and probed[:2] == (path, resolved):
-        return None  # this very path already failed the probe
-    passed = _probe(resolved)
-    with _state_lock:
-        if _generation == generation:
-            _probed = (path, resolved, passed)
+    with _probe_lock:
+        with _state_lock:
+            probed = _probed
+        if probed is not None and probed[:2] == (path, resolved):
+            if probed[2]:
+                return resolved  # another request's probe just passed
+            if _clock() - probed[3] < NEGATIVE_PROBE_TTL_S:
+                return None  # this very path failed the probe a moment ago
+        passed = _probe(resolved)
+        with _state_lock:
+            if _generation == generation:
+                _probed = (path, resolved, passed, _clock())
     return resolved if passed else None
 
 
@@ -295,8 +336,27 @@ def _stop(proc: "subprocess.Popen[bytes]") -> None:
         proc.wait(timeout=_CLEANUP_S)
 
 
-def _spawn(argv: list[str], payload: bytes | None) -> tuple[int, bytes, bytes] | None:
-    """Run ``argv``; (returncode, stdout, stderr), or None on anything that is not a clean run.
+@contextlib.contextmanager
+def _slot() -> Iterator[None]:
+    """Hold one of MAX_CONCURRENT_SSH_KEYGEN slots, from before the check that precedes a start to
+    after its cleanup; raise SshKeygenBusy if none is free within SSH_KEYGEN_SLOT_WAIT_S."""
+    if not _slots.acquire(timeout=SSH_KEYGEN_SLOT_WAIT_S):
+        raise SshKeygenBusy("no ssh-keygen slot was free: nothing was started")
+    try:
+        yield
+    finally:
+        _slots.release()
+
+
+def _spawn(
+    argv: list[str],
+    payload: bytes | None,
+    *,
+    executable: str | None = None,
+    pass_fds: tuple[int, ...] = (),
+) -> tuple[int, bytes, bytes] | None:
+    """Run ``argv`` at once; (returncode, stdout, stderr), or None on anything that is not a clean
+    run. The caller holds a slot (``_slot``).
 
     The wall time is bounded by TIMEOUT_S plus a short cleanup, even if a descendant of
     the child keeps the pipes open after the kill.
@@ -304,6 +364,8 @@ def _spawn(argv: list[str], payload: bytes | None) -> tuple[int, bytes, bytes] |
     try:
         proc = subprocess.Popen(  # nosec B603 - argv is a list built here, no shell
             argv,
+            executable=executable,
+            pass_fds=pass_fds,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -319,13 +381,57 @@ def _spawn(argv: list[str], payload: bytes | None) -> tuple[int, bytes, bytes] |
     return proc.returncode, out, err
 
 
+@contextlib.contextmanager
+def _launch(binary: str) -> Iterator[tuple[str, tuple[int, ...]] | None]:
+    """What to start for ``binary``, checked again just before the start: (executable, descriptors
+    to pass), or None if it no longer passes.
+
+    The trust check of the configured path runs again (it starts no process) and must still give
+    ``binary``. On Linux the file is then opened with ``O_PATH|O_NOFOLLOW``, the opened inode must
+    pass the file check (root-owned, not writable by group or others, a regular executable), and
+    the executable is that inode, ``/proc/self/fd/N``, kept open until the run ends.
+    """
+    path = configured_path()
+    if path is None or _trusted(path) != binary:
+        yield None
+        return
+    if not _EXEC_BY_HANDLE:
+        yield binary, ()
+        return
+    try:
+        fd = os.open(binary, _HANDLE_FLAGS)
+    except OSError:
+        yield None
+        return
+    try:
+        checked = _posix_entry(os.fstat(fd), True, False)
+        yield (f"/proc/self/fd/{fd}", (fd,)) if checked else None
+    finally:
+        os.close(fd)
+
+
+def _untrusted() -> SshKeygenUntrusted:
+    return SshKeygenUntrusted(
+        f"{ReasonCode.SIGNER_TOOL_UNTRUSTED.value}: the configured ssh-keygen"
+        f" ({configured_path()}) is missing, not trusted or older than OpenSSH 8.2"
+    )
+
+
 def _run(args: list[str], payload: bytes | None) -> tuple[int, bytes] | None:
-    """Run the trusted ssh-keygen; (returncode, stdout), or None if it is untrusted or the run
-    was not clean."""
+    """Run the trusted ssh-keygen; (returncode, stdout), or None if the run was not clean.
+
+    An untrusted tool is not a run that failed: it raises SshKeygenUntrusted, also when the tool
+    fails the check just before the start, in the middle of a request."""
     binary = _binary()
     if binary is None:
-        return None
-    done = _spawn([binary, *args], payload)
+        raise _untrusted()
+    # The slot first: nothing that can wait sits between the check of ``_launch`` and the start.
+    with _slot(), _launch(binary) as launch:
+        if launch is None:
+            raise _untrusted()
+        executable, fds = launch
+        handle = executable if executable != binary else None
+        done = _spawn([binary, *args], payload, executable=handle, pass_fds=fds)
     return None if done is None else (done[0], done[1])
 
 
@@ -337,10 +443,7 @@ def sign(payload: bytes, key: Path) -> bytes:
     over MAX_PAYLOAD_BYTES or a non-zero exit code. It never returns empty bytes.
     """
     if _binary() is None:
-        raise SshKeygenUntrusted(
-            f"{ReasonCode.SIGNER_TOOL_UNTRUSTED.value}: the configured ssh-keygen"
-            f" ({configured_path()}) is missing, not trusted or older than OpenSSH 8.2"
-        )
+        raise _untrusted()
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise SshKeygenFailed("payload is too large to sign")
     done = _run(["-Y", "sign", "-f", str(key), "-n", NAMESPACE], payload)
@@ -373,7 +476,11 @@ def verify(
     principal: str,
     namespace: str = NAMESPACE,
 ) -> bool:
-    """True only if ssh-keygen exits 0 for this principal and namespace. Never raises."""
+    """True only if ssh-keygen exits 0 for this principal and namespace.
+
+    It raises SshKeygenUntrusted when the tool is not trusted (also when it stops being trusted
+    just before the run) and SshKeygenBusy when no slot was free: nothing ran in either case. Any
+    other failure is False."""
     if len(signature) > MAX_SIGNATURE_BYTES or len(payload) > MAX_PAYLOAD_BYTES:
         return False
     try:
@@ -402,9 +509,12 @@ def find_principals(signature: bytes, signers: Path) -> tuple[str, ...] | None:
     """Candidate principals whose key made ``signature``; None if ssh-keygen could not run.
 
     ``()`` means that it ran and matched no key (ssh-keygen exits non-zero then, as it does for
-    a malformed signature). None means that it did not run or did not finish: no binary, a
+    a malformed signature). None means that it did not run or did not finish: a missing file, a
     timeout, an OS error, an argument it cannot take, a signature over the cap, or a child killed
     by a signal.
+
+    It raises SshKeygenUntrusted when the tool is not trusted, and SshKeygenBusy when no slot was
+    free: nothing ran in either case.
 
     It ignores the namespace, so it never decides anything by itself. Its output may be a
     pattern or a list from the signers file: callers must only pass to ``verify -I`` principals

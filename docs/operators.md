@@ -12,15 +12,36 @@ between them.
 
 "Two persons" means two distinct principals in `allowed_signers`, each with its own key. Mapping
 principals to real people is a governance control of that file: the engine cannot tell whether
-two principals belong to the same human (see `SECURITY.md`).
+two principals belong to the same human (see `SECURITY.md`). See
+[Who may sign: `allowed_signers`](#who-may-sign-allowed_signers) for the rule.
 
-1. The first operator signs the request. The signature goes to `request.json.sig`:
+In a deployment the request comes from the engine and goes back to it through
+`bladerunner-ctl`, which runs in the `controller` container of the `bladerunner-controller` pod
+(see [The operator's command](#the-operators-command-bladerunner-ctl)). `$SESSION` and
+`$PROPOSAL` are the ids that `bladerunner-ctl proposals list` shows.
+
+1. Fetch the request to sign. This records a checkpoint of what was shown:
+
+   ```bash
+   kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller -- \
+     bladerunner-ctl proposals show "$SESSION" "$PROPOSAL" --actor carol --request > request.json
+   ```
+
+   `bladerunner approve` reads the proposal from the session's evidence, which lives in the
+   `engine` container. Copy the session folder to the workstation first:
+
+   ```bash
+   pod="$(kubectl get pod -n bladerunner-system -l app.kubernetes.io/name=bladerunner-controller -o name | head -n 1)"
+   kubectl cp -n bladerunner-system -c engine "${pod#pod/}:/var/lib/bladerunner/evidence/$SESSION" "$SESSION"
+   ```
+
+2. The first operator signs the request. The signature goes to `request.json.sig`:
 
    ```bash
    bladerunner approve request.json --key ~/.ssh/carol_ed25519 --evidence <session folder>
    ```
 
-2. The second operator signs the same `request.json` with their own key. The default
+3. The second operator signs the same `request.json` with their own key. The default
    `request.json.sig` already exists and is never overwritten, so the second signature goes
    somewhere else with `--out`:
 
@@ -29,9 +50,22 @@ two principals belong to the same human (see `SECURITY.md`).
      --out request.json.sig2
    ```
 
-3. Hand both signatures to the verifier. There is no command for this yet; until there is, the
-   delivery is through the API, in any order (the verifier sorts the principals):
-   `ApprovalRequest(payload, (sig1, sig2))`, where `payload` is the bytes of `request.json`.
+4. Hand the request and both signatures to the engine, in one stream on standard input: the
+   request first, exactly as it was signed, then the signatures in any order (the verifier sorts
+   the principals):
+
+   ```bash
+   cat request.json request.json.sig request.json.sig2 | \
+     kubectl exec -i -n bladerunner-system deploy/bladerunner-controller -c controller -- \
+     bladerunner-ctl proposals submit-approval "$SESSION" "$PROPOSAL"
+   ```
+
+   In the engine they become one `ApprovalRequest(payload, (sig1, sig2))`, where `payload` is the
+   bytes of `request.json`. The engine verifies the signatures itself and decides. It acts only on a decision that
+   required a signature and found it: the answer says `"executing": true`, and
+   `bladerunner-ctl hunt status "$SESSION"` shows the action and its verification once it ends.
+   A decision that falls short (`propose_only`, for example `second_signer_missing`) is
+   recorded and nothing runs.
 
 What the verifier does with them:
 
@@ -43,3 +77,95 @@ What the verifier does with them:
 - A signature carries no time. The verifier must receive the request, with both signatures,
   inside the validity window of the request, whose maximum is `approval_validity_s` (600
   seconds in `policies/policy.json`). Sign both and hand them over before it expires.
+
+## The operator's command: `bladerunner-ctl`
+
+`bladerunner-ctl` runs inside the `controller` container. It reaches the controller's operator
+socket, and the controller relays each command to the engine, which checks it and verifies every
+signature itself. It prints JSON, or the bytes to sign with `--request`; it exits 1 when the
+command is refused (the reason is on stderr) and 2 on a usage error.
+
+```bash
+ctl() { kubectl exec -i -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner-ctl "$@"; }
+ctl hunt start --namespace agents --name agent-0 --actor alice          # observe, 30 minutes
+ctl hunt start --namespace agents --name agent-0 --actor alice \
+  --mode enforce --policy 2026.12.0 --ttl 3600                           # enforce names the policy
+ctl hunt status [SESSION]
+ctl hunt abort SESSION --actor alice     # stops everything now; it does not revert a containment
+ctl hunt close SESSION --actor alice     # an idle session, or one whose containment held
+ctl hunt extend SESSION --seconds 600 --actor carol --request > extend.json
+bladerunner approve extend.json --key ~/.ssh/carol_ed25519
+cat extend.json extend.json.sig | ctl hunt extend SESSION --seconds 600 --actor carol --signed
+ctl proposals list SESSION
+ctl proposals show SESSION PROPOSAL --actor carol [--request]
+ctl proposals submit-approval SESSION PROPOSAL < bundle
+```
+
+- `hunt start` opens in `observe`. `--mode enforce` is refused (`enforce_needs_policy`) unless
+  `--policy` names the version of the policy the engine runs (`policy_mismatch` otherwise). Only
+  a Pod is hunted (`not_a_pod`), in a namespace the policy lists as huntable (`not_huntable`),
+  for at most 4 hours, and at most 8 sessions are open at once (`too_many_sessions`). A start
+  that fails after the engine opened the session (the sensor ingest or the sensors are not
+  ready) is aborted by the controller and leaves nothing open (`ingest_unavailable`,
+  `not_started`).
+- The evidence of every session shares one quota (768 MiB of the 1 GiB evidence volume). Once it
+  is spent, a start is refused with `evidence_quota`, and so are new events and the checkpoints
+  of `proposals show` and `hunt extend`; closing and aborting still work. Copy the evidence out
+  (`kubectl cp -c engine`) and restart the controller pod. `proposals show` and the extension
+  request write at most 128 checkpoints per session (`checkpoint_limit`).
+- `--actor` is declared, not authenticated: it is what the session's evidence records. The
+  authenticated identity of the person is the Kubernetes audit record of their `pods/exec` into
+  the controller container.
+- `hunt abort` is never kept waiting by other commands: each local socket keeps two connections
+  for an abort, so a burst of signed commands (each may take up to 30 seconds) cannot fill it.
+  If the controller does not answer at all, use the emergency-shutdown runbook.
+- `hunt close` refuses a session with an action in progress or a containment that was not
+  verified (`not_closable`): use `hunt abort`. Until TASK-016 brings the containment checker, a
+  containment is recorded as unverified, and the session closes at its verifying deadline.
+- `hunt extend` needs a signature of a role allowed to extend (`extend_ttl`); the engine checks
+  it with the same verifier, signers and nonces as an approval.
+- There is no `decide` or `execute` command: the engine decides, and acts only on what a person
+  signed.
+
+## Who may sign: `allowed_signers`
+
+The engine counts distinct principals, not people. Whoever maintains `allowed_signers` follows
+one rule: **one person, one principal**.
+
+- Each person has exactly one principal (`name@operator` or `name@security`) and one key in the
+  file. A principal is never shared, and nobody holds two.
+- Every change to the file is reviewed by someone other than the person it adds or changes.
+- When a person leaves or loses a key, their line is removed before a new key is added.
+
+A persona field, which would let the engine refuse two principals of the same person on a
+two-person rung, is proposed for M2 (D19). It is not implemented: until then the rule above is
+the only control.
+
+## Signing an approval
+
+`bladerunner approve` shows what is signed, then asks `Sign this request?` (default no).
+
+- `--yes` signs without asking. Without a terminal (a pipe, a script) and without `--yes`,
+  nothing is signed and the command exits non-zero.
+- It prints at most 64 verdict lines of at most 200 characters each. A request whose verdicts do
+  not fit is not signed: read them all with `--show-all`, then sign.
+- It reads the session's evidence once.
+
+## Where `ssh-keygen` comes from
+
+The engine and verifier process calls `bladerunner.config.start_signer(path)` at startup, before
+it builds an `ApprovalVerifier`. In Kubernetes `path` is
+`/etc/bladerunner/signer/config.json`, a file of the immutable ConfigMap `bladerunner-signer`:
+
+```json
+{"ssh_keygen": "/usr/bin/ssh-keygen"}
+```
+
+The path is always passed in; no environment variable is read. A missing or malformed file stops
+the process (fail closed). The configuration path is logged and recorded in each session's
+`session.json` (`signer_config`). A binary that fails the trust check does not stop the start,
+but every approval is then rejected with `signer_tool_untrusted`.
+
+On Windows the trust check of `ssh-keygen` is about location only: the path must be under the
+Windows directory with no link or junction in it, and its ACLs are not read. Configure only a
+folder that only administrators can write to (see `SECURITY.md`).

@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 from bladerunner import cli
 from bladerunner.hunt.proposals import ApprovalRequest
 from tests.approval_bench import Bench
+from tests.hunt_fakes import verify_approval
 
 runner = CliRunner()
 
@@ -18,7 +19,7 @@ runner = CliRunner()
 def approve(request: Path, key: Path, evidence: Path, *more: str) -> None:
     result = runner.invoke(
         cli.app,
-        ["approve", str(request), "--key", str(key), "--evidence", str(evidence), *more],
+        ["approve", str(request), "--key", str(key), "--evidence", str(evidence), "--yes", *more],
     )
     assert result.exit_code == 0, result.output
 
@@ -36,8 +37,8 @@ def test_two_approvals_of_one_request_satisfy_a_rung_four(
         (tmp_path / "request.json.sig").read_bytes(),
         second.read_bytes(),
     )
-    verified = bench.verifier.verify(
-        ApprovalRequest(request.read_bytes(), signatures), bench.session
+    verified = verify_approval(
+        bench.verifier, ApprovalRequest(request.read_bytes(), signatures), bench.session
     )
     assert verified.principals == ("carol@security", "dave@security")
     [accepted] = bench.events("approval_accepted")

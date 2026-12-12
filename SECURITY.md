@@ -50,8 +50,18 @@ fingerprints. The details are in
   never written to disk. The same text has the same fingerprint everywhere in one session, so two
   events that hold it can be linked; fingerprints of different sessions cannot be compared.
 - In M1-B (ADR-011, first stage) redaction runs in the session process, and its cost is bounded by
-  the size of a normalized event. The second stage, a separate redaction worker with a deadline,
-  is recorded under TASK-024.
+  the size of a normalized event. The second stage (TASK-024) is a long-lived worker process
+  (`bladerunner.hunt.redaction_worker`, `python -I`, empty environment) that an evidence store
+  uses when it is given one: the session's fingerprint key travels with each request over the
+  worker's stdin, never in argv, the environment or a file. Each session owns its own worker (a
+  worker handed to a second evidence store is refused), so one session's hostile events cannot
+  delay or lose another session's observations; a request's deadline starts when the worker
+  receives it. Past its deadline, or when it fails, the worker is killed and started again; when
+  the session is sealed, aborted or past its TTL it is killed without waiting and not started
+  again. The observation is then stored only as `[evidence lost: ...]` with its fingerprint: an
+  abort never waits for it. The worker
+  shares the controller container's user, so it can read what that user can read; it is not given
+  the token path and does not open it.
 
 ## Signed approval
 
@@ -67,23 +77,45 @@ details, the `allowed_signers` format and the limits are in
   of the evidence.
 - "Two persons" (rung 4) means two distinct principals in `allowed_signers`, each with its own key.
   Mapping principals to real people is a governance control of the `allowed_signers` file: the
-  engine cannot tell whether two principals belong to the same human.
+  engine cannot tell whether two principals belong to the same human. The rule for whoever
+  maintains that file is **one person, one principal**: each person has exactly one principal
+  and one key in it, a principal is never shared, and every change to the file is reviewed by
+  someone other than the person it adds or changes. A persona field that would let the engine
+  refuse two principals of the same person is proposed for M2 (D19); it is not implemented.
 - Python is not a sandbox: these checks do not protect against code that runs inside the
-  controller's own process. Keep private keys off the host that runs the controller.
+  engine's own process, which verifies the signatures. The signers' private keys never go to the
+  cluster: each stays on its person's workstation, where `bladerunner approve` signs.
 - `ssh-keygen` must be installed; without it nothing is signed or verified. Its path is fixed per
   OS and never looked up on `PATH`: `/usr/bin/ssh-keygen` on POSIX and
   `System32\OpenSSH\ssh-keygen.exe` under the Windows directory (read from the OS API, not from
-  `SystemRoot`) on Windows. A deployment may set another absolute path with
-  `bladerunner.approval.sshsig.configure`. Before its first use the binary must be root-owned and
+  `SystemRoot`) on Windows. A deployment sets it in its signer configuration, a JSON file that
+  the engine process loads at startup with `bladerunner.config.start_signer` (in Kubernetes
+  `/etc/bladerunner/signer/config.json`, from an immutable ConfigMap; no environment variable): a
+  missing or malformed file stops the process, and the path is logged and recorded in
+  `session.json`. See [docs/operators.md](docs/operators.md#where-ssh-keygen-comes-from).
+  Before its first use the binary must be root-owned and
   not writable by group or others, with every directory up to `/` (POSIX, also after resolving
   symbolic links), or (Windows) the configured path itself must lie under the Windows directory
   with no symbolic link, junction or other reparse point in any component; the path that was
   checked, resolved, is the one that runs. It must also pass a probe for OpenSSH 8.2, run once
-  per configured path. Configure only a folder that only administrators can write to: on Windows
-  the check is about location, and some folders under the Windows directory (such as
+  per configured path (a failed probe is run again after `NEGATIVE_PROBE_TTL_S`, 60 s, one at a
+  time). Just before every run, once the run holds its process slot (so no wait for a slot
+  sits between the check and the start), the trust check runs again. On Linux the binary is
+  then opened (`O_PATH|O_NOFOLLOW`), the opened inode is checked again and that inode is what
+  runs (`/proc/self/fd/N`), so a file swapped in or hard-linked after the check never runs; on
+  Windows and other systems a short window remains between that check and the start (no wait
+  for a slot is in it). Configure
+  only a folder that only administrators can write to: on Windows the check is about location
+  (it does not read ACLs), and some folders under the Windows directory (such as
   `C:\Windows\Temp`) are writable by users. Otherwise nothing is signed (`bladerunner approve`
   exits non-zero) and every approval is rejected with `signer_tool_untrusted`, without spending
   its nonce.
+- Single-use nonces are files under `<evidence root>/.approval-nonces/`. On POSIX the directory is
+  opened once per consumption (`O_DIRECTORY|O_NOFOLLOW`), checked with `fstat`, and the nonce file
+  is created relative to that descriptor (`dir_fd`): a directory swapped for a symbolic link
+  fails closed. Windows has no `dir_fd`: the directory is checked (no symbolic link, junction or
+  other reparse point) just before the file is created by its path, so a short window remains.
+  Keep the evidence root writable only by the service account.
 - Approving does not execute actions by itself: the policy engine does, after it settles the
   approval (see below).
 - OpenSSH 8.2 or later is required: signed approvals use `ssh-keygen -Y find-principals`, which
@@ -96,7 +128,18 @@ deterministic and the model never holds the kill switch: rungs 3 and 4 need a hu
 How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine). Its limits:
 
 - Python is not a sandbox. Code that runs in the controller's own process can forge a capability
-  (`object.__new__`, a subclass), override `GuardedActuator.apply`, or reach the engine binding.
+  (`object.__new__`), reach the engine binding, or patch a class after the engine checked it.
+  A subclass that redefines `GuardedActuator.apply`, `revert` or `_guard` is refused when it is
+  created, the engine refuses an object whose type (not its `__class__`) is not a
+  `GuardedActuator` subclass, whose class carries another `apply`, `revert` or `_guard`, or whose
+  instance carries one of them (at construction, and again before each call: `actuator_tampered`).
+  It calls the base's `apply` itself, and the base calls `_guard` through the class, so neither an
+  `apply` nor a `_guard` set on an instance runs. A hook can still lie in what it returns: the
+  engine records `canceled` only when the order's token was canceled before the base started the
+  hook, or sent the order for `RemoteActuator` (`CancelToken.canceled_before_start`). Any other
+  `canceled`, from a hook that canceled its own token or with an abort that landed while the hook
+  ran, is recorded as `canceled_after_start` with the entry left `authorized`: it may have been
+  applied (TASK-024).
   Whoever holds the binding can MAC any decision: the binding is the root of trust of the
   session. The capability and the MAC stop a mistake or an unwired caller, not hostile code in the
   same process.
@@ -111,22 +154,32 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
 - The capability and the static test stop an unwired caller in `src/` and `examples/`. They do not
   stop code running in the controller's process that uses Python's reflection: that is outside the
   threat model, and hostile agent data cannot reach it.
-- `containment_active` lists every action the session authorized. The status `authorized` means
-  the action may have been applied: an abort or a deadline that lands while an actuator runs does
-  not stop it.
+- `containment_active` lists every action the session authorized. Each order carries a cancel
+  token (`hunt.gate.CancelToken`) that the session cancels when a close is requested (an abort,
+  at once and without a lock), when its TTL is due and when the action's deadline passes; the
+  token also refuses by itself past that deadline. The actuator asks it before the hook and must
+  ask it again just before each call that changes the cluster. The status `canceled` means that
+  the token was canceled before any attempt started: nothing was applied. The status `authorized`
+  still means that the action may have been applied. The window that remains is a call the
+  actuator already made (or passed the token for) when the cancel arrives: it is not undone.
 - The target is resolved again just before an action, but a window remains between that check and
   the action. The Kubernetes actuator of M1-C must apply its change with the UID as a precondition
-  (`metadata.uid`) and let the cluster refuse a change to another object. On signed rungs the
-  verifier calls the resolver while the session's lock is held, so a resolver that talks to
-  Kubernetes would do I/O under that lock; this is recorded under TASK-024.
+  (`metadata.uid`) and let the cluster refuse a change to another object. The resolver never
+  runs under the session's lock: the verifier reads the UID in `check`, `prepare` and its own
+  settlement before it takes the lock, and the check under the lock compares that value. A
+  resolver that fails is a refusal: `target_unresolved` (`DecisionRefused`) at `propose`, where
+  it is recorded as a `policy_decision` reject, and at `execute`, before the decision is used;
+  `target_recreated` for an approval.
 - A held containment that is left in `verifying` past its deadline aborts with
   `unverified_action: true`. The deadline governs until the operator concludes the session or
   continues the hunt. The label is noisy, but it fails closed.
-- What hostile requests can write to the evidence is capped only in part. Rejected approvals are
+- What hostile requests can write to the evidence, and what they cost, is capped. Rejected approvals are
   capped at 16 per proposal and 256 per session, then only counted
-  (`approval_rejections_suppressed`). Not capped yet: the `transition_rejected` events written
-  for refused gated calls, the number of approvals in one `decide` or `execute`, and the total
-  number of `ssh-keygen` processes. All three are recorded under TASK-024.
+  (`approval_rejections_suppressed`). `ssh-keygen` runs at most `MAX_CONCURRENT_SSH_KEYGEN` (4)
+  processes at once per process; a run that finds no free slot within `SSH_KEYGEN_SLOT_WAIT_S`
+  (5 s) starts nothing and the approval is rejected with `signer_busy`, without spending its
+  nonce. One signature costs at most one `find-principals` and `MAX_FALLBACK_PRINCIPALS` (8)
+  `verify` runs, whatever the `allowed_signers` file holds.
 - `thresholds.json` counts the distinct detectors of the corroborating verdicts, not the verdicts:
   two verdicts of one detector count once. It has no confidence field until the deterministic
   detectors exist (TASK-026).
@@ -138,3 +191,88 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   the engine reject an approval whose hash is not that of the recorded verdicts.
 - The legacy `enforce` mode of the v0.1 watcher is disabled, so nothing in the repository kills a
   process on its own.
+
+## Control-plane deployment
+
+The controller, engine, granter and actuator processes and their two sockets are described in
+[docs/architecture.md](docs/architecture.md#control-plane-processes-task-024-adr-014); the
+decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain:
+
+- **`session.open` is not signed.** A compromised controller can open observe sessions on
+  huntable pods without a person. Each open binds `bladerunner-session-observe` to its own
+  ServiceAccount in the session's namespace, and that binding grants `get pods/log` on **every pod
+  of the namespace**, not only the target (a RoleBinding to a ClusterRole has no resource name,
+  and admission never sees a read). Only the ephemeral-container attach is limited to the target,
+  by the sensor-attach admission policy (next item). The rights last at most 4 hours per open
+  (`MAX_TTL`), renewable by reopening, with at most 8 sessions open; every open is recorded with
+  its actor (declared, not authenticated) and the channel `operator_socket`. It cannot obtain
+  contain rights, extend, approve, decide or execute: each needs signatures the engine verifies
+  and the controller holds no key. Its availability powers: it can abort or close any session,
+  fill the 8-session cap, and deny a session's sensor by opening a second session in its
+  namespace. ADR-014 (amendment of 2026-12-11, with its correction) states this bound; the risk
+  was first accepted on a narrower, wrong bound ("one Pod"), so **the lead maintainer must
+  re-confirm it**. A per-session Role with `resourceNames` for `pods/log` is carried to TASK-014.
+- **The sensor attach is pinned to one shape.** The `bladerunner-sensor-attach` admission policy
+  admits an ephemeral container from the controller only on the session's target pod, named
+  `br-sensor-<session>`, with the sensor image by digest running its own entrypoint (no
+  `command`, `args` or `workingDir`), no `env` or `envFrom`, no volume, no terminal, as uid and
+  gid 61000 (`runAsNonRoot`), with seccomp `RuntimeDefault`, every capability dropped and none
+  added, no privilege escalation, a read-only root filesystem, `procMount` default, not
+  privileged, no `seLinuxOptions` or `windowsOptions`, and AppArmor `RuntimeDefault` or unset.
+  `targetContainerName` is allowed, because TASK-014 shares the agent container's process
+  namespace: the sensor then sees the agent's processes in `/proc`. What keeps
+  `/proc/<pid>/root`, `/proc/<pid>/environ` and ptrace closed is only that the sensor runs as its
+  own uid with no capability, so **no workload in a huntable namespace may run as uid 61000**,
+  and the sensor image (TASK-014) **must have no shell and no interpreter**, so that its
+  entrypoint is the only program it can run. Nothing enforces the first rule yet: a hostile agent
+  that runs as uid 61000 shares the sensor's uid, and TASK-014 must refuse to attach to it.
+  Each rule holds where the namespace does not enforce the restricted Pod Security Standard
+  (tested on kind with it off; `procMount: Unmasked` is refused first by the API's own
+  validation).
+- **The evidence has a quota.** The evidence volume is a 1 GiB `emptyDir`. The engine keeps one
+  quota over every session, open and closed: 768 MiB (`EVIDENCE_QUOTA_BYTES`), counted in 4 KiB
+  blocks as the kubelet counts the volume and started from what is on disk. What the controller
+  can make it write (events, opens, checkpoints) is refused with `evidence_quota` once it would
+  not fit; what ends a session (transitions, the seal) and the nonce store are always written,
+  from the other 256 MiB. Each event from the controller is at most 256 KiB
+  (`event_too_large`), and the unsigned `session.extension_request` and `proposals.show` write at
+  most 128 checkpoints per session (`checkpoint_limit`). A spent quota refuses new sessions and
+  events until the evidence is copied out and the pod restarted (an availability limit). Every
+  container has CPU and memory requests and limits, so the pod is never `BestEffort`.
+- **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
+  request not sent whole within 10 s, serve at most 16 at once and close any connection past
+  that; the actuator keeps 2 more handlers that answer only `cancel`. A peer that keeps every
+  handler busy can still delay an order (the engine sends a cancel once; the actuator then stops
+  at the order's own expiry, 60 s at most).
+- **Replay after a receiver restart.** The granter's and the actuator's nonces and the
+  actuator's cancel table are in memory. An order captured on the wire (plain HTTP inside the
+  cluster) can be replayed within its 60 s if that receiver restarts in that window, including an
+  order of a decision cancelled before the restart. Capturing it needs a network position on the
+  node or the CNI; the controller container has no `NET_RAW`. Declared, not fixed in M1.
+- **A revoke can be lost.** The engine retries a revoke with backoff (0.5 s up to 15 s) until the
+  granter acknowledges it, or until the binding's expiry. If the engine dies first, the backstop
+  is the granter's reaper: it deletes a session binding at its `expires-at` (the session's TTL,
+  at most 4 hours, longer with signed extensions) or 8 hours after its creation, checking every
+  15 s, and works with the controller down. The window between a lost revoke and the reaper is
+  not small.
+- **The contain binding outlives the action** until the session closes, is aborted or expires.
+- **An abort or the emergency-shutdown runbook does not revert containment.** A suspended or
+  isolated pod stays so until a person reverts it.
+- **Containment is unverified until TASK-016.** There is no containment checker yet, so `verify`
+  records `containment_unverified` and the session stays in `verifying` until its deadline closes
+  it with `unverified_action`. Absence of a check is never "held".
+- **No sensor stream reader yet** (block e). `sensors_ready` is declared when the controller's
+  ingest opens; absence of observations is "no evidence", not "clean".
+- **Secrets and policy are out of band.** `K_act`, `K_grant` and the policy ConfigMap are created
+  by hand and never committed. The policy files are `subPath` mounts, so a policy change needs a
+  rollout restart of the controller and the granter. Rotating a key is a manual step.
+- **The local sockets trust the peer's uid.** `SO_PEERCRED` is Linux only. The sockets and the
+  processes run in the Linux image; on Windows the tests of the sockets are skipped, and
+  `deploy/kind/up.sh` runs in Git Bash and drives the cluster only with `kind` and `kubectl`
+  whose sha256 is the pin of the OS. All containers share one group (fsGroup), so the socket's
+  mode alone does not tell the controller from the engine; the uid check does. A uid outside
+  that group was not tried (it needs a separate pod).
+- **Single-use nonces** are shared by approvals and extensions in the engine process and are
+  files under the evidence root (see above): they live in the `engine` container's evidence
+  volume, which is an `emptyDir`, so they do not survive a restart of the pod. A restarted
+  engine has no sessions either, and an approval is tied to one session and short-lived.

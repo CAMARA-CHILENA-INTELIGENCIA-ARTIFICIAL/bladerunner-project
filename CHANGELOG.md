@@ -6,6 +6,256 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, final review of block c, fix wave. ADR-014's amendment of 2026-12-11 is corrected:
+  the observe binding grants `get pods/log` on every pod of the session's namespace, not only
+  the target, and a compromised controller can abort or close any session and fill the session
+  cap; the lead maintainer must re-confirm the accepted risk. The `bladerunner-sensor-attach`
+  admission policy now pins the whole sensor shape: no `command`, `args`, `workingDir`, `env`,
+  `envFrom`, volume or terminal, uid and gid 61000, seccomp `RuntimeDefault`, default
+  `procMount`, AppArmor `RuntimeDefault` or unset (`targetContainerName` allowed, declared); on
+  kind each change is refused with the restricted Pod Security Standard off. The engine keeps one
+  evidence quota over every session (768 MiB of the 1 GiB volume, `evidence_quota`), bounds each
+  controller event to 256 KiB (`event_too_large`) and caps the checkpoints of the unsigned
+  relayed commands at 128 per session (`checkpoint_limit`). Every session records its
+  `signer_config` in `session.json`. `OrderVerifier` refuses deeply nested JSON as `malformed`
+  instead of raising. The granter's and the actuator's receivers (`k8s.receiver`) bound each
+  request to 10 s and their handlers to 16, and the actuator keeps 2 handlers for `cancel`. The
+  reaper lists rolebindings in pages of 100 and logs as an error, and counts, a namespace it
+  cannot list whole. The controller checks the engine socket's server uid, and mounts its folder
+  read-only. Every `bladerunner-system` container has CPU and memory requests and limits. The
+  emergency-shutdown runbook deletes the session bindings (and any ClusterRoleBinding to a
+  session role) before a bounded 90 s wait, never exits the operator's shell, checks the granter
+  too, and says to rotate `K_act` and `K_grant`; on kind it is run with a pod stuck in
+  `Terminating`.
+- TASK-024, batch c4b2, fix round 1. ADR-014 gains an amendment (2026-12-11): the `engine.sock`
+  table lists the operator's commands, and the guarantee that a compromised controller "cannot
+  order anything" is replaced by the precise one: it can open observe sessions, which bind
+  observe rights to its own ServiceAccount, and cannot obtain contain rights, extend, approve,
+  decide or execute without signatures the engine verifies. The bounds of that residual risk are
+  pinned by tests: no unsigned command leads to `grant_contain` or `regrant`; the engine opens
+  only a Pod (`not_a_pod`), in a huntable namespace, for at most 4 hours; at most 8 sessions are
+  open at once (`MAX_SESSIONS`, refused with `too_many_sessions`); every open records its actor
+  and its channel (`operator_socket`) on its `prepare`; and on `kind-bladerunner` the observe
+  binding lets the controller's ServiceAccount add only the pinned sensor (any other image is
+  refused by the sensor-attach admission policy). Every local socket keeps two connections for
+  `session.abort` (`RESERVED_SLOTS`; anything else on them is answered `busy`), so slow signed
+  commands never keep an abort waiting. A `hunt start` whose sensors are not marked ready after
+  the engine opened the session is aborted by the controller and its ingest closed
+  (`not_started`); `bladerunner-ctl` waits 25 seconds for a start. The runbook's integration test
+  now recreates the session binding during the deletion block as well, and the block still
+  finishes clean.
+- TASK-024, batch c4b2 (C18, C21): the operator's commands and the emergency-shutdown runbook.
+  `bladerunner-ctl` (standard library, in the image) gains `hunt start|status|abort|close|extend`
+  and `proposals list|show|submit-approval`; `decide` and `execute` are not commands. Each goes
+  to the controller's operator socket, which relays it to the engine socket as it came
+  (`controller.operator`): new engine commands `session.open`, `session.sensors_ready`,
+  `session.status`, `session.close`, `session.extension_request`, `session.extend`,
+  `proposals.list`, `proposals.show` and `proposals.submit_approval` (`engine.operator`). The
+  engine checks every argument as hostile and verifies every signature itself with the session's
+  verifier over the policy's `allowed_signers`; it executes only a decision that required a
+  signature and found it, on its own thread, then verifies it, so the controller cannot make it
+  act without a person's signature. `hunt start` opens in `observe`; `--mode enforce` is refused
+  without `--policy` naming the version the engine runs (`enforce_needs_policy`,
+  `policy_mismatch`). The controller opens the session's sensor ingest after the engine opens the
+  session, aborts the session if the ingest cannot open, and closes the ingest of sessions the
+  engine no longer has. `hunt close` concludes a containment that held, closes an idle session
+  (an `abort` event with detail `operator_close`) and refuses one with an action in progress or a
+  containment not verified (`not_closable`). `proposals show` records a checkpoint and prints the
+  bytes to sign; `submit-approval` and `hunt extend --signed` read the request and its
+  signatures from standard input (`kubectl exec -i`). The engine process now verifies a signed
+  extension with the same verifier, signers and nonce store as an approval (production denied
+  every extension before). Until TASK-016 brings the containment checker, the engine has a
+  `NoContainmentChecker`: `verify` writes `containment_unverified` and the session stays in
+  `verifying` until its deadline closes it with `unverified_action`, instead of recording a
+  failure (c4a3 review M2). New `docs/runbooks/emergency-shutdown.md`, kubectl and bash only:
+  suspend Flux if it deploys Bladerunner, scale the controller, granter and actuator to 0 and
+  wait, delete every RoleBinding whose roleRef is `bladerunner-session-*` in every namespace
+  until none is left, and check with `auth can-i`; it keeps the ServiceAccounts and the bootstrap
+  bindings and does not revert containment. Integration tests on `kind-bladerunner`: an abort
+  from `bladerunner-ctl` in the pod removes the session's binding (the engine container reaches
+  the granter Service in the cluster), and the runbook, run as written against a loop that
+  recreates the binding while a controller pod runs, leaves no session binding and no session
+  right.
+- TASK-024, batch c4b1 (C17): per-session RoleBindings. A `K_grant` order now carries
+  `expires_at`, the expiry of the binding it grants (null for `revoke`; an actuator order has no
+  such field). The granter creates `br-<session>-<mode>` in the target's namespace
+  (`k8s.session_rbac`): `observe` binds `bladerunner-session-observe` to the controller's
+  ServiceAccount, `contain` binds `bladerunner-session-contain` to the actuator's, with the
+  session and mode labels and the target-pod and `expires-at` annotations, which must be in the
+  future and at most 8 hours ahead. `regrant` deletes and creates each binding of the session
+  again with the new expiry, never a patch. The granter's reaper (`k8s.reaper`), a thread of
+  the granter process, sweeps every 15 s and deletes, with the uid as a precondition, every
+  rolebinding that refers to a `bladerunner-session-*` role and is past its `expires-at`, or was
+  created 8 hours ago or more whatever its `expires-at` says, or lacks a readable one of either;
+  there is no CronJob. In the engine, `policy.grants.GrantSender` signs and sends the orders in
+  order from its own thread: `grant_observe` when a session opens (on the pod the resolver
+  reports, until the session's expiry), `revoke` on abort (asked for at once, never waited for)
+  and when the session sweep (every second) finds a session closed by its TTL or a conclusion,
+  `regrant` when `EngineSessions.extend` accepts a signed extension. Before an action the policy
+  engine asks for `grant_contain` and waits at most 5 s; without the granter's `granted` (or
+  `already_granted`, for a later action of the same session whose contain binding exists with the
+  same role, subject, labels and target pod, left unchanged; any other shape is refused with
+  `binding_mismatch`) the actuator is not called and the session records `contain_not_granted`.
+  A revoke is never dropped: it is kept per session and retried with a backoff of 0.5 s doubling
+  up to 15 s until the granter answers `revoked` or, after the first attempt, the binding's expiry
+  passes; the engine's `status` lists the revokes not yet acknowledged (`pending_revokes`), and
+  closing the sender tries them again for at most 3 s. Every session's engine
+  must carry the process's grant sender. Integration tests on `kind-bladerunner`, with the real
+  granter acting on the engine's orders: the binding is present while the session is open and
+  gone after an abort, a close, the TTL, and the TTL with the controller scaled to 0 and the
+  engine stopped (the reaper); an extension recreates it with a new uid and expiry; a binding
+  with `expires-at` 7 h 59 min ahead goes at the (lowered) lifetime cap, and nobody but the
+  granter can update its annotations; `can-i` gives the session's rights in `agents` only, and
+  the actuator's only with a contain binding. c4a2 review minors: `up.sh` restarts the controller
+  and the granter after the policy ConfigMap (subPath mounts never see an update), removes its
+  temporary folder on exit (trap) and keeps only the isolated kubeconfig at
+  `.tools/kind-bladerunner/kubeconfig`; the gate and the integration tests use kind and kubectl
+  only if their sha256 is this OS's pin; the CI integration job runs
+  `scripts/verify.py --integration-only`, so all skipped or none run fails it as it fails the
+  gate.
+
+- TASK-024, batch c4a2 (C16, C22, C12 and C13 on a real cluster): `deploy/kind/` brings up
+  `kind-bladerunner` from Git Bash on Windows or Linux (`up.sh`, `down.sh`): one node by digest,
+  the spike's pinned Calico, this OS's kind and kubectl checked by sha256 (kubectl for Windows is
+  now pinned too), an isolated kubeconfig from the context guard, the `bladerunner` image built,
+  loaded and bound to a digest ref the CRI resolves, the `agents` namespace, the policy ConfigMap
+  and the two key Secrets (generated in a temporary folder), and the manifests applied through a
+  temporary overlay with the real digest. The `integration` pytest marker is deselected by
+  default; `scripts/verify.py --require-integration` runs it against `kind-bladerunner` and is
+  NOT RUN without that context, without `/readyz` or with 0 tests; CI has an `integration` job.
+  Found on the cluster and fixed: the policy files are mounted one by one with `subPath` (a
+  ConfigMap volume serves symlinks, which the policy loader refuses, so the controller and the
+  engine could not start); the quarantine fallback is a JSON patch that tests the uid and that
+  the pod still has no labels (`test /metadata/labels` null), since a merge patch with another
+  uid answers 422 and every PATCH now starts with the uid test. Integration tests: the
+  controller at rest only gets, lists and watches in `agents`; the session binding policy refuses
+  the granter's binding with another subject or role and sees `creationTimestamp` at validation;
+  the three Deployments run and `bladerunner-ctl status` reaches the engine; the resolver socket
+  works from the engine's read-only mount, is 0660 in the pod's fsGroup and answers only the
+  engine's uid; a recreated pod is `target_recreated` and answers 422 to the actuator, and
+  nothing is applied. Also: the local socket server bounds a whole request, not each read; the
+  engine refuses an `observed_at` outside the normalizer's shape; `parse_lock` refuses an
+  abbreviated include option (`--req`); the spike's scripts pick this OS's kind.
+
+- TASK-024, batch c4a3 (ADR-014 amendment of 2026-12-10): the sessions live in the `engine`
+  container. `bladerunner.engine` holds the sessions, each with a `PolicyEngine` built from the
+  policy (verifier, nonce store, one `RemoteActuator` per action, `K_act`) that must carry the
+  process's `CancelSender`, or the session is refused; an abort cancels the decision's token and
+  returns without waiting for the signed `cancel` post (under 100 ms with an actuator that never
+  answers). The engine resolves targets only by asking the controller over `resolver.sock`
+  (`RemoteTargetResolver`, deadline-bound; any failure or late answer is `target_unresolved`,
+  outside the session lock) and accepts only a server running as the controller's uid. The
+  controller keeps everything hostile before it is an event: `controller.ingest` normalizes,
+  adds the directed-text signals and redacts each observation in the session's own worker, then
+  sends it to the engine's `session.record`; the engine stores it as it came and marks anything
+  without the normalizer's shape. Socket protocol version 1 (`controller.wire`): versioned typed
+  requests, a 1 MiB cap, a deadline over the whole exchange, fixed codes for malformed,
+  oversized, unknown-type or wrong-version messages, none of which stops the server. One entry
+  module per process (`controller_process`, `engine.engine_process`, `granter_process`,
+  `actuator_process`); only the actuator's module builds the k8s actuator and only the
+  granter's the granter. The controller's config names no key file. New `bladerunner-ctl`
+  (standard library) inside the image, with `status`. The quarantine fallback for a pod without
+  labels is now a JSON merge patch carrying `metadata.uid` and only the label, so it never drops
+  other labels (replaced in batch c4a2 by a JSON patch with a null test of the labels). Manifests: evidence mounted in the `engine` only, a `resolver-socket` emptyDir
+  (read-only in the engine), new config fields. The gate holds `src/bladerunner/engine` to the
+  90 % floor. `controller.sessions` is removed (its registry moved to the engine).
+
+- TASK-024, batch c4a1 (ADR-014, D5 to D9): the deployment's processes, image and manifests.
+  Four console scripts, `bladerunner-controller`, `bladerunner-engine`, `bladerunner-granter` and
+  `bladerunner-actuator` (`bladerunner.controller.processes`; the `bladerunner` CLI is kept), each
+  reading one strict JSON config passed with `--config` and its keys from mounted files checked
+  by `fstat` (regular, owned by root or the process, not writable by group or others, not
+  readable by others); anything missing exits 2 with nothing served. The engine starts its signer
+  from the immutable ConfigMap file before anything else. On abort the engine's
+  `CancelSender` posts a signed `cancel(decision_id)` to the actuator from its own thread, at
+  most once per decision and within a timeout, and keeps the outcome: the abort path only flips
+  the token. The controller's resolver takes the cluster name from its config, and every
+  session's evidence store gets its own redaction worker (`controller.sessions`). Controller,
+  engine and CLI talk over length-prefixed JSON on local Unix sockets created with their mode and
+  answering only the allowed uid (`SO_PEERCRED`). The granter receiver verifies `K_grant`
+  orders (`grant_observe`, `grant_contain`, `revoke`, `regrant`) in huntable namespaces;
+  `revoke` deletes the session's bindings by uid, the binding shape is C17. The quarantine label
+  works on a pod with no labels map: a 422 is followed by one patch that adds the whole map after
+  the same uid test. The image `deploy/images/bladerunner` is `python:3.12-slim-trixie` by digest
+  with `openssh-client` 1:10.0p1-7+deb13u4, hashed Python packages that match the gate lock, no
+  setuptools left, user 10001 and no `vendor/` (pins in `deploy/pins.json`). The manifests in
+  `deploy/k8s/bladerunner-system/` replace the legacy `deploy/k8s/` (removed): a read-only
+  controller Role per huntable namespace, the `bladerunner-session-observe` and
+  `bladerunner-session-contain` cluster roles (contain with the Calico groups), a granter that
+  may only bind those two roles and never escalate, update or patch, admission policies for the
+  session binding shape and for the sensor attach (sensor digest a placeholder until TASK-014),
+  the controller pod with the token in the controller container only and the keys in the engine
+  only, and ingress to the granter and actuator from the controller pod only. The gate holds
+  `src/bladerunner/controller` to the 90 % floor.
+- TASK-024, batch c3 (ADR-014, ADR-011): `bladerunner.k8s.client`, a minimal Kubernetes API
+  client on `http.client` and `ssl` (no new dependency): TLS always verified against the given CA
+  with the host name checked (no option turns it off), the token file read again on every
+  request, response bodies capped at `MAX_RESPONSE_BYTES` (4 MiB), and 401, 403, 404, 409 and 422
+  raised as `Unauthorized`, `Forbidden`, `NotFound`, `Conflict` and `Unprocessable`.
+  `bladerunner.k8s.resolver.KubeTargetResolver` reads the uid of a Pod, Deployment, ReplicaSet or
+  StatefulSet and asks nothing of the API for another kind, another cluster than the configured
+  one or a namespace that is not huntable; a 404 is `None`, any other failure raises.
+  `bladerunner.policy.capability`: orders across processes carry an HMAC-SHA256 over their
+  canonical JSON (`order_id`, `kind`, `session_id`, `decision_id`, `action`, `target` with its
+  uid, `exp` at most 60 s ahead, `nonce`), with two keys, `K_act` and `K_grant`; the receiver
+  checks the MAC (`hmac.compare_digest`), the shape, the kind, the action, the expiry and the
+  single use of the nonce (bounded table, `busy` when full). The engine signs each order with
+  `K_act` when it holds it (`ActionOrder.signed`), and `policy.remote.RemoteActuator` carries it
+  over HTTP. `bladerunner.k8s.actuator.KubernetesActuator` acts only on an order it verified:
+  every JSON patch starts with a `test` of `/metadata/uid`, every DELETE carries
+  `preconditions.uid`, a decision stays bound to one target uid, and its cancel table is read right
+  before each call; a canceled decision is `canceled` only if no call had started, otherwise
+  `canceled_partial`. Its only action is the test label `bladerunner.io/quarantine`, on no rung.
+  `GuardedActuator.apply`, `revert` and `_guard` are sealed (a subclass that redefines one is a
+  `TypeError`), the base calls `_guard` through the class, never through the instance, and the
+  engine calls `GuardedActuator.apply(actuator, order)` and refuses an object whose type is not a
+  `GuardedActuator` subclass, whatever its `__class__` says, or that carries `apply`, `revert` or
+  `_guard` on its instance: at construction (`TypeError`) and again before each call (the new
+  result `actuator_tampered`, nothing called). An actuator's `canceled` (in process or
+  from the remote actuator) counts only when the order's token was canceled before the base
+  started the hook (`CancelToken.canceled_before_start`); any other, a hook that canceled its own
+  token or an abort that landed while the hook ran, is recorded as `canceled_after_start` and its
+  `containment_active` entry stays `authorized`: it may have been applied. Python is not a sandbox, so
+  these hold against a careless or unwired actuator, not hostile code in the controller's process.
+  Observations are redacted in a long-lived worker process
+  (`python -I -m bladerunner.hunt.redaction_worker`, empty environment, the fingerprint key sent
+  with each request over its stdin) when the evidence store is given one. Each session owns its
+  own worker (`EvidenceStore(..., redaction=RedactionWorker())`, one new worker per store; a worker
+  handed to a second store is refused), so a hostile event in one session never loses another
+  session's observations. Its process starts with the first observation and is killed, without
+  waiting, when the session is sealed, aborted or past its TTL. A request's deadline (2 s by
+  default) starts when the worker receives it, never while it waits for the one before. Past its
+  deadline or when the worker fails, the worker is killed and started again; when the session is
+  closing it is killed and not started again. The observation is stored as
+  `[evidence lost: redaction timeout]` (or `session closing`, `redaction failed`) with the
+  fingerprint the store computes; an abort never waits for it.
+- TASK-024, batch c2: at most `MAX_CONCURRENT_SSH_KEYGEN` (4) `ssh-keygen` processes run at once;
+  a run that finds no slot within `SSH_KEYGEN_SLOT_WAIT_S` (5 s) starts nothing and the approval
+  is rejected with the new reason `signer_busy`, without spending its nonce. A signature costs at
+  most `MAX_FALLBACK_PRINCIPALS` (8) `verify` runs. The engine process loads the signer
+  configuration at startup (`bladerunner.config.start_signer`, JSON, in Kubernetes
+  `/etc/bladerunner/signer/config.json`; no environment variable): a missing or malformed file
+  stops it, and the path is logged and recorded in `session.json` (`signer_config`).
+  `ssh-keygen` is checked again just before every run, and on Linux the checked inode runs by its
+  descriptor (`O_PATH|O_NOFOLLOW`, `/proc/self/fd/N`). A failed probe is run again after 60 s,
+  once. A tool that stops being trusted in the middle of a request raises `SshKeygenUntrusted`
+  (`verify` and `find_principals` included) and the request is `signer_tool_untrusted`, not
+  `unknown_signer`. On POSIX nonce files are created relative to the opened directory (`dir_fd`,
+  `O_DIRECTORY|O_NOFOLLOW`); Windows keeps the path and its window, documented in `SECURITY.md`.
+  `bladerunner approve` asks for a confirmation (default no) unless `--yes`, signs nothing without
+  a terminal and without `--yes`, prints at most 64 verdict lines of 200 characters (more needs
+  `--show-all`) and reads the evidence once (`verify_prefix(..., visit=)`). `SECURITY.md` and
+  `docs/operators.md` state the `allowed_signers` rule, one person, one principal; a persona field
+  is proposed for M2 (D19).
+- TASK-024, batch c1: an abort, a due TTL or a passed deadline cancels the order of an authorized
+  action (`CancelToken` in `ActionOrder`): `GuardedActuator` asks it before the hook and reports
+  `canceled`, and `containment_active` says `canceled` when no attempt had started (`authorized`
+  still means it may have been applied). `transition_rejected` events are capped like the
+  approval rejections. `decide` and `execute` take at most `MAX_SIGNATURES` approvals
+  (`too_many_approvals`, before any `ssh-keygen` run). The retry of a failed signed skip needs a
+  new signature (D17). The resolver never runs under the session's lock, and a resolver that
+  fails is `target_unresolved` (`DecisionRefused`). `ApprovalVerifier.verify` is now `_verify`
+  and needs the session's engine binding (ADR-014, decision D).
 - Corroborations are no longer taken as proof (ADR-012): with invented detector names a proposer
   met any threshold, and on rungs 3 and 4 the signer never saw the verdicts. Each verdict in
   `proposal_opened` is recorded as `declared_by: "proposer"`; `load_policy` and the thresholds
@@ -150,6 +400,19 @@ Versioning: [Semantic Versioning](https://semver.org/).
   joined, and U+0345 no longer turns into a letter before the phrases are looked up (TASK-023).
 
 ### Added
+- TASK-024 (ADR-014, block c) in one place; the details are in the batch entries under
+  Security above. The control plane is deployed to `bladerunner-system`
+  (`deploy/k8s/bladerunner-system/`, one image pinned by digest) as a controller pod with two
+  containers (`controller` and `engine`, joined by two Unix sockets speaking wire protocol v1),
+  a `granter` and an `actuator`; the controller only reads at rest, and the granter creates and
+  deletes per-session RoleBindings (observe, contain) that the reaper also removes at their
+  expiry. `bladerunner-ctl` drives sessions and proposals through `kubectl exec`.
+  `deploy/kind/up.sh` builds the `kind-bladerunner` cluster, integration tests and the
+  `integration` CI job run on it (`scripts/verify.py --require-integration`), and
+  `docs/runbooks/emergency-shutdown.md` stops everything with `kubectl` and `bash` only. ADR-014
+  has amendments of 2026-12-10 (process split) and 2026-12-11 (operator commands and the bounds
+  of an unsigned open). What moves on: the containment checker (TASK-016) and the sensor stream
+  reader and sensor image (TASK-014).
 - TASK-013: the CCHIA Security Compiler, vendored as the git submodule
   `vendor/cchia-security-skills` pinned to `e44981d13161b9535f942d22a1fc105a84b787e7`
   (Apache-2.0, attributed in `NOTICE`), runs before and after a hunt session
@@ -293,6 +556,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   it with the hunt session demo in its `demo` control (TASK-022).
 
 ### Changed
+- `HuntSession` takes the engine gate and the approval gate from two mixins,
+  `hunt/engine_gate.py` and `hunt/approval_gate.py`, with no change of behaviour (TASK-024).
 - ADR-013 (suspend mechanism and the rule for pods with probes) accepted from the TASK-025
   measurements: pin the controllers first, then quarantine and isolate, verify, and suspend only
   where measured to hold; rung 2 denies with a `ClusterNetworkPolicy` (Admin tier) or a Calico

@@ -1,0 +1,248 @@
+# The controller pod (ADR-014 1; D5, as amended on 2026-12-10): two containers that share no
+# process namespace and run as different users.
+# - controller: everything hostile before it is an event: the target resolver, the sensor
+#   ingest (normalizer and a redaction worker per session), and the operator's socket for
+#   bladerunner-ctl. The only container with a ServiceAccount token (projected below; the pod
+#   mounts none by default). It mounts no capability key. Its redaction workers are child
+#   processes with an empty environment that never open the token. It serves the resolver
+#   socket, answered to the engine's uid only.
+# - engine: the sessions, their policy engines, the signature verifier, the nonce store, the
+#   evidence and the cancel sender. No token. It mounts K_act, K_grant and the immutable signer
+#   ConfigMap, serves a Unix socket in the engine-socket emptyDir that answers the controller's
+#   uid only, and mounts the resolver-socket emptyDir read-only to reach the controller.
+# The policy files are mounted one by one with subPath: a ConfigMap volume serves each key as a
+# symlink, which the policy loader refuses (not a regular file).
+# One replica, recreated rather than rolled, so two controllers never run at once.
+# The evidence folder is an emptyDir in M1: it does not outlive the pod (declared). Its
+# sizeLimit (1Gi) is engine.sessions.EVIDENCE_VOLUME_BYTES: the engine's evidence quota
+# (768 MiB over every session) plus 256 MiB of headroom for what is always written (transitions,
+# seals, the nonce store), so a controller cannot get the pod evicted for its evidence.
+# Every container has CPU and memory requests and limits: the pod is never BestEffort.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bladerunner-controller
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/name: bladerunner-controller
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bladerunner-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bladerunner-controller
+        app.kubernetes.io/part-of: bladerunner
+    spec:
+      serviceAccountName: bladerunner-controller
+      automountServiceAccountToken: false
+      shareProcessNamespace: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: bladerunner:0.1.0@sha256:2df0650acec710bd703801e5ee1ba10cba600d3defba1261a3e439123382ac2e
+          imagePullPolicy: IfNotPresent
+          command: ["bladerunner-controller", "--config", "/etc/bladerunner/controller/config.json"]
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts:
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: controller-config
+              mountPath: /etc/bladerunner/controller
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/policy.json
+              subPath: policy.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/namespaces.json
+              subPath: namespaces.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/thresholds.json
+              subPath: thresholds.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/allowed_signers
+              subPath: allowed_signers
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/policy.schema.json
+              subPath: schema/policy.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/namespaces.schema.json
+              subPath: schema/namespaces.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/thresholds.schema.json
+              subPath: schema/thresholds.schema.json
+              readOnly: true
+            # The controller connects to the engine's socket and never writes there.
+            - name: engine-socket
+              mountPath: /run/bladerunner/engine
+              readOnly: true
+            - name: control-socket
+              mountPath: /run/bladerunner/control
+            - name: resolver-socket
+              mountPath: /run/bladerunner/resolver
+            - name: controller-tmp
+              mountPath: /tmp
+        - name: engine
+          image: bladerunner:0.1.0@sha256:2df0650acec710bd703801e5ee1ba10cba600d3defba1261a3e439123382ac2e
+          imagePullPolicy: IfNotPresent
+          command: ["bladerunner-engine", "--config", "/etc/bladerunner/engine/config.json"]
+          securityContext:
+            runAsUser: 10002
+            runAsGroup: 10002
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts:
+            - name: engine-config
+              mountPath: /etc/bladerunner/engine
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/policy.json
+              subPath: policy.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/namespaces.json
+              subPath: namespaces.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/thresholds.json
+              subPath: thresholds.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/allowed_signers
+              subPath: allowed_signers
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/policy.schema.json
+              subPath: schema/policy.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/namespaces.schema.json
+              subPath: schema/namespaces.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/thresholds.schema.json
+              subPath: schema/thresholds.schema.json
+              readOnly: true
+            - name: signer
+              mountPath: /etc/bladerunner/signer
+              readOnly: true
+            - name: k-act
+              mountPath: /etc/bladerunner/keys/act
+              readOnly: true
+            - name: k-grant
+              mountPath: /etc/bladerunner/keys/grant
+              readOnly: true
+            - name: engine-socket
+              mountPath: /run/bladerunner/engine
+            # The engine connects to the controller's resolver socket and never writes there.
+            - name: resolver-socket
+              mountPath: /run/bladerunner/resolver
+              readOnly: true
+            - name: evidence
+              mountPath: /var/lib/bladerunner/evidence
+            - name: engine-tmp
+              mountPath: /tmp
+      volumes:
+        - name: kube-api-access
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: controller-config
+          configMap:
+            name: bladerunner-controller-config
+        - name: engine-config
+          configMap:
+            name: bladerunner-engine-config
+        - name: signer
+          configMap:
+            name: bladerunner-signer
+        - name: policy
+          configMap:
+            name: bladerunner-policy
+            items:
+              - {key: policy.json, path: policy.json}
+              - {key: namespaces.json, path: namespaces.json}
+              - {key: thresholds.json, path: thresholds.json}
+              - {key: allowed_signers, path: allowed_signers}
+              - {key: policy.schema.json, path: schema/policy.schema.json}
+              - {key: namespaces.schema.json, path: schema/namespaces.schema.json}
+              - {key: thresholds.schema.json, path: schema/thresholds.schema.json}
+        - name: k-act
+          secret:
+            secretName: bladerunner-k-act  # pragma: allowlist secret - the name of a Secret, not its value
+            defaultMode: 0440
+            items:
+              - key: k_act
+                path: k_act
+        - name: k-grant
+          secret:
+            secretName: bladerunner-k-grant  # pragma: allowlist secret - the name of a Secret, not its value
+            defaultMode: 0440
+            items:
+              - key: k_grant
+                path: k_grant
+        - name: engine-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: control-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: resolver-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: evidence
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: controller-tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: engine-tmp
+          emptyDir:
+            sizeLimit: 64Mi

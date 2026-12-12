@@ -37,3 +37,27 @@ def test_the_operator_guide_is_linked_from_the_readme_and_the_architecture() -> 
     for name in ("README.md", "docs/architecture.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
         assert "operators.md#rung-4-two-signatures" in text, f"{name} does not link the guide"
+
+
+GOVERNANCE_RULE = "one person, one principal"
+
+
+def test_two_persons_means_distinct_principals_governed_by_the_signers_file() -> None:
+    """D19: the engine counts principals, not people. The guides say so and state the rule that
+    the owners of ``allowed_signers`` follow; a persona field is only proposed for M2."""
+    for name in ("SECURITY.md", "docs/operators.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        for fact in ("distinct principals", GOVERNANCE_RULE, "allowed_signers", "M2"):
+            assert fact in text, f"{name} does not state {fact!r}"
+
+
+def test_the_operator_guide_documents_the_signer_deployment() -> None:
+    text = (ROOT / "docs" / "operators.md").read_text(encoding="utf-8")
+    for fact in (
+        "/etc/bladerunner/signer/config.json",
+        "start_signer",
+        "--yes",
+        "--show-all",
+        "location",
+    ):
+        assert fact in text, f"docs/operators.md does not mention {fact!r}"

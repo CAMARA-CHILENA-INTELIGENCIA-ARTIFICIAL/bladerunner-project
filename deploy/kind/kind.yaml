@@ -1,0 +1,12 @@
+# kind-bladerunner (design D3): one node for the phase, the demo and the integration tests, so CI
+# stays fast. No default CNI: Calico comes from the spike's pinned manifest (calico/), with
+# Calico's default pod CIDR. The node image by digest, as spikes/containment/pins.json pins it.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: bladerunner
+networking:
+  disableDefaultCNI: true
+  podSubnet: 192.168.0.0/16
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5

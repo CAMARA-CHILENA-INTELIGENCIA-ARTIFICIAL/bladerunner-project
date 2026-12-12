@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
 REVIEW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "claude-review.yml"
@@ -50,10 +52,10 @@ def test_ci_installs_nothing_without_hashes() -> None:
         assert locked or project, command
 
 
-def test_ci_installs_the_project_without_build_isolation_in_both_jobs() -> None:
+def test_ci_installs_the_project_without_build_isolation_in_every_job() -> None:
     installs = _ci_installs()
-    assert installs.count("pip install --no-deps --no-build-isolation -e .") == 2
-    assert installs.count("pip install --require-hashes --no-deps -r requirements-gate.txt") == 2
+    assert installs.count("pip install --no-deps --no-build-isolation -e .") == 3
+    assert installs.count("pip install --require-hashes --no-deps -r requirements-gate.txt") == 3
 
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -112,3 +114,50 @@ def test_codeql_ignores_the_vendored_submodule() -> None:
     assert "- vendor/**" in lines
     workflow = (WORKFLOWS / "codeql.yml").read_text(encoding="utf-8")
     assert "config-file: ./.github/codeql/codeql-config.yml" in workflow
+
+
+PINS = WORKFLOWS.parents[1] / "spikes" / "containment" / "pins.json"
+
+
+def _job(path: Path, name: str) -> list[str]:
+    """The lines of one job of a workflow, from ``  <name>:`` to the next job."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    start = lines.index(f"  {name}:")
+    end = next(
+        (i for i in range(start + 1, len(lines)) if re.match(r"^  [A-Za-z0-9_-]+:\s*$", lines[i])),
+        len(lines),
+    )
+    return lines[start:end]
+
+
+def test_ci_has_an_integration_job_on_kind_bladerunner() -> None:
+    """C22: the integration job brings up kind-bladerunner with the same script as the
+    workstation and runs the marked tests through the gate's judge, so all skipped or none
+    collected fails the job as it fails the gate (c4a2 review M4)."""
+    job = [line.strip() for line in _job(CI, "integration")]
+    assert "runs-on: ubuntu-latest" in job
+    assert "run: bash deploy/kind/up.sh" in job
+    assert "run: python scripts/verify.py --integration-only" in job
+    assert not [line for line in job if "pytest" in line and line.startswith("run:")]
+    assert "if: always()" in job and "run: bash deploy/kind/down.sh" in job
+    assert not [line for line in job if line.startswith("permissions:")]
+
+
+def test_the_integration_job_installs_kind_and_kubectl_by_their_pinned_sha256() -> None:
+    downloads = json.loads(PINS.read_text(encoding="utf-8"))["downloads"]
+    text = "\n".join(_job(CI, "integration"))
+    for key in ("kind-linux-amd64", "kubectl-linux-amd64"):
+        entry = downloads[key]
+        assert entry["url"] in text, key
+        assert entry["sha256"].removeprefix("sha256:") in text, key
+    assert text.count("sha256sum -c -") == 2
+
+
+def test_every_action_in_ci_is_pinned_by_commit_and_permissions_stay_read_only() -> None:
+    text = CI.read_text(encoding="utf-8")
+    uses = re.findall(r"uses:\s*(\S+)", text)
+    assert uses
+    for ref in uses:
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", ref), ref
+    assert re.search(r"^permissions:\n  contents: read\n", text, re.MULTILINE)
+    assert text.count("permissions:") == 1

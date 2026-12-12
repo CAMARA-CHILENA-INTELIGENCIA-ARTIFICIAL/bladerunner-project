@@ -15,9 +15,9 @@ give the same decision. It runs these steps, in this order:
    (``ACTION_RUNGS``), even in a ``Policy`` built by hand;
 6. ``observe`` mode only proposes, at every rung;
 7. thresholds may lower the rung, never raise it;
-8. the ladder: one rung above the highest verified, or the rung whose containment just failed on
-   this same proposal (a retry); any other rung only with a signed skip whose justification is
-   stored in the evidence. A failed rung never makes a lower unverified rung reachable;
+8. the ladder: one rung above the highest verified; any other rung only with a signed skip whose
+   justification is stored in the evidence. A retry of a skip whose containment failed is a skip
+   again and needs a new signature (D17): an approval is good for one attempt;
 9. corroboration for rungs 3 and 4, a matching approval (one that also signs the proposal's
    verdicts, ``corroborations_sha256``) wherever a signature is required, and two distinct
    people for the rungs the policy names and always for rung 4;
@@ -38,7 +38,8 @@ goes through the session's gated methods, which check its MAC'd decisions:
   recorded and records the decision (a ``reject`` also closes the proposal);
 * ``execute`` checks the decision again, settles its approvals and authorizes in one step under
   the session's lock, then calls the one actuator of the action, outside the lock, with a one-use
-  capability, and records ``action_finished`` whatever the actuator did;
+  capability (and, when the engine holds ``K_act``, the order signed for the actuator process,
+  ADR-014), and records ``action_finished`` whatever the actuator did;
 * ``verify`` asks the ``ContainmentChecker`` whether the containment held and records it;
 * ``conclude`` closes with the containment in place, ``continue_hunt`` keeps hunting.
 
@@ -49,10 +50,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import logging
 import math
 import re
 import threading
+import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -60,6 +64,7 @@ from typing import Any, NoReturn, Protocol
 
 from bladerunner.approval.payload import ApprovalPayload
 from bladerunner.approval.verifier import (
+    MAX_SIGNATURES,
     MUST_BE_TWO_PERSON,
     ApprovalRejected,
     ApprovalVerifier,
@@ -69,7 +74,13 @@ from bladerunner.approval.verifier import (
 )
 from bladerunner.hunt.clock import Clock
 from bladerunner.hunt.corroborations import corroborations_sha256
-from bladerunner.hunt.gate import EngineBinding, EngineView, decision_bytes
+from bladerunner.hunt.gate import (
+    CANCELED_AFTER_START,
+    CancelToken,
+    EngineBinding,
+    EngineView,
+    decision_bytes,
+)
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import (
     PROPOSAL_ID,
@@ -89,12 +100,16 @@ from bladerunner.hunt.session import (
     TransitionRejected,
 )
 from bladerunner.policy.actuators import (
+    CANCELED,
+    SEALED,
     ActionOrder,
     ActionResult,
     Actuator,
     GuardedActuator,
     _issue_capability,
 )
+from bladerunner.policy.capability import KIND_ACT, OrderKey, OrderTarget, new_order, sign_order
+from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import (
     MAX_DECLARED_CORROBORATIONS,
     MIN_CORROBORATIONS_FLOOR,
@@ -111,6 +126,7 @@ from bladerunner.policy.models import (
     Proposal,
     Rung,
 )
+from bladerunner.policy.remote import parse_url, post_envelope
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +139,8 @@ NAMESPACE_NOT_HUNTABLE = "namespace_not_huntable"
 EVIDENCE_MISSING = "evidence_missing"
 TARGET_NOT_FOUND = "target_not_found"
 TARGET_UID_MISMATCH = "target_uid_mismatch"
+# The resolver failed (not a 404, which is ``target_not_found``): nothing is opened or authorized.
+TARGET_UNRESOLVED = "target_unresolved"
 ACTION_NOT_IN_RUNG = "action_not_in_rung"
 SKIP_JUSTIFICATION_INVALID = "skip_justification_invalid"
 # Reasons that leave it as a proposal.
@@ -145,6 +163,7 @@ REJECT_REASONS = frozenset(
         EVIDENCE_MISSING,
         TARGET_NOT_FOUND,
         TARGET_UID_MISMATCH,
+        TARGET_UNRESOLVED,
         ACTION_NOT_IN_RUNG,
         SKIP_JUSTIFICATION_INVALID,
     }
@@ -190,16 +209,17 @@ class LadderState:
     """How far the containment ladder went in this session.
 
     ``highest_verified`` is the highest rung whose containment held (0 if none).
-    ``failed_rung`` is the rung whose containment failed on the open proposal, which may retry
-    it. The session forgets it as soon as that proposal ends, so it never reaches another one.
+    ``failed_rung`` is the rung whose containment failed on the open proposal. The session forgets
+    it as soon as that proposal ends, so it never reaches another one. It makes no rung reachable
+    (D17): a failed rung above ``highest_verified + 1`` was reached by a signed skip, and an
+    approval is good for one attempt, so its retry is a skip again and needs a new signature.
     """
 
     highest_verified: int
     failed_rung: int | None
 
     # The caller builds it from the session's own ``containment_verified`` and
-    # ``containment_failed`` records: ``failed_rung`` makes that one rung reachable again without a
-    # skip, and no other.
+    # ``containment_failed`` records.
 
     def __post_init__(self) -> None:
         _require(_whole(self.highest_verified, 0, 4), "ladder: highest_verified is a rung 0-4")
@@ -214,9 +234,9 @@ class LadderState:
         return min(self.highest_verified + 1, int(Rung.TERMINATE))
 
     def reachable(self, rung: int) -> bool:
-        """ADR-010: whether ``rung`` is reachable without a signed skip. That is one rung above
-        the highest verified, or a retry of the rung that just failed; never anything between."""
-        return rung <= self.highest_verified + 1 or rung == self.failed_rung
+        """ADR-010: whether ``rung`` is reachable without a signed skip: one rung above the
+        highest verified at most. A retry of a failed skip is not (D17): it needs a new one."""
+        return rung <= self.highest_verified + 1
 
 
 @dataclass(frozen=True)
@@ -470,7 +490,19 @@ UNSIGNED_VALIDITY = timedelta(seconds=60)
 # What ``execute`` reports when the actuator raised, or returned something else than its result.
 ACTUATOR_ERROR = "actuator_error"
 ACTUATOR_BAD_RESULT = "actuator_bad_result"
+# The actuator carries a sealed name (apply, revert, _guard) on the instance: it is not called.
+ACTUATOR_TAMPERED = "actuator_tampered"
 SESSION_CLOSED = "session_closed"
+# ``execute`` could not sign the order for the actuator process: nothing was authorized.
+ORDER_UNSIGNABLE = "order_unsignable"
+# The granter did not grant the session's contain binding in time: the actuator is not called.
+CONTAIN_NOT_GRANTED = "contain_not_granted"
+# How long ``execute`` waits for the granter's answer to ``grant_contain``.
+GRANT_WAIT_S = 5.0
+# Approvals that one ``decide`` or ``execute`` takes: as many as one request may carry signatures,
+# which covers the two people of a two-person rung.
+MAX_APPROVALS = MAX_SIGNATURES
+TOO_MANY_APPROVALS = "too_many_approvals"
 
 
 class ProposalRejected(ValueError):
@@ -499,9 +531,18 @@ class ContainmentChecker(Protocol):
     def check(self, order: ActionOrder) -> bool: ...
 
 
+class NoContainmentChecker:
+    """There is no containment checker (until TASK-016 brings it). ``verify`` never calls it: it
+    records the containment as unverified, never as held or failed (c4a3 review M2, rule 5)."""
+
+    def check(self, order: ActionOrder) -> bool:
+        raise NotImplementedError("there is no containment checker")
+
+
 @dataclass(frozen=True)
 class VerificationResult:
-    """What ``verify`` found and recorded (``containment_verified``)."""
+    """What ``verify`` found and recorded (``containment_verified``, or
+    ``containment_unverified`` when there is no checker: ``checked`` is then False)."""
 
     decision_id: str
     rung: Rung
@@ -509,6 +550,7 @@ class VerificationResult:
     target_uid: str
     held: bool
     state: State
+    checked: bool = True
 
 
 # What identifies an approval between ``decide`` and ``execute``.
@@ -570,13 +612,158 @@ def _check_verifier(verifier: ApprovalVerifier, policy: Policy) -> None:
         raise ValueError(f"the verifier does not enforce this policy: {', '.join(mismatches)}")
 
 
+# The action of a cancel order, which every actuator process executes (``k8s.actuator``).
+CANCEL_ORDER = "cancel"
+MAX_WATCHED = 4096
+MAX_CANCEL_OUTCOMES = 256
+SEND_FAILED = "send_failed"
+
+
+@dataclass
+class _Watch:
+    session_id: str
+    decision_id: str
+    target: OrderTarget
+
+
+class CancelSender:
+    """Sends ``cancel(decision_id)``, signed with ``K_act``, to the actuator process for each
+    order whose ``CancelToken`` is canceled while its action runs (ADR-014 3, D7.2).
+
+    The abort path never calls it: an abort only flips the token, which takes no lock. The
+    engine ``watch``es each signed order just before the actuator is called and ``unwatch``es it
+    when the call returns; a thread of this sender (``start``) polls the watched tokens every
+    ``poll_s`` and, for each one canceled, signs a fresh cancel order and posts it, at most
+    ``timeout_s`` per post, once per decision. An action that finished uncanceled is forgotten.
+    The outcome of each send, the actuator's detail (``canceled_late``, ``canceled_clean``) or
+    ``send_failed``, is logged and kept, the last ``MAX_CANCEL_OUTCOMES`` (``outcomes``): the
+    session is closed by then and records nothing more. At most ``MAX_WATCHED`` orders are
+    watched at a time; past it an order is not watched (logged), and the actuator still stops at
+    the order's expiry and the token's own deadline.
+    """
+
+    def __init__(
+        self,
+        key: OrderKey,
+        url: str,
+        *,
+        timeout_s: float = 2.0,
+        poll_s: float = 0.05,
+        clock: Callable[[], float] = time.time,
+        post: Callable[[str, bytes, float], tuple[bool, str]] | None = None,
+    ) -> None:
+        if type(key) is not OrderKey:
+            raise TypeError("key must be an OrderKey")
+        host, port = parse_url(url)
+        if not timeout_s > 0 or not poll_s > 0:
+            raise ValueError("timeout_s and poll_s must be positive")
+
+        def post_http(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+            return post_envelope(host, port, envelope, timeout_s)
+
+        self._key = key
+        self._url = url
+        self._timeout_s = timeout_s
+        self._poll_s = poll_s
+        self._clock = clock
+        self._post = post if post is not None else post_http
+        self._lock = threading.Lock()
+        self._watched: dict[CancelToken, _Watch] = {}
+        self._outcomes: deque[tuple[str, str]] = deque(maxlen=MAX_CANCEL_OUTCOMES)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def watch(
+        self, token: CancelToken, session_id: str, decision_id: str, target: TargetRef
+    ) -> None:
+        """For the engine: watch ``token`` from just before the actuator is called."""
+        watch = _Watch(
+            session_id,
+            decision_id,
+            OrderTarget(
+                kind=target.kind, namespace=target.namespace, name=target.name, uid=target.uid
+            ),
+        )
+        with self._lock:
+            if len(self._watched) >= MAX_WATCHED:
+                logger.error("%s: too many orders watched; no cancel will be sent", decision_id)
+                return
+            self._watched[token] = watch
+
+    def unwatch(self, token: CancelToken) -> None:
+        """For the engine, once the actuator returned: forget an order that was not canceled."""
+        with self._lock:
+            if not token.canceled:
+                self._watched.pop(token, None)
+
+    def watched(self) -> int:
+        with self._lock:
+            return len(self._watched)
+
+    def outcomes(self) -> list[tuple[str, str]]:
+        """``(decision_id, outcome)`` of the last sends, oldest first."""
+        with self._lock:
+            return list(self._outcomes)
+
+    def poll_once(self) -> None:
+        """Send the cancel of every watched order whose token is canceled."""
+        with self._lock:
+            due = [token for token in self._watched if token.canceled]
+            sends = [self._watched.pop(token) for token in due]
+        for watch in sends:
+            self._send(watch)
+
+    def _send(self, watch: _Watch) -> None:
+        try:
+            order = new_order(
+                kind=KIND_ACT,
+                session_id=watch.session_id,
+                decision_id=watch.decision_id,
+                action=CANCEL_ORDER,
+                target=watch.target,
+                now=self._clock(),
+            )
+            _, outcome = self._post(self._url, sign_order(self._key, order), self._timeout_s)
+        except Exception as exc:  # noqa: BLE001 - a failed send is recorded, never raised
+            logger.error("%s: the cancel was not sent: %s", watch.decision_id, type(exc).__name__)
+            outcome = SEND_FAILED
+        else:
+            logger.info("%s: cancel sent, the actuator answered %s", watch.decision_id, outcome)
+        with self._lock:
+            self._outcomes.append((watch.decision_id, outcome))
+
+    def start(self) -> None:
+        """Poll in a daemon thread until ``close``."""
+        with self._lock:
+            if self._thread is not None:
+                raise RuntimeError("the sender is started once")
+            self._thread = threading.Thread(target=self._loop, name="cancel-sender", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._poll_s):
+            self.poll_once()
+
+    def close(self) -> None:
+        """Stop polling; a post in progress ends within its timeout."""
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(self._timeout_s + 1)
+
+
 class PolicyEngine:
     """The deterministic policy engine of one hunt session: the only caller of an actuator.
 
     ``actuators`` holds one actuator per action, each on the rung of its action; they are given
-    here and nowhere else. ``verifier`` must enforce ``policy``: the same signers, roles and
+    here and nowhere else. Each must be an instance of a ``GuardedActuator`` subclass (its type,
+    not what its ``__class__`` claims) that keeps the sealed ``apply``, ``revert`` and ``_guard``
+    of the base. ``order_key`` is ``K_act``: with it, every order also carries its signed form
+    (``ActionOrder.signed``) for the actuator process. ``verifier`` must enforce ``policy``: the same signers, roles and
     two-person rungs, and approvals valid no longer than the policy allows (``ValueError``). ``clock`` must be the session's clock (``bind`` checks it), so the
-    engine and the session measure time alike.
+    engine and the session measure time alike. With a ``grant_sender`` (the engine process's),
+    ``execute`` asks the granter for the session's contain binding before the actuator is called
+    (C17), and calls it only if the granter granted it.
     """
 
     def __init__(
@@ -586,6 +773,10 @@ class PolicyEngine:
         verifier: ApprovalVerifier,
         checker: ContainmentChecker,
         clock: Clock,
+        *,
+        order_key: OrderKey | None = None,
+        cancel_sender: CancelSender | None = None,
+        grant_sender: GrantSender | None = None,
     ) -> None:
         if not isinstance(policy, Policy):
             raise TypeError("policy must be a loaded Policy")
@@ -598,10 +789,24 @@ class PolicyEngine:
             getattr(clock, "monotonic", None)
         ):
             raise TypeError("clock must have now() and monotonic()")
+        if order_key is not None and type(order_key) is not OrderKey:
+            raise TypeError("order_key must be an OrderKey")
+        if cancel_sender is not None:
+            if type(cancel_sender) is not CancelSender:
+                raise TypeError("cancel_sender must be a CancelSender")
+            if order_key is None:
+                raise ValueError("a cancel sender needs the engine to sign its orders (order_key)")
+        if grant_sender is not None and type(grant_sender) is not GrantSender:
+            raise TypeError("grant_sender must be a GrantSender")
         by_action: dict[ActionName, Actuator] = {}
         for actuator in actuators:
-            if not isinstance(actuator, GuardedActuator):
+            kind = type(actuator)  # not __class__, which an object may fake
+            if not issubclass(kind, GuardedActuator):
                 raise TypeError("an actuator must be a GuardedActuator")
+            if any(getattr(kind, name) is not getattr(GuardedActuator, name) for name in SEALED):
+                raise TypeError("an actuator may not redefine apply, revert or _guard")
+            if _sealed_on_instance(actuator):
+                raise TypeError("an actuator may not carry apply, revert or _guard on its instance")
             action = ActionName(actuator.action)
             if ACTION_RUNGS[action] != actuator.rung:
                 raise ValueError(f"the actuator for {action.value} is on the wrong rung")
@@ -613,6 +818,9 @@ class PolicyEngine:
         self._verifier = verifier
         self._checker = checker
         self._clock = clock
+        self._order_key = order_key
+        self._cancel_sender = cancel_sender
+        self._grant_sender = grant_sender
         self._lock = threading.Lock()
         self._session: HuntSession | None = None
         self._binding: EngineBinding | None = None
@@ -674,7 +882,17 @@ class PolicyEngine:
         failure = _scope_failure(valid, view, self._policy)
         if failure is not None:
             self._reject_draft(failure, valid.model_dump(mode="json"))
-        current = self._verifier.resolver.current_uid(valid.target)
+        try:
+            current = self._verifier.resolver.current_uid(valid.target)
+        except Exception as exc:  # any failure of the resolver is a refusal
+            logger.error("the target resolver failed at propose: %s", type(exc).__name__)
+            session.engine_reject_draft(
+                binding,
+                actor=ENGINE_ACTOR,
+                reason=TARGET_UNRESOLVED,
+                proposal=valid.model_dump(mode="json"),
+            )
+            raise DecisionRefused(TARGET_UNRESOLVED) from exc
         if current is None:
             self._reject_draft(TARGET_NOT_FOUND, valid.model_dump(mode="json"))
         if current != valid.target.uid:
@@ -804,7 +1022,8 @@ class PolicyEngine:
         session goes on to ``verifying`` and its deadline still applies. The result is returned
         in every case. If the session closed while the actuator ran, ``action_finished`` cannot
         be recorded: the error is logged and ``containment_active`` lists the action as
-        authorized.
+        authorized. The order carries a ``CancelToken`` that the session cancels when it stops the
+        action; an actuator that sees it canceled applies nothing and reports ``canceled``.
 
         For every rung, signed or not, the target is resolved again just before that step, outside
         the session's lock: an object that is gone (``target_not_found``) or has another UID than
@@ -832,15 +1051,21 @@ class PolicyEngine:
                 raise DecisionRefused("decision_used")
         prepared = tuple(self._verifier.prepare(request) for request in requests)  # ssh-keygen
         self._match_approvals(decision, entry, prepared)
-        current = self._verifier.resolver.current_uid(entry.proposal.target)  # I/O: no lock held
+        try:
+            current = self._verifier.resolver.current_uid(entry.proposal.target)  # I/O: no lock
+        except Exception as exc:  # any failure of the resolver is a refusal
+            logger.error("the target resolver failed at execute: %s", type(exc).__name__)
+            raise DecisionRefused(TARGET_UNRESOLVED) from exc
         if current is None:
             raise DecisionRefused(TARGET_NOT_FOUND)
         if current != entry.proposal.target.uid:
             raise DecisionRefused(TARGET_UID_MISMATCH)
+        signed = self._signed(binding, decision.decision_id, action, entry.proposal.target)
         with self._lock:  # the look that counts, taken with the mark
             if entry.used:
                 raise DecisionRefused("decision_used")
             entry.used = True
+        token = CancelToken()  # the session cancels it if it stops the action
         try:
             session.engine_authorize(
                 binding,
@@ -848,6 +1073,7 @@ class PolicyEngine:
                 actor=ENGINE_ACTOR,
                 gate=self._gate(decision, prepared),
                 settlements=[approval.settlement for approval in prepared],
+                cancel=token,
             )
         except TransitionRejected as exc:
             raise DecisionRefused("not_authorized") from exc
@@ -862,8 +1088,19 @@ class PolicyEngine:
         if closed:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
-        capability = _issue_capability(decision.decision_id, action, target)
-        result = self._apply(actuator, ActionOrder(decision.decision_id, target, capability))
+        if self._contain_granted(session, binding.session_id):
+            capability = _issue_capability(decision.decision_id, action, target)
+            order = ActionOrder(decision.decision_id, target, capability, token, signed)
+            sender = self._cancel_sender
+            if sender is not None and signed is not None:
+                sender.watch(token, binding.session_id, decision.decision_id, target)
+            try:
+                result = self._apply(actuator, order)
+            finally:
+                if sender is not None and signed is not None:
+                    sender.unwatch(token)
+        else:
+            result = ActionResult(decision.decision_id, action, False, CONTAIN_NOT_GRANTED)
         try:
             session.engine_finish(
                 binding, decision, actor=ENGINE_ACTOR, ok=result.ok, detail=result.detail
@@ -877,6 +1114,18 @@ class PolicyEngine:
             return result
         entry.order = shown  # only now can the containment be verified
         return result
+
+    def _contain_granted(self, session: HuntSession, session_id: str) -> bool:
+        """With a grant sender, whether the granter granted the contain binding (outside every
+        lock); without one, True: nothing to grant in this deployment."""
+        grants = self._grant_sender
+        if grants is None:
+            return True
+        until = int(session.expires_at.timestamp())
+        granted = grants.grant_contain(session_id, until, wait_s=GRANT_WAIT_S)
+        if not granted:
+            logger.error("%s: the contain binding was not granted", session_id)
+        return granted
 
     def _match_approvals(
         self, decision: Decision, entry: _Entry, prepared: tuple[PreparedApproval, ...]
@@ -924,11 +1173,43 @@ class PolicyEngine:
 
         return gate
 
+    def _signed(
+        self, binding: EngineBinding, decision_id: str, action: ActionName, target: TargetRef
+    ) -> bytes | None:
+        """The order signed with ``K_act`` for the actuator process, if the engine holds it.
+
+        Made before ``authorize``: an order that cannot be signed refuses the decision with
+        nothing authorized (``order_unsignable``). It expires ``DEFAULT_ORDER_TTL_S`` later.
+        """
+        if self._order_key is None:
+            return None
+        try:
+            order = new_order(
+                kind=KIND_ACT,
+                session_id=binding.session_id,
+                decision_id=decision_id,
+                action=action.value,
+                target=OrderTarget(
+                    kind=target.kind,
+                    namespace=target.namespace,
+                    name=target.name,
+                    uid=target.uid,
+                ),
+                now=self._clock.now().timestamp(),
+            )
+        except ValueError as exc:
+            raise DecisionRefused(ORDER_UNSIGNABLE) from exc
+        return sign_order(self._order_key, order)
+
     @staticmethod
     def _apply(actuator: Actuator, order: ActionOrder) -> ActionResult:
         action = ActionName(actuator.action)
+        if _sealed_on_instance(actuator):  # set after the engine was built: nothing is called
+            logger.error("%s: the %s actuator was tampered with", order.decision_id, action.value)
+            return ActionResult(order.decision_id, action, False, ACTUATOR_TAMPERED)
         try:
-            result = actuator.apply(order)
+            # The sealed path of the base, never an ``apply`` the instance carries.
+            result = GuardedActuator.apply(actuator, order)  # type: ignore[arg-type]
         except Exception as exc:  # noqa: BLE001 - any failure is a failed action, never a crash
             logger.error(
                 "%s: the %s actuator failed: %s",
@@ -943,6 +1224,11 @@ class PolicyEngine:
             or result.action is not action
         ):
             return ActionResult(order.decision_id, action, False, ACTUATOR_BAD_RESULT)
+        if result.detail == CANCELED and not order.cancel.canceled_before_start:
+            # A ``canceled`` counts only for a cancel before the base started the hook (or sent
+            # the order, for a remote actuator). A hook's own cancel, or an abort while it ran,
+            # may have come after a change: the action may have been applied.
+            return ActionResult(order.decision_id, action, False, CANCELED_AFTER_START)
         return result
 
     # --- verify, conclude, continue_hunt ---
@@ -956,6 +1242,10 @@ class PolicyEngine:
         and one that raises is a failure. ``containment_verified`` is written; a failure takes ``containment_failed`` back
         to ``proposal``, a containment that held stays in ``verifying`` for ``conclude`` or
         ``continue_hunt``.
+
+        With a ``NoContainmentChecker`` nothing is asked: ``containment_unverified`` is written,
+        the session stays in ``verifying`` (no rung is reached or failed, and it cannot be
+        concluded), and its verifying deadline closes it with ``unverified_action``.
         """
         session, binding = self._bound()
         entry = self._checked(decision)
@@ -964,6 +1254,8 @@ class PolicyEngine:
             if order is None or entry.verified or entry.verifying:
                 raise DecisionRefused("not_verifiable")
             entry.verifying = True
+        if type(self._checker) is NoContainmentChecker:
+            return self._unverified(session, binding, entry, decision)
         try:
             try:
                 held = self._checker.check(order) is True
@@ -990,6 +1282,31 @@ class PolicyEngine:
             state,
         )
 
+    def _unverified(
+        self, session: HuntSession, binding: EngineBinding, entry: _Entry, decision: Decision
+    ) -> VerificationResult:
+        try:
+            try:
+                state = session.engine_unverified(binding, decision, actor=ENGINE_ACTOR)
+            except TransitionRejected as exc:
+                raise DecisionRefused("not_verifiable") from exc
+            except EvidenceError as exc:
+                raise DecisionRefused(SESSION_CLOSED) from exc
+            entry.verified = True  # recorded: never asked again
+        finally:
+            with self._lock:
+                entry.verifying = False
+        proposal = entry.proposal
+        return VerificationResult(
+            decision.decision_id,
+            Rung(proposal.rung),
+            ActionName(proposal.action),
+            proposal.target.uid,
+            False,
+            state,
+            checked=False,
+        )
+
     def conclude(self, decision: Decision) -> State:
         """Close the session with the containment of ``decision`` in place, once it held."""
         session, binding = self._bound()
@@ -1009,11 +1326,22 @@ class PolicyEngine:
             raise DecisionRefused("not_held") from exc
 
 
+def _sealed_on_instance(actuator: object) -> bool:
+    """Whether ``actuator`` carries ``apply``, ``revert`` or ``_guard`` in its own ``__dict__``."""
+    return bool(SEALED & set(getattr(actuator, "__dict__", {})))
+
+
 def _requests(approvals: Sequence[ApprovalRequest]) -> tuple[ApprovalRequest, ...]:
-    """Only signed bytes: an approval object, even a verified one, never stands for them."""
+    """Only signed bytes: an approval object, even a verified one, never stands for them.
+
+    At most ``MAX_APPROVALS`` per call: more is ``too_many_approvals``, before any signature is
+    checked, so a hostile list costs no ``ssh-keygen`` run. Only one past the cap is read.
+    """
     if isinstance(approvals, (str, bytes)):
         raise TypeError("approvals must be a sequence of ApprovalRequest")
-    requests = tuple(approvals)
+    requests = tuple(itertools.islice(approvals, MAX_APPROVALS + 1))
+    if len(requests) > MAX_APPROVALS:
+        raise DecisionRefused(TOO_MANY_APPROVALS)
     if any(type(request) is not ApprovalRequest for request in requests):
         raise TypeError("approvals must be ApprovalRequest: the signed bytes, not a result")
     return requests

@@ -1,0 +1,115 @@
+# What the observe binding's patch on pods/ephemeralcontainers may add (ADR-014 5; D6, D11).
+# Without this policy that patch would be an arbitrary exec. It applies to the controller's
+# requests. Each ephemeral container added must:
+# - go to the session's target pod, named by the observe binding of that namespace (the
+#   parameter: a RoleBinding labelled bladerunner.io/mode=observe; none means deny);
+# - be named br-sensor-<session> and use the sensor image by digest;
+# - run the image's own entrypoint: no command, no args, no workingDir (the sensor image has no
+#   shell and no interpreter, TASK-014, so the entrypoint is the only program it can run);
+# - take no environment (no env, no envFrom) and mount nothing (no volumeMounts, volumeDevices);
+# - have no terminal (stdin, stdinOnce, tty false or unset);
+# - run as the sensor user, uid and gid 61000 (sensorUid, sensorGid), which no workload in a
+#   huntable namespace may use, non-root, restricted: no privilege escalation, read-only root
+#   filesystem, every capability dropped and none added, seccomp RuntimeDefault, procMount
+#   Default or unset, not privileged, no seLinuxOptions or windowsOptions, AppArmor
+#   RuntimeDefault or unset.
+# targetContainerName is allowed: TASK-014 shares the agent container's process namespace. The
+# sensor then sees the agent's processes in /proc; only its own uid, distinct from the agent's,
+# with no capability, keeps /proc/<pid>/root, /proc/<pid>/environ and ptrace closed to it
+# (SECURITY.md). Each rule holds even where the namespace does not enforce the restricted Pod
+# Security Standard.
+# Declared: with two observe sessions in one namespace, each request is checked against both
+# bindings and is denied; M1 hunts one session per namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-sensor-attach
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/ephemeralcontainers"]
+  matchConditions:
+    - name: by-the-controller
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-controller'
+  variables:
+    # PLACEHOLDER until block e (TASK-014): the digest of the bladerunner-pod-sensor image. Until
+    # then no sensor can be attached, as no image has this digest.
+    - name: sensorImage
+      expression: "'bladerunner-pod-sensor@sha256:0000000000000000000000000000000000000000000000000000000000000000'"
+    - name: sensorUid
+      expression: "61000"
+    - name: sensorGid
+      expression: "61000"
+    - name: before
+      expression: >-
+        has(oldObject.spec.ephemeralContainers) ? oldObject.spec.ephemeralContainers.map(c, c.name) : []
+    - name: added
+      expression: >-
+        has(object.spec.ephemeralContainers) ?
+        object.spec.ephemeralContainers.filter(c, !(c.name in variables.before)) : []
+  validations:
+    - expression: >-
+        has(params.metadata.annotations) &&
+        'bladerunner.io/target-pod' in params.metadata.annotations &&
+        object.metadata.name == params.metadata.annotations['bladerunner.io/target-pod']
+      message: a sensor goes to the session's target pod only
+    - expression: >-
+        variables.added.all(c, c.name == 'br-sensor-' + params.metadata.labels['bladerunner.io/session'])
+      message: a sensor is named br-sensor-<session>
+    - expression: "variables.added.all(c, c.image == variables.sensorImage)"
+      message: a sensor runs the sensor image by digest
+    - expression: "variables.added.all(c, !has(c.command) && !has(c.args))"
+      message: a sensor runs the image's own entrypoint
+    - expression: "variables.added.all(c, !has(c.workingDir))"
+      message: a sensor runs in the image's own folder
+    - expression: "variables.added.all(c, !has(c.env) && !has(c.envFrom))"
+      message: a sensor takes no environment
+    - expression: "variables.added.all(c, !has(c.volumeMounts) && !has(c.volumeDevices))"
+      message: a sensor mounts no volume
+    - expression: >-
+        variables.added.all(c, (!has(c.stdin) || c.stdin == false) &&
+        (!has(c.stdinOnce) || c.stdinOnce == false) && (!has(c.tty) || c.tty == false))
+      message: a sensor has no terminal
+    - expression: >-
+        variables.added.all(c, has(c.securityContext) &&
+        has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot == true &&
+        has(c.securityContext.runAsUser) && c.securityContext.runAsUser == variables.sensorUid &&
+        has(c.securityContext.runAsGroup) && c.securityContext.runAsGroup == variables.sensorGid)
+      message: a sensor runs as the sensor user
+    - expression: >-
+        variables.added.all(c, has(c.securityContext) &&
+        has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false &&
+        has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true &&
+        (!has(c.securityContext.privileged) || c.securityContext.privileged == false) &&
+        has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) &&
+        c.securityContext.capabilities.drop == ['ALL'] && !has(c.securityContext.capabilities.add) &&
+        has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+        (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default') &&
+        !has(c.securityContext.seLinuxOptions) && !has(c.securityContext.windowsOptions) &&
+        (!has(c.securityContext.appArmorProfile) || c.securityContext.appArmorProfile.type == 'RuntimeDefault'))
+      message: a sensor runs restricted
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-sensor-attach
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-sensor-attach
+  validationActions: ["Deny"]
+  paramRef:
+    selector:
+      matchLabels:
+        bladerunner.io/mode: observe
+    parameterNotFoundAction: Deny

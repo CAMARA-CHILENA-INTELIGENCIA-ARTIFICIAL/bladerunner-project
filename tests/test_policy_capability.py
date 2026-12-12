@@ -1,0 +1,389 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Orders signed with HMAC-SHA256 across processes (C15, ADR-014): the receiver checks the MAC,
+the expiry, the single use of the nonce and that it executes that kind of order and action."""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import pickle
+from pathlib import Path
+
+import pytest
+
+from bladerunner.policy.capability import (
+    KIND_ACT,
+    KIND_GRANT,
+    MAX_ENVELOPE_BYTES,
+    MAX_ORDER_TTL_S,
+    MIN_KEY_BYTES,
+    Order,
+    OrderKey,
+    OrderRefused,
+    OrderTarget,
+    OrderVerifier,
+    new_order,
+    sign_order,
+)
+
+K_ACT = OrderKey(b"a" * 32)
+K_GRANT = OrderKey(b"g" * 32)
+NOW = 1_800_000_000.0
+UID = "0b5e7f9a-1111-4222-8333-944455556666"
+TARGET = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = NOW
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _order(**changes: object) -> Order:
+    fields: dict[str, object] = {
+        "kind": KIND_ACT,
+        "session_id": "hs-0123456789abcdef",
+        "decision_id": "dc-1",
+        "action": "quarantine_label_test",
+        "target": TARGET,
+        "now": NOW,
+    }
+    fields.update(changes)
+    return new_order(**fields)  # type: ignore[arg-type]
+
+
+def _verifier(clock: Clock | None = None, **options: object) -> OrderVerifier:
+    return OrderVerifier(
+        K_ACT,
+        kind=KIND_ACT,
+        actions=frozenset({"quarantine_label_test", "cancel"}),
+        clock=clock or Clock(),
+        **options,  # type: ignore[arg-type]
+    )
+
+
+def _tamper(envelope: bytes, change: dict[str, object]) -> bytes:
+    data = json.loads(envelope)
+    data["order"].update(change)
+    return json.dumps(data).encode()
+
+
+def _refused(verifier: OrderVerifier, envelope: bytes) -> str:
+    with pytest.raises(OrderRefused) as caught:
+        verifier.verify(envelope)
+    return caught.value.reason
+
+
+# --- a valid order --------------------------------------------------------------------------
+
+
+def test_a_signed_order_verifies_once() -> None:
+    order = _order()
+    verifier = _verifier()
+    assert verifier.verify(sign_order(K_ACT, order)) == order
+    assert order.exp == int(NOW) + 30
+    assert order.exp - NOW <= MAX_ORDER_TTL_S == 60
+    assert order.nonce != _order().nonce
+    assert order.order_id != _order().order_id
+
+
+def test_the_mac_covers_the_canonical_order() -> None:
+    envelope = json.loads(sign_order(K_ACT, _order()))
+    assert set(envelope) == {"order", "mac"}
+    assert set(envelope["order"]) == {
+        "order_id",
+        "kind",
+        "session_id",
+        "decision_id",
+        "action",
+        "target",
+        "exp",
+        "nonce",
+    }
+    assert set(envelope["order"]["target"]) == {"kind", "namespace", "name", "uid"}
+    assert len(envelope["mac"]) == 64
+
+
+# --- refusals -------------------------------------------------------------------------------
+
+
+def test_an_altered_mac_is_refused() -> None:
+    envelope = json.loads(sign_order(K_ACT, _order()))
+    assert len(envelope["mac"]) == 64
+    envelope["mac"] = ("0" if envelope["mac"][0] != "0" else "1") + envelope["mac"][1:]
+    assert _refused(_verifier(), json.dumps(envelope).encode()) == "bad_mac"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"target": {"kind": "Pod", "namespace": "agents", "name": "agent-0", "uid": "f" * 36}},
+        {"target": {"kind": "Pod", "namespace": "agents", "name": "agent-1", "uid": UID}},
+        {"action": "cancel"},
+        {"decision_id": "dc-2"},
+        {"session_id": "hs-ffffffffffffffff"},
+        {"exp": int(NOW) + 59},
+        {"nonce": "0" * 32},
+    ],
+)
+def test_any_field_changed_after_signing_is_refused(change: dict[str, object]) -> None:
+    assert _refused(_verifier(), _tamper(sign_order(K_ACT, _order()), change)) == "bad_mac"
+
+
+def test_an_order_signed_with_the_other_key_is_refused() -> None:
+    assert _refused(_verifier(), sign_order(K_GRANT, _order())) == "bad_mac"
+
+
+def test_an_order_of_another_kind_is_refused() -> None:
+    grant = OrderVerifier(K_ACT, kind=KIND_GRANT, actions=frozenset({"quarantine_label_test"}))
+    assert _refused(grant, sign_order(K_ACT, _order())) == "wrong_kind"
+
+
+def test_an_action_the_receiver_does_not_execute_is_refused() -> None:
+    envelope = sign_order(K_ACT, _order(action="terminate_pod"))
+    assert _refused(_verifier(), envelope) == "unknown_action"
+
+
+def test_an_expired_order_is_refused() -> None:
+    clock = Clock()
+    envelope = sign_order(K_ACT, _order())
+    clock.t = NOW + 30
+    assert _refused(_verifier(clock), envelope) == "expired"
+
+
+def test_an_order_that_lives_longer_than_sixty_seconds_is_refused() -> None:
+    order = _order()
+    far = Order(**{**order.__dict__, "exp": int(NOW) + 61})
+    assert _refused(_verifier(), sign_order(K_ACT, far)) == "too_long"
+
+
+def test_new_order_refuses_a_ttl_over_sixty_seconds() -> None:
+    with pytest.raises(ValueError):
+        _order(ttl_s=61)
+    with pytest.raises(ValueError):
+        _order(ttl_s=0)
+
+
+def test_a_reused_nonce_is_refused() -> None:
+    verifier = _verifier()
+    envelope = sign_order(K_ACT, _order())
+    verifier.verify(envelope)
+    assert _refused(verifier, envelope) == "replayed"
+
+
+def test_the_nonce_table_is_bounded_and_fails_closed() -> None:
+    clock = Clock()
+    verifier = _verifier(clock, max_nonces=2)
+    verifier.verify(sign_order(K_ACT, _order()))
+    verifier.verify(sign_order(K_ACT, _order()))
+    assert _refused(verifier, sign_order(K_ACT, _order())) == "busy"
+    clock.t = NOW + 31  # both have expired: their nonces are forgotten
+    verifier.verify(sign_order(K_ACT, _order(now=clock.t)))
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        b"",
+        b"not json",
+        b"[]",
+        b'{"order": {}}',
+        b'{"order": {}, "mac": "x"}',
+        b'{"order": {}, "mac": "' + b"0" * 64 + b'", "extra": 1}',
+        b"{" + b" " * MAX_ENVELOPE_BYTES + b"}",
+    ],
+)
+def test_a_malformed_envelope_is_refused(envelope: bytes) -> None:
+    assert _refused(_verifier(), envelope) == "malformed"
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        b"[" * 3000,
+        b'{"order": {"a": ' + b"[" * 3000 + b"]" * 3000 + b'}, "mac": "' + b"0" * 64 + b'"}',
+    ],
+    ids=["nested_brackets", "nested_order"],
+)
+def test_a_deeply_nested_envelope_under_the_cap_is_malformed_never_an_error(
+    envelope: bytes,
+) -> None:
+    """c3 M1: deep JSON under the 16 KiB cap raised RecursionError out of ``verify``."""
+    assert len(envelope) <= MAX_ENVELOPE_BYTES
+    assert _refused(_verifier(), envelope) == "malformed"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"kind": "other"},
+        {"decision_id": "dc-x"},
+        {"session_id": "nope"},
+        {"action": "Bad Action"},
+        {"exp": "soon"},
+        {"exp": True},
+        {"nonce": "short"},
+        {"order_id": 7},
+        {"target": {"kind": "Pod"}},
+        {"target": {"kind": "Pod", "namespace": "a", "name": "b", "uid": "NOT A UID"}},
+        {"extra": 1},
+    ],
+)
+def test_a_well_signed_but_malformed_order_is_refused(change: dict[str, object]) -> None:
+    # Signed over the malformed fields, so only the shape check can refuse it.
+    fields = json.loads(sign_order(K_ACT, _order()))["order"]
+    fields.update(change)
+    from bladerunner.hunt.canonical import canonical
+
+    mac = K_ACT._mac(canonical(fields))
+    envelope = json.dumps({"order": fields, "mac": mac}).encode()
+    assert _refused(_verifier(), envelope) == "malformed"
+
+
+def test_a_grant_order_has_no_decision() -> None:
+    order = _order(kind=KIND_GRANT, decision_id=None, action="grant_observe")
+    grant = OrderVerifier(K_GRANT, kind=KIND_GRANT, actions=frozenset({"grant_observe"}))
+    grant._clock = Clock()  # type: ignore[assignment]
+    assert grant.verify(sign_order(K_GRANT, order)).decision_id is None
+    with pytest.raises(ValueError):
+        _order(decision_id=None)  # an actuator order always names its decision
+
+
+# --- the keys -------------------------------------------------------------------------------
+
+
+def test_a_short_key_is_refused() -> None:
+    assert MIN_KEY_BYTES == 32
+    with pytest.raises(ValueError):
+        OrderKey(b"k" * 31)
+    with pytest.raises(TypeError):
+        OrderKey("a" * 32)  # type: ignore[arg-type]
+
+
+def test_a_key_is_never_shown_copied_or_pickled(caplog: pytest.LogCaptureFixture) -> None:
+    key = OrderKey(b"s3cr3t-material-" * 4)
+    assert "s3cr3t" not in repr(key) and "s3cr3t" not in str(key)
+    with pytest.raises(TypeError):
+        copy.copy(key)
+    with pytest.raises(TypeError):
+        copy.deepcopy(key)
+    with pytest.raises(TypeError):
+        pickle.dumps(key)
+    with caplog.at_level(logging.DEBUG):
+        verifier = OrderVerifier(key, kind=KIND_ACT, actions=frozenset({"x_y"}))
+        with pytest.raises(OrderRefused) as caught:
+            verifier.verify(b"{}")
+    assert "s3cr3t" not in caplog.text and "s3cr3t" not in str(caught.value)
+
+
+def test_a_key_is_read_from_a_mounted_file(tmp_path: Path) -> None:
+    path = tmp_path / "k_act"
+    path.write_bytes(b"m" * 40 + b"\n")
+    key = OrderKey.from_file(path)
+    assert key._mac(b"x") == OrderKey(b"m" * 40)._mac(b"x")
+    path.write_bytes(b"m" * 5000)
+    with pytest.raises(ValueError):
+        OrderKey.from_file(path)
+    with pytest.raises(ValueError):
+        OrderKey.from_file(tmp_path / "missing")
+
+
+def test_a_float_in_the_order_is_malformed() -> None:
+    fields = json.loads(sign_order(K_ACT, _order()))["order"]
+    fields["exp"] = 1.5
+    envelope = json.dumps({"order": fields, "mac": "0" * 64}).encode()
+    assert _refused(_verifier(), envelope) == "malformed"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"key": b"a" * 32},
+        {"kind": "other"},
+        {"actions": {"x"}},
+        {"actions": frozenset({"Bad"})},
+        {"max_nonces": 0},
+    ],
+)
+def test_the_verifier_configuration_is_checked(options: dict[str, object]) -> None:
+    arguments: dict[str, object] = {"kind": KIND_ACT, "actions": frozenset({"x"})}
+    key = options.pop("key", K_ACT)
+    arguments.update(options)
+    with pytest.raises((TypeError, ValueError)):
+        OrderVerifier(key, **arguments)  # type: ignore[arg-type]
+
+
+def test_a_malformed_target_is_refused_at_construction() -> None:
+    with pytest.raises(ValueError):
+        OrderTarget(kind="Pod", namespace="Agents", name="a", uid=UID)
+
+
+# --- the expiry a grant order carries (C17) ---------------------------------------------------
+
+
+def _grant_verifier(clock: Clock | None = None) -> OrderVerifier:
+    return OrderVerifier(
+        K_GRANT,
+        kind=KIND_GRANT,
+        actions=frozenset({"grant_observe", "revoke"}),
+        clock=clock or Clock(),
+    )
+
+
+def test_a_grant_order_carries_the_expiry_of_its_binding() -> None:
+    until = int(NOW) + 3600
+    order = _order(kind=KIND_GRANT, decision_id=None, action="grant_observe", expires_at=until)
+    envelope = sign_order(K_GRANT, order)
+    assert json.loads(envelope)["order"]["expires_at"] == until
+    assert _grant_verifier().verify(envelope).expires_at == until
+
+
+def test_a_revoke_carries_no_expiry_and_its_key_is_still_signed() -> None:
+    order = _order(kind=KIND_GRANT, decision_id=None, action="revoke")
+    envelope = sign_order(K_GRANT, order)
+    assert json.loads(envelope)["order"]["expires_at"] is None
+    assert _grant_verifier().verify(envelope).expires_at is None
+    assert _refused(_grant_verifier(), _tamper(envelope, {"expires_at": 1})) == "bad_mac"
+
+
+def test_an_actuator_order_has_no_expiry_field() -> None:
+    envelope = sign_order(K_ACT, _order())
+    assert "expires_at" not in json.loads(envelope)["order"]
+    with pytest.raises(ValueError):
+        _order(expires_at=int(NOW) + 60)
+
+
+@pytest.mark.parametrize(
+    ("kind", "change"),
+    [
+        (KIND_GRANT, {"expires_at": "later"}),
+        (KIND_GRANT, {"expires_at": True}),
+        (KIND_GRANT, {"expires_at": 0}),
+        (KIND_GRANT, {"expires_at": -5}),
+        (KIND_GRANT, "drop"),
+        (KIND_ACT, {"expires_at": None}),
+        (KIND_ACT, {"expires_at": 1}),
+    ],
+)
+def test_a_well_signed_order_with_a_wrong_expiry_field_is_refused(
+    kind: str, change: object
+) -> None:
+    from bladerunner.hunt.canonical import canonical
+
+    if kind == KIND_GRANT:
+        key = K_GRANT
+        order = _order(kind=KIND_GRANT, decision_id=None, action="grant_observe", expires_at=1)
+        verifier = _grant_verifier()
+    else:
+        key, order, verifier = K_ACT, _order(), _verifier()
+    fields = json.loads(sign_order(key, order))["order"]
+    if change == "drop":
+        del fields["expires_at"]
+    else:
+        fields.update(change)  # type: ignore[call-overload]
+    envelope = json.dumps({"order": fields, "mac": key._mac(canonical(fields))}).encode()
+    assert _refused(verifier, envelope) == "malformed"

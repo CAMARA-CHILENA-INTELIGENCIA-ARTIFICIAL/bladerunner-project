@@ -20,6 +20,15 @@ has the same manifest as before (ADR-009, amended).
 A payload that redaction refuses (it was not normalized, or is over the limit of a normalized
 event) is never stored, not even in part: the event is ``unserializable``, and its payload says
 only the type it had and why (``reason``, one of ``_REASONS``).
+
+An observation is redacted by ``redact_observation``. With a ``RedactionWorker`` (ADR-011 stage
+2) that happens in the worker's process, with its deadline. The worker is this session's own: the
+store claims it, and a worker already claimed by another store is refused, so the c4 wiring gives
+each store a new one. ``stop_redaction`` (an abort, the TTL, the seal) kills it without waiting.
+When the deadline passes, the session is closing, or the worker fails, the payload stored is only ``{"evidence_lost": <marker>,
+"fingerprint": <fingerprint>}``: the marker says why, and the fingerprint is the one this store
+computes, with the key of the normalizer's fingerprints, over the compact JSON of the normalized
+event (sorted keys, ASCII escapes). Without a worker the observation is redacted here.
 """
 
 from __future__ import annotations
@@ -31,13 +40,14 @@ import os
 import re
 import secrets
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import timezone
 from pathlib import Path
 from typing import Any
 
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.redaction import Redacted, Redactor
+from bladerunner.hunt.redaction_worker import RedactionLost, RedactionWorker
 from bladerunner.hunt.session import SESSION_ID, EvidenceError, SessionInfo
 
 _VERSION = 1
@@ -87,7 +97,14 @@ _NO_OUTSIDE_HASH: Any = object()
 class EvidenceStore:
     """The only writer of a session's evidence. It can be used from several threads."""
 
-    def __init__(self, root: Path, info: SessionInfo, *, clock: Clock | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        info: SessionInfo,
+        *,
+        clock: Clock | None = None,
+        redaction: RedactionWorker | None = None,
+    ) -> None:
         # The id becomes a directory name.
         if not SESSION_ID.fullmatch(info.session_id):
             raise ValueError("invalid session_id")
@@ -98,6 +115,9 @@ class EvidenceStore:
             32
         )  # of the fingerprints, in redaction and in the normalizer
         self._redactor = Redactor(self._key)
+        if redaction is not None:
+            redaction._claim()  # one worker per session: a worker of another one is refused
+        self._worker = redaction
         self._lock = threading.RLock()
         # Redaction of hostile data keeps the interpreter busy, so a session redacts one observation
         # at a time. Each one has its own lock: no session waits for another. Its cost is bounded by
@@ -129,6 +149,33 @@ class EvidenceStore:
         """Do the slow part of ``append`` before it, without the lock that writes take."""
         with self._redacting:
             return self._redactor.redact(payload)
+
+    def redact_observation(
+        self, payload: object, stop: Callable[[], bool] | None = None
+    ) -> Redacted:
+        """Redact an observation, in the worker if there is one. ``stop`` says the session is
+        closing: the worker is then given up at once. Never raises for the worker."""
+        if self._worker is None:
+            return self.redact(payload)
+        try:
+            return self._worker.redact(self._key, payload, stop=stop)
+        except RedactionLost as lost:
+            return self._lost(payload, lost.marker)
+
+    def stop_redaction(self) -> None:
+        """Kill this session's redaction worker, without waiting: it is sealed, aborted or past
+        its TTL. No lock: an abort calls it."""
+        if self._worker is not None:
+            self._worker.close()
+
+    def _lost(self, payload: object, marker: str) -> Redacted:
+        """What is stored for an observation that was not redacted: the marker and its
+        fingerprint, computed here."""
+        try:
+            text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        except (TypeError, ValueError, RecursionError):
+            text = ""
+        return Redacted({"evidence_lost": marker, "fingerprint": self.fingerprint(text)})
 
     def append(
         self,
@@ -180,6 +227,7 @@ class EvidenceStore:
 
     def seal(self) -> str:
         """Write the manifest, accept no more events and return the manifest's SHA-256."""
+        self.stop_redaction()
         with self._lock:
             self._begin()
             manifest = _manifest(self._session_id, self._head, {**self._hashes, **self._cchia})
@@ -432,10 +480,15 @@ def chain_head(path: Path) -> tuple[int, str]:
         raise EvidenceError("cannot read the evidence") from exc
 
 
-def verify_prefix(path: Path, upto: int) -> str | None:
+def verify_prefix(
+    path: Path, upto: int, *, visit: Callable[[int, dict[str, object]], None] | None = None
+) -> str | None:
     """The SHA-256 of event ``upto`` if events 0..``upto`` are intact on disk, otherwise None.
 
-    Later events are not read. It never raises: whatever cannot be read is not intact.
+    Later events are not read, and each event is read once. ``visit``, if given, is called with the
+    number and content of each event as it is read, so a caller can look for one without reading
+    the evidence again; what it saw counts only if the result is the hash it expects. It never
+    raises: whatever cannot be read is not intact.
     None covers a missing, unreadable or altered event before ``upto``, and any broken link. An
     altered event ``upto`` still gives a hash, a different one: the caller MUST compare the result
     with the hash it expects, the one that was signed.
@@ -443,12 +496,14 @@ def verify_prefix(path: Path, upto: int) -> str | None:
     if type(upto) is not int or upto < 0:
         return None
     try:
-        return _verify_prefix(Path(os.path.abspath(path)), upto)
+        return _verify_prefix(Path(os.path.abspath(path)), upto, visit)
     except (OSError, ValueError, RecursionError):
         return None
 
 
-def _verify_prefix(path: Path, upto: int) -> str | None:
+def _verify_prefix(
+    path: Path, upto: int, visit: Callable[[int, dict[str, object]], None] | None = None
+) -> str | None:
     for folder in (path, path / _EVENTS):
         if _is_link(folder) or not folder.is_dir():
             return None
@@ -460,6 +515,8 @@ def _verify_prefix(path: Path, upto: int) -> str | None:
             return None
         previous = digest
         digest, event = _read(entry)
+        if visit is not None:
+            visit(seq, event)
         if seq == 0:
             if event.get("session_id") != session_id:
                 return None

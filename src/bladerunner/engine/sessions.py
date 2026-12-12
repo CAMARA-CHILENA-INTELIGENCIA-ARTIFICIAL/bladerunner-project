@@ -1,0 +1,539 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The sessions of the engine container (ADR-014 as amended on 2026-12-10).
+
+The hunt sessions, their policy engines, the signature verifier, the nonce store, the evidence
+and the ``CancelSender`` live in the engine container, which holds ``K_act`` and ``K_grant`` and
+no ServiceAccount token. Everything that touches the suspect agent's data before it is an event
+(the sensor stream, the normalizer, the per-session redaction worker) runs in the controller
+container, which sends the engine each observation already normalized and redacted.
+
+* ``EngineSessions`` opens each session with a policy engine built by the deployment's
+  ``EngineFactory`` from ``EngineParts``: the policy, the process's resolver (a request to the
+  controller, ``engine.resolver``), the process's ``CancelSender`` and the clock. An engine
+  that does not carry that sender is refused (``EngineError``) and its session aborted, so an
+  abort always reaches the actuator. At most ``max_sessions`` are open at a time.
+* A session's observations are the controller's events. The session checks each one has the
+  normalizer's shape for its source and type, and stores it as it came: the engine neither
+  normalizes nor redacts hostile data. Anything else is stored as an empty event marked
+  ``not_normalized_by_the_controller``.
+* ``abort`` flips the session to closed: the decision's token is cancelled at once and the
+  sender posts the signed ``cancel`` from its own thread. The abort waits for nobody.
+* The session's RoleBindings (C17), through the process's ``GrantSender``, which every session's
+  engine must also carry (it asks for ``grant_contain`` before an action): ``grant_observe`` when
+  the session opens, until its expiry, on the pod the resolver reports; ``revoke`` when it is
+  aborted (asked for at once, sent from the sender's thread) and when ``sweep`` finds it closed
+  in any other way (its TTL, a conclusion), which the sweep thread does every
+  ``SWEEP_PERIOD_S``; ``regrant`` until the new expiry when ``extend`` is accepted. The granter's
+  reaper deletes whatever these orders miss at its ``expires-at``.
+* The evidence quota (``EvidenceQuota``): one byte budget over every session of the process,
+  open and closed, counted in blocks of ``BLOCK_BYTES`` as the kubelet counts the evidence
+  ``emptyDir``, and started from what is on disk (a restarted engine container keeps the
+  volume). ``EVIDENCE_QUOTA_BYTES`` plus ``EVIDENCE_HEADROOM_BYTES`` is the volume's
+  ``sizeLimit`` (``EVIDENCE_VOLUME_BYTES``): what a compromised controller can make the engine
+  write (events, opens, checkpoints) is refused with ``EvidenceQuotaExceeded`` once it would not
+  fit; what ends a session (its transitions, its seal) and the nonce store are always written,
+  from the headroom, so the pod is never evicted for its evidence. An event from the controller
+  is bounded by the normalizer's limit (``Limits().event``, 256 KiB: ``EventTooLarge``), and
+  the checkpoints written by an unsigned relayed command by ``MAX_RELAYED_CHECKPOINTS`` per
+  session (``CheckpointLimit``).
+* ``engine_handlers`` answers the controller on the engine socket: ``session.record`` and
+  ``session.abort``, each argument checked as hostile input.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from typing import Final
+
+from bladerunner.controller.wire import Handler, RequestRefused
+from bladerunner.hunt.clock import Clock, SystemClock
+from bladerunner.hunt.events.normalizer import Limits
+from bladerunner.hunt.evidence import EvidenceStore
+from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
+from bladerunner.hunt.redaction import Redacted
+from bladerunner.hunt.session import (
+    ExtensionVerifier,
+    HuntSession,
+    LimitExceeded,
+    Mode,
+    Scope,
+    SessionInfo,
+)
+from bladerunner.policy.capability import OrderTarget
+from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
+from bladerunner.policy.grants import GrantSender
+from bladerunner.policy.loader import Policy
+
+logger = logging.getLogger(__name__)
+
+MAX_SESSIONS: Final = 8  # open at once: bounds what a compromised controller holds (ADR-014)
+SWEEP_PERIOD_S: Final = 1.0
+_ANY_UID: Final = "0"  # the resolver ignores a target's uid
+NOT_NORMALIZED: Final = "not_normalized_by_the_controller"
+_EVENT_KEYS: Final = frozenset({"v", "source", "type", "fields", "signals", "limits_hit"})
+_OPTIONAL_KEYS: Final = frozenset({"observed_at"})
+_UNTRUSTED_KEYS: Final = frozenset({"untrusted", "quoted", "truncated", "length", "fingerprint"})
+_MAX_TEXT_LENGTH: Final = 1024 * 1024 * 1024  # as event.v1.json bounds it
+_ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
+MAX_EVENT_BYTES: Final = Limits().event  # 256 KiB, as the normalizer bounds what it makes
+# The evidence volume (controller.yaml, ``evidence`` emptyDir ``sizeLimit``) and its split.
+EVIDENCE_VOLUME_BYTES: Final = 1024 * 1024 * 1024
+EVIDENCE_HEADROOM_BYTES: Final = 256 * 1024 * 1024  # transitions, seals and the nonce store
+EVIDENCE_QUOTA_BYTES: Final = EVIDENCE_VOLUME_BYTES - EVIDENCE_HEADROOM_BYTES
+BLOCK_BYTES: Final = 4096  # what one file or folder takes at least
+OPEN_RESERVE_BYTES: Final = 64 * 1024  # an open: its folders, session.json, first transitions
+EVENT_ENVELOPE_BYTES: Final = 2048  # what the evidence adds to an event's payload
+CHECKPOINT_RESERVE_BYTES: Final = 16 * 1024
+MAX_RELAYED_CHECKPOINTS: Final = 128  # per session, by an unsigned relayed command
+
+
+@dataclass(frozen=True)
+class EngineParts:
+    """What the deployment's factory builds a session's policy engine from."""
+
+    policy: Policy
+    resolver: TargetResolver
+    cancel_sender: CancelSender
+    clock: Clock
+    grant_sender: GrantSender
+
+
+EngineFactory = Callable[[EngineParts], PolicyEngine]
+
+
+def _blocks(size: int) -> int:
+    return max(1, -(-size // BLOCK_BYTES)) * BLOCK_BYTES
+
+
+class EvidenceQuotaExceeded(Exception):
+    """What was asked would take the evidence past the process's quota."""
+
+
+class EventTooLarge(ValueError):
+    """An event from the controller is over the normalizer's limit."""
+
+
+class CheckpointLimit(Exception):
+    """The session took ``MAX_RELAYED_CHECKPOINTS`` checkpoints from relayed commands."""
+
+
+class EvidenceQuota:
+    """The bytes of evidence of the process, in blocks, against its quota. Thread-safe."""
+
+    def __init__(self, limit: int, used: int = 0) -> None:
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("the evidence quota must be a positive integer")
+        self._limit = limit
+        self._used = used
+        self._lock = threading.Lock()
+
+    @classmethod
+    def on_disk(cls, root: Path, limit: int) -> EvidenceQuota:
+        """The quota with what is under ``root`` already counted: every file and folder."""
+        used = 0
+        for folder, folders, files in os.walk(root):
+            used += BLOCK_BYTES * len(folders)
+            for name in files:
+                try:
+                    used += _blocks(os.lstat(os.path.join(folder, name)).st_size)
+                except OSError:
+                    used += BLOCK_BYTES
+        return cls(limit, used)
+
+    @property
+    def used(self) -> int:
+        with self._lock:
+            return self._used
+
+    def require(self, size: int) -> None:
+        """``EvidenceQuotaExceeded`` unless ``size`` more bytes fit."""
+        with self._lock:
+            if self._used + _blocks(size) > self._limit:
+                raise EvidenceQuotaExceeded(f"the evidence quota of {self._limit} bytes is spent")
+
+    def charge(self, size: int) -> None:
+        """Count bytes written: never refused, so what ends a session is always written."""
+        with self._lock:
+            self._used += _blocks(size)
+
+
+def _is_controller_event(source: str, kind: str, event: object) -> bool:
+    if not isinstance(event, dict) or type(event) is not dict:
+        return False
+    keys = set(event)
+    return (
+        _EVENT_KEYS <= keys <= _EVENT_KEYS | _OPTIONAL_KEYS
+        and _exact(event["v"], int)
+        and event["v"] == 1
+        and event["source"] == source
+        and event["type"] == kind
+        and _exact(event["fields"], dict)
+        and _exact(event["signals"], list)
+        and _exact(event["limits_hit"], list)
+        and ("observed_at" not in keys or _is_untrusted_text(event["observed_at"]))
+    )
+
+
+def _is_untrusted_text(value: object) -> bool:
+    """The normalizer's quoted copy of a sensor's text (``untrusted_text`` in event.v1.json)."""
+    if type(value) is not dict or set(value) != _UNTRUSTED_KEYS:
+        return False
+    length = value["length"]
+    return (
+        value["untrusted"] is True
+        and _exact(value["quoted"], str)
+        and _exact(value["truncated"], bool)
+        and _exact(length, int)
+        and 0 <= length <= _MAX_TEXT_LENGTH
+        and _exact(value["fingerprint"], str)
+    )
+
+
+def _exact(value: object, kind: type) -> bool:
+    return type(value) is kind
+
+
+class _EngineSession(HuntSession):
+    """A session whose observations arrive normalized and redacted by the controller."""
+
+    def _normalize(self, source: str, type: str, payload: object) -> dict[str, object]:
+        if _is_controller_event(source, type, payload):
+            return dict(payload)  # type: ignore[call-overload]
+        return {
+            "v": 1,
+            "source": source,
+            "type": type,
+            "fields": {},
+            "signals": [],
+            "limits_hit": [NOT_NORMALIZED],
+        }
+
+
+class _ControllerRedacted(EvidenceStore):
+    """The evidence of an engine session: observations were redacted by the controller's
+    per-session worker, so they are stored as they came. Every write counts in the process's
+    ``EvidenceQuota``."""
+
+    def __init__(
+        self, root: Path, info: SessionInfo, *, quota: EvidenceQuota, clock: Clock | None = None
+    ) -> None:
+        self._quota = quota
+        quota.charge(2 * BLOCK_BYTES)  # the session's folder and its events folder
+        super().__init__(root, info, clock=clock)
+
+    def _write(self, name: str, data: bytes) -> str:
+        digest = super()._write(name, data)
+        self._quota.charge(len(data))
+        return digest
+
+    def redact_observation(
+        self, payload: object, stop: Callable[[], bool] | None = None
+    ) -> Redacted:
+        return Redacted(payload)
+
+
+class TooManySessions(EngineError):
+    """``MAX_SESSIONS`` (or the process's ``max_sessions``) sessions are open already."""
+
+
+class EngineSessions:
+    """The open sessions of the engine process. See the module."""
+
+    def __init__(
+        self,
+        *,
+        policy: Policy,
+        evidence_root: Path,
+        cluster: str,
+        resolver: TargetResolver,
+        cancel_sender: CancelSender,
+        grant_sender: GrantSender,
+        engine_factory: EngineFactory,
+        clock: Clock | None = None,
+        max_sessions: int = MAX_SESSIONS,
+        extension_verifiers: Callable[[HuntSession], ExtensionVerifier] | None = None,
+        signer_config: str | None = None,
+        evidence_quota: int = EVIDENCE_QUOTA_BYTES,
+    ) -> None:
+        """``extension_verifiers`` gives each session its extension verifier; without it every
+        extension is denied. ``signer_config`` is the path the process loaded its signer
+        configuration from: every session records it in ``session.json``.
+        ``evidence_quota`` is the bytes the evidence of every session may take (see the module);
+        what is under ``evidence_root`` already counts."""
+        if type(cancel_sender) is not CancelSender:
+            raise TypeError("cancel_sender must be a CancelSender")
+        if type(grant_sender) is not GrantSender:
+            raise TypeError("grant_sender must be a GrantSender")
+        if type(max_sessions) is not int or max_sessions <= 0:
+            raise ValueError("max_sessions must be a positive integer")
+        self._policy = policy
+        self._root = evidence_root
+        self._cluster = cluster
+        self._resolver = resolver
+        self._sender = cancel_sender
+        self._grants = grant_sender
+        self._extensions = extension_verifiers
+        self._signer_config = signer_config
+        self._quota = EvidenceQuota.on_disk(evidence_root, evidence_quota)
+        self._checkpoints: dict[str, int] = {}  # relayed checkpoints taken, per open session
+        self._factory = engine_factory
+        self._clock = clock or SystemClock()
+        self._max = max_sessions
+        self._lock = threading.Lock()
+        self._sessions: dict[str, tuple[HuntSession, PolicyEngine]] = {}
+        self._revoke_lock = threading.Lock()
+        self._revoke_asked: set[str] = set()  # aborted here, revoke already asked for
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def resolver(self) -> TargetResolver:
+        return self._resolver
+
+    @property
+    def policy(self) -> Policy:
+        """The policy every session of the process is opened under."""
+        return self._policy
+
+    def _store(self, info: SessionInfo) -> EvidenceStore:
+        return _ControllerRedacted(self._root, info, quota=self._quota, clock=self._clock)
+
+    def _open_ones(self) -> dict[str, tuple[HuntSession, PolicyEngine]]:
+        """The open sessions. Each one found closed is forgotten and its bindings revoked."""
+        for session_id in [i for i, (s, _) in self._sessions.items() if s.state is State.CLOSED]:
+            del self._sessions[session_id]
+            self._checkpoints.pop(session_id, None)
+            with self._revoke_lock:
+                asked = session_id in self._revoke_asked
+                self._revoke_asked.discard(session_id)
+            if not asked:
+                self._grants.revoke(session_id)
+        return self._sessions
+
+    def _target_of(self, scope: Scope) -> Callable[[], OrderTarget | None]:
+        """The session's object as the granter's orders name it, resolved when first needed."""
+
+        def resolve() -> OrderTarget | None:
+            ref = TargetRef(
+                cluster=scope.cluster,
+                namespace=scope.namespace,
+                kind=scope.kind,
+                name=scope.name,
+                uid=_ANY_UID,
+            )
+            uid = self._resolver.current_uid(ref)
+            if uid is None:
+                return None
+            return OrderTarget(kind=scope.kind, namespace=scope.namespace, name=scope.name, uid=uid)
+
+        return resolve
+
+    def open(
+        self,
+        *,
+        namespace: str,
+        kind: str,
+        name: str,
+        ttl: timedelta,
+        opened_by: str,
+        mode: Mode = Mode.OBSERVE,
+    ) -> HuntSession:
+        """Open a session on one object of the configured cluster, with its policy engine."""
+        scope = Scope(cluster=self._cluster, namespace=namespace, kind=kind, name=name)
+        with self._lock:
+            if len(self._open_ones()) >= self._max:
+                raise TooManySessions(f"{self._max} sessions are open")
+            self._quota.require(OPEN_RESERVE_BYTES)
+            session = _EngineSession(
+                scope,
+                ttl,
+                opened_by=opened_by,
+                open_recorder=self._store,
+                policy=self._policy.ref(),
+                mode=mode,
+                clock=self._clock,
+                extension_verifier_factory=self._extensions,
+                signer_config=self._signer_config,
+            )
+            try:
+                engine = self._factory(
+                    EngineParts(
+                        self._policy, self._resolver, self._sender, self._clock, self._grants
+                    )
+                )
+                if getattr(engine, "_cancel_sender", None) is not self._sender:
+                    raise EngineError("the session's engine does not carry the cancel sender")
+                if getattr(engine, "_grant_sender", None) is not self._grants:
+                    raise EngineError("the session's engine does not carry the grant sender")
+                engine.bind(session)
+            except Exception:
+                session.apply(Event.ABORT, actor="engine", detail="engine_not_built")
+                raise
+            session_id = session.info.session_id
+            self._sessions[session_id] = (session, engine)
+            self._grants.register(session_id, self._target_of(scope))
+            self._grants.grant_observe(session_id, int(session.expires_at.timestamp()))
+        return session
+
+    def session(self, session_id: str) -> HuntSession | None:
+        """The open session ``session_id``, or None."""
+        return self._session(session_id)
+
+    def _session(self, session_id: str) -> HuntSession | None:
+        with self._lock:
+            found = self._open_ones().get(session_id)
+        return None if found is None else found[0]
+
+    def engine(self, session_id: str) -> PolicyEngine | None:
+        """The policy engine of the open session ``session_id``, or None."""
+        with self._lock:
+            found = self._open_ones().get(session_id)
+        return None if found is None else found[1]
+
+    def record(self, session_id: str, source: str, type: str, event: Mapping[str, object]) -> str:
+        """Store the controller's event in the session; ``KeyError`` if it is not open,
+        ``EventTooLarge`` over ``MAX_EVENT_BYTES``, ``EvidenceQuotaExceeded`` if it does not fit."""
+        session = self._session(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        try:
+            size = len(json.dumps(event, separators=(",", ":")))  # as the normalizer counts it
+        except (TypeError, ValueError, RecursionError):
+            raise ValueError("the event is not JSON") from None
+        if size > MAX_EVENT_BYTES:
+            raise EventTooLarge(f"the event is over {MAX_EVENT_BYTES} bytes")
+        self._quota.require(size + EVENT_ENVELOPE_BYTES)
+        return session.record(source, type, event)
+
+    def allow_checkpoint(self, session_id: str) -> None:
+        """For a relayed command about to write a checkpoint in the open session ``session_id``:
+        ``CheckpointLimit`` past ``MAX_RELAYED_CHECKPOINTS``, ``EvidenceQuotaExceeded`` if it
+        does not fit. Counted when allowed."""
+        with self._lock:
+            taken = self._checkpoints.get(session_id, 0)
+            if taken >= MAX_RELAYED_CHECKPOINTS:
+                raise CheckpointLimit(f"{MAX_RELAYED_CHECKPOINTS} checkpoints were taken")
+            self._quota.require(CHECKPOINT_RESERVE_BYTES)
+            self._checkpoints[session_id] = taken + 1
+
+    def abort(self, session_id: str, actor: str, *, detail: str = "operator") -> State:
+        """Abort the session; it never waits for an action, the cancel's post or the revoke's."""
+        session = self._session(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        state = session.apply(Event.ABORT, actor=actor, detail=detail)
+        with self._revoke_lock:  # never the registry's lock, which an open may hold
+            self._revoke_asked.add(session_id)
+        self._grants.revoke(session_id)
+        return state
+
+    def extend(
+        self, session_id: str, extra: timedelta, *, actor: str, approval: ApprovalRequest
+    ) -> None:
+        """Extend the session's TTL (``ExtensionRejected`` if refused), then regrant its
+        bindings until the new expiry."""
+        session = self._session(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        session.extend_ttl(extra, actor=actor, approval=approval)
+        self._grants.regrant(session_id, int(session.expires_at.timestamp()))
+
+    def sweep(self) -> None:
+        """Forget the sessions that are closed, and ask for their revoke."""
+        with self._lock:
+            self._open_ones()
+
+    def start(self, period_s: float = SWEEP_PERIOD_S) -> None:
+        """Sweep every ``period_s`` in a daemon thread until ``close``."""
+        if not period_s > 0:
+            raise ValueError("period_s must be positive")
+        if self._thread is not None:
+            raise RuntimeError("the sweep is started once")
+        self._thread = threading.Thread(
+            target=self._loop, args=(period_s,), name="session-sweep", daemon=True
+        )
+        self._thread.start()
+
+    def _loop(self, period_s: float) -> None:
+        while not self._stop.wait(period_s):
+            try:
+                self.sweep()
+            except Exception as exc:  # noqa: BLE001 - the sweep must go on
+                logger.error("the session sweep failed: %s", type(exc).__name__)
+
+    def close(self) -> None:
+        """Stop the sweep thread."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(5)
+
+    def pending_revokes(self) -> list[str]:
+        """The sessions whose revoke the granter has not acknowledged yet."""
+        return self._grants.pending_revokes()
+
+    def summary(self) -> list[dict[str, str]]:
+        """The id and state of each open session."""
+        with self._lock:
+            return [
+                {"session_id": session_id, "state": session.state.value}
+                for session_id, (session, _) in self._open_ones().items()
+            ]
+
+
+def _text(args: Mapping[str, object], name: str) -> str:
+    value = args.get(name)
+    if type(value) is not str:
+        raise RequestRefused("bad_request")
+    return value
+
+
+def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
+    """What the engine socket answers the controller. Every argument is hostile input."""
+
+    def record(args: Mapping[str, object]) -> object:
+        if set(args) != {"session_id", "source", "type", "event"}:
+            raise RequestRefused("bad_request")
+        session_id, source, kind = (_text(args, n) for n in ("session_id", "source", "type"))
+        event = args["event"]
+        if type(event) is not dict:
+            raise RequestRefused("bad_request")
+        try:
+            citation = sessions.record(session_id, source, kind, event)
+        except KeyError:
+            raise RequestRefused("no_session") from None
+        except LimitExceeded:
+            raise RequestRefused("limit_exceeded") from None
+        except EventTooLarge:
+            raise RequestRefused("event_too_large") from None
+        except EvidenceQuotaExceeded:
+            raise RequestRefused("evidence_quota") from None
+        except ValueError:
+            raise RequestRefused("bad_request") from None
+        return {"citation": citation}
+
+    def abort(args: Mapping[str, object]) -> object:
+        if set(args) != {"session_id", "actor"}:
+            raise RequestRefused("bad_request")
+        session_id, actor = _text(args, "session_id"), _text(args, "actor")
+        if not _ACTOR.fullmatch(actor):
+            raise RequestRefused("bad_request")
+        try:
+            state = sessions.abort(session_id, actor)
+        except KeyError:
+            raise RequestRefused("no_session") from None
+        return {"state": state.value}
+
+    def status(args: Mapping[str, object]) -> object:
+        return {"sessions": sessions.summary(), "pending_revokes": sessions.pending_revokes()}
+
+    return {"session.record": record, "session.abort": abort, "status": status}

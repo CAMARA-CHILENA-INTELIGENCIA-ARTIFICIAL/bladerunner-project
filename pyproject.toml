@@ -50,6 +50,11 @@ ml = [
 
 [project.scripts]
 bladerunner = "bladerunner.cli:app"
+bladerunner-controller = "bladerunner.controller.controller_process:main"
+bladerunner-engine = "bladerunner.engine.engine_process:main"
+bladerunner-granter = "bladerunner.controller.granter_process:main"
+bladerunner-actuator = "bladerunner.controller.actuator_process:main"
+bladerunner-ctl = "bladerunner.controller.ctl:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -68,7 +73,9 @@ testpaths = ["tests"]
 markers = [
     "e2e: test end-to-end (lento, lanza subprocesos)",
     "docker: builds a real image; skipped when Docker is not available",
+    "integration: needs the kind-bladerunner cluster (deploy/kind/up.sh); run with -m integration",
 ]
+addopts = ["-m", "not integration"]
 
 [[tool.mypy.overrides]]
 module = [
@@ -78,6 +85,10 @@ module = [
     "bladerunner.approval.*",
     "bladerunner.policy",
     "bladerunner.policy.*",
+    "bladerunner.k8s",
+    "bladerunner.k8s.*",
+    "bladerunner.controller",
+    "bladerunner.controller.*",
 ]
 disallow_untyped_defs = true
 disallow_any_generics = true

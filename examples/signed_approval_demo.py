@@ -30,7 +30,7 @@ from bladerunner.approval import sshsig
 from bladerunner.approval.doubles import StaticTargetResolver
 from bladerunner.approval.nonces import NonceStore
 from bladerunner.approval.reasons import ReasonCode
-from bladerunner.approval.verifier import ApprovalRejected, ApprovalVerifier
+from bladerunner.approval.verifier import ApprovalVerifier
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event, State
@@ -93,7 +93,16 @@ def _sign(request: bytes, key: Path, folder: Path, evidence: Path) -> bytes:
     the session's ``evidence`` to show the verdicts that it signs."""
     path = folder / "request.json"
     path.write_bytes(request)
-    argv = [sys.executable, "-m", "bladerunner.cli", "approve", str(path), "--key", str(key)]
+    argv = [
+        sys.executable,
+        "-m",
+        "bladerunner.cli",
+        "approve",
+        str(path),
+        "--key",
+        str(key),
+        "--yes",
+    ]
     done = subprocess.run(  # nosec B603 - fixed argv, this interpreter, no shell
         [*argv, "--evidence", str(evidence)],
         capture_output=True,
@@ -275,18 +284,21 @@ def _run(folder: Path, clock: ManualClock) -> int:
 
     print("6. The same signature is sent again:")
     rejected_before = len(_session_events(path, "approval_rejected"))
-    try:
-        verifier.verify(approval, session)
-    except ApprovalRejected as rejected:
-        # The session has moved on since the checkpoint that was signed, so the verifier stops
-        # the replay at the evidence, before it gets to the nonce.
-        _expect(rejected.reason is ReasonCode.TRANSITIONS_SINCE, f"refused for {rejected.reason}")
-        reason = rejected.reason.value
-    else:
-        _fail("the same signature was accepted twice")
+    # Settled as the engine settles it: the session runs the verifier's checks under its lock.
+    settlement = verifier.prepare(approval).settlement
+    accepted = session.settle_approval(
+        settlement.check,
+        nonce=settlement.nonce,
+        nonces=settlement.nonces,
+        summary=settlement.summary,
+    )
+    _expect(not accepted, "the same signature was accepted twice")
     recorded = _session_events(path, "approval_rejected")
+    # The session has moved on since the checkpoint that was signed, so the check stops the
+    # replay at the evidence, before it gets to the nonce.
+    reason = recorded[-1]["reason"] if recorded else None
     _expect(
-        len(recorded) == rejected_before + 1 and recorded[-1]["reason"] == reason,
+        len(recorded) == rejected_before + 1 and reason == ReasonCode.TRANSITIONS_SINCE.value,
         "the replay is not in the evidence with its reason",
     )
     print(f"   replay rejected: {reason} (the session moved on; recorded in the evidence)")

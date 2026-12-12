@@ -1,0 +1,38 @@
+# The controller at rest (diseño §3): read only, in each huntable namespace
+# (policies/namespaces.json: agents), through a Role and a RoleBinding; nothing cluster-wide and
+# nothing in bladerunner-system. No secrets, pods/exec, pods/log or leases, and no write verb.
+# Declared: get on pods lets the controller read the env of the pods it watches.
+# One Role and one RoleBinding per huntable namespace: add a pair for each new namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bladerunner-controller-read
+  namespace: agents
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bladerunner-controller-read
+  namespace: agents
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bladerunner-controller-read
+subjects:
+  - kind: ServiceAccount
+    name: bladerunner-controller
+    namespace: bladerunner-system

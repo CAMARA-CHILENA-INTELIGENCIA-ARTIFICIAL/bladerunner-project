@@ -63,7 +63,9 @@ What hostile approval requests can write is capped: at most ``MAX_REJECTIONS_PER
 and ``MAX_REJECTIONS_PER_SESSION`` in all. ``extension_rejected`` events draw on the same session
 budget and on the cap of the no-proposal key, so hostile extensions write at most
 ``MAX_REJECTIONS_PER_PROPOSAL`` events and cannot use up the budget that the rejections of a real
-proposal need; ``recorded`` counts both kinds. A rejection past a cap is not written but counted;
+proposal need. ``transition_rejected`` events (a refused ``apply``, a gated step without the
+engine's binding, ...) draw on the session budget and on a key of their own, with the same
+per-key cap; ``recorded`` counts all three kinds. A rejection past a cap is not written but counted;
 the first one writes ``approval_rejections_suppressed`` with the counts, and the final count is
 written in another ``approval_rejections_suppressed`` event (``final: true``) just before the
 transition that closes the session. The caller sees every rejection: only its evidence is capped.
@@ -74,7 +76,6 @@ from __future__ import annotations
 import copy
 import dataclasses
 import hashlib
-import hmac
 import json
 import logging
 import re
@@ -88,26 +89,20 @@ from typing import TYPE_CHECKING, Annotated, Any, NoReturn, Protocol, TypeVar, c
 
 from pydantic import BaseModel, StringConstraints
 
+from bladerunner.hunt.approval_gate import _ApprovalGate
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.corroborations import DECLARED_BY, PROPOSER, corroborations_sha256
+from bladerunner.hunt.engine_gate import _EngineGate
 from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
-from bladerunner.hunt.gate import (
-    EngineBinding,
-    EngineView,
-    GatedDecision,
-    Settlement,
-    decision_fields,
-    new_binding,
-)
+from bladerunner.hunt.gate import CancelToken, EngineBinding
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.redaction import Redacted, redact
 
 if TYPE_CHECKING:  # proposals imports this module
     from bladerunner.hunt.proposals import (
         ApprovalRequest,
-        NonceConsumer,
         PolicyRef,
         ProposalDraft,
         ProposalRecord,
@@ -117,7 +112,6 @@ if TYPE_CHECKING:  # proposals imports this module
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
-D = TypeVar("D", bound=GatedDecision)
 
 # Source and types of the events the session writes about itself. Sensors cannot use them, and
 # readers must check the source as well as the type.
@@ -135,6 +129,7 @@ _SESSION_TYPES = (
     "approval_rejections_suppressed",
     "policy_decision",
     "containment_verified",
+    "containment_unverified",
     "containment_active",
     "cchia_assessment",
     "cchia_unavailable",
@@ -219,6 +214,9 @@ SESSION_CLOSED = "session_closed"
 # caller identity at this layer, so these caps are the limit on what hostile requests cost.
 MAX_REJECTIONS_PER_PROPOSAL = 16
 MAX_REJECTIONS_PER_SESSION = 256
+# The key of ``transition_rejected``: its own per-key cap, and the session cap. No proposal id
+# (``pr-<n>``) can be this text, so refused transitions never use up a proposal's count.
+_TRANSITIONS_KEY = "~transitions"
 
 # Events that only the bound policy engine can cause, each through its own method. ``apply``
 # refuses them; ``open_proposal`` (PROPOSE) needs the binding as well.
@@ -254,6 +252,7 @@ class _Active:
     target_uid: str
     phase: str
     entry: dict[str, object]  # its line in ``containment_active``
+    cancel: CancelToken | None = None  # the order's token, canceled when the session stops it
 
 
 @dataclasses.dataclass(frozen=True)
@@ -325,6 +324,9 @@ class SessionInfo(BaseModel, frozen=True):
     expires_at: datetime
     policy_version: str
     policy_sha256: str
+    # Where the signer configuration of the deployment was loaded from (``bladerunner.config``);
+    # None when the process loaded none.
+    signer_config: str | None = None
 
 
 class Recorder(Protocol):
@@ -340,6 +342,13 @@ class Recorder(Protocol):
 
     def redact(self, payload: object) -> object:
         """Return what ``append`` takes as a payload. It can be slow, and several can run at once."""
+
+    def redact_observation(self, payload: object, stop: Callable[[], bool] | None = None) -> object:
+        """``redact`` for an observation, which may run out of process (ADR-011): ``stop`` says
+        the session is closing, and the redaction is then given up at once."""
+
+    def stop_redaction(self) -> None:
+        """Kill the session's redaction worker, if any, without waiting (abort, TTL, close)."""
 
     def append(
         self,
@@ -621,7 +630,7 @@ def _with_signals(normalized: Normalized) -> Normalized:
     return dataclasses.replace(normalized, event=event, limits_hit=hit)
 
 
-class HuntSession:
+class HuntSession(_EngineGate, _ApprovalGate):
     def __init__(
         self,
         scope: Scope,
@@ -640,6 +649,7 @@ class HuntSession:
         on_normalized: Callable[[Normalized], None] | None = None,
         limits: SensorLimits | None = None,
         assessor: Assessor | None = None,
+        signer_config: str | None = None,
     ) -> None:
         """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them.
 
@@ -656,6 +666,9 @@ class HuntSession:
         read here, capped at ``MAX_ACTION_DEADLINE_S``: each entry into ``containing`` or
         ``verifying`` gets that long on both clocks, and the first poll past it aborts the session
         with ``unverified_action``.
+
+        ``signer_config`` is the path the process loaded its signer configuration from
+        (``bladerunner.config.start_signer``); it is recorded in ``session.json``.
 
         An extension is checked by ``verify_extension`` or, when the verifier needs the session
         (``ApprovalVerifier.extension_verifier``), by what ``extension_verifier_factory`` returns:
@@ -761,6 +774,7 @@ class HuntSession:
             expires_at=self._expires_at,
             policy_version=policy.version,
             policy_sha256=policy.sha256,
+            signer_config=signer_config,
         )
         namespace = self._info.scope.namespace  # a validated label: safe to log
         if namespace not in policy.huntable:
@@ -902,167 +916,6 @@ class HuntSession:
                 raise TransitionRejected("the session was closed while the proposal was opened")
             return record
 
-    # --- The policy engine, bound to the session ---
-
-    def bind_engine(self) -> EngineBinding:
-        """Bind the one policy engine of this session and return its binding, which holds a fresh
-        random HMAC key. A second call raises ``EngineAlreadyBound``."""
-        with self._lock:
-            if self._binding is not None:
-                raise EngineAlreadyBound("a policy engine is already bound to this session")
-            self._binding = new_binding(secrets.token_bytes(32), self._info.session_id)
-            return self._binding
-
-    def engine_view(self, binding: EngineBinding) -> EngineView:
-        """The session as the engine sees it, under the lock, once the TTL and the deadlines are
-        applied. It writes nothing unless the binding is refused."""
-        with self._lock:
-            return self._run(lambda: self._engine_view(binding), TransitionRejected)
-
-    def engine_reject_draft(
-        self,
-        binding: EngineBinding,
-        *,
-        actor: str,
-        reason: str,
-        proposal: Mapping[str, object] | None,
-    ) -> None:
-        """Record that the engine rejected a proposal before opening it: ``policy_decision`` with
-        outcome ``reject``, the ``reason`` (an identifier) and the proposal as plain JSON."""
-        _require_text("actor", actor)
-        actor = _recordable(actor)
-        if type(reason) is not str or not _CODE.fullmatch(reason):
-            raise ValueError("reason must be an identifier")
-        plain = None if proposal is None else _plain_json(dict(proposal), "proposal")
-        payload = {
-            "actor": actor,
-            "stage": "propose",
-            "outcome": _REJECT,
-            "reasons": [reason],
-            "proposal": plain,
-        }
-        with self._lock:
-            self._run(lambda: self._engine_record(binding, actor, payload), TransitionRejected)
-            if self._current() is State.CLOSED:
-                raise TransitionRejected("the session was closed during the rejection")
-
-    def engine_decide(
-        self,
-        binding: EngineBinding,
-        decide: Callable[[EngineView], D],
-        *,
-        actor: str,
-        notes: Sequence[Mapping[str, object]] = (),
-    ) -> D:
-        """Make a decision on the current proposal and record it, in one step under the lock.
-
-        ``decide`` receives the view (TTL and deadlines applied) and returns the decision, MAC'd
-        with the binding. The session checks the MAC, the id (the view's ``next_decision_id``),
-        the transitions, the proposal and the policy hash, then writes ``policy_decision`` with
-        the decision (never its MAC) and ``notes`` as plain JSON. A ``reject`` takes ``reject``.
-        An ``execute`` decision is refused unless the session is in ``enforce``.
-        Only in ``proposal``; anything else raises ``TransitionRejected`` and records why.
-        """
-        _require_text("actor", actor)
-        actor = _recordable(actor)
-        plain = _plain_json([dict(note) for note in notes], "notes")
-        with self._lock:
-            decision = self._run(
-                lambda: self._engine_decide(binding, decide, actor, plain), TransitionRejected
-            )
-            if self._current() is State.CLOSED:
-                raise TransitionRejected("the session was closed during the decision")
-            return decision
-
-    def engine_authorize(
-        self,
-        binding: EngineBinding,
-        decision: GatedDecision,
-        *,
-        actor: str,
-        gate: ApprovalCheck,
-        settlements: Sequence[Settlement] = (),
-    ) -> State:
-        """Authorize ``decision``, in one step under the lock (M3).
-
-        It checks the binding, the state and mode, and the decision: its MAC, that it was
-        recorded with outcome ``execute`` and never used, that no transition happened since,
-        that it is for the current proposal and policy, and that it has approvals exactly when
-        it needs a signature. Then ``gate`` (the engine's checks of time) runs with the session
-        as it is, each approval is settled as ``settle_approval`` does (nonce spent,
-        ``approval_accepted`` written), and ``authorize`` is taken with the decision id, the seq
-        of each ``approval_accepted`` and the transition count. Any failure raises
-        ``TransitionRejected`` with nothing authorized, and the decision is spent once its MAC
-        checks out.
-        """
-        _require_text("actor", actor)
-        actor = _recordable(actor)
-        settled = tuple(settlements)
-        if any(type(settlement) is not Settlement for settlement in settled):
-            raise TypeError("settlements must be Settlement")
-        if not callable(gate):
-            raise TypeError("gate must be callable")
-        with self._lock:
-            reached = self._run(
-                lambda: self._engine_authorize(binding, decision, actor, gate, settled),
-                TransitionRejected,
-            )
-            if self._current() is State.CLOSED:
-                raise TransitionRejected("the session was closed during the authorization")
-            return reached
-
-    def engine_finish(
-        self, binding: EngineBinding, decision: GatedDecision, *, actor: str, ok: bool, detail: str
-    ) -> State:
-        """Take ``action_finished`` for the authorized decision, with what the actuator reported:
-        ``ok`` and ``detail`` (an identifier code)."""
-        _require_text("actor", actor)
-        actor = _recordable(actor)
-        if type(ok) is not bool:
-            raise TypeError("ok must be a bool")
-        if type(detail) is not str or not _CODE.fullmatch(detail):
-            raise ValueError("detail must be an identifier code")
-        return self._engine_step(lambda: self._engine_finish(binding, decision, actor, ok, detail))
-
-    def engine_verified(
-        self, binding: EngineBinding, decision: GatedDecision, *, actor: str, held: bool
-    ) -> State:
-        """Write ``containment_verified`` for the action of ``decision``, which finished. A
-        containment that held stays in ``verifying`` until ``engine_conclude`` or
-        ``engine_continue``; one that failed takes ``containment_failed`` back to ``proposal``."""
-        _require_text("actor", actor)
-        actor = _recordable(actor)
-        if type(held) is not bool:
-            raise TypeError("held must be a bool")
-        return self._engine_step(lambda: self._engine_verified(binding, decision, actor, held))
-
-    def engine_conclude(
-        self, binding: EngineBinding, decision: GatedDecision, *, actor: str
-    ) -> State:
-        """Close with the containment in place: ``containment_held``, after it was verified."""
-        _require_text("actor", actor)
-        actor = _recordable(actor)
-        return self._engine_step(
-            lambda: self._engine_after_held(binding, decision, actor, Event.CONTAINMENT_HELD)
-        )
-
-    def engine_continue(
-        self, binding: EngineBinding, decision: GatedDecision, *, actor: str
-    ) -> State:
-        """Keep hunting: ``continue_hunt``, after the containment was verified. Enforce only."""
-        _require_text("actor", actor)
-        actor = _recordable(actor)
-        return self._engine_step(
-            lambda: self._engine_after_held(binding, decision, actor, Event.CONTINUE_HUNT)
-        )
-
-    def _engine_step(self, step: Callable[[], State]) -> State:
-        with self._lock:
-            reached = self._run(step, TransitionRejected)
-            if reached is not State.CLOSED and self._current() is State.CLOSED:
-                raise TransitionRejected("the session was closed during the step")
-            return reached
-
     def checkpoint(self, *, actor: str, proposal_id: str | None = None) -> Checkpoint:
         """Record what has been shown so far, for a human to sign. Any open state.
 
@@ -1197,61 +1050,12 @@ class HuntSession:
             if self._current() is State.CLOSED:
                 raise ExtensionRejected("the session was closed during the extension")
 
-    def inspect_approval(self, check: ApprovalCheck) -> str | None:
-        """Run ``check`` under the lock and return its reason. It writes and spends nothing.
-
-        Advisory: it does not go through ``_run``, so it can see the state between two steps of an
-        operation that a signal handler interrupted. Only ``settle_approval`` decides.
-        """
-        with self._lock:
-            return check(self._approval_context())
-
-    def settle_approval(
-        self,
-        check: ApprovalCheck,
-        *,
-        nonce: str,
-        nonces: NonceConsumer,
-        summary: Mapping[str, object],
-    ) -> bool:
-        """Accept an approval, or record why not. True only if it was accepted and written.
-
-        Under the lock: run ``check``; if it passes, spend the nonce and write ``approval_accepted``
-        with the current head; otherwise write ``approval_rejected`` with the reason. A nonce
-        that was spent already, or a nonce store that fails, is ``nonce_reused``. If the write fails
-        after the nonce was spent, the nonce stays spent and ``EvidenceError`` is raised. A closed
-        session writes nothing and returns False: the reason is only logged. Inside another
-        operation it raises ``TransitionRejected``. ``summary`` must hold no signature, only hashes.
-        """
-        with self._lock:
-            return self._run(
-                lambda: self._settle(check, nonce, nonces, dict(summary)), TransitionRejected
-            )
-
-    def _approval_context(self) -> ApprovalContext:
-        return ApprovalContext(
-            info=self._info,
-            state=self._current(),
-            transitions=self._transitions,
-            proposal=self._proposal,
-            proposal_seq=self._proposal_seq,
-            checkpoints=tuple(self._checkpoints),
-            pending_accepted=tuple(
-                cast(int, accepted["accepted_seq"]) for accepted, _ in self._observing.values()
-            ),
-            stored=self._stored,
-            expires_at=self._expires_at,
-            deadline=self._deadline,
-            overdue=self._overdue,
-            now_wall=self._clock.now(),
-            now_mono=self._clock.monotonic(),
-            recorder=self._recorder,
-        )
-
     def _abort(self, actor: str, detail: str) -> State:
         request = (Event.ABORT, actor, detail)
         if self._position is not State.CLOSED:
             self._closing.append(request)  # closed from here on
+            self._cancel_action()  # no lock and no write: the actuator stops before it starts
+            self._recorder.stop_redaction()  # a kill, never a wait
         if not self._closing or self._closing[0] is not request:
             # Already closed, or closing: the close records it if it is not written yet.
             shown = _loggable(actor)
@@ -1275,12 +1079,17 @@ class HuntSession:
             event = self._normalize(source, type, payload)
             if source != _SENSORS:  # what the session writes about its sensors has no limits
                 event = self._run(lambda: self._charge(ticket, source, event), EvidenceError)
-            redacted = self._recorder.redact(event)
+            # No lock is held, and an abort or a due TTL gives the redaction up at once.
+            redacted = self._recorder.redact_observation(event, stop=self._redaction_stop)
             return self._run(lambda: self._store(ticket, source, type, redacted), EvidenceError)
         finally:
             if ticket in self._observing:
                 with suppress(EvidenceError):  # already logged; do not hide the first error
                     self._run(lambda: self._abandon(ticket, source, type), EvidenceError)
+
+    def _redaction_stop(self) -> bool:
+        """Whether an observation being redacted should be given up: the session is closing."""
+        return bool(self._closing) or self._is_due()
 
     def _normalize(self, source: str, type: str, payload: object) -> dict[str, object]:
         """The event to store, made without the lock. Nothing raised here loses the observation."""
@@ -1433,241 +1242,6 @@ class HuntSession:
             raise ProposalNotStorable(reason)
         return redacted
 
-    # --- The policy engine's steps; inside _run ---
-
-    def _check_binding(self, binding: object, actor: str, step: str) -> None:
-        """Refuse a step of the engine without this session's binding, and record why."""
-        if binding is not None and not isinstance(binding, EngineBinding):
-            self._record_rejection("transition_rejected", "not an engine binding", actor, step)
-            raise TypeError("binding must be an EngineBinding")
-        if binding is None or binding is not self._binding:
-            self._refuse(f"{step} only goes through the bound policy engine", actor, step)
-
-    def _refuse(self, reason: str, actor: str, step: str) -> NoReturn:
-        self._record_rejection("transition_rejected", reason, actor, step)
-        raise TransitionRejected(reason)
-
-    def _check_transition(self, event: Event, actor: str) -> None:
-        state = self._current()
-        transition = TRANSITIONS.get((state, event))
-        if transition is None or (transition.enforce_only and self._info.mode is not Mode.ENFORCE):
-            self._refuse(f"{event.value} is not allowed in {state.value}", actor, event.value)
-
-    def _engine_view(self, binding: object) -> EngineView:
-        self._apply_ttl()
-        self._check_binding(binding, _ENGINE, "view")
-        return self._view()
-
-    def _view(self) -> EngineView:
-        return EngineView(
-            session_id=self._info.session_id,
-            state=self._current(),
-            mode=self._info.mode,
-            scope=self._info.scope,
-            expires_wall=self._expires_at,
-            expires_mono=self._deadline,
-            proposal=self._proposal,
-            next_decision_id=f"dc-{self._decisions + 1}",
-            transitions=self._transitions,
-            evidence_ids=frozenset(self._citations),
-            justifications=frozenset(self._justifications),
-            highest_verified=self._highest_verified,
-            failed_rung=self._failed_rung,
-            now_wall=self._clock.now(),
-            now_mono=self._clock.monotonic(),
-        )
-
-    def _engine_record(self, binding: object, actor: str, payload: dict[str, object]) -> None:
-        self._apply_ttl()
-        self._check_binding(binding, actor, "decide")
-        if self._current() is State.CLOSED:
-            self._refuse("the session is closed", actor, "decide")
-        self._write(_SESSION, "policy_decision", payload)
-
-    def _verified_fields(self, decision: object, actor: str, step: str) -> dict[str, object]:
-        """The decision's fields, once its MAC under this session's key checks out."""
-        try:
-            fields = decision_fields(cast(GatedDecision, decision))
-            data = canonical(fields)
-            mac = cast(GatedDecision, decision).mac
-        except (AttributeError, TypeError, ValueError):
-            self._refuse("the decision is malformed", actor, step)
-        assert self._binding is not None  # nosec B101 - _check_binding ran first
-        expected = self._binding.mac(data)
-        if type(mac) is not str or not mac.isascii() or not hmac.compare_digest(mac, expected):
-            self._refuse("the decision's MAC does not match", actor, step)
-        return fields
-
-    def _checked_decision(self, decision: object, actor: str, step: str) -> dict[str, object]:
-        """A decision of this session's engine, for its current proposal, policy and history."""
-        fields = self._verified_fields(decision, actor, step)
-        if fields["outcome"] not in _OUTCOMES:
-            self._refuse("the decision has no known outcome", actor, step)
-        if fields["policy_sha256"] != self._policy.sha256:
-            self._refuse("the decision is for another policy", actor, step)
-        if fields["transitions"] != self._transitions:
-            self._refuse("the session moved since the decision", actor, step)
-        if self._proposal is None or fields["proposal_id"] != self._proposal.proposal_id:
-            self._refuse("the decision is not for the current proposal", actor, step)
-        return fields
-
-    def _engine_decide(
-        self,
-        binding: object,
-        decide: Callable[[EngineView], D],
-        actor: str,
-        notes: object,
-    ) -> D:
-        self._apply_ttl()
-        self._check_binding(binding, actor, "decide")
-        state = self._current()
-        if state is not State.PROPOSAL:
-            self._refuse(f"a decision is made in proposal, not in {state.value}", actor, "decide")
-        decision = decide(self._view())
-        fields = self._checked_decision(decision, actor, "decide")
-        decision_id = cast(str, fields["decision_id"])
-        if decision_id != f"dc-{self._decisions + 1}":
-            self._refuse("the decision does not have the next id", actor, "decide")
-        if fields["outcome"] == _EXECUTE and self._info.mode is not Mode.ENFORCE:
-            # A second line: ``evaluate`` never decides to execute in observe either.
-            self._refuse("an execute decision needs enforce mode", actor, "decide")
-        payload = {"actor": actor, "decision": fields, "approvals": notes}
-        self._write(_SESSION, "policy_decision", payload)
-        self._decisions += 1
-        if fields["outcome"] == _EXECUTE:
-            self._executable[decision_id] = cast(str, decision.mac)
-        elif fields["outcome"] == _REJECT:
-            self._advance(Event.REJECT, actor, decision_id, extra={"decision_id": decision_id})
-            self._apply_ttl()
-        return decision
-
-    def _engine_authorize(
-        self,
-        binding: object,
-        decision: GatedDecision,
-        actor: str,
-        gate: ApprovalCheck,
-        settlements: tuple[Settlement, ...],
-    ) -> State:
-        self._apply_ttl()
-        self._check_binding(binding, actor, "authorize")
-        self._check_transition(Event.AUTHORIZE, actor)
-        fields = self._checked_decision(decision, actor, "authorize")
-        decision_id = cast(str, fields["decision_id"])
-        if fields["outcome"] != _EXECUTE or self._executable.get(decision_id) != decision.mac:
-            self._refuse("the decision was not recorded to execute", actor, "authorize")
-        if decision_id in self._spent_decisions:
-            self._refuse("the decision was used already", actor, "authorize")
-        self._spent_decisions.add(decision_id)
-        if fields["requires_signature"] is not bool(settlements):
-            self._refuse("a signed decision needs its approvals, and only it", actor, "authorize")
-        reason = gate(self._approval_context())
-        if reason is not None:
-            shown = _recordable(reason) if type(reason) is str else "[not text]"
-            self._refuse(f"the engine refused: {shown}", actor, "authorize")
-        accepted: list[int] = []
-        for settlement in settlements:
-            summary = dict(settlement.summary)
-            if not self._settle(settlement.check, settlement.nonce, settlement.nonces, summary):
-                self._refuse("an approval was not accepted", actor, "authorize")
-            accepted.append(self._stored)
-        proposal = cast("ProposalRecord", self._proposal)
-        extra = {
-            "decision_id": decision_id,
-            "decision_transitions": fields["transitions"],
-            "approval_seqs": accepted,
-        }
-        self._advance(Event.AUTHORIZE, actor, decision_id, extra=extra)
-        self._apply_ttl()
-        reached = self._reached(Event.AUTHORIZE)
-        entry: dict[str, object] = {
-            "decision_id": decision_id,
-            "rung": proposal.rung,
-            "action": proposal.action,
-            "target_uid": proposal.target.uid,
-            "status": "authorized",
-        }
-        self._containment.append(entry)
-        self._active = _Active(
-            decision_id, cast(str, decision.mac), proposal.rung, proposal.action,
-            proposal.target.uid, _AUTHORIZED, entry,
-        )  # fmt: skip
-        return reached
-
-    def _checked_active(self, decision: object, phase: str, actor: str, step: str) -> _Active:
-        """The authorized decision, presented again, at the step it has reached."""
-        fields = self._verified_fields(decision, actor, step)
-        active = self._active
-        if active is None or fields["decision_id"] != active.decision_id:
-            self._refuse("the decision is not the one in force", actor, step)
-        if active.phase != phase:
-            self._refuse(f"{step} is not the next step of {active.decision_id}", actor, step)
-        return active
-
-    def _engine_finish(
-        self, binding: object, decision: GatedDecision, actor: str, ok: bool, detail: str
-    ) -> State:
-        self._apply_ttl()
-        self._check_binding(binding, actor, "action_finished")
-        self._check_transition(Event.ACTION_FINISHED, actor)
-        active = self._checked_active(decision, _AUTHORIZED, actor, "action_finished")
-        extra = {"decision_id": active.decision_id, "ok": ok, "result": detail}
-        self._advance(Event.ACTION_FINISHED, actor, active.decision_id, extra=extra)
-        self._apply_ttl()
-        active.phase = _FINISHED
-        active.entry["status"] = "applied" if ok else "apply_failed"
-        return self._reached(Event.ACTION_FINISHED)
-
-    def _engine_verified(
-        self, binding: object, decision: GatedDecision, actor: str, held: bool
-    ) -> State:
-        self._apply_ttl()
-        self._check_binding(binding, actor, "containment_verified")
-        self._check_transition(Event.CONTAINMENT_FAILED, actor)  # only from verifying
-        active = self._checked_active(decision, _FINISHED, actor, "containment_verified")
-        verified = {
-            "actor": actor,
-            "decision_id": active.decision_id,
-            "rung": active.rung,
-            "action": active.action,
-            "target_uid": active.target_uid,
-            "held": held,
-        }
-        self._write(_SESSION, "containment_verified", verified)
-        if held:
-            active.phase = _HELD
-            active.entry["status"] = "verified"
-            self._highest_verified = max(self._highest_verified, active.rung)
-            if self._failed_rung is not None and self._failed_rung <= self._highest_verified:
-                self._failed_rung = None
-            return self._position
-        active.entry["status"] = "failed"
-        if active.rung > self._highest_verified:
-            self._failed_rung = active.rung
-        self._active = None
-        extra = {"decision_id": active.decision_id}
-        self._advance(Event.CONTAINMENT_FAILED, actor, active.decision_id, extra=extra)
-        self._apply_ttl()
-        return self._reached(Event.CONTAINMENT_FAILED)
-
-    def _engine_after_held(
-        self, binding: object, decision: GatedDecision, actor: str, event: Event
-    ) -> State:
-        self._apply_ttl()
-        self._check_binding(binding, actor, event.value)
-        self._check_transition(event, actor)
-        active = self._checked_active(decision, _HELD, actor, event.value)
-        self._active = None
-        self._advance(event, actor, active.decision_id, extra={"decision_id": active.decision_id})
-        self._apply_ttl()
-        return self._reached(event)
-
-    def _reached(self, event: Event) -> State:
-        """Where a step led, as ``_transition`` reports it: a close that waits for an
-        observation has already happened for the caller; a close requested meanwhile has not."""
-        waiting = self._closing and self._closing[0][0] in (event, Event.TTL_EXPIRED)
-        return State.CLOSED if waiting else self._position
-
     def _checkpoint(self, actor: str, proposal_id: object) -> Checkpoint:
         self._apply_ttl()
         state = self._current()
@@ -1716,73 +1290,6 @@ class HuntSession:
         self._checkpoints.append((checkpoint.seq, checkpoint.proposal_id))
         digest = self._head(checkpoint.seq)[1]
         return dataclasses.replace(checkpoint, sha256=digest)
-
-    def _settle(
-        self,
-        check: ApprovalCheck,
-        nonce: str,
-        nonces: NonceConsumer,
-        summary: dict[str, object],
-    ) -> bool:
-        context = self._approval_context()
-        reason = check(context)
-        if context.state is State.CLOSED:
-            # The evidence takes no more. The line is fixed: nothing the check returned is logged.
-            logger.warning("%s: approval rejected once closed", self._info.session_id)
-            return False
-        if reason is None:
-            try:
-                spent = nonces.consume(self._info.session_id, nonce) is True
-            except Exception as exc:  # noqa: BLE001 - a store that fails never accepts
-                name = type(exc).__name__
-                logger.error("%s: the nonce store failed: %s", self._info.session_id, name)
-                spent = False
-            if spent:
-                seq, digest = self._head(self._stored)
-                head = {"seq": seq, "sha256": digest}
-                self._write(_SESSION, "approval_accepted", {**summary, "current_head": head})
-                return True
-            reason = NONCE_REUSED
-        self._reject_approval(summary, reason)
-        return False
-
-    def _reject_approval(self, summary: dict[str, object], reason: str) -> None:
-        """Write ``approval_rejected``, or count it if a cap is reached."""
-        key = None if self._proposal is None else self._proposal.proposal_id
-        if not self._within_caps(key):
-            self._suppress_rejection()
-            return
-        self._write(_SESSION, "approval_rejected", {**summary, "reason": _recordable(reason)})
-        self._charge_rejection(key)
-
-    def _within_caps(self, key: str | None) -> bool:
-        return (
-            self._rejected.get(key, 0) < MAX_REJECTIONS_PER_PROPOSAL
-            and self._rejected_total < MAX_REJECTIONS_PER_SESSION
-        )
-
-    def _charge_rejection(self, key: str | None) -> None:
-        self._rejected[key] = self._rejected.get(key, 0) + 1
-        self._rejected_total += 1
-
-    def _suppress_rejection(self) -> None:
-        """Count a rejection that a cap keeps out of the evidence; the first one is announced."""
-        self._suppressed += 1
-        if self._suppressed == 1:
-            self._write_suppressed(final=False)
-
-    def _write_suppressed(self, *, final: bool) -> None:
-        self._write(
-            _SESSION,
-            "approval_rejections_suppressed",
-            {
-                "suppressed": self._suppressed,
-                "recorded": self._rejected_total,
-                "max_per_proposal": MAX_REJECTIONS_PER_PROPOSAL,
-                "max_per_session": MAX_REJECTIONS_PER_SESSION,
-                "final": final,
-            },
-        )
 
     def _head(self, expected: int) -> tuple[int, str]:
         """The head of the evidence, which must be event ``expected``. If not, close.
@@ -2000,6 +1507,9 @@ class HuntSession:
         if self._ttl_is_due():
             self._overdue = True  # setting a clock back does not undo it
         missed = self._missed_deadline()
+        if self._overdue or missed is not None:
+            self._cancel_action()
+            self._recorder.stop_redaction()
         if missed is not None:
             self._advance(Event.ABORT, actor="clock", detail=missed)
         elif self._overdue and (self._current(), Event.TTL_EXPIRED) in TRANSITIONS:
@@ -2063,6 +1573,8 @@ class HuntSession:
         if event is Event.ABORT and origin in (State.CONTAINING, State.VERIFYING):
             payload["unverified_action"] = True
         if target is State.CLOSED:
+            self._cancel_action()
+            self._recorder.stop_redaction()
             self._report_pending()
             if self._suppressed:
                 self._write_suppressed(final=True)
@@ -2178,4 +1690,10 @@ class HuntSession:
             shown = _loggable(actor)
             logger.warning("%s: %s by %r: %s", self._info.session_id, type, shown, reason)
             return
+        capped = type == "transition_rejected"
+        if capped and not self._within_caps(_TRANSITIONS_KEY):
+            self._suppress_rejection()
+            return
         self._write(_SESSION, type, {"reason": reason, "actor": actor, "detail": detail})
+        if capped:
+            self._charge_rejection(_TRANSITIONS_KEY)

@@ -1,0 +1,570 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The policy engine's gate of a hunt session: ``bind_engine`` and the ``engine_*`` steps.
+
+``HuntSession`` inherits it; the module docstring of ``hunt.session`` describes what it does. The
+steps read the names of the session module (its constants, helpers and exceptions) from that module
+when they run, so they see exactly what the rest of the session sees.
+"""
+
+from __future__ import annotations
+
+import hmac
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
+
+from bladerunner.hunt.canonical import canonical
+from bladerunner.hunt.gate import (
+    CANCELED_AFTER_START,
+    CancelToken,
+    EngineBinding,
+    EngineView,
+    GatedDecision,
+    Settlement,
+    decision_fields,
+    new_binding,
+)
+from bladerunner.hunt.lifecycle import Event, State
+
+if TYPE_CHECKING:
+    import threading
+    from datetime import datetime
+
+    from bladerunner.hunt.clock import Clock
+    from bladerunner.hunt.proposals import NonceConsumer, PolicyRef, ProposalRecord
+    from bladerunner.hunt.session import ApprovalCheck, ApprovalContext, SessionInfo
+
+    T = TypeVar("T")
+
+D = TypeVar("D", bound=GatedDecision)
+# The phase of an action whose containment no checker could verify: neither held nor failed.
+_UNVERIFIED = "unverified"
+
+
+class _EngineGate:
+    """The steps of the bound policy engine. Mixed into ``HuntSession``, which holds the state."""
+
+    if TYPE_CHECKING:  # what the session defines
+        _lock: threading.RLock
+        _info: SessionInfo
+        _policy: PolicyRef
+        _clock: Clock
+        _binding: EngineBinding | None
+        _position: State
+        _closing: list[tuple[Event, str, str]]
+        _proposal: ProposalRecord | None
+        _transitions: int
+        _stored: int
+        _decisions: int
+        _executable: dict[str, str]
+        _spent_decisions: set[str]
+        _active: _session._Active | None
+        _containment: list[dict[str, object]]
+        _highest_verified: int
+        _failed_rung: int | None
+        _citations: set[str]
+        _justifications: set[str]
+        _expires_at: datetime
+        _deadline: float
+        _action: tuple[State, datetime, float] | None
+        _action_limits: dict[State, int]
+
+        def _run(self, operation: Callable[[], T], rejection: type[Exception]) -> T: ...
+        def _current(self) -> State: ...
+        def _apply_ttl(self) -> None: ...
+        def _advance(
+            self,
+            event: Event,
+            actor: str,
+            detail: str = "",
+            request: tuple[Event, str, str] | None = None,
+            extra: Mapping[str, object] | None = None,
+        ) -> None: ...
+        def _write(
+            self,
+            source: str,
+            type: str,
+            payload: object,
+            target: State | None = None,
+            observed: Mapping[str, object] | None = None,
+        ) -> str: ...
+        def _record_rejection(
+            self, type: str, reason: str, actor: str, detail: str = ""
+        ) -> None: ...
+        def _approval_context(self) -> ApprovalContext: ...
+        def _settle(
+            self,
+            check: ApprovalCheck,
+            nonce: str,
+            nonces: NonceConsumer,
+            summary: dict[str, object],
+        ) -> bool: ...
+
+    # --- The policy engine, bound to the session ---
+
+    def bind_engine(self) -> EngineBinding:
+        """Bind the one policy engine of this session and return its binding, which holds a fresh
+        random HMAC key. A second call raises ``EngineAlreadyBound``."""
+        with self._lock:
+            if self._binding is not None:
+                raise _session.EngineAlreadyBound(
+                    "a policy engine is already bound to this session"
+                )
+            self._binding = new_binding(_session.secrets.token_bytes(32), self._info.session_id)
+            return self._binding
+
+    def engine_view(self, binding: EngineBinding) -> EngineView:
+        """The session as the engine sees it, under the lock, once the TTL and the deadlines are
+        applied. It writes nothing unless the binding is refused."""
+        with self._lock:
+            return self._run(lambda: self._engine_view(binding), _session.TransitionRejected)
+
+    def engine_reject_draft(
+        self,
+        binding: EngineBinding,
+        *,
+        actor: str,
+        reason: str,
+        proposal: Mapping[str, object] | None,
+    ) -> None:
+        """Record that the engine rejected a proposal before opening it: ``policy_decision`` with
+        outcome ``reject``, the ``reason`` (an identifier) and the proposal as plain JSON."""
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        if type(reason) is not str or not _session._CODE.fullmatch(reason):
+            raise ValueError("reason must be an identifier")
+        plain = None if proposal is None else _session._plain_json(dict(proposal), "proposal")
+        payload = {
+            "actor": actor,
+            "stage": "propose",
+            "outcome": _session._REJECT,
+            "reasons": [reason],
+            "proposal": plain,
+        }
+        with self._lock:
+            self._run(
+                lambda: self._engine_record(binding, actor, payload), _session.TransitionRejected
+            )
+            if self._current() is State.CLOSED:
+                raise _session.TransitionRejected("the session was closed during the rejection")
+
+    def engine_decide(
+        self,
+        binding: EngineBinding,
+        decide: Callable[[EngineView], D],
+        *,
+        actor: str,
+        notes: Sequence[Mapping[str, object]] = (),
+    ) -> D:
+        """Make a decision on the current proposal and record it, in one step under the lock.
+
+        ``decide`` receives the view (TTL and deadlines applied) and returns the decision, MAC'd
+        with the binding. The session checks the MAC, the id (the view's ``next_decision_id``),
+        the transitions, the proposal and the policy hash, then writes ``policy_decision`` with
+        the decision (never its MAC) and ``notes`` as plain JSON. A ``reject`` takes ``reject``.
+        An ``execute`` decision is refused unless the session is in ``enforce``.
+        Only in ``proposal``; anything else raises ``TransitionRejected`` and records why.
+        """
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        plain = _session._plain_json([dict(note) for note in notes], "notes")
+        with self._lock:
+            decision = self._run(
+                lambda: self._engine_decide(binding, decide, actor, plain),
+                _session.TransitionRejected,
+            )
+            if self._current() is State.CLOSED:
+                raise _session.TransitionRejected("the session was closed during the decision")
+            return decision
+
+    def engine_authorize(
+        self,
+        binding: EngineBinding,
+        decision: GatedDecision,
+        *,
+        actor: str,
+        gate: ApprovalCheck,
+        settlements: Sequence[Settlement] = (),
+        cancel: CancelToken | None = None,
+    ) -> State:
+        """Authorize ``decision``, in one step under the lock (M3).
+
+        It checks the binding, the state and mode, and the decision: its MAC, that it was
+        recorded with outcome ``execute`` and never used, that no transition happened since,
+        that it is for the current proposal and policy, and that it has approvals exactly when
+        it needs a signature. Then ``gate`` (the engine's checks of time) runs with the session
+        as it is, each approval is settled as ``settle_approval`` does (nonce spent,
+        ``approval_accepted`` written), and ``authorize`` is taken with the decision id, the seq
+        of each ``approval_accepted`` and the transition count. Any failure raises
+        ``TransitionRejected`` with nothing authorized, and the decision is spent once its MAC
+        checks out.
+
+        ``cancel`` is the token of the order that the engine will give the actuator. The session
+        keeps it with the authorized decision, gives it the action's deadline (the earlier of the
+        TTL and the ``containing`` deadline, on the monotonic clock) and cancels it when it stops
+        the action: a close requested, the TTL due, the deadline passed. An entry of
+        ``containment_active`` whose token was canceled before the actuator started says
+        ``canceled``; ``authorized`` still means that the action may have been applied.
+        """
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        settled = tuple(settlements)
+        if any(type(settlement) is not Settlement for settlement in settled):
+            raise TypeError("settlements must be Settlement")
+        if not callable(gate):
+            raise TypeError("gate must be callable")
+        if cancel is not None and type(cancel) is not CancelToken:
+            raise TypeError("cancel must be a CancelToken")
+        with self._lock:
+            reached = self._run(
+                lambda: self._engine_authorize(binding, decision, actor, gate, settled, cancel),
+                _session.TransitionRejected,
+            )
+            if self._current() is State.CLOSED:
+                raise _session.TransitionRejected("the session was closed during the authorization")
+            return reached
+
+    def engine_finish(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str, ok: bool, detail: str
+    ) -> State:
+        """Take ``action_finished`` for the authorized decision, with what the actuator reported:
+        ``ok`` and ``detail`` (an identifier code)."""
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        if type(ok) is not bool:
+            raise TypeError("ok must be a bool")
+        if type(detail) is not str or not _session._CODE.fullmatch(detail):
+            raise ValueError("detail must be an identifier code")
+        return self._engine_step(lambda: self._engine_finish(binding, decision, actor, ok, detail))
+
+    def engine_verified(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str, held: bool
+    ) -> State:
+        """Write ``containment_verified`` for the action of ``decision``, which finished. A
+        containment that held stays in ``verifying`` until ``engine_conclude`` or
+        ``engine_continue``; one that failed takes ``containment_failed`` back to ``proposal``."""
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        if type(held) is not bool:
+            raise TypeError("held must be a bool")
+        return self._engine_step(lambda: self._engine_verified(binding, decision, actor, held))
+
+    def engine_unverified(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str
+    ) -> State:
+        """Write ``containment_unverified`` for the action of ``decision``, which finished, when
+        there is no containment checker. The session stays in ``verifying``: nothing is reached
+        or failed, and its verifying deadline closes it with ``unverified_action``."""
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        return self._engine_step(lambda: self._engine_unverified(binding, decision, actor))
+
+    def engine_conclude(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str
+    ) -> State:
+        """Close with the containment in place: ``containment_held``, after it was verified."""
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        return self._engine_step(
+            lambda: self._engine_after_held(binding, decision, actor, Event.CONTAINMENT_HELD)
+        )
+
+    def engine_continue(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str
+    ) -> State:
+        """Keep hunting: ``continue_hunt``, after the containment was verified. Enforce only."""
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        return self._engine_step(
+            lambda: self._engine_after_held(binding, decision, actor, Event.CONTINUE_HUNT)
+        )
+
+    def _engine_step(self, step: Callable[[], State]) -> State:
+        with self._lock:
+            reached = self._run(step, _session.TransitionRejected)
+            if reached is not State.CLOSED and self._current() is State.CLOSED:
+                raise _session.TransitionRejected("the session was closed during the step")
+            return reached
+
+    # --- The policy engine's steps; inside _run ---
+
+    def _check_binding(self, binding: object, actor: str, step: str) -> None:
+        """Refuse a step of the engine without this session's binding, and record why."""
+        if binding is not None and not isinstance(binding, EngineBinding):
+            self._record_rejection("transition_rejected", "not an engine binding", actor, step)
+            raise TypeError("binding must be an EngineBinding")
+        if binding is None or binding is not self._binding:
+            self._refuse(f"{step} only goes through the bound policy engine", actor, step)
+
+    def _refuse(self, reason: str, actor: str, step: str) -> NoReturn:
+        self._record_rejection("transition_rejected", reason, actor, step)
+        raise _session.TransitionRejected(reason)
+
+    def _check_transition(self, event: Event, actor: str) -> None:
+        state = self._current()
+        transition = _session.TRANSITIONS.get((state, event))
+        if transition is None or (
+            transition.enforce_only and self._info.mode is not _session.Mode.ENFORCE
+        ):
+            self._refuse(f"{event.value} is not allowed in {state.value}", actor, event.value)
+
+    def _engine_view(self, binding: object) -> EngineView:
+        self._apply_ttl()
+        self._check_binding(binding, _session._ENGINE, "view")
+        return self._view()
+
+    def _view(self) -> EngineView:
+        return EngineView(
+            session_id=self._info.session_id,
+            state=self._current(),
+            mode=self._info.mode,
+            scope=self._info.scope,
+            expires_wall=self._expires_at,
+            expires_mono=self._deadline,
+            proposal=self._proposal,
+            next_decision_id=f"dc-{self._decisions + 1}",
+            transitions=self._transitions,
+            evidence_ids=frozenset(self._citations),
+            justifications=frozenset(self._justifications),
+            highest_verified=self._highest_verified,
+            failed_rung=self._failed_rung,
+            now_wall=self._clock.now(),
+            now_mono=self._clock.monotonic(),
+        )
+
+    def _engine_record(self, binding: object, actor: str, payload: dict[str, object]) -> None:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "decide")
+        if self._current() is State.CLOSED:
+            self._refuse("the session is closed", actor, "decide")
+        self._write(_session._SESSION, "policy_decision", payload)
+
+    def _verified_fields(self, decision: object, actor: str, step: str) -> dict[str, object]:
+        """The decision's fields, once its MAC under this session's key checks out."""
+        try:
+            fields = decision_fields(cast(GatedDecision, decision))
+            data = canonical(fields)
+            mac = cast(GatedDecision, decision).mac
+        except (AttributeError, TypeError, ValueError):
+            self._refuse("the decision is malformed", actor, step)
+        assert self._binding is not None  # nosec B101 - _check_binding ran first
+        expected = self._binding.mac(data)
+        if type(mac) is not str or not mac.isascii() or not hmac.compare_digest(mac, expected):
+            self._refuse("the decision's MAC does not match", actor, step)
+        return fields
+
+    def _checked_decision(self, decision: object, actor: str, step: str) -> dict[str, object]:
+        """A decision of this session's engine, for its current proposal, policy and history."""
+        fields = self._verified_fields(decision, actor, step)
+        if fields["outcome"] not in _session._OUTCOMES:
+            self._refuse("the decision has no known outcome", actor, step)
+        if fields["policy_sha256"] != self._policy.sha256:
+            self._refuse("the decision is for another policy", actor, step)
+        if fields["transitions"] != self._transitions:
+            self._refuse("the session moved since the decision", actor, step)
+        if self._proposal is None or fields["proposal_id"] != self._proposal.proposal_id:
+            self._refuse("the decision is not for the current proposal", actor, step)
+        return fields
+
+    def _engine_decide(
+        self,
+        binding: object,
+        decide: Callable[[EngineView], D],
+        actor: str,
+        notes: object,
+    ) -> D:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "decide")
+        state = self._current()
+        if state is not State.PROPOSAL:
+            self._refuse(f"a decision is made in proposal, not in {state.value}", actor, "decide")
+        decision = decide(self._view())
+        fields = self._checked_decision(decision, actor, "decide")
+        decision_id = cast(str, fields["decision_id"])
+        if decision_id != f"dc-{self._decisions + 1}":
+            self._refuse("the decision does not have the next id", actor, "decide")
+        if fields["outcome"] == _session._EXECUTE and self._info.mode is not _session.Mode.ENFORCE:
+            # A second line: ``evaluate`` never decides to execute in observe either.
+            self._refuse("an execute decision needs enforce mode", actor, "decide")
+        payload = {"actor": actor, "decision": fields, "approvals": notes}
+        self._write(_session._SESSION, "policy_decision", payload)
+        self._decisions += 1
+        if fields["outcome"] == _session._EXECUTE:
+            self._executable[decision_id] = cast(str, decision.mac)
+        elif fields["outcome"] == _session._REJECT:
+            self._advance(Event.REJECT, actor, decision_id, extra={"decision_id": decision_id})
+            self._apply_ttl()
+        return decision
+
+    def _engine_authorize(
+        self,
+        binding: object,
+        decision: GatedDecision,
+        actor: str,
+        gate: ApprovalCheck,
+        settlements: tuple[Settlement, ...],
+        cancel: CancelToken | None = None,
+    ) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "authorize")
+        self._check_transition(Event.AUTHORIZE, actor)
+        fields = self._checked_decision(decision, actor, "authorize")
+        decision_id = cast(str, fields["decision_id"])
+        if (
+            fields["outcome"] != _session._EXECUTE
+            or self._executable.get(decision_id) != decision.mac
+        ):
+            self._refuse("the decision was not recorded to execute", actor, "authorize")
+        if decision_id in self._spent_decisions:
+            self._refuse("the decision was used already", actor, "authorize")
+        self._spent_decisions.add(decision_id)
+        if fields["requires_signature"] is not bool(settlements):
+            self._refuse("a signed decision needs its approvals, and only it", actor, "authorize")
+        reason = gate(self._approval_context())
+        if reason is not None:
+            shown = _session._recordable(reason) if type(reason) is str else "[not text]"
+            self._refuse(f"the engine refused: {shown}", actor, "authorize")
+        accepted: list[int] = []
+        for settlement in settlements:
+            summary = dict(settlement.summary)
+            if not self._settle(settlement.check, settlement.nonce, settlement.nonces, summary):
+                self._refuse("an approval was not accepted", actor, "authorize")
+            accepted.append(self._stored)
+        proposal = cast("ProposalRecord", self._proposal)
+        extra = {
+            "decision_id": decision_id,
+            "decision_transitions": fields["transitions"],
+            "approval_seqs": accepted,
+        }
+        self._advance(Event.AUTHORIZE, actor, decision_id, extra=extra)
+        self._apply_ttl()
+        reached = self._reached(Event.AUTHORIZE)
+        entry: dict[str, object] = {
+            "decision_id": decision_id,
+            "rung": proposal.rung,
+            "action": proposal.action,
+            "target_uid": proposal.target.uid,
+            "status": "authorized",
+        }
+        self._containment.append(entry)
+        self._active = _session._Active(
+            decision_id, cast(str, decision.mac), proposal.rung, proposal.action,
+            proposal.target.uid, _session._AUTHORIZED, entry, cancel,
+        )  # fmt: skip
+        if cancel is not None:
+            # ``authorize`` entered ``containing``, which set the action's entry on both clocks.
+            state, _, entered = cast("tuple[State, datetime, float]", self._action)
+            deadline = min(self._deadline, entered + self._action_limits[state])
+            cancel.set_deadline(self._clock.monotonic, deadline)
+        return reached
+
+    def _cancel_action(self) -> None:
+        """Cancel the order of the authorized action that has not finished, if it has a token.
+        If no attempt of the actuator had started, its entry says ``canceled``. No lock, no
+        write: an abort runs it."""
+        active = self._active
+        if active is None or active.phase != _session._AUTHORIZED or active.cancel is None:
+            return
+        if active.cancel.cancel():
+            active.entry["status"] = "canceled"
+
+    def _checked_active(
+        self, decision: object, phase: str, actor: str, step: str
+    ) -> _session._Active:
+        """The authorized decision, presented again, at the step it has reached."""
+        fields = self._verified_fields(decision, actor, step)
+        active = self._active
+        if active is None or fields["decision_id"] != active.decision_id:
+            self._refuse("the decision is not the one in force", actor, step)
+        if active.phase != phase:
+            self._refuse(f"{step} is not the next step of {active.decision_id}", actor, step)
+        return active
+
+    def _engine_finish(
+        self, binding: object, decision: GatedDecision, actor: str, ok: bool, detail: str
+    ) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "action_finished")
+        self._check_transition(Event.ACTION_FINISHED, actor)
+        active = self._checked_active(decision, _session._AUTHORIZED, actor, "action_finished")
+        extra = {"decision_id": active.decision_id, "ok": ok, "result": detail}
+        self._advance(Event.ACTION_FINISHED, actor, active.decision_id, extra=extra)
+        self._apply_ttl()
+        active.phase = _session._FINISHED
+        if detail == CANCELED_AFTER_START:  # the actuator had started: it may have applied
+            active.entry["status"] = "authorized"
+        else:
+            active.entry["status"] = "applied" if ok else "apply_failed"
+        return self._reached(Event.ACTION_FINISHED)
+
+    def _engine_verified(
+        self, binding: object, decision: GatedDecision, actor: str, held: bool
+    ) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "containment_verified")
+        self._check_transition(Event.CONTAINMENT_FAILED, actor)  # only from verifying
+        active = self._checked_active(decision, _session._FINISHED, actor, "containment_verified")
+        verified = {
+            "actor": actor,
+            "decision_id": active.decision_id,
+            "rung": active.rung,
+            "action": active.action,
+            "target_uid": active.target_uid,
+            "held": held,
+        }
+        self._write(_session._SESSION, "containment_verified", verified)
+        if held:
+            active.phase = _session._HELD
+            active.entry["status"] = "verified"
+            self._highest_verified = max(self._highest_verified, active.rung)
+            if self._failed_rung is not None and self._failed_rung <= self._highest_verified:
+                self._failed_rung = None
+            return self._position
+        active.entry["status"] = "failed"
+        if active.rung > self._highest_verified:
+            self._failed_rung = active.rung
+        self._active = None
+        extra = {"decision_id": active.decision_id}
+        self._advance(Event.CONTAINMENT_FAILED, actor, active.decision_id, extra=extra)
+        self._apply_ttl()
+        return self._reached(Event.CONTAINMENT_FAILED)
+
+    def _engine_unverified(self, binding: object, decision: GatedDecision, actor: str) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "containment_unverified")
+        self._check_transition(Event.CONTAINMENT_FAILED, actor)  # only from verifying
+        active = self._checked_active(decision, _session._FINISHED, actor, "containment_unverified")
+        unverified = {
+            "actor": actor,
+            "decision_id": active.decision_id,
+            "rung": active.rung,
+            "action": active.action,
+            "target_uid": active.target_uid,
+            "reason": "no_containment_checker",
+        }
+        self._write(_session._SESSION, "containment_unverified", unverified)
+        active.phase = _UNVERIFIED
+        active.entry["status"] = "unverified"
+        return self._position
+
+    def _engine_after_held(
+        self, binding: object, decision: GatedDecision, actor: str, event: Event
+    ) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, event.value)
+        self._check_transition(event, actor)
+        active = self._checked_active(decision, _session._HELD, actor, event.value)
+        self._active = None
+        self._advance(event, actor, active.decision_id, extra={"decision_id": active.decision_id})
+        self._apply_ttl()
+        return self._reached(event)
+
+    def _reached(self, event: Event) -> State:
+        """Where a step led, as ``_transition`` reports it: a close that waits for an
+        observation has already happened for the caller; a close requested meanwhile has not."""
+        waiting = self._closing and self._closing[0][0] in (event, Event.TTL_EXPIRED)
+        return State.CLOSED if waiting else self._position
+
+
+# Last: the session module imports this one, and the methods above read its names when they run.
+from bladerunner.hunt import session as _session

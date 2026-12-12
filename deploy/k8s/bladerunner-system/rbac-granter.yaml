@@ -1,0 +1,36 @@
+# The granter (ADR-014, D5): in each huntable namespace it creates and deletes the session
+# RoleBindings, and may bind only the two session cluster roles. Never escalate, update or patch:
+# a TTL extension deletes and creates again (regrant). Declared (SECURITY.md): it can delete
+# other rolebindings of these namespaces, a denial of service, not an escalation. The
+# bladerunner-session-rolebinding admission policy limits what it can create.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bladerunner-granter
+  namespace: agents
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+rules:
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["create", "delete", "get", "list", "watch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    verbs: ["bind"]
+    resourceNames: ["bladerunner-session-observe", "bladerunner-session-contain"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bladerunner-granter
+  namespace: agents
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bladerunner-granter
+subjects:
+  - kind: ServiceAccount
+    name: bladerunner-granter
+    namespace: bladerunner-system

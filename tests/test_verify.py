@@ -289,6 +289,18 @@ def test_package_coverage_thresholds(sep: str) -> None:
     assert _hunt(_cov({path("a.py"): (10, 10, 0, 0)})).status is Status.PASS
 
 
+def test_the_kubernetes_package_is_gated() -> None:
+    assert "src/bladerunner/k8s" in v.GATED_PACKAGES
+
+
+def test_the_controller_package_is_gated() -> None:
+    assert "src/bladerunner/controller" in v.GATED_PACKAGES
+
+
+def test_the_engine_package_is_gated() -> None:
+    assert "src/bladerunner/engine" in v.GATED_PACKAGES
+
+
 def test_listed_package_missing_or_empty_is_not_run() -> None:
     other = _cov({"src/bladerunner/cli.py": (10, 10, 0, 0)})
     assert _hunt(other).status is Status.NOT_RUN
@@ -1546,6 +1558,11 @@ INCLUDE_LINES = [
     "-e .",
     "--editable ./src",
     "    -e .",
+    # pip reads a long option by any unambiguous prefix (optparse).
+    "--req other.txt",
+    "--requirem=other.txt",
+    "--constr constraints.txt",
+    "--edit ./src",
 ]
 
 
@@ -1627,3 +1644,235 @@ def test_gate_lock_targets_python_311_and_later() -> None:
 
 def test_bandit_scans_the_spikes() -> None:
     assert "spikes" in v.BANDIT_PATHS
+
+
+# --- --require-integration: the kind-bladerunner cluster and the integration tests ----------
+
+KUBECONFIG_OF = (
+    "apiVersion: v1\nkind: Config\ncurrent-context: {context}\nclusters: []\ncontexts: []\n"
+)
+
+
+def _cluster_runner(
+    *, kubeconfig: object = None, readyz: object = None, seen: list[list[str]]
+) -> object:
+    """A fake ``_run`` for kind and kubectl: a reachable kind-bladerunner unless told otherwise."""
+
+    def run(argv: list[str], timeout: float, env: object = None, cwd: object = None) -> object:
+        seen.append(list(argv))
+        if "get" in argv and "kubeconfig" in argv:
+            return kubeconfig or proc(0, KUBECONFIG_OF.format(context="kind-bladerunner"))
+        if "/readyz" in argv:
+            return readyz or proc(0, "ok")
+        raise AssertionError(f"unexpected command {argv}")
+
+    return run
+
+
+@pytest.fixture
+def cluster_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: f"/opt/{name}")
+
+
+def _no_pytest(*args: object, **kwargs: object) -> object:
+    raise AssertionError("pytest must not run without a reachable kind-bladerunner")
+
+
+@pytest.mark.usefixtures("cluster_tools")
+@pytest.mark.parametrize(
+    "kubeconfig",
+    [
+        proc(
+            1, "", "ERROR: could not locate any control plane nodes for cluster named 'bladerunner'"
+        ),
+        proc(None, "", "could not start: kind"),
+        proc(0, ""),
+        proc(0, KUBECONFIG_OF.format(context="kind-br-spike")),
+        proc(0, KUBECONFIG_OF.format(context="docker-desktop")),
+    ],
+)
+def test_integration_is_not_run_without_the_kind_bladerunner_context(
+    monkeypatch: pytest.MonkeyPatch, kubeconfig: object
+) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.setattr(v, "_run", _cluster_runner(kubeconfig=kubeconfig, seen=seen))
+    monkeypatch.setattr(v, "run_module", _no_pytest)
+    result = v.integration_check()
+    assert result.name == "integration"
+    assert result.status is Status.NOT_RUN
+    assert v.exit_code([result]) != 0
+    assert not [argv for argv in seen if "/readyz" in argv]
+
+
+@pytest.mark.usefixtures("cluster_tools")
+@pytest.mark.parametrize("readyz", [proc(1, "", "connection refused"), proc(0, "not ready")])
+def test_integration_is_not_run_when_kind_bladerunner_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch, readyz: object
+) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.setattr(v, "_run", _cluster_runner(readyz=readyz, seen=seen))
+    monkeypatch.setattr(v, "run_module", _no_pytest)
+    assert v.integration_check().status is Status.NOT_RUN
+
+
+def test_integration_is_not_run_without_kind_or_kubectl(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: None)
+    monkeypatch.setattr(v, "run_module", _no_pytest)
+    result = v.integration_check()
+    assert result.status is Status.NOT_RUN
+    assert "kind" in result.detail
+
+
+@pytest.mark.usefixtures("cluster_tools")
+def test_integration_runs_the_marked_tests_against_the_isolated_kubeconfig(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[list[str]] = []
+    calls: list[tuple[tuple[str, ...], dict[str, str]]] = []
+    monkeypatch.setattr(v, "_run", _cluster_runner(seen=seen))
+
+    def fake_pytest(module: str, *args: str, timeout: float = 0, env: dict[str, str]) -> object:
+        assert module == "pytest"
+        calls.append((args, dict(env)))
+        kubeconfig = Path(env["BLADERUNNER_IT_KUBECONFIG"])
+        assert "current-context: kind-bladerunner" in kubeconfig.read_text(encoding="utf-8")
+        report = next(a.split("=", 1)[1] for a in args if a.startswith("--junitxml="))
+        Path(report).write_text(junit(7), encoding="utf-8")
+        return proc(0)
+
+    monkeypatch.setattr(v, "run_module", fake_pytest)
+    result = v.integration_check()
+    assert result.status is Status.PASS
+    assert result.detail == "7 passed, 0 skipped"
+    ((args, env),) = calls
+    assert args[:2] == ("-m", "integration")
+    readyz = next(argv for argv in seen if "/readyz" in argv)
+    assert readyz[readyz.index("--context") + 1] == "kind-bladerunner"
+    assert not Path(env["BLADERUNNER_IT_KUBECONFIG"]).exists()  # removed with its folder
+
+
+@pytest.mark.parametrize(
+    ("code", "report", "expected"),
+    [
+        (5, junit(0), Status.NOT_RUN),  # pytest: no tests collected
+        (0, junit(0), Status.NOT_RUN),
+        (0, junit(3, skipped=3), Status.NOT_RUN),
+        (1, junit(4, failures=1), Status.FAIL),
+        (0, junit(4), Status.PASS),
+        (None, "", Status.NOT_RUN),
+    ],
+)
+def test_zero_integration_tests_is_not_run(code: int | None, report: str, expected: Status) -> None:
+    result = v.judge_integration(proc(code), report)
+    assert result.name == "integration"
+    assert result.status is expected
+
+
+def _stub_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(v, "_secrets_checks", lambda require_gitleaks=False: [])
+    monkeypatch.setattr(v, "run_module", lambda *a, **k: proc(0, "ok"))
+    monkeypatch.setattr(v, "_pytest_and_coverage", list)
+    monkeypatch.setattr(v, "gate_tools_check", lambda: v.Result("gate tools", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "_bandit_check", lambda: v.Result("bandit", Status.PASS, "ok"))
+    monkeypatch.setattr(
+        v, "suppressions_check", lambda: v.Result("suppressions", Status.PASS, "ok")
+    )
+    monkeypatch.setattr(
+        v, "_cchia_audit_check", lambda: v.Result("pip-audit (cchia)", Status.PASS, "ok")
+    )
+    monkeypatch.setattr(v, "judge_pip_audit", lambda p: v.Result("pip-audit", Status.PASS, "ok"))
+
+
+def test_main_fails_with_require_integration_and_no_cluster(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _stub_gate(monkeypatch)
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: f"/opt/{name}")
+    monkeypatch.setattr(v, "_run", _cluster_runner(kubeconfig=proc(1, "", "no cluster"), seen=[]))
+    assert v.main([]) == 0
+    assert "integration" not in capsys.readouterr().out
+    assert v.main(["--require-integration"]) != 0
+    out = capsys.readouterr().out
+    assert re.search(r"^integration\s+NOT RUN", out, re.MULTILINE)
+
+
+def test_main_passes_with_require_integration_and_the_tests_green(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_gate(monkeypatch)
+    monkeypatch.setattr(
+        v, "integration_check", lambda: v.Result("integration", Status.PASS, "3 passed")
+    )
+    assert v.main(["--require-integration"]) == 0
+
+
+def test_integration_tests_are_deselected_by_default() -> None:
+    import tomllib  # Python 3.11, as the gate runs
+
+    config = tomllib.loads((v.ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    pytest_config = config["tool"]["pytest"]["ini_options"]
+    assert any(m.startswith("integration:") for m in pytest_config["markers"])
+    assert pytest_config["addopts"] == ["-m", "not integration"]
+
+
+def test_the_cluster_tools_are_the_pinned_ones_from_the_variable_tools_or_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """c4a2 review M2: kind and kubectl are used only if their sha256 is the pin of this OS
+    (spikes/containment/pins.json), wherever they are found; otherwise NOT RUN."""
+    import hashlib
+
+    tool_os = "windows" if os.name == "nt" else "linux"
+    pins = tmp_path / "pins.json"
+    pinned = hashlib.sha256(b"the pinned kubectl").hexdigest()
+    pins.write_text(
+        json.dumps({"downloads": {f"kubectl-{tool_os}-amd64": {"sha256": f"sha256:{pinned}"}}}),
+        encoding="utf-8",
+    )
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    good.write_bytes(b"the pinned kubectl")
+    bad.write_bytes(b"another kubectl")
+    exe = ".exe" if os.name == "nt" else ""
+    local = tmp_path / "tools" / ("win" if os.name == "nt" else "linux") / f"kubectl{exe}"
+    local.parent.mkdir(parents=True)
+    monkeypatch.setattr(v, "_TOOL_PINS", pins)
+    monkeypatch.setattr(v, "_TOOLS", tmp_path / "tools")
+    monkeypatch.setattr(v.shutil, "which", lambda name: None)
+    monkeypatch.setenv("KUBECTL", str(bad))
+    assert v._cluster_tool("kubectl") is None  # the variable is not the pinned binary
+    monkeypatch.setenv("KUBECTL", str(good))
+    assert v._cluster_tool("kubectl") == str(good)
+    monkeypatch.delenv("KUBECTL")
+    local.write_bytes(b"another kubectl")
+    monkeypatch.setattr(v.shutil, "which", lambda name: str(good))
+    assert v._cluster_tool("kubectl") == str(good)  # the copy under .tools/ is not the pin
+    local.write_bytes(b"the pinned kubectl")
+    assert v._cluster_tool("kubectl") == str(local)
+    local.unlink()
+    monkeypatch.setattr(v.shutil, "which", lambda name: str(tmp_path / "absent"))
+    assert v._cluster_tool("kubectl") is None
+    assert v._cluster_tool("kind") is None  # no pin for it in this pins file
+
+
+def test_integration_only_runs_the_integration_check_and_nothing_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """c4a2 review M4: the CI job judges the integration run as the gate does (all skipped or
+    none collected is NOT RUN, a failure)."""
+
+    def no_other_check(*args: object, **kwargs: object) -> object:
+        raise AssertionError("only the integration check runs")
+
+    monkeypatch.setattr(v, "run_module", no_other_check)
+    monkeypatch.setattr(v, "gate_tools_check", no_other_check)
+    monkeypatch.setattr(
+        v, "integration_check", lambda: v.Result("integration", Status.PASS, "3 passed")
+    )
+    assert v.main(["--integration-only"]) == 0
+    monkeypatch.setattr(
+        v,
+        "integration_check",
+        lambda: v._not_run("integration", "no tests executed (3 collected, 3 skipped)"),
+    )
+    assert v.main(["--integration-only"]) == 1

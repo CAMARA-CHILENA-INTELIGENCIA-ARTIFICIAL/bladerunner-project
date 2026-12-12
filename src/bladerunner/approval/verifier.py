@@ -3,7 +3,7 @@
 """Verify a signed approval just before acting.
 
 An irreversible action runs only with a fresh human signature over canonical bytes that name a
-checkpoint of this session's evidence. ``ApprovalVerifier.verify`` checks, in order, the payload,
+checkpoint of this session's evidence. The verifier checks, in order, the payload,
 the signatures, the proposal, the object, the evidence, the time, the session and the nonce (see
 ``reasons``); the first failure wins and the session records ``approval_rejected``. ``ssh-keygen``
 runs outside the session's lock; the rest runs under it, through ``HuntSession.settle_approval``,
@@ -34,7 +34,7 @@ from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_pa
 from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.signers import AllowedSigners
 from bladerunner.hunt.corroborations import corroborations_sha256
-from bladerunner.hunt.gate import Settlement
+from bladerunner.hunt.gate import EngineBinding, Settlement
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import ApprovalRequest, NonceConsumer, TargetResolver
 from bladerunner.hunt.session import (
@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 
 MAX_PAYLOAD_BYTES = 8 * 1024
 MAX_SIGNATURES = 4
+# The most ``verify`` runs (one ssh-keygen process each) for one signature: so a request costs at
+# most MAX_SIGNATURES * (1 + MAX_FALLBACK_PRINCIPALS) processes, whatever the signers file holds.
+MAX_FALLBACK_PRINCIPALS = 8
 MAX_VALIDITY = timedelta(minutes=15)  # the module's cap; the policy sets a lower one
 MAX_SKEW = timedelta(minutes=5)
 EXTEND_TTL = "extend_ttl"
@@ -196,8 +199,16 @@ class ApprovalVerifier:
         """The longest an approval may be valid for."""
         return self._max_validity
 
-    def verify(self, request: ApprovalRequest, session: HuntSession) -> VerifiedApproval:
-        """Accept the approval and record it, or raise ``ApprovalRejected``.
+    def _verify(
+        self, request: ApprovalRequest, session: HuntSession, binding: EngineBinding
+    ) -> VerifiedApproval:
+        """Accept the approval and record it, or raise ``ApprovalRejected``. For the policy
+        engine only, with the binding of ``session`` (ADR-014, decision D).
+
+        Anything that is not the binding of ``session`` raises ``TypeError`` before a signature is
+        checked or the session is touched, so no nonce is spent and nothing is written. A session
+        makes one binding at most (``bind_engine``), and only it can make one, so a binding whose
+        ``session_id`` is the session's is that binding.
 
         While the session is open a rejection is recorded before it is raised. Once the session
         is closed, or when this is called inside another session operation, it is only logged.
@@ -206,13 +217,16 @@ class ApprovalVerifier:
         layer, so no per-caller rate limit. The session records at most
         ``MAX_REJECTIONS_PER_PROPOSAL`` rejections per proposal and ``MAX_REJECTIONS_PER_SESSION``
         per session, and counts the rest; every rejection is still raised. A request costs at
-        most ``MAX_SIGNATURES`` ``find_principals`` runs, plus the ``verify`` runs of the
-        principals they name (or of every covering principal, if one could not run).
+        most ``MAX_SIGNATURES`` ``find_principals`` runs, plus at most ``MAX_FALLBACK_PRINCIPALS``
+        ``verify`` runs per signature; ssh-keygen runs at most ``MAX_CONCURRENT_SSH_KEYGEN`` at once
+        in the process, and a request that finds no slot is ``signer_busy``.
         """
-        return self._verify(request, session, None)
+        if type(binding) is not EngineBinding or binding.session_id != session.info.session_id:
+            raise TypeError("only the policy engine verifies, with the session's binding")
+        return self._settle_signed(request, session, None)
 
     def extension_verifier(self, session: HuntSession) -> ExtensionVerifier:
-        """What ``session`` calls to accept an extension: the checks of ``verify``, for a payload
+        """What ``session`` calls to accept an extension: the checks of ``_verify``, for a payload
         ``extend_ttl`` on a checkpoint without proposal that signs the resulting expiry."""
 
         def verify_extension(
@@ -221,25 +235,26 @@ class ApprovalVerifier:
             if info.session_id != session.info.session_id:
                 return False  # another session's: nothing is checked or written
             try:
-                self._verify(request, session, expires_at)
+                self._settle_signed(request, session, expires_at)
             except ApprovalRejected:
                 return False
             return True
 
         return verify_extension
 
-    def _verify(
+    def _settle_signed(
         self, request: ApprovalRequest, session: HuntSession, extension: datetime | None
     ) -> VerifiedApproval:
         """``extension`` is the expiry an extension would give, or None for an action."""
         signed = self._signatures(request)  # ssh-keygen: outside the session's lock
         payload = signed.payload
+        uid = self._resolved(signed)  # the resolver's I/O: outside the session's lock too
         outcome: list[ReasonCode | None] = []
 
         def check(context: ApprovalContext) -> ReasonCode | None:
             reason = signed.reason
             if reason is None and payload is not None:
-                reason = self._session_checks(payload, context, extension)
+                reason = self._session_checks(payload, context, extension, uid)
             outcome.append(reason)
             return reason
 
@@ -261,7 +276,7 @@ class ApprovalVerifier:
         """Steps 1 to 7, without spending the nonce or writing evidence. None if they pass.
 
         Advisory: it runs outside the session's operation lock, so a caller in a signal handler
-        may see a state that an operation in progress is about to change. Only ``verify`` decides.
+        may see a state that an operation in progress is about to change. Only a settlement decides.
         """
         try:
             self.check(request, session)
@@ -276,8 +291,9 @@ class ApprovalVerifier:
         if signed.reason is not None or signed.payload is None:
             raise ApprovalRejected(signed.reason or ReasonCode.BAD_PAYLOAD)
         payload = signed.payload
+        uid = self._resolved(signed)
         reason = session.inspect_approval(
-            lambda context: self._session_checks(payload, context, None)
+            lambda context: self._session_checks(payload, context, None, uid)
         )
         if reason is not None:
             raise ApprovalRejected(ReasonCode(reason))
@@ -287,17 +303,19 @@ class ApprovalVerifier:
         """Check the signatures now (ssh-keygen, outside any lock) and return what settles the
         approval later, inside the session step that also authorizes (``engine_authorize``).
 
+        The target's UID is read now too, outside any lock, and the settlement checks that value.
         The settlement runs steps 3 to 7 under the session's lock, spends the nonce and writes
         ``approval_accepted``, or writes ``approval_rejected`` with the first reason, exactly as
-        ``verify`` does. Its nonce store is this verifier's.
+        ``_verify`` does. Its nonce store is this verifier's.
         """
         signed = self._signatures(request)
         payload = signed.payload
+        uid = self._resolved(signed)
 
         def check(context: ApprovalContext) -> ReasonCode | None:
             if signed.reason is not None or payload is None:
                 return signed.reason or ReasonCode.BAD_PAYLOAD
-            return self._session_checks(payload, context, None)
+            return self._session_checks(payload, context, None, uid)
 
         nonce = payload.nonce if payload is not None else ""
         settlement = Settlement(check, nonce, self._nonces, _summary(request, signed))
@@ -330,14 +348,14 @@ class ApprovalVerifier:
             for signature in signatures
         ):
             return _Signed(payload, ReasonCode.BAD_SIGNATURE)
-        if not sshsig.tool_trusted():
-            # Nothing that ssh-keygen would say can be believed: no signature is checked.
-            return _Signed(payload, ReasonCode.SIGNER_TOOL_UNTRUSTED)
-        right = EXTEND_TTL if payload.action == EXTEND_TTL else payload.rung
-        roles = frozenset(role for role, allowed in self._roles.items() if right in allowed)
-        covering = tuple(dict.fromkeys(self._signers.principals_for(roles)))
         principals: list[str] = []
         try:
+            if not sshsig.tool_trusted():
+                # Nothing that ssh-keygen would say can be believed: no signature is checked.
+                return _Signed(payload, ReasonCode.SIGNER_TOOL_UNTRUSTED)
+            right = EXTEND_TTL if payload.action == EXTEND_TTL else payload.rung
+            roles = frozenset(role for role, allowed in self._roles.items() if right in allowed)
+            covering = tuple(dict.fromkeys(self._signers.principals_for(roles)))
             with self._signers_file() as path:
                 for signature in signatures:
                     principal, reason = self._signer_of(data, signature, path, covering)
@@ -345,6 +363,15 @@ class ApprovalVerifier:
                         found = tuple(sorted(set(principals)))
                         return _Signed(payload, reason or ReasonCode.BAD_SIGNATURE, found)
                     principals.append(principal)
+        except sshsig.SshKeygenUntrusted:
+            # The tool stopped being trusted in the middle of the request: what it said before
+            # cannot be believed either, and this is not an unknown signer.
+            return _Signed(
+                payload, ReasonCode.SIGNER_TOOL_UNTRUSTED, tuple(sorted(set(principals)))
+            )
+        except sshsig.SshKeygenBusy:
+            # No slot within the wait: fail closed, and stop here so the request costs no more.
+            return _Signed(payload, ReasonCode.SIGNER_BUSY, tuple(sorted(set(principals))))
         except OSError as exc:
             # No private copy of the signers, so no signature can be checked: not accepted. Only
             # the type is logged: the message names a temporary path.
@@ -368,16 +395,20 @@ class ApprovalVerifier:
 
         Each ``verify`` is one ssh-keygen process. When ``find_principals`` ran and named no
         principal of the parsed file, no known key made the signature: ``unknown_signer`` at once,
-        without a ``verify``. Only when it could not run is every covering principal tried.
+        without a ``verify``. Only when it could not run are the covering principals tried. Either
+        way at most ``MAX_FALLBACK_PRINCIPALS`` principals are tried, in the order of the file
+        (covering ones first): a signer past them is rejected, never accepted.
         """
         found = sshsig.find_principals(signature, path)
         if found is None:
-            for principal in covering:
+            for principal in covering[:MAX_FALLBACK_PRINCIPALS]:
                 if sshsig.verify(data, signature, path, principal):
                     return principal, None
             return None, ReasonCode.UNKNOWN_SIGNER
         everyone = dict.fromkeys(signer.principal for signer in self._signers.signers)
         known = [principal for principal in everyone if principal in found]
+        known = sorted(known, key=lambda principal: principal not in covering)
+        known = known[:MAX_FALLBACK_PRINCIPALS]
         if not known:
             return None, ReasonCode.UNKNOWN_SIGNER
         for principal in known:
@@ -407,8 +438,27 @@ class ApprovalVerifier:
 
     # --- Steps 3 to 7: under the session's lock ---
 
+    def _resolved(self, signed: _Signed) -> str | None:
+        """The current UID of the signed target, read outside the session's lock, or None.
+
+        Only for a request whose signatures passed: a refused one costs no I/O. A resolver that
+        fails gives None: an unknown UID is never the signed one (``target_recreated``).
+        """
+        if signed.reason is not None or signed.payload is None:
+            return None
+        try:
+            uid = self._resolver.current_uid(signed.payload.target)
+        except Exception as exc:  # noqa: BLE001 - an unknown uid is never the signed one
+            logger.warning("the target resolver failed: %s", type(exc).__name__)
+            return None
+        return uid if type(uid) is str else None
+
     def _session_checks(
-        self, payload: ApprovalPayload, context: ApprovalContext, extension: datetime | None
+        self,
+        payload: ApprovalPayload,
+        context: ApprovalContext,
+        extension: datetime | None,
+        uid: str | None,
     ) -> ReasonCode | None:
         if payload.session_id != context.info.session_id:
             return ReasonCode.WRONG_SESSION
@@ -418,15 +468,13 @@ class ApprovalVerifier:
             reason = _extension(payload, context, extension)
         else:
             reason = _proposal(payload, context)
-        return reason or self._object(payload, context)
+        return reason or self._object(payload, context, uid)
 
-    def _object(self, payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
-        """Steps 4 to 7."""
-        try:
-            uid = self._resolver.current_uid(payload.target)
-        except Exception:  # noqa: BLE001 - an unknown uid is never the signed one
-            uid = None
-        if type(uid) is not str or uid != payload.target.uid:
+    def _object(
+        self, payload: ApprovalPayload, context: ApprovalContext, uid: str | None
+    ) -> ReasonCode | None:
+        """Steps 4 to 7. ``uid`` was read before the lock was taken: no I/O runs under it."""
+        if uid is None or uid != payload.target.uid:
             return ReasonCode.TARGET_RECREATED
         issued = _checkpoint(payload, context)
         if not isinstance(issued, _Issued):

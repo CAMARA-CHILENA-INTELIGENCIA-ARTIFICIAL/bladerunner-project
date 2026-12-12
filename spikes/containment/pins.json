@@ -21,6 +21,7 @@
     "kind-windows-amd64": {"url": "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-windows-amd64", "sha256": "sha256:4b22adaa135368c5a465d56bbd8e520cbea87272a06ca00b6078e7b81515c9fc"},
     "flux-linux-amd64.tar.gz": {"url": "https://github.com/fluxcd/flux2/releases/download/v2.10.1/flux_2.10.1_linux_amd64.tar.gz", "sha256": "sha256:967365ff84aabc97871827ff33713ef0c09f62dd83c18759e3a5e39adcea9285"},
     "flux-windows-amd64.zip": {"url": "https://github.com/fluxcd/flux2/releases/download/v2.10.1/flux_2.10.1_windows_amd64.zip", "sha256": "sha256:acb91b95222166bf0f2f62f81ea0bbbe7f271732700f5db164de306dd4efbdf3"},
-    "kubectl-linux-amd64": {"url": "https://dl.k8s.io/release/v1.36.1/bin/linux/amd64/kubectl", "sha256": "sha256:629d3f410e09bf49b64ae7079f7f0bda1191efed311f7d37fdbab0ad5b0ec2b7"}
+    "kubectl-linux-amd64": {"url": "https://dl.k8s.io/release/v1.36.1/bin/linux/amd64/kubectl", "sha256": "sha256:629d3f410e09bf49b64ae7079f7f0bda1191efed311f7d37fdbab0ad5b0ec2b7"},
+    "kubectl-windows-amd64": {"url": "https://dl.k8s.io/release/v1.36.1/bin/windows/amd64/kubectl.exe", "sha256": "sha256:538f4229eee91a17b34724da7daade7687393d6988e33b723c6c306572c13900"}
   }
 }

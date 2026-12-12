@@ -1,0 +1,15 @@
+# Calico v3.33.1 for kind-bladerunner: the spike's vendored manifest (sha256 in
+# spikes/containment/pins.json), its images rewritten to the pinned digests. It lives outside this
+# folder, so up.sh renders it with --load-restrictor LoadRestrictionsNone and checks the result
+# with scripts/k8s_pins.py --rendered.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../spikes/containment/cluster/vendor/calico.yaml
+images:
+  - name: quay.io/calico/calico
+    digest: sha256:fc7c26a079896ada2bea3b0bd7732430e0b095a9af726ed2150fe0894d748d4b
+  - name: quay.io/calico/node
+    digest: sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337
+  - name: quay.io/calico/third-party-cni-plugins
+    digest: sha256:3e1f07559df83c36cc3ff6db7d288e8893893ea9517434d5d9cf1e326737b6f3

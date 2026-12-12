@@ -366,7 +366,7 @@ def oracle(case: dict[str, Any]) -> tuple[str, int, bool, tuple[str, ...]]:
         eligible -= 1
     if eligible != p.rung:
         reasons.append("below_threshold")
-    top = ladder.highest_verified + 1  # the failed rung, only for a retry of that same rung
+    top = ladder.highest_verified + 1
     if not reachable(ladder, eligible):
         signed = [
             a
@@ -397,8 +397,9 @@ def oracle(case: dict[str, Any]) -> tuple[str, int, bool, tuple[str, ...]]:
 
 
 def reachable(ladder: LadderState, rung: int) -> bool:
-    """ADR-010: one rung above the highest verified, or a retry of the rung that just failed."""
-    return rung <= ladder.highest_verified + 1 or rung == ladder.failed_rung
+    """ADR-010: one rung above the highest verified. A failed skip is retried with a new signed
+    skip (D17), so the failed rung makes nothing reachable."""
+    return rung <= ladder.highest_verified + 1
 
 
 def approves(approval: VerifiedApproval, p: Proposal) -> bool:

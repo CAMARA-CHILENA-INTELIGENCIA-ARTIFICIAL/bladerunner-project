@@ -22,87 +22,6 @@
 
 ## Current task
 
-### [TASK-024] Controller deployment, just-in-time RBAC and emergency shutdown
-- **Type:** security
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** high
-- **Effort:** M
-- **Depends on:** TASK-011
-- **Description:** Kubernetes manifests for the control plane in
-  `bladerunner-system` (replacing the legacy `deploy/k8s/` files), with
-  read-only permissions at rest and a per-session `RoleBinding` created when
-  a session opens and removed when it closes. Includes the emergency
-  shutdown runbook, which must not depend on Bladerunner's code.
-- **Acceptance criteria:**
-  - [ ] At rest the controller's ServiceAccount can only read.
-  - [ ] The session `RoleBinding` is scoped to the target namespace and to
-        what the session mode allows; it is gone after close, abort and TTL
-        expiry (verified by test).
-  - [ ] Sensors and inference have no Kubernetes API permissions.
-  - [ ] `docs/runbooks/emergency-shutdown.md`: plain `kubectl` steps that
-        scale the controller to zero and delete session RoleBindings,
-        tested on kind or k3d.
-  - [ ] Image references are lowercase and pinned by digest.
-- **Carried from TASK-023 (ADR-011, M1-C stage):** move redaction out of
-  the session process into a long-lived redaction worker with a deadline
-  and a kill; on timeout the observation is stored as
-  `[evidence lost: redaction timeout]` with its fingerprint. In M1-B it
-  runs in the session process.
-- **Carried from TASK-022 (policy engine):**
-  - A Kubernetes `TargetResolver`, and actuators that apply their change
-    with the target UID as a precondition (`metadata.uid`), so a window
-    between the engine's last check and the action cannot reach another
-    object.
-  - The verifier calls the resolver under the session's lock on signed
-    rungs: move that I/O out of the lock once the resolver talks to
-    Kubernetes.
-  - Caps for the `transition_rejected` events of refused gated calls, for the
-    approvals in one `decide` or `execute`, and for the total number of
-    `ssh-keygen` processes (approval rejections are already capped).
-  - Split the engine gate out of `hunt/session.py`, which is about 2,100
-    lines.
-- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
-  `SECURITY.md`.
-
----
-
-## Pending (ordered by priority)
-
-> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
-> Task IDs in this file are canonical. The Spanish technical specification
-> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
-> TASK-021 here, in the same order.
->
-> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
-> arena scenarios detected by deterministic detectors and contained with
-> rungs 1–2, with sealed evidence and signed approval available. No trained
-> model and no GPU are needed for M1.
-
-### M1 — Phase 1: safety core
-
-### [TASK-013] CCHIA assessment ingestion and validation
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** TASK-011
-- **Description:** add the CCHIA Security Compiler as a git submodule
-  pinned to a commit, run it as a subprocess before and after each hunt,
-  and ingest its `assessment.json`. The after-pass runs only on a normal
-  close: an abort or a TTL expiry records `cchia_unavailable` instead, so
-  an `observe` session gets the `before` assessment only.
-- **Acceptance criteria:**
-  - [x] Submodule pinned to a commit; its `LICENSE` and `NOTICE.md` are
-        kept.
-  - [x] Every run uses a fresh `--output` directory under
-        `evidence/.../cchia/before` or `after`.
-  - [x] `assessment.json` is validated against CCHIA's JSON Schemas.
-  - [x] `NOT_ASSESSED`, `UNAVAILABLE` and `ERROR` are treated as "no
-        evidence".
-  - [x] CCHIA code is excluded from ruff and mypy.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
-  `NOTICE`.
-
 ### [TASK-014] Ephemeral container with sensors in a target pod
 - **Type:** feature
 - **Milestone:** M1 (Phase 1 — safety core)
@@ -119,6 +38,22 @@
   - [ ] Carries no model and has no Kubernetes API permissions.
   - [ ] Integration test on kind or k3d.
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
+
+---
+
+## Pending (ordered by priority)
+
+> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
+> Task IDs in this file are canonical. The Spanish technical specification
+> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
+> TASK-021 here, in the same order.
+>
+> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
+> arena scenarios detected by deterministic detectors and contained with
+> rungs 1–2, with sealed evidence and signed approval available. No trained
+> model and no GPU are needed for M1.
+
+### M1 — Phase 1: safety core
 
 ### [TASK-016] Rung 1–2 actuators (suspend, isolate network)
 - **Type:** feature
@@ -139,6 +74,10 @@
         open.
   - [ ] In `observe`, both remain proposals.
   - [ ] Integration test on kind or k3d with Calico.
+- **Known limits (carried from TASK-024):**
+  - The actuator's `canceled_partial` (a cancel after a call had started) is recorded by the
+    engine as `apply_failed`. For a rung actuator that makes more than one call that is a
+    negative claim against rule 5: map `canceled_partial` to "authorized, possibly applied".
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### [TASK-026] Deterministic Kubernetes detectors (corroborator and baseline)
@@ -511,6 +450,117 @@
 ---
 
 ## Completed
+
+### [TASK-024] Controller deployment, just-in-time RBAC and emergency shutdown
+> Completed on 2026-12-11.
+
+- **Type:** security
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** M
+- **Depends on:** TASK-011
+- **Description:** Kubernetes manifests for the control plane in
+  `bladerunner-system` (replacing the legacy `deploy/k8s/` files), with
+  read-only permissions at rest and a per-session `RoleBinding` created when
+  a session opens and removed when it closes. Includes the emergency
+  shutdown runbook, which must not depend on Bladerunner's code.
+- **Acceptance criteria:**
+  - [x] At rest the controller's ServiceAccount can only read:
+        `tests/test_k8s_manifests.py::test_the_controller_only_reads_at_rest_in_each_huntable_namespace`,
+        `::test_no_standing_binding_grants_a_session_role`, and on kind
+        `tests/integration/test_rbac_at_rest.py::test_the_controller_at_rest_in_the_huntable_namespace`.
+  - [x] The session `RoleBinding` is scoped to the target namespace and to
+        what the session mode allows; it is gone after close, abort and TTL
+        expiry (verified by test):
+        `tests/integration/test_session_rolebinding_kind.py::test_the_binding_is_present_while_open_and_absent_after_an_abort`,
+        `::test_the_bindings_are_absent_after_a_close`,
+        `::test_the_binding_is_absent_after_the_ttl`; with the controller
+        dead, `::test_with_the_controller_dead_the_granters_reaper_deletes_the_binding_after_the_ttl`;
+        its shape, `tests/test_k8s_manifests.py::test_the_rolebinding_shape_policy_limits_the_granter`.
+  - [x] Sensors and inference have no Kubernetes API permissions:
+        `tests/test_k8s_manifests.py::test_there_are_three_service_accounts_and_no_inference_one`,
+        `::test_the_sensor_attach_policy_checks_image_mounts_context_and_target`, and on kind
+        `tests/integration/test_session_rolebinding_kind.py::test_the_observe_binding_admits_only_the_pinned_sensor`.
+  - [x] `docs/runbooks/emergency-shutdown.md`: plain `kubectl` steps that
+        scale the controller to zero and delete session RoleBindings,
+        tested on kind or k3d:
+        `tests/test_runbook.py::test_the_blocks_run_no_bladerunner_command_and_no_python`,
+        `::test_it_scales_the_controller_granter_and_actuator_to_zero_and_waits`,
+        `::test_it_deletes_session_bindings_by_role_ref_in_every_namespace`, and on kind
+        `tests/integration/test_runbook_kind.py::test_the_runbook_leaves_no_session_binding_and_no_session_right`.
+  - [x] Image references are lowercase and pinned by digest:
+        `tests/test_k8s_manifests.py::test_every_image_is_lowercase_and_pinned_by_digest`.
+- **Carried from TASK-023 (ADR-011, M1-C stage), done:** move redaction out of
+  the session process into a long-lived redaction worker with a deadline
+  and a kill; on timeout the observation is stored as
+  `[evidence lost: redaction timeout]` with its fingerprint. In M1-B it
+  runs in the session process.
+- **Carried from TASK-022 (policy engine), done:**
+  - A Kubernetes `TargetResolver`, and actuators that apply their change
+    with the target UID as a precondition (`metadata.uid`), so a window
+    between the engine's last check and the action cannot reach another
+    object.
+  - The verifier calls the resolver under the session's lock on signed
+    rungs: move that I/O out of the lock once the resolver talks to
+    Kubernetes.
+  - Caps for the `transition_rejected` events of refused gated calls, for the
+    approvals in one `decide` or `execute`, and for the total number of
+    `ssh-keygen` processes (approval rejections are already capped).
+  - Split the engine gate out of `hunt/session.py`, which is about 2,100
+    lines.
+- **Known limits (carried forward):**
+  - The containment checker does not exist until TASK-016: the engine uses a
+    `NoContainmentChecker`, so a containment is recorded
+    `containment_unverified` and closes with `unverified_action`.
+  - No sensor stream reader exists yet (TASK-014, block e); `sensors_ready` is
+    declared when the controller's ingest opens, and the sensor image digest in
+    `vap-sensor-attach.yaml` is a placeholder until TASK-014.
+  - `session.open` is not signed. A compromised controller can open observe
+    sessions within the bounds of ADR-014 (amendment of 2026-12-11, with its
+    correction): the observe binding grants `get pods/log` on every pod of the
+    session's namespace, not only the target. The lead maintainer must
+    re-confirm that risk; whether a signed open is wanted is an open question
+    for the lead maintainer and M2. Carried to TASK-014: a per-session Role with
+    `resourceNames: [<target>]` for `pods/log`.
+  - Carried to TASK-014: the sensor image must have no shell and no
+    interpreter (the sensor-attach policy admits only the image's own
+    entrypoint), runs as uid and gid 61000, and must not be attached to a pod
+    whose containers run as that uid.
+  - The evidence quota (768 MiB of the 1 GiB evidence volume, over every
+    session) refuses new sessions and events once spent, until the evidence is
+    copied out and the pod restarted.
+  - A lost revoke is retried until acknowledged, with the reaper as backstop
+    (the binding's `expires-at`, or 8 hours); an abort does not revert
+    containment.
+  - The CI `integration` job and the Linux path of `deploy/kind/up.sh` have not
+    run on a Linux host (see `SECURITY.md`, Control-plane deployment).
+- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
+  `SECURITY.md`.
+
+### [TASK-013] CCHIA assessment ingestion and validation
+> Completed on 2026-12-10.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-011
+- **Description:** add the CCHIA Security Compiler as a git submodule
+  pinned to a commit, run it as a subprocess before and after each hunt,
+  and ingest its `assessment.json`. The after-pass runs only on a normal
+  close: an abort or a TTL expiry records `cchia_unavailable` instead, so
+  an `observe` session gets the `before` assessment only.
+- **Acceptance criteria:**
+  - [x] Submodule pinned to a commit; its `LICENSE` and `NOTICE.md` are
+        kept.
+  - [x] Every run uses a fresh `--output` directory under
+        `evidence/.../cchia/before` or `after`.
+  - [x] `assessment.json` is validated against CCHIA's JSON Schemas.
+  - [x] `NOT_ASSESSED`, `UNAVAILABLE` and `ERROR` are treated as "no
+        evidence".
+  - [x] CCHIA code is excluded from ruff and mypy.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
+  `NOTICE`.
 
 ### [TASK-025] Spike: does containment hold? (reconcilers, probes, suspend)
 > Completed on 2026-12-10.

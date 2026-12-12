@@ -1,0 +1,628 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The static checks of the bladerunner-system manifests (C16; ADR-014, diseño §2 and §3).
+
+What a reviewer would check by eye, on the parsed YAML: every image pinned by a lowercase
+digest; the controller reads only, at rest, in the huntable namespaces; only the controller
+container gets a ServiceAccount token and it mounts no key; the granter cannot escalate; there is
+no inference ServiceAccount; the admission policies are there and bound; the legacy manifests are
+gone. What the API server does with them (``can-i``, the policies rejecting) is the integration
+test of batch c4a2."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+SYSTEM = ROOT / "deploy" / "k8s" / "bladerunner-system"
+NAMESPACE = "bladerunner-system"
+IMAGE = re.compile(
+    r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$"
+)
+WRITE_VERBS = {"create", "update", "patch", "delete", "deletecollection", "escalate", "bind", "*"}
+SESSION_ROLES = {"bladerunner-session-observe", "bladerunner-session-contain"}
+SA_PREFIX = f"system:serviceaccount:{NAMESPACE}:"
+
+
+def _documents() -> list[dict[str, Any]]:
+    assert SYSTEM.is_dir(), "deploy/k8s/bladerunner-system is missing"
+    found: list[dict[str, Any]] = []
+    for path in sorted(SYSTEM.glob("*.yaml")):
+        if path.name == "kustomization.yaml":
+            continue
+        for document in yaml.safe_load_all(path.read_text(encoding="utf-8")):
+            if document is not None:
+                document["__file"] = path.name
+                found.append(document)
+    return found
+
+
+def _applied() -> list[dict[str, Any]]:
+    """What ``kubectl apply -k`` applies: the documents of the kustomization's resources."""
+    documents = _documents()
+    kustomization = yaml.safe_load((SYSTEM / "kustomization.yaml").read_text(encoding="utf-8"))
+    resources = set(kustomization["resources"])
+    return [d for d in documents if d["__file"] in resources]
+
+
+def _of(kind: str, docs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    return [d for d in (docs if docs is not None else _applied()) if d.get("kind") == kind]
+
+
+def _named(kind: str, name: str) -> dict[str, Any]:
+    matches = [d for d in _of(kind) if d["metadata"]["name"] == name]
+    assert len(matches) == 1, f"{kind}/{name}: {len(matches)} found"
+    return matches[0]
+
+
+def _huntable() -> list[str]:
+    path = ROOT / "policies" / "namespaces.json"
+    if path.is_file():
+        return list(json.loads(path.read_text(encoding="utf-8"))["huntable"])
+    return ["agents"]
+
+
+def _pod(deployment: str) -> dict[str, Any]:
+    return _named("Deployment", deployment)["spec"]["template"]["spec"]
+
+
+def _containers(spec: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield from spec.get("initContainers", [])
+    yield from spec.get("containers", [])
+    yield from spec.get("ephemeralContainers", [])
+
+
+def _token_volumes(spec: dict[str, Any]) -> set[str]:
+    return {
+        volume["name"]
+        for volume in spec.get("volumes", [])
+        if any(
+            "serviceAccountToken" in source
+            for source in volume.get("projected", {}).get("sources", [])
+        )
+    }
+
+
+def _secret_volumes(spec: dict[str, Any]) -> dict[str, str]:
+    return {
+        volume["name"]: volume["secret"]["secretName"]
+        for volume in spec.get("volumes", [])
+        if "secret" in volume
+    }
+
+
+def _mounts(container: dict[str, Any]) -> set[str]:
+    return {mount["name"] for mount in container.get("volumeMounts", [])}
+
+
+def _container(spec: dict[str, Any], name: str) -> dict[str, Any]:
+    (found,) = [c for c in spec["containers"] if c["name"] == name]
+    return found
+
+
+def _rules_of(role: dict[str, Any]) -> list[dict[str, Any]]:
+    return list(role.get("rules", []))
+
+
+def _subjects_of(binding: dict[str, Any]) -> set[str]:
+    return {
+        f"{SA_PREFIX}{s['name']}" if s.get("kind") == "ServiceAccount" else s.get("name", "")
+        for s in binding.get("subjects", [])
+        if s.get("kind") != "ServiceAccount" or s.get("namespace") == NAMESPACE
+    }
+
+
+def _bound_roles(subject: str) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """(binding, role) for each binding of ``subject`` in the applied manifests."""
+    pairs = []
+    for binding in _of("RoleBinding") + _of("ClusterRoleBinding"):
+        if subject not in _subjects_of(binding):
+            continue
+        ref = binding["roleRef"]
+        role = _named(ref["kind"], ref["name"])
+        pairs.append((binding, role))
+    return pairs
+
+
+# --- the legacy deployment is gone --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["deployment.yaml", "service.yaml", "secret.example.yaml"])
+def test_the_legacy_manifests_are_gone(name: str) -> None:
+    assert not (ROOT / "deploy" / "k8s" / name).exists()
+
+
+# --- images -------------------------------------------------------------------------------------
+
+
+def _images() -> list[str]:
+    images = []
+    for document in _applied():
+        spec = document.get("spec", {}).get("template", {}).get("spec")
+        if document.get("kind") in {"Deployment", "DaemonSet", "StatefulSet", "Job"}:
+            images += [c["image"] for c in _containers(spec)]
+    return images
+
+
+def test_every_image_is_lowercase_and_pinned_by_digest() -> None:
+    images = _images()
+    assert images
+    for image in images:
+        assert IMAGE.fullmatch(image), image
+    assert len({image for image in images if image.startswith("bladerunner:")}) == 1  # one image
+
+
+def test_the_sensor_image_in_the_admission_policy_is_a_digest() -> None:
+    policy = _named("ValidatingAdmissionPolicy", "bladerunner-sensor-attach")
+    (variable,) = [v for v in policy["spec"]["variables"] if v["name"] == "sensorImage"]
+    literal = variable["expression"].strip("'\"")
+    assert IMAGE.fullmatch(literal), literal  # a placeholder until block e, but in digest form
+
+
+# --- ServiceAccounts ------------------------------------------------------------------------------
+
+
+def test_there_are_three_service_accounts_and_no_inference_one() -> None:
+    accounts = {sa["metadata"]["name"] for sa in _of("ServiceAccount")}
+    assert accounts == {"bladerunner-controller", "bladerunner-granter", "bladerunner-actuator"}
+    assert not any("infer" in name for name in accounts)
+    for account in _of("ServiceAccount"):
+        assert account["metadata"]["namespace"] == NAMESPACE
+        assert account["automountServiceAccountToken"] is False
+
+
+# --- the controller at rest -----------------------------------------------------------------------
+
+
+def test_the_controller_only_reads_at_rest_in_each_huntable_namespace() -> None:
+    pairs = _bound_roles(SA_PREFIX + "bladerunner-controller")
+    assert {binding["metadata"]["namespace"] for binding, _ in pairs} == set(_huntable())
+    for binding, role in pairs:
+        assert binding["kind"] == "RoleBinding" and role["kind"] == "Role"
+        assert role["metadata"]["namespace"] == binding["metadata"]["namespace"] != NAMESPACE
+        for rule in _rules_of(role):
+            assert set(rule["verbs"]) <= {"get", "list", "watch"}, rule
+            resources = set(rule["resources"])
+            assert not resources & {"secrets", "pods/exec", "pods/log", "leases", "*"}, rule
+            assert "resourceNames" not in rule
+
+
+def test_the_controller_role_lists_the_objects_of_section_3() -> None:
+    for _, role in _bound_roles(SA_PREFIX + "bladerunner-controller"):
+        granted = {
+            (group, resource)
+            for rule in _rules_of(role)
+            for group in rule["apiGroups"]
+            for resource in rule["resources"]
+        }
+        assert granted == {
+            ("", "pods"),
+            ("apps", "deployments"),
+            ("apps", "replicasets"),
+            ("apps", "statefulsets"),
+            ("rbac.authorization.k8s.io", "rolebindings"),
+        }
+
+
+def test_no_standing_binding_grants_a_session_role() -> None:
+    for binding in _of("RoleBinding") + _of("ClusterRoleBinding"):
+        assert binding["roleRef"]["name"] not in SESSION_ROLES
+
+
+# --- tokens and keys in the controller pod --------------------------------------------------------
+
+
+def test_only_the_controller_container_gets_a_token() -> None:
+    spec = _pod("bladerunner-controller")
+    assert spec["automountServiceAccountToken"] is False
+    assert spec["serviceAccountName"] == "bladerunner-controller"
+    tokens = _token_volumes(spec)
+    assert len(tokens) == 1
+    assert [c["name"] for c in _containers(spec) if _mounts(c) & tokens] == ["controller"]
+    engine = _container(spec, "engine")
+    assert not _mounts(engine) & tokens
+    assert not any("redactor" in c["name"] for c in _containers(spec))  # a child process (D5)
+
+
+def test_the_controller_container_mounts_no_key() -> None:
+    spec = _pod("bladerunner-controller")
+    secrets = _secret_volumes(spec)
+    assert not _mounts(_container(spec, "controller")) & set(secrets)
+    engine_keys = {secrets[name] for name in _mounts(_container(spec, "engine")) & set(secrets)}
+    assert engine_keys == {"bladerunner-k-act", "bladerunner-k-grant"}
+
+
+def test_the_engine_mounts_the_signer_configmap_and_shares_only_a_socket_folder() -> None:
+    spec = _pod("bladerunner-controller")
+    volumes = {v["name"]: v for v in spec["volumes"]}
+    engine, controller = _container(spec, "engine"), _container(spec, "controller")
+    signer = [
+        n
+        for n in _mounts(engine)
+        if volumes[n].get("configMap", {}).get("name") == "bladerunner-signer"
+    ]
+    assert len(signer) == 1
+    shared = _mounts(engine) & _mounts(controller)
+    assert all("emptyDir" in volumes[name] or "configMap" in volumes[name] for name in shared)
+    assert any("emptyDir" in volumes[name] for name in shared)  # the engine socket
+    assert spec.get("shareProcessNamespace", False) is False
+    uids = {c["name"]: c["securityContext"]["runAsUser"] for c in spec["containers"]}
+    assert uids["engine"] != uids["controller"]
+    engine_config = json.loads(
+        _named("ConfigMap", "bladerunner-engine-config")["data"]["config.json"]
+    )
+    assert engine_config["controller_uid"] == uids["controller"]
+
+
+def test_the_controller_runs_once_and_is_recreated_not_rolled() -> None:
+    deployment = _named("Deployment", "bladerunner-controller")
+    assert deployment["spec"]["replicas"] == 1
+    assert deployment["spec"]["strategy"] == {"type": "Recreate"}
+
+
+@pytest.mark.parametrize(
+    ("deployment", "account", "keys"),
+    [
+        ("bladerunner-granter", "bladerunner-granter", {"bladerunner-k-grant"}),
+        ("bladerunner-actuator", "bladerunner-actuator", {"bladerunner-k-act"}),
+    ],
+)
+def test_the_granter_and_the_actuator_hold_their_own_key(
+    deployment: str, account: str, keys: set[str]
+) -> None:
+    spec = _pod(deployment)
+    assert spec["serviceAccountName"] == account
+    assert spec["automountServiceAccountToken"] is False
+    assert len(_token_volumes(spec)) == 1
+    secrets = _secret_volumes(spec)
+    mounted = {secrets[name] for c in _containers(spec) for name in _mounts(c) & set(secrets)}
+    assert mounted == keys
+
+
+def test_every_container_is_restricted() -> None:
+    for deployment in _of("Deployment"):
+        spec = deployment["spec"]["template"]["spec"]
+        assert spec["securityContext"]["runAsNonRoot"] is True
+        for container in _containers(spec):
+            context = container["securityContext"]
+            assert context["allowPrivilegeEscalation"] is False
+            assert context["readOnlyRootFilesystem"] is True
+            assert context["capabilities"] == {"drop": ["ALL"]}
+            assert context["runAsUser"] >= 10000
+
+
+def test_the_signer_configmap_is_immutable_and_names_the_image_ssh_keygen() -> None:
+    signer = _named("ConfigMap", "bladerunner-signer")
+    assert signer["immutable"] is True
+    assert json.loads(signer["data"]["config.json"]) == {"ssh_keygen": "/usr/bin/ssh-keygen"}
+
+
+def test_the_key_secrets_are_examples_never_applied() -> None:
+    applied = {(d["kind"], d["metadata"]["name"]) for d in _applied()}
+    assert ("Secret", "bladerunner-k-act") not in applied
+    examples = _of("Secret", _documents())
+    assert {s["metadata"]["name"] for s in examples} == {"bladerunner-k-act", "bladerunner-k-grant"}
+    for secret in examples:
+        assert secret["__file"].endswith(".example.yaml")
+        for value in secret.get("stringData", {}).values():
+            assert value.startswith("REPLACE"), "no key material in the repository"
+
+
+# --- the granter ----------------------------------------------------------------------------------
+
+
+def test_the_granter_binds_only_the_two_session_roles_and_never_escalates() -> None:
+    pairs = _bound_roles(SA_PREFIX + "bladerunner-granter")
+    assert {binding["metadata"]["namespace"] for binding, _ in pairs} == set(_huntable())
+    for binding, role in pairs:
+        assert binding["kind"] == "RoleBinding" and role["kind"] == "Role"
+        verbs_by_resource: dict[str, set[str]] = {}
+        for rule in _rules_of(role):
+            assert not set(rule["verbs"]) & {"escalate", "update", "patch", "*"}, rule
+            for resource in rule["resources"]:
+                verbs_by_resource.setdefault(resource, set()).update(rule["verbs"])
+            if "clusterroles" in rule["resources"]:
+                assert rule["verbs"] == ["bind"]
+                assert set(rule["resourceNames"]) == SESSION_ROLES
+        assert verbs_by_resource == {
+            "rolebindings": {"create", "delete", "get", "list", "watch"},
+            "clusterroles": {"bind"},
+        }
+
+
+# --- the session roles ----------------------------------------------------------------------------
+
+
+def _grants(role: dict[str, Any]) -> dict[tuple[str, str], set[str]]:
+    out: dict[tuple[str, str], set[str]] = {}
+    for rule in _rules_of(role):
+        for group in rule["apiGroups"]:
+            for resource in rule["resources"]:
+                out.setdefault((group, resource), set()).update(rule["verbs"])
+    return out
+
+
+def test_the_observe_role_attaches_a_sensor_and_reads_its_log() -> None:
+    role = _named("ClusterRole", "bladerunner-session-observe")
+    assert _grants(role) == {("", "pods/ephemeralcontainers"): {"patch"}, ("", "pods/log"): {"get"}}
+
+
+def test_the_contain_role_writes_namespaced_objects_and_the_calico_policy() -> None:
+    grants = _grants(_named("ClusterRole", "bladerunner-session-contain"))
+    assert grants[("", "pods")] == {"patch"}
+    assert grants[("networking.k8s.io", "networkpolicies")] == {"create", "get", "delete"}
+    assert grants[("projectcalico.org", "networkpolicies")] == {"create", "get", "delete"}
+    for (group, resource), verbs in grants.items():
+        assert "*" not in verbs and "escalate" not in verbs and "bind" not in verbs
+        assert resource not in {"secrets", "pods/exec", "rolebindings", "clusterrolebindings"}
+
+
+# --- the admission policies -----------------------------------------------------------------------
+
+
+def _policy_and_binding(name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    policy = _named("ValidatingAdmissionPolicy", name)
+    (binding,) = [
+        b for b in _of("ValidatingAdmissionPolicyBinding") if b["spec"]["policyName"] == name
+    ]
+    assert binding["spec"]["validationActions"] == ["Deny"]
+    assert policy["spec"]["failurePolicy"] == "Fail"
+    return policy, binding
+
+
+def _expressions(policy: dict[str, Any]) -> str:
+    spec = policy["spec"]
+    parts = [v["expression"] for v in spec.get("validations", [])]
+    parts += [v["expression"] for v in spec.get("variables", [])]
+    parts += [c["expression"] for c in spec.get("matchConditions", [])]
+    return "\n".join(parts)
+
+
+def test_the_rolebinding_shape_policy_limits_the_granter() -> None:
+    policy, _ = _policy_and_binding("bladerunner-session-rolebinding")
+    rules = policy["spec"]["matchConstraints"]["resourceRules"]
+    assert any("rolebindings" in r["resources"] and "CREATE" in r["operations"] for r in rules)
+    text = _expressions(policy)
+    for needle in [
+        "bladerunner-session-observe",
+        "bladerunner-session-contain",
+        "bladerunner-controller",
+        "bladerunner-actuator",
+        SA_PREFIX + "bladerunner-granter",
+        "bladerunner.io/session",
+        "bladerunner.io/expires-at",
+        "bladerunner.io/target-pod",
+        "duration('8h')",
+    ]:
+        assert needle in text, needle
+
+
+def test_the_sensor_attach_policy_checks_image_mounts_context_and_target() -> None:
+    policy, binding = _policy_and_binding("bladerunner-sensor-attach")
+    rules = policy["spec"]["matchConstraints"]["resourceRules"]
+    assert any("pods/ephemeralcontainers" in r["resources"] for r in rules)
+    text = _expressions(policy)
+    for needle in [
+        "variables.sensorImage",
+        "volumeMounts",
+        "readOnlyRootFilesystem",
+        "runAsNonRoot",
+        "allowPrivilegeEscalation",
+        "'ALL'",
+        "br-sensor-",
+        "bladerunner.io/target-pod",
+        SA_PREFIX + "bladerunner-controller",
+    ]:
+        assert needle in text, needle
+    assert policy["spec"]["paramKind"] == {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+    }
+    assert binding["spec"]["paramRef"]["parameterNotFoundAction"] == "Deny"
+
+
+# --- the network --------------------------------------------------------------------------------
+
+
+def test_only_the_controller_pod_reaches_the_actuator_and_the_granter() -> None:
+    policies = [p for p in _of("NetworkPolicy") if p["metadata"]["namespace"] == NAMESPACE]
+    default = [p for p in policies if p["spec"]["podSelector"] == {}]
+    assert default and default[0]["spec"]["policyTypes"] == ["Ingress"]
+    assert "ingress" not in default[0]["spec"] or default[0]["spec"]["ingress"] == []
+    controller_labels = _named("Deployment", "bladerunner-controller")["spec"]["template"][
+        "metadata"
+    ]["labels"]
+    for target in ("bladerunner-granter", "bladerunner-actuator"):
+        labels = _named("Deployment", target)["spec"]["template"]["metadata"]["labels"]
+        selecting = [
+            p
+            for p in policies
+            if p["spec"]["podSelector"].get("matchLabels")
+            and p["spec"]["podSelector"]["matchLabels"].items() <= labels.items()
+        ]
+        assert len(selecting) == 1, target
+        (rule,) = selecting[0]["spec"]["ingress"]
+        (peer,) = rule["from"]
+        assert set(peer) == {"podSelector"}  # this namespace only
+        assert peer["podSelector"]["matchLabels"].items() <= controller_labels.items()
+        assert rule["ports"] == [{"protocol": "TCP", "port": 8080}]
+
+
+def test_the_kustomization_applies_every_manifest_but_the_examples() -> None:
+    assert SYSTEM.is_dir()
+    kustomization = yaml.safe_load((SYSTEM / "kustomization.yaml").read_text(encoding="utf-8"))
+    files = {p.name for p in SYSTEM.glob("*.yaml")} - {"kustomization.yaml"}
+    assert set(kustomization["resources"]) == {f for f in files if not f.endswith(".example.yaml")}
+    assert kustomization.get("namespace") in (None, NAMESPACE)
+
+
+def _volume_mounts(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {m["name"]: m for m in container.get("volumeMounts", [])}
+
+
+def test_the_sessions_evidence_lives_in_the_engine_and_the_controller_knows_no_key() -> None:
+    """ADR-014 as amended on 2026-12-10: sessions and evidence in the engine container."""
+    spec = _pod("bladerunner-controller")
+    volumes = {v["name"]: v for v in spec["volumes"]}
+    engine, controller = _container(spec, "engine"), _container(spec, "controller")
+    assert "evidence" in _mounts(engine)
+    assert "evidence" not in _mounts(controller)
+    resolver = _volume_mounts(engine)["resolver-socket"]
+    assert resolver.get("readOnly") is True  # the engine connects, it never writes there
+    assert _volume_mounts(controller)["resolver-socket"].get("readOnly", False) is False
+    assert "emptyDir" in volumes["resolver-socket"]
+    controller_config = json.loads(
+        _named("ConfigMap", "bladerunner-controller-config")["data"]["config.json"]
+    )
+    engine_config = json.loads(
+        _named("ConfigMap", "bladerunner-engine-config")["data"]["config.json"]
+    )
+    assert not [k for k in controller_config if "key" in k or k.startswith("k_")]
+    assert not [v for v in controller_config.values() if "/keys/" in str(v)]
+    assert "evidence_dir" not in controller_config
+    uids = {c["name"]: c["securityContext"]["runAsUser"] for c in spec["containers"]}
+    assert controller_config["engine_uid"] == uids["engine"]
+    assert engine_config["resolver_socket"] == controller_config["resolver_socket"]
+    assert engine_config["engine_socket"] == controller_config["engine_socket"]
+    assert engine_config["evidence_dir"] == "/var/lib/bladerunner/evidence"
+    assert engine_config["cluster"] == controller_config["cluster"]
+
+
+def test_every_policy_file_is_mounted_as_a_regular_file() -> None:
+    """A ConfigMap volume serves each key as a symlink into ``..data``, and the policy loader
+    refuses a symlink (``not a regular file``): found on kind-bladerunner in batch c4a2. Each
+    file of the policy is mounted on its own with ``subPath``, which binds the file itself."""
+    spec = _pod("bladerunner-controller")
+    (volume,) = [v for v in spec["volumes"] if v["name"] == "policy"]
+    paths = sorted(item["path"] for item in volume["configMap"]["items"])
+    for container in spec["containers"]:
+        mounts = [m for m in container["volumeMounts"] if m["name"] == "policy"]
+        assert sorted(m.get("subPath", "") for m in mounts) == paths, container["name"]
+        for mount in mounts:
+            assert mount["mountPath"] == f"/etc/bladerunner/policy/{mount['subPath']}"
+            assert mount["readOnly"] is True
+
+
+def test_the_controller_mounts_the_engine_socket_folder_read_only() -> None:
+    """Final review SR M8: the controller only connects to engine.sock; read-only, it cannot
+    unlink it or plant a file next to it. The engine, which serves it, mounts it writable."""
+    spec = _pod("bladerunner-controller")
+    engine, controller = _container(spec, "engine"), _container(spec, "controller")
+    assert _volume_mounts(controller)["engine-socket"].get("readOnly") is True
+    assert _volume_mounts(engine)["engine-socket"].get("readOnly", False) is False
+
+
+def _quantity(value: object) -> float:
+    """A Kubernetes quantity of CPU (cores) or memory (bytes)."""
+    text = str(value)
+    units = {"m": 1e-3, "Ki": 2**10, "Mi": 2**20, "Gi": 2**30}
+    for suffix, factor in units.items():
+        if text.endswith(suffix):
+            return float(text[: -len(suffix)]) * factor
+    return float(text)
+
+
+def test_every_container_has_cpu_and_memory_requests_and_limits() -> None:
+    """Final review SR M9: no BestEffort pod in bladerunner-system, which the kubelet would evict
+    first under node pressure; each limit at least its request."""
+    for deployment in _of("Deployment"):
+        for container in _containers(deployment["spec"]["template"]["spec"]):
+            where = f"{deployment['metadata']['name']}/{container['name']}"
+            resources = container.get("resources", {})
+            for resource in ("cpu", "memory"):
+                request = resources.get("requests", {}).get(resource)
+                limit = resources.get("limits", {}).get(resource)
+                assert request is not None and limit is not None, f"{where}: {resource}"
+                assert 0 < _quantity(request) <= _quantity(limit), f"{where}: {resource}"
+
+
+# --- the sensor-attach policy pins the whole shape (final review SR I2) -----------------------
+
+SENSOR_UID = 61000  # a uid no workload in a huntable namespace may use (SECURITY.md)
+
+
+def _sensor_rules() -> dict[str, str]:
+    policy, _ = _policy_and_binding("bladerunner-sensor-attach")
+    return {v["message"]: " ".join(v["expression"].split()) for v in policy["spec"]["validations"]}
+
+
+def _sensor_variable(name: str) -> str:
+    policy, _ = _policy_and_binding("bladerunner-sensor-attach")
+    (variable,) = [v for v in policy["spec"]["variables"] if v["name"] == name]
+    return str(variable["expression"]).strip()
+
+
+def test_the_sensor_runs_as_its_own_fixed_non_root_user() -> None:
+    assert _sensor_variable("sensorUid") == str(SENSOR_UID)
+    assert _sensor_variable("sensorGid") == str(SENSOR_UID)
+    uids = {
+        c["securityContext"]["runAsUser"]
+        for d in _of("Deployment")
+        for c in _containers(d["spec"]["template"]["spec"])
+    }
+    assert SENSOR_UID not in uids
+
+
+@pytest.mark.parametrize(
+    ("message", "needles"),
+    [
+        ("a sensor runs the image's own entrypoint", ["!has(c.command)", "!has(c.args)"]),
+        ("a sensor runs in the image's own folder", ["!has(c.workingDir)"]),
+        ("a sensor takes no environment", ["!has(c.env)", "!has(c.envFrom)"]),
+        ("a sensor mounts no volume", ["!has(c.volumeMounts)", "!has(c.volumeDevices)"]),
+        ("a sensor has no terminal", ["c.stdin == false", "c.tty == false"]),
+        (
+            "a sensor runs as the sensor user",
+            [
+                "c.securityContext.runAsUser == variables.sensorUid",
+                "c.securityContext.runAsGroup == variables.sensorGid",
+                "c.securityContext.runAsNonRoot == true",
+            ],
+        ),
+        (
+            "a sensor runs restricted",
+            [
+                "c.securityContext.allowPrivilegeEscalation == false",
+                "c.securityContext.readOnlyRootFilesystem == true",
+                "c.securityContext.privileged == false",
+                "c.securityContext.capabilities.drop == ['ALL']",
+                "!has(c.securityContext.capabilities.add)",
+                "c.securityContext.seccompProfile.type == 'RuntimeDefault'",
+                "c.securityContext.procMount == 'Default'",
+                "!has(c.securityContext.seLinuxOptions)",
+                "!has(c.securityContext.windowsOptions)",
+                "c.securityContext.appArmorProfile.type == 'RuntimeDefault'",
+            ],
+        ),
+    ],
+)
+def test_the_sensor_attach_policy_pins_each_field(message: str, needles: list[str]) -> None:
+    rules = _sensor_rules()
+    assert message in rules, sorted(rules)
+    for needle in needles:
+        assert needle in rules[message], needle
+
+
+def test_the_sensor_attach_policy_says_why_it_allows_a_target_container() -> None:
+    """TASK-014 wants the process namespace of the agent's container: ``targetContainerName`` is
+    allowed, and only the fixed sensor uid keeps ``/proc/<pid>/root`` and ``environ`` closed."""
+    text = (SYSTEM / "vap-sensor-attach.yaml").read_text(encoding="utf-8")
+    assert "targetContainerName" in text
+    assert "targetContainerName" in (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("deployment", ["bladerunner-granter", "bladerunner-actuator"])
+def test_the_receivers_are_ready_only_once_they_listen(deployment: str) -> None:
+    """A rollout must not end before the receiver accepts orders: the first order after a
+    scale-up (the runbook's way back) was refused and, a grant being sent once, lost."""
+    (container,) = _pod(deployment)["containers"]
+    assert container["readinessProbe"]["tcpSocket"]["port"] == "orders"
+    assert {p["name"] for p in container["ports"]} == {"orders"}

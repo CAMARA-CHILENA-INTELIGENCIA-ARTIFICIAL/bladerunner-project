@@ -1,0 +1,12 @@
+{
+  "comment": "Pins of the bladerunner image (deploy/images/bladerunner, ADR-014 D8), verified by scripts/k8s_pins.py and tests/test_bladerunner_image.py. The base by digest (index of python:3.12-slim-trixie, resolved 2026-12-10 with docker buildx imagetools inspect); openssh-client by its exact Debian version (resolved inside that base with apt-cache policy). The Debian archive itself is not pinned by snapshot (declared in ADR-014). The requirements file holds the hashed Python packages.",
+  "files": [
+    {"path": "images/bladerunner/requirements.txt", "sha256": "sha256:d98d15d4f994b52e080b4de59a30eb82f94678c956725c7d91f66142aad1b392", "url": "copied from requirements-gate.txt (versions and hashes)"}
+  ],
+  "images": [
+    "python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+  ],
+  "apt": {
+    "openssh-client": "1:10.0p1-7+deb13u4"
+  }
+}

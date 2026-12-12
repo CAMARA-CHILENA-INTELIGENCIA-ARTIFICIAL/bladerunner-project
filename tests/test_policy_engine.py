@@ -38,7 +38,7 @@ from bladerunner.policy.engine import (
 )
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.models import ActionName, Decision, Outcome, Proposal, Rung, Verdict
-from tests.hunt_fakes import FakeRecorder
+from tests.hunt_fakes import FakeRecorder, verify_approval
 
 REPO_POLICIES = Path(__file__).resolve().parent.parent / "policies"
 POLICY = load_policy(REPO_POLICIES)
@@ -90,6 +90,7 @@ class Rig:
         checker: Any = None,
         actuators: Sequence[Any] | None = None,
         evidence: Path | None = None,
+        order_key: Any = None,
     ) -> None:
         from bladerunner.policy.doubles import FakeContainmentChecker
 
@@ -116,6 +117,7 @@ class Rig:
             self.verifier,
             self.checker,
             self.clock,
+            order_key=order_key,
         )
         self.session = HuntSession(
             SCOPE,
@@ -462,6 +464,44 @@ def test_decide_takes_only_signed_bytes() -> None:
         rig.engine.decide(record.proposal_id, b"bytes")  # type: ignore[arg-type]
 
 
+def _refusal(call: Any) -> str | None:
+    """The reason of the ``DecisionRefused`` that ``call`` raises, or None if it returns."""
+    from bladerunner.policy.engine import DecisionRefused
+
+    try:
+        call()
+    except DecisionRefused as exc:
+        return exc.reason
+    return None
+
+
+def test_too_many_approvals_are_refused_before_any_signature_check(
+    tmp_path: Path, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.approval.verifier import MAX_SIGNATURES
+
+    rig = Rig(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
+    record = skip_to(rig, 3)
+    good = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [good])
+    spawned: list[list[str]] = []
+    real = sshsig._spawn
+
+    def spy(argv: list[str], payload: bytes | None) -> Any:
+        spawned.append(argv)
+        return real(argv, payload)
+
+    monkeypatch.setattr(sshsig, "_spawn", spy)
+    many = [good] * 50
+    assert _refusal(lambda: rig.engine.decide(record.proposal_id, many)) == "too_many_approvals"
+    assert _refusal(lambda: rig.engine.execute(decision, many)) == "too_many_approvals"
+    assert spawned == []
+    assert rig.nonces.spent == set()
+    over = [good] * (MAX_SIGNATURES + 1)
+    assert _refusal(lambda: rig.engine.decide(record.proposal_id, over)) == "too_many_approvals"
+    assert spawned == []
+
+
 def test_decisions_are_numbered_by_the_session() -> None:
     rig = Rig()
     record = rig.engine.propose(rig.proposal())
@@ -747,7 +787,7 @@ def test_a_replaced_verified_approval_never_authorizes(
     record = skip_to(rig, 3)
     # A real approval of another proposal, verified and recorded, then rewritten for this one.
     approval = rig.approval(record, "carol@security")
-    verified = rig.verifier.verify(approval, rig.session)
+    verified = verify_approval(rig.verifier, approval, rig.session, rig.engine._binding)
     forged = dataclasses.replace(
         verified, payload=verified.payload.model_copy(update={"nonce": "f" * 32})
     )
@@ -879,7 +919,8 @@ def test_a_session_closed_right_after_authorize_calls_no_actuator() -> None:
     assert (result.ok, result.detail) == (False, "session_closed")
     assert rig.calls() == []
     (listed,) = rig.recorder.of_type("containment_active")
-    assert [entry["status"] for entry in listed["rungs"]] == ["authorized"]
+    # The abort canceled the order's token before any attempt: nothing was applied (C9).
+    assert [entry["status"] for entry in listed["rungs"]] == ["canceled"]
 
 
 def test_an_actuator_that_fails_still_finishes_the_action(caplog: pytest.LogCaptureFixture) -> None:
@@ -1065,6 +1106,40 @@ def test_a_failed_containment_retries_the_same_rung_unsigned() -> None:
     rig.checker.held = True
     rig.engine.execute(retry)
     assert rig.engine.verify(retry).held
+
+
+def test_retrying_a_failed_signed_skip_needs_a_new_signature(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    """D17: an approval is good for one attempt. The retry of a signed skip to rung 2 that failed
+    is a skip again, so it needs a new signature, never the one already spent."""
+    import json
+
+    signed_policy(tmp_path, approval_keys)
+    folder = tmp_path / "policies"
+    document = json.loads((folder / "policy.json").read_text(encoding="utf-8"))
+    document["signer_roles"]["security"] = [2, 3, 4, "extend_ttl"]
+    (folder / "policy.json").write_text(json.dumps(document), encoding="utf-8")
+    rig = Rig(policy=load_policy(folder), keys=approval_keys)
+    record = skip_to(rig, 2)
+    approval = rig.approval(record, "carol@security")
+    decision = rig.engine.decide(record.proposal_id, [approval])
+    assert decision.outcome is Outcome.EXECUTE and decision.requires_signature
+    assert rig.engine.execute(decision, [approval]).ok
+    rig.checker.held = False
+    assert not rig.engine.verify(decision).held
+    assert rig.session.state is State.PROPOSAL
+    retry = rig.engine.decide(record.proposal_id, [approval])
+    assert retry.outcome is Outcome.PROPOSE_ONLY
+    assert retry.requires_signature
+    assert _refusal(lambda: rig.engine.execute(retry)) == "not_executable"
+    assert _refusal(lambda: rig.engine.execute(retry, [approval])) == "not_executable"
+    assert len(rig.calls()) == 1
+    fresh = rig.approval(record, "carol@security")
+    again = rig.engine.decide(record.proposal_id, [fresh])
+    assert again.outcome is Outcome.EXECUTE
+    assert rig.engine.execute(again, [fresh]).ok
+    assert len(rig.calls()) == 2
 
 
 def test_continue_hunt_only_after_a_containment_that_held() -> None:

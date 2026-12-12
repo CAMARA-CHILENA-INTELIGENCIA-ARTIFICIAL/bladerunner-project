@@ -1,0 +1,18 @@
+# kubectl apply -k deploy/k8s/bladerunner-system
+# Before: the bladerunner-policy ConfigMap and the two key Secrets (docs/deployment.md); they are
+# not part of this kustomization. secrets.example.yaml is documentation, never applied.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - serviceaccounts.yaml
+  - rbac-controller.yaml
+  - rbac-granter.yaml
+  - clusterroles-session.yaml
+  - vap-session-rolebinding.yaml
+  - vap-sensor-attach.yaml
+  - configmaps.yaml
+  - controller.yaml
+  - granter.yaml
+  - actuator.yaml
+  - networkpolicies.yaml

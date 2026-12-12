@@ -58,6 +58,9 @@ GATED_PACKAGES: tuple[str, ...] = (
     "src/bladerunner/approval",
     "src/bladerunner/policy",
     "src/bladerunner/cchia",
+    "src/bladerunner/k8s",
+    "src/bladerunner/controller",
+    "src/bladerunner/engine",
 )
 PACKAGE_MINIMUM = 90
 # Combined (lines + branches) percentage of all code not listed above, as
@@ -553,6 +556,13 @@ def _normalize(name: str) -> str:
 _LOCK_INCLUDES = frozenset({"-r", "--requirement", "-c", "--constraint", "-e", "--editable"})
 
 
+def _abbreviates(option: str) -> bool:
+    """Whether ``option`` is a prefix pip would expand to a long include option (``--req``)."""
+    return len(option) > 2 and any(
+        full.startswith(option) for full in _LOCK_INCLUDES if full.startswith("--")
+    )
+
+
 def parse_lock(text: str) -> dict[str, str]:
     """Read ``name==version`` pins from a pip-compile style lock (hashes are ignored).
 
@@ -561,7 +571,8 @@ def parse_lock(text: str) -> dict[str, str]:
     evaluated with ``packaging``, which the lock itself pins (pytest needs it). Any other
     line that is not a comment, an option or a continuation raises ``ValueError``, and so
     does an option that pulls in other requirements (``-r``, ``-c``) or an editable install
-    (``-e``). pip strips leading blanks, so an indented line is read like any other.
+    (``-e``), written in full or abbreviated as pip accepts it (``--req``). pip strips
+    leading blanks, so an indented line is read like any other.
     """
     pins: dict[str, str] = {}
     for raw in text.splitlines():
@@ -570,7 +581,7 @@ def parse_lock(text: str) -> dict[str, str]:
             continue
         if line[0] == "-":
             option = re.split(r"[\s=]", line, maxsplit=1)[0]
-            if option in _LOCK_INCLUDES or option[:2] in _LOCK_INCLUDES:
+            if option in _LOCK_INCLUDES or option[:2] in _LOCK_INCLUDES or _abbreviates(option):
                 raise ValueError(f"include or editable line: {line[:40]}")
             continue
         spec, _, marker = line.rstrip(" \\").partition(";")
@@ -1163,6 +1174,110 @@ def _pytest_and_coverage() -> list[Result]:
     return results
 
 
+# --- integration: the kind-bladerunner cluster (C22, design D4 and D14) -----------------------
+
+INTEGRATION_CLUSTER = "bladerunner"
+INTEGRATION_CONTEXT = f"kind-{INTEGRATION_CLUSTER}"
+# The isolated kubeconfig the integration tests are given (tests/integration/conftest.py).
+INTEGRATION_KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
+# The pinned copies deploy/kind/lib.sh keeps (excluded from git), one folder per OS.
+_TOOLS = ROOT / ".tools"
+# The sha256 of kind and kubectl for each OS (downloads ``<tool>-<os>-amd64``).
+_TOOL_PINS = ROOT / "spikes" / "containment" / "pins.json"
+
+
+def _tool_pin(name: str) -> str | None:
+    tool_os = "windows" if os.name == "nt" else "linux"
+    try:
+        downloads = json.loads(_TOOL_PINS.read_text(encoding="utf-8"))["downloads"]
+        pin = downloads[f"{name}-{tool_os}-amd64"]["sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return pin.removeprefix("sha256:") if type(pin) is str else None
+
+
+def _sha256_of(path: str) -> str | None:
+    try:
+        with open(path, "rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def _cluster_tool(name: str) -> str | None:
+    """``kind`` or ``kubectl`` whose sha256 is the pin of this OS (c4a2 review M2): the first of
+    the ``KIND`` or ``KUBECTL`` variable, the local copy under ``.tools/`` (deploy/kind/lib.sh
+    keeps it) and the one on PATH that matches; None if none does, and the check is NOT RUN."""
+    pin = _tool_pin(name)
+    if pin is None:
+        return None
+    local = _TOOLS / "win" / f"{name}.exe" if os.name == "nt" else _TOOLS / "linux" / name
+    named = os.environ.get(name.upper())
+    candidates = [named] if named else [str(local), shutil.which(name)]
+    for candidate in candidates:
+        if candidate and _sha256_of(candidate) == pin:
+            return candidate
+    return None
+
+
+def _kubeconfig_context(text: str) -> str:
+    for line in text.splitlines():
+        if line.startswith("current-context:"):
+            return line.split(":", 1)[1].strip().strip("'\"")
+    return ""
+
+
+def integration_kubeconfig(folder: Path) -> tuple[Path | None, str]:
+    """An isolated kubeconfig of kind-bladerunner in ``folder``, written by ``kind get
+    kubeconfig`` (never ``~/.kube/config``) and only if its context is kind-bladerunner and the
+    API server answers ``/readyz``; else ``None`` and why (fail closed)."""
+    kind, kubectl = _cluster_tool("kind"), _cluster_tool("kubectl")
+    if not kind or not kubectl:
+        return None, "kind and kubectl pinned by sha256 are required (--require-integration)"
+    proc = _run([kind, "get", "kubeconfig", "--name", INTEGRATION_CLUSTER], 60)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None, f"no {INTEGRATION_CONTEXT} cluster: {_last_line(proc)}"
+    context = _kubeconfig_context(proc.stdout)
+    if context != INTEGRATION_CONTEXT:
+        return None, f"refusing context {context!r}: only {INTEGRATION_CONTEXT} is allowed"
+    path = folder / "kubeconfig"
+    path.write_text(proc.stdout, encoding="utf-8")
+    path.chmod(0o600)
+    ready = _run(
+        [kubectl, "--kubeconfig", str(path), "--context", context, "get", "--raw", "/readyz"], 60
+    )
+    if ready.returncode != 0 or ready.stdout.strip() != "ok":
+        return None, f"{INTEGRATION_CONTEXT} does not answer: {_last_line(ready)}"
+    return path, ""
+
+
+def judge_integration(proc: Proc, junit_xml: str) -> Result:
+    """The integration tests are judged as pytest is: 0 executed (exit 5 included) is NOT RUN."""
+    return replace(judge_pytest(proc, junit_xml), name="integration")
+
+
+def integration_check() -> Result:
+    """``pytest -m integration`` against kind-bladerunner, or NOT RUN without it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        kubeconfig, why = integration_kubeconfig(Path(tmp))
+        if kubeconfig is None:
+            return _not_run("integration", why)
+        junit = Path(tmp) / "junit.xml"
+        proc = run_module(
+            "pytest",
+            "-m",
+            "integration",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            f"--junitxml={junit}",
+            timeout=1800,
+            env={INTEGRATION_KUBECONFIG_ENV: str(kubeconfig)},
+        )
+        xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
+    return _with_output(judge_integration(proc, xml_text), proc)
+
+
 def _ascii(text: str) -> str:
     return text.encode("ascii", errors="replace").decode("ascii")
 
@@ -1201,7 +1316,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="NOT RUN if gitleaks is missing; run it over the history and detect-secrets over the tree",
     )
+    parser.add_argument(
+        "--require-integration",
+        action="store_true",
+        help="run the integration tests against kind-bladerunner; NOT RUN without it",
+    )
+    parser.add_argument(
+        "--integration-only",
+        action="store_true",
+        help="run only the integration check, judged as the gate judges it (the CI job)",
+    )
     args = parser.parse_args(argv)
+    if args.integration_only:
+        _step("integration")
+        return _finish([integration_check()], args.report)
     if args.report:  # if the gate crashes, the report of an earlier run must not remain
         write_report(args.report, [_not_run("gate", "the gate did not finish")])
     _step("gate tools")
@@ -1225,6 +1353,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     results += _secrets_checks(args.require_gitleaks)
     _step("demo")
     results.append(_demo_check())
+    if args.require_integration:
+        _step("integration")
+        results.append(integration_check())
+    return _finish(results, args.report)
+
+
+def _finish(results: list[Result], report: Path | None) -> int:
     print()
     print(_table(results))
     notes = _diagnostics(results)
@@ -1232,8 +1367,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("\n" + notes)
     code = exit_code(results)
     print(f"\nGate: {'PASS' if code == 0 else 'FAIL (NOT RUN counts as failure)'}")
-    if args.report:
-        write_report(args.report, results)
+    if report:
+        write_report(report, results)
     return code
 
 

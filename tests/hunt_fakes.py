@@ -62,6 +62,12 @@ class FakeRecorder:
         self.on_redact()
         return payload
 
+    def redact_observation(self, payload: object, stop: Callable[[], bool] | None = None) -> object:
+        return self.redact(payload)
+
+    def stop_redaction(self) -> None:
+        self.redaction_stops = getattr(self, "redaction_stops", 0) + 1
+
     def append(
         self, source: str, type: str, payload: Any, observed: Mapping[str, object] | None = None
     ) -> str:
@@ -161,6 +167,16 @@ def binding_of(session: HuntSession) -> EngineBinding:
     if binding is None:
         binding = _BINDINGS[session] = session.bind_engine()
     return binding
+
+
+def verify_approval(
+    verifier: Any, request: Any, session: HuntSession, binding: EngineBinding | None = None
+) -> Any:
+    """Settle ``request`` as the policy engine does, with the session's binding (or ``binding``,
+    for a session that an engine bound). ``ApprovalVerifier.verify`` is private since C7."""
+    return verifier._verify(
+        request, session, binding if binding is not None else binding_of(session)
+    )
 
 
 def draft_for(session: HuntSession, *, action: str = "suspend", rung: int = 1) -> ProposalDraft:

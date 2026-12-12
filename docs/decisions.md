@@ -973,6 +973,155 @@ or do not mount a token.
 - After the controller dies a session binding lives at most until its
   expiry plus 15 seconds, while the granter is running.
 
+### Amendment (2026-12-10): where the sessions live
+
+- **Status:** accepted (2026-12-10, by delegation of the lead maintainer)
+- **Task:** TASK-024 (batch c4a3)
+
+**What changed against design D5 and item 1 above.** The sessions (`HuntSession`), their
+`PolicyEngine`, the signature verifier, the nonce store, the evidence and the `CancelSender` move
+from the `controller` container to the `engine` container. The `controller` container keeps
+everything that touches the suspect agent's data before it is an event: the sensor stream
+reader (`pods/log`, TASK-014), the normalizer, the redaction worker of each session, the
+Kubernetes `TargetResolver` and the operator's socket.
+
+**Why.** A `PolicyEngine` binds to its `HuntSession` in one process: it needs the session's
+lock for its settlements, the engine binding's MAC, the shared cancel token and a resolver
+called outside that lock. With the sessions in the controller and the keys in the engine,
+every engine step would have to cross the socket as a session proxy. The engine container is
+the only one that can hold both the state and the keys; what it gives up is the token, so the
+resolver becomes a request to the controller.
+
+**How the two containers talk.** Two Unix sockets in memory-backed `emptyDir` volumes, each
+served by one container and answered only to the other's uid (`SO_PEERCRED`):
+
+| Socket | Served by | Carries |
+|---|---|---|
+| `engine.sock` | engine | from the controller: normalized and redacted events per session (`session.record`), operator commands (`session.abort`, `status`) |
+| `resolver.sock` | controller | from the engine: target lookups (`resolve_target`: kind, namespace, name to a uid or none) |
+
+The engine mounts the resolver folder read-only and connects only to a server running as the
+controller's uid. Every message is a 4-byte length and one JSON object with a protocol version
+and a type, at most 1 MiB; every request has a deadline; a malformed, oversized, unknown-type or
+wrong-version message gets a fixed code and never stops the server. Every message from the
+controller is untrusted input to the engine: it is checked field by field, and an event that
+does not have the normalizer's shape is stored empty and marked. A lookup that fails or misses
+its deadline is a `target_unresolved` refusal (C10), never a held lock.
+
+**Consequences.**
+
+- The controller container still mounts no key and the engine container still mounts no
+  token; the static manifest test checks both, and that the evidence volume is mounted in the
+  engine only. The controller's config names no key file.
+- An abort in the engine cancels the decision's token at once; the `CancelSender` wired into
+  every session's engine posts the signed `cancel(decision_id)` from its own thread, so an
+  abort waits for nobody, not even an actuator that does not answer.
+- The normalizer and the redaction worker never run in the engine: the engine stores the
+  controller's events as they came. A compromised controller can forge or drop observations,
+  as it could before; it still cannot order anything, since it holds no key.
+- The fingerprint key of a session's observations is the controller's, generated per session
+  in the controller; the engine's evidence store keeps its own for the session's own records.
+- Each process has its own entry module (`bladerunner-controller`, `bladerunner-engine`,
+  `bladerunner-granter`, `bladerunner-actuator`), and the operator's command inside the image
+  is the standard-library `bladerunner-ctl`.
+
+### Amendment (2026-12-11): what the controller can order on its own
+
+- **Status:** accepted (2026-12-11, by delegation of the lead maintainer)
+- **Task:** TASK-024 (batch c4b2, fix round 1)
+
+**What changed.** The operator's commands (C18) go from `bladerunner-ctl` to the controller's
+operator socket, which relays them to `engine.sock`. The `engine.sock` row of the table in the
+amendment of 2026-12-10 now reads:
+
+| Socket | Served by | Carries |
+|---|---|---|
+| `engine.sock` | engine | from the controller: normalized and redacted events per session (`session.record`); the operator's commands as the controller relays them: `session.open`, `session.sensors_ready`, `session.status`, `session.extension_request`, `session.extend`, `session.close`, `session.abort`, `proposals.list`, `proposals.show`, `proposals.submit_approval`; and `status`, `ping` |
+
+`decide` and `execute` are not commands on any socket.
+
+**The guarantee, restated.** The consequence of the amendment of 2026-12-10 that a compromised
+controller "still cannot order anything" is replaced by this one. A compromised controller can
+open observe sessions, and each open makes the engine order the granter to bind
+`bladerunner-session-observe` (`get` on `pods/log`, `patch` on `pods/ephemeralcontainers`) to the
+controller's own ServiceAccount in the session's namespace. A RoleBinding to a ClusterRole is
+namespace-wide: only the ephemeral-container patch is limited to the session's target pod (by the
+`bladerunner-sensor-attach` admission policy); `get` on `pods/log` is not, since admission never
+sees a read (correction of 2026-12-11, below). It cannot obtain contain rights, extend a
+session, approve, decide or execute: each of those needs a human signature that the engine
+verifies against the policy's `allowed_signers`, and the controller holds no key. `session.open`
+itself is not signed: in M2 a tripwire opens observe sessions without a person, and the bound
+below is what holds instead.
+
+**The residual risk and its bounds.** With the controller compromised, an attacker holds observe
+rights on huntable pods without a person. They are bounded as follows, and each bound has a test:
+
+- **Observe only.** No unsigned command leads to a `grant_contain` or a `regrant`
+  (`tests/test_engine_operator.py::test_what_the_controller_relays_unsigned_only_ever_grants_observe`).
+- **One huntable namespace per session.** The engine refuses any kind other than `Pod`
+  (`not_a_pod`), a namespace outside the policy's `huntable` list (`not_huntable`) and a TTL
+  above `MAX_TTL`, 4 hours (`bad_request`). The session names one Pod, but the binding's
+  `get pods/log` covers **every pod of that namespace**
+  (`tests/integration/test_session_rolebinding_kind.py::test_the_binding_is_present_while_open_and_absent_after_an_abort`
+  asserts `can-i get pods/log` in the namespace, with no resource name)
+  (`tests/test_engine_operator.py::test_an_open_on_anything_but_a_pod_is_refused`,
+  `::test_a_malformed_open_is_refused`).
+- **At most 8 open sessions.** `MAX_SESSIONS` in `bladerunner.engine.sessions` is 8; an open past
+  it is refused with `too_many_sessions`
+  (`tests/test_engine_operator.py::test_open_sessions_are_capped_at_a_small_constant`).
+- **The sensor image, in its pinned shape, nothing else.** The `bladerunner-sensor-attach`
+  admission policy limits the patch on `pods/ephemeralcontainers` to the session's target pod and
+  to one shape: the sensor image by digest running its own entrypoint (no `command`, `args` or
+  `workingDir`), no environment, no volume, no terminal, the fixed sensor uid and gid 61000, and
+  a restricted security context (seccomp `RuntimeDefault`, every capability dropped, no
+  privilege escalation, read-only root, default `procMount`). `targetContainerName` is allowed
+  (TASK-014 shares the agent container's process namespace); the sensor's own uid keeps the
+  agent's `/proc/<pid>/root` and `environ` closed. The sensor image must have no shell or
+  interpreter (TASK-014), so its entrypoint is the only program it can run
+  (`tests/test_k8s_manifests.py::test_the_sensor_attach_policy_pins_each_field`,
+  `tests/integration/test_session_rolebinding_kind.py::test_the_observe_binding_admits_only_the_pinned_sensor`).
+  While the sensor digest is a placeholder (until TASK-014) the only image admitted is one no
+  registry serves, so nothing the controller attaches can run.
+- **Time.** Every binding carries the session's expiry; the granter's reaper deletes it at most
+  15 seconds after it, and the admission policy refuses an expiry more than 8 hours ahead.
+  Reopening renews the rights, within the cap above.
+- **On the record.** Every open writes its `prepare` transition in the session's evidence with
+  the actor the operator gave and the channel, `operator_socket`
+  (`tests/test_engine_operator.py::test_every_open_is_recorded_with_its_actor_and_channel`). The
+  actor is declared, not authenticated: the authenticated identity of a person is the Kubernetes
+  audit record of their `pods/exec` into the controller container.
+
+What the attacker gains is reading the logs of **every pod of a huntable namespace** (not only
+the target's), for at most 4 hours per open and renewable by reopening, and attaching the
+pinned sensor to the target. Logs of unrelated workloads can hold tokens, connection strings or
+personal data. Its availability powers are these: it can abort or close any session, fill the
+8-session cap so that no person can open one, and, because the admission policy denies any
+sensor attach in a namespace with two observe bindings, deny the sensor of a session by opening a
+second one in its namespace. Evidence growth is bounded by the engine's evidence quota (below).
+The emergency-shutdown runbook (`docs/runbooks/emergency-shutdown.md`) removes every session
+binding without the controller.
+
+**Correction (2026-12-11, final review of block c).** This amendment first said that the
+attacker gains "reading the target pod's logs" and that observe rights apply to "one Pod". That
+was wrong: `bladerunner-session-observe` is a ClusterRole bound by a RoleBinding with no
+`resourceNames`, so `get pods/log` holds for every pod of the namespace for as long as the binding
+exists. The residual risk was accepted on the wrong bound, so **the lead maintainer must
+re-confirm it** on the bound stated here (or ask for a signed `session.open`, or for a per-session
+Role with `resourceNames: [<target>]` for `pods/log`, a design change carried to TASK-014). Until
+then the acceptance of this risk is pending. The correction also states:
+
+- **Evidence.** A compromised controller cannot get the controller pod evicted by filling the
+  evidence volume: the engine keeps one evidence quota over every session, open and closed
+  (`EVIDENCE_QUOTA_BYTES`, 768 MiB of the 1 GiB `emptyDir`, the other 256 MiB kept for what is
+  always written: transitions, seals and the nonce store), refuses with `evidence_quota` once a
+  write would not fit, bounds each event from the controller to 256 KiB (`event_too_large`) and
+  caps the checkpoints the unsigned relayed commands write at 128 per session
+  (`checkpoint_limit`) (`tests/test_engine_evidence_quota.py`). Once the quota is spent, new
+  sessions and events are refused until the evidence is copied out and the pod restarted.
+- **Replay after a receiver restart.** The granter's and the actuator's nonces live in memory: an
+  order captured on the wire can be replayed within its 60 s if that receiver restarts in that
+  window. Capturing it needs a network position in the cluster; declared, not fixed in M1.
+
 ## How to add an ADR
 
 Number them sequentially, status `proposed` → PR → `accepted`.

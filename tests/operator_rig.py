@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The engine's sessions with the operator's commands (C18): real evidence, a real verifier over
+the test principals, spy actuators, a granter that grants everything, and the proposer played by
+the test (no proposer exists in production before TASK-026)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from bladerunner.approval import sshsig
+from bladerunner.approval.doubles import StaticTargetResolver
+from bladerunner.approval.verifier import ApprovalVerifier
+from bladerunner.engine.operator import Operations, operator_handlers
+from bladerunner.engine.sessions import (
+    MAX_SESSIONS,
+    EngineParts,
+    EngineSessions,
+    engine_handlers,
+)
+from bladerunner.policy.capability import OrderKey
+from bladerunner.policy.doubles import FakeContainmentChecker, make_spies
+from bladerunner.policy.engine import CancelSender, NoContainmentChecker, PolicyEngine
+from bladerunner.policy.grants import GrantSender
+from bladerunner.policy.loader import Policy
+from bladerunner.policy.models import Proposal, Verdict
+from tests.test_engine_sessions import controller_event
+from tests.test_policy_engine import MemoryNonces, signed_policy
+
+K_ACT = OrderKey(b"a" * 32)
+K_GRANT = OrderKey(b"g" * 32)
+URL = "http://127.0.0.1:9"
+UID = "0f6c2b1e-1111-4a2b-9c3d-0123456789ab"
+WHY = "the agent is copying credentials out right now"
+WHY_SHA = hashlib.sha256(WHY.encode("utf-8")).hexdigest()
+ACTION_OF = {1: "suspend", 2: "isolate_network", 3: "revoke_access", 4: "terminate"}
+
+
+class OperatorRig:
+    """``handlers`` is what the engine socket answers: its own and the operator's."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        keys: Mapping[str, Path] | None = None,
+        *,
+        checker: Any = None,
+        run: Callable[[Callable[[], None]], None] | None = None,
+        extension_verifiers: Any = None,
+        max_sessions: int = MAX_SESSIONS,
+        **session_options: Any,
+    ) -> None:
+        self.keys = dict(keys or {})
+        self.policy: Policy = signed_policy(tmp_path, self.keys) if keys else _plain_policy()
+        self.root = tmp_path / "evidence"
+        self.spies = make_spies()
+        self.nonces = MemoryNonces()
+        self.grants = GrantSender(K_GRANT, URL, post=lambda url, e, t: (True, "granted"))
+        self.grants.start()
+        self.resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
+        self.checker = checker if checker is not None else NoContainmentChecker()
+
+        def factory(parts: EngineParts) -> PolicyEngine:
+            verifier = ApprovalVerifier(
+                parts.policy.signers_path,
+                parts.policy.signers,
+                parts.policy.signer_roles,
+                self.nonces,
+                parts.resolver,
+                max_validity=parts.policy.approval_validity,
+                two_person_rungs=parts.policy.two_person_rungs,
+            )
+            return PolicyEngine(
+                parts.policy,
+                list(self.spies.values()),
+                verifier,
+                self.checker,
+                parts.clock,
+                order_key=K_ACT,
+                cancel_sender=parts.cancel_sender,
+                grant_sender=parts.grant_sender,
+            )
+
+        self.sessions = EngineSessions(
+            policy=self.policy,
+            evidence_root=self.root,
+            cluster="local",
+            resolver=self.resolver,
+            cancel_sender=CancelSender(K_ACT, URL),
+            grant_sender=self.grants,
+            engine_factory=factory,
+            extension_verifiers=extension_verifiers,
+            max_sessions=max_sessions,
+            **session_options,
+        )
+        self.operations = Operations(self.sessions, run=run or (lambda job: job()))
+        self.handlers = {**engine_handlers(self.sessions), **operator_handlers(self.operations)}
+
+    def close(self) -> None:
+        self.grants.close()
+
+    def call(self, op: str, /, **args: object) -> Any:
+        return self.handlers[op](args)
+
+    def start(self, mode: str = "enforce", **changes: object) -> str:
+        args: dict[str, object] = {
+            "namespace": "agents",
+            "kind": "Pod",
+            "name": "suspect-0",
+            "ttl_s": 1800,
+            "mode": mode,
+            "policy": self.policy.version if mode == "enforce" else None,
+            "actor": "alice",
+            **changes,
+        }
+        session_id = str(self.call("session.open", **args)["session_id"])
+        self.call("session.sensors_ready", session_id=session_id)
+        return session_id
+
+    def propose(self, session_id: str, rung: int = 4) -> str:
+        """Play the proposer: one observation, then a proposal citing it (a signed skip)."""
+        citation = self.sessions.record(session_id, "netflow", "observation", controller_event())
+        engine = self.sessions.engine(session_id)
+        assert engine is not None
+        from bladerunner.hunt.proposals import TargetRef
+
+        skip = rung > 1
+        proposal = Proposal(
+            action=ACTION_OF[rung],
+            rung=rung,
+            target=TargetRef(
+                cluster="local", namespace="agents", kind="Pod", name="suspect-0", uid=UID
+            ),
+            evidence_refs=(citation,),
+            skip_from_rung=0 if skip else None,
+            justification_sha256=WHY_SHA if skip else None,
+            corroborations=(
+                (Verdict(detector="egress_burst", verdict="suspicious", evidence_refs=(citation,)),)
+                if rung >= 3
+                else ()
+            ),
+            skip_justification=WHY if skip else None,
+        )
+        return engine.propose(proposal).proposal_id
+
+    def sign(self, request: str, *principals: str) -> list[str]:
+        data = request.encode("ascii")
+        return [sshsig.sign(data, self.keys[p]).decode("ascii") for p in principals]
+
+    def events(self, session_id: str, type: str) -> list[dict[str, Any]]:
+        found = []
+        for name in sorted((self.root / session_id / "events").iterdir()):
+            event = json.loads(name.read_bytes())
+            if event.get("source") == "session" and event.get("type") == type:
+                found.append(event["payload"])
+        return found
+
+
+def _plain_policy() -> Policy:
+    from tests.test_policy_engine import POLICY
+
+    return POLICY
+
+
+__all__ = ["FakeContainmentChecker", "OperatorRig"]

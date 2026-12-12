@@ -422,9 +422,16 @@ point is `Redactor.redact(payload) -> Redacted`:
 
 The M1-A pieces that existed only to survive unbounded input are gone: the two-million-character
 limit, the `[evidence lost: ...]` notes, `[repeated]` and `[repeated key N]`, flattening below 32
-levels, overlapping parts and whole-input measuring. The M1-C stage of ADR-011, a separate
-redaction worker with a deadline, belongs to TASK-024. The limits of the redactor are in
-`SECURITY.md`.
+levels, overlapping parts and whole-input measuring. The M1-C stage of ADR-011 (TASK-024) is a
+long-lived redaction worker (`bladerunner.hunt.redaction_worker`) with a deadline and a kill. Each
+session owns its own worker: the controller gives every evidence store a new `RedactionWorker()`,
+and a worker handed to a second store is refused. Its process starts with the session's first
+observation and is killed, without waiting, when the session is sealed, aborted or past its TTL; a
+request's deadline starts when the worker receives it. A store with a worker redacts each
+observation there, and stores
+`[evidence lost: redaction timeout]` (or `session closing`, `redaction failed`) with the
+observation's fingerprint when the worker does not answer in time. The limits of the redactor are
+in `SECURITY.md`.
 
 ## CCHIA assessment (TASK-013)
 
@@ -504,10 +511,16 @@ The flow:
    proposal's `proposal_opened` from the session folder (intact up to the signed checkpoint),
    refuses to sign unless its verdicts hash to the request's `corroborations_sha256`, and prints
    each verdict (detector, verdict, evidence references) quoted and escaped to printable ASCII,
-   each value cut at 120 characters, or `corroborations: none` (ADR-012). An extension needs no
-   `--evidence`.
-4. `ApprovalVerifier.verify(ApprovalRequest(payload, signatures), session)` checks, just before
-   acting, in the order of `ReasonCode`; the first failure wins. It records `approval_accepted`
+   each value cut at 120 characters, or `corroborations: none` (ADR-012). It reads the evidence
+   once. It prints at most 64 verdict lines of at most 200 characters each (D18): a request whose
+   verdicts do not fit is not signed unless `--show-all` prints them all. Then it asks
+   `Sign this request?` (default no); `--yes` skips the question, and without a terminal and
+   without `--yes` nothing is signed. An extension needs no `--evidence`.
+4. The policy engine settles the approval, just before acting: `ApprovalVerifier.prepare` checks
+   the signatures outside the session's lock, and the session runs the rest of the checks under it
+   inside `engine_authorize`, in the order of `ReasonCode`; the first failure wins. The verifier
+   has no public `verify` (ADR-014, decision D): its `_verify` refuses, with `TypeError` and before
+   anything is checked, spent or written, a caller without the session's engine binding. It records `approval_accepted`
    (with the signed head, the head at the time of acting and `two_person`: `not_required`, or
    `satisfied` on a two-person rung) or `approval_rejected` (with the
    reason and the hashes of what was received, never the signature) in the session's evidence while
@@ -667,12 +680,13 @@ identifiers, never free text) and whether a signature is required. It runs ten s
 5. The action belongs to the rung in the policy, and the rung is not below the action's own.
 6. In `observe`, every rung is only a proposal.
 7. Thresholds may lower the rung, never raise it (`eligible <= requested`).
-8. The ladder: a rung is eligible one above the highest rung verified so far, or the same rung
-   again after its containment failed, on that same proposal (a retry). Any other rung needs a
-   valid approval whose payload signs the skip (`skip_from_rung` and the hash of a non-empty
+8. The ladder: a rung is eligible one above the highest rung verified so far. Any other rung needs
+   a valid approval whose payload signs the skip (`skip_from_rung` and the hash of a non-empty
    justification that is stored in the evidence). Every skip needs a signature: going from 0 to 2
-   is not allowed without one. A failed rung never makes a lower unverified rung reachable, and
-   the session forgets it when its proposal ends (`reject`, a close, or a new proposal).
+   is not allowed without one. An approval is good for one attempt (D17): when the containment of
+   a signed skip fails, retrying it on the same proposal is a skip again and needs a new signed
+   approval, never the one already spent. A failed rung never makes any rung reachable, and the
+   session forgets it when its proposal ends (`reject`, a close, or a new proposal).
 9. Rungs 3 and 4 need at least one corroborating detector and a verified approval that matches the
    session, proposal, action, rung, target UID and evidence. A rung in the policy's
    `two_person_rungs` always needs two different people, even when only one principal of
@@ -701,7 +715,7 @@ verifier is refused with `ValueError`.
 | `propose(proposal)` | runs steps 1, 3 and 4, resolves the target's UID, and opens the proposal in the session. A refusal is written to the evidence as a `policy_decision` and raises `ProposalRejected`. The session opens a proposal only if the evidence stores it exactly as it is: one that redaction refuses, that is too large or that redaction would change (a secret in the skip justification, whose stored text must still hash to the signed hash) is refused (`invalid_proposal`). A proposal cites 64 evidence references at most, and so does each verdict |
 | `decide(proposal_id, approvals)` | checks each approval without spending it, runs `evaluate` on what the session recorded and records the decision. A `reject` also closes the proposal |
 | `execute(decision, approvals)` | the only place that calls an actuator |
-| `verify(decision)` | asks the `ContainmentChecker` whether the containment held, and records it. The caller never passes the result. Only after `action_finished` is recorded, and once: a `verify` while the actuator runs is refused and spends nothing |
+| `verify(decision)` | asks the `ContainmentChecker` whether the containment held, and records it. The caller never passes the result. Only after `action_finished` is recorded, and once: a `verify` while the actuator runs is refused and spends nothing. With a `NoContainmentChecker` (the deployment until TASK-016) it records `containment_unverified`: no rung is reached or failed, and the session stays in `verifying` until its deadline closes it with `unverified_action` |
 | `conclude(decision)` | closes the session with the containment in place (`containment_held`) |
 | `continue_hunt(decision)` | goes back to `observing` after a containment that held (enforce only) |
 
@@ -728,7 +742,15 @@ decision outside `enforce`, a second line behind `evaluate`.
    object alone. An evidence failure here closes the session and is refused as `session_closed`.
 3. Outside the lock, the actuator of the action gets an `ActionOrder` with a one-use `Capability`
    issued by the engine. `GuardedActuator` refuses an order with no capability, with one made for
-   another decision, action or target, or with one already spent.
+   another decision, action or target, or with one already spent. The engine calls the sealed
+   `GuardedActuator.apply` itself, and the base calls `_guard` through the class; an actuator
+   that carries `apply`, `revert` or `_guard` on its instance is refused at construction and, if
+   set later, gets `actuator_tampered` with nothing called. A hook's `canceled` (or the remote
+   actuator's) counts only when the order's token was canceled before the base started the hook;
+   any other one is `canceled_after_start`, and the entry stays `authorized`. When it holds `K_act` (ADR-014) the order also carries its
+   signed form, which `RemoteActuator` sends to the actuator process; there
+   `KubernetesActuator` checks the MAC, the expiry, the nonce and the target before any call, and
+   every change it makes is conditioned on the target's uid.
 4. `action_finished` is recorded whatever the actuator did. If it raised, the result is
    `actuator_error` and the session still moves on to `verifying`, so its deadline applies.
 
@@ -742,8 +764,12 @@ at `propose`: an unknown object is rejected as `target_not_found` and a differen
 `target_uid_mismatch`, so `proposal_opened` always holds the resolved UID. It resolves the target
 again in `execute` for every rung, just before the atomic step and outside the session's lock; an
 object that is gone or has another UID is refused with nothing authorized and no nonce spent. A
-window remains between that check and the action. Until the Kubernetes actuator exists (M1-C), only
-the test double `StaticTargetResolver` implements the resolver.
+window remains between that check and the action. A resolver that fails (anything but "not
+found") is refused as `target_unresolved` (`DecisionRefused`): at `propose` the refusal is recorded
+as a `policy_decision` reject and nothing is opened; at `execute` the decision stays unused. The
+verifier reads the UID of an approval's target before it takes the session's lock (`check`,
+`prepare`), so no resolver I/O ever runs under that lock. Until the Kubernetes actuator exists
+(M1-C), only the test double `StaticTargetResolver` implements the resolver.
 
 ### Containment, deadlines and `containment_active`
 
@@ -769,6 +795,46 @@ The v0.1 `enforce` mode is disabled. `bladerunner watch --mode enforce` and
 actuator, references the private capability issuer, reaches an actuator's `_apply` or `_revert`
 hook, calls `revert` or instantiates the process killer (`tests/test_policy_static.py`); its
 limits are in `SECURITY.md`.
+
+## Control-plane processes (TASK-024, ADR-014)
+
+The hunt code above runs in four processes of one image, deployed in `bladerunner-system`
+(manifests in `deploy/k8s/bladerunner-system/`; the steps are in
+[deployment.md](deployment.md)). The split keeps each key and each Kubernetes right in the one
+process that needs it.
+
+| Process | Runs | Holds |
+|---|---|---|
+| `controller` (container) | the target resolver, the sensor ingest (normalizer and one redaction worker per session) and the operator socket | the ServiceAccount token (read-only at rest); no key |
+| `engine` (container, same pod) | the sessions, one policy engine each, the signature verifier, the nonce store, the evidence and the cancel sender | `K_act`, `K_grant`, the signer ConfigMap and the evidence volume; no token |
+| `granter` | creates and deletes the per-session RoleBindings, and reaps the ones past their expiry | its own ServiceAccount and `K_grant` |
+| `actuator` | applies a rung 1-2 change with the target UID as a precondition | `K_act`; nothing at rest |
+
+The `controller` and the `engine` talk over two Unix sockets in memory-backed volumes. Both use
+wire protocol v1: one JSON request and one JSON answer per connection, length-prefixed, 1 MiB
+cap, one deadline for the whole request, and an `SO_PEERCRED` check of the peer's uid. Each
+socket keeps two connections free for `session.abort`.
+
+- `engine.sock` (served by the engine): the controller sends normalized and redacted events
+  (`session.record`) and relays the operator's commands (`session.open`, `session.status`,
+  `session.abort`, `session.close`, `session.extend`, `proposals.*`, ...). The engine checks every
+  argument as hostile and verifies every signature itself. `decide` and `execute` are not
+  commands.
+- `resolver.sock` (served by the controller): the engine asks it to resolve a target to its UID,
+  which needs the ServiceAccount token. A lookup that does not answer in time refuses the
+  decision (`target_unresolved`).
+
+Rights are just in time. At rest the controller only reads. When a session opens the engine
+orders the granter (signed with `K_grant`) to create a RoleBinding to `bladerunner-session-observe`
+in the target's namespace; `grant_contain` comes just before an action, and `revoke` when the
+session closes, is aborted or expires. A revoke is retried until the granter acknowledges it,
+and the granter's reaper deletes any binding past its `bladerunner.io/expires-at` (or 8 hours
+old) even with the controller down. A change to a pod goes to the actuator as a `K_act` order
+through `RemoteActuator`. Operators use `bladerunner-ctl` through `kubectl exec` into the
+controller container ([operators.md](operators.md#the-operators-command-bladerunner-ctl)); to
+stop everything without Bladerunner's code, see
+[the emergency-shutdown runbook](runbooks/emergency-shutdown.md). The residual risks of this
+design are in [SECURITY.md](../SECURITY.md#control-plane-deployment).
 
 ## Overview
 

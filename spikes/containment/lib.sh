@@ -15,8 +15,15 @@ source "$SPIKE_DIR/tools.sh"
 # one; KIND="" or KUBECTL="" (or an unpinned candidate) means the pinned
 # download. flux's archive is verified, the extracted binary is recorded (its
 # own sha256 is not published).
-KIND="$(tool kind kind-linux-amd64 "${KIND-$REPO_DIR/.tools/linux/kind}")"
-KUBECTL="$(tool kubectl kubectl-linux-amd64 "${KUBECTL-$(command -v kubectl || true)}")"
+# The binaries of this OS: under Git Bash on Windows the Linux kind cannot run (Exec format error).
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) _tool_os=windows _tool_dir=win _exe=.exe ;;
+  *) _tool_os=linux _tool_dir=linux _exe= ;;
+esac
+KIND="$(tool kind "kind-$_tool_os-amd64" "${KIND-$REPO_DIR/.tools/$_tool_dir/kind$_exe}")"
+KUBECTL="$(tool kubectl "kubectl-$_tool_os-amd64" "${KUBECTL-$(command -v kubectl || true)}")"
+# guard.py runs kind from Python, which needs a native path on Windows.
+if [ "$_tool_os" = windows ]; then KIND="$(cygpath -m "$KIND")"; fi
 export KIND KUBECTL
 
 flux_bin() {

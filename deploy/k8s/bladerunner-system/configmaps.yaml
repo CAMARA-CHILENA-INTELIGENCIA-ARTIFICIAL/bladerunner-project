@@ -1,0 +1,95 @@
+# The configuration of each process (bladerunner.controller.settings): one JSON file per process,
+# passed with --config. They hold paths and addresses, never a key. Immutable: a change is a new
+# ConfigMap and a new rollout. The policy itself (ConfigMap bladerunner-policy, from policies/)
+# is created by the deployment script (docs/deployment.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bladerunner-signer
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+immutable: true
+data:
+  # ADR-014 6 and D8: read once by the engine at start (bladerunner.config.start_signer).
+  config.json: |
+    {"ssh_keygen": "/usr/bin/ssh-keygen"}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bladerunner-controller-config
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+immutable: true
+data:
+  # cluster: the name the resolver accepts in a proposal's target (diseño §5).
+  config.json: |
+    {
+      "cluster": "kind-bladerunner",
+      "policy_dir": "/etc/bladerunner/policy",
+      "control_socket": "/run/bladerunner/control/control.sock",
+      "engine_socket": "/run/bladerunner/engine/engine.sock",
+      "resolver_socket": "/run/bladerunner/resolver/resolver.sock",
+      "engine_uid": 10002
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bladerunner-engine-config
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+immutable: true
+data:
+  # controller_uid: the runAsUser of the controller container, the only peer of the engine socket.
+  config.json: |
+    {
+      "cluster": "kind-bladerunner",
+      "evidence_dir": "/var/lib/bladerunner/evidence",
+      "resolver_socket": "/run/bladerunner/resolver/resolver.sock",
+      "policy_dir": "/etc/bladerunner/policy",
+      "signer_config": "/etc/bladerunner/signer/config.json",
+      "k_act_file": "/etc/bladerunner/keys/act/k_act",
+      "k_grant_file": "/etc/bladerunner/keys/grant/k_grant",
+      "actuator_url": "http://bladerunner-actuator.bladerunner-system.svc:8080",
+      "granter_url": "http://bladerunner-granter.bladerunner-system.svc:8080",
+      "engine_socket": "/run/bladerunner/engine/engine.sock",
+      "controller_uid": 10001
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bladerunner-granter-config
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+immutable: true
+data:
+  # namespaces: the huntable namespaces of policies/namespaces.json.
+  config.json: |
+    {
+      "k_grant_file": "/etc/bladerunner/keys/grant/k_grant",
+      "namespaces": ["agents"],
+      "listen_host": "0.0.0.0",
+      "listen_port": 8080
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bladerunner-actuator-config
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+immutable: true
+data:
+  config.json: |
+    {
+      "k_act_file": "/etc/bladerunner/keys/act/k_act",
+      "listen_host": "0.0.0.0",
+      "listen_port": 8080
+    }

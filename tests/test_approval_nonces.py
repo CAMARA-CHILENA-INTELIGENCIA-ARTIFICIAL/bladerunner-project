@@ -8,10 +8,12 @@ import hashlib
 import multiprocessing
 import os
 import re
+import stat
 import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -28,7 +30,7 @@ NONCE_2 = "b" * 32
 
 def _consume_in_process(root: str, barrier: object, results: object) -> None:
     store = NonceStore(Path(root))
-    barrier.wait(timeout=10)  # type: ignore[attr-defined]
+    barrier.wait(timeout=120)  # type: ignore[attr-defined]
     results.put(store.consume(SESSION_A, NONCE_1))  # type: ignore[attr-defined]
 
 
@@ -166,6 +168,7 @@ def test_directories_are_fsynced_where_supported(
 
     monkeypatch.setattr(nonces_module.os, "open", spy)
     monkeypatch.setattr(nonces_module, "_FSYNC_DIR", True)
+    monkeypatch.setattr(nonces_module, "_DIR_FD", False)  # the path of systems without dir_fd
     store = NonceStore(tmp_path)
     assert store.consume(SESSION_A, NONCE_1) is True
     # the file, the new directory's parent (it was just created) and the directory itself
@@ -260,3 +263,129 @@ def test_patterns_take_linear_time(pattern: re.Pattern[str]) -> None:
                 break
         else:
             pytest.fail(f"{unit!r} took {times} seconds")
+
+
+_POSIX_DIR_FD = os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY")
+
+
+@pytest.mark.skipif(not _POSIX_DIR_FD, reason="dir_fd and O_DIRECTORY are POSIX only")
+def test_a_directory_swapped_for_a_symlink_before_the_write_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    store = NonceStore(root)
+    assert store.consume(SESSION_A, NONCE_1) is True
+    real = NonceStore._ensure_dir
+
+    def checked_then_swapped(self: NonceStore) -> None:
+        real(self)  # the check passes on the real directory...
+        os.rename(root / ".approval-nonces", root / "moved")  # ...which is then swapped
+        os.symlink(elsewhere, root / ".approval-nonces", target_is_directory=True)
+
+    monkeypatch.setattr(NonceStore, "_ensure_dir", checked_then_swapped)
+    with pytest.raises(OSError):
+        store.consume(SESSION_A, NONCE_2)
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_fifty_threads_consume_exactly_once(tmp_path: Path) -> None:
+    store = NonceStore(tmp_path)
+    barrier = threading.Barrier(50)
+    results: list[bool] = []
+    lock = threading.Lock()
+
+    def work() -> None:
+        barrier.wait(timeout=30)
+        got = store.consume(SESSION_A, NONCE_1)
+        with lock:
+            results.append(got)
+
+    threads = [threading.Thread(target=work) for _ in range(50)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(results) == [False] * 49 + [True]
+
+
+def test_thirty_processes_consume_exactly_once(tmp_path: Path) -> None:
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(30)
+    results = ctx.Queue()
+    procs = [
+        ctx.Process(target=_consume_in_process, args=(str(tmp_path), barrier, results))
+        for _ in range(30)
+    ]
+    for proc in procs:
+        proc.start()
+    got = [results.get(timeout=120) for _ in procs]
+    for proc in procs:
+        proc.join(timeout=120)
+        assert proc.exitcode == 0
+    assert sorted(got) == [False] * 29 + [True]
+
+
+class _Dir(NamedTuple):
+    st_mode: int
+
+
+def _simulated_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int = stat.S_IFDIR | 0o700
+) -> list[int]:
+    """The ``dir_fd`` path on any OS: the nonce directory "opens" as a stand-in descriptor that
+    ``fstat`` reports with ``mode``, and files opened relative to it go into the real directory.
+    Returns the closes of the stand-in."""
+    stand_in = os.open(tmp_path / "stand-in", os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0))
+    real_open, real_fstat, real_close = os.open, os.fstat, os.close
+    folder = tmp_path / ".approval-nonces"
+    closed: list[int] = []
+
+    def fake_open(path: Any, flags: int, mode: int = 0o600, *, dir_fd: int | None = None) -> int:
+        if dir_fd is not None:
+            assert dir_fd == stand_in
+            return real_open(folder / path, flags, mode)
+        if Path(path) == folder:
+            assert flags == nonces_module._DIR_FLAGS
+            return stand_in
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(nonces_module, "_DIR_FD", True)
+    monkeypatch.setattr(nonces_module.os, "open", fake_open)
+    monkeypatch.setattr(
+        nonces_module.os, "fstat", lambda fd: _Dir(mode) if fd == stand_in else real_fstat(fd)
+    )
+    monkeypatch.setattr(
+        nonces_module.os,
+        "close",
+        lambda fd: (closed.extend([fd] if fd == stand_in else []), real_close(fd))[1],
+    )
+    return closed
+
+
+def test_the_dir_fd_path_spends_a_nonce_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed = _simulated_dir_fd(tmp_path, monkeypatch)
+    store = NonceStore(tmp_path)
+    assert store.consume(SESSION_A, NONCE_1) is True
+    # the stand-in is closed after each use; a real one would be reopened, so reopen it here
+    monkeypatch.undo()
+    closed = _simulated_dir_fd(tmp_path, monkeypatch)
+    assert store.consume(SESSION_A, NONCE_1) is False
+    assert len(closed) == 1
+    monkeypatch.undo()
+    name = hashlib.sha256(f"{SESSION_A}:{NONCE_1}".encode("ascii")).hexdigest()
+    assert (tmp_path / ".approval-nonces" / name).read_bytes() == SESSION_A.encode("ascii")
+
+
+def test_the_dir_fd_path_refuses_what_is_not_a_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed = _simulated_dir_fd(tmp_path, monkeypatch, stat.S_IFREG | 0o600)
+    with pytest.raises(NotADirectoryError):
+        NonceStore(tmp_path).consume(SESSION_A, NONCE_1)
+    assert len(closed) == 1
+    monkeypatch.undo()
+    assert list((tmp_path / ".approval-nonces").iterdir()) == []

@@ -1,0 +1,342 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Orders across processes, signed with HMAC-SHA256 (ADR-014, D5).
+
+The policy engine is the only holder of both keys that order anything:
+
+* ``K_act``, shared by the engine and the actuator (``KIND_ACT`` orders);
+* ``K_grant``, shared by the engine and the granter (``KIND_GRANT`` orders).
+
+The controller container mounts neither, so the process that parses the suspect agent's data
+cannot order anything. An order is the canonical JSON (``hunt.canonical``) of
+``{order_id, kind, session_id, decision_id, action, target{kind, namespace, name, uid}, exp,
+nonce}``, with ``decision_id`` null in granter orders, and travels as ``{"order": ..., "mac":
+<hex>}``. ``exp`` is a whole number of seconds since the epoch, at most ``MAX_ORDER_TTL_S`` (60)
+ahead of the receiver's clock. A granter order also carries ``expires_at``: the expiry of the
+session binding it grants, in whole seconds since the epoch (C17), or null (``revoke``); an
+actuator order has no such field.
+
+The receiver (``OrderVerifier``) checks, in this order and before anything else: the size and
+shape of the envelope, the MAC (``hmac.compare_digest``), the shape of the order, that it
+executes that kind and that action, the expiry, and that the nonce was never seen. Nonces are kept
+in memory until their order expires, at most ``max_nonces`` at a time; with the table full a new
+order is refused (``busy``): fail closed. Each refusal raises ``OrderRefused`` with a fixed
+reason, never with the key or the order's text.
+
+A key is raw bytes, at least ``MIN_KEY_BYTES``, handed over in memory or read from a mounted
+Secret file (``OrderKey.from_file``). It is never put in argv or the environment, logged, copied
+or pickled.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, NoReturn
+
+from bladerunner.hunt.canonical import CanonicalError, canonical
+
+KIND_ACT: Final = "act"
+KIND_GRANT: Final = "grant"
+MAX_ORDER_TTL_S: Final = 60
+DEFAULT_ORDER_TTL_S: Final = 30
+MAX_ENVELOPE_BYTES: Final = 16 * 1024
+MIN_KEY_BYTES: Final = 32
+MAX_KEY_BYTES: Final = 4096
+DEFAULT_MAX_NONCES: Final = 4096
+
+_ORDER_ID: Final = re.compile(r"^or-[0-9a-f]{32}$")
+_NONCE: Final = re.compile(r"^[0-9a-f]{32}$")
+_SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
+_DECISION_ID: Final = re.compile(r"^dc-[0-9]{1,9}$")
+_ACTION: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_KIND: Final = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,62}$")
+_LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+_NAME: Final = re.compile(
+    r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$"
+)
+_UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
+_MAC: Final = re.compile(r"^[0-9a-f]{64}$")
+_KINDS: Final = frozenset({KIND_ACT, KIND_GRANT})
+_ORDER_FIELDS: Final = frozenset(
+    {"order_id", "kind", "session_id", "decision_id", "action", "target", "exp", "nonce"}
+)
+_GRANT_FIELDS: Final = _ORDER_FIELDS | {"expires_at"}
+_TARGET_FIELDS: Final = frozenset({"kind", "namespace", "name", "uid"})
+
+
+class OrderRefused(PermissionError):
+    """The order was refused before anything was done. ``reason`` is a fixed code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"order refused: {reason}")
+        self.reason = reason
+
+
+class OrderKey:
+    """The key of one kind of order. Opaque: it is never shown, copied or pickled."""
+
+    __slots__ = ("_material",)
+
+    def __init__(self, material: bytes) -> None:
+        if type(material) is not bytes:
+            raise TypeError("a key is bytes")
+        if not MIN_KEY_BYTES <= len(material) <= MAX_KEY_BYTES:
+            raise ValueError(f"a key has {MIN_KEY_BYTES} to {MAX_KEY_BYTES} bytes")
+        self._material = material
+
+    @classmethod
+    def from_file(cls, path: Path) -> OrderKey:
+        """Read a key from a mounted Secret file; a trailing line break is not part of it."""
+        try:
+            with open(path, "rb") as file:
+                material = file.read(MAX_KEY_BYTES + 3)
+        except OSError:
+            raise ValueError("cannot read the key file") from None
+        return cls(material.rstrip(b"\r\n"))
+
+    def _mac(self, data: bytes) -> str:
+        return hmac.new(self._material, data, hashlib.sha256).hexdigest()
+
+    def __repr__(self) -> str:
+        return "OrderKey(<opaque>)"
+
+    def __copy__(self) -> NoReturn:
+        raise TypeError("an OrderKey cannot be copied")
+
+    def __deepcopy__(self, memo: object) -> NoReturn:
+        raise TypeError("an OrderKey cannot be copied")
+
+    def __reduce_ex__(self, protocol: object) -> NoReturn:
+        raise TypeError("an OrderKey cannot be pickled")
+
+
+@dataclass(frozen=True)
+class OrderTarget:
+    """The object an order acts on, pinned by its uid."""
+
+    kind: str
+    namespace: str
+    name: str
+    uid: str
+
+    def __post_init__(self) -> None:
+        if not (
+            type(self.kind) is str
+            and _KIND.fullmatch(self.kind)
+            and type(self.namespace) is str
+            and _LABEL.fullmatch(self.namespace)
+            and type(self.name) is str
+            and len(self.name) <= 253
+            and _NAME.fullmatch(self.name)
+            and type(self.uid) is str
+            and _UID.fullmatch(self.uid)
+        ):
+            raise ValueError("malformed order target")
+
+
+@dataclass(frozen=True)
+class Order:
+    """One order. Granter orders (``KIND_GRANT``) have no ``decision_id``; actuator orders must.
+    Only a granter order may carry ``expires_at``, the expiry of the binding it grants."""
+
+    order_id: str
+    kind: str
+    session_id: str
+    decision_id: str | None
+    action: str
+    target: OrderTarget
+    exp: int
+    nonce: str
+    expires_at: int | None = None
+
+    def __post_init__(self) -> None:
+        ok = bool(
+            type(self.order_id) is str
+            and _ORDER_ID.fullmatch(self.order_id)
+            and self.kind in _KINDS
+            and type(self.session_id) is str
+            and _SESSION_ID.fullmatch(self.session_id)
+            and type(self.action) is str
+            and _ACTION.fullmatch(self.action)
+            and type(self.target) is OrderTarget
+            and type(self.exp) is int
+            and 0 < self.exp < 2**53
+            and type(self.nonce) is str
+            and _NONCE.fullmatch(self.nonce)
+        )
+        if self.kind == KIND_ACT:
+            ok = (
+                ok
+                and type(self.decision_id) is str
+                and bool(_DECISION_ID.fullmatch(self.decision_id))
+            )
+        else:
+            ok = ok and self.decision_id is None
+        if self.expires_at is not None:
+            ok = ok and (
+                self.kind == KIND_GRANT
+                and type(self.expires_at) is int
+                and 0 < self.expires_at < 2**53
+            )
+        if not ok:
+            raise ValueError("malformed order")
+
+    def fields(self) -> dict[str, object]:
+        """The order as plain JSON values: what the MAC covers."""
+        target = self.target
+        fields: dict[str, object] = {
+            "order_id": self.order_id,
+            "kind": self.kind,
+            "session_id": self.session_id,
+            "decision_id": self.decision_id,
+            "action": self.action,
+            "target": {
+                "kind": target.kind,
+                "namespace": target.namespace,
+                "name": target.name,
+                "uid": target.uid,
+            },
+            "exp": self.exp,
+            "nonce": self.nonce,
+        }
+        if self.kind == KIND_GRANT:
+            fields["expires_at"] = self.expires_at
+        return fields
+
+
+def new_order(
+    *,
+    kind: str,
+    session_id: str,
+    decision_id: str | None,
+    action: str,
+    target: OrderTarget,
+    now: float,
+    ttl_s: int = DEFAULT_ORDER_TTL_S,
+    expires_at: int | None = None,
+) -> Order:
+    """A fresh order with a random id and nonce, valid ``ttl_s`` seconds from ``now``.
+    ``expires_at`` is the expiry of the binding a granter order grants."""
+    if type(ttl_s) is not int or not 0 < ttl_s <= MAX_ORDER_TTL_S:
+        raise ValueError(f"ttl_s must be in (0, {MAX_ORDER_TTL_S}]")
+    return Order(
+        order_id=f"or-{secrets.token_hex(16)}",
+        kind=kind,
+        session_id=session_id,
+        decision_id=decision_id,
+        action=action,
+        target=target,
+        exp=int(now) + ttl_s,
+        nonce=secrets.token_hex(16),
+        expires_at=expires_at,
+    )
+
+
+def sign_order(key: OrderKey, order: Order) -> bytes:
+    """The envelope of ``order``: its fields and their MAC under ``key``.
+
+    Only the policy engine signs: ``tests/test_policy_static.py`` reports any other reference.
+    """
+    fields = order.fields()
+    return json.dumps({"order": fields, "mac": key._mac(canonical(fields))}).encode()
+
+
+def _parse(fields: Mapping[str, object]) -> Order:
+    if set(fields) != (_GRANT_FIELDS if fields.get("kind") == KIND_GRANT else _ORDER_FIELDS):
+        raise ValueError("order fields")
+    target = fields["target"]
+    if type(target) is not dict or set(target) != _TARGET_FIELDS:
+        raise ValueError("target fields")
+    return Order(
+        order_id=fields["order_id"],  # type: ignore[arg-type]
+        kind=fields["kind"],  # type: ignore[arg-type]
+        session_id=fields["session_id"],  # type: ignore[arg-type]
+        decision_id=fields["decision_id"],  # type: ignore[arg-type]
+        action=fields["action"],  # type: ignore[arg-type]
+        target=OrderTarget(**target),
+        exp=fields["exp"],  # type: ignore[arg-type]
+        nonce=fields["nonce"],  # type: ignore[arg-type]
+        expires_at=fields.get("expires_at"),  # type: ignore[arg-type]
+    )
+
+
+class OrderVerifier:
+    """The receiver's check of each order: one verifier per receiver, used from any thread."""
+
+    def __init__(
+        self,
+        key: OrderKey,
+        *,
+        kind: str,
+        actions: frozenset[str],
+        clock: Callable[[], float] = time.time,
+        max_nonces: int = DEFAULT_MAX_NONCES,
+    ) -> None:
+        if type(key) is not OrderKey:
+            raise TypeError("key must be an OrderKey")
+        if kind not in _KINDS:
+            raise ValueError("unknown kind of order")
+        if type(actions) is not frozenset or not all(
+            type(a) is str and _ACTION.fullmatch(a) for a in actions
+        ):
+            raise ValueError("actions must be a frozenset of action names")
+        if type(max_nonces) is not int or max_nonces <= 0:
+            raise ValueError("max_nonces must be a positive integer")
+        self._key = key
+        self._kind = kind
+        self._actions = actions
+        self._clock = clock
+        self._max_nonces = max_nonces
+        self._nonces: dict[str, int] = {}  # nonce -> exp of its order
+        self._lock = threading.Lock()
+
+    def verify(self, envelope: bytes) -> Order:
+        """The order in ``envelope``, once; ``OrderRefused`` for anything else."""
+        if type(envelope) is not bytes or len(envelope) > MAX_ENVELOPE_BYTES:
+            raise OrderRefused("malformed")
+        try:
+            data = json.loads(envelope)
+        except (ValueError, RecursionError):  # deep nesting fits under the cap
+            raise OrderRefused("malformed") from None
+        if type(data) is not dict or set(data) != {"order", "mac"}:
+            raise OrderRefused("malformed")
+        fields, mac = data["order"], data["mac"]
+        if type(fields) is not dict or type(mac) is not str or not _MAC.fullmatch(mac):
+            raise OrderRefused("malformed")
+        try:
+            expected = self._key._mac(canonical(fields))
+        except (CanonicalError, RecursionError):
+            raise OrderRefused("malformed") from None
+        if not hmac.compare_digest(expected, mac):
+            raise OrderRefused("bad_mac")
+        try:
+            order = _parse(fields)
+        except (TypeError, ValueError):
+            raise OrderRefused("malformed") from None
+        if order.kind != self._kind:
+            raise OrderRefused("wrong_kind")
+        if order.action not in self._actions:
+            raise OrderRefused("unknown_action")
+        now = self._clock()
+        if not now < order.exp:
+            raise OrderRefused("expired")
+        if order.exp > now + MAX_ORDER_TTL_S:
+            raise OrderRefused("too_long")
+        with self._lock:
+            for nonce in [n for n, exp in self._nonces.items() if not now < exp]:
+                del self._nonces[nonce]
+            if order.nonce in self._nonces:
+                raise OrderRefused("replayed")
+            if len(self._nonces) >= self._max_nonces:
+                raise OrderRefused("busy")
+            self._nonces[order.nonce] = order.exp
+        return order

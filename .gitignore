@@ -47,3 +47,6 @@ coverage.xml
 # Evidence of hunt sessions
 /evidence/
 .cchia-venv/
+
+# Pinned kind and kubectl, and the kind-bladerunner kubeconfig (deploy/kind/lib.sh)
+.tools/

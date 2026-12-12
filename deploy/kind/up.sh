@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Bring up kind-bladerunner (design D3): one node by digest, Calico pinned, the bladerunner image
+# built and loaded, and deploy/k8s/bladerunner-system applied with the image's real digest.
+# Idempotent. Works in Git Bash on Windows and on Linux (CI). Every third-party pin is checked
+# first (scripts/k8s_pins.py); kind and kubectl are this OS's pinned binaries (lib.sh).
+source "$(dirname "$0")/lib.sh"
+resolve_tools
+"$PYTHON" -I "$REPO_DIR/scripts/k8s_pins.py" "$(native "$PINS")"
+"$PYTHON" -I "$REPO_DIR/scripts/k8s_pins.py" "$(native "$REPO_DIR/deploy/pins.json")"
+work="$(scratch)"
+trap 'rm -rf "$work"' EXIT
+
+# 1. The cluster and Calico.
+if ! cluster_exists; then
+  # kind writes its kubeconfig here, never to the user's own.
+  "$KIND" create cluster --kubeconfig "$(native "$work")/bootstrap-kubeconfig" \
+    --config "$(native "$KIND_DIR/kind.yaml")" --wait 0s
+fi
+use_cluster
+keep_kubeconfig
+"$KUBECTL" kustomize --load-restrictor LoadRestrictionsNone "$(native "$KIND_DIR/calico")" \
+  > "$work/calico.yaml"
+"$PYTHON" -I "$REPO_DIR/scripts/k8s_pins.py" "$(native "$PINS")" --rendered "$(native "$work/calico.yaml")"
+k apply --server-side --force-conflicts -f "$(native "$work/calico.yaml")" >/dev/null
+k -n kube-system rollout status ds/calico-node --timeout=300s
+k -n kube-system rollout status deploy/calico-kube-controllers --timeout=300s
+k wait --for=condition=Ready nodes --all --timeout=300s
+
+# 2. The bladerunner image, built here and loaded into the node. kind imports it with ctr, which
+# names its digest ref import-<date>@..., so the CRI could not resolve bladerunner@<digest>: the
+# digest ref is made from the tag kind loaded (never --force), and the CRI must give it the same
+# image ID as the tag (the spike's load_agent.sh does the same).
+IMAGE_NAME=docker.io/library/bladerunner
+IMAGE_TAG="$IMAGE_NAME:0.1.0"
+docker build --quiet --provenance=false --sbom=false -f "$(native "$REPO_DIR/deploy/images/bladerunner/Dockerfile")" \
+  -t "$IMAGE_TAG" "$(native "$REPO_DIR")" >/dev/null
+"$KIND" load docker-image "$IMAGE_TAG" --name "$CLUSTER" >/dev/null
+image_id() {  # image_id <node> <ref>: the CRI image ID
+  docker exec "$1" crictl inspecti -o json "$2" \
+    | "$PYTHON" -I -c 'import json,sys; print(json.load(sys.stdin)["status"]["id"])' | tr -d '\r'
+}
+digest=""
+for node in $("$KIND" get nodes --name "$CLUSTER" | tr -d '\r'); do
+  target="$(docker exec "$node" ctr -n k8s.io images ls 2>/dev/null \
+    | awk -v t="$IMAGE_TAG" '$1 == t {print $3}')"
+  [[ "$target" =~ ^sha256:[0-9a-f]{64}$ ]] || die "$IMAGE_TAG is not on $node"
+  [ -z "$digest" ] || [ "$digest" = "$target" ] || die "the nodes hold different $IMAGE_TAG"
+  digest="$target"
+  if ! docker exec "$node" ctr -n k8s.io images ls -q | grep -qx "$IMAGE_NAME@$digest"; then
+    docker exec "$node" ctr -n k8s.io images tag "$IMAGE_TAG" "$IMAGE_NAME@$digest" >/dev/null
+  fi
+  [ "$(image_id "$node" "$IMAGE_NAME@$digest")" = "$(image_id "$node" "$IMAGE_TAG")" ] \
+    || die "on $node the CRI does not resolve $IMAGE_NAME@$digest to $IMAGE_TAG"
+done
+echo "bladerunner image: $IMAGE_NAME@$digest"
+
+# 3. What the kustomization does not apply (docs/deployment.md): the huntable namespace, the
+# policy ConfigMap from policies/, and the two capability keys, generated here into the
+# temporary folder, put in their Secrets and removed. An existing key is kept.
+k apply -f "$(native "$KIND_DIR/agents-namespace.yaml")"
+k apply -f "$(native "$REPO_DIR/deploy/k8s/bladerunner-system/namespace.yaml")"
+policies="$REPO_DIR/policies"
+k -n bladerunner-system create configmap bladerunner-policy --dry-run=client -o yaml \
+  --from-file="$(native "$policies/policy.json")" \
+  --from-file="$(native "$policies/namespaces.json")" \
+  --from-file="$(native "$policies/thresholds.json")" \
+  --from-file="$(native "$policies/allowed_signers")" \
+  --from-file="$(native "$policies/schema/policy.schema.json")" \
+  --from-file="$(native "$policies/schema/namespaces.schema.json")" \
+  --from-file="$(native "$policies/schema/thresholds.schema.json")" > "$work/policy.yaml"
+k apply --server-side --force-conflicts -f "$(native "$work/policy.yaml")"
+for key in act grant; do
+  if ! k -n bladerunner-system get secret "bladerunner-k-$key" >/dev/null 2>&1; then
+    "$PYTHON" -I -c 'import secrets, sys; open(sys.argv[1], "w").write(secrets.token_hex(32))' \
+      "$(native "$work/k_$key")"
+    k -n bladerunner-system create secret generic "bladerunner-k-$key" \
+      --from-file="k_$key=$(native "$work/k_$key")" >/dev/null
+    rm -f "$work/k_$key"
+  fi
+done
+
+# 4. deploy/k8s/bladerunner-system with the image's real digest: a copy in the temporary folder
+# and a kustomize overlay over it (images:), so the repository keeps its own digest. (kustomize
+# refuses an absolute base, and a relative one cannot cross drives on Windows.)
+mkdir -p "$work/overlay"
+cp -R "$REPO_DIR/deploy/k8s/bladerunner-system" "$work/base"
+cat > "$work/overlay/kustomization.yaml" <<YAML
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base
+images:
+  - name: bladerunner
+    newName: $IMAGE_NAME
+    digest: $digest
+YAML
+"$KUBECTL" kustomize --load-restrictor LoadRestrictionsNone "$(native "$work/overlay")" \
+  > "$work/bladerunner-system.yaml"
+images="$(grep -E '^\s*(- )?image:' "$work/bladerunner-system.yaml" | awk '{print $NF}' | sort -u)"
+[ "$images" = "$IMAGE_NAME@$digest" ] || die "rendered images are not $IMAGE_NAME@$digest: $images"
+k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.yaml")"
+# The policy files are mounted with subPath, which never sees a ConfigMap update: restart the
+# pods that read it so a policy change takes effect (docs/deployment.md).
+k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bladerunner-granter
+for deploy in bladerunner-controller bladerunner-granter bladerunner-actuator; do
+  k -n bladerunner-system rollout status "deploy/$deploy" --timeout=300s
+done
+echo "kind-bladerunner is up (context $CONTEXT, kubeconfig $KEPT_KUBECONFIG)"
