@@ -28,7 +28,9 @@ WEIGHTS = (".safetensors", ".gguf", ".pt", ".pth", ".onnx", ".ckpt", ".h5", ".tf
 
 
 def _build_images() -> Any:
-    spec = importlib.util.spec_from_file_location("build_images", ROOT / "scripts" / "build_images.py")
+    spec = importlib.util.spec_from_file_location(
+        "build_images", ROOT / "scripts" / "build_images.py"
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["build_images"] = module
@@ -50,10 +52,16 @@ def test_the_base_is_distroless_python_by_digest_and_pinned() -> None:
 def test_it_copies_the_sensor_alone_runs_as_61000_with_a_fixed_entrypoint() -> None:
     lines = _instructions()
     assert [line.split()[0] for line in lines] == ["FROM", "COPY", "USER", "ENTRYPOINT"]
-    assert lines[1] == "COPY --chmod=0444 src/bladerunner/podsensor/sensor.py /opt/bladerunner/podsensor.py"
+    assert (
+        lines[1]
+        == "COPY --chmod=0444 src/bladerunner/podsensor/sensor.py /opt/bladerunner/podsensor.py"
+    )
     assert lines[2] == "USER 61000:61000"
     assert json.loads(lines[3].removeprefix("ENTRYPOINT ")) == [
-        "/usr/bin/python3.13", "-I", "-B", "/opt/bladerunner/podsensor.py"
+        "/usr/bin/python3.13",
+        "-I",
+        "-B",
+        "/opt/bladerunner/podsensor.py",
     ]
     assert not any(line.startswith("CMD") for line in lines)
 

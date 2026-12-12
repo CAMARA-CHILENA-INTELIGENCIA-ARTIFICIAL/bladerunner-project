@@ -18,3 +18,8 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /deploy/images/pod-sensor
+    schedule:
+      interval: weekly

@@ -1,0 +1,130 @@
+"""Build the pod sensor image reproducibly and give its digest to the deployment (TASK-014, E2).
+
+Usage::
+
+    python scripts/build_images.py [--archive FILE] [--write-policy] [--kind-load CLUSTER]
+
+It runs ``docker buildx build`` on ``deploy/images/pod-sensor/Dockerfile`` with a fixed
+``SOURCE_DATE_EPOCH`` and ``rewrite-timestamp=true`` into an OCI archive, and prints the
+manifest digest read from the archive's ``index.json``: two builds of the same sources give the
+same digest. ``--write-policy`` writes ``bladerunner-pod-sensor@<digest>`` into the
+``sensorImage`` variable of ``deploy/k8s/bladerunner-system/vap-sensor-attach.yaml``, the only
+image the admission policy lets a sensor run. ``--kind-load`` loads the archive into a kind
+cluster (``kind load image-archive``), which keeps the manifest digest. Standard library only;
+anything unexpected fails closed with a non-zero exit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess  # nosec B404 - runs the docker and kind CLIs with fixed arguments
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DOCKERFILE = ROOT / "deploy" / "images" / "pod-sensor" / "Dockerfile"
+VAP = ROOT / "deploy" / "k8s" / "bladerunner-system" / "vap-sensor-attach.yaml"
+IMAGE = "bladerunner-pod-sensor"
+TAG = f"{IMAGE}:build"
+SOURCE_DATE_EPOCH = "1765411200"  # 2025-12-11T00:00:00Z, fixed so that builds are reproducible
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_POLICY_LINE = re.compile(
+    r"^(?P<head>\s*expression: \"')"
+    + re.escape(IMAGE)
+    + r"@(?P<digest>sha256:[0-9a-f]{64})(?P<tail>'\"\s*)$"
+)
+
+
+def _tool(name: str) -> str:
+    path = shutil.which(name)
+    if path is None:
+        raise RuntimeError(f"{name} is not on PATH")
+    return path
+
+
+def digest_of(archive: Path) -> str:
+    """The manifest digest of a single-image OCI archive."""
+    with tarfile.open(archive) as tar:
+        handle = tar.extractfile("index.json")
+        if handle is None:
+            raise ValueError("the archive has no index.json")
+        manifests = json.load(handle).get("manifests")
+    if not isinstance(manifests, list) or len(manifests) != 1:
+        raise ValueError("the archive must hold exactly one manifest")
+    digest = manifests[0].get("digest")
+    if not isinstance(digest, str) or not _DIGEST.match(digest):
+        raise ValueError(f"bad manifest digest: {digest!r}")
+    return digest
+
+
+def build(archive: Path) -> str:
+    """Build the sensor image into ``archive`` (OCI) and return its manifest digest."""
+    env = dict(os.environ, SOURCE_DATE_EPOCH=SOURCE_DATE_EPOCH)
+    command = [
+        _tool("docker"), "buildx", "build", "--provenance=false", "--sbom=false",
+        "--platform", "linux/amd64", "-f", str(DOCKERFILE), "-t", TAG,
+        "--output", f"type=oci,dest={archive},rewrite-timestamp=true", str(ROOT),
+    ]  # fmt: skip
+    subprocess.run(command, check=True, env=env, capture_output=True)  # nosec B603
+    return digest_of(archive)
+
+
+def policy_image(text: str) -> str:
+    """The sensor image named by the admission policy text."""
+    for line in text.splitlines():
+        match = _POLICY_LINE.match(line)
+        if match:
+            return f"{IMAGE}@{match['digest']}"
+    raise ValueError("the policy names no sensor image")
+
+
+def with_policy_image(text: str, digest: str) -> str:
+    """``text`` with the policy's sensor image set to ``IMAGE@digest``."""
+    if not _DIGEST.match(digest):
+        raise ValueError(f"bad digest: {digest!r}")
+    policy_image(text)
+    out = []
+    for line in text.splitlines(keepends=True):
+        match = _POLICY_LINE.match(line.rstrip("\r\n"))
+        if match:
+            ending = line[len(line.rstrip("\r\n")) :]
+            line = f"{match['head']}{IMAGE}@{digest}{match['tail']}{ending}"
+        out.append(line)
+    return "".join(out)
+
+
+def kind_load(archive: Path, cluster: str) -> None:
+    command = [_tool("kind"), "load", "image-archive", str(archive), "--name", cluster]
+    subprocess.run(command, check=True, capture_output=True)  # nosec B603
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--archive", type=Path, default=None)
+    parser.add_argument("--write-policy", action="store_true")
+    parser.add_argument("--kind-load", metavar="CLUSTER", default=None)
+    args = parser.parse_args(argv)
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = args.archive or Path(tmp) / "pod-sensor.tar"
+        try:
+            digest = build(archive)
+            if args.write_policy:
+                text = VAP.read_bytes().decode("utf-8")
+                VAP.write_text(with_policy_image(text, digest), encoding="utf-8", newline="")
+            if args.kind_load:
+                kind_load(archive, args.kind_load)
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+            print(f"build_images: {exc}", file=sys.stderr)
+            return 1
+    print(f"{IMAGE}@{digest}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -164,7 +164,7 @@ def test_the_sensor_image_in_the_admission_policy_is_a_digest() -> None:
     policy = _named("ValidatingAdmissionPolicy", "bladerunner-sensor-attach")
     (variable,) = [v for v in policy["spec"]["variables"] if v["name"] == "sensorImage"]
     literal = variable["expression"].strip("'\"")
-    assert IMAGE.fullmatch(literal), literal  # a placeholder until block e, but in digest form
+    assert IMAGE.fullmatch(literal), literal  # written by scripts/build_images.py
 
 
 # --- ServiceAccounts ------------------------------------------------------------------------------

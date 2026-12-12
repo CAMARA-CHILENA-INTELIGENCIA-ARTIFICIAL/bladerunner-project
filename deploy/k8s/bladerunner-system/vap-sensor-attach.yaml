@@ -5,7 +5,7 @@
 #   parameter: a RoleBinding labelled bladerunner.io/mode=observe; none means deny);
 # - be named br-sensor-<session> and use the sensor image by digest;
 # - run the image's own entrypoint: no command, no args, no workingDir (the sensor image has no
-#   shell and no interpreter, TASK-014, so the entrypoint is the only program it can run);
+#   shell and runs only its fixed entrypoint, the pod sensor, TASK-014);
 # - take no environment (no env, no envFrom) and mount nothing (no volumeMounts, volumeDevices);
 # - have no terminal (stdin, stdinOnce, tty false or unset);
 # - run as the sensor user, uid and gid 61000 (sensorUid, sensorGid), which no workload in a
@@ -42,10 +42,10 @@ spec:
       expression: >-
         request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-controller'
   variables:
-    # PLACEHOLDER until block e (TASK-014): the digest of the bladerunner-pod-sensor image. Until
-    # then no sensor can be attached, as no image has this digest.
+    # The digest of the bladerunner-pod-sensor image (TASK-014), written by scripts/build_images.py
+    # --write-policy from a reproducible build; tests/test_sensor_image.py rebuilds and compares.
     - name: sensorImage
-      expression: "'bladerunner-pod-sensor@sha256:0000000000000000000000000000000000000000000000000000000000000000'"
+      expression: "'bladerunner-pod-sensor@sha256:9ebe9b46702b56fc9a9870a064585cfd476614cd9ca62546c153aeb4ddafc7f2'"
     - name: sensorUid
       expression: "61000"
     - name: sensorGid
