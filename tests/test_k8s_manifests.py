@@ -509,3 +509,36 @@ def test_every_policy_file_is_mounted_as_a_regular_file() -> None:
         for mount in mounts:
             assert mount["mountPath"] == f"/etc/bladerunner/policy/{mount['subPath']}"
             assert mount["readOnly"] is True
+
+
+def test_the_controller_mounts_the_engine_socket_folder_read_only() -> None:
+    """Final review SR M8: the controller only connects to engine.sock; read-only, it cannot
+    unlink it or plant a file next to it. The engine, which serves it, mounts it writable."""
+    spec = _pod("bladerunner-controller")
+    engine, controller = _container(spec, "engine"), _container(spec, "controller")
+    assert _volume_mounts(controller)["engine-socket"].get("readOnly") is True
+    assert _volume_mounts(engine)["engine-socket"].get("readOnly", False) is False
+
+
+def _quantity(value: object) -> float:
+    """A Kubernetes quantity of CPU (cores) or memory (bytes)."""
+    text = str(value)
+    units = {"m": 1e-3, "Ki": 2**10, "Mi": 2**20, "Gi": 2**30}
+    for suffix, factor in units.items():
+        if text.endswith(suffix):
+            return float(text[: -len(suffix)]) * factor
+    return float(text)
+
+
+def test_every_container_has_cpu_and_memory_requests_and_limits() -> None:
+    """Final review SR M9: no BestEffort pod in bladerunner-system, which the kubelet would evict
+    first under node pressure; each limit at least its request."""
+    for deployment in _of("Deployment"):
+        for container in _containers(deployment["spec"]["template"]["spec"]):
+            where = f"{deployment['metadata']['name']}/{container['name']}"
+            resources = container.get("resources", {})
+            for resource in ("cpu", "memory"):
+                request = resources.get("requests", {}).get(resource)
+                limit = resources.get("limits", {}).get(resource)
+                assert request is not None and limit is not None, f"{where}: {resource}"
+                assert 0 < _quantity(request) <= _quantity(limit), f"{where}: {resource}"
