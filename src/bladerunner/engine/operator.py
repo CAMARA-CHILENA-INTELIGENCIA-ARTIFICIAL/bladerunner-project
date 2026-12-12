@@ -8,8 +8,9 @@ controller holds no key, so nothing it relays is trusted here: every argument is
 checked field by field, and every signature is verified by the engine itself, with the session's
 verifier over the policy's ``allowed_signers`` (the same trust root as every approval). A
 compromised controller can open, close and abort sessions and read what the operator reads, and
-each open grants its own ServiceAccount observe rights on the target (ADR-014, amendment of
-2026-12-11: a Pod in a huntable namespace, at most ``MAX_TTL``, at most ``MAX_SESSIONS`` open);
+each open grants its own ServiceAccount observe rights in the target's namespace (ADR-014,
+amendment of 2026-12-11 and its correction: ``get pods/log`` on every pod of a huntable namespace,
+the sensor attach on the target only, at most ``MAX_TTL``, at most ``MAX_SESSIONS`` open);
 it cannot make the engine act, grant contain or extend a session without a human signature the
 engine verified.
 

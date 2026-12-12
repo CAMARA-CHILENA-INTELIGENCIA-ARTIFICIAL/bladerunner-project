@@ -1044,7 +1044,10 @@ amendment of 2026-12-10 now reads:
 controller "still cannot order anything" is replaced by this one. A compromised controller can
 open observe sessions, and each open makes the engine order the granter to bind
 `bladerunner-session-observe` (`get` on `pods/log`, `patch` on `pods/ephemeralcontainers`) to the
-controller's own ServiceAccount on the session's target. It cannot obtain contain rights, extend a
+controller's own ServiceAccount in the session's namespace. A RoleBinding to a ClusterRole is
+namespace-wide: only the ephemeral-container patch is limited to the session's target pod (by the
+`bladerunner-sensor-attach` admission policy); `get` on `pods/log` is not, since admission never
+sees a read (correction of 2026-12-11, below). It cannot obtain contain rights, extend a
 session, approve, decide or execute: each of those needs a human signature that the engine
 verifies against the policy's `allowed_signers`, and the controller holds no key. `session.open`
 itself is not signed: in M2 a tripwire opens observe sessions without a person, and the bound
@@ -1055,18 +1058,28 @@ rights on huntable pods without a person. They are bounded as follows, and each 
 
 - **Observe only.** No unsigned command leads to a `grant_contain` or a `regrant`
   (`tests/test_engine_operator.py::test_what_the_controller_relays_unsigned_only_ever_grants_observe`).
-- **One Pod in a huntable namespace.** The engine refuses any kind other than `Pod`
+- **One huntable namespace per session.** The engine refuses any kind other than `Pod`
   (`not_a_pod`), a namespace outside the policy's `huntable` list (`not_huntable`) and a TTL
-  above `MAX_TTL`, 4 hours (`bad_request`)
+  above `MAX_TTL`, 4 hours (`bad_request`). The session names one Pod, but the binding's
+  `get pods/log` covers **every pod of that namespace**
+  (`tests/integration/test_session_rolebinding_kind.py::test_the_binding_is_present_while_open_and_absent_after_an_abort`
+  asserts `can-i get pods/log` in the namespace, with no resource name)
   (`tests/test_engine_operator.py::test_an_open_on_anything_but_a_pod_is_refused`,
   `::test_a_malformed_open_is_refused`).
 - **At most 8 open sessions.** `MAX_SESSIONS` in `bladerunner.engine.sessions` is 8; an open past
   it is refused with `too_many_sessions`
   (`tests/test_engine_operator.py::test_open_sessions_are_capped_at_a_small_constant`).
-- **The sensor image, nothing else.** The `bladerunner-sensor-attach` admission policy limits the
-  patch on `pods/ephemeralcontainers` to the session's target pod, the sensor image by digest, no
-  volume and a restricted security context, so the binding cannot be used as an arbitrary `exec`
-  (`tests/integration/test_session_rolebinding_kind.py::test_the_observe_binding_admits_only_the_pinned_sensor`).
+- **The sensor image, in its pinned shape, nothing else.** The `bladerunner-sensor-attach`
+  admission policy limits the patch on `pods/ephemeralcontainers` to the session's target pod and
+  to one shape: the sensor image by digest running its own entrypoint (no `command`, `args` or
+  `workingDir`), no environment, no volume, no terminal, the fixed sensor uid and gid 61000, and
+  a restricted security context (seccomp `RuntimeDefault`, every capability dropped, no
+  privilege escalation, read-only root, default `procMount`). `targetContainerName` is allowed
+  (TASK-014 shares the agent container's process namespace); the sensor's own uid keeps the
+  agent's `/proc/<pid>/root` and `environ` closed. The sensor image must have no shell or
+  interpreter (TASK-014), so its entrypoint is the only program it can run
+  (`tests/test_k8s_manifests.py::test_the_sensor_attach_policy_pins_each_field`,
+  `tests/integration/test_session_rolebinding_kind.py::test_the_observe_binding_admits_only_the_pinned_sensor`).
   While the sensor digest is a placeholder (until TASK-014) the only image admitted is one no
   registry serves, so nothing the controller attaches can run.
 - **Time.** Every binding carries the session's expiry; the granter's reaper deletes it at most
@@ -1078,12 +1091,36 @@ rights on huntable pods without a person. They are bounded as follows, and each 
   actor is declared, not authenticated: the authenticated identity of a person is the Kubernetes
   audit record of their `pods/exec` into the controller container.
 
-What the attacker gains is reading the target pod's logs and attaching the sensor to it, which the
-controller could already observe through its sensors; and, because the admission policy denies
-any sensor attach in a namespace with two observe bindings, opening a second session in a
-namespace denies the sensor of the first (a denial of service on observation, not a gain in
-rights). The emergency-shutdown runbook (`docs/runbooks/emergency-shutdown.md`) removes every
-session binding without the controller.
+What the attacker gains is reading the logs of **every pod of a huntable namespace** (not only
+the target's), for at most 4 hours per open and renewable by reopening, and attaching the
+pinned sensor to the target. Logs of unrelated workloads can hold tokens, connection strings or
+personal data. Its availability powers are these: it can abort or close any session, fill the
+8-session cap so that no person can open one, and, because the admission policy denies any
+sensor attach in a namespace with two observe bindings, deny the sensor of a session by opening a
+second one in its namespace. Evidence growth is bounded by the engine's evidence quota (below).
+The emergency-shutdown runbook (`docs/runbooks/emergency-shutdown.md`) removes every session
+binding without the controller.
+
+**Correction (2026-12-11, final review of block c).** This amendment first said that the
+attacker gains "reading the target pod's logs" and that observe rights apply to "one Pod". That
+was wrong: `bladerunner-session-observe` is a ClusterRole bound by a RoleBinding with no
+`resourceNames`, so `get pods/log` holds for every pod of the namespace for as long as the binding
+exists. The residual risk was accepted on the wrong bound, so **the lead maintainer must
+re-confirm it** on the bound stated here (or ask for a signed `session.open`, or for a per-session
+Role with `resourceNames: [<target>]` for `pods/log`, a design change carried to TASK-014). Until
+then the acceptance of this risk is pending. The correction also states:
+
+- **Evidence.** A compromised controller cannot get the controller pod evicted by filling the
+  evidence volume: the engine keeps one evidence quota over every session, open and closed
+  (`EVIDENCE_QUOTA_BYTES`, 768 MiB of the 1 GiB `emptyDir`, the other 256 MiB kept for what is
+  always written: transitions, seals and the nonce store), refuses with `evidence_quota` once a
+  write would not fit, bounds each event from the controller to 256 KiB (`event_too_large`) and
+  caps the checkpoints the unsigned relayed commands write at 128 per session
+  (`checkpoint_limit`) (`tests/test_engine_evidence_quota.py`). Once the quota is spent, new
+  sessions and events are refused until the evidence is copied out and the pod restarted.
+- **Replay after a receiver restart.** The granter's and the actuator's nonces live in memory: an
+  order captured on the wire can be replayed within its 60 s if that receiver restarts in that
+  window. Capturing it needs a network position in the cluster; declared, not fixed in M1.
 
 ## How to add an ADR
 

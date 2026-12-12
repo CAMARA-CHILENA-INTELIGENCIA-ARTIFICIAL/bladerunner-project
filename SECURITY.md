@@ -83,7 +83,8 @@ details, the `allowed_signers` format and the limits are in
   someone other than the person it adds or changes. A persona field that would let the engine
   refuse two principals of the same person is proposed for M2 (D19); it is not implemented.
 - Python is not a sandbox: these checks do not protect against code that runs inside the
-  controller's own process. Keep private keys off the host that runs the controller.
+  engine's own process, which verifies the signatures. The signers' private keys never go to the
+  cluster: each stays on its person's workstation, where `bladerunner approve` signs.
 - `ssh-keygen` must be installed; without it nothing is signed or verified. Its path is fixed per
   OS and never looked up on `PATH`: `/usr/bin/ssh-keygen` on POSIX and
   `System32\OpenSSH\ssh-keygen.exe` under the Windows directory (read from the OS API, not from
@@ -198,13 +199,56 @@ The controller, engine, granter and actuator processes and their two sockets are
 decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain:
 
 - **`session.open` is not signed.** A compromised controller can open observe sessions on
-  huntable pods without a person. It gets observe rights only, on one Pod per session, in a
-  huntable namespace, for at most 4 hours, with at most 8 sessions open; every open is recorded
-  with its actor (declared, not authenticated) and the channel `operator_socket`. The sensor
-  attach admission policy limits what those rights can do to the pinned sensor image. It cannot
-  obtain contain rights, extend, approve, decide or execute: each needs signatures the engine
-  verifies and the controller holds no key. Opening a second session in a namespace denies the
-  sensor of the first (a denial of service on observation, not a gain in rights).
+  huntable pods without a person. Each open binds `bladerunner-session-observe` to its own
+  ServiceAccount in the session's namespace, and that binding grants `get pods/log` on **every pod
+  of the namespace**, not only the target (a RoleBinding to a ClusterRole has no resource name,
+  and admission never sees a read). Only the ephemeral-container attach is limited to the target,
+  by the sensor-attach admission policy (next item). The rights last at most 4 hours per open
+  (`MAX_TTL`), renewable by reopening, with at most 8 sessions open; every open is recorded with
+  its actor (declared, not authenticated) and the channel `operator_socket`. It cannot obtain
+  contain rights, extend, approve, decide or execute: each needs signatures the engine verifies
+  and the controller holds no key. Its availability powers: it can abort or close any session,
+  fill the 8-session cap, and deny a session's sensor by opening a second session in its
+  namespace. ADR-014 (amendment of 2026-12-11, with its correction) states this bound; the risk
+  was first accepted on a narrower, wrong bound ("one Pod"), so **the lead maintainer must
+  re-confirm it**. A per-session Role with `resourceNames` for `pods/log` is carried to TASK-014.
+- **The sensor attach is pinned to one shape.** The `bladerunner-sensor-attach` admission policy
+  admits an ephemeral container from the controller only on the session's target pod, named
+  `br-sensor-<session>`, with the sensor image by digest running its own entrypoint (no
+  `command`, `args` or `workingDir`), no `env` or `envFrom`, no volume, no terminal, as uid and
+  gid 61000 (`runAsNonRoot`), with seccomp `RuntimeDefault`, every capability dropped and none
+  added, no privilege escalation, a read-only root filesystem, `procMount` default, not
+  privileged, no `seLinuxOptions` or `windowsOptions`, and AppArmor `RuntimeDefault` or unset.
+  `targetContainerName` is allowed, because TASK-014 shares the agent container's process
+  namespace: the sensor then sees the agent's processes in `/proc`. What keeps
+  `/proc/<pid>/root`, `/proc/<pid>/environ` and ptrace closed is only that the sensor runs as its
+  own uid with no capability, so **no workload in a huntable namespace may run as uid 61000**,
+  and the sensor image (TASK-014) **must have no shell and no interpreter**, so that its
+  entrypoint is the only program it can run. Nothing enforces the first rule yet: a hostile agent
+  that runs as uid 61000 shares the sensor's uid, and TASK-014 must refuse to attach to it.
+  Each rule holds where the namespace does not enforce the restricted Pod Security Standard
+  (tested on kind with it off; `procMount: Unmasked` is refused first by the API's own
+  validation).
+- **The evidence has a quota.** The evidence volume is a 1 GiB `emptyDir`. The engine keeps one
+  quota over every session, open and closed: 768 MiB (`EVIDENCE_QUOTA_BYTES`), counted in 4 KiB
+  blocks as the kubelet counts the volume and started from what is on disk. What the controller
+  can make it write (events, opens, checkpoints) is refused with `evidence_quota` once it would
+  not fit; what ends a session (transitions, the seal) and the nonce store are always written,
+  from the other 256 MiB. Each event from the controller is at most 256 KiB
+  (`event_too_large`), and the unsigned `session.extension_request` and `proposals.show` write at
+  most 128 checkpoints per session (`checkpoint_limit`). A spent quota refuses new sessions and
+  events until the evidence is copied out and the pod restarted (an availability limit). Every
+  container has CPU and memory requests and limits, so the pod is never `BestEffort`.
+- **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
+  request not sent whole within 10 s, serve at most 16 at once and close any connection past
+  that; the actuator keeps 2 more handlers that answer only `cancel`. A peer that keeps every
+  handler busy can still delay an order (the engine sends a cancel once; the actuator then stops
+  at the order's own expiry, 60 s at most).
+- **Replay after a receiver restart.** The granter's and the actuator's nonces and the
+  actuator's cancel table are in memory. An order captured on the wire (plain HTTP inside the
+  cluster) can be replayed within its 60 s if that receiver restarts in that window, including an
+  order of a decision cancelled before the restart. Capturing it needs a network position on the
+  node or the CNI; the controller container has no `NET_RAW`. Declared, not fixed in M1.
 - **A revoke can be lost.** The engine retries a revoke with backoff (0.5 s up to 15 s) until the
   granter acknowledges it, or until the binding's expiry. If the engine dies first, the backstop
   is the granter's reaper: it deletes a session binding at its `expires-at` (the session's TTL,
