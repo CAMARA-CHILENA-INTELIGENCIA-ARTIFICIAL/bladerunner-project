@@ -10,6 +10,7 @@ resources:
   - rbac-granter.yaml
   - clusterroles-session.yaml
   - vap-session-rolebinding.yaml
+  - vap-session-role.yaml
   - vap-sensor-attach.yaml
   - configmaps.yaml
   - controller.yaml

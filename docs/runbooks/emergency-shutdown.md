@@ -17,7 +17,10 @@ What it does, in order:
 3. Deletes every RoleBinding whose `roleRef` is a `bladerunner-session-*` role, in every
    namespace, and every ClusterRoleBinding with such a `roleRef` (none should exist; one would
    grant a session role in every namespace). It goes by `roleRef`, not by label: a binding that
-   lost or never had the `bladerunner.io/session` label is still found. It deletes until none is
+   lost or never had the `bladerunner.io/session` label is still found. A `roleRef` to a
+   session's own Role (`br-hs-<16 hex>-observe`) counts as a session role. It then deletes every
+   session Role (a Role named `br-hs-<16 hex>-observe`, the name the `bladerunner-session-role`
+   admission policy reserves to the granter), in every namespace. It deletes until none is
    left. The bindings go first: a pod that never terminates (a lost node) does not keep them.
 4. Waits at most 90 seconds for the three pods to be gone, reports any pod still there (still
    `Terminating`), and deletes the session bindings again, in case a process that was still
@@ -98,7 +101,7 @@ delete_session_bindings() {
     while read -r ns name role; do
       [[ -n "$ns" ]] || continue
       case "$role" in
-        bladerunner-session-*)
+        bladerunner-session-* | br-hs-*-observe)
           found=$((found + 1))
           [[ " $session_namespaces " == *" $ns "* ]] || session_namespaces="$session_namespaces $ns"
           kubectl -n "$ns" delete rolebinding "$name" --ignore-not-found --wait=false || true
@@ -116,6 +119,16 @@ delete_session_bindings() {
       esac
     done < <(kubectl get clusterrolebindings \
       -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}' || true)
+    while read -r ns name; do
+      [[ -n "$ns" ]] || continue
+      case "$name" in
+        br-hs-*-observe)
+          found=$((found + 1))
+          kubectl -n "$ns" delete role "$name" --ignore-not-found --wait=false || true
+          ;;
+      esac
+    done < <(kubectl get roles --all-namespaces \
+      -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' || true)
     if [[ "$found" -eq 0 ]]; then
       echo "no session RoleBinding is left (pass $pass)"
       return 0

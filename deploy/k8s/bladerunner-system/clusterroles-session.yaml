@@ -1,22 +1,10 @@
 # What a session grants, through a RoleBinding in the target's namespace that the granter
 # creates when the session opens and deletes when it ends (diseño §3 and §4). No standing
-# binding refers to these roles. A ClusterRole names no object, so the pod is bounded by the
-# admission policies (the sensor's target pod, D11) and by the uid preconditions (ADR-014 3).
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: bladerunner-session-observe
-  labels:
-    app.kubernetes.io/part-of: bladerunner
-rules:
-  # Rung 0: attach the sensor (bladerunner-sensor-attach checks the container) and read its log.
-  - apiGroups: [""]
-    resources: ["pods/ephemeralcontainers"]
-    verbs: ["patch"]
-  - apiGroups: [""]
-    resources: ["pods/log"]
-    verbs: ["get"]
----
+# binding refers to this role. A ClusterRole names no object, so the pod is bounded by the uid
+# preconditions (ADR-014 3).
+# Rung 0 (observe: attach the sensor and read its log) is not a ClusterRole: the granter creates
+# for each session a Role br-<session>-observe whose rules name the target pod only (TASK-014,
+# E5; diseño D6), pinned by the bladerunner-session-role admission policy.
 # Rungs 1 and 2 (ADR-013 item 5): namespaced objects of the session namespace only. The pins of
 # Deployments and HPAs record the prior value (get). The rung 2 isolation is a namespaced Calico
 # NetworkPolicy through projectcalico.org/v3; the crd.projectcalico.org backend is the M1 limit on

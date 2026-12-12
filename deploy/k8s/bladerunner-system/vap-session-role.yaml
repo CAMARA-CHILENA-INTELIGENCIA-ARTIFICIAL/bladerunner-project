@@ -1,0 +1,90 @@
+# The shape of a session's observe Role (TASK-014, E5; diseño D6). It applies to every role
+# named br-hs-<16 hex>-observe or labelled with a session, and to every role the granter creates,
+# whatever its name (the granter holds escalate on roles, which this policy bounds). Such a Role
+# must:
+# - be created by the granter;
+# - be named br-<session>-observe, with the session label, the observe mode label, the target-pod
+#   annotation and an expires-at annotation (RFC 3339, UTC) at most 8 hours after its creation;
+# - hold exactly two rules, each with the core API group, one resource, one verb and one
+#   resourceName equal to the target-pod annotation: patch on pods/ephemeralcontainers (the
+#   sensor, checked again by bladerunner-sensor-attach) and get on pods/log (its stream).
+# The RoleBinding that refers to it is checked by bladerunner-session-rolebinding. An evaluation
+# error denies (failurePolicy Fail).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-session-role
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["roles"]
+  matchConditions:
+    - name: session-role-or-granter
+      expression: >-
+        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-observe$') ||
+        (has(object.metadata.labels) && 'bladerunner.io/session' in object.metadata.labels) ||
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
+  variables:
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: annotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: session
+      expression: >-
+        'bladerunner.io/session' in variables.labels ? variables.labels['bladerunner.io/session'] : ''
+    - name: pod
+      expression: >-
+        'bladerunner.io/target-pod' in variables.annotations ?
+        variables.annotations['bladerunner.io/target-pod'] : ''
+    - name: rules
+      expression: "has(object.rules) ? object.rules : []"
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
+      message: only the granter creates session roles
+    - expression: >-
+        variables.session.matches('^hs-[0-9a-f]{16}$') &&
+        object.metadata.name == 'br-' + variables.session + '-observe' &&
+        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-observe$') &&
+        'bladerunner.io/mode' in variables.labels &&
+        variables.labels['bladerunner.io/mode'] == 'observe'
+      message: a session role is named br-<session>-observe and carries its session and mode labels
+    - expression: >-
+        variables.pod.matches('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
+      message: a session role names its target pod
+    - expression: >-
+        size(object.rules) == 2 &&
+        variables.rules.all(r,
+          has(r.apiGroups) && r.apiGroups == [''] &&
+          has(r.resources) && size(r.resources) == 1 &&
+          has(r.verbs) && size(r.verbs) == 1 &&
+          has(r.resourceNames) && r.resourceNames == [variables.pod] &&
+          !has(r.nonResourceURLs)) &&
+        variables.rules.exists(r,
+          r.resources[0] == 'pods/ephemeralcontainers' && r.verbs[0] == 'patch') &&
+        variables.rules.exists(r, r.resources[0] == 'pods/log' && r.verbs[0] == 'get')
+      message: >-
+        a session role holds exactly patch on pods/ephemeralcontainers and get on pods/log, each
+        with one resourceName, its target pod
+    - expression: >-
+        'bladerunner.io/expires-at' in variables.annotations &&
+        variables.annotations['bladerunner.io/expires-at'].matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') &&
+        timestamp(variables.annotations['bladerunner.io/expires-at']) <=
+        timestamp(object.metadata.creationTimestamp) + duration('8h')
+      message: a session role expires at most 8 hours after its creation
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-session-role
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-session-role
+  validationActions: ["Deny"]

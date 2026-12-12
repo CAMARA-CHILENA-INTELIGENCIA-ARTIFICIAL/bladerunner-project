@@ -120,7 +120,7 @@ def fake_api(folder: Path, *, ip: bool = True) -> Iterator[FakeApi]:
 class SpyClient:
     """Stands for ``KubeClient``: records each call and answers from ``answers`` by path.
 
-    A path not in ``answers`` gets ``{}``; an answer that is an exception is raised.
+    A path not in ``answers`` gets ``{}`` (a GET of a role list, an empty list); an answer that is an exception is raised.
     """
 
     def __init__(self, answers: Mapping[str, object] | None = None) -> None:
@@ -129,7 +129,10 @@ class SpyClient:
 
     def _answer(self, method: str, path: str, body: Any) -> dict[str, Any]:
         self.calls.append((method, path, body))
-        answer = self.answers.get(path, {})
+        # A role list nobody set up is empty: the granter and the reaper read the session Roles
+        # (E5) wherever they read the session bindings.
+        empty = {"items": []} if method == "GET" and path.endswith("/roles") else {}
+        answer = self.answers.get(path, empty)
         if isinstance(answer, BaseException):
             raise answer
         assert isinstance(answer, dict)

@@ -41,6 +41,7 @@ UID = "0b5e7f9a-1111-4222-8333-944455556666"
 POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
 SESSION = "hs-0123456789abcdef"
 BINDINGS = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents/rolebindings"
+ROLES = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents/roles"
 
 
 def _envelope(
@@ -96,13 +97,14 @@ def test_revoke_deletes_the_session_bindings_with_their_uid() -> None:
     method, path, query = spy.calls[0]
     assert (method, path) == ("GET", BINDINGS)
     assert query == {"labelSelector": f"{SESSION_LABEL}={SESSION}"}
-    assert spy.calls[1:] == [
+    assert spy.calls[1:-1] == [
         (
             "DELETE",
             f"{BINDINGS}/br-hs-0123456789abcdef-observe",
             {"uid": "1111-0001", "propagation": None},
         )
     ]
+    assert spy.calls[-1] == ("GET", ROLES, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
 
 
 UNTIL = int(NOW) + 1800
@@ -113,7 +115,7 @@ def test_a_grant_creates_the_session_binding_of_its_mode(mode: str) -> None:
     spy = SpyClient()
     outcome = _granter(spy).perform(_envelope(f"grant_{mode}", expires_at=UNTIL))
     assert outcome == GrantOutcome(True, "granted")
-    assert spy.calls == [
+    assert [c for c in spy.calls if c[1] != ROLES] == [
         (
             "POST",
             BINDINGS,
@@ -174,6 +176,8 @@ def test_regrant_deletes_and_creates_each_session_binding_with_the_new_expiry() 
     )
     outcome = _granter(spy).perform(_envelope("regrant", expires_at=UNTIL))
     assert outcome == GrantOutcome(True, "regranted")
+    assert spy.calls[0] == ("GET", ROLES, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
+    spy.calls = spy.calls[1:]  # no session Role here: test_k8s_session_role covers them
     assert spy.calls[0] == ("GET", BINDINGS, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
 
     def created(mode: str) -> tuple[str, str, object]:
@@ -199,7 +203,7 @@ def test_regrant_without_a_binding_creates_nothing() -> None:
     spy = SpyClient({BINDINGS: {"items": [_binding("someone-else", "admin", "1111-0003")]}})
     outcome = _granter(spy).perform(_envelope("regrant", expires_at=UNTIL))
     assert outcome == GrantOutcome(False, "nothing_to_regrant")
-    assert [call[0] for call in spy.calls] == ["GET"]
+    assert [call[0] for call in spy.calls] == ["GET", "GET"]  # the Roles, then the bindings
 
 
 @pytest.mark.parametrize(

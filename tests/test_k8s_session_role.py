@@ -242,7 +242,9 @@ def test_regrant_creates_the_session_role_again_with_the_new_expiry() -> None:
                     }
                 ]
             },
-            ROLES: {"items": [_listed_role(role_name(SESSION), "2222-0001", expires=old, created=1)]},
+            ROLES: {
+                "items": [_listed_role(role_name(SESSION), "2222-0001", expires=old, created=1)]
+            },
         }
     )
     assert _granter(spy).perform(_envelope("regrant", UNTIL)) == GrantOutcome(True, "regranted")

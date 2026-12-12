@@ -5,16 +5,23 @@
 The granter creates one RoleBinding per session and mode in the target's namespace, named
 ``br-<session>-<mode>``:
 
-* ``observe`` binds the cluster role ``bladerunner-session-observe`` to the controller's
-  ServiceAccount, ``contain`` binds ``bladerunner-session-contain`` to the actuator's;
+* ``observe`` binds the session's own Role ``br-<session>-observe`` (``session_role``, E5) to
+  the controller's ServiceAccount, ``contain`` binds the cluster role
+  ``bladerunner-session-contain`` to the actuator's;
 * the labels ``bladerunner.io/session`` and ``bladerunner.io/mode``;
 * the annotations ``bladerunner.io/target-pod`` (the session's pod) and
   ``bladerunner.io/expires-at`` (RFC 3339, UTC, to the second), which the granter copies from
   the order.
 
-The admission policy ``bladerunner-session-rolebinding`` refuses any other shape, and any
-``expires-at`` more than 8 hours after the binding's ``creationTimestamp``. This module only
-builds and reads the objects; it does no I/O.
+The session Role (TASK-014, E5; diseño D6) is created by the granter in the target's namespace
+before the observe binding. Its two rules name the target pod only: ``patch`` on
+``pods/ephemeralcontainers`` and ``get`` on ``pods/log``, each with ``resourceNames: [<pod>]``. It
+carries the same labels and annotations as the binding, so revoke, regrant and the reaper treat
+it the same way.
+
+The admission policies ``bladerunner-session-rolebinding`` and ``bladerunner-session-role``
+refuse any other shape, and any ``expires-at`` more than 8 hours after the object's
+``creationTimestamp``. This module only builds and reads the objects; it does no I/O.
 """
 
 from __future__ import annotations
@@ -43,6 +50,21 @@ _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
+_SESSION_ROLE: Final = re.compile(r"^br-hs-[0-9a-f]{16}-observe$")
+
+
+def role_name(session_id: str) -> str:
+    """The name of the session's observe Role (the same as its observe binding's)."""
+    return f"br-{session_id}-{OBSERVE}"
+
+
+def is_session_role(name: object) -> bool:
+    """Whether ``name`` is the name of a session's observe Role."""
+    return type(name) is str and _SESSION_ROLE.fullmatch(name) is not None
+
+
+def roles_path(namespace: str) -> str:
+    return f"{RBAC_BASE}/namespaces/{namespace}/roles"
 
 
 def role_of(mode: str) -> str:
@@ -50,7 +72,10 @@ def role_of(mode: str) -> str:
 
 
 def mode_of(role: str) -> str | None:
-    """The mode of a session cluster role, or None for any other role."""
+    """The mode of a session role (a session cluster role or a session's observe Role), or None
+    for any other role."""
+    if is_session_role(role):
+        return OBSERVE
     for mode in MODES:
         if role == role_of(mode):
             return mode
@@ -81,13 +106,14 @@ def parse_stamp(text: object) -> int | None:
     return int(moment.timestamp())
 
 
-def session_binding(
-    *, session_id: str, mode: str, namespace: str, target_pod: str, expires_at: int
-) -> dict[str, Any]:
-    """The RoleBinding of ``session_id`` in ``mode``, or ``ValueError`` for a bad part."""
+def is_session_ref(role: str) -> bool:
+    """Whether a binding's ``roleRef`` name is a session role (a legacy one included)."""
+    return role.startswith(SESSION_ROLE_PREFIX) or is_session_role(role)
+
+
+def _check_parts(session_id: str, namespace: str, target_pod: str, expires_at: int) -> None:
     if (
-        mode not in MODES
-        or type(session_id) is not str
+        type(session_id) is not str
         or not _SESSION_ID.fullmatch(session_id)
         or type(namespace) is not str
         or not _LABEL.fullmatch(namespace)
@@ -96,24 +122,68 @@ def session_binding(
         or type(expires_at) is not int
         or not 0 < expires_at < 2**53
     ):
-        raise ValueError("bad parts for a session binding")
+        raise ValueError("bad parts for a session object")
+
+
+def _metadata(
+    name: str, session_id: str, mode: str, namespace: str, target_pod: str, expires_at: int
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "namespace": namespace,
+        "labels": {
+            "app.kubernetes.io/part-of": "bladerunner",
+            SESSION_LABEL: session_id,
+            MODE_LABEL: mode,
+        },
+        "annotations": {
+            TARGET_POD_ANNOTATION: target_pod,
+            EXPIRES_AT_ANNOTATION: stamp(expires_at),
+        },
+    }
+
+
+def session_role(
+    *, session_id: str, namespace: str, target_pod: str, expires_at: int
+) -> dict[str, Any]:
+    """The observe Role of ``session_id``: its two rules name ``target_pod`` only."""
+    _check_parts(session_id, namespace, target_pod, expires_at)
+    return {
+        "apiVersion": f"{RBAC_GROUP}/v1",
+        "kind": "Role",
+        "metadata": _metadata(
+            role_name(session_id), session_id, OBSERVE, namespace, target_pod, expires_at
+        ),
+        "rules": [
+            {
+                "apiGroups": [""],
+                "resources": [resource],
+                "verbs": [verb],
+                "resourceNames": [target_pod],
+            }
+            for resource, verb in (("pods/ephemeralcontainers", "patch"), ("pods/log", "get"))
+        ],
+    }
+
+
+def session_binding(
+    *, session_id: str, mode: str, namespace: str, target_pod: str, expires_at: int
+) -> dict[str, Any]:
+    """The RoleBinding of ``session_id`` in ``mode``, or ``ValueError`` for a bad part."""
+    if mode not in MODES:
+        raise ValueError("bad parts for a session object")
+    _check_parts(session_id, namespace, target_pod, expires_at)
+    if mode == OBSERVE:
+        role_ref = {"apiGroup": RBAC_GROUP, "kind": "Role", "name": role_name(session_id)}
+    else:
+        role_ref = {"apiGroup": RBAC_GROUP, "kind": "ClusterRole", "name": role_of(mode)}
     return {
         "apiVersion": f"{RBAC_GROUP}/v1",
         "kind": "RoleBinding",
-        "metadata": {
-            "name": binding_name(session_id, mode),
-            "namespace": namespace,
-            "labels": {
-                "app.kubernetes.io/part-of": "bladerunner",
-                SESSION_LABEL: session_id,
-                MODE_LABEL: mode,
-            },
-            "annotations": {
-                TARGET_POD_ANNOTATION: target_pod,
-                EXPIRES_AT_ANNOTATION: stamp(expires_at),
-            },
-        },
-        "roleRef": {"apiGroup": RBAC_GROUP, "kind": "ClusterRole", "name": role_of(mode)},
+        "metadata": _metadata(
+            binding_name(session_id, mode), session_id, mode, namespace, target_pod, expires_at
+        ),
+        "roleRef": role_ref,
         "subjects": [
             {"kind": "ServiceAccount", "name": SUBJECTS[mode], "namespace": SYSTEM_NAMESPACE}
         ],
@@ -133,12 +203,23 @@ class ListedBinding:
 
 def read_binding(item: object) -> ListedBinding:
     """One item of a rolebinding list, or ``ValueError`` if it is not shaped like one."""
-    if type(item) is not dict:
-        raise ValueError("not an object")
-    metadata, role_ref = item.get("metadata"), item.get("roleRef")
-    if type(metadata) is not dict or type(role_ref) is not dict:
-        raise ValueError("no metadata or roleRef")
-    name, uid, role = metadata.get("name"), metadata.get("uid"), role_ref.get("name")
+    if type(item) is not dict or type(item.get("roleRef")) is not dict:
+        raise ValueError("not an object with a roleRef")
+    return _read(item, item["roleRef"].get("name"))
+
+
+def read_role(item: object) -> ListedBinding:
+    """One item of a role list (``role`` is its own name), or ``ValueError``."""
+    if type(item) is not dict or type(item.get("metadata")) is not dict:
+        raise ValueError("not an object with metadata")
+    return _read(item, item["metadata"].get("name"))
+
+
+def _read(item: dict[str, Any], role: object) -> ListedBinding:
+    metadata = item.get("metadata")
+    if type(metadata) is not dict:
+        raise ValueError("no metadata")
+    name, uid = metadata.get("name"), metadata.get("uid")
     annotations = metadata.get("annotations", {})
     if (
         type(name) is not str
