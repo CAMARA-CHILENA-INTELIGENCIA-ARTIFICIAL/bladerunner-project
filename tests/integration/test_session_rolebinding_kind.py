@@ -386,7 +386,11 @@ def test_the_observe_binding_admits_only_the_pinned_sensor(
             )
             if status == 200:
                 break  # the pod now has the sensor: nothing after this one would be checked
-    assert refused == dict.fromkeys(OFF_SHAPE, "policy")
+    # procMount Unmasked is refused by the API's own validation first (it needs a user
+    # namespace, hostUsers: false); the policy refuses it too where the API admits it.
+    expected = {**dict.fromkeys(OFF_SHAPE, "policy"), "proc_unmasked": refused["proc_unmasked"]}
+    assert refused["proc_unmasked"] in ("policy", 422)
+    assert refused == expected
     assert "ephemeralContainers" not in cluster.get("pod", pod, "-n", AGENTS)["spec"]
     assert _attach(controller, pod, session_id, _pinned_sensor_image()) is None
     containers = cluster.get("pod", pod, "-n", AGENTS)["spec"]["ephemeralContainers"]
