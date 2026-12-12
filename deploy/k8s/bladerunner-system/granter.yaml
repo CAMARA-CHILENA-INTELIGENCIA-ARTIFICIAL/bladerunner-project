@@ -40,6 +40,12 @@ spec:
             - name: orders
               containerPort: 8080
               protocol: TCP
+          # Ready once it listens: a rollout is not done before the receiver accepts orders.
+          readinessProbe:
+            tcpSocket:
+              port: orders
+            periodSeconds: 2
+            failureThreshold: 3
           securityContext:
             runAsUser: 10003
             runAsGroup: 10003
