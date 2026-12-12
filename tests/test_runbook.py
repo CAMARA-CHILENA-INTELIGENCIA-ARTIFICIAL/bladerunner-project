@@ -161,6 +161,10 @@ case "$*" in
     [[ -e "$state/rb-gone" ]] || echo "agents br-hs-1-observe bladerunner-session-observe"
     echo "agents keep-me view"; exit 0 ;;
   *"delete rolebinding br-hs-1-observe"*) touch "$state/rb-gone"; exit 0 ;;
+  *"get roles --all-namespaces"*)
+    [[ -e "$state/role-gone" ]] || echo "agents br-hs-0123456789abcdef-observe"
+    echo "agents bladerunner-granter"; exit 0 ;;
+  *"delete role br-hs-0123456789abcdef-observe"*) touch "$state/role-gone"; exit 0 ;;
   *"get clusterrolebindings"*)
     [[ -e "$state/crb-gone" ]] || echo "br-wide bladerunner-session-contain"
     echo "cluster-admin cluster-admin"; exit 0 ;;
@@ -210,6 +214,8 @@ def test_a_pod_stuck_terminating_still_leads_to_the_deletion_and_fails_at_the_en
     done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
     assert "delete rolebinding br-hs-1-observe" in calls
     assert "delete clusterrolebinding br-wide" in calls
+    assert "delete role br-hs-0123456789abcdef-observe" in calls  # E5: the session Roles too
+    assert "delete role bladerunner-granter" not in calls
     assert "keep-me" not in calls and "delete clusterrolebinding cluster-admin" not in calls
     assert calls.index("delete rolebinding") < calls.index("wait --for=delete")
     assert "bladerunner-actuator-0" in done.stderr  # reported as still terminating

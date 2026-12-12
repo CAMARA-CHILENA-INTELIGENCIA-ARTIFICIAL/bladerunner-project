@@ -28,7 +28,8 @@ IMAGE = re.compile(
     r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$"
 )
 WRITE_VERBS = {"create", "update", "patch", "delete", "deletecollection", "escalate", "bind", "*"}
-SESSION_ROLES = {"bladerunner-session-observe", "bladerunner-session-contain"}
+SESSION_ROLES = {"bladerunner-session-contain"}  # observe is a Role per session (E5)
+SESSION_ROLE = re.compile(r"^br-hs-[0-9a-f]{16}-observe$")
 SA_PREFIX = f"system:serviceaccount:{NAMESPACE}:"
 
 
@@ -319,14 +320,19 @@ def test_the_key_secrets_are_examples_never_applied() -> None:
 # --- the granter ----------------------------------------------------------------------------------
 
 
-def test_the_granter_binds_only_the_two_session_roles_and_never_escalates() -> None:
+def test_the_granter_binds_only_the_session_roles_and_escalates_roles_only() -> None:
+    """E5: creating the session Role needs ``escalate`` on roles (the API's minimum: holding the
+    Role's rights would give the granter the logs of every pod), and binding it ``bind`` on roles;
+    both are pinned by the ``bladerunner-session-role`` and ``-rolebinding`` admission policies."""
     pairs = _bound_roles(SA_PREFIX + "bladerunner-granter")
     assert {binding["metadata"]["namespace"] for binding, _ in pairs} == set(_huntable())
     for binding, role in pairs:
         assert binding["kind"] == "RoleBinding" and role["kind"] == "Role"
         verbs_by_resource: dict[str, set[str]] = {}
         for rule in _rules_of(role):
-            assert not set(rule["verbs"]) & {"escalate", "update", "patch", "*"}, rule
+            assert not set(rule["verbs"]) & {"update", "patch", "*"}, rule
+            if "escalate" in rule["verbs"]:
+                assert rule["resources"] == ["roles"], rule
             for resource in rule["resources"]:
                 verbs_by_resource.setdefault(resource, set()).update(rule["verbs"])
             if "clusterroles" in rule["resources"]:
@@ -334,6 +340,7 @@ def test_the_granter_binds_only_the_two_session_roles_and_never_escalates() -> N
                 assert set(rule["resourceNames"]) == SESSION_ROLES
         assert verbs_by_resource == {
             "rolebindings": {"create", "delete", "get", "list", "watch"},
+            "roles": {"create", "delete", "get", "list", "escalate", "bind"},
             "clusterroles": {"bind"},
         }
 
@@ -350,9 +357,14 @@ def _grants(role: dict[str, Any]) -> dict[tuple[str, str], set[str]]:
     return out
 
 
-def test_the_observe_role_attaches_a_sensor_and_reads_its_log() -> None:
-    role = _named("ClusterRole", "bladerunner-session-observe")
-    assert _grants(role) == {("", "pods/ephemeralcontainers"): {"patch"}, ("", "pods/log"): {"get"}}
+def test_no_cluster_role_grants_observe_on_every_pod() -> None:
+    """E5: observe is the per-session Role ``br-<session>-observe`` that names the target pod; no
+    manifest holds a role that would grant it on every pod of a namespace."""
+    for role in _of("ClusterRole") + _of("Role"):
+        assert role["metadata"]["name"] != "bladerunner-session-observe"
+        for rule in _rules_of(role):
+            touched = set(rule.get("resources", [])) & {"pods/ephemeralcontainers", "pods/log"}
+            assert not touched, (role["metadata"]["name"], rule)
 
 
 def test_the_contain_role_writes_namespaced_objects_and_the_calico_policy() -> None:
@@ -392,7 +404,8 @@ def test_the_rolebinding_shape_policy_limits_the_granter() -> None:
     assert any("rolebindings" in r["resources"] and "CREATE" in r["operations"] for r in rules)
     text = _expressions(policy)
     for needle in [
-        "bladerunner-session-observe",
+        "object.roleRef.kind == 'Role'",
+        "'-observe'",
         "bladerunner-session-contain",
         "bladerunner-controller",
         "bladerunner-actuator",
@@ -626,3 +639,33 @@ def test_the_receivers_are_ready_only_once_they_listen(deployment: str) -> None:
     (container,) = _pod(deployment)["containers"]
     assert container["readinessProbe"]["tcpSocket"]["port"] == "orders"
     assert {p["name"] for p in container["ports"]} == {"orders"}
+
+
+def test_the_session_role_policy_pins_the_roles_shape_and_its_author() -> None:
+    """E5: the shape of ``br-<session>-observe``: exactly the two rules, one resourceName equal to
+    the target-pod annotation, the session label, created by the granter only."""
+    policy, _ = _policy_and_binding("bladerunner-session-role")
+    rules = policy["spec"]["matchConstraints"]["resourceRules"]
+    assert any(
+        r["resources"] == ["roles"] and set(r["operations"]) == {"CREATE", "UPDATE"} for r in rules
+    )
+    text = _expressions(policy)
+    for needle in [
+        SA_PREFIX + "bladerunner-granter",
+        "pods/ephemeralcontainers",
+        "pods/log",
+        "'patch'",
+        "'get'",
+        "resourceNames",
+        "size(object.rules) == 2",
+        "bladerunner.io/session",
+        "bladerunner.io/target-pod",
+        "bladerunner.io/expires-at",
+        "duration('8h')",
+        "^br-hs-[0-9a-f]{16}-observe$",
+    ]:
+        assert needle in text, needle
+    conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
+    assert "bladerunner-granter" in conditions and "-observe" in conditions
+    kustomization = yaml.safe_load((SYSTEM / "kustomization.yaml").read_text(encoding="utf-8"))
+    assert "vap-session-role.yaml" in kustomization["resources"]

@@ -1,0 +1,300 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The per-session observe Role (TASK-014, E5; diseño D6 restored by the block e ruling 3).
+
+The observe binding no longer refers to a ClusterRole that names no object: the granter creates,
+for each session, a Role ``br-<session>-observe`` in the target's namespace whose two rules name
+the target pod only (``pods/ephemeralcontainers`` patch and ``pods/log`` get), and the observe
+binding refers to it. Revoke, regrant and the reaper handle the Role as they handle the binding."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from bladerunner.k8s.granter import Granter, GrantOutcome
+from bladerunner.k8s.reaper import Reaper
+from bladerunner.k8s.session_rbac import (
+    EXPIRES_AT_ANNOTATION,
+    SESSION_LABEL,
+    TARGET_POD_ANNOTATION,
+    is_session_role,
+    mode_of,
+    read_role,
+    role_name,
+    roles_path,
+    session_binding,
+    session_role,
+    stamp,
+)
+from bladerunner.policy.capability import KIND_GRANT, OrderKey, OrderTarget, new_order, sign_order
+from tests.k8s_fakes import SpyClient
+
+K_GRANT = OrderKey(b"g" * 32)
+NOW = 1_800_000_000.0
+UNTIL = int(NOW) + 1800
+SESSION = "hs-0123456789abcdef"
+POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid="0b5e7f9a-1111")
+BINDINGS = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents/rolebindings"
+ROLES = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents/roles"
+
+
+def _envelope(action: str, expires_at: int | None = None) -> bytes:
+    order = new_order(
+        kind=KIND_GRANT,
+        session_id=SESSION,
+        decision_id=None,
+        action=action,
+        target=POD,
+        now=NOW,
+        expires_at=expires_at,
+    )
+    return sign_order(K_GRANT, order)
+
+
+def _granter(spy: SpyClient) -> Granter:
+    return Granter(spy, K_GRANT, namespaces=frozenset({"agents"}), clock=lambda: NOW)
+
+
+def _role() -> dict[str, Any]:
+    return session_role(
+        session_id=SESSION, namespace="agents", target_pod="agent-0", expires_at=UNTIL
+    )
+
+
+def _listed_role(name: str, uid: str, *, expires: int | None, created: int | None) -> dict:
+    annotations = {} if expires is None else {EXPIRES_AT_ANNOTATION: stamp(expires)}
+    metadata: dict[str, Any] = {"name": name, "uid": uid, "annotations": annotations}
+    if created is not None:
+        metadata["creationTimestamp"] = stamp(created)
+    return {"metadata": metadata, "rules": []}
+
+
+# --- the Role ------------------------------------------------------------------------------------
+
+
+def test_the_session_role_names_the_target_pod_only() -> None:
+    role = _role()
+    assert role["apiVersion"] == "rbac.authorization.k8s.io/v1"
+    assert role["kind"] == "Role"
+    assert role["metadata"]["name"] == role_name(SESSION) == f"br-{SESSION}-observe"
+    assert role["metadata"]["namespace"] == "agents"
+    assert role["metadata"]["labels"] == {
+        "app.kubernetes.io/part-of": "bladerunner",
+        SESSION_LABEL: SESSION,
+        "bladerunner.io/mode": "observe",
+    }
+    assert role["metadata"]["annotations"] == {
+        TARGET_POD_ANNOTATION: "agent-0",
+        EXPIRES_AT_ANNOTATION: stamp(UNTIL),
+    }
+    assert role["rules"] == [
+        {
+            "apiGroups": [""],
+            "resources": ["pods/ephemeralcontainers"],
+            "verbs": ["patch"],
+            "resourceNames": ["agent-0"],
+        },
+        {
+            "apiGroups": [""],
+            "resources": ["pods/log"],
+            "verbs": ["get"],
+            "resourceNames": ["agent-0"],
+        },
+    ]
+
+
+def test_every_rule_of_the_session_role_names_one_object_and_one_verb() -> None:
+    for rule in _role()["rules"]:
+        assert rule["resourceNames"] == ["agent-0"]
+        assert len(rule["verbs"]) == 1 and rule["verbs"][0] in ("patch", "get")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"session_id": "hs-XYZ"},
+        {"namespace": "Agents"},
+        {"target_pod": ""},
+        {"target_pod": "a/b"},
+        {"expires_at": 0},
+        {"expires_at": True},
+    ],
+)
+def test_a_session_role_with_a_bad_part_is_refused(change: dict[str, object]) -> None:
+    parts: dict[str, Any] = {
+        "session_id": SESSION,
+        "namespace": "agents",
+        "target_pod": "agent-0",
+        "expires_at": UNTIL,
+        **change,
+    }
+    with pytest.raises(ValueError):
+        session_role(**parts)
+
+
+def test_the_observe_binding_refers_to_the_session_role() -> None:
+    binding = session_binding(
+        session_id=SESSION, mode="observe", namespace="agents", target_pod="p", expires_at=UNTIL
+    )
+    assert binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": f"br-{SESSION}-observe",
+    }
+    contain = session_binding(
+        session_id=SESSION, mode="contain", namespace="agents", target_pod="p", expires_at=UNTIL
+    )
+    assert contain["roleRef"]["kind"] == "ClusterRole"
+    assert contain["roleRef"]["name"] == "bladerunner-session-contain"
+
+
+def test_a_session_role_is_told_by_its_name() -> None:
+    assert is_session_role(f"br-{SESSION}-observe")
+    assert mode_of(f"br-{SESSION}-observe") == "observe"
+    for other in ("br-hs-1-observe", f"br-{SESSION}-contain", "bladerunner-granter", "view"):
+        assert not is_session_role(other)
+    assert roles_path("agents") == ROLES
+
+
+def test_a_listed_role_is_read_or_refused() -> None:
+    listed = read_role(_listed_role(role_name(SESSION), "1111-0001", expires=UNTIL, created=10))
+    assert (listed.name, listed.uid, listed.expires_at, listed.created_at) == (
+        role_name(SESSION),
+        "1111-0001",
+        UNTIL,
+        10,
+    )
+    for bad in ([], {"metadata": []}, {"metadata": {"name": "x"}}, {"metadata": {"uid": "1"}}):
+        with pytest.raises(ValueError):
+            read_role(bad)
+
+
+# --- the granter ---------------------------------------------------------------------------------
+
+
+def test_grant_observe_creates_the_role_then_the_binding() -> None:
+    spy = SpyClient()
+    assert _granter(spy).perform(_envelope("grant_observe", UNTIL)) == GrantOutcome(True, "granted")
+    assert spy.calls == [
+        ("POST", ROLES, _role()),
+        (
+            "POST",
+            BINDINGS,
+            session_binding(
+                session_id=SESSION,
+                mode="observe",
+                namespace="agents",
+                target_pod="agent-0",
+                expires_at=UNTIL,
+            ),
+        ),
+    ]
+
+
+def test_grant_contain_creates_no_role() -> None:
+    spy = SpyClient()
+    assert _granter(spy).perform(_envelope("grant_contain", UNTIL)).ok
+    assert [path for _, path, _ in spy.calls] == [BINDINGS]
+
+
+def test_revoke_deletes_the_session_roles_after_the_bindings() -> None:
+    spy = SpyClient(
+        {
+            BINDINGS: {"items": []},
+            ROLES: {
+                "items": [
+                    _listed_role(role_name(SESSION), "2222-0001", expires=UNTIL, created=1),
+                    _listed_role("br-other", "2222-0002", expires=UNTIL, created=1),
+                ]
+            },
+        }
+    )
+    assert _granter(spy).perform(_envelope("revoke")) == GrantOutcome(True, "revoked")
+    assert spy.calls == [
+        ("GET", BINDINGS, {"labelSelector": f"{SESSION_LABEL}={SESSION}"}),
+        ("GET", ROLES, {"labelSelector": f"{SESSION_LABEL}={SESSION}"}),
+        (
+            "DELETE",
+            f"{ROLES}/{role_name(SESSION)}",
+            {"uid": "2222-0001", "propagation": None},
+        ),
+    ]
+
+
+def test_a_malformed_role_list_is_coded() -> None:
+    spy = SpyClient({BINDINGS: {"items": []}, ROLES: {"items": [{"metadata": 1}]}})
+    assert _granter(spy).perform(_envelope("revoke")) == GrantOutcome(False, "malformed_answer")
+    spy = SpyClient({BINDINGS: {"items": []}, ROLES: {"items": "x"}})
+    assert _granter(spy).perform(_envelope("revoke")) == GrantOutcome(False, "malformed_answer")
+
+
+def test_regrant_creates_the_session_role_again_with_the_new_expiry() -> None:
+    old = UNTIL - 600
+    spy = SpyClient(
+        {
+            BINDINGS: {
+                "items": [
+                    {
+                        "metadata": {"name": role_name(SESSION), "uid": "1111-0001"},
+                        "roleRef": {"kind": "Role", "name": role_name(SESSION)},
+                    }
+                ]
+            },
+            ROLES: {"items": [_listed_role(role_name(SESSION), "2222-0001", expires=old, created=1)]},
+        }
+    )
+    assert _granter(spy).perform(_envelope("regrant", UNTIL)) == GrantOutcome(True, "regranted")
+    writes = [(m, p, b) for m, p, b in spy.calls if m != "GET"]
+    assert writes == [
+        ("DELETE", f"{ROLES}/{role_name(SESSION)}", {"uid": "2222-0001", "propagation": None}),
+        ("POST", ROLES, _role()),
+        ("DELETE", f"{BINDINGS}/{role_name(SESSION)}", {"uid": "1111-0001", "propagation": None}),
+        (
+            "POST",
+            BINDINGS,
+            session_binding(
+                session_id=SESSION,
+                mode="observe",
+                namespace="agents",
+                target_pod="agent-0",
+                expires_at=UNTIL,
+            ),
+        ),
+    ]
+
+
+# --- the reaper ----------------------------------------------------------------------------------
+
+
+def test_the_reaper_deletes_the_session_roles_that_are_due() -> None:
+    due = role_name("hs-00000000000000aa")
+    old = role_name("hs-00000000000000bb")
+    live = role_name("hs-00000000000000cc")
+    spy = SpyClient(
+        {
+            BINDINGS: {"items": []},
+            ROLES: {
+                "items": [
+                    _listed_role(due, "3333-0001", expires=int(NOW) - 1, created=int(NOW) - 60),
+                    _listed_role(old, "3333-0002", expires=UNTIL, created=int(NOW) - 8 * 3600),
+                    _listed_role(live, "3333-0003", expires=UNTIL, created=int(NOW) - 60),
+                    _listed_role("bladerunner-granter", "3333-0004", expires=None, created=None),
+                    {"metadata": "malformed"},
+                ]
+            },
+        }
+    )
+    deleted = Reaper(spy, frozenset({"agents"}), clock=lambda: NOW).sweep()
+    assert deleted == [f"agents/roles/{due}", f"agents/roles/{old}"]
+    assert ("GET", ROLES, {"limit": "100"}) in spy.calls
+    deletes = [(p, b["uid"]) for m, p, b in spy.calls if m == "DELETE"]
+    assert deletes == [(f"{ROLES}/{due}", "3333-0001"), (f"{ROLES}/{old}", "3333-0002")]
+
+
+def test_a_role_list_the_reaper_cannot_read_is_counted() -> None:
+    spy = SpyClient({BINDINGS: {"items": []}, ROLES: {"items": None}})
+    reaper = Reaper(spy, frozenset({"agents"}), clock=lambda: NOW)
+    assert reaper.sweep() == []
+    assert reaper.failed_lists == {"agents/roles": 1}
