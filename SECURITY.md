@@ -199,19 +199,22 @@ The controller, engine, granter and actuator processes and their two sockets are
 decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain:
 
 - **`session.open` is not signed.** A compromised controller can open observe sessions on
-  huntable pods without a person. Each open binds `bladerunner-session-observe` to its own
-  ServiceAccount in the session's namespace, and that binding grants `get pods/log` on **every pod
-  of the namespace**, not only the target (a RoleBinding to a ClusterRole has no resource name,
-  and admission never sees a read). Only the ephemeral-container attach is limited to the target,
-  by the sensor-attach admission policy (next item). The rights last at most 4 hours per open
+  huntable pods without a person. Each open makes the granter create the session's own Role
+  `br-<session>-observe` and bind it to the controller's ServiceAccount in the session's
+  namespace; its two rules (`get pods/log`, `patch pods/ephemeralcontainers`) name **one pod**,
+  the session's target (`resourceNames`), so the log of any other pod stays closed (TASK-014,
+  E5). The `bladerunner-session-role` admission policy pins that Role's shape and lets only the
+  granter create it; the granter holds `escalate` and `bind` on roles in the huntable namespaces
+  for it, bounded by that policy and the rolebinding policy. The attach is further pinned to the
+  sensor's shape by the sensor-attach admission policy (next item). The rights last at most 4 hours per open
   (`MAX_TTL`), renewable by reopening, with at most 8 sessions open; every open is recorded with
   its actor (declared, not authenticated) and the channel `operator_socket`. It cannot obtain
   contain rights, extend, approve, decide or execute: each needs signatures the engine verifies
   and the controller holds no key. Its availability powers: it can abort or close any session,
   fill the 8-session cap, and deny a session's sensor by opening a second session in its
-  namespace. ADR-014 (amendment of 2026-12-11, with its correction) states this bound; the risk
-  was first accepted on a narrower, wrong bound ("one Pod"), so **the lead maintainer must
-  re-confirm it**. A per-session Role with `resourceNames` for `pods/log` is carried to TASK-014.
+  namespace. ADR-014 (amendment of 2026-12-11, with its two corrections) states this bound, one
+  pod per session again since TASK-014; the acceptance of the risk is still pending, so **the
+  lead maintainer must confirm the accepted risk** on this bound.
 - **The sensor attach is pinned to one shape.** The `bladerunner-sensor-attach` admission policy
   admits an ephemeral container from the controller only on the session's target pod, named
   `br-sensor-<session>`, with the sensor image by digest running its own entrypoint (no

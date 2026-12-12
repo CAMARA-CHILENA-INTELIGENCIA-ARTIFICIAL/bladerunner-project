@@ -44,10 +44,12 @@ What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerf
 
 There is no inference ServiceAccount. At rest the controller only reads (`get`, `list`, `watch`)
 pods, deployments, replicasets, statefulsets and rolebindings in each huntable namespace. A
-session gets its permissions through a RoleBinding to `bladerunner-session-observe` or
-`bladerunner-session-contain` that the granter creates and deletes; two
-`ValidatingAdmissionPolicy` objects limit the shape of those bindings and what the sensor attach
-may add to a pod. The engine orders `grant_observe` when a session opens, `grant_contain` just
+session gets its permissions through a RoleBinding that the granter creates and deletes: for
+observe, to the session's own Role `br-<session>-observe`, whose rules name the target pod only;
+for contain, to `bladerunner-session-contain`. Three `ValidatingAdmissionPolicy` objects limit the
+shape of those Roles and bindings and what the sensor attach may add to a pod. `deploy/kind/up.sh`
+also deploys the benign test agent (`deploy/k8s/test-agent`, TASK-014 E6) with a fake-credential
+Secret `fake-creds` made at deploy time, never committed. The engine orders `grant_observe` when a session opens, `grant_contain` just
 before an action (a later action of the same session finds its binding `already_granted`),
 `regrant` on a signed extension and `revoke` when the session closes, is aborted or expires. A
 revoke the granter does not acknowledge is retried with backoff (0.5 s up to 15 s) until it is,

@@ -895,7 +895,7 @@ or do not mount a token.
    | controller (sessions, sensors, evidence, operator CLI) | `bladerunner-controller` Deployment, container `controller` | SA `bladerunner-controller`; the projected token is mounted only in this container (`automountServiceAccountToken: false` on the pod) | At rest: `get`, `list`, `watch` on pods, deployments, replicasets, statefulsets and rolebindings, through a `Role` per huntable namespace. Per session: what the observe binding grants |
    | engine (policy engine and signature verifier) | same pod, container `engine` | no token | Holds the capability keys and reads the signer configuration; talks to the controller over a Unix socket |
    | redaction worker (ADR-011) | long-lived child process of the controller container, with a deadline and a kill | inherits the container, gets a minimal environment and never opens the token | Redacts JSON from stdin to stdout |
-   | granter (session `RoleBinding`s and the reaper) | `bladerunner-granter` Deployment | SA `bladerunner-granter` | Per huntable namespace: `create`, `delete`, `get`, `list`, `watch` on rolebindings, and `bind` on the cluster roles `bladerunner-session-observe` and `bladerunner-session-contain` only. Never `escalate`, `update` or `patch` |
+   | granter (session `RoleBinding`s and the reaper) | `bladerunner-granter` Deployment | SA `bladerunner-granter` | Per huntable namespace: `create`, `delete`, `get`, `list`, `watch` on rolebindings, and `create`, `delete`, `get`, `list`, `escalate` and `bind` on roles (the session's observe Role, pinned by the `bladerunner-session-role` policy; TASK-014 E5), and `bind` on the cluster role `bladerunner-session-contain` only. Never `update` or `patch` |
    | actuator | `bladerunner-actuator` Deployment | SA `bladerunner-actuator` | Nothing at rest; per contain session, what the contain binding grants |
 
 2. **Capabilities across processes.** Orders to the actuator and to the
@@ -1042,12 +1042,12 @@ amendment of 2026-12-10 now reads:
 
 **The guarantee, restated.** The consequence of the amendment of 2026-12-10 that a compromised
 controller "still cannot order anything" is replaced by this one. A compromised controller can
-open observe sessions, and each open makes the engine order the granter to bind
-`bladerunner-session-observe` (`get` on `pods/log`, `patch` on `pods/ephemeralcontainers`) to the
-controller's own ServiceAccount in the session's namespace. A RoleBinding to a ClusterRole is
-namespace-wide: only the ephemeral-container patch is limited to the session's target pod (by the
-`bladerunner-sensor-attach` admission policy); `get` on `pods/log` is not, since admission never
-sees a read (correction of 2026-12-11, below). It cannot obtain contain rights, extend a
+open observe sessions, and each open makes the engine order the granter to create the session's
+own Role `br-<session>-observe` (`patch` on `pods/ephemeralcontainers` and `get` on `pods/log`,
+each with `resourceNames: [<target pod>]`) and bind it to the controller's own ServiceAccount in
+the session's namespace. Both rights are limited to **one pod**, the session's target, by RBAC
+itself (TASK-014, E5; second correction of 2026-12-11, below); the ephemeral-container patch is
+further pinned to the sensor's shape by the `bladerunner-sensor-attach` admission policy. It cannot obtain contain rights, extend a
 session, approve, decide or execute: each of those needs a human signature that the engine
 verifies against the policy's `allowed_signers`, and the controller holds no key. `session.open`
 itself is not signed: in M2 a tripwire opens observe sessions without a person, and the bound
@@ -1106,9 +1106,9 @@ attacker gains "reading the target pod's logs" and that observe rights apply to 
 was wrong: `bladerunner-session-observe` is a ClusterRole bound by a RoleBinding with no
 `resourceNames`, so `get pods/log` holds for every pod of the namespace for as long as the binding
 exists. The residual risk was accepted on the wrong bound, so **the lead maintainer must
-re-confirm it** on the bound stated here (or ask for a signed `session.open`, or for a per-session
-Role with `resourceNames: [<target>]` for `pods/log`, a design change carried to TASK-014). Until
-then the acceptance of this risk is pending. The correction also states:
+re-confirm it** on the bound stated here (or ask for a signed `session.open`). Until then the
+acceptance of this risk is pending. (The per-session Role this correction carried to TASK-014 is
+now in place: see the second correction below.) The correction also states:
 
 - **Evidence.** A compromised controller cannot get the controller pod evicted by filling the
   evidence volume: the engine keeps one evidence quota over every session, open and closed
@@ -1121,6 +1121,36 @@ then the acceptance of this risk is pending. The correction also states:
 - **Replay after a receiver restart.** The granter's and the actuator's nonces live in memory: an
   order captured on the wire can be replayed within its 60 s if that receiver restarts in that
   window. Capturing it needs a network position in the cluster; declared, not fixed in M1.
+
+**Second correction (2026-12-11, TASK-014 block e, E5): the observe scope is one pod again.**
+The ClusterRole `bladerunner-session-observe` is gone. For each session the granter creates a
+Role `br-<session>-observe` in the target's namespace whose only rules are `patch` on
+`pods/ephemeralcontainers` and `get` on `pods/log`, both with `resourceNames: [<target pod>]`,
+labelled with the session, and binds it to the controller with the observe RoleBinding. So a
+compromised controller that opens sessions reads the log of, and attaches the pinned sensor to,
+**the target pod of each session only**, for the session's lifetime (`kubectl auth can-i get
+pods/log` on another pod of the namespace answers no, `tests/integration/test_session_rolebinding_kind.py`).
+How it is held:
+
+- The granter gets `escalate` and `bind` on roles in the huntable namespaces, the API's minimum
+  to create and bind a Role with rights it does not hold (holding them instead would let the
+  granter read every pod's log). Neither verb takes a resource name on create, so admission pins
+  both: the new `bladerunner-session-role` policy (`failurePolicy: Fail`) admits a Role named
+  `br-hs-<16 hex>-observe`, or labelled with a session, or created by the granter, only from the
+  granter and only with exactly those two rules, one resourceName equal to its
+  `bladerunner.io/target-pod` annotation, its session and mode labels and an `expires-at` at most
+  8 hours after its creation; the `bladerunner-session-rolebinding` policy admits an observe
+  binding only to the Role `br-<its session>-observe` and a contain binding only to
+  `bladerunner-session-contain`.
+- Revoke, regrant and the reaper handle the session Role like the binding (the same uid
+  preconditions, `expires-at` and 8-hour lifetime), and the emergency-shutdown runbook deletes
+  every `br-hs-*-observe` Role in every namespace.
+- Declared: the granter can now also delete other roles of the huntable namespaces, a denial of
+  service like its rolebinding delete, not an escalation.
+
+The rest of the residual risk above stands (unsigned `session.open`, the availability powers),
+so the statement that **the lead maintainer must confirm the accepted risk** stands too, now on
+the one-pod bound.
 
 ## How to add an ADR
 

@@ -6,6 +6,27 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- TASK-014, batch e2. E5: the observe scope is one pod again. For each session the granter
+  creates a Role `br-<session>-observe` in the target's namespace (`patch` on
+  `pods/ephemeralcontainers` and `get` on `pods/log`, each with `resourceNames: [<target pod>]`)
+  before the observe binding, which now refers to it; revoke, regrant, the reaper and the
+  emergency-shutdown runbook handle the Role too. The ClusterRole `bladerunner-session-observe` is
+  removed; the granter holds `escalate` and `bind` on roles in the huntable namespaces, bounded by
+  the new `bladerunner-session-role` admission policy (exact rules, one resourceName equal to the
+  target-pod annotation, session label, granter only, `failurePolicy: Fail`) and by the
+  rolebinding policy, which admits only that Role for observe. ADR-014's amendment of 2026-12-11
+  and SECURITY.md are corrected (the maintainer must still confirm the accepted risk). E4: the
+  sensor stream reader (`bladerunner.k8s.sensor_stream`) runs in the controller, follows the log
+  of the session's own `br-sensor-<session>` container line by line (`KubeClient.stream_lines`,
+  64 KiB per line), records `(pod, exec)` and the newly registered `(pod, net)` through the
+  session's redaction, rejects hostile lines and any use of the reserved source `sensors`,
+  declares a sequence gap DEGRADED and a missing heartbeat, a terminated sensor or an ended stream
+  UNAVAILABLE (new engine request `session.sensor_status`; `record_unavailable` takes
+  `status="DEGRADED"`), keeps the engine's 256 KiB event cap and evidence quota, and ignores the
+  sensor after the session closes. E6: the benign test agent (`deploy/k8s/test-agent`): namespace
+  `agents` under the restricted standard, its own ServiceAccount without binding or token, the B3
+  image by digest as uid 10001, no traffic in or out, and a `fake-creds` Secret made by
+  `deploy/kind/up.sh`, never committed.
 - TASK-014, batch e1. The pod sensor (`bladerunner.podsensor.sensor`): standard library only,
   it reads argv and uid from `/proc/<pid>/cmdline` and `status` and TCP sockets from
   `/proc/net/tcp*` (never environ, exe, cwd or fd), writes one ASCII JSON line of at most
