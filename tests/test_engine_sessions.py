@@ -406,6 +406,7 @@ def test_the_socket_refusals_and_closed_sessions(
 def test_the_engine_refuses_a_resolver_server_of_another_uid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from bladerunner.controller import server
     from bladerunner.engine import engine_process
 
     closed: list[bool] = []
@@ -414,8 +415,8 @@ def test_the_engine_refuses_a_resolver_server_of_another_uid(
         def close(self) -> None:
             closed.append(True)
 
-    monkeypatch.setattr(engine_process, "unix_client", lambda path, timeout: Conn())
-    monkeypatch.setattr(engine_process, "peer_uid", lambda conn: 10001)
+    monkeypatch.setattr(server, "unix_client", lambda path, timeout: Conn())
+    monkeypatch.setattr(server, "peer_uid", lambda conn: 10001)
     assert isinstance(engine_process.controller_connector(Path("/r.sock"), 10001)(), Conn)
     with pytest.raises(ConnectionRefusedError):
         engine_process.controller_connector(Path("/r.sock"), 10003)()
