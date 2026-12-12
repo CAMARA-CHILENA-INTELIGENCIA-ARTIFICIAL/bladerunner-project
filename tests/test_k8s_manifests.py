@@ -617,3 +617,12 @@ def test_the_sensor_attach_policy_says_why_it_allows_a_target_container() -> Non
     text = (SYSTEM / "vap-sensor-attach.yaml").read_text(encoding="utf-8")
     assert "targetContainerName" in text
     assert "targetContainerName" in (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("deployment", ["bladerunner-granter", "bladerunner-actuator"])
+def test_the_receivers_are_ready_only_once_they_listen(deployment: str) -> None:
+    """A rollout must not end before the receiver accepts orders: the first order after a
+    scale-up (the runbook's way back) was refused and, a grant being sent once, lost."""
+    (container,) = _pod(deployment)["containers"]
+    assert container["readinessProbe"]["tcpSocket"]["port"] == "orders"
+    assert {p["name"] for p in container["ports"]} == {"orders"}
