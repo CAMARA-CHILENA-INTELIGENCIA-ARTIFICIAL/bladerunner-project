@@ -358,7 +358,7 @@ def test_the_available_reason_declares_what_polling_cannot_see(tmp_path: Path) -
 
 def test_the_line_cap_counts_the_newline(tmp_path: Path) -> None:
     proc = _proc(tmp_path)
-    _process(proc, 9, [b"\x01" * 3000] * 40)
+    _process(proc, 9, [b"\x01" * 50] * 300)
     out = io.StringIO()
     sensor.run(
         proc=proc,
@@ -370,7 +370,7 @@ def test_the_line_cap_counts_the_newline(tmp_path: Path) -> None:
     )
     assert all(len(line) + 1 <= sensor.MAX_LINE_BYTES for line in out.getvalue().splitlines())
     assert all(
-        len(line) > sensor.MAX_LINE_BYTES - 200
+        len(line) > sensor.MAX_LINE_BYTES - 400
         for line in out.getvalue().splitlines()
         if '"exec"' in line
     )

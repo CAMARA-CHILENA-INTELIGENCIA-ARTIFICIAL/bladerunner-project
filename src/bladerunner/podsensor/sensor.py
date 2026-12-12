@@ -21,6 +21,7 @@ subprocess, no ``bladerunner`` import: the sensor image copies this file alone.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import re
@@ -46,6 +47,7 @@ EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_TOKEN_PRESENT = 3
 EXIT_NO_PROC = 4
+EXIT_FS_ERROR = 5
 
 _SENSITIVE = re.compile(r"pass|secret|token|key|credential|auth|cookie|session", re.IGNORECASE)
 _TCP_STATES = {
@@ -80,8 +82,10 @@ class _Emitter:
         }
         line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
         argv = data.get("argv")
-        while len(line) > MAX_LINE_BYTES and isinstance(argv, list) and argv:
-            del argv[len(argv) // 2 :]
+        while len(line) + 1 > MAX_LINE_BYTES and isinstance(argv, list) and argv:
+            # halve while far over the cap, then drop one item at a time; the cap counts the "\n"
+            keep = len(argv) // 2 if len(line) > 2 * MAX_LINE_BYTES else len(argv) - 1
+            del argv[keep:]
             data["truncated"] = True
             line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
         self._out.write(line + "\n")
@@ -123,10 +127,16 @@ def _read_status_uid(folder: Path) -> int:
     raise ValueError("no Uid line")
 
 
-def _processes(proc: Path, own: str) -> list[dict[str, Any]]:
-    found: list[dict[str, Any]] = []
+def _proc_key(pid: int, raw: bytes) -> bytes:
+    """A fixed-size dedupe key: the memory of the seen set does not grow with argv."""
+    return hashlib.blake2b(pid.to_bytes(4, "big") + raw, digest_size=16).digest()
+
+
+def _processes(proc: Path, own: str) -> tuple[list[tuple[bytes, dict[str, Any]]], int]:
+    """The newest ``MAX_PROCS_PER_SCAN`` processes as (key, event data), and how many were listed."""
+    found: list[tuple[bytes, dict[str, Any]]] = []
     folders = sorted((p for p in proc.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
-    for folder in folders[:MAX_PROCS_PER_SCAN]:
+    for folder in folders[-MAX_PROCS_PER_SCAN:]:
         if folder.name == own:
             continue
         try:
@@ -140,8 +150,8 @@ def _processes(proc: Path, own: str) -> list[dict[str, Any]]:
         data: dict[str, Any] = {"argv": argv, "pid": int(folder.name), "uid": uid}
         if truncated:
             data["truncated"] = True
-        found.append(data)
-    return found
+        found.append((_proc_key(int(folder.name), raw), data))
+    return found, len(folders)
 
 
 def _address(hex_addr: str) -> str:
@@ -172,13 +182,21 @@ def _connections(proc: Path) -> list[dict[str, Any]]:
     return found
 
 
-def _remember(seen: set[Any], key: Any) -> bool:
-    if key in seen:
-        return False
-    if len(seen) >= MAX_SEEN:
-        seen.clear()
-    seen.add(key)
-    return True
+class _Seen:
+    """What was already reported, at most ``MAX_SEEN`` keys; the oldest are forgotten first."""
+
+    def __init__(self) -> None:
+        self._keys: dict[Any, None] = {}
+        self.forgot = False
+
+    def add(self, key: Any) -> bool:
+        if key in self._keys:
+            return False
+        while len(self._keys) >= MAX_SEEN:
+            del self._keys[next(iter(self._keys))]
+            self.forgot = True
+        self._keys[key] = None
+        return True
 
 
 def run(
@@ -192,27 +210,61 @@ def run(
 ) -> int:
     """Report what ``proc`` shows until ``clock()`` reaches ``until``; return the exit code."""
     emitter = _Emitter(out, clock)
-    if sa_dir.exists():
+    try:
+        token = sa_dir.exists()
+    except OSError:
+        emitter.status("UNAVAILABLE", "cannot check for a service account token")
+        return EXIT_FS_ERROR
+    if token:
         emitter.status("UNAVAILABLE", "service account token mounted")
         return EXIT_TOKEN_PRESENT
     if not proc.is_dir():
         emitter.status("UNAVAILABLE", "cannot read /proc")
         return EXIT_NO_PROC
-    emitter.status("AVAILABLE", "processes and tcp sockets from /proc; file events: no evidence")
+    emitter.status(
+        "AVAILABLE",
+        f"processes polled every {INTERVAL_S:g} s and tcp sockets from /proc; "
+        "shorter-lived processes: no evidence; file events: no evidence",
+    )
     try:
         own = (proc / "self").resolve().name
     except OSError:
         own = ""
-    seen_procs: set[Any] = set()
-    seen_nets: set[Any] = set()
+    try:
+        return _loop(proc, own, emitter, clock, sleep, until)
+    except OSError as exc:
+        emitter.status("UNAVAILABLE", f"cannot read /proc: {type(exc).__name__}")
+        return EXIT_FS_ERROR
+
+
+def _loop(
+    proc: Path,
+    own: str,
+    emitter: _Emitter,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    until: float,
+) -> int:
+    procs, nets = _Seen(), _Seen()
+    declared_forgetting = False
     last_beat = clock()
     while True:
-        for data in _processes(proc, own):
-            if _remember(seen_procs, (data["pid"], tuple(data["argv"]))):
+        found, listed = _processes(proc, own)
+        if listed > MAX_PROCS_PER_SCAN:
+            emitter.status(
+                "DEGRADED", f"process cap reached: {listed} seen, {MAX_PROCS_PER_SCAN} scanned"
+            )
+        for key, data in found:
+            if procs.add(key):
                 emitter.emit("pod", "exec", data)
         for data in _connections(proc):
-            if _remember(seen_nets, tuple(sorted(data.items()))):
+            if nets.add(tuple(sorted(data.items()))):
                 emitter.emit("pod", "net", data)
+        if (procs.forgot or nets.forgot) and not declared_forgetting:
+            emitter.status(
+                "DEGRADED", "dedupe cap reached: oldest entries forgotten, repeats possible"
+            )
+            declared_forgetting = True
         now = clock()
         if now >= until:
             emitter.status("UNAVAILABLE", "until reached")
