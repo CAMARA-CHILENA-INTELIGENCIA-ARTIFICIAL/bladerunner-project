@@ -54,7 +54,7 @@ def test_it_copies_the_sensor_alone_runs_as_61000_with_a_fixed_entrypoint() -> N
     assert [line.split()[0] for line in lines] == ["FROM", "COPY", "USER", "ENTRYPOINT"]
     assert (
         lines[1]
-        == "COPY --chmod=0444 src/bladerunner/podsensor/sensor.py /opt/bladerunner/podsensor.py"
+        == "COPY --chmod=0555 src/bladerunner/podsensor/sensor.py /opt/bladerunner/podsensor.py"
     )
     assert lines[2] == "USER 61000:61000"
     assert json.loads(lines[3].removeprefix("ENTRYPOINT ")) == [

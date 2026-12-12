@@ -5,6 +5,6 @@
 # in a huntable namespace may use. The entrypoint is fixed: the policy forbids command and args.
 # Build it with scripts/build_images.py (reproducible; it writes the digest into the policy).
 FROM gcr.io/distroless/python3-debian13:nonroot@sha256:ea9e345788506e3b546f48ac256f461ab4c98bd08360878ae27fb1ec500304f0
-COPY --chmod=0444 src/bladerunner/podsensor/sensor.py /opt/bladerunner/podsensor.py
+COPY --chmod=0555 src/bladerunner/podsensor/sensor.py /opt/bladerunner/podsensor.py
 USER 61000:61000
 ENTRYPOINT ["/usr/bin/python3.13", "-I", "-B", "/opt/bladerunner/podsensor.py"]

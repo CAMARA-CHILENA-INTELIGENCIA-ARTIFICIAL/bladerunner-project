@@ -54,6 +54,10 @@ for node in $("$KIND" get nodes --name "$CLUSTER" | tr -d '\r'); do
 done
 echo "bladerunner image: $IMAGE_NAME@$digest"
 
+# 2b. The pod sensor image (TASK-014): a reproducible build whose digest the sensor-attach policy
+# pins; scripts/build_images.py loads it and names it by digest on each node, as above.
+KIND="$KIND" "$PYTHON" -I "$(native "$REPO_DIR/scripts/build_images.py")" --kind-load "$CLUSTER" >/dev/null
+
 # 3. What the kustomization does not apply (docs/deployment.md): the huntable namespace, the
 # policy ConfigMap from policies/, and the two capability keys, generated here into the
 # temporary folder, put in their Secrets and removed. An existing key is kept.

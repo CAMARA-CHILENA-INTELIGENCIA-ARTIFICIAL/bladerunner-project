@@ -99,9 +99,33 @@ def with_policy_image(text: str, digest: str) -> str:
     return "".join(out)
 
 
-def kind_load(archive: Path, cluster: str) -> None:
-    command = [_tool("kind"), "load", "image-archive", str(archive), "--name", cluster]
-    subprocess.run(command, check=True, capture_output=True)  # nosec B603
+def kind_load(archive: Path, cluster: str, digest: str) -> None:
+    """Load the archive into each node of a kind cluster and name it by digest there.
+
+    ``kind load image-archive`` keeps the manifest but records it under an ``import-<date>``
+    name, so the kubelet does not find ``IMAGE@digest`` with ``imagePullPolicy: Never``; each
+    node's containerd gets the digested name with ``ctr images tag``.
+    """
+    if not _DIGEST.match(digest):
+        raise ValueError(f"bad digest: {digest!r}")
+    kind = os.environ.get("KIND") or _tool("kind")  # deploy/kind/lib.sh exports the pinned kind
+    run = [kind, "load", "image-archive", str(archive), "--name", cluster]
+    subprocess.run(run, check=True, capture_output=True)  # nosec B603
+    listed = [kind, "get", "nodes", "--name", cluster]
+    nodes = subprocess.run(listed, check=True, capture_output=True, text=True).stdout.split()  # nosec B603
+    if not nodes:
+        raise RuntimeError(f"kind cluster {cluster} has no nodes")
+    for node in nodes:
+        named = f"docker.io/library/{IMAGE}@{digest}"
+        listing = [_tool("docker"), "exec", node, "ctr", "-n", "k8s.io", "images", "ls", "-q"]
+        held = subprocess.run(listing, check=True, capture_output=True, text=True).stdout  # nosec B603
+        if named in held.split():
+            continue  # never --force: a name already there stays as it is
+        tag = [
+            _tool("docker"), "exec", node, "ctr", "-n", "k8s.io", "images", "tag",
+            f"docker.io/library/{TAG}", named,
+        ]  # fmt: skip
+        subprocess.run(tag, check=True, capture_output=True)  # nosec B603
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -118,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
                 text = VAP.read_bytes().decode("utf-8")
                 VAP.write_text(with_policy_image(text, digest), encoding="utf-8", newline="")
             if args.kind_load:
-                kind_load(archive, args.kind_load)
+                kind_load(archive, args.kind_load, digest)
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
             print(f"build_images: {exc}", file=sys.stderr)
             return 1
