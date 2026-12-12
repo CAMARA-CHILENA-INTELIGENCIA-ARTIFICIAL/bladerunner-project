@@ -361,8 +361,8 @@ def test_the_client_stream_raises_for_an_error_status(api: FakeApi, tmp_path: Pa
 # --- through the controller's redaction --------------------------------------------------------------
 
 
-# Made-up values, joined at run time so that no line of this file holds a credential shape.
-_FAKE = "-".join(("fake", "value", "Q7w9"))
+# A made-up value, joined to each shape at run time so that no line holds a credential shape.
+_FAKE = "fake-value-Q7w9"  # low entropy on purpose
 SECRETS = {
     "authorization": (["curl", "-H", "Authorization: Bearer " + _FAKE], _FAKE),
     "dash_p": (["mysql", "-uroot", "-p" + _FAKE], _FAKE),
