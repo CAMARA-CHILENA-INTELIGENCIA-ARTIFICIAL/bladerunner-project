@@ -1876,3 +1876,7 @@ def test_integration_only_runs_the_integration_check_and_nothing_else(
         lambda: v._not_run("integration", "no tests executed (3 collected, 3 skipped)"),
     )
     assert v.main(["--integration-only"]) == 1
+
+
+def test_the_pod_sensor_package_is_gated() -> None:
+    assert "src/bladerunner/podsensor" in v.GATED_PACKAGES
