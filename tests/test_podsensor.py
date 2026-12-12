@@ -44,7 +44,9 @@ def _lines(out: io.StringIO) -> list[dict[str, object]]:
     return [json.loads(line) for line in out.getvalue().splitlines()]
 
 
-def _run(proc: Path, tmp_path: Path, *, ticks: int = 1, sa_dir: Path | None = None) -> tuple[int, list[dict[str, object]]]:
+def _run(
+    proc: Path, tmp_path: Path, *, ticks: int = 1, sa_dir: Path | None = None
+) -> tuple[int, list[dict[str, object]]]:
     now = [1000.0]
     out = io.StringIO()
 
@@ -82,7 +84,7 @@ def test_an_exec_event_carries_argv_pid_and_uid_only(tmp_path: Path) -> None:
 def test_every_line_is_one_ascii_json_object_with_a_rising_sequence(tmp_path: Path) -> None:
     proc = _proc(tmp_path)
     _process(proc, 7, ["café\n".encode(), b"\xff\xfe"])
-    _, events = _run(proc, tmp_path, ticks=3)
+    _, events = _run(proc, tmp_path, ticks=int(sensor.HEARTBEAT_S / sensor.INTERVAL_S) + 1)
     seqs = [e["seq"] for e in events]
     assert seqs == list(range(1, len(seqs) + 1))
     assert events[0]["kind"] == "sensor_status"
@@ -96,19 +98,33 @@ def test_the_output_is_ascii_and_has_no_raw_newline_inside_a_line(tmp_path: Path
     proc = _proc(tmp_path)
     _process(proc, 7, ["ñ\nfake-line".encode()])
     out = io.StringIO()
-    sensor.run(proc=proc, out=out, clock=lambda: 0.0, sleep=lambda s: None, until=0.0,
-               sa_dir=tmp_path / "no")
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: 0.0,
+        sleep=lambda s: None,
+        until=0.0,
+        sa_dir=tmp_path / "no",
+    )
     text = out.getvalue()
     assert text.isascii()
     assert all(line.startswith("{") for line in text.splitlines())
 
 
-def test_a_huge_argv_is_truncated_with_a_mark_and_the_line_stays_under_the_cap(tmp_path: Path) -> None:
+def test_a_huge_argv_is_truncated_with_a_mark_and_the_line_stays_under_the_cap(
+    tmp_path: Path,
+) -> None:
     proc = _proc(tmp_path)
     _process(proc, 9, [b"a" * 200_000] + [b"x" * 100] * 5000)
     out = io.StringIO()
-    sensor.run(proc=proc, out=out, clock=lambda: 0.0, sleep=lambda s: None, until=0.0,
-               sa_dir=tmp_path / "no")
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: 0.0,
+        sleep=lambda s: None,
+        until=0.0,
+        sa_dir=tmp_path / "no",
+    )
     lines = out.getvalue().splitlines()
     assert all(len(line.encode()) <= sensor.MAX_LINE_BYTES for line in lines)
     exec_event = next(json.loads(line) for line in lines if '"exec"' in line)
@@ -121,8 +137,14 @@ def test_values_after_sensitive_flags_are_omitted(tmp_path: Path) -> None:
     _process(proc, 9, [b"app", b"--password", b"hunter2", b"--api-key=abc", b"--name", b"ok"])
     _, events = _run(proc, tmp_path)
     argv = next(e for e in events if e["kind"] == "exec")["data"]["argv"]
-    assert argv == ["app", "--password", sensor.OMITTED, "--api-key=" + sensor.OMITTED,
-                    "--name", "ok"]
+    assert argv == [
+        "app",
+        "--password",
+        sensor.OMITTED,
+        "--api-key=" + sensor.OMITTED,
+        "--name",
+        "ok",
+    ]
 
 
 def test_a_process_that_vanishes_midway_does_not_break_the_output(
@@ -176,7 +198,9 @@ def test_tcp6_addresses_are_decoded(tmp_path: Path) -> None:
     ]
 
 
-def test_with_a_service_account_token_mounted_it_stops_with_a_declared_status(tmp_path: Path) -> None:
+def test_with_a_service_account_token_mounted_it_stops_with_a_declared_status(
+    tmp_path: Path,
+) -> None:
     proc = _proc(tmp_path)
     sa_dir = tmp_path / "sa"
     sa_dir.mkdir()
@@ -220,8 +244,18 @@ def test_the_module_imports_no_network_process_or_bladerunner_code() -> None:
             names.add((node.module or "").split(".")[0])
         elif isinstance(node, ast.Call) and getattr(node.func, "id", "") == "__import__":
             names.add("__import__")
-    forbidden = {"socket", "http", "urllib", "subprocess", "ssl", "bladerunner", "__import__",
-                 "importlib", "ctypes", "os"} & names
+    forbidden = {
+        "socket",
+        "http",
+        "urllib",
+        "subprocess",
+        "ssl",
+        "bladerunner",
+        "__import__",
+        "importlib",
+        "ctypes",
+        "os",
+    } & names
     assert forbidden == set()
 
 
