@@ -55,7 +55,8 @@ done
 echo "bladerunner image: $IMAGE_NAME@$digest"
 
 # 2b. The pod sensor image (TASK-014): a reproducible build whose digest the sensor-attach policy
-# pins; scripts/build_images.py loads it and names it by digest on each node, as above.
+# pins; scripts/build_images.py fails unless the build is that pinned digest, then loads it, names it
+# by digest on each node and checks that the name is the same image as the loaded tag.
 KIND="$KIND" "$PYTHON" -I "$(native "$REPO_DIR/scripts/build_images.py")" --kind-load "$CLUSTER" >/dev/null
 
 # 3. What the kustomization does not apply (docs/deployment.md): the huntable namespace, the

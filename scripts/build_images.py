@@ -99,6 +99,22 @@ def with_policy_image(text: str, digest: str) -> str:
     return "".join(out)
 
 
+def require_pinned(digest: str, policy_text: str) -> None:
+    """``ValueError`` unless ``digest`` is the sensor digest the admission policy pins."""
+    pinned = policy_image(policy_text)
+    if pinned != f"{IMAGE}@{digest}":
+        raise ValueError(f"built {IMAGE}@{digest} is not the pinned {pinned}")
+
+
+def _image_id(node: str, ref: str) -> str:
+    command = [_tool("docker"), "exec", node, "crictl", "inspecti", "-o", "json", ref]
+    answer = subprocess.run(command, check=True, capture_output=True, text=True)  # nosec B603 - fixed docker arguments, no shell
+    image_id = json.loads(answer.stdout)["status"]["id"]
+    if not isinstance(image_id, str) or not image_id:
+        raise RuntimeError(f"no image id for {ref} on {node}")
+    return image_id
+
+
 def kind_load(archive: Path, cluster: str, digest: str) -> None:
     """Load the archive into each node of a kind cluster and name it by digest there.
 
@@ -119,13 +135,14 @@ def kind_load(archive: Path, cluster: str, digest: str) -> None:
         named = f"docker.io/library/{IMAGE}@{digest}"
         listing = [_tool("docker"), "exec", node, "ctr", "-n", "k8s.io", "images", "ls", "-q"]
         held = subprocess.run(listing, check=True, capture_output=True, text=True).stdout  # nosec B603 - fixed docker or kind arguments, no shell
-        if named in held.split():
-            continue  # never --force: a name already there stays as it is
-        tag = [
-            _tool("docker"), "exec", node, "ctr", "-n", "k8s.io", "images", "tag",
-            f"docker.io/library/{TAG}", named,
-        ]  # fmt: skip
-        subprocess.run(tag, check=True, capture_output=True)  # nosec B603 - fixed docker or kind arguments, no shell
+        if named not in held.split():  # never --force: a name already there stays as it is
+            tag = [
+                _tool("docker"), "exec", node, "ctr", "-n", "k8s.io", "images", "tag",
+                f"docker.io/library/{TAG}", named,
+            ]  # fmt: skip
+            subprocess.run(tag, check=True, capture_output=True)  # nosec B603 - fixed docker arguments, no shell
+        if _image_id(node, named) != _image_id(node, f"docker.io/library/{TAG}"):
+            raise RuntimeError(f"{named} on {node} is not the same image as {TAG}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -142,8 +159,9 @@ def main(argv: list[str] | None = None) -> int:
                 text = VAP.read_bytes().decode("utf-8")
                 VAP.write_text(with_policy_image(text, digest), encoding="utf-8", newline="")
             if args.kind_load:
+                require_pinned(digest, VAP.read_bytes().decode("utf-8"))
                 kind_load(archive, args.kind_load, digest)
-        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as exc:
             print(f"build_images: {exc}", file=sys.stderr)
             return 1
     print(f"{IMAGE}@{digest}")
