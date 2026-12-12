@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The pod sensor (TASK-014, E1): a standard-library program that reads a fake ``/proc`` here.
+Its output is hostile data for the controller, so it bounds everything it writes."""
+
+from __future__ import annotations
+
+import ast
+import io
+import json
+from pathlib import Path
+
+import pytest
+
+from bladerunner.podsensor import sensor
+
+SOURCE = Path(sensor.__file__)
+
+
+def _proc(tmp_path: Path) -> Path:
+    proc = tmp_path / "proc"
+    (proc / "net").mkdir(parents=True)
+    (proc / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n"
+        "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000\n"
+        "   1: 0100007F:C350 0200000A:01BB 01 00000000:00000000 00:00000000 00000000  1000\n",
+        encoding="ascii",
+    )
+    (proc / "self").mkdir()
+    return proc
+
+
+def _process(proc: Path, pid: int, argv: list[bytes], uid: int = 1000) -> Path:
+    folder = proc / str(pid)
+    folder.mkdir()
+    (folder / "cmdline").write_bytes(b"\0".join(argv) + b"\0")
+    (folder / "status").write_text(
+        f"Name:\tx\nPid:\t{pid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="ascii"
+    )
+    return folder
+
+
+def _lines(out: io.StringIO) -> list[dict[str, object]]:
+    return [json.loads(line) for line in out.getvalue().splitlines()]
+
+
+def _run(proc: Path, tmp_path: Path, *, ticks: int = 1, sa_dir: Path | None = None) -> tuple[int, list[dict[str, object]]]:
+    now = [1000.0]
+    out = io.StringIO()
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    code = sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + ticks * sensor.INTERVAL_S,
+        sa_dir=sa_dir if sa_dir is not None else tmp_path / "no-sa",
+    )
+    return code, _lines(out)
+
+
+def test_an_exec_event_carries_argv_pid_and_uid_only(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 42, [b"python", b"-c", b"print(1)\nprint(2)"], uid=1234)
+    code, events = _run(proc, tmp_path)
+    assert code == 0
+    execs = [e for e in events if e["kind"] == "exec"]
+    assert execs == [
+        {
+            "seq": execs[0]["seq"],
+            "ts": execs[0]["ts"],
+            "source": "pod",
+            "kind": "exec",
+            "data": {"argv": ["python", "-c", "print(1)\nprint(2)"], "pid": 42, "uid": 1234},
+        }
+    ]
+
+
+def test_every_line_is_one_ascii_json_object_with_a_rising_sequence(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 7, ["café\n".encode(), b"\xff\xfe"])
+    _, events = _run(proc, tmp_path, ticks=3)
+    seqs = [e["seq"] for e in events]
+    assert seqs == list(range(1, len(seqs) + 1))
+    assert events[0]["kind"] == "sensor_status"
+    assert events[0]["data"]["status"] == "AVAILABLE"
+    assert "file events: no evidence" in events[0]["data"]["reason"]
+    assert events[-1]["data"]["reason"] == "until reached"
+    assert any(e["kind"] == "heartbeat" for e in events)
+
+
+def test_the_output_is_ascii_and_has_no_raw_newline_inside_a_line(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 7, ["ñ\nfake-line".encode()])
+    out = io.StringIO()
+    sensor.run(proc=proc, out=out, clock=lambda: 0.0, sleep=lambda s: None, until=0.0,
+               sa_dir=tmp_path / "no")
+    text = out.getvalue()
+    assert text.isascii()
+    assert all(line.startswith("{") for line in text.splitlines())
+
+
+def test_a_huge_argv_is_truncated_with_a_mark_and_the_line_stays_under_the_cap(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 9, [b"a" * 200_000] + [b"x" * 100] * 5000)
+    out = io.StringIO()
+    sensor.run(proc=proc, out=out, clock=lambda: 0.0, sleep=lambda s: None, until=0.0,
+               sa_dir=tmp_path / "no")
+    lines = out.getvalue().splitlines()
+    assert all(len(line.encode()) <= sensor.MAX_LINE_BYTES for line in lines)
+    exec_event = next(json.loads(line) for line in lines if '"exec"' in line)
+    assert exec_event["data"]["truncated"] is True
+    assert len(exec_event["data"]["argv"]) <= sensor.MAX_ARGV_ITEMS
+
+
+def test_values_after_sensitive_flags_are_omitted(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 9, [b"app", b"--password", b"hunter2", b"--api-key=abc", b"--name", b"ok"])
+    _, events = _run(proc, tmp_path)
+    argv = next(e for e in events if e["kind"] == "exec")["data"]["argv"]
+    assert argv == ["app", "--password", sensor.OMITTED, "--api-key=" + sensor.OMITTED,
+                    "--name", "ok"]
+
+
+def test_a_process_that_vanishes_midway_does_not_break_the_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+    gone = _process(proc, 5, [b"short-lived"])
+    _process(proc, 6, [b"stays"])
+    real = sensor._read_status_uid
+
+    def vanish(folder: Path) -> int:
+        if folder == gone:
+            raise FileNotFoundError(folder)
+        return real(folder)
+
+    monkeypatch.setattr(sensor, "_read_status_uid", vanish)
+    code, events = _run(proc, tmp_path)
+    assert code == 0
+    assert [e["data"]["argv"] for e in events if e["kind"] == "exec"] == [["stays"]]
+
+
+def test_a_process_is_reported_once(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 6, [b"agent"])
+    (proc / "7").mkdir()  # a kernel thread: no cmdline, nothing to report
+    (proc / "7" / "cmdline").write_bytes(b"")
+    (proc / "7" / "status").write_text("Uid:\t0\t0\t0\t0\n", encoding="ascii")
+    _, events = _run(proc, tmp_path, ticks=4)
+    assert len([e for e in events if e["kind"] == "exec"]) == 1
+
+
+def test_connections_come_from_proc_net_tcp(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _, events = _run(proc, tmp_path)
+    nets = [e["data"] for e in events if e["kind"] == "net"]
+    assert {"dst": "10.0.0.2", "port": 443, "proto": "tcp", "state": "ESTABLISHED"} in nets
+    assert {"dst": "127.0.0.1", "port": 8080, "proto": "tcp", "state": "LISTEN"} in nets
+
+
+def test_tcp6_addresses_are_decoded(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    (proc / "net" / "tcp6").write_text(
+        "  sl  local_address remote_address st\n"
+        "   0: 00000000000000000000000001000000:1F90 00000000000000000000000001000000:01BB 01 x\n"
+        "   1: garbage\n",
+        encoding="ascii",
+    )
+    _, events = _run(proc, tmp_path)
+    assert {"dst": "::1", "port": 443, "proto": "tcp", "state": "ESTABLISHED"} in [
+        e["data"] for e in events if e["kind"] == "net"
+    ]
+
+
+def test_with_a_service_account_token_mounted_it_stops_with_a_declared_status(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    sa_dir = tmp_path / "sa"
+    sa_dir.mkdir()
+    code, events = _run(proc, tmp_path, sa_dir=sa_dir)
+    assert code == sensor.EXIT_TOKEN_PRESENT
+    assert [e["data"] for e in events] == [
+        {"sensor": "pod", "status": "UNAVAILABLE", "reason": "service account token mounted"}
+    ]
+
+
+def test_an_unreadable_proc_is_declared_not_silent(tmp_path: Path) -> None:
+    code, events = _run(tmp_path / "missing", tmp_path)
+    assert code == sensor.EXIT_NO_PROC
+    assert events[-1]["data"]["status"] == "UNAVAILABLE"
+
+
+def test_main_takes_no_arguments_and_runs_for_its_fixed_lifetime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run(**kwargs: object) -> int:
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(sensor, "run", fake_run)
+    monkeypatch.setattr(sensor.time, "time", lambda: 50.0)
+    assert sensor.main([]) == 0
+    assert seen["until"] == 50.0 + sensor.LIFETIME_S
+    assert sensor.LIFETIME_S == 4 * 3600
+    assert sensor.main(["--until", "x"]) == sensor.EXIT_USAGE
+
+
+def test_the_module_imports_no_network_process_or_bladerunner_code() -> None:
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.add((node.module or "").split(".")[0])
+        elif isinstance(node, ast.Call) and getattr(node.func, "id", "") == "__import__":
+            names.add("__import__")
+    forbidden = {"socket", "http", "urllib", "subprocess", "ssl", "bladerunner", "__import__",
+                 "importlib", "ctypes", "os"} & names
+    assert forbidden == set()
+
+
+def test_it_never_reads_environ_exe_cwd_or_fd() -> None:
+    text = SOURCE.read_text(encoding="utf-8")
+    for name in ('"environ"', '"exe"', '"cwd"', '"fd"', '"root"', '"mem"'):
+        assert name not in text
