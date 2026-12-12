@@ -26,13 +26,26 @@ container, which sends the engine each observation already normalized and redact
   in any other way (its TTL, a conclusion), which the sweep thread does every
   ``SWEEP_PERIOD_S``; ``regrant`` until the new expiry when ``extend`` is accepted. The granter's
   reaper deletes whatever these orders miss at its ``expires-at``.
+* The evidence quota (``EvidenceQuota``): one byte budget over every session of the process,
+  open and closed, counted in blocks of ``BLOCK_BYTES`` as the kubelet counts the evidence
+  ``emptyDir``, and started from what is on disk (a restarted engine container keeps the
+  volume). ``EVIDENCE_QUOTA_BYTES`` plus ``EVIDENCE_HEADROOM_BYTES`` is the volume's
+  ``sizeLimit`` (``EVIDENCE_VOLUME_BYTES``): what a compromised controller can make the engine
+  write (events, opens, checkpoints) is refused with ``EvidenceQuotaExceeded`` once it would not
+  fit; what ends a session (its transitions, its seal) and the nonce store are always written,
+  from the headroom, so the pod is never evicted for its evidence. An event from the controller
+  is bounded by the normalizer's limit (``Limits().event``, 256 KiB: ``EventTooLarge``), and
+  the checkpoints written by an unsigned relayed command by ``MAX_RELAYED_CHECKPOINTS`` per
+  session (``CheckpointLimit``).
 * ``engine_handlers`` answers the controller on the engine socket: ``session.record`` and
   ``session.abort``, each argument checked as hostile input.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 import threading
 from collections.abc import Callable, Mapping
@@ -43,6 +56,7 @@ from typing import Final
 
 from bladerunner.controller.wire import Handler, RequestRefused
 from bladerunner.hunt.clock import Clock, SystemClock
+from bladerunner.hunt.events.normalizer import Limits
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
@@ -71,6 +85,16 @@ _OPTIONAL_KEYS: Final = frozenset({"observed_at"})
 _UNTRUSTED_KEYS: Final = frozenset({"untrusted", "quoted", "truncated", "length", "fingerprint"})
 _MAX_TEXT_LENGTH: Final = 1024 * 1024 * 1024  # as event.v1.json bounds it
 _ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
+MAX_EVENT_BYTES: Final = Limits().event  # 256 KiB, as the normalizer bounds what it makes
+# The evidence volume (controller.yaml, ``evidence`` emptyDir ``sizeLimit``) and its split.
+EVIDENCE_VOLUME_BYTES: Final = 1024 * 1024 * 1024
+EVIDENCE_HEADROOM_BYTES: Final = 256 * 1024 * 1024  # transitions, seals and the nonce store
+EVIDENCE_QUOTA_BYTES: Final = EVIDENCE_VOLUME_BYTES - EVIDENCE_HEADROOM_BYTES
+BLOCK_BYTES: Final = 4096  # what one file or folder takes at least
+OPEN_RESERVE_BYTES: Final = 64 * 1024  # an open: its folders, session.json, first transitions
+EVENT_ENVELOPE_BYTES: Final = 2048  # what the evidence adds to an event's payload
+CHECKPOINT_RESERVE_BYTES: Final = 16 * 1024
+MAX_RELAYED_CHECKPOINTS: Final = 128  # per session, by an unsigned relayed command
 
 
 @dataclass(frozen=True)
@@ -85,6 +109,62 @@ class EngineParts:
 
 
 EngineFactory = Callable[[EngineParts], PolicyEngine]
+
+
+def _blocks(size: int) -> int:
+    return max(1, -(-size // BLOCK_BYTES)) * BLOCK_BYTES
+
+
+class EvidenceQuotaExceeded(Exception):
+    """What was asked would take the evidence past the process's quota."""
+
+
+class EventTooLarge(ValueError):
+    """An event from the controller is over the normalizer's limit."""
+
+
+class CheckpointLimit(Exception):
+    """The session took ``MAX_RELAYED_CHECKPOINTS`` checkpoints from relayed commands."""
+
+
+class EvidenceQuota:
+    """The bytes of evidence of the process, in blocks, against its quota. Thread-safe."""
+
+    def __init__(self, limit: int, used: int = 0) -> None:
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("the evidence quota must be a positive integer")
+        self._limit = limit
+        self._used = used
+        self._lock = threading.Lock()
+
+    @classmethod
+    def on_disk(cls, root: Path, limit: int) -> EvidenceQuota:
+        """The quota with what is under ``root`` already counted: every file and folder."""
+        used = 0
+        for folder, folders, files in os.walk(root):
+            used += BLOCK_BYTES * len(folders)
+            for name in files:
+                try:
+                    used += _blocks(os.lstat(os.path.join(folder, name)).st_size)
+                except OSError:
+                    used += BLOCK_BYTES
+        return cls(limit, used)
+
+    @property
+    def used(self) -> int:
+        with self._lock:
+            return self._used
+
+    def require(self, size: int) -> None:
+        """``EvidenceQuotaExceeded`` unless ``size`` more bytes fit."""
+        with self._lock:
+            if self._used + _blocks(size) > self._limit:
+                raise EvidenceQuotaExceeded(f"the evidence quota of {self._limit} bytes is spent")
+
+    def charge(self, size: int) -> None:
+        """Count bytes written: never refused, so what ends a session is always written."""
+        with self._lock:
+            self._used += _blocks(size)
 
 
 def _is_controller_event(source: str, kind: str, event: object) -> bool:
@@ -141,7 +221,20 @@ class _EngineSession(HuntSession):
 
 class _ControllerRedacted(EvidenceStore):
     """The evidence of an engine session: observations were redacted by the controller's
-    per-session worker, so they are stored as they came."""
+    per-session worker, so they are stored as they came. Every write counts in the process's
+    ``EvidenceQuota``."""
+
+    def __init__(
+        self, root: Path, info: SessionInfo, *, quota: EvidenceQuota, clock: Clock | None = None
+    ) -> None:
+        self._quota = quota
+        quota.charge(2 * BLOCK_BYTES)  # the session's folder and its events folder
+        super().__init__(root, info, clock=clock)
+
+    def _write(self, name: str, data: bytes) -> str:
+        digest = super()._write(name, data)
+        self._quota.charge(len(data))
+        return digest
 
     def redact_observation(
         self, payload: object, stop: Callable[[], bool] | None = None
@@ -170,10 +263,13 @@ class EngineSessions:
         max_sessions: int = MAX_SESSIONS,
         extension_verifiers: Callable[[HuntSession], ExtensionVerifier] | None = None,
         signer_config: str | None = None,
+        evidence_quota: int = EVIDENCE_QUOTA_BYTES,
     ) -> None:
         """``extension_verifiers`` gives each session its extension verifier; without it every
         extension is denied. ``signer_config`` is the path the process loaded its signer
-        configuration from: every session records it in ``session.json``."""
+        configuration from: every session records it in ``session.json``.
+        ``evidence_quota`` is the bytes the evidence of every session may take (see the module);
+        what is under ``evidence_root`` already counts."""
         if type(cancel_sender) is not CancelSender:
             raise TypeError("cancel_sender must be a CancelSender")
         if type(grant_sender) is not GrantSender:
@@ -188,6 +284,8 @@ class EngineSessions:
         self._grants = grant_sender
         self._extensions = extension_verifiers
         self._signer_config = signer_config
+        self._quota = EvidenceQuota.on_disk(evidence_root, evidence_quota)
+        self._checkpoints: dict[str, int] = {}  # relayed checkpoints taken, per open session
         self._factory = engine_factory
         self._clock = clock or SystemClock()
         self._max = max_sessions
@@ -208,12 +306,13 @@ class EngineSessions:
         return self._policy
 
     def _store(self, info: SessionInfo) -> EvidenceStore:
-        return _ControllerRedacted(self._root, info, clock=self._clock)
+        return _ControllerRedacted(self._root, info, quota=self._quota, clock=self._clock)
 
     def _open_ones(self) -> dict[str, tuple[HuntSession, PolicyEngine]]:
         """The open sessions. Each one found closed is forgotten and its bindings revoked."""
         for session_id in [i for i, (s, _) in self._sessions.items() if s.state is State.CLOSED]:
             del self._sessions[session_id]
+            self._checkpoints.pop(session_id, None)
             with self._revoke_lock:
                 asked = session_id in self._revoke_asked
                 self._revoke_asked.discard(session_id)
@@ -254,6 +353,7 @@ class EngineSessions:
         with self._lock:
             if len(self._open_ones()) >= self._max:
                 raise TooManySessions(f"{self._max} sessions are open")
+            self._quota.require(OPEN_RESERVE_BYTES)
             session = _EngineSession(
                 scope,
                 ttl,
@@ -301,11 +401,30 @@ class EngineSessions:
         return None if found is None else found[1]
 
     def record(self, session_id: str, source: str, type: str, event: Mapping[str, object]) -> str:
-        """Store the controller's event in the session; ``KeyError`` if it is not open."""
+        """Store the controller's event in the session; ``KeyError`` if it is not open,
+        ``EventTooLarge`` over ``MAX_EVENT_BYTES``, ``EvidenceQuotaExceeded`` if it does not fit."""
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
+        try:
+            size = len(json.dumps(event, separators=(",", ":")))  # as the normalizer counts it
+        except (TypeError, ValueError, RecursionError):
+            raise ValueError("the event is not JSON") from None
+        if size > MAX_EVENT_BYTES:
+            raise EventTooLarge(f"the event is over {MAX_EVENT_BYTES} bytes")
+        self._quota.require(size + EVENT_ENVELOPE_BYTES)
         return session.record(source, type, event)
+
+    def allow_checkpoint(self, session_id: str) -> None:
+        """For a relayed command about to write a checkpoint in the open session ``session_id``:
+        ``CheckpointLimit`` past ``MAX_RELAYED_CHECKPOINTS``, ``EvidenceQuotaExceeded`` if it
+        does not fit. Counted when allowed."""
+        with self._lock:
+            taken = self._checkpoints.get(session_id, 0)
+            if taken >= MAX_RELAYED_CHECKPOINTS:
+                raise CheckpointLimit(f"{MAX_RELAYED_CHECKPOINTS} checkpoints were taken")
+            self._quota.require(CHECKPOINT_RESERVE_BYTES)
+            self._checkpoints[session_id] = taken + 1
 
     def abort(self, session_id: str, actor: str, *, detail: str = "operator") -> State:
         """Abort the session; it never waits for an action, the cancel's post or the revoke's."""
@@ -394,6 +513,10 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
             raise RequestRefused("no_session") from None
         except LimitExceeded:
             raise RequestRefused("limit_exceeded") from None
+        except EventTooLarge:
+            raise RequestRefused("event_too_large") from None
+        except EvidenceQuotaExceeded:
+            raise RequestRefused("evidence_quota") from None
         except ValueError:
             raise RequestRefused("bad_request") from None
         return {"citation": citation}

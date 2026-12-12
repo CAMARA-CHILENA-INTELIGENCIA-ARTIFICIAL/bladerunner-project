@@ -24,7 +24,9 @@ engine verified.
   lifecycle closes an open session on a person's request); with an action in progress or a
   containment not verified it is refused (``not_closable``): ``abort`` stops anything.
 * ``session.extension_request`` writes a checkpoint and returns the bytes to sign for an
-  extension; ``session.extend`` takes those bytes and their signatures.
+  extension; ``session.extend`` takes those bytes and their signatures. The checkpoints these
+  unsigned commands write (this one and ``proposals.show``) are capped per session
+  (``checkpoint_limit``) and count in the evidence quota (``evidence_quota``).
 * ``proposals.list``, ``proposals.show`` (writes the checkpoint of what was shown and returns the
   bytes to sign) and ``proposals.submit_approval``: the engine decides with the approval it
   verified, and executes only a decision that **required** a signature and found it; the action
@@ -45,7 +47,12 @@ from pydantic import ValidationError
 
 from bladerunner.approval.verifier import MAX_PAYLOAD_BYTES, MAX_SIGNATURES
 from bladerunner.controller.wire import Handler, RequestRefused
-from bladerunner.engine.sessions import EngineSessions, TooManySessions
+from bladerunner.engine.sessions import (
+    CheckpointLimit,
+    EngineSessions,
+    EvidenceQuotaExceeded,
+    TooManySessions,
+)
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import PROPOSAL_ID, ApprovalRequest, TargetRef
 from bladerunner.hunt.session import (
@@ -149,6 +156,14 @@ class Operations:
             raise RequestRefused("no_session")
         return session_id, session, engine
 
+    def _allow_checkpoint(self, session_id: str) -> None:
+        try:
+            self._sessions.allow_checkpoint(session_id)
+        except CheckpointLimit:
+            raise RequestRefused("checkpoint_limit") from None
+        except EvidenceQuotaExceeded:
+            raise RequestRefused("evidence_quota") from None
+
     def _outcome(self, session_id: str, proposal_id: str, **values: object) -> None:
         with self._lock:
             found = self._outcomes.setdefault(session_id, {}).setdefault(proposal_id, {})
@@ -182,6 +197,8 @@ class Operations:
             raise RequestRefused("not_huntable") from None
         except TooManySessions:
             raise RequestRefused("too_many_sessions") from None
+        except EvidenceQuotaExceeded:
+            raise RequestRefused("evidence_quota") from None
         except EngineError:
             raise RequestRefused("not_opened") from None
         except (ValueError, ValidationError):
@@ -259,6 +276,7 @@ class Operations:
         if uid is None:
             raise RequestRefused("target_not_found")
         expires = session.expires_at + extra
+        self._allow_checkpoint(session.info.session_id)
         try:
             checkpoint = session.checkpoint(actor=actor)
         except TransitionRejected:
@@ -316,6 +334,7 @@ class Operations:
         record = session.current_proposal
         if record is None or record.proposal_id != proposal_id:
             raise RequestRefused("no_proposal")
+        self._allow_checkpoint(session.info.session_id)
         try:
             checkpoint = session.checkpoint(actor=actor, proposal_id=proposal_id)
         except TransitionRejected:

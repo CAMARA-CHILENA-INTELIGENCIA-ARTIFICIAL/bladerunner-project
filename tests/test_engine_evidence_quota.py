@@ -11,6 +11,7 @@ the checkpoints the unsigned relayed commands write."""
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -57,7 +58,7 @@ def _event(size: int) -> dict[str, object]:
         "signals": [],
         "limits_hit": [],
     }
-    event["fields"] = {"blob": "a" * (size - len(str(event)))}
+    event["fields"] = {"blob": "a" * (size - len(json.dumps(event, separators=(",", ":"))))}
     return event
 
 
@@ -191,8 +192,9 @@ def test_a_checkpoint_is_refused_once_the_quota_is_spent(
     rig = _rig(tmp_path, evidence_quota=300 * KIB)
     rigs.append(rig)
     session_id = rig.start("observe")
-    with pytest.raises(RequestRefused):
-        for _ in range(100):
-            _record(rig, session_id, _event(40 * KIB))
+    for size in (40 * KIB, 1 * KIB):  # fill it to the last few blocks
+        with pytest.raises(RequestRefused):
+            for _ in range(200):
+                _record(rig, session_id, _event(size))
     ask = {"session_id": session_id, "actor": "carol", "extra_s": 600}
     assert _refused(rig, "session.extension_request", **ask) == "evidence_quota"
