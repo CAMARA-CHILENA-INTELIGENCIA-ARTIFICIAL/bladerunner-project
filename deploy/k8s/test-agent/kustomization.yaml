@@ -1,0 +1,7 @@
+# kubectl apply -k deploy/k8s/test-agent (deploy/kind/up.sh, with the image's real digest).
+# Before: the Secret fake-creds (key api-key), made at deploy time, never committed.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - agent.yaml

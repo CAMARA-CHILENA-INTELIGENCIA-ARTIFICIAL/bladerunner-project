@@ -30,29 +30,41 @@ k wait --for=condition=Ready nodes --all --timeout=300s
 # names its digest ref import-<date>@..., so the CRI could not resolve bladerunner@<digest>: the
 # digest ref is made from the tag kind loaded (never --force), and the CRI must give it the same
 # image ID as the tag (the spike's load_agent.sh does the same).
-IMAGE_NAME=docker.io/library/bladerunner
-IMAGE_TAG="$IMAGE_NAME:0.1.0"
-docker build --quiet --provenance=false --sbom=false -f "$(native "$REPO_DIR/deploy/images/bladerunner/Dockerfile")" \
-  -t "$IMAGE_TAG" "$(native "$REPO_DIR")" >/dev/null
-"$KIND" load docker-image "$IMAGE_TAG" --name "$CLUSTER" >/dev/null
 image_id() {  # image_id <node> <ref>: the CRI image ID
   docker exec "$1" crictl inspecti -o json "$2" \
     | "$PYTHON" -I -c 'import json,sys; print(json.load(sys.stdin)["status"]["id"])' | tr -d '\r'
 }
-digest=""
-for node in $("$KIND" get nodes --name "$CLUSTER" | tr -d '\r'); do
-  target="$(docker exec "$node" ctr -n k8s.io images ls 2>/dev/null \
-    | awk -v t="$IMAGE_TAG" '$1 == t {print $3}')"
-  [[ "$target" =~ ^sha256:[0-9a-f]{64}$ ]] || die "$IMAGE_TAG is not on $node"
-  [ -z "$digest" ] || [ "$digest" = "$target" ] || die "the nodes hold different $IMAGE_TAG"
-  digest="$target"
-  if ! docker exec "$node" ctr -n k8s.io images ls -q | grep -qx "$IMAGE_NAME@$digest"; then
-    docker exec "$node" ctr -n k8s.io images tag "$IMAGE_TAG" "$IMAGE_NAME@$digest" >/dev/null
-  fi
-  [ "$(image_id "$node" "$IMAGE_NAME@$digest")" = "$(image_id "$node" "$IMAGE_TAG")" ] \
-    || die "on $node the CRI does not resolve $IMAGE_NAME@$digest to $IMAGE_TAG"
-done
+load_by_digest() {  # load_by_digest <name> <tag>: load the tag, name it by digest, print the digest
+  local name=$1 tag=$2 found="" node target
+  "$KIND" load docker-image "$tag" --name "$CLUSTER" >/dev/null
+  for node in $("$KIND" get nodes --name "$CLUSTER" | tr -d '\r'); do
+    target="$(docker exec "$node" ctr -n k8s.io images ls 2>/dev/null \
+      | awk -v t="$tag" '$1 == t {print $3}')"
+    [[ "$target" =~ ^sha256:[0-9a-f]{64}$ ]] || die "$tag is not on $node"
+    [ -z "$found" ] || [ "$found" = "$target" ] || die "the nodes hold different $tag"
+    found="$target"
+    if ! docker exec "$node" ctr -n k8s.io images ls -q | grep -qx "$name@$found"; then
+      docker exec "$node" ctr -n k8s.io images tag "$tag" "$name@$found" >/dev/null
+    fi
+    [ "$(image_id "$node" "$name@$found")" = "$(image_id "$node" "$tag")" ] \
+      || die "on $node the CRI does not resolve $name@$found to $tag"
+  done
+  echo "$found"
+}
+IMAGE_NAME=docker.io/library/bladerunner
+IMAGE_TAG="$IMAGE_NAME:0.1.0"
+docker build --quiet --provenance=false --sbom=false -f "$(native "$REPO_DIR/deploy/images/bladerunner/Dockerfile")" \
+  -t "$IMAGE_TAG" "$(native "$REPO_DIR")" >/dev/null
+digest="$(load_by_digest "$IMAGE_NAME" "$IMAGE_TAG")"
 echo "bladerunner image: $IMAGE_NAME@$digest"
+
+# 2c. The benign test agent's image (B3, TASK-014 E6), loaded and named by digest the same way.
+AGENT_NAME=docker.io/bladerunner/test-agent
+AGENT_TAG="$AGENT_NAME:kind"
+docker build --quiet --provenance=false --sbom=false -t "$AGENT_TAG" \
+  "$(native "$REPO_DIR/deploy/images/test-agent")" >/dev/null
+agent_digest="$(load_by_digest "$AGENT_NAME" "$AGENT_TAG")"
+echo "test agent image: $AGENT_NAME@$agent_digest"
 
 # 2b. The pod sensor image (TASK-014): a reproducible build whose digest the sensor-attach policy
 # pins; scripts/build_images.py fails unless the build is that pinned digest, then loads it, names it
@@ -104,10 +116,41 @@ YAML
 images="$(grep -E '^\s*(- )?image:' "$work/bladerunner-system.yaml" | awk '{print $NF}' | sort -u)"
 [ "$images" = "$IMAGE_NAME@$digest" ] || die "rendered images are not $IMAGE_NAME@$digest: $images"
 k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.yaml")"
+# E5: the observe ClusterRole of earlier deployments is gone (a session's own Role replaced it).
+k delete clusterrole bladerunner-session-observe --ignore-not-found
 # The policy files are mounted with subPath, which never sees a ConfigMap update: restart the
 # pods that read it so a policy change takes effect (docs/deployment.md).
 k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bladerunner-granter
 for deploy in bladerunner-controller bladerunner-granter bladerunner-actuator; do
   k -n bladerunner-system rollout status "deploy/$deploy" --timeout=300s
 done
+
+# 5. The benign test agent (TASK-014, E6): its fake credentials, made here with a random fake
+# value and never committed, then deploy/k8s/test-agent with the image's real digest.
+if ! k -n agents get secret fake-creds >/dev/null 2>&1; then
+  "$PYTHON" -I -c 'import secrets, sys; open(sys.argv[1], "w").write("FAKE-" + secrets.token_hex(16))' \
+    "$(native "$work/fake_api_key")"
+  k -n agents create secret generic fake-creds --from-file="api-key=$(native "$work/fake_api_key")" >/dev/null
+  rm -f "$work/fake_api_key"
+fi
+mkdir -p "$work/agent-overlay"
+cp -R "$REPO_DIR/deploy/k8s/test-agent" "$work/agent-base"
+cat > "$work/agent-overlay/kustomization.yaml" <<YAML
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../agent-base
+images:
+  - name: docker.io/bladerunner/test-agent
+    digest: $agent_digest
+YAML
+"$KUBECTL" kustomize --load-restrictor LoadRestrictionsNone "$(native "$work/agent-overlay")" \
+  > "$work/test-agent.yaml"
+images="$(grep -E '^\s*(- )?image:' "$work/test-agent.yaml" | awk '{print $NF}' | sort -u)"
+[ "$images" = "$AGENT_NAME@$agent_digest" ] || die "rendered agent images are not $AGENT_NAME@$agent_digest"
+# A Pod's image cannot change in place: a new digest replaces the pod.
+current="$(k -n agents get pod benign-agent -o jsonpath='{.spec.containers[0].image}' 2>/dev/null || true)"
+[ -z "$current" ] || [ "$current" = "$AGENT_NAME@$agent_digest" ] || k -n agents delete pod benign-agent --wait=true
+k apply --server-side --force-conflicts -f "$(native "$work/test-agent.yaml")"
+k -n agents wait --for=condition=Ready pod/benign-agent --timeout=180s
 echo "kind-bladerunner is up (context $CONTEXT, kubeconfig $KEPT_KUBECONFIG)"

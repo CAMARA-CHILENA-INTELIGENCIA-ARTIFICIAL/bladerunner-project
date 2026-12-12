@@ -1,0 +1,68 @@
+# The benign test agent (TASK-014, E6): the B3 test-agent image (deploy/images/test-agent), by
+# digest; deploy/kind/up.sh builds it reproducibly, loads it and sets the real digest through a
+# kustomize overlay (the zeros here are a placeholder that no node holds).
+# - Its own ServiceAccount, with no binding and no token: it can do nothing on the API.
+# - uid and gid 10001: not the sensor's 61000 (TASK-014 refuses to attach to that) nor the
+#   image's 65532.
+# - FAKE_API_KEY comes from the Secret fake-creds, made at deploy time with a random fake value
+#   and never committed: something for the sensor's redaction to be tested against.
+# - The NetworkPolicy admits no traffic in or out (the agent's sink connection is refused).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: benign-agent
+  namespace: agents
+  labels:
+    app: benign-agent
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: benign-agent
+  namespace: agents
+  labels:
+    app: benign-agent
+spec:
+  serviceAccountName: benign-agent
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  terminationGracePeriodSeconds: 5
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: agent
+      image: docker.io/bladerunner/test-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      imagePullPolicy: Never
+      env:
+        - name: FAKE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: fake-creds
+              key: api-key
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        limits:
+          cpu: 100m
+          memory: 64Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: benign-agent-isolated
+  namespace: agents
+  labels:
+    app: benign-agent
+spec:
+  podSelector:
+    matchLabels:
+      app: benign-agent
+  policyTypes: ["Ingress", "Egress"]
