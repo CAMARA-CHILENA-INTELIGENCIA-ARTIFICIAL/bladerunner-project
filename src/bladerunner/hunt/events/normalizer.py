@@ -154,6 +154,28 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
         "proto": _choice("tcp", "udp", "icmp", "icmpv6", "sctp"),
         "namespace": _NAMESPACE,
     },
+    # A TCP connection the pod sensor read in /proc/net/tcp* (TASK-014, E4): the peer, or the
+    # local address of a listening socket, and the kernel's state name.
+    ("pod", "net"): {
+        "dst": _TEXT,
+        "port": _int(65_535),
+        "proto": _choice("tcp", "udp", "icmp", "icmpv6", "sctp"),
+        "state": _choice(
+            "ESTABLISHED",
+            "SYN_SENT",
+            "SYN_RECV",
+            "FIN_WAIT1",
+            "FIN_WAIT2",
+            "TIME_WAIT",
+            "CLOSE",
+            "CLOSE_WAIT",
+            "LAST_ACK",
+            "LISTEN",
+            "CLOSING",
+            "OTHER",
+        ),
+        "namespace": _NAMESPACE,
+    },
     ("pod", "file"): {
         "path": _TEXT,
         "op": _choice("open", "read", "write", "create", "delete", "rename", "chmod", "chown"),

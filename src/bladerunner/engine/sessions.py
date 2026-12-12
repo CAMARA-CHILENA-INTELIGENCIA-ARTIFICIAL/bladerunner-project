@@ -37,8 +37,10 @@ container, which sends the engine each observation already normalized and redact
   is bounded by the normalizer's limit (``Limits().event``, 256 KiB: ``EventTooLarge``), and
   the checkpoints written by an unsigned relayed command by ``MAX_RELAYED_CHECKPOINTS`` per
   session (``CheckpointLimit``).
-* ``engine_handlers`` answers the controller on the engine socket: ``session.record`` and
-  ``session.abort``, each argument checked as hostile input.
+* ``engine_handlers`` answers the controller on the engine socket: ``session.record``,
+  ``session.sensor_status`` (the pod sensor's DEGRADED or UNAVAILABLE, with a fixed code of the
+  controller's stream reader, TASK-014 E4) and ``session.abort``, each argument checked as
+  hostile input.
 """
 
 from __future__ import annotations
@@ -85,6 +87,9 @@ _OPTIONAL_KEYS: Final = frozenset({"observed_at"})
 _UNTRUSTED_KEYS: Final = frozenset({"untrusted", "quoted", "truncated", "length", "fingerprint"})
 _MAX_TEXT_LENGTH: Final = 1024 * 1024 * 1024  # as event.v1.json bounds it
 _ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
+POD_SENSOR: Final = "pod"  # the sensor of ``session.sensor_status`` (TASK-014, E4)
+SENSOR_STATES: Final = frozenset({"DEGRADED", "UNAVAILABLE"})
+_CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_EVENT_BYTES: Final = Limits().event  # 256 KiB, as the normalizer bounds what it makes
 # The evidence volume (controller.yaml, ``evidence`` emptyDir ``sizeLimit``) and its split.
 EVIDENCE_VOLUME_BYTES: Final = 1024 * 1024 * 1024
@@ -415,6 +420,15 @@ class EngineSessions:
         self._quota.require(size + EVENT_ENVELOPE_BYTES)
         return session.record(source, type, event)
 
+    def sensor_status(self, session_id: str, status: str, reason: str) -> str:
+        """Record the controller's ``DEGRADED`` or ``UNAVAILABLE`` for the session's pod sensor
+        (TASK-014, E4), with the controller's fixed code; ``KeyError`` if it is not open."""
+        session = self._session(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        self._quota.require(EVENT_ENVELOPE_BYTES)
+        return session.record_unavailable(POD_SENSOR, reason, status=status)
+
     def allow_checkpoint(self, session_id: str) -> None:
         """For a relayed command about to write a checkpoint in the open session ``session_id``:
         ``CheckpointLimit`` past ``MAX_RELAYED_CHECKPOINTS``, ``EvidenceQuotaExceeded`` if it
@@ -536,4 +550,23 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
     def status(args: Mapping[str, object]) -> object:
         return {"sessions": sessions.summary(), "pending_revokes": sessions.pending_revokes()}
 
-    return {"session.record": record, "session.abort": abort, "status": status}
+    def sensor_status(args: Mapping[str, object]) -> object:
+        if set(args) != {"session_id", "status", "reason"}:
+            raise RequestRefused("bad_request")
+        session_id, state, reason = (_text(args, n) for n in ("session_id", "status", "reason"))
+        if state not in SENSOR_STATES or not _CODE.fullmatch(reason):
+            raise RequestRefused("bad_request")
+        try:
+            citation = sessions.sensor_status(session_id, state, reason)
+        except KeyError:
+            raise RequestRefused("no_session") from None
+        except EvidenceQuotaExceeded:
+            raise RequestRefused("evidence_quota") from None
+        return {"citation": citation}
+
+    return {
+        "session.record": record,
+        "session.sensor_status": sensor_status,
+        "session.abort": abort,
+        "status": status,
+    }

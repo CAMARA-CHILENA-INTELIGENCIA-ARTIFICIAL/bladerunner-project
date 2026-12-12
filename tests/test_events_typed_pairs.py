@@ -30,7 +30,8 @@ FILE = ("pod", "file")
 STATUS = ("sensors", "sensor_status")
 TEXT = ("pod", "text")
 LIMIT = ("sensors", "limit_exceeded")
-PAIRS = (EXEC, NET, FILE, STATUS, TEXT, LIMIT)
+POD_NET = ("pod", "net")  # TASK-014, E4: the pod sensor's connections
+PAIRS = (EXEC, NET, POD_NET, FILE, STATUS, TEXT, LIMIT)
 COUNTS = (
     "dropped_rate",
     "dropped_sensor_bytes",

@@ -106,11 +106,13 @@ def test_the_pod_net_pair_is_registered_and_typed() -> None:
         {"dst", "port", "proto", "state", "namespace"}
     )
     fields = {"dst": "10.0.0.9", "port": 9000, "proto": "tcp", "state": "ESTABLISHED"}
-    event = normalize("pod", "net", fields, fingerprint=lambda text: "secret:hmac-sha256:0").event
+    event = normalize(
+        "pod", "net", fields, fingerprint=lambda text: "secret:hmac-sha256:" + "0" * 16
+    ).event
     assert validate_event(event) == []
     assert event["fields"]["port"] == 9000 and event["fields"]["state"] == "ESTABLISHED"
     odd = normalize("pod", "net", {**fields, "state": "NOPE"}, fingerprint=lambda t: "x").event
-    assert "state" not in odd["fields"]
+    assert odd["fields"]["state"]["untrusted"] is True  # not a state name: kept as hostile text
 
 
 # --- hostile lines ---------------------------------------------------------------------------------
@@ -412,3 +414,20 @@ def test_the_module_reads_no_token_and_runs_no_process() -> None:
     source = Path(sensor_stream.__file__).read_text(encoding="utf-8")
     for banned in ("subprocess", "os.system", "eval(", "exec("):
         assert banned not in source
+
+
+def test_read_sensor_follows_the_sessions_container_with_the_line_cap() -> None:
+    asked: list[tuple[str, Any, int]] = []
+
+    class Client:
+        def stream_lines(self, path: str, query: Any, cap: int) -> Iterator[bytes | None]:
+            asked.append((path, query, cap))
+            yield _line(1)
+
+    spy = Spy()
+    sensor_stream.read_sensor(Client(), "agents", "agent-0", _stream(spy))
+    assert asked == [
+        ("/api/v1/namespaces/agents/pods/agent-0/log", log_query(SESSION), MAX_LINE_BYTES)
+    ]
+    assert len(spy.records) == 1
+    assert spy.statuses == [(SESSION, "UNAVAILABLE", "stream_ended")]

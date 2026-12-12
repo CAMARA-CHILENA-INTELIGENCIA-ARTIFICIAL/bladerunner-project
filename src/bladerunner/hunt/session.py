@@ -1005,16 +1005,12 @@ class HuntSession(_EngineGate, _ApprovalGate):
             use = self._uses.get(source)
             return dict(use.totals) if use else dict.fromkeys((*_DROPS, "signals"), 0)
 
-    def record_unavailable(self, sensor: str, reason: str) -> str:
-        """Record that a sensor gave no data, which is never the same as no activity.
-
-        Any name is accepted, so that this is never lost.
-        """
-        payload = {
-            "sensor": _recordable(sensor),
-            "status": "UNAVAILABLE",
-            "reason": _recordable(reason),
-        }
+    def record_unavailable(self, sensor: str, reason: str, *, status: str = "UNAVAILABLE") -> str:
+        """Record that a sensor gave no data (or, ``DEGRADED``, data with gaps), which is never the
+        same as no activity. Any name is accepted, so that this is never lost."""
+        if status not in ("UNAVAILABLE", "DEGRADED"):
+            raise ValueError("status must be UNAVAILABLE or DEGRADED")
+        payload = {"sensor": _recordable(sensor), "status": status, "reason": _recordable(reason)}
         return self._observe(_SENSORS, _SENSOR_STATUS, payload)
 
     def extend_ttl(self, extra: timedelta, *, actor: str, approval: ApprovalRequest) -> None:

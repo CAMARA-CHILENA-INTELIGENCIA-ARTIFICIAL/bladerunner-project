@@ -76,6 +76,7 @@ SCHEMA_NAMES = frozenset({"event.v1", "window.v1"})
 PAIR_SCHEMAS: Mapping[tuple[str, str], str] = {
     ("pod", "exec"): "fields_exec",
     ("node", "net"): "fields_net",
+    ("pod", "net"): "fields_pod_net",
     ("pod", "file"): "fields_file",
     ("sensors", "sensor_status"): "fields_sensor_status",
     ("pod", "text"): "fields_text",

@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import socket
 import threading
@@ -42,6 +43,7 @@ from bladerunner.hunt.redaction_worker import RedactionLost, RedactionWorker
 from bladerunner.hunt.session import _with_signals
 
 MAX_SESSIONS: Final = 16
+_CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 REDACTION_REFUSED: Final = "redaction_refused"
 EVIDENCE_LOST: Final = "evidence_lost"
 
@@ -148,6 +150,14 @@ class SensorIngest:
         if redacted.refused:
             return _empty(source, kind, REDACTION_REFUSED, {})
         return redacted.content
+
+    def status(self, session_id: str, status: str, reason: str) -> object:
+        """Declare the session's pod sensor ``DEGRADED`` or ``UNAVAILABLE`` with a fixed code
+        (the stream reader's, TASK-014 E4; never the sensor's text)."""
+        if status not in ("DEGRADED", "UNAVAILABLE") or not _CODE.fullmatch(reason):
+            raise ValueError("a status is DEGRADED or UNAVAILABLE with an identifier code")
+        args = {"session_id": session_id, "status": status, "reason": reason}
+        return self._send("session.sensor_status", args)
 
     def ingest(
         self,
