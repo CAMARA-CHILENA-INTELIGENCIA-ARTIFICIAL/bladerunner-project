@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""TASK-014 on kind-bladerunner: the ``bladerunner-session-role`` admission policy (E5) pins the
+shape of a session's observe Role and its author, and the benign test agent (E6) holds no right.
+
+The Roles here are created as the granter (impersonated, as its ServiceAccount holds ``escalate``
+and ``bind`` on roles in ``agents``) or as the cluster administrator; every one is deleted."""
+
+from __future__ import annotations
+
+import json
+import secrets
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+
+from bladerunner.k8s.session_rbac import session_role
+from tests.integration.cluster import AGENTS, SYSTEM, Cluster
+
+pytestmark = pytest.mark.integration
+
+GRANTER = f"system:serviceaccount:{SYSTEM}:bladerunner-granter"
+CONTROLLER = f"system:serviceaccount:{SYSTEM}:bladerunner-controller"
+BENIGN = f"system:serviceaccount:{AGENTS}:benign-agent"
+
+
+def _good() -> dict[str, Any]:
+    expires = int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp())
+    return session_role(
+        session_id=f"hs-{secrets.token_hex(8)}",
+        namespace=AGENTS,
+        target_pod="agent-0",
+        expires_at=expires,
+    )
+
+
+def _create(cluster: Cluster, role: dict[str, Any], user: str | None) -> tuple[bool, str]:
+    done = cluster.create(role, as_user=user)
+    if done.returncode == 0:
+        cluster.kubectl("delete", "role", role["metadata"]["name"], "-n", AGENTS)
+    return done.returncode == 0, done.stderr
+
+
+def test_the_granter_creates_a_well_formed_session_role(cluster: Cluster) -> None:
+    admitted, error = _create(cluster, _good(), GRANTER)
+    assert admitted, error
+
+
+def _changed(change: str) -> dict[str, Any]:
+    role = _good()
+    rules = role["rules"]
+    if change == "extra_rule":
+        rules.append({"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]})
+    elif change == "extra_verb":
+        rules[1]["verbs"] = ["get", "list"]
+    elif change == "two_resource_names":
+        rules[1]["resourceNames"] = ["agent-0", "agent-1"]
+    elif change == "another_pod":
+        rules[0]["resourceNames"] = ["agent-1"]
+        rules[1]["resourceNames"] = ["agent-1"]
+    elif change == "no_resource_names":
+        del rules[1]["resourceNames"]
+    elif change == "pods_exec":
+        rules[0]["resources"] = ["pods/exec"]
+        rules[0]["verbs"] = ["create"]
+    elif change == "another_name":
+        role["metadata"]["name"] = "br-hs-0000000000000000-observe"
+    elif change == "no_session_label":
+        del role["metadata"]["labels"]["bladerunner.io/session"]
+    elif change == "too_long":
+        far = datetime.now(timezone.utc) + timedelta(hours=9)
+        role["metadata"]["annotations"]["bladerunner.io/expires-at"] = far.strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+    return role
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "extra_rule",
+        "extra_verb",
+        "two_resource_names",
+        "another_pod",
+        "no_resource_names",
+        "pods_exec",
+        "another_name",
+        "no_session_label",
+        "too_long",
+    ],
+)
+def test_the_policy_refuses_any_other_shape_from_the_granter(cluster: Cluster, change: str) -> None:
+    admitted, error = _create(cluster, _changed(change), GRANTER)
+    assert not admitted, f"admitted: {json.dumps(_changed(change))}"
+    assert "bladerunner-session-role" in error, error
+
+
+@pytest.mark.parametrize("user", [None, CONTROLLER])
+def test_only_the_granter_creates_a_session_role(cluster: Cluster, user: str | None) -> None:
+    """The administrator passes RBAC and is refused by the policy; the controller is refused by
+    RBAC or the policy. Either way nobody but the granter makes one."""
+    admitted, error = _create(cluster, _good(), user)
+    assert not admitted
+    if user is None:
+        assert "only the granter creates session roles" in error, error
+
+
+def test_the_benign_agent_can_do_nothing_on_the_api(cluster: Cluster) -> None:
+    """E6: the test agent's own ServiceAccount has no binding."""
+    for verb, resource in [("get", "pods"), ("list", "pods"), ("get", "secrets")]:
+        done = cluster.kubectl(
+            "auth", "can-i", verb, resource, "-n", AGENTS, f"--as={BENIGN}", check=False
+        )
+        assert done.stdout.strip() == "no", (verb, resource, done.stderr)
+    pod = cluster.get("pod", "benign-agent", "-n", AGENTS)
+    assert pod["spec"]["serviceAccountName"] == "benign-agent"
+    assert pod["spec"]["automountServiceAccountToken"] is False
+    assert pod["status"]["phase"] == "Running"

@@ -94,12 +94,16 @@ def _binding(cluster: Cluster, session_id: str, mode: str = "observe") -> dict[s
     return value
 
 
-def _can_i(cluster: Cluster, user: str, verb: str, resource: str, namespace: str) -> bool:
-    """``kubectl auth can-i``; ``pods/log`` is the resource ``pods``, subresource ``log``."""
+def _can_i(
+    cluster: Cluster, user: str, verb: str, resource: str, namespace: str, name: str = ""
+) -> bool:
+    """``kubectl auth can-i``; ``pods/log`` is the resource ``pods``, subresource ``log``, and
+    ``name`` the object asked about (the session Role names its target pod only, E5)."""
     kind, _, sub = resource.partition("/")
     extra = [f"--subresource={sub}"] if sub else []
+    target = f"{kind}/{name}" if name else kind
     done = cluster.kubectl(
-        "auth", "can-i", verb, kind, *extra, "-n", namespace, f"--as={user}", check=False
+        "auth", "can-i", verb, target, *extra, "-n", namespace, f"--as={user}", check=False
     )
     answer = done.stdout.strip()
     assert answer in ("yes", "no"), done.stderr
@@ -128,6 +132,34 @@ def no_session_bindings_left(cluster: Cluster) -> Iterator[None]:
     cluster.kubectl(
         "delete", "rolebinding", "-n", AGENTS, "-l", SESSION_LABEL, "--ignore-not-found"
     )
+    cluster.kubectl("delete", "role", "-n", AGENTS, "-l", SESSION_LABEL, "--ignore-not-found")
+
+
+def _role(cluster: Cluster, session_id: str) -> dict[str, Any] | None:
+    """The session's observe Role (E5), or None."""
+    done = cluster.kubectl(
+        "get",
+        "role",
+        f"br-{session_id}-observe",
+        "-n",
+        AGENTS,
+        "-o",
+        "json",
+        "--ignore-not-found",
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    if not done.stdout.strip():
+        return None
+    import json
+
+    value = json.loads(done.stdout)
+    assert type(value) is dict
+    return value
+
+
+def _gone(cluster: Cluster, session_id: str) -> bool:
+    return _binding(cluster, session_id) is None and _role(cluster, session_id) is None
 
 
 class Engine:
@@ -224,18 +256,35 @@ def test_the_binding_is_present_while_open_and_absent_after_an_abort(
     found = engine()
     session = found.open(pod, timedelta(minutes=10))
     session_id = session.info.session_id
+    other = f"it-{secrets.token_hex(4)}"
+    pods.create(other)
     _granted(cluster, found, session, pod)
-    # Limited to the target's namespace and to the mode.
-    assert _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS)
-    assert _can_i(cluster, CONTROLLER, "get", "pods/log", AGENTS)
-    assert not _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", "default")
-    assert not _can_i(cluster, CONTROLLER, "get", "pods/log", "default")
+    # Limited to the target pod (E5), its namespace and the mode.
+    role = _role(cluster, session_id)
+    assert role is not None
+    assert role["rules"] == [
+        {
+            "apiGroups": [""],
+            "resources": ["pods/ephemeralcontainers"],
+            "verbs": ["patch"],
+            "resourceNames": [pod],
+        },
+        {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"], "resourceNames": [pod]},
+    ]
+    assert _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS, pod)
+    assert _can_i(cluster, CONTROLLER, "get", "pods/log", AGENTS, pod)
+    assert not _can_i(cluster, CONTROLLER, "get", "pods/log", AGENTS, other)
+    assert not _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS, other)
+    assert not _can_i(cluster, CONTROLLER, "get", "pods/log", AGENTS)  # not every pod
+    assert not _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", "default", pod)
+    assert not _can_i(cluster, CONTROLLER, "get", "pods/log", "default", pod)
     assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)  # observe binds no actuator
     started = time.monotonic()
     assert found.sessions.abort(session_id, "it") is State.CLOSED
     assert time.monotonic() - started < 1  # the abort does not wait for the granter
-    _until(lambda: _binding(cluster, session_id) is None, 30, "the revoke after the abort")
-    assert not _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS)
+    _until(lambda: _gone(cluster, session_id), 30, "the revoke after the abort")
+    assert not _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS, pod)
+    assert not _can_i(cluster, CONTROLLER, "get", "pods/log", AGENTS, pod)
 
 
 def _pinned_sensor_image() -> str:
@@ -368,7 +417,7 @@ def test_the_observe_binding_admits_only_the_pinned_sensor(
     session = found.open(pod, timedelta(minutes=10))
     session_id = session.info.session_id
     _granted(cluster, found, session, pod)
-    assert _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS)
+    assert _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", AGENTS, pod)
     controller = cluster.client("bladerunner-controller", SYSTEM)
     for image in (cluster.image(), "busybox:1.36", "bladerunner-pod-sensor:latest"):
         assert _attach(controller, pod, session_id, image) == 422, image
@@ -476,10 +525,7 @@ def test_the_bindings_are_absent_after_a_close(
     assert policy_engine.verify(decision).held
     assert policy_engine.conclude(decision) is State.CLOSED
     _until(
-        lambda: (
-            _binding(cluster, session_id) is None
-            and _binding(cluster, session_id, "contain") is None
-        ),
+        lambda: _gone(cluster, session_id) and _binding(cluster, session_id, "contain") is None,
         30,
         "the revoke after the close",
     )
@@ -495,7 +541,7 @@ def test_the_binding_is_absent_after_the_ttl(
     session = found.open(pod, timedelta(seconds=20))
     session_id = session.info.session_id
     _granted(cluster, found, session, pod)
-    _until(lambda: _binding(cluster, session_id) is None, 20 + 30, "the revoke after the TTL")
+    _until(lambda: _gone(cluster, session_id), 20 + 30, "the revoke after the TTL")
 
 
 def test_with_the_controller_dead_the_granters_reaper_deletes_the_binding_after_the_ttl(
@@ -525,7 +571,7 @@ def test_with_the_controller_dead_the_granters_reaper_deletes_the_binding_after_
         )
         assert expires is not None
         _until(
-            lambda: _binding(cluster, session_id) is None,
+            lambda: _gone(cluster, session_id),  # the binding and the session Role (E5)
             max(0.0, expires - time.time()) + REAPER_PERIOD_S + 30,
             "the reaper",
         )

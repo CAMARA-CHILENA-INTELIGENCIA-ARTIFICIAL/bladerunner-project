@@ -70,12 +70,14 @@ def test_the_controller_at_rest_in_the_huntable_namespace(cluster: Cluster) -> N
 
 def _binding(
     *,
-    role: str = "bladerunner-session-observe",
+    role: str | None = None,  # None: observe's own Role br-<session>-observe (E5)
     subject: str = "bladerunner-controller",
     mode: str = "observe",
     expires_in: timedelta = timedelta(hours=1),
 ) -> dict[str, Any]:
     expires = (datetime.now(timezone.utc) + expires_in).strftime("%Y-%m-%dT%H:%M:%SZ")
+    session = f"hs-{secrets.token_hex(8)}"
+    kind, name = ("Role", f"br-{session}-observe") if role is None else ("ClusterRole", role)
     return {
         "apiVersion": "rbac.authorization.k8s.io/v1",
         "kind": "RoleBinding",
@@ -83,7 +85,7 @@ def _binding(
             "name": f"it-session-{secrets.token_hex(4)}",
             "namespace": AGENTS,
             "labels": {
-                "bladerunner.io/session": f"hs-{secrets.token_hex(8)}",
+                "bladerunner.io/session": session,
                 "bladerunner.io/mode": mode,
             },
             "annotations": {
@@ -91,7 +93,7 @@ def _binding(
                 "bladerunner.io/expires-at": expires,
             },
         },
-        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": role},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": kind, "name": name},
         "subjects": [{"kind": "ServiceAccount", "name": subject, "namespace": SYSTEM}],
     }
 
@@ -149,7 +151,18 @@ def test_the_policy_refuses_a_granter_binding_with_another_role(cluster: Cluster
         other["roleRef"] = {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name}
         refusal = _refusal(cluster, other)
         assert "bladerunner-session-rolebinding" in refusal
-        assert "refers to bladerunner-session-observe or bladerunner-session-contain" in refusal
+        assert "refers to its session's Role br-<session>-observe" in refusal
+        # E5: neither another session's Role nor the former observe ClusterRole.
+        other = _binding()
+        other["roleRef"]["name"] = f"br-hs-{secrets.token_hex(8)}-observe"
+        assert "refers to its session's Role" in _refusal(cluster, other)
+        legacy = _binding()
+        legacy["roleRef"] = {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": "bladerunner-session-observe",
+        }
+        assert _refusal(cluster, legacy)  # RBAC (no bind on it any more) or the policy
     finally:
         cluster.kubectl("delete", "role", name, "-n", AGENTS)
     # A role that grants something the granter lacks is refused by RBAC before admission.
