@@ -108,6 +108,11 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   that fails after the engine opened the session (the sensor ingest or the sensors are not
   ready) is aborted by the controller and leaves nothing open (`ingest_unavailable`,
   `not_started`).
+- The evidence of every session shares one quota (768 MiB of the 1 GiB evidence volume). Once it
+  is spent, a start is refused with `evidence_quota`, and so are new events and the checkpoints
+  of `proposals show` and `hunt extend`; closing and aborting still work. Copy the evidence out
+  (`kubectl cp -c engine`) and restart the controller pod. `proposals show` and the extension
+  request write at most 128 checkpoints per session (`checkpoint_limit`).
 - `--actor` is declared, not authenticated: it is what the session's evidence records. The
   authenticated identity of the person is the Kubernetes audit record of their `pods/exec` into
   the controller container.
