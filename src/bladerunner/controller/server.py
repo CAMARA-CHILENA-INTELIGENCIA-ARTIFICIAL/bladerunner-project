@@ -169,7 +169,8 @@ def unix_listener(path: Path, mode: int) -> socket.socket:
             raise FileExistsError(f"{path} exists and is not a socket")
         os.unlink(path)
     listener = socket.socket(family, socket.SOCK_STREAM)
-    previous = os.umask(0o177)  # no window in which the socket is open to others
+    # bind creates the socket with 0o777 & ~umask: exactly ``mode``, never wider, no chmod
+    previous = os.umask(0o777 & ~mode)
     try:
         listener.bind(str(path))
     except OSError:
@@ -177,7 +178,6 @@ def unix_listener(path: Path, mode: int) -> socket.socket:
         raise
     finally:
         os.umask(previous)
-    os.chmod(path, mode)
     listener.listen(DEFAULT_MAX_CONNECTIONS + RESERVED_SLOTS)
     return listener
 

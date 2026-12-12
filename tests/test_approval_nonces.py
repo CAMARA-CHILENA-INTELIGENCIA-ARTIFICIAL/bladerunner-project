@@ -342,7 +342,7 @@ def _simulated_dir_fd(
     folder = tmp_path / ".approval-nonces"
     closed: list[int] = []
 
-    def fake_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+    def fake_open(path: Any, flags: int, mode: int = 0o600, *, dir_fd: int | None = None) -> int:
         if dir_fd is not None:
             assert dir_fd == stand_in
             return real_open(folder / path, flags, mode)

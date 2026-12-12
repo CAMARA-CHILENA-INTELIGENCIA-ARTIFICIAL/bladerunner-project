@@ -268,6 +268,20 @@ def test_the_unix_socket_has_the_given_mode_and_knows_its_peer(tmp_path: Path) -
 
 
 @pytest.mark.skipif(not POSIX_SOCKETS, reason="Unix sockets: run in the Linux container")
+def test_the_unix_socket_group_mode_is_exact_and_the_umask_is_restored(tmp_path: Path) -> None:
+    previous = os.umask(0o022)
+    try:
+        listener = unix_listener(tmp_path / "resolver.sock", 0o660)
+        try:
+            assert stat.S_IMODE(os.lstat(tmp_path / "resolver.sock").st_mode) == 0o660
+        finally:
+            listener.close()
+        assert os.umask(0o022) == 0o022
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.skipif(not POSIX_SOCKETS, reason="Unix sockets: run in the Linux container")
 def test_another_uid_is_not_answered(tmp_path: Path) -> None:
     path = tmp_path / "engine.sock"
     server = ControlServer(
