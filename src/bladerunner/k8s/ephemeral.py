@@ -13,7 +13,9 @@ lifetime and the controller knows the session from the container's name.
 The patch is a JSON patch on ``pods/ephemeralcontainers`` that starts with a ``test`` on
 ``/metadata/uid``: a pod deleted and recreated under the same name fails it. A pod that runs any
 container as uid or gid 61000 is refused (``REFUSED_SENSOR_UID``): such a workload would share the
-sensor's identity, and with it ``/proc/<pid>/environ`` and ptrace (SECURITY.md). Only what the pod
+sensor's identity, and with it ``/proc/<pid>/environ`` and ptrace (SECURITY.md). An earlier hunt's
+sensor (``br-sensor-<session>`` running ``bladerunner-pod-sensor@sha256:...``) is exempt, since an
+ephemeral container is never removed; the already-attached check runs first. Only what the pod
 declares is checked; a container image whose own ``USER`` is 61000 is not visible here.
 """
 
@@ -36,6 +38,7 @@ REFUSED_ALREADY_ATTACHED: Final = "sensor_already_attached"
 _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+_SENSOR_IMAGE: Final = re.compile(r"^bladerunner-pod-sensor@sha256:[0-9a-f]{64}$")
 _IMAGE: Final = re.compile(
     r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
     r"@sha256:[0-9a-f]{64}$"
@@ -94,6 +97,18 @@ def _runs_as_sensor(context: object) -> bool:
     return context.get("runAsUser") == SENSOR_UID or context.get("runAsGroup") == SENSOR_GID
 
 
+def _is_sensor(container: Mapping[str, Any]) -> bool:
+    """An earlier hunt's sensor: named ``br-sensor-<session>`` and running the sensor image."""
+    name, image = container.get("name"), container.get("image")
+    return (
+        isinstance(name, str)
+        and name.startswith(SENSOR_PREFIX)
+        and _SESSION_ID.fullmatch(name[len(SENSOR_PREFIX) :]) is not None
+        and isinstance(image, str)
+        and _SENSOR_IMAGE.fullmatch(image) is not None
+    )
+
+
 def _containers(spec: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
     items = spec.get(key)
     if not isinstance(items, list):
@@ -118,15 +133,16 @@ def attach_patch(
     containers = _containers(spec, "containers")
     if target_container not in [c.get("name") for c in containers]:
         raise AttachRefused(REFUSED_NO_TARGET)
-    every = containers + _containers(spec, "initContainers")
-    every += _containers(spec, "ephemeralContainers")
+    earlier = _containers(spec, "ephemeralContainers")
+    if any(c.get("name") == container["name"] for c in earlier):
+        raise AttachRefused(REFUSED_ALREADY_ATTACHED)
+    others = [c for c in earlier if not _is_sensor(c)]  # earlier hunts' sensors run as 61000
+    every = containers + _containers(spec, "initContainers") + others
     if _runs_as_sensor(spec.get("securityContext")) or any(
         _runs_as_sensor(c.get("securityContext")) for c in every
     ):
         raise AttachRefused(REFUSED_SENSOR_UID)
     existing = spec.get("ephemeralContainers")
-    if any(c.get("name") == container["name"] for c in _containers(spec, "ephemeralContainers")):
-        raise AttachRefused(REFUSED_ALREADY_ATTACHED)
     test: dict[str, object] = {"op": "test", "path": "/metadata/uid", "value": uid}
     if isinstance(existing, list):
         add: dict[str, object] = {
