@@ -606,3 +606,50 @@ def test_a_cancel_is_served_while_every_general_handler_is_held() -> None:
             peer.close()
         server.shutdown()
         server.server_close()
+
+
+def test_a_handler_is_free_again_once_its_peer_has_the_answer() -> None:
+    """A peer that has its answer may send the next order at once: the handler that answered is
+    free by then, even if its thread has not yet closed the connection. Here the thread of the
+    first cancel is held just before it closes, so a slot freed only after the close would leave
+    the second cancel with no handler, and it would be dropped unanswered."""
+    import threading
+
+    spy = SpyClient()
+    server = make_server(
+        _quarantine(spy),
+        ("127.0.0.1", 0),
+        read_deadline_s=5.0,
+        max_handlers=1,
+        reserved_handlers=1,
+    )
+    closing = threading.Event()
+    go_on = threading.Event()
+    original = server.shutdown_request
+
+    def held_shutdown(request: Any) -> None:
+        if threading.current_thread().name == "order-handler" and not closing.is_set():
+            closing.set()
+            go_on.wait(5)  # the first answered cancel's thread, before it closes
+        original(request)
+
+    server.shutdown_request = held_shutdown  # type: ignore[method-assign]
+    _serve(server)
+    port = server.server_address[1]
+    held = [_stalled(port)]  # the general handler, held
+    try:
+        assert _post(port, "/v1/orders", _envelope(action=CANCEL_ACTION, decision_id="dc-9")) == (
+            200,
+            {"ok": True, "detail": "canceled_clean"},
+        )
+        assert closing.wait(5)
+        assert _post(port, "/v1/orders", _envelope(action=CANCEL_ACTION, decision_id="dc-7")) == (
+            200,
+            {"ok": True, "detail": "canceled_clean"},
+        )
+    finally:
+        go_on.set()
+        for peer in held:
+            peer.close()
+        server.shutdown()
+        server.server_close()
