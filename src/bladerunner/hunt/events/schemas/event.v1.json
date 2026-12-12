@@ -159,6 +159,21 @@
         "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
       }
     },
+    "tcp_state": {
+      "description": "A kernel TCP state name of the pod sensor (ESTABLISHED, SYN_SENT, SYN_RECV, FIN_WAIT1, FIN_WAIT2, TIME_WAIT, CLOSE, CLOSE_WAIT, LAST_ACK, LISTEN, CLOSING or OTHER) as plain text; any other text stays untrusted text. The normalizer checks the list; this schema bounds the length only.",
+      "type": ["string", "object", "null"],
+      "minLength": 4,
+      "maxLength": 11,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
     "file_op": {
       "description": "One of open, read, write, create, delete, rename, chmod or chown as plain text; any other text stays untrusted text. The normalizer checks the list; this schema bounds the length only.",
       "type": ["string", "object", "null"],
@@ -236,7 +251,7 @@
         "dst": {"$ref": "#/$defs/text_slot"},
         "port": {"$ref": "#/$defs/port"},
         "proto": {"$ref": "#/$defs/proto"},
-        "state": {"enum": ["ESTABLISHED", "SYN_SENT", "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE", "CLOSE_WAIT", "LAST_ACK", "LISTEN", "CLOSING", "OTHER"]},
+        "state": {"$ref": "#/$defs/tcp_state"},
         "namespace": {"$ref": "#/$defs/namespace"}
       }
     },
