@@ -254,22 +254,18 @@ SENSOR_UID = 61000  # the sensor-attach policy's sensorUid and sensorGid
 
 
 def _sensor(session_id: str, image: str) -> dict[str, Any]:
-    """The pinned sensor shape: the image's own entrypoint, no environment, no volume, the sensor
-    user, restricted, sharing the agent container's process namespace (TASK-014)."""
-    return {
-        "name": f"br-sensor-{session_id}",
-        "image": image,
-        "targetContainerName": "agent",
-        "securityContext": {
-            "runAsNonRoot": True,
-            "runAsUser": SENSOR_UID,
-            "runAsGroup": SENSOR_UID,
-            "allowPrivilegeEscalation": False,
-            "readOnlyRootFilesystem": True,
-            "capabilities": {"drop": ["ALL"]},
-            "seccompProfile": {"type": "RuntimeDefault"},
-        },
-    }
+    """The pinned sensor shape, as TASK-014 builds it (bladerunner.k8s.ephemeral): the image's own
+    entrypoint, no environment, no volume, the sensor user, restricted, sharing the agent
+    container's process namespace."""
+    from bladerunner.k8s.ephemeral import SENSOR_UID as built_uid
+    from bladerunner.k8s.ephemeral import sensor_container
+
+    assert built_uid == SENSOR_UID
+    built = sensor_container(
+        session_id=session_id, image=_pinned_sensor_image(), target_container="agent"
+    )
+    built["image"] = image  # the denial cases swap in an unpinned or shell-capable image
+    return built
 
 
 def _attach(

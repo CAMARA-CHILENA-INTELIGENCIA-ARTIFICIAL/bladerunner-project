@@ -21,7 +21,10 @@ IMAGE = "bladerunner-pod-sensor@sha256:" + "ab" * 32
 def _pod(**spec: Any) -> dict[str, Any]:
     base: dict[str, Any] = {"containers": [{"name": "agent", "image": "agent@sha256:" + "c" * 64}]}
     base.update(spec)
-    return {"metadata": {"name": "agent-0", "uid": "1f2e3d4c-0000-4000-8000-000000000001"}, "spec": base}
+    return {
+        "metadata": {"name": "agent-0", "uid": "1f2e3d4c-0000-4000-8000-000000000001"},
+        "spec": base,
+    }
 
 
 def _container() -> dict[str, Any]:
@@ -48,8 +51,18 @@ def test_the_container_is_exactly_the_admitted_shape() -> None:
 
 def test_the_container_has_no_command_env_mount_terminal_or_added_capability() -> None:
     container = _container()
-    for key in ("command", "args", "workingDir", "env", "envFrom", "volumeMounts", "volumeDevices",
-                "stdin", "stdinOnce", "tty"):
+    for key in (
+        "command",
+        "args",
+        "workingDir",
+        "env",
+        "envFrom",
+        "volumeMounts",
+        "volumeDevices",
+        "stdin",
+        "stdinOnce",
+        "tty",
+    ):
         assert key not in container
     assert "add" not in container["securityContext"]["capabilities"]
 
@@ -102,7 +115,9 @@ def _refused(pod: dict[str, Any], target: str = "agent") -> str:
         lambda s: s.update(securityContext={"runAsGroup": 61000}),
         lambda s: s["containers"][0].update(securityContext={"runAsUser": 61000}),
         lambda s: s.update(initContainers=[{"name": "i", "securityContext": {"runAsUser": 61000}}]),
-        lambda s: s.update(ephemeralContainers=[{"name": "e", "securityContext": {"runAsGroup": 61000}}]),
+        lambda s: s.update(
+            ephemeralContainers=[{"name": "e", "securityContext": {"runAsGroup": 61000}}]
+        ),
     ],
 )
 def test_a_pod_that_runs_as_the_sensor_uid_is_refused(mutate: Any) -> None:
@@ -111,7 +126,9 @@ def test_a_pod_that_runs_as_the_sensor_uid_is_refused(mutate: Any) -> None:
     assert _refused(pod) == ephemeral.REFUSED_SENSOR_UID == "target_runs_as_sensor_uid"
 
 
-def test_a_pod_without_a_uid_or_the_target_container_or_with_the_sensor_already_is_refused() -> None:
+def test_a_pod_without_a_uid_or_the_target_container_or_with_the_sensor_already_is_refused() -> (
+    None
+):
     no_uid = _pod()
     del no_uid["metadata"]["uid"]
     assert _refused(no_uid) == ephemeral.REFUSED_NO_UID

@@ -223,9 +223,12 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   namespace: the sensor then sees the agent's processes in `/proc`. What keeps
   `/proc/<pid>/root`, `/proc/<pid>/environ` and ptrace closed is only that the sensor runs as its
   own uid with no capability, so **no workload in a huntable namespace may run as uid 61000**,
-  and the sensor image (TASK-014) **must have no shell and no interpreter**, so that its
-  entrypoint is the only program it can run. Nothing enforces the first rule yet: a hostile agent
-  that runs as uid 61000 shares the sensor's uid, and TASK-014 must refuse to attach to it.
+  and the sensor image (TASK-014) **has no shell and a fixed entrypoint**: distroless Python
+  runs the sensor file with `-I`, and the policy forbids `command` and `args`, so the entrypoint
+  is the only program it can run. A hostile agent that runs as uid 61000 shares the sensor's uid:
+  TASK-014 refuses to attach to a pod that declares uid or gid 61000 on the pod or on any
+  container (`target_runs_as_sensor_uid`, `bladerunner.k8s.ephemeral`). A uid that only the
+  agent's image sets (its own `USER`) is not visible in the pod spec and is not caught.
   Each rule holds where the namespace does not enforce the restricted Pod Security Standard
   (tested on kind with it off; `procMount: Unmasked` is refused first by the API's own
   validation).
