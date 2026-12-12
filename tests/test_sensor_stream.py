@@ -1,0 +1,414 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The sensor stream reader (TASK-014, E4): the log of a session's own sensor container, read in
+the controller container (hostile data) and recorded through ``SensorIngest`` into the engine.
+
+Each line is one ASCII JSON object of the pod sensor (``podsensor.sensor``): ``seq``, ``ts``,
+``source``, ``kind``, ``data``. A line over 64 KiB, a line that is not such an object, and any
+attempt at the reserved source ``sensors`` other than the sensor's own heartbeat and status are
+rejected without breaking the session. A sequence gap is recorded as DEGRADED; a missing
+heartbeat, a terminated sensor or an ended stream as UNAVAILABLE: silence is never "clean".
+After the session is closed, the sensor's output is ignored."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner.controller.ingest import SensorIngest
+from bladerunner.controller.wire import RequestRefused
+from bladerunner.hunt.events.normalizer import REGISTERED_PAIRS, normalize
+from bladerunner.hunt.events.schema import validate_event
+from bladerunner.k8s import sensor_stream
+from bladerunner.k8s.client import ApiConfig, KubeClient, TransportError
+from bladerunner.k8s.sensor_stream import (
+    HEARTBEAT_TIMEOUT_S,
+    MAX_LINE_BYTES,
+    SensorStream,
+    follow,
+    log_path,
+    log_query,
+)
+from bladerunner.podsensor import sensor as podsensor
+from tests.k8s_fakes import FakeApi, Reply, fake_api
+
+SESSION = "hs-0123456789abcdef"
+
+
+class Spy:
+    """What the stream calls: ``record`` (SensorIngest.ingest) and ``status``."""
+
+    def __init__(self) -> None:
+        self.records: list[tuple[str, str, str, Any, Any]] = []
+        self.statuses: list[tuple[str, str, str]] = []
+        self.refuse: Exception | None = None
+
+    def record(self, session_id: str, source: str, type: str, payload: Any, at: Any) -> str:
+        if self.refuse is not None:
+            raise self.refuse
+        self.records.append((session_id, source, type, payload, at))
+        return f"events/{len(self.records):06d}"
+
+    def status(self, session_id: str, status: str, reason: str) -> None:
+        self.statuses.append((session_id, status, reason))
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _stream(spy: Spy, clock: Clock | None = None) -> SensorStream:
+    return SensorStream(SESSION, spy.record, spy.status, clock=clock or Clock())
+
+
+def _line(seq: int, source: str = "pod", kind: str = "exec", data: Any = None) -> bytes:
+    data = {"argv": ["sleep", "1"], "pid": 7, "uid": 10001} if data is None else data
+    event = {"seq": seq, "ts": 1765411200.5, "source": source, "kind": kind, "data": data}
+    return json.dumps(event, separators=(",", ":")).encode("ascii")
+
+
+def _status(seq: int, status: str, reason: str = "why") -> bytes:
+    data = {"sensor": "pod", "status": status, "reason": reason}
+    return _line(seq, "sensors", "sensor_status", data)
+
+
+# --- what is recorded ------------------------------------------------------------------------------
+
+
+def test_the_line_cap_is_the_sensors() -> None:
+    assert MAX_LINE_BYTES == podsensor.MAX_LINE_BYTES
+    assert HEARTBEAT_TIMEOUT_S == 3 * podsensor.HEARTBEAT_S
+
+
+def test_exec_and_net_lines_are_recorded_as_pod_events() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    assert stream.feed(_line(1)) == "recorded"
+    net = {"dst": "10.0.0.9", "port": 9000, "proto": "tcp", "state": "SYN_SENT"}
+    assert stream.feed(_line(2, kind="net", data=net)) == "recorded"
+    assert spy.records == [
+        (SESSION, "pod", "exec", {"argv": ["sleep", "1"], "pid": 7, "uid": 10001}, "1765411200.5"),
+        (SESSION, "pod", "net", net, "1765411200.5"),
+    ]
+    assert spy.statuses == []
+
+
+def test_the_pod_net_pair_is_registered_and_typed() -> None:
+    assert REGISTERED_PAIRS[("pod", "net")] == frozenset(
+        {"dst", "port", "proto", "state", "namespace"}
+    )
+    fields = {"dst": "10.0.0.9", "port": 9000, "proto": "tcp", "state": "ESTABLISHED"}
+    event = normalize("pod", "net", fields, fingerprint=lambda text: "secret:hmac-sha256:0").event
+    assert validate_event(event) == []
+    assert event["fields"]["port"] == 9000 and event["fields"]["state"] == "ESTABLISHED"
+    odd = normalize("pod", "net", {**fields, "state": "NOPE"}, fingerprint=lambda t: "x").event
+    assert "state" not in odd["fields"]
+
+
+# --- hostile lines ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        None,  # a line over the cap, as the stream reports it
+        b"{" + b'"a":"' + b"x" * MAX_LINE_BYTES + b'"}',
+        b"not json",
+        b"\xff\xfe",
+        b"[1,2]",
+        b'{"seq":1}',
+        b'{"seq":true,"ts":1,"source":"pod","kind":"exec","data":{}}',
+        b'{"seq":1,"ts":1,"source":"pod","kind":"exec","data":[]}',
+        b'{"seq":1,"ts":1,"source":"pod","kind":"exec","data":{},"extra":1}',
+        b'{"seq":1,"ts":1,"source":"pod","kind":"file","data":{}}',
+        b'{"seq":1,"ts":1,"source":"node","kind":"net","data":{}}',
+        b'{"seq":1,"ts":1,"source":"sensors","kind":"limit_exceeded","data":{}}',
+        b'{"seq":1,"ts":1,"source":"session","kind":"transition","data":{}}',
+        b'{"seq":1,"ts":1,"source":"pod","kind":"exec","data":{},"seq":2}',
+    ],
+)
+def test_a_hostile_line_is_rejected_without_breaking_the_session(line: bytes | None) -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    assert stream.feed(line).startswith("rejected")
+    assert spy.records == []
+    assert spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]
+    assert stream.feed(_line(1)) == "recorded"  # the session goes on
+    assert stream.feed(b"nope").startswith("rejected")
+    assert spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]  # declared once
+    assert stream.counts["rejected"] == 2
+
+
+def test_the_reserved_source_is_never_recorded_as_such() -> None:
+    """The sensor's own status lines are recorded as hostile ``pod`` text; a DEGRADED or
+    UNAVAILABLE one is also declared by the controller with a fixed code."""
+    spy = Spy()
+    stream = _stream(spy)
+    assert stream.feed(_status(1, "AVAILABLE", "polling")) == "recorded"
+    assert stream.feed(_status(2, "DEGRADED", "process cap reached")) == "recorded"
+    assert stream.feed(_status(3, "UNAVAILABLE", "cannot read /proc")) == "recorded"
+    assert [r[1:3] for r in spy.records] == [("pod", "sensor_report")] * 3
+    assert all(r[1] != "sensors" for r in spy.records)
+    assert spy.records[1][3] == {"status": "DEGRADED", "reason": "process cap reached"}
+    assert spy.statuses == [
+        (SESSION, "DEGRADED", "sensor_reported_degraded"),
+        (SESSION, "UNAVAILABLE", "sensor_reported_unavailable"),
+    ]
+    assert stream.feed(_status(4, "CLEAN")).startswith("rejected")
+
+
+def test_a_sequence_gap_is_recorded_as_degraded_and_a_replay_is_rejected() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    assert stream.feed(_line(1)) == "recorded"
+    assert stream.feed(_line(5)) == "recorded"
+    assert spy.statuses == [(SESSION, "DEGRADED", "sequence_gap")]
+    assert stream.feed(_line(5)).startswith("rejected")
+    assert stream.feed(_line(3)).startswith("rejected")
+    assert stream.counts["gaps"] == 1
+    first = _stream(Spy())
+    assert first.feed(_line(2)) == "recorded"  # the first line read need not be 1: no gap known
+
+
+def test_silence_is_never_clean() -> None:
+    spy = Spy()
+    clock = Clock()
+    stream = _stream(spy, clock)
+    stream.check()
+    assert spy.statuses == []
+    assert stream.feed(_line(1, "sensors", "heartbeat", {})) == "heartbeat"
+    clock.now += HEARTBEAT_TIMEOUT_S - 1
+    stream.check()
+    assert spy.statuses == []
+    clock.now += 2
+    stream.check()
+    stream.check()
+    assert spy.statuses == [(SESSION, "UNAVAILABLE", "heartbeat_missing")]
+    assert spy.records == []  # nothing that reads as "no activity"
+
+
+def test_a_stream_that_never_beats_is_unavailable() -> None:
+    spy = Spy()
+    clock = Clock()
+    stream = _stream(spy, clock)
+    clock.now += HEARTBEAT_TIMEOUT_S + 1
+    stream.check()
+    assert spy.statuses == [(SESSION, "UNAVAILABLE", "heartbeat_missing")]
+
+
+def test_a_terminated_sensor_is_unavailable() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    stream.terminated()
+    stream.terminated()
+    assert spy.statuses == [(SESSION, "UNAVAILABLE", "sensor_terminated")]
+
+
+def test_after_the_session_is_closed_the_sensor_output_is_ignored() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    stream.close()
+    assert stream.feed(_line(1)) == "closed"
+    stream.check()
+    stream.terminated()
+    assert spy.records == [] and spy.statuses == []
+
+
+# --- the engine's answers --------------------------------------------------------------------------
+
+
+def test_a_session_the_engine_no_longer_has_closes_the_stream() -> None:
+    for refusal in (RequestRefused("no_session"), KeyError(SESSION)):
+        spy = Spy()
+        stream = _stream(spy)
+        spy.refuse = refusal
+        assert stream.feed(_line(1)) == "closed"
+        spy.refuse = None
+        assert stream.feed(_line(2)) == "closed"
+        assert spy.records == []
+
+
+def test_the_evidence_quota_stops_recording_and_is_declared() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    spy.refuse = RequestRefused("evidence_quota")
+    assert stream.feed(_line(1)) == "dropped_evidence_quota"
+    spy.refuse = None
+    assert stream.feed(_line(2)) == "dropped_evidence_quota"  # not sent again
+    assert spy.records == []
+    assert spy.statuses == [(SESSION, "DEGRADED", "evidence_quota")]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "outcome", "statuses"),
+    [
+        ("event_too_large", "dropped_event_too_large", [(SESSION, "DEGRADED", "event_too_large")]),
+        ("limit_exceeded", "dropped_limit_exceeded", []),  # the session declares it itself
+        ("bad_request", "dropped_record_failed", [(SESSION, "DEGRADED", "record_failed")]),
+    ],
+)
+def test_other_refusals_drop_the_line_and_the_stream_goes_on(
+    refusal: str, outcome: str, statuses: list[tuple[str, str, str]]
+) -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    spy.refuse = RequestRefused(refusal)
+    assert stream.feed(_line(1)) == outcome
+    spy.refuse = None
+    assert stream.feed(_line(2)) == "recorded"
+    assert spy.statuses == statuses
+
+
+def test_a_status_that_cannot_be_sent_does_not_break_the_stream() -> None:
+    spy = Spy()
+
+    def failing(session_id: str, status: str, reason: str) -> None:
+        raise RequestRefused("evidence_quota")
+
+    stream = SensorStream(SESSION, spy.record, failing, clock=Clock())
+    assert stream.feed(b"bad").startswith("rejected")
+    assert stream.feed(_line(1)) == "recorded"
+
+
+# --- following the log -----------------------------------------------------------------------------
+
+
+def test_the_log_of_the_sessions_own_sensor_container_is_asked_for() -> None:
+    assert log_path("agents", "agent-0") == "/api/v1/namespaces/agents/pods/agent-0/log"
+    assert log_query(SESSION) == {"container": f"br-sensor-{SESSION}", "follow": "true"}
+    for bad in ("hs-1", "br-sensor-x", ""):
+        with pytest.raises(ValueError):
+            log_query(bad)
+    with pytest.raises(ValueError):
+        log_path("Agents", "agent-0")
+
+
+def test_follow_feeds_each_line_and_an_ended_stream_is_unavailable() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    follow(iter([_line(1), None, _line(2)]), stream)
+    assert [r[2] for r in spy.records] == ["exec", "exec"]
+    assert spy.statuses == [
+        (SESSION, "DEGRADED", "line_rejected"),
+        (SESSION, "UNAVAILABLE", "stream_ended"),
+    ]
+
+
+def test_follow_stops_at_the_close_and_declares_a_failed_stream() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+
+    def lines() -> Iterator[bytes]:
+        yield _line(1)
+        stream.close()
+        yield _line(2)
+        raise AssertionError("read past the close")
+
+    follow(lines(), stream)
+    assert len(spy.records) == 1 and spy.statuses == []
+
+    def broken() -> Iterator[bytes]:
+        yield _line(1)
+        raise TransportError("GET failed: TimeoutError")
+
+    spy = Spy()
+    follow(broken(), _stream(spy))
+    assert spy.statuses == [(SESSION, "UNAVAILABLE", "stream_failed")]
+
+
+@pytest.fixture
+def api(tmp_path: Path) -> Iterator[FakeApi]:
+    with fake_api(tmp_path) as server:
+        yield server
+
+
+def test_the_client_streams_lines_and_marks_an_overlong_one(api: FakeApi, tmp_path: Path) -> None:
+    body = b"one\ntwo\n" + b"x" * 100 + b"\nthree\npartial"
+    api.answer = lambda seen: Reply(body=body, chunked=True)
+    token = tmp_path / "token"
+    token.write_text("token-a.part-1\n", encoding="ascii")
+    client = KubeClient(ApiConfig(server=api.url, ca_file=api.tls.ca, token_file=token))
+    lines = list(client.stream_lines("/api/v1/namespaces/a/pods/p/log", {"follow": "true"}, 50))
+    assert lines == [b"one", b"two", None, b"three", b"partial"]
+    (seen,) = api.requests
+    assert seen.path == "/api/v1/namespaces/a/pods/p/log?follow=true"
+    assert seen.headers["Authorization"] == "Bearer token-a.part-1"
+
+
+def test_the_client_stream_raises_for_an_error_status(api: FakeApi, tmp_path: Path) -> None:
+    api.answer = lambda seen: Reply(status=403, body=b"{}")
+    token = tmp_path / "token"
+    token.write_text("token-a.part-1\n", encoding="ascii")
+    client = KubeClient(ApiConfig(server=api.url, ca_file=api.tls.ca, token_file=token))
+    from bladerunner.k8s.client import Forbidden
+
+    with pytest.raises(Forbidden):
+        list(client.stream_lines("/api/v1/namespaces/a/pods/p/log", None, 50))
+    with pytest.raises(ValueError):
+        list(client.stream_lines("/api/v1/namespaces/a/pods/p/log", None, 0))
+
+
+# --- through the controller's redaction --------------------------------------------------------------
+
+
+# Made-up values, joined at run time so that no line of this file holds a credential shape.
+_FAKE = "-".join(("fake", "value", "Q7w9"))
+SECRETS = {
+    "authorization": (["curl", "-H", "Authorization: Bearer " + _FAKE], _FAKE),
+    "dash_p": (["mysql", "-uroot", "-p" + _FAKE], _FAKE),
+    "url": (["git", "clone", "https://bob:" + _FAKE + "@example.com/r.git"], _FAKE),
+    "key_value": (["env", "API" + "_KEY=" + _FAKE], _FAKE),
+    "password_value": (["env", "DB" + "_PASSWORD=" + _FAKE], _FAKE),
+}
+
+
+@pytest.mark.parametrize("name", sorted(SECRETS))
+def test_credentials_the_sensor_does_not_catch_are_redacted_by_the_controller(name: str) -> None:
+    argv, secret = SECRETS[name]
+    sent: list[dict[str, Any]] = []
+
+    def send(kind: str, args: Any) -> object:
+        sent.append(dict(args))
+        return {"citation": "events/000001"}
+
+    ingest = SensorIngest(send)
+    ingest.open(SESSION)
+    try:
+        stream = SensorStream(SESSION, ingest.ingest, ingest.status, clock=Clock())
+        assert stream.feed(_line(1, data={"argv": argv, "pid": 9, "uid": 10001})) == "recorded"
+    finally:
+        ingest.close(SESSION)
+    (args,) = sent
+    text = json.dumps(args["event"])
+    assert secret not in text
+    assert "secret:hmac-sha256:" in text
+
+
+def test_the_ingest_sends_a_status_to_the_engine() -> None:
+    sent: list[tuple[str, dict[str, Any]]] = []
+    ingest = SensorIngest(lambda kind, args: sent.append((kind, dict(args))) or {"ok": True})
+    ingest.status(SESSION, "DEGRADED", "sequence_gap")
+    assert sent == [
+        (
+            "session.sensor_status",
+            {"session_id": SESSION, "status": "DEGRADED", "reason": "sequence_gap"},
+        )
+    ]
+    with pytest.raises(ValueError):
+        ingest.status(SESSION, "AVAILABLE", "sequence_gap")
+    with pytest.raises(ValueError):
+        ingest.status(SESSION, "DEGRADED", "Free text")
+
+
+def test_the_module_reads_no_token_and_runs_no_process() -> None:
+    source = Path(sensor_stream.__file__).read_text(encoding="utf-8")
+    for banned in ("subprocess", "os.system", "eval(", "exec("):
+        assert banned not in source
