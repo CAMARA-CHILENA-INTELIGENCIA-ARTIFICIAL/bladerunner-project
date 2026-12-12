@@ -14,6 +14,9 @@ policy, and read back with ``kubectl`` and ``auth can-i``.
 
 from __future__ import annotations
 
+import contextlib
+import http.client
+import json
 import secrets
 import time
 from collections.abc import Callable, Iterator
@@ -247,20 +250,35 @@ def _pinned_sensor_image() -> str:
     return expression[1:-1]
 
 
-def _attach(client: Any, pod: str, session_id: str, image: str) -> object:
-    """What a compromised controller would send with its observe binding: one ephemeral container
-    on the target, as the controller's ServiceAccount (a JSON patch, as its client sends). The
-    API's status code, or None if admitted."""
-    container = {
+SENSOR_UID = 61000  # the sensor-attach policy's sensorUid and sensorGid
+
+
+def _sensor(session_id: str, image: str) -> dict[str, Any]:
+    """The pinned sensor shape: the image's own entrypoint, no environment, no volume, the sensor
+    user, restricted, sharing the agent container's process namespace (TASK-014)."""
+    return {
         "name": f"br-sensor-{session_id}",
         "image": image,
+        "targetContainerName": "agent",
         "securityContext": {
             "runAsNonRoot": True,
+            "runAsUser": SENSOR_UID,
+            "runAsGroup": SENSOR_UID,
             "allowPrivilegeEscalation": False,
             "readOnlyRootFilesystem": True,
             "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
         },
     }
+
+
+def _attach(
+    client: Any, pod: str, session_id: str, image: str, container: dict[str, Any] | None = None
+) -> object:
+    """What a compromised controller would send with its observe binding: one ephemeral container
+    on the target, as the controller's ServiceAccount (a JSON patch, as its client sends). The
+    API's status code, or None if admitted."""
+    container = container or _sensor(session_id, image)
     path = f"/api/v1/namespaces/{AGENTS}/pods/{pod}/ephemeralcontainers"
     try:
         client.patch(
@@ -271,13 +289,83 @@ def _attach(client: Any, pod: str, session_id: str, image: str) -> object:
     return None
 
 
+def _changed(base: dict[str, Any], change: dict[str, Any]) -> dict[str, Any]:
+    """``base`` with ``change`` merged one level into ``securityContext`` (key ``context``)."""
+    found = {**base, **{k: v for k, v in change.items() if k != "context"}}
+    if "context" in change:
+        context = {**base["securityContext"], **change["context"]}
+        found["securityContext"] = {k: v for k, v in context.items() if v is not None}
+    return found
+
+
+# What a compromised controller would change in the pinned shape to turn the sensor into an exec
+# (final review SR I2): each one is refused by the admission policy.
+OFF_SHAPE: dict[str, dict[str, Any]] = {
+    "command": {"command": ["/bin/sh", "-c", "cat /proc/1/environ"]},
+    "args": {"args": ["--exfiltrate"]},
+    "working_dir": {"workingDir": "/proc/1/root"},
+    "env": {"env": [{"name": "LD_PRELOAD", "value": "/proc/1/root/tmp/x.so"}]},
+    "stdin": {"stdin": True},
+    "tty": {"tty": True},
+    "agent_uid": {"context": {"runAsUser": 1000}},
+    "agent_gid": {"context": {"runAsGroup": 1000}},
+    "no_seccomp": {"context": {"seccompProfile": None}},
+    "unconfined": {"context": {"seccompProfile": {"type": "Unconfined"}}},
+    "proc_unmasked": {"context": {"procMount": "Unmasked"}},
+    "capability_added": {"context": {"capabilities": {"drop": ["ALL"], "add": ["SYS_PTRACE"]}}},
+    "escalation": {"context": {"allowPrivilegeEscalation": True}},
+    "writable_root": {"context": {"readOnlyRootFilesystem": False}},
+    "apparmor_unconfined": {"context": {"appArmorProfile": {"type": "Unconfined"}}},
+}
+
+
+def _attach_answer(client: Any, pod: str, container: dict[str, Any]) -> tuple[int, str]:
+    """The same JSON patch as ``_attach``, sent as the controller's ServiceAccount with its
+    client's connection, but reading the API's answer: its status and message, which say which
+    admission check refused it. The client itself never reads an error body."""
+    ops = [{"op": "add", "path": "/spec/ephemeralContainers", "value": [container]}]
+    connection = http.client.HTTPSConnection(
+        client._host, client._port, context=client._context, timeout=30
+    )
+    try:
+        connection.request(
+            "PATCH",
+            f"/api/v1/namespaces/{AGENTS}/pods/{pod}/ephemeralcontainers",
+            body=json.dumps(ops).encode(),
+            headers={
+                "Authorization": f"Bearer {client._token()}",
+                "Content-Type": "application/json-patch+json",
+                "Accept": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        body = json.loads(response.read() or b"{}")
+    finally:
+        connection.close()
+    return response.status, str(body.get("message", ""))
+
+
+@contextlib.contextmanager
+def _pod_security_off(cluster: Cluster) -> Iterator[None]:
+    """The huntable namespace without the restricted Pod Security Standard, so that the
+    sensor-attach policy is what refuses (PodSecurity runs before it and would refuse first):
+    the policy must hold in a huntable namespace that does not enforce restricted."""
+    label = "pod-security.kubernetes.io/enforce"
+    cluster.kubectl("label", "namespace", AGENTS, f"{label}=privileged", "--overwrite")
+    try:
+        yield
+    finally:
+        cluster.kubectl("label", "namespace", AGENTS, f"{label}=restricted", "--overwrite")
+
+
 def test_the_observe_binding_admits_only_the_pinned_sensor(
     cluster: Cluster, pods: Pods, engine: Callable[..., Engine]
 ) -> None:
-    """ADR-014, amendment of 2026-12-11: with its observe binding in place, the controller's
-    ServiceAccount may add an ephemeral container to the target only in the pinned sensor's
-    shape; the same container with any other image is refused by the sensor-attach admission
-    policy (422), not by RBAC (403)."""
+    """ADR-014, amendment of 2026-12-11, and final review SR I2: with its observe binding in
+    place, the controller's ServiceAccount may add an ephemeral container to the target only in
+    the pinned sensor's shape. A shell-capable image and every change to that shape are refused
+    by the sensor-attach admission policy (422), not by RBAC (403), even where the namespace does
+    not enforce the restricted Pod Security Standard."""
     pod = f"it-{secrets.token_hex(4)}"
     pods.create(pod)
     found = engine()
@@ -288,11 +376,22 @@ def test_the_observe_binding_admits_only_the_pinned_sensor(
     controller = cluster.client("bladerunner-controller", SYSTEM)
     for image in (cluster.image(), "busybox:1.36", "bladerunner-pod-sensor:latest"):
         assert _attach(controller, pod, session_id, image) == 422, image
+    pinned = _sensor(session_id, _pinned_sensor_image())
+    refused: dict[str, object] = {}
+    with _pod_security_off(cluster):
+        for name, change in OFF_SHAPE.items():
+            status, message = _attach_answer(controller, pod, _changed(pinned, change))
+            refused[name] = (
+                "policy" if status == 422 and "bladerunner-sensor-attach" in message else status
+            )
+            if status == 200:
+                break  # the pod now has the sensor: nothing after this one would be checked
+    assert refused == dict.fromkeys(OFF_SHAPE, "policy")
     assert "ephemeralContainers" not in cluster.get("pod", pod, "-n", AGENTS)["spec"]
     assert _attach(controller, pod, session_id, _pinned_sensor_image()) is None
     containers = cluster.get("pod", pod, "-n", AGENTS)["spec"]["ephemeralContainers"]
-    assert [(c["name"], c["image"]) for c in containers] == [
-        (f"br-sensor-{session_id}", _pinned_sensor_image())
+    assert [(c["name"], c["image"], c.get("targetContainerName")) for c in containers] == [
+        (f"br-sensor-{session_id}", _pinned_sensor_image(), "agent")
     ]
 
 

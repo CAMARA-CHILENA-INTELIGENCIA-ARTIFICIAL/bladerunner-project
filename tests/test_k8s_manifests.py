@@ -542,3 +542,78 @@ def test_every_container_has_cpu_and_memory_requests_and_limits() -> None:
                 limit = resources.get("limits", {}).get(resource)
                 assert request is not None and limit is not None, f"{where}: {resource}"
                 assert 0 < _quantity(request) <= _quantity(limit), f"{where}: {resource}"
+
+
+# --- the sensor-attach policy pins the whole shape (final review SR I2) -----------------------
+
+SENSOR_UID = 61000  # a uid no workload in a huntable namespace may use (SECURITY.md)
+
+
+def _sensor_rules() -> dict[str, str]:
+    policy, _ = _policy_and_binding("bladerunner-sensor-attach")
+    return {v["message"]: " ".join(v["expression"].split()) for v in policy["spec"]["validations"]}
+
+
+def _sensor_variable(name: str) -> str:
+    policy, _ = _policy_and_binding("bladerunner-sensor-attach")
+    (variable,) = [v for v in policy["spec"]["variables"] if v["name"] == name]
+    return str(variable["expression"]).strip()
+
+
+def test_the_sensor_runs_as_its_own_fixed_non_root_user() -> None:
+    assert _sensor_variable("sensorUid") == str(SENSOR_UID)
+    assert _sensor_variable("sensorGid") == str(SENSOR_UID)
+    uids = {
+        c["securityContext"]["runAsUser"]
+        for d in _of("Deployment")
+        for c in _containers(d["spec"]["template"]["spec"])
+    }
+    assert SENSOR_UID not in uids
+
+
+@pytest.mark.parametrize(
+    ("message", "needles"),
+    [
+        ("a sensor runs the image's own entrypoint", ["!has(c.command)", "!has(c.args)"]),
+        ("a sensor runs in the image's own folder", ["!has(c.workingDir)"]),
+        ("a sensor takes no environment", ["!has(c.env)", "!has(c.envFrom)"]),
+        ("a sensor mounts no volume", ["!has(c.volumeMounts)", "!has(c.volumeDevices)"]),
+        ("a sensor has no terminal", ["c.stdin == false", "c.tty == false"]),
+        (
+            "a sensor runs as the sensor user",
+            [
+                "c.securityContext.runAsUser == variables.sensorUid",
+                "c.securityContext.runAsGroup == variables.sensorGid",
+                "c.securityContext.runAsNonRoot == true",
+            ],
+        ),
+        (
+            "a sensor runs restricted",
+            [
+                "c.securityContext.allowPrivilegeEscalation == false",
+                "c.securityContext.readOnlyRootFilesystem == true",
+                "c.securityContext.privileged == false",
+                "c.securityContext.capabilities.drop == ['ALL']",
+                "!has(c.securityContext.capabilities.add)",
+                "c.securityContext.seccompProfile.type == 'RuntimeDefault'",
+                "c.securityContext.procMount == 'Default'",
+                "!has(c.securityContext.seLinuxOptions)",
+                "!has(c.securityContext.windowsOptions)",
+                "c.securityContext.appArmorProfile.type == 'RuntimeDefault'",
+            ],
+        ),
+    ],
+)
+def test_the_sensor_attach_policy_pins_each_field(message: str, needles: list[str]) -> None:
+    rules = _sensor_rules()
+    assert message in rules, sorted(rules)
+    for needle in needles:
+        assert needle in rules[message], needle
+
+
+def test_the_sensor_attach_policy_says_why_it_allows_a_target_container() -> None:
+    """TASK-014 wants the process namespace of the agent's container: ``targetContainerName`` is
+    allowed, and only the fixed sensor uid keeps ``/proc/<pid>/root`` and ``environ`` closed."""
+    text = (SYSTEM / "vap-sensor-attach.yaml").read_text(encoding="utf-8")
+    assert "targetContainerName" in text
+    assert "targetContainerName" in (ROOT / "SECURITY.md").read_text(encoding="utf-8")
