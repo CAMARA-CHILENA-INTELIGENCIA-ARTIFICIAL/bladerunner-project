@@ -6,6 +6,27 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- TASK-024, final review of block c, fix wave. ADR-014's amendment of 2026-12-11 is corrected:
+  the observe binding grants `get pods/log` on every pod of the session's namespace, not only
+  the target, and a compromised controller can abort or close any session and fill the session
+  cap; the lead maintainer must re-confirm the accepted risk. The `bladerunner-sensor-attach`
+  admission policy now pins the whole sensor shape: no `command`, `args`, `workingDir`, `env`,
+  `envFrom`, volume or terminal, uid and gid 61000, seccomp `RuntimeDefault`, default
+  `procMount`, AppArmor `RuntimeDefault` or unset (`targetContainerName` allowed, declared); on
+  kind each change is refused with the restricted Pod Security Standard off. The engine keeps one
+  evidence quota over every session (768 MiB of the 1 GiB volume, `evidence_quota`), bounds each
+  controller event to 256 KiB (`event_too_large`) and caps the checkpoints of the unsigned
+  relayed commands at 128 per session (`checkpoint_limit`). Every session records its
+  `signer_config` in `session.json`. `OrderVerifier` refuses deeply nested JSON as `malformed`
+  instead of raising. The granter's and the actuator's receivers (`k8s.receiver`) bound each
+  request to 10 s and their handlers to 16, and the actuator keeps 2 handlers for `cancel`. The
+  reaper lists rolebindings in pages of 100 and logs as an error, and counts, a namespace it
+  cannot list whole. The controller checks the engine socket's server uid, and mounts its folder
+  read-only. Every `bladerunner-system` container has CPU and memory requests and limits. The
+  emergency-shutdown runbook deletes the session bindings (and any ClusterRoleBinding to a
+  session role) before a bounded 90 s wait, never exits the operator's shell, checks the granter
+  too, and says to rotate `K_act` and `K_grant`; on kind it is run with a pod stuck in
+  `Terminating`.
 - TASK-024, batch c4b2, fix round 1. ADR-014 gains an amendment (2026-12-11): the `engine.sock`
   table lists the operator's commands, and the guarantee that a compromised controller "cannot
   order anything" is replaced by the precise one: it can open observe sessions, which bind

@@ -74,6 +74,10 @@
         open.
   - [ ] In `observe`, both remain proposals.
   - [ ] Integration test on kind or k3d with Calico.
+- **Known limits (carried from TASK-024):**
+  - The actuator's `canceled_partial` (a cancel after a call had started) is recorded by the
+    engine as `apply_failed`. For a rung actuator that makes more than one call that is a
+    negative claim against rule 5: map `canceled_partial` to "authorized, possibly applied".
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### [TASK-026] Deterministic Kubernetes detectors (corroborator and baseline)
@@ -512,8 +516,19 @@
     declared when the controller's ingest opens, and the sensor image digest in
     `vap-sensor-attach.yaml` is a placeholder until TASK-014.
   - `session.open` is not signed. A compromised controller can open observe
-    sessions within the bounds of ADR-014 (amendment of 2026-12-11); whether a
-    signed open is wanted is an open question for the lead maintainer and M2.
+    sessions within the bounds of ADR-014 (amendment of 2026-12-11, with its
+    correction): the observe binding grants `get pods/log` on every pod of the
+    session's namespace, not only the target. The lead maintainer must
+    re-confirm that risk; whether a signed open is wanted is an open question
+    for the lead maintainer and M2. Carried to TASK-014: a per-session Role with
+    `resourceNames: [<target>]` for `pods/log`.
+  - Carried to TASK-014: the sensor image must have no shell and no
+    interpreter (the sensor-attach policy admits only the image's own
+    entrypoint), runs as uid and gid 61000, and must not be attached to a pod
+    whose containers run as that uid.
+  - The evidence quota (768 MiB of the 1 GiB evidence volume, over every
+    session) refuses new sessions and events once spent, until the evidence is
+    copied out and the pod restarted.
   - A lost revoke is retried until acknowledged, with the reaper as backstop
     (the binding's `expires-at`, or 8 hours); an abort does not revert
     containment.
