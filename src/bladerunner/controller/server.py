@@ -6,8 +6,10 @@
   it answers only the controller's uid (``allow_uids``, from ``SO_PEERCRED``). The two
   containers run as different users and share no process namespace.
 * The **controller** serves a Unix socket for the operator's CLI, reached with
-  ``kubectl exec ... -c controller -- bladerunner <cmd>``; it answers only its own uid. The CLI
-  commands themselves are C18.
+  ``kubectl exec ... -c controller -- bladerunner-ctl <cmd>``; it answers only its own uid. The
+  commands are in ``controller.ctl`` and ``controller.operator``.
+* Each client checks the server's uid too before it sends anything (``checked_unix_client``):
+  the engine on the controller's resolver socket, the controller on the engine socket.
 
 ``ControlServer`` runs on any listening stream socket: one request per connection
 (``controller.wire``), a thread per connection, at most ``max_connections`` at a time, each with
@@ -15,9 +17,9 @@ a timeout over its whole request. ``RESERVED_SLOTS`` more are kept for an abort
 (``RESERVED_OPS``), so that slow commands (a signed one may take 25-30 s) never keep it waiting: a
 connection that finds the general slots full takes a reserved one, and is answered only if its
 request is an abort (anything else gets ``busy``). Past those too, a connection is closed
-unanswered. A
-connection the authorizer refuses is closed unanswered. ``unix_listener`` and ``unix_client`` are POSIX only, and the
-peer's uid is read on Linux only: elsewhere ``peer_uid`` is None and ``allow_uids`` refuses.
+unanswered. A connection the authorizer refuses is closed unanswered. ``unix_listener`` and
+``unix_client`` are POSIX only, and the peer's uid is read on Linux only: elsewhere ``peer_uid``
+is None, so ``allow_uids`` and ``checked_unix_client`` refuse.
 """
 
 from __future__ import annotations
