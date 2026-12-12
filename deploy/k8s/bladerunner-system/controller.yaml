@@ -13,7 +13,11 @@
 # The policy files are mounted one by one with subPath: a ConfigMap volume serves each key as a
 # symlink, which the policy loader refuses (not a regular file).
 # One replica, recreated rather than rolled, so two controllers never run at once.
-# The evidence folder is an emptyDir in M1: it does not outlive the pod (declared).
+# The evidence folder is an emptyDir in M1: it does not outlive the pod (declared). Its
+# sizeLimit (1Gi) is engine.sessions.EVIDENCE_VOLUME_BYTES: the engine's evidence quota
+# (768 MiB over every session) plus 256 MiB of headroom for what is always written (transitions,
+# seals, the nonce store), so a controller cannot get the pod evicted for its evidence.
+# Every container has CPU and memory requests and limits: the pod is never BestEffort.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -56,6 +60,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
           volumeMounts:
             - name: kube-api-access
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
@@ -91,8 +98,10 @@ spec:
               mountPath: /etc/bladerunner/policy/schema/thresholds.schema.json
               subPath: schema/thresholds.schema.json
               readOnly: true
+            # The controller connects to the engine's socket and never writes there.
             - name: engine-socket
               mountPath: /run/bladerunner/engine
+              readOnly: true
             - name: control-socket
               mountPath: /run/bladerunner/control
             - name: resolver-socket
@@ -110,6 +119,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
           volumeMounts:
             - name: engine-config
               mountPath: /etc/bladerunner/engine
