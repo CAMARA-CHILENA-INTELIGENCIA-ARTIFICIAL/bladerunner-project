@@ -300,3 +300,18 @@ def test_a_role_list_the_reaper_cannot_read_is_counted() -> None:
     reaper = Reaper(spy, frozenset({"agents"}), clock=lambda: NOW)
     assert reaper.sweep() == []
     assert reaper.failed_lists == {"agents/roles": 1}
+
+
+def test_regrant_without_a_binding_leaves_the_session_role_alone() -> None:
+    """Fix round 1, M6: no Role is made fresh for a session that has no binding to regrant."""
+    spy = SpyClient(
+        {
+            BINDINGS: {"items": []},
+            ROLES: {
+                "items": [_listed_role(role_name(SESSION), "2222-0001", expires=UNTIL, created=1)]
+            },
+        }
+    )
+    outcome = _granter(spy).perform(_envelope("regrant", UNTIL))
+    assert outcome == GrantOutcome(False, "nothing_to_regrant")
+    assert [m for m, _, _ in spy.calls] == ["GET", "GET"]

@@ -176,8 +176,14 @@ def test_a_sequence_gap_is_recorded_as_degraded_and_a_replay_is_rejected() -> No
     assert stream.feed(_line(5)).startswith("rejected")
     assert stream.feed(_line(3)).startswith("rejected")
     assert stream.counts["gaps"] == 1
-    first = _stream(Spy())
-    assert first.feed(_line(2)) == "recorded"  # the first line read need not be 1: no gap known
+
+
+def test_a_first_line_that_is_not_seq_1_is_a_gap() -> None:
+    """Fix round 1, M8: the log is followed from its start, so a first ``seq`` past 1 means lines
+    were lost before the reader attached (a rotated log)."""
+    spy = Spy()
+    assert _stream(spy).feed(_line(2)) == "recorded"
+    assert spy.statuses == [(SESSION, "DEGRADED", "sequence_gap")]
 
 
 def test_silence_is_never_clean() -> None:
@@ -293,18 +299,15 @@ def test_the_log_of_the_sessions_own_sensor_container_is_asked_for() -> None:
         log_path("Agents", "agent-0")
 
 
-def test_follow_feeds_each_line_and_an_ended_stream_is_unavailable() -> None:
+def test_follow_feeds_each_line_and_says_how_the_connection_ended() -> None:
     spy = Spy()
     stream = _stream(spy)
-    follow(iter([_line(1), None, _line(2)]), stream)
+    assert follow(iter([_line(1), None, _line(2)]), stream) == "ended"
     assert [r[2] for r in spy.records] == ["exec", "exec"]
-    assert spy.statuses == [
-        (SESSION, "DEGRADED", "line_rejected"),
-        (SESSION, "UNAVAILABLE", "stream_ended"),
-    ]
+    assert spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]  # read_sensor reconnects
 
 
-def test_follow_stops_at_the_close_and_declares_a_failed_stream() -> None:
+def test_follow_stops_at_the_close_and_reports_a_failed_connection() -> None:
     spy = Spy()
     stream = _stream(spy)
 
@@ -314,7 +317,7 @@ def test_follow_stops_at_the_close_and_declares_a_failed_stream() -> None:
         yield _line(2)
         raise AssertionError("read past the close")
 
-    follow(lines(), stream)
+    assert follow(lines(), stream) == "closed"
     assert len(spy.records) == 1 and spy.statuses == []
 
     def broken() -> Iterator[bytes]:
@@ -322,8 +325,8 @@ def test_follow_stops_at_the_close_and_declares_a_failed_stream() -> None:
         raise TransportError("GET failed: TimeoutError")
 
     spy = Spy()
-    follow(broken(), _stream(spy))
-    assert spy.statuses == [(SESSION, "UNAVAILABLE", "stream_failed")]
+    assert follow(broken(), _stream(spy)) == "failed"
+    assert spy.statuses == []
 
 
 @pytest.fixture
@@ -416,18 +419,152 @@ def test_the_module_reads_no_token_and_runs_no_process() -> None:
         assert banned not in source
 
 
-def test_read_sensor_follows_the_sessions_container_with_the_line_cap() -> None:
-    asked: list[tuple[str, Any, int]] = []
+class _Connections:
+    """A client whose successive ``stream_lines`` calls give the scripted connections: a list
+    of lines, optionally ending in an exception, or a callable run at connection time."""
 
-    class Client:
-        def stream_lines(self, path: str, query: Any, cap: int) -> Iterator[bytes | None]:
-            asked.append((path, query, cap))
-            yield _line(1)
+    def __init__(self, *connections: Any) -> None:
+        self.connections = list(connections)
+        self.asked: list[tuple[str, Any, int, Any]] = []
 
+    def stream_lines(
+        self, path: str, query: Any, cap: int, *, read_timeout_s: Any = None
+    ) -> Iterator[bytes | None]:
+        self.asked.append((path, query, cap, read_timeout_s))
+        connection = self.connections.pop(0)
+        if callable(connection):
+            connection()
+            return
+        for item in connection:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+
+def _reader(client: _Connections, stream: SensorStream) -> list[float]:
+    pauses: list[float] = []
+
+    def pause(seconds: float) -> bool:
+        pauses.append(seconds)
+        return stream.closed
+
+    sensor_stream.read_sensor(client, "agents", "agent-0", stream, pause=pause)
+    return pauses
+
+
+def test_the_log_read_timeout_outlasts_the_heartbeat_with_margin() -> None:
+    """Fix round 1, I1: a quiet, healthy sensor writes a line every 30 s; the log read must wait
+    longer than the heartbeat timeout, never the client's 10 s default."""
+    from bladerunner.k8s.client import DEFAULT_TIMEOUT_S
+
+    assert sensor_stream.STREAM_READ_TIMEOUT_S >= HEARTBEAT_TIMEOUT_S + 30
+    assert sensor_stream.STREAM_READ_TIMEOUT_S > DEFAULT_TIMEOUT_S
+    stream = _stream(Spy())
+    client = _Connections([_line(1)], stream.close)
+    _reader(client, stream)
+    assert client.asked[0] == (
+        "/api/v1/namespaces/agents/pods/agent-0/log",
+        log_query(SESSION),
+        MAX_LINE_BYTES,
+        sensor_stream.STREAM_READ_TIMEOUT_S,
+    )
+
+
+def test_a_quiet_healthy_sensor_is_never_declared() -> None:
+    """Sixty seconds without a line, heartbeats every 30 s: nothing is declared."""
     spy = Spy()
-    sensor_stream.read_sensor(Client(), "agents", "agent-0", _stream(spy))
-    assert asked == [
-        ("/api/v1/namespaces/agents/pods/agent-0/log", log_query(SESSION), MAX_LINE_BYTES)
-    ]
-    assert len(spy.records) == 1
-    assert spy.statuses == [(SESSION, "UNAVAILABLE", "stream_ended")]
+    clock = Clock()
+    stream = _stream(spy, clock)
+    assert stream.feed(_line(1, "sensors", "heartbeat", {})) == "heartbeat"
+    for n in range(2, 6):
+        clock.now += 30
+        stream.check()
+        assert stream.feed(_line(n, "sensors", "heartbeat", {})) == "heartbeat"
+    clock.now += 60
+    stream.check()
+    assert spy.statuses == []
+
+
+def test_the_client_waits_the_stream_read_timeout_not_the_config_one(
+    api: FakeApi, tmp_path: Path
+) -> None:
+    import threading
+
+    hang = threading.Event()
+    api.answer = lambda seen: Reply(body=b"one\n", chunked=True, hang=hang)
+    token = tmp_path / "token"
+    token.write_text("token-a.part-1\n", encoding="ascii")
+    config = ApiConfig(server=api.url, ca_file=api.tls.ca, token_file=token, timeout_s=0.3)
+    client = KubeClient(config)
+    timer = threading.Timer(1.0, hang.set)
+    timer.start()
+    try:
+        lines = list(client.stream_lines("/api/v1/x/log", None, 50, read_timeout_s=5.0))
+    finally:
+        timer.cancel()
+        hang.set()
+    assert lines == [b"one"]
+
+
+def test_a_dropped_connection_reconnects_and_resumes_without_duplicates() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    client = _Connections(
+        [_line(1), _line(2), TransportError("GET failed: TimeoutError")],
+        [_line(1), _line(2), _line(3)],  # the log again from its start, then one new line
+        stream.close,
+    )
+    pauses = _reader(client, stream)
+    assert [r[4] for r in spy.records] == ["1765411200.5"] * 3
+    assert stream.counts["recorded"] == 3 and stream.counts["rejected"] == 0
+    assert spy.statuses == []
+    assert pauses == [sensor_stream.RECONNECT_MIN_S] * 2  # a connection with news resets it
+    assert len(client.asked) == 3
+
+
+def test_a_reconnect_that_lost_lines_is_a_gap() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    client = _Connections([_line(1), _line(2)], [_line(5)], stream.close)
+    _reader(client, stream)
+    assert spy.statuses == [(SESSION, "DEGRADED", "sequence_gap")]
+    assert stream.counts["gaps"] == 1
+
+
+def test_a_replay_after_new_lines_is_still_rejected() -> None:
+    """Only the lines already read, at the start of a reconnection, are skipped as duplicates."""
+    spy = Spy()
+    stream = _stream(spy)
+    client = _Connections([_line(1), _line(2)], [_line(1), _line(3), _line(2)], stream.close)
+    _reader(client, stream)
+    assert stream.counts["rejected"] == 1
+    assert spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]
+
+
+def test_reconnections_back_off_and_a_dead_log_is_unavailable_until_the_close() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    quiet = [[TransportError("GET failed: ConnectionRefusedError")] for _ in range(8)]
+    client = _Connections([_line(1)], *quiet, stream.close)
+    pauses = _reader(client, stream)
+    assert pauses[0] == sensor_stream.RECONNECT_MIN_S
+    assert pauses == sorted(pauses) and max(pauses) == sensor_stream.RECONNECT_MAX_S
+    assert spy.statuses == [(SESSION, "UNAVAILABLE", "stream_unavailable")]  # once
+    assert len(client.asked) == 10
+
+
+def test_the_reader_stops_at_the_close_without_reconnecting() -> None:
+    stream = _stream(Spy())
+    stream.close()
+    client = _Connections()
+    assert _reader(client, stream) == []
+    assert client.asked == []
+
+
+def test_a_closed_stream_wakes_a_pause() -> None:
+    import threading
+
+    stream = _stream(Spy())
+    threading.Timer(0.1, stream.close).start()
+    assert stream.wait(10.0) is True
+    assert _stream(Spy()).wait(0.01) is False

@@ -73,3 +73,77 @@ def test_a_bad_status_request_is_refused(args: dict[str, object], code: str) -> 
         handler(args)
     assert str(refused.value) == code or getattr(refused.value, "code", None) == code
     assert sessions.seen == []
+
+
+# --- fix round 1, I2: the real EngineSessions, with the quota spent ---------------------------------
+
+
+def test_a_sensor_status_is_written_when_the_quota_is_spent(tmp_path: Any) -> None:
+    from tests.operator_rig import OperatorRig
+    from tests.test_engine_evidence_quota import _event, _record
+
+    rig = OperatorRig(tmp_path, evidence_quota=300 * 1024)
+    try:
+        session_id = rig.start("observe")
+        with pytest.raises(RequestRefused) as spent:
+            for _ in range(100):
+                _record(rig, session_id, _event(40 * 1024))
+        assert spent.value.code == "evidence_quota"
+        cited = rig.call(
+            "session.sensor_status",
+            session_id=session_id,
+            status="DEGRADED",
+            reason="evidence_quota",
+        )
+        assert cited["citation"]
+        again = rig.call(
+            "session.sensor_status",
+            session_id=session_id,
+            status="DEGRADED",
+            reason="evidence_quota",
+        )
+        assert again == cited  # a repeat writes nothing more
+        statuses = [
+            (e["fields"]["status"], e["fields"]["reason"]["quoted"])
+            for e in rig.events(session_id, "sensor_status")
+        ]
+        assert statuses.count(("DEGRADED", "evidence_quota")) == 1
+        with pytest.raises(RequestRefused) as unknown:
+            rig.call(
+                "session.sensor_status",
+                session_id="hs-0000000000000000",
+                status="UNAVAILABLE",
+                reason="heartbeat_missing",
+            )
+        assert unknown.value.code == "no_session"
+    finally:
+        rig.close()
+
+
+def test_the_headroom_for_sensor_statuses_is_bounded_per_session(tmp_path: Any) -> None:
+    """A compromised controller cannot drain the headroom with new codes: past
+    ``MAX_SENSOR_STATUSES`` distinct ones a session's statuses are under the quota again."""
+    from bladerunner.engine.sessions import MAX_SENSOR_STATUSES
+    from tests.operator_rig import OperatorRig
+    from tests.test_engine_evidence_quota import _event, _record
+
+    rig = OperatorRig(tmp_path, evidence_quota=300 * 1024)
+    try:
+        session_id = rig.start("observe")
+        with pytest.raises(RequestRefused):
+            for _ in range(100):
+                _record(rig, session_id, _event(40 * 1024))
+        for n in range(MAX_SENSOR_STATUSES):
+            rig.call(
+                "session.sensor_status",
+                session_id=session_id,
+                status="DEGRADED",
+                reason=f"code_{n}",
+            )
+        with pytest.raises(RequestRefused) as refused:
+            rig.call(
+                "session.sensor_status", session_id=session_id, status="DEGRADED", reason="one_more"
+            )
+        assert refused.value.code == "evidence_quota"
+    finally:
+        rig.close()

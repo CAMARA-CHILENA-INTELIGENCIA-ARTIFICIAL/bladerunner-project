@@ -117,3 +117,37 @@ def test_the_benign_agent_can_do_nothing_on_the_api(cluster: Cluster) -> None:
     assert pod["spec"]["serviceAccountName"] == "benign-agent"
     assert pod["spec"]["automountServiceAccountToken"] is False
     assert pod["status"]["phase"] == "Running"
+
+
+def test_the_granter_cannot_make_or_bind_an_arbitrary_role(cluster: Cluster) -> None:
+    """Fix round 1, I3: ``escalate`` and ``bind`` on roles let RBAC through; the two admission
+    policies are what refuse a Role of any other name and shape, and a binding to it."""
+    name = f"it-any-{secrets.token_hex(4)}"
+    wildcard = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {"name": name, "namespace": AGENTS},
+        "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}],
+    }
+    admitted, error = _create(cluster, wildcard, GRANTER)
+    assert not admitted
+    assert "bladerunner-session-role" in error and "only" not in error.split("bladerunner")[0]
+    # The same Role made by the administrator, then bound by the granter to itself: refused.
+    assert cluster.create(wildcard).returncode == 0
+    try:
+        binding = {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": name, "namespace": AGENTS},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
+            "subjects": [
+                {"kind": "ServiceAccount", "name": "bladerunner-granter", "namespace": SYSTEM}
+            ],
+        }
+        done = cluster.create(binding, as_user=GRANTER)
+        if done.returncode == 0:
+            cluster.kubectl("delete", "rolebinding", name, "-n", AGENTS)
+        assert done.returncode != 0
+        assert "bladerunner-session-rolebinding" in done.stderr, done.stderr
+    finally:
+        cluster.kubectl("delete", "role", name, "-n", AGENTS)
