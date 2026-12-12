@@ -88,7 +88,7 @@ def _evidence_volume() -> int:
         "spec"
     ]["volumes"]
     limit = next(v for v in volumes if v["name"] == "evidence")["emptyDir"]["sizeLimit"]
-    assert limit.endswith("Gi") or limit.endswith("Mi")
+    assert limit.endswith(("Gi", "Mi"))
     return int(limit[:-2]) * (1024 * MIB if limit.endswith("Gi") else MIB)
 
 

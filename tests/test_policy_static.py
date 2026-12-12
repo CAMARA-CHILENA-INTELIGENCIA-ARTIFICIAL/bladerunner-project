@@ -106,14 +106,18 @@ K8S_ACTUATOR_MODULE = "bladerunner.k8s.actuator"
 K8S_ACTUATOR_PATH = "src/bladerunner/k8s/actuator.py"
 K8S_ACTUATOR_IMPORTERS = frozenset({"src/bladerunner/controller/actuator_process.py"})
 K8S_ACTUATOR_IMPORTS = frozenset(
-    {"bladerunner.k8s.client", "bladerunner.k8s.resolver", "bladerunner.policy.capability"}
+    {
+        "bladerunner.k8s.client",
+        "bladerunner.k8s.receiver",
+        "bladerunner.k8s.resolver",
+        "bladerunner.policy.capability",
+    }
 )
 
 # (relative path, receiver source) of every allowed ``<receiver>.perform(...)``: the HTTP
-# receivers of the actuator and granter processes, which hand them the body they were posted.
-PERFORM_ALLOWLIST = frozenset(
-    {(K8S_ACTUATOR_PATH, "actuator"), ("src/bladerunner/k8s/granter.py", "granter")}
-)
+# receiver of the actuator and granter processes (``k8s.receiver``), which hands the granter or
+# the actuator the body it was posted.
+PERFORM_ALLOWLIST = frozenset({("src/bladerunner/k8s/receiver.py", "performer")})
 
 # Modules allowed to import ``bladerunner.policy.doubles`` from src/ or examples/.
 # The demo needs a fake containment checker.

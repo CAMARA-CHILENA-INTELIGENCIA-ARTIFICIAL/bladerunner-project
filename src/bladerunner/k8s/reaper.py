@@ -113,11 +113,11 @@ class Reaper:
     def _read_pages(self, namespace: str, deleted: list[str]) -> str | None:
         """Read the list page by page, reaping each page. None once read whole, or why not."""
         collection = bindings_path(namespace)
-        token = ""
+        cursor = ""  # the list's continue value
         for _ in range(MAX_PAGES):
             query = {"limit": str(PAGE_SIZE)}
-            if token:
-                query["continue"] = token
+            if cursor:
+                query["continue"] = cursor
             try:
                 page = self._client.get(collection, query)
             except KubeError as exc:
@@ -130,7 +130,7 @@ class Reaper:
             self._reap(namespace, collection, items, deleted)
             if not following:
                 return None
-            token = following
+            cursor = following
         return "too_many_pages"
 
     def _reap(

@@ -272,5 +272,5 @@ def make_server(
 ) -> OrderServer:
     """The HTTP receiver of ``granter`` on ``address``: ``POST /v1/orders``. Not started."""
     return make_order_server(
-        granter.perform, address, read_deadline_s=read_deadline_s, max_handlers=max_handlers
+        granter, address, read_deadline_s=read_deadline_s, max_handlers=max_handlers
     )

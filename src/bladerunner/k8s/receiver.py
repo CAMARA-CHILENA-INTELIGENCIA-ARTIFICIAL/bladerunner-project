@@ -27,7 +27,6 @@ import json
 import logging
 import socket
 import threading
-from collections.abc import Callable
 from typing import Any, Final, Protocol
 
 from bladerunner.policy.capability import MAX_ENVELOPE_BYTES
@@ -49,7 +48,10 @@ class _Outcome(Protocol):
     def detail(self) -> str: ...
 
 
-Perform = Callable[[bytes], _Outcome]
+class Performer(Protocol):
+    """The receiving end of the orders: the granter or the actuator."""
+
+    def perform(self, envelope: bytes) -> _Outcome: ...
 
 
 def _names_action(body: bytes, action: str) -> bool:
@@ -124,7 +126,7 @@ class OrderServer(http.server.ThreadingHTTPServer):
 
 
 def make_order_server(
-    perform: Perform,
+    performer: Performer,
     address: tuple[str, int],
     *,
     read_deadline_s: float = READ_DEADLINE_S,
@@ -132,7 +134,7 @@ def make_order_server(
     reserved_handlers: int = 0,
     reserved_action: str | None = None,
 ) -> OrderServer:
-    """The receiver of ``perform`` on ``address``. Not started. See the module."""
+    """The receiver of ``performer`` on ``address``. Not started. See the module."""
     if not read_deadline_s > 0:
         raise ValueError("read_deadline_s must be positive")
     if reserved_handlers and reserved_action is None:
@@ -188,7 +190,7 @@ def make_order_server(
             if self._reserved and not _names_action(body, reserved_action or ""):
                 self._answer(503, None)
                 return
-            outcome = perform(body)
+            outcome = performer.perform(body)
             self._answer(200, {"ok": outcome.ok, "detail": outcome.detail})
 
         def _answer(self, status: int, value: object) -> None:

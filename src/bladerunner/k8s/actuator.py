@@ -308,7 +308,7 @@ def make_server(
 
     Its reserved handlers answer only ``cancel`` (``k8s.receiver``)."""
     return make_order_server(
-        actuator.perform,
+        actuator,
         address,
         read_deadline_s=read_deadline_s,
         max_handlers=max_handlers,
