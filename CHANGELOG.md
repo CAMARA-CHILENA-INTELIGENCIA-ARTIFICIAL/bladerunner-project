@@ -5,6 +5,20 @@ Versioning: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- TASK-014, batch e1. The pod sensor (`bladerunner.podsensor.sensor`): standard library only,
+  it reads argv and uid from `/proc/<pid>/cmdline` and `status` and TCP sockets from
+  `/proc/net/tcp*` (never environ, exe, cwd or fd), writes one ASCII JSON line of at most
+  64 KiB with a sequence number and a heartbeat, bounds argv and omits values after sensitive
+  flags, declares file events as no evidence, stops with a declared status if a service account
+  token is mounted, and stops by itself after 4 hours. Its image (`deploy/images/pod-sensor`):
+  distroless Python by digest, the sensor file alone, user 61000:61000, fixed entrypoint;
+  `scripts/build_images.py` builds it reproducibly, writes its digest into the
+  `bladerunner-sensor-attach` policy and loads it into kind named by digest (`deploy/kind/up.sh`).
+  `bladerunner.k8s.ephemeral` builds the ephemeral container the policy admits and its JSON patch
+  (a `test` on `/metadata/uid` first), and refuses a pod that declares uid or gid 61000
+  (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
+
 ### Security
 - TASK-024, final review of block c, fix wave. ADR-014's amendment of 2026-12-11 is corrected:
   the observe binding grants `get pods/log` on every pod of the session's namespace, not only
