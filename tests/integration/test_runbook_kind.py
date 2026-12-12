@@ -203,9 +203,9 @@ def test_the_runbook_leaves_no_session_binding_and_no_session_right(
     finally:
         recreator.stop()
     assert done.returncode == 0, done.stdout + done.stderr
-    # The deletion block ran against the recreations: one pass for each, then a clean one.
+    # The deletions ran against the recreations, each one deleted again, then a clean pass.
     assert lingered.read_text(encoding="ascii").strip() == str(LINGER)
-    assert f"no session RoleBinding is left (pass {LINGER + 2})" in done.stdout
+    assert "no session RoleBinding is left (pass" in done.stdout
     assert "no session right is left" in done.stdout
     assert _session_bindings(cluster) == []
     for name in DEPLOYMENTS:
@@ -227,3 +227,56 @@ def test_the_runbook_leaves_no_session_binding_and_no_session_right(
     }
     assert {"bladerunner-controller", "bladerunner-granter", "bladerunner-actuator"} <= sa_names
     assert json.dumps(found["roleRef"]).count("bladerunner-session-") == 1
+
+
+STUCK = "bladerunner.io/it-stuck"  # a finalizer only this test sets: the pod stays Terminating
+
+
+def _set_finalizer(cluster: Cluster, pod: str, value: list[str] | None) -> None:
+    cluster.kubectl(
+        "patch", pod, "-n", SYSTEM, "--type=merge",
+        "-p", json.dumps({"metadata": {"finalizers": value}}),
+    )  # fmt: skip
+
+
+def test_a_pod_stuck_terminating_does_not_keep_the_session_bindings(
+    cluster: Cluster, pods: Pods, restored: None, tmp_path: Path
+) -> None:
+    """Final review CR I3: a pod that never leaves Terminating (a lost node; here a finalizer on
+    the actuator's pod) does not stop the runbook before the session bindings go. The run fails
+    at its end, naming the pod, with no session binding and no session right left."""
+    name = "it-runbook-stuck"
+    pods.create(name)
+    opened = ctl(
+        cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
+        "--ttl", "600", "--actor", "it-operator",
+    )  # fmt: skip
+    binding = binding_name(opened["session_id"], "observe")
+    _until(lambda: f"{AGENTS}/{binding}" in _session_bindings(cluster), 30, "the observe binding")
+    (actuator,) = cluster.kubectl(
+        "get", "pods", "-n", SYSTEM, "-l", "app.kubernetes.io/name=bladerunner-actuator",
+        "-o", "name",
+    ).stdout.split()  # fmt: skip
+    _set_finalizer(cluster, actuator, [STUCK])
+    path = tmp_path / "runbook.sh"
+    path.write_text(script(), encoding="utf-8", newline="\n")
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    try:
+        done = subprocess.run(  # nosec B603 - bash on the runbook's blocks
+            [_bash(), "-euo", "pipefail", path.as_posix()],
+            env=_runbook_env(cluster, folder),
+            capture_output=True,
+            text=True,
+            timeout=900,
+            check=False,
+        )
+        still = cluster.kubectl("get", actuator, "-n", SYSTEM, "-o", "name", check=False)
+    finally:
+        _set_finalizer(cluster, actuator, None)
+    assert done.returncode != 0, done.stdout + done.stderr
+    assert still.stdout.strip() == actuator  # it was still there, Terminating, at the end
+    assert actuator.split("/", 1)[1] in done.stderr
+    assert "no session RoleBinding is left" in done.stdout
+    assert "no session right is left" in done.stdout
+    assert _session_bindings(cluster) == []

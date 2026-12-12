@@ -106,13 +106,143 @@ def test_it_deletes_session_bindings_by_role_ref_in_every_namespace() -> None:
 def test_it_keeps_the_service_accounts_and_the_bootstrap_bindings() -> None:
     code = script()
     assert not re.search(r"delete\s+(serviceaccounts?|sa)\b", code)
-    assert not re.search(r"delete\s+clusterrolebindings?\b", code)
+    # A ClusterRoleBinding is deleted only when its roleRef is a session role (final review SR M6).
+    for line in re.findall(r"^.*delete\s+clusterrolebindings?\b.*$", code, re.MULTILINE):
+        assert '"$name"' in line and " -l" not in line, line
+
+
+def test_it_deletes_session_cluster_role_bindings_by_role_ref() -> None:
+    code = script()
+    assert "get clusterrolebindings" in code
+    assert "delete clusterrolebinding" in code
 
 
 def test_it_verifies_with_can_i() -> None:
     code = script()
     assert "auth can-i" in code and "--list" in code
-    assert "bladerunner-controller" in code and "bladerunner-actuator" in code
+    for sa in ("bladerunner-controller", "bladerunner-actuator", "bladerunner-granter"):
+        assert f"{sa}" in code[code.index("auth can-i") - 400 :], sa
+
+
+def test_no_block_can_close_the_operators_shell() -> None:
+    """Final review CR I3: pasted into an interactive shell, an ``exit`` closes it and loses
+    ``BR_NS`` and the namespaces found. A failure sets ``failed``; the last block reports it."""
+    code = script()
+    assert not re.search(r"\bexit\b", code)
+    assert not re.search(r"^\s*set\s+-", code, re.MULTILINE)
+    assert "failed=0" in code
+
+
+def test_the_bindings_go_before_any_wait_for_the_pods() -> None:
+    """Final review CR I3 / SR M6: a pod stuck in Terminating (a lost node) must not keep the
+    session bindings in place; the wait is bounded and never stops the run."""
+    code = script()
+    assert code.index("delete rolebinding") < code.index("wait --for=delete")
+    wait = code[code.index("wait --for=delete") :].split("\n", 3)
+    assert "--timeout=" in "\n".join(wait[:3])
+    assert "|| true" in "\n".join(wait[:3])
+
+
+def test_it_says_to_rotate_the_order_keys() -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    after = text[text.index("## After the shutdown") :]
+    assert "K_act" in after and "K_grant" in after and "otate" in after
+
+
+FAKE_KUBECTL = """#!/usr/bin/env bash
+# A kubectl for the runbook's blocks: one session RoleBinding and one session ClusterRoleBinding,
+# listed until deleted, and an actuator pod that never leaves Terminating.
+state='{state}'
+echo "$*" >> "$state/calls"
+case "$*" in
+  *api-resources*) exit 0 ;;
+  *"scale deployment"*) exit 0 ;;
+  *"get rolebindings --all-namespaces"*)
+    [[ -e "$state/rb-gone" ]] || echo "agents br-hs-1-observe bladerunner-session-observe"
+    echo "agents keep-me view"; exit 0 ;;
+  *"delete rolebinding br-hs-1-observe"*) touch "$state/rb-gone"; exit 0 ;;
+  *"get clusterrolebindings"*)
+    [[ -e "$state/crb-gone" ]] || echo "br-wide bladerunner-session-contain"
+    echo "cluster-admin cluster-admin"; exit 0 ;;
+  *"delete clusterrolebinding br-wide"*) touch "$state/crb-gone"; exit 0 ;;
+  *"wait --for=delete"*) exit 1 ;;
+  *"get pods"*) echo "pod/bladerunner-actuator-0"; exit 0 ;;
+  *"get namespaces"*) echo "agents default"; exit 0 ;;
+  *"auth can-i --list"*) echo "Resources Verbs"; exit 0 ;;
+  *"auth can-i"*) echo "no"; exit 0 ;;
+  *) echo "unexpected: $*" >&2; exit 3 ;;
+esac
+"""
+
+
+def _run_with_fake_kubectl(
+    tmp_path: Path, *options: str
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    import os
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "calls").write_text("", encoding="utf-8")
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    fake = folder / "kubectl"
+    fake.write_text(FAKE_KUBECTL.format(state=state.as_posix()), encoding="utf-8", newline="\n")
+    fake.chmod(0o755)
+    runbook = tmp_path / "runbook.sh"
+    runbook.write_text(script(), encoding="utf-8", newline="\n")
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join([str(folder), env.get("PATH", "")])
+    env.pop("BR_NS", None)
+    done = subprocess.run(  # nosec B603 - bash on the runbook's blocks, fixed argv
+        [_bash(), *options, runbook.as_posix()],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    return done, (state / "calls").read_text(encoding="utf-8")
+
+
+def test_a_pod_stuck_terminating_still_leads_to_the_deletion_and_fails_at_the_end(
+    tmp_path: Path,
+) -> None:
+    done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    assert "delete rolebinding br-hs-1-observe" in calls
+    assert "delete clusterrolebinding br-wide" in calls
+    assert "keep-me" not in calls and "delete clusterrolebinding cluster-admin" not in calls
+    assert calls.index("delete rolebinding") < calls.index("wait --for=delete")
+    assert "bladerunner-actuator-0" in done.stderr  # reported as still terminating
+    assert "no session right is left" in done.stdout
+    assert done.returncode != 0, "a pod still terminating fails the run, at its end"
+
+
+def test_the_blocks_pasted_into_an_interactive_shell_keep_it_open(tmp_path: Path) -> None:
+    """Run as ``bash`` without ``-e``, as a pasted shell would: it reaches its last line."""
+    marker = "the shell is still open"
+    runbook_with_marker = script() + f"\necho '{marker}'\n"
+    import os
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "calls").write_text("", encoding="utf-8")
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    fake = folder / "kubectl"
+    fake.write_text(FAKE_KUBECTL.format(state=state.as_posix()), encoding="utf-8", newline="\n")
+    fake.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join([str(folder), env.get("PATH", "")])
+    done = subprocess.run(  # nosec B603 - bash reading the runbook's blocks from stdin
+        [_bash()],
+        input=runbook_with_marker,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert marker in done.stdout, done.stderr
 
 
 def test_it_says_that_an_abort_or_a_shutdown_does_not_revert_containment() -> None:
