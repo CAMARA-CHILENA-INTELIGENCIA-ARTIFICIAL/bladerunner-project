@@ -14,7 +14,8 @@ bounds what one can hold:
   one is busy, and answer only an order whose action is ``reserved_action`` (503 otherwise),
   with ``RESERVED_READ_DEADLINE_S``. The actuator reserves them for ``cancel``, so the peers
   that hold the general handlers cannot starve it. Past every handler a connection is closed
-  at once, never queued.
+  at once, never queued. A handler is free again before its answer is written, so a peer that
+  has its answer can send its next order at once.
 
 What a peer that keeps every handler busy can still do is delay an order: the engine's cancel is
 sent once and the actuator then stops at the order's own expiry (60 s at most).
@@ -112,13 +113,22 @@ class OrderServer(http.server.ThreadingHTTPServer):
 
     def _serve_in_slot(self, request: Any, client_address: Any, reserved: bool) -> None:
         self._slot.reserved = reserved
+        self._slot.held = self._reserved if reserved else self._general
         try:
             self.finish_request(request, client_address)
         except Exception as exc:  # noqa: BLE001 - one request never stops the receiver
             logger.warning("an order request failed: %s", type(exc).__name__)
         finally:
+            self.release_slot()
             self.shutdown_request(request)
-            (self._reserved if reserved else self._general).release()
+
+    def release_slot(self) -> None:
+        """For the handler: free its slot, once. Called before the answer is written, so a peer
+        that has its answer never finds the slot still taken by its own finished request."""
+        held = getattr(self._slot, "held", None)
+        if held is not None:
+            self._slot.held = None
+            held.release()
 
     def in_reserved_slot(self) -> bool:
         """For the handler: whether its request took a reserved handler."""
@@ -195,6 +205,8 @@ def make_order_server(
 
         def _answer(self, status: int, value: object) -> None:
             data = json.dumps(value).encode() if value is not None else b""
+            server: OrderServer = self.server  # type: ignore[assignment]
+            server.release_slot()  # the request is done: only this short write and the close remain
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
