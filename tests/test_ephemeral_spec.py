@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The ephemeral sensor container and its patch (TASK-014, E3). The spec must be what the
+``bladerunner-sensor-attach`` admission policy admits: the image's own entrypoint, no
+environment, no mount, no terminal, the sensor user 61000, restricted. The patch starts with a
+test on the pod's uid, so it cannot land on a pod recreated under the same name."""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+import pytest
+
+from bladerunner.k8s import ephemeral
+
+SID = "hs-0123456789abcdef"
+IMAGE = "bladerunner-pod-sensor@sha256:" + "ab" * 32
+
+
+def _pod(**spec: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {"containers": [{"name": "agent", "image": "agent@sha256:" + "c" * 64}]}
+    base.update(spec)
+    return {"metadata": {"name": "agent-0", "uid": "1f2e3d4c-0000-4000-8000-000000000001"}, "spec": base}
+
+
+def _container() -> dict[str, Any]:
+    return ephemeral.sensor_container(session_id=SID, image=IMAGE, target_container="agent")
+
+
+def test_the_container_is_exactly_the_admitted_shape() -> None:
+    assert _container() == {
+        "name": f"br-sensor-{SID}",
+        "image": IMAGE,
+        "imagePullPolicy": "Never",
+        "targetContainerName": "agent",
+        "securityContext": {
+            "runAsNonRoot": True,
+            "runAsUser": 61000,
+            "runAsGroup": 61000,
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
+        },
+    }
+
+
+def test_the_container_has_no_command_env_mount_terminal_or_added_capability() -> None:
+    container = _container()
+    for key in ("command", "args", "workingDir", "env", "envFrom", "volumeMounts", "volumeDevices",
+                "stdin", "stdinOnce", "tty"):
+        assert key not in container
+    assert "add" not in container["securityContext"]["capabilities"]
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "bladerunner-pod-sensor:latest",
+        "bladerunner-pod-sensor@sha256:" + "AB" * 32,
+        "bladerunner-pod-sensor@sha256:abc",
+        "",
+    ],
+)
+def test_the_image_must_be_pinned_by_a_lowercase_digest(image: str) -> None:
+    with pytest.raises(ValueError):
+        ephemeral.sensor_container(session_id=SID, image=image, target_container="agent")
+
+
+@pytest.mark.parametrize("sid", ["hs-XYZ", "hs-0123456789abcdeg", "", "br-sensor"])
+def test_the_session_id_must_be_a_session_id(sid: str) -> None:
+    with pytest.raises(ValueError):
+        ephemeral.sensor_container(session_id=sid, image=IMAGE, target_container="agent")
+
+
+def test_the_first_op_tests_the_uid_and_a_missing_list_is_added_whole() -> None:
+    ops = ephemeral.attach_patch(_pod(), session_id=SID, image=IMAGE, target_container="agent")
+    assert ops == [
+        {"op": "test", "path": "/metadata/uid", "value": "1f2e3d4c-0000-4000-8000-000000000001"},
+        {"op": "add", "path": "/spec/ephemeralContainers", "value": [_container()]},
+    ]
+
+
+def test_an_existing_list_gets_the_sensor_appended() -> None:
+    pod = _pod(ephemeralContainers=[{"name": "debugger", "image": "x@sha256:" + "d" * 64}])
+    ops = ephemeral.attach_patch(pod, session_id=SID, image=IMAGE, target_container="agent")
+    assert ops[0]["op"] == "test"
+    assert ops[1] == {"op": "add", "path": "/spec/ephemeralContainers/-", "value": _container()}
+
+
+def _refused(pod: dict[str, Any], target: str = "agent") -> str:
+    with pytest.raises(ephemeral.AttachRefused) as info:
+        ephemeral.attach_patch(pod, session_id=SID, image=IMAGE, target_container=target)
+    return info.value.code
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda s: s.update(securityContext={"runAsUser": 61000}),
+        lambda s: s.update(securityContext={"runAsGroup": 61000}),
+        lambda s: s["containers"][0].update(securityContext={"runAsUser": 61000}),
+        lambda s: s.update(initContainers=[{"name": "i", "securityContext": {"runAsUser": 61000}}]),
+        lambda s: s.update(ephemeralContainers=[{"name": "e", "securityContext": {"runAsGroup": 61000}}]),
+    ],
+)
+def test_a_pod_that_runs_as_the_sensor_uid_is_refused(mutate: Any) -> None:
+    pod = _pod()
+    mutate(pod["spec"])
+    assert _refused(pod) == ephemeral.REFUSED_SENSOR_UID == "target_runs_as_sensor_uid"
+
+
+def test_a_pod_without_a_uid_or_the_target_container_or_with_the_sensor_already_is_refused() -> None:
+    no_uid = _pod()
+    del no_uid["metadata"]["uid"]
+    assert _refused(no_uid) == ephemeral.REFUSED_NO_UID
+    assert _refused(_pod(), target="other") == ephemeral.REFUSED_NO_TARGET
+    twice = _pod(ephemeralContainers=[{"name": f"br-sensor-{SID}"}])
+    assert _refused(twice) == ephemeral.REFUSED_ALREADY_ATTACHED
+    assert _refused({"metadata": {"uid": "u"}, "spec": "bad"}) == ephemeral.REFUSED_NO_TARGET
+
+
+def test_the_pod_passed_in_is_not_changed() -> None:
+    pod = _pod()
+    before = copy.deepcopy(pod)
+    ephemeral.attach_patch(pod, session_id=SID, image=IMAGE, target_container="agent")
+    assert pod == before
+
+
+def test_the_subresource_path() -> None:
+    assert ephemeral.ephemeral_path("agents", "agent-0") == (
+        "/api/v1/namespaces/agents/pods/agent-0/ephemeralcontainers"
+    )
+    with pytest.raises(ValueError):
+        ephemeral.ephemeral_path("Agents", "agent-0")
+    with pytest.raises(ValueError):
+        ephemeral.ephemeral_path("agents", "../x")
