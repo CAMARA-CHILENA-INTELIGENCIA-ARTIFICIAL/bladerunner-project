@@ -18,7 +18,7 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-controller-config
+  name: bladerunner-controller-config-v2
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
@@ -27,6 +27,8 @@ data:
   # cluster: the name the resolver accepts in a proposal's target (diseño §5).
   # sensor_image: the pod sensor attached at a session's open (TASK-014 E7), the image the
   # bladerunner-sensor-attach policy admits; scripts/build_images.py --write-policy writes both.
+  # -v2: the name changes with the content, since the kubelet keeps an immutable ConfigMap it has
+  # read under its name (TASK-014 E7 added sensor_image; deleting and recreating is not seen).
   config.json: |
     {
       "cluster": "kind-bladerunner",

@@ -493,7 +493,7 @@ def test_the_sessions_evidence_lives_in_the_engine_and_the_controller_knows_no_k
     assert _volume_mounts(controller)["resolver-socket"].get("readOnly", False) is False
     assert "emptyDir" in volumes["resolver-socket"]
     controller_config = json.loads(
-        _named("ConfigMap", "bladerunner-controller-config")["data"]["config.json"]
+        _named("ConfigMap", "bladerunner-controller-config-v2")["data"]["config.json"]
     )
     engine_config = json.loads(
         _named("ConfigMap", "bladerunner-engine-config")["data"]["config.json"]

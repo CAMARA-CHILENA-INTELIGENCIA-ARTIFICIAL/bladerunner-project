@@ -215,18 +215,3 @@ def test_the_integration_tests_use_the_gates_pinned_tools(
     monkeypatch.setenv("KUBECTL", str(impostor))
     found = cluster.tool("kubectl")
     assert found != str(impostor)
-
-
-def test_up_makes_the_immutable_configmaps_again_when_they_changed() -> None:
-    """TASK-014 E7: the controller's config gained the sensor image. An immutable ConfigMap
-    cannot be changed in place: up.sh deletes ours when they differ from the repository, before
-    the apply, and restarts every Deployment that mounts them."""
-    lines = _up_lines()
-    apply = next(
-        i for i, line in enumerate(lines) if "bladerunner-system.yaml" in line and " apply " in line
-    )
-    diff = next(i for i, line in enumerate(lines) if " diff -f " in line and "configmaps" in line)
-    assert diff < apply
-    assert "delete -f" in lines[diff] or "delete -f" in lines[diff + 1]
-    restart = " ".join(line for line in lines if "rollout restart" in line)
-    assert "deploy/bladerunner-actuator" in restart

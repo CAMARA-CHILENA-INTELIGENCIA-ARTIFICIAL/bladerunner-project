@@ -115,18 +115,12 @@ YAML
   > "$work/bladerunner-system.yaml"
 images="$(grep -E '^\s*(- )?image:' "$work/bladerunner-system.yaml" | awk '{print $NF}' | sort -u)"
 [ "$images" = "$IMAGE_NAME@$digest" ] || die "rendered images are not $IMAGE_NAME@$digest: $images"
-# Immutable ConfigMaps cannot change in place (the controller's config gained the sensor image in
-# TASK-014 E7): when ours differ from the repository, they are deleted and made again by the apply.
-configmaps="$(native "$work/base/configmaps.yaml")"
-if ! k diff -f "$configmaps" >/dev/null 2>&1; then
-  k delete -f "$configmaps" --ignore-not-found
-fi
 k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.yaml")"
 # E5: the observe ClusterRole of earlier deployments is gone (a session's own Role replaced it).
 k delete clusterrole bladerunner-session-observe --ignore-not-found
 # The policy files are mounted with subPath, which never sees a ConfigMap update: restart the
 # pods that read it so a policy change takes effect (docs/deployment.md).
-k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bladerunner-granter deploy/bladerunner-actuator
+k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bladerunner-granter
 for deploy in bladerunner-controller bladerunner-granter bladerunner-actuator; do
   k -n bladerunner-system rollout status "deploy/$deploy" --timeout=300s
 done
