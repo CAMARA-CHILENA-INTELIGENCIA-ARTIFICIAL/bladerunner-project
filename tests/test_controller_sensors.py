@@ -31,8 +31,13 @@ OPENED = {
 }
 POD = {
     "metadata": {"name": "agent-0", "uid": "1f2e3d4c-0000-4000-8000-000000000001"},
-    "spec": {"containers": [{"name": "agent", "image": "agent@sha256:" + "c" * 64}]},
+    "spec": {
+        "securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "runAsNonRoot": True},
+        "containers": [{"name": "agent", "image": "agent@sha256:" + "c" * 64}],
+    },
 }
+NS_PATH = "/api/v1/namespaces/agents"
+RESTRICTED = {"metadata": {"labels": {"pod-security.kubernetes.io/enforce": "restricted"}}}
 
 
 class Api:
@@ -41,6 +46,8 @@ class Api:
         self.calls: list[tuple[str, str]] = []
 
     def get(self, path: str, query: Any = None) -> dict[str, Any]:
+        if path == NS_PATH:  # W2: is the namespace restricted? (not one of the pod's reads)
+            return dict(RESTRICTED)
         self.calls.append(("GET", path))
         return dict(self.pod)
 

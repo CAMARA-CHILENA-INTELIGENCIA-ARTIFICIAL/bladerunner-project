@@ -208,6 +208,7 @@ def agent_pod(name: str, image: str, labels: Mapping[str, str] | None = None) ->
             "securityContext": {
                 "runAsNonRoot": True,
                 "runAsUser": 10010,
+                "runAsGroup": 10010,  # W2: a sensor goes only to a pod that declares both
                 "seccompProfile": {"type": "RuntimeDefault"},
             },
             "containers": [
@@ -225,3 +226,17 @@ def agent_pod(name: str, image: str, labels: Mapping[str, str] | None = None) ->
             ],
         },
     }
+
+
+def fresh_benign_agent(cluster: Cluster) -> None:
+    """Recreate ``benign-agent`` from the manifest ``deploy/kind/up.sh`` rendered: a pod holds one
+    sensor at a time (W1), so a test that hunts it starts from a pod with none (an admin act)."""
+    manifest = ROOT / ".tools" / "kind-bladerunner" / "test-agent.yaml"
+    assert manifest.is_file(), "run deploy/kind/up.sh: it keeps the rendered test agent"
+    cluster.kubectl(
+        "delete", "pod", "benign-agent", "-n", AGENTS, "--wait=true", "--ignore-not-found"
+    )
+    cluster.kubectl("apply", "--server-side", "--force-conflicts", "-f", str(manifest))
+    cluster.kubectl(
+        "wait", "--for=condition=Ready", "pod/benign-agent", "-n", AGENTS, "--timeout=180s"
+    )

@@ -19,8 +19,14 @@ SID = "hs-0123456789abcdef"
 IMAGE = "bladerunner-pod-sensor@sha256:" + "ab" * 32
 
 
+SAFE = {"runAsUser": 10001, "runAsGroup": 10001, "runAsNonRoot": True}  # W2: declared, not 61000
+
+
 def _pod(**spec: Any) -> dict[str, Any]:
-    base: dict[str, Any] = {"containers": [{"name": "agent", "image": "agent@sha256:" + "c" * 64}]}
+    base: dict[str, Any] = {
+        "securityContext": dict(SAFE),
+        "containers": [{"name": "agent", "image": "agent@sha256:" + "c" * 64}],
+    }
     base.update(spec)
     return {
         "metadata": {"name": "agent-0", "uid": "1f2e3d4c-0000-4000-8000-000000000001"},
@@ -350,3 +356,59 @@ def test_the_exit_code_of_a_terminated_sensor_is_read(state: Any, code: int | No
     pod = {"status": {"ephemeralContainerStatuses": [{"name": f"br-sensor-{SID}", "state": state}]}}
     assert ephemeral.sensor_exit_code(pod, SID) == code
     assert ephemeral.sensor_exit_code(pod, SID, 1) is None
+
+
+# --- fix wave W2: the agent's identity must be declared and safe ---------------------------------
+
+
+def _ctx(spec: dict[str, Any], **values: Any) -> None:
+    spec["securityContext"] = {k: v for k, v in {**SAFE, **values}.items() if v is not None}
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda s: _ctx(s, runAsUser=None),
+        lambda s: _ctx(s, runAsGroup=None),
+        lambda s: _ctx(s, runAsNonRoot=None),
+        lambda s: _ctx(s, runAsNonRoot=False),
+        lambda s: _ctx(s, runAsUser=0),
+        lambda s: _ctx(s, runAsUser="10001"),
+        lambda s: s.pop("securityContext"),
+        lambda s: s["containers"][0].update(securityContext={"runAsNonRoot": False}),
+        lambda s: s["containers"][0].update(securityContext={"capabilities": {"add": ["KILL"]}}),
+        lambda s: s["containers"][0].update(securityContext={"privileged": True}),
+        lambda s: s.update(
+            initContainers=[{"name": "i", "securityContext": {"capabilities": {"add": ["SETUID"]}}}]
+        ),
+        lambda s: (
+            s.pop("securityContext"),
+            s["containers"][0].update(securityContext=dict(SAFE)),
+            s.update(initContainers=[{"name": "i"}]),  # its identity is the image's: unknown
+        ),
+    ],
+)
+def test_a_pod_whose_identity_is_undeclared_or_unsafe_is_refused(mutate: Any) -> None:
+    """An agent whose uid the pod does not declare could be the sensor's (its image's USER), and
+    a root or capable one could become it: either could stop and impersonate the sensor."""
+    pod = _pod()
+    mutate(pod["spec"])
+    assert _refused(pod) == ephemeral.REFUSED_UID_UNSAFE == "target_uid_unsafe"
+
+
+def test_each_containers_own_context_overrides_the_pods() -> None:
+    pod = _pod()
+    pod["spec"].pop("securityContext")
+    pod["spec"]["containers"][0]["securityContext"] = {
+        **SAFE,
+        "capabilities": {"drop": ["ALL"], "add": []},
+        "privileged": False,
+    }
+    ops = ephemeral.attach_patch(pod, session_id=SID, image=IMAGE, target_container="agent")
+    assert ops[1]["value"][0] == _container()  # type: ignore[index]
+
+
+def test_a_declared_sensor_uid_keeps_its_own_code() -> None:
+    pod = _pod()
+    pod["spec"]["containers"][0]["securityContext"] = {"runAsUser": 61000}
+    assert _refused(pod) == ephemeral.REFUSED_SENSOR_UID

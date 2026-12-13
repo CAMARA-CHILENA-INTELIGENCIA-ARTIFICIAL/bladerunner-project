@@ -21,12 +21,19 @@ PATCH_PATH = POD_PATH + "/ephemeralcontainers"
 UID = "1f2e3d4c-0000-4000-8000-000000000001"
 
 
+NS_PATH = "/api/v1/namespaces/agents"
+RESTRICTED = {
+    "metadata": {"name": "agents", "labels": {"pod-security.kubernetes.io/enforce": "restricted"}}
+}
+
+
 def _pod(**spec: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
+        "securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "runAsNonRoot": True},
         "containers": [
             {"name": "agent", "image": "agent@sha256:" + "c" * 64},
             {"name": "side", "image": "side@sha256:" + "d" * 64},
-        ]
+        ],
     }
     base.update(spec)
     return {"metadata": {"name": "agent-0", "uid": UID}, "spec": base}
@@ -35,13 +42,18 @@ def _pod(**spec: Any) -> dict[str, Any]:
 class Api:
     """The API as the controller sees it: the pod, then the answers to each patch in turn."""
 
-    def __init__(self, pod: Any, *patches: Any) -> None:
+    def __init__(self, pod: Any, *patches: Any, namespace: Any = RESTRICTED) -> None:
         self.pod = pod
+        self.namespace = namespace
         self.patches = list(patches)
         self.calls: list[tuple[str, str, Any]] = []
 
     def get(self, path: str, query: Any = None) -> dict[str, Any]:
         self.calls.append(("GET", path, query))
+        if path == NS_PATH:
+            if isinstance(self.namespace, BaseException):
+                raise self.namespace
+            return dict(self.namespace)
         if isinstance(self.pod, BaseException):
             raise self.pod
         return dict(self.pod)
@@ -84,8 +96,12 @@ def _attach(api: Api, time: Time | None = None, wait_s: float = 10.0) -> str:
 def test_the_target_pod_is_read_then_the_uid_tested_patch_is_sent() -> None:
     api = Api(_pod())
     assert _attach(api) == "agent"  # the pod's first container
-    assert [(m, p) for m, p, _ in api.calls] == [("GET", POD_PATH), ("PATCH", PATCH_PATH)]
-    ops = api.calls[1][2]
+    assert [(m, p) for m, p, _ in api.calls] == [
+        ("GET", POD_PATH),
+        ("GET", NS_PATH),
+        ("PATCH", PATCH_PATH),
+    ]
+    ops = api.calls[2][2]
     assert ops == ephemeral.attach_patch(
         _pod(), session_id=SID, image=IMAGE, target_container="agent"
     )
@@ -96,7 +112,7 @@ def test_a_refusal_while_the_grant_is_on_its_way_is_tried_again() -> None:
     time = Time()
     api = Api(_pod(), Forbidden(403, "PATCH"), Forbidden(403, "PATCH"), {})
     assert _attach(api, time) == "agent"
-    assert [m for m, _, _ in api.calls] == ["GET", "PATCH", "PATCH", "PATCH"]
+    assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "PATCH", "PATCH"]
     assert time.pauses and all(0 < p <= ephemeral.ATTACH_RETRY_S for p in time.pauses)
 
 
@@ -190,7 +206,7 @@ def test_an_extensions_sensor_is_attached_and_its_state_read_by_its_own_name() -
         )
         == "agent"
     )
-    assert api.calls[1][2][1]["value"][0]["name"] == f"br-sensor-{SID}-2"
+    assert api.calls[2][2][1]["value"][0]["name"] == f"br-sensor-{SID}-2"
     pod = _status(
         {"name": f"br-sensor-{SID}", "state": {"terminated": {}}},
         {"name": f"br-sensor-{SID}-2", "state": {"running": {}}},
@@ -224,7 +240,7 @@ class LostAnswer(Api):
 def test_a_patch_whose_answer_was_lost_is_checked_on_the_pod() -> None:
     api = LostAnswer(_with_sensor(f"br-sensor-{SID}"))
     assert _attach(api) == "agent"  # it was applied: the sensor runs, so it is attached
-    assert [m for m, _, _ in api.calls] == ["GET", "PATCH", "GET"]
+    assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "GET"]
 
 
 def test_a_lost_answer_with_no_sensor_on_the_pod_is_a_failure() -> None:
@@ -237,3 +253,35 @@ def test_a_lost_answer_that_cannot_be_checked_is_unconfirmed() -> None:
     with pytest.raises(ephemeral.AttachRefused) as refused:
         _attach(LostAnswer(TransportError("GET failed")))
     assert refused.value.code == ephemeral.REFUSED_UNCONFIRMED == "attach_unconfirmed"
+
+
+# --- fix wave W2: the target namespace enforces the restricted Pod Security Standard -------------
+
+
+@pytest.mark.parametrize(
+    ("namespace", "code"),
+    [
+        ({"metadata": {"name": "agents"}}, "target_uid_unsafe"),
+        ({"metadata": {"name": "agents", "labels": "x"}}, "target_uid_unsafe"),
+        (
+            {"metadata": {"labels": {"pod-security.kubernetes.io/enforce": "baseline"}}},
+            "target_uid_unsafe",
+        ),
+        (
+            {"metadata": {"labels": {"pod-security.kubernetes.io/warn": "restricted"}}},
+            "target_uid_unsafe",
+        ),
+        (Forbidden(403, "GET"), "target_uid_unsafe"),  # it cannot be verified
+        (NotFound(404, "GET"), "target_uid_unsafe"),
+        (TransportError("GET failed"), ephemeral.REFUSED_FAILED),
+    ],
+)
+def test_a_namespace_that_does_not_enforce_restricted_is_refused(namespace: Any, code: str) -> None:
+    """A root agent with the default capabilities could take the sensor's uid (setuid) and
+    silence and impersonate it: the target namespace must enforce the restricted Pod Security
+    Standard, read as the controller sees it; nothing is patched otherwise."""
+    api = Api(_pod(), namespace=namespace)
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(api)
+    assert refused.value.code == code
+    assert [m for m, _, _ in api.calls] == ["GET", "GET"]

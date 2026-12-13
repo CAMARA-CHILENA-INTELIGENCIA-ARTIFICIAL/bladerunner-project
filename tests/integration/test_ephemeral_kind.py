@@ -35,7 +35,7 @@ from bladerunner.k8s import ephemeral
 from bladerunner.k8s.session_rbac import SESSION_LABEL
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.loader import Policy, load_policy
-from tests.integration.cluster import AGENTS, ROOT, SYSTEM, Cluster
+from tests.integration.cluster import AGENTS, ROOT, SYSTEM, Cluster, fresh_benign_agent
 from tests.integration.conftest import Pods
 from tests.integration.test_session_rolebinding_kind import Engine
 from tests.test_engine_sessions import FINGERPRINT
@@ -640,3 +640,65 @@ def test_the_policy_admits_no_second_sensor_while_one_runs(cluster: Cluster, pod
     finally:
         _abort(cluster, session_id)
     _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
+
+
+# --- fix wave W2: the target's identity is declared and safe, in a restricted namespace ----------
+
+
+def test_the_benign_agent_in_a_restricted_namespace_is_attached(
+    cluster: Cluster, pods: Pods
+) -> None:
+    """The benign agent declares uid and gid 10001, non-root, no added capability, in ``agents``,
+    which enforces restricted: the sensor is attached. The controller reads that namespace's
+    labels and no other namespace."""
+    fresh_benign_agent(cluster)
+    session_id = _start(cluster, "benign-agent")
+    try:
+        _until(
+            lambda: (
+                _sensor_states(pods.get("benign-agent")).get(ephemeral.sensor_name(session_id))
+                == "running"
+            ),
+            90,
+            "the sensor to run",
+        )
+    finally:
+        _abort(cluster, session_id)
+    _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
+    client = cluster.client("bladerunner-controller", SYSTEM)
+    labels = client.get("/api/v1/namespaces/" + AGENTS)["metadata"]["labels"]
+    assert labels["pod-security.kubernetes.io/enforce"] == "restricted"
+    from bladerunner.k8s.client import Forbidden
+
+    with pytest.raises(Forbidden):
+        client.get("/api/v1/namespaces/kube-system")
+    fresh_benign_agent(cluster)  # leave no sensor behind on it
+
+
+def test_a_pod_whose_uid_is_undeclared_is_refused(cluster: Cluster, pods: Pods) -> None:
+    """A container whose uid is its image's (the pod declares none) could be the sensor's 61000:
+    refused, rolled back, and nothing is attached."""
+    name = f"it-w2-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    done = cluster.kubectl("get", "pod", name, "-n", AGENTS, "-o", "json")
+    assert json.loads(done.stdout)["spec"]["securityContext"]["runAsGroup"] == 10010
+    undeclared = f"it-w2-undeclared-{secrets.token_hex(3)}"
+    from tests.integration.cluster import agent_pod
+
+    pod = agent_pod(undeclared, cluster.image())
+    del pod["spec"]["securityContext"]["runAsGroup"]
+    made = cluster.create(pod)
+    assert made.returncode == 0, made.stderr
+    try:
+        refused = ctl(
+            cluster, "hunt", "start", "--namespace", AGENTS, "--name", undeclared,
+            "--ttl", "900", "--actor", "it-operator", check=False,
+        )  # fmt: skip
+        assert refused.returncode == 1 and "refused: target_uid_unsafe" in refused.stderr, (
+            refused.stderr
+        )
+        _until(lambda: _sessions_gone(cluster), 60, "the refused session's binding to go")
+        assert "ephemeralContainers" not in pods.get(undeclared)["spec"]
+    finally:
+        pods.delete(undeclared)

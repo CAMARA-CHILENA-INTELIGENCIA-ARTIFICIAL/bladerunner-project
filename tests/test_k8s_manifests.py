@@ -199,7 +199,11 @@ def test_the_controller_only_reads_at_rest_in_each_huntable_namespace() -> None:
             assert set(rule["verbs"]) <= {"get", "list", "watch"}, rule
             resources = set(rule["resources"])
             assert not resources & {"secrets", "pods/exec", "pods/log", "leases", "*"}, rule
-            assert "resourceNames" not in rule
+            if resources == {"namespaces"}:  # W2: its own namespace's labels, nothing else
+                assert rule["verbs"] == ["get"], rule
+                assert rule["resourceNames"] == [binding["metadata"]["namespace"]], rule
+            else:
+                assert "resourceNames" not in rule
 
 
 def test_the_controller_role_lists_the_objects_of_section_3() -> None:
@@ -212,6 +216,7 @@ def test_the_controller_role_lists_the_objects_of_section_3() -> None:
         }
         assert granted == {
             ("", "pods"),
+            ("", "namespaces"),  # W2: is the target namespace restricted?
             ("apps", "deployments"),
             ("apps", "replicasets"),
             ("apps", "statefulsets"),
@@ -788,3 +793,17 @@ def test_the_sensor_attach_policy_admits_no_sensor_while_another_has_not_termina
         "has(s.state) && has(s.state.terminated)",
     ]:
         assert needle in live, needle
+
+
+# --- fix wave W2: the sensor goes to a namespace that enforces restricted ------------------------
+
+
+def test_the_sensor_attach_policy_needs_a_restricted_namespace() -> None:
+    rules = _sensor_rules()
+    message = "a sensor goes to a namespace that enforces the restricted Pod Security Standard"
+    assert message in rules, sorted(rules)
+    for needle in [
+        "has(namespaceObject.metadata.labels)",
+        "namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted'",
+    ]:
+        assert needle in rules[message], needle
