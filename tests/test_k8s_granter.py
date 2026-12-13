@@ -156,9 +156,9 @@ def test_a_grant_up_to_eight_hours_ahead_is_created() -> None:
 
 
 def test_a_grant_the_api_refuses_is_coded() -> None:
-    spy = SpyClient({BINDINGS: Conflict(409, "POST")})
+    spy = SpyClient({BINDINGS: Forbidden(403, "POST")})
     outcome = _granter(spy).perform(_envelope("grant_observe", expires_at=UNTIL))
-    assert outcome == GrantOutcome(False, "api_error_409")
+    assert outcome == GrantOutcome(False, "api_error_403")
 
 
 def test_regrant_deletes_and_creates_each_session_binding_with_the_new_expiry() -> None:

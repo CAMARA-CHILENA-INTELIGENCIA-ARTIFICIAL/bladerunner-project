@@ -96,6 +96,7 @@ GRANT_MODES: Final = {GRANT_OBSERVE: OBSERVE, GRANT_CONTAIN: CONTAIN}
 NOTHING_TO_REGRANT: Final = "nothing_to_regrant"
 ALREADY_GRANTED: Final = "already_granted"
 BINDING_MISMATCH: Final = "binding_mismatch"
+ROLE_MISMATCH: Final = "role_mismatch"
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
@@ -173,7 +174,9 @@ class Granter:
             return GrantOutcome(False, f"api_error_{exc.status}")
         except KubeError:
             return GrantOutcome(False, "api_unreachable")
-        return GrantOutcome(detail not in (NOTHING_TO_REGRANT, BINDING_MISMATCH), detail)
+        return GrantOutcome(
+            detail not in (NOTHING_TO_REGRANT, BINDING_MISMATCH, ROLE_MISMATCH), detail
+        )
 
     def _expiry_refusal(self, expires_at: int | None) -> str | None:
         if expires_at is None:
@@ -214,14 +217,37 @@ class Granter:
             return "regranted" if regranted else NOTHING_TO_REGRANT
         mode = GRANT_MODES[order.action]
         if mode == OBSERVE:
-            self._create_role(order, expires_at)
+            try:
+                self._create_role(order, expires_at)
+            except Conflict:
+                # A retried grant (W5): the Role is the session's exactly, or nothing is bound.
+                if not self._same(
+                    roles_path(order.target.namespace), self._role(order, expires_at)
+                ):
+                    return ROLE_MISMATCH
         try:
             self._create(order, mode, expires_at)
         except Conflict:
-            if mode != CONTAIN:
-                raise
-            return self._existing_contain(order)
+            if mode == CONTAIN:
+                return self._existing_contain(order)
+            expected = self._binding(order, mode, expires_at)
+            same = self._same(bindings_path(order.target.namespace), expected)
+            return ALREADY_GRANTED if same else BINDING_MISMATCH
         return "granted"
+
+    def _same(self, collection: str, expected: dict[str, Any]) -> bool:
+        """Whether the object of ``expected``'s name in ``collection`` is ``expected``: its labels,
+        annotations, rules, roleRef and subjects, every one (a retried grant_observe, W5)."""
+        found = self._client.get(f"{collection}/{expected['metadata']['name']}")
+        metadata = found.get("metadata")
+        if type(metadata) is not dict:
+            return False
+        want = expected["metadata"]
+        return (
+            metadata.get("labels") == want.get("labels")
+            and metadata.get("annotations") == want.get("annotations")
+            and all(found.get(key) == expected.get(key) for key in ("rules", "roleRef", "subjects"))
+        )
 
     def _existing_contain(self, order: Order) -> str:
         """``already_granted`` if the session's contain binding is the one this order would
@@ -251,14 +277,16 @@ class Granter:
         )
         return ALREADY_GRANTED if same else BINDING_MISMATCH
 
-    def _create_role(self, order: Order, expires_at: int) -> None:
-        body = session_role(
+    def _role(self, order: Order, expires_at: int) -> dict[str, Any]:
+        return session_role(
             session_id=order.session_id,
             namespace=order.target.namespace,
             target_pod=order.target.name,
             expires_at=expires_at,
         )
-        self._client.create(roles_path(order.target.namespace), body)
+
+    def _create_role(self, order: Order, expires_at: int) -> None:
+        self._client.create(roles_path(order.target.namespace), self._role(order, expires_at))
 
     def _session_roles(self, order: Order) -> list[ListedBinding]:
         """The session's observe Roles: labelled with its session and named as one."""
@@ -275,14 +303,17 @@ class Granter:
             raise _Malformed from None
         return [role for role in listed if is_session_role(role.name)]
 
-    def _create(self, order: Order, mode: str, expires_at: int) -> None:
-        body = session_binding(
+    def _binding(self, order: Order, mode: str, expires_at: int) -> dict[str, Any]:
+        return session_binding(
             session_id=order.session_id,
             mode=mode,
             namespace=order.target.namespace,
             target_pod=order.target.name,
             expires_at=expires_at,
         )
+
+    def _create(self, order: Order, mode: str, expires_at: int) -> None:
+        body = self._binding(order, mode, expires_at)
         self._client.create(bindings_path(order.target.namespace), body)
 
     def _session_bindings(self, order: Order) -> list[ListedBinding]:

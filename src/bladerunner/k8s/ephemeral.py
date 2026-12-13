@@ -75,7 +75,9 @@ REFUSED_INVALID: Final = "attach_invalid"  # the uid test failed, or the admissi
 REFUSED_FAILED: Final = "attach_failed"
 REFUSED_UNCONFIRMED: Final = "attach_unconfirmed"  # its answer was lost and the pod is unreadable
 
-ATTACH_WAIT_S: Final = 15.0  # how long a refusal is tried again: the grant is on its way
+# How long a refusal is tried again: the grant is on its way, and a lost one is sent again with a
+# backoff from 0.5 s (policy.grants, W5): this covers its first five tries.
+ATTACH_WAIT_S: Final = 30.0
 ATTACH_RETRY_S: Final = 0.5
 
 _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
