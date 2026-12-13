@@ -28,6 +28,13 @@ def _pod(**spec: Any) -> dict[str, Any]:
     }
 
 
+def _ended(pod: dict[str, Any], exit_code: int = 0) -> dict[str, Any]:
+    """``pod`` with every ephemeral container of its spec terminated (W1)."""
+    names = [c["name"] for c in pod["spec"].get("ephemeralContainers", [])]
+    states = [{"name": n, "state": {"terminated": {"exitCode": exit_code}}} for n in names]
+    return {**pod, "status": {"ephemeralContainerStatuses": states}}
+
+
 def _container() -> dict[str, Any]:
     return ephemeral.sensor_container(session_id=SID, image=IMAGE, target_container="agent")
 
@@ -165,7 +172,7 @@ def test_a_pod_hunted_before_is_accepted_for_a_new_session() -> None:
     earlier = ephemeral.sensor_container(
         session_id=OTHER_SID, image=IMAGE, target_container="agent"
     )
-    pod = _pod(ephemeralContainers=[earlier])
+    pod = _ended(_pod(ephemeralContainers=[earlier]))
     ops = ephemeral.attach_patch(pod, session_id=SID, image=IMAGE, target_container="agent")
     assert ops[1] == {"op": "add", "path": "/spec/ephemeralContainers/-", "value": _container()}
 
@@ -231,7 +238,7 @@ def test_only_a_sensor_name_parses(name: Any) -> None:
 
 def test_an_extensions_sensor_is_attached_beside_the_first_one() -> None:
     first = _container()
-    pod = _pod(ephemeralContainers=[first])
+    pod = _ended(_pod(ephemeralContainers=[first]))
     ops = ephemeral.attach_patch(
         pod, session_id=SID, image=IMAGE, target_container="agent", generation=1
     )
@@ -242,7 +249,7 @@ def test_an_extensions_sensor_is_attached_beside_the_first_one() -> None:
         session_id=OTHER_SID, image=IMAGE, target_container="agent", generation=2
     )
     second = dict(first, name=f"br-sensor-{SID}-1")
-    pod = _pod(ephemeralContainers=[first, second, other])
+    pod = _ended(_pod(ephemeralContainers=[first, second, other]))
     ops = ephemeral.attach_patch(
         pod, session_id=SID, image=IMAGE, target_container="agent", generation=2
     )
@@ -268,3 +275,78 @@ def test_a_numbered_impostor_is_not_exempt_from_the_uid_check() -> None:
         "securityContext": {"runAsUser": 61000},
     }
     assert _refused(_pod(ephemeralContainers=[impostor])) == ephemeral.REFUSED_SENSOR_UID
+
+
+# --- fix wave W1: one sensor per pod --------------------------------------------------------------
+
+
+def _earlier(state: dict[str, Any] | None, status_name: str | None = None) -> dict[str, Any]:
+    """A pod hunted before, whose sensor has ``state`` (None: no status yet)."""
+    earlier = ephemeral.sensor_container(
+        session_id=OTHER_SID, image=IMAGE, target_container="agent"
+    )
+    pod = _pod(ephemeralContainers=[earlier])
+    if state is not None:
+        name = status_name or earlier["name"]
+        pod["status"] = {"ephemeralContainerStatuses": [{"name": name, "state": state}]}
+    return pod
+
+
+@pytest.mark.parametrize(
+    "state",
+    [{"running": {"startedAt": "x"}}, {"waiting": {"reason": "ContainerCreating"}}, {}, None],
+)
+def test_a_pod_whose_earlier_sensor_has_not_terminated_is_refused(state: Any) -> None:
+    """An ephemeral container has no resources of its own: each sensor draws on the target
+    pod's memory, so a pod holds at most one sensor that has not terminated."""
+    assert _refused(_earlier(state)) == ephemeral.REFUSED_SENSOR_RUNNING == "sensor_running"
+
+
+def test_the_status_of_another_container_does_not_end_a_sensor() -> None:
+    pod = _earlier({"terminated": {"exitCode": 0}}, status_name="agent-debug")
+    assert _refused(pod) == ephemeral.REFUSED_SENSOR_RUNNING
+
+
+def test_a_pod_whose_earlier_sensors_all_terminated_is_accepted() -> None:
+    ops = ephemeral.attach_patch(
+        _earlier({"terminated": {"exitCode": 137}}),
+        session_id=SID,
+        image=IMAGE,
+        target_container="agent",
+    )
+    assert ops[1]["value"] == _container()
+
+
+def test_an_extensions_sensor_waits_for_the_one_before_it_to_end() -> None:
+    first = _container()
+    running = _pod(ephemeralContainers=[first])
+    running["status"] = {
+        "ephemeralContainerStatuses": [{"name": first["name"], "state": {"running": {}}}]
+    }
+    assert _refused_generation(running, 1) == ephemeral.REFUSED_SENSOR_RUNNING
+    ops = ephemeral.attach_patch(
+        _ended(_pod(ephemeralContainers=[first])),
+        session_id=SID,
+        image=IMAGE,
+        target_container="agent",
+        generation=1,
+    )
+    assert ops[1]["value"]["name"] == f"br-sensor-{SID}-1"  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [
+        ({"terminated": {"exitCode": 0}}, 0),
+        ({"terminated": {"exitCode": 137}}, 137),
+        ({"terminated": {}}, -1),
+        ({"terminated": {"exitCode": "0"}}, -1),
+        ({"terminated": {"exitCode": True}}, -1),
+        ({"running": {}}, None),
+        ({}, None),
+    ],
+)
+def test_the_exit_code_of_a_terminated_sensor_is_read(state: Any, code: int | None) -> None:
+    pod = {"status": {"ephemeralContainerStatuses": [{"name": f"br-sensor-{SID}", "state": state}]}}
+    assert ephemeral.sensor_exit_code(pod, SID) == code
+    assert ephemeral.sensor_exit_code(pod, SID, 1) is None

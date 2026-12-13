@@ -139,6 +139,20 @@ def _sensor_status(pod: dict[str, Any], session_id: str) -> dict[str, Any] | Non
     return None
 
 
+def _sensor_states(pod: dict[str, Any]) -> dict[str, str]:
+    """The state of each sensor of ``pod``: running, waiting, terminated or none yet."""
+    found = {
+        str(c["name"]): "none"
+        for c in pod["spec"].get("ephemeralContainers", [])
+        if str(c["name"]).startswith(ephemeral.SENSOR_PREFIX)
+    }
+    for item in pod.get("status", {}).get("ephemeralContainerStatuses", []) or []:
+        if item.get("name") in found:
+            state = item.get("state") or {}
+            found[item["name"]] = next(iter(state), "none")
+    return found
+
+
 def _running(pods: Pods, name: str) -> bool:
     return pods.get(name).get("status", {}).get("phase") == "Running"
 
@@ -445,7 +459,7 @@ class _Ingest:
         return str(self.sessions.sensor_status(session_id, status, reason))
 
 
-def test_a_signed_extension_attaches_a_fresh_sensor_whose_execs_reach_the_evidence(
+def test_an_extended_sessions_next_sensor_follows_the_first_ones_end(
     cluster: Cluster,
     pods: Pods,
     tmp_path: Path,
@@ -454,8 +468,9 @@ def test_a_signed_extension_attaches_a_fresh_sensor_whose_execs_reach_the_eviden
     k_grant: OrderKey,
 ) -> None:
     """The controller's own PodSensors, as the controller's ServiceAccount, with an in-process
-    engine that accepts the extension (the deployed one has no signer): the regrant, the attach
-    of br-sensor-<session>-1 through the admission policy, and the hand-over, on kind."""
+    engine that accepts the extension (the deployed one has no signer): the extension attaches
+    nothing while the first sensor runs; once it ended, br-sensor-<session>-1 is attached through
+    the admission policy and read (W1)."""
     name = f"it-e7-ext-{secrets.token_hex(3)}"
     pods.create(name)
     _until(lambda: _running(pods, name), 120, "the agent pod to run")
@@ -507,19 +522,25 @@ def test_a_signed_extension_attaches_a_fresh_sensor_whose_execs_reach_the_eviden
         )
         sensors.extend(session_id, session.expires_at.isoformat())
         second_name = ephemeral.sensor_name(session_id, 1)
+        # W1: the extension attaches nothing while the open's sensor runs (one per pod).
+        time.sleep(3)
+        assert _sensor_states(pods.get(name)) == {ephemeral.sensor_name(session_id): "running"}
+        # The open's sensor ends (killed here: its fixed end is 4 h away); the session is live
+        # and extended, so the next sensor follows it, once the first one has terminated.
+        _signal(cluster, name, session_id, SIGKILL)
 
         def second_running() -> bool:
-            for item in pods.get(name).get("status", {}).get("ephemeralContainerStatuses", []):
-                if item.get("name") == second_name:
-                    return "running" in item.get("state", {})
-            return False
+            return _sensor_states(pods.get(name)).get(second_name) == "running"
 
-        _until(second_running, 90, "the extension's sensor to run")
+        _until(second_running, 120, "the extension's sensor to run")
+        states = _sensor_states(pods.get(name))
+        assert states[ephemeral.sensor_name(session_id)] == "terminated"
+        assert list(states.values()).count("running") == 1
         statuses = pods.get(name)["status"]["ephemeralContainerStatuses"]
         (status,) = [item for item in statuses if item["name"] == second_name]
         assert status["imageID"].endswith("@" + _pinned_digest())
-        _until(lambda: first.closed, 60, "the hand-over to the extension's sensor")
-        assert sensors.stream(session_id).generation == 1
+        assert first.closed
+        _until(lambda: sensors.stream(session_id).generation == 1, 30, "the hand-over")
 
         after = exec_marked()
         _until(lambda: recorded(after) > 0, 60, "the extension sensor's exec")
@@ -527,9 +548,13 @@ def test_a_signed_extension_attaches_a_fresh_sensor_whose_execs_reach_the_eviden
         assert recorded(after) == 1  # read once: the old sensor's stream was closed
         assert read_by(before) == [ephemeral.sensor_name(session_id)]
         assert read_by(after) == [second_name]  # each record names the sensor that read it
-        # the extension's sensor is named with its target container; nothing was declared
+        # the killed sensor, the gap to the next one's first line, and the next one, named
         statuses = _statuses(timeline(folder, source="sensors"), "sensors", "sensor_status")
-        assert statuses == [("AVAILABLE", "attached target_container=agent")]
+        assert statuses == [
+            ("UNAVAILABLE", "sensor_terminated"),
+            ("DEGRADED", "handover_gap_1"),
+            ("AVAILABLE", "attached target_container=agent"),
+        ]
     finally:
         if sensors is not None and session_id:
             sensors.stop(session_id)
@@ -539,3 +564,75 @@ def test_a_signed_extension_attaches_a_fresh_sensor_whose_execs_reach_the_eviden
                 "delete", "rolebinding,role", "-n", AGENTS,
                 "-l", f"{SESSION_LABEL}={session_id}", "--ignore-not-found",
             )  # fmt: skip
+
+
+# --- fix wave W1: one sensor per pod ---------------------------------------------------------------
+
+
+def test_a_pod_holds_one_sensor_so_a_second_open_is_refused(cluster: Cluster, pods: Pods) -> None:
+    """Every sensor draws on the target pod's memory (an ephemeral container has no resources of
+    its own): a closed session's sensor runs on for its fixed lifetime, and until it ends a new
+    session on that pod is refused and rolled back. The agent never restarts."""
+    name = f"it-w1-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    restarts = [c["restartCount"] for c in pods.get(name)["status"]["containerStatuses"]]
+    first = _start(cluster, name)
+    try:
+        _until(
+            lambda: _sensor_states(pods.get(name)) == {ephemeral.sensor_name(first): "running"},
+            90,
+            "the sensor to run",
+        )
+    finally:
+        _abort(cluster, first)
+    _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
+    done = ctl(
+        cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
+        "--ttl", "900", "--actor", "it-operator", check=False,
+    )  # fmt: skip
+    assert done.returncode == 1 and "refused: sensor_running" in done.stderr, done.stderr
+    _until(lambda: _sessions_gone(cluster), 60, "the refused session's binding to go")
+    pod = pods.get(name)
+    assert _sensor_states(pod) == {ephemeral.sensor_name(first): "running"}
+    assert [c["restartCount"] for c in pod["status"]["containerStatuses"]] == restarts
+
+
+def test_the_policy_admits_no_second_sensor_while_one_runs(cluster: Cluster, pods: Pods) -> None:
+    """The backstop against a compromised controller: the sensor-attach policy refuses a
+    session's own next sensor while its first one runs, and admits it once that one ended."""
+    name = f"it-w1-vap-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    session_id = _start(cluster, name)
+    try:
+        _until(
+            lambda: _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id))
+            == "running",
+            90,
+            "the sensor to run",
+        )
+        image = "bladerunner-pod-sensor@" + _pinned_digest()
+        second = ephemeral.sensor_container(
+            session_id=session_id, image=image, target_container="agent", generation=1
+        )
+        uid = pods.get(name)["metadata"]["uid"]
+        ops: list[dict[str, object]] = [
+            {"op": "test", "path": "/metadata/uid", "value": uid},
+            {"op": "add", "path": "/spec/ephemeralContainers/-", "value": second},
+        ]
+        status, message = _patch_as_controller(cluster, name, ops)
+        assert status in (403, 422) and "bladerunner-sensor-attach" in message, (status, message)
+        assert "one sensor" in message, message
+        _signal(cluster, name, session_id, SIGKILL)
+        _until(
+            lambda: _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id))
+            == "terminated",
+            90,
+            "the first sensor to terminate",
+        )
+        status, message = _patch_as_controller(cluster, name, ops)
+        assert status == 200, (status, message)
+    finally:
+        _abort(cluster, session_id)
+    _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")

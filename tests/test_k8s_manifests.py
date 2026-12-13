@@ -768,3 +768,23 @@ def test_the_controllers_config_is_named_by_the_hash_of_its_content() -> None:
     assert not [
         n for n in named if n.startswith(CONTROLLER_CONFIG) and n != config["metadata"]["name"]
     ]
+
+
+# --- fix wave W1: the sensor-attach policy admits one sensor per pod -----------------------------
+
+
+def test_the_sensor_attach_policy_admits_no_sensor_while_another_has_not_terminated() -> None:
+    """A compromised controller's unsigned open/close loop is bounded to one sensor per pod: a
+    ``br-sensor-*`` of the pod that is running, waiting or has no status yet refuses the patch."""
+    rules = _sensor_rules()
+    message = "a pod holds one sensor at a time: an earlier one has not terminated"
+    assert message in rules, sorted(rules)
+    assert rules[message] == "size(variables.liveSensors) == 0"
+    live = " ".join(_sensor_variable("liveSensors").split())
+    for needle in [
+        "variables.before.filter(n, n.startsWith('br-sensor-')",
+        "has(oldObject.status) && has(oldObject.status.ephemeralContainerStatuses)",
+        "oldObject.status.ephemeralContainerStatuses.exists(s, s.name == n",
+        "has(s.state) && has(s.state.terminated)",
+    ]:
+        assert needle in live, needle
