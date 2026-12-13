@@ -557,6 +557,12 @@ REDACTED.update(
         "password_colon_space": (["app", "password: " + _FAKE], ["app", "password: " + _O]),
         "password_colon": (["app", "DB" + "_PASSWORD:" + _FAKE], ["app", "DB_PASSWORD:" + _O]),
         "password_equals": (["app", "password=" + _FAKE], ["app", "password=" + _O]),
+        # round 2 (review M-5): a JSON key quoted before its colon, and Stripe's live keys
+        "json_password": (
+            ["curl", "-d", '{"password":"' + _FAKE + '"}'],
+            ["curl", "-d", '{"password":"' + _O + '"}'],
+        ),
+        "sk_live": (["tool", "sk" + "_live_" + "Q7w9" * 6], ["tool", _O]),
     }
 )
 
@@ -798,3 +804,93 @@ def test_the_heartbeat_reports_the_longest_poll_and_comes_at_once_after_a_slow_o
     # sent at the end of the scan after the slow one, not half a minute later
     assert slow_beat["ts"] == started_slow + 68.0 + sensor.INTERVAL_S
     assert polls[-1] == sensor.INTERVAL_S
+
+
+# --- V1 fix wave round 2 -------------------------------------------------------------------------
+
+
+def _exec_in_place(tmp_path: Path, first: bytes, second: bytes, *, comm: str = "x) (y z") -> list:
+    """A process reported, then rewritten in place (an ``exec``: same pid, same start time)."""
+    proc = _proc(tmp_path)
+    folder = _process(proc, 30, [first])
+    now, out, scans = [1000.0], io.StringIO(), [0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        if scans[0] == 2:
+            (folder / "cmdline").write_bytes(second)
+            _stat(folder, 30, 100, comm)
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + 6 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    return [e["data"]["argv"] for e in _lines(out) if e["kind"] == "exec"]
+
+
+def test_an_exec_that_keeps_the_first_4_kib_of_argv_is_reported_again(tmp_path: Path) -> None:
+    """Review I-1: a 4096-byte first argument, then an exec into ``nc -l -p 4444`` that keeps
+    it. The key hashes the cmdline up to 64 KiB, so the exec is a new process."""
+    pad = b"P" * 4096
+    argvs = _exec_in_place(
+        tmp_path, pad + b"\0benign-script.py", pad + b"\0nc\0-l\0-p\0" + b"4444\0"
+    )
+    assert len(argvs) == 2
+    assert argvs[1][-4:] == ["nc", "-l", "-p", "4444"]
+
+
+def test_an_exec_that_keeps_the_whole_argv_but_changes_the_program_is_reported_again(
+    tmp_path: Path,
+) -> None:
+    """``exec -a`` keeps argv; the kernel sets ``comm`` (field 2 of ``stat``) to the new file."""
+    argvs = _exec_in_place(tmp_path, b"worker", b"worker\0", comm="nc")
+    assert argvs == [["worker"], ["worker"]]
+
+
+def test_a_full_head_past_the_read_budget_is_checked_at_the_next_scan_and_declared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hashing a cmdline whose first 4 KiB are full reads up to 64 KiB, within a budget a scan;
+    past it the process is left for the next scan, never skipped in silence: DEGRADED once."""
+    proc = _proc(tmp_path)
+    for pid in (5, 6, 7):
+        _process(proc, pid, [b"q" * 5000])
+    monkeypatch.setattr(sensor, "MAX_SCAN_READ_BYTES", 2 * sensor.MAX_CMDLINE_BYTES)
+    _, events = _run(proc, tmp_path, ticks=3)
+    assert sorted(e["data"]["pid"] for e in events if e["kind"] == "exec") == [5, 6, 7]
+    reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]
+    assert reasons == ["read budget reached: 1 processes left for the next scan"]
+
+
+def test_the_available_status_says_which_polls_are_declared(tmp_path: Path) -> None:
+    """Review M-2: a poll between 2 s and 10 s is not declared, and the status says so."""
+    _, events = _run(_proc(tmp_path), tmp_path)
+    reason = str(events[0]["data"]["reason"])
+    assert "every 2 s or more" in reason
+    assert "a poll over 10 s is declared, a shorter one is not" in reason
+
+
+@pytest.mark.parametrize("unit", ["-eyJ", "eyJ-", "x-", "a://b:", "sk-", "pass:", "X-a-"])
+def test_redaction_time_grows_linearly_with_the_item(
+    unit: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review M-1: four times the length costs at most about five times the time (the JWT shape
+    retried at every ``eyJ`` after a ``-`` and scanned to the item's end: ratio 12.7)."""
+    import time
+
+    def cost(length: int) -> float:
+        item = (unit * (length // len(unit) + 1))[:length]
+        best = float("inf")
+        for _ in range(3):
+            started = time.perf_counter()
+            sensor._redact([item] * 8)
+            best = min(best, time.perf_counter() - started)
+        return best
+
+    small, large = cost(8192), cost(32768)
+    assert large < 6 * small + 0.002
