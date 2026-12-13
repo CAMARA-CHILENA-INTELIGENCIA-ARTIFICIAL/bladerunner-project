@@ -702,3 +702,51 @@ def test_a_pod_whose_uid_is_undeclared_is_refused(cluster: Cluster, pods: Pods) 
         assert "ephemeralContainers" not in pods.get(undeclared)["spec"]
     finally:
         pods.delete(undeclared)
+
+
+# --- fix wave W4: the sensor-attach policy pins the remaining fields ------------------------------
+
+
+def test_the_policy_refuses_a_sensor_with_another_termination_message_or_pull_policy(
+    cluster: Cluster, pods: Pods
+) -> None:
+    name = f"it-w4-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    session_id = _start(cluster, name)
+    try:
+        _until(
+            lambda: _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id))
+            == "running",
+            90,
+            "the sensor to run",
+        )
+        _signal(cluster, name, session_id, SIGKILL)  # one sensor per pod: let the next one in
+        _until(
+            lambda: _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id))
+            == "terminated",
+            90,
+            "the first sensor to terminate",
+        )
+        image = "bladerunner-pod-sensor@" + _pinned_digest()
+        second = ephemeral.sensor_container(
+            session_id=session_id, image=image, target_container="agent", generation=1
+        )
+        uid = pods.get(name)["metadata"]["uid"]
+        for field, value in [
+            ("terminationMessagePolicy", "FallbackToLogsOnError"),
+            ("terminationMessagePath", "/tmp/message"),
+            ("imagePullPolicy", "Always"),
+        ]:
+            deviant = dict(second, **{field: value})
+            ops: list[dict[str, object]] = [
+                {"op": "test", "path": "/metadata/uid", "value": uid},
+                {"op": "add", "path": "/spec/ephemeralContainers/-", "value": deviant},
+            ]
+            status, message = _patch_as_controller(cluster, name, ops)
+            assert status in (403, 422), (field, status, message)
+            assert "default termination message" in message, (field, message)
+        assert _sensor_states(pods.get(name)) == {ephemeral.sensor_name(session_id): "terminated"}
+    finally:
+        _abort(cluster, session_id)
+    _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")

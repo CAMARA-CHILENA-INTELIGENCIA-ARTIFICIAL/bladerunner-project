@@ -807,3 +807,20 @@ def test_the_sensor_attach_policy_needs_a_restricted_namespace() -> None:
         "namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted'",
     ]:
         assert needle in rules[message], needle
+
+
+# --- fix wave W4: the sensor-attach policy pins the remaining fields ------------------------------
+
+
+def test_the_sensor_attach_policy_pins_the_termination_message_and_the_pull_policy() -> None:
+    """With FallbackToLogsOnError the kubelet would copy a failed sensor's last log lines into its
+    status, readable by any get-pods principal; the pull policy is the one deployed."""
+    rules = _sensor_rules()
+    message = "a sensor keeps the default termination message and the deployed pull policy"
+    assert message in rules, sorted(rules)
+    for needle in [
+        "(!has(c.terminationMessagePolicy) || c.terminationMessagePolicy == 'File')",
+        "(!has(c.terminationMessagePath) || c.terminationMessagePath == '/dev/termination-log')",
+        "(!has(c.imagePullPolicy) || c.imagePullPolicy == 'Never')",
+    ]:
+        assert needle in rules[message], needle
