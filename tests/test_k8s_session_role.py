@@ -315,3 +315,29 @@ def test_regrant_without_a_binding_leaves_the_session_role_alone() -> None:
     outcome = _granter(spy).perform(_envelope("regrant", UNTIL))
     assert outcome == GrantOutcome(False, "nothing_to_regrant")
     assert [m for m, _, _ in spy.calls] == ["GET"]  # the bindings only; no Role is touched
+
+
+def test_regrant_with_only_the_contain_binding_left_leaves_the_observe_role_alone() -> None:
+    """e2 re-review N5: the observe Role is made fresh only for an observe binding that uses it;
+    with only the contain binding left, a regrant refreshes that binding and touches no Role."""
+    from bladerunner.k8s.session_rbac import binding_name, role_of
+
+    contain = binding_name(SESSION, "contain")
+    spy = SpyClient(
+        {
+            BINDINGS: {
+                "items": [
+                    {
+                        "metadata": {"name": contain, "uid": "1111-0002"},
+                        "roleRef": {"kind": "ClusterRole", "name": role_of("contain")},
+                    }
+                ]
+            },
+            ROLES: {
+                "items": [_listed_role(role_name(SESSION), "2222-0001", expires=UNTIL, created=1)]
+            },
+        }
+    )
+    assert _granter(spy).perform(_envelope("regrant", UNTIL)) == GrantOutcome(True, "regranted")
+    writes = [(m, p) for m, p, _ in spy.calls if m != "GET"]
+    assert writes == [("DELETE", f"{BINDINGS}/{contain}"), ("POST", BINDINGS)]
