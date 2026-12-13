@@ -15,7 +15,11 @@ A line of the pod sensor (``podsensor.sensor``) is one ASCII JSON object with ex
 
 * ``(pod, exec)`` and ``(pod, net)`` are recorded as events of source ``pod`` (``net`` is a
   registered pair since E4), with ``ts`` kept as the untrusted ``observed_at``;
-* ``(sensors, heartbeat)`` only proves the sensor alive; ``(sensors, sensor_status)`` is recorded
+* ``(sensors, heartbeat)`` proves the sensor alive, and its ``poll_s`` (a finite duration, when
+  given) is the longest time between the starts of two of its scans since the last one: past
+  ``SCAN_SLOW_S`` processes may have come and gone unseen for that long, DEGRADED ``scan_slow``
+  (V1, security I1: large-argv sleepers stretched the 2 s poll to about 70 s, under the heartbeat
+  timeout); ``(sensors, sensor_status)`` is recorded
   as the hostile ``(pod, sensor_report)`` text, and a DEGRADED or UNAVAILABLE one is also
   declared with the reader's own code. Nothing in the stream is ever recorded under the source
   ``sensors``, which only the session writes;
@@ -76,6 +80,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -90,6 +95,7 @@ logger = logging.getLogger(__name__)
 
 MAX_LINE_BYTES: Final = 64 * 1024  # podsensor.sensor.MAX_LINE_BYTES, newline counted
 HEARTBEAT_TIMEOUT_S: Final = 3 * 30.0  # three of the sensor's heartbeats (HEARTBEAT_S)
+SCAN_SLOW_S: Final = 10.0  # podsensor.sensor.SCAN_SLOW_S: a longer poll is DEGRADED scan_slow
 # The wait for one line of the followed log: the heartbeat timeout and one heartbeat of margin.
 STREAM_READ_TIMEOUT_S: Final = HEARTBEAT_TIMEOUT_S + 30.0
 RECONNECT_MIN_S: Final = 1.0
@@ -116,6 +122,7 @@ DECLARED: Final = frozenset(
         (DEGRADED, "evidence_quota"),
         (DEGRADED, "event_too_large"),
         (DEGRADED, "record_failed"),
+        (DEGRADED, "scan_slow"),
     }
 )
 
@@ -326,6 +333,8 @@ class SensorStream:
                 self.counts["gaps"] += 1
                 self._declare(DEGRADED, "sequence_gap")
             if (source, kind) == (SENSORS, "heartbeat"):
+                if data.get("poll_s", 0) > SCAN_SLOW_S:  # type: ignore[operator]
+                    self._declare(DEGRADED, "scan_slow")
                 self._last_seq = seq
                 return "heartbeat"
             if source == SENSORS:  # the sensor's own status: hostile text, plus our code
@@ -366,7 +375,11 @@ class SensorStream:
                 UNAVAILABLE,
             ):
                 raise _Rejected("status")
-        elif (source, kind) != (SENSORS, "heartbeat") and (source, kind) not in _RECORDED:
+        elif (source, kind) == (SENSORS, "heartbeat"):
+            poll = data.get("poll_s", 0)
+            if type(poll) not in (int, float) or not (math.isfinite(poll) and poll >= 0):
+                raise _Rejected("heartbeat")
+        elif (source, kind) not in _RECORDED:
             raise _Rejected("source")
         return seq, str(source), str(kind), data, repr(stamp)
 

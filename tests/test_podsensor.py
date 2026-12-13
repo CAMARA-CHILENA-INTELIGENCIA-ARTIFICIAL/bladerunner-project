@@ -31,9 +31,7 @@ def _proc(tmp_path: Path) -> Path:
     return proc
 
 
-def _process(
-    proc: Path, pid: int, argv: list[bytes], uid: int = 1000, start: int = 100
-) -> Path:
+def _process(proc: Path, pid: int, argv: list[bytes], uid: int = 1000, start: int = 100) -> Path:
     folder = proc / str(pid)
     folder.mkdir()
     (folder / "cmdline").write_bytes(b"\0".join(argv) + b"\0")
@@ -693,12 +691,12 @@ def test_the_argv_bytes_one_scan_parses_are_capped(
     scan's work is bounded whatever the agent runs."""
     proc = _proc(tmp_path)
     for pid in (5, 6, 7):
-        _process(proc, pid, [b"a" * 7999])  # 8000 bytes with its NUL
+        _process(proc, pid, [b"a" * 3999, b"b" * 3999])  # 8000 bytes with their NULs
     monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 10_000)
     monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
     _, events = _run(proc, tmp_path)
     data = {e["data"]["pid"]: e["data"] for e in events if e["kind"] == "exec"}
-    assert "truncated" not in data[5] and data[5]["argv"] == ["a" * 7999]
+    assert "truncated" not in data[5] and data[5]["argv"] == ["a" * 3999, "b" * 3999]
     assert data[6]["truncated"] is True and data[6]["argv"] == ["a" * 2000]
     assert data[7]["truncated"] is True and data[7]["argv"] == ["a" * 1024]
 
