@@ -193,11 +193,14 @@ class Granter:
                 self._client.delete(f"{roles}/{role.name}", uid=role.uid)
             return "revoked"
         if order.action == REGRANT:
+            bindings = self._session_bindings(order)
+            if not any(mode_of(binding.role) is not None for binding in bindings):
+                return NOTHING_TO_REGRANT  # no Role is made fresh without a binding to use it
             for role in self._session_roles(order):
                 self._client.delete(f"{roles}/{role.name}", uid=role.uid)
                 self._create_role(order, expires_at)
             regranted = False
-            for binding in self._session_bindings(order):
+            for binding in bindings:
                 mode = mode_of(binding.role)
                 if mode is None:
                     continue

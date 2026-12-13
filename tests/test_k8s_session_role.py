@@ -314,4 +314,4 @@ def test_regrant_without_a_binding_leaves_the_session_role_alone() -> None:
     )
     outcome = _granter(spy).perform(_envelope("regrant", UNTIL))
     assert outcome == GrantOutcome(False, "nothing_to_regrant")
-    assert [m for m, _, _ in spy.calls] == ["GET", "GET"]
+    assert [m for m, _, _ in spy.calls] == ["GET"]  # the bindings only; no Role is touched

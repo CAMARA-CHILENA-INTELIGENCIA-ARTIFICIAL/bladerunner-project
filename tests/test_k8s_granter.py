@@ -176,9 +176,9 @@ def test_regrant_deletes_and_creates_each_session_binding_with_the_new_expiry() 
     )
     outcome = _granter(spy).perform(_envelope("regrant", expires_at=UNTIL))
     assert outcome == GrantOutcome(True, "regranted")
-    assert spy.calls[0] == ("GET", ROLES, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
-    spy.calls = spy.calls[1:]  # no session Role here: test_k8s_session_role covers them
     assert spy.calls[0] == ("GET", BINDINGS, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
+    assert spy.calls[1] == ("GET", ROLES, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
+    spy.calls = [spy.calls[0], *spy.calls[2:]]  # no session Role: test_k8s_session_role has them
 
     def created(mode: str) -> tuple[str, str, object]:
         body = session_binding(
@@ -203,7 +203,7 @@ def test_regrant_without_a_binding_creates_nothing() -> None:
     spy = SpyClient({BINDINGS: {"items": [_binding("someone-else", "admin", "1111-0003")]}})
     outcome = _granter(spy).perform(_envelope("regrant", expires_at=UNTIL))
     assert outcome == GrantOutcome(False, "nothing_to_regrant")
-    assert [call[0] for call in spy.calls] == ["GET", "GET"]  # the Roles, then the bindings
+    assert [call[0] for call in spy.calls] == ["GET"]  # no binding: the Roles are not read
 
 
 @pytest.mark.parametrize(
