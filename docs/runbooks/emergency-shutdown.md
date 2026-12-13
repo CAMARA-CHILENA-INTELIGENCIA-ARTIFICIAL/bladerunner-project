@@ -102,35 +102,44 @@ done
 session_role='^br-hs-[0-9a-f]{16}-observe$'
 # Print each session object as "<kind> <namespace> <name>", bindings first, and change nothing:
 # a RoleBinding whose roleRef is a session role, a ClusterRoleBinding whose roleRef is a
-# bladerunner-session-* ClusterRole, and a session Role. Step 5 runs it again, read only.
+# bladerunner-session-* ClusterRole, and a session Role. Step 5 runs it again, read only. Each
+# list is read whole first: if any kubectl call fails, it prints nothing and fails, so a failed
+# list is never read as an empty one.
 session_objects() {
-  local ns name role
+  local ns name role rbs crbs roles
+  rbs="$(kubectl get rolebindings --all-namespaces \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}')" || return 1
+  crbs="$(kubectl get clusterrolebindings \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}')" || return 1
+  roles="$(kubectl get roles --all-namespaces \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')" || return 1
   while read -r ns name role; do
     [[ -n "$ns" ]] || continue
     if [[ "$role" == bladerunner-session-* || "$role" =~ $session_role ]]; then
       echo "rolebinding $ns $name"
     fi
-  done < <(kubectl get rolebindings --all-namespaces \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}' || true)
+  done <<<"$rbs"
   while read -r name role; do
     [[ -n "$name" ]] || continue
     case "$role" in
       bladerunner-session-*) echo "clusterrolebinding - $name" ;;
     esac
-  done < <(kubectl get clusterrolebindings \
-    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}' || true)
+  done <<<"$crbs"
   while read -r ns name; do
     [[ -n "$ns" ]] || continue
     if [[ "$name" =~ $session_role ]]; then
       echo "role $ns $name"
     fi
-  done < <(kubectl get roles --all-namespaces \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' || true)
+  done <<<"$roles"
 }
 delete_session_bindings() {
-  local pass found kind ns name
+  local pass found kind ns name objects
   for pass in 1 2 3 4 5; do
     found=0
+    if ! objects="$(session_objects)"; then
+      echo "could not list the session RoleBindings and Roles (pass $pass)" >&2
+      return 1
+    fi
     while read -r kind ns name; do
       [[ -n "$kind" ]] || continue
       found=$((found + 1))
@@ -146,7 +155,7 @@ delete_session_bindings() {
           kubectl -n "$ns" delete role "$name" --ignore-not-found --wait=false || true
           ;;
       esac
-    done < <(session_objects)
+    done <<<"$objects"
     if [[ "$found" -eq 0 ]]; then
       echo "no session RoleBinding is left (pass $pass)"
       return 0
@@ -197,13 +206,20 @@ for sa in bladerunner-controller bladerunner-actuator bladerunner-granter; do
   done
 done
 still=0
-left="$(session_objects)"
-if [[ -n "$left" ]]; then
+if ! left="$(session_objects)"; then
+  echo "could not list the session RoleBindings and Roles: nothing is known to be left or gone" >&2
+  still=1
+elif [[ -n "$left" ]]; then
   echo "session objects are still there (put back after step 4?):" >&2
   echo "$left" >&2
   still=1
 fi
-for ns in $(kubectl get namespaces -o jsonpath='{.items[*].metadata.name}' || true); do
+if ! namespaces="$(kubectl get namespaces -o jsonpath='{.items[*].metadata.name}')"; then
+  echo "could not list the namespaces: no right was checked" >&2
+  namespaces=""
+  still=1
+fi
+for ns in $namespaces; do
   for sa in bladerunner-controller bladerunner-actuator bladerunner-granter; do
     as="system:serviceaccount:${BR_NS}:${sa}"
     for right in "get pods --subresource=log" "patch pods --subresource=ephemeralcontainers" \
@@ -211,8 +227,13 @@ for ns in $(kubectl get namespaces -o jsonpath='{.items[*].metadata.name}' || tr
       "create networkpolicies.networking.k8s.io" "create networkpolicies.projectcalico.org" \
       "create networkpolicies.crd.projectcalico.org"; do
       read -r -a words <<<"$right"
-      if [[ "$(kubectl auth can-i "${words[@]}" -n "$ns" --as="$as" 2>/dev/null || true)" == "yes" ]]; then
+      # can-i exits 1 on "no": only a clean "no" passes; "yes", an error or nothing fails.
+      answer="$(kubectl auth can-i "${words[@]}" -n "$ns" --as="$as" 2>/dev/null)" || true
+      if [[ "$answer" == "yes" ]]; then
         echo "$sa may still $right in $ns" >&2
+        still=1
+      elif [[ "$answer" != "no" ]]; then
+        echo "could not check whether $sa may $right in $ns: ${answer:-no answer}" >&2
         still=1
       fi
     done

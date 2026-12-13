@@ -170,10 +170,10 @@ case "$*" in
     echo "cluster-admin cluster-admin"; exit 0 ;;
   *"delete clusterrolebinding br-wide"*) touch "$state/crb-gone"; exit 0 ;;
   *"wait --for=delete"*) exit 1 ;;
+  *"auth can-i --list"*) echo "Resources Verbs"; exit 0 ;;
+  *"auth can-i"*) echo "no"; exit 1 ;;
   *"get pods"*) echo "pod/bladerunner-actuator-0"; exit 0 ;;
   *"get namespaces"*) echo "agents default"; exit 0 ;;
-  *"auth can-i --list"*) echo "Resources Verbs"; exit 0 ;;
-  *"auth can-i"*) echo "no"; exit 0 ;;
   *) echo "unexpected: $*" >&2; exit 3 ;;
 esac
 """

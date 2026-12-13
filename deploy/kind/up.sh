@@ -117,11 +117,19 @@ images="$(grep -E '^\s*(- )?image:' "$work/bladerunner-system.yaml" | awk '{prin
 [ "$images" = "$IMAGE_NAME@$digest" ] || die "rendered images are not $IMAGE_NAME@$digest: $images"
 k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.yaml")"
 # Without any of its three admission policy bindings the granter can bind itself anything and the
-# controller can attach anything (SECURITY.md): each is read back and must deny (security M5).
+# controller can attach anything (SECURITY.md): each is read back, must bind the policy of its
+# name and must deny (security M5, review M-6); the sensor-attach one must select the observe
+# RoleBindings, the only ones its policy lets the controller attach through.
 for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach; do
   actions="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.validationActions}' | tr -d '\r')"
   [[ "$actions" == *Deny* ]] || die "the admission policy binding $vapb is missing or does not deny"
+  bound="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.policyName}' | tr -d '\r')"
+  [[ "$bound" == "$vapb" ]] || die "the admission policy binding $vapb binds '$bound', not $vapb"
 done
+selector="$(k get validatingadmissionpolicybinding bladerunner-sensor-attach \
+  -o jsonpath='{.spec.paramRef.selector.matchLabels}' | tr -d '\r ')"
+[[ "$selector" == '{"bladerunner.io/mode":"observe"}' ]] ||
+  die "the sensor-attach binding selects '$selector', not bladerunner.io/mode=observe"
 # E5: the observe ClusterRole of earlier deployments is gone (a session's own Role replaced it).
 k delete clusterrole bladerunner-session-observe --ignore-not-found
 # The policy files are mounted with subPath, which never sees a ConfigMap update: restart the
