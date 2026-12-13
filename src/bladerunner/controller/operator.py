@@ -35,7 +35,10 @@ nothing, and the engine checks every argument and verifies every signature itsel
 A session the engine holds open whose sensor nobody reads (the controller restarted, its readers
 went with it) is declared UNAVAILABLE ``reader_lost`` and aborted by the controller (W7): at the
 controller's start (``forget_lost``, tried again until the engine answers) and before every open.
-Opens and this check take one lock, so a session being opened is never taken for a lost one.
+Opens and this check take one lock, so a session being opened is never taken for a lost one; an
+open waits ``OPEN_LOCK_WAIT_S`` for it (``open_in_progress``) and aborts at most
+``MAX_LOST_PER_OPEN`` lost sessions, so its worst case stays within ``bladerunner-ctl``'s start
+deadline; the start check aborts them all and is tried again if an abort fails.
 
 An engine that cannot be reached, or answers out of shape, is ``engine_unreachable``.
 """
@@ -61,6 +64,8 @@ SENSOR_LEFT: Final = "sensor_left_attached"  # a rolled-back start whose sensor 
 SENSOR_UNCONFIRMED: Final = "sensor_unconfirmed"  # an attach whose answer was lost
 EXTENSION_SENSOR: Final = "extension_sensor_not_attached"  # an extension whose sensor can't follow
 READER_LOST: Final = "reader_lost"  # an open session whose sensor nobody reads
+OPEN_LOCK_WAIT_S: Final = 10.0  # an open behind another one waits this long, then is refused
+MAX_LOST_PER_OPEN: Final = 2  # lost sessions an open aborts; the start check aborts them all
 # Every (status, code) a session's sensor can be declared with: the streams', the sensors' and
 # these; the engine writes each from its headroom (``engine.sessions.MAX_SENSOR_STATUSES``).
 DECLARED: Final = pod_sensors.DECLARED | frozenset(
@@ -134,7 +139,7 @@ def operator_service(
     pods: Sensors = sensors if sensors is not None else _NoSensors()
     opening = threading.Lock()  # an open and the reader check, one at a time
 
-    def forget_closed() -> None:
+    def forget_closed(limit: int | None = MAX_LOST_PER_OPEN) -> None:
         status = _relay(send, "status", {})
         listed = status.get("sessions") if isinstance(status, dict) else None
         if not isinstance(listed, list):
@@ -149,21 +154,36 @@ def operator_service(
         if sensors is None:
             return  # the relay alone: nothing reads a sensor, nothing is lost
         read = set(pods.sessions())
-        for session_id in sorted(i for i in open_ids if type(i) is str and i not in read):
-            if not SESSION_ID.fullmatch(session_id):
-                continue
+        lost = sorted(
+            i for i in open_ids if type(i) is str and i not in read and SESSION_ID.fullmatch(i)
+        )
+        failed = False
+        for session_id in lost[:limit]:  # an open's share is bounded (its deadline, M6)
             logger.error("%s: open with nobody reading its sensor: aborted", session_id)
             declare(session_id, READER_LOST)
             ingest.close(session_id)
-            roll_back(session_id)
+            failed = not aborted(session_id) or failed
+        if failed and limit is None:
+            raise RequestRefused("engine_unreachable")  # the start check is tried again (M7)
+
+    def aborted(session_id: str) -> bool:
+        try:
+            _relay(send, "session.abort", {"session_id": session_id, "actor": CONTROLLER_ACTOR})
+        except RequestRefused as refused:
+            return refused.code == "no_session"
+        return True
 
     def forget_lost() -> None:
         with opening:
-            forget_closed()
+            forget_closed(None)
 
     def open_session(args: Mapping[str, object]) -> object:
-        with opening:
+        if not opening.acquire(timeout=OPEN_LOCK_WAIT_S):
+            raise RequestRefused("open_in_progress")
+        try:
             return _open(args)
+        finally:
+            opening.release()
 
     def _open(args: Mapping[str, object]) -> object:
         forget_closed()
