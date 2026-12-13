@@ -571,8 +571,10 @@
   - A lost revoke is retried until acknowledged, with the reaper as backstop
     (the binding's `expires-at`, or 8 hours); an abort does not revert
     containment.
-  - The CI `integration` job and the Linux path of `deploy/kind/up.sh` have not
-    run on a Linux host (see `SECURITY.md`, Control-plane deployment).
+  - The CI `integration` job, with the Linux path of `deploy/kind/up.sh`, runs on
+    `ubuntu-latest` (green on main, run 49082358424). The cluster demo
+    (`scripts/cluster_demo.py`) has run only on Windows (Git Bash): the CI job
+    runs `verify.py --integration-only`, which does not run it.
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
   `SECURITY.md`.
 
