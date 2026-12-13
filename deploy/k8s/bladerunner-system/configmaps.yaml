@@ -25,6 +25,8 @@ metadata:
 immutable: true
 data:
   # cluster: the name the resolver accepts in a proposal's target (diseño §5).
+  # sensor_image: the pod sensor attached at a session's open (TASK-014 E7), the image the
+  # bladerunner-sensor-attach policy admits; scripts/build_images.py --write-policy writes both.
   config.json: |
     {
       "cluster": "kind-bladerunner",
@@ -32,7 +34,8 @@ data:
       "control_socket": "/run/bladerunner/control/control.sock",
       "engine_socket": "/run/bladerunner/engine/engine.sock",
       "resolver_socket": "/run/bladerunner/resolver/resolver.sock",
-      "engine_uid": 10002
+      "engine_uid": 10002,
+      "sensor_image": "bladerunner-pod-sensor@sha256:92c5d34569b75c8f4f701c611a8cc0dcf3e4792f74e790854f91f7fb034a445b"
     }
 ---
 apiVersion: v1

@@ -11,7 +11,9 @@ suspect agent's data before it is an event:
   ``resolver_socket`` (answered only to ``engine_uid``);
 * the sensor ingest (``controller.ingest``): normalizer and a redaction worker per session,
   sending each event to the engine's socket, whose server must run as ``engine_uid``
-  (``engine_connector``); the sensor stream reader that calls it is block e;
+  (``engine_connector``); the pod sensor of each session (``controller.sensors``, TASK-014 E7):
+  attached at the open with ``sensor_image``, its log read into that ingest until the session
+  ends;
 * the operator's socket (``control_socket``, its own uid only), which ``bladerunner-ctl``
   reaches with ``kubectl exec``: ``ping``, ``status`` and the operator's commands, relayed to the
   engine (``controller.operator``).
@@ -36,6 +38,7 @@ from bladerunner.controller.processes import (
     in_cluster_client,
 )
 from bladerunner.controller.rpc import resolve_target_handler
+from bladerunner.controller.sensors import PodSensors
 from bladerunner.controller.server import checked_unix_client
 from bladerunner.controller.settings import ControllerSettings
 from bladerunner.controller.wire import Handler, RequestRefused, WireError
@@ -109,7 +112,10 @@ def build_controller(
         return {"process": "controller", "cluster": settings.cluster, "engine": engine}
 
     ingest = SensorIngest(to_engine)
-    commands = operator_handlers(to_engine, engine_caller(connect, SIGNED_DEADLINE_S), ingest)
+    sensors = PodSensors(client, ingest, settings.sensor_image)
+    commands = operator_handlers(
+        to_engine, engine_caller(connect, SIGNED_DEADLINE_S), ingest, sensors=sensors
+    )
     return ControllerRuntime(
         settings,
         policy,

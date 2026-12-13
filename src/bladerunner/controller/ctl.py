@@ -40,8 +40,10 @@ from bladerunner.controller.wire import RequestRefused, WireError, call
 DEFAULT_SOCKET = "/run/bladerunner/control/control.sock"
 DEADLINE_S = 5.0
 # status, open, sensors ready and, if one fails, the rollback's abort: four engine calls of at
-# most 5 s each, plus a margin, so a start the controller is finishing is never "unreachable".
-START_DEADLINE_S = 25.0
+# most 5 s each; the sensor's attach (TASK-014 E7): a 15 s wait for the session's Role, then its
+# patch and the pod's read, 10 s each at most; and a margin, so a start the controller is still
+# finishing is never "unreachable".
+START_DEADLINE_S = 60.0
 SIGNED_DEADLINE_S = 30.0  # the engine checks the signatures with ssh-keygen
 MAX_STDIN_BYTES = 1024 * 1024
 ARMOR = b"-----BEGIN SSH SIGNATURE-----"

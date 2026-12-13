@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 MAX_CONFIG_BYTES: Final = 64 * 1024
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _HOST: Final = re.compile(r"^[A-Za-z0-9.:-]{1,253}$")
+_SENSOR_IMAGE: Final = re.compile(r"^bladerunner-pod-sensor@sha256:[0-9a-f]{64}$")
 
 T = TypeVar("T", bound="_Settings")
 
@@ -107,6 +108,12 @@ def _host(value: object, name: str) -> str:
     return value
 
 
+def _sensor_image(value: object, name: str) -> str:
+    if type(value) is not str or not _SENSOR_IMAGE.fullmatch(value):
+        raise ConfigError(f"{name} must be bladerunner-pod-sensor@sha256:<digest>")
+    return value
+
+
 def _namespaces(value: object, name: str) -> frozenset[str]:
     if type(value) is not list or not value:
         raise ConfigError(f"{name} must be a non-empty list of namespaces")
@@ -135,7 +142,9 @@ class ControllerSettings(_Settings):
     The controller container holds the ServiceAccount token and no key: nothing here names a
     key file. It serves ``control_socket`` (the operator's ``bladerunner-ctl``) and
     ``resolver_socket`` (the engine's target lookups, answered only to ``engine_uid``), and
-    connects to the engine's ``engine_socket``."""
+    connects to the engine's ``engine_socket``. ``sensor_image`` is the pod sensor it attaches
+    when a session opens (TASK-014 E7), by digest: the image the ``bladerunner-sensor-attach``
+    admission policy admits (``scripts/build_images.py --write-policy`` writes both)."""
 
     cluster: str
     policy_dir: str
@@ -143,6 +152,7 @@ class ControllerSettings(_Settings):
     engine_socket: str
     resolver_socket: str
     engine_uid: int
+    sensor_image: str
 
     _CHECKS: ClassVar[dict[str, Any]] = {
         "cluster": _label,
@@ -151,6 +161,7 @@ class ControllerSettings(_Settings):
         "engine_socket": _absolute,
         "resolver_socket": _absolute,
         "engine_uid": _uid,
+        "sensor_image": _sensor_image,
     }
 
 

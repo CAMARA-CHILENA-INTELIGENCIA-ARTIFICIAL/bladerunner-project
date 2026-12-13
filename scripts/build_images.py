@@ -9,7 +9,8 @@ It runs ``docker buildx build`` on ``deploy/images/pod-sensor/Dockerfile`` with 
 manifest digest read from the archive's ``index.json``: two builds of the same sources give the
 same digest. ``--write-policy`` writes ``bladerunner-pod-sensor@<digest>`` into the
 ``sensorImage`` variable of ``deploy/k8s/bladerunner-system/vap-sensor-attach.yaml``, the only
-image the admission policy lets a sensor run. ``--kind-load`` loads the archive into a kind
+image the admission policy lets a sensor run, and into the controller's ``sensor_image``
+(``configmaps.yaml``), the image it attaches. ``--kind-load`` loads the archive into a kind
 cluster (``kind load image-archive``), which keeps the manifest digest. Standard library only;
 anything unexpected fails closed with a non-zero exit.
 """
@@ -30,6 +31,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = ROOT / "deploy" / "images" / "pod-sensor" / "Dockerfile"
 VAP = ROOT / "deploy" / "k8s" / "bladerunner-system" / "vap-sensor-attach.yaml"
+# The controller's config names the same image: the sensor it attaches at a session's open.
+CONFIG = ROOT / "deploy" / "k8s" / "bladerunner-system" / "configmaps.yaml"
 IMAGE = "bladerunner-pod-sensor"
 TAG = f"{IMAGE}:build"
 SOURCE_DATE_EPOCH = "1765411200"  # 2025-12-11T00:00:00Z, fixed so that builds are reproducible
@@ -99,6 +102,28 @@ def with_policy_image(text: str, digest: str) -> str:
     return "".join(out)
 
 
+_CONFIG_LINE = re.compile(
+    r'^(?P<head>\s*"sensor_image": ")' + re.escape(IMAGE) + r'@sha256:[0-9a-f]{64}(?P<tail>".*)$'
+)
+
+
+def with_config_image(text: str, digest: str) -> str:
+    """``text`` (the ConfigMaps) with the controller's ``sensor_image`` set to ``IMAGE@digest``."""
+    if not _DIGEST.match(digest):
+        raise ValueError(f"bad digest: {digest!r}")
+    out, found = [], False
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        match = _CONFIG_LINE.match(body)
+        if match:
+            found = True
+            line = f"{match['head']}{IMAGE}@{digest}{match['tail']}{line[len(body) :]}"
+        out.append(line)
+    if not found:
+        raise ValueError("the config names no sensor image")
+    return "".join(out)
+
+
 def require_pinned(digest: str, policy_text: str) -> None:
     """``ValueError`` unless ``digest`` is the sensor digest the admission policy pins."""
     pinned = policy_image(policy_text)
@@ -158,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.write_policy:
                 text = VAP.read_bytes().decode("utf-8")
                 VAP.write_text(with_policy_image(text, digest), encoding="utf-8", newline="")
+                config = CONFIG.read_bytes().decode("utf-8")
+                CONFIG.write_text(with_config_image(config, digest), encoding="utf-8", newline="")
             if args.kind_load:
                 require_pinned(digest, VAP.read_bytes().decode("utf-8"))
                 kind_load(archive, args.kind_load, digest)

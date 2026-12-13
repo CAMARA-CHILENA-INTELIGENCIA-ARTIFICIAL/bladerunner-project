@@ -17,14 +17,24 @@ sensor's identity, and with it ``/proc/<pid>/environ`` and ptrace (SECURITY.md).
 sensor (``br-sensor-<session>`` running ``bladerunner-pod-sensor@sha256:...``) is exempt, since an
 ephemeral container is never removed; the already-attached check runs first. Only what the pod
 declares is checked; a container image whose own ``USER`` is 61000 is not visible here.
+
+``attach`` is what the controller does when a session opens (E7): it reads the target pod, takes
+its first container as the target of ``targetContainerName``, and sends the patch. The session's
+observe Role is created by the granter from the engine's sender thread, so a refusal (403) is
+tried again every ``ATTACH_RETRY_S`` for ``ATTACH_WAIT_S`` at most; every other failure is a
+fixed code (``AttachRefused``). ``sensor_terminated`` reads the sensor's own state from the pod's
+``ephemeralContainerStatuses``.
 """
 
 from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Mapping
-from typing import Any, Final
+import time
+from collections.abc import Callable, Mapping
+from typing import Any, Final, Protocol
+
+from bladerunner.k8s.client import Forbidden, KubeError, NotFound, Unprocessable
 
 SENSOR_UID: Final = 61000
 SENSOR_GID: Final = 61000
@@ -34,6 +44,13 @@ REFUSED_SENSOR_UID: Final = "target_runs_as_sensor_uid"
 REFUSED_NO_UID: Final = "target_has_no_uid"
 REFUSED_NO_TARGET: Final = "target_container_missing"
 REFUSED_ALREADY_ATTACHED: Final = "sensor_already_attached"
+REFUSED_NOT_FOUND: Final = "target_not_found"
+REFUSED_FORBIDDEN: Final = "attach_forbidden"  # no rights (yet) after the wait
+REFUSED_INVALID: Final = "attach_invalid"  # the uid test failed, or the admission refused it
+REFUSED_FAILED: Final = "attach_failed"
+
+ATTACH_WAIT_S: Final = 15.0  # how long a refusal is tried again: the grant is on its way
+ATTACH_RETRY_S: Final = 0.5
 
 _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
@@ -57,10 +74,14 @@ def sensor_name(session_id: str) -> str:
     return SENSOR_PREFIX + session_id
 
 
-def ephemeral_path(namespace: str, pod: str) -> str:
+def pod_path(namespace: str, pod: str) -> str:
     if not _LABEL.fullmatch(namespace) or not _NAME.fullmatch(pod):
         raise ValueError("bad namespace or pod name")
-    return f"/api/v1/namespaces/{namespace}/pods/{pod}/ephemeralcontainers"
+    return f"/api/v1/namespaces/{namespace}/pods/{pod}"
+
+
+def ephemeral_path(namespace: str, pod: str) -> str:
+    return f"{pod_path(namespace, pod)}/ephemeralcontainers"
 
 
 def sensor_container(*, session_id: str, image: str, target_container: str) -> dict[str, Any]:
@@ -153,3 +174,75 @@ def attach_patch(
     else:
         add = {"op": "add", "path": "/spec/ephemeralContainers", "value": [container]}
     return [test, add]
+
+
+class _PodApi(Protocol):
+    def get(self, path: str, query: Mapping[str, str] | None = None) -> dict[str, Any]: ...
+
+    def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]: ...
+
+
+def target_container(pod: Mapping[str, Any]) -> str | None:
+    """The container whose process namespace the sensor shares: the pod's first one."""
+    spec = pod.get("spec")
+    containers = _containers(spec, "containers") if isinstance(spec, Mapping) else []
+    name = containers[0].get("name") if containers else None
+    return name if isinstance(name, str) else None
+
+
+def attach(
+    client: _PodApi,
+    namespace: str,
+    pod: str,
+    *,
+    session_id: str,
+    image: str,
+    wait_s: float = ATTACH_WAIT_S,
+    pause: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> str:
+    """Attach the session's sensor to ``pod`` and return the target container's name, or
+    ``AttachRefused`` with a fixed code. See the module."""
+    if not wait_s > 0:
+        raise ValueError("wait_s must be positive")
+    try:
+        found = client.get(pod_path(namespace, pod))
+    except NotFound:
+        raise AttachRefused(REFUSED_NOT_FOUND) from None
+    except KubeError:
+        raise AttachRefused(REFUSED_FAILED) from None
+    target = target_container(found)
+    if target is None:
+        raise AttachRefused(REFUSED_NO_TARGET)
+    ops = attach_patch(found, session_id=session_id, image=image, target_container=target)
+    deadline = clock() + wait_s
+    while True:
+        try:
+            client.patch(ephemeral_path(namespace, pod), ops)
+        except Forbidden:
+            left = deadline - clock()
+            if left <= 0:
+                raise AttachRefused(REFUSED_FORBIDDEN) from None
+            pause(min(ATTACH_RETRY_S, left))
+            continue
+        except Unprocessable:
+            raise AttachRefused(REFUSED_INVALID) from None
+        except NotFound:
+            raise AttachRefused(REFUSED_NOT_FOUND) from None
+        except KubeError:
+            raise AttachRefused(REFUSED_FAILED) from None
+        return target
+
+
+def sensor_terminated(pod: Mapping[str, Any], session_id: str) -> bool:
+    """Whether the pod's status says the session's sensor container terminated."""
+    status = pod.get("status")
+    found = status.get("ephemeralContainerStatuses") if isinstance(status, Mapping) else None
+    if not isinstance(found, list):
+        return False
+    name = sensor_name(session_id)
+    for item in found:
+        if isinstance(item, Mapping) and item.get("name") == name:
+            state = item.get("state")
+            return isinstance(state, Mapping) and "terminated" in state
+    return False

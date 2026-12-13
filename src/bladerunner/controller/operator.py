@@ -8,14 +8,20 @@ nothing, and the engine checks every argument and verifies every signature itsel
 (``engine.operator``). The controller only adds what is its own, the session's sensor ingest
 (``controller.ingest``):
 
-* ``session.open``: first the ingest of the sessions the engine no longer has is closed (a TTL
-  or a conclusion closes a session without the controller hearing of it); then the engine opens
-  the session, the ingest opens its redaction worker, and the engine is told the sensors are
-  ready. If the ingest cannot open, the session is aborted (``ingest_unavailable``).
-* ``session.abort`` and ``session.close``: relayed, then the session's ingest is closed, also when
-  the engine no longer has the session (``no_session``); a close the engine refuses keeps it.
+* ``session.open``: first the ingest and the pod sensor of the sessions the engine no longer has
+  are closed (a TTL or a conclusion closes a session without the controller hearing of it); then
+  the engine opens the session, the ingest opens its redaction worker, the pod sensor is attached
+  to the session's target (``controller.sensors``, TASK-014 E7), the engine is told the sensors
+  are ready, and only then is the sensor's log read. If the ingest cannot open, the session is
+  aborted (``ingest_unavailable``); if the sensor is not attached, it is aborted with the attach's
+  code (``target_runs_as_sensor_uid``, ``attach_forbidden``, ...; ``sensor_not_attached`` for
+  anything else): a hunt never runs without its sensor.
+* ``session.abort`` and ``session.close``: relayed, then the session's ingest and sensor are
+  closed, also when the engine no longer has the session (``no_session``); a close the engine
+  refuses keeps them.
 * ``session.extend`` and ``proposals.submit_approval`` carry signatures, which the engine checks
-  with ``ssh-keygen``: they get ``SIGNED_DEADLINE_S`` instead of the protocol's 5 s.
+  with ``ssh-keygen``: they get ``SIGNED_DEADLINE_S`` instead of the protocol's 5 s. An accepted
+  extension moves the expiry the sensor is read until.
 
 An engine that cannot be reached, or answers out of shape, is ``engine_unreachable``.
 """
@@ -24,11 +30,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import Final
+from typing import Final, Protocol
 
 from bladerunner.controller.ingest import Send, SensorIngest
 from bladerunner.controller.wire import Handler, RequestRefused, WireError
 from bladerunner.hunt.session import SESSION_ID
+from bladerunner.k8s.ephemeral import AttachRefused
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +45,39 @@ _PLAIN: Final = ("session.status", "session.extension_request", "proposals.list"
 _SIGNED: Final = ("session.extend", "proposals.submit_approval")
 _CLOSING: Final = ("session.abort", "session.close")
 OPERATOR_COMMANDS: Final = ("session.open", *_PLAIN, *_SIGNED, *_CLOSING)
+
+
+class Sensors(Protocol):
+    """The pod sensors of the sessions (``controller.sensors.PodSensors``)."""
+
+    def attach(self, opened: Mapping[str, object]) -> None: ...
+
+    def start(self, session_id: str) -> None: ...
+
+    def stop(self, session_id: str) -> None: ...
+
+    def extend(self, session_id: str, expires_at: object) -> None: ...
+
+    def sessions(self) -> list[str]: ...
+
+
+class _NoSensors:
+    """No pod sensor: the sessions run on the ingest alone (tests of the relay only)."""
+
+    def attach(self, opened: Mapping[str, object]) -> None:
+        return None
+
+    def start(self, session_id: str) -> None:
+        return None
+
+    def stop(self, session_id: str) -> None:
+        return None
+
+    def extend(self, session_id: str, expires_at: object) -> None:
+        return None
+
+    def sessions(self) -> list[str]:
+        return []
 
 
 def _relay(send: Send, kind: str, args: Mapping[str, object]) -> object:
@@ -50,9 +90,13 @@ def _relay(send: Send, kind: str, args: Mapping[str, object]) -> object:
         raise RequestRefused("engine_unreachable") from None
 
 
-def operator_handlers(send: Send, signed: Send, ingest: SensorIngest) -> dict[str, Handler]:
+def operator_handlers(
+    send: Send, signed: Send, ingest: SensorIngest, *, sensors: Sensors | None = None
+) -> dict[str, Handler]:
     """The operator's commands: ``send`` reaches the engine with the protocol's deadline,
-    ``signed`` with ``SIGNED_DEADLINE_S``."""
+    ``signed`` with ``SIGNED_DEADLINE_S``; ``sensors`` attaches and reads each session's pod
+    sensor (none: the relay alone)."""
+    pods: Sensors = sensors if sensors is not None else _NoSensors()
 
     def forget_closed() -> None:
         status = _relay(send, "status", {})
@@ -63,11 +107,16 @@ def operator_handlers(send: Send, signed: Send, ingest: SensorIngest) -> dict[st
         for session_id in ingest.sessions():
             if session_id not in open_ids:
                 ingest.close(session_id)
+        for session_id in pods.sessions():
+            if session_id not in open_ids:
+                pods.stop(session_id)
 
     def open_session(args: Mapping[str, object]) -> object:
         forget_closed()
         opened = _relay(send, "session.open", args)
-        session_id = opened.get("session_id") if isinstance(opened, dict) else None
+        if not isinstance(opened, dict):
+            raise RequestRefused("engine_unreachable")
+        session_id = opened.get("session_id")
         if type(session_id) is not str or not SESSION_ID.fullmatch(session_id):
             raise RequestRefused("engine_unreachable")
         try:
@@ -77,12 +126,23 @@ def operator_handlers(send: Send, signed: Send, ingest: SensorIngest) -> dict[st
             roll_back(session_id)
             raise RequestRefused("ingest_unavailable") from None
         try:
-            return _relay(send, "session.sensors_ready", {"session_id": session_id})
+            pods.attach(opened)
+        except Exception as exc:  # noqa: BLE001 - no sensor, no hunt
+            code = exc.code if isinstance(exc, AttachRefused) else "sensor_not_attached"
+            logger.error("%s: the sensor was not attached: %s", session_id, code)
+            ingest.close(session_id)
+            roll_back(session_id)
+            raise RequestRefused(code) from None
+        try:
+            ready = _relay(send, "session.sensors_ready", {"session_id": session_id})
         except RequestRefused as refused:
             logger.error("%s: the sensors were not marked ready: %s", session_id, refused.code)
+            pods.stop(session_id)
             ingest.close(session_id)
             roll_back(session_id)
             raise RequestRefused("not_started") from None
+        pods.start(session_id)
+        return ready
 
     def roll_back(session_id: str) -> None:
         """Abort a session the engine opened and the start could not finish: on the record, as
@@ -99,13 +159,23 @@ def operator_handlers(send: Send, signed: Send, ingest: SensorIngest) -> dict[st
                 answer = _relay(send, kind, args)
             except RequestRefused as refused:
                 if refused.code == "no_session" and type(session_id) is str:
-                    ingest.close(session_id)  # the engine forgot it: so does the ingest
+                    pods.stop(session_id)  # the engine forgot it: so do the sensor
+                    ingest.close(session_id)  # and the ingest
                 raise
             if type(session_id) is str:
+                pods.stop(session_id)
                 ingest.close(session_id)
             return answer
 
         return handle
+
+    def extend(args: Mapping[str, object]) -> object:
+        answer = _relay(signed, "session.extend", args)
+        session_id = args.get("session_id")
+        expires_at = answer.get("expires_at") if isinstance(answer, dict) else None
+        if type(session_id) is str and expires_at is not None:
+            pods.extend(session_id, expires_at)
+        return answer
 
     def relayed(kind: str, sender: Send) -> Handler:
         return lambda args: _relay(sender, kind, args)
@@ -113,5 +183,6 @@ def operator_handlers(send: Send, signed: Send, ingest: SensorIngest) -> dict[st
     handlers: dict[str, Handler] = {"session.open": open_session}
     handlers.update({kind: relayed(kind, send) for kind in _PLAIN})
     handlers.update({kind: relayed(kind, signed) for kind in _SIGNED})
+    handlers["session.extend"] = extend
     handlers.update({kind: closing(kind) for kind in _CLOSING})
     return handlers
