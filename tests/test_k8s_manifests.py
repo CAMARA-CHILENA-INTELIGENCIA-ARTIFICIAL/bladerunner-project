@@ -674,3 +674,45 @@ def test_the_session_role_policy_pins_the_roles_shape_and_its_author() -> None:
     assert "bladerunner-granter" in conditions and "-observe" in conditions
     kustomization = yaml.safe_load((SYSTEM / "kustomization.yaml").read_text(encoding="utf-8"))
     assert "vap-session-role.yaml" in kustomization["resources"]
+
+
+# --- TASK-014 E7b: CCHIA's collectors read the scope namespace and nothing else ----------------------
+
+
+def test_the_cchia_account_only_gets_and_lists_in_the_huntable_namespaces() -> None:
+    applied = _applied()
+    (account,) = [
+        d for d in _of("ServiceAccount", applied) if d["metadata"]["name"] == "bladerunner-cchia"
+    ]
+    assert account["metadata"]["namespace"] == "bladerunner-system"
+    assert account.get("automountServiceAccountToken") is False
+    roles = [d for d in _of("Role", applied) if d["metadata"]["name"] == "bladerunner-cchia-read"]
+    assert sorted(r["metadata"]["namespace"] for r in roles) == sorted(_huntable())
+    for role in roles:
+        for rule in role["rules"]:
+            assert rule["verbs"] == ["get", "list"], rule
+            assert not {"secrets", "configmaps", "pods/log", "pods/exec"} & set(rule["resources"])
+            assert "*" not in rule["resources"] and "*" not in rule.get("apiGroups", [])
+            assert "resourceNames" not in rule
+    bindings = [
+        d for d in _of("RoleBinding", applied) if d["metadata"]["name"] == "bladerunner-cchia-read"
+    ]
+    assert sorted(b["metadata"]["namespace"] for b in bindings) == sorted(_huntable())
+    for binding in bindings:
+        assert binding["roleRef"] == {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": "bladerunner-cchia-read",
+        }
+        assert binding["subjects"] == [
+            {
+                "kind": "ServiceAccount",
+                "name": "bladerunner-cchia",
+                "namespace": "bladerunner-system",
+            }
+        ]
+    # Nothing cluster-wide: no ClusterRoleBinding names it, and no pod runs as it.
+    for doc in _of("ClusterRoleBinding", applied):
+        assert "bladerunner-cchia" not in json.dumps(doc)
+    for doc in _of("Deployment", applied):
+        assert doc["spec"]["template"]["spec"].get("serviceAccountName") != "bladerunner-cchia"

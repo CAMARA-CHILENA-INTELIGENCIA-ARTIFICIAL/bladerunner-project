@@ -80,15 +80,17 @@ def test_the_child_environment_holds_only_the_allowed_variables(
     assert "BR_PARENT_ONLY" not in env
 
 
-def test_the_argv_is_isolated_and_names_the_scope(tmp_path: Path) -> None:
+def test_the_argv_is_isolated_and_names_the_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     binary, digest = _fake_kubectl(tmp_path)
+    monkeypatch.setattr(runner, "pinned_kubectl_sha256", lambda: digest)
     config = fake_config(
         tmp_path / "fake",
         "env",
         collectors=("kubectl-rbac", "kubectl-workloads"),
         collector_timeout_s=7,
         kubectl=binary,
-        kubectl_sha256=digest,
     )
     output = tmp_path / "out"
     assert runner.run(config, output, "agents").outcome == "completed"
@@ -420,14 +422,16 @@ def test_collectors_without_a_pinned_kubectl_are_refused(tmp_path: Path) -> None
     assert not (tmp_path / "out" / "seen.json").exists()
 
 
-def test_a_kubectl_with_another_sha256_is_refused(tmp_path: Path) -> None:
+def test_a_kubectl_with_another_sha256_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     binary, _ = _fake_kubectl(tmp_path)
+    monkeypatch.setattr(runner, "pinned_kubectl_sha256", lambda: "0" * 64)
     config = fake_config(
         tmp_path / "fake",
         "env",
         collectors=("kubectl-rbac",),
         kubectl=binary,
-        kubectl_sha256="0" * 64,
     )
     result = runner.run(config, tmp_path / "out", "agents")
     assert (result.outcome, result.reason) == ("not_started", "kubectl_sha256_mismatch")
@@ -435,15 +439,15 @@ def test_a_kubectl_with_another_sha256_is_refused(tmp_path: Path) -> None:
 
 
 def test_with_collectors_path_is_the_private_kubectl_copy_and_the_interpreter(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     binary, digest = _fake_kubectl(tmp_path)
+    monkeypatch.setattr(runner, "pinned_kubectl_sha256", lambda: digest)
     config = fake_config(
         tmp_path / "fake",
         "env",
         collectors=("kubectl-rbac",),
         kubectl=binary,
-        kubectl_sha256=digest,
     )
     output = tmp_path / "out"
     assert runner.run(config, output, "agents").outcome == "completed"
@@ -493,3 +497,39 @@ def test_utf8_mode_comes_from_the_argv_not_the_environment(tmp_path: Path) -> No
     config = fake_config(tmp_path / "fake", "env")
     argv = runner.build_argv(config, tmp_path / "out", tmp_path / "target", "agents")
     assert argv[:5] == [str(config.python), "-I", "-X", "utf8", str(config.entry)]
+
+
+# --- TASK-014 E7b: the kubectl pin is the repository's, never the caller's ------------------------
+
+
+def test_the_caller_cannot_give_the_kubectl_pin(tmp_path: Path) -> None:
+    binary, digest = _fake_kubectl(tmp_path)
+    with pytest.raises(TypeError):
+        fake_config(tmp_path / "fake", "env", kubectl=binary, kubectl_sha256=digest)
+
+
+def test_the_runner_takes_the_kubectl_pin_from_k8s_pins() -> None:
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "k8s_pins.py"
+    spec = importlib.util.spec_from_file_location("k8s_pins_for_runner", script)
+    assert spec is not None and spec.loader is not None
+    pins = importlib.util.module_from_spec(spec)
+    sys.modules["k8s_pins_for_runner"] = pins
+    spec.loader.exec_module(pins)
+    assert runner.pinned_kubectl_sha256() == pins.kubectl_sha256()
+    assert runner.PINS_SCRIPT == script
+
+
+def test_without_the_pins_script_collectors_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deployment without scripts/k8s_pins.py (the bladerunner image) has no pin: the
+    collectors are refused before anything starts, whatever kubectl the caller names."""
+    binary, _ = _fake_kubectl(tmp_path)
+    monkeypatch.setattr(runner, "PINS_SCRIPT", tmp_path / "absent" / "k8s_pins.py")
+    assert runner.pinned_kubectl_sha256() is None
+    config = fake_config(tmp_path / "fake", "env", collectors=("kubectl-rbac",), kubectl=binary)
+    result = runner.run(config, tmp_path / "out", "agents")
+    assert (result.outcome, result.reason) == ("not_started", "kubectl_not_pinned")
+    assert not (tmp_path / "out").exists()
