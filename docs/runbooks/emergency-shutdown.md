@@ -25,8 +25,12 @@ What it does, in order:
 4. Waits at most 90 seconds for the three pods to be gone, reports any pod still there (still
    `Terminating`), and deletes the session bindings again, in case a process that was still
    running put one back.
-5. Checks with `kubectl auth can-i` that the controller, actuator and granter ServiceAccounts
-   hold no session right in any namespace, then reports the result.
+5. Lists the session objects again, read only, with the same finder as step 3: a session
+   RoleBinding, ClusterRoleBinding or Role still there (one put back after step 4) fails the
+   run and is named. `kubectl auth can-i` cannot be the only check: an observe right is a Role
+   whose rules name the target pod (`resourceNames`), and `can-i` without a resource name never
+   matches it. It then checks with `kubectl auth can-i` that the controller, actuator and granter
+   ServiceAccounts hold no other session right in any namespace, and reports the result.
 
 What it does **not** do:
 
@@ -96,37 +100,53 @@ done
 ```bash
 # A session Role is named br-hs-<16 hex>-observe exactly: anything else is someone else's.
 session_role='^br-hs-[0-9a-f]{16}-observe$'
+# Print each session object as "<kind> <namespace> <name>", bindings first, and change nothing:
+# a RoleBinding whose roleRef is a session role, a ClusterRoleBinding whose roleRef is a
+# bladerunner-session-* ClusterRole, and a session Role. Step 5 runs it again, read only.
+session_objects() {
+  local ns name role
+  while read -r ns name role; do
+    [[ -n "$ns" ]] || continue
+    if [[ "$role" == bladerunner-session-* || "$role" =~ $session_role ]]; then
+      echo "rolebinding $ns $name"
+    fi
+  done < <(kubectl get rolebindings --all-namespaces \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}' || true)
+  while read -r name role; do
+    [[ -n "$name" ]] || continue
+    case "$role" in
+      bladerunner-session-*) echo "clusterrolebinding - $name" ;;
+    esac
+  done < <(kubectl get clusterrolebindings \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}' || true)
+  while read -r ns name; do
+    [[ -n "$ns" ]] || continue
+    if [[ "$name" =~ $session_role ]]; then
+      echo "role $ns $name"
+    fi
+  done < <(kubectl get roles --all-namespaces \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' || true)
+}
 delete_session_bindings() {
-  local pass found ns name role
+  local pass found kind ns name
   for pass in 1 2 3 4 5; do
     found=0
-    while read -r ns name role; do
-      [[ -n "$ns" ]] || continue
-      if [[ "$role" == bladerunner-session-* || "$role" =~ $session_role ]]; then
-        found=$((found + 1))
-        [[ " $session_namespaces " == *" $ns "* ]] || session_namespaces="$session_namespaces $ns"
-        kubectl -n "$ns" delete rolebinding "$name" --ignore-not-found --wait=false || true
-      fi
-    done < <(kubectl get rolebindings --all-namespaces \
-      -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}' || true)
-    while read -r name role; do
-      [[ -n "$name" ]] || continue
-      case "$role" in
-        bladerunner-session-*)
-          found=$((found + 1))
+    while read -r kind ns name; do
+      [[ -n "$kind" ]] || continue
+      found=$((found + 1))
+      case "$kind" in
+        rolebinding)
+          [[ " $session_namespaces " == *" $ns "* ]] || session_namespaces="$session_namespaces $ns"
+          kubectl -n "$ns" delete rolebinding "$name" --ignore-not-found --wait=false || true
+          ;;
+        clusterrolebinding)
           kubectl delete clusterrolebinding "$name" --ignore-not-found --wait=false || true
           ;;
+        role)
+          kubectl -n "$ns" delete role "$name" --ignore-not-found --wait=false || true
+          ;;
       esac
-    done < <(kubectl get clusterrolebindings \
-      -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}' || true)
-    while read -r ns name; do
-      [[ -n "$ns" ]] || continue
-      if [[ "$name" =~ $session_role ]]; then
-        found=$((found + 1))
-        kubectl -n "$ns" delete role "$name" --ignore-not-found --wait=false || true
-      fi
-    done < <(kubectl get roles --all-namespaces \
-      -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' || true)
+    done < <(session_objects)
     if [[ "$found" -eq 0 ]]; then
       echo "no session RoleBinding is left (pass $pass)"
       return 0
@@ -162,8 +182,11 @@ delete_session_bindings || failed=1
 ## 5. Verify: no session right is left
 
 `can-i --list` prints what each ServiceAccount may do in the namespaces that had a session
-binding; the checks after it mark the run failed if a session right is still there, in any
-namespace. The last lines say whether the shutdown is complete.
+binding. Then, read only, the session objects are listed again (step 3's finder): any one still
+there fails the run and is named. A per-pod observe right is invisible to `can-i` without a
+resource name, so this list is the check that counts for it. The `can-i` checks after it mark the
+run failed if another session right is still there, in any namespace. The last lines say whether
+the shutdown is complete.
 
 <!-- runbook:begin -->
 ```bash
@@ -174,6 +197,12 @@ for sa in bladerunner-controller bladerunner-actuator bladerunner-granter; do
   done
 done
 still=0
+left="$(session_objects)"
+if [[ -n "$left" ]]; then
+  echo "session objects are still there (put back after step 4?):" >&2
+  echo "$left" >&2
+  still=1
+fi
 for ns in $(kubectl get namespaces -o jsonpath='{.items[*].metadata.name}' || true); do
   for sa in bladerunner-controller bladerunner-actuator bladerunner-granter; do
     as="system:serviceaccount:${BR_NS}:${sa}"
