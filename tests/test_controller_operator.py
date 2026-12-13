@@ -267,15 +267,19 @@ class FakeSensors:
     def __init__(self) -> None:
         self.calls: list[tuple[str, object]] = []
         self.refuse: BaseException | None = None
+        self.refuse_start: BaseException | None = None
         self.open: list[str] = []
 
-    def attach(self, opened: Mapping[str, object]) -> None:
+    def attach(self, opened: Mapping[str, object]) -> str | None:
         self.calls.append(("attach", dict(opened)))
         if self.refuse is not None:
             raise self.refuse
+        return "agent"
 
     def start(self, session_id: str) -> None:
         self.calls.append(("start", session_id))
+        if self.refuse_start is not None:
+            raise self.refuse_start
         self.open.append(session_id)
 
     def stop(self, session_id: str) -> None:
@@ -422,3 +426,78 @@ def test_the_ctl_waits_for_the_sensor_attach_too() -> None:
     assert (
         ctl.START_DEADLINE_S >= 4 * DEFAULT_DEADLINE_S + ATTACH_WAIT_S + 2 * DEFAULT_TIMEOUT_S + 5
     )
+
+
+# --- e3 fix round 1 -------------------------------------------------------------------------------
+
+
+def declaring_rig() -> tuple[Engine, FakeSensors, dict[str, Any], list[tuple[str, object]]]:
+    """A rig whose ingest's sends (the sensor statuses) are kept."""
+    engine, sensors, declared = Engine(), FakeSensors(), []
+
+    def ingest_send(kind: str, args: Mapping[str, object]) -> object:
+        declared.append((kind, dict(args)))
+        return {"citation": "events/000001"}
+
+    ingest = SensorIngest(
+        ingest_send,
+        worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
+    )
+    handlers = operator_handlers(
+        engine.sender("plain"), engine.sender("signed"), ingest, sensors=sensors
+    )
+    engine.answers["session.open"] = OPENED
+    return engine, sensors, handlers, declared
+
+
+def _left(code: str) -> tuple[str, object]:
+    status = {"session_id": SID, "status": "UNAVAILABLE", "reason": code}
+    return ("session.sensor_status", status)
+
+
+def test_the_sensors_ready_names_the_sensor_and_its_target_container() -> None:
+    engine, _sensors, handlers, _ = declaring_rig()
+    handlers["session.open"](dict(OPEN))
+    (ready,) = [args for _, kind, args in engine.calls if kind == "session.sensors_ready"]
+    assert ready == {"session_id": SID, "sensor": f"br-sensor-{SID}", "target_container": "agent"}
+
+
+def test_a_start_whose_reading_does_not_start_is_rolled_back() -> None:
+    """e3 review M1: a session is never left observing with nobody reading its sensor."""
+    engine, sensors, handlers, declared = declaring_rig()
+    sensors.refuse_start = RuntimeError("can't start new thread")
+    with pytest.raises(RequestRefused, match="not_started"):
+        handlers["session.open"](dict(OPEN))
+    assert ("stop", SID) in sensors.calls
+    assert engine.calls[-1] == (
+        "plain",
+        "session.abort",
+        {"session_id": SID, "actor": "controller"},
+    )
+    assert declared == [_left("sensor_left_attached")]
+
+
+def test_a_start_not_marked_ready_records_the_sensor_it_leaves() -> None:
+    """e3 review M2: a rolled-back session whose sensor runs on says so in its evidence."""
+    engine, _sensors, handlers, declared = declaring_rig()
+    engine.answers["session.sensors_ready"] = RequestRefused("bad_state")
+    with pytest.raises(RequestRefused, match="not_started"):
+        handlers["session.open"](dict(OPEN))
+    assert declared == [_left("sensor_left_attached")]
+
+
+def test_an_attach_not_confirmed_is_recorded_before_the_roll_back() -> None:
+    engine, sensors, handlers, declared = declaring_rig()
+    sensors.refuse = AttachRefused("attach_unconfirmed")
+    with pytest.raises(RequestRefused, match="attach_unconfirmed"):
+        handlers["session.open"](dict(OPEN))
+    assert declared == [_left("sensor_unconfirmed")]
+    assert engine.kinds()[-1] == "session.abort"
+
+
+def test_a_refused_attach_records_nothing_about_a_sensor() -> None:
+    _engine, sensors, handlers, declared = declaring_rig()
+    sensors.refuse = AttachRefused("attach_invalid")
+    with pytest.raises(RequestRefused, match="attach_invalid"):
+        handlers["session.open"](dict(OPEN))
+    assert declared == []
