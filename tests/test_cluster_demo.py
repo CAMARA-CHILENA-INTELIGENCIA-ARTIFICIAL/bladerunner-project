@@ -60,7 +60,17 @@ STEP_NEEDS = {
         "bladerunner-granter",
         "bladerunner-actuator",
     ],
-    "3": ["hunt start", "--namespace agents", "--name benign-agent", "--mode observe", "SID="],
+    # W1: one sensor per pod, so the demo starts from a fresh benign-agent pod (an admin act).
+    "3": [
+        "delete pod benign-agent",
+        ".tools/kind-bladerunner/test-agent.yaml",
+        "condition=Ready pod/benign-agent",
+        "hunt start",
+        "--namespace agents",
+        "--name benign-agent",
+        "--mode observe",
+        "SID=",
+    ],
     "4": ["rolebinding", "bladerunner.io/session=$SID", "ephemeralContainers", "br-sensor-$SID"],
     "5": ["hunt close", "No resources found"],
     "6": ["docs/runbooks/emergency-shutdown.md", "runbook:begin", "--replicas=1"],
@@ -209,3 +219,11 @@ def test_the_output_is_saved_when_asked(
     text = saved.read_text(encoding="utf-8")
     assert "s6" in text and demo.PASSED in text
     assert "s6" in capsys.readouterr().out  # printed as well as saved
+
+
+def test_up_sh_keeps_the_rendered_test_agent_for_the_demo() -> None:
+    """W1: the demo's step 3 recreates benign-agent from the manifest up.sh rendered."""
+    lib = (ROOT / "deploy" / "kind" / "lib.sh").read_text(encoding="utf-8")
+    up = (ROOT / "deploy" / "kind" / "up.sh").read_text(encoding="utf-8")
+    assert 'KEPT_AGENT="$REPO_DIR/.tools/kind-bladerunner/test-agent.yaml"' in lib
+    assert 'cp "$work/test-agent.yaml" "$KEPT_AGENT"' in up
