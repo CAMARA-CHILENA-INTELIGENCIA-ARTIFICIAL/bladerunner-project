@@ -668,6 +668,20 @@ def test_redacting_a_long_argv_item_takes_linear_time() -> None:
     assert time.perf_counter() - started < 0.5
 
 
+@pytest.mark.parametrize(
+    "unit", ["x-", "-eyJ", "eyJ.", "a-", "a:", "a=", "https://a:", "sk-", "Bearer ", "pass:"]
+)
+def test_no_item_shape_makes_the_redaction_slow(unit: str) -> None:
+    """A 4 KB item made of one pattern's prefix again and again stays linear for every shape
+    (V6: an unbounded ``x-...-key`` header name was quadratic, about 0.13 s an item)."""
+    import time
+
+    item = (unit * (sensor.MAX_ARG_CHARS // len(unit) + 1))[: sensor.MAX_ARG_CHARS]
+    started = time.perf_counter()
+    sensor._bounded_argv(b"\0".join([item.encode()] * 16) + b"\0")
+    assert time.perf_counter() - started < 0.5
+
+
 def test_a_reused_pid_with_the_same_argv_is_reported_again(tmp_path: Path) -> None:
     """The dedupe key holds the process's start time (``/proc/<pid>/stat``): a new process that
     got an old pid and runs the same command is a new exec."""
