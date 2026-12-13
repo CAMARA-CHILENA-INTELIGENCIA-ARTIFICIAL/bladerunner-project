@@ -192,3 +192,22 @@ def test_writing_the_digest_also_writes_the_controllers_config(tmp_path: Path) -
     with pytest.raises(ValueError):
         module.with_config_image("no image here", "sha256:" + "a" * 64)
     assert module.policy_image(module.VAP.read_text(encoding="utf-8")) in text
+
+
+def test_a_new_config_content_gets_a_new_name_in_both_manifests() -> None:
+    """e3 review I2: --write-policy renames the controller's immutable config with its content."""
+    module = _build_images()
+    configmaps = module.CONFIG.read_text(encoding="utf-8")
+    controller = module.CONTROLLER.read_text(encoding="utf-8")
+    # the repository's manifests are already named by their content: nothing changes
+    assert module.with_config_name(configmaps, controller) == (configmaps, controller)
+    changed = module.with_config_image(configmaps, "sha256:" + "a" * 64)
+    new_maps, new_controller = module.with_config_name(changed, controller)
+    old_name = module.config_name(configmaps)
+    new_name = module.config_name(changed)
+    assert old_name != new_name and new_name.startswith("bladerunner-controller-config-")
+    assert old_name not in new_maps and new_name in new_maps
+    assert old_name not in new_controller and new_name in new_controller
+    assert module.with_config_name(new_maps, new_controller) == (new_maps, new_controller)
+    with pytest.raises(ValueError):
+        module.config_name("no controller config here")

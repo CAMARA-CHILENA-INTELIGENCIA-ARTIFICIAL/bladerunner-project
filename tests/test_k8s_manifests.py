@@ -498,9 +498,7 @@ def test_the_sessions_evidence_lives_in_the_engine_and_the_controller_knows_no_k
     assert resolver.get("readOnly") is True  # the engine connects, it never writes there
     assert _volume_mounts(controller)["resolver-socket"].get("readOnly", False) is False
     assert "emptyDir" in volumes["resolver-socket"]
-    controller_config = json.loads(
-        _named("ConfigMap", "bladerunner-controller-config-v2")["data"]["config.json"]
-    )
+    controller_config = json.loads(_controller_config()["data"]["config.json"])
     engine_config = json.loads(
         _named("ConfigMap", "bladerunner-engine-config")["data"]["config.json"]
     )
@@ -740,3 +738,33 @@ def test_the_sensor_attach_policy_admits_one_numbered_sensor_per_extension() -> 
     assert f"c.name.matches('^br-sensor-' + {session} + '-[1-{MAX_EXTENSIONS}]$')" in named
     assert MAX_EXTENSIONS < 10  # one digit: the character class is the whole bound
     assert rules["a patch adds one sensor"] == "size(variables.added) == 1"
+
+
+# --- e3 fix round 1 (review I2): the controller's immutable config is named by its content -------
+
+CONTROLLER_CONFIG = "bladerunner-controller-config-"
+
+
+def _controller_config() -> dict[str, Any]:
+    (found,) = [c for c in _of("ConfigMap") if c["metadata"]["name"].startswith(CONTROLLER_CONFIG)]
+    return found
+
+
+def test_the_controllers_config_is_named_by_the_hash_of_its_content() -> None:
+    """The kubelet keeps an immutable ConfigMap it read under its name: a change of content
+    without a new name would never reach a new pod (and kubectl apply refuses it)."""
+    import hashlib
+
+    config = _controller_config()
+    assert config["immutable"] is True
+    canonical = json.dumps(
+        json.loads(config["data"]["config.json"]), sort_keys=True, separators=(",", ":")
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:10]
+    assert config["metadata"]["name"] == CONTROLLER_CONFIG + digest
+    controller = _named("Deployment", "bladerunner-controller")["spec"]["template"]["spec"]
+    named = [v["configMap"]["name"] for v in controller["volumes"] if "configMap" in v]
+    assert config["metadata"]["name"] in named
+    assert not [
+        n for n in named if n.startswith(CONTROLLER_CONFIG) and n != config["metadata"]["name"]
+    ]
