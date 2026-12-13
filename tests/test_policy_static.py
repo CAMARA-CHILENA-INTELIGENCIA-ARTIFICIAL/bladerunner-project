@@ -668,3 +668,42 @@ def test_definitions_and_allowed_sites_are_not_reported() -> None:
     assert check_signer([("src/bladerunner/policy/capability.py", signer)]) == []
     own = "from bladerunner.k8s.client import KubeClient\nimport bladerunner.policy.capability\n"
     assert check_k8s_actuator([(K8S_ACTUATOR_PATH, own)]) == []
+
+
+# --- e4 (e3 re-review 2 side note): the engine reaches no Kubernetes code ------------------------
+
+
+def check_engine_imports(sources: list[tuple[str, str]]) -> list[str]:
+    """The engine container's modules import nothing of ``bladerunner.k8s``: it holds no API
+    credentials, and the sensor names it checks live in ``hunt.sensor_names``."""
+    return [
+        f"{rel}:{line}: imports {module}"
+        for rel, src in sources
+        if rel.startswith("src/bladerunner/engine/")
+        for line, module in imported_modules(rel, src)
+        if _under(module, "bladerunner.k8s")
+    ]
+
+
+def test_the_engine_imports_nothing_of_k8s() -> None:
+    assert check_engine_imports(_sources()) == []
+    assert (
+        check_engine_imports(
+            [
+                (
+                    "src/bladerunner/engine/x.py",
+                    "from bladerunner.k8s.ephemeral import parse_sensor_name\n",
+                )
+            ]
+        )
+        != []
+    )
+
+
+def test_the_sensor_names_live_in_a_neutral_module() -> None:
+    from bladerunner.hunt import sensor_names
+    from bladerunner.k8s import ephemeral
+
+    assert ephemeral.sensor_name is sensor_names.sensor_name
+    assert ephemeral.parse_sensor_name is sensor_names.parse_sensor_name
+    assert ephemeral.MAX_GENERATION == sensor_names.MAX_GENERATION

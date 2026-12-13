@@ -174,3 +174,99 @@ def test_the_controller_cannot_record_under_the_sessions_own_source(
         assert rig.events(session_id, kind, source="sensors") == []
     finally:
         rig.close()
+
+
+# --- e4 fold-ins (e3 re-review 2, m-2): ``session.sensor_attached`` on the real EngineSessions ----
+
+
+def _attached(session_id: str, n: int = 1, container: str = "agent") -> dict[str, object]:
+    return {
+        "session_id": session_id,
+        "sensor": f"br-sensor-{session_id}-{n}",
+        "target_container": container,
+    }
+
+
+def _available(rig: Any, session_id: str) -> list[tuple[str, str]]:
+    return [
+        (e["fields"]["status"], e["fields"]["reason"]["quoted"])
+        for e in rig.events(session_id, "sensor_status", source="sensors")
+        if e["fields"]["status"] == "AVAILABLE"
+    ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"target_container": None},  # a key missing
+        {"more": "x"},  # a key more
+        {"sensor": 1},  # not text
+        {"target_container": ["agent"]},
+    ],
+)
+def test_a_sensor_attached_request_out_of_shape_is_refused(tmp_path: Any, change: dict) -> None:
+    from tests.operator_rig import OperatorRig
+
+    rig = OperatorRig(tmp_path)
+    try:
+        session_id = rig.start("observe")
+        args = {**_attached(session_id), **change}
+        args = {k: v for k, v in args.items() if v is not None}
+        with pytest.raises(RequestRefused) as refused:
+            rig.call("session.sensor_attached", **args)
+        assert refused.value.code == "bad_request"
+        assert _available(rig, session_id) == []
+    finally:
+        rig.close()
+
+
+def test_a_sensor_attached_for_no_open_session_is_refused(tmp_path: Any) -> None:
+    from tests.operator_rig import OperatorRig
+
+    rig = OperatorRig(tmp_path)
+    try:
+        with pytest.raises(RequestRefused) as refused:
+            rig.call("session.sensor_attached", **_attached("hs-0000000000000000"))
+        assert refused.value.code == "no_session"
+    finally:
+        rig.close()
+
+
+def test_a_repeated_sensor_attached_is_written_once(tmp_path: Any) -> None:
+    from tests.operator_rig import OperatorRig
+
+    rig = OperatorRig(tmp_path)
+    try:
+        session_id = rig.start("observe")
+        first = rig.call("session.sensor_attached", **_attached(session_id))
+        again = rig.call("session.sensor_attached", **_attached(session_id))
+        assert again == first
+        assert _available(rig, session_id) == [("AVAILABLE", "attached target_container=agent")]
+    finally:
+        rig.close()
+
+
+def test_a_sensor_attached_past_the_headroom_is_under_the_quota(tmp_path: Any) -> None:
+    from bladerunner.engine.sessions import MAX_SENSOR_STATUSES
+    from tests.operator_rig import OperatorRig
+    from tests.test_engine_evidence_quota import _event, _record
+
+    rig = OperatorRig(tmp_path, evidence_quota=300 * 1024)
+    try:
+        session_id = rig.start("observe")
+        with pytest.raises(RequestRefused):
+            for _ in range(100):
+                _record(rig, session_id, _event(40 * 1024))
+        for n in range(MAX_SENSOR_STATUSES):
+            rig.call(
+                "session.sensor_status",
+                session_id=session_id,
+                status="DEGRADED",
+                reason=f"code_{n}",
+            )
+        with pytest.raises(RequestRefused) as refused:
+            rig.call("session.sensor_attached", **_attached(session_id))
+        assert refused.value.code == "evidence_quota"
+        assert _available(rig, session_id) == []
+    finally:
+        rig.close()

@@ -353,7 +353,7 @@ def test_an_extension_after_the_expiry_close_starts_a_fresh_stream() -> None:
     assert not second.closed and second.generation == 1
     assert _names(spawned)[-2:] == [f"sensor-read-{SID}-1", f"sensor-check-{SID}-1"]
     # e3 re-review M-1: nothing was read from the expiry close to the new sensor's first line
-    assert ingest.statuses == [(SID, "DEGRADED", "handover_gap")]
+    assert ingest.statuses == [(SID, "DEGRADED", "handover_gap_1")]
 
 
 def test_stop_closes_every_stream_of_the_session() -> None:
@@ -551,3 +551,120 @@ def test_a_failed_extension_attach_never_declares_a_missing_heartbeat() -> None:
     assert ingest.statuses == [(SID, "UNAVAILABLE", "extension_sensor_not_attached")]
     assert failed.closed  # nothing pending: its timer ends
     assert not sensors._sensors[SID].streams[0].closed
+
+
+# --- e4 fold-ins (e3 re-review 2) ------------------------------------------------------------------
+
+
+def _patched(api: Patches) -> list[str]:
+    names = []
+    for ops in api.ops:
+        value = ops[1]["value"]
+        names.append((value[0] if isinstance(value, list) else value)["name"])
+    return names
+
+
+def test_an_older_extension_is_never_attached_once_a_newer_one_took_over() -> None:
+    """m-1: the per-session lock is not FIFO, so the third extension can attach before the
+    second; the second is then never attached (nothing is added to the pod that the evidence
+    would not name)."""
+    api = Patches()
+    sensors, _, ingest, spawned = _sensors(api)
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    sensors.extend(SID, LATER)
+    sensors.extend(SID, LATER)
+    _run(spawned, f"sensor-extend-{SID}-2")
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert _patched(api) == [f"br-sensor-{SID}", f"br-sensor-{SID}-2"]
+    assert ingest.attached == [(SID, f"br-sensor-{SID}-2", "agent")]
+    assert [s.generation for s in sensors._sensors[SID].streams] == [0, 2]
+    assert ingest.statuses == []
+
+
+def test_each_handover_gap_is_declared_with_its_extensions_number() -> None:
+    """m-3: the engine writes a (status, code) pair once per session, so each gap has its own."""
+    sensors, _, ingest, spawned = _sensors(Patches())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    for n in (1, 2):
+        current = sensors.stream(SID)
+        current._expires_at = 0.0
+        current.check()  # the reading stopped at the expiry before the extension came
+        assert current.closed
+        sensors.extend(SID, LATER)
+        _run(spawned, f"sensor-extend-{SID}-{n}")
+    assert ingest.statuses == [
+        (SID, "DEGRADED", "handover_gap_1"),
+        (SID, "DEGRADED", "handover_gap_2"),
+    ]
+
+
+def test_every_status_a_session_can_be_declared_fits_the_headroom() -> None:
+    """Each (status, code) pair the controller can declare for one session, and each extension
+    sensor it can name, is written from the engine's headroom: never refused for the quota."""
+    from bladerunner.controller import operator
+    from bladerunner.engine.sessions import MAX_SENSOR_STATUSES
+
+    unavailable = {
+        "heartbeat_missing",
+        "sensor_terminated",
+        "stream_unavailable",
+        "sensor_reported_unavailable",
+        sensors_module.TARGET_GONE,
+        sensors_module.NOT_ATTACHED_ON_EXTENSION,
+        operator.SENSOR_LEFT,
+        operator.SENSOR_UNCONFIRMED,
+    }
+    degraded = {
+        "line_rejected",
+        "sequence_gap",
+        "sensor_reported_degraded",
+        "evidence_quota",
+        "event_too_large",
+        "record_failed",
+        sensors_module.SENSOR_NOT_NAMED,
+    } | {sensors_module.handover_gap(n) for n in range(1, ephemeral.MAX_GENERATION + 1)}
+    namings = ephemeral.MAX_GENERATION  # session.sensor_attached, one per extension's sensor
+    assert operator.EXTENSION_SENSOR == sensors_module.NOT_ATTACHED_ON_EXTENSION
+    assert len(unavailable) + len(degraded) + namings <= MAX_SENSOR_STATUSES
+    with pytest.raises(ValueError):
+        sensors_module.handover_gap(ephemeral.MAX_GENERATION + 1)
+
+
+def test_an_extensions_sensor_the_evidence_cannot_name_is_declared_and_read_anyway() -> None:
+    """The ruled fallback: each record still names its sensor; the missing naming is declared."""
+
+    class Unnamed(Ingest):
+        def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> None:
+            raise RuntimeError("the engine did not answer")
+
+    sensors, _, ingest, spawned = _sensors(Patches(), Unnamed())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    sensors.extend(SID, LATER)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert ingest.statuses == [(SID, "DEGRADED", "sensor_not_named")]
+    assert _names(spawned)[-2:] == [f"sensor-read-{SID}-1", f"sensor-check-{SID}-1"]
+    assert sensors.stream(SID).generation == 1
+
+
+def test_an_extension_whose_thread_cannot_start_gives_its_number_back() -> None:
+    class Failing(Spawned):
+        fail = True
+
+        def __call__(self, name: str, job: Callable[[], None]) -> None:
+            if self.fail and name.startswith("sensor-extend-"):
+                raise RuntimeError("can't start new thread")
+            super().__call__(name, job)
+
+    spawned = Failing()
+    sensors = PodSensors(Patches(), Ingest(), IMAGE, spawn=spawned, wait_s=1.0)  # type: ignore[arg-type]
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    with pytest.raises(RuntimeError):
+        sensors.extend(SID, LATER)
+    assert sensors._sensors[SID].generation == 0  # no sensor of that number was tried
+    spawned.fail = False
+    sensors.extend(SID, LATER)
+    assert _names(spawned)[-1] == f"sensor-extend-{SID}-1"
