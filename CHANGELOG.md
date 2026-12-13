@@ -67,6 +67,37 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Security
+- TASK-014, fix wave of the block e final review (2026-12-13; ADR-014 amendment of that date).
+  W1: a pod holds one sensor at a time. The `bladerunner-sensor-attach` policy refuses a new
+  `br-sensor-*` while the pod's old object shows another not terminated (running, waiting or no
+  status yet); the controller refuses the open the same way (`sensor_running`) and rolls it
+  back. A signed extension only moves the read deadline; the next sensor is attached when the
+  current one terminates and the session is live (DEGRADED `handover_gap_<n>`; UNAVAILABLE
+  `extension_sensor_not_attached` if that attach fails). The sensor's memory was measured on kind
+  (about 23 MiB resident; it draws on the target pod's limit). W2: the controller attaches only
+  in a namespace that enforces the restricted Pod Security Standard, to a pod whose every
+  container declares a non-root `runAsUser` and a `runAsGroup` other than 61000, `runAsNonRoot`,
+  no privilege and no added capability (`target_uid_unsafe`); its Role gains `get` on its own
+  Namespace, and the policy checks the namespace too. W3: the sensor redacts `Authorization:`
+  headers, `Bearer` and `Basic` values, `-p` and `-a` passwords of mysql, mariadb, sshpass and
+  redis-cli (glued and apart), URL credentials, `*_KEY=`, `*TOKEN=`, `*SECRET=` and `PASSWORD=`
+  assignments and `aws configure set aws_secret_access_key`; the controller's stage applies the
+  same patterns. W4: the policy pins the sensor's termination message (`File`, default path) and
+  `imagePullPolicy: Never`. W5: the engine sends a lost `grant_observe` again (0.5 s doubling to
+  15 s, for up to 60 s, `retry_given_up`); the granter answers a repeat `already_granted` when
+  the session's Role and binding are exactly its own and refuses another shape
+  (`role_mismatch`, `binding_mismatch`); the attach waits 30 s and `bladerunner-ctl` 90 s for a
+  start. W6: an engine socket error on a record (`OSError`) is DEGRADED `record_failed`, and the
+  line is read again from the next connection. W7: an open session whose sensor nobody reads
+  (the controller restarted) is declared UNAVAILABLE `reader_lost` and aborted, at the
+  controller's start and before every open. W8: the CCHIA runner reads the kubectl pin as data
+  from the packaged `bladerunner/cchia/k8s_pins.json` (`scripts/k8s_pins.py
+  --write-cchia-pins`) and no longer runs a script found by a path. W9: the emergency-shutdown
+  runbook deletes only Roles named `^br-hs-[0-9a-f]{16}-observe$` and bindings to them. W11: the
+  sensor declares its process cap once when reached; the headroom count comes from the code's
+  declared list (`controller.operator.DECLARED`); a sensor left after a close that raced the open
+  is logged with its pod; the cluster demo kills a hung step after 900 s and finds Git for
+  Windows' bash in its usual places, never the WSL launcher.
 - TASK-014, batch e4 (e3 re-review 2). An extension whose turn comes after a newer extension's
   sensor took over is never attached, so the pod holds no sensor the evidence does not name. Each
   hand-over gap has its own code, `handover_gap_<n>`, so a second gap is recorded too; the

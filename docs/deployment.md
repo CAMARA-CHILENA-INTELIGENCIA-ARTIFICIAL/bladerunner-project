@@ -49,8 +49,10 @@ and `list` pods, apps workloads, jobs, cronjobs, roles and rolebindings in each 
 refused and CCHIA reports that collector as not available). In M1-C the collectors run from the
 workstation or CI with a short-lived token of it (`kubectl create token bladerunner-cchia`) and
 the `kubectl` whose sha256 is this OS's pin in `spikes/containment/pins.json`: the CCHIA runner
-reads that pin through `scripts/k8s_pins.py` itself and refuses the collectors without it
-(`kubectl_not_pinned`) or on another binary (`kubectl_sha256_mismatch`).
+reads that pin as data from `bladerunner/cchia/k8s_pins.json`, shipped with the package and
+written from the lock by `python scripts/k8s_pins.py spikes/containment/pins.json
+--write-cchia-pins`, and refuses the collectors without it (`kubectl_not_pinned`) or on another
+binary (`kubectl_sha256_mismatch`).
 
 There is no inference ServiceAccount. At rest the controller only reads (`get`, `list`, `watch`)
 pods, deployments, replicasets, statefulsets and rolebindings in each huntable namespace. A
@@ -84,22 +86,42 @@ the ephemeral container `br-sensor-<session>` (targeting the pod's first contain
 image named by `sensor_image` in its config (`bladerunner-pod-sensor@sha256:...`, the same digest
 the `bladerunner-sensor-attach` policy admits; `scripts/build_images.py --write-policy` writes
 both), and starts reading its log; the evidence records the sensor and its target container.
-An attach that is refused (`target_not_found`, `attach_forbidden`, `attach_invalid`,
-`attach_failed`, `attach_unconfirmed`) rolls the session back: the engine aborts it and a hunt
-never runs without its sensor. A start that fails after the attach (the sensors not marked
+The target's namespace must enforce the restricted Pod Security Standard
+(`pod-security.kubernetes.io/enforce=restricted`) and every container of the pod must declare a
+non-root `runAsUser` and a `runAsGroup` other than 61000, with `runAsNonRoot: true`, no
+privilege and no added capability; a pod holds one sensor at a time. An attach that is refused
+rolls the session back: the engine aborts it and a hunt never runs without its sensor. The
+refusals: `target_not_found` (no such pod, or another uid), `target_has_no_uid`,
+`target_container_missing`, `sensor_already_attached`, `target_runs_as_sensor_uid` (uid or gid
+61000 declared), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
+is undeclared, root, privileged or capable), `sensor_running` (an earlier sensor of the pod has
+not terminated: a closed session's sensor runs on until its lifetime ends), `too_many_sensors`,
+`engine_answer_malformed`, `attach_forbidden` (no rights after a 30 s wait for the grant,
+which the engine sends again with a backoff when it is lost), `attach_invalid`,
+`attach_failed`, `attach_unconfirmed`, and `sensor_not_attached` for anything else. A start that fails after the attach (the sensors not marked
 ready, or the reading not started) is rolled back too (`not_started`); since an ephemeral
 container is never removed, its sensor runs on in the pod until its 4-hour lifetime, and the
 session's evidence records that first (UNAVAILABLE `sensor_left_attached`, or
-`sensor_unconfirmed` when the attach's answer was lost and the pod could not be read). Reading
-stops when the session closes, is aborted or expires. Each signed extension attaches a fresh
-sensor, `br-sensor-<session>-<n>` (one at a time per session), named in the evidence with its
-target container and read from its first line, when every earlier sensor's stream is closed;
-each record names the sensor that read it. A gap with nothing read (the reading had stopped at
-the old expiry before the extension came) is declared DEGRADED (`handover_gap_<n>`, one code per
-extension, so each gap is recorded); an extension whose turn comes after a newer one's sensor took
-over is never attached. An extension's
-sensor that cannot be attached is declared UNAVAILABLE (`extension_sensor_not_attached`, also in
-the answer to `hunt extend` when it cannot even start), and the extension stands. A sensor that stops sending
+`sensor_unconfirmed` when the attach's answer was lost and the pod could not be read). If a close
+raced the open and the engine has already closed the session, that record cannot be written: the
+controller's log names the session, the sensor and its pod instead ("left attached ... not on
+its record"). Reading stops when the session closes, is aborted or expires. An open session
+whose sensor nobody reads (the controller container restarted) is declared UNAVAILABLE
+`reader_lost` and aborted, at the controller's start and before every open.
+
+The sensor's log stays on the node: the kubelet keeps each container's log, `br-sensor-*`
+included, for the pod's life. The sensor redacts before it writes (`Authorization:` headers,
+`Bearer` and `Basic` values, `-p` and `-a` passwords of mysql, mariadb, sshpass and redis-cli,
+URL credentials, `*_KEY=`, `*TOKEN=`, `*SECRET=` and `PASSWORD=` assignments, `aws configure
+set aws_secret_access_key`), and the controller redacts again, but a secret of another shape can
+still be written there. **Exclude `br-sensor-*` containers from log shippers** (Fluent Bit,
+Vector, Promtail, a cloud agent): the evidence is the session's record, not the node's logs. A signed extension only moves the deadline
+the sensor is read to: the next sensor, `br-sensor-<session>-<n>`, is attached when the current
+one terminates (its fixed lifetime ends, or it is killed) while the session is still live, named
+in the evidence with its target container; each record names the sensor that read it. The gap
+between them is declared DEGRADED (`handover_gap_<n>`, one code per extension). A sensor that
+cannot be attached is declared UNAVAILABLE (`extension_sensor_not_attached`, also in the answer
+to `hunt extend` when it cannot even start), and the extension stands. A sensor that stops sending
 heartbeats or terminates, or whose pod is gone (`target_gone`), is declared UNAVAILABLE in the
 evidence. The controller's config is an immutable ConfigMap named by the hash of its content,
 `bladerunner-controller-config-<10 hex>`: the kubelet keeps an immutable ConfigMap it has read

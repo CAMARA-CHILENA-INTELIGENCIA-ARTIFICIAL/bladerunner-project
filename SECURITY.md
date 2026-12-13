@@ -245,10 +245,35 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   patch), with the same shape. A hostile agent that runs as uid 61000 shares the sensor's uid:
   TASK-014 refuses to attach to a pod that declares uid or gid 61000 on the pod or on any
   container (`target_runs_as_sensor_uid`, `bladerunner.k8s.ephemeral`). A uid that only the
-  agent's image sets (its own `USER`) is not visible in the pod spec and is not caught.
-  Each rule holds where the namespace does not enforce the restricted Pod Security Standard
-  (tested on kind with it off; `procMount: Unmasked` is refused first by the API's own
-  validation).
+  agent's image sets (its own `USER`) is not visible in the pod spec and is not caught: since the
+  fix wave of 2026-12-13 the controller attaches only when the target's namespace enforces the
+  restricted Pod Security Standard (`pod-security.kubernetes.io/enforce=restricted`, read with a
+  `get` on that one Namespace, which its Role names) and every container and init container has
+  an effective `runAsUser` and `runAsGroup` that are set and not 61000 (the uid not 0),
+  `runAsNonRoot: true`, is not privileged and adds no capability; anything else is refused with
+  `target_uid_unsafe`, and the admission policy refuses a sensor in a namespace that does not
+  enforce restricted. The residual: the controller checks what the pod declares, not what runs; a
+  process that switches to uid 61000 after start needs `setuid`, which restricted forbids
+  (`allowPrivilegeEscalation: false`, every capability dropped), so it is not expected, but the
+  controller does not prove it. The
+  policy's own rules are also tested on kind with the namespace's enforcement in place;
+  `procMount: Unmasked` is refused first by the API's own validation.
+- **One sensor per pod, from the pod's memory.** An ephemeral container has no resources of its
+  own: the sensor runs in the target pod's cgroup and draws on its memory limit. Measured on
+  kind (2026-12-13, the benign agent, 64 MiB limit): the sensor process's resident set is about
+  23 MiB (`VmRSS` 23528 kB, of which 12620 kB anonymous and 10908 kB file-backed, `VmHWM` the
+  same, read from `/proc/<pid>/status` in the kind node with `docker exec`; `crictl stats` gave
+  13.26 MB for the sensor container against 16.78 MB for the agent; `kubectl top` was not
+  available, no metrics API). So a pod holds **one sensor at a time**: the admission policy
+  refuses a new `br-sensor-*` while the pod's old object shows another one not terminated
+  (running, waiting or with no status yet), and the controller refuses the open the same way
+  (`sensor_running`) and rolls it back. A closed session's sensor runs on for its fixed lifetime
+  (4 hours at most), so a new session on that pod is refused until it ends. A signed extension
+  only moves the read deadline; the next sensor is attached when the current one terminates and
+  the session is still live (DEGRADED `handover_gap_<n>`; UNAVAILABLE
+  `extension_sensor_not_attached` if that attach fails). A pod with no memory headroom may be
+  OOM-killed by the sensor: a declared risk. A compromised controller is bounded to one sensor
+  per pod by the same policy.
 - **The evidence has a quota.** The evidence volume is a 1 GiB `emptyDir`. The engine keeps one
   quota over every session, open and closed: 768 MiB (`EVIDENCE_QUOTA_BYTES`), counted in 4 KiB
   blocks as the kubelet counts the volume and started from what is on disk. What the controller
@@ -284,8 +309,24 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
 - **Containment is unverified until TASK-016.** There is no containment checker yet, so `verify`
   records `containment_unverified` and the session stays in `verifying` until its deadline closes
   it with `unverified_action`. Absence of a check is never "held".
-- **No sensor stream reader yet** (block e). `sensors_ready` is declared when the controller's
-  ingest opens; absence of observations is "no evidence", not "clean".
+- **What the pod sensor sees, and when it is silent.** The sensor polls `/proc` every 2 s:
+  shorter-lived processes are not seen (its AVAILABLE status says so). Gaps and silence are
+  declared, never taken as clean: a missed heartbeat (90 s) is UNAVAILABLE
+  `heartbeat_missing`, a jump in the sequence is DEGRADED `sequence_gap`, a terminated sensor or
+  a gone pod is UNAVAILABLE, an observation the engine socket lost is DEGRADED `record_failed`
+  and read again from the log's replay, and an open session whose reader was lost in a
+  controller restart is declared UNAVAILABLE `reader_lost` and aborted. After a close the
+  reader may stay blocked on the log stream for up to 120 s (its read timeout); it records
+  nothing in that time. A root, `CAP_KILL` or `CAP_SYS_PTRACE` agent can stop or kill the sensor
+  (declared UNAVAILABLE in the evidence), which restricted forbids. The `[omitted]` and
+  `[truncated]` markers can be written by the agent itself.
+- **The sensor's log stays on the node.** The kubelet keeps each container's log, the sensor's
+  included, for the pod's life. The sensor redacts before it writes (`Authorization:` headers,
+  `Bearer` and `Basic` values, `-p<pw>` and `-p <pw>` of mysql and sshpass, `-a <pw>` of
+  redis-cli, URL credentials, `*_KEY=`, `*TOKEN=`, `*SECRET=` and `PASSWORD=` assignments,
+  `aws configure set aws_secret_access_key <v>`), and the controller's stage applies the same
+  patterns again; a secret of another shape can still reach the node's log. Exclude
+  `br-sensor-*` containers from log shippers (docs/deployment.md).
 - **Secrets and policy are out of band.** `K_act`, `K_grant` and the policy ConfigMap are created
   by hand and never committed. The policy files are `subPath` mounts, so a policy change needs a
   rollout restart of the controller and the granter. Rotating a key is a manual step.

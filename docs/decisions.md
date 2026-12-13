@@ -1066,7 +1066,7 @@ rights on huntable pods without a person. They are bounded as follows, and each 
   Role `br-<session>-observe`, whose two rules name the target pod (before TASK-014 E5 they
   covered every pod of the namespace; see the corrections below)
   (`tests/integration/test_session_rolebinding_kind.py::test_the_binding_is_present_while_open_and_absent_after_an_abort`
-  asserts `can-i get pods/log` yes on the target and no on another pod of the namespace;
+  asserts `kubectl auth can-i get pods/<pod> --subresource=log` yes on the target and no on another pod of the namespace;
   `tests/test_engine_operator.py::test_an_open_on_anything_but_a_pod_is_refused`,
   `::test_a_malformed_open_is_refused`).
 - **At most 8 open sessions.** `MAX_SESSIONS` in `bladerunner.engine.sessions` is 8; an open past
@@ -1177,6 +1177,70 @@ How it is held:
 The rest of the residual risk above stands (unsigned `session.open`, the availability powers).
 **The lead maintainer confirmed the accepted risk (2026-12-11)** on the one-pod bound, with
 `session.open` unsigned.
+
+### Amendment (2026-12-13): one sensor per pod, and a target that cannot be the sensor
+
+- **Status:** accepted (2026-12-13, by delegation of the lead maintainer, final review of block e)
+- **Task:** TASK-014 (block e fix wave, W1 and W2)
+
+**One sensor per pod (W1).** An ephemeral container has no resources of its own: the pod sensor
+runs in the target pod's cgroup and draws on its memory limit. Observe draws memory from the
+target pod's budget; one sensor per pod; a pod with no memory headroom may be OOM-killed by the
+sensor — declared risk. Measured on kind on 2026-12-13, on the benign agent (memory limit
+64 MiB, QoS Guaranteed), at steady state about five minutes after the attach: the sensor
+process (`python3.13 -I -B /opt/bladerunner/podsensor.py`) had `VmRSS` 23528 kB (`RssAnon`
+12620 kB, `RssFile` 10908 kB) and `VmHWM` 23528 kB, read from `/proc/<pid>/status` inside the
+kind node (`docker exec bladerunner-control-plane`); `crictl stats` gave 13.26 MB for the sensor
+container against 16.78 MB for the agent container. `kubectl top` was not available (no
+metrics API). Before this amendment each signed extension attached a fresh sensor while the old
+one ran, and a closed session's sensor ran on for its 4-hour lifetime, so repeated opens and
+extensions accumulated sensors in the pod until the agent was OOM-killed (seen on kind: the
+benign agent restarted twice).
+
+- The `bladerunner-sensor-attach` policy refuses a new `br-sensor-*` when the pod's old object
+  shows a `br-sensor-*` that has not terminated (running, waiting, or with no status yet). The
+  controller makes the same check before its patch and refuses the open with `sensor_running`;
+  the session is rolled back.
+- A signed extension only moves the deadline the sensor is read to. The next generation,
+  `br-sensor-<session>-<n>`, is attached when the current sensor terminates (its fixed lifetime
+  ends, or it is killed) while the session is still live; the gap is declared DEGRADED
+  `handover_gap_<n>`, and an attach that fails is UNAVAILABLE `extension_sensor_not_attached`.
+- A closed session's sensor runs on until its lifetime ends, and a new session on that pod is
+  refused until then (`sensor_running`): an availability cost accepted for the memory bound.
+- The compromised-controller loop is bounded: a compromised controller can no longer stack
+  sensors in a pod by opening, closing and extending sessions. The policy admits one sensor per
+  pod at a time, whoever asks.
+
+**A target that cannot be the sensor (W2).** The sensor's only isolation from the agent whose
+process namespace it shares is its own uid 61000 with no capability. The controller attaches
+only when:
+
+- the target's namespace enforces the restricted Pod Security Standard
+  (`pod-security.kubernetes.io/enforce=restricted`), read with a `get` on that Namespace (the
+  controller's Role names it, `resourceNames`); and
+- every container and init container of the pod has an effective `runAsUser` and `runAsGroup`
+  (its own, or the pod's) that are set and not 61000, a `runAsUser` that is not 0,
+  `runAsNonRoot: true`, is not privileged, and adds no capability.
+
+Anything else is refused with `target_uid_unsafe` (a declared 61000 keeps its own code,
+`target_runs_as_sensor_uid`). The admission policy refuses a sensor in a namespace that does not
+enforce restricted. The policy also pins the sensor's termination message (`File`, the default
+path) and its `imagePullPolicy` (`Never`, as deployed), so the kubelet never copies a failed
+sensor's log into the pod's status (W4). **Residual:** the controller checks what the pod
+declares, not what runs. A process that changes to uid 61000 after it starts needs `setuid`,
+which restricted forbids (`allowPrivilegeEscalation: false`, every capability dropped), so it
+is not expected, but the controller does not prove it.
+
+Tests: `tests/test_ephemeral_spec.py` (each refusal),
+`tests/test_k8s_manifests.py::test_the_sensor_attach_policy_admits_no_sensor_while_another_has_not_terminated`,
+`::test_the_sensor_attach_policy_needs_a_restricted_namespace` and
+`::test_the_sensor_attach_policy_pins_the_termination_message_and_the_pull_policy`, and on kind
+`tests/integration/test_ephemeral_kind.py::test_a_pod_holds_one_sensor_so_a_second_open_is_refused`
+(open, close, open again: refused with `sensor_running`, `restartCount` unchanged),
+`::test_the_policy_admits_no_second_sensor_while_one_runs`,
+`::test_the_benign_agent_in_a_restricted_namespace_is_attached`,
+`::test_a_pod_whose_uid_is_undeclared_is_refused` and
+`::test_the_policy_refuses_a_sensor_with_another_termination_message_or_pull_policy`.
 
 ## How to add an ADR
 

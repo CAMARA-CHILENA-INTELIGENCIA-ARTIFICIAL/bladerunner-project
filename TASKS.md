@@ -467,11 +467,23 @@
         `tests/integration/test_ephemeral_kind.py`, `test_cchia_kind.py`).
 - **Local demo (phase M1-C, F1):** `examples/cluster_session_demo.md`, run by
   `python scripts/cluster_demo.py` (and by the gate's `demo` row with `--require-integration`).
+- **Fix wave of the final review (2026-12-13):** one sensor per pod at a time, in the policy and
+  in the controller (`sensor_running`; an extension's next sensor follows the current one's
+  end); a target only in a restricted namespace with a safe declared identity
+  (`target_uid_unsafe`); the sensor and the controller redact more secret shapes; the policy
+  pins the termination message and the pull policy; a lost observe grant is sent again and the
+  granter answers a repeat `already_granted`; an engine socket error is declared
+  `record_failed` and read again; a session whose reader was lost is declared `reader_lost` and
+  aborted; the CCHIA kubectl pin is packaged data; the runbook matches only the reserved session
+  Role name (ADR-014, amendment of 2026-12-13).
 - **Known limits (carried forward):**
   - One session per namespace at a time (M1): the sensor-attach policy denies an attach in a
     namespace with two observe bindings.
   - An ephemeral container is never removed: each session leaves its sensor in the pod until the
-    sensor's 4-hour lifetime ends.
+    sensor's 4-hour lifetime ends, and a pod holds one sensor at a time, so a new session on
+    that pod is refused (`sensor_running`) until then.
+  - The sensor draws on the target pod's memory (about 23 MiB resident, measured on kind): a pod
+    with no headroom may be OOM-killed by it (declared risk).
   - The other immutable ConfigMaps (engine, granter, actuator, signer) keep fixed names
     (e3 re-review 1, M-6, deferred).
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
@@ -537,20 +549,22 @@
   - The containment checker does not exist until TASK-016: the engine uses a
     `NoContainmentChecker`, so a containment is recorded
     `containment_unverified` and closes with `unverified_action`.
-  - No sensor stream reader exists yet (TASK-014, block e); `sensors_ready` is
-    declared when the controller's ingest opens, and the sensor image digest in
-    `vap-sensor-attach.yaml` is a placeholder until TASK-014.
+  - (Superseded by TASK-014.) No sensor stream reader exists yet (TASK-014, block e);
+    `sensors_ready` is declared when the controller's ingest opens, and the sensor image
+    digest in `vap-sensor-attach.yaml` is a placeholder until TASK-014. TASK-014 added the
+    reader (gaps and silence declared) and the real digest.
   - `session.open` is not signed. A compromised controller can open observe
     sessions within the bounds of ADR-014 (amendment of 2026-12-11, with its
-    correction): the observe binding grants `get pods/log` on every pod of the
-    session's namespace, not only the target. The lead maintainer must
-    re-confirm that risk; whether a signed open is wanted is an open question
-    for the lead maintainer and M2. Carried to TASK-014: a per-session Role with
-    `resourceNames: [<target>]` for `pods/log`.
-  - Carried to TASK-014: the sensor image must have no shell and no
-    interpreter (the sensor-attach policy admits only the image's own
-    entrypoint), runs as uid and gid 61000, and must not be attached to a pod
-    whose containers run as that uid.
+    correction). (Superseded by TASK-014 E5: the observe binding granted
+    `get pods/log` on every pod of the session's namespace; the per-session Role now names
+    the target pod only, `resourceNames: [<target>]`, and the lead maintainer re-confirmed
+    the risk on 2026-12-11.) Whether a signed open is wanted is an open question for the
+    lead maintainer and M2.
+  - (Superseded by TASK-014.) Carried to TASK-014: the sensor image must have no shell and
+    no interpreter (the sensor-attach policy admits only the image's own entrypoint), runs
+    as uid and gid 61000, and must not be attached to a pod whose containers run as that
+    uid. TASK-014: no shell; the distroless interpreter was accepted (ADR-014, 2026-12-11);
+    the target must declare a safe identity in a restricted namespace (ADR-014, 2026-12-13).
   - The evidence quota (768 MiB of the 1 GiB evidence volume, over every
     session) refuses new sessions and events once spent, until the evidence is
     copied out and the pod restarted.
