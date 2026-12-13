@@ -12,10 +12,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from bladerunner.controller.sensors import PodSensors
 
 from bladerunner.controller import sensors as sensors_module
+from bladerunner.controller.sensors import PodSensors
 from bladerunner.k8s import ephemeral, sensor_stream
+from bladerunner.k8s.client import NotFound, Unprocessable
 from bladerunner.k8s.ephemeral import AttachRefused
 
 SID = "hs-0123456789abcdef"
@@ -159,15 +160,19 @@ def test_a_session_attached_but_never_started_is_stopped_too() -> None:
 
 
 def test_an_extension_moves_the_expiry() -> None:
-    sensors, _, _, _ = _sensors()
+    sensors, _, _, spawned = _sensors()
     sensors.attach(OPENED)
     sensors.start(SID)
+    first = sensors.stream(SID)
     later = datetime(2026, 12, 12, 11, 0, tzinfo=UTC)
     sensors.extend(SID, later.isoformat())
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert first._expires_at == later.timestamp()  # read on until the new sensor speaks
     assert sensors.stream(SID)._expires_at == later.timestamp()
     sensors.extend("hs-ffffffffffffffff", later.isoformat())  # not ours: nothing
-    sensors.extend(SID, "not a time")  # malformed: the expiry stays
+    sensors.extend(SID, "not a time")  # malformed: the expiry stays, no sensor is attached
     assert sensors.stream(SID)._expires_at == later.timestamp()
+    assert sensors.stream(SID).generation == 1
 
 
 def test_an_extension_before_the_start_is_kept() -> None:
@@ -229,3 +234,169 @@ def test_the_threads_are_daemons_named_for_the_session() -> None:
 
 def test_the_timer_period_is_the_readers() -> None:
     assert sensors_module.CHECK_PERIOD_S == sensor_stream.CHECK_PERIOD_S
+
+
+# --- e3 fix round 1: a fresh sensor per signed extension, and its hand-over -----------------------
+
+LATER = datetime(2026, 12, 12, 11, 0, tzinfo=UTC).isoformat()
+HEARTBEAT = b'{"seq":1,"ts":1.0,"source":"sensors","kind":"heartbeat","data":{}}'
+
+
+def _run(spawned: Spawned, name: str) -> None:
+    (job,) = [job for found, job in spawned.jobs if found == name]
+    job()
+
+
+def _names(spawned: Spawned) -> list[str]:
+    return [name for name, _ in spawned.jobs]
+
+
+class Patches(Api):
+    """The API, recording each patch's ops; ``refuse`` makes the patches fail."""
+
+    def __init__(self, pod: Any = POD, refuse: Exception | None = None) -> None:
+        super().__init__(pod)
+        self.ops: list[Any] = []
+        self.refuse = refuse
+
+    def patch(self, path: str, ops: Any) -> dict[str, Any]:
+        self.calls.append(("PATCH", path))
+        if self.refuse is not None:
+            raise self.refuse
+        self.ops.append(ops)
+        return {}
+
+
+def test_a_signed_extension_attaches_a_fresh_sensor_and_hands_over_at_its_first_line() -> None:
+    api = Patches()
+    sensors, _, ingest, spawned = _sensors(api)
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    first = sensors.stream(SID)
+    sensors.extend(SID, LATER)
+    # the attach runs on its own thread, after the engine's answer, with the attach's retries
+    assert _names(spawned)[-1] == f"sensor-extend-{SID}-1"
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert api.ops[-1][1]["value"]["name"] == f"br-sensor-{SID}-1"
+    assert _names(spawned)[-2:] == [f"sensor-read-{SID}-1", f"sensor-check-{SID}-1"]
+    second = sensors.stream(SID)
+    assert second is not first and second.generation == 1 and second.last_seq is None
+    assert not first.closed  # the old sensor is read until the new one speaks
+    second.feed(HEARTBEAT)  # its seq starts at 1 again: no gap, no replay
+    assert first.closed
+    first.terminated()  # the old sensor's end is not the session's
+    assert ingest.statuses == []
+
+
+def test_an_extensions_reader_asks_for_its_own_sensors_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def read(client: Any, namespace: str, pod: str, stream: Any, **kw: Any) -> None:
+        seen[stream.generation] = kw["terminated"]
+
+    monkeypatch.setattr(sensors_module, "read_sensor", read)
+    gone_first = {
+        **POD,
+        "status": {
+            "ephemeralContainerStatuses": [
+                {"name": f"br-sensor-{SID}", "state": {"terminated": {}}},
+                {"name": f"br-sensor-{SID}-1", "state": {"running": {}}},
+            ]
+        },
+    }
+    sensors, _, _, spawned = _sensors(Patches(gone_first))
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    sensors.extend(SID, LATER)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    _run(spawned, f"sensor-read-{SID}")
+    _run(spawned, f"sensor-read-{SID}-1")
+    assert seen[0]() is True
+    assert seen[1]() is False
+
+
+def test_a_failed_extension_attach_is_declared_and_the_old_sensor_read_on() -> None:
+    api = Patches()
+    sensors, _, ingest, spawned = _sensors(api)
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    first = sensors.stream(SID)
+    api.refuse = Unprocessable(422, "PATCH")
+    sensors.extend(SID, LATER)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    # no roll back of a signed extension: UNAVAILABLE, and its timer keeps the status sent
+    assert ingest.statuses == [(SID, "UNAVAILABLE", "extension_sensor_not_attached")]
+    assert _names(spawned)[-1] == f"sensor-check-{SID}-1"
+    assert not first.closed and first._expires_at == datetime.fromisoformat(LATER).timestamp()
+
+
+def test_an_extension_after_the_expiry_close_starts_a_fresh_stream() -> None:
+    """e3 review I1: the expiry close is not final while the engine can still extend."""
+    sensors, _, ingest, spawned = _sensors(Patches())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    first = sensors.stream(SID)
+    first._expires_at = 0.0
+    first.check()  # the controller's clock passed the expiry first
+    assert first.closed
+    sensors.extend(SID, LATER)  # then the engine's accepted extension arrives
+    _run(spawned, f"sensor-extend-{SID}-1")
+    second = sensors.stream(SID)
+    assert not second.closed and second.generation == 1
+    assert _names(spawned)[-2:] == [f"sensor-read-{SID}-1", f"sensor-check-{SID}-1"]
+    assert ingest.statuses == []
+
+
+def test_stop_closes_every_stream_of_the_session() -> None:
+    sensors, _, _, spawned = _sensors(Patches())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    first = sensors.stream(SID)
+    sensors.extend(SID, LATER)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    second = sensors.stream(SID)
+    sensors.stop(SID)
+    assert first.closed and second.closed
+
+
+def test_a_stop_during_an_extensions_attach_reads_nothing_more() -> None:
+    sensors, _, _, spawned = _sensors(Patches())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    sensors.extend(SID, LATER)
+    sensors.stop(SID)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert f"sensor-read-{SID}-1" not in _names(spawned)
+
+
+def test_more_extensions_than_sensors_are_declared() -> None:
+    sensors, _, ingest, spawned = _sensors(Patches())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    for n in range(1, ephemeral.MAX_GENERATION + 2):
+        sensors.extend(SID, LATER)
+        _run(spawned, f"sensor-extend-{SID}-{n}")
+    assert ingest.statuses == [(SID, "UNAVAILABLE", "extension_sensor_not_attached")]
+
+
+def test_a_pod_that_is_gone_is_target_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """e3 review M5: the reader stops at a deleted pod instead of reading it every 30 s."""
+    seen: dict[str, Any] = {}
+
+    def read(client: Any, namespace: str, pod: str, stream: Any, **kw: Any) -> None:
+        seen["terminated"] = kw["terminated"]
+
+    class Gone(Api):
+        def get(self, path: str, query: Any = None) -> dict[str, Any]:
+            if self.calls:
+                raise NotFound(404, "GET")
+            return super().get(path, query)
+
+    monkeypatch.setattr(sensors_module, "read_sensor", read)
+    sensors, _, _, spawned = _sensors(Gone())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    _run(spawned, f"sensor-read-{SID}")
+    assert seen["terminated"]() == "target_gone"
