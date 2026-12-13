@@ -11,6 +11,10 @@ files). Without the pin the collectors are refused before CCHIA starts (no evide
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import tempfile
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -55,8 +59,21 @@ def _kubeconfig(cluster: Cluster, folder: Path) -> Path:
         "current-context": CONTEXT,
     }
     path = folder / "cchia-kubeconfig"
-    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    # The token is a credential: owner-only, in a private folder removed after the test.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as out:
+        out.write(yaml.safe_dump(config))
     return path
+
+
+@pytest.fixture
+def private() -> Iterator[Path]:
+    """A folder of the test's own (mode 0700 where the OS has modes), removed after it."""
+    folder = Path(tempfile.mkdtemp(prefix="br-cchia-"))
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def _config(cluster: Cluster, folder: Path) -> cchia.CchiaConfig:
@@ -126,9 +143,9 @@ def test_the_cchia_account_only_gets_and_lists_in_the_scope_namespace(cluster: C
 
 
 def test_cchia_runs_with_its_collectors_and_its_assessment_enters_the_evidence(
-    cluster: Cluster, tmp_path: Path
+    cluster: Cluster, tmp_path: Path, private: Path
 ) -> None:
-    config = _config(cluster, tmp_path)
+    config = _config(cluster, private)
     assert runner.pinned_kubectl_sha256() is not None
     root = tmp_path / "evidence"
     session = _hunt(root, config)
@@ -151,9 +168,9 @@ def test_cchia_runs_with_its_collectors_and_its_assessment_enters_the_evidence(
 
 
 def test_without_the_pin_the_collectors_are_refused(
-    cluster: Cluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    cluster: Cluster, tmp_path: Path, private: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = _config(cluster, tmp_path)
+    config = _config(cluster, private)
     monkeypatch.setattr(runner, "PINS_SCRIPT", tmp_path / "no-scripts" / "k8s_pins.py")
     root = tmp_path / "evidence"
     session = _hunt(root, config)

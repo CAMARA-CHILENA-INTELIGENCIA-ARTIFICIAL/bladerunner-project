@@ -21,14 +21,24 @@ import json
 import secrets
 import time
 from collections.abc import Callable, Iterator
+from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from bladerunner.controller.sensors import PodSensors
+from bladerunner.hunt.events.normalizer import normalize
+from bladerunner.hunt.evidence import timeline
+from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.k8s import ephemeral
 from bladerunner.k8s.session_rbac import SESSION_LABEL
+from bladerunner.policy.capability import OrderKey
+from bladerunner.policy.loader import Policy, load_policy
 from tests.integration.cluster import AGENTS, ROOT, SYSTEM, Cluster
 from tests.integration.conftest import Pods
+from tests.integration.test_session_rolebinding_kind import Engine
+from tests.test_engine_sessions import FINGERPRINT
 
 pytestmark = pytest.mark.integration
 
@@ -96,17 +106,30 @@ def _events(cluster: Cluster, session_id: str) -> list[dict[str, Any]]:
     return [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
 
 
-def _sensor_statuses(cluster: Cluster, session_id: str) -> list[str]:
-    """The codes of the session's ``sensor_status`` events (source ``sensors``)."""
-    found = []
-    for event in _events(cluster, session_id):
-        if (event.get("source"), event.get("type")) == ("sensors", "sensor_status"):
-            found.append(json.dumps(event["payload"]))
-    return found
+def _field(payload: object, name: str) -> object:
+    """A field of an event's payload, at its top or in its ``fields``."""
+    if not isinstance(payload, dict):
+        return None
+    if name in payload:
+        return payload[name]
+    inner = payload.get("fields")
+    value = inner.get(name) if isinstance(inner, dict) else None
+    # hostile text is kept quoted (the normalizer's untrusted string), never as it came
+    return value.get("quoted") if isinstance(value, dict) else value
+
+
+def _statuses(events: list[dict[str, Any]], source: str, kind: str) -> list[tuple[object, object]]:
+    """The (status, reason) of the events of ``source`` and ``kind``."""
+    return [
+        (_field(e["payload"], "status"), _field(e["payload"], "reason"))
+        for e in events
+        if (e.get("source"), e.get("type")) == (source, kind)
+    ]
 
 
 def _declared(cluster: Cluster, session_id: str, status: str, code: str) -> bool:
-    return any(status in text and code in text for text in _sensor_statuses(cluster, session_id))
+    found = _statuses(_events(cluster, session_id), "sensors", "sensor_status")
+    return (status, code) in found
 
 
 def _sensor_status(pod: dict[str, Any], session_id: str) -> dict[str, Any] | None:
@@ -250,14 +273,18 @@ def test_a_hunt_attaches_the_pinned_sensor_and_records_what_the_agent_runs(
             )
 
         _until(seen, 60, "the marked exec in the evidence")
-        # The sensor found no token: it declared itself AVAILABLE, never "token mounted".
-        reports = [
-            json.dumps(e["payload"])
-            for e in _events(cluster, session_id)
-            if (e.get("source"), e.get("type")) == ("pod", "sensor_report")
+        # The sensor found no token: it reported itself AVAILABLE, exactly, and nothing else yet.
+        events = _events(cluster, session_id)
+        reports = [status for status, _ in _statuses(events, "pod", "sensor_report")]
+        assert reports and set(reports) == {"AVAILABLE"}, reports
+        assert _statuses(events, "sensors", "sensor_status") == []
+        # The evidence names the sensor and the container whose processes it sees.
+        ready = [
+            _field(e["payload"], "detail")
+            for e in events
+            if e.get("type") == "transition" and _field(e["payload"], "event") == "sensors_ready"
         ]
-        assert any("AVAILABLE" in r for r in reports)
-        assert not any("token" in r for r in reports)
+        assert ready == [f"sensor={ephemeral.sensor_name(session_id)} target_container=agent"]
 
         # Outside its session the controller can attach nothing and read no log.
         assert _can_i(cluster, "patch", "ephemeralcontainers", name)
@@ -328,3 +355,123 @@ def test_an_old_uid_and_a_spec_the_policy_refuses_are_never_attached(
         assert status == 200, (status, message)
     finally:
         _abort(cluster, session_id)
+
+
+# --- e3 fix round 1: a signed extension attaches a fresh sensor ----------------------------------
+
+
+@pytest.fixture(scope="module")
+def policy() -> Policy:
+    return load_policy(ROOT / "policies")
+
+
+@pytest.fixture(scope="module")
+def granter_url(cluster: Cluster) -> Iterator[str]:
+    with cluster.port_forward("deploy/bladerunner-granter", 8080) as url:
+        yield url
+
+
+@pytest.fixture(scope="module")
+def k_grant(cluster: Cluster) -> OrderKey:
+    return OrderKey(cluster.secret("bladerunner-k-grant", "k_grant").rstrip(b"\r\n"))
+
+
+class _Ingest:
+    """The controller's ingest, in process: each event normalized into the in-process engine."""
+
+    def __init__(self, sessions: Any) -> None:
+        self.sessions = sessions
+
+    def ingest(self, session_id: str, source: str, kind: str, payload: Any, at: Any = None) -> str:
+        event = normalize(source, kind, payload, fingerprint=lambda text: FINGERPRINT).event
+        return str(self.sessions.record(session_id, source, kind, event))
+
+    def status(self, session_id: str, status: str, reason: str) -> str:
+        return str(self.sessions.sensor_status(session_id, status, reason))
+
+
+def test_a_signed_extension_attaches_a_fresh_sensor_whose_execs_reach_the_evidence(
+    cluster: Cluster,
+    pods: Pods,
+    tmp_path: Path,
+    policy: Policy,
+    granter_url: str,
+    k_grant: OrderKey,
+) -> None:
+    """The controller's own PodSensors, as the controller's ServiceAccount, with an in-process
+    engine that accepts the extension (the deployed one has no signer): the regrant, the attach
+    of br-sensor-<session>-1 through the admission policy, and the hand-over, on kind."""
+    name = f"it-e7-ext-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    found = Engine(cluster, policy, granter_url, k_grant, tmp_path / "ev", accept_extensions=True)
+    sensors: PodSensors | None = None
+    session_id = ""
+    try:
+        session = found.open(name, timedelta(minutes=5))
+        session_id = session.info.session_id
+        _until(lambda: not _sessions_gone(cluster), 30, "the observe binding")
+        image = "bladerunner-pod-sensor@" + _pinned_digest()
+        sensors = PodSensors(
+            cluster.client("bladerunner-controller", SYSTEM),
+            _Ingest(found.sessions),  # type: ignore[arg-type]
+            image,
+        )
+        opened = {
+            "session_id": session_id,
+            "scope": session.info.scope.model_dump(),
+            "expires_at": session.expires_at.isoformat(),
+        }
+        assert sensors.attach(opened) == "agent"
+        sensors.start(session_id)
+        first = sensors.stream(session_id)
+        folder = tmp_path / "ev" / session_id
+
+        def recorded(marker: str) -> int:
+            text = [json.dumps(e) for e in timeline(folder, source="pod")]
+            return sum(marker in line for line in text)
+
+        def exec_marked() -> str:
+            marker = f"it-marker-{secrets.token_hex(4)}"
+            cluster.kubectl(
+                "exec", "-n", AGENTS, name, "-c", "agent", "--",
+                "python", "-c", "import time; time.sleep(6)", marker,
+            )  # fmt: skip
+            return marker
+
+        before = exec_marked()
+        _until(lambda: recorded(before) > 0, 60, "the first sensor's exec")
+
+        found.sessions.extend(
+            session_id, timedelta(minutes=10), actor="carol", approval=ApprovalRequest(b"{}", ())
+        )
+        sensors.extend(session_id, session.expires_at.isoformat())
+        second_name = ephemeral.sensor_name(session_id, 1)
+
+        def second_running() -> bool:
+            for item in pods.get(name).get("status", {}).get("ephemeralContainerStatuses", []):
+                if item.get("name") == second_name:
+                    return "running" in item.get("state", {})
+            return False
+
+        _until(second_running, 90, "the extension's sensor to run")
+        statuses = pods.get(name)["status"]["ephemeralContainerStatuses"]
+        (status,) = [item for item in statuses if item["name"] == second_name]
+        assert status["imageID"].endswith("@" + _pinned_digest())
+        _until(lambda: first.closed, 60, "the hand-over to the extension's sensor")
+        assert sensors.stream(session_id).generation == 1
+
+        after = exec_marked()
+        _until(lambda: recorded(after) > 0, 60, "the extension sensor's exec")
+        time.sleep(3)
+        assert recorded(after) == 1  # read once: the old sensor's stream was closed
+        assert _statuses(timeline(folder, source="sensors"), "sensors", "sensor_status") == []
+    finally:
+        if sensors is not None and session_id:
+            sensors.stop(session_id)
+        found.stop()
+        if session_id:  # the in-process engine stops without waiting for its revoke
+            cluster.kubectl(
+                "delete", "rolebinding,role", "-n", AGENTS,
+                "-l", f"{SESSION_LABEL}={session_id}", "--ignore-not-found",
+            )  # fmt: skip
