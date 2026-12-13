@@ -83,13 +83,24 @@ When a hunt session opens (TASK-014 E7), the controller attaches the pod sensor 
 the ephemeral container `br-sensor-<session>` (targeting the pod's first container), with the
 image named by `sensor_image` in its config (`bladerunner-pod-sensor@sha256:...`, the same digest
 the `bladerunner-sensor-attach` policy admits; `scripts/build_images.py --write-policy` writes
-both), and starts reading its log. An attach that is refused (`target_not_found`,
-`attach_forbidden`, `attach_invalid`, `attach_failed`) rolls the session back: a hunt never runs
-without its sensor. Reading stops when the session closes, is aborted or expires (a signed
-extension moves that deadline); a sensor that stops sending heartbeats or terminates is declared
-UNAVAILABLE in the evidence. The sensor's own lifetime is 4 hours. The controller's config is the
-immutable ConfigMap `bladerunner-controller-config-v2`: the kubelet keeps an immutable ConfigMap it
-has read under its name, so a change to that config needs a new name, not a delete and recreate.
+both), and starts reading its log; the evidence records the sensor and its target container.
+An attach that is refused (`target_not_found`, `attach_forbidden`, `attach_invalid`,
+`attach_failed`, `attach_unconfirmed`) rolls the session back: the engine aborts it and a hunt
+never runs without its sensor. A start that fails after the attach (the sensors not marked
+ready, or the reading not started) is rolled back too (`not_started`); since an ephemeral
+container is never removed, its sensor runs on in the pod until its 4-hour lifetime, and the
+session's evidence records that first (UNAVAILABLE `sensor_left_attached`, or
+`sensor_unconfirmed` when the attach's answer was lost and the pod could not be read). Reading
+stops when the session closes, is aborted or expires. Each signed extension attaches a fresh
+sensor, `br-sensor-<session>-<n>`, read from its first line, when the previous sensor's stream is
+closed; an extension's sensor that cannot be attached is declared UNAVAILABLE
+(`extension_sensor_not_attached`), and the extension stands. A sensor that stops sending
+heartbeats or terminates, or whose pod is gone (`target_gone`), is declared UNAVAILABLE in the
+evidence. The controller's config is an immutable ConfigMap named by the hash of its content,
+`bladerunner-controller-config-<10 hex>`: the kubelet keeps an immutable ConfigMap it has read
+under its name, so new content needs a new name. `scripts/build_images.py --write-policy` renames
+it in `configmaps.yaml` and `controller.yaml`, and `deploy/kind/up.sh` deletes the earlier ones
+once the controller runs on the new one.
 
 ```bash
 # 1. The image (from the repository root), then load it into the cluster.

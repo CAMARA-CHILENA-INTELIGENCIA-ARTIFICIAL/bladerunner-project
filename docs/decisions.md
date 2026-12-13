@@ -1079,12 +1079,16 @@ rights on huntable pods without a person. They are bounded as follows, and each 
   a restricted security context (seccomp `RuntimeDefault`, every capability dropped, no
   privilege escalation, read-only root, default `procMount`). `targetContainerName` is allowed
   (TASK-014 shares the agent container's process namespace); the sensor's own uid keeps the
-  agent's `/proc/<pid>/root` and `environ` closed. The sensor image must have no shell or
-  interpreter (TASK-014), so its entrypoint is the only program it can run
+  agent's `/proc/<pid>/root` and `environ` closed. The sensor image has no shell; it carries
+  the distroless Python interpreter, which runs only its fixed entrypoint (the sensor file, with
+  `-I`), and the policy forbids `command` and `args`, so that entrypoint is the only program it
+  can run (the interpreter was accepted by the lead maintainer on 2026-12-11, TASK-014)
   (`tests/test_k8s_manifests.py::test_the_sensor_attach_policy_pins_each_field`,
   `tests/integration/test_session_rolebinding_kind.py::test_the_observe_binding_admits_only_the_pinned_sensor`).
-  While the sensor digest is a placeholder (until TASK-014) the only image admitted is one no
-  registry serves, so nothing the controller attaches can run.
+  The admitted names are `br-sensor-<session>` at the session's open and
+  `br-sensor-<session>-<n>` for the sensor of its n-th signed extension (n up to
+  `MAX_EXTENSIONS`, 4), one sensor per patch: the sensor runs a fixed lifetime, so each
+  extension attaches a fresh one (TASK-014 E7).
 - **Time.** Every binding carries the session's expiry; the granter's reaper deletes it at most
   15 seconds after it, and the admission policy refuses an expiry more than 8 hours ahead.
   Reopening renews the rights, within the cap above.

@@ -14,7 +14,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   Reading stops on close, abort and expiry (the session's `expires_at`, moved by a signed
   extension, relayed by the new `extend` handler); a sensor that terminated is read no more and
   declared UNAVAILABLE. The controller's config is now the immutable ConfigMap
-  `bladerunner-controller-config-v2` (the kubelet keeps an immutable ConfigMap under its name);
+  `bladerunner-controller-config-<hash>` (the kubelet keeps an immutable ConfigMap under its name);
   `bladerunner-ctl` waits up to 60 s for a start. E7b: CCHIA's cluster collectors run as the new
   ServiceAccount `bladerunner-cchia` (`get` and `list` in each huntable namespace only, no pod runs
   as it), and the runner takes the `kubectl` pin from `scripts/k8s_pins.py` (`kubectl_sha256`),
@@ -56,10 +56,24 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Security
+- TASK-014, batch e3, fix round 1. Each signed extension attaches a fresh pinned sensor,
+  `br-sensor-<session>-<n>` (the sensor-attach policy admits n from 1 to `MAX_EXTENSIONS`, one
+  sensor per patch), read by a fresh stream from its first line, at which the previous sensor's
+  stream is closed; an extension accepted after the controller's expiry close starts it too, and
+  one whose sensor cannot be attached is declared UNAVAILABLE (`extension_sensor_not_attached`),
+  never rolled back. A start whose reading does not start is rolled back; a rolled-back start
+  records the sensor it leaves in the pod (`sensor_left_attached`, `sensor_unconfirmed`), and a
+  patch whose answer was lost is checked on the pod. The `sensors_ready` transition names the
+  sensor and its target container (the pod's first, now stated in SECURITY.md). A deleted pod
+  is UNAVAILABLE `target_gone`. The controller's immutable config is named by the hash of its
+  content (`scripts/build_images.py --write-policy` renames it; `deploy/kind/up.sh` deletes the
+  earlier ones). ADR-014 and SECURITY.md state the accepted distroless Python interpreter (no
+  shell, fixed `-I` entrypoint). The CCHIA kind test keeps its token kubeconfig owner-only in a
+  private folder removed after the test.
 - TASK-014, batch e3, fold-ins of the e2 re-review. The heartbeat check runs on a timer of its
   own (`keep_checking`, every 5 s), so a connection held open without heartbeats (garbage, replays
   or one endless line) is still declared UNAVAILABLE. A sensor status counts as sent only after the
-  engine took it, and a lost one is sent again, at most 5 times, never after the close. A regrant
+  engine took it, and a lost one is sent again until it is or the stream closes (fix round 1). A regrant
   with only the contain binding left no longer refreshes the observe Role. An engine-level test
   pins that `session.record` refuses the session's own source. ADR-014's amendment and SECURITY.md
   state the one-pod bound of the observe scope and the bounded overshoot of sensor statuses in the
