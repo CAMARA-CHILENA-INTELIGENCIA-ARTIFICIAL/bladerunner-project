@@ -16,8 +16,9 @@ No new runtime dependency: the ``kubernetes`` package would bring seven. What it
   is never put in the message.
 
 Verbs: ``get`` (which also lists), ``create``, ``patch`` (JSON patch), ``merge_patch`` and
-``delete`` with ``DeleteOptions`` (``preconditions.uid``, ``propagationPolicy``). A bounded watch
-is left for when a caller needs it. One connection per request: simple, and the token is read
+``delete`` with ``DeleteOptions`` (``preconditions.uid``, ``propagationPolicy``), and
+``stream_lines`` for a followed pod log (TASK-014, E4): each line is bounded, never the whole body.
+A bounded watch is left for when a caller needs it. One connection per request: simple, and the token is read
 fresh anyway.
 """
 
@@ -28,7 +29,7 @@ import ipaddress
 import json
 import re
 import ssl
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -201,6 +202,64 @@ class KubeClient:
         if propagation is not None:
             options["propagationPolicy"] = propagation
         return self._request("DELETE", path, body=options, content_type="application/json")
+
+    def stream_lines(
+        self,
+        path: str,
+        query: Mapping[str, str] | None,
+        max_line_bytes: int,
+        *,
+        read_timeout_s: float | None = None,
+    ) -> Iterator[bytes | None]:
+        """GET a text stream (a followed pod log) line by line, each without its newline, or None
+        for a line whose bytes and newline are over ``max_line_bytes`` (its rest is skipped). The
+        last line may lack its newline. Statuses and transport errors raise as for ``get``. The
+        connection is made within the config's ``timeout_s``; then the answer and each read wait at
+        most ``read_timeout_s`` (a followed log can be quiet for longer), the config's by default."""
+        if type(max_line_bytes) is not int or max_line_bytes <= 0:
+            raise ValueError("max_line_bytes must be a positive integer")
+        if read_timeout_s is not None and (
+            type(read_timeout_s) not in (int, float) or not 0 < read_timeout_s < float("inf")
+        ):
+            raise ValueError("read_timeout_s must be a positive number of seconds")
+        if type(path) is not str or not _PATH.fullmatch(path):
+            raise ValueError("path must be an absolute API path without a query")
+        target = path + ("?" + urlencode(sorted(query.items())) if query else "")
+        headers = {"Authorization": f"Bearer {self._token()}", "User-Agent": "bladerunner"}
+        connection = http.client.HTTPSConnection(
+            self._host, self._port, context=self._context, timeout=self._config.timeout_s
+        )
+        try:
+            try:
+                connection.connect()
+                if read_timeout_s is not None and connection.sock is not None:
+                    connection.sock.settimeout(read_timeout_s)
+                connection.request("GET", target, headers=headers)
+                response = connection.getresponse()
+            except ssl.SSLCertVerificationError as exc:
+                raise TlsError("the server certificate did not verify") from exc
+            except (OSError, http.client.HTTPException) as exc:
+                raise TransportError(f"GET failed: {type(exc).__name__}") from exc
+            if response.status not in _OK:
+                raise _ERRORS.get(response.status, ApiError)(response.status, "GET")
+            skipping = False
+            while True:
+                try:
+                    chunk = response.readline(max_line_bytes + 1)
+                except (OSError, http.client.HTTPException) as exc:
+                    raise TransportError(f"GET failed: {type(exc).__name__}") from exc
+                if not chunk:
+                    return
+                ended = chunk.endswith(b"\n")
+                if skipping:
+                    skipping = not ended
+                elif len(chunk) > max_line_bytes:
+                    skipping = not ended
+                    yield None
+                else:
+                    yield chunk[:-1] if ended else chunk
+        finally:
+            connection.close()
 
     # --- one request ---
 

@@ -215,3 +215,16 @@ def test_the_integration_tests_use_the_gates_pinned_tools(
     monkeypatch.setenv("KUBECTL", str(impostor))
     found = cluster.tool("kubectl")
     assert found != str(impostor)
+
+
+def test_up_prunes_the_controller_configs_of_earlier_contents() -> None:
+    """e3 review I2 and concern 4: a new content is a new immutable ConfigMap name; once the
+    controller runs on it, up.sh deletes the earlier ones (the -v2 of e3 and the unsuffixed
+    one before it included)."""
+    lines = _up_lines()
+    rolled = max(i for i, line in enumerate(lines) if "rollout status" in line)
+    prune = [i for i, line in enumerate(lines) if "bladerunner-controller-config" in line]
+    assert prune and min(prune) > rolled
+    text = "\n".join(lines[min(prune) :])
+    assert "delete configmap" in text
+    assert "$current" in text  # the rendered name is kept

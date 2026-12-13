@@ -5,7 +5,164 @@ Versioning: [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Phase M1-C demo (F1) and TASK-014, batch e4. `examples/cluster_session_demo.md`: the six steps
+  of the local demo on `kind-bladerunner` (cluster with Calico, `bladerunner-system`, an
+  `observe` session on `benign-agent`, the session's RoleBinding and ephemeral sensor, the close
+  after which `kubectl` answers `No resources found`, and the emergency-shutdown runbook), each a
+  bash block that runs as written. `scripts/cluster_demo.py` runs them in order (Git Bash on
+  Windows, bash on Linux and WSL), prints each step's commands and output and fails closed; it
+  keeps an existing cluster (`--deploy` redeploys, `--recreate` starts from scratch,
+  `--require-cluster` is NOT RUN without one, `--output` saves the output). With
+  `--require-integration` the gate's `demo` row adds the cluster demo. A kind test shows that an
+  exec of any shell in the running sensor container fails (the image has none): the TASK-014
+  "no shell" criterion.
+- TASK-014, batch e3. E7: when a hunt session opens, the controller (`controller/sensors.py`,
+  `k8s/ephemeral.attach`) attaches the pod sensor to the target's first container as
+  `br-sensor-<session>`, with the pinned image of its new config field `sensor_image`, and starts
+  the stream reader and a heartbeat timer of its own; an attach that is refused rolls the session
+  back with its code (`target_not_found`, `attach_forbidden`, `attach_invalid`, `attach_failed`).
+  Reading stops on close, abort and expiry (the session's `expires_at`, moved by a signed
+  extension, relayed by the new `extend` handler); a sensor that terminated is read no more and
+  declared UNAVAILABLE. The controller's config is now the immutable ConfigMap
+  `bladerunner-controller-config-<hash>` (the kubelet keeps an immutable ConfigMap under its name);
+  `bladerunner-ctl` waits up to 60 s for a start. E7b: CCHIA's cluster collectors run as the new
+  ServiceAccount `bladerunner-cchia` (`get` and `list` in each huntable namespace only, no pod runs
+  as it), and the runner takes the `kubectl` pin from `scripts/k8s_pins.py` (`kubectl_sha256`),
+  never from its caller (`CchiaConfig.kubectl_sha256` is removed). Kind integration tests
+  `tests/integration/test_ephemeral_kind.py` and `test_cchia_kind.py`; the CI integration job
+  builds CCHIA's venv.
+- TASK-014, batch e2. E5: the observe scope is one pod again. For each session the granter
+  creates a Role `br-<session>-observe` in the target's namespace (`patch` on
+  `pods/ephemeralcontainers` and `get` on `pods/log`, each with `resourceNames: [<target pod>]`)
+  before the observe binding, which now refers to it; revoke, regrant, the reaper and the
+  emergency-shutdown runbook handle the Role too. The ClusterRole `bladerunner-session-observe` is
+  removed; the granter holds `escalate` and `bind` on roles in the huntable namespaces, bounded by
+  the new `bladerunner-session-role` admission policy (exact rules, one resourceName equal to the
+  target-pod annotation, session label, granter only, `failurePolicy: Fail`) and by the
+  rolebinding policy, which admits only that Role for observe. ADR-014's amendment of 2026-12-11
+  and SECURITY.md are corrected (the lead maintainer confirmed the accepted risk on 2026-12-11).
+  E4: the sensor stream reader (`bladerunner.k8s.sensor_stream`) runs in the controller, follows the log
+  of the session's own `br-sensor-<session>` container line by line (`KubeClient.stream_lines`,
+  64 KiB per line), records `(pod, exec)` and the newly registered `(pod, net)` through the
+  session's redaction, rejects hostile lines and any use of the reserved source `sensors`,
+  declares a sequence gap DEGRADED and a missing heartbeat, a terminated sensor or a log it
+  cannot get back UNAVAILABLE (new engine request `session.sensor_status`; `record_unavailable` takes
+  `status="DEGRADED"`), keeps the engine's 256 KiB event cap and evidence quota, and ignores the
+  sensor after the session closes. E6: the benign test agent (`deploy/k8s/test-agent`): namespace
+  `agents` under the restricted standard, its own ServiceAccount without binding or token, the B3
+  image by digest as uid 10001, no traffic in or out, and a `fake-creds` Secret made by
+  `deploy/kind/up.sh`, never committed.
+- TASK-014, batch e1. The pod sensor (`bladerunner.podsensor.sensor`): standard library only,
+  it reads argv and uid from `/proc/<pid>/cmdline` and `status` and TCP sockets from
+  `/proc/net/tcp*` (never environ, exe, cwd or fd), writes one ASCII JSON line of at most
+  64 KiB with a sequence number and a heartbeat, bounds argv and omits values after sensitive
+  flags, declares file events as no evidence, stops with a declared status if a service account
+  token is mounted, and stops by itself after 4 hours. Its image (`deploy/images/pod-sensor`):
+  distroless Python by digest, the sensor file alone, user 61000:61000, fixed entrypoint;
+  `scripts/build_images.py` builds it reproducibly, writes its digest into the
+  `bladerunner-sensor-attach` policy and loads it into kind named by digest (`deploy/kind/up.sh`).
+  `bladerunner.k8s.ephemeral` builds the ephemeral container the policy admits and its JSON patch
+  (a `test` on `/metadata/uid` first), and refuses a pod that declares uid or gid 61000
+  (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
+
 ### Security
+- TASK-014, fix wave of the block e final review (2026-12-13; ADR-014 amendment of that date).
+  W1: a pod holds one sensor at a time. The `bladerunner-sensor-attach` policy refuses a new
+  `br-sensor-*` while the pod's old object shows another not terminated (running, waiting or no
+  status yet); the controller refuses the open the same way (`sensor_running`) and rolls it
+  back. A signed extension only moves the read deadline; the next sensor is attached when the
+  current one terminates and the session is live (DEGRADED `handover_gap_<n>`; UNAVAILABLE
+  `extension_sensor_not_attached` if that attach fails). The sensor's memory was measured on kind
+  (about 23 MiB resident; it draws on the target pod's limit). W2: the controller attaches only
+  in a namespace that enforces the restricted Pod Security Standard, to a pod whose every
+  container declares a non-root `runAsUser` and a `runAsGroup` other than 61000, `runAsNonRoot`,
+  no privilege and no added capability (`target_uid_unsafe`); its Role gains `get` on its own
+  Namespace, and the policy checks the namespace too. W3: the sensor omits more secret shapes before it writes (listed in SECURITY.md), and the
+  controller's stage redacts each of them too. W4: the policy pins the sensor's termination message (`File`, default path) and
+  `imagePullPolicy: Never`. W5: the engine sends a lost `grant_observe` again (0.5 s doubling to
+  15 s, for up to 60 s, `retry_given_up`); the granter answers a repeat `already_granted` when
+  the session's Role and binding are exactly its own and refuses another shape
+  (`role_mismatch`, `binding_mismatch`); the attach waits 30 s and `bladerunner-ctl` 90 s (150 s since round 2) for a
+  start. W6: an engine socket error on a record (`OSError`) is DEGRADED `record_failed`, and the
+  line is read again from the next connection. W7: an open session whose sensor nobody reads
+  (the controller restarted) is declared UNAVAILABLE `reader_lost` and aborted, at the
+  controller's start and before every open. W8: the CCHIA runner reads the kubectl pin as data
+  from the packaged `bladerunner/cchia/k8s_pins.json` (`scripts/k8s_pins.py
+  --write-cchia-pins`) and no longer runs a script found by a path. W9: the emergency-shutdown
+  runbook deletes only Roles named `^br-hs-[0-9a-f]{16}-observe$` and bindings to them. W11: the
+  sensor declares its process cap once when reached; the headroom count comes from the code's
+  declared list (`controller.operator.DECLARED`); a sensor left after a close that raced the open
+  is logged with its pod; the cluster demo kills a hung step after 900 s and finds Git for
+  Windows' bash in its usual places, never the WSL launcher.
+- TASK-014, round 2 of the block e fix wave (re-review of 2026-12-13). I1: the sensor
+  recognises a tool anywhere in the command line (behind `sudo`, `env`, `timeout`, `nice`,
+  `nohup`, and `aws` options before its subcommand) and also omits quoted sensitive assignments,
+  names ending in `PASS` or `PWD`, curl `-u` and `--user` passwords and an http(s) URL's token
+  alone; the controller's stage is tested on the same probes. M2: a non-sensor ephemeral
+  container and `supplementalGroups` or `fsGroup` 61000 make a pod `target_uid_unsafe`. M4: a
+  refusal for an earlier sensor names its state (`sensor_running`, `sensor_waiting`,
+  `sensor_starting`), and a sensor that never starts is declared UNAVAILABLE
+  `sensor_stuck_waiting` after 120 s (the pod then needs an administrator's restart); the
+  sensor-status headroom is 32. M6: an open waits at most 10 s behind another one
+  (`open_in_progress`) and aborts at most two lost sessions; `bladerunner-ctl` waits 150 s for a
+  start and, past it, points at `bladerunner-ctl hunt status`. M7: the start check aborts every
+  lost session and is tried again if an abort fails. M10: the cluster demo checks the agent's
+  restart count and names the timeout that fired.
+- TASK-014, batch e4 (e3 re-review 2). An extension whose turn comes after a newer extension's
+  sensor took over is never attached, so the pod holds no sensor the evidence does not name. Each
+  hand-over gap has its own code, `handover_gap_<n>`, so a second gap is recorded too; the
+  engine's headroom for a session's sensor statuses (`MAX_SENSOR_STATUSES`) goes from 16 to 24,
+  enough for every status and naming the controller can send for one session (23). The sensor
+  names live in `bladerunner.hunt.sensor_names` (re-exported by `k8s.ephemeral`), so the engine
+  imports no Kubernetes code (a static test). Tests for `session.sensor_attached`'s refusals,
+  repeat and quota, the `sensor_not_named` fallback and an extension's number given back when its
+  thread cannot start.
+- TASK-014, batch e3, fix round 2. A session's extension sensors are attached one at a time;
+  the session's current stream only moves forward, and a new sensor's first line closes every
+  earlier sensor's stream, so two quick extensions never leave two sensors read. A gap with
+  nothing read before the new sensor's first line is declared DEGRADED (`handover_gap`). Each
+  record names the sensor container that read it (`sensor`, next to the payload, checked by the
+  engine), and each extension's sensor is named in the evidence with its target container (new
+  engine request `session.sensor_attached`). A failed extension attach only keeps its status
+  sent, never a heartbeat; an extension whose sensor cannot even start is declared and the
+  answer to `hunt extend` says so. `docs/deployment.md`: never roll the controller back with
+  `kubectl rollout undo`.
+- TASK-014, batch e3, fix round 1. Each signed extension attaches a fresh pinned sensor,
+  `br-sensor-<session>-<n>` (the sensor-attach policy admits n from 1 to `MAX_EXTENSIONS`, one
+  sensor per patch), read by a fresh stream from its first line, at which the previous sensor's
+  stream is closed; an extension accepted after the controller's expiry close starts it too, and
+  one whose sensor cannot be attached is declared UNAVAILABLE (`extension_sensor_not_attached`),
+  never rolled back. A start whose reading does not start is rolled back; a rolled-back start
+  records the sensor it leaves in the pod (`sensor_left_attached`, `sensor_unconfirmed`), and a
+  patch whose answer was lost is checked on the pod. The `sensors_ready` transition names the
+  sensor and its target container (the pod's first, now stated in SECURITY.md). A deleted pod
+  is UNAVAILABLE `target_gone`. The controller's immutable config is named by the hash of its
+  content (`scripts/build_images.py --write-policy` renames it; `deploy/kind/up.sh` deletes the
+  earlier ones). ADR-014 and SECURITY.md state the accepted distroless Python interpreter (no
+  shell, fixed `-I` entrypoint). The CCHIA kind test keeps its token kubeconfig owner-only in a
+  private folder removed after the test.
+- TASK-014, batch e3, fold-ins of the e2 re-review. The heartbeat check runs on a timer of its
+  own (`keep_checking`, every 5 s), so a connection held open without heartbeats (garbage, replays
+  or one endless line) is still declared UNAVAILABLE. A sensor status counts as sent only after the
+  engine took it, and a lost one is sent again until it is or the stream closes (fix round 1). A regrant
+  with only the contain binding left no longer refreshes the observe Role. An engine-level test
+  pins that `session.record` refuses the session's own source. ADR-014's amendment and SECURITY.md
+  state the one-pod bound of the observe scope and the bounded overshoot of sensor statuses in the
+  evidence headroom (up to 16 per session, at most 8 more when concurrent).
+- TASK-014, batch e2, fix round 1. The sensor log is read with its own timeout
+  (`STREAM_READ_TIMEOUT_S`, 120 s, past the 90 s heartbeat timeout; `KubeClient.stream_lines`
+  takes `read_timeout_s`), so a quiet, healthy sensor is no longer declared UNAVAILABLE after
+  10 s; `read_sensor` reconnects with a backoff (1 s to 30 s), skips the lines already read at the
+  start of a connection, declares `stream_unavailable` after three connections in a row without a
+  new line, and a first line that is not `seq` 1 is a sequence gap. The engine writes a sensor
+  status from the headroom (at most 16 distinct per session), so `DEGRADED evidence_quota` is
+  recorded once the quota is spent, and the session's own `sensor_status` event keeps its status
+  and code (it was stored empty). A regrant without a binding no longer recreates the session
+  Role. SECURITY.md and ADR-014 state that the two admission policies are the only bound on the
+  granter's `escalate` and `bind`, and what it can do if one is absent; a kind test shows both
+  refusing an arbitrary Role and a binding to it. The lead maintainer confirmed the residual risk
+  of the unsigned `session.open` on the one-pod bound (2026-12-11).
 - TASK-024, final review of block c, fix wave. ADR-014's amendment of 2026-12-11 is corrected:
   the observe binding grants `get pods/log` on every pod of the session's namespace, not only
   the target, and a compromised controller can abort or close any session and fill the session

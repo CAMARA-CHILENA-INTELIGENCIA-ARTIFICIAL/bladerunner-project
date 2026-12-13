@@ -73,6 +73,10 @@ _OBSERVED = (
     "stored_state",
     "late",
 )
+# Said of some observations only: the controller's name of the sensor that read it (TASK-014:
+# each sensor of a session has its own container name, so a hand-over's two records of one
+# event can be told apart). It is the controller's, never the sensor's text.
+_OBSERVED_OPTIONAL = ("sensor",)
 
 _UNSERIALIZABLE = "unserializable"
 # Why an event is unserializable: redaction refused its payload, its source or its type; it is over
@@ -203,6 +207,7 @@ class EvidenceStore:
             }
             if observed is not None:
                 event.update({name: observed[name] for name in _OBSERVED})
+                event.update({n: observed[n] for n in _OBSERVED_OPTIONAL if n in observed})
             labels = self._redactor.redact(source), self._redactor.redact(type)
             reason = None
             if redacted.refused or any(label.refused for label in labels):

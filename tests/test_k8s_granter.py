@@ -23,7 +23,7 @@ from bladerunner.k8s.granter import (
     GrantOutcome,
     make_server,
 )
-from bladerunner.k8s.session_rbac import session_binding
+from bladerunner.k8s.session_rbac import session_binding, session_role
 from bladerunner.policy.capability import (
     KIND_ACT,
     KIND_GRANT,
@@ -41,6 +41,7 @@ UID = "0b5e7f9a-1111-4222-8333-944455556666"
 POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
 SESSION = "hs-0123456789abcdef"
 BINDINGS = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents/rolebindings"
+ROLES = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents/roles"
 
 
 def _envelope(
@@ -96,13 +97,14 @@ def test_revoke_deletes_the_session_bindings_with_their_uid() -> None:
     method, path, query = spy.calls[0]
     assert (method, path) == ("GET", BINDINGS)
     assert query == {"labelSelector": f"{SESSION_LABEL}={SESSION}"}
-    assert spy.calls[1:] == [
+    assert spy.calls[1:-1] == [
         (
             "DELETE",
             f"{BINDINGS}/br-hs-0123456789abcdef-observe",
             {"uid": "1111-0001", "propagation": None},
         )
     ]
+    assert spy.calls[-1] == ("GET", ROLES, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
 
 
 UNTIL = int(NOW) + 1800
@@ -113,7 +115,7 @@ def test_a_grant_creates_the_session_binding_of_its_mode(mode: str) -> None:
     spy = SpyClient()
     outcome = _granter(spy).perform(_envelope(f"grant_{mode}", expires_at=UNTIL))
     assert outcome == GrantOutcome(True, "granted")
-    assert spy.calls == [
+    assert [c for c in spy.calls if c[1] != ROLES] == [
         (
             "POST",
             BINDINGS,
@@ -154,9 +156,9 @@ def test_a_grant_up_to_eight_hours_ahead_is_created() -> None:
 
 
 def test_a_grant_the_api_refuses_is_coded() -> None:
-    spy = SpyClient({BINDINGS: Conflict(409, "POST")})
+    spy = SpyClient({BINDINGS: Forbidden(403, "POST")})
     outcome = _granter(spy).perform(_envelope("grant_observe", expires_at=UNTIL))
-    assert outcome == GrantOutcome(False, "api_error_409")
+    assert outcome == GrantOutcome(False, "api_error_403")
 
 
 def test_regrant_deletes_and_creates_each_session_binding_with_the_new_expiry() -> None:
@@ -175,6 +177,8 @@ def test_regrant_deletes_and_creates_each_session_binding_with_the_new_expiry() 
     outcome = _granter(spy).perform(_envelope("regrant", expires_at=UNTIL))
     assert outcome == GrantOutcome(True, "regranted")
     assert spy.calls[0] == ("GET", BINDINGS, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
+    assert spy.calls[1] == ("GET", ROLES, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
+    spy.calls = [spy.calls[0], *spy.calls[2:]]  # no session Role: test_k8s_session_role has them
 
     def created(mode: str) -> tuple[str, str, object]:
         body = session_binding(
@@ -199,7 +203,7 @@ def test_regrant_without_a_binding_creates_nothing() -> None:
     spy = SpyClient({BINDINGS: {"items": [_binding("someone-else", "admin", "1111-0003")]}})
     outcome = _granter(spy).perform(_envelope("regrant", expires_at=UNTIL))
     assert outcome == GrantOutcome(False, "nothing_to_regrant")
-    assert [call[0] for call in spy.calls] == ["GET"]
+    assert [call[0] for call in spy.calls] == ["GET"]  # no binding: the Roles are not read
 
 
 @pytest.mark.parametrize(
@@ -399,7 +403,115 @@ def test_an_existing_binding_that_cannot_be_read_is_coded() -> None:
     assert outcome == GrantOutcome(False, "api_error_403")
 
 
-def test_an_observe_grant_that_already_exists_is_still_a_conflict() -> None:
-    spy = SpyClient({BINDINGS: Conflict(409, "POST")})
+# --- fix wave W5: grant_observe is idempotent for its session (final review I-3, SR M2) -------
+
+ROLE = f"{ROLES}/br-{SESSION}-observe"
+OBSERVE = f"{BINDINGS}/br-{SESSION}-observe"
+
+
+def _set(body: dict[str, Any], path: str, value: Any) -> dict[str, Any]:
+    """``body`` with ``path`` set; a key with dots (a label or annotation) follows its ``|``."""
+    head, _, key = path.partition("|")
+    node: Any = body
+    parts = head.split(".")
+    for part in parts[:-1]:
+        node = node[int(part)] if part.isdigit() else node[part]
+    leaf = parts[-1]
+    if key:
+        node = node[leaf]
+        leaf = key
+    node[int(leaf) if leaf.isdigit() else leaf] = value
+    return body
+
+
+def _role(path: str | None = None, value: Any = None) -> dict[str, Any]:
+    body = session_role(
+        session_id=SESSION, namespace="agents", target_pod="agent-0", expires_at=UNTIL
+    )
+    body["metadata"]["uid"] = "1111-0010"
+    return body if path is None else _set(body, path, value)
+
+
+def _observe(path: str | None = None, value: Any = None) -> dict[str, Any]:
+    body = session_binding(
+        session_id=SESSION,
+        mode="observe",
+        namespace="agents",
+        target_pod="agent-0",
+        expires_at=UNTIL,
+    )
+    body["metadata"]["uid"] = "1111-0011"
+    return body if path is None else _set(body, path, value)
+
+
+def test_a_retried_observe_grant_whose_role_was_made_creates_its_binding() -> None:
+    """The first grant made the Role, then its answer (or the binding's create) was lost."""
+    spy = SpyClient({ROLES: Conflict(409, "POST"), ROLE: _role()})
     outcome = _granter(spy).perform(_envelope("grant_observe", expires_at=UNTIL))
-    assert outcome == GrantOutcome(False, "api_error_409")
+    assert outcome == GrantOutcome(True, "granted")
+    assert [call[:2] for call in spy.calls] == [
+        ("POST", ROLES),
+        ("GET", ROLE),
+        ("POST", BINDINGS),
+    ]
+
+
+def test_a_retried_observe_grant_that_was_made_whole_is_already_granted() -> None:
+    spy = SpyClient(
+        {
+            ROLES: Conflict(409, "POST"),
+            ROLE: _role(),
+            BINDINGS: Conflict(409, "POST"),
+            OBSERVE: _observe(),
+        }
+    )
+    outcome = _granter(spy).perform(_envelope("grant_observe", expires_at=UNTIL))
+    assert outcome == GrantOutcome(True, "already_granted")
+    assert [call[0] for call in spy.calls] == ["POST", "GET", "POST", "GET"]  # nothing changed
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("rules.0.resourceNames", ["agent-1"]),
+        ("rules.1.verbs", ["get", "list"]),
+        ("rules", []),
+        ("metadata.labels|bladerunner.io/session", "hs-ffffffffffffffff"),
+        ("metadata.labels|extra", "x"),
+        ("metadata.annotations|bladerunner.io/target-pod", "agent-1"),
+        ("metadata.annotations|bladerunner.io/expires-at", str(UNTIL + 60)),
+        ("metadata.annotations", "x"),
+        ("metadata", "x"),
+    ],
+)
+def test_an_existing_observe_role_of_another_shape_is_refused(path: str, value: Any) -> None:
+    spy = SpyClient({ROLES: Conflict(409, "POST"), ROLE: _role(path, value)})
+    outcome = _granter(spy).perform(_envelope("grant_observe", expires_at=UNTIL))
+    assert outcome == GrantOutcome(False, "role_mismatch")
+    assert [call[0] for call in spy.calls] == ["POST", "GET"]  # no binding to it is made
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("roleRef.name", "bladerunner-session-contain"),
+        ("subjects.0.name", "bladerunner-actuator"),
+        ("subjects", []),
+        ("metadata.labels|bladerunner.io/mode", "contain"),
+        ("metadata.annotations|bladerunner.io/target-pod", "agent-1"),
+        ("metadata.annotations|bladerunner.io/expires-at", str(UNTIL + 60)),
+        ("metadata", "x"),
+    ],
+)
+def test_an_existing_observe_binding_of_another_shape_is_refused(path: str, value: Any) -> None:
+    spy = SpyClient(
+        {
+            ROLES: Conflict(409, "POST"),
+            ROLE: _role(),
+            BINDINGS: Conflict(409, "POST"),
+            OBSERVE: _observe(path, value),
+        }
+    )
+    outcome = _granter(spy).perform(_envelope("grant_observe", expires_at=UNTIL))
+    assert outcome == GrantOutcome(False, "binding_mismatch")
+    assert [call[0] for call in spy.calls] == ["POST", "GET", "POST", "GET"]

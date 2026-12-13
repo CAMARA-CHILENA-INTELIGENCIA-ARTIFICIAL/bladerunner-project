@@ -218,11 +218,18 @@ A few pairs of source and type are registered, each with a closed `fields` schem
 | Source | Type | Fields |
 |---|---|---|
 | `pod` (the sensor container in the observed pod) | `exec` | `argv`, `exe`, `pid`, `uid`, `cwd`, `namespace` |
+| | `net` | `dst`, `port`, `proto`, `state`, `namespace` (a TCP socket the pod sensor read in `/proc/net/tcp*`: the peer, or the local address of a listening socket, and the kernel's state name) |
 | | `file` | `path`, `op`, `namespace` |
 | | `text` | `text`, `stream` |
 | `node` (the node agent) | `net` | `dst`, `port`, `proto`, `namespace` |
 | `sensors` (the session, about its sensors) | `sensor_status` | `sensor`, `status`, `reason` |
 | | `limit_exceeded` | `sensor`, `dropped_rate`, `dropped_sensor_bytes`, `dropped_session_bytes`, `dropped_sources`, `dropped_total`, `window_seconds` |
+
+The pod sensor's own status lines are recorded as `(pod, sensor_report)`, which is not a
+registered pair: its `status` and `reason` are kept as untrusted text, never trusted as the
+sensor's state. A DEGRADED or UNAVAILABLE one is also declared by the controller with its own
+fixed code (`(sensors, sensor_status)`, `sensor_reported_degraded` or
+`sensor_reported_unavailable`).
 
 `observed_at` is a raw stamp that nobody checks: windows order by the acceptance time that the
 session writes, never by it. The normalizer keeps 64 characters of it, but the schema bounds it only
@@ -825,8 +832,8 @@ socket keeps two connections free for `session.abort`.
   decision (`target_unresolved`).
 
 Rights are just in time. At rest the controller only reads. When a session opens the engine
-orders the granter (signed with `K_grant`) to create a RoleBinding to `bladerunner-session-observe`
-in the target's namespace; `grant_contain` comes just before an action, and `revoke` when the
+orders the granter (signed with `K_grant`) to create the session's Role `br-<session>-observe`
+(its rules name the target pod only) and a RoleBinding to it in the target's namespace; `grant_contain` comes just before an action, and `revoke` when the
 session closes, is aborted or expires. A revoke is retried until the granter acknowledges it,
 and the granter's reaper deletes any binding past its `bladerunner.io/expires-at` (or 8 hours
 old) even with the controller down. A change to a pod goes to the actuator as a `K_act` order

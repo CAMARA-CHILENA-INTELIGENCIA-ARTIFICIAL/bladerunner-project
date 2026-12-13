@@ -35,13 +35,17 @@ from pathlib import Path
 from typing import BinaryIO
 
 from bladerunner.controller.server import unix_client
-from bladerunner.controller.wire import RequestRefused, WireError, call
+from bladerunner.controller.wire import DeadlineExceeded, RequestRefused, WireError, call
 
 DEFAULT_SOCKET = "/run/bladerunner/control/control.sock"
 DEADLINE_S = 5.0
-# status, open, sensors ready and, if one fails, the rollback's abort: four engine calls of at
-# most 5 s each, plus a margin, so a start the controller is finishing is never "unreachable".
-START_DEADLINE_S = 25.0
+# The controller's worst case for a start, part by part (tests/test_controller_operator.py sums
+# them): the wait behind another open (10 s), the engine's status (5 s), two lost sessions
+# declared and aborted (20 s), the open, the sensors' ready and a roll back's abort (15 s), the
+# attach's reads of the pod and its namespace (20 s), its 30 s wait for a retried grant, its last
+# patch and the read that confirms a lost answer (20 s): 120 s, and a margin. A start that still
+# outlasts it is reported with where to find the session (``hunt status``), never silently.
+START_DEADLINE_S = 150.0
 SIGNED_DEADLINE_S = 30.0  # the engine checks the signatures with ssh-keygen
 MAX_STDIN_BYTES = 1024 * 1024
 ARMOR = b"-----BEGIN SSH SIGNATURE-----"
@@ -177,6 +181,13 @@ def main(
         print(f"bladerunner-ctl: refused: {exc.code}", file=sys.stderr)
         return 1
     except (WireError, OSError) as exc:
+        if kind == "session.open" and isinstance(exc, (DeadlineExceeded, TimeoutError)):
+            print(
+                "bladerunner-ctl: no answer within the start's deadline; the controller may still "
+                "open the session: list them with `bladerunner-ctl hunt status`",
+                file=sys.stderr,
+            )
+            return 1
         print(
             f"bladerunner-ctl: the controller is unreachable: {type(exc).__name__}", file=sys.stderr
         )

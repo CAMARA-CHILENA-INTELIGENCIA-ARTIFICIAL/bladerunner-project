@@ -3,8 +3,10 @@
 """The granter: the receiving end of the engine's ``K_grant`` orders (ADR-014, D5; diseño §4).
 
 It runs in its own Deployment (``bladerunner-granter``) with its own ServiceAccount, which may
-``create``, ``delete``, ``get``, ``list`` and ``watch`` rolebindings in the huntable namespaces
-and ``bind`` only the two session cluster roles; never ``escalate``, ``update`` or ``patch``
+``create``, ``delete``, ``get``, ``list`` and ``watch`` rolebindings in the huntable namespaces,
+``create``, ``delete``, ``get``, ``list``, ``escalate`` and ``bind`` roles there (the session's
+observe Role, E5, whose shape the ``bladerunner-session-role`` admission policy pins), and
+``bind`` the cluster role ``bladerunner-session-contain``; never ``update`` or ``patch``
 (``deploy/k8s/bladerunner-system``). It holds ``K_grant`` and acts on nothing but an order signed
 with it. ``Granter.perform`` checks, for every envelope:
 
@@ -16,17 +18,20 @@ with it. ``Granter.perform`` checks, for every envelope:
 What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
 
 * ``grant_observe`` and ``grant_contain``: create the session's binding of that mode in the
-  order's namespace, annotated with the order's target pod and with the order's ``expires_at``,
+  order's namespace (for ``grant_observe``, first the session's Role, whose rules name the
+  order's target pod only), annotated with the order's target pod and with the order's ``expires_at``,
   which must be in the future and at most ``MAX_LIFETIME`` (8 h) ahead. ``grant_contain`` is
   idempotent for its session, since the engine asks for it before every action: if the binding
   exists (409) and its role, subject, session and mode labels and target-pod annotation are the
   order's, it answers ``already_granted`` and leaves it as it is (its ``expires-at`` is extended
   only by ``regrant``); any other shape is refused (``binding_mismatch``);
-* ``regrant`` (a signed TTL extension): for each binding of the session, delete it with its uid
-  as a precondition and create it again with the order's ``expires_at``. Never a patch: the
+* ``regrant`` (a signed TTL extension): for each Role and then each binding of the session,
+  delete it with its uid as a precondition and create it again with the order's ``expires_at``.
+  The observe Role is made fresh only while the observe binding that uses it is there; with no
+  session binding at all nothing is touched (``nothing_to_regrant``). Never a patch: the
   granter holds no ``update`` or ``patch``;
 * ``revoke``: lists the rolebindings of the namespace with the session's label and deletes each
-  one whose ``roleRef`` is a ``bladerunner-session-*`` cluster role, with its uid as a
+  one whose ``roleRef`` is a session role, then the session's Roles, each with its uid as a
   precondition.
 
 The reaper (``k8s.reaper``) runs in the same process and deletes what is due even if no
@@ -59,14 +64,18 @@ from bladerunner.k8s.session_rbac import (
     MODE_LABEL,
     OBSERVE,
     SESSION_LABEL,
-    SESSION_ROLE_PREFIX,
     TARGET_POD_ANNOTATION,
     ListedBinding,
     binding_name,
     bindings_path,
+    is_session_ref,
+    is_session_role,
     mode_of,
     read_binding,
+    read_role,
+    roles_path,
     session_binding,
+    session_role,
 )
 from bladerunner.policy.capability import (
     KIND_GRANT,
@@ -87,6 +96,7 @@ GRANT_MODES: Final = {GRANT_OBSERVE: OBSERVE, GRANT_CONTAIN: CONTAIN}
 NOTHING_TO_REGRANT: Final = "nothing_to_regrant"
 ALREADY_GRANTED: Final = "already_granted"
 BINDING_MISMATCH: Final = "binding_mismatch"
+ROLE_MISMATCH: Final = "role_mismatch"
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
@@ -164,7 +174,9 @@ class Granter:
             return GrantOutcome(False, f"api_error_{exc.status}")
         except KubeError:
             return GrantOutcome(False, "api_unreachable")
-        return GrantOutcome(detail not in (NOTHING_TO_REGRANT, BINDING_MISMATCH), detail)
+        return GrantOutcome(
+            detail not in (NOTHING_TO_REGRANT, BINDING_MISMATCH, ROLE_MISMATCH), detail
+        )
 
     def _expiry_refusal(self, expires_at: int | None) -> str | None:
         if expires_at is None:
@@ -178,13 +190,24 @@ class Granter:
 
     def _carry_out(self, order: Order, expires_at: int) -> str:
         collection = bindings_path(order.target.namespace)
+        roles = roles_path(order.target.namespace)
         if order.action == REVOKE:
             for binding in self._session_bindings(order):
                 self._client.delete(f"{collection}/{binding.name}", uid=binding.uid)
+            for role in self._session_roles(order):
+                self._client.delete(f"{roles}/{role.name}", uid=role.uid)
             return "revoked"
         if order.action == REGRANT:
+            bindings = self._session_bindings(order)
+            if not any(mode_of(binding.role) is not None for binding in bindings):
+                return NOTHING_TO_REGRANT  # no Role is made fresh without a binding to use it
+            if any(mode_of(binding.role) == OBSERVE for binding in bindings):
+                # The observe Role is made fresh only for the observe binding that uses it.
+                for role in self._session_roles(order):
+                    self._client.delete(f"{roles}/{role.name}", uid=role.uid)
+                    self._create_role(order, expires_at)
             regranted = False
-            for binding in self._session_bindings(order):
+            for binding in bindings:
                 mode = mode_of(binding.role)
                 if mode is None:
                     continue
@@ -193,13 +216,38 @@ class Granter:
                 regranted = True
             return "regranted" if regranted else NOTHING_TO_REGRANT
         mode = GRANT_MODES[order.action]
+        if mode == OBSERVE:
+            try:
+                self._create_role(order, expires_at)
+            except Conflict:
+                # A retried grant (W5): the Role is the session's exactly, or nothing is bound.
+                if not self._same(
+                    roles_path(order.target.namespace), self._role(order, expires_at)
+                ):
+                    return ROLE_MISMATCH
         try:
             self._create(order, mode, expires_at)
         except Conflict:
-            if mode != CONTAIN:
-                raise
-            return self._existing_contain(order)
+            if mode == CONTAIN:
+                return self._existing_contain(order)
+            expected = self._binding(order, mode, expires_at)
+            same = self._same(bindings_path(order.target.namespace), expected)
+            return ALREADY_GRANTED if same else BINDING_MISMATCH
         return "granted"
+
+    def _same(self, collection: str, expected: dict[str, Any]) -> bool:
+        """Whether the object of ``expected``'s name in ``collection`` is ``expected``: its labels,
+        annotations, rules, roleRef and subjects, every one (a retried grant_observe, W5)."""
+        found = self._client.get(f"{collection}/{expected['metadata']['name']}")
+        metadata = found.get("metadata")
+        if type(metadata) is not dict:
+            return False
+        want = expected["metadata"]
+        return (
+            metadata.get("labels") == want.get("labels")
+            and metadata.get("annotations") == want.get("annotations")
+            and all(found.get(key) == expected.get(key) for key in ("rules", "roleRef", "subjects"))
+        )
 
     def _existing_contain(self, order: Order) -> str:
         """``already_granted`` if the session's contain binding is the one this order would
@@ -229,14 +277,43 @@ class Granter:
         )
         return ALREADY_GRANTED if same else BINDING_MISMATCH
 
-    def _create(self, order: Order, mode: str, expires_at: int) -> None:
-        body = session_binding(
+    def _role(self, order: Order, expires_at: int) -> dict[str, Any]:
+        return session_role(
+            session_id=order.session_id,
+            namespace=order.target.namespace,
+            target_pod=order.target.name,
+            expires_at=expires_at,
+        )
+
+    def _create_role(self, order: Order, expires_at: int) -> None:
+        self._client.create(roles_path(order.target.namespace), self._role(order, expires_at))
+
+    def _session_roles(self, order: Order) -> list[ListedBinding]:
+        """The session's observe Roles: labelled with its session and named as one."""
+        found = self._client.get(
+            roles_path(order.target.namespace),
+            {"labelSelector": f"{SESSION_LABEL}={order.session_id}"},
+        )
+        items = found.get("items")
+        if type(items) is not list:
+            raise _Malformed
+        try:
+            listed = [read_role(item) for item in items]
+        except ValueError:
+            raise _Malformed from None
+        return [role for role in listed if is_session_role(role.name)]
+
+    def _binding(self, order: Order, mode: str, expires_at: int) -> dict[str, Any]:
+        return session_binding(
             session_id=order.session_id,
             mode=mode,
             namespace=order.target.namespace,
             target_pod=order.target.name,
             expires_at=expires_at,
         )
+
+    def _create(self, order: Order, mode: str, expires_at: int) -> None:
+        body = self._binding(order, mode, expires_at)
         self._client.create(bindings_path(order.target.namespace), body)
 
     def _session_bindings(self, order: Order) -> list[ListedBinding]:
@@ -254,7 +331,7 @@ class Granter:
             raise _Malformed from None
         session = []
         for binding in bindings:
-            if not binding.role.startswith(SESSION_ROLE_PREFIX):
+            if not is_session_ref(binding.role):
                 logger.warning(
                     "%s: binding %s is not a session binding", order.session_id, binding.name
                 )

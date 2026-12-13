@@ -28,7 +28,8 @@ IMAGE = re.compile(
     r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$"
 )
 WRITE_VERBS = {"create", "update", "patch", "delete", "deletecollection", "escalate", "bind", "*"}
-SESSION_ROLES = {"bladerunner-session-observe", "bladerunner-session-contain"}
+SESSION_ROLES = {"bladerunner-session-contain"}  # observe is a Role per session (E5)
+SESSION_ROLE = re.compile(r"^br-hs-[0-9a-f]{16}-observe$")
 SA_PREFIX = f"system:serviceaccount:{NAMESPACE}:"
 
 
@@ -164,15 +165,21 @@ def test_the_sensor_image_in_the_admission_policy_is_a_digest() -> None:
     policy = _named("ValidatingAdmissionPolicy", "bladerunner-sensor-attach")
     (variable,) = [v for v in policy["spec"]["variables"] if v["name"] == "sensorImage"]
     literal = variable["expression"].strip("'\"")
-    assert IMAGE.fullmatch(literal), literal  # a placeholder until block e, but in digest form
+    assert IMAGE.fullmatch(literal), literal  # written by scripts/build_images.py
 
 
 # --- ServiceAccounts ------------------------------------------------------------------------------
 
 
-def test_there_are_three_service_accounts_and_no_inference_one() -> None:
+def test_there_are_four_service_accounts_and_no_inference_one() -> None:
+    """The three processes' and, since TASK-014 E7b, CCHIA's collectors' (no pod runs as it)."""
     accounts = {sa["metadata"]["name"] for sa in _of("ServiceAccount")}
-    assert accounts == {"bladerunner-controller", "bladerunner-granter", "bladerunner-actuator"}
+    assert accounts == {
+        "bladerunner-controller",
+        "bladerunner-granter",
+        "bladerunner-actuator",
+        "bladerunner-cchia",
+    }
     assert not any("infer" in name for name in accounts)
     for account in _of("ServiceAccount"):
         assert account["metadata"]["namespace"] == NAMESPACE
@@ -192,7 +199,11 @@ def test_the_controller_only_reads_at_rest_in_each_huntable_namespace() -> None:
             assert set(rule["verbs"]) <= {"get", "list", "watch"}, rule
             resources = set(rule["resources"])
             assert not resources & {"secrets", "pods/exec", "pods/log", "leases", "*"}, rule
-            assert "resourceNames" not in rule
+            if resources == {"namespaces"}:  # W2: its own namespace's labels, nothing else
+                assert rule["verbs"] == ["get"], rule
+                assert rule["resourceNames"] == [binding["metadata"]["namespace"]], rule
+            else:
+                assert "resourceNames" not in rule
 
 
 def test_the_controller_role_lists_the_objects_of_section_3() -> None:
@@ -205,6 +216,7 @@ def test_the_controller_role_lists_the_objects_of_section_3() -> None:
         }
         assert granted == {
             ("", "pods"),
+            ("", "namespaces"),  # W2: is the target namespace restricted?
             ("apps", "deployments"),
             ("apps", "replicasets"),
             ("apps", "statefulsets"),
@@ -319,14 +331,19 @@ def test_the_key_secrets_are_examples_never_applied() -> None:
 # --- the granter ----------------------------------------------------------------------------------
 
 
-def test_the_granter_binds_only_the_two_session_roles_and_never_escalates() -> None:
+def test_the_granter_binds_only_the_session_roles_and_escalates_roles_only() -> None:
+    """E5: creating the session Role needs ``escalate`` on roles (the API's minimum: holding the
+    Role's rights would give the granter the logs of every pod), and binding it ``bind`` on roles;
+    both are pinned by the ``bladerunner-session-role`` and ``-rolebinding`` admission policies."""
     pairs = _bound_roles(SA_PREFIX + "bladerunner-granter")
     assert {binding["metadata"]["namespace"] for binding, _ in pairs} == set(_huntable())
     for binding, role in pairs:
         assert binding["kind"] == "RoleBinding" and role["kind"] == "Role"
         verbs_by_resource: dict[str, set[str]] = {}
         for rule in _rules_of(role):
-            assert not set(rule["verbs"]) & {"escalate", "update", "patch", "*"}, rule
+            assert not set(rule["verbs"]) & {"update", "patch", "*"}, rule
+            if "escalate" in rule["verbs"]:
+                assert rule["resources"] == ["roles"], rule
             for resource in rule["resources"]:
                 verbs_by_resource.setdefault(resource, set()).update(rule["verbs"])
             if "clusterroles" in rule["resources"]:
@@ -334,6 +351,7 @@ def test_the_granter_binds_only_the_two_session_roles_and_never_escalates() -> N
                 assert set(rule["resourceNames"]) == SESSION_ROLES
         assert verbs_by_resource == {
             "rolebindings": {"create", "delete", "get", "list", "watch"},
+            "roles": {"create", "delete", "get", "list", "escalate", "bind"},
             "clusterroles": {"bind"},
         }
 
@@ -350,9 +368,14 @@ def _grants(role: dict[str, Any]) -> dict[tuple[str, str], set[str]]:
     return out
 
 
-def test_the_observe_role_attaches_a_sensor_and_reads_its_log() -> None:
-    role = _named("ClusterRole", "bladerunner-session-observe")
-    assert _grants(role) == {("", "pods/ephemeralcontainers"): {"patch"}, ("", "pods/log"): {"get"}}
+def test_no_cluster_role_grants_observe_on_every_pod() -> None:
+    """E5: observe is the per-session Role ``br-<session>-observe`` that names the target pod; no
+    manifest holds a role that would grant it on every pod of a namespace."""
+    for role in _of("ClusterRole") + _of("Role"):
+        assert role["metadata"]["name"] != "bladerunner-session-observe"
+        for rule in _rules_of(role):
+            touched = set(rule.get("resources", [])) & {"pods/ephemeralcontainers", "pods/log"}
+            assert not touched, (role["metadata"]["name"], rule)
 
 
 def test_the_contain_role_writes_namespaced_objects_and_the_calico_policy() -> None:
@@ -392,7 +415,8 @@ def test_the_rolebinding_shape_policy_limits_the_granter() -> None:
     assert any("rolebindings" in r["resources"] and "CREATE" in r["operations"] for r in rules)
     text = _expressions(policy)
     for needle in [
-        "bladerunner-session-observe",
+        "object.roleRef.kind == 'Role'",
+        "'-observe'",
         "bladerunner-session-contain",
         "bladerunner-controller",
         "bladerunner-actuator",
@@ -479,9 +503,7 @@ def test_the_sessions_evidence_lives_in_the_engine_and_the_controller_knows_no_k
     assert resolver.get("readOnly") is True  # the engine connects, it never writes there
     assert _volume_mounts(controller)["resolver-socket"].get("readOnly", False) is False
     assert "emptyDir" in volumes["resolver-socket"]
-    controller_config = json.loads(
-        _named("ConfigMap", "bladerunner-controller-config")["data"]["config.json"]
-    )
+    controller_config = json.loads(_controller_config()["data"]["config.json"])
     engine_config = json.loads(
         _named("ConfigMap", "bladerunner-engine-config")["data"]["config.json"]
     )
@@ -490,6 +512,11 @@ def test_the_sessions_evidence_lives_in_the_engine_and_the_controller_knows_no_k
     assert "evidence_dir" not in controller_config
     uids = {c["name"]: c["securityContext"]["runAsUser"] for c in spec["containers"]}
     assert controller_config["engine_uid"] == uids["engine"]
+    # TASK-014 E7: the controller attaches the image the sensor-attach policy admits, no other
+    vap = (ROOT / "deploy" / "k8s" / "bladerunner-system" / "vap-sensor-attach.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert f"'{controller_config['sensor_image']}'" in vap
     assert engine_config["resolver_socket"] == controller_config["resolver_socket"]
     assert engine_config["engine_socket"] == controller_config["engine_socket"]
     assert engine_config["evidence_dir"] == "/var/lib/bladerunner/evidence"
@@ -626,3 +653,174 @@ def test_the_receivers_are_ready_only_once_they_listen(deployment: str) -> None:
     (container,) = _pod(deployment)["containers"]
     assert container["readinessProbe"]["tcpSocket"]["port"] == "orders"
     assert {p["name"] for p in container["ports"]} == {"orders"}
+
+
+def test_the_session_role_policy_pins_the_roles_shape_and_its_author() -> None:
+    """E5: the shape of ``br-<session>-observe``: exactly the two rules, one resourceName equal to
+    the target-pod annotation, the session label, created by the granter only."""
+    policy, _ = _policy_and_binding("bladerunner-session-role")
+    rules = policy["spec"]["matchConstraints"]["resourceRules"]
+    assert any(
+        r["resources"] == ["roles"] and set(r["operations"]) == {"CREATE", "UPDATE"} for r in rules
+    )
+    text = _expressions(policy)
+    for needle in [
+        SA_PREFIX + "bladerunner-granter",
+        "pods/ephemeralcontainers",
+        "pods/log",
+        "'patch'",
+        "'get'",
+        "resourceNames",
+        "size(object.rules) == 2",
+        "bladerunner.io/session",
+        "bladerunner.io/target-pod",
+        "bladerunner.io/expires-at",
+        "duration('8h')",
+        "^br-hs-[0-9a-f]{16}-observe$",
+    ]:
+        assert needle in text, needle
+    conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
+    assert "bladerunner-granter" in conditions and "-observe" in conditions
+    kustomization = yaml.safe_load((SYSTEM / "kustomization.yaml").read_text(encoding="utf-8"))
+    assert "vap-session-role.yaml" in kustomization["resources"]
+
+
+# --- TASK-014 E7b: CCHIA's collectors read the scope namespace and nothing else ----------------------
+
+
+def test_the_cchia_account_only_gets_and_lists_in_the_huntable_namespaces() -> None:
+    applied = _applied()
+    (account,) = [
+        d for d in _of("ServiceAccount", applied) if d["metadata"]["name"] == "bladerunner-cchia"
+    ]
+    assert account["metadata"]["namespace"] == "bladerunner-system"
+    assert account.get("automountServiceAccountToken") is False
+    roles = [d for d in _of("Role", applied) if d["metadata"]["name"] == "bladerunner-cchia-read"]
+    assert sorted(r["metadata"]["namespace"] for r in roles) == sorted(_huntable())
+    for role in roles:
+        for rule in role["rules"]:
+            assert rule["verbs"] == ["get", "list"], rule
+            assert not {"secrets", "configmaps", "pods/log", "pods/exec"} & set(rule["resources"])
+            assert "*" not in rule["resources"] and "*" not in rule.get("apiGroups", [])
+            assert "resourceNames" not in rule
+    bindings = [
+        d for d in _of("RoleBinding", applied) if d["metadata"]["name"] == "bladerunner-cchia-read"
+    ]
+    assert sorted(b["metadata"]["namespace"] for b in bindings) == sorted(_huntable())
+    for binding in bindings:
+        assert binding["roleRef"] == {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": "bladerunner-cchia-read",
+        }
+        assert binding["subjects"] == [
+            {
+                "kind": "ServiceAccount",
+                "name": "bladerunner-cchia",
+                "namespace": "bladerunner-system",
+            }
+        ]
+    # Nothing cluster-wide: no ClusterRoleBinding names it, and no pod runs as it.
+    for doc in _of("ClusterRoleBinding", applied):
+        assert "bladerunner-cchia" not in json.dumps(doc)
+    for doc in _of("Deployment", applied):
+        assert doc["spec"]["template"]["spec"].get("serviceAccountName") != "bladerunner-cchia"
+
+
+# --- e3 fix round 1: a fresh sensor per signed extension ------------------------------------------
+
+
+def test_the_sensor_attach_policy_admits_one_numbered_sensor_per_extension() -> None:
+    """br-sensor-<session> at the open and br-sensor-<session>-<n> for the n-th signed extension,
+    n from 1 to hunt.session.MAX_EXTENSIONS, the cap the engine enforces whatever the policy
+    says; one sensor per patch."""
+    from bladerunner.hunt.session import MAX_EXTENSIONS
+
+    rules = _sensor_rules()
+    named = rules["a sensor is named br-sensor-<session> or br-sensor-<session>-<n>"]
+    session = "params.metadata.labels['bladerunner.io/session']"
+    assert f"c.name == 'br-sensor-' + {session}" in named
+    assert f"c.name.matches('^br-sensor-' + {session} + '-[1-{MAX_EXTENSIONS}]$')" in named
+    assert MAX_EXTENSIONS < 10  # one digit: the character class is the whole bound
+    assert rules["a patch adds one sensor"] == "size(variables.added) == 1"
+
+
+# --- e3 fix round 1 (review I2): the controller's immutable config is named by its content -------
+
+CONTROLLER_CONFIG = "bladerunner-controller-config-"
+
+
+def _controller_config() -> dict[str, Any]:
+    (found,) = [c for c in _of("ConfigMap") if c["metadata"]["name"].startswith(CONTROLLER_CONFIG)]
+    return found
+
+
+def test_the_controllers_config_is_named_by_the_hash_of_its_content() -> None:
+    """The kubelet keeps an immutable ConfigMap it read under its name: a change of content
+    without a new name would never reach a new pod (and kubectl apply refuses it)."""
+    import hashlib
+
+    config = _controller_config()
+    assert config["immutable"] is True
+    canonical = json.dumps(
+        json.loads(config["data"]["config.json"]), sort_keys=True, separators=(",", ":")
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:10]
+    assert config["metadata"]["name"] == CONTROLLER_CONFIG + digest
+    controller = _named("Deployment", "bladerunner-controller")["spec"]["template"]["spec"]
+    named = [v["configMap"]["name"] for v in controller["volumes"] if "configMap" in v]
+    assert config["metadata"]["name"] in named
+    assert not [
+        n for n in named if n.startswith(CONTROLLER_CONFIG) and n != config["metadata"]["name"]
+    ]
+
+
+# --- fix wave W1: the sensor-attach policy admits one sensor per pod -----------------------------
+
+
+def test_the_sensor_attach_policy_admits_no_sensor_while_another_has_not_terminated() -> None:
+    """A compromised controller's unsigned open/close loop is bounded to one sensor per pod: a
+    ``br-sensor-*`` of the pod that is running, waiting or has no status yet refuses the patch."""
+    rules = _sensor_rules()
+    message = "a pod holds one sensor at a time: an earlier one has not terminated"
+    assert message in rules, sorted(rules)
+    assert rules[message] == "size(variables.liveSensors) == 0"
+    live = " ".join(_sensor_variable("liveSensors").split())
+    for needle in [
+        "variables.before.filter(n, n.startsWith('br-sensor-')",
+        "has(oldObject.status) && has(oldObject.status.ephemeralContainerStatuses)",
+        "oldObject.status.ephemeralContainerStatuses.exists(s, s.name == n",
+        "has(s.state) && has(s.state.terminated)",
+    ]:
+        assert needle in live, needle
+
+
+# --- fix wave W2: the sensor goes to a namespace that enforces restricted ------------------------
+
+
+def test_the_sensor_attach_policy_needs_a_restricted_namespace() -> None:
+    rules = _sensor_rules()
+    message = "a sensor goes to a namespace that enforces the restricted Pod Security Standard"
+    assert message in rules, sorted(rules)
+    for needle in [
+        "has(namespaceObject.metadata.labels)",
+        "namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted'",
+    ]:
+        assert needle in rules[message], needle
+
+
+# --- fix wave W4: the sensor-attach policy pins the remaining fields ------------------------------
+
+
+def test_the_sensor_attach_policy_pins_the_termination_message_and_the_pull_policy() -> None:
+    """With FallbackToLogsOnError the kubelet would copy a failed sensor's last log lines into its
+    status, readable by any get-pods principal; the pull policy is the one deployed."""
+    rules = _sensor_rules()
+    message = "a sensor keeps the default termination message and the deployed pull policy"
+    assert message in rules, sorted(rules)
+    for needle in [
+        "(!has(c.terminationMessagePolicy) || c.terminationMessagePolicy == 'File')",
+        "(!has(c.terminationMessagePath) || c.terminationMessagePath == '/dev/termination-log')",
+        "(!has(c.imagePullPolicy) || c.imagePullPolicy == 'Never')",
+    ]:
+        assert needle in rules[message], needle

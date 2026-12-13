@@ -124,3 +124,25 @@ def test_file_pin_without_the_sha256_prefix_fails(tmp_path: Path) -> None:
     data["files"][0]["sha256"] = data["files"][0]["sha256"].removeprefix("sha256:")
     lock.write_text(json.dumps(data), encoding="utf-8")
     assert p.verify(lock)
+
+
+# --- TASK-014 E7b: the kubectl of CCHIA's collectors is pinned here ---------------------------------
+
+
+def test_the_kubectl_pin_of_each_os_is_the_tool_locks() -> None:
+    lock = json.loads((_SCRIPT.parents[1] / "spikes" / "containment" / "pins.json").read_text())
+    for tool_os in ("linux", "windows"):
+        pinned = lock["downloads"][f"kubectl-{tool_os}-amd64"]["sha256"].removeprefix("sha256:")
+        assert p.kubectl_sha256(tool_os) == pinned
+    assert p.kubectl_sha256() == p.kubectl_sha256("windows" if sys.platform == "win32" else "linux")
+    assert p.kubectl_sha256("plan9") is None
+
+
+def test_a_kubectl_pin_that_is_missing_or_malformed_is_none(tmp_path: Path) -> None:
+    for body in ("{", "[]", '{"downloads": {}}', '{"downloads": {"kubectl-linux-amd64": {}}}'):
+        (tmp_path / "pins.json").write_text(body, encoding="utf-8")
+        assert p.kubectl_sha256("linux", lock=tmp_path / "pins.json") is None
+    bad = {"downloads": {"kubectl-linux-amd64": {"sha256": "sha256:ABC"}}}
+    (tmp_path / "pins.json").write_text(json.dumps(bad), encoding="utf-8")
+    assert p.kubectl_sha256("linux", lock=tmp_path / "pins.json") is None
+    assert p.kubectl_sha256("linux", lock=tmp_path / "absent.json") is None

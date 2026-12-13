@@ -216,7 +216,7 @@ def test_session_events_are_neither_cited_nor_noted(ev: Evidence) -> None:
 
 @pytest.mark.parametrize(
     ("source", "type"),
-    [("agent", "custom"), ("node", "exec"), ("pod", "net"), ("pod", "sensor_status")],
+    [("agent", "custom"), ("node", "exec"), ("pod", "dns"), ("pod", "sensor_status")],
 )
 def test_an_unregistered_pair_is_noted_not_cited_nor_counted(
     ev: Evidence, source: str, type: str

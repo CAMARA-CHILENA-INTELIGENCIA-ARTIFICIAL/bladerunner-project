@@ -519,6 +519,8 @@ def _closed_within(peer: Any, seconds: float) -> bool:
         data = peer.recv(1024)
     except TimeoutError:
         return False
+    except (ConnectionResetError, ConnectionAbortedError):
+        return time.monotonic() - start < seconds  # an abortive close is still a close
     finally:
         peer.close()
     return data == b"" and time.monotonic() - start < seconds
@@ -653,3 +655,21 @@ def test_a_handler_is_free_again_once_its_peer_has_the_answer() -> None:
             peer.close()
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("error", [ConnectionResetError, ConnectionAbortedError])
+def test_an_aborted_close_counts_as_closed(error: type[OSError]) -> None:
+    """Fix round 1, M2: a server close that is abortive (WinError 10053, or a reset on Linux) is
+    still the server dropping the peer, not a test failure."""
+
+    class Peer:
+        def settimeout(self, seconds: float) -> None:
+            pass
+
+        def recv(self, size: int) -> bytes:
+            raise error()
+
+        def close(self) -> None:
+            pass
+
+    assert _closed_within(Peer(), 3.0)

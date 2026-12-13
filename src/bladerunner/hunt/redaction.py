@@ -24,8 +24,9 @@ not detected, among others:
 - a private key given as a list of lines, unless the list starts with its first line (the
   normalizer joins those);
 - a secret written with other Unicode characters, or after a no-break space;
-- a ``.netrc`` value with no other pair of ``.netrc`` next to it, ``sshpass -p``, and a token split
-  between the items of a list.
+- a ``.netrc`` value with no other pair of ``.netrc`` next to it, ``sshpass -p``, ``redis-cli -a``
+  and ``aws configure set`` in text (in a list, read as a command's arguments, they are hidden), and
+  a token split between the items of a list.
 
 In doubt, text is hidden. A hostile agent can use this to hide its own text, so detectors must read
 events before redaction.
@@ -556,8 +557,9 @@ def _hidden_under(name: str) -> int:
     return _TEXT if "token" in name.lower() else _NOTHING
 
 
-# Commands whose `-p` is a password: always, or after the word `login`.
-_PASSWORD_P = ("mysql", "mariadb")
+# Commands whose short flag is a password: `-p` of mysql always (written together or apart), of
+# docker after the word `login`; `-p` of sshpass and `-a` of redis-cli (W3).
+_HIDDEN_VALUE_FLAGS = (("mysql", "-p"), ("mariadb", "-p"), ("sshpass", "-p"), ("redis-cli", "-a"))
 _LOGIN_P = frozenset({"docker", "podman", "nerdctl"})
 
 
@@ -577,7 +579,8 @@ class _Arguments:
         self._previous: object = None
         self._is_curl = False
         self._is_docker = False
-        self._takes_password = False
+        self._hidden_value_flag: str | None = None
+        self._aws = 0  # 1: aws, 2: aws configure, 3: aws configure set
 
     def read(self, item: object) -> tuple[int, int]:
         """What to hide of the next argument, and, if only what follows a part of it, its length."""
@@ -585,11 +588,21 @@ class _Arguments:
         text = _quoted(item)
         hidden = _hidden_after(previous, item, self._is_curl)
         is_option = isinstance(text, str) and text.startswith("-")
-        if self._takes_password and _quoted(previous) == "-p" and not is_option:
+        flag = self._hidden_value_flag
+        if flag is not None and _quoted(previous) == flag and not is_option:
             return _TEXT_AND_NUMBERS, 0
+        before = _quoted(previous)
+        if (
+            self._aws == 3
+            and isinstance(before, str)
+            and before not in ("set", "configure")
+            and _hidden_under(before) != _NOTHING
+            and not is_option
+        ):
+            return _TEXT_AND_NUMBERS, 0  # `aws configure set aws_secret_access_key x`
         if not isinstance(text, str):
             return hidden, 0
-        if self._takes_password and len(text) > 2 and text.startswith("-p"):
+        if flag is not None and len(text) > 2 and text.startswith(flag):
             return hidden, 2
         if self._is_curl and (login := _ATTACHED_LOGIN.match(text)):
             return hidden, login.end(1)
@@ -598,8 +611,15 @@ class _Arguments:
         command = _command_of(text)
         self._is_curl = self._is_curl or command == "curl"
         self._is_docker = self._is_docker or command in _LOGIN_P
-        if command.startswith(_PASSWORD_P) or (self._is_docker and text == "login"):
-            self._takes_password = True
+        if self._aws in (1, 2) and command == ("configure", "set")[self._aws - 1]:
+            self._aws += 1
+        elif command == "aws":
+            self._aws = 1
+        for name, flag in _HIDDEN_VALUE_FLAGS:
+            if command.startswith(name):
+                self._hidden_value_flag = flag
+        if self._is_docker and text == "login":
+            self._hidden_value_flag = "-p"
         return hidden, 0
 
 

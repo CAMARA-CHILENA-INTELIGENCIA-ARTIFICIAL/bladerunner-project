@@ -15,6 +15,11 @@ error: the verifier fails closed. Standard library only.
 The lock's ``downloads`` section (kind, kubectl and flux release URLs with their
 sha256) is not checked here: ``spikes/containment/tools.sh`` (``check_sha``)
 verifies each download against it when it is used, and fails closed there.
+
+``kubectl_sha256`` gives the sha256 of the pinned ``kubectl`` of an OS from that section: the
+only pin the CCHIA runner accepts for its cluster collectors (``bladerunner.cchia.runner``,
+TASK-014 E7b), never one its caller gives. The runner reads it from ``k8s_pins.json``, shipped
+with its package and written from the lock by ``--write-cchia-pins`` (final review M-5).
 """
 
 from __future__ import annotations
@@ -34,6 +39,38 @@ _IMAGE_REF = re.compile(
 )
 _IMAGE_LINE = re.compile(r"^\s*(?:-\s+)?image:\s*['\"]?([^'\"\s#]+)['\"]?\s*(?:#.*)?$")
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
+TOOL_LOCK = Path(__file__).resolve().parents[1] / "spikes" / "containment" / "pins.json"
+
+
+def kubectl_sha256(tool_os: str | None = None, *, lock: Path = TOOL_LOCK) -> str | None:
+    """The hex sha256 of the pinned ``kubectl`` of ``tool_os`` (``linux`` or ``windows``; this
+    machine's by default), or None if the lock has no well-formed pin for it."""
+    if tool_os is None:
+        tool_os = "windows" if sys.platform == "win32" else "linux"
+    try:
+        downloads = json.loads(lock.read_text(encoding="utf-8"))["downloads"]
+        pin = downloads[f"kubectl-{tool_os}-amd64"]["sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if type(pin) is not str or not _SHA256.match(pin):
+        return None
+    return pin.removeprefix("sha256:")
+
+
+def cchia_pins(*, lock: Path = TOOL_LOCK) -> dict[str, dict[str, str]]:
+    """The content of ``src/bladerunner/cchia/k8s_pins.json``, the kubectl pins the CCHIA runner
+    ships with (final review M-5): regenerate it with ``--write-cchia-pins`` when the lock's
+    kubectl changes; a test checks they agree."""
+    pins = {}
+    for tool_os in ("linux", "windows"):
+        pin = kubectl_sha256(tool_os, lock=lock)
+        if pin is None:
+            raise ValueError(f"the lock has no kubectl pin for {tool_os}")
+        pins[f"{tool_os}-amd64"] = f"sha256:{pin}"
+    return {"kubectl": pins}
+
+
+CCHIA_PINS = Path(__file__).resolve().parents[1] / "src" / "bladerunner" / "cchia" / "k8s_pins.json"
 
 
 def image_ref_errors(ref: str) -> list[str]:
@@ -132,8 +169,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("lock", type=Path)
     parser.add_argument("--rendered", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--write-cchia-pins", action="store_true", help=f"write {CCHIA_PINS.name} from the lock"
+    )
     args = parser.parse_args(argv)
     errors = verify(args.lock)
+    if not errors and args.write_cchia_pins:
+        content = json.dumps(cchia_pins(lock=args.lock), indent=2, sort_keys=True) + "\n"
+        CCHIA_PINS.write_text(content, encoding="utf-8", newline="\n")
     if not errors:
         data, _ = _load_lock(args.lock)
         allowed = allowed_images(list(data["images"])) if data else set()  # type: ignore[call-overload]

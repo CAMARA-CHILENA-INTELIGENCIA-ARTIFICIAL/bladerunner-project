@@ -8,8 +8,10 @@ resources:
   - serviceaccounts.yaml
   - rbac-controller.yaml
   - rbac-granter.yaml
+  - rbac-cchia.yaml
   - clusterroles-session.yaml
   - vap-session-rolebinding.yaml
+  - vap-session-role.yaml
   - vap-sensor-attach.yaml
   - configmaps.yaml
   - controller.yaml

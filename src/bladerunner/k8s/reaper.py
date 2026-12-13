@@ -7,12 +7,18 @@ thread that sweeps at start and then every ``REAPER_PERIOD_S`` (15 s), independe
 controller and the engine: with both dead, a session binding still goes. There is no CronJob.
 
 Each sweep lists every rolebinding of each huntable namespace (not only the labelled ones) and
-deletes, with its uid as a precondition, each one that refers to a ``bladerunner-session-*``
-cluster role and:
+deletes, with its uid as a precondition, each one that refers to a session role (a
+``bladerunner-session-*`` cluster role or a session's Role ``br-<session>-observe``) and:
 
 * is past its ``bladerunner.io/expires-at``, or has none that reads as a ``stamp``;
 * or was created ``MAX_LIFETIME`` (8 hours, ``hunt.session.MAX_LIFETIME``) ago or more, or has no
   readable ``creationTimestamp``, whatever its ``expires-at`` says.
+
+It then lists every role of the namespace and deletes, by the same two rules, each session
+Role (TASK-014, E5: named ``br-<session>-observe``, a name the ``bladerunner-session-role``
+admission policy reserves to the granter). A deleted Role is reported as
+``namespace/roles/name``, and a role list that cannot be read whole is counted under
+``namespace/roles``.
 
 A test may lower the lifetime (``max_lifetime``), never raise it; an order cannot change it.
 
@@ -33,11 +39,20 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final, Protocol
 
 from bladerunner.k8s.client import KubeError
-from bladerunner.k8s.session_rbac import SESSION_ROLE_PREFIX, bindings_path, read_binding
+from bladerunner.k8s.session_rbac import (
+    ListedBinding,
+    bindings_path,
+    is_session_ref,
+    is_session_role,
+    read_binding,
+    read_role,
+    roles_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +63,26 @@ LIST_ATTEMPTS: Final = 3  # reads of a namespace's list in one sweep
 MAX_LIFETIME: Final = timedelta(hours=8)  # hunt.session.MAX_LIFETIME; a test checks they agree
 
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+
+
+@dataclass(frozen=True)
+class _Kind:
+    """What the reaper sweeps: rolebindings that refer to a session role, session Roles."""
+
+    resource: str
+    suffix: str  # in what the sweep reports: "" for rolebindings, "/roles" for roles
+    path: Callable[[str], str]
+    read: Callable[[object], ListedBinding]
+    is_session: Callable[[ListedBinding], bool]
+
+    def __str__(self) -> str:
+        return self.resource
+
+
+_BINDINGS: Final = _Kind(
+    "rolebindings", "", bindings_path, read_binding, lambda b: is_session_ref(b.role)
+)
+_ROLES: Final = _Kind("roles", "/roles", roles_path, read_role, lambda r: is_session_role(r.name))
 
 
 class ReaperClient(Protocol):
@@ -96,23 +131,29 @@ class Reaper:
 
     def _sweep(self, namespace: str) -> list[str]:
         deleted: list[str] = []
+        self._sweep_kind(namespace, _BINDINGS, deleted)
+        self._sweep_kind(namespace, _ROLES, deleted)
+        return deleted
+
+    def _sweep_kind(self, namespace: str, kind: _Kind, deleted: list[str]) -> None:
+        key = namespace + kind.suffix
         for _ in range(LIST_ATTEMPTS):
-            problem = self._read_pages(namespace, deleted)
+            problem = self._read_pages(namespace, kind, deleted)
             if problem is None:
-                self.failed_lists.pop(namespace, None)
-                return deleted
-        failed = self.failed_lists[namespace] = self.failed_lists.get(namespace, 0) + 1
+                self.failed_lists.pop(key, None)
+                return
+        failed = self.failed_lists[key] = self.failed_lists.get(key, 0) + 1
         logger.error(
-            "reaper: the rolebindings of %s could not be listed whole (%s), %d sweep(s) in a row",
+            "reaper: the %s of %s could not be listed whole (%s), %d sweep(s) in a row",
+            kind.resource,
             namespace,
             problem,
             failed,
         )
-        return deleted
 
-    def _read_pages(self, namespace: str, deleted: list[str]) -> str | None:
+    def _read_pages(self, namespace: str, kind: _Kind, deleted: list[str]) -> str | None:
         """Read the list page by page, reaping each page. None once read whole, or why not."""
-        collection = bindings_path(namespace)
+        collection = kind.path(namespace)
         cursor = ""  # the list's continue value
         for _ in range(MAX_PAGES):
             query = {"limit": str(PAGE_SIZE)}
@@ -127,27 +168,32 @@ class Reaper:
             following = metadata.get("continue", "") if type(metadata) is dict else None
             if type(items) is not list or type(following) is not str:
                 return "malformed"
-            self._reap(namespace, collection, items, deleted)
+            self._reap(namespace, kind, collection, items, deleted)
             if not following:
                 return None
             cursor = following
         return "too_many_pages"
 
     def _reap(
-        self, namespace: str, collection: str, items: list[object], deleted: list[str]
+        self,
+        namespace: str,
+        kind: _Kind,
+        collection: str,
+        items: list[object],
+        deleted: list[str],
     ) -> None:
         now = self._clock()
         for item in items:
             try:
-                binding = read_binding(item)
+                binding = kind.read(item)
             except ValueError:
-                logger.warning("reaper: a malformed rolebinding in %s was skipped", namespace)
+                logger.warning("reaper: a malformed item of %s in %s was skipped", kind, namespace)
                 continue
-            if not binding.role.startswith(SESSION_ROLE_PREFIX):
+            if not kind.is_session(binding):
                 continue
             expired = binding.expires_at is None or now >= binding.expires_at
             too_old = binding.created_at is None or now - binding.created_at >= self._lifetime_s
-            name = f"{namespace}/{binding.name}"
+            name = f"{namespace}{kind.suffix}/{binding.name}"
             if not (expired or too_old) or name in deleted:
                 continue
             try:

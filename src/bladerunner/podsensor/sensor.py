@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The pod sensor (TASK-014, ADR-014 5): the program of the ephemeral container ``br-sensor-<sid>``.
+
+It shares the target container's process namespace and reads ``/proc``: for each process its
+argv (``cmdline``) and uid (``status``), and the TCP sockets of ``/proc/net/tcp`` and ``tcp6``.
+It never reads a process's environment, executable link, working folder, open files or memory.
+It does not see file events: it says so ("file events: no evidence"), it does not report "clean".
+
+It writes one JSON object per line on stdout, ASCII only, each line at most ``MAX_LINE_BYTES``,
+with a rising sequence number and a heartbeat; the controller reads that stream as hostile data
+(``pods/log``). Each argv is bounded (``MAX_ARGV_ITEMS`` items of ``MAX_ARG_CHARS``), and the
+high-confidence secret shapes are omitted before anything is written, because the kubelet keeps
+this stdout as the container's log for the pod's life (W3): the value after a flag whose name looks
+sensitive, ``Authorization:`` header values, ``Bearer`` and ``Basic`` tokens, the password of a URL
+and an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` assignments
+(quoted or not; names ending in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS or PWD), the glued
+``-p`` of mysql and mariadb, the ``-p`` of sshpass and the ``-a`` of redis-cli (glued or apart),
+the password of curl's ``-u`` and ``--user``, and ``aws configure set``'s secret. The tool is
+recognised anywhere in the command line, behind ``sudo``, ``env``, ``timeout`` and the like, and
+with options before ``aws``'s subcommand. The controller redacts again before storing (ADR-011).
+
+It takes no argument and no environment (the admission policy forbids both): it stops by itself
+``LIFETIME_S`` after it starts, the longest a hunt session can last. The controller knows the
+session from the container's name. With a service account token mounted it stops at once with a
+declared status: a sensor must hold no credential. Standard library only, no network, no
+subprocess, no ``bladerunner`` import: the sensor image copies this file alone.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import re
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, TextIO
+
+INTERVAL_S = 2.0
+HEARTBEAT_S = 30.0
+LIFETIME_S = 4 * 3600
+MAX_LINE_BYTES = 64 * 1024
+MAX_ARGV_ITEMS = 256
+MAX_ARG_CHARS = 4096
+MAX_PROCS_PER_SCAN = 4096
+MAX_SEEN = 65536
+OMITTED = "[omitted]"
+TRUNCATED = "[truncated]"
+SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_TOKEN_PRESENT = 3
+EXIT_NO_PROC = 4
+EXIT_FS_ERROR = 5
+
+_SENSITIVE = re.compile(r"pass|secret|token|key|credential|auth|cookie|session", re.IGNORECASE)
+# The high-confidence shapes, redacted before anything is written (W3): the kubelet keeps this
+# stdout as the container's log for the pod's life, outside Bladerunner. The controller redacts
+# again before storing (ADR-011).
+_HEADER = re.compile(r"(?i)\b((?:proxy-)?authorization\s*:\s*)((?:bearer|basic)\s+)?[^\"'\r\n]+")
+_BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
+_USERINFO = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
+_URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
+_ASSIGNED = re.compile(
+    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd))="
+    r"(?:'[^']*'|\"[^\"]*\"|[^\s&;\"']+)"
+)
+# Tools whose short flag takes a password: written together (``-pX``) and, for some, apart.
+_GLUED_FLAG = {"mysql": "-p", "mariadb": "-p", "sshpass": "-p", "redis-cli": "-a"}
+_APART_FLAG = {"sshpass": "-p", "redis-cli": "-a"}
+_TCP_STATES = {
+    "01": "ESTABLISHED",
+    "02": "SYN_SENT",
+    "03": "SYN_RECV",
+    "04": "FIN_WAIT1",
+    "05": "FIN_WAIT2",
+    "06": "TIME_WAIT",
+    "07": "CLOSE",
+    "08": "CLOSE_WAIT",
+    "09": "LAST_ACK",
+    "0A": "LISTEN",
+    "0B": "CLOSING",
+}
+
+
+class _Emitter:
+    def __init__(self, out: TextIO, clock: Callable[[], float]) -> None:
+        self._out = out
+        self._clock = clock
+        self._seq = 0
+
+    def emit(self, source: str, kind: str, data: dict[str, Any]) -> None:
+        self._seq += 1
+        event = {
+            "seq": self._seq,
+            "ts": self._clock(),
+            "source": source,
+            "kind": kind,
+            "data": data,
+        }
+        line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
+        argv = data.get("argv")
+        while len(line) + 1 > MAX_LINE_BYTES and isinstance(argv, list) and argv:
+            # halve while far over the cap, then drop one item at a time; the cap counts the "\n"
+            keep = len(argv) // 2 if len(line) > 2 * MAX_LINE_BYTES else len(argv) - 1
+            del argv[keep:]
+            data["truncated"] = True
+            line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
+        self._out.write(line + "\n")
+        self._out.flush()
+
+    def status(self, status: str, reason: str) -> None:
+        self.emit("sensors", "sensor_status", {"sensor": "pod", "status": status, "reason": reason})
+
+
+def _bounded_argv(raw: bytes) -> tuple[list[str], bool]:
+    items = raw.rstrip(b"\0").split(b"\0")
+    truncated = len(items) > MAX_ARGV_ITEMS
+    argv: list[str] = []
+    omit_next = False
+    for item in items[:MAX_ARGV_ITEMS]:
+        text = item.decode("utf-8", errors="backslashreplace")
+        if len(text) > MAX_ARG_CHARS:
+            text = text[:MAX_ARG_CHARS] + TRUNCATED
+            truncated = True
+        if omit_next:
+            argv.append(OMITTED)
+            omit_next = False
+            continue
+        if text.startswith("-"):
+            name, sep, _ = text.partition("=")
+            if _SENSITIVE.search(name):
+                if sep:
+                    text = name + "=" + OMITTED
+                else:
+                    omit_next = True
+        argv.append(text)
+    return _redact(argv), truncated
+
+
+def _tool(item: str) -> str | None:
+    """The known tool an argv item runs, by its program's name (``mysqldump`` is a ``mysql``
+    tool), wherever it stands: behind ``sudo``, ``env``, ``timeout`` and the like."""
+    name = item.rsplit("/", 1)[-1].lower()
+    return next((tool for tool in _GLUED_FLAG if name.startswith(tool)), None)
+
+
+def _curl_login(text: str) -> str:
+    """``user:password`` with the password omitted; a user alone is kept (curl asks)."""
+    user, sep, _ = text.partition(":")
+    return user + ":" + OMITTED if sep else text
+
+
+def _redact(argv: list[str]) -> list[str]:
+    """``argv`` with the high-confidence secret shapes omitted (W3). The tool is recognised at any
+    position (round 2, I1), as the controller's stage does: a wrapper or the tool's own options
+    before its subcommand never hide it."""
+    out: list[str] = []
+    glued: str | None = None
+    apart: str | None = None
+    aws = 0  # 1 after ``aws``, 2 after its ``configure``, 3 after ``set``
+    curl = False
+    previous = ""
+    for text in argv:
+        hidden = (apart is not None and previous == apart and not text.startswith("-")) or (
+            aws == 3 and previous != "set" and _SENSITIVE.search(previous) is not None
+        )
+        if hidden:
+            out.append(OMITTED)
+            previous = text
+            continue
+        if curl and previous in ("-u", "--user"):
+            text = _curl_login(text)
+        elif curl and text.startswith("--user="):
+            text = "--user=" + _curl_login(text.removeprefix("--user="))
+        elif curl and text.startswith("-u") and len(text) > 2:
+            text = "-u" + _curl_login(text[2:])
+        if glued is not None and len(text) > 2 and text.startswith(glued) and text != OMITTED:
+            text = glued + OMITTED
+        tool = None if text.startswith("-") else _tool(text)
+        if tool is not None:
+            glued, apart = _GLUED_FLAG[tool], _APART_FLAG.get(tool)
+        name = text.rsplit("/", 1)[-1].lower()
+        if name == "aws":
+            aws = 1
+        elif (aws, text) in ((1, "configure"), (2, "set")):
+            aws += 1
+        curl = curl or name == "curl"
+        text = _HEADER.sub(lambda m: m.group(1) + (m.group(2) or "") + OMITTED, text)
+        text = _BEARER.sub(lambda m: m.group(1) + OMITTED, text)
+        text = _USERINFO.sub(lambda m: m.group(1) + OMITTED + "@", text)
+        text = _URL_TOKEN.sub(lambda m: m.group(1) + OMITTED + "@", text)
+        text = _ASSIGNED.sub(lambda m: m.group(1) + "=" + OMITTED, text)
+        out.append(text)
+        previous = text
+    return out
+
+
+def _read_status_uid(folder: Path) -> int:
+    for line in (folder / "status").read_text(encoding="ascii", errors="replace").splitlines():
+        if line.startswith("Uid:"):
+            return int(line.split()[1])
+    raise ValueError("no Uid line")
+
+
+def _proc_key(pid: int, raw: bytes) -> bytes:
+    """A fixed-size dedupe key: the memory of the seen set does not grow with argv."""
+    return hashlib.blake2b(pid.to_bytes(4, "big") + raw, digest_size=16).digest()
+
+
+def _processes(proc: Path, own: str) -> tuple[list[tuple[bytes, dict[str, Any]]], int]:
+    """The newest ``MAX_PROCS_PER_SCAN`` processes as (key, event data), and how many were listed."""
+    found: list[tuple[bytes, dict[str, Any]]] = []
+    folders = sorted((p for p in proc.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
+    for folder in folders[-MAX_PROCS_PER_SCAN:]:
+        if folder.name == own:
+            continue
+        try:
+            raw = (folder / "cmdline").read_bytes()
+            uid = _read_status_uid(folder)
+        except (OSError, ValueError, IndexError):
+            continue  # gone between the listing and the read, or unreadable: nothing to report
+        if not raw:
+            continue  # a kernel thread or a zombie
+        argv, truncated = _bounded_argv(raw)
+        data: dict[str, Any] = {"argv": argv, "pid": int(folder.name), "uid": uid}
+        if truncated:
+            data["truncated"] = True
+        found.append((_proc_key(int(folder.name), raw), data))
+    return found, len(folders)
+
+
+def _address(hex_addr: str) -> str:
+    packed = bytes.fromhex(hex_addr)
+    if len(packed) == 4:
+        return str(ipaddress.IPv4Address(packed[::-1]))
+    words = b"".join(packed[i : i + 4][::-1] for i in range(0, len(packed), 4))
+    return str(ipaddress.IPv6Address(words))
+
+
+def _connections(proc: Path) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    for name in ("tcp", "tcp6"):
+        try:
+            lines = (proc / "net" / name).read_text(encoding="ascii", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            fields = line.split()
+            try:
+                local, remote, state = fields[1], fields[2], _TCP_STATES.get(fields[3], "OTHER")
+                addr, port = (local if state == "LISTEN" else remote).split(":")
+                found.append(
+                    {"dst": _address(addr), "port": int(port, 16), "proto": "tcp", "state": state}
+                )
+            except (IndexError, ValueError):
+                continue
+    return found
+
+
+class _Seen:
+    """What was already reported, at most ``MAX_SEEN`` keys; the oldest are forgotten first."""
+
+    def __init__(self) -> None:
+        self._keys: dict[Any, None] = {}
+        self.forgot = False
+
+    def add(self, key: Any) -> bool:
+        if key in self._keys:
+            return False
+        while len(self._keys) >= MAX_SEEN:
+            del self._keys[next(iter(self._keys))]
+            self.forgot = True
+        self._keys[key] = None
+        return True
+
+
+def run(
+    *,
+    proc: Path,
+    out: TextIO,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    until: float,
+    sa_dir: Path,
+) -> int:
+    """Report what ``proc`` shows until ``clock()`` reaches ``until``; return the exit code."""
+    emitter = _Emitter(out, clock)
+    try:
+        token = sa_dir.exists()
+    except OSError:
+        emitter.status("UNAVAILABLE", "cannot check for a service account token")
+        return EXIT_FS_ERROR
+    if token:
+        emitter.status("UNAVAILABLE", "service account token mounted")
+        return EXIT_TOKEN_PRESENT
+    if not proc.is_dir():
+        emitter.status("UNAVAILABLE", "cannot read /proc")
+        return EXIT_NO_PROC
+    emitter.status(
+        "AVAILABLE",
+        f"processes polled every {INTERVAL_S:g} s and tcp sockets from /proc; "
+        "shorter-lived processes: no evidence; file events: no evidence",
+    )
+    try:
+        own = (proc / "self").resolve().name
+    except OSError:
+        own = ""
+    try:
+        return _loop(proc, own, emitter, clock, sleep, until)
+    except OSError as exc:
+        emitter.status("UNAVAILABLE", f"cannot read /proc: {type(exc).__name__}")
+        return EXIT_FS_ERROR
+
+
+def _loop(
+    proc: Path,
+    own: str,
+    emitter: _Emitter,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    until: float,
+) -> int:
+    procs, nets = _Seen(), _Seen()
+    declared_forgetting = False
+    capped = False  # declared when the cap is reached, again only after it was left
+    last_beat = clock()
+    while True:
+        found, listed = _processes(proc, own)
+        if listed > MAX_PROCS_PER_SCAN and not capped:
+            emitter.status(
+                "DEGRADED", f"process cap reached: {listed} seen, {MAX_PROCS_PER_SCAN} scanned"
+            )
+        capped = listed > MAX_PROCS_PER_SCAN
+        for key, data in found:
+            if procs.add(key):
+                emitter.emit("pod", "exec", data)
+        for data in _connections(proc):
+            if nets.add(tuple(sorted(data.items()))):
+                emitter.emit("pod", "net", data)
+        if (procs.forgot or nets.forgot) and not declared_forgetting:
+            emitter.status(
+                "DEGRADED", "dedupe cap reached: oldest entries forgotten, repeats possible"
+            )
+            declared_forgetting = True
+        now = clock()
+        if now >= until:
+            emitter.status("UNAVAILABLE", "until reached")
+            return EXIT_OK
+        if now - last_beat >= HEARTBEAT_S:
+            emitter.emit("sensors", "heartbeat", {"sensor": "pod"})
+            last_beat = now
+        sleep(INTERVAL_S)
+
+
+def main(argv: list[str]) -> int:
+    if argv:
+        sys.stderr.write("the pod sensor takes no arguments\n")
+        return EXIT_USAGE
+    started = time.time()
+    return run(
+        proc=Path("/proc"),
+        out=sys.stdout,
+        clock=time.time,
+        sleep=time.sleep,
+        until=started + LIFETIME_S,
+        sa_dir=Path(SA_DIR),
+    )
+
+
+if __name__ == "__main__":  # pragma: no cover - the image's entrypoint
+    sys.exit(main(sys.argv[1:]))

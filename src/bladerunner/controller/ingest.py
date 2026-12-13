@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import socket
 import threading
@@ -42,6 +43,7 @@ from bladerunner.hunt.redaction_worker import RedactionLost, RedactionWorker
 from bladerunner.hunt.session import _with_signals
 
 MAX_SESSIONS: Final = 16
+_CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 REDACTION_REFUSED: Final = "redaction_refused"
 EVIDENCE_LOST: Final = "evidence_lost"
 
@@ -149,6 +151,23 @@ class SensorIngest:
             return _empty(source, kind, REDACTION_REFUSED, {})
         return redacted.content
 
+    def status(self, session_id: str, status: str, reason: str) -> object:
+        """Declare the session's pod sensor ``DEGRADED`` or ``UNAVAILABLE`` with a fixed code
+        (the stream reader's, TASK-014 E4; never the sensor's text)."""
+        if status not in ("DEGRADED", "UNAVAILABLE") or not _CODE.fullmatch(reason):
+            raise ValueError("a status is DEGRADED or UNAVAILABLE with an identifier code")
+        args = {"session_id": session_id, "status": status, "reason": reason}
+        return self._send("session.sensor_status", args)
+
+    def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> object:
+        """Name in the evidence a signed extension's fresh sensor and its target container."""
+        args = {"session_id": session_id, "sensor": sensor, "target_container": target_container}
+        reply = self._send("session.sensor_attached", args)
+        citation = reply.get("citation") if isinstance(reply, dict) else None
+        if not isinstance(citation, str):
+            raise WireError("the engine's answer is malformed")
+        return citation
+
     def ingest(
         self,
         session_id: str,
@@ -156,15 +175,23 @@ class SensorIngest:
         type: str,
         payload: object,
         observed_at: object = None,
+        *,
+        sensor: str | None = None,
     ) -> str:
-        """Normalize, redact and send one observation; return its citation in the evidence."""
+        """Normalize, redact and send one observation; return its citation in the evidence.
+        ``sensor``: the controller's name of the sensor container it was read from."""
         with self._lock:
             session = self._sessions[session_id]
         event = self._event(session, source, type, payload, observed_at)
-        reply = self._send(
-            "session.record",
-            {"session_id": session_id, "source": source, "type": type, "event": event},
-        )
+        args: dict[str, object] = {
+            "session_id": session_id,
+            "source": source,
+            "type": type,
+            "event": event,
+        }
+        if sensor is not None:
+            args["sensor"] = sensor
+        reply = self._send("session.record", args)
         citation = reply.get("citation") if isinstance(reply, dict) else None
         if not isinstance(citation, str):
             raise WireError("the engine's answer is malformed")

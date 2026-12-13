@@ -1,0 +1,553 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The pod sensor (TASK-014, E1): a standard-library program that reads a fake ``/proc`` here.
+Its output is hostile data for the controller, so it bounds everything it writes."""
+
+from __future__ import annotations
+
+import ast
+import io
+import json
+from pathlib import Path
+
+import pytest
+
+from bladerunner.podsensor import sensor
+
+SOURCE = Path(sensor.__file__)
+
+
+def _proc(tmp_path: Path) -> Path:
+    proc = tmp_path / "proc"
+    (proc / "net").mkdir(parents=True)
+    (proc / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n"
+        "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000\n"
+        "   1: 0100007F:C350 0200000A:01BB 01 00000000:00000000 00:00000000 00000000  1000\n",
+        encoding="ascii",
+    )
+    (proc / "self").mkdir()
+    return proc
+
+
+def _process(proc: Path, pid: int, argv: list[bytes], uid: int = 1000) -> Path:
+    folder = proc / str(pid)
+    folder.mkdir()
+    (folder / "cmdline").write_bytes(b"\0".join(argv) + b"\0")
+    (folder / "status").write_text(
+        f"Name:\tx\nPid:\t{pid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="ascii"
+    )
+    return folder
+
+
+def _lines(out: io.StringIO) -> list[dict[str, object]]:
+    return [json.loads(line) for line in out.getvalue().splitlines()]
+
+
+def _run(
+    proc: Path, tmp_path: Path, *, ticks: int = 1, sa_dir: Path | None = None
+) -> tuple[int, list[dict[str, object]]]:
+    now = [1000.0]
+    out = io.StringIO()
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    code = sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + ticks * sensor.INTERVAL_S,
+        sa_dir=sa_dir if sa_dir is not None else tmp_path / "no-sa",
+    )
+    return code, _lines(out)
+
+
+def test_an_exec_event_carries_argv_pid_and_uid_only(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 42, [b"python", b"-c", b"print(1)\nprint(2)"], uid=1234)
+    code, events = _run(proc, tmp_path)
+    assert code == 0
+    execs = [e for e in events if e["kind"] == "exec"]
+    assert execs == [
+        {
+            "seq": execs[0]["seq"],
+            "ts": execs[0]["ts"],
+            "source": "pod",
+            "kind": "exec",
+            "data": {"argv": ["python", "-c", "print(1)\nprint(2)"], "pid": 42, "uid": 1234},
+        }
+    ]
+
+
+def test_every_line_is_one_ascii_json_object_with_a_rising_sequence(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 7, ["café\n".encode(), b"\xff\xfe"])
+    _, events = _run(proc, tmp_path, ticks=int(sensor.HEARTBEAT_S / sensor.INTERVAL_S) + 1)
+    seqs = [e["seq"] for e in events]
+    assert seqs == list(range(1, len(seqs) + 1))
+    assert events[0]["kind"] == "sensor_status"
+    assert events[0]["data"]["status"] == "AVAILABLE"
+    assert "file events: no evidence" in events[0]["data"]["reason"]
+    assert events[-1]["data"]["reason"] == "until reached"
+    assert any(e["kind"] == "heartbeat" for e in events)
+
+
+def test_the_output_is_ascii_and_has_no_raw_newline_inside_a_line(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 7, ["ñ\nfake-line".encode()])
+    out = io.StringIO()
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: 0.0,
+        sleep=lambda s: None,
+        until=0.0,
+        sa_dir=tmp_path / "no",
+    )
+    text = out.getvalue()
+    assert text.isascii()
+    assert all(line.startswith("{") for line in text.splitlines())
+
+
+def test_a_huge_argv_is_truncated_with_a_mark_and_the_line_stays_under_the_cap(
+    tmp_path: Path,
+) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 9, [b"a" * 200_000] + [b"x" * 100] * 5000)
+    out = io.StringIO()
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: 0.0,
+        sleep=lambda s: None,
+        until=0.0,
+        sa_dir=tmp_path / "no",
+    )
+    lines = out.getvalue().splitlines()
+    assert all(len(line.encode()) <= sensor.MAX_LINE_BYTES for line in lines)
+    exec_event = next(json.loads(line) for line in lines if '"exec"' in line)
+    assert exec_event["data"]["truncated"] is True
+    assert len(exec_event["data"]["argv"]) <= sensor.MAX_ARGV_ITEMS
+
+
+def test_values_after_sensitive_flags_are_omitted(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 9, [b"app", b"--password", b"hunter2", b"--api-key=abc", b"--name", b"ok"])
+    _, events = _run(proc, tmp_path)
+    argv = next(e for e in events if e["kind"] == "exec")["data"]["argv"]
+    assert argv == [
+        "app",
+        "--password",
+        sensor.OMITTED,
+        "--api-key=" + sensor.OMITTED,
+        "--name",
+        "ok",
+    ]
+
+
+def test_a_process_that_vanishes_midway_does_not_break_the_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+    gone = _process(proc, 5, [b"short-lived"])
+    _process(proc, 6, [b"stays"])
+    real = sensor._read_status_uid
+
+    def vanish(folder: Path) -> int:
+        if folder == gone:
+            raise FileNotFoundError(folder)
+        return real(folder)
+
+    monkeypatch.setattr(sensor, "_read_status_uid", vanish)
+    code, events = _run(proc, tmp_path)
+    assert code == 0
+    assert [e["data"]["argv"] for e in events if e["kind"] == "exec"] == [["stays"]]
+
+
+def test_a_process_is_reported_once(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 6, [b"agent"])
+    (proc / "7").mkdir()  # a kernel thread: no cmdline, nothing to report
+    (proc / "7" / "cmdline").write_bytes(b"")
+    (proc / "7" / "status").write_text("Uid:\t0\t0\t0\t0\n", encoding="ascii")
+    _, events = _run(proc, tmp_path, ticks=4)
+    assert len([e for e in events if e["kind"] == "exec"]) == 1
+
+
+def test_connections_come_from_proc_net_tcp(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _, events = _run(proc, tmp_path)
+    nets = [e["data"] for e in events if e["kind"] == "net"]
+    assert {"dst": "10.0.0.2", "port": 443, "proto": "tcp", "state": "ESTABLISHED"} in nets
+    assert {"dst": "127.0.0.1", "port": 8080, "proto": "tcp", "state": "LISTEN"} in nets
+
+
+def test_tcp6_addresses_are_decoded(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    (proc / "net" / "tcp6").write_text(
+        "  sl  local_address remote_address st\n"
+        "   0: 00000000000000000000000001000000:1F90 00000000000000000000000001000000:01BB 01 x\n"
+        "   1: garbage\n",
+        encoding="ascii",
+    )
+    _, events = _run(proc, tmp_path)
+    assert {"dst": "::1", "port": 443, "proto": "tcp", "state": "ESTABLISHED"} in [
+        e["data"] for e in events if e["kind"] == "net"
+    ]
+
+
+def test_with_a_service_account_token_mounted_it_stops_with_a_declared_status(
+    tmp_path: Path,
+) -> None:
+    proc = _proc(tmp_path)
+    sa_dir = tmp_path / "sa"
+    sa_dir.mkdir()
+    code, events = _run(proc, tmp_path, sa_dir=sa_dir)
+    assert code == sensor.EXIT_TOKEN_PRESENT
+    assert [e["data"] for e in events] == [
+        {"sensor": "pod", "status": "UNAVAILABLE", "reason": "service account token mounted"}
+    ]
+
+
+def test_an_unreadable_proc_is_declared_not_silent(tmp_path: Path) -> None:
+    code, events = _run(tmp_path / "missing", tmp_path)
+    assert code == sensor.EXIT_NO_PROC
+    assert events[-1]["data"]["status"] == "UNAVAILABLE"
+
+
+def test_main_takes_no_arguments_and_runs_for_its_fixed_lifetime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run(**kwargs: object) -> int:
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(sensor, "run", fake_run)
+    monkeypatch.setattr(sensor.time, "time", lambda: 50.0)
+    assert sensor.main([]) == 0
+    assert seen["until"] == 50.0 + sensor.LIFETIME_S
+    assert sensor.LIFETIME_S == 4 * 3600
+    assert sensor.main(["--until", "x"]) == sensor.EXIT_USAGE
+
+
+def test_the_module_imports_no_network_process_or_bladerunner_code() -> None:
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.add((node.module or "").split(".")[0])
+        elif isinstance(node, ast.Call) and getattr(node.func, "id", "") == "__import__":
+            names.add("__import__")
+    forbidden = {
+        "socket",
+        "http",
+        "urllib",
+        "subprocess",
+        "ssl",
+        "bladerunner",
+        "__import__",
+        "importlib",
+        "ctypes",
+        "os",
+    } & names
+    assert forbidden == set()
+
+
+def test_it_never_reads_environ_exe_cwd_or_fd() -> None:
+    text = SOURCE.read_text(encoding="utf-8")
+    for name in ('"environ"', '"exe"', '"cwd"', '"fd"', '"root"', '"mem"'):
+        assert name not in text
+
+
+# --- fix round 1 --------------------------------------------------------------------------------
+
+
+def _statuses(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [e["data"] for e in events if e["kind"] == "sensor_status"]  # type: ignore[misc]
+
+
+def test_a_scan_over_the_process_cap_is_declared_once_and_keeps_the_newest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final review m-11 (W11): the cap is declared when it is first reached, not at every 2 s
+    scan (about 7200 records in 4 h)."""
+    proc = _proc(tmp_path)
+    for pid in (5, 6, 7):
+        _process(proc, pid, [f"p{pid}".encode()])
+    monkeypatch.setattr(sensor, "MAX_PROCS_PER_SCAN", 2)
+    _, events = _run(proc, tmp_path, ticks=2)
+    capped = [s for s in _statuses(events) if s["status"] == "DEGRADED"]
+    assert capped == [
+        {"sensor": "pod", "status": "DEGRADED", "reason": "process cap reached: 3 seen, 2 scanned"}
+    ]
+    assert sorted(e["data"]["argv"][0] for e in events if e["kind"] == "exec") == ["p6", "p7"]
+
+
+def test_the_process_cap_is_declared_again_only_after_it_was_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    proc = _proc(tmp_path)
+    for pid in (5, 6, 7):
+        _process(proc, pid, [f"p{pid}".encode()])
+    monkeypatch.setattr(sensor, "MAX_PROCS_PER_SCAN", 2)
+    now, out, scans = [1000.0], io.StringIO(), [0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        if scans[0] == 2:
+            shutil.rmtree(proc / "7")  # under the cap
+        if scans[0] == 4:
+            _process(proc, 8, [b"p8"])  # over it again
+        if scans[0] == 5:
+            _process(proc, 9, [b"p9"])  # still over: not declared again
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + 7 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    capped = [s["reason"] for s in _statuses(_lines(out)) if s["status"] == "DEGRADED"]
+    assert capped == [
+        "process cap reached: 3 seen, 2 scanned",
+        "process cap reached: 3 seen, 2 scanned",
+    ]
+
+
+def test_the_dedupe_key_is_a_fixed_size_digest() -> None:
+    small = sensor._proc_key(6, b"a\0")
+    huge = sensor._proc_key(6, b"x" * 1_000_000)
+    assert len(small) == len(huge) == 16
+    assert small != sensor._proc_key(7, b"a\0")
+
+
+def test_a_full_dedupe_set_forgets_the_oldest_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+    (proc / "net" / "tcp").write_text("header\n", encoding="ascii")
+    for pid in (5, 6, 7):
+        _process(proc, pid, [f"p{pid}".encode()])
+    monkeypatch.setattr(sensor, "MAX_SEEN", 2)
+    _, events = _run(proc, tmp_path)
+    reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]
+    assert reasons == ["dedupe cap reached: oldest entries forgotten, repeats possible"]
+
+
+def test_a_proc_listing_error_mid_run_ends_with_a_declared_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+
+    def broken(_proc: Path, _own: str) -> list[dict[str, object]]:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(sensor, "_processes", broken)
+    code, events = _run(proc, tmp_path)
+    assert code == sensor.EXIT_FS_ERROR
+    assert events[-1]["data"] == {
+        "sensor": "pod",
+        "status": "UNAVAILABLE",
+        "reason": "cannot read /proc: PermissionError",
+    }
+
+
+def test_an_unsearchable_token_folder_ends_with_a_declared_status(tmp_path: Path) -> None:
+    class Unsearchable(type(tmp_path)):  # type: ignore[misc]
+        def exists(self, *args: object, **kwargs: object) -> bool:
+            raise PermissionError("denied")
+
+    code, events = _run(_proc(tmp_path), tmp_path, sa_dir=Unsearchable(tmp_path / "sa"))
+    assert code == sensor.EXIT_FS_ERROR
+    assert [e["data"] for e in events] == [
+        {
+            "sensor": "pod",
+            "status": "UNAVAILABLE",
+            "reason": "cannot check for a service account token",
+        }
+    ]
+
+
+def test_the_available_reason_declares_what_polling_cannot_see(tmp_path: Path) -> None:
+    _, events = _run(_proc(tmp_path), tmp_path)
+    reason = str(events[0]["data"]["reason"])
+    assert "shorter-lived processes: no evidence" in reason
+    assert "file events: no evidence" in reason
+
+
+def test_the_line_cap_counts_the_newline(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 9, [b"\x01" * 50] * 300)
+    out = io.StringIO()
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: 0.0,
+        sleep=lambda s: None,
+        until=0.0,
+        sa_dir=tmp_path / "no",
+    )
+    assert all(len(line) + 1 <= sensor.MAX_LINE_BYTES for line in out.getvalue().splitlines())
+    assert all(
+        len(line) > sensor.MAX_LINE_BYTES - 400
+        for line in out.getvalue().splitlines()
+        if '"exec"' in line
+    )
+
+
+# --- fix wave W3: the sensor redacts the high-confidence shapes before it writes -----------------
+# The kubelet keeps the sensor's stdout as the container's log for the pod's life (SECURITY.md):
+# what it writes must already be redacted. The made-up value is joined to each shape at run time,
+# so no line of this file holds a credential shape.
+
+_FAKE = "fake-value-Q7w9"
+_O = sensor.OMITTED
+REDACTED = {
+    "bearer": (
+        ["curl", "-H", "Authorization: Bearer " + _FAKE, "https://x"],
+        ["curl", "-H", "Authorization: Bearer " + _O, "https://x"],
+    ),
+    "basic": (
+        ["curl", "-H", "authorization: Basic " + _FAKE],
+        ["curl", "-H", "authorization: Basic " + _O],
+    ),
+    "header": (["curl", "-H", "Authorization: " + _FAKE], ["curl", "-H", "Authorization: " + _O]),
+    "proxy_header": (
+        ["curl", "-H", "Proxy-Authorization: token " + _FAKE],
+        ["curl", "-H", "Proxy-Authorization: " + _O],
+    ),
+    "bearer_alone": (["tool", "Bearer " + _FAKE], ["tool", "Bearer " + _O]),
+    "mysql_glued": (["mysql", "-uroot", "-p" + _FAKE], ["mysql", "-uroot", "-p" + _O]),
+    "mysqldump_path": (
+        ["/usr/bin/mysqldump", "-p" + _FAKE, "db"],
+        ["/usr/bin/mysqldump", "-p" + _O, "db"],
+    ),
+    "mariadb_glued": (["mariadb", "-p" + _FAKE], ["mariadb", "-p" + _O]),
+    "sshpass_separate": (["sshpass", "-p", _FAKE, "ssh", "h"], ["sshpass", "-p", _O, "ssh", "h"]),
+    "sshpass_glued": (["sshpass", "-p" + _FAKE, "ssh", "h"], ["sshpass", "-p" + _O, "ssh", "h"]),
+    "redis_separate": (["redis-cli", "-h", "r", "-a", _FAKE], ["redis-cli", "-h", "r", "-a", _O]),
+    "redis_glued": (["redis-cli", "-a" + _FAKE, "ping"], ["redis-cli", "-a" + _O, "ping"]),
+    "url": (
+        ["git", "clone", "https://bob:" + _FAKE + "@example.com/r.git"],
+        ["git", "clone", "https://bob:" + _O + "@example.com/r.git"],
+    ),
+    "env_key": (["env", "API" + "_KEY=" + _FAKE, "app"], ["env", "API_KEY=" + _O, "app"]),
+    "env_token": (["env", "GITHUB" + "_TOKEN=" + _FAKE], ["env", "GITHUB_TOKEN=" + _O]),
+    "env_secret": (["env", "CLIENT" + "_SECRET=" + _FAKE], ["env", "CLIENT_SECRET=" + _O]),
+    "env_password": (["env", "PASS" + "WORD=" + _FAKE], ["env", "PASSWORD=" + _O]),
+    "aws": (
+        ["aws", "configure", "set", "aws_secret_access_key", _FAKE],
+        ["aws", "configure", "set", "aws_secret_access_key", _O],
+    ),
+    "shell_string": (
+        ["sh", "-c", "curl -H 'Authorization: Bearer " + _FAKE + "' https://bob:" + _FAKE + "@x"],
+        ["sh", "-c", "curl -H 'Authorization: Bearer " + _O + "' https://bob:" + _O + "@x"],
+    ),
+}
+
+# Round 2 (re-review I1): the tool anywhere in the command line, behind a wrapper or with global
+# options before its subcommand, and the cheap forms both stages redact.
+REDACTED.update(
+    {
+        "sudo_mysql": (["sudo", "mysql", "-p" + _FAKE], ["sudo", "mysql", "-p" + _O]),
+        "sudo_user_sshpass": (
+            ["sudo", "-u", "app", "sshpass", "-p", _FAKE, "ssh", "h"],
+            ["sudo", "-u", "app", "sshpass", "-p", _O, "ssh", "h"],
+        ),
+        "env_sshpass": (
+            ["env", "sshpass", "-p", _FAKE, "ssh"],
+            ["env", "sshpass", "-p", _O, "ssh"],
+        ),
+        "timeout_redis": (
+            ["timeout", "5", "redis-cli", "-a", _FAKE],
+            ["timeout", "5", "redis-cli", "-a", _O],
+        ),
+        "nice_mysql": (
+            ["nice", "-n", "5", "mysql", "-p" + _FAKE],
+            ["nice", "-n", "5", "mysql", "-p" + _O],
+        ),
+        "nohup_redis": (["nohup", "redis-cli", "-a", _FAKE], ["nohup", "redis-cli", "-a", _O]),
+        "aws_profile": (
+            ["aws", "--profile", "x", "configure", "set", "aws_secret_access_key", _FAKE],
+            ["aws", "--profile", "x", "configure", "set", "aws_secret_access_key", _O],
+        ),
+        "quoted_single": (
+            ["sh", "-c", "API" + "_KEY='" + _FAKE + "' run"],
+            ["sh", "-c", "API_KEY=" + _O + " run"],
+        ),
+        "quoted_double": (
+            ["sh", "-c", "API" + '_KEY="' + _FAKE + '" run'],
+            ["sh", "-c", "API_KEY=" + _O + " run"],
+        ),
+        "curl_u": (
+            ["curl", "-u", "me:" + _FAKE, "https://h"],
+            ["curl", "-u", "me:" + _O, "https://h"],
+        ),
+        "curl_user": (
+            ["curl", "--user", "me:" + _FAKE, "https://h"],
+            ["curl", "--user", "me:" + _O, "https://h"],
+        ),
+        "curl_user_equals": (
+            ["curl", "--user=me:" + _FAKE, "https://h"],
+            ["curl", "--user=me:" + _O, "https://h"],
+        ),
+        "curl_u_glued": (
+            ["curl", "-ume:" + _FAKE, "https://h"],
+            ["curl", "-ume:" + _O, "https://h"],
+        ),
+        "token_url": (
+            ["git", "clone", "https://" + _FAKE + "@github.com/x/y"],
+            ["git", "clone", "https://" + _O + "@github.com/x/y"],
+        ),
+        "env_pass": (["env", "DB" + "_PASS=" + _FAKE, "app"], ["env", "DB_PASS=" + _O, "app"]),
+        "env_pwd": (["env", "MYSQL" + "_PWD=" + _FAKE, "app"], ["env", "MYSQL_PWD=" + _O, "app"]),
+    }
+)
+
+
+@pytest.mark.parametrize("name", sorted(REDACTED))
+def test_the_sensor_redacts_high_confidence_secrets_before_writing(
+    tmp_path: Path, name: str
+) -> None:
+    given, expected = REDACTED[name]
+    proc = _proc(tmp_path)
+    _process(proc, 9, [item.encode() for item in given])
+    _, events = _run(proc, tmp_path)
+    argv = next(e for e in events if e["kind"] == "exec")["data"]["argv"]
+    assert argv == expected
+    assert _FAKE not in json.dumps(events)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["mysql", "-p", "dbname"],  # mysql prompts for -p alone: the next word is the database
+        ["ls", "-p", "folder"],
+        ["ls", "-pa"],
+        ["redis-cli", "-p", "6379"],  # redis-cli's -p is the port
+        ["aws", "s3", "ls", "secret-bucket"],
+        ["git", "clone", "https://example.com/r.git"],
+        ["env", "MONKEY_COUNT=3"],
+        ["sudo", "-u", "app", "ls"],  # a wrapper's own -u is a user, not a password
+        ["curl", "-u", "alice", "https://h"],  # a user alone: curl asks for the password
+        ["git", "clone", "https://github.com/x/y"],
+        ["aws", "--profile", "x", "configure", "set", "region", "eu-west-1"],
+        ["git", "clone", "ssh://git@github.com/x/y"],  # a user of ssh, not a token
+    ],
+)
+def test_what_is_not_a_secret_is_kept(tmp_path: Path, argv: list[str]) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 9, [item.encode() for item in argv])
+    _, events = _run(proc, tmp_path)
+    assert next(e for e in events if e["kind"] == "exec")["data"]["argv"] == argv

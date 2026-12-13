@@ -60,6 +60,7 @@ GATED_PACKAGES: tuple[str, ...] = (
     "src/bladerunner/cchia",
     "src/bladerunner/k8s",
     "src/bladerunner/controller",
+    "src/bladerunner/podsensor",
     "src/bladerunner/engine",
 )
 PACKAGE_MINIMUM = 90
@@ -1001,10 +1002,16 @@ def _run_demo(script: str, judge: Callable[[Proc], Result]) -> Result:
 
 def _demo_check() -> Result:
     """Both demos, each judged by its own expected output: FAIL if either fails, PASS if both do."""
-    results = [
-        _run_demo("hunt_session_demo.py", judge_demo),
-        _run_demo("signed_approval_demo.py", judge_approval_demo),
-    ]
+    return merge_demos(
+        [
+            _run_demo("hunt_session_demo.py", judge_demo),
+            _run_demo("signed_approval_demo.py", judge_approval_demo),
+        ]
+    )
+
+
+def merge_demos(results: Sequence[Result]) -> Result:
+    """One ``demo`` row: the first FAIL, else the first NOT RUN, else PASS with every detail."""
     failed = [r for r in results if r.status is Status.FAIL]
     unproven = [r for r in results if r.status is Status.NOT_RUN]
     if failed:
@@ -1012,6 +1019,60 @@ def _demo_check() -> Result:
     if unproven:
         return unproven[0]
     return Result("demo", Status.PASS, " | ".join(r.detail for r in results))
+
+
+# The cluster demo's proof (F1, scripts/cluster_demo.py), in order: the six steps, the session's
+# RoleBinding gone after the close, the runbook complete and the script's own last line.
+_CLUSTER_DEMO_PROOF = (
+    "=== Step 1:",
+    "=== Step 2:",
+    "=== Step 3:",
+    "=== Step 4:",
+    "=== Step 5:",
+    "No resources found",
+    "=== Step 6:",
+    "the emergency shutdown is complete",
+    "cluster demo: PASS (6 steps)",
+)
+CLUSTER_DEMO_NOT_RUN = 3  # scripts/cluster_demo.py: no reachable kind-bladerunner, or no bash
+CLUSTER_DEMO_TIMEOUT_S = 1800
+
+
+def judge_cluster_demo(proc: Proc) -> Result:
+    """PASS needs exit 0 and the cluster demo's proof, in order; its exit 3 is NOT RUN."""
+    name = "demo"
+    if proc.returncode is None:
+        return _not_run(name, f"the cluster demo did not run: {_last_line(proc)}")
+    if proc.returncode == CLUSTER_DEMO_NOT_RUN:
+        return _not_run(name, f"the cluster demo: {_last_line(proc)}")
+    if proc.returncode != 0:
+        return Result(name, Status.FAIL, f"the cluster demo failed (exit {proc.returncode})")
+    position = 0
+    for line in _CLUSTER_DEMO_PROOF:
+        found = proc.stdout.find(line, position)
+        if found < 0:
+            return _not_run(
+                name, f"exit 0, but the cluster demo's output lacks {line!r} in its place"
+            )
+        position = found + len(line)
+    return Result(
+        name,
+        Status.PASS,
+        "cluster demo: 6 steps on kind-bladerunner, the RoleBinding gone after the close, the "
+        "runbook complete",
+    )
+
+
+def cluster_demo_check() -> Result:
+    """``scripts/cluster_demo.py --require-cluster`` on kind-bladerunner, or NOT RUN without it
+    (the same check as the integration tests: pinned tools, the context, ``/readyz``)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        kubeconfig, why = integration_kubeconfig(Path(tmp))
+    if kubeconfig is None:
+        return _not_run("demo", f"the cluster demo: {why}")
+    script = ROOT / "scripts" / "cluster_demo.py"
+    proc = _run([sys.executable, str(script), "--require-cluster"], CLUSTER_DEMO_TIMEOUT_S)
+    return _with_output(judge_cluster_demo(proc), proc)
 
 
 # What would change the rules or allowlist of a gitleaks run (`gitleaks git --help`, 8.30.1):
@@ -1352,7 +1413,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     _step("secrets")
     results += _secrets_checks(args.require_gitleaks)
     _step("demo")
-    results.append(_demo_check())
+    demo = _demo_check()
+    if args.require_integration:  # block e ruling 6: the demo row adds the cluster demo
+        _step("cluster demo")
+        demo = merge_demos([demo, cluster_demo_check()])
+    results.append(demo)
     if args.require_integration:
         _step("integration")
         results.append(integration_check())

@@ -1,7 +1,10 @@
 # The shape of a session RoleBinding (ADR-014 4; diseño §4 item 5). It applies to every
-# rolebinding that refers to a bladerunner-session-* role, and to every rolebinding the granter
-# creates, whatever it refers to. Such a binding must:
-# - be created by the granter, and refer to one of the two session cluster roles;
+# rolebinding that refers to a bladerunner-session-* role or to a session's observe Role
+# br-hs-<16 hex>-observe, and to every rolebinding the granter creates, whatever it refers to.
+# Such a binding must:
+# - be created by the granter, and refer either to the Role br-<its session>-observe (observe,
+#   TASK-014 E5: the Role whose rules name the target pod only, bladerunner-session-role) or to
+#   the cluster role bladerunner-session-contain (contain);
 # - have one subject: the controller's ServiceAccount for observe, the actuator's for contain;
 # - carry the session label, the mode label of its role, the target-pod annotation, and an
 #   expires-at annotation (RFC 3339, UTC) at most 8 hours after its creation.
@@ -25,27 +28,36 @@ spec:
     - name: session-binding-or-granter
       expression: >-
         object.roleRef.name.startsWith('bladerunner-session-') ||
+        object.roleRef.name.matches('^br-hs-[0-9a-f]{16}-observe$') ||
         request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
   variables:
-    - name: role
-      expression: object.roleRef.name
     - name: labels
       expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: session
+      expression: >-
+        'bladerunner.io/session' in variables.labels ? variables.labels['bladerunner.io/session'] : ''
+    - name: observe
+      expression: "object.roleRef.kind == 'Role'"
     - name: annotations
       expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
     - name: subject
-      expression: >-
-        variables.role == 'bladerunner-session-observe' ? 'bladerunner-controller' : 'bladerunner-actuator'
+      expression: "variables.observe ? 'bladerunner-controller' : 'bladerunner-actuator'"
     - name: mode
-      expression: "variables.role == 'bladerunner-session-observe' ? 'observe' : 'contain'"
+      expression: "variables.observe ? 'observe' : 'contain'"
   validations:
     - expression: >-
         request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
       message: only the granter creates session bindings
     - expression: >-
-        object.roleRef.kind == 'ClusterRole' &&
-        variables.role in ['bladerunner-session-observe', 'bladerunner-session-contain']
-      message: a session binding refers to bladerunner-session-observe or bladerunner-session-contain
+        object.roleRef.apiGroup == 'rbac.authorization.k8s.io' && (
+          (object.roleRef.kind == 'Role' &&
+           variables.session.matches('^hs-[0-9a-f]{16}$') &&
+           object.roleRef.name == 'br-' + variables.session + '-observe') ||
+          (object.roleRef.kind == 'ClusterRole' &&
+           object.roleRef.name == 'bladerunner-session-contain'))
+      message: >-
+        a session binding refers to its session's Role br-<session>-observe or to
+        bladerunner-session-contain
     - expression: >-
         has(object.subjects) && size(object.subjects) == 1 &&
         object.subjects[0].kind == 'ServiceAccount' &&

@@ -61,6 +61,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "bladerunner.hunt.events" = ["schemas/*.json", "phrases.json"]
+"bladerunner.cchia" = ["k8s_pins.json"]
 
 [tool.ruff]
 line-length = 100

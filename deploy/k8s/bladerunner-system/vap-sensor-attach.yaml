@@ -3,11 +3,18 @@
 # requests. Each ephemeral container added must:
 # - go to the session's target pod, named by the observe binding of that namespace (the
 #   parameter: a RoleBinding labelled bladerunner.io/mode=observe; none means deny);
-# - be named br-sensor-<session> and use the sensor image by digest;
+# - be named br-sensor-<session> (at the session's open) or br-sensor-<session>-<n> (the sensor of
+#   its n-th signed extension, n from 1 to 4: hunt.session.MAX_EXTENSIONS, which the engine
+#   enforces whatever the policy file says; the next one only after the one before it
+#   terminated: one sensor per pod, below), one per patch, and use the sensor image by digest;
 # - run the image's own entrypoint: no command, no args, no workingDir (the sensor image has no
-#   shell and no interpreter, TASK-014, so the entrypoint is the only program it can run);
+#   shell and runs only its fixed entrypoint, the pod sensor, TASK-014);
 # - take no environment (no env, no envFrom) and mount nothing (no volumeMounts, volumeDevices);
 # - have no terminal (stdin, stdinOnce, tty false or unset);
+# - keep the default termination message (terminationMessagePolicy File, terminationMessagePath
+#   /dev/termination-log, or unset): FallbackToLogsOnError would copy a failed sensor's last log
+#   lines into the pod's status, which any principal with get on pods reads (W4); and the pull
+#   policy deployed, Never (the image is loaded by digest);
 # - run as the sensor user, uid and gid 61000 (sensorUid, sensorGid), which no workload in a
 #   huntable namespace may use, non-root, restricted: no privilege escalation, read-only root
 #   filesystem, every capability dropped and none added, seccomp RuntimeDefault, procMount
@@ -18,6 +25,13 @@
 # with no capability, keeps /proc/<pid>/root, /proc/<pid>/environ and ptrace closed to it
 # (SECURITY.md). Each rule holds even where the namespace does not enforce the restricted Pod
 # Security Standard.
+# - go to a pod with no other sensor that has not terminated (running, waiting, or no status yet):
+#   an ephemeral container takes no resources of its own, so each sensor draws on the target
+#   pod's memory; one per pod bounds that, also for a compromised controller's unsigned
+#   open/close loop (W1, ADR-014 amendment of 2026-12-13).
+# - go to a namespace that enforces the restricted Pod Security Standard, where no workload runs as
+#   root or adds a capability, so none can take the sensor's uid to silence and impersonate it
+#   (W2; the controller also refuses a pod whose containers do not declare a safe uid and gid).
 # Declared: with two observe sessions in one namespace, each request is checked against both
 # bindings and is denied; M1 hunts one session per namespace.
 apiVersion: admissionregistration.k8s.io/v1
@@ -42,10 +56,10 @@ spec:
       expression: >-
         request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-controller'
   variables:
-    # PLACEHOLDER until block e (TASK-014): the digest of the bladerunner-pod-sensor image. Until
-    # then no sensor can be attached, as no image has this digest.
+    # The digest of the bladerunner-pod-sensor image (TASK-014), written by scripts/build_images.py
+    # --write-policy from a reproducible build; tests/test_sensor_image.py rebuilds and compares.
     - name: sensorImage
-      expression: "'bladerunner-pod-sensor@sha256:0000000000000000000000000000000000000000000000000000000000000000'"
+      expression: "'bladerunner-pod-sensor@sha256:c31e31308b2fbb1c27f6d635843821fe65e9ac463c6e7760178a6fb0453c0f0e'"
     - name: sensorUid
       expression: "61000"
     - name: sensorGid
@@ -57,21 +71,44 @@ spec:
       expression: >-
         has(object.spec.ephemeralContainers) ?
         object.spec.ephemeralContainers.filter(c, !(c.name in variables.before)) : []
+    # The pod's earlier sensors that have not terminated: running, waiting, or no status yet.
+    - name: liveSensors
+      expression: >-
+        variables.before.filter(n, n.startsWith('br-sensor-') &&
+        !(has(oldObject.status) && has(oldObject.status.ephemeralContainerStatuses) &&
+        oldObject.status.ephemeralContainerStatuses.exists(s, s.name == n &&
+        has(s.state) && has(s.state.terminated))))
   validations:
     - expression: >-
         has(params.metadata.annotations) &&
         'bladerunner.io/target-pod' in params.metadata.annotations &&
         object.metadata.name == params.metadata.annotations['bladerunner.io/target-pod']
       message: a sensor goes to the session's target pod only
+    - expression: "size(variables.added) == 1"
+      message: a patch adds one sensor
+    - expression: "size(variables.liveSensors) == 0"
+      message: "a pod holds one sensor at a time: an earlier one has not terminated"
     - expression: >-
-        variables.added.all(c, c.name == 'br-sensor-' + params.metadata.labels['bladerunner.io/session'])
-      message: a sensor is named br-sensor-<session>
+        has(namespaceObject.metadata.labels) &&
+        'pod-security.kubernetes.io/enforce' in namespaceObject.metadata.labels &&
+        namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted'
+      message: a sensor goes to a namespace that enforces the restricted Pod Security Standard
+    - expression: >-
+        variables.added.all(c, c.name == 'br-sensor-' + params.metadata.labels['bladerunner.io/session'] ||
+        c.name.matches('^br-sensor-' + params.metadata.labels['bladerunner.io/session'] + '-[1-4]$'))
+      message: a sensor is named br-sensor-<session> or br-sensor-<session>-<n>
     - expression: "variables.added.all(c, c.image == variables.sensorImage)"
       message: a sensor runs the sensor image by digest
     - expression: "variables.added.all(c, !has(c.command) && !has(c.args))"
       message: a sensor runs the image's own entrypoint
     - expression: "variables.added.all(c, !has(c.workingDir))"
       message: a sensor runs in the image's own folder
+    - expression: >-
+        variables.added.all(c,
+        (!has(c.terminationMessagePolicy) || c.terminationMessagePolicy == 'File') &&
+        (!has(c.terminationMessagePath) || c.terminationMessagePath == '/dev/termination-log') &&
+        (!has(c.imagePullPolicy) || c.imagePullPolicy == 'Never'))
+      message: a sensor keeps the default termination message and the deployed pull policy
     - expression: "variables.added.all(c, !has(c.env) && !has(c.envFrom))"
       message: a sensor takes no environment
     - expression: "variables.added.all(c, !has(c.volumeMounts) && !has(c.volumeDevices))"

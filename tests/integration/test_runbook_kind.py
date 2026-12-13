@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 import yaml
 
-from bladerunner.k8s.session_rbac import binding_name
+from bladerunner.k8s.session_rbac import binding_name, is_session_ref, is_session_role
 from tests.integration.cluster import AGENTS, CONTEXT, SYSTEM, Cluster, tool
 from tests.integration.conftest import Pods
 from tests.integration.test_cli_hunt_kind import _until, ctl
@@ -50,7 +50,16 @@ def _session_bindings(cluster: Cluster) -> list[str]:
     return [
         f"{item['metadata']['namespace']}/{item['metadata']['name']}"
         for item in found
-        if str(item["roleRef"]["name"]).startswith("bladerunner-session-")
+        if is_session_ref(str(item["roleRef"]["name"]))  # br-<session>-observe too (E5)
+    ]
+
+
+def _session_roles(cluster: Cluster) -> list[str]:
+    found = cluster.get("roles", "--all-namespaces")["items"]
+    return [
+        f"{item['metadata']['namespace']}/{item['metadata']['name']}"
+        for item in found
+        if is_session_role(item["metadata"]["name"])
     ]
 
 
@@ -208,6 +217,7 @@ def test_the_runbook_leaves_no_session_binding_and_no_session_right(
     assert "no session RoleBinding is left (pass" in done.stdout
     assert "no session right is left" in done.stdout
     assert _session_bindings(cluster) == []
+    assert _session_roles(cluster) == []  # E5: the session Roles go with the bindings
     for name in DEPLOYMENTS:
         deployment = cluster.get("deployment", name, "-n", SYSTEM)
         assert deployment["spec"]["replicas"] == 0
@@ -226,7 +236,7 @@ def test_the_runbook_leaves_no_session_binding_and_no_session_right(
         item["metadata"]["name"] for item in cluster.get("serviceaccounts", "-n", SYSTEM)["items"]
     }
     assert {"bladerunner-controller", "bladerunner-granter", "bladerunner-actuator"} <= sa_names
-    assert json.dumps(found["roleRef"]).count("bladerunner-session-") == 1
+    assert is_session_ref(found["roleRef"]["name"])
 
 
 STUCK = "bladerunner.io/it-stuck"  # a finalizer only this test sets: the pod stays Terminating
@@ -247,23 +257,15 @@ def test_a_pod_stuck_terminating_does_not_keep_the_session_bindings(
     at its end, naming the pod, with no session binding and no session right left."""
     name = "it-runbook-stuck"
     pods.create(name)
-    # Right after the previous test scaled the control plane back up, the first grant can be
-    # lost (the new controller pod's network policy is not programmed yet, and a grant is not
-    # retried): start again, a few times, until the observe binding is there.
-    for attempt in range(3):
-        opened = ctl(
-            cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
-            "--ttl", "600", "--actor", "it-operator",
-        )  # fmt: skip
-        binding = binding_name(opened["session_id"], "observe")
-        try:
-            wanted = f"{AGENTS}/{binding}"
-            _until(lambda w=wanted: w in _session_bindings(cluster), 30, "the observe binding")
-            break
-        except AssertionError:
-            if attempt == 2:
-                raise
-            ctl(cluster, "hunt", "abort", opened["session_id"], "--actor", "it-operator")
+    # Right after the previous test scaled the control plane back up, the first grant can be lost
+    # (the new controller pod's network policy is not programmed yet): the engine sends it again
+    # with a backoff (W5), so the open succeeds the first time.
+    opened = ctl(
+        cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
+        "--ttl", "600", "--actor", "it-operator",
+    )  # fmt: skip
+    wanted = f"{AGENTS}/{binding_name(opened['session_id'], 'observe')}"
+    _until(lambda: wanted in _session_bindings(cluster), 30, "the observe binding")
     (actuator,) = cluster.kubectl(
         "get", "pods", "-n", SYSTEM, "-l", "app.kubernetes.io/name=bladerunner-actuator",
         "-o", "name",

@@ -151,11 +151,11 @@ class OperatorRig:
         data = request.encode("ascii")
         return [sshsig.sign(data, self.keys[p]).decode("ascii") for p in principals]
 
-    def events(self, session_id: str, type: str) -> list[dict[str, Any]]:
+    def events(self, session_id: str, type: str, source: str = "session") -> list[dict[str, Any]]:
         found = []
         for name in sorted((self.root / session_id / "events").iterdir()):
             event = json.loads(name.read_bytes())
-            if event.get("source") == "session" and event.get("type") == type:
+            if event.get("source") == source and event.get("type") == type:
                 found.append(event["payload"])
         return found
 

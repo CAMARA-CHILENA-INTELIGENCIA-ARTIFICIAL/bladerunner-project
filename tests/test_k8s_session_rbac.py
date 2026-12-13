@@ -66,8 +66,8 @@ def test_the_observe_binding_binds_the_controller_in_the_target_namespace() -> N
         },
         "roleRef": {
             "apiGroup": "rbac.authorization.k8s.io",
-            "kind": "ClusterRole",
-            "name": "bladerunner-session-observe",
+            "kind": "Role",
+            "name": "br-hs-0123456789abcdef-observe",
         },
         "subjects": [
             {
@@ -405,6 +405,8 @@ class _Pages(SpyClient):
 
     def get(self, path: str, query: Any = None) -> dict[str, Any]:
         self.calls.append(("GET", path, query))
+        if path.endswith("/roles"):  # the session Roles (E5): none here
+            return {"items": []}
         assert path == BINDINGS
         self.queries.append(dict(query or {}))
         answer = self.pages[(query or {}).get("continue", "")]

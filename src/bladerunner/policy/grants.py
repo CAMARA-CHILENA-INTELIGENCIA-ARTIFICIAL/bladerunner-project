@@ -25,6 +25,13 @@ to 15 s, until the granter answers ``revoked`` or, after the first attempt, the 
 to the session has passed (``binding_expired``: the granter's reaper deletes it then). ``pending_revokes`` lists the
 sessions whose revoke is not yet acknowledged; ``close`` tries them again for at most
 ``drain_s``. Every attempt is kept in ``outcomes``.
+
+A ``grant_observe`` that is not acknowledged (no answer, or any answer but a grant) is sent again
+with the same backoff (W5): right after a control-plane scale-up the first one can be lost, and
+the controller's attach waits for it. It is given up once the session is revoked (no grant is
+ever sent after its revoke) or ``GRANT_RETRY_S`` after the first attempt (``retry_given_up``);
+the session's open is then refused and rolled back (``attach_forbidden``). The granter answers a
+grant that was already made ``already_granted`` (``k8s.granter``).
 """
 
 from __future__ import annotations
@@ -58,6 +65,8 @@ DRAIN_S: Final = 3.0
 SESSION_REVOKED: Final = "session_revoked"
 TARGET_UNRESOLVED: Final = "target_unresolved"
 NOTHING_GRANTED: Final = "nothing_granted"
+GRANT_RETRY_S: Final = 60.0  # how long a lost grant_observe is sent again
+RETRY_GIVEN_UP: Final = "retry_given_up"
 
 TargetSource = Callable[[], "OrderTarget | None"]
 
@@ -69,6 +78,14 @@ class _Pending:
     expires_at: int
     done: threading.Event | None = None
     ok: list[bool] = field(default_factory=list)
+
+
+@dataclass
+class _Retry:
+    pending: _Pending
+    first_at: float  # on the monotonic clock
+    next_at: float
+    delay: float
 
 
 @dataclass
@@ -119,6 +136,7 @@ class GrantSender:
         self._targets: dict[str, OrderTarget] = {}
         self._revoked: OrderedDict[str, None] = OrderedDict()
         self._revokes: dict[str, _Revoke] = {}  # not yet acknowledged, one per session
+        self._retries: dict[str, _Retry] = {}  # grant_observe not yet acknowledged (W5)
         self._expiry: dict[str, int] = {}  # the latest expiry sent for each session
         self._outcomes: deque[tuple[str, str, str]] = deque(maxlen=MAX_GRANT_OUTCOMES)
         self._wake = threading.Event()
@@ -188,9 +206,40 @@ class GrantSender:
                 self._send(pending)
             now = self._monotonic()
             with self._lock:
+                retries = [s for s, r in self._retries.items() if r.next_at <= now]
+            for session_id in retries:
+                self._send_retry(session_id)
+            now = self._monotonic()
+            with self._lock:
                 due = [s for s, r in self._revokes.items() if force or r.next_at <= now]
             for session_id in due:
                 self._send_revoke(session_id)
+
+    def _send_retry(self, session_id: str) -> None:
+        """Send a lost ``grant_observe`` again, or give it up (W5)."""
+        with self._lock:
+            retry = self._retries[session_id]
+            revoked = session_id in self._revoked
+            given_up = not revoked and self._monotonic() - retry.first_at > GRANT_RETRY_S
+            if revoked or given_up:
+                del self._retries[session_id]
+            if given_up:
+                self._outcomes.append((session_id, GRANT_OBSERVE, RETRY_GIVEN_UP))
+        if given_up:
+            logger.error("%s: grant_observe was not acknowledged: given up", session_id)
+        if revoked or given_up:
+            return
+        ok, outcome = False, SEND_FAILED
+        try:
+            ok, outcome = self._carry(retry.pending)
+        finally:
+            with self._lock:
+                self._outcomes.append((session_id, GRANT_OBSERVE, outcome))
+                if ok or outcome == SESSION_REVOKED:
+                    self._retries.pop(session_id, None)
+                else:
+                    retry.delay = min(retry.delay * 2, MAX_BACKOFF_S)
+                    retry.next_at = self._monotonic() + retry.delay
 
     def _send_revoke(self, session_id: str) -> None:
         outcome = self._carry_revoke(session_id)
@@ -229,6 +278,12 @@ class GrantSender:
             pending.ok.append(ok)
             with self._lock:
                 self._outcomes.append((pending.session_id, pending.action, outcome))
+                retried = pending.action == GRANT_OBSERVE and outcome != SESSION_REVOKED
+                if retried and not ok and pending.session_id not in self._retries:
+                    now = self._monotonic()
+                    self._retries[pending.session_id] = _Retry(
+                        pending, now, now + FIRST_BACKOFF_S, FIRST_BACKOFF_S
+                    )
             if pending.done is not None:
                 pending.done.set()
 

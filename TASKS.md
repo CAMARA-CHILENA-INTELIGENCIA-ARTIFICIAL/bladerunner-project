@@ -22,39 +22,6 @@
 
 ## Current task
 
-### [TASK-014] Ephemeral container with sensors in a target pod
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** TASK-011, TASK-023, TASK-024
-- **Description:** attach a minimal sensor container to the target pod via
-  `pods/ephemeralcontainers`, without restarting it, emitting events to the
-  control plane.
-- **Acceptance criteria:**
-  - [ ] Distroless-style image without shell, pinned by digest.
-  - [ ] Shares the process namespace with the agent container when the
-        runtime supports it.
-  - [ ] Carries no model and has no Kubernetes API permissions.
-  - [ ] Integration test on kind or k3d.
-- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
-
----
-
-## Pending (ordered by priority)
-
-> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
-> Task IDs in this file are canonical. The Spanish technical specification
-> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
-> TASK-021 here, in the same order.
->
-> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
-> arena scenarios detected by deterministic detectors and contained with
-> rungs 1–2, with sealed evidence and signed approval available. No trained
-> model and no GPU are needed for M1.
-
-### M1 — Phase 1: safety core
-
 ### [TASK-016] Rung 1–2 actuators (suspend, isolate network)
 - **Type:** feature
 - **Milestone:** M1 (Phase 1 — safety core)
@@ -79,6 +46,22 @@
     engine as `apply_failed`. For a rung actuator that makes more than one call that is a
     negative claim against rule 5: map `canceled_partial` to "authorized, possibly applied".
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+---
+
+## Pending (ordered by priority)
+
+> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
+> Task IDs in this file are canonical. The Spanish technical specification
+> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
+> TASK-021 here, in the same order.
+>
+> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
+> arena scenarios detected by deterministic detectors and contained with
+> rungs 1–2, with sealed evidence and signed approval available. No trained
+> model and no GPU are needed for M1.
+
+### M1 — Phase 1: safety core
 
 ### [TASK-026] Deterministic Kubernetes detectors (corroborator and baseline)
 - **Type:** feature
@@ -451,6 +434,60 @@
 
 ## Completed
 
+### [TASK-014] Ephemeral container with sensors in a target pod
+> Completed on 2026-12-13.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-011, TASK-023, TASK-024
+- **Description:** attach a minimal sensor container to the target pod via
+  `pods/ephemeralcontainers`, without restarting it, emitting events to the
+  control plane.
+- **Acceptance criteria:**
+  - [x] Distroless-style image without shell, pinned by digest (batch e4: on kind an
+        `exec` of any shell in the running sensor fails because there is none, while the
+        image's own interpreter runs,
+        `tests/integration/test_ephemeral_kind.py::test_the_running_sensor_has_no_shell`; the
+        image's files hold no shell,
+        `tests/test_sensor_image.py::test_two_builds_give_the_policy_digest_and_the_image_holds_no_shell`;
+        the distroless base and the image by digest,
+        `tests/test_sensor_image.py::test_the_base_is_distroless_python_by_digest_and_pinned`,
+        `::test_the_policy_holds_a_real_sensor_digest`). The distroless Python interpreter is
+        the accepted exception (ADR-014, 2026-12-11).
+  - [x] Shares the process namespace with the agent container when the
+        runtime supports it (batch e3: `targetContainerName` is the pod's first
+        container; on kind an `exec` in the agent container reaches the evidence
+        with its random marker, `tests/integration/test_ephemeral_kind.py`).
+  - [x] Carries no model and has no Kubernetes API permissions (no token
+        mounted, the sensor reports AVAILABLE, no mounts or env in the admitted
+        spec; `tests/integration/test_ephemeral_kind.py`).
+  - [x] Integration test on kind or k3d (batch e3:
+        `tests/integration/test_ephemeral_kind.py`, `test_cchia_kind.py`).
+- **Local demo (phase M1-C, F1):** `examples/cluster_session_demo.md`, run by
+  `python scripts/cluster_demo.py` (and by the gate's `demo` row with `--require-integration`).
+- **Fix wave of the final review (2026-12-13):** one sensor per pod at a time, in the policy and
+  in the controller (`sensor_running`; an extension's next sensor follows the current one's
+  end); a target only in a restricted namespace with a safe declared identity
+  (`target_uid_unsafe`); the sensor and the controller redact more secret shapes; the policy
+  pins the termination message and the pull policy; a lost observe grant is sent again and the
+  granter answers a repeat `already_granted`; an engine socket error is declared
+  `record_failed` and read again; a session whose reader was lost is declared `reader_lost` and
+  aborted; the CCHIA kubectl pin is packaged data; the runbook matches only the reserved session
+  Role name (ADR-014, amendment of 2026-12-13).
+- **Known limits (carried forward):**
+  - One session per namespace at a time (M1): the sensor-attach policy denies an attach in a
+    namespace with two observe bindings.
+  - An ephemeral container is never removed: each session leaves its sensor in the pod until the
+    sensor's 4-hour lifetime ends, and a pod holds one sensor at a time, so a new session on
+    that pod is refused (`sensor_running`) until then.
+  - The sensor draws on the target pod's memory (about 23 MiB resident, measured on kind): a pod
+    with no headroom may be OOM-killed by it (declared risk).
+  - The other immutable ConfigMaps (engine, granter, actuator, signer) keep fixed names
+    (e3 re-review 1, M-6, deferred).
+- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
+
 ### [TASK-024] Controller deployment, just-in-time RBAC and emergency shutdown
 > Completed on 2026-12-11.
 
@@ -512,20 +549,22 @@
   - The containment checker does not exist until TASK-016: the engine uses a
     `NoContainmentChecker`, so a containment is recorded
     `containment_unverified` and closes with `unverified_action`.
-  - No sensor stream reader exists yet (TASK-014, block e); `sensors_ready` is
-    declared when the controller's ingest opens, and the sensor image digest in
-    `vap-sensor-attach.yaml` is a placeholder until TASK-014.
+  - (Superseded by TASK-014.) No sensor stream reader exists yet (TASK-014, block e);
+    `sensors_ready` is declared when the controller's ingest opens, and the sensor image
+    digest in `vap-sensor-attach.yaml` is a placeholder until TASK-014. TASK-014 added the
+    reader (gaps and silence declared) and the real digest.
   - `session.open` is not signed. A compromised controller can open observe
     sessions within the bounds of ADR-014 (amendment of 2026-12-11, with its
-    correction): the observe binding grants `get pods/log` on every pod of the
-    session's namespace, not only the target. The lead maintainer must
-    re-confirm that risk; whether a signed open is wanted is an open question
-    for the lead maintainer and M2. Carried to TASK-014: a per-session Role with
-    `resourceNames: [<target>]` for `pods/log`.
-  - Carried to TASK-014: the sensor image must have no shell and no
-    interpreter (the sensor-attach policy admits only the image's own
-    entrypoint), runs as uid and gid 61000, and must not be attached to a pod
-    whose containers run as that uid.
+    correction). (Superseded by TASK-014 E5: the observe binding granted
+    `get pods/log` on every pod of the session's namespace; the per-session Role now names
+    the target pod only, `resourceNames: [<target>]`, and the lead maintainer re-confirmed
+    the risk on 2026-12-11.) Whether a signed open is wanted is an open question for the
+    lead maintainer and M2.
+  - (Superseded by TASK-014.) Carried to TASK-014: the sensor image must have no shell and
+    no interpreter (the sensor-attach policy admits only the image's own entrypoint), runs
+    as uid and gid 61000, and must not be attached to a pod whose containers run as that
+    uid. TASK-014: no shell; the distroless interpreter was accepted (ADR-014, 2026-12-11);
+    the target must declare a safe identity in a restricted namespace (ADR-014, 2026-12-13).
   - The evidence quota (768 MiB of the 1 GiB evidence volume, over every
     session) refuses new sessions and events once spent, until the evidence is
     copied out and the pod restarted.

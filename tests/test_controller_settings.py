@@ -120,6 +120,7 @@ CONTROLLER = {
     "engine_socket": "/run/bladerunner/engine/engine.sock",
     "resolver_socket": "/run/bladerunner/resolver/resolver.sock",
     "engine_uid": 10002,
+    "sensor_image": "bladerunner-pod-sensor@sha256:" + "ab" * 32,
 }
 ENGINE = {
     "cluster": "kind-bladerunner",
@@ -269,3 +270,23 @@ def test_the_read_path_checks_what_it_opened(
 def test_a_url_field_must_be_text(tmp_path: Path) -> None:
     with pytest.raises(ConfigError):
         EngineSettings.load(_write(tmp_path, {**ENGINE, "actuator_url": 80}))
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "bladerunner-pod-sensor:latest",
+        "bladerunner-pod-sensor@sha256:" + "AB" * 32,
+        "other@sha256:" + "ab" * 32,
+        "docker.io/library/bladerunner-pod-sensor@sha256:" + "ab" * 32,
+        7,
+    ],
+)
+def test_the_sensor_image_is_the_sensor_by_digest(tmp_path: Path, image: object) -> None:
+    """TASK-014 E7: the controller attaches only the sensor image, pinned by its digest."""
+    assert (
+        ControllerSettings.load(_write(tmp_path, CONTROLLER)).sensor_image
+        == (CONTROLLER["sensor_image"])
+    )
+    with pytest.raises(ConfigError):
+        ControllerSettings.load(_write(tmp_path, {**CONTROLLER, "sensor_image": image}))

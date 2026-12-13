@@ -180,6 +180,7 @@ def _controller_settings(
         "engine_socket": str(tmp_path / "engine.sock"),
         "resolver_socket": str(tmp_path / "resolver.sock"),
         "engine_uid": engine_uid,
+        "sensor_image": "bladerunner-pod-sensor@sha256:" + "ab" * 32,
     }
     return ControllerSettings.load(_write(tmp_path, "controller.json", fields))
 

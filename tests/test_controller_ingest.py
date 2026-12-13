@@ -10,6 +10,7 @@ loopback TCP everywhere and over Unix sockets on POSIX.
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import threading
@@ -28,12 +29,14 @@ from bladerunner.controller.server import ControlServer, allow_uids, unix_client
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.resolver import RemoteTargetResolver
 from bladerunner.engine.sessions import EngineSessions, engine_handlers
+from bladerunner.hunt.evidence import verify_evidence
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.session import Mode
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.engine import CancelSender
 from bladerunner.policy.grants import GrantSender
 from tests.test_engine_sessions import make_factory
+from tests.test_hunt_evidence import UNSEALED
 from tests.test_policy_abort_cancel import K_ACT
 from tests.test_policy_engine import POLICY, UID
 
@@ -251,3 +254,53 @@ def test_the_ingest_checks_its_limits_and_the_engine_answer() -> None:
         ingest.ingest("s-1", "netflow", "observation", {"bytes_out": 1})
     ingest.close("s-1")
     ingest.close("s-1")  # closing twice is harmless
+
+
+# --- e3 fix round 2 (re-review M-2): which sensor read each record, and each extension's sensor --
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+def test_each_record_carries_the_sensor_the_controller_read_it_from(
+    tmp_path: Path, transport: str
+) -> None:
+    with _pod(tmp_path, transport) as (ingest, sessions):
+        session_id = _open(sessions)
+        ingest.open(session_id)
+        try:
+            citation = ingest.ingest(
+                session_id, "pod", "exec", {"argv": ["sh"]}, sensor=f"br-sensor-{session_id}-1"
+            )
+            plain = ingest.ingest(session_id, "pod", "exec", {"argv": ["sh"]})
+            for other in ("br-sensor-hs-ffffffffffffffff", f"br-sensor-{session_id}-9", "x"):
+                with pytest.raises(RequestRefused, match="bad_request"):
+                    ingest.ingest(session_id, "pod", "exec", {"argv": ["sh"]}, sensor=other)
+        finally:
+            ingest.close(session_id)
+        folder = tmp_path / "evidence" / session_id
+        stored = json.loads((folder / f"{citation}.json").read_text("utf-8"))
+        assert stored["sensor"] == f"br-sensor-{session_id}-1"
+        assert "sensor" not in json.loads((folder / f"{plain}.json").read_text("utf-8"))
+        assert verify_evidence(folder) == UNSEALED
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+def test_an_extensions_sensor_and_its_container_are_named_in_the_evidence(
+    tmp_path: Path, transport: str
+) -> None:
+    with _pod(tmp_path, transport) as (ingest, sessions):
+        session_id = _open(sessions)
+        citation = ingest.sensor_attached(session_id, f"br-sensor-{session_id}-2", "agent")
+        for sensor, container in [
+            (f"br-sensor-{session_id}", "agent"),  # the open's is named by sensors_ready
+            ("br-sensor-hs-ffffffffffffffff-1", "agent"),
+            (f"br-sensor-{session_id}-1", "Agent!"),
+        ]:
+            with pytest.raises(RequestRefused, match="bad_request"):
+                ingest.sensor_attached(session_id, sensor, container)
+        stored = json.loads(
+            (tmp_path / "evidence" / session_id / f"{citation}.json").read_text("utf-8")
+        )
+        assert (stored["source"], stored["type"]) == ("sensors", "sensor_status")
+        assert stored["payload"]["fields"]["status"] == "AVAILABLE"
+        text = json.dumps(stored["payload"])
+        assert f"br-sensor-{session_id}-2" in text and "target_container=agent" in text

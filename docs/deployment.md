@@ -39,15 +39,29 @@ What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerf
 | Deployment | Containers | ServiceAccount and token | Keys |
 |---|---|---|---|
 | `bladerunner-controller` (1 replica, `Recreate`) | `controller` (target resolver, sensor ingest: normalizer and one redaction worker per session, operator socket) and `engine` (sessions, policy engines, signature verifier, nonce store, evidence, cancel sender) | `bladerunner-controller`; the token is projected into the `controller` container only | the `engine` mounts `K_act`, `K_grant` and the immutable `bladerunner-signer` ConfigMap; the `controller` mounts none |
-| `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings, binds only the two session roles | `K_grant` |
+| `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings and the session Roles `br-<session>-observe` (`escalate` and `bind` on roles, bounded by the `bladerunner-session-role` and `bladerunner-session-rolebinding` admission policies), and binds `bladerunner-session-contain` | `K_grant` |
 | `bladerunner-actuator` | `actuator` | `bladerunner-actuator`: nothing at rest | `K_act` |
+
+A fourth ServiceAccount, `bladerunner-cchia` (`rbac-cchia.yaml`, TASK-014 E7b), runs no pod: it is
+the account of CCHIA's cluster collectors (`kubectl-rbac`, `kubectl-workloads`), which only `get`
+and `list` pods, apps workloads, jobs, cronjobs, roles and rolebindings in each huntable namespace
+(no secrets, configmaps, logs or exec, nothing cluster-wide: the cluster part of `kubectl-rbac` is
+refused and CCHIA reports that collector as not available). In M1-C the collectors run from the
+workstation or CI with a short-lived token of it (`kubectl create token bladerunner-cchia`) and
+the `kubectl` whose sha256 is this OS's pin in `spikes/containment/pins.json`: the CCHIA runner
+reads that pin as data from `bladerunner/cchia/k8s_pins.json`, shipped with the package and
+written from the lock by `python scripts/k8s_pins.py spikes/containment/pins.json
+--write-cchia-pins`, and refuses the collectors without it (`kubectl_not_pinned`) or on another
+binary (`kubectl_sha256_mismatch`).
 
 There is no inference ServiceAccount. At rest the controller only reads (`get`, `list`, `watch`)
 pods, deployments, replicasets, statefulsets and rolebindings in each huntable namespace. A
-session gets its permissions through a RoleBinding to `bladerunner-session-observe` or
-`bladerunner-session-contain` that the granter creates and deletes; two
-`ValidatingAdmissionPolicy` objects limit the shape of those bindings and what the sensor attach
-may add to a pod. The engine orders `grant_observe` when a session opens, `grant_contain` just
+session gets its permissions through a RoleBinding that the granter creates and deletes: for
+observe, to the session's own Role `br-<session>-observe`, whose rules name the target pod only;
+for contain, to `bladerunner-session-contain`. Three `ValidatingAdmissionPolicy` objects limit the
+shape of those Roles and bindings and what the sensor attach may add to a pod. `deploy/kind/up.sh`
+also deploys the benign test agent (`deploy/k8s/test-agent`, TASK-014 E6) with a fake-credential
+Secret `fake-creds` made at deploy time, never committed. The engine orders `grant_observe` when a session opens, `grant_contain` just
 before an action (a later action of the same session finds its binding `already_granted`),
 `regrant` on a signed extension and `revoke` when the session closes, is aborted or expires. A
 revoke the granter does not acknowledge is retried with backoff (0.5 s up to 15 s) until it is,
@@ -66,6 +80,69 @@ which need the ServiceAccount token). The engine mounts the resolver folder read
 accepts only a server running as the controller's uid. A resolver lookup that does not answer
 in time refuses the decision (`target_unresolved`). The evidence `emptyDir` is mounted in the
 `engine` container only.
+
+When a hunt session opens (TASK-014 E7), the controller attaches the pod sensor to the target as
+the ephemeral container `br-sensor-<session>` (targeting the pod's first container), with the
+image named by `sensor_image` in its config (`bladerunner-pod-sensor@sha256:...`, the same digest
+the `bladerunner-sensor-attach` policy admits; `scripts/build_images.py --write-policy` writes
+both), and starts reading its log; the evidence records the sensor and its target container.
+The target's namespace must enforce the restricted Pod Security Standard
+(`pod-security.kubernetes.io/enforce=restricted`) and every container of the pod must declare a
+non-root `runAsUser` and a `runAsGroup` other than 61000, with `runAsNonRoot: true`, no
+privilege and no added capability; a pod holds one sensor at a time. An attach that is refused
+rolls the session back: the engine aborts it and a hunt never runs without its sensor. The
+refusals: `target_not_found` (no such pod, or another uid), `target_has_no_uid`,
+`target_container_missing`, `sensor_already_attached`, `target_runs_as_sensor_uid` (uid or gid
+61000 declared), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
+is undeclared, root, privileged or capable, or a non-sensor ephemeral container's is, or
+`supplementalGroups` or `fsGroup` hold 61000), `sensor_running`, `sensor_waiting` or
+`sensor_starting` (an earlier sensor of the pod has not terminated, in that state: a closed
+session's sensor runs on until its lifetime ends; a sensor stuck waiting, its image never pulled,
+ends only with the pod, which an administrator must restart), `too_many_sensors`,
+`engine_answer_malformed`, `attach_forbidden` (no rights after a 30 s wait for the grant,
+which the engine sends again with a backoff when it is lost), `attach_invalid`,
+`attach_failed`, `attach_unconfirmed`, and `sensor_not_attached` for anything else. An open
+behind another one waits at most 10 s (`open_in_progress`). `bladerunner-ctl hunt start` waits
+150 s, the controller's worst case with a margin; if it still gets no answer it says so, and the
+session the controller may have opened meanwhile is listed by `bladerunner-ctl hunt status`
+(abort it there if it is not wanted). A start that fails after the attach (the sensors not marked
+ready, or the reading not started) is rolled back too (`not_started`); since an ephemeral
+container is never removed, its sensor runs on in the pod until its 4-hour lifetime, and the
+session's evidence records that first (UNAVAILABLE `sensor_left_attached`, or
+`sensor_unconfirmed` when the attach's answer was lost and the pod could not be read). If a close
+raced the open and the engine has already closed the session, that record cannot be written: the
+controller's log names the session, the sensor and its pod instead ("left attached ... not on
+its record"). Reading stops when the session closes, is aborted or expires. An open session
+whose sensor nobody reads (the controller container restarted) is declared UNAVAILABLE
+`reader_lost` and aborted, at the controller's start and before every open.
+
+The sensor's log stays on the node: the kubelet keeps each container's log, `br-sensor-*`
+included, for the pod's life. The sensor omits, before it writes: `Authorization:` and `Proxy-Authorization:` header values, `Bearer` and `Basic` values, the
+password of a URL and an http(s) URL's token alone (`https://TOKEN@host`), sensitive
+`NAME=value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`, `SECRET`,
+`PASSWORD`, `PASSWD`, `PASS` or `PWD`, the glued `-p<pw>` of mysql and mariadb (`mysql -p X`
+takes `X` as the database, so it is kept), the `-p` of sshpass and the `-a` of redis-cli,
+glued or apart, the password of curl's `-u` and `--user`, the value after an option whose name
+looks sensitive, and `aws configure set <sensitive name> <v>`; each tool is recognised anywhere
+in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and with options before
+`aws`'s subcommand. The
+controller redacts these shapes again, and more, but a secret of another shape can still be
+written to the node's log. **Exclude `br-sensor-*` containers from log shippers** (Fluent Bit,
+Vector, Promtail, a cloud agent): the evidence is the session's record, not the node's logs. A signed extension only moves the deadline
+the sensor is read to: the next sensor, `br-sensor-<session>-<n>`, is attached when the current
+one terminates (its fixed lifetime ends, or it is killed) while the session is still live, if
+the session was extended and fewer than 4 sensors followed, named
+in the evidence with its target container; each record names the sensor that read it. The gap
+between them is declared DEGRADED (`handover_gap_<n>`, one code per extension). A sensor that
+cannot be attached is declared UNAVAILABLE (`extension_sensor_not_attached`, also in the answer
+to `hunt extend` when it cannot even start), and the extension stands. A sensor that stops sending
+heartbeats or terminates, or whose pod is gone (`target_gone`), is declared UNAVAILABLE in the
+evidence. The controller's config is an immutable ConfigMap named by the hash of its content,
+`bladerunner-controller-config-<10 hex>`: the kubelet keeps an immutable ConfigMap it has read
+under its name, so new content needs a new name. `scripts/build_images.py --write-policy` renames
+it in `configmaps.yaml` and `controller.yaml`, and `deploy/kind/up.sh` deletes the earlier ones
+once the controller runs on the new one. So never `kubectl rollout undo` the controller (its
+previous ConfigMap is gone): redeploy the previous manifests instead.
 
 ```bash
 # 1. The image (from the repository root), then load it into the cluster.
@@ -107,8 +184,28 @@ only. The integration tests run against it with `pytest -m integration` (deselec
 or `python scripts/verify.py --require-integration`, which is NOT RUN without the cluster;
 `python scripts/verify.py --integration-only` runs that check alone (the CI job). The gate and the
 tests use kind and kubectl only if their sha256 is the pin of this OS in
-`spikes/containment/pins.json`. The sensor image digest in `vap-sensor-attach.yaml` is a placeholder until
-TASK-014. Each new huntable namespace needs its own controller and granter Role and RoleBinding.
+`spikes/containment/pins.json`. Each new huntable namespace needs its own controller, granter and
+CCHIA Role and RoleBinding.
+
+#### The cluster demo
+
+[`examples/cluster_session_demo.md`](../examples/cluster_session_demo.md) shows the control plane
+at work on `kind-bladerunner`, in the six steps of phase M1-C: the cluster with Calico, the
+`bladerunner-system` deployment, an `observe` session on the benign test agent (`benign-agent` in
+`agents`), the session's RoleBinding and Role and the ephemeral sensor container, the close after
+which `kubectl` answers `No resources found` for the session's RoleBinding, and the
+emergency-shutdown runbook run as written (then the control plane is scaled back up).
+`python scripts/cluster_demo.py` runs the document's blocks as written, in one bash (Git Bash on
+Windows, bash on Linux and WSL), prints each step's commands and output, and exits non-zero at the
+first failure, after aborting its session and scaling the control plane back up if needed. An
+existing cluster is kept; without one, step 1 creates it with `deploy/kind/up.sh`. `--deploy` runs
+`deploy/kind/up.sh` first, `--recreate` deletes the cluster and creates it from scratch (nothing
+is deleted without it), and `--output <file>` also saves the output. With `--require-integration`
+the gate's `demo` row runs it with `--require-cluster` (exit 3, NOT RUN, without a reachable
+cluster, which fails the gate). The demo opens one session in `agents` (M1 hunts one session per
+namespace at a time; it waits for the others to go). Each run leaves one more sensor container on
+`benign-agent`: an ephemeral container is never removed, and it stops after its 4-hour lifetime.
+
 Operators reach the controller with the standard-library command shipped in the image:
 `kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner-ctl status`.
 It also opens, closes, aborts and extends hunt sessions and lists, shows and approves the

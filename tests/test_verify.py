@@ -1774,6 +1774,7 @@ def _stub_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(v, "_pytest_and_coverage", list)
     monkeypatch.setattr(v, "gate_tools_check", lambda: v.Result("gate tools", Status.PASS, "ok"))
     monkeypatch.setattr(v, "_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "cluster_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
     monkeypatch.setattr(v, "_bandit_check", lambda: v.Result("bandit", Status.PASS, "ok"))
     monkeypatch.setattr(
         v, "suppressions_check", lambda: v.Result("suppressions", Status.PASS, "ok")
@@ -1876,3 +1877,96 @@ def test_integration_only_runs_the_integration_check_and_nothing_else(
         lambda: v._not_run("integration", "no tests executed (3 collected, 3 skipped)"),
     )
     assert v.main(["--integration-only"]) == 1
+
+
+def test_the_pod_sensor_package_is_gated() -> None:
+    assert "src/bladerunner/podsensor" in v.GATED_PACKAGES
+
+
+# --- F1: the cluster demo joins the demo row with --require-integration (block e ruling 6) ---------
+
+CLUSTER_DEMO_OUT = "".join(f"=== Step {n}: s ===\n" for n in range(1, 4))
+CLUSTER_DEMO_OUT += (
+    "=== Step 4: s ===\n=== Step 5: s ===\nNo resources found in agents namespace.\n"
+)
+CLUSTER_DEMO_OUT += "=== Step 6: s ===\nthe emergency shutdown is complete\n"
+CLUSTER_DEMO_OUT += "cluster demo: PASS (6 steps)\n"
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (proc(0, CLUSTER_DEMO_OUT), Status.PASS),
+        (proc(1, CLUSTER_DEMO_OUT[:40], "step 3 failed"), Status.FAIL),
+        (proc(3, "NOT RUN: no kind-bladerunner cluster"), Status.NOT_RUN),
+        (proc(None, "", "could not start: boom"), Status.NOT_RUN),
+        (proc(0, ""), Status.NOT_RUN),  # exit 0 without the proof
+        (proc(0, CLUSTER_DEMO_OUT.replace("No resources found", "rolebinding/x")), Status.NOT_RUN),
+        (proc(0, CLUSTER_DEMO_OUT.replace("=== Step 5: s ===\n", "")), Status.NOT_RUN),
+    ],
+)
+def test_the_cluster_demo_is_judged_by_its_exit_and_its_proof(
+    result: object, expected: Status
+) -> None:
+    judged = v.judge_cluster_demo(result)  # type: ignore[arg-type]
+    assert judged.name == "demo" and judged.status is expected
+
+
+def test_the_cluster_demo_runs_the_script_requiring_the_cluster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: f"/opt/{name}")
+
+    def run(argv: list[str], timeout: float, env: object = None, cwd: object = None) -> object:
+        seen.append(list(argv))
+        if "kubeconfig" in argv:
+            return proc(0, KUBECONFIG_OF.format(context="kind-bladerunner"))
+        if "/readyz" in argv:
+            return proc(0, "ok")
+        return proc(0, CLUSTER_DEMO_OUT)
+
+    monkeypatch.setattr(v, "_run", run)
+    result = v.cluster_demo_check()
+    assert result.status is Status.PASS
+    script = seen[-1]
+    assert Path(script[1]).name == "cluster_demo.py" and "--require-cluster" in script
+
+
+def test_without_the_cluster_the_cluster_demo_is_not_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: None)
+    assert v.cluster_demo_check().status is Status.NOT_RUN
+
+
+@pytest.mark.parametrize(
+    ("cluster", "expected"),
+    [(Status.PASS, 0), (Status.NOT_RUN, 1), (Status.FAIL, 1)],
+)
+def test_with_require_integration_the_demo_row_needs_the_cluster_demo(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cluster: Status,
+    expected: int,
+) -> None:
+    _stub_gate(monkeypatch)
+    monkeypatch.setattr(
+        v, "integration_check", lambda: v.Result("integration", Status.PASS, "3 passed")
+    )
+    monkeypatch.setattr(v, "cluster_demo_check", lambda: v.Result("demo", cluster, "cluster"))
+    assert v.main(["--require-integration"]) == expected
+    rows = [line for line in capsys.readouterr().out.splitlines() if line.startswith("demo ")]
+    assert len(rows) == 1 and cluster.value in rows[0]
+
+
+def test_without_require_integration_the_cluster_demo_does_not_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_gate(monkeypatch)
+
+    def never() -> object:
+        raise AssertionError("the cluster demo needs --require-integration")
+
+    monkeypatch.setattr(v, "cluster_demo_check", never)
+    assert v.main([]) == 0
