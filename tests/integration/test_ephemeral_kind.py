@@ -753,3 +753,46 @@ def test_the_policy_refuses_a_sensor_with_another_termination_message_or_pull_po
     finally:
         _abort(cluster, session_id)
     _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
+
+
+def _controller_restarts(cluster: Cluster) -> int:
+    done = cluster.kubectl(
+        "get", "pods", "-n", SYSTEM, "-l", "app.kubernetes.io/name=bladerunner-controller",
+        "-o", "jsonpath={.items[0].status.containerStatuses[?(@.name=='controller')].restartCount}",
+    )  # fmt: skip
+    return int(done.stdout.strip() or 0)
+
+
+def test_a_session_whose_reader_was_lost_in_a_controller_restart_is_aborted(
+    cluster: Cluster, pods: Pods
+) -> None:
+    """Final review I-4 (W7): the controller container restarts with a session open; the engine
+    still holds it, but nobody reads its sensor. At its start the controller declares it
+    UNAVAILABLE reader_lost and aborts it: no hunt goes on unread."""
+    name = f"it-w7-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    session_id = _start(cluster, name)
+    before = _controller_restarts(cluster)
+    try:
+        cluster.exec(
+            "controller", "python", "-I", "-c", "import os, signal; os.kill(1, signal.SIGTERM)",
+            check=False,
+        )  # fmt: skip
+        _until(lambda: _controller_restarts(cluster) > before, 120, "the controller to restart")
+        _until(
+            lambda: _declared(cluster, session_id, "UNAVAILABLE", "reader_lost"),
+            120,
+            "reader_lost to be declared",
+        )
+
+        def listed() -> list[object]:
+            done = ctl(cluster, "status", check=False)
+            if done.returncode != 0:
+                return [session_id]
+            sessions = json.loads(done.stdout)["engine"]["sessions"]
+            return [s["session_id"] for s in sessions]
+
+        _until(lambda: session_id not in listed(), 60, "the session to be aborted")
+    finally:
+        _abort(cluster, session_id)

@@ -525,3 +525,83 @@ def test_an_accepted_extension_whose_sensor_cannot_follow_is_declared_and_answer
     # the extension stands: the answer is the engine's, plus what happened to the sensor
     assert answer == {**accepted, "sensor": "extension_sensor_not_attached"}
     assert declared == [_left("extension_sensor_not_attached")]
+
+
+# --- fix wave W7: a session nobody reads is not left open --------------------------------------
+
+
+def test_an_open_session_with_no_reader_is_declared_reader_lost_and_aborted() -> None:
+    """Final review I-4: after a controller restart the engine still holds the session, but no
+    one reads its sensor: it is declared UNAVAILABLE reader_lost and aborted at the next open."""
+    engine, ingest, sensors, handlers = sensor_rig()
+    engine.answers["session.open"] = OPENED
+    lost, read = "hs-aaaaaaaaaaaaaaaa", "hs-bbbbbbbbbbbbbbbb"
+    sensors.open.append(read)
+    engine.open_ids = [lost, read]
+    statuses: list[tuple[str, str, str]] = []
+    ingest.status = lambda s, st, r: statuses.append((s, st, r))  # type: ignore[method-assign]
+    handlers["session.open"](dict(OPEN))
+    assert statuses == [(lost, "UNAVAILABLE", "reader_lost")]
+    aborts = [args for _, kind, args in engine.calls if kind == "session.abort"]
+    assert aborts == [{"session_id": lost, "actor": "controller"}]
+    assert engine.kinds().index("session.abort") < engine.kinds().index("session.open")
+
+
+def test_the_reader_check_runs_alone_at_the_controllers_start() -> None:
+    from bladerunner.controller.operator import operator_service
+
+    engine = Engine()
+    ingest = SensorIngest(
+        lambda kind, args: None,
+        worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
+    )
+    statuses: list[tuple[str, str, str]] = []
+    ingest.status = lambda s, st, r: statuses.append((s, st, r))  # type: ignore[method-assign]
+    engine.open_ids = [SID]
+    handlers, forget_lost = operator_service(
+        engine.sender("plain"), engine.sender("signed"), ingest, sensors=FakeSensors()
+    )
+    assert set(handlers) == set(OPERATOR_COMMANDS)
+    forget_lost()
+    assert statuses == [(SID, "UNAVAILABLE", "reader_lost")]
+    assert engine.kinds() == ["status", "session.abort"]
+
+
+def test_with_no_pod_sensors_no_session_is_reader_lost() -> None:
+    engine, _, handlers = rig()  # the relay alone: nothing reads, nothing is lost
+    engine.open_ids = ["hs-aaaaaaaaaaaaaaaa"]
+    handlers["session.open"](dict(OPEN))
+    assert "session.abort" not in engine.kinds()
+
+
+def test_the_start_check_is_tried_again_until_the_engine_answers() -> None:
+    from bladerunner.controller.controller_process import READER_CHECK_S, check_readers
+
+    tries: list[int] = []
+
+    def forget_lost() -> None:
+        tries.append(1)
+        if len(tries) < 3:
+            raise RequestRefused("engine_unreachable")
+
+    pauses: list[float] = []
+    assert check_readers(forget_lost, pause=pauses.append) is True
+    assert len(tries) == 3 and len(pauses) == 2
+
+    def never() -> None:
+        raise RequestRefused("engine_unreachable")
+
+    waited: list[float] = []
+    assert check_readers(never, pause=waited.append) is False
+    assert 0 < sum(waited) <= READER_CHECK_S
+
+
+def test_the_controller_runtime_checks_the_readers_at_its_start(tmp_path: Any) -> None:
+    from bladerunner.controller.controller_process import build_controller
+    from tests.k8s_fakes import SpyClient
+    from tests.test_controller_processes import _controller_settings
+
+    runtime = build_controller(
+        _controller_settings(tmp_path), env={}, client_factory=lambda env: SpyClient()
+    )
+    assert callable(runtime.forget_lost)
