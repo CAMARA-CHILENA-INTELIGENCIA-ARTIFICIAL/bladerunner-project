@@ -293,3 +293,63 @@ def test_a_pod_stuck_terminating_does_not_keep_the_session_bindings(
     assert "no session RoleBinding is left" in done.stdout
     assert "no session right is left" in done.stdout
     assert _session_bindings(cluster) == []
+
+
+def _late_kubectl(folder: Path, kubectl: str, binding: dict[str, Any]) -> Path:
+    """A ``kubectl`` that runs the pinned one and, at the first ``auth can-i --list`` (step 5's
+    start, after step 4), creates ``binding`` again as the granter. Returns the file it marks."""
+    copy, mark = folder / "binding.json", folder / "recreated"
+    copy.write_text(json.dumps(binding), encoding="utf-8")
+    wrapper = folder / "kubectl"
+    wrapper.write_text(
+        f"""#!/usr/bin/env bash
+real='{Path(kubectl).as_posix()}'
+if [[ " $* " == *" auth can-i --list "* && ! -e '{mark.as_posix()}' ]]; then
+  "$real" create --as='{GRANTER}' -f '{copy.as_posix()}' >/dev/null && touch '{mark.as_posix()}'
+fi
+exec "$real" "$@"
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    wrapper.chmod(0o755)
+    return mark
+
+
+def test_a_binding_put_back_after_step_4_fails_the_runbook(
+    cluster: Cluster, pods: Pods, restored: None, tmp_path: Path
+) -> None:
+    """V1 fix wave V2 (security I2, attack 5c): an observe binding that comes back after step 4
+    (a granter credential that outlived its pod, a GitOps re-apply) grants ``pods/log`` and the
+    attach on one named pod, which ``can-i`` without a name never sees. Step 5 lists the session
+    objects again: the run fails and names it; it never says that no session right is left."""
+    name = "it-runbook-late"
+    pods.create(name)
+    opened = ctl(
+        cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
+        "--ttl", "600", "--actor", "it-operator",
+    )  # fmt: skip
+    binding = binding_name(opened["session_id"], "observe")
+    _until(lambda: f"{AGENTS}/{binding}" in _session_bindings(cluster), 30, "the observe binding")
+    copy = Recreator(cluster, cluster.get("rolebinding", binding, "-n", AGENTS)).copy
+    kubectl = tool("kubectl")
+    assert kubectl is not None
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    mark = _late_kubectl(folder, kubectl, copy)
+    path = tmp_path / "runbook.sh"
+    path.write_text(script(), encoding="utf-8", newline="\n")
+    done = subprocess.run(  # nosec B603 - bash on the runbook's blocks
+        [_bash(), "-euo", "pipefail", path.as_posix()],
+        env=_runbook_env(cluster, folder),
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    assert mark.exists(), "the binding was not put back"
+    assert f"{AGENTS}/{binding}" in _session_bindings(cluster)  # it is there at the end
+    assert done.returncode != 0, done.stdout + done.stderr
+    assert binding in done.stderr
+    assert "no session right is left" not in done.stdout
+    assert "NOT complete" in done.stderr
