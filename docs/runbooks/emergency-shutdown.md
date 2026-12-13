@@ -94,19 +94,19 @@ done
 
 <!-- runbook:begin -->
 ```bash
+# A session Role is named br-hs-<16 hex>-observe exactly: anything else is someone else's.
+session_role='^br-hs-[0-9a-f]{16}-observe$'
 delete_session_bindings() {
   local pass found ns name role
   for pass in 1 2 3 4 5; do
     found=0
     while read -r ns name role; do
       [[ -n "$ns" ]] || continue
-      case "$role" in
-        bladerunner-session-* | br-hs-*-observe)
-          found=$((found + 1))
-          [[ " $session_namespaces " == *" $ns "* ]] || session_namespaces="$session_namespaces $ns"
-          kubectl -n "$ns" delete rolebinding "$name" --ignore-not-found --wait=false || true
-          ;;
-      esac
+      if [[ "$role" == bladerunner-session-* || "$role" =~ $session_role ]]; then
+        found=$((found + 1))
+        [[ " $session_namespaces " == *" $ns "* ]] || session_namespaces="$session_namespaces $ns"
+        kubectl -n "$ns" delete rolebinding "$name" --ignore-not-found --wait=false || true
+      fi
     done < <(kubectl get rolebindings --all-namespaces \
       -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}' || true)
     while read -r name role; do
@@ -121,12 +121,10 @@ delete_session_bindings() {
       -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}' || true)
     while read -r ns name; do
       [[ -n "$ns" ]] || continue
-      case "$name" in
-        br-hs-*-observe)
-          found=$((found + 1))
-          kubectl -n "$ns" delete role "$name" --ignore-not-found --wait=false || true
-          ;;
-      esac
+      if [[ "$name" =~ $session_role ]]; then
+        found=$((found + 1))
+        kubectl -n "$ns" delete role "$name" --ignore-not-found --wait=false || true
+      fi
     done < <(kubectl get roles --all-namespaces \
       -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' || true)
     if [[ "$found" -eq 0 ]]; then

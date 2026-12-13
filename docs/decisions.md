@@ -1156,7 +1156,8 @@ How it is held:
   `bladerunner-session-contain`.
 - Revoke, regrant and the reaper handle the session Role like the binding (the same uid
   preconditions, `expires-at` and 8-hour lifetime), and the emergency-shutdown runbook deletes
-  every `br-hs-*-observe` Role in every namespace.
+  every Role named exactly `br-hs-<16 hex>-observe` (`^br-hs-[0-9a-f]{16}-observe$`, fix wave W9)
+  in every namespace.
 - Declared: the granter can now also delete other roles of the huntable namespaces, a denial of
   service like its rolebinding delete, not an escalation.
 - **What holds if a policy is missing: nothing.** The two policies are the only bound on
