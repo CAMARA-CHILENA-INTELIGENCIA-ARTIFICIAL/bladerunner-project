@@ -779,3 +779,18 @@ def test_a_sensor_whose_state_cannot_be_read_is_read_again() -> None:
     )
     assert len(client.asked) == 3
     assert spy.statuses == []
+
+
+def test_a_failing_check_does_not_stop_the_timer() -> None:
+    calls: list[int] = []
+
+    class Broken(SensorStream):
+        def check(self) -> None:
+            calls.append(1)
+            if len(calls) == 2:
+                self.close()
+            raise RuntimeError("broken")
+
+    stream = Broken(SESSION, Spy().record, Spy().status, clock=Clock())
+    sensor_stream.keep_checking(stream, 0.01)
+    assert len(calls) == 2
