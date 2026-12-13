@@ -4,10 +4,13 @@
 # (regrant).
 # - roles: escalate is the API's minimum to create a Role with rights the granter does not hold;
 #   holding them instead would let the granter read the log of, and attach to, every pod of the
-#   namespace. bind lets it bind that Role. Neither takes resourceNames (the Role's name is the
-#   session's, and a create names no object), so both are pinned by admission: the
-#   bladerunner-session-role policy fixes the shape of every Role the granter creates, and the
-#   bladerunner-session-rolebinding policy what every binding it creates may refer to.
+#   namespace. bind lets it bind that Role. escalate cannot take resourceNames: the API checks it
+#   on a Role create, whose request names no object. bind is checked against the roleRef's name
+#   and would honour resourceNames, but that name is per session (br-<session>-observe), so no
+#   fixed list fits. Both are therefore pinned by admission: the bladerunner-session-role policy
+#   fixes the shape of every Role the granter creates, and the bladerunner-session-rolebinding
+#   policy what every binding it creates may refer to. If either policy or its binding is absent,
+#   nothing else bounds these two verbs (SECURITY.md, ADR-014 second correction).
 # - clusterroles: bind on bladerunner-session-contain only.
 # Declared (SECURITY.md): it can delete other rolebindings and roles of these namespaces, a
 # denial of service, not an escalation.

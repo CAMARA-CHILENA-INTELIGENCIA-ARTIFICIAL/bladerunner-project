@@ -1,6 +1,7 @@
 # The benign test agent (TASK-014, E6): the B3 test-agent image (deploy/images/test-agent), by
-# digest; deploy/kind/up.sh builds it reproducibly, loads it and sets the real digest through a
-# kustomize overlay (the zeros here are a placeholder that no node holds).
+# digest; deploy/kind/up.sh builds it (a plain docker build, not reproducible: its digest is read
+# after the load), loads it and sets that digest through a kustomize overlay (the zeros here are a
+# placeholder that no node holds, so the committed manifests do not identify the image).
 # - Its own ServiceAccount, with no binding and no token: it can do nothing on the API.
 # - uid and gid 10001: not the sensor's 61000 (TASK-014 refuses to attach to that) nor the
 #   image's 65532.

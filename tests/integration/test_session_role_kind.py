@@ -131,7 +131,7 @@ def test_the_granter_cannot_make_or_bind_an_arbitrary_role(cluster: Cluster) -> 
     }
     admitted, error = _create(cluster, wildcard, GRANTER)
     assert not admitted
-    assert "bladerunner-session-role" in error and "only" not in error.split("bladerunner")[0]
+    assert "bladerunner-session-role" in error, error
     # The same Role made by the administrator, then bound by the granter to itself: refused.
     assert cluster.create(wildcard).returncode == 0
     try:

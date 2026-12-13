@@ -1027,7 +1027,8 @@ its deadline is a `target_unresolved` refusal (C10), never a held lock.
 
 ### Amendment (2026-12-11): what the controller can order on its own
 
-- **Status:** accepted (2026-12-11, by delegation of the lead maintainer)
+- **Status:** accepted (2026-12-11, by delegation of the lead maintainer); the residual risk
+  confirmed by the lead maintainer (2026-12-11) on the one-pod bound of the second correction
 - **Task:** TASK-024 (batch c4b2, fix round 1)
 
 **What changed.** The operator's commands (C18) go from `bladerunner-ctl` to the controller's
@@ -1107,8 +1108,9 @@ was wrong: `bladerunner-session-observe` is a ClusterRole bound by a RoleBinding
 `resourceNames`, so `get pods/log` holds for every pod of the namespace for as long as the binding
 exists. The residual risk was accepted on the wrong bound, so **the lead maintainer must
 re-confirm it** on the bound stated here (or ask for a signed `session.open`). Until then the
-acceptance of this risk is pending. (The per-session Role this correction carried to TASK-014 is
-now in place: see the second correction below.) The correction also states:
+acceptance of this risk was pending. (The per-session Role this correction carried to TASK-014 is
+now in place, and the risk was confirmed on it: see the second correction below.) The correction
+also states:
 
 - **Evidence.** A compromised controller cannot get the controller pod evicted by filling the
   evidence volume: the engine keeps one evidence quota over every session, open and closed
@@ -1147,10 +1149,23 @@ How it is held:
   every `br-hs-*-observe` Role in every namespace.
 - Declared: the granter can now also delete other roles of the huntable namespaces, a denial of
   service like its rolebinding delete, not an escalation.
+- **What holds if a policy is missing: nothing.** The two policies are the only bound on
+  `escalate` and `bind`. `failurePolicy: Fail` denies on an evaluation error; it does not apply
+  when the `bladerunner-session-role` or `bladerunner-session-rolebinding` policy, or its
+  `ValidatingAdmissionPolicyBinding`, is absent (deleted, not yet applied, or admission turned
+  off). In that state the granter can create any Role in the huntable namespaces and bind it to
+  any subject, itself included: namespace admin there, with Secrets and `pods/exec`. Before E5 a
+  missing rolebinding policy still left the granter able to bind only the two session ClusterRoles.
+  Removing a policy needs rights on `admissionregistration.k8s.io`, which no bladerunner account
+  holds; the deployment applies both policies with their bindings and must check they are
+  present. On kind, the granter impersonated is refused a Role of an unrelated name, with no
+  label and `*`/`*` rules, by `bladerunner-session-role`, and a binding of such a Role to itself
+  by `bladerunner-session-rolebinding`
+  (`tests/integration/test_session_role_kind.py::test_the_granter_cannot_make_or_bind_an_arbitrary_role`).
 
-The rest of the residual risk above stands (unsigned `session.open`, the availability powers),
-so the statement that **the lead maintainer must confirm the accepted risk** stands too, now on
-the one-pod bound.
+The rest of the residual risk above stands (unsigned `session.open`, the availability powers).
+**The lead maintainer confirmed the accepted risk (2026-12-11)** on the one-pod bound, with
+`session.open` unsigned.
 
 ## How to add an ADR
 

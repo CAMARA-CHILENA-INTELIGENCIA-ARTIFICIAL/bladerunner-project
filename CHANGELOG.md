@@ -15,13 +15,13 @@ Versioning: [Semantic Versioning](https://semver.org/).
   the new `bladerunner-session-role` admission policy (exact rules, one resourceName equal to the
   target-pod annotation, session label, granter only, `failurePolicy: Fail`) and by the
   rolebinding policy, which admits only that Role for observe. ADR-014's amendment of 2026-12-11
-  and SECURITY.md are corrected (the maintainer must still confirm the accepted risk). E4: the
-  sensor stream reader (`bladerunner.k8s.sensor_stream`) runs in the controller, follows the log
+  and SECURITY.md are corrected (the lead maintainer confirmed the accepted risk on 2026-12-11).
+  E4: the sensor stream reader (`bladerunner.k8s.sensor_stream`) runs in the controller, follows the log
   of the session's own `br-sensor-<session>` container line by line (`KubeClient.stream_lines`,
   64 KiB per line), records `(pod, exec)` and the newly registered `(pod, net)` through the
   session's redaction, rejects hostile lines and any use of the reserved source `sensors`,
-  declares a sequence gap DEGRADED and a missing heartbeat, a terminated sensor or an ended stream
-  UNAVAILABLE (new engine request `session.sensor_status`; `record_unavailable` takes
+  declares a sequence gap DEGRADED and a missing heartbeat, a terminated sensor or a log it
+  cannot get back UNAVAILABLE (new engine request `session.sensor_status`; `record_unavailable` takes
   `status="DEGRADED"`), keeps the engine's 256 KiB event cap and evidence quota, and ignores the
   sensor after the session closes. E6: the benign test agent (`deploy/k8s/test-agent`): namespace
   `agents` under the restricted standard, its own ServiceAccount without binding or token, the B3
@@ -41,6 +41,19 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Security
+- TASK-014, batch e2, fix round 1. The sensor log is read with its own timeout
+  (`STREAM_READ_TIMEOUT_S`, 120 s, past the 90 s heartbeat timeout; `KubeClient.stream_lines`
+  takes `read_timeout_s`), so a quiet, healthy sensor is no longer declared UNAVAILABLE after
+  10 s; `read_sensor` reconnects with a backoff (1 s to 30 s), skips the lines already read at the
+  start of a connection, declares `stream_unavailable` after three connections in a row without a
+  new line, and a first line that is not `seq` 1 is a sequence gap. The engine writes a sensor
+  status from the headroom (at most 16 distinct per session), so `DEGRADED evidence_quota` is
+  recorded once the quota is spent, and the session's own `sensor_status` event keeps its status
+  and code (it was stored empty). A regrant without a binding no longer recreates the session
+  Role. SECURITY.md and ADR-014 state that the two admission policies are the only bound on the
+  granter's `escalate` and `bind`, and what it can do if one is absent; a kind test shows both
+  refusing an arbitrary Role and a binding to it. The lead maintainer confirmed the residual risk
+  of the unsigned `session.open` on the one-pod bound (2026-12-11).
 - TASK-024, final review of block c, fix wave. ADR-014's amendment of 2026-12-11 is corrected:
   the observe binding grants `get pods/log` on every pod of the session's namespace, not only
   the target, and a compromised controller can abort or close any session and fill the session

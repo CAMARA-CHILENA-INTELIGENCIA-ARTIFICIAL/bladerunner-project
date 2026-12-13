@@ -205,7 +205,15 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   the session's target (`resourceNames`), so the log of any other pod stays closed (TASK-014,
   E5). The `bladerunner-session-role` admission policy pins that Role's shape and lets only the
   granter create it; the granter holds `escalate` and `bind` on roles in the huntable namespaces
-  for it, bounded by that policy and the rolebinding policy. The attach is further pinned to the
+  for it, bounded by that policy and the rolebinding policy. Those two policies are the **only**
+  bound on these verbs: `failurePolicy: Fail` denies on an evaluation error, not when a policy or
+  its `ValidatingAdmissionPolicyBinding` is absent (deleted, not yet applied, or admission turned
+  off). Then the granter can create any Role in the huntable namespaces and bind it to any
+  subject, itself included: namespace admin there, with Secrets and `pods/exec`. Removing a
+  policy needs rights on `admissionregistration.k8s.io`, which no bladerunner account holds; the
+  deployment must apply both policies and their bindings and check they are present
+  (`tests/integration/test_session_role_kind.py::test_the_granter_cannot_make_or_bind_an_arbitrary_role`
+  shows both refusing an unrelated, unlabelled `*`/`*` Role and a binding to it). The attach is further pinned to the
   sensor's shape by the sensor-attach admission policy (next item). The rights last at most 4 hours per open
   (`MAX_TTL`), renewable by reopening, with at most 8 sessions open; every open is recorded with
   its actor (declared, not authenticated) and the channel `operator_socket`. It cannot obtain
@@ -213,8 +221,8 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   and the controller holds no key. Its availability powers: it can abort or close any session,
   fill the 8-session cap, and deny a session's sensor by opening a second session in its
   namespace. ADR-014 (amendment of 2026-12-11, with its two corrections) states this bound, one
-  pod per session again since TASK-014; the acceptance of the risk is still pending, so **the
-  lead maintainer must confirm the accepted risk** on this bound.
+  pod per session again since TASK-014. The residual risk was **confirmed by the lead maintainer
+  (2026-12-11)** on this bound, with `session.open` unsigned.
 - **The sensor attach is pinned to one shape.** The `bladerunner-sensor-attach` admission policy
   admits an ephemeral container from the controller only on the session's target pod, named
   `br-sensor-<session>`, with the sensor image by digest running its own entrypoint (no

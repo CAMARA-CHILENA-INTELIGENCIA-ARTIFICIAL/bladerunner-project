@@ -39,7 +39,7 @@ What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerf
 | Deployment | Containers | ServiceAccount and token | Keys |
 |---|---|---|---|
 | `bladerunner-controller` (1 replica, `Recreate`) | `controller` (target resolver, sensor ingest: normalizer and one redaction worker per session, operator socket) and `engine` (sessions, policy engines, signature verifier, nonce store, evidence, cancel sender) | `bladerunner-controller`; the token is projected into the `controller` container only | the `engine` mounts `K_act`, `K_grant` and the immutable `bladerunner-signer` ConfigMap; the `controller` mounts none |
-| `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings, binds only the two session roles | `K_grant` |
+| `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings and the session Roles `br-<session>-observe` (`escalate` and `bind` on roles, bounded by the `bladerunner-session-role` and `bladerunner-session-rolebinding` admission policies), and binds `bladerunner-session-contain` | `K_grant` |
 | `bladerunner-actuator` | `actuator` | `bladerunner-actuator`: nothing at rest | `K_act` |
 
 There is no inference ServiceAccount. At rest the controller only reads (`get`, `list`, `watch`)
