@@ -56,10 +56,16 @@ class Ingest:
     def __init__(self) -> None:
         self.records: list[tuple[Any, ...]] = []
         self.statuses: list[tuple[str, str, str]] = []
+        self.sensors: list[Any] = []  # the sensor each record names
+        self.attached: list[tuple[str, str, str]] = []
 
-    def ingest(self, *args: Any) -> str:
+    def ingest(self, *args: Any, sensor: Any = None) -> str:
         self.records.append(args)
+        self.sensors.append(sensor)
         return "events/000001"
+
+    def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> None:
+        self.attached.append((session_id, sensor, target_container))
 
     def status(self, session_id: str, status: str, reason: str) -> None:
         self.statuses.append((session_id, status, reason))
@@ -238,7 +244,7 @@ def test_the_timer_period_is_the_readers() -> None:
 
 # --- e3 fix round 1: a fresh sensor per signed extension, and its hand-over -----------------------
 
-LATER = datetime(2026, 12, 12, 11, 0, tzinfo=UTC).isoformat()
+LATER = datetime(2099, 1, 1, 11, 0, tzinfo=UTC).isoformat()  # far ahead: no expiry in a test
 HEARTBEAT = b'{"seq":1,"ts":1.0,"source":"sensors","kind":"heartbeat","data":{}}'
 
 
@@ -346,7 +352,8 @@ def test_an_extension_after_the_expiry_close_starts_a_fresh_stream() -> None:
     second = sensors.stream(SID)
     assert not second.closed and second.generation == 1
     assert _names(spawned)[-2:] == [f"sensor-read-{SID}-1", f"sensor-check-{SID}-1"]
-    assert ingest.statuses == []
+    # e3 re-review M-1: nothing was read from the expiry close to the new sensor's first line
+    assert ingest.statuses == [(SID, "DEGRADED", "handover_gap")]
 
 
 def test_stop_closes_every_stream_of_the_session() -> None:
@@ -416,3 +423,131 @@ def test_a_stop_while_an_extensions_sensor_is_attached_reads_nothing_of_it() -> 
     _run(spawned, f"sensor-extend-{SID}-1")
     assert f"sensor-read-{SID}-1" not in _names(spawned)
     assert sensors.sessions() == []
+
+
+# --- e3 fix round 2 -------------------------------------------------------------------------------
+
+
+def _line(seq: int) -> bytes:
+    return b'{"seq":%d,"ts":1.0,"source":"pod","kind":"exec","data":{"argv":["x"]}}' % seq
+
+
+def _two_extensions(order: tuple[int, int]) -> tuple[PodSensors, Ingest, Spawned, list[Any]]:
+    sensors, _, ingest, spawned = _sensors(Patches())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    streams = [sensors.stream(SID)]
+    sensors.extend(SID, LATER)
+    sensors.extend(SID, LATER)  # a second extension before the first one's sensor is attached
+    for n in order:
+        _run(spawned, f"sensor-extend-{SID}-{n}")
+    return sensors, ingest, spawned, streams
+
+
+@pytest.mark.parametrize("attached", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("spoken", [(1, 2), (2, 1)])
+def test_two_quick_extensions_leave_only_the_newest_sensor_read(
+    attached: tuple[int, int], spoken: tuple[int, int]
+) -> None:
+    """e3 re-review I-1: never stream 0 closed with streams 1 and 2 both open."""
+    sensors, _, _, _ = _two_extensions(attached)
+    first = sensors._sensors[SID].streams[0]
+    by_generation = {s.generation: s for s in sensors._sensors[SID].streams}
+    assert sensors.stream(SID).generation == 2  # the newest, whatever the order
+    for n in spoken:
+        by_generation[n].feed(_line(1))
+    assert first.closed and by_generation[1].closed
+    assert not by_generation[2].closed
+    assert sensors.stream(SID) is by_generation[2]
+
+
+def test_an_older_sensor_attached_after_a_newer_one_is_not_read() -> None:
+    _, _, spawned, _ = _two_extensions((2, 1))
+    assert f"sensor-read-{SID}-2" in _names(spawned)
+    assert f"sensor-read-{SID}-1" not in _names(spawned)  # the stream only moves forward
+
+
+def test_a_sessions_extension_attaches_wait_for_one_another() -> None:
+    """One extension attach at a time per session: the second waits for the first."""
+    import threading
+
+    started, release, order = threading.Event(), threading.Event(), []
+
+    class Slow(Patches):
+        def patch(self, path: str, ops: Any) -> dict[str, Any]:
+            value = ops[1]["value"]
+            name = (value[0] if isinstance(value, list) else value)["name"]
+            order.append(("patch", name))
+            if name.endswith("-1"):
+                started.set()
+                release.wait(5)
+            return super().patch(path, ops)
+
+    api = Slow()
+    sensors, _, _, spawned = _sensors(api)
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    sensors.extend(SID, LATER)
+    sensors.extend(SID, LATER)
+    jobs = dict(spawned.jobs)
+    one = threading.Thread(target=jobs[f"sensor-extend-{SID}-1"])
+    two = threading.Thread(target=jobs[f"sensor-extend-{SID}-2"])
+    one.start()
+    assert started.wait(5)
+    two.start()
+    two.join(0.3)
+    assert two.is_alive()  # held while the first one attaches
+    release.set()
+    one.join(5)
+    two.join(5)
+    names = [name for _, name in order]
+    assert names[-2:] == [f"br-sensor-{SID}-1", f"br-sensor-{SID}-2"]
+
+
+def test_every_open_stream_reads_to_the_new_expiry() -> None:
+    sensors, _, _, _ = _two_extensions((1,))
+    later = datetime(2099, 1, 1, 12, 0, tzinfo=UTC)
+    sensors.extend(SID, later.isoformat())
+    for stream in sensors._sensors[SID].streams:
+        if not stream.closed:
+            assert stream._expires_at == later.timestamp()
+
+
+def test_each_record_names_the_sensor_that_read_it() -> None:
+    """e3 re-review M-2: the hand-over's duplicates can be told apart; the name is the
+    controller's, never the line's."""
+    sensors, _, ingest, spawned = _sensors(Patches())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    sensors.stream(SID).feed(_line(1))
+    sensors.extend(SID, LATER)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    sensors.stream(SID).feed(_line(1))
+    assert ingest.sensors == [f"br-sensor-{SID}", f"br-sensor-{SID}-1"]
+
+
+def test_an_extensions_sensor_is_named_in_the_evidence_with_its_container() -> None:
+    sensors, _, ingest, spawned = _sensors(Patches())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    sensors.extend(SID, LATER)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert ingest.attached == [(SID, f"br-sensor-{SID}-1", "agent")]
+
+
+def test_a_failed_extension_attach_never_declares_a_missing_heartbeat() -> None:
+    """e3 re-review M-3: the old sensor is alive and read; the failed one only keeps its status
+    sent, then its stream ends."""
+    api = Patches()
+    sensors, _, ingest, spawned = _sensors(api)
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    api.refuse = Unprocessable(422, "PATCH")
+    sensors.extend(SID, LATER)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    failed = sensors._sensors[SID].streams[-1]
+    failed._alive_at -= 10_000  # long past the heartbeat timeout
+    failed.check()
+    assert ingest.statuses == [(SID, "UNAVAILABLE", "extension_sensor_not_attached")]
+    assert failed.closed  # nothing pending: its timer ends
+    assert not sensors._sensors[SID].streams[0].closed

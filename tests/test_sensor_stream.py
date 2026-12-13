@@ -869,3 +869,33 @@ def test_a_sensor_whose_pod_is_gone_is_declared_with_that_code() -> None:
     )
     assert spy.statuses == [(SESSION, "UNAVAILABLE", "target_gone")]
     assert len(client.asked) == 1
+
+
+# --- e3 fix round 2 -------------------------------------------------------------------------------
+
+
+def test_a_retrying_stream_only_sends_its_statuses_then_ends() -> None:
+    """re-review M-3: the stream of an extension sensor that was never attached declares no
+    heartbeat; once its statuses are sent it closes, so its timer ends."""
+    spy, flaky, clock = Spy(), _Flaky(1), Clock()
+    stream = SensorStream(SESSION, spy.record, flaky, clock=clock, generation=1)
+    stream.retry_only()
+    assert stream.retrying
+    stream.ended("extension_sensor_not_attached")  # lost on the wire
+    clock.now += 10_000
+    stream.check()
+    assert flaky.sent == [(SESSION, "UNAVAILABLE", "extension_sensor_not_attached")]
+    assert not stream.closed
+    stream.check()
+    assert stream.closed
+
+
+def test_a_gap_is_declared_degraded() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    stream.degraded("handover_gap")
+    stream.degraded("handover_gap")
+    assert spy.statuses == [(SESSION, "DEGRADED", "handover_gap")]
+    stream.close()
+    stream.degraded("other")
+    assert len(spy.statuses) == 1

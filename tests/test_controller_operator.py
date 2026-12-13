@@ -268,6 +268,7 @@ class FakeSensors:
         self.calls: list[tuple[str, object]] = []
         self.refuse: BaseException | None = None
         self.refuse_start: BaseException | None = None
+        self.refuse_extend: BaseException | None = None
         self.open: list[str] = []
 
     def attach(self, opened: Mapping[str, object]) -> str | None:
@@ -289,6 +290,8 @@ class FakeSensors:
 
     def extend(self, session_id: str, expires_at: object) -> None:
         self.calls.append(("extend", (session_id, expires_at)))
+        if self.refuse_extend is not None:
+            raise self.refuse_extend
 
     def sessions(self) -> list[str]:
         return list(self.open)
@@ -501,3 +504,24 @@ def test_a_refused_attach_records_nothing_about_a_sensor() -> None:
     with pytest.raises(RequestRefused, match="attach_invalid"):
         handlers["session.open"](dict(OPEN))
     assert declared == []
+
+
+# --- e3 fix round 2 (re-review M-4) ---------------------------------------------------------------
+
+
+def test_an_accepted_extension_whose_sensor_cannot_follow_is_declared_and_answered() -> None:
+    engine, sensors, handlers, declared = declaring_rig()
+    accepted = {"expires_at": "2026-12-12T11:00:00+00:00", "state": "observing"}
+    engine.answers["session.extend"] = accepted
+    sensors.refuse_extend = RuntimeError("can't start new thread")
+    args = {
+        "session_id": SID,
+        "actor": "alice",
+        "extra_s": 600,
+        "request": "r",
+        "signatures": ["s"],
+    }
+    answer = handlers["session.extend"](dict(args))
+    # the extension stands: the answer is the engine's, plus what happened to the sensor
+    assert answer == {**accepted, "sensor": "extension_sensor_not_attached"}
+    assert declared == [_left("extension_sensor_not_attached")]
