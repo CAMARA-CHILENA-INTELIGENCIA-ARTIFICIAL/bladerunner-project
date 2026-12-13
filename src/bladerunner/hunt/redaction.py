@@ -559,7 +559,7 @@ def _hidden_under(name: str) -> int:
 
 # Commands whose short flag is a password: `-p` of mysql always (written together or apart), of
 # docker after the word `login`; `-p` of sshpass and `-a` of redis-cli (W3).
-_PASSWORD_FLAGS = (("mysql", "-p"), ("mariadb", "-p"), ("sshpass", "-p"), ("redis-cli", "-a"))
+_HIDDEN_VALUE_FLAGS = (("mysql", "-p"), ("mariadb", "-p"), ("sshpass", "-p"), ("redis-cli", "-a"))
 _LOGIN_P = frozenset({"docker", "podman", "nerdctl"})
 
 
@@ -579,7 +579,7 @@ class _Arguments:
         self._previous: object = None
         self._is_curl = False
         self._is_docker = False
-        self._password_flag: str | None = None
+        self._hidden_value_flag: str | None = None
         self._aws = 0  # 1: aws, 2: aws configure, 3: aws configure set
 
     def read(self, item: object) -> tuple[int, int]:
@@ -588,7 +588,7 @@ class _Arguments:
         text = _quoted(item)
         hidden = _hidden_after(previous, item, self._is_curl)
         is_option = isinstance(text, str) and text.startswith("-")
-        flag = self._password_flag
+        flag = self._hidden_value_flag
         if flag is not None and _quoted(previous) == flag and not is_option:
             return _TEXT_AND_NUMBERS, 0
         before = _quoted(previous)
@@ -615,11 +615,11 @@ class _Arguments:
             self._aws += 1
         elif command == "aws":
             self._aws = 1
-        for name, password_flag in _PASSWORD_FLAGS:
+        for name, flag in _HIDDEN_VALUE_FLAGS:
             if command.startswith(name):
-                self._password_flag = password_flag
+                self._hidden_value_flag = flag
         if self._is_docker and text == "login":
-            self._password_flag = "-p"
+            self._hidden_value_flag = "-p"
         return hidden, 0
 
 
