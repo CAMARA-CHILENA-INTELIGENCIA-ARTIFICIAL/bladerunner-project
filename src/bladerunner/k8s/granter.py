@@ -26,7 +26,9 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
   order's, it answers ``already_granted`` and leaves it as it is (its ``expires-at`` is extended
   only by ``regrant``); any other shape is refused (``binding_mismatch``);
 * ``regrant`` (a signed TTL extension): for each Role and then each binding of the session,
-  delete it with its uid as a precondition and create it again with the order's ``expires_at``. Never a patch: the
+  delete it with its uid as a precondition and create it again with the order's ``expires_at``.
+  The observe Role is made fresh only while the observe binding that uses it is there; with no
+  session binding at all nothing is touched (``nothing_to_regrant``). Never a patch: the
   granter holds no ``update`` or ``patch``;
 * ``revoke``: lists the rolebindings of the namespace with the session's label and deletes each
   one whose ``roleRef`` is a session role, then the session's Roles, each with its uid as a
@@ -196,9 +198,11 @@ class Granter:
             bindings = self._session_bindings(order)
             if not any(mode_of(binding.role) is not None for binding in bindings):
                 return NOTHING_TO_REGRANT  # no Role is made fresh without a binding to use it
-            for role in self._session_roles(order):
-                self._client.delete(f"{roles}/{role.name}", uid=role.uid)
-                self._create_role(order, expires_at)
+            if any(mode_of(binding.role) == OBSERVE for binding in bindings):
+                # The observe Role is made fresh only for the observe binding that uses it.
+                for role in self._session_roles(order):
+                    self._client.delete(f"{roles}/{role.name}", uid=role.uid)
+                    self._create_role(order, expires_at)
             regranted = False
             for binding in bindings:
                 mode = mode_of(binding.role)
