@@ -171,7 +171,7 @@ def test_without_the_pin_the_collectors_are_refused(
     cluster: Cluster, tmp_path: Path, private: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = _config(cluster, private)
-    monkeypatch.setattr(runner, "PINS_SCRIPT", tmp_path / "no-scripts" / "k8s_pins.py")
+    monkeypatch.setattr(runner, "PINS_FILE", tmp_path / "no-pins" / "k8s_pins.json")
     root = tmp_path / "evidence"
     session = _hunt(root, config)
     events = _cchia_events(root, session)

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 import psutil
 import pytest
@@ -508,7 +509,7 @@ def test_the_caller_cannot_give_the_kubectl_pin(tmp_path: Path) -> None:
         fake_config(tmp_path / "fake", "env", kubectl=binary, kubectl_sha256=digest)
 
 
-def test_the_runner_takes_the_kubectl_pin_from_k8s_pins() -> None:
+def _k8s_pins() -> Any:
     import importlib.util
 
     script = Path(__file__).resolve().parents[1] / "scripts" / "k8s_pins.py"
@@ -517,17 +518,49 @@ def test_the_runner_takes_the_kubectl_pin_from_k8s_pins() -> None:
     pins = importlib.util.module_from_spec(spec)
     sys.modules["k8s_pins_for_runner"] = pins
     spec.loader.exec_module(pins)
+    return pins
+
+
+def test_the_runner_takes_the_kubectl_pin_from_its_packaged_data() -> None:
+    """Final review M-5 (W8): the pin is a JSON file shipped with the package, the same as
+    scripts/k8s_pins.py gives; the runner never runs a file found by a path."""
+    pins = _k8s_pins()
+    packaged = Path(runner.__file__).with_name("k8s_pins.json")
+    assert runner.PINS_FILE == packaged
+    assert json.loads(packaged.read_text("utf-8")) == pins.cchia_pins()
     assert runner.pinned_kubectl_sha256() == pins.kubectl_sha256()
-    assert runner.PINS_SCRIPT == script
+    assert runner.pinned_kubectl_sha256("linux") == pins.kubectl_sha256("linux")
+    assert runner.pinned_kubectl_sha256("windows") == pins.kubectl_sha256("windows")
+    source = Path(runner.__file__).read_text("utf-8")
+    assert "spec_from_file_location" not in source and "exec_module" not in source
+    assert not hasattr(runner, "PINS_SCRIPT")
+
+
+def test_the_packaged_pin_ships_in_the_wheel() -> None:
+    pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8")
+    assert '"bladerunner.cchia" = ["k8s_pins.json"]' in pyproject
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["", "not json", "[]", '{"kubectl": {}}', '{"kubectl": {"linux-amd64": "sha256:12"}}'],
+)
+def test_a_packaged_pin_out_of_shape_is_no_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    pin_file = tmp_path / "k8s_pins.json"
+    pin_file.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(runner, "PINS_FILE", pin_file)
+    assert runner.pinned_kubectl_sha256("linux") is None
 
 
 def test_without_the_pins_script_collectors_are_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A deployment without scripts/k8s_pins.py (the bladerunner image) has no pin: the
+    """A deployment without the packaged pin file has no pin: the
     collectors are refused before anything starts, whatever kubectl the caller names."""
     binary, _ = _fake_kubectl(tmp_path)
-    monkeypatch.setattr(runner, "PINS_SCRIPT", tmp_path / "absent" / "k8s_pins.py")
+    monkeypatch.setattr(runner, "PINS_FILE", tmp_path / "absent" / "k8s_pins.json")
     assert runner.pinned_kubectl_sha256() is None
     config = fake_config(tmp_path / "fake", "env", collectors=("kubectl-rbac",), kubectl=binary)
     result = runner.run(config, tmp_path / "out", "agents")
