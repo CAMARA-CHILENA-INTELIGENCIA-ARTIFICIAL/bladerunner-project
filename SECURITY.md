@@ -254,8 +254,8 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   blocks as the kubelet counts the volume and started from what is on disk. What the controller
   can make it write (events, opens, checkpoints) is refused with `evidence_quota` once it would
   not fit; what ends a session (transitions, the seal), the nonce store and up to
-  `MAX_SENSOR_STATUSES` (16) distinct pod sensor statuses per session (TASK-014) are always
-  written, from the other 256 MiB. The 16 is checked before the write and stored after it, so
+  `MAX_SENSOR_STATUSES` (24) distinct pod sensor statuses per session (TASK-014) are always
+  written, from the other 256 MiB. The 24 is checked before the write and stored after it, so
   concurrent status requests can pass it by the requests in flight (at most 8, the engine
   socket's general connections): a bounded overshoot of a few 4 KiB blocks per session. Each event from the controller is at most 256 KiB
   (`event_too_large`), and the unsigned `session.extension_request` and `proposals.show` write at

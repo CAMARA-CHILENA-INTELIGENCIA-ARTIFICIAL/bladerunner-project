@@ -455,8 +455,10 @@ def test_two_quick_extensions_leave_only_the_newest_sensor_read(
     by_generation = {s.generation: s for s in sensors._sensors[SID].streams}
     assert sensors.stream(SID).generation == 2  # the newest, whatever the order
     for n in spoken:
-        by_generation[n].feed(_line(1))
-    assert first.closed and by_generation[1].closed
+        if n in by_generation:  # attached second, the first extension's is never attached (e4)
+            by_generation[n].feed(_line(1))
+    assert first.closed
+    assert 1 not in by_generation or by_generation[1].closed
     assert not by_generation[2].closed
     assert sensors.stream(SID) is by_generation[2]
 

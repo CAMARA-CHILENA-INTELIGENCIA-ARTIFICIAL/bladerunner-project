@@ -1123,7 +1123,7 @@ also states:
   evidence volume: the engine keeps one evidence quota over every session, open and closed
   (`EVIDENCE_QUOTA_BYTES`, 768 MiB of the 1 GiB `emptyDir`, the other 256 MiB kept for what is
   always written: transitions, seals, the nonce store and, since TASK-014, up to
-  `MAX_SENSOR_STATUSES` (16) distinct pod sensor statuses per session; concurrent status
+  `MAX_SENSOR_STATUSES` (24) distinct pod sensor statuses per session; concurrent status
   requests can pass that count by the requests in flight, at most 8 more, a bounded overshoot),
   refuses with `evidence_quota` once a
   write would not fit, bounds each event from the controller to 256 KiB (`event_too_large`) and

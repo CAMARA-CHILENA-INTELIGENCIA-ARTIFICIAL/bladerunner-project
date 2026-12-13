@@ -26,10 +26,11 @@ The lifecycle hooks of the operator's commands (``controller.operator``) drive i
   earlier sensor's stream is closed, so their ends are never declared as the session's. If
   nothing was being read when the extension came (the reading had stopped at the old expiry, as
   the controller's clock passed it while the engine still verified the extension), that gap is
-  declared DEGRADED (``handover_gap``). An attach that fails is declared UNAVAILABLE
-  (``extension_sensor_not_attached``) by a stream that only keeps that status sent, never a
-  heartbeat; the previous sensor is read on, and its end is the session's UNAVAILABLE. A signed
-  extension is never rolled back.
+  declared DEGRADED (``handover_gap_<n>``, one code per extension). An attach that fails is
+  declared UNAVAILABLE (``extension_sensor_not_attached``) by a stream that only keeps that
+  status sent, never a heartbeat; the previous sensor is read on, and its end is the session's
+  UNAVAILABLE. A signed extension is never rolled back. An extension whose turn comes after a
+  newer one's sensor took over is never attached (the lock is not first come, first served).
 * ``stop`` when the session is closed or aborted, or the engine no longer has it: every stream of
   the session is closed, their timers end at once and their readers at the next line or read
   timeout.
@@ -83,6 +84,14 @@ class _Api(Protocol):
     def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]: ...
 
     def stream_lines(self, *args: Any, **kwargs: Any) -> Any: ...
+
+
+def handover_gap(generation: int) -> str:
+    """The code of the gap before the ``generation``-th extension's sensor: one per extension,
+    since the engine writes a (status, code) pair once per session."""
+    if type(generation) is not int or not 1 <= generation <= ephemeral.MAX_GENERATION:
+        raise ValueError(f"an extension's sensor is 1 to {ephemeral.MAX_GENERATION}")
+    return f"{HANDOVER_GAP}_{generation}"
 
 
 def _spawn(name: str, job: Callable[[], None]) -> None:
@@ -272,6 +281,8 @@ class PodSensors:
         with self._lock:
             if self._sensors.get(session_id) is not sensor:
                 return  # stopped meanwhile
+            if sensor.stream is not None and sensor.stream.generation > generation:
+                return  # a newer extension's sensor took over: this one is never attached
             reading = [s for s in sensor.streams if not s.closed and not s.retrying]
             try:
                 stream = self._stream(
@@ -283,8 +294,8 @@ class PodSensors:
             except ValueError:  # past MAX_GENERATION: no such sensor
                 stream = self._stream(session_id, sensor, 0)
             sensor.streams.append(stream)
-        if not reading:  # nothing is read until the new sensor's first line: a gap
-            stream.degraded(HANDOVER_GAP)
+        if not reading and stream.generation == generation:  # nothing read until it speaks
+            stream.degraded(handover_gap(generation))
         try:
             if stream.generation != generation:
                 raise AttachRefused(NOT_ATTACHED_ON_EXTENSION)

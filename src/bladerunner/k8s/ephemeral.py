@@ -5,7 +5,7 @@
 The container is exactly what the ``bladerunner-sensor-attach`` admission policy admits
 (``deploy/k8s/bladerunner-system/vap-sensor-attach.yaml``): named ``br-sensor-<session>`` at the
 session's open and ``br-sensor-<session>-<n>`` for the sensor of its n-th signed extension (``n``
-from 1 to ``hunt.session.MAX_EXTENSIONS``; the sensor runs a fixed lifetime, so each extension
+from 1 to ``hunt.session.MAX_EXTENSIONS``, as ``hunt.sensor_names`` names them; the sensor runs a fixed lifetime, so each extension
 gets a fresh one, TASK-014 E7 ruling), the
 sensor image by digest with ``imagePullPolicy: Never``, the image's own entrypoint (no command,
 no args, no working folder), no environment, no mount, no terminal, the sensor user 61000:61000,
@@ -39,12 +39,16 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Protocol
 
-from bladerunner.hunt.session import MAX_EXTENSIONS
+from bladerunner.hunt import sensor_names
+from bladerunner.hunt.sensor_names import parse_sensor_name, sensor_name
 from bladerunner.k8s.client import Forbidden, KubeError, NotFound, Unprocessable
 
 SENSOR_UID: Final = 61000
 SENSOR_GID: Final = 61000
-SENSOR_PREFIX: Final = "br-sensor-"
+# The names live in ``hunt.sensor_names`` (the engine checks them, and imports no k8s code).
+SENSOR_PREFIX: Final = sensor_names.SENSOR_PREFIX
+MAX_GENERATION: Final = sensor_names.MAX_GENERATION
+_generation = sensor_names.check_generation
 
 REFUSED_SENSOR_UID: Final = "target_runs_as_sensor_uid"
 REFUSED_NO_UID: Final = "target_has_no_uid"
@@ -55,7 +59,6 @@ REFUSED_FORBIDDEN: Final = "attach_forbidden"  # no rights (yet) after the wait
 REFUSED_INVALID: Final = "attach_invalid"  # the uid test failed, or the admission refused it
 REFUSED_FAILED: Final = "attach_failed"
 REFUSED_UNCONFIRMED: Final = "attach_unconfirmed"  # its answer was lost and the pod is unreadable
-MAX_GENERATION: Final = MAX_EXTENSIONS  # br-sensor-<session>-<n>: one sensor per extension
 
 ATTACH_WAIT_S: Final = 15.0  # how long a refusal is tried again: the grant is on its way
 ATTACH_RETRY_S: Final = 0.5
@@ -63,7 +66,6 @@ ATTACH_RETRY_S: Final = 0.5
 _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
-_SENSOR_NAME: Final = re.compile(r"^br-sensor-(hs-[0-9a-f]{16})(?:-([1-9][0-9]*))?$")
 _SENSOR_IMAGE: Final = re.compile(r"^bladerunner-pod-sensor@sha256:[0-9a-f]{64}$")
 _IMAGE: Final = re.compile(
     r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
@@ -77,30 +79,6 @@ class AttachRefused(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
-
-
-def _generation(generation: object) -> int:
-    if type(generation) is not int or not 0 <= generation <= MAX_GENERATION:
-        raise ValueError(f"a sensor's generation is 0 to {MAX_GENERATION}")
-    return generation
-
-
-def sensor_name(session_id: str, generation: int = 0) -> str:
-    """``br-sensor-<session>`` (the open's sensor, ``generation`` 0) or ``-<n>`` (the n-th
-    extension's); ``ValueError`` past ``MAX_GENERATION``."""
-    suffix = f"-{generation}" if _generation(generation) else ""
-    return SENSOR_PREFIX + session_id + suffix
-
-
-def parse_sensor_name(name: object) -> tuple[str, int] | None:
-    """The session and the generation a sensor's name says, or None for any other name."""
-    match = _SENSOR_NAME.fullmatch(name) if isinstance(name, str) else None
-    if match is None:
-        return None
-    generation = int(match[2]) if match[2] is not None else 0
-    if match[2] is not None and not 1 <= generation <= MAX_GENERATION:
-        return None
-    return match[1], generation
 
 
 def pod_path(namespace: str, pod: str) -> str:

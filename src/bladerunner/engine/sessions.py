@@ -67,6 +67,7 @@ from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
 from bladerunner.hunt.redaction import Redacted
+from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.hunt.session import (
     ExtensionVerifier,
     HuntSession,
@@ -75,7 +76,6 @@ from bladerunner.hunt.session import (
     Scope,
     SessionInfo,
 )
-from bladerunner.k8s.ephemeral import parse_sensor_name
 from bladerunner.policy.capability import OrderTarget
 from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
 from bladerunner.policy.grants import GrantSender
@@ -96,8 +96,12 @@ POD_SENSOR: Final = "pod"  # the sensor of ``session.sensor_status`` (TASK-014, 
 SENSOR_STATES: Final = frozenset({"DEGRADED", "UNAVAILABLE"})
 _SENSORS_SOURCE: Final = "sensors"  # the session's own source, never the controller's
 # Distinct (status, code) pairs per session written from the headroom, never refused for the
-# quota; more of them are ordinary writes. Each is one small fixed-shape event.
-MAX_SENSOR_STATUSES: Final = 16
+# quota; more of them are ordinary writes. Each is one small fixed-shape event. 24 holds every pair
+# the controller can declare for one session (8 UNAVAILABLE codes, 7 DEGRADED ones and one
+# ``handover_gap_<n>`` per extension) and the naming of each extension's sensor
+# (``sensor_attached``): 23 (tests/test_controller_sensors.py pins the count). It was 16 until
+# each hand-over gap got its own code (TASK-014 e4): 8 more small events per session at most.
+MAX_SENSOR_STATUSES: Final = 24
 _CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _CONTAINER: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 
