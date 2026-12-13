@@ -32,8 +32,12 @@ container, which sends the engine each observation already normalized and redact
   volume). ``EVIDENCE_QUOTA_BYTES`` plus ``EVIDENCE_HEADROOM_BYTES`` is the volume's
   ``sizeLimit`` (``EVIDENCE_VOLUME_BYTES``): what a compromised controller can make the engine
   write (events, opens, checkpoints) is refused with ``EvidenceQuotaExceeded`` once it would not
-  fit; what ends a session (its transitions, its seal) and the nonce store are always written,
-  from the headroom, so the pod is never evicted for its evidence. An event from the controller
+  fit; what ends a session (its transitions, its seal), the nonce store and up to
+  ``MAX_SENSOR_STATUSES`` distinct pod sensor statuses per session (``sensor_status``) are always
+  written, from the headroom, so the pod is never evicted for its evidence. That count is checked
+  before the write and stored after it, outside the lock: concurrent status requests can pass it
+  by the requests in flight (at most the engine socket's 8 general connections), a bounded
+  overshoot. An event from the controller
   is bounded by the normalizer's limit (``Limits().event``, 256 KiB: ``EventTooLarge``), and
   the checkpoints written by an unsigned relayed command by ``MAX_RELAYED_CHECKPOINTS`` per
   session (``CheckpointLimit``).
@@ -97,7 +101,7 @@ _CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_EVENT_BYTES: Final = Limits().event  # 256 KiB, as the normalizer bounds what it makes
 # The evidence volume (controller.yaml, ``evidence`` emptyDir ``sizeLimit``) and its split.
 EVIDENCE_VOLUME_BYTES: Final = 1024 * 1024 * 1024
-EVIDENCE_HEADROOM_BYTES: Final = 256 * 1024 * 1024  # transitions, seals and the nonce store
+EVIDENCE_HEADROOM_BYTES: Final = 256 * 1024 * 1024  # transitions, seals, nonces, sensor statuses
 EVIDENCE_QUOTA_BYTES: Final = EVIDENCE_VOLUME_BYTES - EVIDENCE_HEADROOM_BYTES
 BLOCK_BYTES: Final = 4096  # what one file or folder takes at least
 OPEN_RESERVE_BYTES: Final = 64 * 1024  # an open: its folders, session.json, first transitions

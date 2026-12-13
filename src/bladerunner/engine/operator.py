@@ -9,8 +9,9 @@ checked field by field, and every signature is verified by the engine itself, wi
 verifier over the policy's ``allowed_signers`` (the same trust root as every approval). A
 compromised controller can open, close and abort sessions and read what the operator reads, and
 each open grants its own ServiceAccount observe rights in the target's namespace (ADR-014,
-amendment of 2026-12-11 and its correction: ``get pods/log`` on every pod of a huntable namespace,
-the sensor attach on the target only, at most ``MAX_TTL``, at most ``MAX_SESSIONS`` open);
+amendment of 2026-12-11 and its corrections: ``get pods/log`` and the sensor attach on the
+session's target pod only, through the session's Role, at most ``MAX_TTL``, at most
+``MAX_SESSIONS`` open);
 it cannot make the engine act, grant contain or extend a session without a human signature the
 engine verified.
 

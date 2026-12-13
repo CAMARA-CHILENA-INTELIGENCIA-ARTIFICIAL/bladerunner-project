@@ -1061,11 +1061,13 @@ rights on huntable pods without a person. They are bounded as follows, and each 
   (`tests/test_engine_operator.py::test_what_the_controller_relays_unsigned_only_ever_grants_observe`).
 - **One huntable namespace per session.** The engine refuses any kind other than `Pod`
   (`not_a_pod`), a namespace outside the policy's `huntable` list (`not_huntable`) and a TTL
-  above `MAX_TTL`, 4 hours (`bad_request`). The session names one Pod, but the binding's
-  `get pods/log` covers **every pod of that namespace**
+  above `MAX_TTL`, 4 hours (`bad_request`). The session names one Pod, and the binding's
+  `get pods/log` and sensor attach cover **that pod only**: the binding refers to the session's
+  Role `br-<session>-observe`, whose two rules name the target pod (before TASK-014 E5 they
+  covered every pod of the namespace; see the corrections below)
   (`tests/integration/test_session_rolebinding_kind.py::test_the_binding_is_present_while_open_and_absent_after_an_abort`
-  asserts `can-i get pods/log` in the namespace, with no resource name)
-  (`tests/test_engine_operator.py::test_an_open_on_anything_but_a_pod_is_refused`,
+  asserts `can-i get pods/log` yes on the target and no on another pod of the namespace;
+  `tests/test_engine_operator.py::test_an_open_on_anything_but_a_pod_is_refused`,
   `::test_a_malformed_open_is_refused`).
 - **At most 8 open sessions.** `MAX_SESSIONS` in `bladerunner.engine.sessions` is 8; an open past
   it is refused with `too_many_sessions`
@@ -1092,10 +1094,11 @@ rights on huntable pods without a person. They are bounded as follows, and each 
   actor is declared, not authenticated: the authenticated identity of a person is the Kubernetes
   audit record of their `pods/exec` into the controller container.
 
-What the attacker gains is reading the logs of **every pod of a huntable namespace** (not only
-the target's), for at most 4 hours per open and renewable by reopening, and attaching the
-pinned sensor to the target. Logs of unrelated workloads can hold tokens, connection strings or
-personal data. Its availability powers are these: it can abort or close any session, fill the
+What the attacker gains is reading the logs of **the target pod** it named in the open (any pod
+of a huntable namespace it chooses, one per session), for at most 4 hours per open and renewable
+by reopening, and attaching the pinned sensor to that pod. A pod's logs can hold tokens,
+connection strings or personal data. (Before TASK-014 E5 the bound was every pod of the
+namespace; see the corrections below.) Its availability powers are these: it can abort or close any session, fill the
 8-session cap so that no person can open one, and, because the admission policy denies any
 sensor attach in a namespace with two observe bindings, deny the sensor of a session by opening a
 second one in its namespace. Evidence growth is bounded by the engine's evidence quota (below).
@@ -1115,7 +1118,10 @@ also states:
 - **Evidence.** A compromised controller cannot get the controller pod evicted by filling the
   evidence volume: the engine keeps one evidence quota over every session, open and closed
   (`EVIDENCE_QUOTA_BYTES`, 768 MiB of the 1 GiB `emptyDir`, the other 256 MiB kept for what is
-  always written: transitions, seals and the nonce store), refuses with `evidence_quota` once a
+  always written: transitions, seals, the nonce store and, since TASK-014, up to
+  `MAX_SENSOR_STATUSES` (16) distinct pod sensor statuses per session; concurrent status
+  requests can pass that count by the requests in flight, at most 8 more, a bounded overshoot),
+  refuses with `evidence_quota` once a
   write would not fit, bounds each event from the controller to 256 KiB (`event_too_large`) and
   caps the checkpoints the unsigned relayed commands write at 128 per session
   (`checkpoint_limit`) (`tests/test_engine_evidence_quota.py`). Once the quota is spent, new
