@@ -378,6 +378,25 @@ SECRETS = {
     "redis_cli": (["redis-cli", "-a", _FAKE], _FAKE),
     "redis_cli_glued": (["/usr/bin/redis-cli", "-a" + _FAKE, "ping"], _FAKE),
     "aws_configure": (["aws", "configure", "set", "aws_secret_access_key", _FAKE], _FAKE),
+    # Round 2 (re-review I1): the same shapes as the sensor, behind wrappers and options
+    "sudo_mysql": (["sudo", "mysql", "-p" + _FAKE], _FAKE),
+    "sudo_user_sshpass": (["sudo", "-u", "app", "sshpass", "-p", _FAKE, "ssh", "h"], _FAKE),
+    "env_sshpass": (["env", "sshpass", "-p", _FAKE, "ssh"], _FAKE),
+    "timeout_redis": (["timeout", "5", "redis-cli", "-a", _FAKE], _FAKE),
+    "nice_mysql": (["nice", "-n", "5", "mysql", "-p" + _FAKE], _FAKE),
+    "nohup_redis": (["nohup", "redis-cli", "-a", _FAKE], _FAKE),
+    "aws_profile": (
+        ["aws", "--profile", "x", "configure", "set", "aws_secret_access_key", _FAKE],
+        _FAKE,
+    ),
+    "quoted_single": (["sh", "-c", "API" + "_KEY='" + _FAKE + "' run"], _FAKE),
+    "quoted_double": (["sh", "-c", "API" + '_KEY="' + _FAKE + '" run'], _FAKE),
+    "curl_u": (["curl", "-u", "me:" + _FAKE, "https://h"], _FAKE),
+    "curl_user": (["curl", "--user", "me:" + _FAKE, "https://h"], _FAKE),
+    "curl_user_equals": (["curl", "--user=me:" + _FAKE, "https://h"], _FAKE),
+    "token_url": (["git", "clone", "https://" + _FAKE + "@github.com/x/y"], _FAKE),
+    "env_pass": (["env", "DB" + "_PASS=" + _FAKE, "app"], _FAKE),
+    "env_pwd": (["env", "MYSQL" + "_PWD=" + _FAKE, "app"], _FAKE),
 }
 
 

@@ -456,6 +456,65 @@ REDACTED = {
     ),
 }
 
+# Round 2 (re-review I1): the tool anywhere in the command line, behind a wrapper or with global
+# options before its subcommand, and the cheap forms both stages redact.
+REDACTED.update(
+    {
+        "sudo_mysql": (["sudo", "mysql", "-p" + _FAKE], ["sudo", "mysql", "-p" + _O]),
+        "sudo_user_sshpass": (
+            ["sudo", "-u", "app", "sshpass", "-p", _FAKE, "ssh", "h"],
+            ["sudo", "-u", "app", "sshpass", "-p", _O, "ssh", "h"],
+        ),
+        "env_sshpass": (
+            ["env", "sshpass", "-p", _FAKE, "ssh"],
+            ["env", "sshpass", "-p", _O, "ssh"],
+        ),
+        "timeout_redis": (
+            ["timeout", "5", "redis-cli", "-a", _FAKE],
+            ["timeout", "5", "redis-cli", "-a", _O],
+        ),
+        "nice_mysql": (
+            ["nice", "-n", "5", "mysql", "-p" + _FAKE],
+            ["nice", "-n", "5", "mysql", "-p" + _O],
+        ),
+        "nohup_redis": (["nohup", "redis-cli", "-a", _FAKE], ["nohup", "redis-cli", "-a", _O]),
+        "aws_profile": (
+            ["aws", "--profile", "x", "configure", "set", "aws_secret_access_key", _FAKE],
+            ["aws", "--profile", "x", "configure", "set", "aws_secret_access_key", _O],
+        ),
+        "quoted_single": (
+            ["sh", "-c", "API" + "_KEY='" + _FAKE + "' run"],
+            ["sh", "-c", "API_KEY=" + _O + " run"],
+        ),
+        "quoted_double": (
+            ["sh", "-c", "API" + '_KEY="' + _FAKE + '" run'],
+            ["sh", "-c", "API_KEY=" + _O + " run"],
+        ),
+        "curl_u": (
+            ["curl", "-u", "me:" + _FAKE, "https://h"],
+            ["curl", "-u", "me:" + _O, "https://h"],
+        ),
+        "curl_user": (
+            ["curl", "--user", "me:" + _FAKE, "https://h"],
+            ["curl", "--user", "me:" + _O, "https://h"],
+        ),
+        "curl_user_equals": (
+            ["curl", "--user=me:" + _FAKE, "https://h"],
+            ["curl", "--user=me:" + _O, "https://h"],
+        ),
+        "curl_u_glued": (
+            ["curl", "-ume:" + _FAKE, "https://h"],
+            ["curl", "-ume:" + _O, "https://h"],
+        ),
+        "token_url": (
+            ["git", "clone", "https://" + _FAKE + "@github.com/x/y"],
+            ["git", "clone", "https://" + _O + "@github.com/x/y"],
+        ),
+        "env_pass": (["env", "DB" + "_PASS=" + _FAKE, "app"], ["env", "DB_PASS=" + _O, "app"]),
+        "env_pwd": (["env", "MYSQL" + "_PWD=" + _FAKE, "app"], ["env", "MYSQL_PWD=" + _O, "app"]),
+    }
+)
+
 
 @pytest.mark.parametrize("name", sorted(REDACTED))
 def test_the_sensor_redacts_high_confidence_secrets_before_writing(
@@ -480,6 +539,10 @@ def test_the_sensor_redacts_high_confidence_secrets_before_writing(
         ["aws", "s3", "ls", "secret-bucket"],
         ["git", "clone", "https://example.com/r.git"],
         ["env", "MONKEY_COUNT=3"],
+        ["sudo", "-u", "app", "ls"],  # a wrapper's own -u is a user, not a password
+        ["curl", "-u", "alice", "https://h"],  # a user alone: curl asks for the password
+        ["git", "clone", "https://github.com/x/y"],
+        ["aws", "--profile", "x", "configure", "set", "region", "eu-west-1"],
     ],
 )
 def test_what_is_not_a_secret_is_kept(tmp_path: Path, argv: list[str]) -> None:
