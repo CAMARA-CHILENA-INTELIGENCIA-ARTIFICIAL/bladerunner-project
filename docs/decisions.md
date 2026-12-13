@@ -1123,7 +1123,7 @@ also states:
   evidence volume: the engine keeps one evidence quota over every session, open and closed
   (`EVIDENCE_QUOTA_BYTES`, 768 MiB of the 1 GiB `emptyDir`, the other 256 MiB kept for what is
   always written: transitions, seals, the nonce store and, since TASK-014, up to
-  `MAX_SENSOR_STATUSES` (24) distinct pod sensor statuses per session; concurrent status
+  `MAX_SENSOR_STATUSES` (32) distinct pod sensor statuses per session; concurrent status
   requests can pass that count by the requests in flight, at most 8 more, a bounded overshoot),
   refuses with `evidence_quota` once a
   write would not fit, bounds each event from the controller to 256 KiB (`event_too_large`) and
@@ -1241,6 +1241,15 @@ Tests: `tests/test_ephemeral_spec.py` (each refusal),
 `::test_the_benign_agent_in_a_restricted_namespace_is_attached`,
 `::test_a_pod_whose_uid_is_undeclared_is_refused` and
 `::test_the_policy_refuses_a_sensor_with_another_termination_message_or_pull_policy`.
+
+**Round 2 (re-review of 2026-12-13).** The identity check also covers a non-sensor ephemeral
+container (`kubectl debug`) and refuses a pod whose `supplementalGroups` or `fsGroup` hold
+61000. A refusal for an earlier sensor names its state (`sensor_running`, `sensor_waiting`,
+`sensor_starting`). A sensor that never starts (its image never pulled) ends only with the pod: it
+is declared UNAVAILABLE `sensor_stuck_waiting`, and the pod needs a restart by an administrator
+before it can be hunted again. A restricted agent can still get the sensor OOM-killed by filling
+the pod's memory: declared in the evidence (`sensor_terminated`), with a replacement only in an
+extended session and at most 4 times. Declared risks, accepted with the memory bound.
 
 ## How to add an ADR
 

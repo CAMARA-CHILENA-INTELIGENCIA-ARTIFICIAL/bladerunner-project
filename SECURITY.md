@@ -266,12 +266,17 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   13.26 MB for the sensor container against 16.78 MB for the agent; `kubectl top` was not
   available, no metrics API). So a pod holds **one sensor at a time**: the admission policy
   refuses a new `br-sensor-*` while the pod's old object shows another one not terminated
-  (running, waiting or with no status yet), and the controller refuses the open the same way
-  (`sensor_running`) and rolls it back. A closed session's sensor runs on for its fixed lifetime
-  (4 hours at most), so a new session on that pod is refused until it ends. A signed extension
-  only moves the read deadline; the next sensor is attached when the current one terminates and
-  the session is still live (DEGRADED `handover_gap_<n>`; UNAVAILABLE
-  `extension_sensor_not_attached` if that attach fails). A pod with no memory headroom may be
+  (running, waiting or with no status yet), and the controller refuses the open the same way,
+  with a code that names that sensor's state (`sensor_running`, `sensor_waiting`,
+  `sensor_starting`), and rolls it back. A closed session's sensor runs on for its fixed
+  lifetime (4 hours at most), so a new session on that pod is refused until it ends. A sensor
+  that never starts (its image never pulled, `ErrImageNeverPull`) stays waiting for the pod's
+  life: the reader declares it UNAVAILABLE `sensor_stuck_waiting` 120 s after its reading began,
+  and only a restart of the pod by an administrator lets the pod be hunted again. A signed
+  extension only moves the read deadline; the next sensor is attached when the current one
+  terminates, the session was extended and is still live, and fewer than 4 sensors followed
+  (DEGRADED `handover_gap_<n>`; UNAVAILABLE `extension_sensor_not_attached` if that attach
+  fails). A pod with no memory headroom may be
   OOM-killed by the sensor: a declared risk. A compromised controller is bounded to one sensor
   per pod by the same policy.
 - **The evidence has a quota.** The evidence volume is a 1 GiB `emptyDir`. The engine keeps one
@@ -279,8 +284,8 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   blocks as the kubelet counts the volume and started from what is on disk. What the controller
   can make it write (events, opens, checkpoints) is refused with `evidence_quota` once it would
   not fit; what ends a session (transitions, the seal), the nonce store and up to
-  `MAX_SENSOR_STATUSES` (24) distinct pod sensor statuses per session (TASK-014) are always
-  written, from the other 256 MiB. The 24 is checked before the write and stored after it, so
+  `MAX_SENSOR_STATUSES` (32) distinct pod sensor statuses per session (TASK-014) are always
+  written, from the other 256 MiB. The 32 is checked before the write and stored after it, so
   concurrent status requests can pass it by the requests in flight (at most 8, the engine
   socket's general connections): a bounded overshoot of a few 4 KiB blocks per session. Each event from the controller is at most 256 KiB
   (`event_too_large`), and the unsigned `session.extension_request` and `proposals.show` write at
@@ -317,15 +322,30 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   and read again from the log's replay, and an open session whose reader was lost in a
   controller restart is declared UNAVAILABLE `reader_lost` and aborted. After a close the
   reader may stay blocked on the log stream for up to 120 s (its read timeout); it records
-  nothing in that time. A root, `CAP_KILL` or `CAP_SYS_PTRACE` agent can stop or kill the sensor
-  (declared UNAVAILABLE in the evidence), which restricted forbids. The `[omitted]` and
-  `[truncated]` markers can be written by the agent itself.
+  nothing in that time. A root, `CAP_KILL` or `CAP_SYS_PTRACE` agent can stop or kill the sensor,
+  which restricted forbids; but **a restricted agent can still get the sensor killed** by filling
+  the pod's memory (a memory-backed volume or shared memory is charged to the pod, not to its
+  own process): the pod-level OOM kill picks the largest process, the sensor. That is declared
+  in the evidence (UNAVAILABLE `sensor_terminated`); a replacement sensor follows only in an
+  extended session, at most 4 times, and after that the rest of the session is unobserved
+  (declared). An observation whose answer from the engine was lost may be recorded twice (the
+  same sensor and `seq`, read again from the log's replay), and a line the engine socket fails
+  on every time keeps the reader on it, declared (`record_failed`, then `heartbeat_missing`). The
+  `[omitted]` and `[truncated]` markers can be written by the agent itself.
 - **The sensor's log stays on the node.** The kubelet keeps each container's log, the sensor's
-  included, for the pod's life. The sensor redacts before it writes (`Authorization:` headers,
-  `Bearer` and `Basic` values, `-p<pw>` and `-p <pw>` of mysql and sshpass, `-a <pw>` of
-  redis-cli, URL credentials, `*_KEY=`, `*TOKEN=`, `*SECRET=` and `PASSWORD=` assignments,
-  `aws configure set aws_secret_access_key <v>`), and the controller's stage applies the same
-  patterns again; a secret of another shape can still reach the node's log. Exclude
+  included, for the pod's life. The sensor omits, before it writes: `Authorization:` and `Proxy-Authorization:` header values, `Bearer` and `Basic` values, the
+  password of a URL and an http(s) URL's token alone (`https://TOKEN@host`), sensitive
+  `NAME=value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`, `SECRET`,
+  `PASSWORD`, `PASSWD`, `PASS` or `PWD`, the glued `-p<pw>` of mysql and mariadb (`mysql -p X`
+  takes `X` as the database, so it is kept), the `-p` of sshpass and the `-a` of redis-cli,
+  glued or apart, the password of curl's `-u` and `--user`, the value after an option whose name
+  looks sensitive, and `aws configure set <sensitive name> <v>`; each tool is recognised anywhere
+  in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and with options before
+  `aws`'s subcommand. The
+  controller's stage (`hunt/redaction.py`, ADR-011) redacts each of these shapes too, and more
+  (see its module); both miss a secret inside a shell's text when it follows a tool's flag
+  (`sh -c "mysql -pX"`), and a secret of another shape (a JWT, an `X-Api-Key:` header, a
+  `docker login -p X`) can still reach the node's log. Exclude
   `br-sensor-*` containers from log shippers (docs/deployment.md).
 - **Secrets and policy are out of band.** `K_act`, `K_grant` and the policy ConfigMap are created
   by hand and never committed. The policy files are `subPath` mounts, so a policy change needs a

@@ -94,11 +94,18 @@ rolls the session back: the engine aborts it and a hunt never runs without its s
 refusals: `target_not_found` (no such pod, or another uid), `target_has_no_uid`,
 `target_container_missing`, `sensor_already_attached`, `target_runs_as_sensor_uid` (uid or gid
 61000 declared), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
-is undeclared, root, privileged or capable), `sensor_running` (an earlier sensor of the pod has
-not terminated: a closed session's sensor runs on until its lifetime ends), `too_many_sensors`,
+is undeclared, root, privileged or capable, or a non-sensor ephemeral container's is, or
+`supplementalGroups` or `fsGroup` hold 61000), `sensor_running`, `sensor_waiting` or
+`sensor_starting` (an earlier sensor of the pod has not terminated, in that state: a closed
+session's sensor runs on until its lifetime ends; a sensor stuck waiting, its image never pulled,
+ends only with the pod, which an administrator must restart), `too_many_sensors`,
 `engine_answer_malformed`, `attach_forbidden` (no rights after a 30 s wait for the grant,
 which the engine sends again with a backoff when it is lost), `attach_invalid`,
-`attach_failed`, `attach_unconfirmed`, and `sensor_not_attached` for anything else. A start that fails after the attach (the sensors not marked
+`attach_failed`, `attach_unconfirmed`, and `sensor_not_attached` for anything else. An open
+behind another one waits at most 10 s (`open_in_progress`). `bladerunner-ctl hunt start` waits
+150 s, the controller's worst case with a margin; if it still gets no answer it says so, and the
+session the controller may have opened meanwhile is listed by `bladerunner-ctl hunt status`
+(abort it there if it is not wanted). A start that fails after the attach (the sensors not marked
 ready, or the reading not started) is rolled back too (`not_started`); since an ephemeral
 container is never removed, its sensor runs on in the pod until its 4-hour lifetime, and the
 session's evidence records that first (UNAVAILABLE `sensor_left_attached`, or
@@ -110,14 +117,21 @@ whose sensor nobody reads (the controller container restarted) is declared UNAVA
 `reader_lost` and aborted, at the controller's start and before every open.
 
 The sensor's log stays on the node: the kubelet keeps each container's log, `br-sensor-*`
-included, for the pod's life. The sensor redacts before it writes (`Authorization:` headers,
-`Bearer` and `Basic` values, `-p` and `-a` passwords of mysql, mariadb, sshpass and redis-cli,
-URL credentials, `*_KEY=`, `*TOKEN=`, `*SECRET=` and `PASSWORD=` assignments, `aws configure
-set aws_secret_access_key`), and the controller redacts again, but a secret of another shape can
-still be written there. **Exclude `br-sensor-*` containers from log shippers** (Fluent Bit,
+included, for the pod's life. The sensor omits, before it writes: `Authorization:` and `Proxy-Authorization:` header values, `Bearer` and `Basic` values, the
+password of a URL and an http(s) URL's token alone (`https://TOKEN@host`), sensitive
+`NAME=value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`, `SECRET`,
+`PASSWORD`, `PASSWD`, `PASS` or `PWD`, the glued `-p<pw>` of mysql and mariadb (`mysql -p X`
+takes `X` as the database, so it is kept), the `-p` of sshpass and the `-a` of redis-cli,
+glued or apart, the password of curl's `-u` and `--user`, the value after an option whose name
+looks sensitive, and `aws configure set <sensitive name> <v>`; each tool is recognised anywhere
+in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and with options before
+`aws`'s subcommand. The
+controller redacts these shapes again, and more, but a secret of another shape can still be
+written to the node's log. **Exclude `br-sensor-*` containers from log shippers** (Fluent Bit,
 Vector, Promtail, a cloud agent): the evidence is the session's record, not the node's logs. A signed extension only moves the deadline
 the sensor is read to: the next sensor, `br-sensor-<session>-<n>`, is attached when the current
-one terminates (its fixed lifetime ends, or it is killed) while the session is still live, named
+one terminates (its fixed lifetime ends, or it is killed) while the session is still live, if
+the session was extended and fewer than 4 sensors followed, named
 in the evidence with its target container; each record names the sensor that read it. The gap
 between them is declared DEGRADED (`handover_gap_<n>`, one code per extension). A sensor that
 cannot be attached is declared UNAVAILABLE (`extension_sensor_not_attached`, also in the answer

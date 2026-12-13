@@ -78,15 +78,12 @@ Versioning: [Semantic Versioning](https://semver.org/).
   in a namespace that enforces the restricted Pod Security Standard, to a pod whose every
   container declares a non-root `runAsUser` and a `runAsGroup` other than 61000, `runAsNonRoot`,
   no privilege and no added capability (`target_uid_unsafe`); its Role gains `get` on its own
-  Namespace, and the policy checks the namespace too. W3: the sensor redacts `Authorization:`
-  headers, `Bearer` and `Basic` values, `-p` and `-a` passwords of mysql, mariadb, sshpass and
-  redis-cli (glued and apart), URL credentials, `*_KEY=`, `*TOKEN=`, `*SECRET=` and `PASSWORD=`
-  assignments and `aws configure set aws_secret_access_key`; the controller's stage applies the
-  same patterns. W4: the policy pins the sensor's termination message (`File`, default path) and
+  Namespace, and the policy checks the namespace too. W3: the sensor omits more secret shapes before it writes (listed in SECURITY.md), and the
+  controller's stage redacts each of them too. W4: the policy pins the sensor's termination message (`File`, default path) and
   `imagePullPolicy: Never`. W5: the engine sends a lost `grant_observe` again (0.5 s doubling to
   15 s, for up to 60 s, `retry_given_up`); the granter answers a repeat `already_granted` when
   the session's Role and binding are exactly its own and refuses another shape
-  (`role_mismatch`, `binding_mismatch`); the attach waits 30 s and `bladerunner-ctl` 90 s for a
+  (`role_mismatch`, `binding_mismatch`); the attach waits 30 s and `bladerunner-ctl` 90 s (150 s since round 2) for a
   start. W6: an engine socket error on a record (`OSError`) is DEGRADED `record_failed`, and the
   line is read again from the next connection. W7: an open session whose sensor nobody reads
   (the controller restarted) is declared UNAVAILABLE `reader_lost` and aborted, at the
@@ -98,6 +95,20 @@ Versioning: [Semantic Versioning](https://semver.org/).
   declared list (`controller.operator.DECLARED`); a sensor left after a close that raced the open
   is logged with its pod; the cluster demo kills a hung step after 900 s and finds Git for
   Windows' bash in its usual places, never the WSL launcher.
+- TASK-014, round 2 of the block e fix wave (re-review of 2026-12-13). I1: the sensor
+  recognises a tool anywhere in the command line (behind `sudo`, `env`, `timeout`, `nice`,
+  `nohup`, and `aws` options before its subcommand) and also omits quoted sensitive assignments,
+  names ending in `PASS` or `PWD`, curl `-u` and `--user` passwords and an http(s) URL's token
+  alone; the controller's stage is tested on the same probes. M2: a non-sensor ephemeral
+  container and `supplementalGroups` or `fsGroup` 61000 make a pod `target_uid_unsafe`. M4: a
+  refusal for an earlier sensor names its state (`sensor_running`, `sensor_waiting`,
+  `sensor_starting`), and a sensor that never starts is declared UNAVAILABLE
+  `sensor_stuck_waiting` after 120 s (the pod then needs an administrator's restart); the
+  sensor-status headroom is 32. M6: an open waits at most 10 s behind another one
+  (`open_in_progress`) and aborts at most two lost sessions; `bladerunner-ctl` waits 150 s for a
+  start and, past it, points at `bladerunner-ctl hunt status`. M7: the start check aborts every
+  lost session and is tried again if an abort fails. M10: the cluster demo checks the agent's
+  restart count and names the timeout that fired.
 - TASK-014, batch e4 (e3 re-review 2). An extension whose turn comes after a newer extension's
   sensor took over is never attached, so the pod holds no sensor the evidence does not name. Each
   hand-over gap has its own code, `handover_gap_<n>`, so a second gap is recorded too; the
