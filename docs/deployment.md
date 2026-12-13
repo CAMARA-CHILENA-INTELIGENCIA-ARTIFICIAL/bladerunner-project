@@ -95,7 +95,9 @@ stops when the session closes, is aborted or expires. Each signed extension atta
 sensor, `br-sensor-<session>-<n>` (one at a time per session), named in the evidence with its
 target container and read from its first line, when every earlier sensor's stream is closed;
 each record names the sensor that read it. A gap with nothing read (the reading had stopped at
-the old expiry before the extension came) is declared DEGRADED (`handover_gap`). An extension's
+the old expiry before the extension came) is declared DEGRADED (`handover_gap_<n>`, one code per
+extension, so each gap is recorded); an extension whose turn comes after a newer one's sensor took
+over is never attached. An extension's
 sensor that cannot be attached is declared UNAVAILABLE (`extension_sensor_not_attached`, also in
 the answer to `hunt extend` when it cannot even start), and the extension stands. A sensor that stops sending
 heartbeats or terminates, or whose pod is gone (`target_gone`), is declared UNAVAILABLE in the
@@ -148,6 +150,26 @@ or `python scripts/verify.py --require-integration`, which is NOT RUN without th
 tests use kind and kubectl only if their sha256 is the pin of this OS in
 `spikes/containment/pins.json`. Each new huntable namespace needs its own controller, granter and
 CCHIA Role and RoleBinding.
+
+#### The cluster demo
+
+[`examples/cluster_session_demo.md`](../examples/cluster_session_demo.md) shows the control plane
+at work on `kind-bladerunner`, in the six steps of phase M1-C: the cluster with Calico, the
+`bladerunner-system` deployment, an `observe` session on the benign test agent (`benign-agent` in
+`agents`), the session's RoleBinding and Role and the ephemeral sensor container, the close after
+which `kubectl` answers `No resources found` for the session's RoleBinding, and the
+emergency-shutdown runbook run as written (then the control plane is scaled back up).
+`python scripts/cluster_demo.py` runs the document's blocks as written, in one bash (Git Bash on
+Windows, bash on Linux and WSL), prints each step's commands and output, and exits non-zero at the
+first failure, after aborting its session and scaling the control plane back up if needed. An
+existing cluster is kept; without one, step 1 creates it with `deploy/kind/up.sh`. `--deploy` runs
+`deploy/kind/up.sh` first, `--recreate` deletes the cluster and creates it from scratch (nothing
+is deleted without it), and `--output <file>` also saves the output. With `--require-integration`
+the gate's `demo` row runs it with `--require-cluster` (exit 3, NOT RUN, without a reachable
+cluster, which fails the gate). The demo opens one session in `agents` (M1 hunts one session per
+namespace at a time; it waits for the others to go). Each run leaves one more sensor container on
+`benign-agent`: an ephemeral container is never removed, and it stops after its 4-hour lifetime.
+
 Operators reach the controller with the standard-library command shipped in the image:
 `kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner-ctl status`.
 It also opens, closes, aborts and extends hunt sessions and lists, shows and approves the

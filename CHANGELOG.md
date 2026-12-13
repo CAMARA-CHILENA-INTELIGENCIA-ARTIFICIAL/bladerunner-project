@@ -6,6 +6,17 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Phase M1-C demo (F1) and TASK-014, batch e4. `examples/cluster_session_demo.md`: the six steps
+  of the local demo on `kind-bladerunner` (cluster with Calico, `bladerunner-system`, an
+  `observe` session on `benign-agent`, the session's RoleBinding and ephemeral sensor, the close
+  after which `kubectl` answers `No resources found`, and the emergency-shutdown runbook), each a
+  bash block that runs as written. `scripts/cluster_demo.py` runs them in order (Git Bash on
+  Windows, bash on Linux and WSL), prints each step's commands and output and fails closed; it
+  keeps an existing cluster (`--deploy` redeploys, `--recreate` starts from scratch,
+  `--require-cluster` is NOT RUN without one, `--output` saves the output). With
+  `--require-integration` the gate's `demo` row adds the cluster demo. A kind test shows that an
+  exec of any shell in the running sensor container fails (the image has none): the TASK-014
+  "no shell" criterion.
 - TASK-014, batch e3. E7: when a hunt session opens, the controller (`controller/sensors.py`,
   `k8s/ephemeral.attach`) attaches the pod sensor to the target's first container as
   `br-sensor-<session>`, with the pinned image of its new config field `sensor_image`, and starts
@@ -56,6 +67,15 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Security
+- TASK-014, batch e4 (e3 re-review 2). An extension whose turn comes after a newer extension's
+  sensor took over is never attached, so the pod holds no sensor the evidence does not name. Each
+  hand-over gap has its own code, `handover_gap_<n>`, so a second gap is recorded too; the
+  engine's headroom for a session's sensor statuses (`MAX_SENSOR_STATUSES`) goes from 16 to 24,
+  enough for every status and naming the controller can send for one session (23). The sensor
+  names live in `bladerunner.hunt.sensor_names` (re-exported by `k8s.ephemeral`), so the engine
+  imports no Kubernetes code (a static test). Tests for `session.sensor_attached`'s refusals,
+  repeat and quota, the `sensor_not_named` fallback and an extension's number given back when its
+  thread cannot start.
 - TASK-014, batch e3, fix round 2. A session's extension sensors are attached one at a time;
   the session's current stream only moves forward, and a new sensor's first line closes every
   earlier sensor's stream, so two quick extensions never leave two sensors read. A gap with

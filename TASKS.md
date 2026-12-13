@@ -22,44 +22,6 @@
 
 ## Current task
 
-### [TASK-014] Ephemeral container with sensors in a target pod
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** TASK-011, TASK-023, TASK-024
-- **Description:** attach a minimal sensor container to the target pod via
-  `pods/ephemeralcontainers`, without restarting it, emitting events to the
-  control plane.
-- **Acceptance criteria:**
-  - [ ] Distroless-style image without shell, pinned by digest.
-  - [x] Shares the process namespace with the agent container when the
-        runtime supports it (batch e3: `targetContainerName` is the pod's first
-        container; on kind an `exec` in the agent container reaches the evidence
-        with its random marker, `tests/integration/test_ephemeral_kind.py`).
-  - [x] Carries no model and has no Kubernetes API permissions (no token
-        mounted, the sensor reports AVAILABLE, no mounts or env in the admitted
-        spec; `tests/integration/test_ephemeral_kind.py`).
-  - [x] Integration test on kind or k3d (batch e3:
-        `tests/integration/test_ephemeral_kind.py`, `test_cchia_kind.py`).
-- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
-
----
-
-## Pending (ordered by priority)
-
-> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
-> Task IDs in this file are canonical. The Spanish technical specification
-> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
-> TASK-021 here, in the same order.
->
-> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
-> arena scenarios detected by deterministic detectors and contained with
-> rungs 1–2, with sealed evidence and signed approval available. No trained
-> model and no GPU are needed for M1.
-
-### M1 — Phase 1: safety core
-
 ### [TASK-016] Rung 1–2 actuators (suspend, isolate network)
 - **Type:** feature
 - **Milestone:** M1 (Phase 1 — safety core)
@@ -84,6 +46,22 @@
     engine as `apply_failed`. For a rung actuator that makes more than one call that is a
     negative claim against rule 5: map `canceled_partial` to "authorized, possibly applied".
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+---
+
+## Pending (ordered by priority)
+
+> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
+> Task IDs in this file are canonical. The Spanish technical specification
+> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
+> TASK-021 here, in the same order.
+>
+> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
+> arena scenarios detected by deterministic detectors and contained with
+> rungs 1–2, with sealed evidence and signed approval available. No trained
+> model and no GPU are needed for M1.
+
+### M1 — Phase 1: safety core
 
 ### [TASK-026] Deterministic Kubernetes detectors (corroborator and baseline)
 - **Type:** feature
@@ -455,6 +433,48 @@
 ---
 
 ## Completed
+
+### [TASK-014] Ephemeral container with sensors in a target pod
+> Completed on 2026-12-13.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-011, TASK-023, TASK-024
+- **Description:** attach a minimal sensor container to the target pod via
+  `pods/ephemeralcontainers`, without restarting it, emitting events to the
+  control plane.
+- **Acceptance criteria:**
+  - [x] Distroless-style image without shell, pinned by digest (batch e4: on kind an
+        `exec` of any shell in the running sensor fails because there is none, while the
+        image's own interpreter runs,
+        `tests/integration/test_ephemeral_kind.py::test_the_running_sensor_has_no_shell`; the
+        image's files hold no shell,
+        `tests/test_sensor_image.py::test_two_builds_give_the_policy_digest_and_the_image_holds_no_shell`;
+        the distroless base and the image by digest,
+        `tests/test_sensor_image.py::test_the_base_is_distroless_python_by_digest_and_pinned`,
+        `::test_the_policy_holds_a_real_sensor_digest`). The distroless Python interpreter is
+        the accepted exception (ADR-014, 2026-12-11).
+  - [x] Shares the process namespace with the agent container when the
+        runtime supports it (batch e3: `targetContainerName` is the pod's first
+        container; on kind an `exec` in the agent container reaches the evidence
+        with its random marker, `tests/integration/test_ephemeral_kind.py`).
+  - [x] Carries no model and has no Kubernetes API permissions (no token
+        mounted, the sensor reports AVAILABLE, no mounts or env in the admitted
+        spec; `tests/integration/test_ephemeral_kind.py`).
+  - [x] Integration test on kind or k3d (batch e3:
+        `tests/integration/test_ephemeral_kind.py`, `test_cchia_kind.py`).
+- **Local demo (phase M1-C, F1):** `examples/cluster_session_demo.md`, run by
+  `python scripts/cluster_demo.py` (and by the gate's `demo` row with `--require-integration`).
+- **Known limits (carried forward):**
+  - One session per namespace at a time (M1): the sensor-attach policy denies an attach in a
+    namespace with two observe bindings.
+  - An ephemeral container is never removed: each session leaves its sensor in the pod until the
+    sensor's 4-hour lifetime ends.
+  - The other immutable ConfigMaps (engine, granter, actuator, signer) keep fixed names
+    (e3 re-review 1, M-6, deferred).
+- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
 
 ### [TASK-024] Controller deployment, just-in-time RBAC and emergency shutdown
 > Completed on 2026-12-11.
