@@ -83,6 +83,7 @@ CLOSE_DETAIL: Final = "operator_close"
 CHANNEL: Final = "operator_socket"  # how an open came: the detail of its ``prepare``
 HUNTED_KIND: Final = "Pod"
 _ANY_UID: Final = "00000000-0000-0000-0000-000000000000"
+_CONTAINER: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")  # a container name
 _MODES: Final = {mode.value: mode for mode in Mode}
 
 Runner = Callable[[Callable[[], None]], None]
@@ -209,10 +210,22 @@ class Operations:
         return self._status(session)
 
     def sensors_ready(self, args: Mapping[str, object]) -> object:
-        _keys(args, "session_id")
-        _, session, _ = self._open(args)
+        """``observing``. With ``sensor`` and ``target_container`` (TASK-014 E7: the session's own
+        sensor, ``br-sensor-<session>``, and the container whose process namespace it shares),
+        both go into the transition's detail, so the evidence says what was watched."""
+        if set(args) == {"session_id", "sensor", "target_container"}:
+            session_id = _text(args, "session_id")
+            sensor = _text(args, "sensor")
+            target = _text(args, "target_container", _CONTAINER)
+            if sensor != f"br-sensor-{session_id}":
+                raise RequestRefused("bad_request")
+            detail = f"sensor={sensor} target_container={target}"
+        else:
+            _keys(args, "session_id")
+            detail = ""
+        _, session, _ = self._open({"session_id": args["session_id"]})
         try:
-            session.apply(Event.SENSORS_READY, actor="controller")
+            session.apply(Event.SENSORS_READY, actor="controller", detail=detail)
         except TransitionRejected:
             raise RequestRefused("bad_state") from None
         return self._status(session)

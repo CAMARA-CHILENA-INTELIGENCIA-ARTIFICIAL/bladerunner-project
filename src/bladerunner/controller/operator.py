@@ -15,13 +15,20 @@ nothing, and the engine checks every argument and verifies every signature itsel
   are ready, and only then is the sensor's log read. If the ingest cannot open, the session is
   aborted (``ingest_unavailable``); if the sensor is not attached, it is aborted with the attach's
   code (``target_runs_as_sensor_uid``, ``attach_forbidden``, ...; ``sensor_not_attached`` for
-  anything else): a hunt never runs without its sensor.
+  anything else): a hunt never runs without its sensor. The engine's ``sensors_ready`` names the
+  sensor and the container whose process namespace it shares (the pod's first), so the evidence
+  records them. A start that fails after the attach (the sensors not marked ready, the reading not
+  started) is aborted too (``not_started``); the sensor runs on in the pod, since an ephemeral
+  container is never removed, and the evidence records it first (UNAVAILABLE
+  ``sensor_left_attached``; ``sensor_unconfirmed`` for an attach whose answer was lost and that
+  the pod could not confirm).
 * ``session.abort`` and ``session.close``: relayed, then the session's ingest and sensor are
   closed, also when the engine no longer has the session (``no_session``); a close the engine
   refuses keeps them.
 * ``session.extend`` and ``proposals.submit_approval`` carry signatures, which the engine checks
   with ``ssh-keygen``: they get ``SIGNED_DEADLINE_S`` instead of the protocol's 5 s. An accepted
-  extension moves the expiry the sensor is read until.
+  extension moves the expiry and, after the engine's answer, attaches a fresh sensor
+  (``controller.sensors``).
 
 An engine that cannot be reached, or answers out of shape, is ``engine_unreachable``.
 """
@@ -30,17 +37,19 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import Final, Protocol
+from typing import Final, NoReturn, Protocol
 
 from bladerunner.controller.ingest import Send, SensorIngest
 from bladerunner.controller.wire import Handler, RequestRefused, WireError
 from bladerunner.hunt.session import SESSION_ID
-from bladerunner.k8s.ephemeral import AttachRefused
+from bladerunner.k8s.ephemeral import REFUSED_UNCONFIRMED, AttachRefused, sensor_name
 
 logger = logging.getLogger(__name__)
 
 SIGNED_DEADLINE_S: Final = 25.0
 CONTROLLER_ACTOR: Final = "controller"
+SENSOR_LEFT: Final = "sensor_left_attached"  # a rolled-back start whose sensor runs on
+SENSOR_UNCONFIRMED: Final = "sensor_unconfirmed"  # an attach whose answer was lost
 _PLAIN: Final = ("session.status", "session.extension_request", "proposals.list", "proposals.show")
 _SIGNED: Final = ("session.extend", "proposals.submit_approval")
 _CLOSING: Final = ("session.abort", "session.close")
@@ -126,23 +135,47 @@ def operator_handlers(
             roll_back(session_id)
             raise RequestRefused("ingest_unavailable") from None
         try:
-            pods.attach(opened)
+            target = pods.attach(opened)
         except Exception as exc:  # noqa: BLE001 - no sensor, no hunt
             code = exc.code if isinstance(exc, AttachRefused) else "sensor_not_attached"
             logger.error("%s: the sensor was not attached: %s", session_id, code)
+            if code == REFUSED_UNCONFIRMED:  # it may run in the pod: on the record
+                declare(session_id, SENSOR_UNCONFIRMED)
             ingest.close(session_id)
             roll_back(session_id)
             raise RequestRefused(code) from None
+        ready_args: dict[str, object] = {"session_id": session_id}
+        if target is not None:
+            ready_args.update(sensor=sensor_name(session_id), target_container=target)
         try:
-            ready = _relay(send, "session.sensors_ready", {"session_id": session_id})
+            ready = _relay(send, "session.sensors_ready", ready_args)
         except RequestRefused as refused:
             logger.error("%s: the sensors were not marked ready: %s", session_id, refused.code)
-            pods.stop(session_id)
-            ingest.close(session_id)
-            roll_back(session_id)
-            raise RequestRefused("not_started") from None
-        pods.start(session_id)
+            not_started(session_id, target)
+        try:
+            pods.start(session_id)
+        except Exception as exc:  # noqa: BLE001 - never observing with nobody reading
+            logger.error(
+                "%s: the sensor's reading did not start: %s", session_id, type(exc).__name__
+            )
+            not_started(session_id, target)
         return ready
+
+    def declare(session_id: str, code: str) -> None:
+        try:
+            ingest.status(session_id, "UNAVAILABLE", code)
+        except Exception as exc:  # noqa: BLE001 - the roll back goes on: logged
+            logger.error("%s: %s was not recorded: %s", session_id, code, type(exc).__name__)
+
+    def not_started(session_id: str, target: str | None) -> NoReturn:
+        """Undo a start past the attach: the sensor runs on in the pod (an ephemeral container
+        is never removed), which the session's evidence records before its abort."""
+        pods.stop(session_id)
+        if target is not None:
+            declare(session_id, SENSOR_LEFT)
+        ingest.close(session_id)
+        roll_back(session_id)
+        raise RequestRefused("not_started") from None
 
     def roll_back(session_id: str) -> None:
         """Abort a session the engine opened and the start could not finish: on the record, as
