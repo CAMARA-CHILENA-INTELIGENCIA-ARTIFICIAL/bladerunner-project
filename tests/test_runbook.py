@@ -353,3 +353,53 @@ def test_with_nothing_left_the_last_check_passes(tmp_path: Path) -> None:
     assert "no session right is left" in done.stdout
     assert "the emergency shutdown is complete" in done.stdout
     assert done.returncode == 0, done.stderr
+
+
+# --- V1 fix wave round 2 (review I-2): a failed listing is never read as "nothing left" -------
+
+UNREACHABLE = (
+    'echo "Error from server (ServiceUnavailable): the server is currently unable to handle'
+    ' the request" >&2; exit 1 ;;'
+)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        '*"get rolebindings --all-namespaces"*',
+        '*"get clusterrolebindings"*',
+        '*"get roles --all-namespaces"*',
+        '*"get namespaces"*',
+        '*"auth can-i"*',
+    ],
+)
+def test_a_listing_that_fails_at_the_last_check_fails_the_run(tmp_path: Path, case: str) -> None:
+    """Steps 1 to 4 succeed; at step 5 (after the first ``can-i --list``) one kubectl call
+    answers that the server cannot handle the request. The run must not say that no session
+    right is left, and must end NOT complete with a failure status."""
+    global FAKE_KUBECTL
+    clean = FAKE_KUBECTL.replace(
+        '*"wait --for=delete"*) exit 1 ;;', '*"wait --for=delete"*) exit 0 ;;'
+    ).replace(
+        '*"get pods"*) echo "pod/bladerunner-actuator-0"; exit 0 ;;', '*"get pods"*) exit 0 ;;'
+    )
+    failing = clean.replace(
+        'case "$*" in\n',
+        'if [[ -e "$state/step5" ]]; then case "$*" in '
+        + case
+        + ") "
+        + UNREACHABLE
+        + " esac; fi\n"
+        + '[[ " $* " == *" auth can-i --list "* ]] && touch "$state/step5"\n'
+        + 'case "$*" in\n',
+        1,
+    )
+    assert failing != clean
+    saved, FAKE_KUBECTL = FAKE_KUBECTL, failing
+    try:
+        done, _ = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    finally:
+        FAKE_KUBECTL = saved
+    assert "no session right is left" not in done.stdout, done.stdout
+    assert "NOT complete" in done.stderr, done.stdout + done.stderr
+    assert done.returncode != 0

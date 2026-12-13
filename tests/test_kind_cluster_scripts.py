@@ -249,3 +249,12 @@ def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
     assert "validationActions" in text and "Deny" in text
     check = next(i for i, line in enumerate(lines) if "validationActions" in line)
     assert any("die" in line for line in lines[check : check + 4])
+
+
+def test_up_checks_what_each_policy_binding_binds_and_the_attach_selector() -> None:
+    """V1 fix wave round 2 (review M-6): a binding with the right name but another policyName, or
+    a sensor-attach binding whose paramRef selects other RoleBindings, is not the deployment's."""
+    text = "\n".join(_up_lines())
+    assert "{.spec.policyName}" in text
+    assert "{.spec.paramRef.selector.matchLabels}" in text
+    assert "bladerunner.io/mode" in text and "observe" in text
