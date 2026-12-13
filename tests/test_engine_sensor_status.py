@@ -105,7 +105,7 @@ def test_a_sensor_status_is_written_when_the_quota_is_spent(tmp_path: Any) -> No
         assert again == cited  # a repeat writes nothing more
         statuses = [
             (e["fields"]["status"], e["fields"]["reason"]["quoted"])
-            for e in rig.events(session_id, "sensor_status")
+            for e in rig.events(session_id, "sensor_status", source="sensors")
         ]
         assert statuses.count(("DEGRADED", "evidence_quota")) == 1
         with pytest.raises(RequestRefused) as unknown:

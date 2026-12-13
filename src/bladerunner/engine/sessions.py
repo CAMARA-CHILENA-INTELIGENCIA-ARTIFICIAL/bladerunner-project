@@ -89,6 +89,10 @@ _MAX_TEXT_LENGTH: Final = 1024 * 1024 * 1024  # as event.v1.json bounds it
 _ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
 POD_SENSOR: Final = "pod"  # the sensor of ``session.sensor_status`` (TASK-014, E4)
 SENSOR_STATES: Final = frozenset({"DEGRADED", "UNAVAILABLE"})
+_SENSORS_SOURCE: Final = "sensors"  # the session's own source, never the controller's
+# Distinct (status, code) pairs per session written from the headroom, never refused for the
+# quota; more of them are ordinary writes. Each is one small fixed-shape event.
+MAX_SENSOR_STATUSES: Final = 16
 _CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_EVENT_BYTES: Final = Limits().event  # 256 KiB, as the normalizer bounds what it makes
 # The evidence volume (controller.yaml, ``evidence`` emptyDir ``sizeLimit``) and its split.
@@ -212,6 +216,10 @@ class _EngineSession(HuntSession):
     """A session whose observations arrive normalized and redacted by the controller."""
 
     def _normalize(self, source: str, type: str, payload: object) -> dict[str, object]:
+        if source == _SENSORS_SOURCE:
+            # The session's own words about a sensor (``record_unavailable``): ``record`` refuses
+            # this source to the controller, so the payload is the engine's fixed codes.
+            return super()._normalize(source, type, payload)
         if _is_controller_event(source, type, payload):
             return dict(payload)  # type: ignore[call-overload]
         return {
@@ -291,6 +299,8 @@ class EngineSessions:
         self._signer_config = signer_config
         self._quota = EvidenceQuota.on_disk(evidence_root, evidence_quota)
         self._checkpoints: dict[str, int] = {}  # relayed checkpoints taken, per open session
+        # The pod sensor's statuses written from the headroom, per session (fix round 1, I2).
+        self._sensor_statuses: dict[str, dict[tuple[str, str], str]] = {}
         self._factory = engine_factory
         self._clock = clock or SystemClock()
         self._max = max_sessions
@@ -318,6 +328,7 @@ class EngineSessions:
         for session_id in [i for i, (s, _) in self._sessions.items() if s.state is State.CLOSED]:
             del self._sessions[session_id]
             self._checkpoints.pop(session_id, None)
+            self._sensor_statuses.pop(session_id, None)
             with self._revoke_lock:
                 asked = session_id in self._revoke_asked
                 self._revoke_asked.discard(session_id)
@@ -426,8 +437,22 @@ class EngineSessions:
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
-        self._quota.require(EVENT_ENVELOPE_BYTES)
-        return session.record_unavailable(POD_SENSOR, reason, status=status)
+        key = (status, reason)
+        with self._lock:
+            known = self._sensor_statuses.setdefault(session_id, {})
+            if key in known:
+                return known[key]  # a repeat writes nothing more
+            if len(known) >= MAX_SENSOR_STATUSES:
+                # Past the bound a status is an ordinary write: under the quota.
+                self._quota.require(EVENT_ENVELOPE_BYTES)
+        # Within the bound it is written from the headroom, like a transition: the declaration
+        # that the sensor's data stopped must be recorded even once the quota is spent.
+        citation = session.record_unavailable(POD_SENSOR, reason, status=status)
+        with self._lock:
+            known = self._sensor_statuses.setdefault(session_id, {})
+            if len(known) < MAX_SENSOR_STATUSES:
+                known[key] = citation
+        return citation
 
     def allow_checkpoint(self, session_id: str) -> None:
         """For a relayed command about to write a checkpoint in the open session ``session_id``:
