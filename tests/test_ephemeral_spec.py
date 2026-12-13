@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from bladerunner.hunt.session import MAX_EXTENSIONS
 from bladerunner.k8s import ephemeral
 
 SID = "hs-0123456789abcdef"
@@ -183,4 +184,87 @@ def test_a_real_sensor_of_the_same_session_answers_already_attached() -> None:
 )
 def test_only_an_exact_sensor_is_exempt_from_the_uid_check(impostor: dict[str, Any]) -> None:
     impostor = dict(impostor, securityContext={"runAsUser": 61000})
+    assert _refused(_pod(ephemeralContainers=[impostor])) == ephemeral.REFUSED_SENSOR_UID
+
+
+# --- e3 fix round 1: a fresh sensor per signed extension (br-sensor-<session>-<n>) ------------------
+
+
+@pytest.mark.parametrize("generation", range(1, MAX_EXTENSIONS + 1))
+def test_an_extensions_sensor_is_named_with_its_number(generation: int) -> None:
+    name = f"br-sensor-{SID}-{generation}"
+    assert ephemeral.sensor_name(SID, generation) == name
+    container = ephemeral.sensor_container(
+        session_id=SID, image=IMAGE, target_container="agent", generation=generation
+    )
+    assert container == dict(_container(), name=name)
+    assert ephemeral.parse_sensor_name(name) == (SID, generation)
+    assert ephemeral.parse_sensor_name(f"br-sensor-{SID}") == (SID, 0)
+
+
+@pytest.mark.parametrize("generation", [-1, MAX_EXTENSIONS + 1, True, 1.0, "1"])
+def test_a_generation_past_the_extensions_is_no_sensor(generation: Any) -> None:
+    with pytest.raises(ValueError):
+        ephemeral.sensor_name(SID, generation)
+    with pytest.raises(ValueError):
+        ephemeral.sensor_container(
+            session_id=SID, image=IMAGE, target_container="agent", generation=generation
+        )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        f"br-sensor-{SID}-0",
+        f"br-sensor-{SID}-{MAX_EXTENSIONS + 1}",
+        f"br-sensor-{SID}-01",
+        f"br-sensor-{SID}-",
+        f"br-sensor-{SID}-1-1",
+        "br-sensor-hs-XYZ",
+        "agent",
+        None,
+    ],
+)
+def test_only_a_sensor_name_parses(name: Any) -> None:
+    assert ephemeral.parse_sensor_name(name) is None
+
+
+def test_an_extensions_sensor_is_attached_beside_the_first_one() -> None:
+    first = _container()
+    pod = _pod(ephemeralContainers=[first])
+    ops = ephemeral.attach_patch(
+        pod, session_id=SID, image=IMAGE, target_container="agent", generation=1
+    )
+    assert ops[1]["value"]["name"] == f"br-sensor-{SID}-1"  # type: ignore[index]
+    # the earlier sensors of this and other sessions, with a number or not, run as 61000 and are
+    # exempt from the uid check
+    other = ephemeral.sensor_container(
+        session_id=OTHER_SID, image=IMAGE, target_container="agent", generation=2
+    )
+    second = dict(first, name=f"br-sensor-{SID}-1")
+    pod = _pod(ephemeralContainers=[first, second, other])
+    ops = ephemeral.attach_patch(
+        pod, session_id=SID, image=IMAGE, target_container="agent", generation=2
+    )
+    assert ops[1]["value"]["name"] == f"br-sensor-{SID}-2"  # type: ignore[index]
+    assert (
+        _refused_generation(_pod(ephemeralContainers=[first, second]), 1)
+        == ephemeral.REFUSED_ALREADY_ATTACHED
+    )
+
+
+def _refused_generation(pod: dict[str, Any], generation: int) -> str:
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        ephemeral.attach_patch(
+            pod, session_id=SID, image=IMAGE, target_container="agent", generation=generation
+        )
+    return refused.value.code
+
+
+def test_a_numbered_impostor_is_not_exempt_from_the_uid_check() -> None:
+    impostor = {
+        "name": f"br-sensor-{SID}-9",
+        "image": IMAGE,
+        "securityContext": {"runAsUser": 61000},
+    }
     assert _refused(_pod(ephemeralContainers=[impostor])) == ephemeral.REFUSED_SENSOR_UID

@@ -722,3 +722,21 @@ def test_the_cchia_account_only_gets_and_lists_in_the_huntable_namespaces() -> N
         assert "bladerunner-cchia" not in json.dumps(doc)
     for doc in _of("Deployment", applied):
         assert doc["spec"]["template"]["spec"].get("serviceAccountName") != "bladerunner-cchia"
+
+
+# --- e3 fix round 1: a fresh sensor per signed extension ------------------------------------------
+
+
+def test_the_sensor_attach_policy_admits_one_numbered_sensor_per_extension() -> None:
+    """br-sensor-<session> at the open and br-sensor-<session>-<n> for the n-th signed extension,
+    n from 1 to hunt.session.MAX_EXTENSIONS, the cap the engine enforces whatever the policy
+    says; one sensor per patch."""
+    from bladerunner.hunt.session import MAX_EXTENSIONS
+
+    rules = _sensor_rules()
+    named = rules["a sensor is named br-sensor-<session> or br-sensor-<session>-<n>"]
+    session = "params.metadata.labels['bladerunner.io/session']"
+    assert f"c.name == 'br-sensor-' + {session}" in named
+    assert f"c.name.matches('^br-sensor-' + {session} + '-[1-{MAX_EXTENSIONS}]$')" in named
+    assert MAX_EXTENSIONS < 10  # one digit: the character class is the whole bound
+    assert rules["a patch adds one sensor"] == "size(variables.added) == 1"

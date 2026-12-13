@@ -794,3 +794,15 @@ def test_a_failing_check_does_not_stop_the_timer() -> None:
     stream = Broken(SESSION, Spy().record, Spy().status, clock=Clock())
     sensor_stream.keep_checking(stream, 0.01)
     assert len(calls) == 2
+
+
+# --- e3 fix round 1: a fresh stream per sensor ----------------------------------------------------
+
+
+def test_the_log_of_an_extensions_sensor_is_its_own() -> None:
+    assert sensor_stream.log_query(SESSION, 3) == {
+        "container": f"br-sensor-{SESSION}-3",
+        "follow": "true",
+    }
+    with pytest.raises(ValueError):
+        sensor_stream.log_query(SESSION, 99)

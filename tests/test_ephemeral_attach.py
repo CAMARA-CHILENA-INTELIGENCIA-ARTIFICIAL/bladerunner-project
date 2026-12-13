@@ -177,3 +177,63 @@ def test_the_pod_path_is_checked() -> None:
     assert ephemeral.pod_path("agents", "agent-0") == POD_PATH
     with pytest.raises(ValueError):
         ephemeral.pod_path("Agents", "agent-0")
+
+
+# --- e3 fix round 1: an extension's sensor, and a patch whose answer was lost ----------------------
+
+
+def test_an_extensions_sensor_is_attached_and_its_state_read_by_its_own_name() -> None:
+    api = Api(_pod())
+    assert (
+        ephemeral.attach(
+            api, "agents", "agent-0", session_id=SID, image=IMAGE, wait_s=1.0, generation=2
+        )
+        == "agent"
+    )
+    assert api.calls[1][2][1]["value"][0]["name"] == f"br-sensor-{SID}-2"
+    pod = _status(
+        {"name": f"br-sensor-{SID}", "state": {"terminated": {}}},
+        {"name": f"br-sensor-{SID}-2", "state": {"running": {}}},
+    )
+    assert ephemeral.sensor_terminated(pod, SID) is True
+    assert ephemeral.sensor_terminated(pod, SID, 2) is False
+
+
+def _with_sensor(name: str) -> dict[str, Any]:
+    pod = _pod()
+    pod["spec"]["ephemeralContainers"] = [{"name": name, "image": IMAGE}]
+    return pod
+
+
+class LostAnswer(Api):
+    """The patch reached the API, which applied it, but its answer was lost; then the pod."""
+
+    def __init__(self, after: Any) -> None:
+        super().__init__(_pod(), TransportError("PATCH: connection reset"))
+        self.after = after
+
+    def get(self, path: str, query: Any = None) -> dict[str, Any]:
+        if any(m == "PATCH" for m, _, _ in self.calls):
+            self.calls.append(("GET", path, query))
+            if isinstance(self.after, BaseException):
+                raise self.after
+            return dict(self.after)
+        return super().get(path, query)
+
+
+def test_a_patch_whose_answer_was_lost_is_checked_on_the_pod() -> None:
+    api = LostAnswer(_with_sensor(f"br-sensor-{SID}"))
+    assert _attach(api) == "agent"  # it was applied: the sensor runs, so it is attached
+    assert [m for m, _, _ in api.calls] == ["GET", "PATCH", "GET"]
+
+
+def test_a_lost_answer_with_no_sensor_on_the_pod_is_a_failure() -> None:
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(LostAnswer(_with_sensor(f"br-sensor-{SID}-1")))
+    assert refused.value.code == ephemeral.REFUSED_FAILED
+
+
+def test_a_lost_answer_that_cannot_be_checked_is_unconfirmed() -> None:
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(LostAnswer(TransportError("GET failed")))
+    assert refused.value.code == ephemeral.REFUSED_UNCONFIRMED == "attach_unconfirmed"
