@@ -614,14 +614,27 @@ def test_a_declaration_lost_on_the_wire_is_sent_again() -> None:
     assert flaky.sent == [(SESSION, "DEGRADED", "sequence_gap")]
 
 
-def test_a_declaration_is_tried_a_bounded_number_of_times() -> None:
-    spy, flaky = Spy(), _Flaky(1000)
+def test_a_declaration_is_kept_until_it_is_sent_or_the_session_ends() -> None:
+    """e3 review M3: a status is never given up while the session runs; the close ends it."""
+    spy, flaky = Spy(), _Flaky(200)
     stream = SensorStream(SESSION, spy.record, flaky, clock=Clock())
     stream.feed(b"not json")
-    for _ in range(50):
+    for _ in range(199):
         stream.check()
-    assert 1000 - flaky.failures == sensor_stream.MAX_DECLARE_ATTEMPTS
+    assert flaky.sent == [] and stream.pending() == [("DEGRADED", "line_rejected")]
     assert stream.feed(_line(1)) == "recorded"  # the stream goes on
+    stream.check()  # the 201st try goes through
+    assert flaky.sent == [(SESSION, "DEGRADED", "line_rejected")]
+    assert stream.pending() == []
+
+
+def test_a_declaration_the_engine_has_no_session_for_closes_the_stream() -> None:
+    def gone(session_id: str, status: str, reason: str) -> None:
+        raise RequestRefused("no_session")
+
+    stream = SensorStream(SESSION, Spy().record, gone, clock=Clock())
+    stream.feed(b"not json")
+    assert stream.closed
 
 
 def test_a_declaration_is_not_sent_after_the_close() -> None:
@@ -806,3 +819,53 @@ def test_the_log_of_an_extensions_sensor_is_its_own() -> None:
     }
     with pytest.raises(ValueError):
         sensor_stream.log_query(SESSION, 99)
+
+
+# --- e3 fix round 1: a fresh stream per sensor, and the hand-over ---------------------------------
+
+
+def test_a_stream_reads_the_log_of_its_own_generation() -> None:
+    spy = Spy()
+    stream = SensorStream(SESSION, spy.record, spy.status, clock=Clock(), generation=2)
+    assert stream.generation == 2
+    client = _Connections([_line(1)])
+    sensor_stream.read_sensor(
+        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=lambda: True
+    )
+    assert client.asked[0][1] == {"container": f"br-sensor-{SESSION}-2", "follow": "true"}
+
+
+def test_the_first_valid_line_hands_over_once() -> None:
+    spy, handed = Spy(), []
+    stream = SensorStream(
+        SESSION, spy.record, spy.status, clock=Clock(), on_first_line=lambda: handed.append(1)
+    )
+    stream.feed(b"not json")  # rejected: no hand-over on a line that is not the sensor's
+    assert handed == []
+    stream.feed(_line(1, "sensors", "heartbeat", {}))
+    assert handed == [1]
+    stream.feed(_line(2))
+    assert handed == [1]
+
+
+def test_a_failing_hand_over_does_not_break_the_stream() -> None:
+    spy = Spy()
+
+    def boom() -> None:
+        raise RuntimeError("the old stream is gone")
+
+    stream = SensorStream(SESSION, spy.record, spy.status, clock=Clock(), on_first_line=boom)
+    assert stream.feed(_line(1)) == "recorded"
+    assert stream.feed(_line(2)) == "recorded"
+
+
+def test_a_sensor_whose_pod_is_gone_is_declared_with_that_code() -> None:
+    """e3 review M5: the reader's ``terminated`` may name its code: the pod is gone."""
+    spy = Spy()
+    stream = _stream(spy)
+    client = _Connections([_line(1)])
+    sensor_stream.read_sensor(
+        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=lambda: "target_gone"
+    )
+    assert spy.statuses == [(SESSION, "UNAVAILABLE", "target_gone")]
+    assert len(client.asked) == 1
