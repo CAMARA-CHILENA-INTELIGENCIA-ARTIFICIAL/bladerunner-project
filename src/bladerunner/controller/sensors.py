@@ -74,6 +74,8 @@ NOT_ATTACHED_ON_EXTENSION: Final = "extension_sensor_not_attached"
 HANDOVER_GAP: Final = "handover_gap"  # nothing was read from the previous end to the new sensor
 SENSOR_NOT_NAMED: Final = "sensor_not_named"  # the evidence could not name an extension's sensor
 TARGET_GONE: Final = "target_gone"
+STUCK_WAITING: Final = "sensor_stuck_waiting"  # never started (its image never pulled): restart
+SENSOR_WAITING_S: Final = 120.0  # how long a sensor may wait to start before it is declared
 
 Spawn = Callable[[str, Callable[[], None]], None]
 
@@ -100,6 +102,7 @@ DECLARED: Final = sensor_stream.DECLARED | frozenset(
         (sensor_stream.UNAVAILABLE, TARGET_GONE),
         (sensor_stream.UNAVAILABLE, NOT_ATTACHED_ON_EXTENSION),
         (sensor_stream.DEGRADED, SENSOR_NOT_NAMED),
+        (sensor_stream.UNAVAILABLE, STUCK_WAITING),
     }
     | {(sensor_stream.DEGRADED, handover_gap(n)) for n in range(1, ephemeral.MAX_GENERATION + 1)}
 )
@@ -147,9 +150,11 @@ class PodSensors:
         spawn: Spawn = _spawn,
         max_sessions: int = MAX_SESSIONS,
         wall: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._client = client
         self._wall = wall
+        self._monotonic = monotonic
         self._ingest = ingest
         self._image = image
         self._wait_s = wait_s
@@ -240,6 +245,7 @@ class PodSensors:
     def _read(self, session_id: str, sensor: _Sensor, stream: SensorStream) -> None:
         path = ephemeral.pod_path(sensor.namespace, sensor.pod)
         generation = stream.generation
+        since = self._monotonic()
 
         def terminated() -> bool | str:
             try:
@@ -248,6 +254,9 @@ class PodSensors:
                 return TARGET_GONE  # the pod is gone: so is its sensor, for good
             code = ephemeral.sensor_exit_code(pod, session_id, generation)
             if code is None:
+                started = ephemeral.sensor_started(pod, session_id, generation)
+                if not started and self._monotonic() - since > SENSOR_WAITING_S:
+                    return STUCK_WAITING  # it ends only with the pod (re-review M4)
                 return False
             self._follow(session_id, sensor, stream, code)
             return True  # declared by the reader, unless the next sensor took over

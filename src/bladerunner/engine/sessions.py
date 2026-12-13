@@ -96,12 +96,13 @@ POD_SENSOR: Final = "pod"  # the sensor of ``session.sensor_status`` (TASK-014, 
 SENSOR_STATES: Final = frozenset({"DEGRADED", "UNAVAILABLE"})
 _SENSORS_SOURCE: Final = "sensors"  # the session's own source, never the controller's
 # Distinct (status, code) pairs per session written from the headroom, never refused for the
-# quota; more of them are ordinary writes. Each is one small fixed-shape event. 24 holds every pair
-# the controller can declare for one session (``controller.operator.DECLARED``: 9 UNAVAILABLE
+# quota; more of them are ordinary writes. Each is one small fixed-shape event. 32 holds every pair
+# the controller can declare for one session (``controller.operator.DECLARED``: 10 UNAVAILABLE
 # codes, 7 DEGRADED ones and one ``handover_gap_<n>`` per extension) and the naming of each
-# extension's sensor (``sensor_attached``): 24 (tests/test_controller_sensors.py counts it from
-# that list). It was 16 until each hand-over gap got its own code (TASK-014 e4).
-MAX_SENSOR_STATUSES: Final = 24
+# extension's sensor (``sensor_attached``): 25, with room for a few more
+# (tests/test_controller_sensors.py counts it from that list). It was 24 until round 2 of the
+# block e fix wave (``sensor_stuck_waiting``).
+MAX_SENSOR_STATUSES: Final = 32
 _CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _CONTAINER: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 

@@ -428,7 +428,11 @@ def test_a_declared_sensor_uid_keeps_its_own_code() -> None:
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda s: s.update(ephemeralContainers=[{"name": "debugger", "image": "busybox"}]),
+        lambda s: (  # its identity is the image's: unknown
+            s.pop("securityContext"),
+            s["containers"][0].update(securityContext=dict(SAFE)),
+            s.update(ephemeralContainers=[{"name": "debugger", "image": "busybox"}]),
+        ),
         lambda s: s.update(
             ephemeralContainers=[
                 {"name": "debugger", "securityContext": {**SAFE, "capabilities": {"add": ["KILL"]}}}

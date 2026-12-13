@@ -5,8 +5,8 @@
 The container is exactly what the ``bladerunner-sensor-attach`` admission policy admits
 (``deploy/k8s/bladerunner-system/vap-sensor-attach.yaml``): named ``br-sensor-<session>`` at the
 session's open and ``br-sensor-<session>-<n>`` for the sensor of its n-th signed extension (``n``
-from 1 to ``hunt.session.MAX_EXTENSIONS``, as ``hunt.sensor_names`` names them; the sensor runs a fixed lifetime, so each extension
-gets a fresh one, TASK-014 E7 ruling), the
+from 1 to ``hunt.session.MAX_EXTENSIONS``, as ``hunt.sensor_names`` names them; the next one is attached only when the one before it
+terminated, one sensor per pod, W1), the
 sensor image by digest with ``imagePullPolicy: Never``, the image's own entrypoint (no command,
 no args, no working folder), no environment, no mount, no terminal, the sensor user 61000:61000,
 non-root and restricted. It shares the target container's process namespace
@@ -30,8 +30,10 @@ write forged lines to its stdout (SECURITY.md).
 **One sensor per pod** (W1): an ephemeral container takes no resources of its own, so every
 sensor draws on the target pod's memory, and sensors left running would get the agent
 OOM-killed. A pod with a ``br-sensor-*`` that has not terminated (running, waiting, or with no
-status yet) is refused (``REFUSED_SENSOR_RUNNING``); the sensor-attach admission policy refuses
-the same patch, for a compromised controller.
+status yet) is refused with a code that names its state (``sensor_running``, ``sensor_waiting``,
+``sensor_starting``); the sensor-attach admission policy refuses the same patch, for a
+compromised controller. A sensor that stays waiting (its image never pulled) ends only with the
+pod: an administrator must restart the pod before it can be hunted again (re-review M4).
 
 ``attach`` is what the controller does when a session opens (E7): it reads the target pod, takes
 its first container as the target of ``targetContainerName``, and sends the patch. The session's
@@ -67,6 +69,13 @@ REFUSED_NO_UID: Final = "target_has_no_uid"
 REFUSED_NO_TARGET: Final = "target_container_missing"
 REFUSED_ALREADY_ATTACHED: Final = "sensor_already_attached"
 REFUSED_SENSOR_RUNNING: Final = "sensor_running"  # an earlier sensor of the pod has not ended
+REFUSED_SENSOR_WAITING: Final = "sensor_waiting"  # ... and waits (an image never pulled: restart)
+REFUSED_SENSOR_STARTING: Final = "sensor_starting"  # ... and has no state yet
+REFUSED_SENSOR_LIVE: Final = (
+    REFUSED_SENSOR_RUNNING,
+    REFUSED_SENSOR_WAITING,
+    REFUSED_SENSOR_STARTING,
+)
 REFUSED_UID_UNSAFE: Final = "target_uid_unsafe"  # an identity undeclared, root or capable
 PSA_ENFORCE: Final = "pod-security.kubernetes.io/enforce"
 REFUSED_NOT_FOUND: Final = "target_not_found"
@@ -168,13 +177,19 @@ def _runs_as_sensor(context: object) -> bool:
 
 
 def _identity_unsafe(spec: Mapping[str, Any]) -> bool:
-    """Whether a container or init container of the pod could share or take the sensor's
-    identity: its uid or gid undeclared (the image's own ``USER``, unseen here), root, not
-    ``runAsNonRoot``, privileged or with an added capability. Its own context overrides the
-    pod's (W2)."""
+    """Whether a container, init container or non-sensor ephemeral container (``kubectl debug``)
+    of the pod could share or take the sensor's identity: its uid or gid undeclared (the image's
+    own ``USER``, unseen here), root, not ``runAsNonRoot``, privileged or with an added
+    capability; or the pod's ``supplementalGroups`` or ``fsGroup`` hold the sensor's gid. Its own
+    context overrides the pod's (W2; re-review M2)."""
     pod_context = spec.get("securityContext")
     pod_ctx: Mapping[str, Any] = pod_context if isinstance(pod_context, Mapping) else {}
-    for container in _containers(spec, "containers") + _containers(spec, "initContainers"):
+    groups = pod_ctx.get("supplementalGroups")
+    if pod_ctx.get("fsGroup") == SENSOR_GID or (isinstance(groups, list) and SENSOR_GID in groups):
+        return True
+    debuggers = [c for c in _containers(spec, "ephemeralContainers") if not _is_sensor(c)]
+    every = _containers(spec, "containers") + _containers(spec, "initContainers") + debuggers
+    for container in every:
         own = container.get("securityContext")
         ctx: Mapping[str, Any] = own if isinstance(own, Mapping) else {}
 
@@ -251,8 +266,9 @@ def attach_patch(
         raise AttachRefused(REFUSED_SENSOR_UID)
     if _identity_unsafe(spec):
         raise AttachRefused(REFUSED_UID_UNSAFE)
-    if live_sensors(pod):
-        raise AttachRefused(REFUSED_SENSOR_RUNNING)
+    live = live_sensors(pod)
+    if live:
+        raise AttachRefused(_live_code(pod, live))
     existing = spec.get("ephemeralContainers")
     test: dict[str, object] = {"op": "test", "path": "/metadata/uid", "value": uid}
     if isinstance(existing, list):
@@ -372,6 +388,22 @@ def live_sensors(pod: Mapping[str, Any]) -> list[str]:
         and name.startswith(SENSOR_PREFIX)
         and "terminated" not in states.get(name, {})
     ]
+
+
+def _live_code(pod: Mapping[str, Any], live: list[str]) -> str:
+    """The refusal that names the earlier sensor's state (re-review M4)."""
+    state = _states(pod).get(live[0], {})
+    if "running" in state:
+        return REFUSED_SENSOR_RUNNING
+    if "waiting" in state:
+        return REFUSED_SENSOR_WAITING
+    return REFUSED_SENSOR_STARTING
+
+
+def sensor_started(pod: Mapping[str, Any], session_id: str, generation: int = 0) -> bool:
+    """Whether the pod's status says the session's sensor ran (running, or terminated)."""
+    state = _states(pod).get(sensor_name(session_id, generation), {})
+    return "running" in state or "terminated" in state
 
 
 def sensor_exit_code(pod: Mapping[str, Any], session_id: str, generation: int = 0) -> int | None:
