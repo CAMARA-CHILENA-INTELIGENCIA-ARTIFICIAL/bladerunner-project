@@ -255,6 +255,41 @@ def test_grant_contain_gives_up_after_its_wait() -> None:
     assert time.monotonic() - started < 2
 
 
+def test_a_contain_grant_whose_waiter_gave_up_is_never_sent() -> None:
+    """V1 fix wave V5 (code M-1): the engine recorded ``contain_not_granted`` when its wait
+    ended, and the order, still queued, was sent and granted after it: the actuator's binding
+    existed while the evidence said it did not. A grant whose waiter gave up before it left is
+    dropped (``waiter_gone``); the evidence and the cluster agree."""
+    granter = Granter()
+    sender = _registered(granter, S1)  # not started: the order waits in the queue
+    assert sender.grant_contain(S1, UNTIL, wait_s=0.05) is False
+    sender.send_pending()
+    assert granter.sent() == []
+    assert sender.outcomes() == [(S1, "grant_contain", "waiter_gone")]
+
+
+def test_a_contain_grant_already_sent_is_waited_for_to_its_answer() -> None:
+    """The waiter's time ran out while the order was on its way: the answer comes within the
+    post's own timeout, and the engine gets it rather than a guess."""
+    granter = Granter()
+    granter.hang = threading.Event()
+    sender = _registered(granter, S1)
+    sender.start()
+    try:
+        result: list[bool] = []
+        waiter = threading.Thread(
+            target=lambda: result.append(sender.grant_contain(S1, UNTIL, wait_s=0.2))
+        )
+        waiter.start()
+        time.sleep(0.5)  # past the wait: the order is with the granter
+        granter.hang.set()
+        waiter.join(10)
+    finally:
+        sender.close()
+    assert result == [True]
+    assert granter.sent() == [(S1, "grant_contain", UNTIL)]
+
+
 def test_a_revoke_never_waits_for_a_hung_granter() -> None:
     granter = Granter()
     granter.hang = threading.Event()

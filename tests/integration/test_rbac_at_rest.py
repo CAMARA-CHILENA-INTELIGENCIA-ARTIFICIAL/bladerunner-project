@@ -176,6 +176,44 @@ def test_only_the_granter_creates_a_session_binding(cluster: Cluster) -> None:
     assert "only the granter creates session bindings" in _refusal(cluster, _binding(), user="")
 
 
+def test_only_the_granter_makes_a_binding_with_a_session_label(cluster: Cluster) -> None:
+    """V1 fix wave V7 (code M-7): a RoleBinding labelled ``bladerunner.io/mode=observe`` to any
+    role is a parameter of the sensor-attach policy, and a second one denies every attach in the
+    namespace: the hunted agent, if it could create rolebindings, would deny its own sensor. Only
+    the granter makes a binding with a session or mode label, at creation or by relabelling."""
+
+    def decoy(labels: dict[str, str] | None) -> dict[str, Any]:
+        found: dict[str, Any] = {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": f"it-decoy-{secrets.token_hex(4)}", "namespace": AGENTS},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "view",
+            },
+            "subjects": [{"kind": "ServiceAccount", "name": "default", "namespace": AGENTS}],
+        }
+        if labels is not None:
+            found["metadata"]["labels"] = labels
+        return found
+
+    refused = "only the granter creates session bindings"
+    assert refused in _refusal(cluster, decoy({"bladerunner.io/mode": "observe"}), user="")
+    session = {"bladerunner.io/session": f"hs-{secrets.token_hex(8)}"}
+    assert refused in _refusal(cluster, decoy(session), user="")
+    plain = decoy(None)
+    assert cluster.create(plain).returncode == 0
+    name = plain["metadata"]["name"]
+    try:
+        done = cluster.kubectl(
+            "label", "rolebinding", name, "-n", AGENTS, "bladerunner.io/mode=observe", check=False
+        )
+        assert done.returncode != 0 and refused in done.stderr, done.stdout + done.stderr
+    finally:
+        cluster.kubectl("delete", "rolebinding", name, "-n", AGENTS, "--ignore-not-found")
+
+
 def test_creation_timestamp_is_set_when_the_policy_validates(cluster: Cluster) -> None:
     """The 8-hour bound reads ``object.metadata.creationTimestamp``. On this API server it is set
     before validating admission runs: a binding within the bound is admitted, one past it is

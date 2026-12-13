@@ -45,6 +45,20 @@
   - The actuator's `canceled_partial` (a cancel after a call had started) is recorded by the
     engine as `apply_failed`. For a rung actuator that makes more than one call that is a
     negative claim against rule 5: map `canceled_partial` to "authorized, possibly applied".
+- **Known limits (carried from the M1-C V1 review, code I-2 and I-4):**
+  - `enforce` sessions open without a signature: `session.open` only checks the loaded policy
+    version, which a compromised controller can read. Harmless while nothing proposes; before
+    rungs 1–2 run unsigned from detectors (with TASK-026), an `enforce` open (or a promotion
+    from `observe` to `enforce`) must need a signature the engine verifies, or a compromised
+    controller could open `enforce`, feed forged events and get rung 1–2 containment with no
+    person.
+  - Partly applied, then cancelled: the `canceled_partial` above must not end as the
+    `apply_failed` label in the evidence (`k8s/actuator.py`, `hunt/engine_gate.py`).
+  - A contain grant's `started` flag (V1 fix wave, V5) is set before the granter resolves the
+    target, and the extra wait for a started grant is bounded (`timeout_s + 1`): a client that
+    times out after that may report "not granted" for a grant the granter applied. Before rungs
+    1–2 act on it, the session must read the RoleBinding back (or the granter's answer must be
+    recorded) instead of trusting the client's boolean (review M-4).
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ---
@@ -83,6 +97,19 @@
   - [ ] Precision, recall and false positives per scenario are reported
         from the arena (TASK-027) and stored as the baseline.
   - [ ] The remaining six behaviors are covered before TASK-029 starts.
+- **Known limits (carried from the M1-C V1 review, code I-2 and I-3, security M1, M2, M4):**
+  - Sensor statuses are kept once per session and `(status, code)`, with no sensor generation:
+    in an extended session a second sensor's `sensor_terminated` writes nothing, so a later
+    window that nobody read can look covered and empty, that is clean (rule 5). Before a
+    detector reads windows, statuses need a generation (or unavailability must stay until a
+    sensor is read again).
+  - Detectors that propose from controller-fed events need the signed `enforce` open of
+    TASK-016's carried limit first.
+  - Before TASK-027 runs hostile agents: refuse a pod whose runtime identity
+    (`status.containerStatuses[*].user.linux`) holds uid or gid 61000 (an image's `/etc/group`
+    can merge gid 61000); charge the sensor's limits in the evidence quota's 4 KiB blocks (one
+    agent can spend about half the shared quota in about 35 minutes); revoke the orphan session
+    bindings and Roles of an engine that restarted empty.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### [TASK-027] Minimal arena: one scripted agent and two scenarios
@@ -515,7 +542,7 @@
         dead, `::test_with_the_controller_dead_the_granters_reaper_deletes_the_binding_after_the_ttl`;
         its shape, `tests/test_k8s_manifests.py::test_the_rolebinding_shape_policy_limits_the_granter`.
   - [x] Sensors and inference have no Kubernetes API permissions:
-        `tests/test_k8s_manifests.py::test_there_are_three_service_accounts_and_no_inference_one`,
+        `tests/test_k8s_manifests.py::test_there_are_four_service_accounts_and_no_inference_one`,
         `::test_the_sensor_attach_policy_checks_image_mounts_context_and_target`, and on kind
         `tests/integration/test_session_rolebinding_kind.py::test_the_observe_binding_admits_only_the_pinned_sensor`.
   - [x] `docs/runbooks/emergency-shutdown.md`: plain `kubectl` steps that
@@ -571,8 +598,10 @@
   - A lost revoke is retried until acknowledged, with the reaper as backstop
     (the binding's `expires-at`, or 8 hours); an abort does not revert
     containment.
-  - The CI `integration` job and the Linux path of `deploy/kind/up.sh` have not
-    run on a Linux host (see `SECURITY.md`, Control-plane deployment).
+  - The CI `integration` job, with the Linux path of `deploy/kind/up.sh`, runs on
+    `ubuntu-latest` (green on main, run 49082358424). The cluster demo
+    (`scripts/cluster_demo.py`) has run only on Windows (Git Bash): the CI job
+    runs `verify.py --integration-only`, which does not run it.
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
   `SECURITY.md`.
 
@@ -661,7 +690,7 @@
         `tests/test_policy_engine.py::test_execute_calls_the_one_actuator_with_a_capability_after_its_evidence`.
   - [x] The engine may lower a proposed rung, never raise it; rungs go up
         one at a time unless a signed, justified skip is present:
-        `tests/test_policy_evaluate.py::test_step7_can_lower_to_observe_and_never_raises`,
+        `tests/test_policy_evaluate.py::test_step7_never_lowers_below_the_rungs_that_run_unsigned_and_never_raises`,
         `tests/test_policy_evaluate.py::test_step8_zero_to_two_is_never_allowed_without_a_signature` and
         `tests/test_policy_evaluate.py::test_step8_a_signed_skip_with_a_stored_justification_executes`.
   - [x] In `observe`, every rung stays a proposal:

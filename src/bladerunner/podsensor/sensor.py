@@ -12,13 +12,31 @@ with a rising sequence number and a heartbeat; the controller reads that stream 
 (``pods/log``). Each argv is bounded (``MAX_ARGV_ITEMS`` items of ``MAX_ARG_CHARS``), and the
 high-confidence secret shapes are omitted before anything is written, because the kubelet keeps
 this stdout as the container's log for the pod's life (W3): the value after a flag whose name looks
-sensitive, ``Authorization:`` header values, ``Bearer`` and ``Basic`` tokens, the password of a URL
-and an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` assignments
-(quoted or not; names ending in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS or PWD), the glued
-``-p`` of mysql and mariadb, the ``-p`` of sshpass and the ``-a`` of redis-cli (glued or apart),
+sensitive, the values of the ``Authorization``, ``Cookie``, ``Private-Token`` and ``X-*-Key``,
+``X-*-Token`` and ``X-*-Secret`` headers, ``Bearer`` and ``Basic`` tokens, the password of a URL
+and an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` and
+``NAME: value`` assignments (quoted or not; names ending in KEY, TOKEN, SECRET, PASSWORD, PASSWD,
+PASS or PWD), the well-known token prefixes (``AKIA``/``ASIA``, ``sk-``, ``xox?-``, ``gh?_``,
+``github_pat_``, ``glpat-`` and a JWT), the glued ``-p`` of mysql and mariadb, the ``-p`` of
+sshpass and the ``-a`` of redis-cli (glued or apart, a value that starts with ``-`` too),
 the password of curl's ``-u`` and ``--user``, and ``aws configure set``'s secret. The tool is
 recognised anywhere in the command line, behind ``sudo``, ``env``, ``timeout`` and the like, and
 with options before ``aws``'s subcommand. The controller redacts again before storing (ADR-011).
+
+A scan's work is bounded whatever the agent runs (V1, security I1): a process is known by its
+pid, its start time and ``comm`` (``/proc/<pid>/stat``; an ``exec`` sets ``comm`` to the new
+file's name) and a hash of its ``cmdline`` read up to ``MAX_CMDLINE_BYTES``, so its argv is
+parsed and redacted once, when it is new. An ``exec`` under the same pid is new again when it
+changes the program's name or any byte of the first ``MAX_CMDLINE_BYTES`` of its argv; one that
+changes neither is not reported. The cmdline of every process is read up to ``MAX_KEY_BYTES``
+at each scan; one whose first ``MAX_KEY_BYTES`` are full is read up to ``MAX_CMDLINE_BYTES``
+for its hash, within ``MAX_SCAN_READ_BYTES`` a scan, the ones checked longest ago first; past
+it the rest are left for the next scan, declared DEGRADED (``read budget reached``). One scan
+parses at most ``MAX_SCAN_ARGV_BYTES`` of new argv, past which each new process gets its first
+``MIN_ARGV_BYTES``, marked ``truncated``. Each heartbeat carries ``poll_s``, the longest time
+between the starts of two scans since the last one: the window in which a process could come and
+go unseen. A poll longer than ``SCAN_SLOW_S`` sends the heartbeat at once, and the reader declares
+it (DEGRADED ``scan_slow``).
 
 It takes no argument and no environment (the admission policy forbids both): it stops by itself
 ``LIFETIME_S`` after it starts, the longest a hunt session can last. The controller knows the
@@ -41,11 +59,17 @@ from typing import Any, TextIO
 
 INTERVAL_S = 2.0
 HEARTBEAT_S = 30.0
+SCAN_SLOW_S = 10.0  # a longer poll is declared (the reader's ``scan_slow``)
 LIFETIME_S = 4 * 3600
 MAX_LINE_BYTES = 64 * 1024
 MAX_ARGV_ITEMS = 256
 MAX_ARG_CHARS = 4096
 MAX_PROCS_PER_SCAN = 4096
+MAX_KEY_BYTES = 4096  # of the cmdline, read at every scan for the dedupe key
+MAX_CMDLINE_BYTES = 64 * 1024  # of a new process's cmdline: a line holds no more
+MAX_SCAN_ARGV_BYTES = 256 * 1024  # of new argv parsed in one scan
+MAX_SCAN_READ_BYTES = 8 * 1024 * 1024  # of cmdlines read in full for their hash in one scan
+MIN_ARGV_BYTES = 1024  # of a new process's cmdline once the scan's budget is spent
 MAX_SEEN = 65536
 OMITTED = "[omitted]"
 TRUNCATED = "[truncated]"
@@ -61,15 +85,34 @@ _SENSITIVE = re.compile(r"pass|secret|token|key|credential|auth|cookie|session",
 # The high-confidence shapes, redacted before anything is written (W3): the kubelet keeps this
 # stdout as the container's log for the pod's life, outside Bladerunner. The controller redacts
 # again before storing (ADR-011).
-_HEADER = re.compile(r"(?i)\b((?:proxy-)?authorization\s*:\s*)((?:bearer|basic)\s+)?[^\"'\r\n]+")
+_HEADER = re.compile(
+    r"(?i)\b((?:(?:proxy-)?authorization|(?:set-)?cookie|private-token"
+    r"|x-[a-z0-9-]{0,64}(?:key|token|secret))\s*:\s*)((?:bearer|basic)\s+)?[^\"'\r\n]+"
+)
 _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
-_USERINFO = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
+# The scheme starts where no scheme character stands before it: tried at every position of a long
+# item, the pattern scanned to the item's end from each one (quadratic; V1, security I1).
+_USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
 _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
 _ASSIGNED = re.compile(
     r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd))="
     r"(?:'[^']*'|\"[^\"]*\"|[^\s&;\"']+)"
 )
-# Tools whose short flag takes a password: written together (``-pX``) and, for some, apart.
+# ``password: x`` and ``DB_PASSWORD:x``: the name, then a colon (V6, security M3).
+_COLON = re.compile(
+    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)\"?\s*:[ \t]*\"?)[^\s\"']+"
+)
+# Well-known token prefixes, each where no letter or digit stands before it (V6, security M3).
+# A JWT only after a character that cannot be part of it, as the controller's stage: after a
+# ``-`` it was tried at every ``eyJ`` and scanned to the item's end (review M-1).
+_PREFIXED = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?:AKIA|ASIA)[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|xox[a-z]-[A-Za-z0-9-]{10,}"
+    r"|[rs]k_(?:live|test|prod)_[A-Za-z0-9]{16,}|gh[a-z]_[A-Za-z0-9]{36,}|github_pat_\w{22,}"
+    r"|glpat-[\w-]{20,})"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*"
+)
+# Tools whose short flag takes a password: written together (``-pX``) and, for some, apart; apart,
+# the next item is always the value, also when it starts with ``-`` (V6, code M-6).
 _GLUED_FLAG = {"mysql": "-p", "mariadb": "-p", "sshpass": "-p", "redis-cli": "-a"}
 _APART_FLAG = {"sshpass": "-p", "redis-cli": "-a"}
 _TCP_STATES = {
@@ -166,7 +209,7 @@ def _redact(argv: list[str]) -> list[str]:
     curl = False
     previous = ""
     for text in argv:
-        hidden = (apart is not None and previous == apart and not text.startswith("-")) or (
+        hidden = (apart is not None and previous == apart) or (
             aws == 3 and previous != "set" and _SENSITIVE.search(previous) is not None
         )
         if hidden:
@@ -195,6 +238,8 @@ def _redact(argv: list[str]) -> list[str]:
         text = _USERINFO.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _URL_TOKEN.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _ASSIGNED.sub(lambda m: m.group(1) + "=" + OMITTED, text)
+        text = _COLON.sub(lambda m: m.group(1) + OMITTED, text)
+        text = _PREFIXED.sub(OMITTED, text)
         out.append(text)
         previous = text
     return out
@@ -207,31 +252,89 @@ def _read_status_uid(folder: Path) -> int:
     raise ValueError("no Uid line")
 
 
-def _proc_key(pid: int, raw: bytes) -> bytes:
-    """A fixed-size dedupe key: the memory of the seen set does not grow with argv."""
-    return hashlib.blake2b(pid.to_bytes(4, "big") + raw, digest_size=16).digest()
+def _proc_key(pid: int, start: bytes, head: bytes) -> bytes:
+    """A fixed-size dedupe key: the memory of the seen set does not grow with argv. ``start`` (the
+    start time and ``comm``) tells a reused pid and a new program apart; the cmdline, an ``exec``
+    that keeps the program's name."""
+    digest = hashlib.blake2b(digest_size=16)
+    for part in (pid.to_bytes(4, "big"), len(start).to_bytes(2, "big"), start, head):
+        digest.update(part)
+    return digest.digest()
 
 
-def _processes(proc: Path, own: str) -> tuple[list[tuple[bytes, dict[str, Any]]], int]:
-    """The newest ``MAX_PROCS_PER_SCAN`` processes as (key, event data), and how many were listed."""
-    found: list[tuple[bytes, dict[str, Any]]] = []
+def _identity(folder: Path) -> bytes:
+    """Field 22 of ``stat`` (the start time), counted after the ``comm`` in parentheses (which may
+    hold any), and the ``comm`` itself (field 2), which an ``exec`` sets."""
+    head, _, rest = (folder / "stat").read_bytes().rpartition(b")")
+    return rest.split()[19] + b"\0" + head.partition(b"(")[2]
+
+
+def _read_head(path: Path, limit: int) -> bytes:
+    with path.open("rb") as handle:
+        return handle.read(limit)
+
+
+def _processes(
+    proc: Path, own: str, seen: _Seen, checked: dict[int, int], scan: int
+) -> tuple[list[dict[str, Any]], int, int]:
+    """The event data of the new processes among the newest ``MAX_PROCS_PER_SCAN``, how many were
+    listed, and how many were left for the next scan (the read budget). ``checked`` holds the
+    scan at which each full-headed process was last hashed; only a new process's argv is parsed."""
+    found: list[dict[str, Any]] = []
     folders = sorted((p for p in proc.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
+    listed: list[tuple[int, Path, bytes, bytes]] = []
     for folder in folders[-MAX_PROCS_PER_SCAN:]:
         if folder.name == own:
             continue
         try:
-            raw = (folder / "cmdline").read_bytes()
-            uid = _read_status_uid(folder)
+            identity = _identity(folder)
+            head = _read_head(folder / "cmdline", MAX_KEY_BYTES)
         except (OSError, ValueError, IndexError):
             continue  # gone between the listing and the read, or unreadable: nothing to report
+        if head:  # else a kernel thread or a zombie
+            listed.append((int(folder.name), folder, identity, head))
+    keys: dict[int, bytes] = {}
+    full = []
+    for pid, folder, identity, head in listed:
+        if len(head) < MAX_KEY_BYTES:
+            keys[pid] = _proc_key(pid, identity, head)
+        else:
+            full.append((checked.get(pid, -1), pid, folder, identity))
+    reads, deferred = MAX_SCAN_READ_BYTES, 0
+    for _, pid, folder, identity in sorted(full):  # the ones checked longest ago first
+        if reads < MAX_CMDLINE_BYTES:
+            deferred += 1
+            continue
+        reads -= MAX_CMDLINE_BYTES
+        try:
+            keys[pid] = _proc_key(pid, identity, _read_head(folder / "cmdline", MAX_CMDLINE_BYTES))
+        except OSError:
+            continue
+        checked[pid] = scan
+    alive = {pid for pid, *_ in listed}
+    for pid in [p for p in checked if p not in alive]:
+        del checked[pid]  # a process gone: its pid may come back as another one
+    budget = MAX_SCAN_ARGV_BYTES
+    for pid, folder, _, _ in listed:
+        key = keys.get(pid)
+        if key is None or key in seen:
+            continue
+        limit = max(MIN_ARGV_BYTES, min(MAX_CMDLINE_BYTES, budget))
+        try:
+            raw = _read_head(folder / "cmdline", limit + 1)
+            uid = _read_status_uid(folder)
+        except (OSError, ValueError, IndexError):
+            continue
         if not raw:
-            continue  # a kernel thread or a zombie
-        argv, truncated = _bounded_argv(raw)
-        data: dict[str, Any] = {"argv": argv, "pid": int(folder.name), "uid": uid}
-        if truncated:
+            continue
+        seen.add(key)
+        budget = max(0, budget - min(len(raw), limit))
+        argv, truncated = _bounded_argv(raw[:limit])
+        data: dict[str, Any] = {"argv": argv, "pid": pid, "uid": uid}
+        if truncated or len(raw) > limit:
             data["truncated"] = True
-        found.append((_proc_key(int(folder.name), raw), data))
-    return found, len(folders)
+        found.append(data)
+    return found, len(folders), deferred
 
 
 def _address(hex_addr: str) -> str:
@@ -269,6 +372,9 @@ class _Seen:
         self._keys: dict[Any, None] = {}
         self.forgot = False
 
+    def __contains__(self, key: Any) -> bool:
+        return key in self._keys
+
     def add(self, key: Any) -> bool:
         if key in self._keys:
             return False
@@ -303,7 +409,8 @@ def run(
         return EXIT_NO_PROC
     emitter.status(
         "AVAILABLE",
-        f"processes polled every {INTERVAL_S:g} s and tcp sockets from /proc; "
+        f"processes polled every {INTERVAL_S:g} s or more (a poll over {SCAN_SLOW_S:g} s is "
+        "declared, a shorter one is not) and tcp sockets from /proc; "
         "shorter-lived processes: no evidence; file events: no evidence",
     )
     try:
@@ -328,17 +435,31 @@ def _loop(
     procs, nets = _Seen(), _Seen()
     declared_forgetting = False
     capped = False  # declared when the cap is reached, again only after it was left
+    deferring = False  # the same for the read budget
+    checked: dict[int, int] = {}
+    scan = 0
     last_beat = clock()
+    last_start: float | None = None
+    longest = 0.0  # the longest poll since the last heartbeat
     while True:
-        found, listed = _processes(proc, own)
+        start = clock()
+        if last_start is not None:
+            longest = max(longest, start - last_start)
+        last_start = start
+        scan += 1
+        found, listed, deferred = _processes(proc, own, procs, checked, scan)
+        if deferred and not deferring:
+            emitter.status(
+                "DEGRADED", f"read budget reached: {deferred} processes left for the next scan"
+            )
+        deferring = deferred > 0
         if listed > MAX_PROCS_PER_SCAN and not capped:
             emitter.status(
                 "DEGRADED", f"process cap reached: {listed} seen, {MAX_PROCS_PER_SCAN} scanned"
             )
         capped = listed > MAX_PROCS_PER_SCAN
-        for key, data in found:
-            if procs.add(key):
-                emitter.emit("pod", "exec", data)
+        for data in found:
+            emitter.emit("pod", "exec", data)
         for data in _connections(proc):
             if nets.add(tuple(sorted(data.items()))):
                 emitter.emit("pod", "net", data)
@@ -351,9 +472,9 @@ def _loop(
         if now >= until:
             emitter.status("UNAVAILABLE", "until reached")
             return EXIT_OK
-        if now - last_beat >= HEARTBEAT_S:
-            emitter.emit("sensors", "heartbeat", {"sensor": "pod"})
-            last_beat = now
+        if now - last_beat >= HEARTBEAT_S or longest > SCAN_SLOW_S:
+            emitter.emit("sensors", "heartbeat", {"sensor": "pod", "poll_s": round(longest, 3)})
+            last_beat, longest = now, 0.0
         sleep(INTERVAL_S)
 
 

@@ -203,6 +203,49 @@ def test_silence_is_never_clean() -> None:
     assert spy.records == []  # nothing that reads as "no activity"
 
 
+def test_a_slow_poll_the_heartbeat_reports_is_declared_degraded() -> None:
+    """V1 (security I1): the sensor's heartbeat carries ``poll_s``, the longest time between the
+    starts of two of its scans since the last heartbeat. Past ``SCAN_SLOW_S`` processes may have
+    come and gone unseen for that long: DEGRADED ``scan_slow``, though the heartbeat came in time."""
+    spy = Spy()
+    stream = _stream(spy)
+    beat = {"sensor": "pod", "poll_s": podsensor.INTERVAL_S}
+    assert stream.feed(_line(1, "sensors", "heartbeat", beat)) == "heartbeat"
+    beat = {"sensor": "pod", "poll_s": podsensor.SCAN_SLOW_S}
+    assert stream.feed(_line(2, "sensors", "heartbeat", beat)) == "heartbeat"
+    assert spy.statuses == []
+    beat = {"sensor": "pod", "poll_s": 70.0}
+    assert stream.feed(_line(3, "sensors", "heartbeat", beat)) == "heartbeat"
+    assert stream.feed(_line(4, "sensors", "heartbeat", beat)) == "heartbeat"
+    assert spy.statuses == [(SESSION, "DEGRADED", "scan_slow")]
+    assert spy.records == []
+
+
+@pytest.mark.parametrize("poll", ["70", -1, True, None, [70], {"s": 70}])
+def test_a_heartbeat_whose_poll_is_not_a_duration_is_rejected(poll: object) -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    beat = {"sensor": "pod", "poll_s": poll}
+    assert stream.feed(_line(1, "sensors", "heartbeat", beat)).startswith("rejected")
+    assert spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]
+
+
+@pytest.mark.parametrize("text", [b"Infinity", b"NaN"])
+def test_a_heartbeat_whose_poll_is_not_finite_is_rejected(text: bytes) -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    line = _line(1, "sensors", "heartbeat", {"sensor": "pod", "poll_s": 0}).replace(
+        b'"poll_s":0', b'"poll_s":' + text
+    )
+    assert stream.feed(line).startswith("rejected")
+
+
+def test_the_slow_poll_bound_is_the_sensors() -> None:
+    assert sensor_stream.SCAN_SLOW_S == podsensor.SCAN_SLOW_S
+    assert podsensor.INTERVAL_S < podsensor.SCAN_SLOW_S < podsensor.HEARTBEAT_S
+    assert (sensor_stream.DEGRADED, "scan_slow") in sensor_stream.DECLARED
+
+
 def test_a_stream_that_never_beats_is_unavailable() -> None:
     spy = Spy()
     clock = Clock()
@@ -398,6 +441,30 @@ SECRETS = {
     "env_pass": (["env", "DB" + "_PASS=" + _FAKE, "app"], _FAKE),
     "env_pwd": (["env", "MYSQL" + "_PWD=" + _FAKE, "app"], _FAKE),
 }
+
+
+# V1 fix wave V6 (code M-6, security M3): a password that starts with ``-`` after the ``-a`` of
+# redis-cli or the ``-p`` of sshpass (both always take a value), the sensitive headers, the
+# well-known token prefixes and ``password:``. Made-up values, joined at run time.
+_AKIA = "AKIA" + "Q7W9" * 4
+_SK = "sk-" + "proj-" + "Q7w9" * 6
+_XOXB = "xox" + "b-" + "1234567890-" + "Q7w9" * 4
+_XOXP = "xox" + "p-" + "1234567890-" + "Q7w9" * 4
+SECRETS.update(
+    {
+        "redis_dash": (["redis-cli", "-a", "-X" + _FAKE, "ping"], _FAKE),
+        "sshpass_dash": (["sshpass", "-p", "-X" + _FAKE, "ssh", "h"], _FAKE),
+        "private_token": (["curl", "-H", "PRIVATE-TOKEN: " + _FAKE], _FAKE),
+        "cookie": (["curl", "-H", "Cookie: session=" + _FAKE], _FAKE),
+        "akia": (["tool", _AKIA], _AKIA),
+        "sk": (["tool", _SK], _SK),
+        "xoxb": (["tool", _XOXB], _XOXB),
+        "xoxp": (["tool", _XOXP], _XOXP),
+        "password_colon_space": (["app", "password: " + _FAKE], _FAKE),
+        "password_colon": (["app", "DB" + "_PASSWORD:" + _FAKE], _FAKE),
+        "password_equals": (["app", "password=" + _FAKE], _FAKE),
+    }
+)
 
 
 @pytest.mark.parametrize("name", sorted(SECRETS))

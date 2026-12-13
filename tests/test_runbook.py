@@ -170,10 +170,10 @@ case "$*" in
     echo "cluster-admin cluster-admin"; exit 0 ;;
   *"delete clusterrolebinding br-wide"*) touch "$state/crb-gone"; exit 0 ;;
   *"wait --for=delete"*) exit 1 ;;
+  *"auth can-i --list"*) echo "Resources Verbs"; exit 0 ;;
+  *"auth can-i"*) echo "no"; exit 1 ;;
   *"get pods"*) echo "pod/bladerunner-actuator-0"; exit 0 ;;
   *"get namespaces"*) echo "agents default"; exit 0 ;;
-  *"auth can-i --list"*) echo "Resources Verbs"; exit 0 ;;
-  *"auth can-i"*) echo "no"; exit 0 ;;
   *) echo "unexpected: $*" >&2; exit 3 ;;
 esac
 """
@@ -296,3 +296,110 @@ def test_the_runbook_names_no_wider_session_glob() -> None:
     code = script()
     assert "br-hs-*" not in code
     assert "^br-hs-[0-9a-f]{16}-observe$" in code
+
+
+# --- V1 fix wave V2 (security I2): the last check finds a session object, not only a right ----
+
+
+def test_a_session_binding_back_after_step_4_fails_the_last_check(tmp_path: Path) -> None:
+    """Security I2: since TASK-014 an observe right is a Role whose rules name the target pod
+    (``resourceNames``), and ``kubectl auth can-i`` without a resource name never matches it.
+    Step 5 lists the session objects again, read only: one that came back after step 4 (here,
+    a binding put back while step 5 runs) fails the run, and no "no session right" is said."""
+    global FAKE_KUBECTL
+    back = (
+        FAKE_KUBECTL.replace(
+            '[[ -e "$state/rb-gone" ]] || echo "agents br-hs-1-observe bladerunner-session-observe"',
+            'if [[ ! -e "$state/rb-gone" || -e "$state/back" ]]; then'
+            ' echo "agents br-hs-2-observe br-hs-0123456789abcdef-observe"; fi',
+        )
+        .replace(
+            '*"auth can-i --list"*) echo "Resources Verbs"; exit 0 ;;',
+            '*"auth can-i --list"*) touch "$state/back"; echo "Resources Verbs"; exit 0 ;;',
+        )
+        .replace('*"wait --for=delete"*) exit 1 ;;', '*"wait --for=delete"*) exit 0 ;;')
+        .replace(
+            '*"get pods"*) echo "pod/bladerunner-actuator-0"; exit 0 ;;', '*"get pods"*) exit 0 ;;'
+        )
+        .replace(
+            '*"delete rolebinding br-hs-1-observe"*)', '*"delete rolebinding br-hs-2-observe"*)'
+        )
+    )
+    assert back.count("$state/back") == 2
+    saved, FAKE_KUBECTL = FAKE_KUBECTL, back
+    try:
+        done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    finally:
+        FAKE_KUBECTL = saved
+    assert "delete rolebinding br-hs-2-observe" in calls
+    assert "br-hs-2-observe" in done.stderr  # named in the last check
+    assert "no session right is left" not in done.stdout
+    assert "NOT complete" in done.stderr
+    assert done.returncode != 0
+
+
+def test_with_nothing_left_the_last_check_passes(tmp_path: Path) -> None:
+    global FAKE_KUBECTL
+    clean = FAKE_KUBECTL.replace(
+        '*"wait --for=delete"*) exit 1 ;;', '*"wait --for=delete"*) exit 0 ;;'
+    ).replace(
+        '*"get pods"*) echo "pod/bladerunner-actuator-0"; exit 0 ;;', '*"get pods"*) exit 0 ;;'
+    )
+    saved, FAKE_KUBECTL = FAKE_KUBECTL, clean
+    try:
+        done, _ = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    finally:
+        FAKE_KUBECTL = saved
+    assert "no session right is left" in done.stdout
+    assert "the emergency shutdown is complete" in done.stdout
+    assert done.returncode == 0, done.stderr
+
+
+# --- V1 fix wave round 2 (review I-2): a failed listing is never read as "nothing left" -------
+
+UNREACHABLE = (
+    'echo "Error from server (ServiceUnavailable): the server is currently unable to handle'
+    ' the request" >&2; exit 1 ;;'
+)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        '*"get rolebindings --all-namespaces"*',
+        '*"get clusterrolebindings"*',
+        '*"get roles --all-namespaces"*',
+        '*"get namespaces"*',
+        '*"auth can-i"*',
+    ],
+)
+def test_a_listing_that_fails_at_the_last_check_fails_the_run(tmp_path: Path, case: str) -> None:
+    """Steps 1 to 4 succeed; at step 5 (after the first ``can-i --list``) one kubectl call
+    answers that the server cannot handle the request. The run must not say that no session
+    right is left, and must end NOT complete with a failure status."""
+    global FAKE_KUBECTL
+    clean = FAKE_KUBECTL.replace(
+        '*"wait --for=delete"*) exit 1 ;;', '*"wait --for=delete"*) exit 0 ;;'
+    ).replace(
+        '*"get pods"*) echo "pod/bladerunner-actuator-0"; exit 0 ;;', '*"get pods"*) exit 0 ;;'
+    )
+    failing = clean.replace(
+        'case "$*" in\n',
+        'if [[ -e "$state/step5" ]]; then case "$*" in '
+        + case
+        + ") "
+        + UNREACHABLE
+        + " esac; fi\n"
+        + '[[ " $* " == *" auth can-i --list "* ]] && touch "$state/step5"\n'
+        + 'case "$*" in\n',
+        1,
+    )
+    assert failing != clean
+    saved, FAKE_KUBECTL = FAKE_KUBECTL, failing
+    try:
+        done, _ = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    finally:
+        FAKE_KUBECTL = saved
+    assert "no session right is left" not in done.stdout, done.stdout
+    assert "NOT complete" in done.stderr, done.stdout + done.stderr
+    assert done.returncode != 0

@@ -9,6 +9,7 @@ import ast
 import io
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -30,14 +31,22 @@ def _proc(tmp_path: Path) -> Path:
     return proc
 
 
-def _process(proc: Path, pid: int, argv: list[bytes], uid: int = 1000) -> Path:
+def _process(proc: Path, pid: int, argv: list[bytes], uid: int = 1000, start: int = 100) -> Path:
     folder = proc / str(pid)
     folder.mkdir()
     (folder / "cmdline").write_bytes(b"\0".join(argv) + b"\0")
     (folder / "status").write_text(
         f"Name:\tx\nPid:\t{pid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="ascii"
     )
+    _stat(folder, pid, start)
     return folder
+
+
+def _stat(folder: Path, pid: int, start: int, comm: str = "x) (y z") -> None:
+    """``/proc/<pid>/stat``: the start time is field 22, counted after the ``comm`` in
+    parentheses, which may itself hold spaces and parentheses."""
+    rest = ["S"] + ["0"] * 18 + [str(start)] + ["0"] * 30
+    (folder / "stat").write_text(f"{pid} ({comm}) " + " ".join(rest) + "\n", encoding="ascii")
 
 
 def _lines(out: io.StringIO) -> list[dict[str, object]]:
@@ -326,10 +335,11 @@ def test_the_process_cap_is_declared_again_only_after_it_was_left(
 
 
 def test_the_dedupe_key_is_a_fixed_size_digest() -> None:
-    small = sensor._proc_key(6, b"a\0")
-    huge = sensor._proc_key(6, b"x" * 1_000_000)
+    small = sensor._proc_key(6, b"100", b"a\0")
+    huge = sensor._proc_key(6, b"100", b"x" * 1_000_000)
     assert len(small) == len(huge) == 16
-    assert small != sensor._proc_key(7, b"a\0")
+    assert small != sensor._proc_key(7, b"100", b"a\0")
+    assert small != sensor._proc_key(6, b"101", b"a\0")  # V1: a reused pid is a new process
 
 
 def test_a_full_dedupe_set_forgets_the_oldest_and_says_so(
@@ -350,7 +360,7 @@ def test_a_proc_listing_error_mid_run_ends_with_a_declared_status(
 ) -> None:
     proc = _proc(tmp_path)
 
-    def broken(_proc: Path, _own: str) -> list[dict[str, object]]:
+    def broken(*_args: object) -> list[dict[str, object]]:
         raise PermissionError("denied")
 
     monkeypatch.setattr(sensor, "_processes", broken)
@@ -516,6 +526,47 @@ REDACTED.update(
 )
 
 
+# V1 fix wave V6 (code M-6, security M3): a password that starts with ``-`` after the ``-a`` of
+# redis-cli or the ``-p`` of sshpass (both always take a value), the sensitive headers, the
+# well-known token prefixes and ``password:``. Made-up values, joined at run time.
+_AKIA = "AKIA" + "Q7W9" * 4
+_SK = "sk-" + "proj-" + "Q7w9" * 6
+_XOXB = "xox" + "b-" + "1234567890-" + "Q7w9" * 4
+_XOXP = "xox" + "p-" + "1234567890-" + "Q7w9" * 4
+REDACTED.update(
+    {
+        "redis_dash": (
+            ["redis-cli", "-a", "-X" + _FAKE, "ping"],
+            ["redis-cli", "-a", _O, "ping"],
+        ),
+        "sshpass_dash": (
+            ["sshpass", "-p", "-X" + _FAKE, "ssh", "h"],
+            ["sshpass", "-p", _O, "ssh", "h"],
+        ),
+        "private_token": (
+            ["curl", "-H", "PRIVATE-TOKEN: " + _FAKE],
+            ["curl", "-H", "PRIVATE-TOKEN: " + _O],
+        ),
+        "cookie": (["curl", "-H", "Cookie: session=" + _FAKE], ["curl", "-H", "Cookie: " + _O]),
+        "x_api_key": (["curl", "-H", "X-Api-Key: " + _FAKE], ["curl", "-H", "X-Api-Key: " + _O]),
+        "akia": (["tool", _AKIA], ["tool", _O]),
+        "akia_in_text": (["sh", "-c", "export K=" + _AKIA], ["sh", "-c", "export K=" + _O]),
+        "sk": (["tool", _SK], ["tool", _O]),
+        "xoxb": (["tool", _XOXB], ["tool", _O]),
+        "xoxp": (["tool", "--x", _XOXP], ["tool", "--x", _O]),
+        "password_colon_space": (["app", "password: " + _FAKE], ["app", "password: " + _O]),
+        "password_colon": (["app", "DB" + "_PASSWORD:" + _FAKE], ["app", "DB_PASSWORD:" + _O]),
+        "password_equals": (["app", "password=" + _FAKE], ["app", "password=" + _O]),
+        # round 2 (review M-5): a JSON key quoted before its colon, and Stripe's live keys
+        "json_password": (
+            ["curl", "-d", '{"password":"' + _FAKE + '"}'],
+            ["curl", "-d", '{"password":"' + _O + '"}'],
+        ),
+        "sk_live": (["tool", "sk" + "_live_" + "Q7w9" * 6], ["tool", _O]),
+    }
+)
+
+
 @pytest.mark.parametrize("name", sorted(REDACTED))
 def test_the_sensor_redacts_high_confidence_secrets_before_writing(
     tmp_path: Path, name: str
@@ -551,3 +602,295 @@ def test_what_is_not_a_secret_is_kept(tmp_path: Path, argv: list[str]) -> None:
     _process(proc, 9, [item.encode() for item in argv])
     _, events = _run(proc, tmp_path)
     assert next(e for e in events if e["kind"] == "exec")["data"]["argv"] == argv
+
+
+# --- V1 fix wave (security I1): large-argv sleepers cannot stretch the poll in silence ----------
+# Attack 7.6: four sleeping processes with 120 argv items of about 4 KB each stretched the 2 s
+# poll to about 68 s, because every scan parsed and redacted every process's argv again.
+
+
+def _stretch_argv() -> list[bytes]:
+    """The adversary's sleeper of attack 7.6: 120 items of about 4 KB."""
+    return [b"hider2", b"-I", b"-c", b"x"] + [b"--opt%d=%s" % (i, b"q" * 4000) for i in range(120)]
+
+
+def test_a_process_argv_is_parsed_once_not_at_every_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+    for pid in (21, 22, 23, 24):
+        _process(proc, pid, _stretch_argv())
+    parsed: list[int] = []
+    real = sensor._bounded_argv
+
+    def spy(raw: bytes) -> tuple[list[str], bool]:
+        parsed.append(len(raw))
+        return real(raw)
+
+    monkeypatch.setattr(sensor, "_bounded_argv", spy)
+    _, events = _run(proc, tmp_path, ticks=6)
+    assert len(parsed) == 4
+    assert len([e for e in events if e["kind"] == "exec"]) == 4
+
+
+def test_the_large_argv_sleepers_do_not_hide_a_short_lived_marker(tmp_path: Path) -> None:
+    """The probe of attack 7.6 on a fake ``/proc``: four sleepers and a marker that lives for two
+    scans. The marker is reported, and each scan stays short."""
+    import shutil
+
+    proc = _proc(tmp_path)
+    for pid in (21, 22, 23, 24):
+        _process(proc, pid, _stretch_argv())
+    now, out, scans = [1000.0], io.StringIO(), [0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        if scans[0] == 3:
+            _process(proc, 40, [b"marker-tuned-0", b"-c", b"import time; time.sleep(5)"])
+        if scans[0] == 5:
+            shutil.rmtree(proc / "40")
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + 8 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    argvs = [e["data"]["argv"] for e in _lines(out) if e["kind"] == "exec"]
+    assert ["marker-tuned-0", "-c", "import time; time.sleep(5)"] in argvs
+
+
+def test_redacting_a_long_argv_item_takes_linear_time() -> None:
+    """The URL-password shape was tried at every position of an item and scanned to its end
+    from each one: 4 KB items cost about 13 ms each, 1.6 s for one sleeper's argv."""
+    import time
+
+    raw = b"\0".join(_stretch_argv()) + b"\0"
+    started = time.perf_counter()
+    sensor._bounded_argv(raw)
+    assert time.perf_counter() - started < 0.5
+
+
+@pytest.mark.parametrize(
+    "unit", ["x-", "-eyJ", "eyJ.", "a-", "a:", "a=", "https://a:", "sk-", "Bearer ", "pass:"]
+)
+def test_no_item_shape_makes_the_redaction_slow(unit: str) -> None:
+    """A 4 KB item made of one pattern's prefix again and again stays linear for every shape
+    (V6: an unbounded ``x-...-key`` header name was quadratic, about 0.13 s an item)."""
+    import time
+
+    item = (unit * (sensor.MAX_ARG_CHARS // len(unit) + 1))[: sensor.MAX_ARG_CHARS]
+    started = time.perf_counter()
+    sensor._bounded_argv(b"\0".join([item.encode()] * 16) + b"\0")
+    assert time.perf_counter() - started < 0.5
+
+
+def test_a_reused_pid_with_the_same_argv_is_reported_again(tmp_path: Path) -> None:
+    """The dedupe key holds the process's start time (``/proc/<pid>/stat``): a new process that
+    got an old pid and runs the same command is a new exec."""
+    import shutil
+
+    proc = _proc(tmp_path)
+    _process(proc, 30, [b"worker"], start=100)
+    now, out, scans = [1000.0], io.StringIO(), [0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        if scans[0] == 2:
+            shutil.rmtree(proc / "30")
+            _process(proc, 30, [b"worker"], start=500)
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + 4 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    assert [e["data"]["argv"] for e in _lines(out) if e["kind"] == "exec"] == [["worker"]] * 2
+
+
+def test_a_process_that_execs_under_its_pid_is_reported_again(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    folder = _process(proc, 30, [b"sh", b"-c", b"exec payload"])
+    now, out, scans = [1000.0], io.StringIO(), [0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        if scans[0] == 2:
+            (folder / "cmdline").write_bytes(b"payload\0--run\0")
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + 4 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    argvs = [e["data"]["argv"] for e in _lines(out) if e["kind"] == "exec"]
+    assert argvs == [["sh", "-c", "exec payload"], ["payload", "--run"]]
+
+
+def test_the_argv_bytes_one_scan_parses_are_capped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scan parses at most ``MAX_SCAN_ARGV_BYTES`` of new argv; past it each new process
+    still gets its first ``MIN_ARGV_BYTES``, marked truncated: every process is reported and a
+    scan's work is bounded whatever the agent runs."""
+    proc = _proc(tmp_path)
+    for pid in (5, 6, 7):
+        _process(proc, pid, [b"a" * 3999, b"b" * 3999])  # 8000 bytes with their NULs
+    monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 10_000)
+    monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+    _, events = _run(proc, tmp_path)
+    data = {e["data"]["pid"]: e["data"] for e in events if e["kind"] == "exec"}
+    assert "truncated" not in data[5] and data[5]["argv"] == ["a" * 3999, "b" * 3999]
+    assert data[6]["truncated"] is True and data[6]["argv"] == ["a" * 2000]
+    assert data[7]["truncated"] is True and data[7]["argv"] == ["a" * 1024]
+
+
+def test_a_process_reads_at_most_its_cmdline_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 5, [b"b" * 3000, b"c" * 3000])
+    monkeypatch.setattr(sensor, "MAX_CMDLINE_BYTES", 4000)
+    _, events = _run(proc, tmp_path)
+    (data,) = [e["data"] for e in events if e["kind"] == "exec"]
+    assert data["truncated"] is True
+    assert data["argv"] == ["b" * 3000, "c" * 999]
+
+
+def test_the_heartbeat_reports_the_longest_poll_and_comes_at_once_after_a_slow_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each heartbeat carries ``poll_s``, the longest time between the starts of two scans since
+    the last heartbeat (the window in which a process can come and go unseen). A poll longer than
+    ``SCAN_SLOW_S`` sends the heartbeat at once, so the reader declares it (``scan_slow``)."""
+    proc = _proc(tmp_path)
+    _process(proc, 6, [b"agent"])
+    now, out, scans = [1000.0], io.StringIO(), [0]
+    real = sensor._processes
+
+    def slow(*args: Any) -> Any:
+        scans[0] += 1
+        if scans[0] == 20:
+            now[0] += 68.0  # this scan takes 68 s
+        return real(*args)
+
+    monkeypatch.setattr(sensor, "_processes", slow)
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=lambda s: now.__setitem__(0, now[0] + s),
+        until=1000.0 + 200.0,
+        sa_dir=tmp_path / "no-sa",
+    )
+    beats = [e for e in _lines(out) if e["kind"] == "heartbeat"]
+    polls = [b["data"]["poll_s"] for b in beats]
+    assert all(b["data"]["sensor"] == "pod" for b in beats)
+    assert polls[0] == sensor.INTERVAL_S  # a normal half-minute
+    slow_beat = next(b for b in beats if b["data"]["poll_s"] > sensor.SCAN_SLOW_S)
+    assert slow_beat["data"]["poll_s"] == 68.0 + sensor.INTERVAL_S
+    started_slow = 1000.0 + 19 * sensor.INTERVAL_S
+    # sent at the end of the scan after the slow one, not half a minute later
+    assert slow_beat["ts"] == started_slow + 68.0 + sensor.INTERVAL_S
+    assert polls[-1] == sensor.INTERVAL_S
+
+
+# --- V1 fix wave round 2 -------------------------------------------------------------------------
+
+
+def _exec_in_place(tmp_path: Path, first: bytes, second: bytes, *, comm: str = "x) (y z") -> list:
+    """A process reported, then rewritten in place (an ``exec``: same pid, same start time)."""
+    proc = _proc(tmp_path)
+    folder = _process(proc, 30, [first])
+    now, out, scans = [1000.0], io.StringIO(), [0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        if scans[0] == 2:
+            (folder / "cmdline").write_bytes(second)
+            _stat(folder, 30, 100, comm)
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + 6 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    return [e["data"]["argv"] for e in _lines(out) if e["kind"] == "exec"]
+
+
+def test_an_exec_that_keeps_the_first_4_kib_of_argv_is_reported_again(tmp_path: Path) -> None:
+    """Review I-1: a 4096-byte first argument, then an exec into ``nc -l -p 4444`` that keeps
+    it. The key hashes the cmdline up to 64 KiB, so the exec is a new process."""
+    pad = b"P" * 4096
+    argvs = _exec_in_place(
+        tmp_path, pad + b"\0benign-script.py", pad + b"\0nc\0-l\0-p\0" + b"4444\0"
+    )
+    assert len(argvs) == 2
+    assert argvs[1][-4:] == ["nc", "-l", "-p", "4444"]
+
+
+def test_an_exec_that_keeps_the_whole_argv_but_changes_the_program_is_reported_again(
+    tmp_path: Path,
+) -> None:
+    """``exec -a`` keeps argv; the kernel sets ``comm`` (field 2 of ``stat``) to the new file."""
+    argvs = _exec_in_place(tmp_path, b"worker", b"worker\0", comm="nc")
+    assert argvs == [["worker"], ["worker"]]
+
+
+def test_a_full_head_past_the_read_budget_is_checked_at_the_next_scan_and_declared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hashing a cmdline whose first 4 KiB are full reads up to 64 KiB, within a budget a scan;
+    past it the process is left for the next scan, never skipped in silence: DEGRADED once."""
+    proc = _proc(tmp_path)
+    for pid in (5, 6, 7):
+        _process(proc, pid, [b"q" * 5000])
+    monkeypatch.setattr(sensor, "MAX_SCAN_READ_BYTES", 2 * sensor.MAX_CMDLINE_BYTES)
+    _, events = _run(proc, tmp_path, ticks=3)
+    assert sorted(e["data"]["pid"] for e in events if e["kind"] == "exec") == [5, 6, 7]
+    reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]
+    assert reasons == ["read budget reached: 1 processes left for the next scan"]
+
+
+def test_the_available_status_says_which_polls_are_declared(tmp_path: Path) -> None:
+    """Review M-2: a poll between 2 s and 10 s is not declared, and the status says so."""
+    _, events = _run(_proc(tmp_path), tmp_path)
+    reason = str(events[0]["data"]["reason"])
+    assert "every 2 s or more" in reason
+    assert "a poll over 10 s is declared, a shorter one is not" in reason
+
+
+@pytest.mark.parametrize("unit", ["-eyJ", "eyJ-", "x-", "a://b:", "sk-", "pass:", "X-a-"])
+def test_redaction_time_grows_linearly_with_the_item(
+    unit: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review M-1: four times the length costs at most about five times the time (the JWT shape
+    retried at every ``eyJ`` after a ``-`` and scanned to the item's end: ratio 12.7)."""
+    import time
+
+    def cost(length: int) -> float:
+        item = (unit * (length // len(unit) + 1))[:length]
+        best = float("inf")
+        for _ in range(3):
+            started = time.perf_counter()
+            sensor._redact([item] * 8)
+            best = min(best, time.perf_counter() - started)
+        return best
+
+    small, large = cost(8192), cost(32768)
+    assert large < 6 * small + 0.002

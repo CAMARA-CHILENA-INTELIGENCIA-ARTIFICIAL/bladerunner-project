@@ -213,14 +213,19 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   policy needs rights on `admissionregistration.k8s.io`, which no bladerunner account holds; the
   deployment must apply both policies and their bindings and check they are present
   (`tests/integration/test_session_role_kind.py::test_the_granter_cannot_make_or_bind_an_arbitrary_role`
-  shows both refusing an unrelated, unlabelled `*`/`*` Role and a binding to it). The attach is further pinned to the
+  shows both refusing an unrelated, unlabelled `*`/`*` Role and a binding to it).
+  `deploy/kind/up.sh` reads the three policy bindings back after it applies them and stops
+  unless each one denies; nothing checks them while the control plane runs (the granter does not
+  refuse a grant when one is missing). The attach is further pinned to the
   sensor's shape by the sensor-attach admission policy (next item). The rights last at most 4 hours per open
   (`MAX_TTL`), renewable by reopening, with at most 8 sessions open; every open is recorded with
   its actor (declared, not authenticated) and the channel `operator_socket`. It cannot obtain
   contain rights, extend, approve, decide or execute: each needs signatures the engine verifies
   and the controller holds no key. Its availability powers: it can abort or close any session,
   fill the 8-session cap, and deny a session's sensor by opening a second session in its
-  namespace. ADR-014 (amendment of 2026-12-11, with its two corrections) states this bound, one
+  namespace. The granter's standing `delete` on rolebindings and roles of the huntable namespaces
+  can also delete bindings and Roles that are not Bladerunner's: a denial of service there, not
+  an escalation (ADR-014). ADR-014 (amendment of 2026-12-11, with its two corrections) states this bound, one
   pod per session again since TASK-014. The residual risk was **confirmed by the lead maintainer
   (2026-12-11)** on this bound, with `session.open` unsigned.
 - **The sensor attach is pinned to one shape.** The `bladerunner-sensor-attach` admission policy
@@ -240,9 +245,19 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   only program it can run. The sensor's `targetContainerName` is **the pod's first container**
   (`bladerunner.k8s.ephemeral.target_container`): a pod's other containers are seen only as far
   as they share that container's process namespace, and the evidence records which container
-  was watched (the `sensors_ready` transition's detail, `sensor=... target_container=...`). Each
-  signed extension attaches a fresh sensor, `br-sensor-<session>-<n>` (n up to 4, one per
-  patch), with the same shape. A hostile agent that runs as uid 61000 shares the sensor's uid:
+  was watched (the `sensors_ready` transition's detail, `sensor=... target_container=...`). In a
+  signed extension the next sensor, `br-sensor-<session>-<n>` (n up to 4, one per patch), has
+  the same shape and is attached only when the current one terminates (next item). Only the
+  granter makes a RoleBinding that carries the `bladerunner.io/session` or `bladerunner.io/mode`
+  label: the rolebinding policy matches every such binding, created or relabelled. So nobody
+  else, the hunted agent included, can add the labelled binding the sensor-attach policy would
+  read as a second observe session, which denies every attach in the namespace. The policy is
+  checked at admission only: a labelled RoleBinding that existed before it was deployed is not
+  re-checked (a kind cluster made by `deploy/kind/up.sh` has none; an older cluster should be
+  checked by hand with `kubectl get rolebindings -A -l bladerunner.io/mode`).
+  `deploy/kind/up.sh` reads back each of the three admission policy bindings and stops unless it
+  denies, binds the policy of its name, and (sensor-attach) selects `bladerunner.io/mode:
+  observe`. A hostile agent that runs as uid 61000 shares the sensor's uid:
   TASK-014 refuses to attach to a pod that declares uid or gid 61000 on the pod or on any
   container (`target_runs_as_sensor_uid`, `bladerunner.k8s.ephemeral`). A uid that only the
   agent's image sets (its own `USER`) is not visible in the pod spec and is not caught: since the
@@ -255,7 +270,12 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   enforce restricted. The residual: the controller checks what the pod declares, not what runs; a
   process that switches to uid 61000 after start needs `setuid`, which restricted forbids
   (`allowPrivilegeEscalation: false`, every capability dropped), so it is not expected, but the
-  controller does not prove it. The
+  controller does not prove it. A supplementary group is not visible in the pod spec either:
+  with the default `supplementalGroupsPolicy: Merge`, an agent image whose `/etc/group` lists its
+  user in group 61000 runs with gid 61000 among its groups (seen on kind, V1 adversarial review).
+  No control over the sensor was gained that way (signals, ptrace, `/proc/<sensor>/fd` and
+  `process_vm_writev` need the sensor's uid); refusing a pod whose runtime identity
+  (`status.containerStatuses[*].user.linux`) holds 61000 is carried to M1-D. The
   policy's own rules are also tested on kind with the namespace's enforcement in place;
   `procMount: Unmasked` is refused first by the API's own validation.
 - **One sensor per pod, from the pod's memory.** An ephemeral container has no resources of its
@@ -290,7 +310,12 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   socket's general connections): a bounded overshoot of a few 4 KiB blocks per session. Each event from the controller is at most 256 KiB
   (`event_too_large`), and the unsigned `session.extension_request` and `proposals.show` write at
   most 128 checkpoints per session (`checkpoint_limit`). A spent quota refuses new sessions and
-  events until the evidence is copied out and the pod restarted (an availability limit). Every
+  events until the evidence is copied out and the pod restarted (an availability limit). The
+  quota is shared by every session, and the observed agent can spend it: the sensor's limits
+  (50 events a second, 50 MB a sensor) count normalized bytes, while the quota counts a 4 KiB
+  block for each stored event (about 800 bytes), so one agent that churns sockets can spend about
+  half the quota (about 400 MiB) in about 35 minutes, and two such hunts the rest (V1 adversarial
+  review; charging the sensor's limits in blocks is carried to M1-D). Every
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.
 - **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
   request not sent whole within 10 s, serve at most 16 at once and close any connection past
@@ -307,15 +332,38 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   is the granter's reaper: it deletes a session binding at its `expires-at` (the session's TTL,
   at most 4 hours, longer with signed extensions) or 8 hours after its creation, checking every
   15 s, and works with the controller down. The window between a lost revoke and the reaper is
-  not small.
+  not small. An engine that restarts empty (its pod deleted mid-session) holds no session: the
+  old session's binding and Role stay until their expiry, the new controller pod can still read
+  the old target's log through them, and every new open in that namespace is refused
+  (`attach_invalid`, two observe bindings) until the reaper deletes them. Revoking the orphans
+  at the engine's start is carried to M1-D.
 - **The contain binding outlives the action** until the session closes, is aborted or expires.
 - **An abort or the emergency-shutdown runbook does not revert containment.** A suspended or
   isolated pod stays so until a person reverts it.
 - **Containment is unverified until TASK-016.** There is no containment checker yet, so `verify`
   records `containment_unverified` and the session stays in `verifying` until its deadline closes
   it with `unverified_action`. Absence of a check is never "held".
-- **What the pod sensor sees, and when it is silent.** The sensor polls `/proc` every 2 s:
-  shorter-lived processes are not seen (its AVAILABLE status says so). Gaps and silence are
+- **What the pod sensor sees, and when it is silent.** The sensor polls `/proc` every 2 s or
+  more: shorter-lived processes are not seen (its AVAILABLE status says so). A scan's work is
+  bounded whatever the agent runs: a process's argv is parsed and redacted once, when the
+  process is new. A process is known by its pid, its start time and `comm` (from
+  `/proc/<pid>/stat`; an `exec` sets `comm` to the new file's name) and a hash of its cmdline
+  read up to 64 KiB. So an `exec` under the same pid is reported again when it changes the
+  program's name or any byte of the first 64 KiB of argv; an `exec` of a file with the same name
+  and the same first 64 KiB of argv is not. The first 4 KiB of every cmdline are read at each
+  scan; a cmdline whose first 4 KiB are full is read up to 64 KiB for its hash, within 8 MiB a
+  scan, the processes checked longest ago first; past the budget the rest wait for the next scan
+  and the sensor declares DEGRADED `read budget reached` (round 2 review I-1: an `exec` that kept
+  the first 4 KiB of argv had gone unreported). One scan parses at most 256 KiB of new argv
+  (past it, each new process gets its first 1 KiB, marked `truncated`). Each heartbeat carries
+  `poll_s`, the longest time between the starts of two scans since the last one; past 10 s the
+  heartbeat is sent at once and the reader declares DEGRADED `scan_slow` (V1 adversarial review:
+  four sleeping processes with large argv had stretched the poll to about 70 s, under the 90 s
+  heartbeat bound, with nothing declared). A poll between 2 s and 10 s is not declared: the
+  processes that lived less than such a poll may be unseen with nothing in the evidence. **The
+  agent can force `scan_slow`**: many processes with large argv, or many cmdlines with a full
+  first 4 KiB, make a scan slow enough; that is declared, not silent, and it degrades the
+  sensor's sight for the session. Gaps and silence are
   declared, never taken as clean: a missed heartbeat (90 s) is UNAVAILABLE
   `heartbeat_missing`, a jump in the sequence is DEGRADED `sequence_gap`, a terminated sensor or
   a gone pod is UNAVAILABLE, an observation the engine socket lost is DEGRADED `record_failed`
@@ -323,29 +371,41 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   controller restart is declared UNAVAILABLE `reader_lost` and aborted. After a close the
   reader may stay blocked on the log stream for up to 120 s (its read timeout); it records
   nothing in that time. A root, `CAP_KILL` or `CAP_SYS_PTRACE` agent can stop or kill the sensor,
-  which restricted forbids; but **a restricted agent can still get the sensor killed** by filling
-  the pod's memory (a memory-backed volume or shared memory is charged to the pod, not to its
-  own process): the pod-level OOM kill picks the largest process, the sensor. That is declared
-  in the evidence (UNAVAILABLE `sensor_terminated`); a replacement sensor follows only in an
-  extended session, at most 4 times, and after that the rest of the session is unobserved
-  (declared). An observation whose answer from the engine was lost may be recorded twice (the
+  which restricted forbids; but **a restricted agent can still end the sensor at will**: the
+  sensor runs in the agent container's process namespace, so when that container's first
+  process exits, crashes or is OOM-killed (after filling the pod's memory through a
+  memory-backed volume or shared memory, say), the container restarts and the sensor dies with
+  it. On kind, in each of three OOMs the agent was `OOMKilled` and the sensor ended with exit
+  code 137 at the same moment (V1 adversarial review). The cost to the agent is a visible restart
+  of its container. It is declared in the evidence within about a second (UNAVAILABLE
+  `sensor_terminated`); the session stays `observing`, unobserved, until its TTL or an
+  extension: a replacement sensor follows only in an extended session, at most 4 times, and
+  after that the rest of the session is unobserved (declared). An observation whose answer from the engine was lost may be recorded twice (the
   same sensor and `seq`, read again from the log's replay), and a line the engine socket fails
   on every time keeps the reader on it, declared (`record_failed`, then `heartbeat_missing`). The
   `[omitted]` and `[truncated]` markers can be written by the agent itself.
 - **The sensor's log stays on the node.** The kubelet keeps each container's log, the sensor's
-  included, for the pod's life. The sensor omits, before it writes: `Authorization:` and `Proxy-Authorization:` header values, `Bearer` and `Basic` values, the
+  included, for the pod's life. The sensor omits, before it writes: the values of the
+  `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
+  `X-*-Token` and `X-*-Secret` headers, `Bearer` and `Basic` values, the
   password of a URL and an http(s) URL's token alone (`https://TOKEN@host`), sensitive
-  `NAME=value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`, `SECRET`,
-  `PASSWORD`, `PASSWD`, `PASS` or `PWD`, the glued `-p<pw>` of mysql and mariadb (`mysql -p X`
-  takes `X` as the database, so it is kept), the `-p` of sshpass and the `-a` of redis-cli,
-  glued or apart, the password of curl's `-u` and `--user`, the value after an option whose name
+  `NAME=value` and `NAME: value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`,
+  `SECRET`, `PASSWORD`, `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`),
+  the well-known token shapes (`AKIA`/`ASIA`, `sk-`, `sk_live_`/`rk_test_` and the like,
+  `xox?-`, `gh?_`, `github_pat_`, `glpat-`, a JWT after a character that cannot be part of it),
+  the glued `-p<pw>` of mysql and
+  mariadb (`mysql -p X` takes `X` as the database, so it is kept), the `-p` of sshpass and the
+  `-a` of redis-cli, glued or apart (the value after them also when it starts with `-`, in both
+  stages), the password of curl's `-u` and `--user`, the value after an option whose name
   looks sensitive, and `aws configure set <sensitive name> <v>`; each tool is recognised anywhere
   in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and with options before
   `aws`'s subcommand. The
   controller's stage (`hunt/redaction.py`, ADR-011) redacts each of these shapes too, and more
   (see its module); both miss a secret inside a shell's text when it follows a tool's flag
-  (`sh -c "mysql -pX"`), and a secret of another shape (a JWT, an `X-Api-Key:` header, a
-  `docker login -p X`) can still reach the node's log. Exclude
+  (`sh -c "mysql -pX"`), and a secret of another shape or with no shape (a
+  `docker login -p X`, `htpasswd`'s or `az login -p`'s positional password, `vault login
+  <token>`, the value of `-k`, an ssh remote command, a literal in a script) can still reach the
+  node's log; the controller's stage misses those with no shape too. Exclude
   `br-sensor-*` containers from log shippers (docs/deployment.md).
 - **Secrets and policy are out of band.** `K_act`, `K_grant` and the policy ConfigMap are created
   by hand and never committed. The policy files are `subPath` mounts, so a policy change needs a

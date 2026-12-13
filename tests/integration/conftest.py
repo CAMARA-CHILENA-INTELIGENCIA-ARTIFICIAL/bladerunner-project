@@ -50,10 +50,15 @@ class Pods:
         self._image = cluster.image()
         self._names: set[str] = set()
 
-    def create(self, name: str | None = None, labels: Mapping[str, str] | None = None) -> str:
+    def create(
+        self,
+        name: str | None = None,
+        labels: Mapping[str, str] | None = None,
+        limits: Mapping[str, str] | None = None,
+    ) -> str:
         """Create a pod and return its uid."""
         name = name or f"it-{secrets.token_hex(4)}"
-        done = self._cluster.create(agent_pod(name, self._image, labels))
+        done = self._cluster.create(agent_pod(name, self._image, labels, limits))
         assert done.returncode == 0, done.stderr
         self._names.add(name)
         return str(json.loads(done.stdout)["metadata"]["uid"])

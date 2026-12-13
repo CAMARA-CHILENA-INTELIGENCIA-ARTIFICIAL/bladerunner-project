@@ -923,7 +923,9 @@ or do not mount a token.
    observe binding when a session opens, to delete the session's bindings
    on close or abort, and to delete and recreate them when a signed TTL
    extension moves `bladerunner.io/expires-at`. The controller's watchdog
-   aborts sessions at TTL expiry. The granter's reaper runs every 15 seconds
+   aborts sessions at TTL expiry (superseded: there is no watchdog; the
+   session's own clock and the engine's sweep end a session at its TTL, see
+   the amendment of 2026-12-10 and `docs/architecture.md`). The granter's reaper runs every 15 seconds
    independently of the controller and deletes any binding to a
    `bladerunner-session-*` role whose expiry has passed, whose expiry is
    missing or unreadable, or whose `creationTimestamp` is older than the
@@ -968,7 +970,9 @@ or do not mount a token.
   actuators behind the engine checks the HMAC client instead.
 - The granter holds standing `create` and `delete` on rolebindings in the
   huntable namespaces. It cannot escalate (bind is limited to two named
-  roles) but it can delete other rolebindings there: a denial of service,
+  roles; superseded by the second correction of the amendment of 2026-12-11:
+  it holds `escalate` and `bind` on roles, bounded only by the two admission
+  policies) but it can delete other rolebindings there: a denial of service,
   declared in `SECURITY.md`.
 - After the controller dies a session binding lives at most until its
   expiry plus 15 seconds, while the granter is running.
@@ -1088,7 +1092,8 @@ rights on huntable pods without a person. They are bounded as follows, and each 
   The admitted names are `br-sensor-<session>` at the session's open and
   `br-sensor-<session>-<n>` for the sensor of its n-th signed extension (n up to
   `MAX_EXTENSIONS`, 4), one sensor per patch: the sensor runs a fixed lifetime, so each
-  extension attaches a fresh one (TASK-014 E7).
+  extension attaches a fresh one (TASK-014 E7; superseded by the amendment of 2026-12-13: the
+  next sensor is attached only when the current one terminates, one sensor per pod).
 - **Time.** Every binding carries the session's expiry; the granter's reaper deletes it at most
   15 seconds after it, and the admission policy refuses an expiry more than 8 hours ahead.
   Reopening renews the rights, within the cap above.
