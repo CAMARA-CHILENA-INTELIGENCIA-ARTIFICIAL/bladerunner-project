@@ -6,6 +6,21 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- TASK-014, batch e3. E7: when a hunt session opens, the controller (`controller/sensors.py`,
+  `k8s/ephemeral.attach`) attaches the pod sensor to the target's first container as
+  `br-sensor-<session>`, with the pinned image of its new config field `sensor_image`, and starts
+  the stream reader and a heartbeat timer of its own; an attach that is refused rolls the session
+  back with its code (`target_not_found`, `attach_forbidden`, `attach_invalid`, `attach_failed`).
+  Reading stops on close, abort and expiry (the session's `expires_at`, moved by a signed
+  extension, relayed by the new `extend` handler); a sensor that terminated is read no more and
+  declared UNAVAILABLE. The controller's config is now the immutable ConfigMap
+  `bladerunner-controller-config-v2` (the kubelet keeps an immutable ConfigMap under its name);
+  `bladerunner-ctl` waits up to 60 s for a start. E7b: CCHIA's cluster collectors run as the new
+  ServiceAccount `bladerunner-cchia` (`get` and `list` in each huntable namespace only, no pod runs
+  as it), and the runner takes the `kubectl` pin from `scripts/k8s_pins.py` (`kubectl_sha256`),
+  never from its caller (`CchiaConfig.kubectl_sha256` is removed). Kind integration tests
+  `tests/integration/test_ephemeral_kind.py` and `test_cchia_kind.py`; the CI integration job
+  builds CCHIA's venv.
 - TASK-014, batch e2. E5: the observe scope is one pod again. For each session the granter
   creates a Role `br-<session>-observe` in the target's namespace (`patch` on
   `pods/ephemeralcontainers` and `get` on `pods/log`, each with `resourceNames: [<target pod>]`)
@@ -41,6 +56,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Security
+- TASK-014, batch e3, fold-ins of the e2 re-review. The heartbeat check runs on a timer of its
+  own (`keep_checking`, every 5 s), so a connection held open without heartbeats (garbage, replays
+  or one endless line) is still declared UNAVAILABLE. A sensor status counts as sent only after the
+  engine took it, and a lost one is sent again, at most 5 times, never after the close. A regrant
+  with only the contain binding left no longer refreshes the observe Role. An engine-level test
+  pins that `session.record` refuses the session's own source. ADR-014's amendment and SECURITY.md
+  state the one-pod bound of the observe scope and the bounded overshoot of sensor statuses in the
+  evidence headroom (up to 16 per session, at most 8 more when concurrent).
 - TASK-014, batch e2, fix round 1. The sensor log is read with its own timeout
   (`STREAM_READ_TIMEOUT_S`, 120 s, past the 90 s heartbeat timeout; `KubeClient.stream_lines`
   takes `read_timeout_s`), so a quiet, healthy sensor is no longer declared UNAVAILABLE after

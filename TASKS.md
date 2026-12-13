@@ -33,10 +33,15 @@
   control plane.
 - **Acceptance criteria:**
   - [ ] Distroless-style image without shell, pinned by digest.
-  - [ ] Shares the process namespace with the agent container when the
-        runtime supports it.
-  - [ ] Carries no model and has no Kubernetes API permissions.
-  - [ ] Integration test on kind or k3d.
+  - [x] Shares the process namespace with the agent container when the
+        runtime supports it (batch e3: `targetContainerName` is the pod's first
+        container; on kind an `exec` in the agent container reaches the evidence
+        with its random marker, `tests/integration/test_ephemeral_kind.py`).
+  - [x] Carries no model and has no Kubernetes API permissions (no token
+        mounted, the sensor reports AVAILABLE, no mounts or env in the admitted
+        spec; `tests/integration/test_ephemeral_kind.py`).
+  - [x] Integration test on kind or k3d (batch e3:
+        `tests/integration/test_ephemeral_kind.py`, `test_cchia_kind.py`).
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
 
 ---

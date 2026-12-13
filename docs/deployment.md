@@ -42,6 +42,16 @@ What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerf
 | `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings and the session Roles `br-<session>-observe` (`escalate` and `bind` on roles, bounded by the `bladerunner-session-role` and `bladerunner-session-rolebinding` admission policies), and binds `bladerunner-session-contain` | `K_grant` |
 | `bladerunner-actuator` | `actuator` | `bladerunner-actuator`: nothing at rest | `K_act` |
 
+A fourth ServiceAccount, `bladerunner-cchia` (`rbac-cchia.yaml`, TASK-014 E7b), runs no pod: it is
+the account of CCHIA's cluster collectors (`kubectl-rbac`, `kubectl-workloads`), which only `get`
+and `list` pods, apps workloads, jobs, cronjobs, roles and rolebindings in each huntable namespace
+(no secrets, configmaps, logs or exec, nothing cluster-wide: the cluster part of `kubectl-rbac` is
+refused and CCHIA reports that collector as not available). In M1-C the collectors run from the
+workstation or CI with a short-lived token of it (`kubectl create token bladerunner-cchia`) and
+the `kubectl` whose sha256 is this OS's pin in `spikes/containment/pins.json`: the CCHIA runner
+reads that pin through `scripts/k8s_pins.py` itself and refuses the collectors without it
+(`kubectl_not_pinned`) or on another binary (`kubectl_sha256_mismatch`).
+
 There is no inference ServiceAccount. At rest the controller only reads (`get`, `list`, `watch`)
 pods, deployments, replicasets, statefulsets and rolebindings in each huntable namespace. A
 session gets its permissions through a RoleBinding that the granter creates and deletes: for
@@ -68,6 +78,18 @@ which need the ServiceAccount token). The engine mounts the resolver folder read
 accepts only a server running as the controller's uid. A resolver lookup that does not answer
 in time refuses the decision (`target_unresolved`). The evidence `emptyDir` is mounted in the
 `engine` container only.
+
+When a hunt session opens (TASK-014 E7), the controller attaches the pod sensor to the target as
+the ephemeral container `br-sensor-<session>` (targeting the pod's first container), with the
+image named by `sensor_image` in its config (`bladerunner-pod-sensor@sha256:...`, the same digest
+the `bladerunner-sensor-attach` policy admits; `scripts/build_images.py --write-policy` writes
+both), and starts reading its log. An attach that is refused (`target_not_found`,
+`attach_forbidden`, `attach_invalid`, `attach_failed`) rolls the session back: a hunt never runs
+without its sensor. Reading stops when the session closes, is aborted or expires (a signed
+extension moves that deadline); a sensor that stops sending heartbeats or terminates is declared
+UNAVAILABLE in the evidence. The sensor's own lifetime is 4 hours. The controller's config is the
+immutable ConfigMap `bladerunner-controller-config-v2`: the kubelet keeps an immutable ConfigMap it
+has read under its name, so a change to that config needs a new name, not a delete and recreate.
 
 ```bash
 # 1. The image (from the repository root), then load it into the cluster.
@@ -109,8 +131,8 @@ only. The integration tests run against it with `pytest -m integration` (deselec
 or `python scripts/verify.py --require-integration`, which is NOT RUN without the cluster;
 `python scripts/verify.py --integration-only` runs that check alone (the CI job). The gate and the
 tests use kind and kubectl only if their sha256 is the pin of this OS in
-`spikes/containment/pins.json`. The sensor image digest in `vap-sensor-attach.yaml` is a placeholder until
-TASK-014. Each new huntable namespace needs its own controller and granter Role and RoleBinding.
+`spikes/containment/pins.json`. Each new huntable namespace needs its own controller, granter and
+CCHIA Role and RoleBinding.
 Operators reach the controller with the standard-library command shipped in the image:
 `kubectl exec -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner-ctl status`.
 It also opens, closes, aborts and extends hunt sessions and lists, shows and approves the
