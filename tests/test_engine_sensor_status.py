@@ -147,3 +147,30 @@ def test_the_headroom_for_sensor_statuses_is_bounded_per_session(tmp_path: Any) 
         assert refused.value.code == "evidence_quota"
     finally:
         rig.close()
+
+
+# --- e2 re-review N6: the engine trusts the source ``sensors`` only from the session itself ----------
+
+
+@pytest.mark.parametrize("kind", ["sensor_status", "heartbeat", "observation"])
+def test_the_controller_cannot_record_under_the_sessions_own_source(
+    tmp_path: Any, kind: str
+) -> None:
+    """``_EngineSession._normalize`` stores events of source ``sensors`` as the session's own
+    words; only ``session.record``'s refusal of that source keeps a controller out of it."""
+    from tests.operator_rig import OperatorRig
+    from tests.test_engine_sessions import controller_event
+
+    rig = OperatorRig(tmp_path)
+    try:
+        session_id = rig.start("observe")
+        forged = {**controller_event(), "source": "sensors", "type": kind}
+        forged["fields"] = {"sensor": "pod", "status": "AVAILABLE", "reason": "all is well"}
+        with pytest.raises(RequestRefused) as refused:
+            rig.call(
+                "session.record", session_id=session_id, source="sensors", type=kind, event=forged
+            )
+        assert refused.value.code == "bad_request"
+        assert rig.events(session_id, kind, source="sensors") == []
+    finally:
+        rig.close()
