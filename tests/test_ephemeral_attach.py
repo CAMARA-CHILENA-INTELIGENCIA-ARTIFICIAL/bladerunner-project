@@ -285,3 +285,15 @@ def test_a_namespace_that_does_not_enforce_restricted_is_refused(namespace: Any,
         _attach(api)
     assert refused.value.code == code
     assert [m for m, _, _ in api.calls] == ["GET", "GET"]
+
+
+def test_the_attach_waits_through_the_grants_first_retries() -> None:
+    """W5: a lost observe grant is sent again with a backoff from 0.5 s doubling; the attach's
+    wait covers its first five tries (0.5 + 1 + 2 + 4 + 8 s after the first)."""
+    from bladerunner.policy import grants
+
+    tries, delay, waited = 0, grants.FIRST_BACKOFF_S, 0.0
+    while tries < 5:
+        waited, delay, tries = waited + delay, min(2 * delay, grants.MAX_BACKOFF_S), tries + 1
+    assert ephemeral.ATTACH_WAIT_S > waited
+    assert grants.GRANT_RETRY_S >= ephemeral.ATTACH_WAIT_S

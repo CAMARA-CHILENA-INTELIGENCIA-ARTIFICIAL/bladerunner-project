@@ -716,15 +716,18 @@ def test_the_policy_refuses_a_sensor_with_another_termination_message_or_pull_po
     session_id = _start(cluster, name)
     try:
         _until(
-            lambda: _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id))
-            == "running",
+            lambda: (
+                _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id)) == "running"
+            ),
             90,
             "the sensor to run",
         )
         _signal(cluster, name, session_id, SIGKILL)  # one sensor per pod: let the next one in
         _until(
-            lambda: _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id))
-            == "terminated",
+            lambda: (
+                _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id))
+                == "terminated"
+            ),
             90,
             "the first sensor to terminate",
         )

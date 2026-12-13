@@ -257,30 +257,15 @@ def test_a_pod_stuck_terminating_does_not_keep_the_session_bindings(
     at its end, naming the pod, with no session binding and no session right left."""
     name = "it-runbook-stuck"
     pods.create(name)
-    # Right after the previous test scaled the control plane back up, the first grant can be
-    # lost (the new controller pod's network policy is not programmed yet, and a grant is not
-    # retried): start again, a few times, until the observe binding is there.
-    # Since TASK-014 E7 the open attaches the sensor, which waits for that grant: a lost grant is
-    # then the open's own refusal (attach_forbidden, rolled back), and the open is tried again.
-    for attempt in range(3):
-        started = ctl(
-            cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
-            "--ttl", "600", "--actor", "it-operator", check=False,
-        )  # fmt: skip
-        if started.returncode != 0:
-            assert "refused: attach_forbidden" in started.stderr, started.stderr
-            assert attempt < 2, started.stderr
-            continue
-        opened = json.loads(started.stdout)
-        binding = binding_name(opened["session_id"], "observe")
-        try:
-            wanted = f"{AGENTS}/{binding}"
-            _until(lambda w=wanted: w in _session_bindings(cluster), 30, "the observe binding")
-            break
-        except AssertionError:
-            if attempt == 2:
-                raise
-            ctl(cluster, "hunt", "abort", opened["session_id"], "--actor", "it-operator")
+    # Right after the previous test scaled the control plane back up, the first grant can be lost
+    # (the new controller pod's network policy is not programmed yet): the engine sends it again
+    # with a backoff (W5), so the open succeeds the first time.
+    opened = ctl(
+        cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
+        "--ttl", "600", "--actor", "it-operator",
+    )  # fmt: skip
+    wanted = f"{AGENTS}/{binding_name(opened['session_id'], 'observe')}"
+    _until(lambda: wanted in _session_bindings(cluster), 30, "the observe binding")
     (actuator,) = cluster.kubectl(
         "get", "pods", "-n", SYSTEM, "-l", "app.kubernetes.io/name=bladerunner-actuator",
         "-o", "name",

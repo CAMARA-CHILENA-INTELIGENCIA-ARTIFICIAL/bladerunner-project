@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from bladerunner.k8s.granter import GRANT_ACTIONS
+from bladerunner.policy import grants as grants_module
 from bladerunner.policy.capability import (
     KIND_GRANT,
     OrderKey,
@@ -495,3 +496,83 @@ def test_close_drains_the_pending_revokes_within_a_bound() -> None:
     other.close(drain_s=0.3)
     assert time.monotonic() - started < 3
     assert other.pending_revokes() == [S1]
+
+
+# --- fix wave W5: a lost observe grant is retried -----------------------------------------------
+
+
+class FlakyGrant(Granter):
+    """Fails the first ``failures`` grant_observe orders, then answers ``granted``."""
+
+    def __init__(self, failures: int, failure: object = ConnectionError("down")) -> None:
+        super().__init__((True, "granted"))
+        self.failures = failures
+        self.failure = failure
+        self.grant_attempts = 0
+
+    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+        if json.loads(envelope)["order"]["action"] == "grant_observe":
+            self.grant_attempts += 1
+            if self.grant_attempts <= self.failures:
+                if isinstance(self.failure, Exception):
+                    raise self.failure
+                return self.failure  # type: ignore[return-value]
+        return super().__call__(url, envelope, timeout_s)
+
+
+def _observes(sender: GrantSender) -> list[str]:
+    return [o for _, a, o in sender.outcomes() if a == "grant_observe"]
+
+
+@pytest.mark.parametrize("failure", [ConnectionError("down"), (False, "api_error_503")])
+def test_a_lost_observe_grant_is_retried_until_granted(failure: object) -> None:
+    """Right after a control-plane scale-up the first grant can be lost: it is sent again with
+    the revokes' backoff, so the session's open is not refused for it."""
+    granter, mono = FlakyGrant(2, failure), Mono()
+    sender = _registered(granter, S1, monotonic=mono)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    assert granter.grant_attempts == 1
+    sender.send_pending()  # not before its backoff
+    assert granter.grant_attempts == 1
+    mono.t += 0.5
+    sender.send_pending()
+    mono.t += 1.0
+    sender.send_pending()
+    assert granter.grant_attempts == 3
+    assert _observes(sender)[-1] == "granted"
+    mono.t += 60
+    sender.send_pending()
+    assert granter.grant_attempts == 3  # granted: never sent again
+    assert [o.expires_at for o in granter.orders] == [UNTIL]
+
+
+def test_a_grant_retry_backs_off_and_is_given_up_after_its_bound() -> None:
+    granter, mono = FlakyGrant(10**6), Mono()
+    sender = _registered(granter, S1, monotonic=mono)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    attempts = [mono.t]
+    seen = granter.grant_attempts
+    while mono.t < 100 + 3 * grants_module.GRANT_RETRY_S:
+        mono.t += 0.25
+        sender.send_pending()
+        if granter.grant_attempts != seen:
+            seen = granter.grant_attempts
+            attempts.append(mono.t)
+    gaps = [round(b - a, 2) for a, b in itertools.pairwise(attempts)]
+    assert gaps[:6] == [0.5, 1.0, 2.0, 4.0, 8.0, 15.0]
+    assert attempts[-1] - attempts[0] <= grants_module.GRANT_RETRY_S
+    assert _observes(sender)[-1] == "retry_given_up"
+
+
+def test_a_grant_retry_stops_once_the_session_is_revoked() -> None:
+    granter, mono = FlakyGrant(10**6), Mono()
+    sender = _registered(granter, S1, monotonic=mono)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    sender.revoke(S1)  # the open was rolled back
+    for _ in range(10):
+        mono.t += 15
+        sender.send_pending()
+    assert granter.grant_attempts == 1
