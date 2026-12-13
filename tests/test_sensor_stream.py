@@ -443,6 +443,30 @@ SECRETS = {
 }
 
 
+# V1 fix wave V6 (code M-6, security M3): a password that starts with ``-`` after the ``-a`` of
+# redis-cli or the ``-p`` of sshpass (both always take a value), the sensitive headers, the
+# well-known token prefixes and ``password:``. Made-up values, joined at run time.
+_AKIA = "AKIA" + "Q7W9" * 4
+_SK = "sk-" + "proj-" + "Q7w9" * 6
+_XOXB = "xox" + "b-" + "1234567890-" + "Q7w9" * 4
+_XOXP = "xox" + "p-" + "1234567890-" + "Q7w9" * 4
+SECRETS.update(
+    {
+        "redis_dash": (["redis-cli", "-a", "-X" + _FAKE, "ping"], _FAKE),
+        "sshpass_dash": (["sshpass", "-p", "-X" + _FAKE, "ssh", "h"], _FAKE),
+        "private_token": (["curl", "-H", "PRIVATE-TOKEN: " + _FAKE], _FAKE),
+        "cookie": (["curl", "-H", "Cookie: session=" + _FAKE], _FAKE),
+        "akia": (["tool", _AKIA], _AKIA),
+        "sk": (["tool", _SK], _SK),
+        "xoxb": (["tool", _XOXB], _XOXB),
+        "xoxp": (["tool", _XOXP], _XOXP),
+        "password_colon_space": (["app", "password: " + _FAKE], _FAKE),
+        "password_colon": (["app", "DB" + "_PASSWORD:" + _FAKE], _FAKE),
+        "password_equals": (["app", "password=" + _FAKE], _FAKE),
+    }
+)
+
+
 @pytest.mark.parametrize("name", sorted(SECRETS))
 def test_credentials_the_sensor_does_not_catch_are_redacted_by_the_controller(name: str) -> None:
     argv, secret = SECRETS[name]

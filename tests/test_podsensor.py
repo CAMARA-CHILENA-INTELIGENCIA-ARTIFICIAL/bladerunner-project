@@ -526,6 +526,41 @@ REDACTED.update(
 )
 
 
+# V1 fix wave V6 (code M-6, security M3): a password that starts with ``-`` after the ``-a`` of
+# redis-cli or the ``-p`` of sshpass (both always take a value), the sensitive headers, the
+# well-known token prefixes and ``password:``. Made-up values, joined at run time.
+_AKIA = "AKIA" + "Q7W9" * 4
+_SK = "sk-" + "proj-" + "Q7w9" * 6
+_XOXB = "xox" + "b-" + "1234567890-" + "Q7w9" * 4
+_XOXP = "xox" + "p-" + "1234567890-" + "Q7w9" * 4
+REDACTED.update(
+    {
+        "redis_dash": (
+            ["redis-cli", "-a", "-X" + _FAKE, "ping"],
+            ["redis-cli", "-a", _O, "ping"],
+        ),
+        "sshpass_dash": (
+            ["sshpass", "-p", "-X" + _FAKE, "ssh", "h"],
+            ["sshpass", "-p", _O, "ssh", "h"],
+        ),
+        "private_token": (
+            ["curl", "-H", "PRIVATE-TOKEN: " + _FAKE],
+            ["curl", "-H", "PRIVATE-TOKEN: " + _O],
+        ),
+        "cookie": (["curl", "-H", "Cookie: session=" + _FAKE], ["curl", "-H", "Cookie: " + _O]),
+        "x_api_key": (["curl", "-H", "X-Api-Key: " + _FAKE], ["curl", "-H", "X-Api-Key: " + _O]),
+        "akia": (["tool", _AKIA], ["tool", _O]),
+        "akia_in_text": (["sh", "-c", "export K=" + _AKIA], ["sh", "-c", "export K=" + _O]),
+        "sk": (["tool", _SK], ["tool", _O]),
+        "xoxb": (["tool", _XOXB], ["tool", _O]),
+        "xoxp": (["tool", "--x", _XOXP], ["tool", "--x", _O]),
+        "password_colon_space": (["app", "password: " + _FAKE], ["app", "password: " + _O]),
+        "password_colon": (["app", "DB" + "_PASSWORD:" + _FAKE], ["app", "DB_PASSWORD:" + _O]),
+        "password_equals": (["app", "password=" + _FAKE], ["app", "password=" + _O]),
+    }
+)
+
+
 @pytest.mark.parametrize("name", sorted(REDACTED))
 def test_the_sensor_redacts_high_confidence_secrets_before_writing(
     tmp_path: Path, name: str
