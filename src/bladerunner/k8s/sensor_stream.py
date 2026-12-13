@@ -30,7 +30,15 @@ DEGRADED (``sequence_gap``); no heartbeat for ``HEARTBEAT_TIMEOUT_S`` (``check``
 sensor container (``terminated``), and a log the reader cannot get back (``read_sensor``,
 ``stream_unavailable``) are UNAVAILABLE. Each pair of status and code is declared once per stream,
 and counts as declared only once its send succeeded: a send that failed (a transient wire error)
-is tried again by ``check``, at most ``MAX_DECLARE_ATTEMPTS`` times.
+stays pending and is tried again by every ``check`` until it goes through or the stream closes (a
+status is never given up while the session runs); an engine that no longer has the session
+(``no_session``) closes the stream.
+
+One stream reads one sensor: the open's (``generation`` 0, ``br-sensor-<session>``) or the n-th
+signed extension's (``br-sensor-<session>-<n>``), whose ``seq`` starts again at 1. When the
+stream takes its first valid line it calls ``on_first_line`` once: the controller closes the
+previous sensor's stream then (``controller.sensors``), so the session is never left unread
+during the hand-over and the old sensor's end is not declared as the session's.
 
 The timer (``keep_checking``, every ``CHECK_PERIOD_S``) runs ``check`` apart from the connection:
 a hostile sensor can hold one connection open with lines that are never valid (garbage, replays
@@ -51,7 +59,8 @@ UNAVAILABLE (``stream_unavailable``), and ``check`` also runs after each connect
 connection ends or fails, the reader asks whether the sensor container terminated (the pod's
 ``ephemeralContainerStatuses``): a terminated sensor is declared and its log is not read again,
 but for one last read if the connection failed, so a finished log is never downloaded over and
-over until the session ends.
+over until the session ends. ``terminated()`` may also name the code itself: ``target_gone`` when
+the pod no longer exists.
 
 The engine's limits stay the engine's: the event cap (256 KiB, ``event_too_large``), the evidence
 quota (``evidence_quota``: declared once, and the stream records nothing more), and the session's
@@ -85,7 +94,6 @@ RECONNECT_MIN_S: Final = 1.0
 RECONNECT_MAX_S: Final = 30.0
 UNAVAILABLE_AFTER: Final = 3  # connections in a row without a new line
 CHECK_PERIOD_S: Final = 5.0  # the heartbeat timer (``keep_checking``), apart from the connection
-MAX_DECLARE_ATTEMPTS: Final = 5  # tries to send one declaration (the first one included)
 POD: Final = "pod"
 SENSORS: Final = "sensors"
 DEGRADED: Final = "DEGRADED"
@@ -97,6 +105,7 @@ _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _SEQ_MAX: Final = 2**53 - 1
+_CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 Record = Callable[[str, str, str, object, object], object]
 Status = Callable[[str, str, str], object]
@@ -147,8 +156,14 @@ class SensorStream:
         heartbeat_timeout_s: float = HEARTBEAT_TIMEOUT_S,
         expires_at: float | None = None,
         wall: Callable[[], float] = time.time,
+        generation: int = 0,
+        on_first_line: Callable[[], None] | None = None,
     ) -> None:
+        sensor_name(session_id, generation)  # ValueError for a generation that is no sensor's
         self.session_id = self._session_id = session_id
+        self.generation = generation
+        self._on_first_line = on_first_line
+        self._started = False
         self._record = record
         self._status = status
         self._clock = clock
@@ -176,8 +191,22 @@ class SensorStream:
         return self._closed.is_set()
 
     def close(self) -> None:
-        """The session ended: nothing more is recorded or declared."""
+        """The session ended (or a newer sensor took over): nothing more is recorded or
+        declared."""
+        if self._closed.is_set():
+            return
         self._closed.set()
+        with self._declare_lock:
+            lost = sorted(self._pending)
+        for state, code in lost:
+            logger.error(
+                "%s: the sensor status %s %s was never sent", self._session_id, state, code
+            )
+
+    def pending(self) -> list[tuple[str, str]]:
+        """The declarations whose send failed and that are still tried."""
+        with self._declare_lock:
+            return sorted(self._pending)
 
     def wait(self, seconds: float) -> bool:
         """Wait up to ``seconds`` for the close; whether the stream is closed."""
@@ -216,10 +245,10 @@ class SensorStream:
         if self._clock() - self._alive_at > self._timeout_s:
             self._declare(UNAVAILABLE, "heartbeat_missing")
 
-    def terminated(self) -> None:
-        """The sensor container terminated: UNAVAILABLE."""
+    def terminated(self, code: str = "sensor_terminated") -> None:
+        """The sensor container terminated (or, ``target_gone``, its pod is gone): UNAVAILABLE."""
         if not self.closed:
-            self._declare(UNAVAILABLE, "sensor_terminated")
+            self._declare(UNAVAILABLE, code)
 
     def ended(self, code: str) -> None:
         """The log cannot be read (``stream_unavailable``): UNAVAILABLE."""
@@ -230,6 +259,23 @@ class SensorStream:
 
     def feed(self, line: bytes | None) -> str:
         """Take one line (None: one over the cap) and return what was done with it."""
+        done = self._feed(line)
+        if done not in ("closed", "duplicate") and not done.startswith("rejected_"):
+            self._first_line()
+        return done
+
+    def _first_line(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        if self._on_first_line is not None:
+            try:
+                self._on_first_line()
+            except Exception as exc:  # noqa: BLE001 - the hand-over never breaks this stream
+                logger.error("%s: the hand-over failed: %s", self._session_id, type(exc).__name__)
+
+    def _feed(self, line: bytes | None) -> str:
         with self._lock:
             if self.closed:
                 return "closed"
@@ -319,28 +365,39 @@ class SensorStream:
         return f"dropped_{code}"
 
     def _declare(self, state: str, code: str) -> None:
-        """Send the pair once. It counts as sent only once the send succeeded: a failed one is
-        kept and sent again by ``check``, at most ``MAX_DECLARE_ATTEMPTS`` times in all."""
+        """Send the pair once. It counts as sent only once the send succeeded: a failed one stays
+        pending and is sent again by each ``check`` until the stream closes."""
         pair = (state, code)
         with self._declare_lock:
             tried = self._pending.get(pair, 0)
-            if self.closed or pair in self._declared or tried >= MAX_DECLARE_ATTEMPTS:
+            if self.closed or pair in self._declared:
                 return
             try:
                 self._status(self._session_id, state, code)
-            except (RequestRefused, WireError, KeyError, OSError) as exc:
+            except RequestRefused as refused:
+                if refused.code == "no_session":
+                    self._pending.pop(pair, None)
+                    self._closed.set()  # the engine no longer has the session
+                    return
                 self._pending[pair] = tried + 1
-                logger.warning(
-                    "%s: the sensor status %s was not sent (%d of %d): %s",
-                    self._session_id,
-                    code,
-                    tried + 1,
-                    MAX_DECLARE_ATTEMPTS,
-                    exc,
-                )
+                self._unsent(code, tried, refused)
+                return
+            except (WireError, KeyError, OSError) as exc:
+                self._pending[pair] = tried + 1
+                self._unsent(code, tried, exc)
                 return
             self._pending.pop(pair, None)
             self._declared.add(pair)
+
+    def _unsent(self, code: str, tried: int, exc: BaseException) -> None:
+        if tried == 0 or (tried + 1) % 60 == 0:  # the first failure, then every 5 minutes or so
+            logger.warning(
+                "%s: the sensor status %s was not sent (%d tries); it is tried again: %s",
+                self._session_id,
+                code,
+                tried + 1,
+                type(exc).__name__,
+            )
 
 
 def follow(lines: Iterable[bytes | None], stream: SensorStream) -> str:
@@ -383,14 +440,19 @@ def keep_checking(stream: SensorStream, period_s: float = CHECK_PERIOD_S) -> Non
             logger.error("%s: the sensor check failed: %s", stream.session_id, type(exc).__name__)
 
 
-def _has_terminated(terminated: Callable[[], bool] | None) -> bool:
+def _has_terminated(terminated: Callable[[], bool | str] | None) -> str | None:
+    """The code of a sensor that stopped (``sensor_terminated``, or the one ``terminated()``
+    names), or None while it runs or its state is not known."""
     if terminated is None:
-        return False
+        return None
     try:
-        return terminated() is True
+        answer = terminated()
     except Exception as exc:  # noqa: BLE001 - not known: the log is read again
         logger.warning("the sensor's state could not be read: %s", type(exc).__name__)
-        return False
+        return None
+    if answer is True:
+        return "sensor_terminated"
+    return answer if type(answer) is str and _CODE.fullmatch(answer) else None
 
 
 def read_sensor(
@@ -400,7 +462,7 @@ def read_sensor(
     stream: SensorStream,
     *,
     pause: Callable[[float], bool] | None = None,
-    terminated: Callable[[], bool] | None = None,
+    terminated: Callable[[], bool | str] | None = None,
 ) -> None:
     """Follow the log of the stream's session's sensor container in ``pod`` until the session
     closes, reconnecting as the module says. ``pause(seconds)`` waits between connections and
@@ -410,9 +472,9 @@ def read_sensor(
     ends or fails. A stopped sensor is declared (``SensorStream.terminated``) and its log is not
     read again: once more only if the last connection failed, for the lines it cut. A state that
     cannot be read is taken as "running"."""
-    path, query = log_path(namespace, pod), log_query(stream.session_id)
+    path, query = log_path(namespace, pod), log_query(stream.session_id, stream.generation)
     wait = stream.wait if pause is None else pause
-    delay, idle, draining = RECONNECT_MIN_S, 0, False
+    delay, idle, draining, stopped = RECONNECT_MIN_S, 0, False, "sensor_terminated"
     while not stream.closed:
         before = stream.last_seq
         stream.reconnected()
@@ -422,11 +484,13 @@ def read_sensor(
         ended = follow(lines, stream)
         if ended == "closed":
             return
-        if draining or _has_terminated(terminated):
+        code = None if draining else _has_terminated(terminated)
+        if draining or code is not None:
+            stopped = code or stopped
             if ended == "failed" and not draining:
                 draining = True  # one more read, for the lines the failure cut
                 continue
-            stream.terminated()
+            stream.terminated(stopped)
             return
         stream.check()
         if stream.last_seq != before:  # new lines: the log is back
