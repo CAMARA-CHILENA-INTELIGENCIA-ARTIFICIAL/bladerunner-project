@@ -18,7 +18,8 @@ verifies each download against it when it is used, and fails closed there.
 
 ``kubectl_sha256`` gives the sha256 of the pinned ``kubectl`` of an OS from that section: the
 only pin the CCHIA runner accepts for its cluster collectors (``bladerunner.cchia.runner``,
-TASK-014 E7b), never one its caller gives.
+TASK-014 E7b), never one its caller gives. The runner reads it from ``k8s_pins.json``, shipped
+with its package and written from the lock by ``--write-cchia-pins`` (final review M-5).
 """
 
 from __future__ import annotations
@@ -54,6 +55,22 @@ def kubectl_sha256(tool_os: str | None = None, *, lock: Path = TOOL_LOCK) -> str
     if type(pin) is not str or not _SHA256.match(pin):
         return None
     return pin.removeprefix("sha256:")
+
+
+def cchia_pins(*, lock: Path = TOOL_LOCK) -> dict[str, dict[str, str]]:
+    """The content of ``src/bladerunner/cchia/k8s_pins.json``, the kubectl pins the CCHIA runner
+    ships with (final review M-5): regenerate it with ``--write-cchia-pins`` when the lock's
+    kubectl changes; a test checks they agree."""
+    pins = {}
+    for tool_os in ("linux", "windows"):
+        pin = kubectl_sha256(tool_os, lock=lock)
+        if pin is None:
+            raise ValueError(f"the lock has no kubectl pin for {tool_os}")
+        pins[f"{tool_os}-amd64"] = f"sha256:{pin}"
+    return {"kubectl": pins}
+
+
+CCHIA_PINS = Path(__file__).resolve().parents[1] / "src" / "bladerunner" / "cchia" / "k8s_pins.json"
 
 
 def image_ref_errors(ref: str) -> list[str]:
@@ -152,8 +169,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("lock", type=Path)
     parser.add_argument("--rendered", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--write-cchia-pins", action="store_true", help=f"write {CCHIA_PINS.name} from the lock"
+    )
     args = parser.parse_args(argv)
     errors = verify(args.lock)
+    if not errors and args.write_cchia_pins:
+        content = json.dumps(cchia_pins(lock=args.lock), indent=2, sort_keys=True) + "\n"
+        CCHIA_PINS.write_text(content, encoding="utf-8", newline="\n")
     if not errors:
         data, _ = _load_lock(args.lock)
         allowed = allowed_images(list(data["images"])) if data else set()  # type: ignore[call-overload]

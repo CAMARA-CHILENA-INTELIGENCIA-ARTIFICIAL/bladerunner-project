@@ -10,10 +10,12 @@ folder of the run (UTF-8 mode comes from ``-X utf8``: ``-I`` ignores ``PYTHONUTF
 ``PATH`` is built here from absolute directories only: the directory of this interpreter (and
 ``%SystemRoot%\System32`` on Windows) and, when collectors run, a private 0o700 directory that
 holds a copy of the caller's ``kubectl`` whose sha256 matched the pin. The pin is the
-repository's, never the caller's (TASK-014 E7b): ``scripts/k8s_pins.py`` (``kubectl_sha256``,
-from the tool lock ``spikes/containment/pins.json``) says it, read when a run with collectors
-starts. Collectors without a ``kubectl`` or without that pin (a deployment without the
-repository's scripts) are refused before anything starts (``not_started``, ``kubectl_not_pinned``).
+repository's, never the caller's (TASK-014 E7b): ``k8s_pins.json``, shipped with this package and
+written from the tool lock ``spikes/containment/pins.json`` by ``scripts/k8s_pins.py
+--write-cchia-pins`` (a test checks they agree), says it; it is read as data when a run with
+collectors starts, and no file found by a path is ever run (final review M-5). Collectors without
+a ``kubectl`` or without a well-formed pin are refused before anything starts (``not_started``,
+``kubectl_not_pinned``).
 Its ``--output`` must be a directory that does not exist yet: it is created here, empty, owner
 only, so a run never mixes with an earlier one. Nothing it prints is read; what it writes is
 hostile data that ``bladerunner.cchia.ingest`` validates.
@@ -36,8 +38,9 @@ from __future__ import annotations
 import ctypes
 import dataclasses
 import hashlib
-import importlib.util
+import json
 import os
+import re
 import shutil
 import signal
 import subprocess  # nosec B404 - fixed argv lists, never a shell
@@ -50,24 +53,25 @@ from typing import Any, Protocol
 
 COLLECTORS = frozenset({"kubectl-rbac", "kubectl-workloads"})
 _OUTPUT_MODE = 0o700
-# The repository's pin of kubectl (src/bladerunner/cchia/runner.py -> the repository's root).
-PINS_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "k8s_pins.py"
+# The kubectl pins, shipped with this package and written from the repository's lock by
+# ``scripts/k8s_pins.py --write-cchia-pins`` (final review M-5): data, never code to run.
+PINS_FILE = Path(__file__).with_name("k8s_pins.json")
+_PIN = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
-def pinned_kubectl_sha256() -> str | None:
-    """The sha256 of this OS's pinned ``kubectl``, from ``PINS_SCRIPT``; None without it."""
-    if not PINS_SCRIPT.is_file():
-        return None
+def pinned_kubectl_sha256(tool_os: str | None = None) -> str | None:
+    """The hex sha256 of the pinned ``kubectl`` of ``tool_os`` (this machine's by default), from
+    ``PINS_FILE``; None without a well-formed pin."""
+    if tool_os is None:
+        tool_os = "windows" if sys.platform == "win32" else "linux"
     try:
-        spec = importlib.util.spec_from_file_location("bladerunner_k8s_pins", PINS_SCRIPT)
-        if spec is None or spec.loader is None:
-            return None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        pin = module.kubectl_sha256()
-    except Exception:  # noqa: BLE001 - no readable pin: the collectors are refused
+        pins = json.loads(PINS_FILE.read_text(encoding="utf-8"))
+        pin = pins["kubectl"][f"{tool_os}-amd64"]
+    except (OSError, ValueError, KeyError, TypeError):
         return None
-    return pin if type(pin) is str else None
+    if type(pin) is not str or not _PIN.match(pin):
+        return None
+    return pin.removeprefix("sha256:")
 
 
 @dataclasses.dataclass(frozen=True)
