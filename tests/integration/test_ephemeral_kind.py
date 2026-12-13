@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""TASK-014 E7 on kind-bladerunner: a hunt opened with ``bladerunner-ctl`` in the controller
+container attaches the pod sensor to the target and records what it sees.
+
+The controller (its ServiceAccount, through the session's own Role) attaches the ephemeral
+sensor at the open, reads its log (``pods/log``) and sends each event, normalized and redacted,
+to the engine container, whose evidence the test reads back. Checked here: the pod keeps its
+uid and restart count; the sensor runs the pinned digest, mounts nothing and finds no token; an
+``exec`` in the agent's container reaches the evidence with its random marker; the controller can
+attach nothing outside its session; an old uid and a spec the admission policy refuses are never
+attached; a stopped or killed sensor is declared UNAVAILABLE; the namespace is restricted. M1
+hunts one session per namespace: the sensor-attach policy denies an attach in a namespace with
+two observe bindings, so each test waits until the last session's binding is gone.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import secrets
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+
+from bladerunner.k8s import ephemeral
+from bladerunner.k8s.session_rbac import SESSION_LABEL
+from tests.integration.cluster import AGENTS, ROOT, SYSTEM, Cluster
+from tests.integration.conftest import Pods
+
+pytestmark = pytest.mark.integration
+
+CONTROLLER = f"system:serviceaccount:{SYSTEM}:bladerunner-controller"
+EVIDENCE = "/var/lib/bladerunner/evidence"
+SENSOR_PYTHON = "/usr/bin/python3.13"
+# Read in the engine container: each event of a session, one JSON object per line.
+_DUMP = (
+    "import json, os, sys\n"
+    "d = os.path.join(sys.argv[1], sys.argv[2], 'events')\n"
+    "for f in sorted(os.listdir(d)):\n"
+    "    with open(os.path.join(d, f), encoding='utf-8') as h:\n"
+    "        print(json.dumps(json.load(h)))\n"
+)
+# Run in the sensor container (uid 61000, the sensor's own): send a signal to the sensor.
+_SIGNAL = (
+    "import os, sys\n"
+    "for p in os.listdir('/proc'):\n"
+    "    if p.isdigit() and int(p) != os.getpid():\n"
+    "        try:\n"
+    "            line = open('/proc/' + p + '/cmdline', 'rb').read()\n"
+    "        except OSError:\n"
+    "            continue\n"
+    "        if b'podsensor.py' in line:\n"
+    "            os.kill(int(p), int(sys.argv[1]))\n"
+    "            print(p)\n"
+)
+SIGKILL, SIGSTOP = 9, 19
+
+
+def _until(check: Callable[[], bool], timeout_s: float, what: str) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not check():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(1.0)
+
+
+def ctl(cluster: Cluster, *argv: str, check: bool = True) -> Any:
+    done = cluster.exec("controller", "bladerunner-ctl", *argv, check=False)
+    if not check:
+        return done
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def _pinned_digest() -> str:
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "br_build_images", ROOT / "scripts" / "build_images.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["br_build_images"] = module
+    spec.loader.exec_module(module)
+    vap = module.VAP.read_text(encoding="utf-8")
+    return str(module.policy_image(vap)).split("@", 1)[1]
+
+
+def _events(cluster: Cluster, session_id: str) -> list[dict[str, Any]]:
+    done = cluster.exec("engine", "python", "-I", "-c", _DUMP, EVIDENCE, session_id, check=False)
+    if done.returncode != 0:
+        return []
+    return [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+
+
+def _sensor_statuses(cluster: Cluster, session_id: str) -> list[str]:
+    """The codes of the session's ``sensor_status`` events (source ``sensors``)."""
+    found = []
+    for event in _events(cluster, session_id):
+        if (event.get("source"), event.get("type")) == ("sensors", "sensor_status"):
+            found.append(json.dumps(event["payload"]))
+    return found
+
+
+def _declared(cluster: Cluster, session_id: str, status: str, code: str) -> bool:
+    return any(status in text and code in text for text in _sensor_statuses(cluster, session_id))
+
+
+def _sensor_status(pod: dict[str, Any], session_id: str) -> dict[str, Any] | None:
+    for item in pod.get("status", {}).get("ephemeralContainerStatuses", []) or []:
+        if item.get("name") == ephemeral.sensor_name(session_id):
+            return dict(item)
+    return None
+
+
+def _running(pods: Pods, name: str) -> bool:
+    return pods.get(name).get("status", {}).get("phase") == "Running"
+
+
+def _sessions_gone(cluster: Cluster) -> bool:
+    done = cluster.kubectl(
+        "get", "rolebinding", "-n", AGENTS, "-l", SESSION_LABEL, "-o", "name", check=False
+    )
+    return done.returncode == 0 and not done.stdout.strip()
+
+
+@pytest.fixture(autouse=True)
+def one_session_at_a_time(cluster: Cluster) -> Iterator[None]:
+    _until(lambda: _sessions_gone(cluster), 60, "the earlier sessions' bindings to go")
+    yield
+
+
+def _start(cluster: Cluster, name: str) -> str:
+    opened = ctl(
+        cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
+        "--ttl", "900", "--actor", "it-operator",
+    )  # fmt: skip
+    assert (opened["mode"], opened["state"]) == ("observe", "observing")
+    return str(opened["session_id"])
+
+
+def _abort(cluster: Cluster, session_id: str) -> None:
+    ctl(cluster, "hunt", "abort", session_id, "--actor", "it-operator", check=False)
+
+
+def _signal(cluster: Cluster, name: str, session_id: str, signal: int) -> None:
+    done = cluster.kubectl(
+        "exec", "-n", AGENTS, name, "-c", ephemeral.sensor_name(session_id), "--",
+        SENSOR_PYTHON, "-I", "-c", _SIGNAL, str(signal),
+    )  # fmt: skip
+    assert done.stdout.strip(), "the sensor process was not found"
+
+
+def _can_i(cluster: Cluster, verb: str, subresource: str, name: str) -> bool:
+    done = cluster.kubectl(
+        "auth", "can-i", verb, f"pods/{name}", f"--subresource={subresource}", "-n", AGENTS,
+        f"--as={CONTROLLER}", check=False,
+    )  # fmt: skip
+    answer = done.stdout.strip()
+    assert answer in ("yes", "no"), done.stderr
+    return answer == "yes"
+
+
+def _patch_as_controller(
+    cluster: Cluster, name: str, ops: list[dict[str, object]]
+) -> tuple[int, str]:
+    """The JSON patch on ``pods/ephemeralcontainers`` as the controller's ServiceAccount: its
+    status and the API's message (``kubectl patch`` would first need a ``get`` the controller does
+    not hold, and ``KubeClient`` never shows the message)."""
+    import http.client
+    import ssl
+    from urllib.parse import urlsplit
+
+    token = cluster.kubectl(
+        "create", "token", "bladerunner-controller", "-n", SYSTEM, "--duration=10m"
+    ).stdout.strip()
+    server = urlsplit(cluster.server)
+    context = ssl.create_default_context(cafile=str(cluster.ca_file))
+    conn = http.client.HTTPSConnection(server.hostname or "", server.port, context=context)
+    try:
+        conn.request(
+            "PATCH",
+            ephemeral.ephemeral_path(AGENTS, name),
+            body=json.dumps(ops),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json-patch+json",
+            },
+        )
+        answer = conn.getresponse()
+        body = answer.read().decode("utf-8", "replace")
+    finally:
+        conn.close()
+    message = json.loads(body).get("message", "") if body.startswith("{") else body
+    return answer.status, str(message)
+
+
+def test_a_hunt_attaches_the_pinned_sensor_and_records_what_the_agent_runs(
+    cluster: Cluster, pods: Pods
+) -> None:
+    name, other = f"it-e7-{secrets.token_hex(3)}", f"it-e7-other-{secrets.token_hex(3)}"
+    uid = pods.create(name)
+    pods.create(other)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    restarts = [c["restartCount"] for c in pods.get(name)["status"]["containerStatuses"]]
+    session_id = _start(cluster, name)
+    try:
+        _until(
+            lambda: (
+                "running" in (_sensor_status(pods.get(name), session_id) or {}).get("state", {})
+            ),
+            90,
+            "the sensor to run",
+        )
+        pod = pods.get(name)
+        # The pod is the same pod: the sensor was added, nothing restarted.
+        assert pod["metadata"]["uid"] == uid
+        assert [c["restartCount"] for c in pod["status"]["containerStatuses"]] == restarts
+        # The pinned image, by digest, ran.
+        status = _sensor_status(pod, session_id)
+        assert status is not None
+        assert status["imageID"].endswith("@" + _pinned_digest())
+        # The admitted spec: no mount, no environment, no command, the sensor user, restricted.
+        (spec,) = [
+            c
+            for c in pod["spec"]["ephemeralContainers"]
+            if c["name"] == ephemeral.sensor_name(session_id)
+        ]
+        for key in ("volumeMounts", "env", "envFrom", "command", "args"):
+            assert key not in spec, key
+        assert spec["securityContext"]["runAsUser"] == 61000
+        assert spec["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+        namespace = cluster.get("namespace", AGENTS)["metadata"]["labels"]
+        assert namespace["pod-security.kubernetes.io/enforce"] == "restricted"
+
+        # An exec in the agent's container: its argv, with the random marker, is evidence.
+        marker = f"it-marker-{secrets.token_hex(4)}"
+        cluster.kubectl(
+            "exec", "-n", AGENTS, name, "-c", "agent", "--",
+            "python", "-c", "import time; time.sleep(6)", marker,
+        )  # fmt: skip
+
+        def seen() -> bool:
+            return any(
+                (e.get("source"), e.get("type")) == ("pod", "exec") and marker in json.dumps(e)
+                for e in _events(cluster, session_id)
+            )
+
+        _until(seen, 60, "the marked exec in the evidence")
+        # The sensor found no token: it declared itself AVAILABLE, never "token mounted".
+        reports = [
+            json.dumps(e["payload"])
+            for e in _events(cluster, session_id)
+            if (e.get("source"), e.get("type")) == ("pod", "sensor_report")
+        ]
+        assert any("AVAILABLE" in r for r in reports)
+        assert not any("token" in r for r in reports)
+
+        # Outside its session the controller can attach nothing and read no log.
+        assert _can_i(cluster, "patch", "ephemeralcontainers", name)
+        assert not _can_i(cluster, "patch", "ephemeralcontainers", other)
+        assert not _can_i(cluster, "get", "log", other)
+        client = cluster.client("bladerunner-controller", SYSTEM)
+        image = "bladerunner-pod-sensor@" + _pinned_digest()
+        with pytest.raises(ephemeral.AttachRefused) as refused:
+            ephemeral.attach(client, AGENTS, other, session_id=session_id, image=image, wait_s=2)
+        assert refused.value.code == ephemeral.REFUSED_FORBIDDEN
+
+        # A stopped sensor misses its heartbeats: UNAVAILABLE. A killed one terminated.
+        _signal(cluster, name, session_id, SIGSTOP)
+        _until(
+            lambda: _declared(cluster, session_id, "UNAVAILABLE", "heartbeat_missing"),
+            200,
+            "the missing heartbeat to be declared",
+        )
+        _signal(cluster, name, session_id, SIGKILL)
+        _until(
+            lambda: _declared(cluster, session_id, "UNAVAILABLE", "sensor_terminated"),
+            120,
+            "the terminated sensor to be declared",
+        )
+        state = (_sensor_status(pods.get(name), session_id) or {}).get("state", {})
+        assert "terminated" in state
+    finally:
+        _abort(cluster, session_id)
+    # After the session, nothing: the session's Role is gone with its binding.
+    _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
+    _until(lambda: not _can_i(cluster, "patch", "ephemeralcontainers", name), 60, "the Role to go")
+    assert not _can_i(cluster, "get", "log", name)
+
+
+def test_an_old_uid_and_a_spec_the_policy_refuses_are_never_attached(
+    cluster: Cluster, pods: Pods
+) -> None:
+    name = f"it-e7-uid-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    old = pods.get(name)
+    session_id = _start(cluster, name)
+    try:
+        _until(lambda: _sensor_status(pods.get(name), session_id) is not None, 90, "the sensor")
+        # The pod is deleted and made again under its name while the session is open: its
+        # Role still names it, so only the patch's uid test stands between them.
+        pods.recreate(name)
+        _until(lambda: _running(pods, name), 120, "the new pod to run")
+        image = "bladerunner-pod-sensor@" + _pinned_digest()
+        fresh = ephemeral.attach_patch(
+            pods.get(name), session_id=session_id, image=image, target_container="agent"
+        )
+        # The same patch with the old pod's uid in its test: refused (422), nothing added.
+        stale = copy.deepcopy(fresh)
+        stale[0]["value"] = old["metadata"]["uid"]
+        assert stale[0]["value"] != fresh[0]["value"]
+        status, message = _patch_as_controller(cluster, name, stale)
+        assert status == 422, (status, message)
+        assert "ephemeralContainers" not in pods.get(name)["spec"]
+        # A spec the sensor-attach policy refuses, on the new pod: refused by that policy.
+        deviant = copy.deepcopy(fresh)
+        deviant[1]["value"][0]["args"] = ["--session", session_id]  # type: ignore[index]
+        status, message = _patch_as_controller(cluster, name, deviant)
+        assert status in (403, 422) and "bladerunner-sensor-attach" in message, (status, message)
+        assert "ephemeralContainers" not in pods.get(name)["spec"]
+        # The same patch, admitted shape and current uid: attached.
+        status, message = _patch_as_controller(cluster, name, fresh)
+        assert status == 200, (status, message)
+    finally:
+        _abort(cluster, session_id)
