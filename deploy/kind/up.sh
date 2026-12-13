@@ -116,6 +116,12 @@ YAML
 images="$(grep -E '^\s*(- )?image:' "$work/bladerunner-system.yaml" | awk '{print $NF}' | sort -u)"
 [ "$images" = "$IMAGE_NAME@$digest" ] || die "rendered images are not $IMAGE_NAME@$digest: $images"
 k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.yaml")"
+# Without any of its three admission policy bindings the granter can bind itself anything and the
+# controller can attach anything (SECURITY.md): each is read back and must deny (security M5).
+for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach; do
+  actions="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.validationActions}' | tr -d '\r')"
+  [[ "$actions" == *Deny* ]] || die "the admission policy binding $vapb is missing or does not deny"
+done
 # E5: the observe ClusterRole of earlier deployments is gone (a session's own Role replaced it).
 k delete clusterrole bladerunner-session-observe --ignore-not-found
 # The policy files are mounted with subPath, which never sees a ConfigMap update: restart the

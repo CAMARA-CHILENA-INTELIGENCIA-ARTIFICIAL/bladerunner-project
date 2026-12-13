@@ -235,7 +235,9 @@ def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
     anything and the controller can attach anything. After applying the manifests, up.sh reads
     each of the three bindings back and stops unless it exists with ``Deny``."""
     lines = _up_lines()
-    applied = max(i for i, line in enumerate(lines) if "bladerunner-system.yaml" in line)
+    applied = next(
+        i for i, line in enumerate(lines) if "bladerunner-system.yaml" in line and " apply " in line
+    )
     text = "\n".join(lines[applied:])
     assert "validatingadmissionpolicybinding" in text
     for name in (
