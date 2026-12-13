@@ -228,3 +228,22 @@ def test_up_prunes_the_controller_configs_of_earlier_contents() -> None:
     text = "\n".join(lines[min(prune) :])
     assert "delete configmap" in text
     assert "$current" in text  # the rendered name is kept
+
+
+def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
+    """V1 fix wave V8 (security M5): with a policy binding missing, the granter can bind itself
+    anything and the controller can attach anything. After applying the manifests, up.sh reads
+    each of the three bindings back and stops unless it exists with ``Deny``."""
+    lines = _up_lines()
+    applied = max(i for i, line in enumerate(lines) if "bladerunner-system.yaml" in line)
+    text = "\n".join(lines[applied:])
+    assert "validatingadmissionpolicybinding" in text
+    for name in (
+        "bladerunner-session-rolebinding",
+        "bladerunner-session-role",
+        "bladerunner-sensor-attach",
+    ):
+        assert name in text, name
+    assert "validationActions" in text and "Deny" in text
+    check = next(i for i, line in enumerate(lines) if "validationActions" in line)
+    assert any("die" in line for line in lines[check : check + 4])
