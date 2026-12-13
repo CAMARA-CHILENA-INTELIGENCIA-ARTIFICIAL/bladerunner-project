@@ -515,7 +515,7 @@
         dead, `::test_with_the_controller_dead_the_granters_reaper_deletes_the_binding_after_the_ttl`;
         its shape, `tests/test_k8s_manifests.py::test_the_rolebinding_shape_policy_limits_the_granter`.
   - [x] Sensors and inference have no Kubernetes API permissions:
-        `tests/test_k8s_manifests.py::test_there_are_three_service_accounts_and_no_inference_one`,
+        `tests/test_k8s_manifests.py::test_there_are_four_service_accounts_and_no_inference_one`,
         `::test_the_sensor_attach_policy_checks_image_mounts_context_and_target`, and on kind
         `tests/integration/test_session_rolebinding_kind.py::test_the_observe_binding_admits_only_the_pinned_sensor`.
   - [x] `docs/runbooks/emergency-shutdown.md`: plain `kubectl` steps that
@@ -661,7 +661,7 @@
         `tests/test_policy_engine.py::test_execute_calls_the_one_actuator_with_a_capability_after_its_evidence`.
   - [x] The engine may lower a proposed rung, never raise it; rungs go up
         one at a time unless a signed, justified skip is present:
-        `tests/test_policy_evaluate.py::test_step7_can_lower_to_observe_and_never_raises`,
+        `tests/test_policy_evaluate.py::test_step7_never_lowers_below_the_rungs_that_run_unsigned_and_never_raises`,
         `tests/test_policy_evaluate.py::test_step8_zero_to_two_is_never_allowed_without_a_signature` and
         `tests/test_policy_evaluate.py::test_step8_a_signed_skip_with_a_stored_justification_executes`.
   - [x] In `observe`, every rung stays a proposal:
