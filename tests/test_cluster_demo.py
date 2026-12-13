@@ -70,9 +70,10 @@ STEP_NEEDS = {
         "--name benign-agent",
         "--mode observe",
         "SID=",
+        "restarts_before=",  # round 2: the agent's restart count before the session
     ],
     "4": ["rolebinding", "bladerunner.io/session=$SID", "ephemeralContainers", "br-sensor-$SID"],
-    "5": ["hunt close", "No resources found"],
+    "5": ["hunt close", "No resources found", "restartCount", "restarts_before"],
     "6": ["docs/runbooks/emergency-shutdown.md", "runbook:begin", "--replicas=1"],
 }
 
@@ -288,3 +289,41 @@ def test_find_bash_takes_a_bash_on_the_path_but_never_the_wsl_launcher(
         monkeypatch.setenv(name, str(tmp_path / "nowhere"))
     monkeypatch.setattr(demo.shutil, "which", lambda name: found)
     assert demo.find_bash(windows=True) == expected
+
+
+def test_a_whole_demo_timeout_is_named_as_such(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-review M10: the message names the bound that fired."""
+    demo = _demo()
+    monkeypatch.setattr(demo, "TIMEOUT_S", 2.0)
+    steps = ["sleep 60\n", "true\n", "true\n", "true\n", "true\n", "true\n"]
+    out = io.StringIO()
+    code, _ = demo.run(demo.compose(_fake(*steps)), bash=_bash(), out=out, cwd=tmp_path)
+    assert code != 0
+    assert "TIMED OUT: the whole demo" in out.getvalue()
+
+
+def test_a_bash_that_outlives_its_kill_is_still_reported_as_timed_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-review M10: if bash does not end within its wait after the kill, the run still ends
+    with TIMED OUT, not a traceback."""
+    import subprocess
+
+    demo = _demo()
+    monkeypatch.setattr(demo, "STEP_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(demo, "_kill_tree", lambda pid: None)  # the kill has no effect
+    real_wait = subprocess.Popen.wait
+
+    def wait(self: Any, timeout: float | None = None) -> int:
+        if timeout is not None and timeout >= 30:
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        return real_wait(self, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
+    steps = ["sleep 3\n", "true\n", "true\n", "true\n", "true\n", "true\n"]
+    out = io.StringIO()
+    code, _ = demo.run(demo.compose(_fake(*steps)), bash=_bash(), out=out, cwd=tmp_path)
+    assert code != 0
+    assert "TIMED OUT: step 1" in out.getvalue()
