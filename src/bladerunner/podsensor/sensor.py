@@ -12,10 +12,13 @@ with a rising sequence number and a heartbeat; the controller reads that stream 
 (``pods/log``). Each argv is bounded (``MAX_ARGV_ITEMS`` items of ``MAX_ARG_CHARS``), and the
 high-confidence secret shapes are omitted before anything is written, because the kubelet keeps
 this stdout as the container's log for the pod's life (W3): the value after a flag whose name looks
-sensitive, ``Authorization:`` header values, ``Bearer`` and ``Basic`` tokens, the password of a URL
-and an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` assignments
-(quoted or not; names ending in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS or PWD), the glued
-``-p`` of mysql and mariadb, the ``-p`` of sshpass and the ``-a`` of redis-cli (glued or apart),
+sensitive, the values of the ``Authorization``, ``Cookie``, ``Private-Token`` and ``X-*-Key``,
+``X-*-Token`` and ``X-*-Secret`` headers, ``Bearer`` and ``Basic`` tokens, the password of a URL
+and an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` and
+``NAME: value`` assignments (quoted or not; names ending in KEY, TOKEN, SECRET, PASSWORD, PASSWD,
+PASS or PWD), the well-known token prefixes (``AKIA``/``ASIA``, ``sk-``, ``xox?-``, ``gh?_``,
+``github_pat_``, ``glpat-`` and a JWT), the glued ``-p`` of mysql and mariadb, the ``-p`` of
+sshpass and the ``-a`` of redis-cli (glued or apart, a value that starts with ``-`` too),
 the password of curl's ``-u`` and ``--user``, and ``aws configure set``'s secret. The tool is
 recognised anywhere in the command line, behind ``sudo``, ``env``, ``timeout`` and the like, and
 with options before ``aws``'s subcommand. The controller redacts again before storing (ADR-011).
@@ -76,7 +79,10 @@ _SENSITIVE = re.compile(r"pass|secret|token|key|credential|auth|cookie|session",
 # The high-confidence shapes, redacted before anything is written (W3): the kubelet keeps this
 # stdout as the container's log for the pod's life, outside Bladerunner. The controller redacts
 # again before storing (ADR-011).
-_HEADER = re.compile(r"(?i)\b((?:proxy-)?authorization\s*:\s*)((?:bearer|basic)\s+)?[^\"'\r\n]+")
+_HEADER = re.compile(
+    r"(?i)\b((?:(?:proxy-)?authorization|(?:set-)?cookie|private-token"
+    r"|x-[a-z0-9-]{0,64}(?:key|token|secret))\s*:\s*)((?:bearer|basic)\s+)?[^\"'\r\n]+"
+)
 _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 # The scheme starts where no scheme character stands before it: tried at every position of a long
 # item, the pattern scanned to the item's end from each one (quadratic; V1, security I1).
@@ -86,7 +92,18 @@ _ASSIGNED = re.compile(
     r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd))="
     r"(?:'[^']*'|\"[^\"]*\"|[^\s&;\"']+)"
 )
-# Tools whose short flag takes a password: written together (``-pX``) and, for some, apart.
+# ``password: x`` and ``DB_PASSWORD:x``: the name, then a colon (V6, security M3).
+_COLON = re.compile(
+    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)\s*:[ \t]*)[^\s\"']+"
+)
+# Well-known token prefixes, each where no letter or digit stands before it (V6, security M3).
+_PREFIXED = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?:AKIA|ASIA)[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|xox[a-z]-[A-Za-z0-9-]{10,}"
+    r"|gh[a-z]_[A-Za-z0-9]{36,}|github_pat_\w{22,}|glpat-[\w-]{20,}"
+    r"|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*)"
+)
+# Tools whose short flag takes a password: written together (``-pX``) and, for some, apart; apart,
+# the next item is always the value, also when it starts with ``-`` (V6, code M-6).
 _GLUED_FLAG = {"mysql": "-p", "mariadb": "-p", "sshpass": "-p", "redis-cli": "-a"}
 _APART_FLAG = {"sshpass": "-p", "redis-cli": "-a"}
 _TCP_STATES = {
@@ -183,7 +200,7 @@ def _redact(argv: list[str]) -> list[str]:
     curl = False
     previous = ""
     for text in argv:
-        hidden = (apart is not None and previous == apart and not text.startswith("-")) or (
+        hidden = (apart is not None and previous == apart) or (
             aws == 3 and previous != "set" and _SENSITIVE.search(previous) is not None
         )
         if hidden:
@@ -212,6 +229,8 @@ def _redact(argv: list[str]) -> list[str]:
         text = _USERINFO.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _URL_TOKEN.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _ASSIGNED.sub(lambda m: m.group(1) + "=" + OMITTED, text)
+        text = _COLON.sub(lambda m: m.group(1) + OMITTED, text)
+        text = _PREFIXED.sub(OMITTED, text)
         out.append(text)
         previous = text
     return out

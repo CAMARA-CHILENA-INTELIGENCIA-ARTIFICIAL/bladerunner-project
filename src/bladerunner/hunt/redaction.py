@@ -560,6 +560,9 @@ def _hidden_under(name: str) -> int:
 # Commands whose short flag is a password: `-p` of mysql always (written together or apart), of
 # docker after the word `login`; `-p` of sshpass and `-a` of redis-cli (W3).
 _HIDDEN_VALUE_FLAGS = (("mysql", "-p"), ("mariadb", "-p"), ("sshpass", "-p"), ("redis-cli", "-a"))
+# Of those, the flags that always take a value: the next argument is hidden even when it starts
+# with ``-`` (V1 fix wave V6, code M-6: ``redis-cli -a -X...``). mysql's ``-p`` alone prompts.
+_ALWAYS_VALUE = frozenset({"sshpass", "redis-cli"})
 _LOGIN_P = frozenset({"docker", "podman", "nerdctl"})
 
 
@@ -580,6 +583,7 @@ class _Arguments:
         self._is_curl = False
         self._is_docker = False
         self._hidden_value_flag: str | None = None
+        self._always_value = False
         self._aws = 0  # 1: aws, 2: aws configure, 3: aws configure set
 
     def read(self, item: object) -> tuple[int, int]:
@@ -589,7 +593,7 @@ class _Arguments:
         hidden = _hidden_after(previous, item, self._is_curl)
         is_option = isinstance(text, str) and text.startswith("-")
         flag = self._hidden_value_flag
-        if flag is not None and _quoted(previous) == flag and not is_option:
+        if flag is not None and _quoted(previous) == flag and (self._always_value or not is_option):
             return _TEXT_AND_NUMBERS, 0
         before = _quoted(previous)
         if (
@@ -618,8 +622,10 @@ class _Arguments:
         for name, flag in _HIDDEN_VALUE_FLAGS:
             if command.startswith(name):
                 self._hidden_value_flag = flag
+                self._always_value = name in _ALWAYS_VALUE
         if self._is_docker and text == "login":
             self._hidden_value_flag = "-p"
+            self._always_value = False
         return hidden, 0
 
 
