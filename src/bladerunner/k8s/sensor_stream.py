@@ -73,6 +73,7 @@ from typing import Final, Protocol
 
 from bladerunner.controller.wire import RequestRefused, WireError
 from bladerunner.k8s.client import KubeError
+from bladerunner.k8s.ephemeral import sensor_name
 
 logger = logging.getLogger(__name__)
 
@@ -108,11 +109,12 @@ def log_path(namespace: str, pod: str) -> str:
     return f"/api/v1/namespaces/{namespace}/pods/{pod}/log"
 
 
-def log_query(session_id: str) -> dict[str, str]:
-    """The query that follows the session's own sensor container, and no other container."""
+def log_query(session_id: str, generation: int = 0) -> dict[str, str]:
+    """The query that follows the session's own sensor container (the open's, or the
+    ``generation``-th extension's), and no other container."""
     if type(session_id) is not str or not _SESSION_ID.fullmatch(session_id):
         raise ValueError("bad session id")
-    return {"container": f"br-sensor-{session_id}", "follow": "true"}
+    return {"container": sensor_name(session_id, generation), "follow": "true"}
 
 
 def _no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:

@@ -3,7 +3,10 @@
 """The ephemeral sensor container and the patch that attaches it (TASK-014, ADR-014 5).
 
 The container is exactly what the ``bladerunner-sensor-attach`` admission policy admits
-(``deploy/k8s/bladerunner-system/vap-sensor-attach.yaml``): named ``br-sensor-<session>``, the
+(``deploy/k8s/bladerunner-system/vap-sensor-attach.yaml``): named ``br-sensor-<session>`` at the
+session's open and ``br-sensor-<session>-<n>`` for the sensor of its n-th signed extension (``n``
+from 1 to ``hunt.session.MAX_EXTENSIONS``; the sensor runs a fixed lifetime, so each extension
+gets a fresh one, TASK-014 E7 ruling), the
 sensor image by digest with ``imagePullPolicy: Never``, the image's own entrypoint (no command,
 no args, no working folder), no environment, no mount, no terminal, the sensor user 61000:61000,
 non-root and restricted. It shares the target container's process namespace
@@ -22,8 +25,10 @@ declares is checked; a container image whose own ``USER`` is 61000 is not visibl
 its first container as the target of ``targetContainerName``, and sends the patch. The session's
 observe Role is created by the granter from the engine's sender thread, so a refusal (403) is
 tried again every ``ATTACH_RETRY_S`` for ``ATTACH_WAIT_S`` at most; every other failure is a
-fixed code (``AttachRefused``). ``sensor_terminated`` reads the sensor's own state from the pod's
-``ephemeralContainerStatuses``.
+fixed code (``AttachRefused``). A patch whose answer was lost (a transport or server error) may
+have been applied: the pod is read again, and a sensor of that name on it is attached; one the pod
+cannot be read to confirm is ``attach_unconfirmed``. ``sensor_terminated`` reads the sensor's own
+state from the pod's ``ephemeralContainerStatuses``.
 """
 
 from __future__ import annotations
@@ -34,6 +39,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Protocol
 
+from bladerunner.hunt.session import MAX_EXTENSIONS
 from bladerunner.k8s.client import Forbidden, KubeError, NotFound, Unprocessable
 
 SENSOR_UID: Final = 61000
@@ -48,6 +54,8 @@ REFUSED_NOT_FOUND: Final = "target_not_found"
 REFUSED_FORBIDDEN: Final = "attach_forbidden"  # no rights (yet) after the wait
 REFUSED_INVALID: Final = "attach_invalid"  # the uid test failed, or the admission refused it
 REFUSED_FAILED: Final = "attach_failed"
+REFUSED_UNCONFIRMED: Final = "attach_unconfirmed"  # its answer was lost and the pod is unreadable
+MAX_GENERATION: Final = MAX_EXTENSIONS  # br-sensor-<session>-<n>: one sensor per extension
 
 ATTACH_WAIT_S: Final = 15.0  # how long a refusal is tried again: the grant is on its way
 ATTACH_RETRY_S: Final = 0.5
@@ -55,6 +63,7 @@ ATTACH_RETRY_S: Final = 0.5
 _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+_SENSOR_NAME: Final = re.compile(r"^br-sensor-(hs-[0-9a-f]{16})(?:-([1-9][0-9]*))?$")
 _SENSOR_IMAGE: Final = re.compile(r"^bladerunner-pod-sensor@sha256:[0-9a-f]{64}$")
 _IMAGE: Final = re.compile(
     r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
@@ -70,8 +79,28 @@ class AttachRefused(Exception):
         self.code = code
 
 
-def sensor_name(session_id: str) -> str:
-    return SENSOR_PREFIX + session_id
+def _generation(generation: object) -> int:
+    if type(generation) is not int or not 0 <= generation <= MAX_GENERATION:
+        raise ValueError(f"a sensor's generation is 0 to {MAX_GENERATION}")
+    return generation
+
+
+def sensor_name(session_id: str, generation: int = 0) -> str:
+    """``br-sensor-<session>`` (the open's sensor, ``generation`` 0) or ``-<n>`` (the n-th
+    extension's); ``ValueError`` past ``MAX_GENERATION``."""
+    suffix = f"-{generation}" if _generation(generation) else ""
+    return SENSOR_PREFIX + session_id + suffix
+
+
+def parse_sensor_name(name: object) -> tuple[str, int] | None:
+    """The session and the generation a sensor's name says, or None for any other name."""
+    match = _SENSOR_NAME.fullmatch(name) if isinstance(name, str) else None
+    if match is None:
+        return None
+    generation = int(match[2]) if match[2] is not None else 0
+    if match[2] is not None and not 1 <= generation <= MAX_GENERATION:
+        return None
+    return match[1], generation
 
 
 def pod_path(namespace: str, pod: str) -> str:
@@ -84,8 +113,11 @@ def ephemeral_path(namespace: str, pod: str) -> str:
     return f"{pod_path(namespace, pod)}/ephemeralcontainers"
 
 
-def sensor_container(*, session_id: str, image: str, target_container: str) -> dict[str, Any]:
+def sensor_container(
+    *, session_id: str, image: str, target_container: str, generation: int = 0
+) -> dict[str, Any]:
     """The sensor's ephemeral container, or ``ValueError`` for a bad part."""
+    _generation(generation)
     if (
         type(session_id) is not str
         or not _SESSION_ID.fullmatch(session_id)
@@ -96,7 +128,7 @@ def sensor_container(*, session_id: str, image: str, target_container: str) -> d
     ):
         raise ValueError("bad parts for a sensor container")
     return {
-        "name": sensor_name(session_id),
+        "name": sensor_name(session_id, generation),
         "image": image,
         "imagePullPolicy": "Never",
         "targetContainerName": target_container,
@@ -119,12 +151,11 @@ def _runs_as_sensor(context: object) -> bool:
 
 
 def _is_sensor(container: Mapping[str, Any]) -> bool:
-    """An earlier hunt's sensor: named ``br-sensor-<session>`` and running the sensor image."""
-    name, image = container.get("name"), container.get("image")
+    """An earlier sensor, of this hunt or another: named ``br-sensor-<session>[-<n>]`` and
+    running the sensor image."""
+    image = container.get("image")
     return (
-        isinstance(name, str)
-        and name.startswith(SENSOR_PREFIX)
-        and _SESSION_ID.fullmatch(name[len(SENSOR_PREFIX) :]) is not None
+        parse_sensor_name(container.get("name")) is not None
         and isinstance(image, str)
         and _SENSOR_IMAGE.fullmatch(image) is not None
     )
@@ -138,11 +169,19 @@ def _containers(spec: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
 
 
 def attach_patch(
-    pod: Mapping[str, Any], *, session_id: str, image: str, target_container: str
+    pod: Mapping[str, Any],
+    *,
+    session_id: str,
+    image: str,
+    target_container: str,
+    generation: int = 0,
 ) -> list[dict[str, object]]:
     """The JSON patch that attaches the sensor to ``pod``, or ``AttachRefused``."""
     container = sensor_container(
-        session_id=session_id, image=image, target_container=target_container
+        session_id=session_id,
+        image=image,
+        target_container=target_container,
+        generation=generation,
     )
     metadata = pod.get("metadata")
     uid = metadata.get("uid") if isinstance(metadata, Mapping) else None
@@ -200,6 +239,7 @@ def attach(
     wait_s: float = ATTACH_WAIT_S,
     pause: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    generation: int = 0,
 ) -> str:
     """Attach the session's sensor to ``pod`` and return the target container's name, or
     ``AttachRefused`` with a fixed code. See the module."""
@@ -214,7 +254,13 @@ def attach(
     target = target_container(found)
     if target is None:
         raise AttachRefused(REFUSED_NO_TARGET)
-    ops = attach_patch(found, session_id=session_id, image=image, target_container=target)
+    ops = attach_patch(
+        found,
+        session_id=session_id,
+        image=image,
+        target_container=target,
+        generation=generation,
+    )
     deadline = clock() + wait_s
     while True:
         try:
@@ -230,17 +276,31 @@ def attach(
         except NotFound:
             raise AttachRefused(REFUSED_NOT_FOUND) from None
         except KubeError:
+            # The answer may be lost and the patch applied: what does the pod say?
+            if _was_applied(client, namespace, pod, sensor_name(session_id, generation)):
+                return target
             raise AttachRefused(REFUSED_FAILED) from None
         return target
 
 
-def sensor_terminated(pod: Mapping[str, Any], session_id: str) -> bool:
+def _was_applied(client: _PodApi, namespace: str, pod: str, name: str) -> bool:
+    """Whether the pod holds the sensor ``name``; ``attach_unconfirmed`` if it cannot be read."""
+    try:
+        found = client.get(pod_path(namespace, pod))
+    except KubeError:
+        raise AttachRefused(REFUSED_UNCONFIRMED) from None
+    spec = found.get("spec")
+    earlier = _containers(spec, "ephemeralContainers") if isinstance(spec, Mapping) else []
+    return any(c.get("name") == name for c in earlier)
+
+
+def sensor_terminated(pod: Mapping[str, Any], session_id: str, generation: int = 0) -> bool:
     """Whether the pod's status says the session's sensor container terminated."""
     status = pod.get("status")
     found = status.get("ephemeralContainerStatuses") if isinstance(status, Mapping) else None
     if not isinstance(found, list):
         return False
-    name = sensor_name(session_id)
+    name = sensor_name(session_id, generation)
     for item in found:
         if isinstance(item, Mapping) and item.get("name") == name:
             state = item.get("state")
