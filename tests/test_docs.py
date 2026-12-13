@@ -61,3 +61,43 @@ def test_the_operator_guide_documents_the_signer_deployment() -> None:
         "location",
     ):
         assert fact in text, f"docs/operators.md does not mention {fact!r}"
+
+
+_CITED = r"tests/[\w/]+\.py::\w+(?:::\w+)?"
+
+
+def _defined(path: Path) -> set[str]:
+    """The test names ``path`` defines: its functions and ``Class::method``."""
+    import ast
+
+    names: set[str] = set()
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            names |= {
+                f"{node.name}::{item.name}"
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+    return names
+
+
+def test_every_test_the_documents_cite_exists() -> None:
+    """V1 fix wave (code I-1, QA I-1): a criterion that cites a renamed test is a dead reference
+    Cowork's closing check finds. Every ``tests/<file>.py::<name>`` cited in TASKS.md, SECURITY.md
+    and docs/ names a test that is defined."""
+    import re
+
+    documents = [ROOT / "TASKS.md", ROOT / "SECURITY.md", *sorted((ROOT / "docs").rglob("*.md"))]
+    cited: set[str] = set()
+    for document in documents:
+        cited |= set(re.findall(_CITED, document.read_text(encoding="utf-8")))
+    assert len(cited) > 20  # the documents do cite tests: the pattern still finds them
+    dead = []
+    for reference in sorted(cited):
+        file, name = reference.split("::", 1)
+        path = ROOT / file
+        if not path.is_file() or name not in _defined(path):
+            dead.append(reference)
+    assert dead == []
