@@ -580,3 +580,202 @@ def test_the_stream_read_timeout_must_be_a_positive_number(
     with pytest.raises(ValueError):
         list(client.stream_lines("/api/v1/x/log", None, 50, read_timeout_s=bad))
     assert api.requests == []
+
+
+# --- e2 re-review N7: a declaration is kept until it is sent ---------------------------------------
+
+
+class _Flaky:
+    """A status channel that fails its first ``failures`` calls with a wire error."""
+
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.sent: list[tuple[str, str, str]] = []
+
+    def __call__(self, session_id: str, status: str, reason: str) -> None:
+        from bladerunner.controller.wire import WireError
+
+        if self.failures > 0:
+            self.failures -= 1
+            raise WireError("the engine socket dropped the connection")
+        self.sent.append((session_id, status, reason))
+
+
+def test_a_declaration_lost_on_the_wire_is_sent_again() -> None:
+    spy, flaky, clock = Spy(), _Flaky(1), Clock()
+    stream = SensorStream(SESSION, spy.record, flaky, clock=clock)
+    stream.feed(_line(1))
+    stream.feed(_line(5))  # a gap: DEGRADED sequence_gap, lost on the wire
+    assert flaky.sent == []
+    stream.check()  # the next check sends it again
+    assert flaky.sent == [(SESSION, "DEGRADED", "sequence_gap")]
+    stream.check()
+    stream.feed(_line(9))  # another gap: declared once only
+    assert flaky.sent == [(SESSION, "DEGRADED", "sequence_gap")]
+
+
+def test_a_declaration_is_tried_a_bounded_number_of_times() -> None:
+    spy, flaky = Spy(), _Flaky(1000)
+    stream = SensorStream(SESSION, spy.record, flaky, clock=Clock())
+    stream.feed(b"not json")
+    for _ in range(50):
+        stream.check()
+    assert 1000 - flaky.failures == sensor_stream.MAX_DECLARE_ATTEMPTS
+    assert stream.feed(_line(1)) == "recorded"  # the stream goes on
+
+
+def test_a_declaration_is_not_sent_after_the_close() -> None:
+    spy, flaky = Spy(), _Flaky(1)
+    stream = SensorStream(SESSION, spy.record, flaky, clock=Clock())
+    stream.feed(b"not json")
+    stream.close()
+    stream.check()
+    assert flaky.sent == []
+
+
+# --- e2 re-review N1: the heartbeat is checked on its own timer --------------------------------------
+
+
+def _endless(stream: SensorStream, line: Any) -> Iterator[bytes | None]:
+    """One connection that never ends while the stream is open: ``line(n)`` every few ms, or
+    nothing at all (a line without its newline, held open)."""
+    import time
+
+    n = 0
+    while not stream.closed:
+        time.sleep(0.005)
+        n += 1
+        if line is not None:
+            yield line(n)
+
+
+class _Held:
+    def __init__(self, stream: SensorStream, line: Any) -> None:
+        self.stream, self.line = stream, line
+
+    def stream_lines(self, *args: Any, **kwargs: Any) -> Iterator[bytes | None]:
+        return _endless(self.stream, self.line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        lambda n: b"garbage that is not json",
+        lambda n: _line(2**53 - 1) if n == 1 else _line(7),  # a seq jump, then only replays
+        None,  # an endless line: nothing ever arrives
+    ],
+    ids=["garbage", "seq_jump_then_replays", "endless_line"],
+)
+def test_a_connection_held_open_without_heartbeats_is_unavailable(line: Any) -> None:
+    import threading
+    import time
+
+    spy = Spy()
+    stream = SensorStream(
+        SESSION, spy.record, spy.status, clock=time.monotonic, heartbeat_timeout_s=0.3
+    )
+    reader = threading.Thread(
+        target=sensor_stream.read_sensor, args=(_Held(stream, line), "agents", "agent-0", stream)
+    )
+    timer = threading.Thread(target=sensor_stream.keep_checking, args=(stream, 0.05))
+    reader.start()
+    timer.start()
+    try:
+        deadline = time.monotonic() + 10
+        while (SESSION, "UNAVAILABLE", "heartbeat_missing") not in spy.statuses:
+            assert time.monotonic() < deadline, spy.statuses
+            time.sleep(0.02)
+    finally:
+        stream.close()
+        reader.join(5)
+        timer.join(5)
+    assert not reader.is_alive() and not timer.is_alive()
+
+
+def test_the_timer_stops_at_the_close() -> None:
+    import threading
+
+    stream = _stream(Spy())
+    timer = threading.Thread(target=sensor_stream.keep_checking, args=(stream, 30.0))
+    timer.start()
+    stream.close()
+    timer.join(5)
+    assert not timer.is_alive()
+    with pytest.raises(ValueError):
+        sensor_stream.keep_checking(stream, 0)
+
+
+# --- --until: the session's expiry ends the reading ------------------------------------------------
+
+
+def test_the_stream_closes_at_the_sessions_expiry_and_an_extension_moves_it() -> None:
+    spy, clock = Spy(), Clock()
+    wall = [100.0]
+    stream = SensorStream(
+        SESSION, spy.record, spy.status, clock=clock, expires_at=160.0, wall=lambda: wall[0]
+    )
+    wall[0] = 150.0
+    stream.check()
+    assert not stream.closed
+    stream.extend(260.0)
+    wall[0] = 200.0
+    stream.check()
+    assert not stream.closed
+    wall[0] = 260.0
+    clock.now += 10_000  # long silent too: nothing is declared after the expiry
+    stream.check()
+    assert stream.closed
+    assert spy.statuses == []
+    assert stream.feed(_line(1)) == "closed"
+
+
+# --- e2 re-review N2: a terminated sensor's log is not read again and again ------------------------
+
+
+def test_after_the_sensor_terminated_the_log_is_read_no_more() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    client = _Connections([_line(1), _line(2)])  # the log ends: the container stopped
+    asked: list[int] = []
+
+    def terminated() -> bool:
+        asked.append(1)
+        return True
+
+    pauses = sensor_stream.read_sensor(
+        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=terminated
+    )
+    assert pauses is None
+    assert len(client.asked) == 1 and asked == [1]
+    assert spy.statuses == [(SESSION, "UNAVAILABLE", "sensor_terminated")]
+    assert stream.counts["recorded"] == 2
+
+
+def test_a_failed_read_of_a_terminated_sensor_is_drained_once() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    client = _Connections(
+        [_line(1), TransportError("GET failed: ConnectionResetError")],
+        [_line(1), _line(2), _line(3)],  # the whole log, once more: the lines the failure cut
+    )
+    sensor_stream.read_sensor(
+        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=lambda: True
+    )
+    assert len(client.asked) == 2
+    assert stream.counts["recorded"] == 3 and stream.counts["duplicates"] == 1
+    assert spy.statuses == [(SESSION, "UNAVAILABLE", "sensor_terminated")]
+
+
+def test_a_sensor_whose_state_cannot_be_read_is_read_again() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    client = _Connections([_line(1)], [_line(2)], stream.close)
+
+    def unknown() -> bool:
+        raise TransportError("GET failed: TimeoutError")
+
+    sensor_stream.read_sensor(
+        client, "agents", "agent-0", stream, pause=lambda s: stream.closed, terminated=unknown
+    )
+    assert len(client.asked) == 3
+    assert spy.statuses == []
