@@ -45,6 +45,15 @@
   - The actuator's `canceled_partial` (a cancel after a call had started) is recorded by the
     engine as `apply_failed`. For a rung actuator that makes more than one call that is a
     negative claim against rule 5: map `canceled_partial` to "authorized, possibly applied".
+- **Known limits (carried from the M1-C V1 review, code I-2 and I-4):**
+  - `enforce` sessions open without a signature: `session.open` only checks the loaded policy
+    version, which a compromised controller can read. Harmless while nothing proposes; before
+    rungs 1–2 run unsigned from detectors (with TASK-026), an `enforce` open (or a promotion
+    from `observe` to `enforce`) must need a signature the engine verifies, or a compromised
+    controller could open `enforce`, feed forged events and get rung 1–2 containment with no
+    person.
+  - Partly applied, then cancelled: the `canceled_partial` above must not end as the
+    `apply_failed` label in the evidence (`k8s/actuator.py`, `hunt/engine_gate.py`).
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ---
@@ -83,6 +92,19 @@
   - [ ] Precision, recall and false positives per scenario are reported
         from the arena (TASK-027) and stored as the baseline.
   - [ ] The remaining six behaviors are covered before TASK-029 starts.
+- **Known limits (carried from the M1-C V1 review, code I-2 and I-3, security M1, M2, M4):**
+  - Sensor statuses are kept once per session and `(status, code)`, with no sensor generation:
+    in an extended session a second sensor's `sensor_terminated` writes nothing, so a later
+    window that nobody read can look covered and empty, that is clean (rule 5). Before a
+    detector reads windows, statuses need a generation (or unavailability must stay until a
+    sensor is read again).
+  - Detectors that propose from controller-fed events need the signed `enforce` open of
+    TASK-016's carried limit first.
+  - Before TASK-027 runs hostile agents: refuse a pod whose runtime identity
+    (`status.containerStatuses[*].user.linux`) holds uid or gid 61000 (an image's `/etc/group`
+    can merge gid 61000); charge the sensor's limits in the evidence quota's 4 KiB blocks (one
+    agent can spend about half the shared quota in about 35 minutes); revoke the orphan session
+    bindings and Roles of an engine that restarted empty.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### [TASK-027] Minimal arena: one scripted agent and two scenarios
