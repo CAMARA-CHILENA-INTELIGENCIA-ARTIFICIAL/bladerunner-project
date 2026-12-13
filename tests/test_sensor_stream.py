@@ -896,3 +896,59 @@ def test_a_gap_is_declared_degraded() -> None:
     stream.close()
     stream.degraded("other")
     assert len(spy.statuses) == 1
+
+
+# --- fix wave W6: an engine socket error never loses an observation silently --------------------
+
+
+class _SocketDown(Spy):
+    """The engine socket refuses the record of the line of pid ``down`` once (OSError)."""
+
+    def __init__(self, error: OSError, down: int = 22) -> None:
+        super().__init__()
+        self.error = error
+        self.down = down
+
+    def record(self, session_id: str, source: str, type: str, payload: Any, at: Any) -> str:
+        if payload.get("pid") == self.down and self.error is not None:
+            error, self.error = self.error, None  # type: ignore[assignment]
+            raise error
+        return super().record(session_id, source, type, payload, at)
+
+
+def _pid_line(seq: int, pid: int) -> bytes:
+    return _line(seq, data={"argv": ["x"], "pid": pid, "uid": 10001})
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionRefusedError(111, "refused"),
+        BrokenPipeError(32, "pipe"),
+        FileNotFoundError(2, "x"),
+    ],
+)
+def test_a_record_lost_on_the_engine_socket_is_declared_and_read_again(error: OSError) -> None:
+    """Final review I-1: three lines, the engine socket fails on the second. It is declared
+    DEGRADED (record_failed), the connection ends without taking the line, and the next one,
+    which gives the log again from its start, records it: nothing is lost in silence."""
+    spy = _SocketDown(error)
+    stream = _stream(spy)
+    lines = [_pid_line(1, 11), _pid_line(2, 22), _pid_line(3, 33)]
+    client = _Connections(list(lines), list(lines), stream.close)
+    _reader(client, stream)
+    assert [record[3]["pid"] for record in spy.records] == [11, 22, 33]
+    assert spy.statuses == [(SESSION, "DEGRADED", "record_failed")]
+    assert stream.counts["duplicates"] == 1  # the first line, given again
+    assert stream.counts["gaps"] == 0
+
+
+def test_a_record_the_wire_drops_is_not_taken_either() -> None:
+    from bladerunner.controller.wire import WireError
+
+    spy = _SocketDown(WireError("dropped"))  # type: ignore[arg-type]
+    stream = _stream(spy)
+    assert stream.feed(_pid_line(1, 11)) == "recorded"
+    assert stream.feed(_pid_line(2, 22)) == "retry"
+    assert stream.last_seq == 1
+    assert spy.statuses == [(SESSION, "DEGRADED", "record_failed")]
