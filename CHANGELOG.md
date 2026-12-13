@@ -67,6 +67,35 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Security
+- Phase M1-C, V1 fix wave (2026-12-13; the phase's independent code, QA and adversarial
+  security reviews). V1 (security I1): four sleeping processes with large argv no longer blind
+  the pod sensor in silence. It reads, parses and redacts a process's argv once, when the process
+  is new (keyed by pid, start time and the first 4 KiB of its cmdline, so an `exec` under the
+  same pid is new again), reads a cmdline up to 64 KiB, parses at most 1 MiB of new argv a scan
+  (past it, 1 KiB a process, marked `truncated`), and its URL-password and `X-*-Key` header
+  patterns are linear on a long item (the first was quadratic: about 1.6 s per sleeper and
+  scan). Each heartbeat carries `poll_s`, the longest time between the starts of two scans, sent
+  at once past 10 s; the reader declares DEGRADED `scan_slow`. A kind test runs the attack: on
+  the earlier sensor 8 of 8 markers were missed with nothing declared. New sensor image digest
+  in the sensor-attach policy and the controller's config. V2 (security I2): the
+  emergency-shutdown runbook's last step lists the session RoleBindings, ClusterRoleBindings and
+  Roles again, read only, and fails naming any one left; `can-i` without a resource name never
+  sees a per-pod observe right (a kind test puts a binding back after step 4). V5 (code M-1): a
+  contain grant whose waiter gave up before it left is never sent (`waiter_gone`), and one
+  already on its way is waited for to its answer. V6 (code M-6, security M3): both stages
+  redact the value after `redis-cli -a` and `sshpass -p` also when it starts with `-`; the
+  sensor also omits `Cookie`, `Private-Token` and `X-*-Key`/`-Token`/`-Secret` header values,
+  `NAME: value` assignments and the `AKIA`/`ASIA`, `sk-`, `xox?-`, `gh?_`, `github_pat_`,
+  `glpat-` and JWT shapes. V7 (code M-7): the session RoleBinding policy also matches every
+  binding with a `bladerunner.io/session` or `bladerunner.io/mode` label, so only the granter
+  sets the label the sensor-attach policy selects its parameter by. V8 (security M5):
+  `deploy/kind/up.sh` stops unless the three admission policy bindings exist and deny.
+  Documented: SECURITY.md (the bounded scan, the agent ending the sensor by restarting its own
+  container, the gid 61000 merge, the shared quota, the empty engine's orphan bindings, the
+  granter's delete as a denial of service), ADR-014's superseded lines, architecture.md and
+  deployment.md; TASKS.md names the real test ids (a test now checks every cited test exists),
+  states that the cluster demo has run only on Windows, and carries code I-2, I-3, I-4 and
+  security M1, M2, M4 to TASK-016 and TASK-026.
 - TASK-014, fix wave of the block e final review (2026-12-13; ADR-014 amendment of that date).
   W1: a pod holds one sensor at a time. The `bladerunner-sensor-attach` policy refuses a new
   `br-sensor-*` while the pod's old object shows another not terminated (running, waiting or no
