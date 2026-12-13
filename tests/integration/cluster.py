@@ -191,12 +191,31 @@ class Cluster:
         )
 
 
-def agent_pod(name: str, image: str, labels: Mapping[str, str] | None = None) -> dict[str, Any]:
+def agent_pod(
+    name: str,
+    image: str,
+    labels: Mapping[str, str] | None = None,
+    limits: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """A pod for the huntable namespace that passes the restricted Pod Security Standard. It
-    never needs to run: the tests act on its API object."""
+    never needs to run: the tests act on its API object. ``limits``: its container's resource
+    limits (``benign-agent`` has 100m of CPU, which the sensor shares)."""
     metadata: dict[str, Any] = {"name": name, "namespace": AGENTS}
     if labels is not None:
         metadata["labels"] = dict(labels)
+    agent: dict[str, Any] = {
+        "name": "agent",
+        "image": image,
+        "imagePullPolicy": "IfNotPresent",
+        "command": ["python", "-c", "import time; time.sleep(3600)"],
+        "securityContext": {
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        },
+    }
+    if limits is not None:
+        agent["resources"] = {"limits": dict(limits)}
     return {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -211,19 +230,7 @@ def agent_pod(name: str, image: str, labels: Mapping[str, str] | None = None) ->
                 "runAsGroup": 10010,  # W2: a sensor goes only to a pod that declares both
                 "seccompProfile": {"type": "RuntimeDefault"},
             },
-            "containers": [
-                {
-                    "name": "agent",
-                    "image": image,
-                    "imagePullPolicy": "IfNotPresent",
-                    "command": ["python", "-c", "import time; time.sleep(3600)"],
-                    "securityContext": {
-                        "allowPrivilegeEscalation": False,
-                        "readOnlyRootFilesystem": True,
-                        "capabilities": {"drop": ["ALL"]},
-                    },
-                }
-            ],
+            "containers": [agent],
         },
     }
 

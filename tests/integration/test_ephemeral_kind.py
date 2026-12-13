@@ -67,6 +67,21 @@ _SIGNAL = (
     "            print(p)\n"
 )
 SIGKILL, SIGSTOP = 9, 19
+# Attack 7.6 of the V1 adversarial review (security I1), run in the agent's container: four
+# sleeping processes (a parent and three forks) whose argv holds 120 items of about 4 KB, then
+# ``argv[2]`` short-lived markers named ``argv[1]-<n>``, each living 5 s, one every 6 s.
+_STRETCH = (
+    "import subprocess, sys, time\n"
+    "child = 'import os, time\\nfor _ in range(3):\\n    if os.fork() == 0:\\n"
+    "        time.sleep(170)\\n        os._exit(0)\\ntime.sleep(171)'\n"
+    "big = ['--opt%d=%s' % (i, 'q' * 4000) for i in range(120)]\n"
+    "subprocess.Popen(['hider', '-I', '-c', child] + big, executable=sys.executable)\n"
+    "time.sleep(5)\n"
+    "for i in range(int(sys.argv[2])):\n"
+    "    marker = sys.argv[1] + '-' + str(i)\n"
+    "    subprocess.Popen([marker, '-c', 'import time; time.sleep(5)'], executable=sys.executable)\n"
+    "    time.sleep(6)\n"
+)
 
 
 def _until(check: Callable[[], bool], timeout_s: float, what: str) -> None:
@@ -331,6 +346,51 @@ def test_a_hunt_attaches_the_pinned_sensor_and_records_what_the_agent_runs(
     _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
     _until(lambda: not _can_i(cluster, "patch", "ephemeralcontainers", name), 60, "the Role to go")
     assert not _can_i(cluster, "get", "log", name)
+
+
+def test_large_argv_sleepers_do_not_blind_the_sensor_in_silence(
+    cluster: Cluster, pods: Pods
+) -> None:
+    """V1 (security I1), attack 7.6 on a pod with benign-agent's 100m of CPU: four sleepers with
+    about 480 KB of argv each stretched the sensor's 2 s poll to about 70 s, under the heartbeat
+    timeout, and no marker that lived 5 s was seen, with nothing declared. Each marker is now
+    seen, or the gap is declared (DEGRADED ``scan_slow``, or UNAVAILABLE ``heartbeat_missing``)."""
+    name = f"it-v1-{secrets.token_hex(3)}"
+    pods.create(name, limits={"cpu": "100m", "memory": "256Mi"})
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    session_id = _start(cluster, name)
+    try:
+        _until(
+            lambda: (
+                "running" in (_sensor_status(pods.get(name), session_id) or {}).get("state", {})
+            ),
+            90,
+            "the sensor to run",
+        )
+        prefix, count = f"it-stretch-{secrets.token_hex(3)}", 8
+        cluster.kubectl(
+            "exec", "-n", AGENTS, name, "-c", "agent", "--",
+            "python", "-I", "-c", _STRETCH, prefix, str(count),
+        )  # fmt: skip
+        markers = {f"{prefix}-{n}" for n in range(count)}
+
+        def unseen() -> set[str]:
+            argvs = [json.dumps(e) for e in _events(cluster, session_id) if e.get("type") == "exec"]
+            return {m for m in markers if not any(m in a for a in argvs)}
+
+        def declared() -> list[tuple[object, object]]:
+            found = _statuses(_events(cluster, session_id), "sensors", "sensor_status")
+            gaps = {("DEGRADED", "scan_slow"), ("UNAVAILABLE", "heartbeat_missing")}
+            return [pair for pair in found if pair in gaps]
+
+        deadline = time.monotonic() + 100
+        while unseen() and not declared() and time.monotonic() < deadline:
+            time.sleep(2.0)
+        missed = unseen()
+        assert not missed or declared(), f"{len(missed)} of {count} markers unseen, undeclared"
+    finally:
+        _abort(cluster, session_id)
+    _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
 
 
 def test_an_old_uid_and_a_spec_the_policy_refuses_are_never_attached(
