@@ -88,16 +88,17 @@ def test_the_commands_have_no_placeholder_and_every_variable_is_defined() -> Non
 )
 def test_the_check_finds_what_it_forbids(bad: str) -> None:
     demo = _demo()
-    found = demo.check([demo.Block("setup", "Setup", "x=1\n"), demo.Block("1", "One", bad)])
-    assert found != []
+    found = [demo.Block("setup", "Setup", "x=1\n"), demo.Block("1", "One", bad)]
+    assert demo.command_problems(found) != []
+    assert demo.command_problems([found[0], demo.Block("1", "One", "echo $x\n")]) == []
 
 
 def test_a_variable_is_defined_before_its_use() -> None:
     demo = _demo()
     early = [demo.Block("setup", "Setup", "echo $LATE\n"), demo.Block("1", "One", "LATE=1\n")]
-    assert demo.check(early) != []
+    assert demo.command_problems(early) != []
     later = [demo.Block("setup", "Setup", "LATE=1\n"), demo.Block("1", "One", "echo $LATE\n")]
-    assert demo.check(later) == []
+    assert demo.command_problems(later) == []
 
 
 def test_the_blocks_out_of_order_are_reported() -> None:
@@ -153,7 +154,8 @@ def test_the_script_stops_at_the_first_failing_step(tmp_path: Path) -> None:
     out = io.StringIO()
     code, last = demo.run(demo.compose(_fake(*steps)), bash=_bash(), out=out, cwd=tmp_path)
     assert code != 0 and last == "3"
-    assert "never" not in out.getvalue() and "=== Step 4" not in out.getvalue()
+    assert "\nnever\n" not in out.getvalue()  # shown as a command, never run
+    assert "$ echo never" in out.getvalue() and "=== Step 4" not in out.getvalue()
     assert demo.PASSED not in out.getvalue()
 
 
