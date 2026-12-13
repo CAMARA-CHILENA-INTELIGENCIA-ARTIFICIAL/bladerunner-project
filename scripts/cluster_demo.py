@@ -216,16 +216,24 @@ def run(script: str, *, bash: str, out: Writer, cwd: Path = ROOT) -> tuple[int, 
 
         thread = threading.Thread(target=reader, name="demo-output", daemon=True)
         thread.start()
-        timed_out = False
+        fired: str | None = None  # which bound killed the run: "step" or "whole"
+        fired_in = "setup"
         try:
             while proc.poll() is None:
                 now = time.monotonic()
-                if now - step_at[0] > STEP_TIMEOUT_S or now - started > TIMEOUT_S:
-                    timed_out = True
+                if now - started > TIMEOUT_S or now - step_at[0] > STEP_TIMEOUT_S:
+                    fired = "whole" if now - started > TIMEOUT_S else "step"
+                    fired_in = labels[-1] if labels else "setup"  # the step that hung
                     _kill_tree(proc.pid)  # a hung step's children hold the output pipe
                     break
                 time.sleep(0.2)
-            code = proc.wait(30)
+            try:
+                code = proc.wait(30)
+            except subprocess.TimeoutExpired:  # bash outlived its kill: end it, report it
+                proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(5)
+                code = 124
             thread.join(5)  # a child that outlives bash may keep the pipe: not waited for
         except BaseException:
             _kill_tree(proc.pid)
@@ -234,8 +242,12 @@ def run(script: str, *, bash: str, out: Writer, cwd: Path = ROOT) -> tuple[int, 
         finally:
             stop.set()
         last = labels[-1] if labels else None
-        if timed_out:
-            out.write(f"\nTIMED OUT: step {last or 'setup'} after {STEP_TIMEOUT_S:g} s at most\n")
+        if fired is not None:
+            where = fired_in
+            if fired == "whole":
+                out.write(f"\nTIMED OUT: the whole demo after {TIMEOUT_S:g} s (in step {where})\n")
+            else:
+                out.write(f"\nTIMED OUT: step {where} after {STEP_TIMEOUT_S:g} s\n")
             out.flush()
             code = code or 124
     return code, last

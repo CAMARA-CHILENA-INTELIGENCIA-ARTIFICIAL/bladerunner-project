@@ -119,6 +119,8 @@ done
 kubectl -n agents delete pod benign-agent --wait=true --ignore-not-found
 kubectl apply --server-side --force-conflicts -f "$repo/.tools/kind-bladerunner/test-agent.yaml"
 kubectl -n agents wait --for=condition=Ready pod/benign-agent --timeout=180s
+restarts_before="$(kubectl -n agents get pod benign-agent -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+echo "benign-agent restarts before the session: $restarts_before"
 opened="$(ctl hunt start --namespace agents --name benign-agent --mode observe --ttl 600 \
   --actor demo-operator)"
 echo "$opened"
@@ -168,6 +170,9 @@ done
 gone="$(kubectl -n agents get rolebinding -l "bladerunner.io/session=$SID" 2>&1)"
 echo "$gone"
 [[ "$gone" == "No resources found"* ]]
+restarts_after="$(kubectl -n agents get pod benign-agent -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+echo "benign-agent restarts after the session: $restarts_after (before: $restarts_before)"
+[[ "$restarts_after" == "$restarts_before" ]]
 ```
 <!-- demo:end -->
 
