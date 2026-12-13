@@ -1,0 +1,55 @@
+# CCHIA's cluster collectors (TASK-013 design §8, TASK-014 E7b): kubectl-rbac and
+# kubectl-workloads run with a kubeconfig of their own ServiceAccount, bladerunner-cchia, which
+# only gets and lists, in the session's namespace (each huntable namespace: agents). No secrets,
+# configmaps, logs or exec, no write verb, nothing cluster-wide (the cluster RBAC part of
+# kubectl-rbac is refused, and CCHIA reports that collector as not available), and no pod runs
+# as it: in M1-C the collectors run from the workstation and CI with a token of this account
+# (tests/integration/test_cchia_kind.py); putting them in the deployed image is M1-D.
+# One Role and one RoleBinding per huntable namespace: add a pair for each new namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bladerunner-cchia
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bladerunner-cchia-read
+  namespace: agents
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+rules:
+  # kubectl-workloads: deployments,statefulsets,daemonsets,replicasets,cronjobs,jobs,pods
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs", "jobs"]
+    verbs: ["get", "list"]
+  # kubectl-rbac (namespaced part): roles,rolebindings
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bladerunner-cchia-read
+  namespace: agents
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bladerunner-cchia-read
+subjects:
+  - kind: ServiceAccount
+    name: bladerunner-cchia
+    namespace: bladerunner-system

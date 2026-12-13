@@ -171,9 +171,15 @@ def test_the_sensor_image_in_the_admission_policy_is_a_digest() -> None:
 # --- ServiceAccounts ------------------------------------------------------------------------------
 
 
-def test_there_are_three_service_accounts_and_no_inference_one() -> None:
+def test_there_are_four_service_accounts_and_no_inference_one() -> None:
+    """The three processes' and, since TASK-014 E7b, CCHIA's collectors' (no pod runs as it)."""
     accounts = {sa["metadata"]["name"] for sa in _of("ServiceAccount")}
-    assert accounts == {"bladerunner-controller", "bladerunner-granter", "bladerunner-actuator"}
+    assert accounts == {
+        "bladerunner-controller",
+        "bladerunner-granter",
+        "bladerunner-actuator",
+        "bladerunner-cchia",
+    }
     assert not any("infer" in name for name in accounts)
     for account in _of("ServiceAccount"):
         assert account["metadata"]["namespace"] == NAMESPACE

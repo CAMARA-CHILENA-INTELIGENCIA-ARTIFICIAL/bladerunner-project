@@ -9,8 +9,11 @@ environment that holds only ``PATH``, ``KUBECONFIG`` (if given), ``SYSTEMROOT`` 
 folder of the run (UTF-8 mode comes from ``-X utf8``: ``-I`` ignores ``PYTHONUTF8``).
 ``PATH`` is built here from absolute directories only: the directory of this interpreter (and
 ``%SystemRoot%\System32`` on Windows) and, when collectors run, a private 0o700 directory that
-holds a copy of the caller's ``kubectl`` whose sha256 matched the pin. Collectors without a pinned
-``kubectl`` are refused before anything starts (``not_started``, ``kubectl_not_pinned``).
+holds a copy of the caller's ``kubectl`` whose sha256 matched the pin. The pin is the
+repository's, never the caller's (TASK-014 E7b): ``scripts/k8s_pins.py`` (``kubectl_sha256``,
+from the tool lock ``spikes/containment/pins.json``) says it, read when a run with collectors
+starts. Collectors without a ``kubectl`` or without that pin (a deployment without the
+repository's scripts) are refused before anything starts (``not_started``, ``kubectl_not_pinned``).
 Its ``--output`` must be a directory that does not exist yet: it is created here, empty, owner
 only, so a run never mixes with an earlier one. Nothing it prints is read; what it writes is
 hostile data that ``bladerunner.cchia.ingest`` validates.
@@ -33,6 +36,7 @@ from __future__ import annotations
 import ctypes
 import dataclasses
 import hashlib
+import importlib.util
 import os
 import shutil
 import signal
@@ -46,6 +50,24 @@ from typing import Any, Protocol
 
 COLLECTORS = frozenset({"kubectl-rbac", "kubectl-workloads"})
 _OUTPUT_MODE = 0o700
+# The repository's pin of kubectl (src/bladerunner/cchia/runner.py -> the repository's root).
+PINS_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "k8s_pins.py"
+
+
+def pinned_kubectl_sha256() -> str | None:
+    """The sha256 of this OS's pinned ``kubectl``, from ``PINS_SCRIPT``; None without it."""
+    if not PINS_SCRIPT.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("bladerunner_k8s_pins", PINS_SCRIPT)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        pin = module.kubectl_sha256()
+    except Exception:  # noqa: BLE001 - no readable pin: the collectors are refused
+        return None
+    return pin if type(pin) is str else None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -58,8 +80,7 @@ class CchiaConfig:
     collector_timeout_s: int = 30
     collectors: tuple[str, ...] = ()
     kubeconfig: Path | None = None
-    kubectl: Path | None = None  # required with collectors, with its sha256
-    kubectl_sha256: str | None = None
+    kubectl: Path | None = None  # required with collectors; its sha256 must be the repository's pin
 
     def __post_init__(self) -> None:
         unknown = [name for name in self.collectors if name not in COLLECTORS]
@@ -292,7 +313,8 @@ def run(
     It never raises once ``output`` exists: every failure is an outcome, so the caller can always
     account for what is in it.
     """
-    if config.collectors and (config.kubectl is None or not config.kubectl_sha256):
+    pin = pinned_kubectl_sha256() if config.collectors else None
+    if config.collectors and (config.kubectl is None or pin is None):
         return RunResult("not_started", None, output, "kubectl_not_pinned")
     try:
         output.mkdir(_OUTPUT_MODE)
@@ -308,7 +330,7 @@ def run(
             temp_dir.mkdir(0o700)
             kubectl_dir = None
             if config.collectors:
-                kubectl_dir = _stage_kubectl(config, Path(work) / "bin")
+                kubectl_dir = _stage_kubectl(config, Path(work) / "bin", str(pin))
                 if kubectl_dir is None:
                     return RunResult("not_started", None, output, "kubectl_sha256_mismatch")
             return _run_in(
@@ -318,7 +340,7 @@ def run(
         return RunResult("error", None, output)
 
 
-def _stage_kubectl(config: CchiaConfig, folder: Path) -> Path | None:
+def _stage_kubectl(config: CchiaConfig, folder: Path, pin: str) -> Path | None:
     """Copy the pinned kubectl into a private folder; None unless the copy has the pinned sha256."""
     assert config.kubectl is not None  # nosec B101 - checked by run() before
     folder.mkdir(0o700)
@@ -327,7 +349,7 @@ def _stage_kubectl(config: CchiaConfig, folder: Path) -> Path | None:
     shutil.copyfile(config.kubectl, copy)
     os.chmod(copy, 0o700)
     digest = hashlib.sha256(copy.read_bytes()).hexdigest()
-    return folder if digest == str(config.kubectl_sha256).lower() else None
+    return folder if digest == pin.lower() else None
 
 
 def _run_in(
