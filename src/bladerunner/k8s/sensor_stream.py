@@ -24,10 +24,22 @@ A line of the pod sensor (``podsensor.sensor``) is one ASCII JSON object with ex
   kind, and a ``seq`` that does not rise (a replay). The first rejection declares the sensor
   DEGRADED (``line_rejected``): its data has gaps. The session is never broken by a line.
 
-Gaps and silence are never "clean" (rule 5): a ``seq`` that skips is DEGRADED
-(``sequence_gap``); no heartbeat for ``HEARTBEAT_TIMEOUT_S`` (``check``), a terminated sensor
-container (``terminated``), a stream that ends or fails (``follow``) are UNAVAILABLE. Each pair of
-status and code is declared once per stream.
+Gaps and silence are never "clean" (rule 5): a ``seq`` that skips, or a first line read that is
+not ``seq`` 1 (the log is followed from its start, so lines were lost before the reader came), is
+DEGRADED (``sequence_gap``); no heartbeat for ``HEARTBEAT_TIMEOUT_S`` (``check``), a terminated
+sensor container (``terminated``), and a log the reader cannot get back (``read_sensor``,
+``stream_unavailable``) are UNAVAILABLE. Each pair of status and code is declared once per stream.
+
+The connection (``read_sensor``): the log is read with its own read timeout,
+``STREAM_READ_TIMEOUT_S``, longer than the heartbeat timeout with margin, so a quiet, healthy
+sensor (one heartbeat every 30 s) never times the read out; the client's 10 s default is for
+requests, not for a followed log. A connection that ends or fails is opened again after a pause
+that backs off from ``RECONNECT_MIN_S`` to ``RECONNECT_MAX_S`` and starts over after a connection
+that brought new lines. The log comes again from its start: the lines already read, at the start
+of a connection, are skipped as duplicates and never recorded twice; a replay after a new line is
+still rejected. ``UNAVAILABLE_AFTER`` connections in a row without a new line declare the log
+UNAVAILABLE (``stream_unavailable``), and ``check`` runs after each connection, so a read that
+timed out also declares the missing heartbeat.
 
 The engine's limits stay the engine's: the event cap (256 KiB, ``event_too_large``), the evidence
 quota (``evidence_quota``: declared once, and the stream records nothing more), and the session's
@@ -54,6 +66,11 @@ logger = logging.getLogger(__name__)
 
 MAX_LINE_BYTES: Final = 64 * 1024  # podsensor.sensor.MAX_LINE_BYTES, newline counted
 HEARTBEAT_TIMEOUT_S: Final = 3 * 30.0  # three of the sensor's heartbeats (HEARTBEAT_S)
+# The wait for one line of the followed log: the heartbeat timeout and one heartbeat of margin.
+STREAM_READ_TIMEOUT_S: Final = HEARTBEAT_TIMEOUT_S + 30.0
+RECONNECT_MIN_S: Final = 1.0
+RECONNECT_MAX_S: Final = 30.0
+UNAVAILABLE_AFTER: Final = 3  # connections in a row without a new line
 POD: Final = "pod"
 SENSORS: Final = "sensors"
 DEGRADED: Final = "DEGRADED"
@@ -97,6 +114,10 @@ class _Rejected(Exception):
     """A line that is not one the pod sensor writes."""
 
 
+class _Duplicate(Exception):
+    """A line already read, given again at the start of a new connection."""
+
+
 class SensorStream:
     """One session's sensor stream. See the module."""
 
@@ -119,14 +140,37 @@ class SensorStream:
         self._alive_at = clock()
         self._declared: set[tuple[str, str]] = set()
         self._quota_spent = False
-        self.closed = False
-        self.counts = {"recorded": 0, "rejected": 0, "gaps": 0, "dropped": 0}
+        self._resuming = False
+        self._closed = threading.Event()
+        self.counts = {"recorded": 0, "rejected": 0, "gaps": 0, "dropped": 0, "duplicates": 0}
 
     # --- the session's end ---
 
+    @property
+    def closed(self) -> bool:
+        """Whether the session ended (or the engine no longer has it)."""
+        return self._closed.is_set()
+
     def close(self) -> None:
         """The session ended: nothing more is recorded or declared."""
-        self.closed = True
+        self._closed.set()
+
+    def wait(self, seconds: float) -> bool:
+        """Wait up to ``seconds`` for the close; whether the stream is closed."""
+        return self._closed.wait(seconds)
+
+    # --- a new connection ---
+
+    def reconnected(self) -> None:
+        """A new connection gives the log again from its start: the lines already read, at its
+        start, are duplicates and are skipped, never recorded twice."""
+        with self._lock:
+            self._resuming = self._last_seq is not None
+
+    @property
+    def last_seq(self) -> int | None:
+        """The ``seq`` of the last line taken, if any."""
+        return self._last_seq
 
     def check(self) -> None:
         """Declare the sensor UNAVAILABLE if no heartbeat came for the timeout."""
@@ -139,7 +183,7 @@ class SensorStream:
             self._declare(UNAVAILABLE, "sensor_terminated")
 
     def ended(self, code: str) -> None:
-        """The stream ended (``stream_ended``) or failed (``stream_failed``): UNAVAILABLE."""
+        """The log cannot be read (``stream_unavailable``): UNAVAILABLE."""
         if not self.closed:
             self._declare(UNAVAILABLE, code)
 
@@ -152,12 +196,16 @@ class SensorStream:
                 return "closed"
             try:
                 seq, source, kind, data, stamp = self._parse(line)
+            except _Duplicate:
+                self.counts["duplicates"] += 1
+                return "duplicate"
             except _Rejected as why:
                 self.counts["rejected"] += 1
                 self._declare(DEGRADED, "line_rejected")
                 return f"rejected_{why}"
+            self._resuming = False
             self._alive_at = self._clock()
-            if self._last_seq is not None and seq > self._last_seq + 1:
+            if seq > (1 if self._last_seq is None else self._last_seq + 1):
                 self.counts["gaps"] += 1
                 self._declare(DEGRADED, "sequence_gap")
             self._last_seq = seq
@@ -184,6 +232,8 @@ class SensorStream:
         if type(seq) is not int or not 0 < seq <= _SEQ_MAX:
             raise _Rejected("seq")
         if self._last_seq is not None and seq <= self._last_seq:
+            if self._resuming:
+                raise _Duplicate
             raise _Rejected("replay")
         if type(stamp) not in (int, float) or type(data) is not dict:
             raise _Rejected("shape")
@@ -205,7 +255,7 @@ class SensorStream:
         try:
             self._record(self._session_id, source, kind, dict(payload), stamp)
         except KeyError:
-            self.closed = True
+            self.close()
             return "closed"
         except RequestRefused as refused:
             return self._refused(str(refused))
@@ -216,7 +266,7 @@ class SensorStream:
 
     def _refused(self, code: str) -> str:
         if code == "no_session":
-            self.closed = True
+            self.close()
             return "closed"
         self.counts["dropped"] += 1
         if code == "evidence_quota":
@@ -239,29 +289,62 @@ class SensorStream:
             logger.warning("%s: the sensor status %s was not sent: %s", self._session_id, code, exc)
 
 
-def follow(lines: Iterable[bytes | None], stream: SensorStream) -> None:
+def follow(lines: Iterable[bytes | None], stream: SensorStream) -> str:
     """Feed ``lines`` (``KubeClient.stream_lines`` of ``log_path`` and ``log_query``) to
-    ``stream`` until the stream is closed; an end or a failure of the log is UNAVAILABLE."""
+    ``stream`` and say how the connection ended: ``closed`` (the session's end), ``ended`` (the
+    log ended) or ``failed`` (it could not be read). Declaring is ``read_sensor``'s: it
+    reconnects."""
     try:
         for line in lines:
             stream.feed(line)
             if stream.closed:
-                return
+                return "closed"
     except (KubeError, OSError) as exc:
-        logger.warning("sensor stream failed: %s", type(exc).__name__)
-        stream.ended("stream_failed")
-        return
-    stream.ended("stream_ended")
+        logger.warning("%s: the sensor log failed: %s", stream.session_id, type(exc).__name__)
+        return "closed" if stream.closed else "failed"
+    return "closed" if stream.closed else "ended"
 
 
 class _LogClient(Protocol):
     def stream_lines(
-        self, path: str, query: Mapping[str, str] | None, max_line_bytes: int
+        self,
+        path: str,
+        query: Mapping[str, str] | None,
+        max_line_bytes: int,
+        *,
+        read_timeout_s: float | None = None,
     ) -> Iterable[bytes | None]: ...
 
 
-def read_sensor(client: _LogClient, namespace: str, pod: str, stream: SensorStream) -> None:
+def read_sensor(
+    client: _LogClient,
+    namespace: str,
+    pod: str,
+    stream: SensorStream,
+    *,
+    pause: Callable[[float], bool] | None = None,
+) -> None:
     """Follow the log of the stream's session's sensor container in ``pod`` until the session
-    closes or the log ends (``follow``). The client's read timeout bounds the wait for a line."""
+    closes, reconnecting as the module says. ``pause(seconds)`` waits between connections and
+    says whether the stream closed meanwhile (``SensorStream.wait`` by default)."""
     path, query = log_path(namespace, pod), log_query(stream.session_id)
-    follow(client.stream_lines(path, query, MAX_LINE_BYTES), stream)
+    wait = stream.wait if pause is None else pause
+    delay, idle = RECONNECT_MIN_S, 0
+    while not stream.closed:
+        before = stream.last_seq
+        stream.reconnected()
+        lines = client.stream_lines(
+            path, query, MAX_LINE_BYTES, read_timeout_s=STREAM_READ_TIMEOUT_S
+        )
+        if follow(lines, stream) == "closed":
+            return
+        stream.check()
+        if stream.last_seq != before:  # new lines: the log is back
+            delay, idle = RECONNECT_MIN_S, 0
+        else:
+            idle += 1
+            if idle == UNAVAILABLE_AFTER:
+                stream.ended("stream_unavailable")
+        if wait(delay):
+            return
+        delay = min(2 * delay, RECONNECT_MAX_S)

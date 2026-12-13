@@ -568,3 +568,15 @@ def test_a_closed_stream_wakes_a_pause() -> None:
     threading.Timer(0.1, stream.close).start()
     assert stream.wait(10.0) is True
     assert _stream(Spy()).wait(0.01) is False
+
+
+@pytest.mark.parametrize("bad", [0, -1.0, float("nan"), float("inf"), True, "5"])
+def test_the_stream_read_timeout_must_be_a_positive_number(
+    api: FakeApi, tmp_path: Path, bad: Any
+) -> None:
+    token = tmp_path / "token"
+    token.write_text("token-a.part-1\n", encoding="ascii")
+    client = KubeClient(ApiConfig(server=api.url, ca_file=api.tls.ca, token_file=token))
+    with pytest.raises(ValueError):
+        list(client.stream_lines("/api/v1/x/log", None, 50, read_timeout_s=bad))
+    assert api.requests == []

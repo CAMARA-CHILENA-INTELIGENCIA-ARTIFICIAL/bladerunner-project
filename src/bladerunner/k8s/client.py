@@ -204,14 +204,24 @@ class KubeClient:
         return self._request("DELETE", path, body=options, content_type="application/json")
 
     def stream_lines(
-        self, path: str, query: Mapping[str, str] | None, max_line_bytes: int
+        self,
+        path: str,
+        query: Mapping[str, str] | None,
+        max_line_bytes: int,
+        *,
+        read_timeout_s: float | None = None,
     ) -> Iterator[bytes | None]:
         """GET a text stream (a followed pod log) line by line, each without its newline, or None
         for a line whose bytes and newline are over ``max_line_bytes`` (its rest is skipped). The
-        last line may lack its newline. Statuses and transport errors raise as for ``get``; a
-        read waits at most the config's ``timeout_s``."""
+        last line may lack its newline. Statuses and transport errors raise as for ``get``. The
+        connection is made within the config's ``timeout_s``; then the answer and each read wait at
+        most ``read_timeout_s`` (a followed log can be quiet for longer), the config's by default."""
         if type(max_line_bytes) is not int or max_line_bytes <= 0:
             raise ValueError("max_line_bytes must be a positive integer")
+        if read_timeout_s is not None and (
+            type(read_timeout_s) not in (int, float) or not 0 < read_timeout_s < float("inf")
+        ):
+            raise ValueError("read_timeout_s must be a positive number of seconds")
         if type(path) is not str or not _PATH.fullmatch(path):
             raise ValueError("path must be an absolute API path without a query")
         target = path + ("?" + urlencode(sorted(query.items())) if query else "")
@@ -221,6 +231,9 @@ class KubeClient:
         )
         try:
             try:
+                connection.connect()
+                if read_timeout_s is not None and connection.sock is not None:
+                    connection.sock.settimeout(read_timeout_s)
                 connection.request("GET", target, headers=headers)
                 response = connection.getresponse()
             except ssl.SSLCertVerificationError as exc:
