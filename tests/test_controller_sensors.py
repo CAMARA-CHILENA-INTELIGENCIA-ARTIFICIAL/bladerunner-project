@@ -401,7 +401,7 @@ def test_a_killed_sensor_in_an_extended_session_is_declared_then_followed(
 
 
 def test_an_end_is_followed_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    sensors, api, _, spawned, readers = _extended(monkeypatch)
+    _, api, _, spawned, readers = _extended(monkeypatch)
     api.pod = _ended(0)
     assert readers.asked[0]() is True
     assert readers.asked[0]() is True  # asked again (a failed connection's last read)
@@ -448,6 +448,23 @@ def test_the_last_sensor_has_no_successor(monkeypatch: pytest.MonkeyPatch) -> No
     assert [c for _, _, c in ingest.statuses] == [
         sensors_module.handover_gap(n) for n in range(1, ephemeral.MAX_GENERATION + 1)
     ]
+
+
+def test_a_pod_that_is_gone_is_target_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """e3 review M5: the reader stops at a deleted pod instead of reading it every 30 s."""
+
+    class Gone(Patches):
+        def get(self, path: str, query: Any = None) -> dict[str, Any]:
+            if self.ops:
+                raise NotFound(404, "GET")
+            return super().get(path, query)
+
+    readers = Readers(monkeypatch)
+    sensors, _, _, spawned = _sensors(Gone())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    _run(spawned, f"sensor-read-{SID}")
+    assert readers.asked[0]() == "target_gone"
 
 
 def test_an_extension_after_the_expiry_close_reads_the_same_sensor_on() -> None:
@@ -533,7 +550,7 @@ def test_each_record_names_the_sensor_that_read_it(monkeypatch: pytest.MonkeyPat
 def test_a_successors_reader_asks_for_its_own_sensors_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sensors, api, _, spawned, readers = _extended(monkeypatch)
+    _, api, _, spawned, readers = _extended(monkeypatch)
     api.pod = _ended(0)
     readers.asked[0]()
     _run(spawned, f"sensor-extend-{SID}-1")
@@ -548,7 +565,7 @@ def test_each_handover_gap_is_declared_with_its_sensors_number(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The engine writes a (status, code) pair once per session, so each gap has its own."""
-    sensors, api, ingest, spawned, readers = _extended(monkeypatch)
+    _, api, ingest, spawned, readers = _extended(monkeypatch)
     for n in (0, 1):
         api.pod = _ended(n)
         readers.asked[n]()
@@ -634,4 +651,3 @@ def test_every_status_a_session_can_be_declared_fits_the_headroom() -> None:
     assert len(unavailable) + len(degraded) + namings <= MAX_SENSOR_STATUSES
     with pytest.raises(ValueError):
         sensors_module.handover_gap(ephemeral.MAX_GENERATION + 1)
-

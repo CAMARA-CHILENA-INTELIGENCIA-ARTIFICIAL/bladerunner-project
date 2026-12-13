@@ -160,6 +160,8 @@ YAML
   > "$work/test-agent.yaml"
 images="$(grep -E '^\s*(- )?image:' "$work/test-agent.yaml" | awk '{print $NF}' | sort -u)"
 [ "$images" = "$AGENT_NAME@$agent_digest" ] || die "rendered agent images are not $AGENT_NAME@$agent_digest"
+mkdir -p "$(dirname "$KEPT_AGENT")"
+cp "$work/test-agent.yaml" "$KEPT_AGENT"
 # A Pod's image cannot change in place: a new digest replaces the pod.
 current="$(k -n agents get pod benign-agent -o jsonpath='{.spec.containers[0].image}' 2>/dev/null || true)"
 [ -z "$current" ] || [ "$current" = "$AGENT_NAME@$agent_digest" ] || k -n agents delete pod benign-agent --wait=true

@@ -835,28 +835,21 @@ def test_a_stream_reads_the_log_of_its_own_generation() -> None:
     assert client.asked[0][1] == {"container": f"br-sensor-{SESSION}-2", "follow": "true"}
 
 
-def test_the_first_valid_line_hands_over_once() -> None:
-    spy, handed = Spy(), []
-    stream = SensorStream(
-        SESSION, spy.record, spy.status, clock=Clock(), on_first_line=lambda: handed.append(1)
-    )
-    stream.feed(b"not json")  # rejected: no hand-over on a line that is not the sensor's
-    assert handed == []
-    stream.feed(_line(1, "sensors", "heartbeat", {}))
-    assert handed == [1]
-    stream.feed(_line(2))
-    assert handed == [1]
-
-
-def test_a_failing_hand_over_does_not_break_the_stream() -> None:
+def test_a_sensor_read_again_skips_what_was_read() -> None:
+    """W1: an extension after the expiry close reads the same sensor again (one per pod)."""
     spy = Spy()
+    stream = SensorStream(SESSION, spy.record, spy.status, clock=Clock(), after_seq=2)
+    stream.reconnected()
+    assert stream.feed(_line(1)) == "duplicate"
+    assert stream.feed(_line(2)) == "duplicate"
+    assert stream.feed(_line(3)) == "recorded"
+    assert spy.statuses == []
 
-    def boom() -> None:
-        raise RuntimeError("the old stream is gone")
 
-    stream = SensorStream(SESSION, spy.record, spy.status, clock=Clock(), on_first_line=boom)
-    assert stream.feed(_line(1)) == "recorded"
-    assert stream.feed(_line(2)) == "recorded"
+@pytest.mark.parametrize("after_seq", [0, -1, True, 1.0, 2**53])
+def test_after_seq_must_be_a_seq(after_seq: object) -> None:
+    with pytest.raises(ValueError):
+        SensorStream(SESSION, Spy().record, Spy().status, after_seq=after_seq)  # type: ignore[arg-type]
 
 
 def test_a_sensor_whose_pod_is_gone_is_declared_with_that_code() -> None:

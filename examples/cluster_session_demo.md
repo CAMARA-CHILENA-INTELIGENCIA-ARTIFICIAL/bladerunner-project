@@ -40,8 +40,12 @@ sha256 that `deploy/kind/up.sh` keeps under `.tools/`, and every call goes throu
 own kubeconfig, `.tools/kind-bladerunner/kubeconfig`, never `~/.kube/config`.
 
 M1 hunts one session per namespace at a time: step 3 waits until no other session holds a
-RoleBinding in `agents`. Each run attaches one more sensor to `benign-agent` (an ephemeral
-container is never removed; it ends after its 4-hour lifetime).
+RoleBinding in `agents`. A pod holds one sensor at a time (an ephemeral container is never
+removed, its sensor runs for its fixed 4-hour lifetime, and every sensor draws on the pod's
+memory): the sensor of an earlier run would refuse the open (`sensor_running`). Step 3 therefore
+starts from a fresh `benign-agent` pod, recreated from the manifest `deploy/kind/up.sh` rendered
+(`.tools/kind-bladerunner/test-agent.yaml`). Deleting a workload's pod is an administrator's act,
+outside Bladerunner.
 
 <!-- demo:setup -->
 ### Setup
@@ -102,6 +106,7 @@ ctl status
 <!-- demo:step 3 -->
 ## 3. An `observe` session on the test agent
 
+The administrator first recreates `benign-agent`, so the demo starts from a pod with no sensor.
 The engine opens the session and orders its observe grant; the controller attaches the sensor to
 `benign-agent` before it answers.
 
@@ -111,6 +116,9 @@ for attempt in $(seq 1 90); do
   [[ "$attempt" -lt 90 ]] || { echo "another session still holds agents" >&2; false; }
   sleep 1
 done
+kubectl -n agents delete pod benign-agent --wait=true --ignore-not-found
+kubectl apply --server-side --force-conflicts -f "$repo/.tools/kind-bladerunner/test-agent.yaml"
+kubectl -n agents wait --for=condition=Ready pod/benign-agent --timeout=180s
 opened="$(ctl hunt start --namespace agents --name benign-agent --mode observe --ttl 600 \
   --actor demo-operator)"
 echo "$opened"

@@ -21,6 +21,10 @@
 # with no capability, keeps /proc/<pid>/root, /proc/<pid>/environ and ptrace closed to it
 # (SECURITY.md). Each rule holds even where the namespace does not enforce the restricted Pod
 # Security Standard.
+# - go to a pod with no other sensor that has not terminated (running, waiting, or no status yet):
+#   an ephemeral container takes no resources of its own, so each sensor draws on the target
+#   pod's memory; one per pod bounds that, also for a compromised controller's unsigned
+#   open/close loop (W1, ADR-014 amendment of 2026-12-13).
 # Declared: with two observe sessions in one namespace, each request is checked against both
 # bindings and is denied; M1 hunts one session per namespace.
 apiVersion: admissionregistration.k8s.io/v1
@@ -60,6 +64,13 @@ spec:
       expression: >-
         has(object.spec.ephemeralContainers) ?
         object.spec.ephemeralContainers.filter(c, !(c.name in variables.before)) : []
+    # The pod's earlier sensors that have not terminated: running, waiting, or no status yet.
+    - name: liveSensors
+      expression: >-
+        variables.before.filter(n, n.startsWith('br-sensor-') &&
+        !(has(oldObject.status) && has(oldObject.status.ephemeralContainerStatuses) &&
+        oldObject.status.ephemeralContainerStatuses.exists(s, s.name == n &&
+        has(s.state) && has(s.state.terminated))))
   validations:
     - expression: >-
         has(params.metadata.annotations) &&
@@ -68,6 +79,8 @@ spec:
       message: a sensor goes to the session's target pod only
     - expression: "size(variables.added) == 1"
       message: a patch adds one sensor
+    - expression: "size(variables.liveSensors) == 0"
+      message: "a pod holds one sensor at a time: an earlier one has not terminated"
     - expression: >-
         variables.added.all(c, c.name == 'br-sensor-' + params.metadata.labels['bladerunner.io/session'] ||
         c.name.matches('^br-sensor-' + params.metadata.labels['bladerunner.io/session'] + '-[1-4]$'))

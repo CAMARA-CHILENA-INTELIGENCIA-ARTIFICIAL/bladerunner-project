@@ -34,11 +34,10 @@ stays pending and is tried again by every ``check`` until it goes through or the
 status is never given up while the session runs); an engine that no longer has the session
 (``no_session``) closes the stream.
 
-One stream reads one sensor: the open's (``generation`` 0, ``br-sensor-<session>``) or the n-th
-signed extension's (``br-sensor-<session>-<n>``), whose ``seq`` starts again at 1. When the
-stream takes its first valid line it calls ``on_first_line`` once: the controller closes the
-previous sensor's stream then (``controller.sensors``), so the session is never left unread
-during the hand-over and the old sensor's end is not declared as the session's.
+One stream reads one sensor: the open's (``generation`` 0, ``br-sensor-<session>``) or the one
+that followed the n-th sensor's end in an extended session (``br-sensor-<session>-<n>``), whose
+``seq`` starts again at 1. A stream made to read a sensor again (``after_seq``: an extension came
+after the reading stopped at the old expiry) skips the lines already read.
 
 The timer (``keep_checking``, every ``CHECK_PERIOD_S``) runs ``check`` apart from the connection:
 a hostile sensor can hold one connection open with lines that are never valid (garbage, replays
@@ -157,13 +156,13 @@ class SensorStream:
         expires_at: float | None = None,
         wall: Callable[[], float] = time.time,
         generation: int = 0,
-        on_first_line: Callable[[], None] | None = None,
+        after_seq: int | None = None,
     ) -> None:
         sensor_name(session_id, generation)  # ValueError for a generation that is no sensor's
+        if after_seq is not None and (type(after_seq) is not int or not 0 < after_seq <= _SEQ_MAX):
+            raise ValueError("after_seq must be a seq")
         self.session_id = self._session_id = session_id
         self.generation = generation
-        self._on_first_line = on_first_line
-        self._started = False
         self._retrying = False
         self._record = record
         self._status = status
@@ -172,7 +171,7 @@ class SensorStream:
         self._expires_at = expires_at
         self._wall = wall
         self._lock = threading.Lock()
-        self._last_seq: int | None = None
+        self._last_seq: int | None = after_seq  # a sensor read again: what was read is skipped
         self._alive_at = clock()
         # Declarations: sent ones, and the ones whose send failed with the attempts made. Only
         # ``_declare_lock`` guards them; ``feed`` takes it under ``_lock``, never the reverse.
@@ -281,23 +280,6 @@ class SensorStream:
 
     def feed(self, line: bytes | None) -> str:
         """Take one line (None: one over the cap) and return what was done with it."""
-        done = self._feed(line)
-        if done not in ("closed", "duplicate") and not done.startswith("rejected_"):
-            self._first_line()
-        return done
-
-    def _first_line(self) -> None:
-        with self._lock:
-            if self._started:
-                return
-            self._started = True
-        if self._on_first_line is not None:
-            try:
-                self._on_first_line()
-            except Exception as exc:  # noqa: BLE001 - the hand-over never breaks this stream
-                logger.error("%s: the hand-over failed: %s", self._session_id, type(exc).__name__)
-
-    def _feed(self, line: bytes | None) -> str:
         with self._lock:
             if self.closed:
                 return "closed"

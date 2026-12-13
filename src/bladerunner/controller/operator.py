@@ -27,9 +27,10 @@ nothing, and the engine checks every argument and verifies every signature itsel
   refuses keeps them.
 * ``session.extend`` and ``proposals.submit_approval`` carry signatures, which the engine checks
   with ``ssh-keygen``: they get ``SIGNED_DEADLINE_S`` instead of the protocol's 5 s. An accepted
-  extension moves the expiry and, after the engine's answer, attaches a fresh sensor
-  (``controller.sensors``); if that cannot even start, the extension stands: it is declared
-  (UNAVAILABLE ``extension_sensor_not_attached``) and the answer says so (``sensor``).
+  extension moves the expiry the sensor is read to, after the engine's answer; the next sensor is
+  attached only when the current one ends (one per pod, ``controller.sensors``). If the sensors
+  cannot take the extension, it stands: it is declared (UNAVAILABLE
+  ``extension_sensor_not_attached``) and the answer says so (``sensor``).
 
 An engine that cannot be reached, or answers out of shape, is ``engine_unreachable``.
 """

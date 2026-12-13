@@ -21,6 +21,12 @@ sensor (``br-sensor-<session>`` running ``bladerunner-pod-sensor@sha256:...``) i
 ephemeral container is never removed; the already-attached check runs first. Only what the pod
 declares is checked; a container image whose own ``USER`` is 61000 is not visible here.
 
+**One sensor per pod** (W1): an ephemeral container takes no resources of its own, so every
+sensor draws on the target pod's memory, and sensors left running would get the agent
+OOM-killed. A pod with a ``br-sensor-*`` that has not terminated (running, waiting, or with no
+status yet) is refused (``REFUSED_SENSOR_RUNNING``); the sensor-attach admission policy refuses
+the same patch, for a compromised controller.
+
 ``attach`` is what the controller does when a session opens (E7): it reads the target pod, takes
 its first container as the target of ``targetContainerName``, and sends the patch. The session's
 observe Role is created by the granter from the engine's sender thread, so a refusal (403) is
@@ -54,6 +60,7 @@ REFUSED_SENSOR_UID: Final = "target_runs_as_sensor_uid"
 REFUSED_NO_UID: Final = "target_has_no_uid"
 REFUSED_NO_TARGET: Final = "target_container_missing"
 REFUSED_ALREADY_ATTACHED: Final = "sensor_already_attached"
+REFUSED_SENSOR_RUNNING: Final = "sensor_running"  # an earlier sensor of the pod has not ended
 REFUSED_NOT_FOUND: Final = "target_not_found"
 REFUSED_FORBIDDEN: Final = "attach_forbidden"  # no rights (yet) after the wait
 REFUSED_INVALID: Final = "attach_invalid"  # the uid test failed, or the admission refused it
@@ -180,6 +187,8 @@ def attach_patch(
         _runs_as_sensor(c.get("securityContext")) for c in every
     ):
         raise AttachRefused(REFUSED_SENSOR_UID)
+    if live_sensors(pod):
+        raise AttachRefused(REFUSED_SENSOR_RUNNING)
     existing = spec.get("ephemeralContainers")
     test: dict[str, object] = {"op": "test", "path": "/metadata/uid", "value": uid}
     if isinstance(existing, list):
@@ -272,15 +281,45 @@ def _was_applied(client: _PodApi, namespace: str, pod: str, name: str) -> bool:
     return any(c.get("name") == name for c in earlier)
 
 
-def sensor_terminated(pod: Mapping[str, Any], session_id: str, generation: int = 0) -> bool:
-    """Whether the pod's status says the session's sensor container terminated."""
+def _states(pod: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """The state of each ephemeral container the pod's status names."""
     status = pod.get("status")
     found = status.get("ephemeralContainerStatuses") if isinstance(status, Mapping) else None
-    if not isinstance(found, list):
-        return False
-    name = sensor_name(session_id, generation)
-    for item in found:
-        if isinstance(item, Mapping) and item.get("name") == name:
+    states: dict[str, Mapping[str, Any]] = {}
+    for item in found if isinstance(found, list) else []:
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str):
             state = item.get("state")
-            return isinstance(state, Mapping) and "terminated" in state
-    return False
+            states[item["name"]] = state if isinstance(state, Mapping) else {}
+    return states
+
+
+def live_sensors(pod: Mapping[str, Any]) -> list[str]:
+    """The pod's ``br-sensor-*`` containers that have not terminated: running, waiting, or with
+    no status yet. Each one runs in the pod's cgroup (an ephemeral container takes no resources
+    of its own), so a pod holds at most one (W1, ADR-014 amendment of 2026-12-13)."""
+    spec = pod.get("spec")
+    earlier = _containers(spec, "ephemeralContainers") if isinstance(spec, Mapping) else []
+    states = _states(pod)
+    return [
+        name
+        for name in (c.get("name") for c in earlier)
+        if isinstance(name, str)
+        and name.startswith(SENSOR_PREFIX)
+        and "terminated" not in states.get(name, {})
+    ]
+
+
+def sensor_exit_code(pod: Mapping[str, Any], session_id: str, generation: int = 0) -> int | None:
+    """The exit code of the session's sensor container once the pod's status says it
+    terminated (-1 when it gives none), or None while it has not."""
+    state = _states(pod).get(sensor_name(session_id, generation), {})
+    ended = state.get("terminated")
+    if ended is None:
+        return None
+    code = ended.get("exitCode") if isinstance(ended, Mapping) else None
+    return code if type(code) is int else -1
+
+
+def sensor_terminated(pod: Mapping[str, Any], session_id: str, generation: int = 0) -> bool:
+    """Whether the pod's status says the session's sensor container terminated."""
+    return sensor_exit_code(pod, session_id, generation) is not None

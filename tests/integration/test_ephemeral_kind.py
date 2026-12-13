@@ -550,11 +550,12 @@ def test_an_extended_sessions_next_sensor_follows_the_first_ones_end(
         assert read_by(after) == [second_name]  # each record names the sensor that read it
         # the killed sensor, the gap to the next one's first line, and the next one, named
         statuses = _statuses(timeline(folder, source="sensors"), "sensors", "sensor_status")
+        ended = pods.get(name)["status"]["ephemeralContainerStatuses"]
         assert statuses == [
             ("UNAVAILABLE", "sensor_terminated"),
             ("DEGRADED", "handover_gap_1"),
             ("AVAILABLE", "attached target_container=agent"),
-        ]
+        ], (statuses, ended)
     finally:
         if sensors is not None and session_id:
             sensors.stop(session_id)
@@ -607,8 +608,9 @@ def test_the_policy_admits_no_second_sensor_while_one_runs(cluster: Cluster, pod
     session_id = _start(cluster, name)
     try:
         _until(
-            lambda: _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id))
-            == "running",
+            lambda: (
+                _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id)) == "running"
+            ),
             90,
             "the sensor to run",
         )
@@ -626,8 +628,10 @@ def test_the_policy_admits_no_second_sensor_while_one_runs(cluster: Cluster, pod
         assert "one sensor" in message, message
         _signal(cluster, name, session_id, SIGKILL)
         _until(
-            lambda: _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id))
-            == "terminated",
+            lambda: (
+                _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id))
+                == "terminated"
+            ),
             90,
             "the first sensor to terminate",
         )
