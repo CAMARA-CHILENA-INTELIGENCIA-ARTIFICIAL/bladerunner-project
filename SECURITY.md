@@ -251,7 +251,13 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   granter makes a RoleBinding that carries the `bladerunner.io/session` or `bladerunner.io/mode`
   label: the rolebinding policy matches every such binding, created or relabelled. So nobody
   else, the hunted agent included, can add the labelled binding the sensor-attach policy would
-  read as a second observe session, which denies every attach in the namespace. A hostile agent that runs as uid 61000 shares the sensor's uid:
+  read as a second observe session, which denies every attach in the namespace. The policy is
+  checked at admission only: a labelled RoleBinding that existed before it was deployed is not
+  re-checked (a kind cluster made by `deploy/kind/up.sh` has none; an older cluster should be
+  checked by hand with `kubectl get rolebindings -A -l bladerunner.io/mode`).
+  `deploy/kind/up.sh` reads back each of the three admission policy bindings and stops unless it
+  denies, binds the policy of its name, and (sensor-attach) selects `bladerunner.io/mode:
+  observe`. A hostile agent that runs as uid 61000 shares the sensor's uid:
   TASK-014 refuses to attach to a pod that declares uid or gid 61000 on the pod or on any
   container (`target_runs_as_sensor_uid`, `bladerunner.k8s.ephemeral`). A uid that only the
   agent's image sets (its own `USER`) is not visible in the pod spec and is not caught: since the
@@ -337,16 +343,27 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
 - **Containment is unverified until TASK-016.** There is no containment checker yet, so `verify`
   records `containment_unverified` and the session stays in `verifying` until its deadline closes
   it with `unverified_action`. Absence of a check is never "held".
-- **What the pod sensor sees, and when it is silent.** The sensor polls `/proc` every 2 s:
-  shorter-lived processes are not seen (its AVAILABLE status says so). A scan's work is bounded
-  whatever the agent runs: a process's argv is read and redacted once, when the process is new
-  (it is known by its pid, its start time and the first 4 KiB of its cmdline, so an `exec` under
-  the same pid is new again), a cmdline is read up to 64 KiB, and one scan parses at most 1 MiB
-  of new argv (past it, each new process gets its first 1 KiB, marked `truncated`). Each
-  heartbeat carries `poll_s`, the longest time between the starts of two scans since the last
-  one; past 10 s the heartbeat is sent at once and the reader declares DEGRADED `scan_slow`
-  (V1 adversarial review: four sleeping processes with large argv had stretched the poll to
-  about 70 s, under the 90 s heartbeat bound, with nothing declared). Gaps and silence are
+- **What the pod sensor sees, and when it is silent.** The sensor polls `/proc` every 2 s or
+  more: shorter-lived processes are not seen (its AVAILABLE status says so). A scan's work is
+  bounded whatever the agent runs: a process's argv is parsed and redacted once, when the
+  process is new. A process is known by its pid, its start time and `comm` (from
+  `/proc/<pid>/stat`; an `exec` sets `comm` to the new file's name) and a hash of its cmdline
+  read up to 64 KiB. So an `exec` under the same pid is reported again when it changes the
+  program's name or any byte of the first 64 KiB of argv; an `exec` of a file with the same name
+  and the same first 64 KiB of argv is not. The first 4 KiB of every cmdline are read at each
+  scan; a cmdline whose first 4 KiB are full is read up to 64 KiB for its hash, within 8 MiB a
+  scan, the processes checked longest ago first; past the budget the rest wait for the next scan
+  and the sensor declares DEGRADED `read budget reached` (round 2 review I-1: an `exec` that kept
+  the first 4 KiB of argv had gone unreported). One scan parses at most 256 KiB of new argv
+  (past it, each new process gets its first 1 KiB, marked `truncated`). Each heartbeat carries
+  `poll_s`, the longest time between the starts of two scans since the last one; past 10 s the
+  heartbeat is sent at once and the reader declares DEGRADED `scan_slow` (V1 adversarial review:
+  four sleeping processes with large argv had stretched the poll to about 70 s, under the 90 s
+  heartbeat bound, with nothing declared). A poll between 2 s and 10 s is not declared: the
+  processes that lived less than such a poll may be unseen with nothing in the evidence. **The
+  agent can force `scan_slow`**: many processes with large argv, or many cmdlines with a full
+  first 4 KiB, make a scan slow enough; that is declared, not silent, and it degrades the
+  sensor's sight for the session. Gaps and silence are
   declared, never taken as clean: a missed heartbeat (90 s) is UNAVAILABLE
   `heartbeat_missing`, a jump in the sequence is DEGRADED `sequence_gap`, a terminated sensor or
   a gone pod is UNAVAILABLE, an observation the engine socket lost is DEGRADED `record_failed`
@@ -373,8 +390,10 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   `X-*-Token` and `X-*-Secret` headers, `Bearer` and `Basic` values, the
   password of a URL and an http(s) URL's token alone (`https://TOKEN@host`), sensitive
   `NAME=value` and `NAME: value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`,
-  `SECRET`, `PASSWORD`, `PASSWD`, `PASS` or `PWD`, the well-known token shapes (`AKIA`/`ASIA`,
-  `sk-`, `xox?-`, `gh?_`, `github_pat_`, `glpat-`, a JWT), the glued `-p<pw>` of mysql and
+  `SECRET`, `PASSWORD`, `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`),
+  the well-known token shapes (`AKIA`/`ASIA`, `sk-`, `sk_live_`/`rk_test_` and the like,
+  `xox?-`, `gh?_`, `github_pat_`, `glpat-`, a JWT after a character that cannot be part of it),
+  the glued `-p<pw>` of mysql and
   mariadb (`mysql -p X` takes `X` as the database, so it is kept), the `-p` of sshpass and the
   `-a` of redis-cli, glued or apart (the value after them also when it starts with `-`, in both
   stages), the password of curl's `-u` and `--user`, the value after an option whose name

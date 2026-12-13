@@ -54,6 +54,11 @@
     person.
   - Partly applied, then cancelled: the `canceled_partial` above must not end as the
     `apply_failed` label in the evidence (`k8s/actuator.py`, `hunt/engine_gate.py`).
+  - A contain grant's `started` flag (V1 fix wave, V5) is set before the granter resolves the
+    target, and the extra wait for a started grant is bounded (`timeout_s + 1`): a client that
+    times out after that may report "not granted" for a grant the granter applied. Before rungs
+    1–2 act on it, the session must read the RoleBinding back (or the granter's answer must be
+    recorded) instead of trusting the client's boolean (review M-4).
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ---

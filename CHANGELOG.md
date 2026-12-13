@@ -70,11 +70,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - Phase M1-C, V1 fix wave (2026-12-13; the phase's independent code, QA and adversarial
   security reviews). V1 (security I1): four sleeping processes with large argv no longer blind
   the pod sensor in silence. It reads, parses and redacts a process's argv once, when the process
-  is new (keyed by pid, start time and the first 4 KiB of its cmdline, so an `exec` under the
-  same pid is new again), reads a cmdline up to 64 KiB, parses at most 1 MiB of new argv a scan
-  (past it, 1 KiB a process, marked `truncated`), and its URL-password and `X-*-Key` header
-  patterns are linear on a long item (the first was quadratic: about 1.6 s per sleeper and
-  scan). Each heartbeat carries `poll_s`, the longest time between the starts of two scans, sent
+  is new (see round 2 below for the key), reads a cmdline up to 64 KiB, parses at most 256 KiB
+  of new argv a scan (past it, 1 KiB a process, marked `truncated`), and its URL-password and
+  `X-*-Key` header patterns no longer grow quadratically with a long item (the first cost about
+  1.6 s per sleeper and scan). Each heartbeat carries `poll_s`, the longest time between the starts of two scans, sent
   at once past 10 s; the reader declares DEGRADED `scan_slow`. A kind test runs the attack: on
   the earlier sensor 8 of 8 markers were missed with nothing declared. New sensor image digest
   in the sensor-attach policy and the controller's config. V2 (security I2): the
@@ -90,6 +89,23 @@ Versioning: [Semantic Versioning](https://semver.org/).
   binding with a `bladerunner.io/session` or `bladerunner.io/mode` label, so only the granter
   sets the label the sensor-attach policy selects its parameter by. V8 (security M5):
   `deploy/kind/up.sh` stops unless the three admission policy bindings exist and deny.
+- Phase M1-C, V1 fix wave round 2 (2026-12-13; review of the fix wave). I-1: the pod sensor
+  keys a process by pid, start time, `comm` (an `exec` sets it) and a hash of its cmdline read
+  up to 64 KiB, so an `exec` under the same pid that keeps the first 4 KiB of argv is reported
+  again; only an `exec` of a file with the same name and the same first 64 KiB of argv is not.
+  Full-headed cmdlines are hashed within 8 MiB a scan, the longest unchecked first; the rest wait
+  for the next scan, declared DEGRADED (`read budget reached`). I-2: the emergency-shutdown
+  runbook's last step reads each list whole and fails when a kubectl call fails, and only a
+  clean `can-i` "no" passes (it had printed "no session right is left" when the API server was
+  unreachable). M-1: the sensor finds a JWT only after a character that cannot be part of it
+  (redaction time now grows linearly; it was retried at every `eyJ` after a `-`), and parses at
+  most 256 KiB of new argv a scan (was 1 MiB). M-2: the AVAILABLE status says a poll under 10 s
+  is not declared. M-5: the sensor omits a JSON `"password":"X"` and `sk_live_`-style keys. M-6:
+  `deploy/kind/up.sh` checks each admission policy binding's `policyName` and the sensor-attach
+  selector. SECURITY.md declares that the agent can force `scan_slow`, that polls between 2 s
+  and 10 s are not declared, and that the session RoleBinding policy does not re-check labelled
+  RoleBindings made before it. The cited-tests check also resolves shorthand `::name`
+  citations. New sensor image digest in the sensor-attach policy and the controller's config.
   Documented: SECURITY.md (the bounded scan, the agent ending the sensor by restarting its own
   container, the gid 61000 merge, the shared quota, the empty engine's orphan bindings, the
   granter's delete as a denial of service), ADR-014's superseded lines, architecture.md and

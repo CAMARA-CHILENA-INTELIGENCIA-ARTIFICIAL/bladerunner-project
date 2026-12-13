@@ -122,8 +122,9 @@ included, for the pod's life. The sensor omits, before it writes: the values of 
 `X-*-Token` and `X-*-Secret` headers, `Bearer` and `Basic` values, the
 password of a URL and an http(s) URL's token alone (`https://TOKEN@host`), sensitive
 `NAME=value` and `NAME: value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`,
-`SECRET`, `PASSWORD`, `PASSWD`, `PASS` or `PWD`, the well-known token shapes (`AKIA`/`ASIA`,
-`sk-`, `xox?-`, `gh?_`, `github_pat_`, `glpat-`, a JWT), the glued `-p<pw>` of mysql and mariadb
+`SECRET`, `PASSWORD`, `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too), the well-known token
+shapes (`AKIA`/`ASIA`, `sk-`, `sk_live_`/`rk_test_` and the like, `xox?-`, `gh?_`,
+`github_pat_`, `glpat-`, a JWT), the glued `-p<pw>` of mysql and mariadb
 (`mysql -p X` takes `X` as the database, so it is kept), the `-p` of sshpass and the `-a` of
 redis-cli, glued or apart (the value after them also when it starts with `-`), the password of
 curl's `-u` and `--user`, the value after an option whose name
@@ -142,7 +143,9 @@ cannot be attached is declared UNAVAILABLE (`extension_sensor_not_attached`, als
 to `hunt extend` when it cannot even start), and the extension stands. A sensor that stops sending
 heartbeats or terminates, or whose pod is gone (`target_gone`), is declared UNAVAILABLE in the
 evidence; a heartbeat that reports a poll longer than 10 s (`poll_s`: processes may have come and
-gone unseen) is declared DEGRADED `scan_slow`. The controller's config is an immutable ConfigMap named by the hash of its content,
+gone unseen) is declared DEGRADED `scan_slow`; a poll between 2 s and 10 s is not declared, and
+a scan that leaves cmdlines for the next one (its 8 MiB read budget) is declared DEGRADED by the
+sensor. The controller's config is an immutable ConfigMap named by the hash of its content,
 `bladerunner-controller-config-<10 hex>`: the kubelet keeps an immutable ConfigMap it has read
 under its name, so new content needs a new name. `scripts/build_images.py --write-policy` renames
 it in `configmaps.yaml` and `controller.yaml`, and `deploy/kind/up.sh` deletes the earlier ones
