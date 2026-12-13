@@ -56,6 +56,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Security
+- TASK-014, batch e3, fix round 2. A session's extension sensors are attached one at a time;
+  the session's current stream only moves forward, and a new sensor's first line closes every
+  earlier sensor's stream, so two quick extensions never leave two sensors read. A gap with
+  nothing read before the new sensor's first line is declared DEGRADED (`handover_gap`). Each
+  record names the sensor container that read it (`sensor`, next to the payload, checked by the
+  engine), and each extension's sensor is named in the evidence with its target container (new
+  engine request `session.sensor_attached`). A failed extension attach only keeps its status
+  sent, never a heartbeat; an extension whose sensor cannot even start is declared and the
+  answer to `hunt extend` says so. `docs/deployment.md`: never roll the controller back with
+  `kubectl rollout undo`.
 - TASK-014, batch e3, fix round 1. Each signed extension attaches a fresh pinned sensor,
   `br-sensor-<session>-<n>` (the sensor-attach policy admits n from 1 to `MAX_EXTENSIONS`, one
   sensor per patch), read by a fresh stream from its first line, at which the previous sensor's

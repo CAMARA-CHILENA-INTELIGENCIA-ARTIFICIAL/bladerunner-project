@@ -92,15 +92,19 @@ container is never removed, its sensor runs on in the pod until its 4-hour lifet
 session's evidence records that first (UNAVAILABLE `sensor_left_attached`, or
 `sensor_unconfirmed` when the attach's answer was lost and the pod could not be read). Reading
 stops when the session closes, is aborted or expires. Each signed extension attaches a fresh
-sensor, `br-sensor-<session>-<n>`, read from its first line, when the previous sensor's stream is
-closed; an extension's sensor that cannot be attached is declared UNAVAILABLE
-(`extension_sensor_not_attached`), and the extension stands. A sensor that stops sending
+sensor, `br-sensor-<session>-<n>` (one at a time per session), named in the evidence with its
+target container and read from its first line, when every earlier sensor's stream is closed;
+each record names the sensor that read it. A gap with nothing read (the reading had stopped at
+the old expiry before the extension came) is declared DEGRADED (`handover_gap`). An extension's
+sensor that cannot be attached is declared UNAVAILABLE (`extension_sensor_not_attached`, also in
+the answer to `hunt extend` when it cannot even start), and the extension stands. A sensor that stops sending
 heartbeats or terminates, or whose pod is gone (`target_gone`), is declared UNAVAILABLE in the
 evidence. The controller's config is an immutable ConfigMap named by the hash of its content,
 `bladerunner-controller-config-<10 hex>`: the kubelet keeps an immutable ConfigMap it has read
 under its name, so new content needs a new name. `scripts/build_images.py --write-policy` renames
 it in `configmaps.yaml` and `controller.yaml`, and `deploy/kind/up.sh` deletes the earlier ones
-once the controller runs on the new one.
+once the controller runs on the new one. So never `kubectl rollout undo` the controller (its
+previous ConfigMap is gone): redeploy the previous manifests instead.
 
 ```bash
 # 1. The image (from the repository root), then load it into the cluster.
