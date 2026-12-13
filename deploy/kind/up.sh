@@ -124,6 +124,18 @@ k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bla
 for deploy in bladerunner-controller bladerunner-granter bladerunner-actuator; do
   k -n bladerunner-system rollout status "deploy/$deploy" --timeout=300s
 done
+# The controller's config is an immutable ConfigMap named by its content (configmaps.yaml): once
+# the controller runs on the rendered one, the earlier ones are deleted.
+current="$(grep -oE 'bladerunner-controller-config-[0-9a-z]+' "$work/bladerunner-system.yaml" | sort -u)"
+[ -n "$current" ] && [ "$(printf '%s\n' "$current" | wc -l)" -eq 1 ] \
+  || die "the rendered manifests do not name one controller config: $current"
+for cm in $(k -n bladerunner-system get configmap -o name | tr -d '\r'); do
+  case "$cm" in
+    "configmap/$current") ;;
+    configmap/bladerunner-controller-config*)
+      k -n bladerunner-system delete configmap "${cm#configmap/}" --ignore-not-found ;;
+  esac
+done
 
 # 5. The benign test agent (TASK-014, E6): its fake credentials, made here with a random fake
 # value and never committed, then deploy/k8s/test-agent with the image's real digest.
