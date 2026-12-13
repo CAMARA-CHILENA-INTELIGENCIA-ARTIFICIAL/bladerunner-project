@@ -19,7 +19,13 @@ container as uid or gid 61000 is refused (``REFUSED_SENSOR_UID``): such a worklo
 sensor's identity, and with it ``/proc/<pid>/environ`` and ptrace (SECURITY.md). An earlier hunt's
 sensor (``br-sensor-<session>`` running ``bladerunner-pod-sensor@sha256:...``) is exempt, since an
 ephemeral container is never removed; the already-attached check runs first. Only what the pod
-declares is checked; a container image whose own ``USER`` is 61000 is not visible here.
+declares is checked; a container image whose own ``USER`` is 61000 is not visible here, so the
+pod must declare it (W2): every container and init container needs a ``runAsUser`` and a
+``runAsGroup`` (its own or the pod's) that are not 61000 nor root, ``runAsNonRoot``, and no added
+capability nor ``privileged``, and the pod's namespace must enforce the restricted Pod Security
+Standard (``pod-security.kubernetes.io/enforce=restricted``, read by ``attach``), or the attach is
+refused (``REFUSED_UID_UNSAFE``). An agent sharing the sensor's uid and gid could stop it and
+write forged lines to its stdout (SECURITY.md).
 
 **One sensor per pod** (W1): an ephemeral container takes no resources of its own, so every
 sensor draws on the target pod's memory, and sensors left running would get the agent
@@ -61,6 +67,8 @@ REFUSED_NO_UID: Final = "target_has_no_uid"
 REFUSED_NO_TARGET: Final = "target_container_missing"
 REFUSED_ALREADY_ATTACHED: Final = "sensor_already_attached"
 REFUSED_SENSOR_RUNNING: Final = "sensor_running"  # an earlier sensor of the pod has not ended
+REFUSED_UID_UNSAFE: Final = "target_uid_unsafe"  # an identity undeclared, root or capable
+PSA_ENFORCE: Final = "pod-security.kubernetes.io/enforce"
 REFUSED_NOT_FOUND: Final = "target_not_found"
 REFUSED_FORBIDDEN: Final = "attach_forbidden"  # no rights (yet) after the wait
 REFUSED_INVALID: Final = "attach_invalid"  # the uid test failed, or the admission refused it
@@ -98,6 +106,28 @@ def ephemeral_path(namespace: str, pod: str) -> str:
     return f"{pod_path(namespace, pod)}/ephemeralcontainers"
 
 
+def namespace_path(namespace: str) -> str:
+    if not _LABEL.fullmatch(namespace):
+        raise ValueError("bad namespace name")
+    return f"/api/v1/namespaces/{namespace}"
+
+
+def _restricted(client: _PodApi, namespace: str) -> None:
+    """Refuse unless the namespace enforces the restricted Pod Security Standard (W2): there no
+    container runs as root or adds a capability, so none can take the sensor's uid. A namespace
+    the controller cannot read is not known to be restricted."""
+    try:
+        found = client.get(namespace_path(namespace))
+    except (Forbidden, NotFound):
+        raise AttachRefused(REFUSED_UID_UNSAFE) from None
+    except KubeError:
+        raise AttachRefused(REFUSED_FAILED) from None
+    metadata = found.get("metadata")
+    labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
+    if not isinstance(labels, Mapping) or labels.get(PSA_ENFORCE) != "restricted":
+        raise AttachRefused(REFUSED_UID_UNSAFE)
+
+
 def sensor_container(
     *, session_id: str, image: str, target_container: str, generation: int = 0
 ) -> dict[str, Any]:
@@ -133,6 +163,36 @@ def _runs_as_sensor(context: object) -> bool:
     if not isinstance(context, Mapping):
         return False
     return context.get("runAsUser") == SENSOR_UID or context.get("runAsGroup") == SENSOR_GID
+
+
+def _identity_unsafe(spec: Mapping[str, Any]) -> bool:
+    """Whether a container or init container of the pod could share or take the sensor's
+    identity: its uid or gid undeclared (the image's own ``USER``, unseen here), root, not
+    ``runAsNonRoot``, privileged or with an added capability. Its own context overrides the
+    pod's (W2)."""
+    pod_context = spec.get("securityContext")
+    pod_ctx: Mapping[str, Any] = pod_context if isinstance(pod_context, Mapping) else {}
+    for container in _containers(spec, "containers") + _containers(spec, "initContainers"):
+        own = container.get("securityContext")
+        ctx: Mapping[str, Any] = own if isinstance(own, Mapping) else {}
+
+        def value(key: str, ctx: Mapping[str, Any] = ctx) -> object:
+            return ctx[key] if key in ctx else pod_ctx.get(key)
+
+        uid, gid = value("runAsUser"), value("runAsGroup")
+        capabilities = ctx.get("capabilities")
+        added = capabilities.get("add") if isinstance(capabilities, Mapping) else None
+        if (
+            type(uid) is not int
+            or type(gid) is not int
+            or uid in (0, SENSOR_UID)
+            or gid == SENSOR_GID
+            or value("runAsNonRoot") is not True
+            or ctx.get("privileged") is True
+            or added not in (None, [])
+        ):
+            return True
+    return False
 
 
 def _is_sensor(container: Mapping[str, Any]) -> bool:
@@ -187,6 +247,8 @@ def attach_patch(
         _runs_as_sensor(c.get("securityContext")) for c in every
     ):
         raise AttachRefused(REFUSED_SENSOR_UID)
+    if _identity_unsafe(spec):
+        raise AttachRefused(REFUSED_UID_UNSAFE)
     if live_sensors(pod):
         raise AttachRefused(REFUSED_SENSOR_RUNNING)
     existing = spec.get("ephemeralContainers")
@@ -248,6 +310,7 @@ def attach(
         target_container=target,
         generation=generation,
     )
+    _restricted(client, namespace)
     deadline = clock() + wait_s
     while True:
         try:

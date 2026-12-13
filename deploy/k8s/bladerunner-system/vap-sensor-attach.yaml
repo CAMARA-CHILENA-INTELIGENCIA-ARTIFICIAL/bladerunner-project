@@ -25,6 +25,9 @@
 #   an ephemeral container takes no resources of its own, so each sensor draws on the target
 #   pod's memory; one per pod bounds that, also for a compromised controller's unsigned
 #   open/close loop (W1, ADR-014 amendment of 2026-12-13).
+# - go to a namespace that enforces the restricted Pod Security Standard, where no workload runs as
+#   root or adds a capability, so none can take the sensor's uid to silence and impersonate it
+#   (W2; the controller also refuses a pod whose containers do not declare a safe uid and gid).
 # Declared: with two observe sessions in one namespace, each request is checked against both
 # bindings and is denied; M1 hunts one session per namespace.
 apiVersion: admissionregistration.k8s.io/v1
@@ -81,6 +84,11 @@ spec:
       message: a patch adds one sensor
     - expression: "size(variables.liveSensors) == 0"
       message: "a pod holds one sensor at a time: an earlier one has not terminated"
+    - expression: >-
+        has(namespaceObject.metadata.labels) &&
+        'pod-security.kubernetes.io/enforce' in namespaceObject.metadata.labels &&
+        namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted'
+      message: a sensor goes to a namespace that enforces the restricted Pod Security Standard
     - expression: >-
         variables.added.all(c, c.name == 'br-sensor-' + params.metadata.labels['bladerunner.io/session'] ||
         c.name.matches('^br-sensor-' + params.metadata.labels['bladerunner.io/session'] + '-[1-4]$'))
