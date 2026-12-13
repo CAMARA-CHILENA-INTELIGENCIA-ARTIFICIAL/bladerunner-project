@@ -101,6 +101,23 @@ SENSORS: Final = "sensors"
 DEGRADED: Final = "DEGRADED"
 UNAVAILABLE: Final = "UNAVAILABLE"
 RETRY: Final = "retry"  # a line whose record the engine socket lost: read again
+# Every (status, code) this stream declares by itself; the controller's add to it
+# (``controller.sensors.DECLARED``, ``controller.operator.DECLARED``): the engine writes each pair
+# from its headroom, so the list is counted against ``engine.sessions.MAX_SENSOR_STATUSES``.
+DECLARED: Final = frozenset(
+    {
+        (UNAVAILABLE, "heartbeat_missing"),
+        (UNAVAILABLE, "sensor_terminated"),
+        (UNAVAILABLE, "stream_unavailable"),
+        (UNAVAILABLE, "sensor_reported_unavailable"),
+        (DEGRADED, "line_rejected"),
+        (DEGRADED, "sequence_gap"),
+        (DEGRADED, "sensor_reported_degraded"),
+        (DEGRADED, "evidence_quota"),
+        (DEGRADED, "event_too_large"),
+        (DEGRADED, "record_failed"),
+    }
+)
 
 _KEYS: Final = frozenset({"seq", "ts", "source", "kind", "data"})
 _RECORDED: Final = frozenset({(POD, "exec"), (POD, "net")})

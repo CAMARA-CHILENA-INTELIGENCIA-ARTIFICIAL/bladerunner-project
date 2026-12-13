@@ -47,6 +47,7 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import Final, NoReturn, Protocol
 
+from bladerunner.controller import sensors as pod_sensors
 from bladerunner.controller.ingest import Send, SensorIngest
 from bladerunner.controller.wire import Handler, RequestRefused, WireError
 from bladerunner.hunt.session import SESSION_ID
@@ -60,6 +61,12 @@ SENSOR_LEFT: Final = "sensor_left_attached"  # a rolled-back start whose sensor 
 SENSOR_UNCONFIRMED: Final = "sensor_unconfirmed"  # an attach whose answer was lost
 EXTENSION_SENSOR: Final = "extension_sensor_not_attached"  # an extension whose sensor can't follow
 READER_LOST: Final = "reader_lost"  # an open session whose sensor nobody reads
+# Every (status, code) a session's sensor can be declared with: the streams', the sensors' and
+# these; the engine writes each from its headroom (``engine.sessions.MAX_SENSOR_STATUSES``).
+DECLARED: Final = pod_sensors.DECLARED | frozenset(
+    ("UNAVAILABLE", code)
+    for code in (SENSOR_LEFT, SENSOR_UNCONFIRMED, READER_LOST, EXTENSION_SENSOR)
+)
 _PLAIN: Final = ("session.status", "session.extension_request", "proposals.list", "proposals.show")
 _SIGNED: Final = ("session.extend", "proposals.submit_approval")
 _CLOSING: Final = ("session.abort", "session.close")
@@ -189,28 +196,43 @@ def operator_service(
             ready = _relay(send, "session.sensors_ready", ready_args)
         except RequestRefused as refused:
             logger.error("%s: the sensors were not marked ready: %s", session_id, refused.code)
-            not_started(session_id, target)
+            not_started(session_id, target, opened)
         try:
             pods.start(session_id)
         except Exception as exc:  # noqa: BLE001 - never observing with nobody reading
             logger.error(
                 "%s: the sensor's reading did not start: %s", session_id, type(exc).__name__
             )
-            not_started(session_id, target)
+            not_started(session_id, target, opened)
         return ready
 
-    def declare(session_id: str, code: str) -> None:
+    def declare(session_id: str, code: str) -> bool:
         try:
             ingest.status(session_id, "UNAVAILABLE", code)
         except Exception as exc:  # noqa: BLE001 - the roll back goes on: logged
             logger.error("%s: %s was not recorded: %s", session_id, code, type(exc).__name__)
+            return False
+        return True
 
-    def not_started(session_id: str, target: str | None) -> NoReturn:
+    def not_started(session_id: str, target: str | None, opened: Mapping[str, object]) -> NoReturn:
         """Undo a start past the attach: the sensor runs on in the pod (an ephemeral container
-        is never removed), which the session's evidence records before its abort."""
+        is never removed), which the session's evidence records before its abort. If the
+        session is closed already (a close raced the open, final review m-10), the record cannot
+        take it: the controller's log names the sensor and its pod instead."""
         pods.stop(session_id)
-        if target is not None:
-            declare(session_id, SENSOR_LEFT)
+        if target is not None and not declare(session_id, SENSOR_LEFT):
+            scope = opened.get("scope")
+            where = (
+                f"{scope.get('namespace')}/{scope.get('name')}"
+                if isinstance(scope, dict)
+                else "its target pod"
+            )
+            logger.error(
+                "%s: sensor %s left attached in %s after the session closed: not on its record",
+                session_id,
+                sensor_name(session_id),
+                where,
+            )
         ingest.close(session_id)
         roll_back(session_id)
         raise RequestRefused("not_started") from None

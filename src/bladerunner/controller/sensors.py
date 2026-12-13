@@ -55,7 +55,7 @@ from typing import Any, Final, Protocol
 
 from bladerunner.controller.ingest import SensorIngest
 from bladerunner.hunt.session import SESSION_ID
-from bladerunner.k8s import ephemeral
+from bladerunner.k8s import ephemeral, sensor_stream
 from bladerunner.k8s.client import NotFound
 from bladerunner.k8s.ephemeral import AttachRefused
 from bladerunner.k8s.sensor_stream import (
@@ -92,6 +92,17 @@ def handover_gap(generation: int) -> str:
     if type(generation) is not int or not 1 <= generation <= ephemeral.MAX_GENERATION:
         raise ValueError(f"an extension's sensor is 1 to {ephemeral.MAX_GENERATION}")
     return f"{HANDOVER_GAP}_{generation}"
+
+
+# What the session's streams declare, and what the controller's sensors add (fix wave W11).
+DECLARED: Final = sensor_stream.DECLARED | frozenset(
+    {
+        (sensor_stream.UNAVAILABLE, TARGET_GONE),
+        (sensor_stream.UNAVAILABLE, NOT_ATTACHED_ON_EXTENSION),
+        (sensor_stream.DEGRADED, SENSOR_NOT_NAMED),
+    }
+    | {(sensor_stream.DEGRADED, handover_gap(n)) for n in range(1, ephemeral.MAX_GENERATION + 1)}
+)
 
 
 def _spawn(name: str, job: Callable[[], None]) -> None:

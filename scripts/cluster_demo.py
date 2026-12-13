@@ -25,6 +25,7 @@ Options:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import os
 import re
@@ -33,6 +34,8 @@ import shutil
 import subprocess  # nosec B404 - runs bash on the repository's own demo blocks
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +48,7 @@ PASSED = "cluster demo: PASS (6 steps)"
 FAILED = 1
 NOT_RUN = 3
 TIMEOUT_S = 1800  # the whole demo; each kubectl wait has its own, shorter timeout
+STEP_TIMEOUT_S = 900.0  # one step (the setup's redeploy is the longest): a hung one is killed
 DEPLOYMENTS = ("bladerunner-controller", "bladerunner-granter", "bladerunner-actuator")
 
 _REGION = re.compile(r"<!-- demo:(setup|step (\d+)) -->(.*?)<!-- demo:end -->", re.DOTALL)
@@ -150,17 +154,35 @@ def compose(found: Sequence[Block]) -> str:
     return "\n".join(parts) + "\n"
 
 
-def find_bash() -> str | None:
-    """Git Bash on Windows (never the WSL launcher), bash on Linux and WSL."""
-    if os.name == "nt":
-        git_bash = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git/bin/bash.exe"
-        return str(git_bash) if git_bash.is_file() else None
-    return shutil.which("bash")
+def find_bash(*, windows: bool | None = None) -> str | None:
+    """Git Bash on Windows (never the WSL launcher), bash on Linux and WSL.
+
+    On Windows: Git for Windows' usual places (``Program Files``, the 64-bit one, the x86 one,
+    the per-user install), then a ``bash`` on the PATH unless it is the WSL launcher (under
+    ``System32``) or the Store's alias (``WindowsApps``)."""
+    if not (os.name == "nt" if windows is None else windows):
+        return shutil.which("bash")
+    places = [
+        (os.environ.get(name), "Git/bin/bash.exe")
+        for name in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)")
+    ]
+    places.append((os.environ.get("LOCALAPPDATA"), "Programs/Git/bin/bash.exe"))
+    for root, tail in places:
+        if root and (Path(root) / tail).is_file():
+            return str(Path(root) / tail)
+    found = shutil.which("bash")
+    if found is None:
+        return None
+    lowered = found.replace("/", "\\").lower()
+    if "\\system32\\" in lowered or "\\windowsapps\\" in lowered:
+        return None
+    return found
 
 
 def run(script: str, *, bash: str, out: Writer, cwd: Path = ROOT) -> tuple[int, str | None]:
     """Run ``script`` in bash, writing its output to ``out`` as it comes; return the exit code
-    and the label of the last block that started."""
+    and the label of the last block that started. A watchdog kills bash when a step runs past
+    ``STEP_TIMEOUT_S`` or the whole past ``TIMEOUT_S``, even one that prints nothing."""
     last: str | None = None
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "demo.sh"
@@ -174,20 +196,63 @@ def run(script: str, *, bash: str, out: Writer, cwd: Path = ROOT) -> tuple[int, 
         )
         if proc.stdout is None:  # pragma: no cover - stdout=PIPE always gives one
             raise RuntimeError("bash gave no output pipe")
-        try:
-            for raw in proc.stdout:
+        stream = proc.stdout
+        started = time.monotonic()
+        step_at = [started]
+        labels: list[str] = []
+        stop = threading.Event()  # nothing more is written once the run is over
+
+        def reader() -> None:
+            for raw in stream:
+                if stop.is_set():
+                    return
                 line = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
                 out.write(line)
                 out.flush()
                 banner = _BANNER.match(line)
                 if banner:
-                    last = banner[2] or banner[1].lower()
-            code = proc.wait(TIMEOUT_S)
+                    labels.append(banner[2] or banner[1].lower())
+                    step_at[0] = time.monotonic()
+
+        thread = threading.Thread(target=reader, name="demo-output", daemon=True)
+        thread.start()
+        timed_out = False
+        try:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if now - step_at[0] > STEP_TIMEOUT_S or now - started > TIMEOUT_S:
+                    timed_out = True
+                    _kill_tree(proc.pid)  # a hung step's children hold the output pipe
+                    break
+                time.sleep(0.2)
+            code = proc.wait(30)
+            thread.join(5)  # a child that outlives bash may keep the pipe: not waited for
         except BaseException:
-            proc.kill()
+            _kill_tree(proc.pid)
             proc.wait()
             raise
+        finally:
+            stop.set()
+        last = labels[-1] if labels else None
+        if timed_out:
+            out.write(f"\nTIMED OUT: step {last or 'setup'} after {STEP_TIMEOUT_S:g} s at most\n")
+            out.flush()
+            code = code or 124
     return code, last
+
+
+def _kill_tree(pid: int) -> None:
+    """Kill bash and every process it started (a hung kubectl keeps the pipe open)."""
+    import psutil
+
+    try:
+        root = psutil.Process(pid)
+        family = [*root.children(recursive=True), root]
+    except psutil.NoSuchProcess:
+        return
+    for member in family:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            member.kill()
 
 
 def session_of(output: str) -> str | None:

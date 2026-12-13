@@ -293,13 +293,15 @@ def _loop(
 ) -> int:
     procs, nets = _Seen(), _Seen()
     declared_forgetting = False
+    capped = False  # declared when the cap is reached, again only after it was left
     last_beat = clock()
     while True:
         found, listed = _processes(proc, own)
-        if listed > MAX_PROCS_PER_SCAN:
+        if listed > MAX_PROCS_PER_SCAN and not capped:
             emitter.status(
                 "DEGRADED", f"process cap reached: {listed} seen, {MAX_PROCS_PER_SCAN} scanned"
             )
+        capped = listed > MAX_PROCS_PER_SCAN
         for key, data in found:
             if procs.add(key):
                 emitter.emit("pod", "exec", data)

@@ -193,7 +193,7 @@ spec:
                         fieldPath: metadata.namespace
         - name: controller-config
           configMap:
-            name: bladerunner-controller-config-ad0a8eb778
+            name: bladerunner-controller-config-969135c149
         - name: engine-config
           configMap:
             name: bladerunner-engine-config
