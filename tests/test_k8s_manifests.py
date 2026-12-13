@@ -503,6 +503,11 @@ def test_the_sessions_evidence_lives_in_the_engine_and_the_controller_knows_no_k
     assert "evidence_dir" not in controller_config
     uids = {c["name"]: c["securityContext"]["runAsUser"] for c in spec["containers"]}
     assert controller_config["engine_uid"] == uids["engine"]
+    # TASK-014 E7: the controller attaches the image the sensor-attach policy admits, no other
+    vap = (ROOT / "deploy" / "k8s" / "bladerunner-system" / "vap-sensor-attach.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert f"'{controller_config['sensor_image']}'" in vap
     assert engine_config["resolver_socket"] == controller_config["resolver_socket"]
     assert engine_config["engine_socket"] == controller_config["engine_socket"]
     assert engine_config["evidence_dir"] == "/var/lib/bladerunner/evidence"

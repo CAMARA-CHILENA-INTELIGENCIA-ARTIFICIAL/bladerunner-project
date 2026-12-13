@@ -13,6 +13,7 @@ import pytest
 from bladerunner.controller.ingest import SensorIngest
 from bladerunner.controller.operator import OPERATOR_COMMANDS, operator_handlers
 from bladerunner.controller.wire import DeadlineExceeded, RequestRefused
+from bladerunner.k8s.ephemeral import AttachRefused
 from tests.test_controller_ingest import FakeWorker
 
 SID = "hs-0123456789abcdef"
@@ -255,3 +256,169 @@ def test_the_ctl_waits_for_every_step_of_a_start_and_its_rollback() -> None:
     from bladerunner.controller.wire import DEFAULT_DEADLINE_S
 
     assert ctl.START_DEADLINE_S >= 4 * DEFAULT_DEADLINE_S + 5
+
+
+# --- TASK-014 E7: the session's pod sensor is attached at the open and stops with the session -----
+
+
+class FakeSensors:
+    """The controller's pod sensors (``controller.sensors.PodSensors``): what it was asked."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object]] = []
+        self.refuse: BaseException | None = None
+        self.open: list[str] = []
+
+    def attach(self, opened: Mapping[str, object]) -> None:
+        self.calls.append(("attach", dict(opened)))
+        if self.refuse is not None:
+            raise self.refuse
+
+    def start(self, session_id: str) -> None:
+        self.calls.append(("start", session_id))
+        self.open.append(session_id)
+
+    def stop(self, session_id: str) -> None:
+        self.calls.append(("stop", session_id))
+        if session_id in self.open:
+            self.open.remove(session_id)
+
+    def extend(self, session_id: str, expires_at: object) -> None:
+        self.calls.append(("extend", (session_id, expires_at)))
+
+    def sessions(self) -> list[str]:
+        return list(self.open)
+
+
+def sensor_rig() -> tuple[Engine, SensorIngest, FakeSensors, dict[str, Any]]:
+    engine = Engine()
+    ingest = SensorIngest(
+        lambda kind, args: None,
+        worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
+    )
+    sensors = FakeSensors()
+    handlers = operator_handlers(
+        engine.sender("plain"), engine.sender("signed"), ingest, sensors=sensors
+    )
+    return engine, ingest, sensors, handlers
+
+
+OPENED = {
+    "session_id": SID,
+    "state": "preparing",
+    "scope": {"cluster": "c", "namespace": "agents", "kind": "Pod", "name": "a"},
+    "expires_at": "2026-12-12T10:00:00+00:00",
+}
+
+
+def test_a_start_attaches_the_sensor_before_the_sensors_are_ready_and_reads_after() -> None:
+    engine, ingest, sensors, handlers = sensor_rig()
+    engine.answers["session.open"] = OPENED
+    order: list[str] = []
+    real_send = engine.sender("plain")
+
+    def send(kind: str, args: Mapping[str, object]) -> object:
+        order.append(kind)
+        return real_send(kind, args)
+
+    handlers = operator_handlers(send, engine.sender("signed"), ingest, sensors=sensors)
+    sensors_attach = sensors.attach
+
+    def attach(opened: Mapping[str, object]) -> None:
+        order.append("attach")
+        assert ingest.sessions() == [SID]  # the ingest is open before anything is read
+        sensors_attach(opened)
+
+    sensors.attach = attach  # type: ignore[method-assign]
+    handlers["session.open"](dict(OPEN))
+    assert order == ["status", "session.open", "attach", "session.sensors_ready"]
+    assert sensors.calls == [("attach", OPENED), ("start", SID)]
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (AttachRefused("target_runs_as_sensor_uid"), "target_runs_as_sensor_uid"),
+        (RuntimeError("anything else"), "sensor_not_attached"),
+    ],
+)  # fmt: skip
+def test_a_start_whose_sensor_is_not_attached_is_rolled_back(
+    error: BaseException, code: str
+) -> None:
+    engine, ingest, sensors, handlers = sensor_rig()
+    engine.answers["session.open"] = OPENED
+    sensors.refuse = error
+    with pytest.raises(RequestRefused) as refused:
+        handlers["session.open"](dict(OPEN))
+    assert refused.value.code == code
+    assert "session.sensors_ready" not in engine.kinds()
+    assert engine.calls[-1] == (
+        "plain",
+        "session.abort",
+        {"session_id": SID, "actor": "controller"},
+    )
+    assert ingest.sessions() == []
+    assert ("start", SID) not in sensors.calls
+
+
+def test_a_start_whose_sensors_are_not_marked_ready_stops_the_sensor() -> None:
+    engine, _ingest, sensors, handlers = sensor_rig()
+    engine.answers["session.open"] = OPENED
+    engine.answers["session.sensors_ready"] = RequestRefused("bad_state")
+    with pytest.raises(RequestRefused, match="not_started"):
+        handlers["session.open"](dict(OPEN))
+    assert sensors.calls == [("attach", OPENED), ("stop", SID)]
+
+
+@pytest.mark.parametrize("kind", ["session.abort", "session.close"])
+def test_abort_and_close_stop_the_sensor(kind: str) -> None:
+    engine, _ingest, sensors, handlers = sensor_rig()
+    handlers[kind]({"session_id": SID, "actor": "alice"})
+    assert sensors.calls == [("stop", SID)]
+    engine.answers[kind] = RequestRefused("no_session")
+    with pytest.raises(RequestRefused):
+        handlers[kind]({"session_id": SID, "actor": "alice"})
+    assert sensors.calls == [("stop", SID)] * 2
+
+
+def test_a_start_stops_the_sensors_of_the_sessions_the_engine_no_longer_has() -> None:
+    engine, _ingest, sensors, handlers = sensor_rig()
+    sensors.open = ["hs-aaaaaaaaaaaaaaaa", "hs-bbbbbbbbbbbbbbbb"]
+    engine.open_ids = ["hs-bbbbbbbbbbbbbbbb"]
+    engine.answers["session.open"] = OPENED
+    handlers["session.open"](dict(OPEN))
+    assert sensors.calls[0] == ("stop", "hs-aaaaaaaaaaaaaaaa")
+    assert sensors.sessions() == ["hs-bbbbbbbbbbbbbbbb", SID]
+
+
+def test_an_accepted_extension_moves_the_sensors_expiry_and_a_refused_one_does_not() -> None:
+    engine, _ingest, sensors, handlers = sensor_rig()
+    args = {
+        "session_id": SID,
+        "actor": "alice",
+        "extra_s": 600,
+        "request": "r",
+        "signatures": ["s"],
+    }
+    engine.answers["session.extend"] = {"expires_at": "2026-12-12T11:00:00+00:00"}
+    assert handlers["session.extend"](dict(args)) == {"expires_at": "2026-12-12T11:00:00+00:00"}
+    assert engine.calls == [("signed", "session.extend", args)]
+    assert sensors.calls == [("extend", (SID, "2026-12-12T11:00:00+00:00"))]
+    engine.answers["session.extend"] = RequestRefused("extension_rejected")
+    with pytest.raises(RequestRefused, match="extension_rejected"):
+        handlers["session.extend"](dict(args))
+    engine.answers["session.extend"] = {"odd": True}
+    handlers["session.extend"](dict(args))
+    assert len(sensors.calls) == 1
+
+
+def test_the_ctl_waits_for_the_sensor_attach_too() -> None:
+    from bladerunner.controller import ctl
+    from bladerunner.controller.wire import DEFAULT_DEADLINE_S
+    from bladerunner.k8s.client import DEFAULT_TIMEOUT_S
+    from bladerunner.k8s.ephemeral import ATTACH_WAIT_S
+
+    # four engine calls, the attach's wait, its last patch and the pod's read, and a margin
+    assert (
+        ctl.START_DEADLINE_S >= 4 * DEFAULT_DEADLINE_S + ATTACH_WAIT_S + 2 * DEFAULT_TIMEOUT_S + 5
+    )

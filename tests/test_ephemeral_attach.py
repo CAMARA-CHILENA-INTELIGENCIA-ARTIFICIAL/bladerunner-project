@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Attaching the sensor when a session opens (TASK-014, E7): the controller reads the target pod,
+builds the uid-tested patch and sends it on ``pods/ephemeralcontainers``. The session's observe
+Role is granted by the granter from its own thread, so a refusal (403) is tried again for a
+bounded time; every other failure is a fixed code, and nothing is half attached."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from bladerunner.k8s import ephemeral
+from bladerunner.k8s.client import ApiError, Forbidden, NotFound, TransportError, Unprocessable
+
+SID = "hs-0123456789abcdef"
+IMAGE = "bladerunner-pod-sensor@sha256:" + "ab" * 32
+POD_PATH = "/api/v1/namespaces/agents/pods/agent-0"
+PATCH_PATH = POD_PATH + "/ephemeralcontainers"
+UID = "1f2e3d4c-0000-4000-8000-000000000001"
+
+
+def _pod(**spec: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "containers": [
+            {"name": "agent", "image": "agent@sha256:" + "c" * 64},
+            {"name": "side", "image": "side@sha256:" + "d" * 64},
+        ]
+    }
+    base.update(spec)
+    return {"metadata": {"name": "agent-0", "uid": UID}, "spec": base}
+
+
+class Api:
+    """The API as the controller sees it: the pod, then the answers to each patch in turn."""
+
+    def __init__(self, pod: Any, *patches: Any) -> None:
+        self.pod = pod
+        self.patches = list(patches)
+        self.calls: list[tuple[str, str, Any]] = []
+
+    def get(self, path: str, query: Any = None) -> dict[str, Any]:
+        self.calls.append(("GET", path, query))
+        if isinstance(self.pod, BaseException):
+            raise self.pod
+        return dict(self.pod)
+
+    def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
+        self.calls.append(("PATCH", path, ops))
+        answer = self.patches.pop(0) if self.patches else {}
+        if isinstance(answer, BaseException):
+            raise answer
+        return dict(answer)
+
+
+class Time:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.pauses: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def pause(self, seconds: float) -> None:
+        self.pauses.append(seconds)
+        self.now += seconds
+
+
+def _attach(api: Api, time: Time | None = None, wait_s: float = 10.0) -> str:
+    time = time or Time()
+    return ephemeral.attach(
+        api,
+        "agents",
+        "agent-0",
+        session_id=SID,
+        image=IMAGE,
+        wait_s=wait_s,
+        pause=time.pause,
+        clock=time.clock,
+    )
+
+
+def test_the_target_pod_is_read_then_the_uid_tested_patch_is_sent() -> None:
+    api = Api(_pod())
+    assert _attach(api) == "agent"  # the pod's first container
+    assert [(m, p) for m, p, _ in api.calls] == [("GET", POD_PATH), ("PATCH", PATCH_PATH)]
+    ops = api.calls[1][2]
+    assert ops == ephemeral.attach_patch(
+        _pod(), session_id=SID, image=IMAGE, target_container="agent"
+    )
+    assert ops[0] == {"op": "test", "path": "/metadata/uid", "value": UID}
+
+
+def test_a_refusal_while_the_grant_is_on_its_way_is_tried_again() -> None:
+    time = Time()
+    api = Api(_pod(), Forbidden(403, "PATCH"), Forbidden(403, "PATCH"), {})
+    assert _attach(api, time) == "agent"
+    assert [m for m, _, _ in api.calls] == ["GET", "PATCH", "PATCH", "PATCH"]
+    assert time.pauses and all(0 < p <= ephemeral.ATTACH_RETRY_S for p in time.pauses)
+
+
+def test_a_refusal_that_outlasts_the_wait_is_a_code() -> None:
+    time = Time()
+    api = Api(_pod(), *[Forbidden(403, "PATCH")] * 100)
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(api, time, wait_s=3.0)
+    assert refused.value.code == ephemeral.REFUSED_FORBIDDEN
+    assert time.now <= 3.0 + ephemeral.ATTACH_RETRY_S
+
+
+@pytest.mark.parametrize(
+    ("pod", "patch", "code"),
+    [
+        (NotFound(404, "GET"), None, ephemeral.REFUSED_NOT_FOUND),
+        (TransportError("GET failed"), None, ephemeral.REFUSED_FAILED),
+        (_pod(), Unprocessable(422, "PATCH"), ephemeral.REFUSED_INVALID),
+        (_pod(), NotFound(404, "PATCH"), ephemeral.REFUSED_NOT_FOUND),
+        (_pod(), ApiError(500, "PATCH"), ephemeral.REFUSED_FAILED),
+        (_pod(), TransportError("PATCH failed"), ephemeral.REFUSED_FAILED),
+    ],
+)
+def test_every_other_failure_is_a_fixed_code(pod: Any, patch: Any, code: str) -> None:
+    api = Api(pod, *([patch] if patch is not None else []))
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(api)
+    assert refused.value.code == code
+
+
+def test_a_pod_the_patch_refuses_is_never_patched() -> None:
+    api = Api(_pod(securityContext={"runAsUser": 61000}))
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(api)
+    assert refused.value.code == ephemeral.REFUSED_SENSOR_UID
+    assert [m for m, _, _ in api.calls] == ["GET"]
+
+
+@pytest.mark.parametrize("pod", [{}, {"spec": {"containers": []}}, {"spec": {"containers": "x"}}])
+def test_a_pod_without_a_container_is_refused(pod: Any) -> None:
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(Api({"metadata": {"uid": UID}, **pod}))
+    assert refused.value.code == ephemeral.REFUSED_NO_TARGET
+
+
+def test_the_wait_must_be_positive() -> None:
+    with pytest.raises(ValueError):
+        _attach(Api(_pod()), wait_s=0)
+
+
+# --- the sensor container's state, from the pod's status --------------------------------------------
+
+
+def _status(*statuses: Any) -> dict[str, Any]:
+    return {"status": {"ephemeralContainerStatuses": list(statuses)}}
+
+
+@pytest.mark.parametrize(
+    ("pod", "terminated"),
+    [
+        (_status({"name": f"br-sensor-{SID}", "state": {"terminated": {"exitCode": 137}}}), True),
+        (_status({"name": f"br-sensor-{SID}", "state": {"running": {}}}), False),
+        (_status({"name": f"br-sensor-{SID}", "state": {"waiting": {}}}), False),
+        (_status({"name": "br-sensor-hs-ffffffffffffffff", "state": {"terminated": {}}}), False),
+        (_status("not a status", {"name": f"br-sensor-{SID}", "state": "x"}), False),
+        ({"status": {"ephemeralContainerStatuses": "x"}}, False),
+        ({"status": "x"}, False),
+        ({}, False),
+    ],
+)
+def test_the_sensor_is_terminated_only_when_its_own_status_says_so(
+    pod: Any, terminated: bool
+) -> None:
+    assert ephemeral.sensor_terminated(pod, SID) is terminated
+
+
+def test_the_pod_path_is_checked() -> None:
+    assert ephemeral.pod_path("agents", "agent-0") == POD_PATH
+    with pytest.raises(ValueError):
+        ephemeral.pod_path("Agents", "agent-0")

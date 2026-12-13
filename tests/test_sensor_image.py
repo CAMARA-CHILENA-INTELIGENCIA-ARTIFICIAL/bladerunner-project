@@ -177,3 +177,18 @@ def test_kind_load_checks_the_digest_name_is_the_same_image(
     with pytest.raises(RuntimeError, match="not the same image"):
         module.kind_load(tmp_path / "a.tar", "bladerunner", digest)
     assert any("tag" in c for c in calls)
+
+
+def test_writing_the_digest_also_writes_the_controllers_config(tmp_path: Path) -> None:
+    """TASK-014 E7: the controller attaches the image the policy admits; one build writes both."""
+    module = _build_images()
+    text = module.CONFIG.read_text(encoding="utf-8")
+    new = module.with_config_image(text, "sha256:" + "a" * 64)
+    assert f'"sensor_image": "bladerunner-pod-sensor@sha256:{"a" * 64}"' in new
+    assert len(new.splitlines()) == len(text.splitlines())
+    assert new.replace("a" * 64, "") != text  # only the digest changed
+    with pytest.raises(ValueError):
+        module.with_config_image(text, "sha256:ABC")
+    with pytest.raises(ValueError):
+        module.with_config_image("no image here", "sha256:" + "a" * 64)
+    assert module.policy_image(module.VAP.read_text(encoding="utf-8")) in text
