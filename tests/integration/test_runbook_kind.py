@@ -260,11 +260,18 @@ def test_a_pod_stuck_terminating_does_not_keep_the_session_bindings(
     # Right after the previous test scaled the control plane back up, the first grant can be
     # lost (the new controller pod's network policy is not programmed yet, and a grant is not
     # retried): start again, a few times, until the observe binding is there.
+    # Since TASK-014 E7 the open attaches the sensor, which waits for that grant: a lost grant is
+    # then the open's own refusal (attach_forbidden, rolled back), and the open is tried again.
     for attempt in range(3):
-        opened = ctl(
+        started = ctl(
             cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
-            "--ttl", "600", "--actor", "it-operator",
+            "--ttl", "600", "--actor", "it-operator", check=False,
         )  # fmt: skip
+        if started.returncode != 0:
+            assert "refused: attach_forbidden" in started.stderr, started.stderr
+            assert attempt < 2, started.stderr
+            continue
+        opened = json.loads(started.stdout)
         binding = binding_name(opened["session_id"], "observe")
         try:
             wanted = f"{AGENTS}/{binding}"
