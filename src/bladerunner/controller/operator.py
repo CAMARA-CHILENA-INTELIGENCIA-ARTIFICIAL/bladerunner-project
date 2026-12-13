@@ -32,13 +32,19 @@ nothing, and the engine checks every argument and verifies every signature itsel
   cannot take the extension, it stands: it is declared (UNAVAILABLE
   ``extension_sensor_not_attached``) and the answer says so (``sensor``).
 
+A session the engine holds open whose sensor nobody reads (the controller restarted, its readers
+went with it) is declared UNAVAILABLE ``reader_lost`` and aborted by the controller (W7): at the
+controller's start (``forget_lost``, tried again until the engine answers) and before every open.
+Opens and this check take one lock, so a session being opened is never taken for a lost one.
+
 An engine that cannot be reached, or answers out of shape, is ``engine_unreachable``.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping
 from typing import Final, NoReturn, Protocol
 
 from bladerunner.controller.ingest import Send, SensorIngest
@@ -53,6 +59,7 @@ CONTROLLER_ACTOR: Final = "controller"
 SENSOR_LEFT: Final = "sensor_left_attached"  # a rolled-back start whose sensor runs on
 SENSOR_UNCONFIRMED: Final = "sensor_unconfirmed"  # an attach whose answer was lost
 EXTENSION_SENSOR: Final = "extension_sensor_not_attached"  # an extension whose sensor can't follow
+READER_LOST: Final = "reader_lost"  # an open session whose sensor nobody reads
 _PLAIN: Final = ("session.status", "session.extension_request", "proposals.list", "proposals.show")
 _SIGNED: Final = ("session.extend", "proposals.submit_approval")
 _CLOSING: Final = ("session.abort", "session.close")
@@ -108,7 +115,17 @@ def operator_handlers(
     """The operator's commands: ``send`` reaches the engine with the protocol's deadline,
     ``signed`` with ``SIGNED_DEADLINE_S``; ``sensors`` attaches and reads each session's pod
     sensor (none: the relay alone)."""
+    return operator_service(send, signed, ingest, sensors=sensors)[0]
+
+
+def operator_service(
+    send: Send, signed: Send, ingest: SensorIngest, *, sensors: Sensors | None = None
+) -> tuple[dict[str, Handler], Callable[[], None]]:
+    """The operator's commands and ``forget_lost``, the controller's start check: an open
+    session nobody reads is declared ``reader_lost`` and aborted (``RequestRefused`` when the
+    engine cannot be asked)."""
     pods: Sensors = sensors if sensors is not None else _NoSensors()
+    opening = threading.Lock()  # an open and the reader check, one at a time
 
     def forget_closed() -> None:
         status = _relay(send, "status", {})
@@ -122,8 +139,26 @@ def operator_handlers(
         for session_id in pods.sessions():
             if session_id not in open_ids:
                 pods.stop(session_id)
+        if sensors is None:
+            return  # the relay alone: nothing reads a sensor, nothing is lost
+        read = set(pods.sessions())
+        for session_id in sorted(i for i in open_ids if type(i) is str and i not in read):
+            if not SESSION_ID.fullmatch(session_id):
+                continue
+            logger.error("%s: open with nobody reading its sensor: aborted", session_id)
+            declare(session_id, READER_LOST)
+            ingest.close(session_id)
+            roll_back(session_id)
+
+    def forget_lost() -> None:
+        with opening:
+            forget_closed()
 
     def open_session(args: Mapping[str, object]) -> object:
+        with opening:
+            return _open(args)
+
+    def _open(args: Mapping[str, object]) -> object:
         forget_closed()
         opened = _relay(send, "session.open", args)
         if not isinstance(opened, dict):
@@ -228,4 +263,4 @@ def operator_handlers(
     handlers.update({kind: relayed(kind, signed) for kind in _SIGNED})
     handlers["session.extend"] = extend
     handlers.update({kind: closing(kind) for kind in _CLOSING})
-    return handlers
+    return handlers, forget_lost

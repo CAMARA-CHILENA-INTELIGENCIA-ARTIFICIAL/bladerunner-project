@@ -21,14 +21,17 @@ suspect agent's data before it is an event:
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
+import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from bladerunner.controller.ingest import Send, SensorIngest, engine_caller
-from bladerunner.controller.operator import SIGNED_DEADLINE_S, operator_handlers
+from bladerunner.controller.operator import SIGNED_DEADLINE_S, operator_service
 from bladerunner.controller.processes import (
     CONTROL_SOCKET_MODE,
     RESOLVER_SOCKET_MODE,
@@ -55,6 +58,11 @@ def engine_connector(path: Path, engine_uid: int) -> Callable[[], socket.socket]
     return lambda: checked_unix_client(path, engine_uid, CONNECT_TIMEOUT_S)
 
 
+logger = logging.getLogger(__name__)
+READER_RETRY_S = 2.0
+READER_CHECK_S = 120.0  # how long the start's reader check waits for the engine
+
+
 @dataclass
 class ControllerRuntime:
     settings: ControllerSettings
@@ -63,6 +71,7 @@ class ControllerRuntime:
     ingest: SensorIngest
     handlers: dict[str, Handler]
     resolver_handlers: dict[str, Handler]
+    forget_lost: Callable[[], None] = lambda: None
     _sockets: list[SocketService] = field(default_factory=list, init=False)
 
     def start(self) -> None:
@@ -80,6 +89,11 @@ class ControllerRuntime:
         ):
             service.start()
             self._sockets.append(service)
+        # A session left open by an earlier run of this container has nobody reading its
+        # sensor: declared reader_lost and aborted once the engine answers (W7).
+        threading.Thread(
+            target=check_readers, args=(self.forget_lost,), name="reader-check", daemon=True
+        ).start()
 
     def stop(self) -> None:
         for service in self._sockets:
@@ -113,7 +127,7 @@ def build_controller(
 
     ingest = SensorIngest(to_engine)
     sensors = PodSensors(client, ingest, settings.sensor_image)
-    commands = operator_handlers(
+    commands, forget_lost = operator_service(
         to_engine, engine_caller(connect, SIGNED_DEADLINE_S), ingest, sensors=sensors
     )
     return ControllerRuntime(
@@ -123,7 +137,26 @@ def build_controller(
         ingest,
         {"ping": ping, "status": status, **commands},
         {"resolve_target": resolve_target_handler(resolver)},
+        forget_lost,
     )
+
+
+def check_readers(
+    forget_lost: Callable[[], None], *, pause: Callable[[float], object] = time.sleep
+) -> bool:
+    """Run the controller's start check, tried again every ``READER_RETRY_S`` until the engine
+    answers or ``READER_CHECK_S`` pass (the engine container may start after this one)."""
+    waited = 0.0
+    while True:
+        try:
+            forget_lost()
+            return True
+        except (RequestRefused, WireError, OSError) as exc:
+            if waited + READER_RETRY_S > READER_CHECK_S:
+                logger.error("the start's reader check was not made: %s", type(exc).__name__)
+                return False
+        pause(READER_RETRY_S)
+        waited += READER_RETRY_S
 
 
 def main(argv: Sequence[str] | None = None) -> int:
