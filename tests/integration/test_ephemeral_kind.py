@@ -382,9 +382,21 @@ class _Ingest:
     def __init__(self, sessions: Any) -> None:
         self.sessions = sessions
 
-    def ingest(self, session_id: str, source: str, kind: str, payload: Any, at: Any = None) -> str:
+    def ingest(
+        self,
+        session_id: str,
+        source: str,
+        kind: str,
+        payload: Any,
+        at: Any = None,
+        *,
+        sensor: str | None = None,
+    ) -> str:
         event = normalize(source, kind, payload, fingerprint=lambda text: FINGERPRINT).event
-        return str(self.sessions.record(session_id, source, kind, event))
+        return str(self.sessions.record(session_id, source, kind, event, sensor))
+
+    def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> str:
+        return str(self.sessions.sensor_attached(session_id, sensor, target_container))
 
     def status(self, session_id: str, status: str, reason: str) -> str:
         return str(self.sessions.sensor_status(session_id, status, reason))
@@ -431,6 +443,11 @@ def test_a_signed_extension_attaches_a_fresh_sensor_whose_execs_reach_the_eviden
             text = [json.dumps(e) for e in timeline(folder, source="pod")]
             return sum(marker in line for line in text)
 
+        def read_by(marker: str) -> list[object]:
+            return [
+                e.get("sensor") for e in timeline(folder, source="pod") if marker in json.dumps(e)
+            ]
+
         def exec_marked() -> str:
             marker = f"it-marker-{secrets.token_hex(4)}"
             cluster.kubectl(
@@ -465,7 +482,11 @@ def test_a_signed_extension_attaches_a_fresh_sensor_whose_execs_reach_the_eviden
         _until(lambda: recorded(after) > 0, 60, "the extension sensor's exec")
         time.sleep(3)
         assert recorded(after) == 1  # read once: the old sensor's stream was closed
-        assert _statuses(timeline(folder, source="sensors"), "sensors", "sensor_status") == []
+        assert read_by(before) == [ephemeral.sensor_name(session_id)]
+        assert read_by(after) == [second_name]  # each record names the sensor that read it
+        # the extension's sensor is named with its target container; nothing was declared
+        statuses = _statuses(timeline(folder, source="sensors"), "sensors", "sensor_status")
+        assert statuses == [("AVAILABLE", "attached target_container=agent")]
     finally:
         if sensors is not None and session_id:
             sensors.stop(session_id)
