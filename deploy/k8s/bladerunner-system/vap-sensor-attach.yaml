@@ -11,6 +11,10 @@
 #   shell and runs only its fixed entrypoint, the pod sensor, TASK-014);
 # - take no environment (no env, no envFrom) and mount nothing (no volumeMounts, volumeDevices);
 # - have no terminal (stdin, stdinOnce, tty false or unset);
+# - keep the default termination message (terminationMessagePolicy File, terminationMessagePath
+#   /dev/termination-log, or unset): FallbackToLogsOnError would copy a failed sensor's last log
+#   lines into the pod's status, which any principal with get on pods reads (W4); and the pull
+#   policy deployed, Never (the image is loaded by digest);
 # - run as the sensor user, uid and gid 61000 (sensorUid, sensorGid), which no workload in a
 #   huntable namespace may use, non-root, restricted: no privilege escalation, read-only root
 #   filesystem, every capability dropped and none added, seccomp RuntimeDefault, procMount
@@ -99,6 +103,12 @@ spec:
       message: a sensor runs the image's own entrypoint
     - expression: "variables.added.all(c, !has(c.workingDir))"
       message: a sensor runs in the image's own folder
+    - expression: >-
+        variables.added.all(c,
+        (!has(c.terminationMessagePolicy) || c.terminationMessagePolicy == 'File') &&
+        (!has(c.terminationMessagePath) || c.terminationMessagePath == '/dev/termination-log') &&
+        (!has(c.imagePullPolicy) || c.imagePullPolicy == 'Never'))
+      message: a sensor keeps the default termination message and the deployed pull policy
     - expression: "variables.added.all(c, !has(c.env) && !has(c.envFrom))"
       message: a sensor takes no environment
     - expression: "variables.added.all(c, !has(c.volumeMounts) && !has(c.volumeDevices))"
