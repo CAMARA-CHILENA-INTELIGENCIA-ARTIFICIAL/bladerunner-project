@@ -7,7 +7,10 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
 
 * ``grant_observe`` when a session opens (``engine.sessions``);
 * ``grant_contain`` when the policy engine authorizes containment, just before the actuator is
-  called: the only call that waits for the granter's answer, at most ``wait_s``;
+  called: the only call that waits for the granter's answer, at most ``wait_s``. A grant whose
+  waiter gave up before it left is never sent (``waiter_gone``); one already on its way is waited
+  for to its answer, within the post's own timeout (V1 fix wave V5): what the engine records and
+  what the cluster holds agree;
 * ``regrant`` when a signed extension is accepted;
 * ``revoke`` when the session closes, is aborted or its TTL expires.
 
@@ -67,6 +70,7 @@ TARGET_UNRESOLVED: Final = "target_unresolved"
 NOTHING_GRANTED: Final = "nothing_granted"
 GRANT_RETRY_S: Final = 60.0  # how long a lost grant_observe is sent again
 RETRY_GIVEN_UP: Final = "retry_given_up"
+WAITER_GONE: Final = "waiter_gone"  # a grant_contain whose waiter gave up before it left
 
 TargetSource = Callable[[], "OrderTarget | None"]
 
@@ -78,6 +82,8 @@ class _Pending:
     expires_at: int
     done: threading.Event | None = None
     ok: list[bool] = field(default_factory=list)
+    started: bool = False  # it left the queue: on its way to the granter
+    abandoned: bool = False  # its waiter gave up before it left: never sent
 
 
 @dataclass
@@ -160,7 +166,15 @@ class GrantSender:
         """Grant containment and wait for the granter, at most ``wait_s``: True if granted."""
         done = threading.Event()
         pending = _Pending(session_id, GRANT_CONTAIN, expires_at, done)
-        return self._enqueue(pending) and done.wait(wait_s) and pending.ok == [True]
+        if not self._enqueue(pending):
+            return False
+        if not done.wait(wait_s):
+            with self._lock:
+                pending.abandoned = not pending.started
+            if pending.abandoned:
+                return False  # never sent: the evidence's "not granted" is what the cluster holds
+            done.wait(self._timeout_s + 1.0)  # on its way: its answer, within the post's timeout
+        return pending.ok == [True]
 
     def revoke(self, session_id: str) -> None:
         """Revoke the session's bindings. Never waits and is never dropped: no later grant of it
@@ -291,8 +305,11 @@ class GrantSender:
         session_id = pending.session_id
         with self._lock:
             revoked = session_id in self._revoked
+            pending.started = not (revoked or pending.abandoned)
         if revoked:
             return False, SESSION_REVOKED
+        if pending.abandoned:
+            return False, WAITER_GONE
         target = self._target(session_id)
         if target is None:
             return False, TARGET_UNRESOLVED
