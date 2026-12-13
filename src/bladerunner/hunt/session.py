@@ -99,6 +99,7 @@ from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.gate import CancelToken, EngineBinding
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.redaction import Redacted, redact
+from bladerunner.hunt.sensor_records import _SensorRecords
 
 if TYPE_CHECKING:  # proposals imports this module
     from bladerunner.hunt.proposals import (
@@ -630,7 +631,7 @@ def _with_signals(normalized: Normalized) -> Normalized:
     return dataclasses.replace(normalized, event=event, limits_hit=hit)
 
 
-class HuntSession(_EngineGate, _ApprovalGate):
+class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords):
     def __init__(
         self,
         scope: Scope,
@@ -1009,23 +1010,6 @@ class HuntSession(_EngineGate, _ApprovalGate):
         with self._lock:
             use = self._uses.get(source)
             return dict(use.totals) if use else dict.fromkeys((*_DROPS, "signals"), 0)
-
-    def record_unavailable(self, sensor: str, reason: str, *, status: str = "UNAVAILABLE") -> str:
-        """Record that a sensor gave no data (or, ``DEGRADED``, data with gaps), which is never the
-        same as no activity. Any name is accepted, so that this is never lost."""
-        if status not in ("UNAVAILABLE", "DEGRADED"):
-            raise ValueError("status must be UNAVAILABLE or DEGRADED")
-        payload = {"sensor": _recordable(sensor), "status": status, "reason": _recordable(reason)}
-        return self._observe(_SENSORS, _SENSOR_STATUS, payload)
-
-    def record_sensor_attached(self, sensor: str, target_container: str) -> str:
-        """Record that the sensor ``sensor`` (a name) was attached and is AVAILABLE, sharing the
-        process namespace of ``target_container`` (a name): a signed extension's fresh sensor."""
-        if not _is_name(sensor) or not _is_name(target_container):
-            raise ValueError(f"sensor and target_container must match {_NAME.pattern}")
-        reason = f"attached target_container={target_container}"
-        payload = {"sensor": sensor, "status": "AVAILABLE", "reason": reason}
-        return self._observe(_SENSORS, _SENSOR_STATUS, payload)
 
     def extend_ttl(self, extra: timedelta, *, actor: str, approval: ApprovalRequest) -> None:
         """Extend the TTL by ``extra`` if ``approval`` signs the resulting expiry.
