@@ -277,7 +277,7 @@ def test_a_signed_extension_attaches_a_fresh_sensor_and_hands_over_at_its_first_
     # the attach runs on its own thread, after the engine's answer, with the attach's retries
     assert _names(spawned)[-1] == f"sensor-extend-{SID}-1"
     _run(spawned, f"sensor-extend-{SID}-1")
-    assert api.ops[-1][1]["value"]["name"] == f"br-sensor-{SID}-1"
+    assert api.ops[-1][1]["value"][0]["name"] == f"br-sensor-{SID}-1"
     assert _names(spawned)[-2:] == [f"sensor-read-{SID}-1", f"sensor-check-{SID}-1"]
     second = sensors.stream(SID)
     assert second is not first and second.generation == 1 and second.last_seq is None
@@ -400,3 +400,19 @@ def test_a_pod_that_is_gone_is_target_gone(monkeypatch: pytest.MonkeyPatch) -> N
     sensors.start(SID)
     _run(spawned, f"sensor-read-{SID}")
     assert seen["terminated"]() == "target_gone"
+
+
+def test_a_stop_while_an_extensions_sensor_is_attached_reads_nothing_of_it() -> None:
+    class StopDuring(Patches):
+        def patch(self, path: str, ops: Any) -> dict[str, Any]:
+            if self.ops:  # the extension's patch: the session stops meanwhile
+                sensors.stop(SID)
+            return super().patch(path, ops)
+
+    sensors, _, _, spawned = _sensors(StopDuring())
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    sensors.extend(SID, LATER)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert f"sensor-read-{SID}-1" not in _names(spawned)
+    assert sensors.sessions() == []

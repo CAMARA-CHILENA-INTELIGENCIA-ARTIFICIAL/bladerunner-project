@@ -50,7 +50,7 @@ OPERATOR_COMMANDS: Final = ("session.open", *_PLAIN, *_SIGNED, *_CLOSING)
 class Sensors(Protocol):
     """The pod sensors of the sessions (``controller.sensors.PodSensors``)."""
 
-    def attach(self, opened: Mapping[str, object]) -> None: ...
+    def attach(self, opened: Mapping[str, object]) -> str | None: ...
 
     def start(self, session_id: str) -> None: ...
 
@@ -64,7 +64,7 @@ class Sensors(Protocol):
 class _NoSensors:
     """No pod sensor: the sessions run on the ingest alone (tests of the relay only)."""
 
-    def attach(self, opened: Mapping[str, object]) -> None:
+    def attach(self, opened: Mapping[str, object]) -> str | None:
         return None
 
     def start(self, session_id: str) -> None:
