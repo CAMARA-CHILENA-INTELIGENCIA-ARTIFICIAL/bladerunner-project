@@ -299,18 +299,26 @@ def _earlier(state: dict[str, Any] | None, status_name: str | None = None) -> di
 
 
 @pytest.mark.parametrize(
-    "state",
-    [{"running": {"startedAt": "x"}}, {"waiting": {"reason": "ContainerCreating"}}, {}, None],
+    ("state", "code"),
+    [
+        ({"running": {"startedAt": "x"}}, "sensor_running"),
+        ({"waiting": {"reason": "ContainerCreating"}}, "sensor_waiting"),
+        ({"waiting": {"reason": "ErrImageNeverPull"}}, "sensor_waiting"),
+        ({}, "sensor_starting"),
+        (None, "sensor_starting"),
+    ],
 )
-def test_a_pod_whose_earlier_sensor_has_not_terminated_is_refused(state: Any) -> None:
+def test_a_pod_whose_earlier_sensor_has_not_terminated_is_refused(state: Any, code: str) -> None:
     """An ephemeral container has no resources of its own: each sensor draws on the target
-    pod's memory, so a pod holds at most one sensor that has not terminated."""
-    assert _refused(_earlier(state)) == ephemeral.REFUSED_SENSOR_RUNNING == "sensor_running"
+    pod's memory, so a pod holds at most one sensor that has not terminated. The refusal names
+    the earlier sensor's state (round 2, M4): a sensor stuck waiting needs the pod restarted."""
+    assert _refused(_earlier(state)) == code
+    assert code in ephemeral.REFUSED_SENSOR_LIVE
 
 
 def test_the_status_of_another_container_does_not_end_a_sensor() -> None:
     pod = _earlier({"terminated": {"exitCode": 0}}, status_name="agent-debug")
-    assert _refused(pod) == ephemeral.REFUSED_SENSOR_RUNNING
+    assert _refused(pod) == "sensor_starting"
 
 
 def test_a_pod_whose_earlier_sensors_all_terminated_is_accepted() -> None:
@@ -412,3 +420,34 @@ def test_a_declared_sensor_uid_keeps_its_own_code() -> None:
     pod = _pod()
     pod["spec"]["containers"][0]["securityContext"] = {"runAsUser": 61000}
     assert _refused(pod) == ephemeral.REFUSED_SENSOR_UID
+
+
+# --- round 2, M2: every identity in the pod, and the groups ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda s: s.update(ephemeralContainers=[{"name": "debugger", "image": "busybox"}]),
+        lambda s: s.update(
+            ephemeralContainers=[
+                {"name": "debugger", "securityContext": {**SAFE, "capabilities": {"add": ["KILL"]}}}
+            ]
+        ),
+        lambda s: s["securityContext"].update(supplementalGroups=[10, 61000]),
+        lambda s: s["securityContext"].update(fsGroup=61000),
+    ],
+)
+def test_a_debug_container_or_the_sensors_group_in_the_pod_is_unsafe(mutate: Any) -> None:
+    """Re-review M2: a non-sensor ephemeral container (``kubectl debug``) is checked like the
+    others, and a pod whose supplementalGroups or fsGroup hold the sensor's gid is refused."""
+    pod = _pod()
+    mutate(pod["spec"])
+    assert _refused(pod) == "target_uid_unsafe"
+
+
+def test_a_safe_debug_container_and_other_groups_are_accepted() -> None:
+    pod = _pod(ephemeralContainers=[{"name": "debugger", "securityContext": dict(SAFE)}])
+    pod["spec"]["securityContext"].update(supplementalGroups=[10, 20], fsGroup=10001)
+    ops = ephemeral.attach_patch(pod, session_id=SID, image=IMAGE, target_container="agent")
+    assert ops[1]["value"] == _container()

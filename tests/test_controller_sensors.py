@@ -668,3 +668,53 @@ def test_the_declared_list_holds_every_code_the_code_declares() -> None:
     found |= {"sensor_reported_degraded", "sensor_reported_unavailable"}  # built from the state
     assert found and found <= codes
     assert "reader_lost" in codes and "heartbeat_missing" in codes
+
+
+# --- round 2, M4: a sensor stuck waiting is declared ---------------------------------------------
+
+
+def _waiting(reason: str = "ErrImageNeverPull") -> dict[str, Any]:
+    name = ephemeral.sensor_name(SID)
+    return {
+        **POD,
+        "spec": {**POD["spec"], "ephemeralContainers": [{"name": name, "image": IMAGE}]},
+        "status": {
+            "ephemeralContainerStatuses": [{"name": name, "state": {"waiting": {"reason": reason}}}]
+        },
+    }
+
+
+def test_a_sensor_stuck_waiting_past_its_bound_is_declared(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Re-review M4: a sensor that never starts (its image never pulled) is declared
+    UNAVAILABLE sensor_stuck_waiting once it waited past ``SENSOR_WAITING_S``; the pod then
+    needs a restart by an administrator (docs/deployment.md)."""
+    readers = Readers(monkeypatch)
+    now = [1000.0]
+    sensors, api, _, spawned = _sensors(Patches(), monotonic=lambda: now[0])
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    _run(spawned, f"sensor-read-{SID}")
+    api.pod = _waiting()
+    assert readers.asked[0]() is False  # waiting, within its bound
+    now[0] += sensors_module.SENSOR_WAITING_S + 1
+    assert readers.asked[0]() == sensors_module.STUCK_WAITING == "sensor_stuck_waiting"
+    assert (sensor_stream.UNAVAILABLE, "sensor_stuck_waiting") in sensors_module.DECLARED
+
+
+def test_a_sensor_that_starts_within_its_bound_is_not_stuck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    readers = Readers(monkeypatch)
+    now = [1000.0]
+    sensors, api, _, spawned = _sensors(Patches(), monotonic=lambda: now[0])
+    sensors.attach(OPENED)
+    sensors.start(SID)
+    _run(spawned, f"sensor-read-{SID}")
+    api.pod = _waiting("ContainerCreating")
+    assert readers.asked[0]() is False
+    now[0] += 5
+    running = _waiting()
+    running["status"]["ephemeralContainerStatuses"][0]["state"] = {"running": {}}
+    api.pod = running
+    now[0] += sensors_module.SENSOR_WAITING_S + 1
+    assert readers.asked[0]() is False
