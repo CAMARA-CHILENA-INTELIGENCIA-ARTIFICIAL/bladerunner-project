@@ -462,9 +462,12 @@ and it never makes a session "clean".
   stragglers are killed after a normal exit too. Declared gaps: a double-forked worker whose
   parent died before the sweep, and orphans after a normal exit on Linux (no child subreaper, it
   is process-wide); on macOS only the group is killed. The read-only collectors `kubectl-rbac` and `kubectl-workloads` are
-  off unless asked, and refused before CCHIA starts unless a `kubectl` pinned by sha256 is given.
-  No session runs them yet: the read-only service account and a kind run with both collectors
-  are tracked in a later M1-C step (E7b).
+  off unless asked, and refused before CCHIA starts unless its `kubectl` matches the sha256 pin
+  packaged with Bladerunner (`bladerunner/cchia/k8s_pins.json`). Since E7b they read through the
+  read-only `bladerunner-cchia` service account, and `tests/integration/test_cchia_kind.py` runs
+  both on kind. No deployed session runs CCHIA yet: the engine builds its sessions without an
+  assessor, so CCHIA runs as a library from the workstation and in CI (in the deployed image:
+  M1-D).
 - **When.** `HuntSession(assessor=CchiaAssessor(config))` records a `cchia_assessment` or
   `cchia_unavailable` session event for `before` (after `session.json`) and for `after` (just
   before the closing transition and the seal). The after-pass runs only on a normal close: an
