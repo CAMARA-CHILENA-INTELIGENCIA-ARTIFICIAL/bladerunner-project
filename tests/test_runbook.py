@@ -261,3 +261,38 @@ def test_the_blocks_are_valid_bash() -> None:
         [_bash(), "-n"], input=script(), capture_output=True, text=True, check=False
     )
     assert done.returncode == 0, done.stderr
+
+
+# --- fix wave W9: only the reserved session names are deleted -----------------------------------
+
+
+def test_only_the_reserved_session_role_shape_is_deleted(tmp_path: Path) -> None:
+    """Security re-review M5: a Role or a binding whose name only looks like a session's
+    (``br-hs-*-observe`` as a glob) is someone else's: it is never deleted. The runbook takes
+    ``^br-hs-[0-9a-f]{16}-observe$`` only."""
+    global FAKE_KUBECTL
+    wider = FAKE_KUBECTL.replace(
+        'echo "agents bladerunner-granter"; exit 0 ;;',
+        'echo "agents bladerunner-granter"; echo "agents br-hs-my-app-observe";'
+        ' echo "agents br-hs-0123456789abcdef-x-observe"; exit 0 ;;',
+    ).replace(
+        'echo "agents keep-me view"; exit 0 ;;',
+        'echo "agents keep-me view"; echo "agents app-rb br-hs-my-app-observe"; exit 0 ;;',
+    )
+    assert wider != FAKE_KUBECTL
+    saved, FAKE_KUBECTL = FAKE_KUBECTL, wider
+    try:
+        done, calls = _run_with_fake_kubectl(tmp_path, "-uo", "pipefail")
+    finally:
+        FAKE_KUBECTL = saved
+    assert "delete role br-hs-0123456789abcdef-observe" in calls
+    assert "delete role br-hs-my-app-observe" not in calls
+    assert "delete role br-hs-0123456789abcdef-x-observe" not in calls
+    assert "delete rolebinding app-rb" not in calls
+    assert "unexpected" not in done.stderr
+
+
+def test_the_runbook_names_no_wider_session_glob() -> None:
+    code = script()
+    assert "br-hs-*" not in code
+    assert "^br-hs-[0-9a-f]{16}-observe$" in code
