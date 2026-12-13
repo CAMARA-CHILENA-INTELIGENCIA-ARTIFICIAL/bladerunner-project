@@ -630,31 +630,41 @@ def test_a_successor_whose_thread_cannot_start_leaves_the_end_declared(
 
 def test_every_status_a_session_can_be_declared_fits_the_headroom() -> None:
     """Each (status, code) pair the controller can declare for one session, and each extension
-    sensor it can name, is written from the engine's headroom: never refused for the quota."""
+    sensor it can name, is written from the engine's headroom: never refused for the quota. The
+    pairs are the code's own list (final review W11), which the next test keeps whole."""
     from bladerunner.controller import operator
     from bladerunner.engine.sessions import MAX_SENSOR_STATUSES
 
-    unavailable = {
-        "heartbeat_missing",
-        "sensor_terminated",
-        "stream_unavailable",
-        "sensor_reported_unavailable",
-        sensors_module.TARGET_GONE,
-        sensors_module.NOT_ATTACHED_ON_EXTENSION,
-        operator.SENSOR_LEFT,
-        operator.SENSOR_UNCONFIRMED,
-    }
-    degraded = {
-        "line_rejected",
-        "sequence_gap",
-        "sensor_reported_degraded",
-        "evidence_quota",
-        "event_too_large",
-        "record_failed",
-        sensors_module.SENSOR_NOT_NAMED,
-    } | {sensors_module.handover_gap(n) for n in range(1, ephemeral.MAX_GENERATION + 1)}
     namings = ephemeral.MAX_GENERATION  # session.sensor_attached, one per extension's sensor
     assert operator.EXTENSION_SENSOR == sensors_module.NOT_ATTACHED_ON_EXTENSION
-    assert len(unavailable) + len(degraded) + namings <= MAX_SENSOR_STATUSES
+    assert len(operator.DECLARED) + namings <= MAX_SENSOR_STATUSES
+    assert {
+        (sensor_stream.DEGRADED, sensors_module.handover_gap(n))
+        for n in range(1, ephemeral.MAX_GENERATION + 1)
+    } <= operator.DECLARED
+    assert sensor_stream.DECLARED <= sensors_module.DECLARED <= operator.DECLARED
     with pytest.raises(ValueError):
         sensors_module.handover_gap(ephemeral.MAX_GENERATION + 1)
+
+
+def test_the_declared_list_holds_every_code_the_code_declares() -> None:
+    """Every code written at a declaration in the stream, the sensors or the operator is in
+    the list the headroom is counted from."""
+    import re
+    from pathlib import Path
+
+    from bladerunner.controller import operator
+
+    codes = {code for _, code in operator.DECLARED}
+    found: set[str] = set()
+    for module in (sensor_stream, sensors_module, operator):
+        text = Path(str(module.__file__)).read_text("utf-8")
+        found |= set(re.findall(r"_declare\((?:DEGRADED|UNAVAILABLE), \"([a-z_]+)\"\)", text))
+        found |= set(re.findall(r"(?:terminated|ended|degraded)\(\"([a-z_]+)\"\)", text))
+        for name in re.findall(r"declare\(session_id, ([A-Z_]+)\)", text):
+            found.add(getattr(operator, name))
+        for name in re.findall(r"\.(?:terminated|ended|degraded)\(([A-Z_]+)\)", text):
+            found.add(getattr(sensors_module, name))
+    found |= {"sensor_reported_degraded", "sensor_reported_unavailable"}  # built from the state
+    assert found and found <= codes
+    assert "reader_lost" in codes and "heartbeat_missing" in codes

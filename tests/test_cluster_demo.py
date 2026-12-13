@@ -227,3 +227,64 @@ def test_up_sh_keeps_the_rendered_test_agent_for_the_demo() -> None:
     up = (ROOT / "deploy" / "kind" / "up.sh").read_text(encoding="utf-8")
     assert 'KEPT_AGENT="$REPO_DIR/.tools/kind-bladerunner/test-agent.yaml"' in lib
     assert 'cp "$work/test-agent.yaml" "$KEPT_AGENT"' in up
+
+
+# --- fix wave W11: a hung step is bounded; bash is found where Git for Windows puts it ----------
+
+
+def test_a_hung_step_is_killed_after_its_own_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final review W11: a step that hangs with no output (a kubectl that never answers) is
+    killed by the per-step watchdog and reported, instead of holding the gate."""
+    import time
+
+    demo = _demo()
+    monkeypatch.setattr(demo, "STEP_TIMEOUT_S", 2.0)
+    steps = ["echo one\n", "sleep 60\n", "true\n", "true\n", "true\n", "true\n"]
+    out = io.StringIO()
+    started = time.monotonic()
+    code, last = demo.run(demo.compose(_fake(*steps)), bash=_bash(), out=out, cwd=tmp_path)
+    assert time.monotonic() - started < 30
+    assert code != 0 and last == "2"
+    assert "TIMED OUT: step 2" in out.getvalue()
+    assert demo.PASSED not in out.getvalue()
+
+
+def test_each_step_gets_its_own_bound_within_the_whole_demos() -> None:
+    demo = _demo()
+    assert 0 < demo.STEP_TIMEOUT_S <= demo.TIMEOUT_S
+
+
+@pytest.mark.parametrize("where", ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"])
+def test_find_bash_looks_where_git_for_windows_installs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    demo = _demo()
+    for name in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(tmp_path / "nowhere"))
+    root = tmp_path / where
+    bash = root / ("Programs/Git/bin/bash.exe" if where == "LOCALAPPDATA" else "Git/bin/bash.exe")
+    bash.parent.mkdir(parents=True)
+    bash.write_text("", encoding="utf-8")
+    monkeypatch.setenv(where, str(root))
+    monkeypatch.setattr(demo.shutil, "which", lambda name: None)
+    assert demo.find_bash(windows=True) == str(bash)
+
+
+@pytest.mark.parametrize(
+    ("found", "expected"),
+    [
+        (r"C:\Windows\System32\bash.exe", None),  # the WSL launcher: never
+        (r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe", None),
+        (r"D:\tools\git\usr\bin\bash.exe", r"D:\tools\git\usr\bin\bash.exe"),
+    ],
+)
+def test_find_bash_takes_a_bash_on_the_path_but_never_the_wsl_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: str, expected: str | None
+) -> None:
+    demo = _demo()
+    for name in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(tmp_path / "nowhere"))
+    monkeypatch.setattr(demo.shutil, "which", lambda name: found)
+    assert demo.find_bash(windows=True) == expected

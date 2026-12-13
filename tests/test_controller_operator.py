@@ -14,6 +14,7 @@ from bladerunner.controller.ingest import SensorIngest
 from bladerunner.controller.operator import OPERATOR_COMMANDS, operator_handlers
 from bladerunner.controller.wire import DeadlineExceeded, RequestRefused
 from bladerunner.k8s.ephemeral import AttachRefused
+from bladerunner.k8s.ephemeral import sensor_name as ephemeral_sensor_name
 from tests.test_controller_ingest import FakeWorker
 
 SID = "hs-0123456789abcdef"
@@ -605,3 +606,24 @@ def test_the_controller_runtime_checks_the_readers_at_its_start(tmp_path: Any) -
         _controller_settings(tmp_path), env={}, client_factory=lambda env: SpyClient()
     )
     assert callable(runtime.forget_lost)
+
+
+def test_a_sensor_attached_after_a_racing_close_is_logged_with_its_pod(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Final review m-10 (W11): a close lands while the open attaches; the engine has closed the
+    session, so sensor_left_attached cannot go on its record: the controller's log names the
+    session, the sensor and the pod instead (declared in docs/deployment.md)."""
+    engine, ingest, _, handlers = sensor_rig()
+    engine.answers["session.open"] = OPENED
+    engine.answers["session.sensors_ready"] = RequestRefused("no_session")
+
+    def refused(session_id: str, status: str, reason: str) -> None:
+        raise RequestRefused("no_session")
+
+    ingest.status = refused  # type: ignore[method-assign]
+    with caplog.at_level("ERROR"), pytest.raises(RequestRefused, match="not_started"):
+        handlers["session.open"](dict(OPEN))
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert ephemeral_sensor_name(SID) in logged
+    assert "agents/a" in logged and "not on its record" in logged

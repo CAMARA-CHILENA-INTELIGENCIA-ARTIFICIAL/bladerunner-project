@@ -272,27 +272,57 @@ def _statuses(events: list[dict[str, object]]) -> list[dict[str, object]]:
     return [e["data"] for e in events if e["kind"] == "sensor_status"]  # type: ignore[misc]
 
 
-def test_a_scan_over_the_process_cap_is_declared_every_time_and_keeps_the_newest(
+def test_a_scan_over_the_process_cap_is_declared_once_and_keeps_the_newest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Final review m-11 (W11): the cap is declared when it is first reached, not at every 2 s
+    scan (about 7200 records in 4 h)."""
     proc = _proc(tmp_path)
     for pid in (5, 6, 7):
         _process(proc, pid, [f"p{pid}".encode()])
     monkeypatch.setattr(sensor, "MAX_PROCS_PER_SCAN", 2)
     _, events = _run(proc, tmp_path, ticks=2)
     capped = [s for s in _statuses(events) if s["status"] == "DEGRADED"]
-    assert (
-        capped
-        == [
-            {
-                "sensor": "pod",
-                "status": "DEGRADED",
-                "reason": "process cap reached: 3 seen, 2 scanned",
-            }
-        ]
-        * 3
-    )
+    assert capped == [
+        {"sensor": "pod", "status": "DEGRADED", "reason": "process cap reached: 3 seen, 2 scanned"}
+    ]
     assert sorted(e["data"]["argv"][0] for e in events if e["kind"] == "exec") == ["p6", "p7"]
+
+
+def test_the_process_cap_is_declared_again_only_after_it_was_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    proc = _proc(tmp_path)
+    for pid in (5, 6, 7):
+        _process(proc, pid, [f"p{pid}".encode()])
+    monkeypatch.setattr(sensor, "MAX_PROCS_PER_SCAN", 2)
+    now, out, scans = [1000.0], io.StringIO(), [0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        if scans[0] == 2:
+            shutil.rmtree(proc / "7")  # under the cap
+        if scans[0] == 4:
+            _process(proc, 8, [b"p8"])  # over it again
+        if scans[0] == 5:
+            _process(proc, 9, [b"p9"])  # still over: not declared again
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + 7 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    capped = [s["reason"] for s in _statuses(_lines(out)) if s["status"] == "DEGRADED"]
+    assert capped == [
+        "process cap reached: 3 seen, 2 scanned",
+        "process cap reached: 3 seen, 2 scanned",
+    ]
 
 
 def test_the_dedupe_key_is_a_fixed_size_digest() -> None:
