@@ -429,6 +429,25 @@ def test_the_rolebinding_shape_policy_limits_the_granter() -> None:
         assert needle in text, needle
 
 
+def test_only_the_granter_sets_the_label_the_sensor_attach_policy_selects() -> None:
+    """V1 fix wave V7 (code M-7): the sensor-attach policy's parameter is every RoleBinding of the
+    namespace labelled ``bladerunner.io/mode=observe``; a labelled binding to any other role,
+    made by someone else, would deny every attach there. The rolebinding policy matches every
+    binding that carries a bladerunner session or mode label, so only the granter makes one."""
+    policy, _ = _policy_and_binding("bladerunner-session-rolebinding")
+    conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
+    assert "'bladerunner.io/mode' in object.metadata.labels" in conditions
+    assert "'bladerunner.io/session' in object.metadata.labels" in conditions
+    first = policy["spec"]["validations"][0]
+    assert first["expression"].strip() == (
+        "request.userInfo.username == '" + SA_PREFIX + "bladerunner-granter'"
+    )
+    _, attach = _policy_and_binding("bladerunner-sensor-attach")
+    assert attach["spec"]["paramRef"]["selector"] == {
+        "matchLabels": {"bladerunner.io/mode": "observe"}
+    }
+
+
 def test_the_sensor_attach_policy_checks_image_mounts_context_and_target() -> None:
     policy, binding = _policy_and_binding("bladerunner-sensor-attach")
     rules = policy["spec"]["matchConstraints"]["resourceRules"]
