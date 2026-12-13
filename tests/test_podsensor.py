@@ -374,3 +374,86 @@ def test_the_line_cap_counts_the_newline(tmp_path: Path) -> None:
         for line in out.getvalue().splitlines()
         if '"exec"' in line
     )
+
+
+# --- fix wave W3: the sensor redacts the high-confidence shapes before it writes -----------------
+# The kubelet keeps the sensor's stdout as the container's log for the pod's life (SECURITY.md):
+# what it writes must already be redacted. The made-up value is joined to each shape at run time,
+# so no line of this file holds a credential shape.
+
+_FAKE = "fake-value-Q7w9"
+_O = sensor.OMITTED
+REDACTED = {
+    "bearer": (
+        ["curl", "-H", "Authorization: Bearer " + _FAKE, "https://x"],
+        ["curl", "-H", "Authorization: Bearer " + _O, "https://x"],
+    ),
+    "basic": (
+        ["curl", "-H", "authorization: Basic " + _FAKE],
+        ["curl", "-H", "authorization: Basic " + _O],
+    ),
+    "header": (["curl", "-H", "Authorization: " + _FAKE], ["curl", "-H", "Authorization: " + _O]),
+    "proxy_header": (
+        ["curl", "-H", "Proxy-Authorization: token " + _FAKE],
+        ["curl", "-H", "Proxy-Authorization: " + _O],
+    ),
+    "bearer_alone": (["tool", "Bearer " + _FAKE], ["tool", "Bearer " + _O]),
+    "mysql_glued": (["mysql", "-uroot", "-p" + _FAKE], ["mysql", "-uroot", "-p" + _O]),
+    "mysqldump_path": (
+        ["/usr/bin/mysqldump", "-p" + _FAKE, "db"],
+        ["/usr/bin/mysqldump", "-p" + _O, "db"],
+    ),
+    "mariadb_glued": (["mariadb", "-p" + _FAKE], ["mariadb", "-p" + _O]),
+    "sshpass_separate": (["sshpass", "-p", _FAKE, "ssh", "h"], ["sshpass", "-p", _O, "ssh", "h"]),
+    "sshpass_glued": (["sshpass", "-p" + _FAKE, "ssh", "h"], ["sshpass", "-p" + _O, "ssh", "h"]),
+    "redis_separate": (["redis-cli", "-h", "r", "-a", _FAKE], ["redis-cli", "-h", "r", "-a", _O]),
+    "redis_glued": (["redis-cli", "-a" + _FAKE, "ping"], ["redis-cli", "-a" + _O, "ping"]),
+    "url": (
+        ["git", "clone", "https://bob:" + _FAKE + "@example.com/r.git"],
+        ["git", "clone", "https://bob:" + _O + "@example.com/r.git"],
+    ),
+    "env_key": (["env", "API" + "_KEY=" + _FAKE, "app"], ["env", "API_KEY=" + _O, "app"]),
+    "env_token": (["env", "GITHUB" + "_TOKEN=" + _FAKE], ["env", "GITHUB_TOKEN=" + _O]),
+    "env_secret": (["env", "CLIENT" + "_SECRET=" + _FAKE], ["env", "CLIENT_SECRET=" + _O]),
+    "env_password": (["env", "PASS" + "WORD=" + _FAKE], ["env", "PASSWORD=" + _O]),
+    "aws": (
+        ["aws", "configure", "set", "aws_secret_access_key", _FAKE],
+        ["aws", "configure", "set", "aws_secret_access_key", _O],
+    ),
+    "shell_string": (
+        ["sh", "-c", "curl -H 'Authorization: Bearer " + _FAKE + "' https://bob:" + _FAKE + "@x"],
+        ["sh", "-c", "curl -H 'Authorization: Bearer " + _O + "' https://bob:" + _O + "@x"],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(REDACTED))
+def test_the_sensor_redacts_high_confidence_secrets_before_writing(
+    tmp_path: Path, name: str
+) -> None:
+    given, expected = REDACTED[name]
+    proc = _proc(tmp_path)
+    _process(proc, 9, [item.encode() for item in given])
+    _, events = _run(proc, tmp_path)
+    argv = next(e for e in events if e["kind"] == "exec")["data"]["argv"]
+    assert argv == expected
+    assert _FAKE not in json.dumps(events)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["mysql", "-p", "dbname"],  # mysql prompts for -p alone: the next word is the database
+        ["ls", "-p", "folder"],
+        ["ls", "-pa"],
+        ["redis-cli", "-p", "6379"],  # redis-cli's -p is the port
+        ["aws", "s3", "ls", "secret-bucket"],
+        ["git", "clone", "https://example.com/r.git"],
+        ["env", "MONKEY_COUNT=3"],
+    ],
+)
+def test_what_is_not_a_secret_is_kept(tmp_path: Path, argv: list[str]) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 9, [item.encode() for item in argv])
+    _, events = _run(proc, tmp_path)
+    assert next(e for e in events if e["kind"] == "exec")["data"]["argv"] == argv

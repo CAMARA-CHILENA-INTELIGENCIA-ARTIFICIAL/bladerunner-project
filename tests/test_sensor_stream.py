@@ -372,6 +372,12 @@ SECRETS = {
     "url": (["git", "clone", "https://bob:" + _FAKE + "@example.com/r.git"], _FAKE),
     "key_value": (["env", "API" + "_KEY=" + _FAKE], _FAKE),
     "password_value": (["env", "DB" + "_PASSWORD=" + _FAKE], _FAKE),
+    # W3 (final security review M1): positional secrets after the short flags of known tools
+    "sshpass": (["sshpass", "-p", _FAKE, "ssh", "h"], _FAKE),
+    "sshpass_glued": (["sshpass", "-p" + _FAKE, "ssh", "h"], _FAKE),
+    "redis_cli": (["redis-cli", "-a", _FAKE], _FAKE),
+    "redis_cli_glued": (["/usr/bin/redis-cli", "-a" + _FAKE, "ping"], _FAKE),
+    "aws_configure": (["aws", "configure", "set", "aws_secret_access_key", _FAKE], _FAKE),
 }
 
 
