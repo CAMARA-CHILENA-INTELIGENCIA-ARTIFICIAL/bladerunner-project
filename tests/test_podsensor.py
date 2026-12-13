@@ -543,6 +543,7 @@ def test_the_sensor_redacts_high_confidence_secrets_before_writing(
         ["curl", "-u", "alice", "https://h"],  # a user alone: curl asks for the password
         ["git", "clone", "https://github.com/x/y"],
         ["aws", "--profile", "x", "configure", "set", "region", "eu-west-1"],
+        ["git", "clone", "ssh://git@github.com/x/y"],  # a user of ssh, not a token
     ],
 )
 def test_what_is_not_a_secret_is_kept(tmp_path: Path, argv: list[str]) -> None:

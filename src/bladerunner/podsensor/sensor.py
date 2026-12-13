@@ -12,10 +12,13 @@ with a rising sequence number and a heartbeat; the controller reads that stream 
 (``pods/log``). Each argv is bounded (``MAX_ARGV_ITEMS`` items of ``MAX_ARG_CHARS``), and the
 high-confidence secret shapes are omitted before anything is written, because the kubelet keeps
 this stdout as the container's log for the pod's life (W3): the value after a flag whose name looks
-sensitive, ``Authorization:`` header values, ``Bearer`` tokens, the password of a URL, sensitive
-``NAME=value`` assignments, the ``-p`` of mysql and sshpass and the ``-a`` of redis-cli (written
-together or, for the last two, apart), and ``aws configure set``'s secret. The controller redacts
-again before storing (ADR-011).
+sensitive, ``Authorization:`` header values, ``Bearer`` and ``Basic`` tokens, the password of a URL
+and an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` assignments
+(quoted or not; names ending in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS or PWD), the glued
+``-p`` of mysql and mariadb, the ``-p`` of sshpass and the ``-a`` of redis-cli (glued or apart),
+the password of curl's ``-u`` and ``--user``, and ``aws configure set``'s secret. The tool is
+recognised anywhere in the command line, behind ``sudo``, ``env``, ``timeout`` and the like, and
+with options before ``aws``'s subcommand. The controller redacts again before storing (ADR-011).
 
 It takes no argument and no environment (the admission policy forbids both): it stops by itself
 ``LIFETIME_S`` after it starts, the longest a hunt session can last. The controller knows the
@@ -61,7 +64,11 @@ _SENSITIVE = re.compile(r"pass|secret|token|key|credential|auth|cookie|session",
 _HEADER = re.compile(r"(?i)\b((?:proxy-)?authorization\s*:\s*)((?:bearer|basic)\s+)?[^\"'\r\n]+")
 _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 _USERINFO = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
-_ASSIGNED = re.compile(r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd))=[^\s&;\"']+")
+_URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
+_ASSIGNED = re.compile(
+    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd))="
+    r"(?:'[^']*'|\"[^\"]*\"|[^\s&;\"']+)"
+)
 # Tools whose short flag takes a password: written together (``-pX``) and, for some, apart.
 _GLUED_FLAG = {"mysql": "-p", "mariadb": "-p", "sshpass": "-p", "redis-cli": "-a"}
 _APART_FLAG = {"sshpass": "-p", "redis-cli": "-a"}
@@ -135,34 +142,61 @@ def _bounded_argv(raw: bytes) -> tuple[list[str], bool]:
     return _redact(argv), truncated
 
 
-def _tool(argv0: str) -> str:
-    """The tool an argv runs, by its program's name: ``mysqldump`` is a ``mysql`` tool."""
-    name = argv0.rsplit("/", 1)[-1].lower()
-    return next((tool for tool in _GLUED_FLAG if name.startswith(tool)), name)
+def _tool(item: str) -> str | None:
+    """The known tool an argv item runs, by its program's name (``mysqldump`` is a ``mysql``
+    tool), wherever it stands: behind ``sudo``, ``env``, ``timeout`` and the like."""
+    name = item.rsplit("/", 1)[-1].lower()
+    return next((tool for tool in _GLUED_FLAG if name.startswith(tool)), None)
+
+
+def _curl_login(text: str) -> str:
+    """``user:password`` with the password omitted; a user alone is kept (curl asks)."""
+    user, sep, _ = text.partition(":")
+    return user + ":" + OMITTED if sep else text
 
 
 def _redact(argv: list[str]) -> list[str]:
-    """``argv`` with the high-confidence secret shapes omitted (W3)."""
-    if not argv:
-        return argv
-    tool = _tool(argv[0])
-    glued, apart = _GLUED_FLAG.get(tool), _APART_FLAG.get(tool)
-    aws_set = tool == "aws" and argv[1:3] == ["configure", "set"]
-    out: list[str] = [argv[0]]
-    for index, text in enumerate(argv[1:], start=1):
-        previous = argv[index - 1]
-        if (apart is not None and previous == apart and not text.startswith("-")) or (
-            aws_set and index >= 4 and _SENSITIVE.search(previous)
-        ):
+    """``argv`` with the high-confidence secret shapes omitted (W3). The tool is recognised at any
+    position (round 2, I1), as the controller's stage does: a wrapper or the tool's own options
+    before its subcommand never hide it."""
+    out: list[str] = []
+    glued: str | None = None
+    apart: str | None = None
+    aws = 0  # 1 after ``aws``, 2 after its ``configure``, 3 after ``set``
+    curl = False
+    previous = ""
+    for text in argv:
+        hidden = (apart is not None and previous == apart and not text.startswith("-")) or (
+            aws == 3 and previous != "set" and _SENSITIVE.search(previous) is not None
+        )
+        if hidden:
             out.append(OMITTED)
+            previous = text
             continue
+        if curl and previous in ("-u", "--user"):
+            text = _curl_login(text)
+        elif curl and text.startswith("--user="):
+            text = "--user=" + _curl_login(text.removeprefix("--user="))
+        elif curl and text.startswith("-u") and len(text) > 2:
+            text = "-u" + _curl_login(text[2:])
         if glued is not None and len(text) > 2 and text.startswith(glued) and text != OMITTED:
             text = glued + OMITTED
+        tool = None if text.startswith("-") else _tool(text)
+        if tool is not None:
+            glued, apart = _GLUED_FLAG[tool], _APART_FLAG.get(tool)
+        name = text.rsplit("/", 1)[-1].lower()
+        if name == "aws":
+            aws = 1
+        elif (aws, text) in ((1, "configure"), (2, "set")):
+            aws += 1
+        curl = curl or name == "curl"
         text = _HEADER.sub(lambda m: m.group(1) + (m.group(2) or "") + OMITTED, text)
         text = _BEARER.sub(lambda m: m.group(1) + OMITTED, text)
         text = _USERINFO.sub(lambda m: m.group(1) + OMITTED + "@", text)
+        text = _URL_TOKEN.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _ASSIGNED.sub(lambda m: m.group(1) + "=" + OMITTED, text)
         out.append(text)
+        previous = text
     return out
 
 
