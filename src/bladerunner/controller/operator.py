@@ -28,7 +28,8 @@ nothing, and the engine checks every argument and verifies every signature itsel
 * ``session.extend`` and ``proposals.submit_approval`` carry signatures, which the engine checks
   with ``ssh-keygen``: they get ``SIGNED_DEADLINE_S`` instead of the protocol's 5 s. An accepted
   extension moves the expiry and, after the engine's answer, attaches a fresh sensor
-  (``controller.sensors``).
+  (``controller.sensors``); if that cannot even start, the extension stands: it is declared
+  (UNAVAILABLE ``extension_sensor_not_attached``) and the answer says so (``sensor``).
 
 An engine that cannot be reached, or answers out of shape, is ``engine_unreachable``.
 """
@@ -50,6 +51,7 @@ SIGNED_DEADLINE_S: Final = 25.0
 CONTROLLER_ACTOR: Final = "controller"
 SENSOR_LEFT: Final = "sensor_left_attached"  # a rolled-back start whose sensor runs on
 SENSOR_UNCONFIRMED: Final = "sensor_unconfirmed"  # an attach whose answer was lost
+EXTENSION_SENSOR: Final = "extension_sensor_not_attached"  # an extension whose sensor can't follow
 _PLAIN: Final = ("session.status", "session.extension_request", "proposals.list", "proposals.show")
 _SIGNED: Final = ("session.extend", "proposals.submit_approval")
 _CLOSING: Final = ("session.abort", "session.close")
@@ -207,7 +209,14 @@ def operator_handlers(
         session_id = args.get("session_id")
         expires_at = answer.get("expires_at") if isinstance(answer, dict) else None
         if type(session_id) is str and expires_at is not None:
-            pods.extend(session_id, expires_at)
+            try:
+                pods.extend(session_id, expires_at)
+            except Exception as exc:  # noqa: BLE001 - the signed extension stands
+                logger.error(
+                    "%s: the extension's sensor was not started: %s", session_id, type(exc).__name__
+                )
+                declare(session_id, EXTENSION_SENSOR)
+                return {**answer, "sensor": EXTENSION_SENSOR}  # type: ignore[dict-item]
         return answer
 
     def relayed(kind: str, sender: Send) -> Handler:

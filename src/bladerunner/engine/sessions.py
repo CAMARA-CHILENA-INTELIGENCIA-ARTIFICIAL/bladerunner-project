@@ -75,6 +75,7 @@ from bladerunner.hunt.session import (
     Scope,
     SessionInfo,
 )
+from bladerunner.k8s.ephemeral import parse_sensor_name
 from bladerunner.policy.capability import OrderTarget
 from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
 from bladerunner.policy.grants import GrantSender
@@ -98,6 +99,18 @@ _SENSORS_SOURCE: Final = "sensors"  # the session's own source, never the contro
 # quota; more of them are ordinary writes. Each is one small fixed-shape event.
 MAX_SENSOR_STATUSES: Final = 16
 _CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_CONTAINER: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+
+
+def _own_sensor(session_id: str, sensor: object, *, extension: bool | None) -> bool:
+    """Whether ``sensor`` names a sensor of ``session_id`` (``extension``: True for an
+    extension's only, None for any)."""
+    parsed = parse_sensor_name(sensor)
+    if parsed is None or parsed[0] != session_id:
+        return False
+    return extension is None or (parsed[1] > 0) is extension
+
+
 MAX_EVENT_BYTES: Final = Limits().event  # 256 KiB, as the normalizer bounds what it makes
 # The evidence volume (controller.yaml, ``evidence`` emptyDir ``sizeLimit``) and its split.
 EVIDENCE_VOLUME_BYTES: Final = 1024 * 1024 * 1024
@@ -420,9 +433,20 @@ class EngineSessions:
             found = self._open_ones().get(session_id)
         return None if found is None else found[1]
 
-    def record(self, session_id: str, source: str, type: str, event: Mapping[str, object]) -> str:
+    def record(
+        self,
+        session_id: str,
+        source: str,
+        type: str,
+        event: Mapping[str, object],
+        sensor: str | None = None,
+    ) -> str:
         """Store the controller's event in the session; ``KeyError`` if it is not open,
-        ``EventTooLarge`` over ``MAX_EVENT_BYTES``, ``EvidenceQuotaExceeded`` if it does not fit."""
+        ``EventTooLarge`` over ``MAX_EVENT_BYTES``, ``EvidenceQuotaExceeded`` if it does not fit.
+        ``sensor``: the session's own sensor that read it (``br-sensor-<session>[-<n>]``), or
+        ``ValueError``."""
+        if sensor is not None and not _own_sensor(session_id, sensor, extension=None):
+            raise ValueError("not a sensor of this session")
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
@@ -433,7 +457,33 @@ class EngineSessions:
         if size > MAX_EVENT_BYTES:
             raise EventTooLarge(f"the event is over {MAX_EVENT_BYTES} bytes")
         self._quota.require(size + EVENT_ENVELOPE_BYTES)
-        return session.record(source, type, event)
+        return session.record(source, type, event, sensor=sensor)
+
+    def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> str:
+        """Record that a signed extension's sensor (``br-sensor-<session>-<n>``) was attached,
+        sharing ``target_container``'s process namespace (TASK-014 E7); ``ValueError`` for any
+        other sensor or a container name that is not one, ``KeyError`` if it is not open. Like
+        the sensor statuses, it is written from the headroom within ``MAX_SENSOR_STATUSES``."""
+        if not _own_sensor(session_id, sensor, extension=True) or not _CONTAINER.fullmatch(
+            target_container
+        ):
+            raise ValueError("not an extension's sensor of this session")
+        session = self._session(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        key = ("AVAILABLE", sensor)
+        with self._lock:
+            known = self._sensor_statuses.setdefault(session_id, {})
+            if key in known:
+                return known[key]
+            if len(known) >= MAX_SENSOR_STATUSES:
+                self._quota.require(EVENT_ENVELOPE_BYTES)
+        citation = session.record_sensor_attached(sensor, target_container)
+        with self._lock:
+            known = self._sensor_statuses.setdefault(session_id, {})
+            if len(known) < MAX_SENSOR_STATUSES:
+                known[key] = citation
+        return citation
 
     def sensor_status(self, session_id: str, status: str, reason: str) -> str:
         """Record the controller's ``DEGRADED`` or ``UNAVAILABLE`` for the session's pod sensor
@@ -544,14 +594,16 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
     """What the engine socket answers the controller. Every argument is hostile input."""
 
     def record(args: Mapping[str, object]) -> object:
-        if set(args) != {"session_id", "source", "type", "event"}:
+        keys = {"session_id", "source", "type", "event"}
+        if set(args) not in (keys, keys | {"sensor"}):
             raise RequestRefused("bad_request")
         session_id, source, kind = (_text(args, n) for n in ("session_id", "source", "type"))
+        sensor = _text(args, "sensor") if "sensor" in args else None
         event = args["event"]
         if type(event) is not dict:
             raise RequestRefused("bad_request")
         try:
-            citation = sessions.record(session_id, source, kind, event)
+            citation = sessions.record(session_id, source, kind, event, sensor)
         except KeyError:
             raise RequestRefused("no_session") from None
         except LimitExceeded:
@@ -593,9 +645,26 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
             raise RequestRefused("evidence_quota") from None
         return {"citation": citation}
 
+    def sensor_attached(args: Mapping[str, object]) -> object:
+        if set(args) != {"session_id", "sensor", "target_container"}:
+            raise RequestRefused("bad_request")
+        session_id, sensor, target = (
+            _text(args, n) for n in ("session_id", "sensor", "target_container")
+        )
+        try:
+            citation = sessions.sensor_attached(session_id, sensor, target)
+        except ValueError:
+            raise RequestRefused("bad_request") from None
+        except KeyError:
+            raise RequestRefused("no_session") from None
+        except EvidenceQuotaExceeded:
+            raise RequestRefused("evidence_quota") from None
+        return {"citation": citation}
+
     return {
         "session.record": record,
         "session.sensor_status": sensor_status,
+        "session.sensor_attached": sensor_attached,
         "session.abort": abort,
         "status": status,
     }

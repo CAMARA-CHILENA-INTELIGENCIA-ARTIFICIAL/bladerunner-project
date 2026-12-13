@@ -164,6 +164,7 @@ class SensorStream:
         self.generation = generation
         self._on_first_line = on_first_line
         self._started = False
+        self._retrying = False
         self._record = record
         self._status = status
         self._clock = clock
@@ -203,6 +204,21 @@ class SensorStream:
                 "%s: the sensor status %s %s was never sent", self._session_id, state, code
             )
 
+    @property
+    def retrying(self) -> bool:
+        """Whether the stream only sends its statuses (``retry_only``): it reads no sensor."""
+        return self._retrying
+
+    def retry_only(self) -> None:
+        """No sensor is read through this stream (an extension's that was never attached): its
+        timer only sends the statuses not sent yet, then closes it; it declares no heartbeat."""
+        self._retrying = True
+
+    def degraded(self, code: str) -> None:
+        """Declare the session's data DEGRADED with ``code`` (a gap the controller knows of)."""
+        if not self.closed:
+            self._declare(DEGRADED, code)
+
     def pending(self) -> list[tuple[str, str]]:
         """The declarations whose send failed and that are still tried."""
         with self._declare_lock:
@@ -234,6 +250,12 @@ class SensorStream:
         again the declarations whose send failed; declare the sensor UNAVAILABLE if no heartbeat
         came for the timeout."""
         if self.closed:
+            return
+        if self._retrying:
+            for state, code in self.pending():
+                self._declare(state, code)
+            if not self.pending():
+                self.close()  # nothing left to send: its timer ends
             return
         if self._expires_at is not None and self._wall() >= self._expires_at:
             self.close()  # the session's ``--until``: nothing is read or declared after it

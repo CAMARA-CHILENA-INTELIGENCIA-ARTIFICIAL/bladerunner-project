@@ -978,8 +978,11 @@ class HuntSession(_EngineGate, _ApprovalGate):
         }
         return canonical(payload)
 
-    def record(self, source: str, type: str, payload: Mapping[str, object]) -> str:
-        """Store an observation and return its citation.
+    def record(
+        self, source: str, type: str, payload: Mapping[str, object], *, sensor: str | None = None
+    ) -> str:
+        """Store an observation and return its citation. ``sensor`` names the sensor that read it,
+        next to the payload (the caller's name, checked as a name, never the payload's).
 
         Readers must tell the events of the session by their source, not only by their type. The
         payload is read once, after it is accepted, and only its normalized copy is stored: it must
@@ -997,7 +1000,9 @@ class HuntSession(_EngineGate, _ApprovalGate):
             )
         if not _is_name(type) or type in _RESERVED_TYPES:
             raise ValueError(f"type must match {_NAME.pattern} and not be one of the session's")
-        return self._observe(source, type, payload)
+        if sensor is not None and not _is_name(sensor):
+            raise ValueError(f"sensor must match {_NAME.pattern}")
+        return self._observe(source, type, payload, sensor=sensor)
 
     def limit_counts(self, source: str) -> dict[str, int]:
         """Observations of ``source`` dropped by each limit, and the signals left out of its events."""
@@ -1011,6 +1016,15 @@ class HuntSession(_EngineGate, _ApprovalGate):
         if status not in ("UNAVAILABLE", "DEGRADED"):
             raise ValueError("status must be UNAVAILABLE or DEGRADED")
         payload = {"sensor": _recordable(sensor), "status": status, "reason": _recordable(reason)}
+        return self._observe(_SENSORS, _SENSOR_STATUS, payload)
+
+    def record_sensor_attached(self, sensor: str, target_container: str) -> str:
+        """Record that the sensor ``sensor`` (a name) was attached and is AVAILABLE, sharing the
+        process namespace of ``target_container`` (a name): a signed extension's fresh sensor."""
+        if not _is_name(sensor) or not _is_name(target_container):
+            raise ValueError(f"sensor and target_container must match {_NAME.pattern}")
+        reason = f"attached target_container={target_container}"
+        payload = {"sensor": sensor, "status": "AVAILABLE", "reason": reason}
         return self._observe(_SENSORS, _SENSOR_STATUS, payload)
 
     def extend_ttl(self, extra: timedelta, *, actor: str, approval: ApprovalRequest) -> None:
@@ -1066,12 +1080,14 @@ class HuntSession(_EngineGate, _ApprovalGate):
             self._run(lambda: None, TransitionRejected)
         return State.CLOSED
 
-    def _observe(self, source: str, type: str, payload: Mapping[str, object]) -> str:
+    def _observe(
+        self, source: str, type: str, payload: Mapping[str, object], *, sensor: str | None = None
+    ) -> str:
         """Store an observation. Its data is hostile, so it is normalized and redacted without the
         lock."""
         ticket = object()
         try:
-            self._run(lambda: self._accept(ticket, source), EvidenceError)
+            self._run(lambda: self._accept(ticket, source, sensor), EvidenceError)
             event = self._normalize(source, type, payload)
             if source != _SENSORS:  # what the session writes about its sensors has no limits
                 event = self._run(lambda: self._charge(ticket, source, event), EvidenceError)
@@ -1308,7 +1324,7 @@ class HuntSession(_EngineGate, _ApprovalGate):
             )
             raise EvidenceError("cannot read the evidence head; the session is closed") from exc
 
-    def _accept(self, ticket: object, source: str) -> None:
+    def _accept(self, ticket: object, source: str, sensor: str | None = None) -> None:
         self._apply_ttl()
         if self._current() is State.CLOSED:
             self._refuse_observation(source)
@@ -1321,6 +1337,8 @@ class HuntSession(_EngineGate, _ApprovalGate):
             "accepted_at": self._clock.now().astimezone(timezone.utc).isoformat(),
             "accepted_state": self._position.value,
         }
+        if sensor is not None:
+            accepted["sensor"] = sensor
         self._observing[ticket] = accepted, self._transitions
 
     def _store(self, ticket: object, source: str, type: str, redacted: object) -> str:

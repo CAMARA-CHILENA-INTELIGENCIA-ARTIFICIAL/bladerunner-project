@@ -885,9 +885,7 @@ def test_a_retrying_stream_only_sends_its_statuses_then_ends() -> None:
     clock.now += 10_000
     stream.check()
     assert flaky.sent == [(SESSION, "UNAVAILABLE", "extension_sensor_not_attached")]
-    assert not stream.closed
-    stream.check()
-    assert stream.closed
+    assert stream.closed  # sent: nothing left, so the timer ends
 
 
 def test_a_gap_is_declared_degraded() -> None:

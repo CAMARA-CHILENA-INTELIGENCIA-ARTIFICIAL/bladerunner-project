@@ -17,18 +17,26 @@ The lifecycle hooks of the operator's commands (``controller.operator``) drive i
   the design, after which nothing is read).
 * ``extend`` when a signed extension was accepted (after the engine's answer): the new expiry,
   and a **fresh sensor** ``br-sensor-<session>-<n>`` for the n-th extension, since each sensor
-  runs a fixed lifetime and takes no argument (TASK-014 E7 ruling). It is attached on a thread of
-  its own, with the attach's retries over the regrant's window, and read by a fresh stream (its
-  ``seq`` starts at 1). The previous sensor is read on, to the new expiry, until the new one's
-  first valid line; then its stream is closed, so its end is never declared as the session's. An
-  attach that fails is declared UNAVAILABLE (``extension_sensor_not_attached``): a signed
-  extension is never rolled back. It also holds when the reading had already stopped at the old
-  expiry (the controller's clock passed it while the engine was still verifying the extension).
+  runs a fixed lifetime and takes no argument (TASK-014 E7 ruling). A session's extension sensors
+  are attached one at a time (``_Sensor.extending``), each on a thread of its own, with the
+  attach's retries over the regrant's window, and named in the evidence with their target
+  container (``session.sensor_attached``). Each is read by a fresh stream (its ``seq`` starts at
+  1), and only if it is the newest: the session's current stream only moves forward. Every
+  stream still read goes on to the new expiry until the new sensor's first valid line; then every
+  earlier sensor's stream is closed, so their ends are never declared as the session's. If
+  nothing was being read when the extension came (the reading had stopped at the old expiry, as
+  the controller's clock passed it while the engine still verified the extension), that gap is
+  declared DEGRADED (``handover_gap``). An attach that fails is declared UNAVAILABLE
+  (``extension_sensor_not_attached``) by a stream that only keeps that status sent, never a
+  heartbeat; the previous sensor is read on, and its end is the session's UNAVAILABLE. A signed
+  extension is never rolled back.
 * ``stop`` when the session is closed or aborted, or the engine no longer has it: every stream of
   the session is closed, their timers end at once and their readers at the next line or read
   timeout.
 
-Each reader asks the pod for its own sensor's state when its log ends: a terminated sensor is
+Each record names the sensor container it was read from (the controller's name, never the
+line's), so a hand-over's two records of one event can be told apart. Each reader asks the pod
+for its own sensor's state when its log ends: a terminated sensor is
 ``sensor_terminated``, a pod that no longer exists ``target_gone``. The sensor runs for its fixed
 lifetime (it takes no argument, ADR-014 and TASK-014 E1): what it prints after the session ended
 is never read.
@@ -36,6 +44,7 @@ is never read.
 
 from __future__ import annotations
 
+import functools
 import logging
 import threading
 from collections.abc import Callable, Mapping
@@ -61,6 +70,8 @@ MAX_SESSIONS: Final = 16  # as the ingest (``controller.ingest.MAX_SESSIONS``)
 MALFORMED: Final = "engine_answer_malformed"
 TOO_MANY: Final = "too_many_sensors"
 NOT_ATTACHED_ON_EXTENSION: Final = "extension_sensor_not_attached"
+HANDOVER_GAP: Final = "handover_gap"  # nothing was read from the previous end to the new sensor
+SENSOR_NOT_NAMED: Final = "sensor_not_named"  # the evidence could not name an extension's sensor
 TARGET_GONE: Final = "target_gone"
 
 Spawn = Callable[[str, Callable[[], None]], None]
@@ -97,6 +108,7 @@ class _Sensor:
     stream: SensorStream | None = None  # the latest sensor's
     generation: int = 0  # the latest sensor's: 0 at the open, n for the n-th extension
     streams: list[SensorStream] = field(default_factory=list)  # every one still to close
+    extending: threading.Lock = field(default_factory=threading.Lock)  # one extension at a time
 
 
 class PodSensors:
@@ -188,9 +200,10 @@ class PodSensors:
         generation: int,
         on_first_line: Callable[[], None] | None = None,
     ) -> SensorStream:
+        name = ephemeral.sensor_name(session_id, generation)  # ValueError past the last one
         return SensorStream(
             session_id,
-            self._ingest.ingest,
+            functools.partial(self._ingest.ingest, sensor=name),
             self._ingest.status,
             expires_at=sensor.expires_at,
             generation=generation,
@@ -232,32 +245,50 @@ class PodSensors:
             if sensor is None:
                 return
             sensor.expires_at = moved
-            previous = sensor.stream
-            if previous is None:
+            if sensor.stream is None:
                 return  # not started yet: the start reads to the new expiry
             generation = sensor.generation = sensor.generation + 1
-        previous.extend(moved)  # read on until the new sensor speaks
-        self._spawn(
-            f"sensor-extend-{self._name(session_id, generation)}",
-            lambda: self._attach_extension(session_id, sensor, generation, previous),
-        )
+            still_read = [s for s in sensor.streams if not s.closed and not s.retrying]
+        for stream in still_read:
+            stream.extend(moved)  # read on until the new sensor speaks
+        try:
+            self._spawn(
+                f"sensor-extend-{self._name(session_id, generation)}",
+                lambda: self._attach_extension(session_id, sensor, generation),
+            )
+        except BaseException:
+            with self._lock:
+                if sensor.generation == generation:
+                    sensor.generation -= 1  # no sensor of that number was tried
+            raise
 
-    def _attach_extension(
-        self, session_id: str, sensor: _Sensor, generation: int, previous: SensorStream
-    ) -> None:
-        """The thread of an extension's sensor: attach it, then read it."""
+    def _attach_extension(self, session_id: str, sensor: _Sensor, generation: int) -> None:
+        """The thread of an extension's sensor: one at a time per session, attach it, name it in
+        the evidence, then read it if it is still the newest."""
+        with sensor.extending:
+            self._extension(session_id, sensor, generation)
+
+    def _extension(self, session_id: str, sensor: _Sensor, generation: int) -> None:
         with self._lock:
             if self._sensors.get(session_id) is not sensor:
                 return  # stopped meanwhile
+            reading = [s for s in sensor.streams if not s.closed and not s.retrying]
             try:
-                stream = self._stream(session_id, sensor, generation, previous.close)
+                stream = self._stream(
+                    session_id,
+                    sensor,
+                    generation,
+                    lambda: self._hand_over(session_id, sensor, generation),
+                )
             except ValueError:  # past MAX_GENERATION: no such sensor
                 stream = self._stream(session_id, sensor, 0)
             sensor.streams.append(stream)
+        if not reading:  # nothing is read until the new sensor's first line: a gap
+            stream.degraded(HANDOVER_GAP)
         try:
             if stream.generation != generation:
                 raise AttachRefused(NOT_ATTACHED_ON_EXTENSION)
-            ephemeral.attach(
+            target = ephemeral.attach(
                 self._client,
                 sensor.namespace,
                 sensor.pod,
@@ -269,16 +300,35 @@ class PodSensors:
         except Exception as exc:  # noqa: BLE001 - a signed extension is never rolled back
             code = exc.code if isinstance(exc, AttachRefused) else type(exc).__name__
             logger.error("%s: the extension's sensor was not attached: %s", session_id, code)
+            stream.retry_only()  # no sensor to hear from: only its status is kept sent
             stream.ended(NOT_ATTACHED_ON_EXTENSION)
-            self._check(session_id, stream)  # keeps the status sent until it is
+            self._check(session_id, stream)
             return
         with self._lock:
-            if self._sensors.get(session_id) is not sensor:
-                stream.close()
+            newest = sensor.stream is None or generation > sensor.stream.generation
+            if self._sensors.get(session_id) is not sensor or not newest:
+                stream.close()  # stopped, or a newer sensor already took over: never read
                 return
             sensor.stream = stream
+        name = ephemeral.sensor_name(session_id, generation)
+        try:
+            self._ingest.sensor_attached(session_id, name, target)
+        except Exception as exc:  # noqa: BLE001 - read anyway; the evidence says it is not named
+            logger.error("%s: %s was not named: %s", session_id, name, type(exc).__name__)
+            stream.degraded(SENSOR_NOT_NAMED)
         self._read(session_id, sensor, stream)
         self._check(session_id, stream)
+
+    def _hand_over(self, session_id: str, sensor: _Sensor, generation: int) -> None:
+        """The sensor ``generation`` spoke: every earlier sensor's stream is closed."""
+        with self._lock:
+            older = [
+                s
+                for s in sensor.streams
+                if s.generation < generation and not s.closed and not s.retrying
+            ]
+        for stream in older:
+            stream.close()
 
     def stop(self, session_id: str) -> None:
         """The session ended: nothing more of its sensors is read."""

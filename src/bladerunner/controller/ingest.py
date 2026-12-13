@@ -159,6 +159,15 @@ class SensorIngest:
         args = {"session_id": session_id, "status": status, "reason": reason}
         return self._send("session.sensor_status", args)
 
+    def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> object:
+        """Name in the evidence a signed extension's fresh sensor and its target container."""
+        args = {"session_id": session_id, "sensor": sensor, "target_container": target_container}
+        reply = self._send("session.sensor_attached", args)
+        citation = reply.get("citation") if isinstance(reply, dict) else None
+        if not isinstance(citation, str):
+            raise WireError("the engine's answer is malformed")
+        return citation
+
     def ingest(
         self,
         session_id: str,
@@ -166,15 +175,23 @@ class SensorIngest:
         type: str,
         payload: object,
         observed_at: object = None,
+        *,
+        sensor: str | None = None,
     ) -> str:
-        """Normalize, redact and send one observation; return its citation in the evidence."""
+        """Normalize, redact and send one observation; return its citation in the evidence.
+        ``sensor``: the controller's name of the sensor container it was read from."""
         with self._lock:
             session = self._sessions[session_id]
         event = self._event(session, source, type, payload, observed_at)
-        reply = self._send(
-            "session.record",
-            {"session_id": session_id, "source": source, "type": type, "event": event},
-        )
+        args: dict[str, object] = {
+            "session_id": session_id,
+            "source": source,
+            "type": type,
+            "event": event,
+        }
+        if sensor is not None:
+            args["sensor"] = sensor
+        reply = self._send("session.record", args)
         citation = reply.get("citation") if isinstance(reply, dict) else None
         if not isinstance(citation, str):
             raise WireError("the engine's answer is malformed")
