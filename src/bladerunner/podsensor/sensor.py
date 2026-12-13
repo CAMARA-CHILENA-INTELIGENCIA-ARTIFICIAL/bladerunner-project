@@ -24,10 +24,15 @@ recognised anywhere in the command line, behind ``sudo``, ``env``, ``timeout`` a
 with options before ``aws``'s subcommand. The controller redacts again before storing (ADR-011).
 
 A scan's work is bounded whatever the agent runs (V1, security I1): a process is known by its
-pid, its start time (``/proc/<pid>/stat``) and the first ``MAX_KEY_BYTES`` of its ``cmdline``, so
-its argv is read, parsed and redacted once, when it is new (an ``exec`` under the same pid is new
-again); a process's ``cmdline`` is read up to ``MAX_CMDLINE_BYTES``; and one scan parses at most
-``MAX_SCAN_ARGV_BYTES`` of new argv, past which each new process gets its first
+pid, its start time and ``comm`` (``/proc/<pid>/stat``; an ``exec`` sets ``comm`` to the new
+file's name) and a hash of its ``cmdline`` read up to ``MAX_CMDLINE_BYTES``, so its argv is
+parsed and redacted once, when it is new. An ``exec`` under the same pid is new again when it
+changes the program's name or any byte of the first ``MAX_CMDLINE_BYTES`` of its argv; one that
+changes neither is not reported. The cmdline of every process is read up to ``MAX_KEY_BYTES``
+at each scan; one whose first ``MAX_KEY_BYTES`` are full is read up to ``MAX_CMDLINE_BYTES``
+for its hash, within ``MAX_SCAN_READ_BYTES`` a scan, the ones checked longest ago first; past
+it the rest are left for the next scan, declared DEGRADED (``read budget reached``). One scan
+parses at most ``MAX_SCAN_ARGV_BYTES`` of new argv, past which each new process gets its first
 ``MIN_ARGV_BYTES``, marked ``truncated``. Each heartbeat carries ``poll_s``, the longest time
 between the starts of two scans since the last one: the window in which a process could come and
 go unseen. A poll longer than ``SCAN_SLOW_S`` sends the heartbeat at once, and the reader declares
@@ -62,7 +67,8 @@ MAX_ARG_CHARS = 4096
 MAX_PROCS_PER_SCAN = 4096
 MAX_KEY_BYTES = 4096  # of the cmdline, read at every scan for the dedupe key
 MAX_CMDLINE_BYTES = 64 * 1024  # of a new process's cmdline: a line holds no more
-MAX_SCAN_ARGV_BYTES = 1024 * 1024  # of new argv parsed in one scan
+MAX_SCAN_ARGV_BYTES = 256 * 1024  # of new argv parsed in one scan
+MAX_SCAN_READ_BYTES = 8 * 1024 * 1024  # of cmdlines read in full for their hash in one scan
 MIN_ARGV_BYTES = 1024  # of a new process's cmdline once the scan's budget is spent
 MAX_SEEN = 65536
 OMITTED = "[omitted]"
@@ -94,13 +100,16 @@ _ASSIGNED = re.compile(
 )
 # ``password: x`` and ``DB_PASSWORD:x``: the name, then a colon (V6, security M3).
 _COLON = re.compile(
-    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)\s*:[ \t]*)[^\s\"']+"
+    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)\"?\s*:[ \t]*\"?)[^\s\"']+"
 )
 # Well-known token prefixes, each where no letter or digit stands before it (V6, security M3).
+# A JWT only after a character that cannot be part of it, as the controller's stage: after a
+# ``-`` it was tried at every ``eyJ`` and scanned to the item's end (review M-1).
 _PREFIXED = re.compile(
     r"(?<![A-Za-z0-9])(?:(?:AKIA|ASIA)[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|xox[a-z]-[A-Za-z0-9-]{10,}"
-    r"|gh[a-z]_[A-Za-z0-9]{36,}|github_pat_\w{22,}|glpat-[\w-]{20,}"
-    r"|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*)"
+    r"|[rs]k_(?:live|test|prod)_[A-Za-z0-9]{16,}|gh[a-z]_[A-Za-z0-9]{36,}|github_pat_\w{22,}"
+    r"|glpat-[\w-]{20,})"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*"
 )
 # Tools whose short flag takes a password: written together (``-pX``) and, for some, apart; apart,
 # the next item is always the value, also when it starts with ``-`` (V6, code M-6).
@@ -244,18 +253,20 @@ def _read_status_uid(folder: Path) -> int:
 
 
 def _proc_key(pid: int, start: bytes, head: bytes) -> bytes:
-    """A fixed-size dedupe key: the memory of the seen set does not grow with argv. The start time
-    tells a reused pid apart; the head of the cmdline, an ``exec`` under the same pid."""
+    """A fixed-size dedupe key: the memory of the seen set does not grow with argv. ``start`` (the
+    start time and ``comm``) tells a reused pid and a new program apart; the cmdline, an ``exec``
+    that keeps the program's name."""
     digest = hashlib.blake2b(digest_size=16)
     for part in (pid.to_bytes(4, "big"), len(start).to_bytes(2, "big"), start, head):
         digest.update(part)
     return digest.digest()
 
 
-def _start_time(folder: Path) -> bytes:
-    """Field 22 of ``stat``, counted after the ``comm`` in parentheses (which may hold any)."""
-    _, _, rest = (folder / "stat").read_bytes().rpartition(b")")
-    return rest.split()[19]
+def _identity(folder: Path) -> bytes:
+    """Field 22 of ``stat`` (the start time), counted after the ``comm`` in parentheses (which may
+    hold any), and the ``comm`` itself (field 2), which an ``exec`` sets."""
+    head, _, rest = (folder / "stat").read_bytes().rpartition(b")")
+    return rest.split()[19] + b"\0" + head.partition(b"(")[2]
 
 
 def _read_head(path: Path, limit: int) -> bytes:
@@ -263,27 +274,59 @@ def _read_head(path: Path, limit: int) -> bytes:
         return handle.read(limit)
 
 
-def _processes(proc: Path, own: str, seen: _Seen) -> tuple[list[dict[str, Any]], int]:
-    """The event data of the new processes among the newest ``MAX_PROCS_PER_SCAN``, and how many
-    were listed. Only a new process's argv is read in full and parsed, within the scan's budget."""
+def _processes(
+    proc: Path, own: str, seen: _Seen, checked: dict[int, int], scan: int
+) -> tuple[list[dict[str, Any]], int, int]:
+    """The event data of the new processes among the newest ``MAX_PROCS_PER_SCAN``, how many were
+    listed, and how many were left for the next scan (the read budget). ``checked`` holds the
+    scan at which each full-headed process was last hashed; only a new process's argv is parsed."""
     found: list[dict[str, Any]] = []
     folders = sorted((p for p in proc.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
-    budget = MAX_SCAN_ARGV_BYTES
+    listed: list[tuple[int, Path, bytes, bytes]] = []
     for folder in folders[-MAX_PROCS_PER_SCAN:]:
         if folder.name == own:
             continue
-        pid = int(folder.name)
         try:
-            key = _proc_key(pid, _start_time(folder), _read_head(folder / "cmdline", MAX_KEY_BYTES))
-            if key in seen:
-                continue
-            limit = max(MIN_ARGV_BYTES, min(MAX_CMDLINE_BYTES, budget))
+            identity = _identity(folder)
+            head = _read_head(folder / "cmdline", MAX_KEY_BYTES)
+        except (OSError, ValueError, IndexError):
+            continue  # gone between the listing and the read, or unreadable: nothing to report
+        if head:  # else a kernel thread or a zombie
+            listed.append((int(folder.name), folder, identity, head))
+    keys: dict[int, bytes] = {}
+    full = []
+    for pid, folder, identity, head in listed:
+        if len(head) < MAX_KEY_BYTES:
+            keys[pid] = _proc_key(pid, identity, head)
+        else:
+            full.append((checked.get(pid, -1), pid, folder, identity))
+    reads, deferred = MAX_SCAN_READ_BYTES, 0
+    for _, pid, folder, identity in sorted(full):  # the ones checked longest ago first
+        if reads < MAX_CMDLINE_BYTES:
+            deferred += 1
+            continue
+        reads -= MAX_CMDLINE_BYTES
+        try:
+            keys[pid] = _proc_key(pid, identity, _read_head(folder / "cmdline", MAX_CMDLINE_BYTES))
+        except OSError:
+            continue
+        checked[pid] = scan
+    alive = {pid for pid, *_ in listed}
+    for pid in [p for p in checked if p not in alive]:
+        del checked[pid]  # a process gone: its pid may come back as another one
+    budget = MAX_SCAN_ARGV_BYTES
+    for pid, folder, _, _ in listed:
+        key = keys.get(pid)
+        if key is None or key in seen:
+            continue
+        limit = max(MIN_ARGV_BYTES, min(MAX_CMDLINE_BYTES, budget))
+        try:
             raw = _read_head(folder / "cmdline", limit + 1)
             uid = _read_status_uid(folder)
         except (OSError, ValueError, IndexError):
-            continue  # gone between the listing and the read, or unreadable: nothing to report
+            continue
         if not raw:
-            continue  # a kernel thread or a zombie
+            continue
         seen.add(key)
         budget = max(0, budget - min(len(raw), limit))
         argv, truncated = _bounded_argv(raw[:limit])
@@ -291,7 +334,7 @@ def _processes(proc: Path, own: str, seen: _Seen) -> tuple[list[dict[str, Any]],
         if truncated or len(raw) > limit:
             data["truncated"] = True
         found.append(data)
-    return found, len(folders)
+    return found, len(folders), deferred
 
 
 def _address(hex_addr: str) -> str:
@@ -366,7 +409,8 @@ def run(
         return EXIT_NO_PROC
     emitter.status(
         "AVAILABLE",
-        f"processes polled every {INTERVAL_S:g} s and tcp sockets from /proc; "
+        f"processes polled every {INTERVAL_S:g} s or more (a poll over {SCAN_SLOW_S:g} s is "
+        "declared, a shorter one is not) and tcp sockets from /proc; "
         "shorter-lived processes: no evidence; file events: no evidence",
     )
     try:
@@ -391,6 +435,9 @@ def _loop(
     procs, nets = _Seen(), _Seen()
     declared_forgetting = False
     capped = False  # declared when the cap is reached, again only after it was left
+    deferring = False  # the same for the read budget
+    checked: dict[int, int] = {}
+    scan = 0
     last_beat = clock()
     last_start: float | None = None
     longest = 0.0  # the longest poll since the last heartbeat
@@ -399,7 +446,13 @@ def _loop(
         if last_start is not None:
             longest = max(longest, start - last_start)
         last_start = start
-        found, listed = _processes(proc, own, procs)
+        scan += 1
+        found, listed, deferred = _processes(proc, own, procs, checked, scan)
+        if deferred and not deferring:
+            emitter.status(
+                "DEGRADED", f"read budget reached: {deferred} processes left for the next scan"
+            )
+        deferring = deferred > 0
         if listed > MAX_PROCS_PER_SCAN and not capped:
             emitter.status(
                 "DEGRADED", f"process cap reached: {listed} seen, {MAX_PROCS_PER_SCAN} scanned"
