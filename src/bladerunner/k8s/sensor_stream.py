@@ -61,7 +61,10 @@ but for one last read if the connection failed, so a finished log is never downl
 over until the session ends. ``terminated()`` may also name the code itself: ``target_gone`` when
 the pod no longer exists.
 
-The engine's limits stay the engine's: the event cap (256 KiB, ``event_too_large``), the evidence
+A record the engine socket loses (an ``OSError`` such as a refused or reset connection, or a wire
+error) is declared DEGRADED (``record_failed``) and the line is not taken: the connection ends and
+the next one, which gives the log again from its start, reads it again; nothing is lost in
+silence. The engine's limits stay the engine's: the event cap (256 KiB, ``event_too_large``), the evidence
 quota (``evidence_quota``: declared once, and the stream records nothing more), and the session's
 rate (50 a second, burst 200) and byte limits (``limit_exceeded``: the session declares those
 itself). A session the engine or the ingest no longer has (``no_session``, ``KeyError``) closes
@@ -97,6 +100,7 @@ POD: Final = "pod"
 SENSORS: Final = "sensors"
 DEGRADED: Final = "DEGRADED"
 UNAVAILABLE: Final = "UNAVAILABLE"
+RETRY: Final = "retry"  # a line whose record the engine socket lost: read again
 
 _KEYS: Final = frozenset({"seq", "ts", "source", "kind", "data"})
 _RECORDED: Final = frozenset({(POD, "exec"), (POD, "net")})
@@ -181,7 +185,14 @@ class SensorStream:
         self._quota_spent = False
         self._resuming = False
         self._closed = threading.Event()
-        self.counts = {"recorded": 0, "rejected": 0, "gaps": 0, "dropped": 0, "duplicates": 0}
+        self.counts = {
+            "recorded": 0,
+            "rejected": 0,
+            "gaps": 0,
+            "dropped": 0,
+            "duplicates": 0,
+            "retried": 0,
+        }
 
     # --- the session's end ---
 
@@ -297,16 +308,21 @@ class SensorStream:
             if seq > (1 if self._last_seq is None else self._last_seq + 1):
                 self.counts["gaps"] += 1
                 self._declare(DEGRADED, "sequence_gap")
-            self._last_seq = seq
             if (source, kind) == (SENSORS, "heartbeat"):
+                self._last_seq = seq
                 return "heartbeat"
             if source == SENSORS:  # the sensor's own status: hostile text, plus our code
                 state = data["status"]
                 if state in (DEGRADED, UNAVAILABLE):
                     self._declare(str(state), f"sensor_reported_{str(state).lower()}")
-                payload = {"status": state, "reason": data["reason"]}
-                return self._send(POD, "sensor_report", payload, stamp)
-            return self._send(source, kind, data, stamp)
+                done = self._send(
+                    POD, "sensor_report", {"status": state, "reason": data["reason"]}, stamp
+                )
+            else:
+                done = self._send(source, kind, data, stamp)
+            if done != RETRY:  # a line the engine socket lost is not taken: read again (W6)
+                self._last_seq = seq
+            return done
 
     def _parse(self, line: bytes | None) -> tuple[int, str, str, dict[str, object], str]:
         if line is None or len(line) + 1 > MAX_LINE_BYTES:
@@ -348,8 +364,13 @@ class SensorStream:
             return "closed"
         except RequestRefused as refused:
             return self._refused(str(refused))
-        except WireError:
-            return self._refused("record_failed")
+        except (WireError, OSError):
+            # The engine socket failed (refused, gone, reset, saturated): declared, and the line
+            # is not taken, so the next connection, which gives the log from its start, reads it
+            # again (W6). ``follow`` ends this connection.
+            self.counts["retried"] += 1
+            self._declare(DEGRADED, "record_failed")
+            return RETRY
         self.counts["recorded"] += 1
         return "recorded"
 
@@ -411,7 +432,8 @@ def follow(lines: Iterable[bytes | None], stream: SensorStream) -> str:
     reconnects."""
     try:
         for line in lines:
-            stream.feed(line)
+            if stream.feed(line) == RETRY:
+                return "closed" if stream.closed else "failed"  # read again from the start
             if stream.closed:
                 return "closed"
     except (KubeError, OSError) as exc:
