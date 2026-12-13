@@ -421,15 +421,23 @@ def test_an_accepted_extension_moves_the_sensors_expiry_and_a_refused_one_does_n
 
 
 def test_the_ctl_waits_for_the_sensor_attach_too() -> None:
-    from bladerunner.controller import ctl
+    """Re-review M6: the ctl's start deadline covers the controller's worst case, part by part,
+    so a start it reports as refused or timed out is never completed silently."""
+    from bladerunner.controller import ctl, operator
     from bladerunner.controller.wire import DEFAULT_DEADLINE_S
     from bladerunner.k8s.client import DEFAULT_TIMEOUT_S
     from bladerunner.k8s.ephemeral import ATTACH_WAIT_S
 
-    # four engine calls, the attach's wait, its last patch and the pod's read, and a margin
-    assert (
-        ctl.START_DEADLINE_S >= 4 * DEFAULT_DEADLINE_S + ATTACH_WAIT_S + 2 * DEFAULT_TIMEOUT_S + 5
+    worst = (
+        operator.OPEN_LOCK_WAIT_S  # behind another open
+        + DEFAULT_DEADLINE_S  # the engine's status (forget_closed)
+        + operator.MAX_LOST_PER_OPEN * 2 * DEFAULT_DEADLINE_S  # reader_lost: declare, abort
+        + 3 * DEFAULT_DEADLINE_S  # open, sensors ready, and a roll back's abort
+        + 2 * DEFAULT_TIMEOUT_S  # the attach reads the pod and its namespace
+        + ATTACH_WAIT_S  # the grant's wait
+        + 2 * DEFAULT_TIMEOUT_S  # its last patch, and the read that confirms a lost answer
     )
+    assert ctl.START_DEADLINE_S >= worst + 10
 
 
 # --- e3 fix round 1 -------------------------------------------------------------------------------
@@ -627,3 +635,105 @@ def test_a_sensor_attached_after_a_racing_close_is_logged_with_its_pod(
     logged = " ".join(r.getMessage() for r in caplog.records)
     assert ephemeral_sensor_name(SID) in logged
     assert "agents/a" in logged and "not on its record" in logged
+
+
+# --- round 2, M6 and M7: a bounded start, and a start check that is tried again -------------------
+
+
+def test_an_open_behind_another_one_is_refused_after_a_bounded_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from bladerunner.controller import operator
+
+    monkeypatch.setattr(operator, "OPEN_LOCK_WAIT_S", 0.2)
+    engine, _, _, handlers = sensor_rig()
+    engine.answers["session.open"] = OPENED
+    entered, release = threading.Event(), threading.Event()
+    plain = engine.sender("plain")
+
+    def slow(kind: str, args: Mapping[str, object]) -> object:
+        if kind == "session.open":
+            entered.set()
+            release.wait(5)
+        return plain(kind, args)
+
+    slow_handlers = operator_handlers(
+        slow,
+        engine.sender("signed"),
+        SensorIngest(
+            lambda kind, args: None,
+            worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
+        ),
+        sensors=FakeSensors(),
+    )
+    first = threading.Thread(target=lambda: slow_handlers["session.open"](dict(OPEN)))
+    first.start()
+    try:
+        assert entered.wait(5)
+        with pytest.raises(RequestRefused, match="open_in_progress"):
+            slow_handlers["session.open"](dict(OPEN))
+    finally:
+        release.set()
+        first.join(5)
+    assert handlers  # the rig's own handlers are untouched
+
+
+def test_an_open_aborts_a_bounded_number_of_lost_sessions() -> None:
+    from bladerunner.controller import operator
+
+    engine, ingest, _, handlers = sensor_rig()
+    engine.answers["session.open"] = OPENED
+    lost = [f"hs-{n:016x}" for n in range(1, 5)]
+    engine.open_ids = list(lost)
+    ingest.status = lambda s, st, r: None  # type: ignore[method-assign]
+    handlers["session.open"](dict(OPEN))
+    aborted = [a["session_id"] for _, k, a in engine.calls if k == "session.abort"]
+    assert aborted == lost[: operator.MAX_LOST_PER_OPEN]
+
+
+def test_the_start_check_aborts_every_lost_session_and_fails_when_an_abort_fails() -> None:
+    """Re-review M7: an abort the engine does not take leaves the session unread; the start
+    check raises, so ``check_readers`` tries it again."""
+    from bladerunner.controller.operator import operator_service
+
+    engine = Engine()
+    ingest = SensorIngest(
+        lambda kind, args: None,
+        worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
+    )
+    ingest.status = lambda s, st, r: None  # type: ignore[method-assign]
+    lost = [f"hs-{n:016x}" for n in range(1, 5)]
+    engine.open_ids = list(lost)
+    _, forget_lost = operator_service(
+        engine.sender("plain"), engine.sender("signed"), ingest, sensors=FakeSensors()
+    )
+    forget_lost()
+    assert [a["session_id"] for _, k, a in engine.calls if k == "session.abort"] == lost
+    engine.calls.clear()
+    engine.answers["session.abort"] = RequestRefused("busy")
+    with pytest.raises(RequestRefused, match="engine_unreachable"):
+        forget_lost()
+
+
+def test_a_start_the_ctl_gave_up_on_points_at_hunt_status() -> None:
+    """Re-review M6: if the ctl's deadline passes, the open may still complete in the
+    controller; the operator is told where to find it, never only 'unreachable'."""
+    import io
+    import socket
+    from contextlib import redirect_stderr, redirect_stdout
+
+    from bladerunner.controller import ctl
+
+    def hang() -> socket.socket:
+        raise TimeoutError("timed out")
+
+    err = io.StringIO()
+    with redirect_stderr(err), redirect_stdout(io.StringIO()):
+        code = ctl.main(
+            ["hunt", "start", "--namespace", "agents", "--name", "a", "--actor", "x"],
+            connect=hang,
+        )
+    assert code == 1
+    assert "bladerunner-ctl hunt status" in err.getvalue()
