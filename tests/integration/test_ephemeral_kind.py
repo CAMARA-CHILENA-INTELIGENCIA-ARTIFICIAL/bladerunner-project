@@ -357,6 +357,49 @@ def test_an_old_uid_and_a_spec_the_policy_refuses_are_never_attached(
         _abort(cluster, session_id)
 
 
+# --- e4: the sensor image has no shell (TASK-014 criterion) --------------------------------------
+
+# Every shell a base image could carry, by name (looked up in the image's PATH) and by path.
+SHELLS = (
+    "sh", "bash", "dash", "ash", "zsh", "busybox",
+    "/bin/sh", "/bin/bash", "/bin/dash", "/usr/bin/sh", "/usr/bin/bash", "/busybox/sh",
+)  # fmt: skip
+_NO_SUCH = ("executable file not found", "no such file or directory")
+
+
+def test_the_running_sensor_has_no_shell(cluster: Cluster, pods: Pods) -> None:
+    """``kubectl exec`` of any shell in the attached sensor container fails because there is
+    none; an exec of the image's own interpreter works, so it is not the exec that is refused."""
+    name = f"it-e4-shell-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    session_id = _start(cluster, name)
+    sensor = ephemeral.sensor_name(session_id)
+    try:
+        _until(
+            lambda: (
+                "running" in (_sensor_status(pods.get(name), session_id) or {}).get("state", {})
+            ),
+            90,
+            "the sensor to run",
+        )
+        works = cluster.kubectl(
+            "exec", "-n", AGENTS, name, "-c", sensor, "--",
+            SENSOR_PYTHON, "-I", "-c", "print('exec works')",
+        )  # fmt: skip
+        assert works.stdout.strip() == "exec works"
+        for shell in SHELLS:
+            done = cluster.kubectl(
+                "exec", "-n", AGENTS, name, "-c", sensor, "--", shell, "-c", "true", check=False
+            )  # fmt: skip
+            said = (done.stdout + done.stderr).lower()
+            assert done.returncode != 0, shell
+            assert any(reason in said for reason in _NO_SUCH), (shell, said)
+    finally:
+        _abort(cluster, session_id)
+    _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
+
+
 # --- e3 fix round 1: a signed extension attaches a fresh sensor ----------------------------------
 
 
