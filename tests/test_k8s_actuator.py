@@ -519,6 +519,8 @@ def _closed_within(peer: Any, seconds: float) -> bool:
         data = peer.recv(1024)
     except TimeoutError:
         return False
+    except (ConnectionResetError, ConnectionAbortedError):
+        return time.monotonic() - start < seconds  # an abortive close is still a close
     finally:
         peer.close()
     return data == b"" and time.monotonic() - start < seconds
