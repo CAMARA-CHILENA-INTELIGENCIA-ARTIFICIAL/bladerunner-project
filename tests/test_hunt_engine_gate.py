@@ -865,3 +865,34 @@ def test_a_proposal_that_redaction_keeps_is_stored_redacted_once() -> None:
     assert len(seen) == 1
     (opened,) = gate.recorder.of_type("proposal_opened")
     assert opened["proposal_id"] == record.proposal_id
+
+
+# --- a failure after the actuator's first call is "authorized", never apply_failed (I-4) ----
+
+
+@pytest.mark.parametrize(
+    "detail",
+    ["canceled_partial", "partial_precondition_failed_409", "partial_api_unreachable"],
+)
+def test_canceled_partial_is_recorded_as_authorized_not_apply_failed(detail: str) -> None:
+    gate = Gate().to(State.CONTAINING)
+    gate.engine.finish(ok=False, detail=detail)
+    gate.session.apply(Event.ABORT, actor="alice")
+    assert [e["status"] for e in _active(gate)] == ["authorized"]
+    (finished,) = gate.recorder.of_type("action_finished")
+    assert finished["result"] == detail  # the evidence keeps what the actuator said
+
+
+def test_a_partial_detail_is_listed_in_containment_active() -> None:
+    gate = Gate().to(State.CONTAINING)
+    gate.engine.finish(ok=False, detail="partial_actuator_error")
+    gate.session.apply(Event.ABORT, actor="alice")
+    (entry,) = _active(gate)
+    assert (entry["rung"], entry["action"], entry["status"]) == (1, "suspend", "authorized")
+
+
+def test_a_failure_before_any_call_stays_apply_failed() -> None:
+    gate = Gate().to(State.CONTAINING)
+    gate.engine.finish(ok=False, detail="precondition_failed_409")
+    gate.session.apply(Event.ABORT, actor="alice")
+    assert [e["status"] for e in _active(gate)] == ["apply_failed"]

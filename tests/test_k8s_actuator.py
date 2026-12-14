@@ -673,3 +673,28 @@ def test_an_aborted_close_counts_as_closed(error: type[OSError]) -> None:
             pass
 
     assert _closed_within(Peer(), 3.0)
+
+
+# --- a failure after the first call is partial (I-4) -----------------------------------------
+
+
+class _SecondCallFails(SpyClient):
+    def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
+        self.calls.append(("PATCH", path, ops))
+        if len(self.calls) >= 2:
+            raise Conflict(409, "PATCH")
+        return {}
+
+
+def test_a_failure_after_the_first_call_is_partial() -> None:
+    spy = _SecondCallFails()
+    outcome = _sequence(spy, "patch", "patch").perform(_envelope("sequence_test"))
+    assert outcome == Outcome(False, "partial_precondition_failed_409")
+    assert len(spy.calls) == 2
+
+
+def test_a_failure_before_any_call_is_not_partial() -> None:
+    spy = SpyClient({POD_PATH: Conflict(409, "PATCH")})
+    outcome = _sequence(spy, "patch", "patch").perform(_envelope("sequence_test"))
+    assert outcome == Outcome(False, "precondition_failed_409")
+    assert len(spy.calls) == 1
