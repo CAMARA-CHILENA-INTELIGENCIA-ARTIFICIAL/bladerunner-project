@@ -41,6 +41,14 @@
         open.
   - [ ] In `observe`, both remain proposals.
   - [ ] Integration test on kind or k3d with Calico.
+  - [ ] An ADR decides, before rung 2 is deployed, how isolation follows a contained pod that
+        is replaced: a pod that gets itself evicted (for example by writing past its `emptyDir`
+        `sizeLimit`) is replaced by its ReplicaSet without the quarantine label, outside
+        `br-<session>-isolate`, and the contain grant cannot follow it (`scope_changed`). A kind
+        test shows the chosen bound holds for a self-evicted pod.
+  - [ ] The actuator's orders carry the contain scope's owner names and UIDs, and the actuator
+        checks them against its own reads before it writes a Deployment or an HPA (ADR-015
+        item 5).
 - **Known limits (carried from TASK-024):**
   - **Resolved:** `canceled_partial` is recorded as `authorized`, possibly applied. As it stood:
   - The actuator's `canceled_partial` (a cancel after a call had started) is recorded by the
@@ -123,6 +131,10 @@
     `enforce` sessions only after it. As it stood:
   - Detectors that propose from controller-fed events need the signed `enforce` open of
     TASK-016's carried limit first.
+  - Before re-evaluated decisions execute: the engine's own checkpoint after a promotion
+    (`_evaluate_again`) is counted against `MAX_RELAYED_CHECKPOINTS`, the cap on unsigned relayed
+    commands, so a controller that spent that cap makes the re-evaluation fail (logged only). It
+    must have its own budget.
   - Before TASK-027 runs hostile agents: refuse a pod whose runtime identity
     (`status.containerStatuses[*].user.linux`) holds uid or gid 61000 (an image's `/etc/group`
     can merge gid 61000); charge the sensor's limits in the evidence quota's 4 KiB blocks (one

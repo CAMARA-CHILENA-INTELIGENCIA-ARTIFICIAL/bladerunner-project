@@ -272,6 +272,14 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   - a promotion is signed by one person, an `operator` or `security` principal. The lead
     maintainer decided on 2026-12-14 that one signature is enough to take a session to
     `enforce`; rungs 3 and 4 keep their own signature rules.
+- Open risk of the contain grant, not accepted: it must be decided by an ADR before rung 2 is
+  deployed (TASK-016). A contained pod that is evicted (for example a suspect that writes past
+  its own `emptyDir` `sizeLimit`, or past memory with `emptyDir: medium: Memory`) is replaced by
+  its ReplicaSet, which a paused Deployment and a pinned HPA do not stop. The replacement has no
+  quarantine label, so `br-<session>-isolate` does not select it and it has full network access;
+  the contain Role names the evicted pod only, so the actuator cannot touch the replacement, and
+  a signed extension's regrant refuses to follow it (`scope_changed`). The suspect needs no API
+  right for this.
 
 ## Control-plane deployment
 

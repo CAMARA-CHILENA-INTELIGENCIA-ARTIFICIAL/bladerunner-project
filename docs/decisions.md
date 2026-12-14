@@ -1403,6 +1403,19 @@ extended session and at most 4 times. Declared risks, accepted with the memory b
    > always carries its scope. This hardens the decision; the status stays
    > accepted. The pod-deletion-cost annotation leaves the list of what stays
    > in place in item 7.
+
+   > **Open risk, 2026-12-14, to be decided by an ADR before rung 2 is
+   > deployed (TASK-016).** A contained pod that is evicted (for example a
+   > suspect that writes past its own `emptyDir` `sizeLimit`) is replaced by
+   > its ReplicaSet without the quarantine label: the replacement is outside
+   > `br-<session>-isolate`, and a paused Deployment or a pinned HPA does not
+   > stop the ReplicaSet from replacing a failed pod. The contain grant does
+   > not follow it: the Role names the evicted pod only, and a regrant answers
+   > `scope_changed`. Options include isolating by the owner's pod selector,
+   > which changes item 6's isolation policy, or pinning the ReplicaSet so it
+   > creates no pods. Until that ADR, this item does not hold for a suspect
+   > that can get its own pod evicted. The actuator's check of the owners
+   > against its own reads (item 5) also comes with TASK-016.
 8. **Amendment of ADR-013 item 2 for M1:** the contain grant names only
    `crd.projectcalico.org/v1` network policies. `networking.k8s.io` and
    `projectcalico.org` are dropped. An aggregated API such as
