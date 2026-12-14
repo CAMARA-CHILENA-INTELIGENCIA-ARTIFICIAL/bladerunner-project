@@ -2199,3 +2199,32 @@ def test_extension_and_no_proposal_approval_rejections_share_one_key(
     _refused(hunt, 3)
     assert len(hunt.recorder.of_type("approval_rejected")) == 2
     assert len(_extension_rejections(hunt)) == 1
+
+
+def test_a_promotion_with_a_valid_signature_sets_enforce_and_writes_mode_promoted() -> None:
+    import hashlib
+
+    from bladerunner.hunt.canonical import canonical
+
+    hunt = Hunt(State.OBSERVING, mode=Mode.OBSERVE)
+    seen: list[tuple[str, str]] = []
+
+    def verify(info: SessionInfo, actor: str, approval: ApprovalRequest) -> tuple[str, ...]:
+        seen.append((info.session_id, actor))
+        return ("carol@security",)
+
+    hunt.session.bind_promotion_verifier(verify)
+    data = canonical({"evidence": {"seq": 3, "sha256": "a" * 64}, "action": "promote_enforce"})
+    hunt.session.promote(actor="carol", approval=ApprovalRequest(data, (b"sig",)))
+    assert seen == [(hunt.session.info.session_id, "carol")]
+    assert (hunt.session.mode, hunt.session.info.mode) == (Mode.ENFORCE, Mode.OBSERVE)
+    assert hunt.transitions()[-1] == ("observing", "promote", "observing")
+    [promoted] = hunt.recorder.of_type("mode_promoted")
+    assert promoted == {
+        "actor": "carol",
+        "principals": ["carol@security"],
+        "payload_sha256": hashlib.sha256(data).hexdigest(),
+        "signed_head": {"seq": 3, "sha256": "a" * 64},
+    }
+    # Enforce-only steps now pass the mode check; an observe session's never do.
+    assert hunt.session.mode is Mode.ENFORCE
