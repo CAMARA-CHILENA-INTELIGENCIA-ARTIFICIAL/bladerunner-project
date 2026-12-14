@@ -46,6 +46,9 @@
         `sizeLimit`) is replaced by its ReplicaSet without the quarantine label, outside
         `br-<session>-isolate`, and the contain grant cannot follow it (`scope_changed`). A kind
         test shows the chosen bound holds for a self-evicted pod.
+  - [ ] Kind tests through the deployed engine: a promoted session's signed extension regrants
+        the contain Role in its own shape, and the promotion and contain events are read back
+        from the evidence in the controller pod.
   - [ ] The actuator's orders carry the contain scope's owner names and UIDs, and the actuator
         checks them against its own reads before it writes a Deployment or an HPA (ADR-015
         item 5).
@@ -68,8 +71,9 @@
     applied, is recorded as `authorized` (possibly applied), never `apply_failed`, in the
     Kubernetes actuator and at the engine's side of the actuator process: an order sent with no
     usable answer (a timeout, a status other than 200, a malformed answer, the actuator pod
-    restarted) is `partial_remote_unanswered`. Only a connection that could not be made, known to
-    come before the send, stays `actuator_error`. As it stood:
+    restarted) is `partial_remote_unanswered`. Failures known to come before the send (a connection
+    that could not be made, a refused capability, no signed order, a cancel before the start) stay
+    `actuator_error`. As it stood:
   - Partly applied, then cancelled: the `canceled_partial` above must not end as the
     `apply_failed` label in the evidence (`k8s/actuator.py`, `hunt/engine_gate.py`).
   - **Resolved:** the contain grant is asked once, at the promotion, and the granter's answer,

@@ -121,7 +121,7 @@ kubectl apply --server-side --force-conflicts -f "$repo/.tools/kind-bladerunner/
 kubectl -n agents wait --for=condition=Ready pod/benign-agent --timeout=180s
 restarts_before="$(kubectl -n agents get pod benign-agent -o jsonpath='{.status.containerStatuses[0].restartCount}')"
 echo "benign-agent restarts before the session: $restarts_before"
-opened="$(ctl hunt start --namespace agents --name benign-agent --mode observe --ttl 600 \
+opened="$(ctl hunt start --namespace agents --name benign-agent --ttl 600 \
   --actor demo-operator)"
 echo "$opened"
 SID="$(printf '%s\n' "$opened" | tr -d '\r' | sed -nE 's/.*"session_id": *"(hs-[0-9a-f]{16})".*/\1/p')"

@@ -155,8 +155,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - The engine's client of the actuator process (`RemoteActuator`) records an order that was sent
   with no usable answer (a timeout, a status other than 200, a malformed answer, the actuator pod
   restarted) as `partial_remote_unanswered`, so the session records it as authorized (possibly
-  applied), not `apply_failed`. Only a connection that could not be made, which is known to come
-  before the send, stays `actuator_error`.
+  applied), not `apply_failed`. Failures known to come before the send (a connection that could not be made, a refused
+  capability, no signed order, a cancel before the start) stay `actuator_error`.
 - The pod sensor's `truncated` flag reaches the `(pod, exec)` event as a boolean field (optional
   in `event.v1`); a true flag adds the `argv_truncated` note, a non-boolean value is `wrong_type`,
   an absent flag stays absent.

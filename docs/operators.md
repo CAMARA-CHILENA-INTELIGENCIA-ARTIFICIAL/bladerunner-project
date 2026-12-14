@@ -140,7 +140,7 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `bladerunner approve` and send the bytes and the signature back with `--signed`. One person's
   signature is enough. When it is granted, the contain Role `br-<session>-contain` exists from the
   promotion until the session closes, is aborted or expires, or until the expiry it was last
-  granted to, if a signed extension's regrant of it was refused; the granter refuses a contain order that is not
+  granted to, if a signed extension's regrant of it was refused or its answer is unknown; the granter refuses a contain order that is not
   marked as promoted. On the local kind cluster the key `deploy/kind/up.sh` makes under
   `.tools/` signs for `kind-operator@operator`; it is a test key and a real deployment never
   lists it.
