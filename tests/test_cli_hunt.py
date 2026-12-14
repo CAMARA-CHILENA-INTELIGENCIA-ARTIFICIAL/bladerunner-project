@@ -113,18 +113,55 @@ def test_hunt_start_without_mode_opens_in_observe(deployment: Deployment) -> Non
     assert (shown["mode"], shown["scope"]["name"]) == ("observe", "suspect-0")
 
 
-def test_hunt_start_with_mode_enforce_and_no_policy_is_refused(deployment: Deployment) -> None:
-    code, out, err = deployment.ctl(*START, "--mode", "enforce")
-    assert (code, out) == (1, "")
-    assert "refused: enforce_needs_policy" in err
-    assert deployment.json("status")["engine"] == {"sessions": [], "pending_revokes": []}
+@pytest.mark.parametrize("extra", [("--mode", "enforce"), ("--mode", "observe"), ("--policy", "x")])
+def test_hunt_start_has_no_enforce_mode(deployment: Deployment, extra: tuple[str, str]) -> None:
+    # ADR-015 item 1: every session opens in observe; enforce needs a signed promotion.
+    with pytest.raises(SystemExit) as caught, redirect_stderr(io.StringIO()):
+        deployment.ctl(*START, *extra)
+    assert caught.value.code == 2
     assert deployment.ingest.sessions() == []
+    args = ctl._parser().parse_args(list(START))
+    kind, request, _ = ctl._request(args, io.BytesIO())
+    assert (kind, request["mode"], request["policy"]) == ("session.open", "observe", None)
 
 
-def test_hunt_start_in_enforce_names_the_policy(deployment: Deployment) -> None:
-    version = deployment.rig.policy.version
-    opened = deployment.json(*START, "--mode", "enforce", "--policy", version)
-    assert (opened["mode"], opened["policy_version"]) == ("enforce", version)
+def test_hunt_promote_request_and_signed_map_to_the_promotion_commands() -> None:
+    sid = "hs-0123456789abcdef"
+    promote = ["hunt", "promote", sid, "--actor", "carol"]
+    asked = ctl._request(ctl._parser().parse_args([*promote, "--request"]), io.BytesIO())
+    assert asked == (
+        "session.promotion_request",
+        {"session_id": sid, "actor": "carol"},
+        ctl.DEADLINE_S,
+    )
+    signature = "-----BEGIN SSH SIGNATURE-----\nAAA\n-----END SSH SIGNATURE-----\n"
+    stdin = io.BytesIO(('{"v":2}' + signature).encode("ascii"))
+    taken = ctl._request(ctl._parser().parse_args([*promote, "--signed"]), stdin)
+    assert taken == (
+        "session.promote",
+        {"session_id": sid, "actor": "carol", "request": '{"v":2}', "signatures": [signature]},
+        ctl.SIGNED_DEADLINE_S,
+    )
+    with pytest.raises(SystemExit), redirect_stderr(io.StringIO()):
+        ctl._parser().parse_args(promote)  # --request or --signed
+
+
+def _enforce(deployment: Deployment) -> str:
+    """Open a session (observe) and promote it to enforce through the CLI, signed by carol."""
+    session_id = str(deployment.json(*START)["session_id"])
+    promote = ("hunt", "promote", session_id, "--actor", "carol")
+    code, request, err = deployment.ctl(*promote, "--request")
+    assert code == 0, err
+    assert '"action":"promote_enforce"' in request
+    bundle = (request + "".join(deployment.rig.sign(request, "carol@security"))).encode("ascii")
+    promoted = deployment.json(*promote, "--signed", stdin=bundle)
+    assert promoted["mode"] == "enforce"
+    return session_id
+
+
+def test_hunt_promote_takes_a_session_to_enforce(signed: Deployment) -> None:
+    session_id = _enforce(signed)
+    assert signed.json("hunt", "status", session_id)["mode"] == "enforce"
 
 
 def test_hunt_start_needs_its_actor_and_target(deployment: Deployment) -> None:
@@ -161,8 +198,7 @@ def test_hunt_status_without_a_session_is_the_controllers_status(deployment: Dep
 
 
 def _signed_request(deployment: Deployment, *principals: str) -> tuple[str, str, bytes]:
-    version = deployment.rig.policy.version
-    session_id = deployment.json(*START, "--mode", "enforce", "--policy", version)["session_id"]
+    session_id = _enforce(deployment)
     proposal_id = deployment.rig.propose(session_id)
     code, request, err = deployment.ctl(
         "proposals", "show", session_id, proposal_id, "--actor", "carol", "--request"
@@ -173,8 +209,7 @@ def _signed_request(deployment: Deployment, *principals: str) -> tuple[str, str,
 
 
 def test_proposals_list_and_show(signed: Deployment) -> None:
-    version = signed.rig.policy.version
-    session_id = signed.json(*START, "--mode", "enforce", "--policy", version)["session_id"]
+    session_id = _enforce(signed)
     proposal_id = signed.rig.propose(session_id)
     (listed,) = signed.json("proposals", "list", session_id)["proposals"]
     assert (listed["proposal_id"], listed["action"], listed["open"]) == (
@@ -237,8 +272,7 @@ def test_the_operator_guide_procedure_runs_through_the_cli(
     """docs/operators.md, "Rung 4: two signatures", step by step: the request from
     ``proposals show --request``, two ``bladerunner approve`` on the workstation, and the bundle
     handed to ``proposals submit-approval`` on its standard input."""
-    version = signed.rig.policy.version
-    session_id = signed.json(*START, "--mode", "enforce", "--policy", version)["session_id"]
+    session_id = _enforce(signed)
     proposal_id = signed.rig.propose(session_id)
     code, text, err = signed.ctl(
         "proposals", "show", session_id, proposal_id, "--actor", "carol", "--request"

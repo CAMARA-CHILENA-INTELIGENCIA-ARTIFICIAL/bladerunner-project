@@ -61,20 +61,49 @@ def test_a_session_opens_in_observe_and_prepares(rig: OperatorRig) -> None:
     assert rig.call("session.status", session_id=opened["session_id"])["mode"] == "observe"
 
 
-def test_enforce_without_the_policy_is_refused_and_nothing_opens(rig: OperatorRig) -> None:
-    assert refused(rig, "session.open", **OPEN, mode="enforce", policy=None) == (
-        "enforce_needs_policy"
-    )
-    assert refused(rig, "session.open", **OPEN, mode="enforce", policy="1999.1.0") == (
-        "policy_mismatch"
-    )
+@pytest.mark.parametrize("policy", [None, "loaded", "1999.1.0"])
+@pytest.mark.parametrize("changes", [{}, {"kind": "Deployment"}, {"ttl_s": 0}])
+def test_an_enforce_open_is_refused_with_a_fixed_code(
+    rig: OperatorRig, policy: str | None, changes: dict[str, object]
+) -> None:
+    # ADR-015 item 1: every session opens in observe, whatever else the open carries.
+    named = rig.policy.version if policy == "loaded" else policy
+    args = {**OPEN, **changes, "mode": "enforce", "policy": named}
+    assert refused(rig, "session.open", **args) == "open_is_observe_only"
     assert rig.call("status") == {"sessions": [], "pending_revokes": []}
     assert not rig.root.exists() or not list(rig.root.iterdir())
+    assert rig.grants.outcomes() == []  # no grant_observe either
 
 
-def test_enforce_names_the_policy_the_engine_runs(rig: OperatorRig) -> None:
-    opened = rig.call("session.open", **OPEN, mode="enforce", policy=rig.policy.version)
-    assert (opened["mode"], opened["policy_version"]) == ("enforce", rig.policy.version)
+def test_a_signed_promotion_through_the_socket(signed: OperatorRig) -> None:
+    session_id = signed.start("observe")
+    asked = signed.call("session.promotion_request", session_id=session_id, actor="carol")
+    request = asked["request"]
+    assert '"action":"promote_enforce"' in request and '"rung":0' in request
+    status = signed.call("session.status", session_id=session_id)
+    assert asked["session_expires_at"] == status["expires_at"]
+    forged = ["-----BEGIN SSH SIGNATURE-----\nforged\n-----END SSH SIGNATURE-----\n"]
+    args = {"session_id": session_id, "actor": "carol", "request": request}
+    assert refused(signed, "session.promote", **args, signatures=forged) == "promotion_rejected"
+    assert signed.call("session.status", session_id=session_id)["mode"] == "observe"
+    promoted = signed.call(
+        "session.promote", **args, signatures=signed.sign(request, "carol@security")
+    )
+    assert (promoted["mode"], promoted["state"]) == ("enforce", "observing")
+    assert signed.call("session.status", session_id=session_id)["mode"] == "enforce"
+    assert len(signed.events(session_id, "mode_promoted")) == 1
+    # One signature, one use.
+    again = {**args, "signatures": signed.sign(request, "carol@security")}
+    assert refused(signed, "session.promote", **again) == "promotion_rejected"
+
+
+def test_a_promotion_request_needs_its_fields(signed: OperatorRig) -> None:
+    session_id = signed.start("observe")
+    assert refused(signed, "session.promotion_request", session_id=session_id) == "bad_request"
+    assert (
+        refused(signed, "session.promote", session_id=session_id, actor="carol", request="{}")
+        == "bad_request"
+    )
 
 
 @pytest.mark.parametrize(

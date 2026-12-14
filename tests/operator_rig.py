@@ -2,7 +2,11 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """The engine's sessions with the operator's commands (C18): real evidence, a real verifier over
 the test principals, spy actuators, a granter that grants everything, and the proposer played by
-the test (no proposer exists in production before TASK-026)."""
+the test (no proposer exists in production before TASK-026).
+
+Every session opens in ``observe`` (ADR-015); ``start("enforce")`` promotes it through the socket,
+signed by ``carol@security`` when the rig has keys, else with a test promotion verifier that
+accepts any request (``tests.hunt_fakes.accept_promotion``)."""
 
 from __future__ import annotations
 
@@ -28,6 +32,7 @@ from bladerunner.policy.engine import CancelSender, NoContainmentChecker, Policy
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy
 from bladerunner.policy.models import Proposal, Verdict
+from tests.hunt_fakes import accept_promotion
 from tests.test_engine_sessions import controller_event
 from tests.test_policy_engine import MemoryNonces, signed_policy
 
@@ -51,6 +56,7 @@ class OperatorRig:
         checker: Any = None,
         run: Callable[[Callable[[], None]], None] | None = None,
         extension_verifiers: Any = None,
+        promotion_verifiers: Any = None,
         max_sessions: int = MAX_SESSIONS,
         **session_options: Any,
     ) -> None:
@@ -64,16 +70,24 @@ class OperatorRig:
         self.resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
         self.checker = checker if checker is not None else NoContainmentChecker()
 
-        def factory(parts: EngineParts) -> PolicyEngine:
-            verifier = ApprovalVerifier(
-                parts.policy.signers_path,
-                parts.policy.signers,
-                parts.policy.signer_roles,
+        def verifier_of(policy: Policy, resolver: Any) -> ApprovalVerifier:
+            return ApprovalVerifier(
+                policy.signers_path,
+                policy.signers,
+                policy.signer_roles,
                 self.nonces,
-                parts.resolver,
-                max_validity=parts.policy.approval_validity,
-                two_person_rungs=parts.policy.two_person_rungs,
+                resolver,
+                max_validity=policy.approval_validity,
+                two_person_rungs=policy.two_person_rungs,
             )
+
+        def promotions(session: Any) -> Any:
+            if not self.keys:
+                return accept_promotion
+            return verifier_of(self.policy, self.resolver).promotion_verifier(session)
+
+        def factory(parts: EngineParts) -> PolicyEngine:
+            verifier = verifier_of(parts.policy, parts.resolver)
             return PolicyEngine(
                 parts.policy,
                 list(self.spies.values()),
@@ -94,6 +108,7 @@ class OperatorRig:
             grant_sender=self.grants,
             engine_factory=factory,
             extension_verifiers=extension_verifiers,
+            promotion_verifiers=promotion_verifiers or promotions,
             max_sessions=max_sessions,
             **session_options,
         )
@@ -107,19 +122,41 @@ class OperatorRig:
         return self.handlers[op](args)
 
     def start(self, mode: str = "enforce", **changes: object) -> str:
+        """Open a session in ``observe``; for ``enforce``, promote it (ADR-015)."""
         args: dict[str, object] = {
             "namespace": "agents",
             "kind": "Pod",
             "name": "suspect-0",
             "ttl_s": 1800,
-            "mode": mode,
-            "policy": self.policy.version if mode == "enforce" else None,
+            "mode": "observe",
+            "policy": None,
             "actor": "alice",
             **changes,
         }
         session_id = str(self.call("session.open", **args)["session_id"])
         self.call("session.sensors_ready", session_id=session_id)
+        if mode == "enforce":
+            self.promote(session_id)
         return session_id
+
+    def promote(self, session_id: str) -> dict[str, Any]:
+        """Promote the session to ``enforce`` through the socket, signed by carol (with keys)."""
+        asked = self.call("session.promotion_request", session_id=session_id, actor="carol")
+        request = str(asked["request"])
+        signatures = (
+            self.sign(request, "carol@security")
+            if self.keys
+            else ["-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----\n"]
+        )
+        promoted: dict[str, Any] = self.call(
+            "session.promote",
+            session_id=session_id,
+            actor="carol",
+            request=request,
+            signatures=signatures,
+        )
+        assert promoted["mode"] == "enforce"
+        return promoted
 
     def propose(self, session_id: str, rung: int = 4) -> str:
         """Play the proposer: one observation, then a proposal citing it (a signed skip)."""

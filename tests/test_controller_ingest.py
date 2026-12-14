@@ -31,7 +31,6 @@ from bladerunner.engine.resolver import RemoteTargetResolver
 from bladerunner.engine.sessions import EngineSessions, engine_handlers
 from bladerunner.hunt.evidence import verify_evidence
 from bladerunner.hunt.lifecycle import Event
-from bladerunner.hunt.session import Mode
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.engine import CancelSender
 from bladerunner.policy.grants import GrantSender
@@ -105,7 +104,6 @@ def _open(sessions: EngineSessions) -> str:
         name="suspect-0",
         ttl=timedelta(minutes=30),
         opened_by="alice",
-        mode=Mode.OBSERVE,
     )
     session.apply(Event.PREPARE, actor="alice")
     session.apply(Event.SENSORS_READY, actor="alice")

@@ -34,6 +34,7 @@ from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.models import Proposal
 from bladerunner.policy.remote import RemoteActuator
+from tests.hunt_fakes import TEST_PROMOTION, accept_promotion
 from tests.test_policy_abort_cancel import K_ACT
 from tests.test_policy_engine import ACTION_OF, POLICY, TARGET, UID, MemoryNonces
 
@@ -118,22 +119,38 @@ def _sessions(tmp_path: Path, url: str, **options: Any) -> tuple[EngineSessions,
         cancel_sender=sender,
         grant_sender=_granting_sender(),
         engine_factory=make_factory(url, **options),
+        promotion_verifiers=lambda session: accept_promotion,
     )
     return sessions, sender
 
 
 def _open(sessions: EngineSessions, mode: Mode = Mode.ENFORCE) -> str:
+    """Open a session (always observe) and, for ``enforce``, promote it (ADR-015)."""
     session = sessions.open(
         namespace="agents",
         kind="Pod",
         name="suspect-0",
         ttl=timedelta(minutes=30),
         opened_by="alice",
-        mode=mode,
     )
     session.apply(Event.PREPARE, actor="alice")
     session.apply(Event.SENSORS_READY, actor="alice")
-    return session.info.session_id
+    session_id = session.info.session_id
+    if mode is Mode.ENFORCE:
+        sessions.promote(session_id, actor="alice", approval=TEST_PROMOTION)
+        assert session.mode is Mode.ENFORCE
+    return session_id
+
+
+def test_every_engine_session_opens_in_observe(tmp_path: Path, silent_actuator: str) -> None:
+    import inspect
+
+    assert "mode" not in inspect.signature(EngineSessions.open).parameters
+    sessions, _ = _sessions(tmp_path, silent_actuator)
+    session_id = _open(sessions, Mode.OBSERVE)
+    session = sessions.session(session_id)
+    assert session is not None
+    assert (session.info.mode, session.mode) == (Mode.OBSERVE, Mode.OBSERVE)
 
 
 def test_every_session_engine_has_the_process_sender_and_resolver(

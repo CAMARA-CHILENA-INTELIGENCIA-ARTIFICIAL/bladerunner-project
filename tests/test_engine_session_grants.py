@@ -21,7 +21,7 @@ from bladerunner.engine.sessions import SWEEP_PERIOD_S, EngineParts, EngineSessi
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest
-from bladerunner.hunt.session import ExtensionRejected, HuntSession, Mode, SessionInfo
+from bladerunner.hunt.session import ExtensionRejected, HuntSession, SessionInfo
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
 from bladerunner.policy.grants import GrantSender
@@ -92,7 +92,6 @@ class Rig:
             name=name,
             ttl=ttl,
             opened_by="alice",
-            mode=Mode.OBSERVE,
         )
 
     def send(self) -> list[tuple[str, str, int | None]]:

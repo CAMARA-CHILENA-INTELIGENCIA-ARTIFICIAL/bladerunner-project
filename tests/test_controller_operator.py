@@ -97,8 +97,8 @@ def test_a_start_closes_the_ingest_of_the_sessions_the_engine_no_longer_has() ->
 
 def test_a_refused_start_opens_no_ingest() -> None:
     engine, ingest, handlers = rig()
-    engine.answers["session.open"] = RequestRefused("enforce_needs_policy")
-    with pytest.raises(RequestRefused, match="enforce_needs_policy"):
+    engine.answers["session.open"] = RequestRefused("open_is_observe_only")
+    with pytest.raises(RequestRefused, match="open_is_observe_only"):
         handlers["session.open"]({**OPEN, "mode": "enforce"})
     assert ingest.sessions() == []
 
@@ -127,9 +127,11 @@ def test_an_abort_of_a_session_the_engine_forgot_still_closes_its_ingest() -> No
     [
         ("session.status", "plain"),
         ("session.extension_request", "plain"),
+        ("session.promotion_request", "plain"),
         ("proposals.list", "plain"),
         ("proposals.show", "plain"),
         ("session.extend", "signed"),
+        ("session.promote", "signed"),
         ("proposals.submit_approval", "signed"),
     ],
 )
@@ -166,6 +168,8 @@ def test_the_operator_commands_are_these_and_none_decides_or_executes() -> None:
         "session.close",
         "session.extension_request",
         "session.extend",
+        "session.promotion_request",
+        "session.promote",
         "proposals.list",
         "proposals.show",
         "proposals.submit_approval",
