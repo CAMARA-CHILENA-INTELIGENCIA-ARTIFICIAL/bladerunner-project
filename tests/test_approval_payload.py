@@ -265,6 +265,25 @@ def test_extend_ttl_requires_rung_zero_null_proposal_and_session_expiry() -> Non
             parse_payload(encode(raw(**changes)))
 
 
+def test_rung_zero_allows_extend_ttl_and_promote_enforce_only() -> None:
+    # ADR-015: a promotion is rung 0, with no proposal or verdicts, and names the current expiry.
+    parse_payload(encode(extend_data(action="promote_enforce")))
+    for changes in (
+        {"rung": 1},
+        {"proposal_id": "pr-1"},
+        {"session_expires_at": None},
+        {"corroborations_sha256": CORROBORATIONS_SHA},
+        {"skip_from_rung": 0, "justification_sha256": SHA},
+    ):
+        with pytest.raises(PayloadError):
+            parse_payload(encode(extend_data(action="promote_enforce", **changes)))
+    with pytest.raises(PayloadError):
+        parse_payload(encode(extend_data(skip_from_rung=0, justification_sha256=SHA)))
+    for action in ("quarantine", "suspend", "promote", "enforce"):
+        with pytest.raises(PayloadError):
+            parse_payload(encode(extend_data(action=action)))
+
+
 def test_version_one_is_refused() -> None:
     # A v1 payload has no corroborations_sha256: the signer never saw the verdicts (ADR-012).
     old = raw(v=1)
