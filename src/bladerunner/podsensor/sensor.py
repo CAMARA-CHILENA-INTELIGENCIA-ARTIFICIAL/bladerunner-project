@@ -106,13 +106,17 @@ _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 # item, the pattern scanned to the item's end from each one (quadratic; V1, security I1).
 _USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
 _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
+# A quoted value is taken whole, spaces included, up to its closing quote or, when a cut or the
+# agent left it open, to the end of the item.
+_QUOTED = r"'[^']*(?:'|\Z)|\"[^\"]*(?:\"|\Z)"
 _ASSIGNED = re.compile(
     r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd))="
-    r"(?:'[^']*'|\"[^\"]*\"|[^\s&;\"']+)"
+    rf"(?:{_QUOTED}|[^\s&;\"']+)"
 )
-# ``password: x`` and ``DB_PASSWORD:x``: the name, then a colon (V6, security M3).
+# ``password: x``, ``DB_PASSWORD:'x y'`` and ``"password": "x"``: the name, then a colon.
 _COLON = re.compile(
-    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)\"?\s*:[ \t]*\"?)[^\s\"']+"
+    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)[\"']?\s*:[ \t]*)"
+    rf"({_QUOTED}|[^\s\"']+)"
 )
 # Well-known token prefixes, each where no letter or digit stands before it (V6, security M3).
 # A JWT only after a character that cannot be part of it, as the controller's stage: after a
@@ -260,6 +264,14 @@ def _curl_login(text: str) -> str:
     return user + ":" + OMITTED if sep else text
 
 
+def _colon_value(match: re.Match[str]) -> str:
+    """The name and its colon, then the value omitted; a quoted value keeps its quotes."""
+    value = match.group(2)
+    quote = value[0] if value[0] in "'\"" else ""
+    closing = quote if quote and len(value) > 1 and value.endswith(quote) else ""
+    return match.group(1) + quote + OMITTED + closing
+
+
 def _redact(argv: list[str]) -> list[str]:
     """``argv`` with the high-confidence secret shapes omitted (W3). The tool is recognised at any
     position (round 2, I1), as the controller's stage does: a wrapper or the tool's own options
@@ -300,7 +312,7 @@ def _redact(argv: list[str]) -> list[str]:
         text = _USERINFO.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _URL_TOKEN.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _ASSIGNED.sub(lambda m: m.group(1) + "=" + OMITTED, text)
-        text = _COLON.sub(lambda m: m.group(1) + OMITTED, text)
+        text = _COLON.sub(_colon_value, text)
         text = _PREFIXED.sub(OMITTED, text)
         out.append(text)
         previous = text

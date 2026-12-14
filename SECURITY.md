@@ -490,8 +490,10 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
   `X-*-Token` and `X-*-Secret` headers, `Bearer` and `Basic` values, the
   password of a URL and an http(s) URL's token alone (`https://TOKEN@host`), sensitive
-  `NAME=value` and `NAME: value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`,
-  `SECRET`, `PASSWORD`, `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`),
+  `NAME=value` and `NAME: value` assignments whose name ends in `KEY`, `TOKEN`, `SECRET`,
+  `PASSWORD`, `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`), the value
+  quoted or not: a value in `'` or `"` is omitted whole, spaces included, up to its closing quote
+  or, when none follows, to the end of the item,
   the well-known token shapes (`AKIA`/`ASIA`, `sk-`, `sk_live_`/`rk_test_` and the like,
   `xox?-`, `gh?_`, `github_pat_`, `glpat-`, a JWT after a character that cannot be part of it),
   the glued `-p<pw>` of mysql and
