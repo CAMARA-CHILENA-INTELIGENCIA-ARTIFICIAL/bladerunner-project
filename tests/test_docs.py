@@ -149,7 +149,7 @@ def test_no_tracked_file_names_the_internal_process() -> None:
     import re
     import subprocess  # nosec B404 - runs git with fixed arguments
 
-    listed = subprocess.run(  # nosec B603 B607 - fixed arguments
+    listed = subprocess.run(  # nosec B603 - fixed argv, no shell
         ["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True
     ).stdout.decode("utf-8")
     word = re.compile(r"[A-Za-z]+")
