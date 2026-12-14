@@ -8,8 +8,8 @@
     "4": ["terminate"]
   },
   "signer_roles": {
-    "operator": [3, "extend_ttl"],
-    "security": [3, 4, "extend_ttl"]
+    "operator": [3, "extend_ttl", "promote_enforce"],
+    "security": [3, 4, "extend_ttl", "promote_enforce"]
   },
   "signature_required_rungs": [3, 4],
   "two_person_rungs": [4],

@@ -77,17 +77,19 @@ class ApprovalPayload(BaseModel, frozen=True, extra="forbid", strict=True):
     def model_post_init(self, _context: Any, /) -> None:
         if (self.skip_from_rung is None) != (self.justification_sha256 is None):
             raise ValueError("skip_from_rung and justification_sha256 go together")
-        extends = self.action == "extend_ttl"
-        if extends != (self.rung == 0):
-            raise ValueError("rung 0 is for extend_ttl, and only for it")
-        if extends:
+        # Rung 0 is a session's own action: an extension, or a promotion to enforce (ADR-015).
+        session_action = self.action in ("extend_ttl", "promote_enforce")
+        if session_action != (self.rung == 0):
+            raise ValueError("rung 0 is for extend_ttl and promote_enforce, and only for them")
+        if session_action:
             if (
                 self.proposal_id is not None
                 or self.corroborations_sha256 is not None
+                or self.skip_from_rung is not None
                 or self.session_expires_at is None
             ):
                 raise ValueError(
-                    "extend_ttl has no proposal and no verdicts, and names the new session expiry"
+                    f"{self.action} has no proposal, verdicts or skip, and names the session expiry"
                 )
         elif (
             self.proposal_id is None

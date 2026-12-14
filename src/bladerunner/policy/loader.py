@@ -39,7 +39,7 @@ from types import MappingProxyType
 from typing import Any
 
 from bladerunner.approval.signers import AllowedSigners, SignersError, load_allowed_signers
-from bladerunner.approval.verifier import EXTEND_TTL, MAX_VALIDITY, MUST_BE_TWO_PERSON
+from bladerunner.approval.verifier import MAX_VALIDITY, MUST_BE_TWO_PERSON, SESSION_RIGHTS
 from bladerunner.hunt.events.schema import SchemaError, validate
 from bladerunner.hunt.proposals import (
     MAX_DEADLINE_S,
@@ -235,7 +235,7 @@ def _signer_roles(document: Any, name: str) -> dict[str, frozenset[int | str]]:
         if type(grants) is not list:
             raise PolicyError(f"{name}: signer_roles[{role}] must be a list")
         roles[role] = frozenset(
-            grant if grant == EXTEND_TTL else _whole(grant, 1, 4, "a grant", name)
+            grant if grant in SESSION_RIGHTS else _whole(grant, 1, 4, "a grant", name)
             for grant in grants
         )
     return roles

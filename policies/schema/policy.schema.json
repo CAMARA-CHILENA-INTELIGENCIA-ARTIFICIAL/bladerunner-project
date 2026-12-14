@@ -50,8 +50,8 @@
     },
     "grants": {
       "type": "array",
-      "maxItems": 5,
-      "items": {"enum": [1, 2, 3, 4, "extend_ttl"]}
+      "maxItems": 6,
+      "items": {"enum": [1, 2, 3, 4, "extend_ttl", "promote_enforce"]}
     },
     "rungs": {
       "type": "array",

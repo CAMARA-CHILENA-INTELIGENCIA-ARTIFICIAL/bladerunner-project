@@ -56,7 +56,9 @@ ORDER = [
     "wrong_rung",
     "wrong_target",
     "wrong_session_expiry",
+    "already_promoted",
     "corroborations_mismatch",
+    "target_unresolved",
     "target_recreated",
     "checkpoint_not_found",
     "checkpoint_superseded",
@@ -451,6 +453,7 @@ def test_corroborations_mismatch_comes_after_the_target_and_before_the_object(
     reject(bench, signed(bench, corroborations_sha256=other), ReasonCode.CORROBORATIONS_MISMATCH)
 
 
+# A failing resolver is ``target_unresolved`` since c1 M10 (see the end of this file).
 @pytest.mark.parametrize("how", ["recreated", "deleted", "failing"])
 def test_target_recreated(tmp_path: Path, approval_keys: Keys, how: str) -> None:
     bench = Bench(tmp_path, approval_keys)
@@ -465,7 +468,8 @@ def test_target_recreated(tmp_path: Path, approval_keys: Keys, how: str) -> None
             raise RuntimeError("api down")
 
         bench.resolver.current_uid = fail  # type: ignore[method-assign]
-    reject(bench, request, ReasonCode.TARGET_RECREATED)
+    failed = how == "failing"
+    reject(bench, request, ReasonCode.TARGET_UNRESOLVED if failed else ReasonCode.TARGET_RECREATED)
 
 
 def test_checkpoint_not_found_for_an_event_that_is_not_a_checkpoint(
