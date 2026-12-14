@@ -175,7 +175,8 @@ the only control.
 
 The engine and verifier process calls `bladerunner.config.start_signer(path)` at startup, before
 it builds an `ApprovalVerifier`. In Kubernetes `path` is
-`/etc/bladerunner/signer/config.json`, a file of the immutable ConfigMap `bladerunner-signer`:
+`/etc/bladerunner/signer/config.json`, a file of the immutable ConfigMap
+`bladerunner-signer-<10 hex>`, named by its content:
 
 ```json
 {"ssh_keygen": "/usr/bin/ssh-keygen"}

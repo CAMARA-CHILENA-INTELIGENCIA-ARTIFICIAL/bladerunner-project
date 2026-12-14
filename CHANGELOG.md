@@ -220,7 +220,19 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (a `test` on `/metadata/uid` first), and refuses a pod that declares uid or gid 61000
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
+### Changed
+- Every immutable ConfigMap of `bladerunner-system` (signer, controller, engine, granter and
+  actuator configs) is named by the hash of its content, `<prefix>-<10 hex>`; before, only the
+  controller's was, and a change to another one was refused by `kubectl apply` or never reached a
+  new pod, since the kubelet keeps an immutable ConfigMap under its name.
+  `scripts/build_images.py --write-config-names` renames them in `configmaps.yaml` and in the
+  Deployments that mount them without building an image (`--write-policy` does it too), and
+  `deploy/kind/up.sh` deletes the earlier names of each one once the pods run on the new ones.
+
 ### Security
+- A `:` right after a closing quote no longer ends a quoted value, in the pod sensor and in the
+  controller: `:` is not a shell operator, so `pass='hunter2':plover` is one value to a shell and
+  is omitted whole, where `:plover` stayed visible. The cut rule was already unaffected.
 - The pod sensor no longer writes the start of a secret that one of its bounds cut. Where an argv
   item is cut (over 4096 characters, or a cmdline over the bytes the sensor reads, 1 KiB once a
   scan's argv budget is spent), the word at the cut is omitted whole before the `[truncated]`

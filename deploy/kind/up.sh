@@ -162,17 +162,23 @@ k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bla
 for deploy in bladerunner-controller bladerunner-granter bladerunner-actuator; do
   k -n bladerunner-system rollout status "deploy/$deploy" --timeout=300s
 done
-# The controller's config is an immutable ConfigMap named by its content (configmaps.yaml): once
-# the controller runs on the rendered one, the earlier ones are deleted.
-current="$(grep -oE 'bladerunner-controller-config-[0-9a-z]+' "$work/bladerunner-system.yaml" | sort -u)"
-[ -n "$current" ] && [ "$(printf '%s\n' "$current" | wc -l)" -eq 1 ] \
-  || die "the rendered manifests do not name one controller config: $current"
-for cm in $(k -n bladerunner-system get configmap -o name | tr -d '\r'); do
-  case "$cm" in
-    "configmap/$current") ;;
-    configmap/bladerunner-controller-config*)
-      k -n bladerunner-system delete configmap "${cm#configmap/}" --ignore-not-found ;;
-  esac
+# Each process's config is an immutable ConfigMap named by its content (configmaps.yaml,
+# scripts/build_images.py CONFIGS): once the pods run on the rendered ones, the earlier names of
+# each prefix (the prefix alone or with one suffix, never a longer name) are deleted.
+configmaps="$(k -n bladerunner-system get configmap -o name | tr -d '\r')"
+for prefix in bladerunner-signer bladerunner-controller-config bladerunner-engine-config \
+    bladerunner-granter-config bladerunner-actuator-config; do
+  current="$(grep -oE "name: $prefix-[0-9a-f]{10}\b" "$work/bladerunner-system.yaml" \
+    | sed 's/^name: //' | sort -u)"
+  [ -n "$current" ] && [ "$(printf '%s\n' "$current" | wc -l)" -eq 1 ] \
+    || die "the rendered manifests do not name one $prefix: $current"
+  for cm in $configmaps; do
+    name="${cm#configmap/}"
+    [ "$name" = "$current" ] && continue
+    if [[ "$name" =~ ^$prefix(-[0-9a-z]+)?$ ]]; then
+      k -n bladerunner-system delete configmap "$name" --ignore-not-found
+    fi
+  done
 done
 
 # 5. The benign test agent (TASK-014, E6): its fake credentials, made here with a random fake

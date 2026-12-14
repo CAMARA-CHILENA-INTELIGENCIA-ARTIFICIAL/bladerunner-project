@@ -545,8 +545,6 @@
     that pod is refused (`sensor_running`) until then.
   - The sensor draws on the target pod's memory (about 23 MiB resident, measured on kind): a pod
     with no headroom may be OOM-killed by it (declared risk).
-  - The other immutable ConfigMaps (engine, granter, actuator, signer) keep fixed names
-    (e3 re-review 1, M-6, deferred).
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
 
 ### [TASK-024] Controller deployment, just-in-time RBAC and emergency shutdown

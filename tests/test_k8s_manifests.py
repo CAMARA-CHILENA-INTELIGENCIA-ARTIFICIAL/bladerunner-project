@@ -64,6 +64,17 @@ def _named(kind: str, name: str) -> dict[str, Any]:
     return matches[0]
 
 
+def _config(prefix: str) -> dict[str, Any]:
+    """The immutable ConfigMap ``prefix``, named ``<prefix>-<10 hex>``."""
+    matches = [
+        d
+        for d in _of("ConfigMap")
+        if re.fullmatch(re.escape(prefix) + "-[0-9a-f]{10}", d["metadata"]["name"])
+    ]
+    assert len(matches) == 1, f"ConfigMap/{prefix}-*: {len(matches)} found"
+    return matches[0]
+
+
 def _huntable() -> list[str]:
     path = ROOT / "policies" / "namespaces.json"
     if path.is_file():
@@ -268,7 +279,8 @@ def test_the_engine_mounts_the_signer_configmap_and_shares_only_a_socket_folder(
     signer = [
         n
         for n in _mounts(engine)
-        if volumes[n].get("configMap", {}).get("name") == "bladerunner-signer"
+        if volumes[n].get("configMap", {}).get("name")
+        == _config("bladerunner-signer")["metadata"]["name"]
     ]
     assert len(signer) == 1
     shared = _mounts(engine) & _mounts(controller)
@@ -277,9 +289,7 @@ def test_the_engine_mounts_the_signer_configmap_and_shares_only_a_socket_folder(
     assert spec.get("shareProcessNamespace", False) is False
     uids = {c["name"]: c["securityContext"]["runAsUser"] for c in spec["containers"]}
     assert uids["engine"] != uids["controller"]
-    engine_config = json.loads(
-        _named("ConfigMap", "bladerunner-engine-config")["data"]["config.json"]
-    )
+    engine_config = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
     assert engine_config["controller_uid"] == uids["controller"]
 
 
@@ -321,7 +331,7 @@ def test_every_container_is_restricted() -> None:
 
 
 def test_the_signer_configmap_is_immutable_and_names_the_image_ssh_keygen() -> None:
-    signer = _named("ConfigMap", "bladerunner-signer")
+    signer = _config("bladerunner-signer")
     assert signer["immutable"] is True
     assert json.loads(signer["data"]["config.json"]) == {"ssh_keygen": "/usr/bin/ssh-keygen"}
 
@@ -528,9 +538,7 @@ def test_the_sessions_evidence_lives_in_the_engine_and_the_controller_knows_no_k
     assert _volume_mounts(controller)["resolver-socket"].get("readOnly", False) is False
     assert "emptyDir" in volumes["resolver-socket"]
     controller_config = json.loads(_controller_config()["data"]["config.json"])
-    engine_config = json.loads(
-        _named("ConfigMap", "bladerunner-engine-config")["data"]["config.json"]
-    )
+    engine_config = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
     assert not [k for k in controller_config if "key" in k or k.startswith("k_")]
     assert not [v for v in controller_config.values() if "/keys/" in str(v)]
     assert "evidence_dir" not in controller_config

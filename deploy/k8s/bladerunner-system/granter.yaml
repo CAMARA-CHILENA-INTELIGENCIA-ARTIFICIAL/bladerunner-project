@@ -86,7 +86,7 @@ spec:
                         fieldPath: metadata.namespace
         - name: config
           configMap:
-            name: bladerunner-granter-config
+            name: bladerunner-granter-config-a8fcf600b7
         - name: k-grant
           secret:
             secretName: bladerunner-k-grant  # pragma: allowlist secret - the name of a Secret, not its value
