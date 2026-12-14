@@ -68,6 +68,50 @@ def test_the_controller_at_rest_in_the_huntable_namespace(cluster: Cluster) -> N
         assert answer.stdout.strip() == "no", (verb, resource)
 
 
+ACTUATOR = PREFIX + "bladerunner-actuator"
+
+
+def test_no_cluster_role_grants_contain_and_the_actuator_holds_no_write_at_rest(
+    cluster: Cluster,
+) -> None:
+    """ADR-015 item 5: contain is a Role of one session, made at its promotion; no ClusterRole
+    or ClusterRoleBinding gives the actuator anything, and with no session promoted it can write
+    nothing in the huntable namespace (only the cluster defaults every identity holds)."""
+    contain = [
+        r["metadata"]["name"]
+        for r in cluster.get("roles", "-n", AGENTS)["items"]
+        if r["metadata"]["name"].endswith("-contain")
+    ]
+    assert contain == [], f"a session holds contain now: {contain}"
+    cluster_roles = [r["metadata"]["name"] for r in cluster.get("clusterroles")["items"]]
+    assert [n for n in cluster_roles if n.startswith("bladerunner") and "contain" in n] == []
+    for binding in cluster.get("clusterrolebindings")["items"]:
+        for subject in binding.get("subjects") or []:
+            assert subject.get("name") != "bladerunner-actuator", binding["metadata"]["name"]
+    rows = _rules(cluster, ACTUATOR, AGENTS)
+    for resource, urls, verbs in rows:
+        if resource in SELF_REVIEWS:
+            assert verbs == {"create"}, resource
+        elif resource:
+            assert verbs <= READ, f"{resource}: {sorted(verbs)}"
+            assert resource.endswith(".certificates.k8s.io"), resource  # a cluster default
+        else:
+            assert verbs == {"get"}, urls
+    for verb, target in [
+        ("patch", "pods"),
+        ("patch", "pods/benign-agent"),
+        ("patch", "deployments.apps"),
+        ("patch", "horizontalpodautoscalers.autoscaling"),
+        ("create", "networkpolicies.crd.projectcalico.org"),
+        ("delete", "networkpolicies.crd.projectcalico.org"),
+        ("get", "pods"),
+    ]:
+        answer = cluster.kubectl(
+            "auth", "can-i", verb, target, f"--as={ACTUATOR}", "-n", AGENTS, check=False
+        )
+        assert answer.stdout.strip() == "no", (verb, target)
+
+
 def _binding(
     *,
     role: str | None = None,  # None: the session's own Role br-<session>-<mode> (E5, ADR-015)

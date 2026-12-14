@@ -209,3 +209,24 @@ def test_the_pin_keeps_the_behaviour_an_hpa_already_had(
     assert admitted, error
     moved = {"scaleUp": disabled, "scaleDown": {**disabled, "stabilizationWindowSeconds": 0}}
     _denied_by_the_policy(_patch_hpa(cluster, contained, {"spec": {"behavior": moved}}))
+
+
+def test_the_actuator_cannot_change_the_pod_image(cluster: Cluster, contained: Contained) -> None:
+    """A pod's image is one of the few fields of its spec the API lets anyone change in place:
+    the contain Role names the pod, so only the admission policy stands between the actuator and
+    swapping the suspect's code. Nor may it change the Deployment's template."""
+    other = "registry.k8s.io/pause:3.10"
+    _denied_by_the_policy(
+        _as_actuator(cluster, "set", "image", f"pod/{contained.pod}", f"agent={other}")
+    )
+    swap = {"spec": {"containers": [{"name": "agent", "image": other}]}}
+    _denied_by_the_policy(
+        _as_actuator(cluster, "patch", "pod", contained.pod, "-p", json.dumps(swap))
+    )
+    _denied_by_the_policy(
+        _as_actuator(
+            cluster, "set", "image", f"deployment/{contained.deployment}", f"agent={other}"
+        )
+    )
+    image = cluster.get("pod", contained.pod, "-n", AGENTS)["spec"]["containers"][0]["image"]
+    assert image == cluster.image()

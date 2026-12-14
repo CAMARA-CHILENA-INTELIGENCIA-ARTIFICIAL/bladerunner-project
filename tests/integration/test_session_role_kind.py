@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from bladerunner.k8s.session_rbac import session_role
+from bladerunner.k8s.session_rbac import ContainScope, Owner, contain_role, session_role
 from tests.integration.cluster import AGENTS, SYSTEM, Cluster
 
 pytestmark = pytest.mark.integration
@@ -151,3 +151,62 @@ def test_the_granter_cannot_make_or_bind_an_arbitrary_role(cluster: Cluster) -> 
         assert "bladerunner-session-rolebinding" in done.stderr, done.stderr
     finally:
         cluster.kubectl("delete", "role", name, "-n", AGENTS)
+
+
+# --- the contain Role (ADR-015 item 5) ----------------------------------------------------------
+
+_SCOPE = ContainScope(
+    pod=Owner("agent-7d9f-abcde", "0b5e7f9a-1111-4222-8333-944455556666"),
+    replicaset=Owner("agent-7d9f", "1b5e7f9a-1111-4222-8333-944455556666"),
+    deployment=Owner("agent", "2b5e7f9a-1111-4222-8333-944455556666"),
+    hpa=Owner("agent", "3b5e7f9a-1111-4222-8333-944455556666"),
+)
+
+
+def _contain() -> dict[str, Any]:
+    expires = int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp())
+    return contain_role(
+        session_id=f"hs-{secrets.token_hex(8)}", namespace=AGENTS, scope=_SCOPE, expires_at=expires
+    )
+
+
+def _refused_contain(cluster: Cluster, role: dict[str, Any]) -> None:
+    admitted, error = _create(cluster, role, GRANTER)
+    assert not admitted, f"admitted: {json.dumps(role)}"
+    assert "bladerunner-session-role" in error, error
+
+
+def test_the_granter_creates_a_contain_role_in_its_shape(cluster: Cluster) -> None:
+    """The control of the two tests below: the contain Role the granter builds is admitted."""
+    admitted, error = _create(cluster, _contain(), GRANTER)
+    assert admitted, error
+
+
+@pytest.mark.parametrize("rule", [0, 2, 3, 4])  # the pod, Deployment, HPA, isolation policy
+def test_a_contain_role_without_resource_names_is_denied(cluster: Cluster, rule: int) -> None:
+    role = _contain()
+    assert "resourceNames" in role["rules"][rule]
+    del role["rules"][rule]["resourceNames"]
+    _refused_contain(cluster, role)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["wildcard_verb", "wildcard_resource", "wildcard_group", "wildcard_name", "extra_rule"],
+)
+def test_a_contain_role_with_a_wildcard_or_an_extra_rule_is_denied(
+    cluster: Cluster, change: str
+) -> None:
+    role = _contain()
+    rules = role["rules"]
+    if change == "wildcard_verb":
+        rules[0]["verbs"] = ["*"]
+    elif change == "wildcard_resource":
+        rules[2]["resources"] = ["*"]
+    elif change == "wildcard_group":
+        rules[3]["apiGroups"] = ["*"]
+    elif change == "wildcard_name":
+        rules[0]["resourceNames"] = ["*"]
+    else:
+        rules.append({"apiGroups": [""], "resources": ["pods"], "verbs": ["delete"]})
+    _refused_contain(cluster, role)

@@ -42,6 +42,8 @@ from bladerunner.k8s.session_rbac import (
     TARGET_POD_ANNOTATION,
     binding_name,
     parse_stamp,
+    role_name,
+    session_binding,
     stamp,
 )
 from bladerunner.policy.capability import OrderKey, OrderTarget
@@ -61,6 +63,7 @@ pytestmark = pytest.mark.integration
 CLUSTER_NAME = CONTEXT  # the cluster name the controller config gives the resolver
 CONTROLLER = f"system:serviceaccount:{SYSTEM}:bladerunner-controller"
 ACTUATOR = f"system:serviceaccount:{SYSTEM}:bladerunner-actuator"
+GRANTER = f"system:serviceaccount:{SYSTEM}:bladerunner-granter"
 K_ACT = OrderKey(secrets.token_bytes(32))  # no actuator order reaches the cluster here
 NOWHERE = "http://127.0.0.1:9"
 REAPER_PERIOD_S = 15
@@ -677,3 +680,44 @@ def test_a_binding_whose_expiry_reaches_eight_hours_ahead_is_still_reaped_at_the
     time.sleep(4)
     assert f"{AGENTS}/{binding_name(session_id, 'observe')}" in reaper.sweep()
     assert _binding(cluster, session_id) is None
+
+
+def test_a_contain_binding_to_a_cluster_role_is_denied(cluster: Cluster) -> None:
+    """ADR-015 item 5: a contain binding refers to its session's Role ``br-<session>-contain``,
+    never to a ClusterRole. The ClusterRole here grants nothing, so RBAC lets the granter bind it
+    and the admission policy alone refuses it; the same binding to its own Role is admitted."""
+    session_id = f"hs-{secrets.token_hex(8)}"
+    expires = int(time.time()) + 3600
+    good = session_binding(
+        session_id=session_id, mode="contain", namespace=AGENTS, target_pod="agent-0",
+        expires_at=expires,
+    )  # fmt: skip
+    done = cluster.create(good, as_user=GRANTER)
+    assert done.returncode == 0, done.stderr
+    cluster.kubectl("delete", "rolebinding", good["metadata"]["name"], "-n", AGENTS)
+    empty = f"it-empty-{secrets.token_hex(4)}"
+    made = cluster.create(
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": empty},
+            "rules": [],
+        }
+    )
+    assert made.returncode == 0, made.stderr
+    try:
+        for name in (empty, role_name(session_id, "contain")):
+            binding = json.loads(json.dumps(good))
+            binding["roleRef"] = {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": name,
+            }
+            done = cluster.create(binding, as_user=GRANTER)
+            if done.returncode == 0:
+                cluster.kubectl("delete", "rolebinding", binding["metadata"]["name"], "-n", AGENTS)
+            assert done.returncode != 0, f"admitted: {json.dumps(binding)}"
+            if name == empty:
+                assert "bladerunner-session-rolebinding" in done.stderr, done.stderr
+    finally:
+        cluster.kubectl("delete", "clusterrole", empty, "--ignore-not-found")

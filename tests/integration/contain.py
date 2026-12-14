@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Helpers of the kind tests of a session's contain grant (ADR-015 items 5 and 6): the real
+granter reached through ``kubectl port-forward``, the session's isolation policy as the actuator
+would create it, ``auth can-i`` and the objects of a session read back."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
+
+from bladerunner.k8s.session_rbac import CALICO_GROUP, SESSION_LABEL, isolation_name
+from bladerunner.policy.capability import OrderKey, OrderTarget
+from bladerunner.policy.grants import GrantSender
+from tests.integration.cluster import AGENTS, SYSTEM, Cluster
+
+GRANTER = f"system:serviceaccount:{SYSTEM}:bladerunner-granter"
+ACTUATOR = f"system:serviceaccount:{SYSTEM}:bladerunner-actuator"
+CALICO_POLICIES = f"networkpolicies.{CALICO_GROUP}"
+
+
+def until(check: Callable[[], bool], timeout_s: float, what: str) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not check():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.5)
+
+
+@contextmanager
+def granter_sender(cluster: Cluster) -> Iterator[GrantSender]:
+    """A started ``GrantSender`` with the cluster's ``K_grant``, posting to the granter Deployment
+    through a port-forward (past its NetworkPolicy)."""
+    key = OrderKey(cluster.secret("bladerunner-k-grant", "k_grant").rstrip(b"\r\n"))
+    with cluster.port_forward("deploy/bladerunner-granter", 8080) as url:
+        sender = GrantSender(key, url, timeout_s=10.0, poll_s=0.05)
+        sender.start()
+        try:
+            yield sender
+        finally:
+            sender.close()
+
+
+def grant_contain(
+    sender: GrantSender, session_id: str, pod: str, uid: str, expires_at: int
+) -> dict[str, object]:
+    """Ask the real granter for the session's contain grant (marked promoted, as the engine does
+    after a signed promotion): the scope it resolved with its own reads."""
+    sender.register(
+        session_id, lambda: OrderTarget(kind="Pod", namespace=AGENTS, name=pod, uid=uid)
+    )
+    answer = sender.ask_contain(session_id, expires_at, wait_s=30)
+    assert answer == ("granted", "granted"), answer
+    scope = sender.contain_scope(session_id)
+    assert scope is not None
+    return scope
+
+
+def isolation_policy(session_id: str, **spec: Any) -> dict[str, Any]:
+    """The rung 2 isolation of ``session_id`` in the shape the admission policy admits, with
+    ``spec`` changed."""
+    found: dict[str, Any] = {
+        "selector": f"bladerunner.io/quarantine == '{session_id}'",
+        "types": ["Ingress", "Egress"],
+        "ingress": [{"action": "Deny"}],
+        "egress": [{"action": "Deny"}],
+        "order": 10,
+    }
+    found.update(spec)
+    return {
+        "apiVersion": f"{CALICO_GROUP}/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": isolation_name(session_id), "namespace": AGENTS},
+        "spec": found,
+    }
+
+
+def create_as_actuator(
+    cluster: Cluster, obj: dict[str, Any], *, dry_run: bool = False
+) -> tuple[bool, str]:
+    """``kubectl create`` of ``obj`` as the actuator: (admitted, stderr)."""
+    extra = ["--dry-run=server"] if dry_run else []
+    done = cluster.kubectl(
+        "create", f"--as={ACTUATOR}", *extra, "-o", "json", "-f", "-",
+        input=json.dumps(obj), check=False,
+    )  # fmt: skip
+    return done.returncode == 0, done.stderr
+
+
+def can_i(cluster: Cluster, user: str, verb: str, target: str, namespace: str = AGENTS) -> bool:
+    """``kubectl auth can-i <verb> <target>``; ``target`` is ``<resource>`` or
+    ``<resource>/<name>``."""
+    done = cluster.kubectl(
+        "auth", "can-i", verb, target, "-n", namespace, f"--as={user}", check=False
+    )
+    answer = done.stdout.strip()
+    assert answer in ("yes", "no"), done.stderr
+    return answer == "yes"
+
+
+def present(cluster: Cluster, kind: str, name: str, namespace: str = AGENTS) -> bool:
+    done = cluster.kubectl(
+        "get", kind, name, "-n", namespace, "--ignore-not-found", "-o", "name", check=False
+    )
+    assert done.returncode == 0, done.stderr
+    return bool(done.stdout.strip())
+
+
+def remove_session(cluster: Cluster, session_id: str) -> None:
+    """As the administrator: the session's Roles, bindings and isolation policy."""
+    selector = f"{SESSION_LABEL}={session_id}"
+    for kind in ("rolebinding", "role"):
+        cluster.kubectl("delete", kind, "-n", AGENTS, "-l", selector, "--ignore-not-found")
+    cluster.kubectl(
+        "delete", CALICO_POLICIES, isolation_name(session_id), "-n", AGENTS, "--ignore-not-found"
+    )
