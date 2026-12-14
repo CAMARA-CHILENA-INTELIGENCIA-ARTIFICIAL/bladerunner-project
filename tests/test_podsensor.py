@@ -1076,6 +1076,28 @@ def test_a_quoted_value_cut_anywhere_keeps_none_of_its_words(
     assert argv[1] in ("pa" + "ss=" + sensor.OMITTED, sensor.OMITTED)  # a cut in the first word
 
 
+@pytest.mark.parametrize("key", ["password", "PASSWORD", "DB_PASSWORD", "api_key", "token"])
+@pytest.mark.parametrize("sep", [": ", ":"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("value", ["hunter2", "correct horse battery"])
+@pytest.mark.parametrize("closed", [True, False])
+def test_a_quoted_colon_value_is_omitted_whole(
+    key: str, sep: str, quote: str, value: str, closed: bool
+) -> None:
+    """``NAME: 'value'`` and ``NAME: "value"``, with spaces or not, closed or open to the item's
+    end: the whole value is omitted, none of its words is kept."""
+    item = key + sep + quote + value + (quote if closed else "")
+    (out,) = sensor._redact([item])
+    assert [word for word in value.split() if word in out] == []
+    assert sensor.OMITTED in out and out.startswith(key)
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_a_quoted_equals_value_open_to_the_end_is_omitted_whole(quote: str) -> None:
+    (out,) = sensor._redact(["pa" + "ss=" + quote + "correct horse battery"])
+    assert out == "pa" + "ss=" + sensor.OMITTED
+
+
 @settings(max_examples=300, deadline=None)
 @given(st.text("ab '\"=\t", max_size=30))
 def test_the_sensor_and_the_controller_hide_the_same_part_of_a_cut(text: str) -> None:

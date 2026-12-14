@@ -1270,6 +1270,22 @@ def test_a_quoted_value_cut_inside_leaves_no_prefix(quote: str) -> None:
     assert record["quoted"].startswith("a" * 100)
 
 
+@pytest.mark.parametrize("key", ["password", "PASSWORD", "DB_PASSWORD", "api_key", "token"])
+@pytest.mark.parametrize("sep", [": ", ":"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("value", ["hunter2", "correct horse battery"])
+@pytest.mark.parametrize("closed", [True, False])
+def test_a_quoted_colon_value_is_omitted_whole(
+    key: str, sep: str, quote: str, value: str, closed: bool
+) -> None:
+    """The controller's twin of the sensor's rule: a quoted value after ``NAME:``, with spaces or
+    not, closed or open to the text's end, keeps none of its words, as text and as an argument."""
+    item = key + sep + quote + value + (quote if closed else "")
+    for stored in (pipeline({"t": item}), redact(["run", text_record(item)])):
+        written = json.dumps(stored)
+        assert [word for word in value.split() if word in written] == []
+
+
 def test_only_the_word_at_the_cut_is_hidden() -> None:
     stored = pipeline({"t": " " * (LIMITS.text - 100) + "z" * 200})
     assert re.fullmatch(" " * (LIMITS.text - 100) + PRINT, stored["fields"]["t"]["quoted"])
