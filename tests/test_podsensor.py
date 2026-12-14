@@ -1283,9 +1283,16 @@ def test_an_escaped_quote_does_not_end_a_quoted_secret(form: str, quote: str) ->
 def test_the_sensor_and_the_controller_hide_the_same_part_of_a_cut(text: str) -> None:
     """The sensor cannot import the controller's rule, so it holds a copy: both hide the same
     part of a cut text."""
+    import inspect
+
+    from bladerunner.hunt import redaction
     from bladerunner.hunt.redaction import _ASSIGNMENT_MARK, _start_of_cut
 
     assert sensor._ASSIGNMENT_MARK.pattern == _ASSIGNMENT_MARK.pattern
+    for name in ("_open_quote", "_start_of_cut"):
+        assert inspect.getsource(getattr(sensor, name)) == inspect.getsource(
+            getattr(redaction, name)
+        )
     assert sensor._start_of_cut(text) == _start_of_cut(text)
     start = _start_of_cut(text)
     expected = text[:start] + sensor.OMITTED if start < len(text) else text
