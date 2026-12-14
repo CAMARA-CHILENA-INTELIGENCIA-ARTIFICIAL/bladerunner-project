@@ -799,6 +799,50 @@ def test_the_controllers_config_is_named_by_the_hash_of_its_content() -> None:
     ]
 
 
+# Each immutable ConfigMap and the Deployments that mount it.
+IMMUTABLE_CONFIGS = {
+    "bladerunner-signer": ["bladerunner-controller"],
+    "bladerunner-controller-config": ["bladerunner-controller"],
+    "bladerunner-engine-config": ["bladerunner-controller"],
+    "bladerunner-granter-config": ["bladerunner-granter"],
+    "bladerunner-actuator-config": ["bladerunner-actuator"],
+}
+
+
+def _of_prefix(prefix: str, names: list[str]) -> list[str]:
+    return [n for n in names if re.fullmatch(re.escape(prefix) + r"(?:-[0-9a-z]+)?", n)]
+
+
+@pytest.mark.parametrize("prefix", sorted(IMMUTABLE_CONFIGS))
+def test_every_immutable_config_is_named_by_the_hash_of_its_content(prefix: str) -> None:
+    """The kubelet keeps an immutable ConfigMap it read under its name, and ``kubectl apply``
+    refuses a new content under an old name: each one is named by its content, and each
+    Deployment that mounts it names only the current one."""
+    import hashlib
+
+    (config,) = [c for c in _of("ConfigMap") if _of_prefix(prefix, [c["metadata"]["name"]])]
+    assert config["immutable"] is True
+    canonical = json.dumps(
+        json.loads(config["data"]["config.json"]), sort_keys=True, separators=(",", ":")
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:10]
+    assert config["metadata"]["name"] == f"{prefix}-{digest}"
+    for deployment in IMMUTABLE_CONFIGS[prefix]:
+        spec = _named("Deployment", deployment)["spec"]["template"]["spec"]
+        named = [v["configMap"]["name"] for v in spec["volumes"] if "configMap" in v]
+        assert _of_prefix(prefix, named) == [config["metadata"]["name"]], deployment
+
+
+def test_no_immutable_configmap_has_a_fixed_name() -> None:
+    """Every immutable ConfigMap ends in the 10 hex of its content, and is one of the known ones
+    (``scripts/build_images.py`` renames those and ``deploy/kind/up.sh`` prunes them)."""
+    immutable = [c["metadata"]["name"] for c in _of("ConfigMap") if c.get("immutable")]
+    assert immutable
+    for name in immutable:
+        assert re.fullmatch(r".+-[0-9a-f]{10}", name), name
+        assert name.rsplit("-", 1)[0] in IMMUTABLE_CONFIGS, name
+
+
 # --- fix wave W1: the sensor-attach policy admits one sensor per pod -----------------------------
 
 
