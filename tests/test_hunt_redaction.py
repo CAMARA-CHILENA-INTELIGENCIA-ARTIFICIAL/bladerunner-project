@@ -1286,6 +1286,17 @@ def test_a_quoted_colon_value_is_omitted_whole(
         assert [word for word in value.split() if word in written] == []
 
 
+@pytest.mark.parametrize(("stray", "quote"), [("it's ", "'"), ('say "hi ', '"')])
+def test_a_stray_quote_before_the_value_does_not_reveal_a_cut_quoted_value(
+    stray: str, quote: str
+) -> None:
+    secret = stray + "pa" + "ss=" + quote + "plover quartz zephyr walrus" + quote
+    kept = len(stray) + len("pass=") + len("plover quartz ze") + 1
+    stored = pipeline({"t": cut_text(secret, kept)})
+    written = json.dumps(stored)
+    assert "plover" not in written and "quartz" not in written
+
+
 def test_only_the_word_at_the_cut_is_hidden() -> None:
     stored = pipeline({"t": " " * (LIMITS.text - 100) + "z" * 200})
     assert re.fullmatch(" " * (LIMITS.text - 100) + PRINT, stored["fields"]["t"]["quoted"])

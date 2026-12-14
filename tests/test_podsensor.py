@@ -1057,23 +1057,46 @@ def test_a_quoted_value_cut_inside_leaves_no_prefix(
     assert data["argv"][1] == pad + "pa" + "ss=" + sensor.OMITTED
 
 
-@settings(max_examples=200, deadline=None)
+@settings(max_examples=300, deadline=None)
 @given(
     words=st.lists(st.text("abcdefgh", min_size=4, max_size=8), min_size=2, max_size=5),
     quote=st.sampled_from(["'", '"']),
+    stray=st.sampled_from(["", "it's ", 'say "hi ', "x='y' ", "a'b\"c "]),
     data=st.data(),
 )
 def test_a_quoted_value_cut_anywhere_keeps_none_of_its_words(
-    words: list[str], quote: str, data: st.DataObject
+    words: list[str], quote: str, stray: str, data: st.DataObject
 ) -> None:
-    """Wherever a byte cut falls inside a quoted value with spaces, none of its words is kept."""
+    """Wherever a byte cut falls inside a quoted value with spaces, none of its words is kept,
+    also behind a stray quote earlier in the same item."""
     value = " ".join(words)
-    head = "tool\0pa" + "ss=" + quote
+    head = "tool\0" + stray + "pa" + "ss=" + quote
     raw = (head + value + quote + "\0").encode()
     cut = data.draw(st.integers(len(head) + 1, len(head) + len(value)))
     argv, _ = sensor._bounded_argv(raw[:cut], True)
     assert [word for word in words if word in argv[1]] == []
-    assert argv[1] in ("pa" + "ss=" + sensor.OMITTED, sensor.OMITTED)  # a cut in the first word
+    assert argv[1].endswith(sensor.OMITTED)
+
+
+def test_a_stray_quote_before_the_value_does_not_reveal_a_cut_quoted_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unbalanced quote earlier in the item must not pair with the value's opening quote and
+    make the cut value look closed."""
+    monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 0)
+    monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+    proc = _proc(tmp_path)
+    pid = 20
+    for stray, quote in (("it's ", "'"), ('say "hi ', '"')):
+        item = stray + "pa" + "ss=" + quote + "plover quartz zephyr walrus" + quote
+        kept = len(stray) + len("pass=") + len("plover quartz ze") + 1
+        pad = "." * (1024 - len(b"tool\0") - kept - 1) + " "
+        _process(proc, pid, [b"tool", (pad + item).encode()])
+        pid += 1
+    _, events = _run(proc, tmp_path)
+    written = json.dumps([e["data"] for e in events if e["kind"] == "exec"])
+    assert written.count("pass") == 2
+    assert "plover" not in written and "quartz" not in written
 
 
 @pytest.mark.parametrize("key", ["password", "PASSWORD", "DB_PASSWORD", "api_key", "token"])
@@ -1099,7 +1122,7 @@ def test_a_quoted_equals_value_open_to_the_end_is_omitted_whole(quote: str) -> N
 
 
 @settings(max_examples=300, deadline=None)
-@given(st.text("ab '\"=\t", max_size=30))
+@given(st.text("ab '\"=:\t", max_size=40))
 def test_the_sensor_and_the_controller_hide_the_same_part_of_a_cut(text: str) -> None:
     """The sensor cannot import the controller's rule, so it holds a copy: both hide the same
     part of a cut text."""
