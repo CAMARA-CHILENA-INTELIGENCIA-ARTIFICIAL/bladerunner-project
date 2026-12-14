@@ -929,3 +929,13 @@ def test_a_cut_argv_from_the_sensor_is_stored_marked_and_read_back(tmp_path: Pat
     payload = content["payload"]
     assert payload["fields"]["truncated"] is True  # type: ignore[index]
     assert "argv_truncated: fields['argv']" in payload["limits_hit"]  # type: ignore[index]
+
+
+def test_the_emitter_never_writes_a_non_finite_number() -> None:
+    """A clock that gives ``nan`` makes ``emit`` fail rather than write ``NaN``, which is not JSON
+    and which no reader can take as a time."""
+    out = io.StringIO()
+    emitter = sensor._Emitter(out, lambda: float("nan"))
+    with pytest.raises(ValueError):
+        emitter.emit("pod", "exec", {"argv": ["x"], "pid": 1, "uid": 0})
+    assert out.getvalue() == ""

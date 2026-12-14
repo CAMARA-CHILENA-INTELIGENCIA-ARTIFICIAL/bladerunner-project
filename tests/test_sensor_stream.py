@@ -240,6 +240,28 @@ def test_a_heartbeat_whose_poll_is_not_finite_is_rejected(text: bytes) -> None:
     assert stream.feed(line).startswith("rejected")
 
 
+@pytest.mark.parametrize("text", [b"NaN", b"Infinity", b"-Infinity"])
+def test_a_line_whose_ts_is_not_finite_is_rejected(text: bytes) -> None:
+    """``json.loads`` accepts ``NaN`` and ``Infinity``: a stamp that is not a time is refused with
+    its own reason, declared, and nothing is recorded."""
+    spy = Spy()
+    stream = _stream(spy)
+    line = _line(1).replace(b'"ts":1765411200.5', b'"ts":' + text)
+    assert stream.feed(line) == "rejected_ts"
+    assert spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]
+    assert spy.records == []
+
+
+def test_a_huge_integer_ts_is_kept_as_text_without_overflow() -> None:
+    """Only a float can be other than finite: an integer too large for a float is not checked
+    with ``math.isfinite`` (which would overflow) and is kept as its text."""
+    spy = Spy()
+    stream = _stream(spy)
+    line = _line(1).replace(b'"ts":1765411200.5', b'"ts":' + b"9" * 400)
+    assert stream.feed(line) == "recorded"
+    assert spy.records[0][4] == "9" * 400
+
+
 def test_the_slow_poll_bound_is_the_sensors() -> None:
     assert sensor_stream.SCAN_SLOW_S == podsensor.SCAN_SLOW_S
     assert podsensor.INTERVAL_S < podsensor.SCAN_SLOW_S < podsensor.HEARTBEAT_S
