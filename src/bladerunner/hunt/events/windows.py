@@ -45,7 +45,6 @@ listed as ``INVALID_SENSOR`` with a ``sensor_name_invalid`` note, so it is never
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -62,6 +61,7 @@ from bladerunner.hunt.evidence import (
     verify_evidence,
     verify_prefix,
 )
+from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.hunt.session import EvidenceError
 
 MAX_EVENTS = 1024  # window.v1: events maxItems
@@ -75,7 +75,6 @@ _SESSION = "session"
 _UNAVAILABLE = "UNAVAILABLE"
 _DEGRADED = "DEGRADED"
 _AVAILABLE = "AVAILABLE"
-_GENERATION = re.compile(r"^(br-sensor-[a-z0-9-]+?)(?:-([0-9]+))?$")
 _LEGACY_SENSOR = "pod"  # the name the engine used for every sensor before it named generations
 _MANIFEST = "manifest.json"
 _EVENTS_PREFIX = "events/"
@@ -469,8 +468,8 @@ def _later(attached: str, name: str) -> bool:
         return True
     if name == _LEGACY_SENSOR:
         return True
-    old, new = _GENERATION.fullmatch(name), _GENERATION.fullmatch(attached)
-    return bool(old and new and old[1] == new[1] and int(new[2] or 0) > int(old[2] or 0))
+    old, new = parse_sensor_name(name), parse_sensor_name(attached)
+    return old is not None and new is not None and old[0] == new[0] and new[1] > old[1]
 
 
 def _track(down: set[str], weak: set[str], entry: _Entry) -> bool:

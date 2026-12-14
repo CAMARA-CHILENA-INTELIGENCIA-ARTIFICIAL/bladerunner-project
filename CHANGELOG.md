@@ -133,6 +133,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   actuator prefixes the detail when a call had returned before the failure). A failure before any
   call stays `apply_failed`. A failure of the first call that may have applied (a lost answer, a
   5xx, an unexpected error) is `partial_` too; a 409, 422 or other 4xx refusal stays clean.
+- The windows read a sensor's generation with the same parser as the engine
+  (`hunt.sensor_names.parse_sensor_name`): a session id of digits only no longer reads as a later
+  generation, which kept a generation-0 `UNAVAILABLE` from being cleared by its extension's sensor.
 - The engine refuses `session.sensor_attached` for an extension's sensor whose generation is past
   the signed extensions the session accepted (`no_signed_extension`): a compromised controller can
   no longer declare a later sensor attached, with no extension behind it, to make the windows stop
