@@ -868,7 +868,7 @@ def test_a_proposal_that_redaction_keeps_is_stored_redacted_once() -> None:
     assert opened["proposal_id"] == record.proposal_id
 
 
-# --- a failure after the actuator's first call is "authorized", never apply_failed (I-4) ----
+# --- a failure after the actuator's first call is "authorized", never apply_failed ----------
 
 
 @pytest.mark.parametrize(

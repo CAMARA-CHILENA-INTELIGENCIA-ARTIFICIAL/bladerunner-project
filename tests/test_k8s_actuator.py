@@ -673,7 +673,7 @@ def test_an_aborted_close_counts_as_closed(error: type[OSError]) -> None:
     assert _closed_within(Peer(), 3.0)
 
 
-# --- a failure after the first call is partial (I-4) -----------------------------------------
+# --- a failure after the first call is partial -----------------------------------------------
 
 
 class _SecondCallFails(SpyClient):
@@ -698,7 +698,7 @@ def test_a_failure_before_any_call_is_not_partial() -> None:
     assert len(spy.calls) == 1
 
 
-# --- a first call that may have applied is partial too (I-4, review I-1) ---------------------
+# --- a first call that may have applied is partial too ---------------------------------------
 
 
 @pytest.mark.parametrize(

@@ -263,7 +263,7 @@ def test_up_checks_what_each_policy_binding_binds_and_the_attach_selector() -> N
 
 
 def test_up_sh_never_writes_policies_allowed_signers() -> None:
-    """D32: the kind test signer is added to a copy in the work folder; policies/ is only read."""
+    """The kind test signer is added to a copy in the work folder; policies/ is only read."""
     lines = _up_lines()
     for line in lines:
         for target in re.findall(

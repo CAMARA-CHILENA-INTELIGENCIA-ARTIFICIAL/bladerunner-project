@@ -328,7 +328,7 @@ def test_a_sensor_attached_past_the_headroom_is_under_the_quota(tmp_path: Any) -
         rig.close()
 
 
-# --- block 0 (I-3): the status names its generation ------------------------------------------------
+# --- the status names its generation ----------------------------------------------------------
 
 
 def _statuses(rig: Any, session_id: str) -> list[tuple[str, str, str]]:

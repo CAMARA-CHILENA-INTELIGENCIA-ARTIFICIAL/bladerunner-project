@@ -789,7 +789,7 @@ def test_a_marker_with_a_reason_outside_the_vocabulary_is_not_a_refusal(
     assert window.limits_hit == (f"{ref(seq)}: unregistered_pair",)
 
 
-# --- unavailability stays until a later sensor is attached (I-3) -----------------------------
+# --- unavailability stays until a later sensor is attached -----------------------------------
 
 
 def _status(ev: Evidence, sensor: str, status: str, at: float = 0) -> int:

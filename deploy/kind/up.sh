@@ -77,7 +77,7 @@ KIND="$KIND" "$PYTHON" -I "$(native "$REPO_DIR/scripts/build_images.py")" --kind
 k apply -f "$(native "$KIND_DIR/agents-namespace.yaml")"
 k apply -f "$(native "$REPO_DIR/deploy/k8s/bladerunner-system/namespace.yaml")"
 policies="$REPO_DIR/policies"
-# The kind test signer (D32): one ed25519 key, made once under .tools/ (git-ignored, 0600), and
+# The kind test signer: one ed25519 key, made once under .tools/ (git-ignored, 0600), and
 # its public half added to a copy of allowed_signers in the work folder. policies/ is only read:
 # the repository's own allowed_signers stays as it is. The principal is an operator, which holds
 # extend_ttl and promote_enforce in policies/policy.json.

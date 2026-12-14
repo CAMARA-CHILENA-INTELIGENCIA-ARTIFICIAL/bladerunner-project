@@ -125,7 +125,7 @@ def test_the_engine_takes_only_a_grant_sender() -> None:
 
 
 def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> None:
-    """Fix round 1, I1, as amended by ADR-015: the contain binding granted at the promotion is the
+    """As amended by ADR-015, the contain binding granted at the promotion is the
     one every action of the session uses; no execute asks for it again."""
     from bladerunner.k8s.client import Conflict
     from bladerunner.k8s.granter import Granter as RealGranter
