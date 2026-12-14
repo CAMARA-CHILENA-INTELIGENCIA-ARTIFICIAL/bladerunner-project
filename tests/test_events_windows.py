@@ -417,8 +417,11 @@ def test_a_window_is_cut_before_its_sensors_overflow(
     for name in ("a", "b", "a", "c"):
         ev.observe("sensors", "sensor_status", {"sensor": name, "status": "UNAVAILABLE"})
     result = evidence_windows(ev.path)
-    assert [w.sensors_unavailable for w in result] == [("a", "b"), ("c",)]
+    # The two sensors stay down in the next window (unavailability is sticky), which leaves no
+    # room for "c": it is told in a note, never silently lost.
+    assert [w.sensors_unavailable for w in result] == [("a", "b"), ("a", "b")]
     assert [len(w.events) for w in result] == [3, 1]
+    assert result[1].limits_hit[-1].endswith("sensors_omitted")
 
 
 # --- head, in-progress and sealed evidence -------------------------------------------------------

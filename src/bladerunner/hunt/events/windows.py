@@ -45,6 +45,7 @@ listed as ``INVALID_SENSOR`` with a ``sensor_name_invalid`` note, so it is never
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -72,6 +73,10 @@ INVALID_SENSOR = "~invalid"  # never a plain sensor name
 _VERSION = 1
 _SESSION = "session"
 _UNAVAILABLE = "UNAVAILABLE"
+_DEGRADED = "DEGRADED"
+_AVAILABLE = "AVAILABLE"
+_GENERATION = re.compile(r"^(br-sensor-[a-z0-9-]+?)(?:-([0-9]+))?$")
+_LEGACY_SENSOR = "pod"  # the name the engine used for every sensor before it named generations
 _MANIFEST = "manifest.json"
 _EVENTS_PREFIX = "events/"
 _WINDOW_PREFIX = "w-"
@@ -172,6 +177,7 @@ class Window:
     head_seq: int
     head_sha256: str
     v: int = _VERSION
+    sensors_degraded: tuple[str, ...] = ()  # optional in window.v1; absent when empty
 
     def __post_init__(self) -> None:
         if not _is_session_id(self.session_id):
@@ -194,7 +200,7 @@ class Window:
 
     def as_dict(self) -> dict[str, object]:
         """The window as ``window.v1`` describes it."""
-        return {
+        content: dict[str, object] = {
             "v": self.v,
             "session_id": self.session_id,
             "window_id": self.window_id,
@@ -210,6 +216,9 @@ class Window:
             "head_seq": self.head_seq,
             "head_sha256": self.head_sha256,
         }
+        if self.sensors_degraded:
+            content["sensors_degraded"] = list(self.sensors_degraded)
+        return content
 
 
 def window_bytes(w: Window) -> bytes:
@@ -228,7 +237,9 @@ class _Entry:
     time: int  # microseconds since the epoch; only meaningful when cited
     notes: tuple[str, ...]
     signals: tuple[Signal, ...] = ()
-    sensor: str | None = None
+    sensor: str | None = None  # the sensor of an UNAVAILABLE status
+    degraded: str | None = None  # the sensor of a DEGRADED status
+    attached: str | None = None  # the sensor of an AVAILABLE status
 
 
 def _check_limit(name: str, value: object, high: int | None) -> int:
@@ -334,12 +345,19 @@ def _entry(event: tuple[int, str, dict[str, Any]]) -> _Entry | None:
     if time is None:
         return skipped("invalid_acceptance_time")
     notes = [f"{ref}: event_limits_hit"] if payload["limits_hit"] else []
-    sensor = None
+    sensor = degraded = attached = None
     fields = payload["fields"]
-    if kind == "sensor_status" and fields.get("status") == _UNAVAILABLE:
-        sensor = _sensor_name(fields.get("sensor"))
-        if sensor == INVALID_SENSOR:
+    status = fields.get("status") if kind == "sensor_status" else None
+    if status in (_UNAVAILABLE, _DEGRADED, _AVAILABLE):
+        name = _sensor_name(fields.get("sensor"))
+        if name == INVALID_SENSOR and status != _AVAILABLE:
             notes.append(f"{ref}: sensor_name_invalid")
+        if status == _UNAVAILABLE:
+            sensor = name
+        elif status == _DEGRADED:
+            degraded = name
+        else:
+            attached = name
     try:
         canonical(payload["signals"])
     except CanonicalError:  # a text a window could not hold: the event is still cited
@@ -349,7 +367,9 @@ def _entry(event: tuple[int, str, dict[str, Any]]) -> _Entry | None:
         Signal(s["kind"], s["ngram"], s["position"], s["list_version"]) for s in payload["signals"]
     )
     citation = Citation(ref, digest, source, kind)
-    return _Entry(key, seq, accepted, citation, time, tuple(notes), signals, sensor)
+    return _Entry(
+        key, seq, accepted, citation, time, tuple(notes), signals, sensor, degraded, attached
+    )
 
 
 def _sensor_name(slot: object) -> str:
@@ -364,12 +384,15 @@ def _sensor_name(slot: object) -> str:
 class _Builder:
     """The window being filled."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, unavailable: frozenset[str] = frozenset(), degraded: frozenset[str] = frozenset()
+    ) -> None:
         self.entries: list[_Entry] = []
         self.citations: list[Citation] = []
         self.signals: list[Signal] = []
         self.notes: list[str] = []
-        self.sensors: set[str] = set()
+        self.sensors: set[str] = set(unavailable)  # carried in, then this window's own
+        self.degraded: set[str] = set(degraded)
         self.start: int | None = None  # time of the first cited event
 
     def fits(self, entry: _Entry, max_events: int, max_micros: int) -> bool:
@@ -387,6 +410,10 @@ class _Builder:
             entry.sensor is not None
             and entry.sensor not in self.sensors
             and len(self.sensors) >= MAX_SENSORS
+        ) and not (
+            entry.degraded is not None
+            and entry.degraded not in self.degraded
+            and len(self.degraded) >= MAX_SENSORS
         )
 
     def add(self, entry: _Entry) -> None:
@@ -399,7 +426,15 @@ class _Builder:
         self.citations.append(entry.citation)
         self.signals.extend(entry.signals)
         if entry.sensor is not None:
-            self.sensors.add(entry.sensor)
+            self._list(self.sensors, entry.sensor, entry.citation.ref)
+        if entry.degraded is not None:
+            self._list(self.degraded, entry.degraded, entry.citation.ref)
+
+    def _list(self, names: set[str], name: str, ref: str) -> None:
+        if name in names or len(names) < MAX_SENSORS:
+            names.add(name)
+        else:  # only the first event of a window after a full carry can get here
+            self.notes.append(f"{ref}: sensors_omitted")
 
     def build(self, session_id: str, number: int, head_seq: int, head_sha: str) -> Window:
         seqs = [e.seq for e in self.entries]
@@ -415,10 +450,33 @@ class _Builder:
             sources=tuple(sorted({c.source for c in self.citations})),
             signals=tuple(self.signals),
             sensors_unavailable=tuple(sorted(self.sensors)),
+            sensors_degraded=tuple(sorted(self.degraded)),
             limits_hit=tuple(self.notes),
             head_seq=head_seq,
             head_sha256=head_sha,
         )
+
+
+def _later(attached: str, name: str) -> bool:
+    """Whether the attach of ``attached`` ends the unavailability of ``name``."""
+    if attached == name:
+        return True
+    if name == _LEGACY_SENSOR:
+        return attached != INVALID_SENSOR
+    old, new = _GENERATION.fullmatch(name), _GENERATION.fullmatch(attached)
+    return bool(old and new and old[1] == new[1] and int(new[2] or 0) > int(old[2] or 0))
+
+
+def _track(down: set[str], weak: set[str], entry: _Entry) -> None:
+    """Carry what a status says to the windows that follow: a sensor stays down or degraded
+    until a later sensor is attached; the absence of data is never "covered"."""
+    if entry.sensor is not None and (entry.sensor in down or len(down) < MAX_SENSORS):
+        down.add(entry.sensor)
+    if entry.degraded is not None and (entry.degraded in weak or len(weak) < MAX_SENSORS):
+        weak.add(entry.degraded)
+    if entry.attached is not None:
+        for names in (down, weak):
+            names.difference_update({n for n in names if _later(entry.attached, n)})
 
 
 def _cut(
@@ -430,13 +488,17 @@ def _cut(
     max_micros: int,
 ) -> list[Window]:
     result: list[Window] = []
+    down: set[str] = set()  # sensors unavailable since their status, until a later attach
+    weak: set[str] = set()
     current = _Builder()
     try:
         for entry in entries:
             if current.entries and not current.fits(entry, max_events, max_micros):
                 result.append(current.build(session_id, len(result), head_seq, head_sha))
-                current = _Builder()
+                current = _Builder(frozenset(down), frozenset(weak))
             current.add(entry)
+            if entry.citation is not None:
+                _track(down, weak, entry)
         if current.entries:
             result.append(current.build(session_id, len(result), head_seq, head_sha))
     except ValueError as exc:  # stored content that no window can hold: never another error

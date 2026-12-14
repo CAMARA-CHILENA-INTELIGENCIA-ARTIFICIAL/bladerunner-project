@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- I-3 (M1-D 0.3, windows): a sensor reported `UNAVAILABLE` stays in `sensors_unavailable` of every later
+  window until a later sensor is attached (an `AVAILABLE` of the same name, of a later generation, or of
+  any sensor for the legacy name `pod`); `DEGRADED` is carried the same way in the new optional window
+  field `sensors_degraded` (`window.v1`, absent when empty, so older windows keep their bytes).
 - I-4 (M1-D 0.2): a failure after the actuator's first call is recorded as `authorized` ("authorized,
   possibly applied"), never `apply_failed`: `canceled_partial` and every `partial_<detail>` (the Kubernetes
   actuator prefixes the detail when a call had returned before the failure). A failure before any call
