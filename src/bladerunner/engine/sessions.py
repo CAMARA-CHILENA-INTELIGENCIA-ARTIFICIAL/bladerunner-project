@@ -65,11 +65,12 @@ from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.events.normalizer import Limits
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
-from bladerunner.hunt.promotion import PromotionVerifier
+from bladerunner.hunt.promotion import PromotionRejected, PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
 from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.hunt.session import (
+    EvidenceError,
     ExtensionVerifier,
     HuntSession,
     LimitExceeded,
@@ -78,7 +79,13 @@ from bladerunner.hunt.session import (
     SessionInfo,
 )
 from bladerunner.policy.capability import OrderTarget
-from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
+from bladerunner.policy.engine import (
+    ENGINE_ACTOR,
+    GRANT_WAIT_S,
+    CancelSender,
+    EngineError,
+    PolicyEngine,
+)
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy
 
@@ -567,11 +574,41 @@ class EngineSessions:
 
     def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> None:
         """Promote the session to ``enforce`` with a signed ``promote_enforce`` approval
-        (``PromotionRejected`` if refused; ``KeyError`` if it is not open)."""
+        (``PromotionRejected`` if refused; ``KeyError`` if it is not open).
+
+        Then, once (ADR-015 item 4): ask the granter for the contain binding, marked promoted, and
+        record its answer (``contain_grant``); and evaluate an open proposal again, on a new
+        checkpoint. Neither is ever done for a session that is not in ``enforce``."""
         session = self._session(session_id)
-        if session is None:
+        engine = self.engine(session_id)
+        if session is None or engine is None:
             raise KeyError(session_id)
         session.promote(actor=actor, approval=approval)
+        if session.mode is not Mode.ENFORCE:  # explicit: an observe session never holds contain
+            return
+        until = int(session.expires_at.timestamp())
+        answer, outcome = self._grants.ask_contain(session_id, until, wait_s=GRANT_WAIT_S)
+        try:
+            session.record_contain_grant(answer, outcome)
+        except (PromotionRejected, EvidenceError) as exc:
+            logger.error(
+                "%s: the contain answer was not recorded: %s", session_id, type(exc).__name__
+            )
+        self._evaluate_again(session_id, session, engine)
+
+    def _evaluate_again(self, session_id: str, session: HuntSession, engine: PolicyEngine) -> None:
+        """The open proposal, if any, decided again after the promotion, on a new checkpoint."""
+        proposal = session.current_proposal
+        if proposal is None:
+            return
+        try:
+            self.allow_checkpoint(session_id)
+            session.checkpoint(actor=ENGINE_ACTOR, proposal_id=proposal.proposal_id)
+            engine.decide(proposal.proposal_id)
+        except Exception as exc:  # noqa: BLE001 - the promotion stands; the reason is logged
+            logger.error(
+                "%s: the open proposal was not evaluated again: %s", session_id, type(exc).__name__
+            )
 
     def sweep(self) -> None:
         """Forget the sessions that are closed, and ask for their revoke."""

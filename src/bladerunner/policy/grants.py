@@ -6,8 +6,11 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
 ``GrantSender`` turns what the engine asks for into signed orders (``policy.capability``):
 
 * ``grant_observe`` when a session opens (``engine.sessions``);
-* ``grant_contain`` when the policy engine authorizes containment, just before the actuator is
-  called: the only call that waits for the granter's answer, at most ``wait_s``. A grant whose
+* ``grant_contain`` (``ask_contain``) once, when a signed promotion to ``enforce`` is accepted
+  (ADR-015 item 4), marked ``promoted``: the only call that waits for the granter's answer, at
+  most ``wait_s``. Its answer is ``granted``, ``refused`` or ``unknown`` (no answer came: the
+  binding may exist), and ``contain_granted`` remembers a grant until the revoke; ``execute``
+  asks nothing more. A grant whose
   waiter gave up before it left is never sent (``waiter_gone``); one already on its way is waited
   for to its answer, within the post's own timeout (V1 fix wave V5): what the engine records and
   what the cluster holds agree;
@@ -71,6 +74,10 @@ NOTHING_GRANTED: Final = "nothing_granted"
 GRANT_RETRY_S: Final = 60.0  # how long a lost grant_observe is sent again
 RETRY_GIVEN_UP: Final = "retry_given_up"
 WAITER_GONE: Final = "waiter_gone"  # a grant_contain whose waiter gave up before it left
+NOT_QUEUED: Final = "not_queued"  # too many orders waited: never sent
+GRANTED: Final = "granted"
+REFUSED: Final = "refused"
+UNKNOWN: Final = "unknown"
 
 TargetSource = Callable[[], "OrderTarget | None"]
 
@@ -83,6 +90,8 @@ class _Pending:
     done: threading.Event | None = None
     ok: list[bool] = field(default_factory=list)
     started: bool = False  # it left the queue: on its way to the granter
+    outcome: list[str] = field(default_factory=list)
+    promoted: bool | None = None
     abandoned: bool = False  # its waiter gave up before it left: never sent
 
 
@@ -144,6 +153,7 @@ class GrantSender:
         self._revokes: dict[str, _Revoke] = {}  # not yet acknowledged, one per session
         self._retries: dict[str, _Retry] = {}  # grant_observe not yet acknowledged (W5)
         self._expiry: dict[str, int] = {}  # the latest expiry sent for each session
+        self._contained: set[str] = set()  # sessions whose contain grant was granted
         self._outcomes: deque[tuple[str, str, str]] = deque(maxlen=MAX_GRANT_OUTCOMES)
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -163,24 +173,46 @@ class GrantSender:
         self._enqueue(_Pending(session_id, REGRANT, expires_at))
 
     def grant_contain(self, session_id: str, expires_at: int, *, wait_s: float) -> bool:
-        """Grant containment and wait for the granter, at most ``wait_s``: True if granted."""
+        """``ask_contain``: True if granted."""
+        return self.ask_contain(session_id, expires_at, wait_s=wait_s)[0] == GRANTED
+
+    def ask_contain(self, session_id: str, expires_at: int, *, wait_s: float) -> tuple[str, str]:
+        """Grant containment to a promoted session and wait for the granter, at most ``wait_s``.
+
+        Returns the answer (``granted``, ``refused``, or ``unknown`` when no answer came and the
+        binding may exist) and the sender's outcome. An order never sent is ``refused``: the
+        cluster holds no binding, and the evidence says so."""
         done = threading.Event()
-        pending = _Pending(session_id, GRANT_CONTAIN, expires_at, done)
+        pending = _Pending(session_id, GRANT_CONTAIN, expires_at, done, promoted=True)
         if not self._enqueue(pending):
-            return False
+            return REFUSED, NOT_QUEUED
         if not done.wait(wait_s):
             with self._lock:
                 pending.abandoned = not pending.started
             if pending.abandoned:
-                return False  # never sent: the evidence's "not granted" is what the cluster holds
+                return REFUSED, WAITER_GONE  # never sent: nothing was granted
             done.wait(self._timeout_s + 1.0)  # on its way: its answer, within the post's timeout
-        return pending.ok == [True]
+        if not pending.outcome:
+            return UNKNOWN, SEND_FAILED
+        outcome = pending.outcome[0]
+        if pending.ok == [True]:
+            with self._lock:
+                if session_id not in self._revoked:
+                    self._contained.add(session_id)
+            return GRANTED, outcome
+        return (UNKNOWN if outcome == SEND_FAILED else REFUSED), outcome
+
+    def contain_granted(self, session_id: str) -> bool:
+        """Whether the session's contain grant was granted and not revoked since."""
+        with self._lock:
+            return session_id in self._contained
 
     def revoke(self, session_id: str) -> None:
         """Revoke the session's bindings. Never waits and is never dropped: no later grant of it
         is sent, and it is sent again until acknowledged."""
         with self._lock:
             self._revoked[session_id] = None
+            self._contained.discard(session_id)
             while len(self._revoked) > MAX_REVOKED:
                 self._revoked.popitem(last=False)
             self._revokes.setdefault(session_id, _Revoke())
@@ -290,6 +322,7 @@ class GrantSender:
             ok, outcome = self._carry(pending)
         finally:
             pending.ok.append(ok)
+            pending.outcome.append(outcome)
             with self._lock:
                 self._outcomes.append((pending.session_id, pending.action, outcome))
                 retried = pending.action == GRANT_OBSERVE and outcome != SESSION_REVOKED
@@ -316,10 +349,17 @@ class GrantSender:
         with self._lock:
             latest = self._expiry.get(session_id, 0)
             self._expiry[session_id] = max(latest, pending.expires_at)
-        return self._post_order(session_id, pending.action, target, pending.expires_at)
+        return self._post_order(
+            session_id, pending.action, target, pending.expires_at, pending.promoted
+        )
 
     def _post_order(
-        self, session_id: str, action: str, target: OrderTarget, expires_at: int | None
+        self,
+        session_id: str,
+        action: str,
+        target: OrderTarget,
+        expires_at: int | None,
+        promoted: bool | None = None,
     ) -> tuple[bool, str]:
         try:
             order = new_order(
@@ -330,6 +370,7 @@ class GrantSender:
                 target=target,
                 now=self._clock(),
                 expires_at=expires_at,
+                promoted=promoted,
             )
             ok, outcome = self._post(self._url, sign_order(self._key, order), self._timeout_s)
         except Exception as exc:  # noqa: BLE001 - a failed send is recorded, never raised

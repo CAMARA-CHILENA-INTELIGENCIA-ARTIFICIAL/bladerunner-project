@@ -657,8 +657,9 @@ def _grant_actions(rig: OperatorRig) -> set[str]:
 
 def test_what_the_controller_relays_unsigned_only_ever_grants_observe(signed: OperatorRig) -> None:
     """Every command the controller can relay without a human signature the engine verifies:
-    the only grant it leads to is observe, never contain, and never a regrant."""
-    session_id = signed.start()
+    the only grant it leads to is observe, never contain, and never a regrant. The session stays
+    in observe: a promotion needs a signature (ADR-015)."""
+    session_id = signed.start("observe")
     proposal_id = signed.propose(session_id)
     signed.call("session.status", session_id=session_id)
     signed.call("proposals.list", session_id=session_id)
@@ -685,6 +686,9 @@ def test_what_the_controller_relays_unsigned_only_ever_grants_observe(signed: Op
         signatures=junk,
         actor="mallory",
     )
+    promotion = signed.call("session.promotion_request", session_id=session_id, actor="mallory")
+    args = {"session_id": session_id, "actor": "mallory", "request": promotion["request"]}
+    assert refused(signed, "session.promote", **args, signatures=junk) == "promotion_rejected"
     signed.call("session.close", session_id=session_id, actor="mallory")
     assert _grant_actions(signed) == {"grant_observe", "revoke"}
     assert not [c for spy in signed.spies.values() for c in spy.calls]

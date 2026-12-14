@@ -497,7 +497,7 @@ SESSION_CLOSED = "session_closed"
 ORDER_UNSIGNABLE = "order_unsignable"
 # The granter did not grant the session's contain binding in time: the actuator is not called.
 CONTAIN_NOT_GRANTED = "contain_not_granted"
-# How long ``execute`` waits for the granter's answer to ``grant_contain``.
+# How long the promotion waits for the granter's answer to ``grant_contain``.
 GRANT_WAIT_S = 5.0
 # Approvals that one ``decide`` or ``execute`` takes: as many as one request may carry signatures,
 # which covers the two people of a two-person rung.
@@ -762,8 +762,8 @@ class PolicyEngine:
     (``ActionOrder.signed``) for the actuator process. ``verifier`` must enforce ``policy``: the same signers, roles and
     two-person rungs, and approvals valid no longer than the policy allows (``ValueError``). ``clock`` must be the session's clock (``bind`` checks it), so the
     engine and the session measure time alike. With a ``grant_sender`` (the engine process's),
-    ``execute`` asks the granter for the session's contain binding before the actuator is called
-    (C17), and calls it only if the granter granted it.
+    ``execute`` calls the actuator only if the granter granted the session's contain binding,
+    which the engine asks for once, when the session is promoted (ADR-015 item 4; C17).
     """
 
     def __init__(
@@ -1116,13 +1116,13 @@ class PolicyEngine:
         return result
 
     def _contain_granted(self, session: HuntSession, session_id: str) -> bool:
-        """With a grant sender, whether the granter granted the contain binding (outside every
-        lock); without one, True: nothing to grant in this deployment."""
+        """With a grant sender, whether the granter granted the contain binding when the session
+        was promoted (ADR-015 item 4: asked once, then, never here); without one, True: nothing
+        to grant in this deployment."""
         grants = self._grant_sender
         if grants is None:
             return True
-        until = int(session.expires_at.timestamp())
-        granted = grants.grant_contain(session_id, until, wait_s=GRANT_WAIT_S)
+        granted = session.mode is Mode.ENFORCE and grants.contain_granted(session_id)
         if not granted:
             logger.error("%s: the contain binding was not granted", session_id)
         return granted
