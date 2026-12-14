@@ -109,10 +109,11 @@ _USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"
 _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
 # A quoted value is taken whole, spaces included: it ends at the first quote of its kind followed
 # by the end of the item, a space or one of ``,;}])``, or, when there is none, at the end of the
-# item. Inside double quotes a backslash escapes the next character (``\"``).
+# item. Inside double quotes a backslash escapes the next character (``\"``). ``$'...'`` is a
+# quoted value too.
 _CLOSES = r"(?=[\s,;}\])]|\Z)"
 _QUOTED = (
-    rf"(?:'(?:[^']|'(?!{_CLOSES}))*'?"
+    rf"\$?(?:'(?:[^']|'(?!{_CLOSES}))*'?"
     rf"|\"(?:[^\"\\]|\\[\s\S]?|\"(?!{_CLOSES}))*\"?)"
 )
 # ``NAME=value``, with spaces or tabs around ``=`` too (``password = 'x y'``).
@@ -282,9 +283,11 @@ def _curl_login(text: str) -> str:
 def _colon_value(match: re.Match[str]) -> str:
     """The name and its colon, then the value omitted; a quoted value keeps its quotes."""
     value = match.group(2)
+    dollar = "$" if value[:2] in ("$'", '$"') else ""
+    value = value[len(dollar) :]
     quote = value[0] if value[0] in "'\"" else ""
     closing = quote if quote and len(value) > 1 and value.endswith(quote) else ""
-    return match.group(1) + quote + OMITTED + closing
+    return match.group(1) + dollar + quote + OMITTED + closing
 
 
 def _redact(argv: list[str]) -> list[str]:

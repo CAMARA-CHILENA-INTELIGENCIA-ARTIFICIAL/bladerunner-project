@@ -515,9 +515,11 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   flag (`sh -c "mysql -pX"`), and a secret of another shape or with no shape (a `docker login -p X`,
   `htpasswd`'s or `az login -p`'s positional password, `vault login <token>`, the value of `-k`, an
   ssh remote command, a literal in a script) can still reach the node's log; the controller's stage
-  misses those with no shape too. The sensor reads only `'` and `"` as quotes: a value in
-  typographic or other quotes (`“…”`, `‘…’`, `«…»`, a backtick, `$'…'`) has only its first word
-  omitted, and its later words reach the node's log (the controller's stage fingerprints the rest).
+  misses those with no shape too. The sensor reads only `'`, `"` and `$'` as quotes: a value in
+  typographic or other quotes (`“…”`, `‘…’`, `«…»`, a backtick) has only its first word omitted,
+  and its later words reach the node's log (the controller's stage fingerprints the rest when it
+  knows the name; with a name it does not treat as sensitive, such as `ssh_key`, it stores what the
+  sensor wrote). A quoted name before `=` (`"password" = 'x y'`, as in TOML) is not recognised.
   Exclude `br-sensor-*` containers from log shippers (docs/deployment.md).
 - **Secrets and policy are out of band.** `K_act`, `K_grant` and the policy ConfigMap are created
   by hand and never committed. The policy files are `subPath` mounts, so a policy change needs a
