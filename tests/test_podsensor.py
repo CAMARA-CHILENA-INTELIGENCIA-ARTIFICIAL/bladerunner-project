@@ -1372,6 +1372,29 @@ def test_a_shell_operator_after_a_close_ends_the_value(item: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "item",
+    ["pa" + "ss='hunter2':plover", "SSH_" + "KEY='x':plover", "PASS" + 'WORD="abc":plover'],
+)
+def test_a_colon_glued_after_a_close_does_not_end_the_value(item: str) -> None:
+    """``:`` is not a shell operator: in ``NAME='x':y`` the shell's value is ``x:y``, so the whole
+    value is omitted, in the node's log, at every cut and in the stored evidence."""
+    from bladerunner.hunt.events.normalizer import normalize
+    from bladerunner.hunt.redaction import Redactor
+
+    (out,) = sensor._redact([item])
+    assert out == item.split("=")[0] + "=" + sensor.OMITTED
+    event = normalize(
+        "pod", "exec", {"argv": ["app", out], "pid": 9, "uid": 1}, fingerprint=lambda t: "x"
+    ).event
+    stored = json.dumps(Redactor(b"k").redact(event).content)
+    assert "plover" not in stored
+    raw = ("tool\0" + item + "\0").encode()
+    for cut in range(len("tool\0") + item.index("plover") + 1, len(raw)):
+        argv, _ = sensor._bounded_argv(raw[:cut], True)
+        assert "plo" not in argv[1], cut
+
+
+@pytest.mark.parametrize(
     "item", ["pa" + "ss=QZXtoken:JVQZ", "pa" + "ss=QZXkey:", "SSH_" + "KEY=QZpass:XJV"]
 )
 def test_a_sensitive_name_inside_an_unquoted_value_does_not_shorten_it(item: str) -> None:

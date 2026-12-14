@@ -1313,6 +1313,17 @@ def test_a_quoted_value_ending_in_a_backslash_does_not_swallow_the_next_value(it
 
 
 @pytest.mark.parametrize(
+    "item", ["pa" + "ss='hunter2':plover", "pass" + 'word: "abc":plover']
+)
+def test_a_colon_glued_after_a_close_does_not_end_the_value(item: str) -> None:
+    """The controller's twin: ``:`` is not a shell operator, so a quote glued to ``:`` and more
+    text does not close the value."""
+    for stored in (pipeline({"t": item}), redact(["run", text_record(item)])):
+        written = json.dumps(stored)
+        assert "plover" not in written
+
+
+@pytest.mark.parametrize(
     "item",
     [
         "pass" + "word = plover",
