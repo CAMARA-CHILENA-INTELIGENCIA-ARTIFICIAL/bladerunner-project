@@ -31,6 +31,11 @@ fingerprints. The details are in
   the cut and so hide its end from the stored evidence and from the detectors. The cut is always
   noted (`text_truncated`), so it means "no evidence", never "clean"; detectors (TASK-026) should
   treat `text_truncated` on `exec` and `argv` as suspicious.
+- The pod sensor marks an argv it had to cut (too many items, an item over its length, a cmdline over
+  the bytes it reads, or the scan budget an agent can force) with `truncated: true`; the normalizer keeps
+  that flag in the `exec` event's `fields` and notes `argv_truncated`. The flag is the sensor's, not the
+  agent's, but the agent can cause the cut: a truncated argv is partial, so it means "no evidence",
+  never "clean". An absent flag is only what the sensor said.
 - Redaction is over-cautious at the cut: the whole word that ends a cut text is hidden, so a long
   text with no spaces before the cut keeps only fingerprints.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of

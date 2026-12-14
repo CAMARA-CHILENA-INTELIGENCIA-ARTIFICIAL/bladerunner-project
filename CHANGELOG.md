@@ -6,6 +6,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- H2 (M1-D 0.1): the pod sensor's `truncated` flag reaches the `(pod, exec)` event as a boolean field
+  (optional in `event.v1`); a true flag adds the `argv_truncated` note, a non-boolean value is
+  `wrong_type`, an absent flag stays absent.
 - Phase M1-C demo (F1) and TASK-014, batch e4. `examples/cluster_session_demo.md`: the six steps
   of the local demo on `kind-bladerunner` (cluster with Calico, `bladerunner-system`, an
   `observe` session on `benign-agent`, the session's RoleBinding and ephemeral sensor, the close

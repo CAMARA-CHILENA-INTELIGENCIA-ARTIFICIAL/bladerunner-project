@@ -906,7 +906,7 @@ def test_a_cut_argv_from_the_sensor_is_marked_in_the_evidence(tmp_path: Path) ->
     _code, lines = _run(proc, tmp_path)
     line = next(item for item in lines if item["kind"] == "exec")
     assert line["data"]["truncated"] is True  # type: ignore[index]
-    event = normalize("pod", "exec", line["data"], fingerprint=lambda t: "secret:x")
+    event = normalize("pod", "exec", line["data"], fingerprint=lambda t: "secret:hmac-sha256:" + "0" * 16)
     assert event.event["fields"]["truncated"] is True  # type: ignore[index]
     assert "argv_truncated: fields['argv']" in event.limits_hit
     assert validate_event(event.event) == []

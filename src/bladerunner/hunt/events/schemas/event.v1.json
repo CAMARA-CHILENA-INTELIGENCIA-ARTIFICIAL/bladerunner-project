@@ -229,7 +229,8 @@
         "pid": {"$ref": "#/$defs/pid"},
         "uid": {"$ref": "#/$defs/uid"},
         "cwd": {"$ref": "#/$defs/text_slot"},
-        "namespace": {"$ref": "#/$defs/namespace"}
+        "namespace": {"$ref": "#/$defs/namespace"},
+        "truncated": {"type": ["boolean", "null"], "description": "The sensor cut the argv (true); absent when it did not, null when the value was not a boolean."}
       }
     },
     "fields_net": {
