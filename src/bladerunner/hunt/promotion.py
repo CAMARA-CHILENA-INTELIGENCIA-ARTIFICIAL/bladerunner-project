@@ -16,7 +16,8 @@ an abort), and the result is written under the lock again.
   transition. A refusal writes ``promotion_rejected`` within the caps of the no-proposal key and
   of the session, like an extension's; the verifier writes ``approval_rejected`` with its code.
 * ``record_contain_grant`` writes the granter's answer to the contain grant the engine asks for
-  once, at the promotion (``contain_grant``): never for an ``observe`` session.
+  once, at the promotion (``contain_grant``), with the scope the granter resolved (the target
+  pod, its owners and the isolation policy, ADR-015 item 5): never for an ``observe`` session.
 
 The verifier is bound once (``bind_promotion_verifier``); a session without one never promotes.
 """
@@ -129,17 +130,25 @@ class _Promotion:
             if self._current() is State.CLOSED:
                 raise PromotionRejected("the session was closed during the promotion")
 
-    def record_contain_grant(self, answer: str, outcome: str) -> str:
+    def record_contain_grant(
+        self, answer: str, outcome: str, scope: Mapping[str, object] | None = None
+    ) -> str:
         """Write the granter's answer to the contain grant asked for at the promotion, once.
 
         ``answer`` is ``granted``, ``refused`` or ``unknown`` (the wait ran out); ``outcome`` is
-        the sender's code. Only for a promoted session: ``PromotionRejected`` otherwise.
+        the sender's code; ``scope`` what a grant names, as the granter answered it (read by
+        ``policy.remote.read_grant_answer``), only with ``granted``. Only for a promoted session:
+        ``PromotionRejected`` otherwise.
         """
         if answer not in CONTAIN_ANSWERS:
             raise ValueError(f"answer must be one of {sorted(CONTAIN_ANSWERS)}")
+        if scope is not None and (answer != "granted" or not isinstance(scope, Mapping)):
+            raise ValueError("a scope comes with a grant only")
         if type(outcome) is not str or not _session._is_name(outcome[:_OUTCOME_MAX]):
             outcome = "unknown"
-        payload = {"answer": answer, "outcome": outcome[:_OUTCOME_MAX]}
+        payload: dict[str, object] = {"answer": answer, "outcome": outcome[:_OUTCOME_MAX]}
+        if scope is not None:
+            payload["scope"] = json.loads(json.dumps(dict(scope)))  # plain JSON values only
         return self._run(lambda: self._contain_grant(payload), PromotionRejected)
 
     # --- Everything below runs inside _run ---

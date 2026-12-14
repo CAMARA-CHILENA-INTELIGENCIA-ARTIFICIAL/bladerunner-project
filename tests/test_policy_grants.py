@@ -375,7 +375,7 @@ def test_the_default_post_goes_to_the_granters_orders_path(monkeypatch: pytest.M
 
     from bladerunner.policy import grants
 
-    monkeypatch.setattr(grants, "post_envelope", post)
+    monkeypatch.setattr(grants, "post_grant_envelope", post)
     sender = GrantSender(K_GRANT, URL, timeout_s=1.5, clock=lambda: NOW)
     sender.register(S1, lambda: POD)
     sender.grant_observe(S1, UNTIL)

@@ -86,7 +86,7 @@ from bladerunner.policy.engine import (
     EngineError,
     PolicyEngine,
 )
-from bladerunner.policy.grants import GrantSender
+from bladerunner.policy.grants import GRANTED, GrantSender
 from bladerunner.policy.loader import Policy
 
 logger = logging.getLogger(__name__)
@@ -578,7 +578,7 @@ class EngineSessions:
         (``PromotionRejected`` if refused; ``KeyError`` if it is not open).
 
         Then, once (ADR-015 item 4): ask the granter for the contain binding, marked promoted, and
-        record its answer (``contain_grant``); and evaluate an open proposal again, on a new
+        record its answer and the scope it resolved (``contain_grant``); and evaluate an open proposal again, on a new
         checkpoint. Neither is ever done for a session that is not in ``enforce``."""
         session = self._session(session_id)
         engine = self.engine(session_id)
@@ -589,8 +589,9 @@ class EngineSessions:
             return
         until = int(session.expires_at.timestamp())
         answer, outcome = self._grants.ask_contain(session_id, until, wait_s=GRANT_WAIT_S)
+        scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
         try:
-            session.record_contain_grant(answer, outcome)
+            session.record_contain_grant(answer, outcome, scope)
         except (PromotionRejected, EvidenceError) as exc:
             logger.error(
                 "%s: the contain answer was not recorded: %s", session_id, type(exc).__name__

@@ -146,7 +146,7 @@ def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> N
 
         def create(self, path: str, obj: Any) -> dict[str, Any]:
             super().create(path, obj)
-            name = obj["metadata"]["name"]
+            name = f"{path}/{obj['metadata']['name']}"  # a Role and its binding share a name
             if name in self.made:
                 raise Conflict(409, "POST")
             self.made[name] = obj
@@ -154,7 +154,9 @@ def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> N
 
         def get(self, path: str, query: Any = None) -> dict[str, Any]:
             super().get(path, query)
-            return self.made[path.rsplit("/", 1)[1]]
+            if path == f"/api/v1/namespaces/agents/pods/{POD.name}":  # the granter's own read
+                return {"metadata": {"name": POD.name, "uid": POD.uid}}
+            return self.made[path]
 
     api = Api()
     granter._client = api
@@ -187,4 +189,8 @@ def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> N
         sender.close()
     assert result.ok, result
     assert [o for s, a, o in sender.outcomes() if a == "grant_contain"] == ["granted"]
-    assert list(api.made) == [f"br-{session_id}-contain"]
+    rbac = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents"
+    assert list(api.made) == [  # the contain Role and its binding, made once
+        f"{rbac}/roles/br-{session_id}-contain",
+        f"{rbac}/rolebindings/br-{session_id}-contain",
+    ]

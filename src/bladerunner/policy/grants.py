@@ -10,7 +10,10 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
   (ADR-015 item 4), marked ``promoted``: the only call that waits for the granter's answer, at
   most ``wait_s``. Its answer is ``granted``, ``refused`` or ``unknown`` (no answer came: the
   binding may exist), and ``contain_granted`` remembers a grant until the revoke; ``execute``
-  asks nothing more. A grant whose
+  asks nothing more. The granter answers a grant with the scope it resolved itself (ADR-015
+  item 5), which ``contain_scope`` keeps until the revoke and the engine records; a scope that
+  does not name the order's pod and the session's isolation policy is not read as a grant
+  (``unknown``). A grant whose
   waiter gave up before it left is never sent (``waiter_gone``); one already on its way is waited
   for to its answer, within the post's own timeout (V1 fix wave V5): what the engine records and
   what the cluster holds agree;
@@ -46,12 +49,12 @@ import logging
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
 from bladerunner.policy.capability import KIND_GRANT, OrderKey, OrderTarget, new_order, sign_order
-from bladerunner.policy.remote import parse_url, post_envelope
+from bladerunner.policy.remote import parse_url, post_grant_envelope
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +83,8 @@ REFUSED: Final = "refused"
 UNKNOWN: Final = "unknown"
 
 TargetSource = Callable[[], "OrderTarget | None"]
+# What a post answers: ``(ok, detail)``, or ``(ok, detail, scope)`` from the granter.
+GrantPost = Callable[[str, bytes, float], Sequence[object]]
 
 
 @dataclass
@@ -121,7 +126,7 @@ class GrantSender:
         timeout_s: float = 2.0,
         poll_s: float = 0.05,
         clock: Callable[[], float] = time.time,
-        post: Callable[[str, bytes, float], tuple[bool, str]] | None = None,
+        post: GrantPost | None = None,
         max_pending: int = MAX_PENDING,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -133,8 +138,8 @@ class GrantSender:
         if type(max_pending) is not int or max_pending <= 0:
             raise ValueError("max_pending must be a positive integer")
 
-        def post_http(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
-            return post_envelope(host, port, envelope, timeout_s)
+        def post_http(url: str, envelope: bytes, timeout_s: float) -> Sequence[object]:
+            return post_grant_envelope(host, port, envelope, timeout_s)
 
         self._key = key
         self._url = url
@@ -154,6 +159,7 @@ class GrantSender:
         self._retries: dict[str, _Retry] = {}  # grant_observe not yet acknowledged (W5)
         self._expiry: dict[str, int] = {}  # the latest expiry sent for each session
         self._contained: set[str] = set()  # sessions whose contain grant was granted
+        self._scopes: dict[str, dict[str, object]] = {}  # the scope of each contain grant
         self._outcomes: deque[tuple[str, str, str]] = deque(maxlen=MAX_GRANT_OUTCOMES)
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -207,12 +213,19 @@ class GrantSender:
         with self._lock:
             return session_id in self._contained
 
+    def contain_scope(self, session_id: str) -> dict[str, object] | None:
+        """The scope the granter answered to the session's contain grant, until the revoke."""
+        with self._lock:
+            scope = self._scopes.get(session_id)
+            return None if scope is None else dict(scope)
+
     def revoke(self, session_id: str) -> None:
         """Revoke the session's bindings. Never waits and is never dropped: no later grant of it
         is sent, and it is sent again until acknowledged."""
         with self._lock:
             self._revoked[session_id] = None
             self._contained.discard(session_id)
+            self._scopes.pop(session_id, None)
             while len(self._revoked) > MAX_REVOKED:
                 self._revoked.popitem(last=False)
             self._revokes.setdefault(session_id, _Revoke())
@@ -372,12 +385,36 @@ class GrantSender:
                 expires_at=expires_at,
                 promoted=promoted,
             )
-            ok, outcome = self._post(self._url, sign_order(self._key, order), self._timeout_s)
+            answer = self._post(self._url, sign_order(self._key, order), self._timeout_s)
+            ok, outcome = answer[0], answer[1]
+            if type(ok) is not bool or type(outcome) is not str:
+                raise ValueError("the granter's answer is malformed")
+            scope = answer[2] if len(answer) > 2 else None
+            if scope is not None:
+                self._keep_scope(session_id, action, target, ok, scope)
         except Exception as exc:  # noqa: BLE001 - a failed send is recorded, never raised
             logger.error("%s: %s was not sent: %s", session_id, action, type(exc).__name__)
             return False, SEND_FAILED
         logger.info("%s: %s sent, the granter answered %s", session_id, action, outcome)
         return ok, outcome
+
+    def _keep_scope(
+        self, session_id: str, action: str, target: OrderTarget, ok: bool, scope: object
+    ) -> None:
+        """Keep a contain grant's scope if it names the order's pod and the session's isolation
+        policy; ``ValueError`` otherwise (the answer is then not read as a grant)."""
+        pod = scope.get("pod") if type(scope) is dict else None
+        if (
+            action != GRANT_CONTAIN
+            or ok is not True
+            or type(scope) is not dict
+            or pod != {"name": target.name, "uid": target.uid}
+            or scope.get("isolation_policy") != f"br-{session_id}-isolate"
+        ):
+            raise ValueError("the scope is not this grant's")
+        with self._lock:
+            if session_id not in self._revoked:
+                self._scopes[session_id] = dict(scope)
 
     def _target(self, session_id: str) -> OrderTarget | None:
         with self._lock:
