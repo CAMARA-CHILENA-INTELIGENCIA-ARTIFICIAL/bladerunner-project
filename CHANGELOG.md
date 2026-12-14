@@ -136,6 +136,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   actuator prefixes the detail when a call had returned before the failure). A failure before any
   call stays `apply_failed`. A failure of the first call that may have applied (a lost answer, a
   5xx, an unexpected error) is `partial_` too; a 409, 422 or other 4xx refusal stays clean.
+- The `contain_grant` event records the expiry the grant asked for (`expires_at`), as
+  `contain_regrant` does: when a signed extension lands while the contain answer is awaited, its
+  plain regrant leaves contain at that expiry, and the evidence now says when contain ends.
 - A contain grant or regrant that the granter answers with its own failure (`api_unreachable`,
   `api_error_5xx`, `malformed_answer`) is recorded `unknown`, not `refused`: the granter may have
   deleted and made the binding again before the failure. The engine still acts only on `granted`.

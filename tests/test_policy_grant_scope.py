@@ -173,7 +173,13 @@ def test_the_promotion_records_the_scope(tmp_path: Path) -> None:
     finally:
         rig.grants.close()
     (recorded,) = _events(rig, session_id, "contain_grant")
-    assert recorded == {"answer": "granted", "outcome": "granted", "scope": sent[0]}
+    assert recorded == {
+        "answer": "granted",
+        "outcome": "granted",
+        "expires_at": recorded["expires_at"],
+        "scope": sent[0],
+    }
+    assert type(recorded["expires_at"]) is int
 
 
 # --- the regrant of a contained session (a signed extension) ------------------------------------

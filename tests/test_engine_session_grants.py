@@ -301,11 +301,19 @@ def test_the_promotion_records_the_granter_answer(
         rig.grants.close()
     (recorded,) = _events(rig, session_id, "contain_grant")
     if expected is None:  # the granter never answered: the grant may or may not exist
-        assert recorded == {"answer": "unknown", "outcome": "send_failed"}
+        assert recorded == {
+            "answer": "unknown",
+            "outcome": "send_failed",
+            "expires_at": recorded["expires_at"],
+        }
     else:
         (order,) = [o for o in rig.granter.orders if o["action"] == "grant_contain"]
         assert (order["session_id"], order["promoted"]) == (session_id, True)
-        assert recorded == {**expected, "scope": recorded["scope"]}
+        assert recorded == {
+            **expected,
+            "expires_at": order["expires_at"],
+            "scope": recorded["scope"],
+        }
         assert recorded["scope"]["pod"] == {"name": "suspect-0", "uid": UID}
 
 

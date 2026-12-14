@@ -624,7 +624,7 @@ class EngineSessions:
         answer, outcome = self._grants.ask_contain(session_id, until, wait_s=GRANT_WAIT_S)
         scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
         try:
-            session.record_contain_grant(answer, outcome, scope)
+            session.record_contain_grant(answer, outcome, until, scope)
         except (PromotionRejected, EvidenceError) as exc:
             logger.error(
                 "%s: the contain answer was not recorded: %s", session_id, type(exc).__name__

@@ -16,7 +16,7 @@ an abort), and the result is written under the lock again.
   transition. A refusal writes ``promotion_rejected`` within the caps of the no-proposal key and
   of the session, like an extension's; the verifier writes ``approval_rejected`` with its code.
 * ``record_contain_grant`` writes the granter's answer to the contain grant the engine asks for
-  once, at the promotion (``contain_grant``), with the scope the granter resolved (the target
+  once, at the promotion (``contain_grant``), with the expiry it asked for and the scope the granter resolved (the target
   pod, its owners and the isolation policy, ADR-015 item 5): never for an ``observe`` session.
 * ``record_contain_regrant`` writes the granter's answer to each regrant of that contain grant
   (a signed extension, ``contain_regrant``), with the new expiry and, for a grant, the scope. A
@@ -141,16 +141,21 @@ class _Promotion:
                 raise PromotionRejected(SESSION_CLOSED)
 
     def record_contain_grant(
-        self, answer: str, outcome: str, scope: Mapping[str, object] | None = None
+        self,
+        answer: str,
+        outcome: str,
+        expires_at: int,
+        scope: Mapping[str, object] | None = None,
     ) -> str:
         """Write the granter's answer to the contain grant asked for at the promotion, once.
 
         ``answer`` is ``granted``, ``refused`` or ``unknown`` (the wait ran out); ``outcome`` is
-        the sender's code; ``scope`` what a grant names, as the granter answered it (read by
+        the sender's code; ``expires_at`` the expiry the grant asked for, when contain ends unless
+        a regrant moves it; ``scope`` what a grant names, as the granter answered it (read by
         ``policy.remote.read_grant_answer``), only with ``granted``. Only for a promoted session:
         ``PromotionRejected`` otherwise.
         """
-        payload = self._contain_payload(answer, outcome, scope)
+        payload = self._contain_payload(answer, outcome, expires_at, scope)
         return self._run(lambda: self._contain_grant(payload), PromotionRejected)
 
     def record_contain_regrant(
@@ -162,22 +167,25 @@ class _Promotion:
     ) -> str:
         """Write the granter's answer to a regrant of the contain grant until ``expires_at``,
         as ``record_contain_grant`` does, for each signed extension of a promoted session."""
-        if type(expires_at) is not int or expires_at <= 0:
-            raise ValueError("expires_at must be a positive integer")
-        payload = self._contain_payload(answer, outcome, scope)
-        payload["expires_at"] = expires_at
+        payload = self._contain_payload(answer, outcome, expires_at, scope)
         return self._run(lambda: self._contain_regrant(payload), PromotionRejected)
 
     def _contain_payload(
-        self, answer: str, outcome: str, scope: Mapping[str, object] | None
+        self, answer: str, outcome: str, expires_at: int, scope: Mapping[str, object] | None
     ) -> dict[str, object]:
+        if type(expires_at) is not int or expires_at <= 0:
+            raise ValueError("expires_at must be a positive integer")
         if answer not in CONTAIN_ANSWERS:
             raise ValueError(f"answer must be one of {sorted(CONTAIN_ANSWERS)}")
         if scope is not None and (answer != "granted" or not isinstance(scope, Mapping)):
             raise ValueError("a scope comes with a grant only")
         if type(outcome) is not str or not _session._is_name(outcome[:_OUTCOME_MAX]):
             outcome = "unknown"
-        payload: dict[str, object] = {"answer": answer, "outcome": outcome[:_OUTCOME_MAX]}
+        payload: dict[str, object] = {
+            "answer": answer,
+            "outcome": outcome[:_OUTCOME_MAX],
+            "expires_at": expires_at,
+        }
         if scope is not None:
             payload["scope"] = json.loads(json.dumps(dict(scope)))  # plain JSON values only
         return payload
