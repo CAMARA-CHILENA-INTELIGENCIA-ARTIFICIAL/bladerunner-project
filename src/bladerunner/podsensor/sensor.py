@@ -329,8 +329,9 @@ def _redact(argv: list[str]) -> list[str]:
         text = _BEARER.sub(lambda m: m.group(1) + OMITTED, text)
         text = _USERINFO.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _URL_TOKEN.sub(lambda m: m.group(1) + OMITTED + "@", text)
-        text = _ASSIGNED.sub(lambda m: m.group(1) + OMITTED, text)
+        # the colon first: in ``password = token: x`` the ``=`` would take ``token:`` as its value
         text = _COLON.sub(_colon_value, text)
+        text = _ASSIGNED.sub(lambda m: m.group(1) + OMITTED, text)
         text = _PREFIXED.sub(OMITTED, text)
         out.append(text)
         previous = text
