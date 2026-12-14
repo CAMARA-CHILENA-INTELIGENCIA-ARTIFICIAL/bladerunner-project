@@ -6,6 +6,29 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- ADR-015 items 1 to 4 (M1-D 0.6 to 0.9): signed promotion from `observe` to `enforce`. Every
+  session the engine socket opens is `observe`: `session.open` with `mode: "enforce"` is refused with
+  `open_is_observe_only` whatever else it carries (the wire keeps the `mode` key), `EngineSessions.open`
+  has no `mode`, and `bladerunner-ctl hunt start` loses `--mode` and `--policy`. New lifecycle event
+  `promote`, a gated self-loop on `observing` and `proposal` (`apply` refuses it), taken only by
+  `HuntSession.promote` (new mixin `hunt/promotion.py`) with a `promote_enforce` approval: payload v2,
+  rung 0, no proposal, verdicts or skip, `session_expires_at` equal to the current expiry, verified by
+  `ApprovalVerifier.promotion_verifier` with the approval checks; new reason `already_promoted`; an
+  `extend_ttl` approval cannot promote and a promotion approval cannot extend (`wrong_action`). The
+  session keeps its opening mode in `SessionInfo.mode` and gains the effective `HuntSession.mode`, which
+  every enforce check reads; no demotion. Events `mode_promoted` (actor, principals, payload hash, signed
+  head), `promotion_rejected` and `contain_grant`. `promote_enforce` is a signer right in `signer_roles`
+  (policy and schema: `operator` and `security`). Engine and operator commands
+  `session.promotion_request` and `session.promote`, relayed by the controller like `session.extend`,
+  and `bladerunner-ctl hunt promote SESSION --actor X (--request | --signed)`; `session.status`
+  reports the effective mode. At an accepted promotion the engine asks the granter for `grant_contain`
+  once (`GrantSender.ask_contain`, the order carries `promoted: true`) and records its answer
+  (`granted`, `refused`, or `unknown` when no answer came); `execute` no longer asks for it and calls the
+  actuator only if that grant was granted (`contain_not_granted` otherwise). An open proposal is decided
+  again after the promotion, on a new checkpoint. Hypothesis machines: a mode never goes back from
+  `enforce` to `observe`, and `authorize` never happens in `observe`.
+- c1 M10 (M1-D 0.15): a target resolver that fails while an approval is checked is recorded as the new
+  reason `target_unresolved`, not `target_recreated`.
 - I-3 (M1-D 0.5, engine and controller): the engine request `session.sensor_status` now carries `sensor`
   (the session's own `br-sensor-<session>[-<n>]`, otherwise `bad_request`); the status event names that
   generation's sensor instead of `pod`, the repeat key is `(sensor, status, reason)` and the headroom

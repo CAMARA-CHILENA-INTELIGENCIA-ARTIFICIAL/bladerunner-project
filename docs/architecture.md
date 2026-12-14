@@ -43,6 +43,14 @@ stateDiagram-v2
 ```
 <!-- END GENERATED: hunt-lifecycle -->
 
+Modes (ADR-015): every session the engine socket opens is `observe`. `promote` is a self-loop on
+`observing` and `proposal` that only a signed `promote_enforce` approval takes
+(`HuntSession.promote`, `hunt/promotion.py`); `apply` refuses it. `SessionInfo.mode` keeps the
+opening mode and `HuntSession.mode` is the effective one, which the `(enforce only)` transitions
+read. There is no demotion. The promotion writes `mode_promoted`; the engine then asks the granter
+for the contain binding once and records the answer (`contain_grant`), and decides an open proposal
+again on a new checkpoint. Approvals signed before the promotion are stale (`transitions_since`).
+
 Known limits:
 
 - The TTL is evaluated when the session is used, so its owner must poll `state`.

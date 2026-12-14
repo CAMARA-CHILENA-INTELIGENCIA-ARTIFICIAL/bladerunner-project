@@ -174,7 +174,8 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   settlement before it takes the lock, and the check under the lock compares that value. A
   resolver that fails is a refusal: `target_unresolved` (`DecisionRefused`) at `propose`, where
   it is recorded as a `policy_decision` reject, and at `execute`, before the decision is used;
-  `target_recreated` for an approval.
+  `target_unresolved` for an approval too (c1 M10: an unknown UID is not evidence that the
+  object was recreated).
 - A held containment that is left in `verifying` past its deadline aborts with
   `unverified_action: true`. The deadline governs until the operator concludes the session or
   continues the hunt. The label is noisy, but it fails closed.
@@ -196,6 +197,14 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   the engine reject an approval whose hash is not that of the recorded verdicts.
 - The legacy `enforce` mode of the v0.1 watcher is disabled, so nothing in the repository kills a
   process on its own.
+- Every session the engine socket opens is `observe` (ADR-015): `session.open` with `enforce` is
+  refused (`open_is_observe_only`) and `bladerunner-ctl hunt start` has no `--mode`. Only a signed
+  `promote_enforce` approval, verified like any other, takes a session to `enforce`; the in-process
+  `HuntSession(mode=Mode.ENFORCE)` constructor stays for tests and the in-process demo, and no
+  deployed path builds one. The trust boundary is the engine socket. The contain grant is asked
+  once, at the promotion, and the order marks the session promoted; until the granter checks that
+  mark and the per-session contain Role exists (ADR-015 items 4 to 6, a later block), the granter
+  still binds the namespace-wide contain cluster role.
 
 ## Control-plane deployment
 
