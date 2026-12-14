@@ -32,6 +32,7 @@ from bladerunner.hunt.lifecycle import Event, State
 
 if TYPE_CHECKING:
     import threading
+    from datetime import datetime
 
     from bladerunner.hunt.proposals import ApprovalRequest
     from bladerunner.hunt.session import Mode, SessionInfo
@@ -60,6 +61,8 @@ class _Promotion:
     if TYPE_CHECKING:  # what the session defines
         _lock: threading.RLock
         _info: SessionInfo
+        _expires_at: datetime
+        _transitions: int
 
         def _run(self, operation: Callable[[], T], rejection: type[Exception]) -> T: ...
         def _current(self) -> State: ...
@@ -108,8 +111,10 @@ class _Promotion:
         """
         _session._require_text("actor", actor)
         recorded = _session._recordable(actor)  # the verifier needs the real one
-        verifier = self._run(lambda: self._check_promotable(recorded), PromotionRejected)
-        # Outside the lock: a slow or hung verifier must never block an abort.
+        verifier, before = self._run(lambda: self._start_promotion(recorded), PromotionRejected)
+        # Outside the lock: a slow or hung verifier must never block an abort. The verifier checks
+        # the signed expiry and transitions against the session as it is when it settles; the
+        # promotion is then taken only if neither changed since ``before`` (as ``extend_ttl``).
         try:
             principals = verifier(self._info, actor, approval)
         except Exception as exc:  # noqa: BLE001 - whatever it is, the promotion is rejected
@@ -118,7 +123,9 @@ class _Promotion:
             _session.logger.error("%s: the promotion verifier failed: %s", self._id(), name)
             principals = None
         with self._lock:
-            self._run(lambda: self._promote(recorded, approval, principals), PromotionRejected)
+            self._run(
+                lambda: self._promote(recorded, approval, principals, before), PromotionRejected
+            )
             if self._current() is State.CLOSED:
                 raise PromotionRejected("the session was closed during the promotion")
 
@@ -140,6 +147,11 @@ class _Promotion:
     def _id(self) -> str:
         return self._info.session_id
 
+    def _start_promotion(self, actor: str) -> tuple[PromotionVerifier, tuple[datetime, int]]:
+        """The verifier, and the expiry and transition count the promotion must still find."""
+        verifier = self._check_promotable(actor)
+        return verifier, (self._expires_at, self._transitions)
+
     def _check_promotable(self, actor: str) -> PromotionVerifier:
         self._apply_ttl()
         state = self._current()
@@ -153,9 +165,20 @@ class _Promotion:
         return verifier
 
     def _promote(
-        self, actor: str, approval: ApprovalRequest, principals: tuple[str, ...] | None
+        self,
+        actor: str,
+        approval: ApprovalRequest,
+        principals: tuple[str, ...] | None,
+        before: tuple[datetime, int],
     ) -> None:
         self._check_promotable(actor)
+        # What was signed was checked against the session at the settlement; anything that
+        # changed it since (a signed extension, a transition such as a proposal opened) means
+        # the person signed another session state: refused with the verifier's codes.
+        if self._expires_at != before[0]:
+            self._reject_promotion("wrong_session_expiry", actor)
+        if self._transitions != before[1]:
+            self._reject_promotion("transitions_since", actor)
         if self.mode is _session.Mode.ENFORCE:
             self._reject_promotion("the session is already in enforce", actor)
         if principals is None:
