@@ -136,6 +136,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   actuator prefixes the detail when a call had returned before the failure). A failure before any
   call stays `apply_failed`. A failure of the first call that may have applied (a lost answer, a
   5xx, an unexpected error) is `partial_` too; a 409, 422 or other 4xx refusal stays clean.
+- A contain grant or regrant that the granter answers with its own failure (`api_unreachable`,
+  `api_error_5xx`, `malformed_answer`) is recorded `unknown`, not `refused`: the granter may have
+  deleted and made the binding again before the failure. The engine still acts only on `granted`.
 - `session.promote` (and `bladerunner-ctl hunt promote --signed`) answers the granter's answer to
   the contain grant as `contain` (`answer` and `outcome`) next to the mode: a session in `enforce`
   whose contain was refused or got no answer is no longer shown as if it could act.

@@ -8,8 +8,8 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
 * ``grant_observe`` when a session opens (``engine.sessions``);
 * ``grant_contain`` (``ask_contain``) once, when a signed promotion to ``enforce`` is accepted
   (ADR-015 item 4), marked ``promoted``: the only call that waits for the granter's answer, at
-  most ``wait_s``. Its answer is ``granted``, ``refused`` or ``unknown`` (no answer came: the
-  binding may exist), and ``contain_granted`` remembers a grant until the revoke; ``execute``
+  most ``wait_s``. Its answer is ``granted``, ``refused`` or ``unknown`` (no answer came, or the
+  granter's own API failed after it may have changed the binding: the binding may exist), and ``contain_granted`` remembers a grant until the revoke; ``execute``
   asks nothing more. The granter answers a grant with the scope it resolved itself (ADR-015
   item 5), which ``contain_scope`` keeps until the revoke and the engine records; a scope that
   does not name the order's pod and the session's isolation policy is not read as a grant
@@ -50,6 +50,7 @@ grant that was already made ``already_granted`` (``k8s.granter``).
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -61,6 +62,10 @@ from bladerunner.policy.capability import KIND_GRANT, OrderKey, OrderTarget, new
 from bladerunner.policy.remote import parse_url, post_grant_envelope
 
 logger = logging.getLogger(__name__)
+
+# The granter's own failures that may come after it changed the binding (it may have deleted and
+# made it again before the API failed): its answer is unknown, never refused.
+_MAYBE_CHANGED: Final = re.compile(r"^(api_unreachable|malformed_answer|api_error_5[0-9]{2})$")
 
 GRANT_OBSERVE: Final = "grant_observe"
 GRANT_CONTAIN: Final = "grant_contain"
@@ -221,7 +226,7 @@ class GrantSender:
                     self._contained.add(session_id)
                     self._contain_until[session_id] = expires_at
             return GRANTED, outcome
-        return (UNKNOWN if outcome in (SEND_FAILED, SCOPE_MISSING) else REFUSED), outcome
+        return (UNKNOWN if _maybe_granted(outcome) else REFUSED), outcome
 
     def contain_granted(self, session_id: str) -> bool:
         """Whether the session's contain grant was granted, not revoked since, and its binding
@@ -485,3 +490,9 @@ class GrantSender:
             self.send_pending(force=True)
             if self.pending_revokes():
                 time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+
+
+def _maybe_granted(outcome: str) -> bool:
+    """Whether a contain answer that is not a grant may still have left a binding: no answer, an
+    ok without a scope, or the granter's own failure after a possible change."""
+    return outcome in (SEND_FAILED, SCOPE_MISSING) or _MAYBE_CHANGED.fullmatch(outcome) is not None
