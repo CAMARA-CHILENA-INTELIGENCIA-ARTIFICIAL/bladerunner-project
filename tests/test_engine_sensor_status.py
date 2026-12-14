@@ -224,6 +224,25 @@ def _attached(session_id: str, n: int = 1, container: str = "agent") -> dict[str
     }
 
 
+def _rig(tmp_path: Any, **options: Any) -> Any:
+    """An operator rig whose sessions accept any extension."""
+    from tests.operator_rig import OperatorRig
+    from tests.test_engine_session_grants import accept_extension
+
+    return OperatorRig(tmp_path, extension_verifiers=accept_extension, **options)
+
+
+def _extend(rig: Any, session_id: str) -> None:
+    """One accepted extension: its sensor (generation 1) may then be attached."""
+    from datetime import timedelta
+
+    from bladerunner.hunt.proposals import ApprovalRequest
+
+    rig.sessions.extend(
+        session_id, timedelta(minutes=5), actor="carol", approval=ApprovalRequest(b"{}", ())
+    )
+
+
 def _available(rig: Any, session_id: str) -> list[tuple[str, str]]:
     return [
         (e["fields"]["status"], e["fields"]["reason"]["quoted"])
@@ -270,11 +289,10 @@ def test_a_sensor_attached_for_no_open_session_is_refused(tmp_path: Any) -> None
 
 
 def test_a_repeated_sensor_attached_is_written_once(tmp_path: Any) -> None:
-    from tests.operator_rig import OperatorRig
-
-    rig = OperatorRig(tmp_path)
+    rig = _rig(tmp_path)
     try:
         session_id = rig.start("observe")
+        _extend(rig, session_id)
         first = rig.call("session.sensor_attached", **_attached(session_id))
         again = rig.call("session.sensor_attached", **_attached(session_id))
         assert again == first
@@ -285,12 +303,12 @@ def test_a_repeated_sensor_attached_is_written_once(tmp_path: Any) -> None:
 
 def test_a_sensor_attached_past_the_headroom_is_under_the_quota(tmp_path: Any) -> None:
     from bladerunner.engine.sessions import MAX_SENSOR_STATUSES
-    from tests.operator_rig import OperatorRig
     from tests.test_engine_evidence_quota import _event, _record
 
-    rig = OperatorRig(tmp_path, evidence_quota=300 * 1024)
+    rig = _rig(tmp_path, evidence_quota=300 * 1024)
     try:
         session_id = rig.start("observe")
+        _extend(rig, session_id)
         with pytest.raises(RequestRefused):
             for _ in range(100):
                 _record(rig, session_id, _event(40 * 1024))
@@ -419,5 +437,40 @@ def test_sensor_statuses_are_bounded_per_generation_from_the_headroom(tmp_path: 
         assert refused.value.code == "evidence_quota"
         declare(f"br-sensor-{session_id}-1", "code_0")  # another generation: its own headroom
         declare(f"br-sensor-{session_id}-2", "code_0")
+    finally:
+        rig.close()
+
+
+# --- an extension's sensor needs a signed extension of the session -----------------------------
+
+
+def test_an_extension_sensor_without_a_signed_extension_is_refused(tmp_path: Any) -> None:
+    from bladerunner.hunt.events.windows import evidence_windows
+    from tests.test_engine_sessions import controller_event
+
+    rig = _rig(tmp_path)
+    try:
+        session_id = rig.start("observe")
+        original = f"br-sensor-{session_id}"
+        rig.call(
+            "session.sensor_status",
+            session_id=session_id,
+            sensor=original,
+            status="UNAVAILABLE",
+            reason="sensor_terminated",
+        )
+        with pytest.raises(RequestRefused) as refused:
+            rig.call("session.sensor_attached", **_attached(session_id, 1))
+        assert refused.value.code == "no_signed_extension"
+        _extend(rig, session_id)
+        with pytest.raises(RequestRefused) as refused:  # one extension: generation 1 only
+            rig.call("session.sensor_attached", **_attached(session_id, 2))
+        assert refused.value.code == "no_signed_extension"
+        assert _available(rig, session_id) == []
+        rig.sessions.record(session_id, "netflow", "observation", controller_event())
+        windows = evidence_windows(rig.root / session_id)
+        assert original in windows[-1].sensors_unavailable
+        rig.call("session.sensor_attached", **_attached(session_id, 1))
+        assert _available(rig, session_id) == [("AVAILABLE", "attached target_container=agent")]
     finally:
         rig.close()
