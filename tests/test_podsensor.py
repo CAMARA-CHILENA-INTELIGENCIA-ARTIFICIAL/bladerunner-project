@@ -1057,20 +1057,25 @@ def test_a_quoted_value_cut_inside_leaves_no_prefix(
     assert data["argv"][1] == pad + "pa" + "ss=" + sensor.OMITTED
 
 
+_CUT_NAMES = ["pa" + "ss=", "pass" + "word: ", '{"pass' + 'word": ']
+
+
 @settings(max_examples=300, deadline=None)
 @given(
     words=st.lists(st.text("abcdefgh", min_size=4, max_size=8), min_size=2, max_size=5),
     quote=st.sampled_from(["'", '"']),
     stray=st.sampled_from(["", "it's ", 'say "hi ', "x='y' ", "a'b\"c "]),
+    name=st.sampled_from(_CUT_NAMES),
+    escaped=st.booleans(),
     data=st.data(),
 )
 def test_a_quoted_value_cut_anywhere_keeps_none_of_its_words(
-    words: list[str], quote: str, stray: str, data: st.DataObject
+    words: list[str], quote: str, stray: str, name: str, escaped: bool, data: st.DataObject
 ) -> None:
     """Wherever a byte cut falls inside a quoted value with spaces, none of its words is kept,
-    also behind a stray quote earlier in the same item."""
-    value = " ".join(words)
-    head = "tool\0" + stray + "pa" + "ss=" + quote
+    also behind a stray quote earlier in the same item and past an escaped quote in the value."""
+    value = (" \\" + quote if escaped else " ").join(words)
+    head = "tool\0" + stray + name + quote
     raw = (head + value + quote + "\0").encode()
     cut = data.draw(st.integers(len(head) + 1, len(head) + len(value)))
     argv, _ = sensor._bounded_argv(raw[:cut], True)
@@ -1121,8 +1126,27 @@ def test_a_quoted_equals_value_open_to_the_end_is_omitted_whole(quote: str) -> N
     assert out == "pa" + "ss=" + sensor.OMITTED
 
 
+ESCAPED_FORMS = {
+    "colon": ("pass" + "word: {q}", "{q}"),
+    "equals": ("pa" + "ss={q}", "{q}"),
+    "json": ("{{{q}pass" + "word{q}: {q}", "{q}}}"),
+}
+
+
+@pytest.mark.parametrize("form", sorted(ESCAPED_FORMS))
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_an_escaped_quote_does_not_end_a_quoted_secret(form: str, quote: str) -> None:
+    """Inside a quoted value a backslash escapes the next character: an escaped quote does not
+    end the value, and an escaped backslash before the real closing quote does not hide it."""
+    head, tail = (part.format(q=quote) for part in ESCAPED_FORMS[form])
+    (out,) = sensor._redact([head + "a\\" + quote + " plover quartz" + tail])
+    assert "plover" not in out and "quartz" not in out
+    (out,) = sensor._redact([head + "plover\\\\" + tail + " after"])
+    assert "plover" not in out and out.endswith(" after")
+
+
 @settings(max_examples=300, deadline=None)
-@given(st.text("ab '\"=:\t", max_size=40))
+@given(st.text("ab '\"=:\t\\", max_size=40))
 def test_the_sensor_and_the_controller_hide_the_same_part_of_a_cut(text: str) -> None:
     """The sensor cannot import the controller's rule, so it holds a copy: both hide the same
     part of a cut text."""

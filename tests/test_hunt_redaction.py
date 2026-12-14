@@ -1286,6 +1286,23 @@ def test_a_quoted_colon_value_is_omitted_whole(
         assert [word for word in value.split() if word in written] == []
 
 
+@pytest.mark.parametrize(
+    "head", ["pass" + "word: {q}", "pa" + "ss={q}", "{{{q}pass" + "word{q}: {q}"]
+)
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_an_escaped_quote_does_not_end_a_quoted_secret(head: str, quote: str) -> None:
+    """The controller's twin: an escaped quote inside a quoted value does not end it, uncut and
+    at a cut."""
+    item = head.format(q=quote) + "a\\" + quote + " plover quartz zephyr walrus" + quote
+    for stored in (
+        pipeline({"t": item}),
+        redact(["run", text_record(item)]),
+        pipeline({"t": cut_text(item, len(item) - 8)}),
+    ):
+        written = json.dumps(stored)
+        assert "plover" not in written and "quartz" not in written
+
+
 @pytest.mark.parametrize(("stray", "quote"), [("it's ", "'"), ('say "hi ', '"')])
 def test_a_stray_quote_before_the_value_does_not_reveal_a_cut_quoted_value(
     stray: str, quote: str
