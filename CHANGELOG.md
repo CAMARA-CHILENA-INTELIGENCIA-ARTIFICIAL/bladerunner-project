@@ -232,7 +232,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ### Security
 - A `:` right after a closing quote no longer ends a quoted value, in the pod sensor and in the
   controller: `:` is not a shell operator, so `pass='hunter2':plover` is one value to a shell and
-  is omitted whole, where `:plover` stayed visible. The cut rule was already unaffected.
+  is omitted whole, where `:plover` stayed visible. The cut rule was already unaffected. The pod
+  sensor image is rebuilt with this and the redaction and scan-budget changes below: new sensor
+  image digest in the sensor-attach policy and the controller's config.
 - The pod sensor no longer writes the start of a secret that one of its bounds cut. Where an argv
   item is cut (over 4096 characters, or a cmdline over the bytes the sensor reads, 1 KiB once a
   scan's argv budget is spent), the word at the cut is omitted whole before the `[truncated]`
