@@ -111,8 +111,8 @@ _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
 # by the end of the item, a space or one of ``,;}])``, or, when there is none, at the end of the
 # item. Inside double quotes a backslash escapes the next character (``\"``). Inside single
 # quotes, an odd run of backslashes before such a closing quote ends the value for a shell and not
-# for a language that escapes it: the value then runs to the end of the item, hiding both. ``$'...'`` is a
-# quoted value too.
+# for a language that escapes it: the value then runs to the end of the item, hiding both.
+# ``$'...'`` is a quoted value too.
 _CLOSES = r"(?=[\s,;}\])]|\Z)"
 _QUOTED = (
     rf"\$?(?:'(?:[^'\\]|\\\\|\\(?!')|\\'(?!{_CLOSES})|'(?!{_CLOSES}))*(?:\\'[\s\S]*|'?)"

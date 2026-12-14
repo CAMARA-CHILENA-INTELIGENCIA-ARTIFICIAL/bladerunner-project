@@ -182,10 +182,10 @@ _WORD = re.compile(r"(?:\S*[^\s\"'])?")
 # A quote can be tripled or, inside other quotes, doubled. An empty value also has two quotes.
 _QUOTE = re.compile(r"""(["'])(?:\1\1|\1(?=[^\s"',;}\])]))?""")
 # A quoted value ends at the first quote of its kind followed by the end, a space or one of
-# ``,;}])``; inside double quotes a backslash escapes the next character. Inside single quotes,
-# an odd run of backslashes before such a closing quote ends the value for a shell and not for a
-# language that escapes it: the value then runs to the end, hiding both. The pod sensor and the cut rule
-# read quotes the same way.
+# ``,;}])``; inside double quotes a backslash escapes the next character. Inside single quotes, an
+# odd run of backslashes before such a closing quote ends the value for a shell and not for a
+# language that escapes it: the value then runs to the end, hiding both. The pod sensor and the cut
+# rule read quotes the same way.
 _UNTIL_QUOTE = {
     '"': re.compile(r'(?:[^"\\]+|\\.?|"(?![\s,;}\])]|\Z))*', re.DOTALL),
     "'": re.compile(
