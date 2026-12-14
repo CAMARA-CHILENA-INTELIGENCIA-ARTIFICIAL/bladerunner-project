@@ -156,7 +156,7 @@ class _Promotion:
         self, actor: str, approval: ApprovalRequest, principals: tuple[str, ...] | None
     ) -> None:
         self._check_promotable(actor)
-        if self._promoted:
+        if self.mode is _session.Mode.ENFORCE:
             self._reject_promotion("the session is already in enforce", actor)
         if principals is None:
             self._reject_promotion("the signature was not accepted", actor)
