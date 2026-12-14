@@ -1183,6 +1183,26 @@ def test_a_quoted_value_ending_in_a_backslash_does_not_swallow_the_next_value(it
         assert "plover" not in argv[1] and "quartz" not in argv[1], cut
 
 
+SINGLE_BACKSLASH_QUOTE = [
+    "pass" + "word: 'a\\' plover quartz'",
+    "pa" + "ss='a\\' plover quartz' after",
+    "{'pass" + "word': 'a\\', plover quartz'}",
+    "SSH_" + "KEY='C:\\' TO" + "KEN=' plover quartz'",
+]
+
+
+@pytest.mark.parametrize("item", SINGLE_BACKSLASH_QUOTE)
+def test_a_backslash_quote_in_single_quotes_hides_the_rest_of_the_item(item: str) -> None:
+    """Inside single quotes ``\\'`` before a delimiter closes the value for a shell and not for
+    a language that escapes it: both readings are hidden, so the value runs to the item's end."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+    raw = ("tool\0" + item + "\0").encode()
+    for cut in range(len("tool\0") + item.index("plover") + 1, len(raw)):
+        argv, _ = sensor._bounded_argv(raw[:cut], True)
+        assert "plover" not in argv[1] and "quartz" not in argv[1], cut
+
+
 @pytest.mark.parametrize(
     "item",
     [
