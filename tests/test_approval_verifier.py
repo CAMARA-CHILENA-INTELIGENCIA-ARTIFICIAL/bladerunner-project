@@ -453,7 +453,7 @@ def test_corroborations_mismatch_comes_after_the_target_and_before_the_object(
     reject(bench, signed(bench, corroborations_sha256=other), ReasonCode.CORROBORATIONS_MISMATCH)
 
 
-# A failing resolver is ``target_unresolved`` since c1 M10 (see the end of this file).
+# A failing resolver is ``target_unresolved``, not ``target_recreated`` (see the end of this file).
 @pytest.mark.parametrize("how", ["recreated", "deleted", "failing"])
 def test_target_recreated(tmp_path: Path, approval_keys: Keys, how: str) -> None:
     bench = Bench(tmp_path, approval_keys)
@@ -1377,7 +1377,7 @@ class _FailingResolver:
 def test_a_resolver_failure_is_not_target_recreated(
     tmp_path: Path, approval_keys: dict[str, Path]
 ) -> None:
-    # c1 M10: a resolver that fails says nothing about the object; the evidence must not claim it
+    # A resolver that fails says nothing about the object; the evidence must not claim it
     # was recreated. The approval is still refused (fail closed), with its own code.
     bench = Bench(tmp_path, approval_keys, resolver=_FailingResolver())
     prepared = bench.verifier.prepare(bench.request())

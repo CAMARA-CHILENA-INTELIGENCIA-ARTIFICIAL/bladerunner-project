@@ -312,8 +312,9 @@ class EngineSessions:
     ) -> None:
         """``extension_verifiers`` gives each session its extension verifier; without it every
         extension is denied. ``promotion_verifiers`` gives each its promotion verifier (ADR-015);
-        without it no session is ever promoted to ``enforce``. ``signer_config`` is the path the process loaded its signer
-        configuration from: every session records it in ``session.json``.
+        without it no session is ever promoted to ``enforce``. ``signer_config`` is the path the
+        process loaded its signer configuration from: every session records it in
+        ``session.json``.
         ``evidence_quota`` is the bytes the evidence of every session may take (see the module);
         what is under ``evidence_root`` already counts."""
         if type(cancel_sender) is not CancelSender:

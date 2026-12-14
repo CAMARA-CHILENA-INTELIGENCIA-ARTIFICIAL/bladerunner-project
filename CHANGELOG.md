@@ -6,7 +6,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- ADR-015 items 1 to 4 (M1-D 0.6 to 0.9): signed promotion from `observe` to `enforce`. Every
+- ADR-015 items 1 to 4: signed promotion from `observe` to `enforce`. Every
   session the engine socket opens is `observe`: `session.open` with `mode: "enforce"` is refused with
   `open_is_observe_only` whatever else it carries (the wire keeps the `mode` key), `EngineSessions.open`
   has no `mode`, and `bladerunner-ctl hunt start` loses `--mode` and `--policy`. New lifecycle event
@@ -25,9 +25,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   once (`GrantSender.ask_contain`, the order carries `promoted: true`) and records its answer
   (`granted`, `refused`, or `unknown` when no answer came); `execute` no longer asks for it and calls the
   actuator only if that grant was granted (`contain_not_granted` otherwise). An open proposal is decided
-  again after the promotion, on a new checkpoint. Hypothesis machines: a mode never goes back from
+  again after the promotion, on a new checkpoint. The promotion is taken only if the session's expiry
+  and its transitions are still those the verifier settled (a signed extension or a proposal opened in
+  between refuses it with `wrong_session_expiry` or `transitions_since`). Hypothesis machines: a mode never goes back from
   `enforce` to `observe`, and `authorize` never happens in `observe`.
-- c1 M10 (M1-D 0.15): a target resolver that fails while an approval is checked is recorded as the new
+- A target resolver that fails while an approval is checked is recorded as the new
   reason `target_unresolved`, not `target_recreated`.
 - I-3 (M1-D 0.5, engine and controller): the engine request `session.sensor_status` now carries `sensor`
   (the session's own `br-sensor-<session>[-<n>]`, otherwise `bad_request`); the status event names that

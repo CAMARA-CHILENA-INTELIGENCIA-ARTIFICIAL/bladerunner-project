@@ -174,8 +174,8 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   settlement before it takes the lock, and the check under the lock compares that value. A
   resolver that fails is a refusal: `target_unresolved` (`DecisionRefused`) at `propose`, where
   it is recorded as a `policy_decision` reject, and at `execute`, before the decision is used;
-  `target_unresolved` for an approval too (c1 M10: an unknown UID is not evidence that the
-  object was recreated).
+  `target_unresolved` for an approval too: an unknown UID is not evidence that the object was
+  recreated.
 - A held containment that is left in `verifying` past its deadline aborts with
   `unverified_action: true`. The deadline governs until the operator concludes the session or
   continues the hunt. The label is noisy, but it fails closed.

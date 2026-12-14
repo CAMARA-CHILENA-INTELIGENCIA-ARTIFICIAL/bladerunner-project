@@ -476,7 +476,7 @@ class ApprovalVerifier:
 
         Only for a request whose signatures passed: a refused one costs no I/O. A resolver that
         fails gives ``target_unresolved``: an unknown UID is never the signed one, and it is not
-        evidence that the object was recreated (c1 M10).
+        evidence that the object was recreated.
         """
         if signed.reason is not None or signed.payload is None:
             return None
