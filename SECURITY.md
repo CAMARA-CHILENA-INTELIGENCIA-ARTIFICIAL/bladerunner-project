@@ -219,9 +219,11 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   pods that carry no quarantine label; a low deletion cost with a scale-down would let the
   ReplicaSet remove the quarantined pod. A signed extension regrants contain only for an order
   marked promoted and never widens or moves its scope: the granter checks the scope its contain
-  Role names again with its own reads, and anything added, removed or changed is refused
-  (`scope_changed`), leaving contain to expire at its old expiry; the engine records the answer
-  (`contain_regrant`) and stops treating contain as granted from then on. Revoke, the reaper and
+  Role names again with its own reads, and anything added, removed or changed, or a contain Role
+  or binding that is gone, is refused (`scope_changed`), leaving contain to expire at its old
+  expiry; the engine records the answer (`contain_regrant`) and stops treating contain as granted
+  from then on. An ok to a contain order that names no scope is never read as granted
+  (`scope_missing`). Revoke, the reaper and
   the emergency shutdown runbook delete the contain Role and binding, never the containment; the
   runbook prints what each contain Role named before deleting it.
 - Residual risks of the contain grant (ADR-015, consequences), accepted for M1:

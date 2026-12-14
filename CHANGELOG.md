@@ -27,9 +27,12 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `regrant` makes each Role fresh in its own shape and never widens or moves the contain scope:
   contain is regranted only for an order marked `promoted` (`not_promoted`) whose target is the
   pod the contain Role names, and only if the granter's own reads find exactly the owners the
-  Role's annotations name (`scope_changed` for a pod or owner recreated, an HPA added, removed or
-  replaced); on a refusal the contain Role and binding are left to expire and the observe ones
-  are still regranted. A contain regrant answers the scope. The engine regrants a session that
+  Role's annotations name (`scope_changed` for a pod or owner recreated or deleted, an HPA added,
+  removed or replaced, the contain Role gone, or, for an order marked `promoted`, the contain
+  binding gone); on a refusal the contain Role and binding are left to expire and the observe
+  ones are still regranted. A contain regrant answers the scope, and the engine reads an ok to a
+  `grant_contain` or to a promoted `regrant` that names no scope as `unknown` (`scope_missing`),
+  never as granted. The engine regrants a session that
   holds contain with `GrantSender.ask_regrant` (marked promoted, waited for), records the answer
   in a `contain_regrant` event (the new expiry and, for a grant, the scope, which must be the one
   kept for the grant), and `contain_granted` holds only until the expiry last granted to the
@@ -60,6 +63,20 @@ Versioning: [Semantic Versioning](https://semver.org/).
   the isolation policies, the pods with the quarantine label, the paused Deployments and the HPAs
   pinned in both directions; a listing that fails is named with kubectl's error. Its "What stays
   in place" section gives the same commands.
+- Kind integration tests of the contain grant (`tests/integration/test_contain_role_kind.py` and
+  additions to the existing files): with a two-replica Deployment and its HPA and a second
+  Deployment and HPA, the contain Role the real granter makes lets the actuator patch the target
+  pod, its Deployment and its HPA and no other (a real PATCH answers 403), create only the
+  session's isolation policy in its shape, and get and delete only that one; revoke and the
+  reaper delete the contain Role and binding and leave the isolation policy. The session-role and
+  session-rolebinding policies refuse a contain Role without `resourceNames`, with a wildcard or
+  an extra rule, and a contain binding to a ClusterRole. At rest no ClusterRole grants contain
+  and the actuator can write nothing. The runbook leaves no contain right and leaves the
+  isolation policy and the quarantine label, listed. An open in `enforce` sent to the deployed
+  pod's operator or engine socket is refused with `open_is_observe_only`; `hunt promote`, signed
+  with the kind test key, makes the contain Role on the target pod and the abort revokes it. The
+  actuator cannot change a pod's or a Deployment's image. A regrant after the contain Role or its
+  binding was deleted answers `scope_changed` and makes observe fresh.
 - A test signer on kind. `deploy/kind/up.sh` makes one ed25519 key under
   `.tools/kind-bladerunner/signer/` (git-ignored, owner-only) and adds its public half, as
   `kind-operator@operator`, to a copy of `allowed_signers` in its work folder that goes to the
