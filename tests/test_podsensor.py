@@ -1266,6 +1266,23 @@ def test_a_cut_reads_a_colon_after_a_quote_as_no_close(item: str) -> None:
     assert not any(marker in argv[1] for marker in "QZXJV"), argv
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        "api_" + "key =\"VQZQQ XJ JX pwd='VX\" ZXZJJ QQXZQ'",
+        "ke" + "y = 'JXQQ VVJXZ ab ; db_secret= ' ZVXXV JQ VXQXX '",
+        "ke" + 'y ="XJQV\\" db_secret = " QQ ZX XQV "',
+        "pass" + "word: 'QZ VX token=\"JQ' XZ VQ\"",
+    ],
+)
+def test_a_value_opened_inside_another_value_is_omitted_under_both_readings(item: str) -> None:
+    """A sensitive assignment inside another's quoted value may open a quote that closes after
+    it: one reading ends the outer value first, the other the inner one, so the text up to the
+    later end is omitted."""
+    (out,) = sensor._redact([item])
+    assert not any(marker in out for marker in "QZXJV"), out
+
+
 GLUED_REOPEN = [
     "pa" + 'ss="QZX"J" VQZ XJV ZQJ"',
     "pass" + 'word: "QZX"J" VQZ XJV ZQJ"',
