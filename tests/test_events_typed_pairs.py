@@ -88,7 +88,9 @@ class Loud(str):
 
 def test_registered_pairs_are_the_documented_ones() -> None:
     assert set(REGISTERED_PAIRS) == set(PAIRS) == set(PAIR_SCHEMAS)
-    assert REGISTERED_PAIRS[EXEC] == frozenset({"argv", "exe", "pid", "uid", "cwd", "namespace"})
+    assert REGISTERED_PAIRS[EXEC] == frozenset(
+        {"argv", "exe", "pid", "uid", "cwd", "namespace", "truncated"}
+    )
     assert REGISTERED_PAIRS[NET] == frozenset({"dst", "port", "proto", "namespace"})
     assert REGISTERED_PAIRS[FILE] == frozenset({"path", "op", "namespace"})
     assert REGISTERED_PAIRS[STATUS] == frozenset({"sensor", "status", "reason"})
