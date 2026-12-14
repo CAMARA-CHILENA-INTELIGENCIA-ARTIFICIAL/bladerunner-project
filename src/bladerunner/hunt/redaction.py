@@ -46,7 +46,7 @@ is kept (``key_collision: fields``), and an event that still does not validate i
 other payload with such keys is refused: no key is ever renamed.
 
 What the normalizer cut is hidden where a secret can have been split: the word at the end of a
-text it cut (``truncated``), and in a note, every key it changed (``~`` and its mark) and the key
+text it cut (``truncated``), or from the opening of a quoted value the cut left open, and in a note, every key it changed (``~`` and its mark) and the key
 that the length of the path cut.
 
 The input is hostile: reading it must take linear time. While a pattern runs, no other thread does,
@@ -257,7 +257,7 @@ class Redactor:
             if record["truncated"] is True:
                 # The normalizer cut it: the word at the cut can be part of a secret that no
                 # pattern sees whole, so it is hidden.
-                start = _start_of_last_word(text)
+                start = _start_of_cut(text)
                 redacted = self._redact_text(text[:start], is_argument)
                 if start < len(text):
                     redacted += self._fingerprint(text[start:])
@@ -486,15 +486,24 @@ def _is_plain(payload: object) -> bool:
     return True
 
 
-def _start_of_last_word(text: str) -> int:
-    """Where the run of non-space characters at the end of ``text`` starts.
+def _start_of_cut(text: str) -> int:
+    """Where the part of a cut ``text`` to hide starts: the earlier of the start of its last word
+    (the run of non-space characters at its end) and the opening of a quoted value still open at
+    the cut, which may hold spaces. The pod sensor holds a copy of this rule.
 
     It is hidden whole, however long: any bound would split a secret that straddles it.
     """
     start = len(text)
     while start > 0 and not text[start - 1].isspace():
         start -= 1
-    return start
+    quote, opened = "", len(text)
+    for index, char in enumerate(text):  # the quotes as the patterns read them: no escapes
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote, opened = char, index
+    return min(start, opened) if quote else start
 
 
 def _cut(text: str) -> str:

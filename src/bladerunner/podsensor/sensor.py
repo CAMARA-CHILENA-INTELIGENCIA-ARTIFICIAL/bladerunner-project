@@ -22,8 +22,8 @@ sshpass and the ``-a`` of redis-cli (glued or apart, a value that starts with ``
 the password of curl's ``-u`` and ``--user``, and ``aws configure set``'s secret. The tool is
 recognised anywhere in the command line, behind ``sudo``, ``env``, ``timeout`` and the like, and
 with options before ``aws``'s subcommand. Where a bound cuts an item (its length, or the bytes of
-the cmdline read), the word at the cut is omitted whole before the ``[truncated]`` mark: a secret
-the cut split is one no pattern sees whole. The controller redacts again before storing (ADR-011).
+the cmdline read), the word at the cut, or the quoted value the cut left open, is omitted whole
+before the ``[truncated]`` mark: a secret the cut split is one no pattern sees whole. The controller redacts again before storing (ADR-011).
 
 A scan's work is bounded whatever the agent runs (V1, security I1): a process is known by its
 pid, its start time and ``comm`` (``/proc/<pid>/stat``; an ``exec`` sets ``comm`` to the new
@@ -169,12 +169,22 @@ class _Emitter:
 
 
 def _hide_cut(text: str) -> str:
-    """``text`` with the run of non-space characters at its end, where it was cut, omitted. It is
-    hidden whole, however long: a secret split by the cut is one no pattern sees whole, and any
-    bound would split it again. The controller's stage does the same."""
+    """``text``, cut at its end, with its end omitted from the earlier of the start of its last
+    word (the run of non-space characters at its end) and the opening of a quoted value still
+    open at the cut, which may hold spaces. It is hidden whole, however long: a secret split by
+    the cut is one no pattern sees whole, and any bound would split it again. A copy of the
+    controller's rule (``_start_of_cut``), which this file cannot import."""
     start = len(text)
     while start > 0 and not text[start - 1].isspace():
         start -= 1
+    quote, opened = "", len(text)
+    for index, char in enumerate(text):  # the quotes as the patterns read them: no escapes
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote, opened = char, index
+    start = min(start, opened) if quote else start
     return text[:start] + OMITTED if start < len(text) else text
 
 

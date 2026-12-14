@@ -1072,7 +1072,8 @@ def test_a_quoted_value_cut_anywhere_keeps_none_of_its_words(
     raw = (head + value + quote + "\0").encode()
     cut = data.draw(st.integers(len(head) + 1, len(head) + len(value)))
     argv, _ = sensor._bounded_argv(raw[:cut], True)
-    assert argv[1] == "pa" + "ss=" + sensor.OMITTED
+    assert [word for word in words if word in argv[1]] == []
+    assert argv[1] in ("pa" + "ss=" + sensor.OMITTED, sensor.OMITTED)  # a cut in the first word
 
 
 @settings(max_examples=300, deadline=None)

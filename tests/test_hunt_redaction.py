@@ -1267,7 +1267,7 @@ def test_a_quoted_value_cut_inside_leaves_no_prefix(quote: str) -> None:
     assert record["truncated"] is True
     written = json.dumps(stored)
     assert "plover" not in written and "quartz" not in written
-    assert re.fullmatch("a+ " + "pa" + "ss=" + PRINT, record["quoted"])
+    assert record["quoted"].startswith("a" * 100)
 
 
 def test_only_the_word_at_the_cut_is_hidden() -> None:

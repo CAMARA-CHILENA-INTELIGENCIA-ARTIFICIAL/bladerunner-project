@@ -224,8 +224,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - The pod sensor no longer writes the start of a secret that one of its bounds cut. Where an argv
   item is cut (over 4096 characters, or a cmdline over the bytes the sensor reads, 1 KiB once a
   scan's argv budget is spent), the word at the cut is omitted whole before the `[truncated]`
-  mark: a token split there matched no pattern, and its first characters reached the node's log
-  and the evidence. A cut that falls between two items hides nothing.
+  mark, or, when the cut falls inside a quoted value, everything from its opening quote: a value
+  split there matched no pattern, and its first characters (the first words of a quoted value
+  with spaces) reached the node's log and the evidence. A cut that falls between two items hides
+  nothing. The controller's stage applies the same rule to a text the normalizer cut.
 - A flood of new processes no longer hides an `exec` from the pod sensor. Half of each scan's
   reads (of cmdlines whose first 4 KiB are full) are kept for the processes checked longest ago,
   and what either side leaves unused goes to the other: before, new processes were always read
