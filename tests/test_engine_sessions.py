@@ -37,6 +37,7 @@ from bladerunner.policy.remote import RemoteActuator
 from tests.hunt_fakes import TEST_PROMOTION, accept_promotion
 from tests.test_policy_abort_cancel import K_ACT
 from tests.test_policy_engine import ACTION_OF, POLICY, TARGET, UID, MemoryNonces
+from tests.test_policy_grants import with_scope
 
 K_GRANT = OrderKey(b"g" * 32)
 FINGERPRINT = "secret:hmac-sha256:" + "0" * 16
@@ -102,7 +103,9 @@ def _close_grant_senders() -> Iterator[None]:
 
 def _granting_sender() -> GrantSender:
     """A grant sender whose granter grants everything: these tests are about the actuator."""
-    sender = GrantSender(K_GRANT, "http://granter:8080", post=lambda url, e, t: (True, "granted"))
+    sender = GrantSender(
+        K_GRANT, "http://granter:8080", post=lambda url, e, t: with_scope(e, (True, "granted"))
+    )
     sender.start()
     _STARTED.append(sender)
     return sender

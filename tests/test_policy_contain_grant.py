@@ -19,6 +19,7 @@ from bladerunner.policy.engine import CONTAIN_NOT_GRANTED, PolicyEngine
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.models import ActionName
 from tests.test_policy_engine import UID, Rig
+from tests.test_policy_grants import with_scope
 
 K_ACT = OrderKey(b"a" * 32)
 K_GRANT = OrderKey(b"g" * 32)
@@ -32,10 +33,10 @@ class Granter:
         self.orders: list[dict[str, Any]] = []
         self.actuator_calls_before: list[int] = []
 
-    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
         self.orders.append(json.loads(envelope)["order"])
         self.actuator_calls_before.append(len(self.rig.spies[ActionName.SUSPEND].calls))
-        return self.answer
+        return with_scope(envelope, self.answer)
 
 
 def _rig(answer: tuple[bool, str]) -> tuple[Rig, GrantSender, Granter]:
@@ -153,7 +154,7 @@ def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> N
             return obj
 
         def get(self, path: str, query: Any = None) -> dict[str, Any]:
-            super().get(path, query)
+            self.calls.append(("GET", path, query))
             if path == f"/api/v1/namespaces/agents/pods/{POD.name}":  # the granter's own read
                 return {"metadata": {"name": POD.name, "uid": POD.uid}}
             return self.made[path]
@@ -161,9 +162,9 @@ def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> N
     api = Api()
     granter._client = api
 
-    def post(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+    def post(url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
         outcome = granter.perform(envelope)
-        return outcome.ok, outcome.detail
+        return outcome.ok, outcome.detail, outcome.scope
 
     sender = GrantSender(
         K_GRANT,

@@ -39,6 +39,26 @@ S1 = "hs-0123456789abcdef"
 S2 = "hs-fedcba9876543210"
 
 
+def with_scope(envelope: bytes, answer: tuple[bool, str]) -> tuple[Any, ...]:
+    """``answer`` as the granter gives it: an ok to a contain grant, or to a regrant marked
+    promoted, carries the scope (the order's pod, no owner, the session's isolation policy)."""
+    order = json.loads(envelope)["order"]
+    contain = order["action"] == "grant_contain" or (
+        order["action"] == "regrant" and order.get("promoted") is True
+    )
+    if not (answer[0] and contain):
+        return answer
+    target = order["target"]
+    scope = {
+        "pod": {"name": target["name"], "uid": target["uid"]},
+        "replicaset": None,
+        "deployment": None,
+        "hpa": None,
+        "isolation_policy": f"br-{order['session_id']}-isolate",
+    }
+    return (*answer, scope)
+
+
 class Granter:
     """Stands for the granter: verifies each envelope and answers ``answer``."""
 
@@ -51,7 +71,7 @@ class Granter:
             K_GRANT, kind=KIND_GRANT, actions=GRANT_ACTIONS, clock=lambda: NOW
         )
 
-    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
         assert url == URL
         if self.hang is not None:
             self.hang.wait(10)
@@ -61,7 +81,7 @@ class Granter:
         self.orders.append(order)
         if order.action == "revoke" and self.answer == (True, "granted"):
             return True, "revoked"  # what the granter answers a revoke
-        return self.answer
+        return with_scope(envelope, self.answer)
 
     def sent(self) -> list[tuple[str, str, int | None]]:
         return [(o.session_id, o.action, o.expires_at) for o in self.orders]

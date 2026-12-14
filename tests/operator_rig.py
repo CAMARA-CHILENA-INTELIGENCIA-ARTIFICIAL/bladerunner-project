@@ -35,6 +35,7 @@ from bladerunner.policy.models import Proposal, Verdict
 from tests.hunt_fakes import accept_promotion
 from tests.test_engine_sessions import controller_event
 from tests.test_policy_engine import MemoryNonces, signed_policy
+from tests.test_policy_grants import with_scope
 
 K_ACT = OrderKey(b"a" * 32)
 K_GRANT = OrderKey(b"g" * 32)
@@ -65,7 +66,9 @@ class OperatorRig:
         self.root = tmp_path / "evidence"
         self.spies = make_spies()
         self.nonces = MemoryNonces()
-        self.grants = GrantSender(K_GRANT, URL, post=lambda url, e, t: (True, "granted"))
+        self.grants = GrantSender(
+            K_GRANT, URL, post=lambda url, e, t: with_scope(e, (True, "granted"))
+        )
         self.grants.start()
         self.resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
         self.checker = checker if checker is not None else NoContainmentChecker()

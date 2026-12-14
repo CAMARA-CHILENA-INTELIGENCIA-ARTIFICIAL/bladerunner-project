@@ -452,12 +452,36 @@ def test_regrant_with_no_contain_role_to_read_leaves_contain_to_expire() -> None
     assert _writes(spy) == OBSERVE_ONLY
 
 
+def test_regrant_with_the_target_pod_deleted_leaves_contain_to_expire() -> None:
+    """The pod the contain Role names is gone (the API answers 404): the scope cannot be
+    checked, so contain is left to expire (``scope_changed``) and observe is still made fresh."""
+    answers = _both()
+    del answers[POD_PATH]
+    spy = SpyClient(answers)
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _writes(spy) == OBSERVE_ONLY
+
+
+def test_a_promoted_regrant_with_no_contain_binding_left_is_not_a_contain_regrant() -> None:
+    """The engine marks a regrant promoted only for a session it holds contain for. If the
+    contain binding is gone (deleted out of band), only observe is made fresh, and the answer
+    says contain was not regranted (``scope_changed``): an ok is never answered without the
+    scope it regranted. The contain Role is left to expire, never read or rewritten."""
+    answers = _both()
+    answers[BINDINGS] = {"items": [_listed(OBSERVE_NAME, "1111-0001", OBSERVE_NAME)]}
+    spy = SpyClient(answers)
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _writes(spy) == OBSERVE_ONLY
+    assert POD_PATH not in [p for _, p, _ in spy.calls]
+
+
 def test_regrant_of_observe_only_reads_no_owner() -> None:
     answers = _both()
     answers[BINDINGS] = {"items": [_listed(OBSERVE_NAME, "1111-0001", OBSERVE_NAME)]}
     answers[ROLES] = {"items": [_listed(OBSERVE_NAME, "2222-0001")]}
     spy = SpyClient(answers)
-    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(True, "regranted")
+    outcome = _granter(spy).perform(_envelope("regrant", promoted=None))
+    assert outcome == GrantOutcome(True, "regranted")
     assert POD_PATH not in [p for _, p, _ in spy.calls]
 
 

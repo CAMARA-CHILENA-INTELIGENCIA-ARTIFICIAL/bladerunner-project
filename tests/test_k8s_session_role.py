@@ -256,7 +256,18 @@ def test_regrant_creates_the_session_role_again_with_the_new_expiry() -> None:
             },
         }
     )
-    assert _granter(spy).perform(_envelope("regrant", UNTIL)) == GrantOutcome(True, "regranted")
+    # An observe-only session's regrant is not marked promoted (only a contained one's is).
+    observe_only = new_order(
+        kind=KIND_GRANT,
+        session_id=SESSION,
+        decision_id=None,
+        action="regrant",
+        target=POD,
+        now=NOW,
+        expires_at=UNTIL,
+    )
+    outcome = _granter(spy).perform(sign_order(K_GRANT, observe_only))
+    assert outcome == GrantOutcome(True, "regranted")
     writes = [(m, p, b) for m, p, b in spy.calls if m != "GET"]
     assert writes == [
         ("DELETE", f"{ROLES}/{role_name(SESSION)}", {"uid": "2222-0001", "propagation": None}),

@@ -67,7 +67,7 @@ def test_a_scope_comes_with_a_grant_only() -> None:
 
 class ScopedGranter(Granter):
     def __call__(self, url: str, envelope: bytes, timeout_s: float) -> Any:
-        ok, detail = super().__call__(url, envelope, timeout_s)
+        ok, detail = super().__call__(url, envelope, timeout_s)[:2]
         if self.orders[-1].action == "grant_contain":
             return ok, detail, SCOPE
         return ok, detail
@@ -101,7 +101,7 @@ def test_a_scope_of_another_target_or_session_is_not_a_grant(change: dict[str, A
 
     class Other(Granter):
         def __call__(self, url: str, envelope: bytes, timeout_s: float) -> Any:
-            ok, detail = super().__call__(url, envelope, timeout_s)
+            ok, detail = super().__call__(url, envelope, timeout_s)[:2]
             return ok, detail, {**SCOPE, **change}
 
     sender = _registered(Other(), S1)
@@ -152,7 +152,7 @@ def test_the_promotion_records_the_scope(tmp_path: Path) -> None:
     sent: list[dict[str, Any]] = []
 
     def scoped(url: str, envelope: bytes, timeout_s: float) -> Any:
-        ok, detail = plain(url, envelope, timeout_s)
+        ok, detail = plain(url, envelope, timeout_s)[:2]
         order = json.loads(envelope)["order"]
         if order["action"] != "grant_contain":
             return ok, detail
@@ -189,7 +189,7 @@ class RegrantGranter(Granter):
         self.scope = scope
 
     def __call__(self, url: str, envelope: bytes, timeout_s: float) -> Any:
-        ok, detail = super().__call__(url, envelope, timeout_s)
+        ok, detail = super().__call__(url, envelope, timeout_s)[:2]
         action = self.orders[-1].action
         if action == "grant_contain":
             return ok, detail, SCOPE
@@ -257,6 +257,39 @@ def test_a_regrant_answering_another_scope_is_not_a_grant() -> None:
     sender = _contained(RegrantGranter(scope=moved), wall)
     try:
         assert sender.ask_regrant(S1, UNTIL + 1800, wait_s=5) == ("unknown", "send_failed")
+        assert sender.contain_scope(S1) == SCOPE
+        wall[0] = float(UNTIL)
+        assert sender.contain_granted(S1) is False
+    finally:
+        sender.close()
+
+
+def test_an_ok_contain_grant_without_a_scope_is_not_a_grant() -> None:
+    """The granter always answers a contain grant with the scope it resolved: an ok without one
+    is the granter's error, and the engine does not read it as a grant (``unknown``: the binding
+    may exist), keeps no scope and never treats contain as granted."""
+
+    class Bare(Granter):
+        def __call__(self, url: str, envelope: bytes, timeout_s: float) -> Any:
+            return super().__call__(url, envelope, timeout_s)[:2]
+
+    sender = _registered(Bare(), S1)
+    sender.start()
+    try:
+        assert sender.ask_contain(S1, UNTIL, wait_s=5) == ("unknown", "scope_missing")
+        assert sender.contain_scope(S1) is None
+        assert sender.contain_granted(S1) is False
+    finally:
+        sender.close()
+
+
+def test_an_ok_regrant_of_contain_without_a_scope_is_not_a_grant() -> None:
+    """A promoted regrant answered ok with no scope regranted observe only (the contain binding
+    may be gone): contain ends at the old expiry and the kept scope does not move."""
+    wall = [NOW]
+    sender = _contained(RegrantGranter(scope=None), wall)
+    try:
+        assert sender.ask_regrant(S1, UNTIL + 1800, wait_s=5) == ("unknown", "scope_missing")
         assert sender.contain_scope(S1) == SCOPE
         wall[0] = float(UNTIL)
         assert sender.contain_granted(S1) is False

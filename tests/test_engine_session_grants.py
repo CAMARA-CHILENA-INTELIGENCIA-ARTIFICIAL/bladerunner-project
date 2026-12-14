@@ -29,6 +29,7 @@ from tests.hunt_fakes import TEST_PROMOTION, accept_promotion
 from tests.test_engine_sessions import make_factory
 from tests.test_policy_abort_cancel import K_ACT
 from tests.test_policy_engine import POLICY, UID
+from tests.test_policy_grants import with_scope
 
 K_GRANT = OrderKey(b"g" * 32)
 START = datetime(2027, 1, 15, 8, 0, 0, tzinfo=timezone.utc)
@@ -40,12 +41,12 @@ class Granter:
         self.orders: list[dict[str, Any]] = []
         self.fail = False
 
-    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
         if self.fail:
             raise ConnectionError("down")
         order = json.loads(envelope)["order"]
         self.orders.append(order)
-        return True, "revoked" if order["action"] == "revoke" else "granted"
+        return with_scope(envelope, (True, "revoked" if order["action"] == "revoke" else "granted"))
 
     def sent(self) -> list[tuple[str, str, int | None]]:
         return [(o["session_id"], o["action"], o["expires_at"]) for o in self.orders]
@@ -302,9 +303,10 @@ def test_the_promotion_records_the_granter_answer(
     if expected is None:  # the granter never answered: the grant may or may not exist
         assert recorded == {"answer": "unknown", "outcome": "send_failed"}
     else:
-        assert recorded == expected
         (order,) = [o for o in rig.granter.orders if o["action"] == "grant_contain"]
         assert (order["session_id"], order["promoted"]) == (session_id, True)
+        assert recorded == {**expected, "scope": recorded["scope"]}
+        assert recorded["scope"]["pod"] == {"name": "suspect-0", "uid": UID}
 
 
 def test_contain_is_never_asked_for_an_observe_session(tmp_path: Path) -> None:
@@ -366,19 +368,25 @@ def test_an_open_proposal_is_evaluated_again_after_promotion(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
-    ("answer", "recorded", "held"),
+    ("answer", "with_scope", "recorded", "held"),
     [
-        ((True, "regranted"), {"answer": "granted", "outcome": "regranted"}, True),
-        ((False, "scope_changed"), {"answer": "refused", "outcome": "scope_changed"}, False),
+        ((True, "regranted"), True, {"answer": "granted", "outcome": "regranted"}, True),
+        ((False, "scope_changed"), False, {"answer": "refused", "outcome": "scope_changed"}, False),
+        # An ok without the scope it regranted is not a contain regrant (absence is not granted).
+        ((True, "regranted"), False, {"answer": "unknown", "outcome": "scope_missing"}, False),
     ],
 )
 def test_the_engine_records_the_regrant_answer(
-    tmp_path: Path, answer: tuple[bool, str], recorded: dict[str, Any], held: bool
+    tmp_path: Path,
+    answer: tuple[bool, str],
+    with_scope: bool,
+    recorded: dict[str, Any],
+    held: bool,
 ) -> None:
     """A signed extension of a session that holds contain regrants it marked promoted, waits for
     the granter's answer and records it (``contain_regrant``) with the new expiry and, for a
-    grant, the scope; a refused one leaves contain to end at the old expiry, and the engine
-    stops treating it as granted then."""
+    grant, the scope; a refused one, or an ok that names no scope, leaves contain to end at the
+    old expiry, and the engine stops treating it as granted then."""
     rig = Rig(
         tmp_path,
         promotion_verifiers=lambda session: accept_promotion,
@@ -388,7 +396,7 @@ def test_the_engine_records_the_regrant_answer(
     scopes: list[dict[str, Any]] = []
 
     def scoped(url: str, envelope: bytes, timeout_s: float) -> Any:
-        ok, detail = plain(url, envelope, timeout_s)
+        ok, detail = plain(url, envelope, timeout_s)[:2]
         order = json.loads(envelope)["order"]
         target = order["target"]
         scope = {
@@ -402,7 +410,7 @@ def test_the_engine_records_the_regrant_answer(
             scopes.append(scope)
             return ok, detail, scope
         if order["action"] == "regrant":
-            return (*answer, scope) if answer[0] else answer
+            return (*answer, scope) if with_scope else answer
         return ok, detail
 
     rig.grants._post = scoped
