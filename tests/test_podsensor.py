@@ -1213,6 +1213,21 @@ def test_a_quote_before_a_delimiter_closes_the_value(item: str, expected: str) -
     assert out == expected
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        "pa" + "ss=$'plover quartz'",
+        "PASS" + "WORD=$'plover\\nquartz'",
+        "pass" + "word: $'plover quartz'",
+        "api" + "_key = $'plover quartz",
+    ],
+)
+def test_a_dollar_quoted_value_is_omitted_whole(item: str) -> None:
+    """``$'...'`` is a quoted value: it is omitted whole, not just its ``$``."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+
+
 ESCAPED_FORMS = {
     "colon": ("pass" + "word: {q}", "{q}"),
     "equals": ("pa" + "ss={q}", "{q}"),
