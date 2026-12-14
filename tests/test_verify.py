@@ -1820,7 +1820,7 @@ def test_integration_tests_are_deselected_by_default() -> None:
 def test_the_cluster_tools_are_the_pinned_ones_from_the_variable_tools_or_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """c4a2 review M2: kind and kubectl are used only if their sha256 is the pin of this OS
+    """Kind and kubectl are used only if their sha256 is the pin of this OS
     (spikes/containment/pins.json), wherever they are found; otherwise NOT RUN."""
     import hashlib
 
@@ -1856,25 +1856,53 @@ def test_the_cluster_tools_are_the_pinned_ones_from_the_variable_tools_or_path(
     assert v._cluster_tool("kind") is None  # no pin for it in this pins file
 
 
-def test_integration_only_runs_the_integration_check_and_nothing_else(
-    monkeypatch: pytest.MonkeyPatch,
+def test_integration_only_runs_the_cluster_demo_row(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """c4a2 review M4: the CI job judges the integration run as the gate does (all skipped or
-    none collected is NOT RUN, a failure)."""
+    """The CI job judges the integration run as the gate does (all skipped or none collected is
+    NOT RUN, a failure), then runs the cluster demo as its own ``demo`` row, last because its
+    runbook scales the control plane down and up. A NOT RUN demo fails the job."""
 
     def no_other_check(*args: object, **kwargs: object) -> object:
-        raise AssertionError("only the integration check runs")
+        raise AssertionError("only the integration check and the cluster demo run")
+
+    order: list[str] = []
+
+    def integration(result: object) -> object:
+        def check() -> object:
+            order.append("integration")
+            return result
+
+        return check
+
+    def demo(result: object) -> object:
+        def check() -> object:
+            order.append("demo")
+            return result
+
+        return check
 
     monkeypatch.setattr(v, "run_module", no_other_check)
     monkeypatch.setattr(v, "gate_tools_check", no_other_check)
-    monkeypatch.setattr(
-        v, "integration_check", lambda: v.Result("integration", Status.PASS, "3 passed")
-    )
+    monkeypatch.setattr(v, "_demo_check", no_other_check)
+    passed = v.Result("integration", Status.PASS, "3 passed")
+    monkeypatch.setattr(v, "integration_check", integration(passed))
+    monkeypatch.setattr(v, "cluster_demo_check", demo(v.Result("demo", Status.PASS, "cluster")))
     assert v.main(["--integration-only"]) == 0
+    assert order == ["integration", "demo"]
+    rows = [
+        line.split()[0]
+        for line in capsys.readouterr().out.splitlines()
+        if line[:5] in ("integ", "demo ")
+    ]
+    assert rows == ["integration", "demo"]
+    monkeypatch.setattr(v, "cluster_demo_check", demo(v._not_run("demo", "no cluster")))
+    assert v.main(["--integration-only"]) == 1
+    monkeypatch.setattr(v, "cluster_demo_check", demo(v.Result("demo", Status.PASS, "cluster")))
     monkeypatch.setattr(
         v,
         "integration_check",
-        lambda: v._not_run("integration", "no tests executed (3 collected, 3 skipped)"),
+        integration(v._not_run("integration", "no tests executed (3 collected, 3 skipped)")),
     )
     assert v.main(["--integration-only"]) == 1
 

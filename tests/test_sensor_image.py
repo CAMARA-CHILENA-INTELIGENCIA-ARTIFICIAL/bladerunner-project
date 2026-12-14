@@ -135,7 +135,7 @@ def _blob(archive: tarfile.TarFile, digest: str) -> dict[str, Any]:
     return data
 
 
-# --- fix round 1 --------------------------------------------------------------------------------
+# ------------------------------------------------------------------------------------
 
 
 def test_kind_load_refuses_a_digest_the_policy_does_not_pin(
@@ -194,6 +194,28 @@ def test_writing_the_digest_also_writes_the_controllers_config(tmp_path: Path) -
     assert module.policy_image(module.VAP.read_text(encoding="utf-8")) in text
 
 
+def test_write_policy_writes_nothing_when_a_rename_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--write-policy`` computes the policy, the config and every rename before it writes any
+    file: a rename that fails leaves the manifests as they were, never half-written."""
+    module = _build_images()
+    system = tmp_path / "bladerunner-system"
+    shutil.copytree(module.SYSTEM, system)
+    before = {p.name: p.read_bytes() for p in system.iterdir() if p.is_file()}
+    monkeypatch.setattr(module, "SYSTEM", system)
+    monkeypatch.setattr(module, "VAP", system / module.VAP.name)
+    monkeypatch.setattr(module, "CONFIG", system / module.CONFIG.name)
+    monkeypatch.setattr(module, "build", lambda archive: "sha256:" + "ab" * 32)
+
+    def failing(*args: object, **kwargs: object) -> object:
+        raise ValueError("no name to rename")
+
+    monkeypatch.setattr(module, "with_config_names", failing)
+    assert module.main(["--write-policy"]) == 1
+    assert {p.name: p.read_bytes() for p in system.iterdir() if p.is_file()} == before
+
+
 def test_write_config_names_renames_every_config_without_building(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -236,7 +258,7 @@ def test_write_config_names_renames_every_config_without_building(
 
 
 def test_a_new_config_content_gets_a_new_name_in_both_manifests() -> None:
-    """e3 review I2: --write-policy renames the controller's immutable config with its content."""
+    """--write-policy renames the controller's immutable config with its content."""
     module = _build_images()
     configmaps = module.CONFIG.read_text(encoding="utf-8")
     controller = module.CONTROLLER.read_text(encoding="utf-8")
