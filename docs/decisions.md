@@ -1256,6 +1256,211 @@ before it can be hunted again. A restricted agent can still get the sensor OOM-k
 the pod's memory: declared in the evidence (`sensor_terminated`), with a replacement only in an
 extended session and at most 4 times. Declared risks, accepted with the memory bound.
 
+## ADR-015: Signed promotion to enforce, and a contain grant scoped to the target
+
+- **Date:** 2026-12-14
+- **Status:** accepted (2026-12-14, by the lead maintainer)
+- **Tasks:** TASK-016 (rung 1–2 actuators), TASK-026 (deterministic detectors),
+  TASK-027 (minimal arena). Amends ADR-013 item 2 and ADR-014's grant table.
+
+### Context
+
+- `session.open` accepts `mode: "enforce"` and only checks that the caller names
+  the loaded policy version (`engine/operator.py`, `Operations.open`). Any caller
+  can read that version from `session.status`. The amendment of ADR-014 of
+  2026-12-11 accepted an unsigned open for `observe` only. Until now nothing
+  proposed, so an `enforce` session could not act. TASK-026 adds the first
+  deployed proposer: from then on, a compromised controller could open
+  `enforce`, feed forged events and get rung 1–2 containment, which runs
+  without a signature, with no person involved.
+- The contain binding refers to the cluster role
+  `bladerunner-session-contain`, which grants `patch` on every pod,
+  Deployment and HPA of the session namespace and `create`/`delete` on every
+  network policy there, for as long as the binding lives. The limit to the
+  target lives only in the actuator's code.
+- The technical specification already says that a tripwire opens sessions in
+  `observe` only and that `enforce` needs the operator.
+
+### Decision
+
+1. **Every session opens in `observe`.** `session.open` with
+   `mode: "enforce"` is refused with the fixed code `open_is_observe_only`,
+   whatever else it carries. The wire keeps the `mode` key, so an older
+   controller fails closed. `bladerunner-ctl hunt start` loses `--mode` and
+   `--policy`. The in-process `HuntSession` constructor still accepts
+   `Mode.ENFORCE` for tests and the in-process demo; the trust boundary is the
+   engine socket, and no deployed path builds an `enforce` session.
+2. **Signed promotion.** A new lifecycle event `promote` is a self-loop on
+   `observing` and on `proposal`. It is a gated event: `apply(promote)` is
+   refused, and only the approval verifier can drive it. Because it is a
+   transition, every approval signed before the promotion is stale
+   (`transitions_since`): nothing signed in `observe` is reused in
+   `enforce`. The session keeps its opening mode in `SessionInfo.mode` and gains
+   an effective mode, which every enforce check reads. The promotion writes a
+   session event `mode_promoted` (actor, principals, payload hash, signed
+   head). There is no demotion: an `enforce` session ends by close, abort or
+   TTL. An open proposal is evaluated again after the promotion, against a new
+   checkpoint.
+3. **What is signed.** The approval payload keeps version 2. A promotion is
+   `action: "promote_enforce"`, `rung: 0`, `proposal_id: null`, no
+   justification or corroborations, and carries the session id, the target
+   (cluster, namespace, kind, name, UID), the evidence checkpoint (sequence
+   and hash) and its nonce, `issued_at`, `expires_at` and
+   `session_expires_at` equal to the session's current expiry (the remaining
+   TTL as an absolute time). Validity is bounded by the policy's
+   `approval_validity` (600 s in the default policy) and by the verifier's
+   15-minute ceiling. The policy is bound through the checkpoint: the first
+   event of the chain records `policy_version` and `policy_sha256`, and the
+   signed checkpoint covers that prefix. The verifier refuses a promotion
+   that is unsigned, signed by a key whose role lacks the right, for another
+   session, expired (wall or monotonic clock), replayed (nonce), on a
+   recreated pod, on a superseded checkpoint, after an extension changed the
+   expiry, an `extend_ttl` approval used to promote or the reverse
+   (`wrong_action`), or on a session already promoted (`already_promoted`,
+   new code). `promote_enforce` is a new signer right in `signer_roles`; the
+   default policy gives it to `operator` and `security`, one person.
+4. **Contain only after a promotion.** The engine asks the granter for the
+   contain grant only for a promoted session, once, when the promotion is
+   accepted, and records the granter's answer in the evidence; the granter
+   refuses an order for a session the order does not mark as promoted. An
+   `observe` session never holds contain rights, and every rung stays a
+   proposal there.
+5. **A contain Role per session.** The cluster role
+   `bladerunner-session-contain` is removed, and the granter loses `bind` on
+   it. The granter creates a Role `br-<session>-contain` and binds it to the
+   actuator. Each rule has one API group, one resource, fixed verbs, no
+   wildcard and, except for `create`, `resourceNames` with one name:
+
+   | API group | Resource | Verbs | `resourceNames` |
+   |---|---|---|---|
+   | `""` | `pods` | `get`, `patch` | the target pod |
+   | `apps` | `replicasets` | `get` | the owning ReplicaSet |
+   | `apps` | `deployments` | `get`, `patch` | the owning Deployment |
+   | `autoscaling` | `horizontalpodautoscalers` | `get`, `patch` | the HPA that scales it |
+   | `crd.projectcalico.org` | `networkpolicies` | `get`, `delete` | `br-<session>-isolate` |
+   | `crd.projectcalico.org` | `networkpolicies` | `create` | none (RBAC cannot name a `create`) |
+
+   The owner rows exist only when the owner exists. The granter resolves
+   the owners with its own reads, never from the order: it reads the pod and
+   refuses if its UID is not the order's, follows the controller
+   `ownerReference` to the ReplicaSet and its Deployment, and finds the HPA
+   whose `scaleTargetRef` is that Deployment; more than one HPA is refused
+   (`ambiguous_hpa`). Other owners (StatefulSet, DaemonSet, Job) get no owner
+   rule and their pins are `not_achievable`. Names and UIDs go into
+   annotations of the Role and into the granter's answer, which the engine
+   records; the actuator's orders carry them and the actuator checks them
+   against its own reads. The granter gains `get` on pods, ReplicaSets and
+   Deployments and `list` on HPAs in the huntable namespaces.
+   The rules for `pods/ephemeralcontainers` (the suspend container) and
+   `pods/log` (its result) are part of this shape, but they are added only
+   together with the admission policy that pins that container (TASK-016);
+   until then the Role does not carry them.
+6. **Admission policies fix the shape.**
+   - `bladerunner-session-role` admits a second form, `br-<session>-contain`,
+     with exactly the rules above (a subset when an owner is absent), names
+     equal to the annotations, and the same expiry rules as the observe Role.
+   - `bladerunner-session-rolebinding` binds a contain grant only to the Role
+     `br-<session>-contain`, with the actuator as the only subject.
+   - A new `bladerunner-isolation-policy` pins every `create` and `delete` of a
+     Calico network policy by the actuator: name `br-<session>-isolate`;
+     selector exactly the session's quarantine label; types Ingress and
+     Egress; one `Deny` rule each way with no source or destination, so it
+     also denies `0.0.0.0/0` and `::/0`; fixed `order`; no `Allow` or `Pass`.
+     The actuator has no `update` or `patch` on network policies.
+   - A new `bladerunner-actuator-writes` limits the actuator's updates by
+     field: on the pod, only the quarantine label, BladeRunner annotations
+     and `controller.kubernetes.io/pod-deletion-cost`; on the Deployment, only
+     `spec.paused` and BladeRunner annotations; on the HPA, only the
+     scale-down behaviour, `minReplicas`/`maxReplicas` and BladeRunner
+     annotations. If TASK-016 measures that Flux's
+     `kustomize.toolkit.fluxcd.io/reconcile: disabled` annotation holds the
+     containment, that one annotation is also admitted on the Deployment and
+     the HPA, and on objects that carry Flux's labels only. RBAC names the
+     object; this policy names the field, so the contain grant cannot change
+     an image or a template. It does not see `pods/ephemeralcontainers`: the
+     suspend container is pinned by its own admission policy (TASK-016).
+   All of them fail closed (`failurePolicy: Fail`), and `up.sh` checks each
+   binding.
+7. **The isolation is containment, not a right.** Revoke, the reaper and the
+   emergency shutdown runbook delete the contain Role and binding, never the
+   containment itself. The runbook lists what stays in place, with the manual
+   command that removes each: the policy `br-<session>-isolate`, the
+   quarantine label, the paused Deployment, the HPA pin, the
+   `pod-deletion-cost` annotation, any Flux annotation and processes left
+   stopped. Abort does not revert containment (ADR-010).
+8. **Amendment of ADR-013 item 2 for M1:** the contain grant names only
+   `crd.projectcalico.org/v1` network policies. `networking.k8s.io` and
+   `projectcalico.org` are dropped. An aggregated API such as
+   `projectcalico.org/v3` with the Calico API server is not seen by the
+   cluster's admission policies, so the isolation policy could not pin it;
+   the product path through it needs another bound and is out of M1.
+9. **What does not change.** `observe` still opens without a signature (risk
+   accepted on 2026-12-11). Rungs 3 and 4 keep their signatures (ADR-010,
+   ADR-012).
+
+### Alternatives
+
+- **A signed `enforce` open instead of a promotion:** two ways into `enforce`
+  and two code paths; the promotion keeps `observe` as the only entry.
+- **Admission policies on the actuator's writes only, with the cluster
+  role:** CEL cannot check a patch's target UID without a read, and the
+  binding stays namespace-wide. Kept as a second layer (item 6), not as the
+  bound.
+- **Payload version 3 that also signs the policy and the owner names:** the
+  owners would come from the engine's resolver, that is from the controller,
+  before the signature; the granter reads them anyway, and the recorded
+  answer shows them. Rejected for M1; it can come back if a reviewer asks the
+  signer to see the owners in the signed bytes.
+- **The engine names the owners in the order:** a compromised controller
+  could name another Deployment through the resolver.
+- **The granter creates the isolation policy at grant time:** it would tie a
+  containment object to the grant's lifecycle, and revoke would revert the
+  containment.
+- **`ClusterNetworkPolicy` (admin network policy):** cluster-scoped, which
+  ADR-014 does not grant in M1 (ADR-013 item 6).
+
+### Consequences
+
+- TASK-027's end-to-end run opens in `observe`, detects, proposes, promotes
+  with a test key that exists only on kind, then applies rungs 1–2. The kind
+  test signer moves ahead of the actuators, because the promotion needs it.
+- A tripwire in M2 opens `observe` without a signature; to contain, a person
+  signs. This matches "the model only proposes".
+- The lifecycle table, the Mermaid diagram, the hypothesis state machines,
+  the approval reasons, the policy schema and the runbook change in the
+  block that implements this ADR.
+- Residual risks, declared in `SECURITY.md`: without the isolation policy or
+  its binding, the actuator can create any Calico policy in the namespace
+  while a contain binding lives; the policy cannot check that the named
+  Deployment or HPA are the real owners and trusts the granter's reads; an
+  HPA created after the grant is not covered; the granter's `get pods` lets
+  it read the literal `env` of the pods it may hunt.
+
+### Tests
+
+Written red first:
+
+- An `enforce` open is refused with `open_is_observe_only`, with or without a
+  policy, through the socket and through the deployed controller.
+- A promotion with no signature, a signature for another session, an
+  expired one, a replayed one, one from a role without `promote_enforce`, an
+  `extend_ttl` approval, one after an extension, one on a recreated pod and a
+  second promotion are each refused with their code.
+- An approval signed before the promotion is stale after it.
+- No contain grant is ever requested or granted for an `observe` session.
+- The contain Role names only the target pod, its Deployment and its HPA:
+  `kubectl auth can-i` as the actuator denies `patch` on another pod and
+  another Deployment of the namespace, and a real patch is refused (kind).
+- The role policy refuses a contain Role without `resourceNames`, with a
+  wildcard or with an extra rule; the binding policy refuses a contain
+  binding to a cluster role (kind).
+- The isolation policy admits only the session's deny policy and refuses an
+  `Allow`, another selector or another name (kind).
+- The writes policy refuses a patch of the target pod's image or of the
+  Deployment's template by the actuator (kind).
+- Revoke, the reaper and the runbook delete the contain Role and leave the
+  containment in place, and the runbook lists it.
+
 ## How to add an ADR
 
 Number them sequentially, status `proposed` → PR → `accepted`.
