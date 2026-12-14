@@ -68,7 +68,6 @@ STEP_NEEDS = {
         "hunt start",
         "--namespace agents",
         "--name benign-agent",
-        "--mode observe",
         "SID=",
         "restarts_before=",  # round 2: the agent's restart count before the session
     ],
@@ -83,6 +82,11 @@ def test_each_step_runs_what_the_opening_asks(label: str) -> None:
     (block,) = [b for b in _doc_blocks() if b.label == label]
     missing = [needed for needed in STEP_NEEDS[label] if needed not in block.code]
     assert missing == [], f"step {label} lacks {missing}"
+
+
+def test_no_step_passes_a_mode_to_hunt_start() -> None:
+    # Every session opens in observe (ADR-015): `hunt start` has no --mode option.
+    assert [b.label for b in _doc_blocks() if "--mode" in b.code] == []
 
 
 def test_the_commands_have_no_placeholder_and_every_variable_is_defined() -> None:
