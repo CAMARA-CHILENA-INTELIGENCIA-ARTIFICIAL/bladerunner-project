@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess  # nosec B404 - bash on the runbook's own blocks, fixed argv
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -31,9 +33,26 @@ from typing import Any
 import pytest
 import yaml
 
-from bladerunner.k8s.session_rbac import binding_name, is_session_ref, is_session_role
+from bladerunner.k8s.session_rbac import (
+    binding_name,
+    is_session_ref,
+    is_session_role,
+    isolation_name,
+    role_name,
+)
 from tests.integration.cluster import AGENTS, CONTEXT, SYSTEM, Cluster, tool
 from tests.integration.conftest import Pods
+from tests.integration.contain import (
+    ACTUATOR,
+    CALICO_POLICIES,
+    can_i,
+    create_as_actuator,
+    grant_contain,
+    granter_sender,
+    isolation_policy,
+    present,
+    remove_session,
+)
 from tests.integration.test_cli_hunt_kind import _until, ctl
 from tests.test_runbook import script
 from tests.test_spike_scripts import _bash
@@ -353,3 +372,61 @@ def test_a_binding_put_back_after_step_4_fails_the_runbook(
     assert binding in done.stderr
     assert "no session right is left" not in done.stdout
     assert "NOT complete" in done.stderr
+
+
+def test_the_runbook_leaves_no_contain_right(
+    cluster: Cluster, pods: Pods, restored: None, tmp_path: Path
+) -> None:
+    """ADR-015 item 7: a promoted session holds its contain Role and binding (made by the real
+    granter, marked promoted) and the actuator has put the session's isolation policy and the
+    quarantine label in place. The runbook deletes the contain Role and binding (printing what
+    the Role named first), leaves the actuator no right on the pod, and leaves the containment
+    in place, listed with the command that undoes it."""
+    name = "it-runbook-contain"
+    uid = pods.create(name)
+    session_id = f"hs-{secrets.token_hex(8)}"
+    expires = int(time.time()) + 3600
+    isolate = isolation_name(session_id)
+    try:
+        with granter_sender(cluster) as sender:
+            grant_contain(sender, session_id, name, uid, expires)
+        admitted, error = create_as_actuator(cluster, isolation_policy(session_id))
+        assert admitted, error
+        labelled = cluster.kubectl(
+            "label", "pod", name, "-n", AGENTS, f"bladerunner.io/quarantine={session_id}",
+            f"--as={ACTUATOR}", check=False,
+        )  # fmt: skip
+        assert labelled.returncode == 0, labelled.stderr
+        assert can_i(cluster, ACTUATOR, "patch", f"pod/{name}")
+        assert f"{AGENTS}/{role_name(session_id, 'contain')}" in _session_roles(cluster)
+        path = tmp_path / "runbook.sh"
+        path.write_text(script(), encoding="utf-8", newline="\n")
+        folder = tmp_path / "bin"
+        folder.mkdir()
+        done = subprocess.run(  # nosec B603 - bash on the runbook's blocks
+            [_bash(), "-euo", "pipefail", path.as_posix()],
+            env=_runbook_env(cluster, folder),
+            capture_output=True,
+            text=True,
+            timeout=900,
+            check=False,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert "no session right is left" in done.stdout
+        assert f"contain grant {role_name(session_id, 'contain')} in {AGENTS}" in done.stdout
+        assert f"pod={name} pod-uid={uid}" in done.stdout
+        assert f"left in place: isolation policy {isolate} in {AGENTS}" in done.stdout
+        assert f"left in place: quarantined pod {name} in {AGENTS}" in done.stdout
+        assert _session_bindings(cluster) == []
+        assert _session_roles(cluster) == []
+        for verb, target in [
+            ("patch", f"pod/{name}"),
+            ("delete", f"{CALICO_POLICIES}/{isolate}"),
+            ("create", CALICO_POLICIES),
+        ]:
+            assert not can_i(cluster, ACTUATOR, verb, target), (verb, target)
+        assert present(cluster, CALICO_POLICIES, isolate)  # containment is never undone
+        pod = cluster.get("pod", name, "-n", AGENTS)
+        assert pod["metadata"]["labels"]["bladerunner.io/quarantine"] == session_id
+    finally:
+        remove_session(cluster, session_id)

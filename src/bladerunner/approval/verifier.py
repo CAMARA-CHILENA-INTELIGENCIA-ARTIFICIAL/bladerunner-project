@@ -36,12 +36,14 @@ from bladerunner.approval.signers import AllowedSigners
 from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.gate import EngineBinding, Settlement
 from bladerunner.hunt.lifecycle import State
+from bladerunner.hunt.promotion import PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, NonceConsumer, TargetResolver
 from bladerunner.hunt.session import (
     ApprovalContext,
     EvidenceError,
     ExtensionVerifier,
     HuntSession,
+    Mode,
     SessionInfo,
     TransitionRejected,
 )
@@ -56,6 +58,9 @@ MAX_FALLBACK_PRINCIPALS = 8
 MAX_VALIDITY = timedelta(minutes=15)  # the module's cap; the policy sets a lower one
 MAX_SKEW = timedelta(minutes=5)
 EXTEND_TTL = "extend_ttl"
+PROMOTE_ENFORCE = "promote_enforce"
+# What a role may sign besides rungs: the session's own actions, each a right of its own.
+SESSION_RIGHTS = frozenset({EXTEND_TTL, PROMOTE_ENFORCE})
 # Rung 4 (terminate) always needs two distinct principals, whatever a policy lists. The policy
 # package enforces the same floor on what it loads and decides (``hunt <- approval <- policy``).
 MUST_BE_TWO_PERSON = frozenset({4})
@@ -152,7 +157,8 @@ class ApprovalVerifier:
         """``signers_path`` is where ``signers`` was loaded from. It is informational: nothing
         reads it, and ssh-keygen only sees a private copy of the parsed ``signers``.
 
-        ``roles`` maps a role to the rungs it may sign, and ``"extend_ttl"`` if it may extend.
+        ``roles`` maps a role to the rungs it may sign, ``"extend_ttl"`` if it may extend and
+        ``"promote_enforce"`` if it may promote a session to ``enforce``.
         """
         if type(max_validity) is not timedelta or not timedelta(0) < max_validity <= MAX_VALIDITY:
             raise ValueError(f"max_validity must be a timedelta in (0, {MAX_VALIDITY}]")
@@ -163,8 +169,10 @@ class ApprovalVerifier:
         ):
             raise ValueError("two_person_rungs must be a frozenset of rungs")
         for role, allowed in roles.items():
-            if any(not (type(item) is int or item == EXTEND_TTL) for item in allowed):
-                raise ValueError(f"roles[{role!r}] may hold only rungs and {EXTEND_TTL!r}")
+            if any(not (type(item) is int or item in SESSION_RIGHTS) for item in allowed):
+                raise ValueError(
+                    f"roles[{role!r}] may hold only rungs and {sorted(SESSION_RIGHTS)}"
+                )
         self.signers_path = signers_path
         self._signers = signers
         self._roles = {role: frozenset(allowed) for role, allowed in roles.items()}
@@ -242,10 +250,35 @@ class ApprovalVerifier:
 
         return verify_extension
 
+    def promotion_verifier(self, session: HuntSession) -> PromotionVerifier:
+        """What ``session`` calls to accept a promotion to ``enforce`` (ADR-015): the checks of
+        ``_verify``, for a payload ``promote_enforce`` on a checkpoint without proposal that names
+        the session's current expiry, signed by a role with the ``promote_enforce`` right. It
+        returns the principals that signed, or None."""
+
+        def verify_promotion(
+            info: SessionInfo, actor: str, request: ApprovalRequest
+        ) -> tuple[str, ...] | None:
+            if info.session_id != session.info.session_id:
+                return None  # another session's: nothing is checked or written
+            try:
+                verified = self._settle_signed(request, session, None, promotion=True)
+            except ApprovalRejected:
+                return None
+            return verified.principals
+
+        return verify_promotion
+
     def _settle_signed(
-        self, request: ApprovalRequest, session: HuntSession, extension: datetime | None
+        self,
+        request: ApprovalRequest,
+        session: HuntSession,
+        extension: datetime | None,
+        *,
+        promotion: bool = False,
     ) -> VerifiedApproval:
-        """``extension`` is the expiry an extension would give, or None for an action."""
+        """``extension`` is the expiry an extension would give, or None for an action or a
+        promotion (``promotion``)."""
         signed = self._signatures(request)  # ssh-keygen: outside the session's lock
         payload = signed.payload
         uid = self._resolved(signed)  # the resolver's I/O: outside the session's lock too
@@ -254,7 +287,7 @@ class ApprovalVerifier:
         def check(context: ApprovalContext) -> ReasonCode | None:
             reason = signed.reason
             if reason is None and payload is not None:
-                reason = self._session_checks(payload, context, extension, uid)
+                reason = self._session_checks(payload, context, extension, uid, promotion)
             outcome.append(reason)
             return reason
 
@@ -353,7 +386,7 @@ class ApprovalVerifier:
             if not sshsig.tool_trusted():
                 # Nothing that ssh-keygen would say can be believed: no signature is checked.
                 return _Signed(payload, ReasonCode.SIGNER_TOOL_UNTRUSTED)
-            right = EXTEND_TTL if payload.action == EXTEND_TTL else payload.rung
+            right = payload.action if payload.action in SESSION_RIGHTS else payload.rung
             roles = frozenset(role for role, allowed in self._roles.items() if right in allowed)
             covering = tuple(dict.fromkeys(self._signers.principals_for(roles)))
             with self._signers_file() as path:
@@ -438,11 +471,12 @@ class ApprovalVerifier:
 
     # --- Steps 3 to 7: under the session's lock ---
 
-    def _resolved(self, signed: _Signed) -> str | None:
+    def _resolved(self, signed: _Signed) -> str | ReasonCode | None:
         """The current UID of the signed target, read outside the session's lock, or None.
 
         Only for a request whose signatures passed: a refused one costs no I/O. A resolver that
-        fails gives None: an unknown UID is never the signed one (``target_recreated``).
+        fails gives ``target_unresolved``: an unknown UID is never the signed one, and it is not
+        evidence that the object was recreated.
         """
         if signed.reason is not None or signed.payload is None:
             return None
@@ -450,7 +484,7 @@ class ApprovalVerifier:
             uid = self._resolver.current_uid(signed.payload.target)
         except Exception as exc:  # noqa: BLE001 - an unknown uid is never the signed one
             logger.warning("the target resolver failed: %s", type(exc).__name__)
-            return None
+            return ReasonCode.TARGET_UNRESOLVED
         return uid if type(uid) is str else None
 
     def _session_checks(
@@ -458,22 +492,29 @@ class ApprovalVerifier:
         payload: ApprovalPayload,
         context: ApprovalContext,
         extension: datetime | None,
-        uid: str | None,
+        uid: str | ReasonCode | None,
+        promotion: bool = False,
     ) -> ReasonCode | None:
         if payload.session_id != context.info.session_id:
             return ReasonCode.WRONG_SESSION
         if (payload.action == EXTEND_TTL) != (extension is not None):
             return ReasonCode.WRONG_ACTION  # an extension goes only through ``extend_ttl``
+        if (payload.action == PROMOTE_ENFORCE) != promotion:
+            return ReasonCode.WRONG_ACTION  # a promotion goes only through ``promote``
         if extension is not None:
             reason = _extension(payload, context, extension)
+        elif promotion:
+            reason = _promotion(payload, context)
         else:
             reason = _proposal(payload, context)
         return reason or self._object(payload, context, uid)
 
     def _object(
-        self, payload: ApprovalPayload, context: ApprovalContext, uid: str | None
+        self, payload: ApprovalPayload, context: ApprovalContext, uid: str | ReasonCode | None
     ) -> ReasonCode | None:
         """Steps 4 to 7. ``uid`` was read before the lock was taken: no I/O runs under it."""
+        if isinstance(uid, ReasonCode):
+            return uid
         if uid is None or uid != payload.target.uid:
             return ReasonCode.TARGET_RECREATED
         issued = _checkpoint(payload, context)
@@ -553,6 +594,17 @@ def _extension(
     if payload.target.model_dump(exclude={"uid"}) != context.info.scope.model_dump():
         return ReasonCode.WRONG_TARGET
     if payload.session_expires_at != expires_at.astimezone(timezone.utc).strftime(_STAMP):
+        return ReasonCode.WRONG_SESSION_EXPIRY
+    return None
+
+
+def _promotion(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
+    """Step 3 for a promotion: not promoted yet, the session's scope, and its current expiry."""
+    if context.mode is Mode.ENFORCE:
+        return ReasonCode.ALREADY_PROMOTED
+    if payload.target.model_dump(exclude={"uid"}) != context.info.scope.model_dump():
+        return ReasonCode.WRONG_TARGET
+    if payload.session_expires_at != context.expires_at.astimezone(timezone.utc).strftime(_STAMP):
         return ReasonCode.WRONG_SESSION_EXPIRY
     return None
 

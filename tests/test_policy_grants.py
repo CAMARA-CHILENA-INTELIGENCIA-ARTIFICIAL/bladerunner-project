@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """The engine's sender of ``K_grant`` orders (C17): ``grant_observe`` when a session opens,
-``grant_contain`` when the engine authorizes containment, ``regrant`` on a signed extension and
+``grant_contain`` (``ask_contain``) once, when a signed promotion is accepted, ``regrant`` on a signed extension and
 ``revoke`` when the session closes, is aborted or expires.
 
 Orders leave in the order they were asked for, from one thread. A revoke never waits: it marks
@@ -27,7 +27,7 @@ from bladerunner.policy.capability import (
     OrderTarget,
     OrderVerifier,
 )
-from bladerunner.policy.grants import MAX_GRANT_OUTCOMES, MAX_PENDING, GrantSender
+from bladerunner.policy.grants import GRANTED, MAX_GRANT_OUTCOMES, MAX_PENDING, GrantSender
 
 K_GRANT = OrderKey(b"g" * 32)
 URL = "http://granter:8080"
@@ -37,6 +37,26 @@ UID = "0b5e7f9a-1111-4222-8333-944455556666"
 POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
 S1 = "hs-0123456789abcdef"
 S2 = "hs-fedcba9876543210"
+
+
+def with_scope(envelope: bytes, answer: tuple[bool, str]) -> tuple[Any, ...]:
+    """``answer`` as the granter gives it: an ok to a contain grant, or to a regrant marked
+    promoted, carries the scope (the order's pod, no owner, the session's isolation policy)."""
+    order = json.loads(envelope)["order"]
+    contain = order["action"] == "grant_contain" or (
+        order["action"] == "regrant" and order.get("promoted") is True
+    )
+    if not (answer[0] and contain):
+        return answer
+    target = order["target"]
+    scope = {
+        "pod": {"name": target["name"], "uid": target["uid"]},
+        "replicaset": None,
+        "deployment": None,
+        "hpa": None,
+        "isolation_policy": f"br-{order['session_id']}-isolate",
+    }
+    return (*answer, scope)
 
 
 class Granter:
@@ -51,7 +71,7 @@ class Granter:
             K_GRANT, kind=KIND_GRANT, actions=GRANT_ACTIONS, clock=lambda: NOW
         )
 
-    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
         assert url == URL
         if self.hang is not None:
             self.hang.wait(10)
@@ -61,7 +81,7 @@ class Granter:
         self.orders.append(order)
         if order.action == "revoke" and self.answer == (True, "granted"):
             return True, "revoked"  # what the granter answers a revoke
-        return self.answer
+        return with_scope(envelope, self.answer)
 
     def sent(self) -> list[tuple[str, str, int | None]]:
         return [(o.session_id, o.action, o.expires_at) for o in self.orders]
@@ -114,7 +134,7 @@ def test_no_grant_is_sent_once_the_session_is_revoked() -> None:
     sender.grant_observe(S1, UNTIL)
     sender.revoke(S1)  # before the grant left: the grant is never sent
     sender.regrant(S1, UNTIL)
-    assert sender.grant_contain(S1, UNTIL, wait_s=0.01) is False
+    assert sender.ask_contain(S1, UNTIL, wait_s=0.01)[0] != GRANTED
     sender.send_pending()
     assert granter.orders == []  # nothing left, so nothing to revoke
     assert sender.outcomes() == [
@@ -239,9 +259,9 @@ def test_grant_contain_waits_for_the_granters_answer() -> None:
     sender = _registered(granter, S1, S2)
     sender.start()
     try:
-        assert sender.grant_contain(S1, UNTIL, wait_s=5) is True
+        assert sender.ask_contain(S1, UNTIL, wait_s=5)[0] == GRANTED
         granter.answer = (False, "api_error_409")
-        assert sender.grant_contain(S2, UNTIL, wait_s=5) is False
+        assert sender.ask_contain(S2, UNTIL, wait_s=5)[0] != GRANTED
     finally:
         sender.close()
     assert granter.sent() == [(S1, "grant_contain", UNTIL), (S2, "grant_contain", UNTIL)]
@@ -251,7 +271,7 @@ def test_grant_contain_gives_up_after_its_wait() -> None:
     granter = Granter()
     sender = _registered(granter, S1)  # never started: nothing is sent
     started = time.monotonic()
-    assert sender.grant_contain(S1, UNTIL, wait_s=0.05) is False
+    assert sender.ask_contain(S1, UNTIL, wait_s=0.05)[0] != GRANTED
     assert time.monotonic() - started < 2
 
 
@@ -262,7 +282,7 @@ def test_a_contain_grant_whose_waiter_gave_up_is_never_sent() -> None:
     dropped (``waiter_gone``); the evidence and the cluster agree."""
     granter = Granter()
     sender = _registered(granter, S1)  # not started: the order waits in the queue
-    assert sender.grant_contain(S1, UNTIL, wait_s=0.05) is False
+    assert sender.ask_contain(S1, UNTIL, wait_s=0.05)[0] != GRANTED
     sender.send_pending()
     assert granter.sent() == []
     assert sender.outcomes() == [(S1, "grant_contain", "waiter_gone")]
@@ -278,7 +298,7 @@ def test_a_contain_grant_already_sent_is_waited_for_to_its_answer() -> None:
     try:
         result: list[bool] = []
         waiter = threading.Thread(
-            target=lambda: result.append(sender.grant_contain(S1, UNTIL, wait_s=0.2))
+            target=lambda: result.append(sender.ask_contain(S1, UNTIL, wait_s=0.2)[0] == GRANTED)
         )
         waiter.start()
         time.sleep(0.5)  # past the wait: the order is with the granter
@@ -375,7 +395,7 @@ def test_the_default_post_goes_to_the_granters_orders_path(monkeypatch: pytest.M
 
     from bladerunner.policy import grants
 
-    monkeypatch.setattr(grants, "post_envelope", post)
+    monkeypatch.setattr(grants, "post_grant_envelope", post)
     sender = GrantSender(K_GRANT, URL, timeout_s=1.5, clock=lambda: NOW)
     sender.register(S1, lambda: POD)
     sender.grant_observe(S1, UNTIL)
@@ -404,7 +424,7 @@ def test_grant_contain_is_false_when_the_queue_is_full() -> None:
     granter = Granter()
     sender = _registered(granter, S1, max_pending=1)
     sender.grant_observe(S1, UNTIL)
-    assert sender.grant_contain(S1, UNTIL, wait_s=5) is False
+    assert sender.ask_contain(S1, UNTIL, wait_s=5)[0] != GRANTED
 
 
 # --- a revoke is retried until the granter answers (fix round 1, I2) ---------------------------
@@ -611,3 +631,81 @@ def test_a_grant_retry_stops_once_the_session_is_revoked() -> None:
         mono.t += 15
         sender.send_pending()
     assert granter.grant_attempts == 1
+
+
+# --- contain at the promotion (ADR-015 item 4) -------------------------------------------------
+
+
+def test_a_grant_contain_marks_the_session_promoted_and_no_other_order_does() -> None:
+    granter = Granter()
+    sender = _registered(granter, S1)
+    sender.start()
+    try:
+        sender.grant_observe(S1, UNTIL)
+        assert sender.ask_contain(S1, UNTIL, wait_s=5) == ("granted", "granted")
+    finally:
+        sender.close()
+    observe, contain = granter.orders
+    assert observe.promoted is None and "promoted" not in observe.fields()
+    assert contain.action == "grant_contain" and contain.promoted is True
+    assert contain.fields()["promoted"] is True
+
+
+@pytest.mark.parametrize(
+    ("answer", "error", "expected"),
+    [
+        ((True, "granted"), None, ("granted", "granted")),
+        ((False, "api_error_403"), None, ("refused", "api_error_403")),
+        ((True, "granted"), OSError("no answer"), ("unknown", "send_failed")),
+    ],
+)
+def test_ask_contain_gives_the_granters_answer(
+    answer: tuple[bool, str], error: Exception | None, expected: tuple[str, str]
+) -> None:
+    granter = Granter(answer)
+    granter.error = error
+    sender = _registered(granter, S1)
+    sender.start()
+    try:
+        assert sender.ask_contain(S1, UNTIL, wait_s=5) == expected
+        assert sender.contain_granted(S1) is (expected[0] == "granted")
+    finally:
+        sender.close()
+
+
+def test_a_contain_grant_is_forgotten_at_the_revoke() -> None:
+    granter = Granter()
+    sender = _registered(granter, S1)
+    sender.start()
+    try:
+        assert sender.ask_contain(S1, UNTIL, wait_s=5)[0] == "granted"
+        sender.revoke(S1)
+        assert sender.contain_granted(S1) is False
+    finally:
+        sender.close()
+    assert sender.contain_granted(S2) is False
+
+
+# --- the granter's own failure may come after it changed the binding: unknown, never refused ---
+
+
+@pytest.mark.parametrize(
+    ("detail", "answer"),
+    [
+        ("api_unreachable", "unknown"),
+        ("api_error_500", "unknown"),
+        ("api_error_503", "unknown"),
+        ("malformed_answer", "unknown"),
+        ("api_error_409", "refused"),
+        ("scope_changed", "refused"),
+        ("not_promoted", "refused"),
+    ],
+)
+def test_a_granter_failure_after_a_possible_change_is_unknown(detail: str, answer: str) -> None:
+    granter = Granter((False, detail))
+    sender = _registered(granter, S1)
+    sender.start()
+    try:
+        assert sender.ask_contain(S1, UNTIL, wait_s=5) == (answer, detail)
+    finally:
+        sender.close()

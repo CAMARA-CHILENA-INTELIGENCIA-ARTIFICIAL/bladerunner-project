@@ -8,15 +8,17 @@ controller and the engine: with both dead, a session binding still goes. There i
 
 Each sweep lists every rolebinding of each huntable namespace (not only the labelled ones) and
 deletes, with its uid as a precondition, each one that refers to a session role (a
-``bladerunner-session-*`` cluster role or a session's Role ``br-<session>-observe``) and:
+``bladerunner-session-*`` cluster role or a session's Role ``br-<session>-observe`` or
+``br-<session>-contain``) and:
 
 * is past its ``bladerunner.io/expires-at``, or has none that reads as a ``stamp``;
 * or was created ``MAX_LIFETIME`` (8 hours, ``hunt.session.MAX_LIFETIME``) ago or more, or has no
   readable ``creationTimestamp``, whatever its ``expires-at`` says.
 
 It then lists every role of the namespace and deletes, by the same two rules, each session
-Role (TASK-014, E5: named ``br-<session>-observe``, a name the ``bladerunner-session-role``
-admission policy reserves to the granter). A deleted Role is reported as
+Role (named ``br-<session>-observe`` or ``br-<session>-contain``, names the
+``bladerunner-session-role`` admission policy reserves to the granter). It never touches a
+containment object: the isolation policy, a label or a pinned owner stay (ADR-015 item 7). A deleted Role is reported as
 ``namespace/roles/name``, and a role list that cannot be read whole is counted under
 ``namespace/roles``.
 

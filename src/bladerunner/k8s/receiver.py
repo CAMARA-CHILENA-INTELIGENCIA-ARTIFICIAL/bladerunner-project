@@ -201,7 +201,11 @@ def make_order_server(
                 self._answer(503, None)
                 return
             outcome = performer.perform(body)
-            self._answer(200, {"ok": outcome.ok, "detail": outcome.detail})
+            answer: dict[str, object] = {"ok": outcome.ok, "detail": outcome.detail}
+            scope = getattr(outcome, "scope", None)  # a contain grant's (ADR-015 item 5)
+            if scope is not None:
+                answer["scope"] = dict(scope)
+            self._answer(200, answer)
 
         def _answer(self, status: int, value: object) -> None:
             data = json.dumps(value).encode() if value is not None else b""

@@ -72,8 +72,14 @@ DECLARED: Final = pod_sensors.DECLARED | frozenset(
     ("UNAVAILABLE", code)
     for code in (SENSOR_LEFT, SENSOR_UNCONFIRMED, READER_LOST, EXTENSION_SENSOR)
 )
-_PLAIN: Final = ("session.status", "session.extension_request", "proposals.list", "proposals.show")
-_SIGNED: Final = ("session.extend", "proposals.submit_approval")
+_PLAIN: Final = (
+    "session.status",
+    "session.extension_request",
+    "session.promotion_request",
+    "proposals.list",
+    "proposals.show",
+)
+_SIGNED: Final = ("session.extend", "session.promote", "proposals.submit_approval")
 _CLOSING: Final = ("session.abort", "session.close")
 OPERATOR_COMMANDS: Final = ("session.open", *_PLAIN, *_SIGNED, *_CLOSING)
 
@@ -90,6 +96,8 @@ class Sensors(Protocol):
     def extend(self, session_id: str, expires_at: object) -> None: ...
 
     def sessions(self) -> list[str]: ...
+
+    def generation(self, session_id: str) -> int: ...
 
 
 class _NoSensors:
@@ -109,6 +117,9 @@ class _NoSensors:
 
     def sessions(self) -> list[str]:
         return []
+
+    def generation(self, session_id: str) -> int:
+        return 0
 
 
 def _relay(send: Send, kind: str, args: Mapping[str, object]) -> object:
@@ -226,9 +237,9 @@ def operator_service(
             not_started(session_id, target, opened)
         return ready
 
-    def declare(session_id: str, code: str) -> bool:
+    def declare(session_id: str, code: str, generation: int = 0) -> bool:
         try:
-            ingest.status(session_id, "UNAVAILABLE", code)
+            ingest.status(session_id, sensor_name(session_id, generation), "UNAVAILABLE", code)
         except Exception as exc:  # noqa: BLE001 - the roll back goes on: logged
             logger.error("%s: %s was not recorded: %s", session_id, code, type(exc).__name__)
             return False
@@ -293,7 +304,7 @@ def operator_service(
                 logger.error(
                     "%s: the extension's sensor was not started: %s", session_id, type(exc).__name__
                 )
-                declare(session_id, EXTENSION_SENSOR)
+                declare(session_id, EXTENSION_SENSOR, pods.generation(session_id))
                 return {**answer, "sensor": EXTENSION_SENSOR}  # type: ignore[dict-item]
         return answer
 

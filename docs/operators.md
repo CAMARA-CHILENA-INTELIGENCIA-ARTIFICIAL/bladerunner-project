@@ -88,8 +88,9 @@ command is refused (the reason is on stderr) and 2 on a usage error.
 ```bash
 ctl() { kubectl exec -i -n bladerunner-system deploy/bladerunner-controller -c controller -- bladerunner-ctl "$@"; }
 ctl hunt start --namespace agents --name agent-0 --actor alice          # observe, 30 minutes
-ctl hunt start --namespace agents --name agent-0 --actor alice \
-  --mode enforce --policy 2026.12.0 --ttl 3600                           # enforce names the policy
+ctl hunt promote SESSION --actor carol --request > promote.json         # to enforce: signed
+bladerunner approve promote.json --key ~/.ssh/carol_ed25519
+cat promote.json promote.json.sig | ctl hunt promote SESSION --actor carol --signed
 ctl hunt status [SESSION]
 ctl hunt abort SESSION --actor alice     # stops everything now; it does not revert a containment
 ctl hunt close SESSION --actor alice     # an idle session, or one whose containment held
@@ -101,8 +102,8 @@ ctl proposals show SESSION PROPOSAL --actor carol [--request]
 ctl proposals submit-approval SESSION PROPOSAL < bundle
 ```
 
-- `hunt start` opens in `observe`. `--mode enforce` is refused (`enforce_needs_policy`) unless
-  `--policy` names the version of the policy the engine runs (`policy_mismatch` otherwise). Only
+- `hunt start` always opens in `observe` (ADR-015); it has no `--mode` or `--policy`. An open in
+  `enforce` relayed by an older controller is refused (`open_is_observe_only`). Only
   a Pod is hunted (`not_a_pod`), in a namespace the policy lists as huntable (`not_huntable`),
   for at most 4 hours, and at most 8 sessions are open at once (`too_many_sessions`). A start
   that fails after the engine opened the session (the sensor ingest or the sensors are not
@@ -124,6 +125,25 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   containment is recorded as unverified, and the session closes at its verifying deadline.
 - `hunt extend` needs a signature of a role allowed to extend (`extend_ttl`); the engine checks
   it with the same verifier, signers and nonces as an approval.
+- `hunt promote` takes a session from `observe` to `enforce`, in `observing` or `proposal`, with a
+  signature of a role allowed to promote (`promote_enforce`: `operator` and `security` in the
+  default policy). The signed bytes name the session, its target with its UID, a checkpoint, and
+  the session's current expiry; they are valid at most `approval_validity_s` (600 s). An extension
+  between the request and the signature, a second promotion (`already_promoted`) or a recreated
+  pod refuse it (`promotion_rejected`; the reason is in the evidence). Anything signed before the
+  promotion is stale after it. There is no demotion: an `enforce` session ends by close, abort or
+  TTL. At the promotion the engine asks the granter for the contain binding once and records its
+  answer (`contain_grant`); the reply shows it as `contain` (`answer` `granted`, `refused` or
+  `unknown`, and the sender's `outcome`). A session in `enforce` whose contain was not granted
+  runs no action. An open proposal is evaluated again on a new checkpoint.
+  The request prints the bytes to sign (payload v2, action `promote_enforce`); sign them with
+  `bladerunner approve` and send the bytes and the signature back with `--signed`. One person's
+  signature is enough. When it is granted, the contain Role `br-<session>-contain` exists from the
+  promotion until the session closes, is aborted or expires, or until the expiry it was last
+  granted to, if a signed extension's regrant of it was refused or its answer is unknown; the granter refuses a contain order that is not
+  marked as promoted. On the local kind cluster the key `deploy/kind/up.sh` makes under
+  `.tools/` signs for `kind-operator@operator`; it is a test key and a real deployment never
+  lists it.
 - There is no `decide` or `execute` command: the engine decides, and acts only on what a person
   signed.
 

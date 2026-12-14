@@ -18,6 +18,8 @@ EXPECTED: dict[tuple[State, Event], Transition] = {
     (S.PREPARING, E.SENSORS_READY): Transition(S.OBSERVING),
     (S.OBSERVING, E.PROPOSE): Transition(S.PROPOSAL),
     (S.PROPOSAL, E.REJECT): Transition(S.OBSERVING),
+    (S.OBSERVING, E.PROMOTE): Transition(S.OBSERVING),
+    (S.PROPOSAL, E.PROMOTE): Transition(S.PROPOSAL),
     (S.PROPOSAL, E.AUTHORIZE): Transition(S.CONTAINING, enforce_only=True),
     (S.CONTAINING, E.ACTION_FINISHED): Transition(S.VERIFYING),
     (S.VERIFYING, E.CONTAINMENT_HELD): Transition(S.CLOSED),
@@ -37,7 +39,7 @@ EXPECTED: dict[tuple[State, Event], Transition] = {
 
 
 def test_table_matches_the_design() -> None:
-    assert len(EXPECTED) == 19
+    assert len(EXPECTED) == 21
     assert dict(TRANSITIONS) == EXPECTED
 
 
@@ -53,6 +55,38 @@ def test_every_non_final_state_can_abort(state: State) -> None:
 def test_only_the_action_events_are_enforce_only() -> None:
     flagged = {key[1] for key, t in TRANSITIONS.items() if t.enforce_only}
     assert flagged == {Event.AUTHORIZE, Event.CONTINUE_HUNT}
+
+
+def test_promote_is_a_self_loop_from_observing_and_proposal_only() -> None:
+    # ADR-015: a promotion changes the mode, never the state, and only while hunting.
+    found = {key[0]: t.target for key, t in TRANSITIONS.items() if key[1] is Event.PROMOTE}
+    assert found == {State.OBSERVING: State.OBSERVING, State.PROPOSAL: State.PROPOSAL}
+    assert not [t for key, t in TRANSITIONS.items() if key[1] is Event.PROMOTE and t.enforce_only]
+
+
+def test_promote_is_gated() -> None:
+    from datetime import timedelta
+
+    from bladerunner.hunt.session import GATED_EVENTS, HuntSession, Scope, TransitionRejected
+    from tests.hunt_fakes import TEST_POLICY, FakeRecorder
+
+    recorder = FakeRecorder()
+    session = HuntSession(
+        Scope(namespace="agents", kind="Pod", name="suspect-0"),
+        timedelta(minutes=30),
+        opened_by="alice",
+        open_recorder=lambda info: recorder,
+        policy=TEST_POLICY,
+    )
+    session.apply(Event.PREPARE, actor="alice")
+    session.apply(Event.SENSORS_READY, actor="alice")
+    assert Event.PROMOTE in GATED_EVENTS
+    with pytest.raises(TransitionRejected):
+        session.apply(Event.PROMOTE, actor="alice")
+    assert session.state is State.OBSERVING
+    assert [p["reason"] for p in recorder.of_type("transition_rejected")] == [
+        "promote only goes through a signed promotion"
+    ]
 
 
 def test_table_is_read_only() -> None:

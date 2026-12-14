@@ -20,11 +20,13 @@ container, which sends the engine each observation already normalized and redact
 * ``abort`` flips the session to closed: the decision's token is cancelled at once and the
   sender posts the signed ``cancel`` from its own thread. The abort waits for nobody.
 * The session's RoleBindings (C17), through the process's ``GrantSender``, which every session's
-  engine must also carry (it asks for ``grant_contain`` before an action): ``grant_observe`` when
-  the session opens, until its expiry, on the pod the resolver reports; ``revoke`` when it is
+  engine must also carry (``execute`` reads whether contain is granted, and asks for nothing):
+  ``grant_contain`` once, when a signed promotion is accepted (``promote``, ADR-015 item 4);
+  ``grant_observe`` when the session opens, until its expiry, on the pod the resolver reports; ``revoke`` when it is
   aborted (asked for at once, sent from the sender's thread) and when ``sweep`` finds it closed
   in any other way (its TTL, a conclusion), which the sweep thread does every
-  ``SWEEP_PERIOD_S``; ``regrant`` until the new expiry when ``extend`` is accepted. The granter's
+  ``SWEEP_PERIOD_S``; ``regrant`` until the new expiry when ``extend`` is accepted (for a session
+  that holds contain, waited for and recorded, ``contain_regrant``). The granter's
   reaper deletes whatever these orders miss at its ``expires-at``.
 * The evidence quota (``EvidenceQuota``): one byte budget over every session of the process,
   open and closed, counted in blocks of ``BLOCK_BYTES`` as the kubelet counts the evidence
@@ -33,8 +35,8 @@ container, which sends the engine each observation already normalized and redact
   ``sizeLimit`` (``EVIDENCE_VOLUME_BYTES``): what a compromised controller can make the engine
   write (events, opens, checkpoints) is refused with ``EvidenceQuotaExceeded`` once it would not
   fit; what ends a session (its transitions, its seal), the nonce store and up to
-  ``MAX_SENSOR_STATUSES`` distinct pod sensor statuses per session (``sensor_status``) are always
-  written, from the headroom, so the pod is never evicted for its evidence. That count is checked
+  ``MAX_SENSOR_STATUSES`` distinct sensor statuses per sensor of the session, one sensor per
+  generation (``sensor_status``), are always written, from the headroom, so the pod is never evicted for its evidence. That count is checked
   before the write and stored after it, outside the lock: concurrent status requests can pass it
   by the requests in flight (at most the engine socket's 8 general connections), a bounded
   overshoot. An event from the controller
@@ -42,8 +44,8 @@ container, which sends the engine each observation already normalized and redact
   the checkpoints written by an unsigned relayed command by ``MAX_RELAYED_CHECKPOINTS`` per
   session (``CheckpointLimit``).
 * ``engine_handlers`` answers the controller on the engine socket: ``session.record``,
-  ``session.sensor_status`` (the pod sensor's DEGRADED or UNAVAILABLE, with a fixed code of the
-  controller's stream reader, TASK-014 E4) and ``session.abort``, each argument checked as
+  ``session.sensor_status`` (a sensor's DEGRADED or UNAVAILABLE, named by its generation, with a
+  fixed code of the controller's stream reader, TASK-014 E4) and ``session.abort``, each argument checked as
   hostile input.
 """
 
@@ -65,10 +67,12 @@ from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.events.normalizer import Limits
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.promotion import PromotionRejected, PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
 from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.hunt.session import (
+    EvidenceError,
     ExtensionVerifier,
     HuntSession,
     LimitExceeded,
@@ -77,8 +81,14 @@ from bladerunner.hunt.session import (
     SessionInfo,
 )
 from bladerunner.policy.capability import OrderTarget
-from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
-from bladerunner.policy.grants import GrantSender
+from bladerunner.policy.engine import (
+    ENGINE_ACTOR,
+    GRANT_WAIT_S,
+    CancelSender,
+    EngineError,
+    PolicyEngine,
+)
+from bladerunner.policy.grants import GRANTED, GrantSender
 from bladerunner.policy.loader import Policy
 
 logger = logging.getLogger(__name__)
@@ -92,16 +102,17 @@ _OPTIONAL_KEYS: Final = frozenset({"observed_at"})
 _UNTRUSTED_KEYS: Final = frozenset({"untrusted", "quoted", "truncated", "length", "fingerprint"})
 _MAX_TEXT_LENGTH: Final = 1024 * 1024 * 1024  # as event.v1.json bounds it
 _ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
-POD_SENSOR: Final = "pod"  # the sensor of ``session.sensor_status`` (TASK-014, E4)
+POD_SENSOR: Final = "pod"  # what evidence before the generations names; read as generation 0
 SENSOR_STATES: Final = frozenset({"DEGRADED", "UNAVAILABLE"})
 _SENSORS_SOURCE: Final = "sensors"  # the session's own source, never the controller's
-# Distinct (status, code) pairs per session written from the headroom, never refused for the
-# quota; more of them are ordinary writes. Each is one small fixed-shape event. 32 holds every pair
-# the controller can declare for one session (``controller.operator.DECLARED``: 10 UNAVAILABLE
-# codes, 7 DEGRADED ones and one ``handover_gap_<n>`` per extension) and the naming of each
-# extension's sensor (``sensor_attached``): 25, with room for a few more
-# (tests/test_controller_sensors.py counts it from that list). It was 24 until round 2 of the
-# block e fix wave (``sensor_stuck_waiting``).
+# Distinct (status, code) pairs per sensor (one per generation) written from the headroom, never
+# refused for the quota; more of them are ordinary writes. Each is one small fixed-shape event.
+# 32 holds every pair the controller can declare for one sensor (``controller.operator.DECLARED``:
+# 10 UNAVAILABLE codes, 7 DEGRADED ones and one ``handover_gap_<n>`` per extension, 18 at most
+# for one sensor) and the naming of that sensor (``sensor_attached``): 19, with room for a few
+# more (tests/test_controller_sensors.py counts it from that list). The sensors of a session are
+# at most ``MAX_EXTENSIONS + 1``: 32 x 5 = 160 events of 2 KiB plus a 4 KiB block each, under 1 MiB
+# of the 256 MiB headroom per session.
 MAX_SENSOR_STATUSES: Final = 32
 _CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _CONTAINER: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
@@ -152,6 +163,11 @@ class EvidenceQuotaExceeded(Exception):
 
 class EventTooLarge(ValueError):
     """An event from the controller is over the normalizer's limit."""
+
+
+class NoSignedExtension(ValueError):
+    """An extension's sensor of a generation that no accepted signed extension of the session
+    made."""
 
 
 class CheckpointLimit(Exception):
@@ -297,12 +313,15 @@ class EngineSessions:
         clock: Clock | None = None,
         max_sessions: int = MAX_SESSIONS,
         extension_verifiers: Callable[[HuntSession], ExtensionVerifier] | None = None,
+        promotion_verifiers: Callable[[HuntSession], PromotionVerifier] | None = None,
         signer_config: str | None = None,
         evidence_quota: int = EVIDENCE_QUOTA_BYTES,
     ) -> None:
         """``extension_verifiers`` gives each session its extension verifier; without it every
-        extension is denied. ``signer_config`` is the path the process loaded its signer
-        configuration from: every session records it in ``session.json``.
+        extension is denied. ``promotion_verifiers`` gives each its promotion verifier (ADR-015);
+        without it no session is ever promoted to ``enforce``. ``signer_config`` is the path the
+        process loaded its signer configuration from: every session records it in
+        ``session.json``.
         ``evidence_quota`` is the bytes the evidence of every session may take (see the module);
         what is under ``evidence_root`` already counts."""
         if type(cancel_sender) is not CancelSender:
@@ -318,11 +337,13 @@ class EngineSessions:
         self._sender = cancel_sender
         self._grants = grant_sender
         self._extensions = extension_verifiers
+        self._promotions = promotion_verifiers
         self._signer_config = signer_config
         self._quota = EvidenceQuota.on_disk(evidence_root, evidence_quota)
         self._checkpoints: dict[str, int] = {}  # relayed checkpoints taken, per open session
+        self._extended: dict[str, int] = {}  # signed extensions accepted, per open session
         # The pod sensor's statuses written from the headroom, per session (fix round 1, I2).
-        self._sensor_statuses: dict[str, dict[tuple[str, str], str]] = {}
+        self._sensor_statuses: dict[str, dict[tuple[str, str, str], str]] = {}
         self._factory = engine_factory
         self._clock = clock or SystemClock()
         self._max = max_sessions
@@ -350,6 +371,7 @@ class EngineSessions:
         for session_id in [i for i, (s, _) in self._sessions.items() if s.state is State.CLOSED]:
             del self._sessions[session_id]
             self._checkpoints.pop(session_id, None)
+            self._extended.pop(session_id, None)
             self._sensor_statuses.pop(session_id, None)
             with self._revoke_lock:
                 asked = session_id in self._revoke_asked
@@ -384,9 +406,11 @@ class EngineSessions:
         name: str,
         ttl: timedelta,
         opened_by: str,
-        mode: Mode = Mode.OBSERVE,
     ) -> HuntSession:
-        """Open a session on one object of the configured cluster, with its policy engine."""
+        """Open a session on one object of the configured cluster, with its policy engine.
+
+        Always in ``observe`` (ADR-015): only a signed promotion (``promote``) makes it ``enforce``.
+        """
         scope = Scope(cluster=self._cluster, namespace=namespace, kind=kind, name=name)
         with self._lock:
             if len(self._open_ones()) >= self._max:
@@ -398,7 +422,7 @@ class EngineSessions:
                 opened_by=opened_by,
                 open_recorder=self._store,
                 policy=self._policy.ref(),
-                mode=mode,
+                mode=Mode.OBSERVE,
                 clock=self._clock,
                 extension_verifier_factory=self._extensions,
                 signer_config=self._signer_config,
@@ -414,6 +438,8 @@ class EngineSessions:
                 if getattr(engine, "_grant_sender", None) is not self._grants:
                     raise EngineError("the session's engine does not carry the grant sender")
                 engine.bind(session)
+                if self._promotions is not None:
+                    session.bind_promotion_verifier(self._promotions(session))
             except Exception:
                 session.apply(Event.ABORT, actor="engine", detail="engine_not_built")
                 raise
@@ -464,11 +490,20 @@ class EngineSessions:
         self._quota.require(size + EVENT_ENVELOPE_BYTES)
         return session.record(source, type, event, sensor=sensor)
 
+    def _headroom_left(self, session_id: str, sensor: str) -> bool:
+        """Whether ``sensor`` (a generation's) may still write a status from the headroom. Under
+        the lock."""
+        known = self._sensor_statuses.setdefault(session_id, {})
+        return sum(1 for key in known if key[0] == sensor) < MAX_SENSOR_STATUSES
+
     def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> str:
         """Record that a signed extension's sensor (``br-sensor-<session>-<n>``) was attached,
         sharing ``target_container``'s process namespace (TASK-014 E7); ``ValueError`` for any
-        other sensor or a container name that is not one, ``KeyError`` if it is not open. Like
-        the sensor statuses, it is written from the headroom within ``MAX_SENSOR_STATUSES``."""
+        other sensor or a container name that is not one, ``KeyError`` if it is not open, and
+        ``NoSignedExtension`` for a generation past the signed extensions the session accepted:
+        an attach nobody signed for never ends the earlier sensor's unavailability in the windows.
+        Like the sensor statuses, it is written from the headroom within ``MAX_SENSOR_STATUSES``
+        of its generation."""
         if not _own_sensor(session_id, sensor, extension=True) or not _CONTAINER.fullmatch(
             target_container
         ):
@@ -476,40 +511,48 @@ class EngineSessions:
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
-        key = ("AVAILABLE", sensor)
+        parsed = parse_sensor_name(sensor)
+        with self._lock:
+            accepted = self._extended.get(session_id, 0)
+        if parsed is None or parsed[1] > accepted:
+            raise NoSignedExtension("no signed extension of the session made this sensor")
+        key = (sensor, "AVAILABLE", "")
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
             if key in known:
                 return known[key]
-            if len(known) >= MAX_SENSOR_STATUSES:
+            if not self._headroom_left(session_id, sensor):
                 self._quota.require(EVENT_ENVELOPE_BYTES)
         citation = session.record_sensor_attached(sensor, target_container)
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
-            if len(known) < MAX_SENSOR_STATUSES:
+            if self._headroom_left(session_id, sensor):
                 known[key] = citation
         return citation
 
-    def sensor_status(self, session_id: str, status: str, reason: str) -> str:
-        """Record the controller's ``DEGRADED`` or ``UNAVAILABLE`` for the session's pod sensor
-        (TASK-014, E4), with the controller's fixed code; ``KeyError`` if it is not open."""
+    def sensor_status(self, session_id: str, sensor: str, status: str, reason: str) -> str:
+        """Record the controller's ``DEGRADED`` or ``UNAVAILABLE`` for ``sensor``, one of the
+        session's own (``br-sensor-<session>[-<n>]``, a generation's), with the controller's fixed
+        code (TASK-014, E4); ``ValueError`` for any other sensor, ``KeyError`` if it is not open."""
+        if not _own_sensor(session_id, sensor, extension=None):
+            raise ValueError("not a sensor of this session")
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
-        key = (status, reason)
+        key = (sensor, status, reason)
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
             if key in known:
                 return known[key]  # a repeat writes nothing more
-            if len(known) >= MAX_SENSOR_STATUSES:
+            if not self._headroom_left(session_id, sensor):
                 # Past the bound a status is an ordinary write: under the quota.
                 self._quota.require(EVENT_ENVELOPE_BYTES)
         # Within the bound it is written from the headroom, like a transition: the declaration
         # that the sensor's data stopped must be recorded even once the quota is spent.
-        citation = session.record_unavailable(POD_SENSOR, reason, status=status)
+        citation = session.record_unavailable(sensor, reason, status=status)
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
-            if len(known) < MAX_SENSOR_STATUSES:
+            if self._headroom_left(session_id, sensor):
                 known[key] = citation
         return citation
 
@@ -539,12 +582,69 @@ class EngineSessions:
         self, session_id: str, extra: timedelta, *, actor: str, approval: ApprovalRequest
     ) -> None:
         """Extend the session's TTL (``ExtensionRejected`` if refused), then regrant its
-        bindings until the new expiry."""
+        bindings until the new expiry. A session that holds contain is regranted marked promoted,
+        and the granter's answer is waited for and recorded (``contain_regrant``) with the scope
+        it answered: a regrant never moves it. If it was not granted, contain ends at its old
+        expiry: ``GrantSender.contain_granted`` is False from then on, and no action runs."""
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
         session.extend_ttl(extra, actor=actor, approval=approval)
-        self._grants.regrant(session_id, int(session.expires_at.timestamp()))
+        with self._lock:
+            self._extended[session_id] = self._extended.get(session_id, 0) + 1
+        until = int(session.expires_at.timestamp())
+        if not self._grants.contain_granted(session_id):
+            self._grants.regrant(session_id, until)
+            return
+        answer, outcome = self._grants.ask_regrant(session_id, until, wait_s=GRANT_WAIT_S)
+        scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
+        try:
+            session.record_contain_regrant(answer, outcome, until, scope)
+        except (PromotionRejected, EvidenceError) as exc:
+            logger.error(
+                "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
+            )
+
+    def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> tuple[str, str]:
+        """Promote the session to ``enforce`` with a signed ``promote_enforce`` approval
+        (``PromotionRejected`` if refused; ``KeyError`` if it is not open). Returns the granter's
+        answer to the contain grant and the sender's outcome, which the operator is shown.
+
+        Then, once (ADR-015 item 4): ask the granter for the contain binding, marked promoted, and
+        record its answer and the scope it resolved (``contain_grant``); and evaluate an open proposal again, on a new
+        checkpoint. Neither is ever done for a session that is not in ``enforce``."""
+        session = self._session(session_id)
+        engine = self.engine(session_id)
+        if session is None or engine is None:
+            raise KeyError(session_id)
+        session.promote(actor=actor, approval=approval)
+        if session.mode is not Mode.ENFORCE:  # explicit: an observe session never holds contain
+            return "refused", "not_promoted"
+        until = int(session.expires_at.timestamp())
+        answer, outcome = self._grants.ask_contain(session_id, until, wait_s=GRANT_WAIT_S)
+        scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
+        try:
+            session.record_contain_grant(answer, outcome, until, scope)
+        except (PromotionRejected, EvidenceError) as exc:
+            logger.error(
+                "%s: the contain answer was not recorded: %s", session_id, type(exc).__name__
+            )
+        self._evaluate_again(session_id, session, engine)
+        return answer, outcome
+
+    def _evaluate_again(self, session_id: str, session: HuntSession, engine: PolicyEngine) -> None:
+        """The open proposal, if any, decided again after the promotion, on a new checkpoint."""
+        proposal = session.current_proposal
+        if proposal is None:
+            return
+        try:
+            self.allow_checkpoint(session_id)
+            session.checkpoint(actor=ENGINE_ACTOR, proposal_id=proposal.proposal_id)
+            engine.decide(proposal.proposal_id)
+        except Exception as exc:  # noqa: BLE001 - the promotion stands; the reason is logged
+            logger.error(
+                "%s: the open proposal was not evaluated again: %s", session_id, type(exc).__name__
+            )
 
     def sweep(self) -> None:
         """Forget the sessions that are closed, and ask for their revoke."""
@@ -637,13 +737,17 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
         return {"sessions": sessions.summary(), "pending_revokes": sessions.pending_revokes()}
 
     def sensor_status(args: Mapping[str, object]) -> object:
-        if set(args) != {"session_id", "status", "reason"}:
+        if set(args) != {"session_id", "sensor", "status", "reason"}:
             raise RequestRefused("bad_request")
-        session_id, state, reason = (_text(args, n) for n in ("session_id", "status", "reason"))
+        session_id, sensor, state, reason = (
+            _text(args, n) for n in ("session_id", "sensor", "status", "reason")
+        )
         if state not in SENSOR_STATES or not _CODE.fullmatch(reason):
             raise RequestRefused("bad_request")
         try:
-            citation = sessions.sensor_status(session_id, state, reason)
+            citation = sessions.sensor_status(session_id, sensor, state, reason)
+        except ValueError:
+            raise RequestRefused("bad_request") from None
         except KeyError:
             raise RequestRefused("no_session") from None
         except EvidenceQuotaExceeded:
@@ -658,6 +762,8 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
         )
         try:
             citation = sessions.sensor_attached(session_id, sensor, target)
+        except NoSignedExtension:
+            raise RequestRefused("no_signed_extension") from None
         except ValueError:
             raise RequestRefused("bad_request") from None
         except KeyError:

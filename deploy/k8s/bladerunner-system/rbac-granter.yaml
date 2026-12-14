@@ -1,17 +1,21 @@
-# The granter (ADR-014, D5): in each huntable namespace it creates and deletes the session
-# RoleBindings and the session's observe Role (TASK-014, E5: br-<session>-observe, whose two rules
-# name the target pod only). Never update or patch: a TTL extension deletes and creates again
-# (regrant).
+# The granter (ADR-014, D5; ADR-015 item 5): in each huntable namespace it creates and deletes
+# the session RoleBindings and the session's Roles: br-<session>-observe (TASK-014, E5: two rules
+# that name the target pod only) and br-<session>-contain (ADR-015: rules that name the target pod,
+# its owners and the session's isolation policy). Never update or patch: a TTL extension deletes
+# and creates again (regrant).
 # - roles: escalate is the API's minimum to create a Role with rights the granter does not hold;
-#   holding them instead would let the granter read the log of, and attach to, every pod of the
-#   namespace. bind lets it bind that Role. escalate cannot take resourceNames: the API checks it
-#   on a Role create, whose request names no object. bind is checked against the roleRef's name
-#   and would honour resourceNames, but that name is per session (br-<session>-observe), so no
-#   fixed list fits. Both are therefore pinned by admission: the bladerunner-session-role policy
-#   fixes the shape of every Role the granter creates, and the bladerunner-session-rolebinding
-#   policy what every binding it creates may refer to. If either policy or its binding is absent,
-#   nothing else bounds these two verbs (SECURITY.md, ADR-014 second correction).
-# - clusterroles: bind on bladerunner-session-contain only.
+#   holding them instead would let the granter read the log of, attach to and patch every pod of
+#   the namespace. bind lets it bind that Role. escalate cannot take resourceNames: the API checks
+#   it on a Role create, whose request names no object. bind is checked against the roleRef's
+#   name and would honour resourceNames, but that name is per session, so no fixed list fits.
+#   Both are therefore pinned by admission: the bladerunner-session-role policy fixes the shape of
+#   every Role the granter creates, and the bladerunner-session-rolebinding policy what every
+#   binding it creates may refer to. If either policy or its binding is absent, nothing else
+#   bounds these two verbs (SECURITY.md, ADR-014 second correction).
+# - pods, replicasets, deployments (get) and horizontalpodautoscalers (list): the reads with which
+#   it resolves what a contain grant names, never from the order (ADR-015 item 5). get on pods
+#   lets it read the literal env of the pods it may hunt (SECURITY.md).
+# - No cluster role: the namespace-wide bladerunner-session-contain is gone.
 # Declared (SECURITY.md): it can delete other rolebindings and roles of these namespaces, a
 # denial of service, not an escalation.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -28,10 +32,18 @@ rules:
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["roles"]
     verbs: ["create", "delete", "get", "list", "escalate", "bind"]
-  - apiGroups: ["rbac.authorization.k8s.io"]
-    resources: ["clusterroles"]
-    verbs: ["bind"]
-    resourceNames: ["bladerunner-session-contain"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

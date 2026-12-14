@@ -80,8 +80,8 @@ def test_the_shipped_policy_loads(policy_dir: Path) -> None:
     assert policy.rung_actions[Rung.SUSPEND] == (ActionName.SUSPEND,)
     assert policy.rung_actions[Rung.REVOKE] == (ActionName.REVOKE_ACCESS, ActionName.SCALE_TO_ZERO)
     assert Rung.OBSERVE not in policy.rung_actions
-    assert policy.signer_roles["operator"] == frozenset({3, "extend_ttl"})
-    assert policy.signer_roles["security"] == frozenset({3, 4, "extend_ttl"})
+    assert policy.signer_roles["operator"] == frozenset({3, "extend_ttl", "promote_enforce"})
+    assert policy.signer_roles["security"] == frozenset({3, 4, "extend_ttl", "promote_enforce"})
     assert policy.signature_required_rungs == frozenset({3, 4})
     assert policy.two_person_rungs == frozenset({4})
     assert policy.approval_validity == timedelta(seconds=600)
@@ -378,6 +378,7 @@ def test_a_loosened_schema_cannot_let_a_non_object_policy_through(policy_dir: Pa
         ("policy.json", lambda d: d["signer_roles"].update({"operator": [0]})),
         ("policy.json", lambda d: d["signer_roles"].update({"operator": [5]})),
         ("policy.json", lambda d: d["signer_roles"].update({"operator": ["extend"]})),
+        ("policy.json", lambda d: d["signer_roles"].update({"operator": ["promote"]})),
         ("policy.json", lambda d: d["signer_roles"].update({"operator": [True]})),
         ("policy.json", lambda d: d["deadlines"].pop("verifying_s")),
         ("policy.json", lambda d: d["deadlines"].update(extra=1)),
@@ -836,3 +837,11 @@ def test_the_module_floors_cannot_be_changed_at_run_time() -> None:
     with pytest.raises(TypeError):
         floor[Rung.TERMINATE] = 0  # type: ignore[index]
     assert type(loader_module.MUST_BE_SIGNED) is frozenset
+
+
+def test_promote_enforce_is_a_signer_right(policy_dir: Path) -> None:
+    # ADR-015: who may promote a session to enforce is a right of its own, by role.
+    edit(policy_dir, "policy.json", lambda d: d["signer_roles"].update({"operator": [3]}))
+    policy = load_policy(policy_dir)
+    assert "promote_enforce" not in policy.signer_roles["operator"]
+    assert "promote_enforce" in policy.signer_roles["security"]

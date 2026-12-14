@@ -6,12 +6,22 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
 ``GrantSender`` turns what the engine asks for into signed orders (``policy.capability``):
 
 * ``grant_observe`` when a session opens (``engine.sessions``);
-* ``grant_contain`` when the policy engine authorizes containment, just before the actuator is
-  called: the only call that waits for the granter's answer, at most ``wait_s``. A grant whose
+* ``grant_contain`` (``ask_contain``) once, when a signed promotion to ``enforce`` is accepted
+  (ADR-015 item 4), marked ``promoted``: the only call that waits for the granter's answer, at
+  most ``wait_s``. Its answer is ``granted``, ``refused`` or ``unknown`` (no answer came, or the
+  granter's own API failed after it may have changed the binding: the binding may exist), and ``contain_granted`` remembers a grant until the revoke; ``execute``
+  asks nothing more. The granter answers a grant with the scope it resolved itself (ADR-015
+  item 5), which ``contain_scope`` keeps until the revoke and the engine records; a scope that
+  does not name the order's pod and the session's isolation policy is not read as a grant
+  (``unknown``), and neither is an ok that names no scope (``scope_missing``). A grant whose
   waiter gave up before it left is never sent (``waiter_gone``); one already on its way is waited
   for to its answer, within the post's own timeout (V1 fix wave V5): what the engine records and
   what the cluster holds agree;
-* ``regrant`` when a signed extension is accepted;
+* ``regrant`` when a signed extension is accepted. For a session that holds contain it is
+  ``ask_regrant``: marked promoted and waited for as ``ask_contain``; a grant answers the same
+  scope (any other, or none, is ``unknown``), and only a grant moves the end of contain to the new expiry.
+  Otherwise the contain binding expires when it did, and ``contain_granted`` turns False then:
+  it holds only until the expiry last granted to the contain binding;
 * ``revoke`` when the session closes, is aborted or its TTL expires.
 
 Orders leave one at a time, in the order they were asked for, from the sender's thread
@@ -40,17 +50,22 @@ grant that was already made ``already_granted`` (``k8s.granter``).
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
 from bladerunner.policy.capability import KIND_GRANT, OrderKey, OrderTarget, new_order, sign_order
-from bladerunner.policy.remote import parse_url, post_envelope
+from bladerunner.policy.remote import parse_url, post_grant_envelope
 
 logger = logging.getLogger(__name__)
+
+# The granter's own failures that may come after it changed the binding (it may have deleted and
+# made it again before the API failed): its answer is unknown, never refused.
+_MAYBE_CHANGED: Final = re.compile(r"^(api_unreachable|malformed_answer|api_error_5[0-9]{2})$")
 
 GRANT_OBSERVE: Final = "grant_observe"
 GRANT_CONTAIN: Final = "grant_contain"
@@ -71,8 +86,15 @@ NOTHING_GRANTED: Final = "nothing_granted"
 GRANT_RETRY_S: Final = 60.0  # how long a lost grant_observe is sent again
 RETRY_GIVEN_UP: Final = "retry_given_up"
 WAITER_GONE: Final = "waiter_gone"  # a grant_contain whose waiter gave up before it left
+NOT_QUEUED: Final = "not_queued"  # too many orders waited: never sent
+SCOPE_MISSING: Final = "scope_missing"  # an ok to a contain order that names no scope
+GRANTED: Final = "granted"
+REFUSED: Final = "refused"
+UNKNOWN: Final = "unknown"
 
 TargetSource = Callable[[], "OrderTarget | None"]
+# What a post answers: ``(ok, detail)``, or ``(ok, detail, scope)`` from the granter.
+GrantPost = Callable[[str, bytes, float], Sequence[object]]
 
 
 @dataclass
@@ -83,6 +105,8 @@ class _Pending:
     done: threading.Event | None = None
     ok: list[bool] = field(default_factory=list)
     started: bool = False  # it left the queue: on its way to the granter
+    outcome: list[str] = field(default_factory=list)
+    promoted: bool | None = None
     abandoned: bool = False  # its waiter gave up before it left: never sent
 
 
@@ -112,7 +136,7 @@ class GrantSender:
         timeout_s: float = 2.0,
         poll_s: float = 0.05,
         clock: Callable[[], float] = time.time,
-        post: Callable[[str, bytes, float], tuple[bool, str]] | None = None,
+        post: GrantPost | None = None,
         max_pending: int = MAX_PENDING,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -124,8 +148,8 @@ class GrantSender:
         if type(max_pending) is not int or max_pending <= 0:
             raise ValueError("max_pending must be a positive integer")
 
-        def post_http(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
-            return post_envelope(host, port, envelope, timeout_s)
+        def post_http(url: str, envelope: bytes, timeout_s: float) -> Sequence[object]:
+            return post_grant_envelope(host, port, envelope, timeout_s)
 
         self._key = key
         self._url = url
@@ -144,6 +168,9 @@ class GrantSender:
         self._revokes: dict[str, _Revoke] = {}  # not yet acknowledged, one per session
         self._retries: dict[str, _Retry] = {}  # grant_observe not yet acknowledged (W5)
         self._expiry: dict[str, int] = {}  # the latest expiry sent for each session
+        self._contained: set[str] = set()  # sessions whose contain grant was granted
+        self._contain_until: dict[str, int] = {}  # the expiry granted to each contain binding
+        self._scopes: dict[str, dict[str, object]] = {}  # the scope of each contain grant
         self._outcomes: deque[tuple[str, str, str]] = deque(maxlen=MAX_GRANT_OUTCOMES)
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -162,25 +189,67 @@ class GrantSender:
     def regrant(self, session_id: str, expires_at: int) -> None:
         self._enqueue(_Pending(session_id, REGRANT, expires_at))
 
-    def grant_contain(self, session_id: str, expires_at: int, *, wait_s: float) -> bool:
-        """Grant containment and wait for the granter, at most ``wait_s``: True if granted."""
+    def ask_contain(self, session_id: str, expires_at: int, *, wait_s: float) -> tuple[str, str]:
+        """Grant containment to a promoted session and wait for the granter, at most ``wait_s``.
+
+        Returns the answer (``granted``, ``refused``, or ``unknown`` when no answer came and the
+        binding may exist) and the sender's outcome. An order never sent is ``refused``: the
+        cluster holds no binding, and the evidence says so."""
+        return self._ask(session_id, GRANT_CONTAIN, expires_at, wait_s)
+
+    def ask_regrant(self, session_id: str, expires_at: int, *, wait_s: float) -> tuple[str, str]:
+        """Regrant a session that holds contain (a signed extension), marked promoted, and wait
+        for the granter as ``ask_contain`` does. Only a ``granted`` answer moves the end of
+        contain to ``expires_at``; otherwise the contain binding expires when it did, and
+        ``contain_granted`` turns False then."""
+        return self._ask(session_id, REGRANT, expires_at, wait_s)
+
+    def _ask(self, session_id: str, action: str, expires_at: int, wait_s: float) -> tuple[str, str]:
         done = threading.Event()
-        pending = _Pending(session_id, GRANT_CONTAIN, expires_at, done)
+        pending = _Pending(session_id, action, expires_at, done, promoted=True)
         if not self._enqueue(pending):
-            return False
+            return REFUSED, NOT_QUEUED
         if not done.wait(wait_s):
             with self._lock:
                 pending.abandoned = not pending.started
             if pending.abandoned:
-                return False  # never sent: the evidence's "not granted" is what the cluster holds
+                return REFUSED, WAITER_GONE  # never sent: nothing was granted
             done.wait(self._timeout_s + 1.0)  # on its way: its answer, within the post's timeout
-        return pending.ok == [True]
+        if not pending.outcome:
+            return UNKNOWN, SEND_FAILED
+        outcome = pending.outcome[0]
+        if pending.ok == [True]:
+            with self._lock:
+                if session_id not in self._revoked and (
+                    action == GRANT_CONTAIN or session_id in self._contained
+                ):
+                    self._contained.add(session_id)
+                    self._contain_until[session_id] = expires_at
+            return GRANTED, outcome
+        return (UNKNOWN if _maybe_granted(outcome) else REFUSED), outcome
+
+    def contain_granted(self, session_id: str) -> bool:
+        """Whether the session's contain grant was granted, not revoked since, and its binding
+        has not reached the expiry the granter last granted it (a refused regrant leaves it)."""
+        with self._lock:
+            until = self._contain_until.get(session_id)
+            contained = session_id in self._contained
+        return contained and until is not None and self._clock() < until
+
+    def contain_scope(self, session_id: str) -> dict[str, object] | None:
+        """The scope the granter answered to the session's contain grant, until the revoke."""
+        with self._lock:
+            scope = self._scopes.get(session_id)
+            return None if scope is None else dict(scope)
 
     def revoke(self, session_id: str) -> None:
         """Revoke the session's bindings. Never waits and is never dropped: no later grant of it
         is sent, and it is sent again until acknowledged."""
         with self._lock:
             self._revoked[session_id] = None
+            self._contained.discard(session_id)
+            self._contain_until.pop(session_id, None)
+            self._scopes.pop(session_id, None)
             while len(self._revoked) > MAX_REVOKED:
                 self._revoked.popitem(last=False)
             self._revokes.setdefault(session_id, _Revoke())
@@ -290,6 +359,7 @@ class GrantSender:
             ok, outcome = self._carry(pending)
         finally:
             pending.ok.append(ok)
+            pending.outcome.append(outcome)
             with self._lock:
                 self._outcomes.append((pending.session_id, pending.action, outcome))
                 retried = pending.action == GRANT_OBSERVE and outcome != SESSION_REVOKED
@@ -316,10 +386,17 @@ class GrantSender:
         with self._lock:
             latest = self._expiry.get(session_id, 0)
             self._expiry[session_id] = max(latest, pending.expires_at)
-        return self._post_order(session_id, pending.action, target, pending.expires_at)
+        return self._post_order(
+            session_id, pending.action, target, pending.expires_at, pending.promoted
+        )
 
     def _post_order(
-        self, session_id: str, action: str, target: OrderTarget, expires_at: int | None
+        self,
+        session_id: str,
+        action: str,
+        target: OrderTarget,
+        expires_at: int | None,
+        promoted: bool | None = None,
     ) -> tuple[bool, str]:
         try:
             order = new_order(
@@ -330,13 +407,45 @@ class GrantSender:
                 target=target,
                 now=self._clock(),
                 expires_at=expires_at,
+                promoted=promoted,
             )
-            ok, outcome = self._post(self._url, sign_order(self._key, order), self._timeout_s)
+            answer = self._post(self._url, sign_order(self._key, order), self._timeout_s)
+            ok, outcome = answer[0], answer[1]
+            if type(ok) is not bool or type(outcome) is not str:
+                raise ValueError("the granter's answer is malformed")
+            scope = answer[2] if len(answer) > 2 else None
+            if scope is not None:
+                self._keep_scope(session_id, action, target, ok, scope)
+            elif ok and (action == GRANT_CONTAIN or (action == REGRANT and promoted is True)):
+                # The granter answers every contain grant with its scope: absence is not granted.
+                logger.error("%s: %s answered ok without a scope", session_id, action)
+                return False, SCOPE_MISSING
         except Exception as exc:  # noqa: BLE001 - a failed send is recorded, never raised
             logger.error("%s: %s was not sent: %s", session_id, action, type(exc).__name__)
             return False, SEND_FAILED
         logger.info("%s: %s sent, the granter answered %s", session_id, action, outcome)
         return ok, outcome
+
+    def _keep_scope(
+        self, session_id: str, action: str, target: OrderTarget, ok: bool, scope: object
+    ) -> None:
+        """Keep a contain grant's scope if it names the order's pod and the session's isolation
+        policy, and a regrant's if it is the scope kept for the grant (a regrant never moves it);
+        ``ValueError`` otherwise (the answer is then not read as a grant)."""
+        pod = scope.get("pod") if type(scope) is dict else None
+        if (
+            action not in (GRANT_CONTAIN, REGRANT)
+            or ok is not True
+            or type(scope) is not dict
+            or pod != {"name": target.name, "uid": target.uid}
+            or scope.get("isolation_policy") != f"br-{session_id}-isolate"
+        ):
+            raise ValueError("the scope is not this grant's")
+        with self._lock:
+            if action == REGRANT and self._scopes.get(session_id) != scope:
+                raise ValueError("a regrant answered another scope")
+            if session_id not in self._revoked:
+                self._scopes[session_id] = dict(scope)
 
     def _target(self, session_id: str) -> OrderTarget | None:
         with self._lock:
@@ -381,3 +490,9 @@ class GrantSender:
             self.send_pending(force=True)
             if self.pending_revokes():
                 time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+
+
+def _maybe_granted(outcome: str) -> bool:
+    """Whether a contain answer that is not a grant may still have left a binding: no answer, an
+    ok without a scope, or the granter's own failure after a possible change."""
+    return outcome in (SEND_FAILED, SCOPE_MISSING) or _MAYBE_CHANGED.fullmatch(outcome) is not None

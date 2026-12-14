@@ -1,13 +1,21 @@
-# The shape of a session's observe Role (TASK-014, E5; diseño D6). It applies to every role
-# named br-hs-<16 hex>-observe or labelled with a session, and to every role the granter creates,
-# whatever its name (the granter holds escalate on roles, which this policy bounds). Such a Role
-# must:
+# The shape of a session's Roles: br-<session>-observe (TASK-014, E5; diseño D6) and
+# br-<session>-contain (ADR-015 items 5 and 6). It applies to every role named
+# br-hs-<16 hex>-(observe|contain) or labelled with a session, and to every role the granter
+# creates, whatever its name (the granter holds escalate on roles, which this policy bounds).
+# Such a Role must:
 # - be created by the granter;
-# - be named br-<session>-observe, with the session label, the observe mode label, the target-pod
+# - be named br-<session>-<mode>, with the session label, the mode label, the target-pod
 #   annotation and an expires-at annotation (RFC 3339, UTC) at most 8 hours after its creation;
-# - hold exactly two rules, each with the core API group, one resource, one verb and one
+# - observe: hold exactly two rules, each with the core API group, one resource, one verb and one
 #   resourceName equal to the target-pod annotation: patch on pods/ephemeralcontainers (the
-#   sensor, checked again by bladerunner-sensor-attach) and get on pods/log (its stream).
+#   sensor, checked again by bladerunner-sensor-attach) and get on pods/log (its stream);
+# - contain: hold exactly, in this order, the rules of ADR-015 item 5, each with one API group,
+#   one resource, fixed verbs and, but for create, one resourceName equal to its annotation:
+#   get, patch on the target pod; get on its ReplicaSet; get, patch on its Deployment; get, patch
+#   on its HPA; get, delete on the isolation policy br-<session>-isolate; create on
+#   crd.projectcalico.org networkpolicies (pinned by bladerunner-isolation-policy). An owner whose
+#   annotation is absent has no rule (a Deployment needs its ReplicaSet, an HPA its Deployment).
+#   Each rule is read as "group|resource|verbs|names" and the list must equal the expected one.
 # The RoleBinding that refers to it is checked by bladerunner-session-rolebinding. An evaluation
 # error denies (failurePolicy Fail).
 apiVersion: admissionregistration.k8s.io/v1
@@ -27,7 +35,7 @@ spec:
   matchConditions:
     - name: session-role-or-granter
       expression: >-
-        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-observe$') ||
+        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-(observe|contain)$') ||
         (has(object.metadata.labels) && 'bladerunner.io/session' in object.metadata.labels) ||
         request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
   variables:
@@ -38,27 +46,60 @@ spec:
     - name: session
       expression: >-
         'bladerunner.io/session' in variables.labels ? variables.labels['bladerunner.io/session'] : ''
+    - name: mode
+      expression: >-
+        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-contain$') ? 'contain' : 'observe'
     - name: pod
       expression: >-
         'bladerunner.io/target-pod' in variables.annotations ?
         variables.annotations['bladerunner.io/target-pod'] : ''
+    - name: isolation
+      expression: "'br-' + variables.session + '-isolate'"
+    - name: replicaset
+      expression: >-
+        'bladerunner.io/owner-replicaset' in variables.annotations ?
+        variables.annotations['bladerunner.io/owner-replicaset'] : ''
+    - name: deployment
+      expression: >-
+        'bladerunner.io/owner-deployment' in variables.annotations ?
+        variables.annotations['bladerunner.io/owner-deployment'] : ''
+    - name: hpa
+      expression: >-
+        'bladerunner.io/hpa' in variables.annotations ?
+        variables.annotations['bladerunner.io/hpa'] : ''
     - name: rules
       expression: "has(object.rules) ? object.rules : []"
+    - name: signatures
+      expression: >-
+        variables.rules.map(r,
+          r.apiGroups[0] + '|' + r.resources[0] + '|' + r.verbs.join(',') + '|' +
+          (has(r.resourceNames) ? r.resourceNames.join(',') : ''))
+    - name: expected
+      expression: >-
+        ['|pods|get,patch|' + variables.pod] +
+        (variables.replicaset != '' ? ['apps|replicasets|get|' + variables.replicaset] : []) +
+        (variables.deployment != '' ? ['apps|deployments|get,patch|' + variables.deployment] : []) +
+        (variables.hpa != '' ? ['autoscaling|horizontalpodautoscalers|get,patch|' + variables.hpa] : []) +
+        ['crd.projectcalico.org|networkpolicies|get,delete|' + variables.isolation,
+         'crd.projectcalico.org|networkpolicies|create|']
   validations:
     - expression: >-
         request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
       message: only the granter creates session roles
     - expression: >-
         variables.session.matches('^hs-[0-9a-f]{16}$') &&
-        object.metadata.name == 'br-' + variables.session + '-observe' &&
-        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-observe$') &&
+        object.metadata.name == 'br-' + variables.session + '-' + variables.mode &&
+        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-(observe|contain)$') &&
         'bladerunner.io/mode' in variables.labels &&
-        variables.labels['bladerunner.io/mode'] == 'observe'
-      message: a session role is named br-<session>-observe and carries its session and mode labels
+        variables.labels['bladerunner.io/mode'] == variables.mode
+      message: >-
+        a session role is named br-<session>-observe or br-<session>-contain and carries its
+        session and mode labels
     - expression: >-
         variables.pod.matches('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
       message: a session role names its target pod
     - expression: >-
+        variables.mode != 'observe' || (
         size(object.rules) == 2 &&
         variables.rules.all(r,
           has(r.apiGroups) && r.apiGroups == [''] &&
@@ -68,10 +109,33 @@ spec:
           !has(r.nonResourceURLs)) &&
         variables.rules.exists(r,
           r.resources[0] == 'pods/ephemeralcontainers' && r.verbs[0] == 'patch') &&
-        variables.rules.exists(r, r.resources[0] == 'pods/log' && r.verbs[0] == 'get')
+        variables.rules.exists(r, r.resources[0] == 'pods/log' && r.verbs[0] == 'get'))
       message: >-
         a session role holds exactly patch on pods/ephemeralcontainers and get on pods/log, each
         with one resourceName, its target pod
+    - expression: >-
+        variables.mode != 'contain' || (
+        'bladerunner.io/isolation-policy' in variables.annotations &&
+        variables.annotations['bladerunner.io/isolation-policy'] == variables.isolation &&
+        [variables.replicaset, variables.deployment, variables.hpa].all(n,
+          n == '' || n.matches('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')) &&
+        (variables.deployment == '' || variables.replicaset != '') &&
+        (variables.hpa == '' || variables.deployment != ''))
+      message: >-
+        a contain role names its isolation policy br-<session>-isolate and owners that are DNS
+        names, each with its parent
+    - expression: >-
+        variables.mode != 'contain' || (
+        variables.rules.all(r,
+          has(r.apiGroups) && size(r.apiGroups) == 1 &&
+          has(r.resources) && size(r.resources) == 1 &&
+          has(r.verbs) && r.verbs.all(v, v.matches('^[a-z]+$')) &&
+          (!has(r.resourceNames) || size(r.resourceNames) == 1) &&
+          !has(r.nonResourceURLs)) &&
+        variables.signatures == variables.expected)
+      message: >-
+        a contain role holds exactly the rules of its target pod, owners and isolation policy,
+        each with one group, one resource and one resourceName (none for create)
     - expression: >-
         'bladerunner.io/expires-at' in variables.annotations &&
         variables.annotations['bladerunner.io/expires-at'].matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') &&

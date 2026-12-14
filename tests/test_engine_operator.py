@@ -14,7 +14,7 @@ import pytest
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.operator import CLOSE_DETAIL
 from bladerunner.hunt.lifecycle import State
-from tests.operator_rig import FakeContainmentChecker, OperatorRig
+from tests.operator_rig import FakeContainmentChecker, OperatorRig, actions_accepted
 
 
 @pytest.fixture
@@ -61,20 +61,49 @@ def test_a_session_opens_in_observe_and_prepares(rig: OperatorRig) -> None:
     assert rig.call("session.status", session_id=opened["session_id"])["mode"] == "observe"
 
 
-def test_enforce_without_the_policy_is_refused_and_nothing_opens(rig: OperatorRig) -> None:
-    assert refused(rig, "session.open", **OPEN, mode="enforce", policy=None) == (
-        "enforce_needs_policy"
-    )
-    assert refused(rig, "session.open", **OPEN, mode="enforce", policy="1999.1.0") == (
-        "policy_mismatch"
-    )
+@pytest.mark.parametrize("policy", [None, "loaded", "1999.1.0"])
+@pytest.mark.parametrize("changes", [{}, {"kind": "Deployment"}, {"ttl_s": 0}])
+def test_an_enforce_open_is_refused_with_a_fixed_code(
+    rig: OperatorRig, policy: str | None, changes: dict[str, object]
+) -> None:
+    # ADR-015 item 1: every session opens in observe, whatever else the open carries.
+    named = rig.policy.version if policy == "loaded" else policy
+    args = {**OPEN, **changes, "mode": "enforce", "policy": named}
+    assert refused(rig, "session.open", **args) == "open_is_observe_only"
     assert rig.call("status") == {"sessions": [], "pending_revokes": []}
     assert not rig.root.exists() or not list(rig.root.iterdir())
+    assert rig.grants.outcomes() == []  # no grant_observe either
 
 
-def test_enforce_names_the_policy_the_engine_runs(rig: OperatorRig) -> None:
-    opened = rig.call("session.open", **OPEN, mode="enforce", policy=rig.policy.version)
-    assert (opened["mode"], opened["policy_version"]) == ("enforce", rig.policy.version)
+def test_a_signed_promotion_through_the_socket(signed: OperatorRig) -> None:
+    session_id = signed.start("observe")
+    asked = signed.call("session.promotion_request", session_id=session_id, actor="carol")
+    request = asked["request"]
+    assert '"action":"promote_enforce"' in request and '"rung":0' in request
+    status = signed.call("session.status", session_id=session_id)
+    assert asked["session_expires_at"] == status["expires_at"]
+    forged = ["-----BEGIN SSH SIGNATURE-----\nforged\n-----END SSH SIGNATURE-----\n"]
+    args = {"session_id": session_id, "actor": "carol", "request": request}
+    assert refused(signed, "session.promote", **args, signatures=forged) == "promotion_rejected"
+    assert signed.call("session.status", session_id=session_id)["mode"] == "observe"
+    promoted = signed.call(
+        "session.promote", **args, signatures=signed.sign(request, "carol@security")
+    )
+    assert (promoted["mode"], promoted["state"]) == ("enforce", "observing")
+    assert signed.call("session.status", session_id=session_id)["mode"] == "enforce"
+    assert len(signed.events(session_id, "mode_promoted")) == 1
+    # One signature, one use.
+    again = {**args, "signatures": signed.sign(request, "carol@security")}
+    assert refused(signed, "session.promote", **again) == "promotion_rejected"
+
+
+def test_a_promotion_request_needs_its_fields(signed: OperatorRig) -> None:
+    session_id = signed.start("observe")
+    assert refused(signed, "session.promotion_request", session_id=session_id) == "bad_request"
+    assert (
+        refused(signed, "session.promote", session_id=session_id, actor="carol", request="{}")
+        == "bad_request"
+    )
 
 
 @pytest.mark.parametrize(
@@ -204,7 +233,7 @@ def test_list_and_show_the_open_proposal_with_the_bytes_to_sign(signed: Operator
     assert shown["proposal"]["action"] == "terminate"
     request = shown["request"]
     assert f'"proposal_id":"{proposal_id}"' in request and '"rung":4' in request
-    (checkpoint,) = signed.events(session_id, "checkpoint")
+    (checkpoint,) = [c for c in signed.events(session_id, "checkpoint") if c["proposal_id"]]
     assert checkpoint["proposal_id"] == proposal_id
     assert (
         refused(signed, "proposals.show", session_id=session_id, proposal_id="pr-9", actor="carol")
@@ -228,7 +257,7 @@ def test_submit_with_two_rung_four_signatures_executes_with_two_person_satisfied
         signatures=signed.sign(request, "carol@security", "dave@security"),
     )
     assert (answer["outcome"], answer["executing"]) == ("execute", True)
-    (accepted,) = signed.events(session_id, "approval_accepted")
+    (accepted,) = actions_accepted(signed, session_id)
     assert accepted["two_person"] == "satisfied"
     assert sorted(accepted["principals"]) == ["carol@security", "dave@security"]
     (call,) = [c for spy in signed.spies.values() for c in spy.calls]
@@ -252,7 +281,7 @@ def test_one_rung_four_signature_decides_without_acting(signed: OperatorRig) -> 
         signatures=signed.sign(request, "carol@security"),
     )
     assert (answer["outcome"], answer["executing"]) == ("propose_only", False)
-    assert signed.events(session_id, "approval_accepted") == []
+    assert actions_accepted(signed, session_id) == []
     assert not [c for spy in signed.spies.values() for c in spy.calls]
 
 
@@ -628,8 +657,9 @@ def _grant_actions(rig: OperatorRig) -> set[str]:
 
 def test_what_the_controller_relays_unsigned_only_ever_grants_observe(signed: OperatorRig) -> None:
     """Every command the controller can relay without a human signature the engine verifies:
-    the only grant it leads to is observe, never contain, and never a regrant."""
-    session_id = signed.start()
+    the only grant it leads to is observe, never contain, and never a regrant. The session stays
+    in observe: a promotion needs a signature (ADR-015)."""
+    session_id = signed.start("observe")
     proposal_id = signed.propose(session_id)
     signed.call("session.status", session_id=session_id)
     signed.call("proposals.list", session_id=session_id)
@@ -656,6 +686,9 @@ def test_what_the_controller_relays_unsigned_only_ever_grants_observe(signed: Op
         signatures=junk,
         actor="mallory",
     )
+    promotion = signed.call("session.promotion_request", session_id=session_id, actor="mallory")
+    args = {"session_id": session_id, "actor": "mallory", "request": promotion["request"]}
+    assert refused(signed, "session.promote", **args, signatures=junk) == "promotion_rejected"
     signed.call("session.close", session_id=session_id, actor="mallory")
     assert _grant_actions(signed) == {"grant_observe", "revoke"}
     assert not [c for spy in signed.spies.values() for c in spy.calls]
@@ -728,3 +761,19 @@ def test_sensors_ready_refuses_any_other_sensor_or_container(
     args = {k: (v.replace("{own}", own) if isinstance(v, str) else v) for k, v in extra.items()}
     assert refused(rig, "session.sensors_ready", session_id=session_id, **args) == "bad_request"
     assert rig.call("session.status", session_id=session_id)["state"] == "preparing"
+
+
+# --- the operator sees the granter's answer to the contain grant -------------------------------
+
+
+def test_the_promote_reply_carries_the_contain_answer(
+    rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    promoted = rig.promote(rig.start("observe"))
+    assert promoted["contain"] == {"answer": "granted", "outcome": "granted"}
+    monkeypatch.setattr(
+        rig.grants, "ask_contain", lambda *args, **kwargs: ("refused", "target_recreated")
+    )
+    promoted = rig.promote(rig.start("observe"))
+    assert promoted["mode"] == "enforce"
+    assert promoted["contain"] == {"answer": "refused", "outcome": "target_recreated"}

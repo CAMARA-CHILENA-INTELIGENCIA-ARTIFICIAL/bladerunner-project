@@ -49,6 +49,7 @@ def _envelope(action: str, expires_at: int | None = None) -> bytes:
         target=POD,
         now=NOW,
         expires_at=expires_at,
+        promoted=True if action in ("grant_contain", "regrant") else None,
     )
     return sign_order(K_GRANT, order)
 
@@ -146,14 +147,15 @@ def test_the_observe_binding_refers_to_the_session_role() -> None:
     contain = session_binding(
         session_id=SESSION, mode="contain", namespace="agents", target_pod="p", expires_at=UNTIL
     )
-    assert contain["roleRef"]["kind"] == "ClusterRole"
-    assert contain["roleRef"]["name"] == "bladerunner-session-contain"
+    assert contain["roleRef"]["kind"] == "Role"  # ADR-015: its own Role, not a cluster role
+    assert contain["roleRef"]["name"] == f"br-{SESSION}-contain"
 
 
 def test_a_session_role_is_told_by_its_name() -> None:
     assert is_session_role(f"br-{SESSION}-observe")
     assert mode_of(f"br-{SESSION}-observe") == "observe"
-    for other in ("br-hs-1-observe", f"br-{SESSION}-contain", "bladerunner-granter", "view"):
+    assert is_session_role(f"br-{SESSION}-contain")  # ADR-015: the contain Role too
+    for other in ("br-hs-1-observe", f"br-{SESSION}-isolate", "bladerunner-granter", "view"):
         assert not is_session_role(other)
     assert roles_path("agents") == ROLES
 
@@ -193,10 +195,17 @@ def test_grant_observe_creates_the_role_then_the_binding() -> None:
     ]
 
 
-def test_grant_contain_creates_no_role() -> None:
-    spy = SpyClient()
+def test_grant_contain_creates_the_contain_role_then_its_binding() -> None:
+    """ADR-015 item 5: the contain Role is the session's own, like the observe Role."""
+    pod = "/api/v1/namespaces/agents/pods/agent-0"
+    spy = SpyClient({pod: {"metadata": {"name": "agent-0", "uid": POD.uid}}})
     assert _granter(spy).perform(_envelope("grant_contain", UNTIL)).ok
-    assert [path for _, path, _ in spy.calls] == [BINDINGS]
+    assert [(method, path) for method, path, _ in spy.calls] == [
+        ("GET", pod),
+        ("POST", ROLES),
+        ("POST", BINDINGS),
+    ]
+    assert spy.calls[1][2]["metadata"]["name"] == role_name(SESSION, "contain")
 
 
 def test_revoke_deletes_the_session_roles_after_the_bindings() -> None:
@@ -247,7 +256,18 @@ def test_regrant_creates_the_session_role_again_with_the_new_expiry() -> None:
             },
         }
     )
-    assert _granter(spy).perform(_envelope("regrant", UNTIL)) == GrantOutcome(True, "regranted")
+    # An observe-only session's regrant is not marked promoted (only a contained one's is).
+    observe_only = new_order(
+        kind=KIND_GRANT,
+        session_id=SESSION,
+        decision_id=None,
+        action="regrant",
+        target=POD,
+        now=NOW,
+        expires_at=UNTIL,
+    )
+    outcome = _granter(spy).perform(sign_order(K_GRANT, observe_only))
+    assert outcome == GrantOutcome(True, "regranted")
     writes = [(m, p, b) for m, p, b in spy.calls if m != "GET"]
     assert writes == [
         ("DELETE", f"{ROLES}/{role_name(SESSION)}", {"uid": "2222-0001", "propagation": None}),
@@ -318,18 +338,22 @@ def test_regrant_without_a_binding_leaves_the_session_role_alone() -> None:
 
 
 def test_regrant_with_only_the_contain_binding_left_leaves_the_observe_role_alone() -> None:
-    """e2 re-review N5: the observe Role is made fresh only for an observe binding that uses it;
-    with only the contain binding left, a regrant refreshes that binding and touches no Role."""
-    from bladerunner.k8s.session_rbac import binding_name, role_of
+    """The observe Role is made fresh only for an observe binding that uses it. With only the
+    contain binding left and no contain Role to read the granted scope from, the regrant cannot
+    check that scope: contain is left to expire (``scope_changed``) and nothing is touched."""
+    from bladerunner.k8s.session_rbac import binding_name
 
     contain = binding_name(SESSION, "contain")
     spy = SpyClient(
         {
+            "/api/v1/namespaces/agents/pods/agent-0": {
+                "metadata": {"name": "agent-0", "uid": POD.uid}
+            },
             BINDINGS: {
                 "items": [
                     {
                         "metadata": {"name": contain, "uid": "1111-0002"},
-                        "roleRef": {"kind": "ClusterRole", "name": role_of("contain")},
+                        "roleRef": {"kind": "Role", "name": role_name(SESSION, "contain")},
                     }
                 ]
             },
@@ -338,6 +362,7 @@ def test_regrant_with_only_the_contain_binding_left_leaves_the_observe_role_alon
             },
         }
     )
-    assert _granter(spy).perform(_envelope("regrant", UNTIL)) == GrantOutcome(True, "regranted")
-    writes = [(m, p) for m, p, _ in spy.calls if m != "GET"]
-    assert writes == [("DELETE", f"{BINDINGS}/{contain}"), ("POST", BINDINGS)]
+    assert _granter(spy).perform(_envelope("regrant", UNTIL)) == GrantOutcome(
+        False, "scope_changed"
+    )
+    assert [(m, p) for m, p, _ in spy.calls if m != "GET"] == []

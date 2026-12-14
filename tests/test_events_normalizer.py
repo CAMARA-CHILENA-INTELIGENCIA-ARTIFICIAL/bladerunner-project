@@ -818,3 +818,36 @@ def test_the_mark_of_a_changed_key_is_keyed_never_an_unkeyed_hash() -> None:
     assert digits not in hashlib.sha256(key.encode()).hexdigest()
     other = normalize("sensor-a", "text", {key: (1,)}, fingerprint=lambda t: fp("x" + t))
     assert other.limits_hit[0] != run({key: (1,)}).limits_hit[0]
+
+
+# --- the sensor's truncated flag (H2) ---------------------------------------------------------
+
+
+def _exec(**extra: object) -> Normalized:
+    payload: dict[str, object] = {"argv": ["ls"], "pid": 7, "uid": 1000, **extra}
+    return normalize("pod", "exec", payload, fingerprint=fp)
+
+
+def test_the_sensor_truncated_flag_reaches_the_exec_event() -> None:
+    result = _exec(truncated=True)
+    assert result.event["fields"]["truncated"] is True  # type: ignore[index]
+    assert "unknown_field" not in notes(result)
+
+
+def test_a_truncated_exec_notes_argv_truncated() -> None:
+    assert "argv_truncated: fields['argv']" in _exec(truncated=True).limits_hit
+
+
+def test_an_exec_without_truncated_has_no_flag_and_no_note() -> None:
+    result = _exec()
+    assert "truncated" not in result.event["fields"]  # type: ignore[operator]
+    assert "argv_truncated" not in notes(result)
+    assert "argv_truncated" not in notes(_exec(truncated=False))
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, None, 0, [True]])
+def test_a_non_boolean_truncated_is_wrong_type(bad: object) -> None:
+    result = _exec(truncated=bad)
+    assert result.event["fields"]["truncated"] is None  # type: ignore[index]
+    assert "wrong_type: fields['truncated']" in result.limits_hit
+    assert "argv_truncated" not in notes(result)

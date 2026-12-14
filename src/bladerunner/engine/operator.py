@@ -15,11 +15,16 @@ session's target pod only, through the session's Role, at most ``MAX_TTL``, at m
 it cannot make the engine act, grant contain or extend a session without a human signature the
 engine verified.
 
-* ``session.open``: a session on one object of the configured cluster, ``observe`` unless
-  ``enforce`` is asked for **with** the version of the policy the engine runs (``policy``), so
-  enforcement is never declared by default or under another policy. The session takes
+* ``session.open``: a session on one object of the configured cluster, always in ``observe``
+  (ADR-015). The wire keeps its ``mode`` key, so an older controller fails closed: ``enforce`` is
+  refused with ``open_is_observe_only``, whatever else the open carries. A ``policy`` that is
+  not null must name the version the engine runs (``policy_mismatch``). The session takes
   ``prepare`` at once; ``session.sensors_ready`` takes it to ``observing`` once the controller's
   sensor ingest is open.
+* ``session.promotion_request`` writes a checkpoint and returns the bytes to sign to promote the
+  session to ``enforce`` (``promote_enforce``, rung 0, the session's current expiry);
+  ``session.promote`` takes those bytes and their signatures (``promotion_rejected`` if they are
+  not accepted). ``session.status`` reports the effective mode.
 * ``session.status``, ``session.abort`` (in ``engine.sessions``) and ``session.close``. A close is
   orderly: with a containment that held it concludes (``containment_held``); with no action in
   progress it closes the session (an ``abort`` event, detail ``operator_close``, the only way the
@@ -27,7 +32,8 @@ engine verified.
   containment not verified it is refused (``not_closable``): ``abort`` stops anything.
 * ``session.extension_request`` writes a checkpoint and returns the bytes to sign for an
   extension; ``session.extend`` takes those bytes and their signatures. The checkpoints these
-  unsigned commands write (this one and ``proposals.show``) are capped per session
+  unsigned commands write (this one, ``session.promotion_request`` and ``proposals.show``) are
+  capped per session
   (``checkpoint_limit``) and count in the evidence quota (``evidence_quota``).
 * ``proposals.list``, ``proposals.show`` (writes the checkpoint of what was shown and returns the
   bytes to sign) and ``proposals.submit_approval``: the engine decides with the approval it
@@ -42,7 +48,7 @@ import logging
 import re
 import threading
 from collections.abc import Callable, Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Final
 
 from pydantic import ValidationError
@@ -56,6 +62,7 @@ from bladerunner.engine.sessions import (
     TooManySessions,
 )
 from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.promotion import PromotionRejected
 from bladerunner.hunt.proposals import PROPOSAL_ID, ApprovalRequest, TargetRef
 from bladerunner.hunt.session import (
     MAX_EXTENSION,
@@ -85,6 +92,7 @@ HUNTED_KIND: Final = "Pod"
 _ANY_UID: Final = "00000000-0000-0000-0000-000000000000"
 _CONTAINER: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")  # a container name
 _MODES: Final = {mode.value: mode for mode in Mode}
+PROMOTE_ENFORCE: Final = "promote_enforce"
 
 Runner = Callable[[Callable[[], None]], None]
 
@@ -176,25 +184,25 @@ class Operations:
 
     def open(self, args: Mapping[str, object]) -> object:
         _keys(args, "namespace", "kind", "name", "ttl_s", "mode", "policy", "actor")
+        mode = _MODES.get(args["mode"]) if type(args["mode"]) is str else None
+        if mode is Mode.ENFORCE:
+            # ADR-015 item 1: before anything else, so no other field changes the answer.
+            raise RequestRefused("open_is_observe_only")
+        if mode is not Mode.OBSERVE:
+            raise RequestRefused("bad_request")
         namespace, kind, name = (_text(args, n) for n in ("namespace", "kind", "name"))
         if kind != HUNTED_KIND:
             raise RequestRefused("not_a_pod")
         actor = _text(args, "actor", ACTOR)
         ttl = _seconds(args, "ttl_s", MAX_TTL)
-        mode = _MODES.get(_text(args, "mode"))
-        if mode is None:
-            raise RequestRefused("bad_request")
         policy = args["policy"]
         if policy is not None and type(policy) is not str:
             raise RequestRefused("bad_request")
-        loaded = self._sessions.policy.version
-        if mode is Mode.ENFORCE and policy is None:
-            raise RequestRefused("enforce_needs_policy")
-        if policy is not None and policy != loaded:
+        if policy is not None and policy != self._sessions.policy.version:
             raise RequestRefused("policy_mismatch")
         try:
             session = self._sessions.open(
-                namespace=namespace, kind=kind, name=name, ttl=ttl, opened_by=actor, mode=mode
+                namespace=namespace, kind=kind, name=name, ttl=ttl, opened_by=actor
             )
         except ScopeNotHuntable:
             raise RequestRefused("not_huntable") from None
@@ -238,7 +246,7 @@ class Operations:
         return {
             "session_id": info.session_id,
             "state": session.state.value,
-            "mode": info.mode.value,
+            "mode": session.mode.value,  # the effective mode
             "scope": info.scope.model_dump(),
             "opened_by": info.opened_by,
             "created_at": info.created_at.isoformat(),
@@ -282,15 +290,27 @@ class Operations:
         _, session, _ = self._open(args)
         actor = _text(args, "actor", ACTOR)
         extra = _seconds(args, "extra_s", MAX_EXTENSION)
+        return self._session_request(session, actor, "extend_ttl", session.expires_at + extra)
+
+    def promotion_request(self, args: Mapping[str, object]) -> object:
+        """The bytes to sign to promote the session to ``enforce`` (ADR-015)."""
+        _keys(args, "session_id", "actor")
+        _, session, _ = self._open(args)
+        actor = _text(args, "actor", ACTOR)
+        return self._session_request(session, actor, PROMOTE_ENFORCE, session.expires_at)
+
+    def _session_request(
+        self, session: HuntSession, actor: str, action: str, expires: datetime
+    ) -> dict[str, object]:
+        """A checkpoint without proposal and the bytes of a rung 0 ``action`` on the scope."""
         scope = session.info.scope
         try:
             uid = self._sessions.resolver.current_uid(TargetRef(**scope.model_dump(), uid=_ANY_UID))
         except Exception as exc:  # noqa: BLE001 - the operator sees a code, never the text
-            logger.error("the resolver failed at an extension request: %s", type(exc).__name__)
+            logger.error("the resolver failed at a %s request: %s", action, type(exc).__name__)
             raise RequestRefused("unresolved") from None
         if uid is None:
             raise RequestRefused("target_not_found")
-        expires = session.expires_at + extra
         self._allow_checkpoint(session.info.session_id)
         try:
             checkpoint = session.checkpoint(actor=actor)
@@ -299,13 +319,27 @@ class Operations:
         data = session.approval_request(
             None,
             checkpoint,
-            action="extend_ttl",
+            action=action,
             rung=0,
             target=TargetRef(**scope.model_dump(), uid=uid),
             valid_for=self._sessions.policy.approval_validity,
             session_expires_at=expires,
         )
         return {"request": data.decode("ascii"), "session_expires_at": expires.isoformat()}
+
+    def promote(self, args: Mapping[str, object]) -> object:
+        _keys(args, "session_id", "actor", "request", "signatures")
+        session_id, session, _ = self._open(args)
+        actor = _text(args, "actor", ACTOR)
+        approval = _approval(args)
+        try:
+            answer, outcome = self._sessions.promote(session_id, actor=actor, approval=approval)
+        except KeyError:
+            raise RequestRefused("no_session") from None
+        except PromotionRejected:
+            raise RequestRefused("promotion_rejected") from None
+        # The mode alone says nothing of contain: no action runs unless the granter granted it.
+        return {**self._status(session), "contain": {"answer": answer, "outcome": outcome}}
 
     def extend(self, args: Mapping[str, object]) -> object:
         _keys(args, "session_id", "actor", "extra_s", "request", "signatures")
@@ -441,6 +475,8 @@ def operator_handlers(operations: Operations) -> dict[str, Handler]:
         "session.close": operations.close,
         "session.extension_request": operations.extension_request,
         "session.extend": operations.extend,
+        "session.promotion_request": operations.promotion_request,
+        "session.promote": operations.promote,
         "proposals.list": operations.proposals,
         "proposals.show": operations.show,
         "proposals.submit_approval": operations.submit_approval,

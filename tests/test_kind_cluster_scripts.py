@@ -244,6 +244,8 @@ def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
         "bladerunner-session-rolebinding",
         "bladerunner-session-role",
         "bladerunner-sensor-attach",
+        "bladerunner-isolation-policy",  # ADR-015 item 6
+        "bladerunner-actuator-writes",
     ):
         assert name in text, name
     assert "validationActions" in text and "Deny" in text
@@ -258,3 +260,26 @@ def test_up_checks_what_each_policy_binding_binds_and_the_attach_selector() -> N
     assert "{.spec.policyName}" in text
     assert "{.spec.paramRef.selector.matchLabels}" in text
     assert "bladerunner.io/mode" in text and "observe" in text
+
+
+def test_up_sh_never_writes_policies_allowed_signers() -> None:
+    """The kind test signer is added to a copy in the work folder; policies/ is only read."""
+    lines = _up_lines()
+    for line in lines:
+        for target in re.findall(
+            r"(?:>>?|\bcp\b[^|]*|\btee\b[^|]*|\binstall\b[^|]*)\s*\S*policies\S*", line
+        ):
+            raise AssertionError(f"up.sh writes into policies/: {line}")
+    mounted = [line for line in lines if "allowed_signers" in line and "--from-file" in line]
+    assert len(mounted) == 1
+    assert "$work/allowed_signers" in mounted[0] and "$policies" not in mounted[0]
+    assert any(".tools/kind-bladerunner/signer" in line or "$SIGNER_DIR" in line for line in lines)
+    assert any("ssh-keygen" in line and "ed25519" in line for line in lines)
+    assert "SIGNER_DIR=" in (KIND_DIR / "lib.sh").read_text(encoding="utf-8")
+
+
+def test_up_deletes_the_retired_contain_cluster_role() -> None:
+    """ADR-015 item 5: a server-side apply never prunes, so the namespace-wide contain cluster role
+    of earlier deployments is deleted by name, as the observe one was."""
+    text = "\n".join(_up_lines())
+    assert "delete clusterrole bladerunner-session-contain --ignore-not-found" in text

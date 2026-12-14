@@ -77,6 +77,9 @@ MAX_DECISIONS: Final = 4096
 DECISION_RETENTION_S: Final = 600
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_DETAIL_MAX: Final = 64
+_AMBIGUOUS: Final = re.compile(r"^(api_unreachable|actuator_error|api_error_5[0-9]{2})$")
+_PARTIAL: Final = "partial_"  # a failure after a call returned: the target may be changed
 _PATCH_OPS: Final = frozenset({"add", "remove", "replace", "test"})
 _SEALED: Final = frozenset({"__init__", "perform", "_perform"})
 
@@ -115,21 +118,34 @@ class _Canceled(Exception):
     """The decision was canceled before a call: the call is not made."""
 
 
+def _ambiguous(detail: str) -> bool:
+    """Whether a failed call may still have applied: its answer was lost, or it is a 5xx."""
+    return _AMBIGUOUS.fullmatch(detail) is not None
+
+
 @dataclass
 class _Decision:
     target: OrderTarget
     until: float  # on the receiver's clock, the one the orders' expiry is read on
     canceled: bool = False
     started: bool = False
+    completed: int = 0  # calls that returned
     refused: bool = field(default=False)  # a call was refused after the cancel
 
 
 class Mutations:
     """The only way a hook changes the cluster: on the order's target, with its uid."""
 
-    __slots__ = ("_client", "_path", "_proceed", "_uid")
+    __slots__ = ("_client", "_done", "_path", "_proceed", "_uid")
 
-    def __init__(self, client: MutatingClient, target: OrderTarget, proceed: Callable[[], None]):
+    def __init__(
+        self,
+        client: MutatingClient,
+        target: OrderTarget,
+        proceed: Callable[[], None],
+        done: Callable[[], None] = lambda: None,
+    ):
+        self._done = done  # told after each call that returned
         self._client = client
         self._path = object_path(target.kind, target.namespace, target.name)
         self._uid = target.uid
@@ -151,12 +167,16 @@ class Mutations:
             {"op": "test", "path": "/metadata/uid", "value": self._uid},
             *ops,
         ]
-        return self._client.patch(self._path, body)
+        result = self._client.patch(self._path, body)
+        self._done()
+        return result
 
     def delete(self, *, propagation: str | None = None) -> dict[str, Any]:
         """Delete the target, on the condition that its uid is the order's."""
         self._proceed()  # right before the call
-        return self._client.delete(self._path, uid=self._uid, propagation=propagation)
+        result = self._client.delete(self._path, uid=self._uid, propagation=propagation)
+        self._done()
+        return result
 
 
 class KubernetesActuator:
@@ -226,10 +246,23 @@ class KubernetesActuator:
                     raise _Canceled
                 state.started = True
 
-        outcome = self.__run(order, Mutations(self.__client, order.target, proceed))
+        def done() -> None:
+            with self.__lock:
+                state.completed += 1
+
+        outcome = self.__run(order, Mutations(self.__client, order.target, proceed, done))
         with self.__lock:
             if state.refused:  # whatever the hook returned or swallowed
                 return Outcome(False, "canceled_partial" if state.started else "canceled")
+            if (
+                not outcome.ok
+                and (state.completed or (state.started and _ambiguous(outcome.detail)))
+                and not outcome.detail.startswith(_PARTIAL)
+            ):
+                # A call returned, or the first one was sent and may have applied (a lost answer,
+                # a 5xx, an unexpected error): the target may be changed (rule 5). A refusal
+                # (409, 422, other 4xx) of the first call is a clean failure.
+                return Outcome(False, (_PARTIAL + outcome.detail)[:_DETAIL_MAX])
         return outcome
 
     def __run(self, order: Order, mutations: Mutations) -> Outcome:

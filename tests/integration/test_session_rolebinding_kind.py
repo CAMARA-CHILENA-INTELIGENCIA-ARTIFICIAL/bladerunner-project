@@ -31,7 +31,7 @@ from bladerunner.engine.engine_process import production_engines
 from bladerunner.engine.sessions import EngineParts, EngineSessions
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef
-from bladerunner.hunt.session import HuntSession, Mode
+from bladerunner.hunt.session import HuntSession
 from bladerunner.k8s.client import ApiError
 from bladerunner.k8s.reaper import Reaper
 from bladerunner.k8s.resolver import KubeTargetResolver
@@ -42,6 +42,7 @@ from bladerunner.k8s.session_rbac import (
     TARGET_POD_ANNOTATION,
     binding_name,
     parse_stamp,
+    session_binding,
     stamp,
 )
 from bladerunner.policy.capability import OrderKey, OrderTarget
@@ -50,6 +51,7 @@ from bladerunner.policy.engine import CancelSender, PolicyEngine
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.models import Proposal
+from tests.hunt_fakes import TEST_PROMOTION, accept_promotion
 from tests.integration.cluster import AGENTS, CONTEXT, ROOT, SYSTEM, Cluster
 from tests.integration.conftest import Pods
 from tests.test_engine_sessions import controller_event
@@ -60,6 +62,7 @@ pytestmark = pytest.mark.integration
 CLUSTER_NAME = CONTEXT  # the cluster name the controller config gives the resolver
 CONTROLLER = f"system:serviceaccount:{SYSTEM}:bladerunner-controller"
 ACTUATOR = f"system:serviceaccount:{SYSTEM}:bladerunner-actuator"
+GRANTER = f"system:serviceaccount:{SYSTEM}:bladerunner-granter"
 K_ACT = OrderKey(secrets.token_bytes(32))  # no actuator order reaches the cluster here
 NOWHERE = "http://127.0.0.1:9"
 REAPER_PERIOD_S = 15
@@ -135,12 +138,12 @@ def no_session_bindings_left(cluster: Cluster) -> Iterator[None]:
     cluster.kubectl("delete", "role", "-n", AGENTS, "-l", SESSION_LABEL, "--ignore-not-found")
 
 
-def _role(cluster: Cluster, session_id: str) -> dict[str, Any] | None:
-    """The session's observe Role (E5), or None."""
+def _role(cluster: Cluster, session_id: str, mode: str = "observe") -> dict[str, Any] | None:
+    """The session's Role of ``mode`` (E5, ADR-015), or None."""
     done = cluster.kubectl(
         "get",
         "role",
-        f"br-{session_id}-observe",
+        f"br-{session_id}-{mode}",
         "-n",
         AGENTS,
         "-o",
@@ -196,14 +199,19 @@ class Engine:
             engine_factory=factory
             or production_engines(policy, K_ACT, NOWHERE, NonceStore(evidence)),
             extension_verifiers=accept if accept_extensions else None,
+            promotion_verifiers=lambda session: accept_promotion,
         )
         self.grants.start()
         self.sessions.start(period_s=0.5)
 
-    def open(self, pod: str, ttl: timedelta, mode: Mode = Mode.OBSERVE) -> HuntSession:
-        return self.sessions.open(
-            namespace=AGENTS, kind="Pod", name=pod, ttl=ttl, opened_by="it", mode=mode
-        )
+    def open(self, pod: str, ttl: timedelta) -> HuntSession:
+        """Every open is observe (ADR-015)."""
+        return self.sessions.open(namespace=AGENTS, kind="Pod", name=pod, ttl=ttl, opened_by="it")
+
+    def promote(self, session: HuntSession) -> None:
+        """Observe to enforce with the injected promotion verifier; the signed path itself is
+        tested on kind with the kind test signer."""
+        self.sessions.promote(session.info.session_id, actor="it", approval=TEST_PROMOTION)
 
     def stop(self) -> None:
         """What the engine's death looks like from the granter: no order ever again."""
@@ -278,7 +286,7 @@ def test_the_binding_is_present_while_open_and_absent_after_an_abort(
     assert not _can_i(cluster, CONTROLLER, "get", "pods/log", AGENTS)  # not every pod
     assert not _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", "default", pod)
     assert not _can_i(cluster, CONTROLLER, "get", "pods/log", "default", pod)
-    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)  # observe binds no actuator
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS, pod)  # observe binds no actuator
     started = time.monotonic()
     assert found.sessions.abort(session_id, "it") is State.CLOSED
     assert time.monotonic() - started < 1  # the abort does not wait for the granter
@@ -467,11 +475,12 @@ def test_the_bindings_are_absent_after_a_close(
         )
 
     found = engine(factory=factory)
-    session = found.open(pod, timedelta(minutes=10), mode=Mode.ENFORCE)
+    session = found.open(pod, timedelta(minutes=10))
     session_id = session.info.session_id
     _granted(cluster, found, session, pod)
     session.apply(Event.PREPARE, actor="it")
     session.apply(Event.SENSORS_READY, actor="it")
+    found.promote(session)
     seen = found.sessions.record(session_id, "netflow", "observation", controller_event())
     policy_engine = found.sessions.engine(session_id)
     assert policy_engine is not None
@@ -494,11 +503,27 @@ def test_the_bindings_are_absent_after_a_close(
     contain = _binding(cluster, session_id, "contain")
     assert contain is not None  # granted before the actuator was called
     assert contain["subjects"][0]["name"] == "bladerunner-actuator"
-    assert _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
-    assert not _can_i(cluster, ACTUATOR, "patch", "pods", "default")
+    assert contain["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": f"br-{session_id}-contain",
+    }
+    contain_role = _role(cluster, session_id, "contain")
+    assert contain_role is not None
+    assert contain_role["rules"][0]["resourceNames"] == [pod]  # a bare pod: pod and isolation
+    assert [r["resources"][0] for r in contain_role["rules"]] == [
+        "pods",
+        "networkpolicies",
+        "networkpolicies",
+    ]
+    # ADR-015 item 5: the session's contain Role names the target pod, not every pod.
+    assert _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS, pod)
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS, "benign-agent")
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", "default", pod)
     assert policy_engine.verify(decision).held
-    # Fix round 1, I1: the next rung in the same session asks for grant_contain again, and the
-    # granter answers already_granted for the binding it made (409, same shape).
+    # ADR-015: the contain binding is asked for once, at the promotion; the next rung of the same
+    # session asks for no other grant.
     policy_engine.continue_hunt(decision)
     second = policy_engine.decide(
         policy_engine.propose(
@@ -517,7 +542,7 @@ def test_the_bindings_are_absent_after_a_close(
     again = policy_engine.execute(second)
     assert again.ok, again
     contains = [o for s, a, o in found.grants.outcomes() if a == "grant_contain"]
-    assert contains == ["granted", "already_granted"]
+    assert contains == ["granted"]
     still = _binding(cluster, session_id, "contain")
     assert still is not None
     assert still["metadata"]["uid"] == contain["metadata"]["uid"]  # left as it was
@@ -525,11 +550,15 @@ def test_the_bindings_are_absent_after_a_close(
     assert policy_engine.verify(decision).held
     assert policy_engine.conclude(decision) is State.CLOSED
     _until(
-        lambda: _gone(cluster, session_id) and _binding(cluster, session_id, "contain") is None,
+        lambda: (
+            _gone(cluster, session_id)
+            and _binding(cluster, session_id, "contain") is None
+            and _role(cluster, session_id, "contain") is None
+        ),
         30,
         "the revoke after the close",
     )
-    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS, pod)
 
 
 def test_the_binding_is_absent_after_the_ttl(
@@ -650,3 +679,42 @@ def test_a_binding_whose_expiry_reaches_eight_hours_ahead_is_still_reaped_at_the
     time.sleep(4)
     assert f"{AGENTS}/{binding_name(session_id, 'observe')}" in reaper.sweep()
     assert _binding(cluster, session_id) is None
+
+
+def test_a_contain_binding_to_a_cluster_role_is_denied(cluster: Cluster) -> None:
+    """ADR-015 item 5: a contain binding refers to its session's Role ``br-<session>-contain``,
+    never to a ClusterRole. The ClusterRole here grants nothing, so RBAC lets the granter bind it
+    and the admission policy alone refuses it; the same binding to its own Role is admitted."""
+    session_id = f"hs-{secrets.token_hex(8)}"
+    expires = int(time.time()) + 3600
+    good = session_binding(
+        session_id=session_id, mode="contain", namespace=AGENTS, target_pod="agent-0",
+        expires_at=expires,
+    )  # fmt: skip
+    done = cluster.create(good, as_user=GRANTER)
+    assert done.returncode == 0, done.stderr
+    cluster.kubectl("delete", "rolebinding", good["metadata"]["name"], "-n", AGENTS)
+    empty = f"it-empty-{secrets.token_hex(4)}"
+    made = cluster.create(
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": empty},
+            "rules": [],
+        }
+    )
+    assert made.returncode == 0, made.stderr
+    try:
+        binding = json.loads(json.dumps(good))
+        binding["roleRef"] = {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": empty,
+        }
+        done = cluster.create(binding, as_user=GRANTER)
+        if done.returncode == 0:
+            cluster.kubectl("delete", "rolebinding", binding["metadata"]["name"], "-n", AGENTS)
+        assert done.returncode != 0, f"admitted: {json.dumps(binding)}"
+        assert "bladerunner-session-rolebinding" in done.stderr, done.stderr
+    finally:
+        cluster.kubectl("delete", "clusterrole", empty, "--ignore-not-found")

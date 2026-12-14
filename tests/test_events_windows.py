@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from bladerunner.hunt import evidence
 from bladerunner.hunt.canonical import canonical
@@ -25,6 +27,7 @@ from bladerunner.hunt.events.normalizer import normalize
 from bladerunner.hunt.events.schema import load_schema, validate
 from bladerunner.hunt.events.windows import Citation, Window, evidence_windows, window_bytes
 from bladerunner.hunt.evidence import EvidenceStore, chain_head, verify_prefix
+from bladerunner.hunt.sensor_names import MAX_GENERATION, sensor_name
 from bladerunner.hunt.session import EvidenceError, Mode, Scope, SessionInfo, Trigger
 from tests.hunt_fakes import TEST_POLICY
 
@@ -417,8 +420,11 @@ def test_a_window_is_cut_before_its_sensors_overflow(
     for name in ("a", "b", "a", "c"):
         ev.observe("sensors", "sensor_status", {"sensor": name, "status": "UNAVAILABLE"})
     result = evidence_windows(ev.path)
-    assert [w.sensors_unavailable for w in result] == [("a", "b"), ("c",)]
+    # The two sensors stay down in the next window (unavailability is sticky), which leaves no
+    # room for "c": it is told in a note, never silently lost.
+    assert [w.sensors_unavailable for w in result] == [("a", "b"), ("a", "b")]
     assert [len(w.events) for w in result] == [3, 1]
+    assert result[1].limits_hit[-1].endswith("sensors_omitted")
 
 
 # --- head, in-progress and sealed evidence -------------------------------------------------------
@@ -781,3 +787,114 @@ def test_a_marker_with_a_reason_outside_the_vocabulary_is_not_a_refusal(
     ev.store.append("pod", "unserializable", {"type": "exec", "reason": reason})
     (window,) = evidence_windows(ev.path)
     assert window.limits_hit == (f"{ref(seq)}: unregistered_pair",)
+
+
+# --- unavailability stays until a later sensor is attached -----------------------------------
+
+
+def _status(ev: Evidence, sensor: str, status: str, at: float = 0) -> int:
+    return ev.observe("sensors", "sensor_status", {"sensor": sensor, "status": status}, at=at)
+
+
+def test_unavailability_stays_until_a_later_sensor_is_attached(ev: Evidence) -> None:
+    _status(ev, "br-sensor-s", "UNAVAILABLE")
+    ev.exec(at=1)
+    ev.exec(at=2)
+    first, second = evidence_windows(ev.path, max_events=2)
+    assert first.sensors_unavailable == ("br-sensor-s",)
+    assert second.sensors_unavailable == ("br-sensor-s",)  # nothing attached since
+
+
+def test_a_window_after_terminated_and_before_the_next_attach_is_not_covered(
+    ev: Evidence,
+) -> None:
+    sensor = "br-sensor-hs-0123456789abcdef"
+    _status(ev, sensor, "AVAILABLE")
+    _status(ev, sensor, "UNAVAILABLE", at=1)  # the sensor terminated
+    for at in (2, 3, 4):
+        ev.exec(at=at)
+    windows_ = evidence_windows(ev.path, max_events=2)
+    assert len(windows_) == 3
+    assert all(w.sensors_unavailable == (sensor,) for w in windows_)
+    _status(ev, f"{sensor}-1", "AVAILABLE", at=5)  # the next generation is attached
+    ev.exec(at=6)
+    *_, last = evidence_windows(ev.path, max_events=2)
+    assert last.sensors_unavailable == ()
+
+
+def test_the_legacy_pod_name_is_cleared_by_any_later_attach(ev: Evidence) -> None:
+    _status(ev, "pod", "UNAVAILABLE")
+    ev.exec(at=1)
+    _status(ev, "br-sensor-s", "AVAILABLE", at=2)
+    ev.exec(at=3)
+    first, second = evidence_windows(ev.path, max_events=3)
+    assert first.sensors_unavailable == ("pod",)
+    assert second.sensors_unavailable == ()
+
+
+def test_degraded_is_listed_in_every_later_window_until_attached(ev: Evidence) -> None:
+    _status(ev, "br-sensor-s", "DEGRADED")
+    ev.exec(at=1)
+    ev.exec(at=2)
+    first, second = evidence_windows(ev.path, max_events=2)
+    assert first.sensors_degraded == ("br-sensor-s",)
+    assert second.sensors_degraded == ("br-sensor-s",)
+    assert second.sensors_unavailable == ()
+    assert validate(second.as_dict(), load_schema("window.v1")) == []
+
+
+def test_a_window_without_degraded_sensors_keeps_the_old_form(ev: Evidence) -> None:
+    ev.exec()
+    (window,) = evidence_windows(ev.path)
+    assert window.sensors_degraded == ()
+    assert "sensors_degraded" not in window.as_dict()
+
+
+def test_an_invalid_name_attach_does_not_clear_another_invalid_name(ev: Evidence) -> None:
+    _status(ev, "Bad Name", "UNAVAILABLE")
+    ev.exec(at=1)
+    _status(ev, "Other Bad", "AVAILABLE", at=2)
+    ev.exec(at=3)
+    _first, second = evidence_windows(ev.path, max_events=3)
+    assert second.sensors_unavailable == (windows.INVALID_SENSOR,)
+
+
+def test_names_dropped_past_the_cap_are_noted_in_every_later_window(
+    ev: Evidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(windows, "MAX_SENSORS", 2)
+    for name in ("a", "b", "c"):
+        _status(ev, name, "UNAVAILABLE")
+    for at in (1, 2, 3):
+        ev.exec(at=at)
+    result = evidence_windows(ev.path, max_events=2)
+    assert len(result) >= 3
+    for window in result[1:]:
+        assert any(note.endswith("sensors_omitted") for note in window.limits_hit)
+
+
+def test_a_session_id_of_digits_only_still_reads_generation_zero(ev: Evidence) -> None:
+    sensor = "br-sensor-hs-1234567890123456"
+    _status(ev, sensor, "UNAVAILABLE")
+    ev.exec(at=1)
+    _status(ev, f"{sensor}-1", "AVAILABLE", at=2)  # the first extension's sensor
+    ev.exec(at=3)
+    first, second = evidence_windows(ev.path, max_events=3)
+    assert first.sensors_unavailable == (sensor,)
+    assert second.sensors_unavailable == ()
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    session=st.text(alphabet="0123456789abcdef", min_size=16, max_size=16),
+    other=st.text(alphabet="0123456789abcdef", min_size=16, max_size=16),
+    old=st.integers(min_value=0, max_value=MAX_GENERATION),
+    new=st.integers(min_value=0, max_value=MAX_GENERATION),
+)
+def test_only_a_later_generation_of_the_same_session_ends_an_unavailability(
+    session: str, other: str, old: int, new: int
+) -> None:
+    down = sensor_name(f"hs-{session}", old)
+    assert windows._later(sensor_name(f"hs-{session}", new), down) is (new >= old)
+    if other != session:
+        assert windows._later(sensor_name(f"hs-{other}", new), down) is False

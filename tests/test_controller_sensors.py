@@ -63,6 +63,7 @@ class Ingest:
     def __init__(self) -> None:
         self.records: list[tuple[Any, ...]] = []
         self.statuses: list[tuple[str, str, str]] = []
+        self.status_sensors: list[str] = []  # the sensor each status names
         self.sensors: list[Any] = []  # the sensor each record names
         self.attached: list[tuple[str, str, str]] = []
 
@@ -74,8 +75,9 @@ class Ingest:
     def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> None:
         self.attached.append((session_id, sensor, target_container))
 
-    def status(self, session_id: str, status: str, reason: str) -> None:
+    def status(self, session_id: str, sensor: str, status: str, reason: str) -> None:
         self.statuses.append((session_id, status, reason))
+        self.status_sensors.append(sensor)
 
 
 class Spawned:
@@ -407,6 +409,21 @@ def test_a_killed_sensor_in_an_extended_session_is_declared_then_followed(
     assert sensors.stream(SID).generation == 1
 
 
+def test_each_generations_status_names_that_generations_sensor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sensors, api, ingest, spawned, readers = _extended(monkeypatch)
+    api.pod = _ended(0, exit_code=137)
+    assert readers.asked[0]() is True
+    _run(spawned, f"sensor-extend-{SID}-1")
+    # the end of the first sensor and the gap before the second: each names its own sensor
+    assert ingest.status_sensors == [
+        f"br-sensor-{SID}",
+        f"br-sensor-{SID}-1",
+    ]
+    assert sensors.stream(SID).generation == 1
+
+
 def test_an_end_is_followed_once(monkeypatch: pytest.MonkeyPatch) -> None:
     _, api, _, spawned, readers = _extended(monkeypatch)
     api.pod = _ended(0)
@@ -635,8 +652,9 @@ def test_every_status_a_session_can_be_declared_fits_the_headroom() -> None:
     from bladerunner.controller import operator
     from bladerunner.engine.sessions import MAX_SENSOR_STATUSES
 
-    namings = ephemeral.MAX_GENERATION  # session.sensor_attached, one per extension's sensor
+    namings = 1  # session.sensor_attached, once per extension's sensor: per generation, one
     assert operator.EXTENSION_SENSOR == sensors_module.NOT_ATTACHED_ON_EXTENSION
+    # the engine counts per generation's sensor, so one generation's worst case is all of them
     assert len(operator.DECLARED) + namings <= MAX_SENSOR_STATUSES
     assert {
         (sensor_stream.DEGRADED, sensors_module.handover_gap(n))

@@ -21,13 +21,15 @@ from bladerunner.engine.sessions import SWEEP_PERIOD_S, EngineParts, EngineSessi
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest
-from bladerunner.hunt.session import ExtensionRejected, HuntSession, Mode, SessionInfo
+from bladerunner.hunt.session import ExtensionRejected, HuntSession, SessionInfo
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
 from bladerunner.policy.grants import GrantSender
+from tests.hunt_fakes import TEST_PROMOTION, accept_promotion
 from tests.test_engine_sessions import make_factory
 from tests.test_policy_abort_cancel import K_ACT
 from tests.test_policy_engine import POLICY, UID
+from tests.test_policy_grants import with_scope
 
 K_GRANT = OrderKey(b"g" * 32)
 START = datetime(2027, 1, 15, 8, 0, 0, tzinfo=timezone.utc)
@@ -39,12 +41,12 @@ class Granter:
         self.orders: list[dict[str, Any]] = []
         self.fail = False
 
-    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
         if self.fail:
             raise ConnectionError("down")
         order = json.loads(envelope)["order"]
         self.orders.append(order)
-        return True, "revoked" if order["action"] == "revoke" else "granted"
+        return with_scope(envelope, (True, "revoked" if order["action"] == "revoke" else "granted"))
 
     def sent(self) -> list[tuple[str, str, int | None]]:
         return [(o["session_id"], o["action"], o["expires_at"]) for o in self.orders]
@@ -92,7 +94,6 @@ class Rig:
             name=name,
             ttl=ttl,
             opened_by="alice",
-            mode=Mode.OBSERVE,
         )
 
     def send(self) -> list[tuple[str, str, int | None]]:
@@ -265,3 +266,199 @@ def test_the_engine_status_shows_the_revokes_not_yet_acknowledged(tmp_path: Path
     assert status({})["pending_revokes"] == [session_id]
     rig.send()
     assert status({})["pending_revokes"] == [session_id]
+
+
+# --- contain at the promotion (ADR-015 item 4) -------------------------------------------------
+
+
+def _events(rig: Rig, session_id: str, type: str) -> list[dict[str, Any]]:
+    folder = rig.sessions._root / session_id / "events"
+    found = [json.loads(name.read_bytes()) for name in sorted(folder.iterdir())]
+    return [e["payload"] for e in found if e["source"] == "session" and e["type"] == type]
+
+
+def _observing(rig: Rig) -> str:
+    session = rig.open()
+    session.apply(Event.PREPARE, actor="alice")
+    session.apply(Event.SENSORS_READY, actor="alice")
+    return session.info.session_id
+
+
+@pytest.mark.parametrize(
+    ("fail", "expected"),
+    [(False, {"answer": "granted", "outcome": "granted"}), (True, None)],
+)
+def test_the_promotion_records_the_granter_answer(
+    tmp_path: Path, fail: bool, expected: dict[str, str] | None
+) -> None:
+    rig = Rig(tmp_path, promotion_verifiers=lambda session: accept_promotion)
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        rig.granter.fail = fail
+        rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)
+    finally:
+        rig.grants.close()
+    (recorded,) = _events(rig, session_id, "contain_grant")
+    if expected is None:  # the granter never answered: the grant may or may not exist
+        assert recorded == {
+            "answer": "unknown",
+            "outcome": "send_failed",
+            "expires_at": recorded["expires_at"],
+        }
+    else:
+        (order,) = [o for o in rig.granter.orders if o["action"] == "grant_contain"]
+        assert (order["session_id"], order["promoted"]) == (session_id, True)
+        assert recorded == {
+            **expected,
+            "expires_at": order["expires_at"],
+            "scope": recorded["scope"],
+        }
+        assert recorded["scope"]["pod"] == {"name": "suspect-0", "uid": UID}
+
+
+def test_the_contain_grant_records_the_expiry_it_asked_for(tmp_path: Path) -> None:
+    # A signed extension that lands while the answer is awaited regrants contain unpromoted, and
+    # the granter keeps the old expiry: the evidence must say when contain ends.
+    rig = Rig(tmp_path, promotion_verifiers=lambda session: accept_promotion)
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        session = rig.sessions._session(session_id)
+        assert session is not None
+        until = int(session.expires_at.timestamp())
+        rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)
+    finally:
+        rig.grants.close()
+    (recorded,) = _events(rig, session_id, "contain_grant")
+    (order,) = [o for o in rig.granter.orders if o["action"] == "grant_contain"]
+    assert recorded["expires_at"] == order["expires_at"] == until
+
+
+def test_contain_is_never_asked_for_an_observe_session(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, promotion_verifiers=lambda session: lambda info, actor, request: None)
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        from bladerunner.hunt.promotion import PromotionRejected
+
+        with pytest.raises(PromotionRejected):
+            rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)
+        rig.grants.send_pending()
+    finally:
+        rig.grants.close()
+    assert [o for o in rig.granter.orders if o["action"] == "grant_contain"] == []
+    assert _events(rig, session_id, "contain_grant") == []
+    assert rig.grants.contain_granted(session_id) is False
+
+
+def test_an_open_proposal_is_evaluated_again_after_promotion(tmp_path: Path) -> None:
+    from bladerunner.policy.models import Proposal
+    from tests.test_engine_sessions import controller_event
+    from tests.test_policy_engine import TARGET
+
+    rig = Rig(tmp_path, promotion_verifiers=lambda session: accept_promotion)
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        citation = rig.sessions.record(session_id, "netflow", "observation", controller_event())
+        engine = rig.sessions.engine(session_id)
+        assert engine is not None
+        proposal = Proposal(
+            action="suspend",
+            rung=1,
+            target=TARGET,
+            evidence_refs=(citation,),
+            skip_from_rung=None,
+            justification_sha256=None,
+            corroborations=(),
+            skip_justification=None,
+        )
+        proposal_id = engine.propose(proposal).proposal_id
+        engine.decide(proposal_id)  # in observe: never execute
+        rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)
+    finally:
+        rig.grants.close()
+    decisions = _events(rig, session_id, "policy_decision")
+    assert [d["decision"]["proposal_id"] for d in decisions] == [proposal_id, proposal_id]
+    assert decisions[0]["decision"]["outcome"] == "propose_only"
+    assert decisions[1]["decision"]["transitions"] > decisions[0]["decision"]["transitions"]
+    # A new checkpoint of the proposal, taken after the promotion, for whoever signs next.
+    folder = rig.sessions._root / session_id / "events"
+    order = [json.loads(n.read_bytes()) for n in sorted(folder.iterdir())]
+    kinds = [
+        (e["type"], e["payload"].get("proposal_id")) for e in order if e["source"] == "session"
+    ]
+    promoted = kinds.index(("mode_promoted", None))
+    assert ("checkpoint", proposal_id) in kinds[promoted:]
+
+
+@pytest.mark.parametrize(
+    ("answer", "with_scope", "recorded", "held"),
+    [
+        ((True, "regranted"), True, {"answer": "granted", "outcome": "regranted"}, True),
+        ((False, "scope_changed"), False, {"answer": "refused", "outcome": "scope_changed"}, False),
+        # An ok without the scope it regranted is not a contain regrant (absence is not granted).
+        ((True, "regranted"), False, {"answer": "unknown", "outcome": "scope_missing"}, False),
+    ],
+)
+def test_the_engine_records_the_regrant_answer(
+    tmp_path: Path,
+    answer: tuple[bool, str],
+    with_scope: bool,
+    recorded: dict[str, Any],
+    held: bool,
+) -> None:
+    """A signed extension of a session that holds contain regrants it marked promoted, waits for
+    the granter's answer and records it (``contain_regrant``) with the new expiry and, for a
+    grant, the scope; a refused one, or an ok that names no scope, leaves contain to end at the
+    old expiry, and the engine stops treating it as granted then."""
+    rig = Rig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+    )
+    plain = rig.granter
+    scopes: list[dict[str, Any]] = []
+
+    def scoped(url: str, envelope: bytes, timeout_s: float) -> Any:
+        ok, detail = plain(url, envelope, timeout_s)[:2]
+        order = json.loads(envelope)["order"]
+        target = order["target"]
+        scope = {
+            "pod": {"name": target["name"], "uid": target["uid"]},
+            "replicaset": None,
+            "deployment": None,
+            "hpa": None,
+            "isolation_policy": f"br-{order['session_id']}-isolate",
+        }
+        if order["action"] == "grant_contain":
+            scopes.append(scope)
+            return ok, detail, scope
+        if order["action"] == "regrant":
+            return (*answer, scope) if with_scope else answer
+        return ok, detail
+
+    rig.grants._post = scoped
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)
+        session = rig.sessions._session(session_id)
+        assert session is not None
+        old = int(session.expires_at.timestamp())
+        rig.sessions.extend(
+            session_id, timedelta(minutes=10), actor="carol", approval=ApprovalRequest(b"{}", ())
+        )
+        new = int(session.expires_at.timestamp())
+    finally:
+        rig.grants.close()
+    (regrant,) = [o for o in rig.granter.orders if o["action"] == "regrant"]
+    assert (regrant["promoted"], regrant["expires_at"]) == (True, new)
+    (event,) = _events(rig, session_id, "contain_regrant")
+    expected = {**recorded, "expires_at": new}
+    if held:
+        expected["scope"] = scopes[0]
+    assert event == expected
+    rig.clock.advance(timedelta(seconds=old - START.timestamp() + 1))
+    assert rig.grants.contain_granted(session_id) is held

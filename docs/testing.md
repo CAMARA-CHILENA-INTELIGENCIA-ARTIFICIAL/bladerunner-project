@@ -27,6 +27,17 @@
 - E2E: `tests/e2e/`
 - Regression: `tests/regression/`
 
+## Signing on kind
+
+`deploy/kind/up.sh` makes one test key, `.tools/kind-bladerunner/signer/id_ed25519` (git-ignored,
+owner-only), and adds its public half as `kind-operator@operator` to a copy of `allowed_signers`
+that goes to the cluster. `policies/` is never written. The principal is an operator, so it holds
+`extend_ttl` and `promote_enforce`. An integration test signs with `Cluster.sign(payload)`
+(`ssh-keygen -Y sign` by the fixed path the project uses; the CRLF Windows adds to the armor is
+removed), runs `bladerunner-ctl ... --request` in the controller pod, signs the printed bytes and
+sends them back with `Cluster.exec_stdin` (`kubectl exec -i`, bytes as they are) to
+`... --signed`. `Cluster.new_key` makes a key no signers file lists, for the refusal tests.
+
 ## Coverage
 
 ```bash

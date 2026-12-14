@@ -97,8 +97,8 @@ def test_a_start_closes_the_ingest_of_the_sessions_the_engine_no_longer_has() ->
 
 def test_a_refused_start_opens_no_ingest() -> None:
     engine, ingest, handlers = rig()
-    engine.answers["session.open"] = RequestRefused("enforce_needs_policy")
-    with pytest.raises(RequestRefused, match="enforce_needs_policy"):
+    engine.answers["session.open"] = RequestRefused("open_is_observe_only")
+    with pytest.raises(RequestRefused, match="open_is_observe_only"):
         handlers["session.open"]({**OPEN, "mode": "enforce"})
     assert ingest.sessions() == []
 
@@ -127,9 +127,11 @@ def test_an_abort_of_a_session_the_engine_forgot_still_closes_its_ingest() -> No
     [
         ("session.status", "plain"),
         ("session.extension_request", "plain"),
+        ("session.promotion_request", "plain"),
         ("proposals.list", "plain"),
         ("proposals.show", "plain"),
         ("session.extend", "signed"),
+        ("session.promote", "signed"),
         ("proposals.submit_approval", "signed"),
     ],
 )
@@ -166,6 +168,8 @@ def test_the_operator_commands_are_these_and_none_decides_or_executes() -> None:
         "session.close",
         "session.extension_request",
         "session.extend",
+        "session.promotion_request",
+        "session.promote",
         "proposals.list",
         "proposals.show",
         "proposals.submit_approval",
@@ -271,6 +275,10 @@ class FakeSensors:
         self.refuse_start: BaseException | None = None
         self.refuse_extend: BaseException | None = None
         self.open: list[str] = []
+        self.current = 0  # the generation of the sensor last tried
+
+    def generation(self, session_id: str) -> int:
+        return self.current
 
     def attach(self, opened: Mapping[str, object]) -> str | None:
         self.calls.append(("attach", dict(opened)))
@@ -462,8 +470,9 @@ def declaring_rig() -> tuple[Engine, FakeSensors, dict[str, Any], list[tuple[str
     return engine, sensors, handlers, declared
 
 
-def _left(code: str) -> tuple[str, object]:
-    status = {"session_id": SID, "status": "UNAVAILABLE", "reason": code}
+def _left(code: str, generation: int = 0) -> tuple[str, object]:
+    sensor = f"br-sensor-{SID}" + (f"-{generation}" if generation else "")
+    status = {"session_id": SID, "sensor": sensor, "status": "UNAVAILABLE", "reason": code}
     return ("session.sensor_status", status)
 
 
@@ -536,6 +545,22 @@ def test_an_accepted_extension_whose_sensor_cannot_follow_is_declared_and_answer
     assert declared == [_left("extension_sensor_not_attached")]
 
 
+def test_an_extension_sensor_that_is_not_attached_is_declared_for_the_current_generation() -> None:
+    engine, sensors, handlers, declared = declaring_rig()
+    sensors.refuse_extend = RuntimeError("can't start new thread")
+    sensors.current = 2
+    args = {
+        "session_id": SID,
+        "actor": "alice",
+        "extra_s": 600,
+        "request": "r",
+        "signatures": ["s"],
+    }
+    engine.answers["session.extend"] = {"expires_at": 1234.0}
+    handlers["session.extend"](dict(args))
+    assert declared == [_left("extension_sensor_not_attached", 2)]
+
+
 # --- fix wave W7: a session nobody reads is not left open --------------------------------------
 
 
@@ -548,7 +573,7 @@ def test_an_open_session_with_no_reader_is_declared_reader_lost_and_aborted() ->
     sensors.open.append(read)
     engine.open_ids = [lost, read]
     statuses: list[tuple[str, str, str]] = []
-    ingest.status = lambda s, st, r: statuses.append((s, st, r))  # type: ignore[method-assign]
+    ingest.status = lambda s, sn, st, r: statuses.append((s, st, r))  # type: ignore[method-assign]
     handlers["session.open"](dict(OPEN))
     assert statuses == [(lost, "UNAVAILABLE", "reader_lost")]
     aborts = [args for _, kind, args in engine.calls if kind == "session.abort"]
@@ -565,7 +590,7 @@ def test_the_reader_check_runs_alone_at_the_controllers_start() -> None:
         worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
     )
     statuses: list[tuple[str, str, str]] = []
-    ingest.status = lambda s, st, r: statuses.append((s, st, r))  # type: ignore[method-assign]
+    ingest.status = lambda s, sn, st, r: statuses.append((s, st, r))  # type: ignore[method-assign]
     engine.open_ids = [SID]
     handlers, forget_lost = operator_service(
         engine.sender("plain"), engine.sender("signed"), ingest, sensors=FakeSensors()
@@ -626,7 +651,7 @@ def test_a_sensor_attached_after_a_racing_close_is_logged_with_its_pod(
     engine.answers["session.open"] = OPENED
     engine.answers["session.sensors_ready"] = RequestRefused("no_session")
 
-    def refused(session_id: str, status: str, reason: str) -> None:
+    def refused(session_id: str, sensor: str, status: str, reason: str) -> None:
         raise RequestRefused("no_session")
 
     ingest.status = refused  # type: ignore[method-assign]
@@ -687,7 +712,7 @@ def test_an_open_aborts_a_bounded_number_of_lost_sessions() -> None:
     engine.answers["session.open"] = OPENED
     lost = [f"hs-{n:016x}" for n in range(1, 5)]
     engine.open_ids = list(lost)
-    ingest.status = lambda s, st, r: None  # type: ignore[method-assign]
+    ingest.status = lambda s, sn, st, r: None  # type: ignore[method-assign]
     handlers["session.open"](dict(OPEN))
     aborted = [a["session_id"] for _, k, a in engine.calls if k == "session.abort"]
     assert aborted == lost[: operator.MAX_LOST_PER_OPEN]
@@ -703,7 +728,7 @@ def test_the_start_check_aborts_every_lost_session_and_fails_when_an_abort_fails
         lambda kind, args: None,
         worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
     )
-    ingest.status = lambda s, st, r: None  # type: ignore[method-assign]
+    ingest.status = lambda s, sn, st, r: None  # type: ignore[method-assign]
     lost = [f"hs-{n:016x}" for n in range(1, 5)]
     engine.open_ids = list(lost)
     _, forget_lost = operator_service(

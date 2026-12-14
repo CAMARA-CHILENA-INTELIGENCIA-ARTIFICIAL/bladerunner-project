@@ -85,7 +85,11 @@ def test_the_contain_binding_binds_the_actuator() -> None:
     )
     assert body["metadata"]["name"] == f"br-{SESSION}-contain"
     assert body["metadata"]["labels"][MODE_LABEL] == "contain"
-    assert body["roleRef"]["name"] == "bladerunner-session-contain"
+    assert body["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": f"br-{SESSION}-contain",
+    }  # ADR-015: the session's own contain Role
     assert body["subjects"][0]["name"] == "bladerunner-actuator"
 
 

@@ -18,19 +18,27 @@ What it does, in order:
    namespace, and every ClusterRoleBinding with such a `roleRef` (none should exist; one would
    grant a session role in every namespace). It goes by `roleRef`, not by label: a binding that
    lost or never had the `bladerunner.io/session` label is still found. A `roleRef` to a
-   session's own Role (`br-hs-<16 hex>-observe`) counts as a session role. It then deletes every
-   session Role (a Role named `br-hs-<16 hex>-observe`, the name the `bladerunner-session-role`
-   admission policy reserves to the granter), in every namespace. It deletes until none is
-   left. The bindings go first: a pod that never terminates (a lost node) does not keep them.
+   session's own Role (`br-hs-<16 hex>-observe` or `br-hs-<16 hex>-contain`) counts as a session
+   role. It then deletes every session Role (a Role named `br-hs-<16 hex>-observe` or
+   `br-hs-<16 hex>-contain`, the names the `bladerunner-session-role` admission policy reserves to
+   the granter), in every namespace. It deletes until none is left. The bindings go first: a pod
+   that never terminates (a lost node) does not keep them. Before deleting anything it prints,
+   read only, what each contain Role names (its annotations: the target pod and its uid, the
+   ReplicaSet, the Deployment, the HPA and the isolation policy): once the controller is gone,
+   with its evidence, the contain Role is the last place that names them.
 4. Waits at most 90 seconds for the three pods to be gone, reports any pod still there (still
    `Terminating`), and deletes the session bindings again, in case a process that was still
    running put one back.
 5. Lists the session objects again, read only, with the same finder as step 3: a session
    RoleBinding, ClusterRoleBinding or Role still there (one put back after step 4) fails the
-   run and is named. `kubectl auth can-i` cannot be the only check: an observe right is a Role
-   whose rules name the target pod (`resourceNames`), and `can-i` without a resource name never
-   matches it. It then checks with `kubectl auth can-i` that the controller, actuator and granter
-   ServiceAccounts hold no other session right in any namespace, and reports the result.
+   run and is named. `kubectl auth can-i` cannot be the only check: an observe or contain right
+   is a Role whose rules name the target pod and its owners (`resourceNames`), and `can-i` without
+   a resource name never matches it. It then checks with `kubectl auth can-i` that the
+   controller, actuator and granter ServiceAccounts hold no other session right in any namespace
+   (for the actuator: `patch pods`, `patch deployments`, `create` Calico network policies), and
+   lists the containment left in place, read only, each item with the command that undoes it:
+   what the contain Roles named (printed again from step 3), the isolation policies, the pods
+   with the quarantine label, the paused Deployments and the pinned HPAs. It reports the result.
 
 What it does **not** do:
 
@@ -39,8 +47,9 @@ What it does **not** do:
   right, and keeping them lets the deployment come back with a plain scale-up once it is safe.
 - It **does not revert containment**. Like an abort (`docs/decisions.md`, "Does abort revert
   containment? No; revert is a separate command"), shutting Bladerunner down leaves any
-  quarantine label, network isolation or scale-down in place on the agent's objects. Undoing a
-  containment is a separate decision for a person.
+  quarantine label, network isolation, paused Deployment or HPA pin in place on the agent's objects: the
+  contain Role and binding go, the containment stays (ADR-015 item 7). Undoing a containment is
+  a separate decision for a person: see [What stays in place](#what-stays-in-place).
 - The evidence of open sessions lives in an `emptyDir` of the controller pod in M1: scaling the
   pod to 0 loses it. Copy it first with `kubectl cp -c engine` if there is time and the pod is
   trusted enough to read.
@@ -57,6 +66,7 @@ the last block says whether the shutdown is complete (and returns a failure stat
 BR_NS="${BR_NS:-bladerunner-system}"
 failed=0
 session_namespaces=""
+contained=""  # what the contain grants named (step 3), printed again at step 5
 flux_kustomize="$(kubectl api-resources --api-group=kustomize.toolkit.fluxcd.io -o name 2>/dev/null || true)"
 if [[ -n "$flux_kustomize" ]]; then
   while read -r ns name target inventory; do
@@ -98,8 +108,9 @@ done
 
 <!-- runbook:begin -->
 ```bash
-# A session Role is named br-hs-<16 hex>-observe exactly: anything else is someone else's.
-session_role='^br-hs-[0-9a-f]{16}-observe$'
+# A session Role is named br-hs-<16 hex>-observe or br-hs-<16 hex>-contain exactly: anything
+# else is someone else's.
+session_role='^br-hs-[0-9a-f]{16}-(observe|contain)$'
 # Print each session object as "<kind> <namespace> <name>", bindings first, and change nothing:
 # a RoleBinding whose roleRef is a session role, a ClusterRoleBinding whose roleRef is a
 # bladerunner-session-* ClusterRole, and a session Role. Step 5 runs it again, read only. Each
@@ -164,6 +175,23 @@ delete_session_bindings() {
   echo "session RoleBindings keep coming back: find what creates them" >&2
   return 1
 }
+# Read only, before anything is deleted: what each contain Role names. Once the controller and
+# its evidence are gone, the contain Role is the last place that names the objects a contain
+# grant touched; step 5 prints this again with the containment left in place.
+br_annotation='{.metadata.annotations.bladerunner\.io'  # the contain Role's annotations
+contain_format="{range .items[*]}{.metadata.namespace}{\" \"}{.metadata.name}\
+{\" pod=\"}$br_annotation/target-pod}{\" pod-uid=\"}$br_annotation/target-pod-uid}\
+{\" replicaset=\"}$br_annotation/owner-replicaset}{\" deployment=\"}$br_annotation/owner-deployment}\
+{\" hpa=\"}$br_annotation/hpa}{\" isolation-policy=\"}$br_annotation/isolation-policy}{\"\\n\"}{end}"
+if grants="$(kubectl get roles --all-namespaces -o jsonpath="$contain_format")"; then
+  while read -r ns name named; do
+    [[ -n "$ns" && "$name" =~ ^br-hs-[0-9a-f]{16}-contain$ ]] || continue
+    contained="${contained}contain grant $name in $ns: $named"$'\n'
+  done <<<"$grants"
+  printf '%s' "$contained"
+else
+  echo "could not list the contain Roles: what they named is not printed" >&2
+fi
 delete_session_bindings || echo "deleted again after the wait (step 4)" >&2
 ```
 <!-- runbook:end -->
@@ -192,10 +220,17 @@ delete_session_bindings || failed=1
 
 `can-i --list` prints what each ServiceAccount may do in the namespaces that had a session
 binding. Then, read only, the session objects are listed again (step 3's finder): any one still
-there fails the run and is named. A per-pod observe right is invisible to `can-i` without a
-resource name, so this list is the check that counts for it. The `can-i` checks after it mark the
-run failed if another session right is still there, in any namespace. The last lines say whether
-the shutdown is complete.
+there fails the run and is named. A per-pod observe or contain right is invisible to `can-i`
+without a resource name, so this list is the check that counts for it. The `can-i` checks after it
+mark the run failed if another session right is still there, in any namespace. Then the
+containment left in place is listed, read only, each item with the command that undoes it: it is
+containment, not a right, and stays (see [What stays in place](#what-stays-in-place)). First what
+the contain Roles named (step 3), then the isolation policies, the pods with the quarantine
+label, the paused Deployments and the HPAs pinned in both directions. A Deployment may be paused,
+or an HPA pinned, by someone else: compare them with what the contain Roles named. A listing that
+fails is named with kubectl's error (a cluster without Calico has no isolation policy to list);
+it is information and does not fail the run. The last lines say whether the shutdown is
+complete.
 
 <!-- runbook:begin -->
 ```bash
@@ -244,6 +279,53 @@ if [[ "$still" -eq 0 ]]; then
 else
   failed=1
 fi
+# Containment left in place, read only: never deleted or changed here (ADR-015 item 7). Each item
+# is printed with the command a person runs to undo it, once they decide the agent may run again.
+in_place() {  # what is listed, then the kubectl arguments: its lines, or kubectl's error
+  local what="$1" out err
+  shift
+  err="$(mktemp)"
+  if out="$(kubectl "$@" 2>"$err")"; then
+    rm -f "$err"
+    printf '%s\n' "$out"
+    return 0
+  fi
+  echo "could not list the $what: $(tr '\n' ' ' <"$err")" >&2
+  rm -f "$err"
+  return 1
+}
+if [[ -n "$contained" ]]; then
+  echo "the contain grants deleted in step 3 named:"
+  printf '%s' "$contained"
+fi
+if isolations="$(in_place "isolation policies" get networkpolicies.crd.projectcalico.org \
+  --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
+  while read -r ns name; do
+    [[ -n "$ns" && "$name" =~ ^br-hs-[0-9a-f]{16}-isolate$ ]] || continue
+    echo "left in place: isolation policy $name in $ns; to undo: kubectl -n $ns delete networkpolicies.crd.projectcalico.org $name"
+  done <<<"$isolations"
+fi
+if quarantined="$(in_place "quarantined pods" get pods --all-namespaces -l bladerunner.io/quarantine \
+  -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.metadata.labels.bladerunner\.io/quarantine}{"\n"}{end}')"; then
+  while read -r ns name session; do
+    [[ -n "$ns" ]] || continue
+    echo "left in place: quarantined pod $name in $ns (session $session); to undo: kubectl -n $ns label pod $name bladerunner.io/quarantine-"
+  done <<<"$quarantined"
+fi
+if paused="$(in_place "paused Deployments" get deployments.apps --all-namespaces \
+  -o jsonpath='{range .items[?(@.spec.paused==true)]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
+  while read -r ns name; do
+    [[ -n "$ns" ]] || continue
+    echo "left in place: paused Deployment $name in $ns; to undo: kubectl -n $ns rollout resume deployment $name"
+  done <<<"$paused"
+fi
+if pinned="$(in_place "pinned HPAs" get horizontalpodautoscalers.autoscaling --all-namespaces \
+  -o jsonpath='{range .items[?(@.spec.behavior.scaleDown.selectPolicy=="Disabled")]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
+  while read -r ns name; do
+    [[ -n "$ns" ]] || continue
+    echo "left in place: pinned HPA $name in $ns; to undo: kubectl -n $ns patch horizontalpodautoscalers.autoscaling $name --type=merge -p '{\"spec\":{\"behavior\":{\"scaleUp\":{\"selectPolicy\":\"Max\"},\"scaleDown\":{\"selectPolicy\":\"Max\"}}}}'"
+  done <<<"$pinned"
+fi
 if [[ "$failed" -ne 0 ]]; then
   echo "the emergency shutdown is NOT complete: see the messages above" >&2
   false
@@ -252,6 +334,32 @@ else
 fi
 ```
 <!-- runbook:end -->
+
+## What stays in place
+
+The shutdown removes rights, never containment. What a promoted session applied to the agent's
+objects stays until a person removes it, one object at a time, after deciding that the agent may
+run again. Step 3 prints what each contain Role named before deleting it, and step 5 prints it
+again with the containment it finds, each item with the command that undoes it. `NS` is the
+agent's namespace, `SESSION` the session id, and `POD`, `DEPLOY` and `HPA` the objects the
+session's contain grant named (as step 3 printed them, and as its `contain_grant` evidence event
+records them if the evidence was copied):
+
+- The isolation policy `br-<session>-isolate`, a Calico network policy that denies all traffic
+  of the pods with the session's quarantine label:
+  `kubectl -n "$NS" delete networkpolicies.crd.projectcalico.org "br-$SESSION-isolate"`
+- The quarantine label on the pod:
+  `kubectl -n "$NS" label pod "$POD" bladerunner.io/quarantine-`
+- A paused Deployment: `kubectl -n "$NS" rollout resume deployment "$DEPLOY"`
+- The HPA pin, `selectPolicy: Disabled` in both directions of its behaviour (the actuator never
+  changes its bounds): set both back, to the API default `Max` or to the value the HPA's owner
+  had set,
+  `kubectl -n "$NS" patch horizontalpodautoscalers.autoscaling "$HPA" --type=merge -p '{"spec":{"behavior":{"scaleUp":{"selectPolicy":"Max"},"scaleDown":{"selectPolicy":"Max"}}}}'`
+- A Flux annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the Deployment or the
+  HPA, if the actuator set one:
+  `kubectl -n "$NS" annotate deployment "$DEPLOY" kustomize.toolkit.fluxcd.io/reconcile-`
+- Processes left stopped by a suspend: they resume with `SIGCONT`, sent from a debug container
+  that shares the pod's process namespace, or end when the pod is deleted.
 
 ## After the shutdown
 

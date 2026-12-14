@@ -22,6 +22,8 @@ stateDiagram-v2
     preparing --> observing: sensors_ready
     observing --> proposal: propose
     proposal --> observing: reject
+    observing --> observing: promote
+    proposal --> proposal: promote
     proposal --> containing: authorize (enforce only)
     containing --> verifying: action_finished
     verifying --> closed: containment_held
@@ -40,6 +42,21 @@ stateDiagram-v2
     closed --> [*]
 ```
 <!-- END GENERATED: hunt-lifecycle -->
+
+Modes (ADR-015): every session the engine socket opens is `observe`. `promote` is a self-loop on
+`observing` and `proposal` that only a signed `promote_enforce` approval takes
+(`HuntSession.promote`, `hunt/promotion.py`); `apply` refuses it. `SessionInfo.mode` keeps the
+opening mode and `HuntSession.mode` is the effective one, which the `(enforce only)` transitions
+read. There is no demotion. The promotion writes `mode_promoted`; the engine then asks the granter
+for the contain binding once and records the answer (`contain_grant`), and decides an open proposal
+again on a new checkpoint. Approvals signed before the promotion are stale (`transitions_since`).
+
+The contain Role `br-<session>-contain` is granted once, at the promotion, and four admission
+policies bound what it can do: `bladerunner-session-role` and `bladerunner-session-rolebinding`
+fix the Role's and the binding's shape, `bladerunner-isolation-policy` pins the one Calico policy
+the actuator may create or delete, and `bladerunner-actuator-writes` pins the fields it may change
+(never the pod deletion cost or an HPA's bounds). `deploy/kind/up.sh` checks each binding. The
+kind test signer is described in [deployment.md](deployment.md#local-cluster-kind-bladerunner).
 
 Known limits:
 
@@ -229,7 +246,13 @@ The pod sensor's own status lines are recorded as `(pod, sensor_report)`, which 
 registered pair: its `status` and `reason` are kept as untrusted text, never trusted as the
 sensor's state. A DEGRADED or UNAVAILABLE one is also declared by the controller with its own
 fixed code (`(sensors, sensor_status)`, `sensor_reported_degraded` or
-`sensor_reported_unavailable`).
+`sensor_reported_unavailable`). Each such status names the sensor of its generation
+(`br-sensor-<session>[-<n>]`; the engine request `session.sensor_status` carries `sensor` and refuses
+a name that is not one of the session's), so the end of a later sensor is recorded even when an
+earlier one ended the same way. Evidence written before the generations names the sensor `pod`, which
+is read as generation 0. The engine accepts `session.sensor_attached` for an extension's sensor only
+up to the number of signed extensions the session accepted (`no_signed_extension` otherwise), so an
+attach that no signed extension made never ends the earlier sensor's unavailability in the windows.
 
 `observed_at` is a raw stamp that nobody checks: windows order by the acceptance time that the
 session writes, never by it. The normalizer keeps 64 characters of it, but the schema bounds it only
@@ -762,7 +785,9 @@ decision outside `enforce`, a second line behind `evaluate`.
    `KubernetesActuator` checks the MAC, the expiry, the nonce and the target before any call, and
    every change it makes is conditioned on the target's uid.
 4. `action_finished` is recorded whatever the actuator did. If it raised, the result is
-   `actuator_error` and the session still moves on to `verifying`, so its deadline applies.
+   `actuator_error` and the session still moves on to `verifying`, so its deadline applies. An
+   order that `RemoteActuator` sent with no usable answer is `partial_remote_unanswered`: it may
+   have been applied, and its entry stays `authorized`.
 
 Nothing calls an actuator's `revert` in M1-B: it is part of the interface only, and a test fails if
 anything under `src/` calls it. A containment stays in place until a person undoes it.
@@ -836,8 +861,12 @@ socket keeps two connections free for `session.abort`.
 
 Rights are just in time. At rest the controller only reads. When a session opens the engine
 orders the granter (signed with `K_grant`) to create the session's Role `br-<session>-observe`
-(its rules name the target pod only) and a RoleBinding to it in the target's namespace; `grant_contain` comes just before an action, and `revoke` when the
-session closes, is aborted or expires. A revoke is retried until the granter acknowledges it,
+(its rules name the target pod only) and a RoleBinding to it in the target's namespace.
+`grant_contain` comes once, when a signed promotion to `enforce` is accepted (ADR-015): the
+granter reads the pod and its owners itself and creates the session's Role
+`br-<session>-contain`, whose rules name the pod, its ReplicaSet, Deployment and HPA and the
+session's isolation policy, bound to the actuator; `revoke` comes when the session closes, is
+aborted or expires, and deletes the Roles and bindings, never the containment. A revoke is retried until the granter acknowledges it,
 and the granter's reaper deletes any binding past its `bladerunner.io/expires-at` (or 8 hours
 old) even with the controller down. A change to a pod goes to the actuator as a `K_act` order
 through `RemoteActuator`. Operators use `bladerunner-ctl` through `kubectl exec` into the

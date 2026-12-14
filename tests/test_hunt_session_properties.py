@@ -13,6 +13,7 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, 
 
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
+from bladerunner.hunt.promotion import PromotionRejected
 from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.session import (
     GATED_EVENTS,
@@ -24,7 +25,7 @@ from bladerunner.hunt.session import (
     SessionInfo,
     TransitionRejected,
 )
-from tests.hunt_fakes import TEST_POLICY, EngineDriver, FakeRecorder
+from tests.hunt_fakes import TEST_POLICY, TEST_PROMOTION, EngineDriver, FakeRecorder
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 TTL = timedelta(hours=4)
@@ -57,6 +58,12 @@ class HuntMachine(RuleBasedStateMachine):
             verify_extension=_accept,
             policy=TEST_POLICY,
         )
+        # A signed promotion (ADR-015): ``signature_ok`` says whether the verifier accepts it.
+        self.signature_ok = False
+        self.session.bind_promotion_verifier(
+            lambda info, actor, request: ("carol@security",) if self.signature_ok else None
+        )
+        self.was_enforce = self.mode is Mode.ENFORCE
         # Gated events go through the engine's steps, as the policy engine takes them.
         self.engine = EngineDriver(self.session, actor="tester")
         self.start_mono = self.clock.mono
@@ -113,6 +120,16 @@ class HuntMachine(RuleBasedStateMachine):
         """Back to observing after a verified action, so that the loop is exercised."""
         if self.session.state is State.VERIFYING:
             self.apply(Event.CONTINUE_HUNT)
+
+    @rule(valid=st.booleans())
+    def promote(self, valid: bool) -> None:
+        self.signature_ok = valid
+        try:
+            self.session.promote(actor="tester", approval=TEST_PROMOTION)
+        except PromotionRejected:
+            self.rejected += 1
+        else:
+            assert valid  # a promotion never passes without an accepted signature
 
     @rule(seconds=st.sampled_from([0, 1, 60, 600, 7200]))
     def advance(self, seconds: int) -> None:
@@ -177,11 +194,14 @@ class HuntMachine(RuleBasedStateMachine):
     @invariant()
     def recorded_transitions_are_in_the_table(self) -> None:
         self._check_the_action_deadline()
+        enforce = self.mode is Mode.ENFORCE
         for payload in self.recorder.of_type("transition"):
             origin, event = State(str(payload["from"])), Event(str(payload["event"]))
             assert (origin, event) in TRANSITIONS
             assert TRANSITIONS[(origin, event)].target is State(str(payload["to"]))
-            assert event is not Event.AUTHORIZE or self.mode is Mode.ENFORCE
+            # ``authorize`` never in observe: only after a promotion, or in an enforce session.
+            assert event is not Event.AUTHORIZE or enforce
+            enforce = enforce or event is Event.PROMOTE
         # The state is where the last recorded transition led, never anywhere else.
         moves = self.recorder.of_type("transition")
         expected = State(str(moves[-1]["to"])) if moves else State.TRIGGERED
@@ -197,8 +217,17 @@ class HuntMachine(RuleBasedStateMachine):
         assert last_types == ["containment_active", "transition"]
 
     @invariant()
+    def a_mode_never_goes_back_from_enforce_to_observe(self) -> None:
+        if self.was_enforce:
+            assert self.session.mode is Mode.ENFORCE
+        self.was_enforce = self.session.mode is Mode.ENFORCE
+        promotions = [p for p in self.recorder.of_type("transition") if p["event"] == "promote"]
+        assert len(promotions) <= (0 if self.mode is Mode.ENFORCE else 1)
+        assert len(self.recorder.of_type("mode_promoted")) == len(promotions)
+
+    @invariant()
     def observe_never_contains(self) -> None:
-        if self.mode is Mode.OBSERVE:
+        if self.session.mode is Mode.OBSERVE:
             assert State.CONTAINING not in self.states_seen
             assert all(
                 p["to"] != State.CONTAINING.value for p in self.recorder.of_type("transition")

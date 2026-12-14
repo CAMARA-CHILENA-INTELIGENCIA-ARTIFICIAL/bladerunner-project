@@ -10,9 +10,9 @@ It talks to the controller's operator socket, which answers only the controller'
 controller relays each command to the engine, which checks it and verifies every signature
 (``controller.operator``, ``engine.operator``). Commands:
 
-* ``status``; ``hunt start`` (``observe`` unless ``--mode enforce --policy <version>``),
-  ``hunt status [SESSION]``, ``hunt abort``, ``hunt close``, and ``hunt extend`` (``--request``
-  prints the bytes to sign; ``--signed`` reads them back with their signatures);
+* ``status``; ``hunt start`` (always ``observe``, ADR-015), ``hunt status [SESSION]``,
+  ``hunt abort``, ``hunt close``, ``hunt extend`` and ``hunt promote`` (to ``enforce``): for both,
+  ``--request`` prints the bytes to sign and ``--signed`` reads them back with their signatures;
 * ``proposals list``, ``proposals show`` (``--request`` prints the bytes to sign) and
   ``proposals submit-approval``.
 
@@ -76,13 +76,11 @@ def _parser() -> argparse.ArgumentParser:
     hunt = top.add_parser("hunt", help="hunt sessions").add_subparsers(
         dest="command", required=True
     )
-    start = hunt.add_parser("start", help="open a session (observe by default)")
+    start = hunt.add_parser("start", help="open a session in observe")
     start.add_argument("--namespace", required=True)
     start.add_argument("--name", required=True)
     start.add_argument("--kind", default="Pod")
     start.add_argument("--ttl", type=int, default=1800, help="seconds (at most 4 hours)")
-    start.add_argument("--mode", choices=["observe", "enforce"], default="observe")
-    start.add_argument("--policy", help="the policy version enforce runs under (required)")
     start.add_argument("--actor", required=True)
     status = hunt.add_parser("status", help="one session, or all of them")
     status.add_argument("session", nargs="?")
@@ -95,6 +93,12 @@ def _parser() -> argparse.ArgumentParser:
     extend.add_argument("--seconds", type=int, required=True)
     extend.add_argument("--actor", required=True)
     how = extend.add_mutually_exclusive_group(required=True)
+    how.add_argument("--request", action="store_true", help="print the bytes to sign")
+    how.add_argument("--signed", action="store_true", help="read them signed from stdin")
+    promote = hunt.add_parser("promote", help="promote a session to enforce, with a signature")
+    promote.add_argument("session")
+    promote.add_argument("--actor", required=True)
+    how = promote.add_mutually_exclusive_group(required=True)
     how.add_argument("--request", action="store_true", help="print the bytes to sign")
     how.add_argument("--signed", action="store_true", help="read them signed from stdin")
 
@@ -135,8 +139,8 @@ def _request(args: argparse.Namespace, stdin: BinaryIO) -> tuple[str, dict[str, 
                     "kind": args.kind,
                     "name": args.name,
                     "ttl_s": args.ttl,
-                    "mode": args.mode,
-                    "policy": args.policy,
+                    "mode": "observe",  # the only mode an open takes (ADR-015)
+                    "policy": None,
                     "actor": args.actor,
                 },
                 START_DEADLINE_S,
@@ -149,6 +153,11 @@ def _request(args: argparse.Namespace, stdin: BinaryIO) -> tuple[str, dict[str, 
                 {"session_id": args.session, "actor": args.actor},
                 DEADLINE_S,
             )
+        if command == "promote":
+            promotion = {"session_id": args.session, "actor": args.actor}
+            if args.request:
+                return "session.promotion_request", promotion, DEADLINE_S
+            return "session.promote", {**promotion, **_signed(stdin)}, SIGNED_DEADLINE_S
         extension = {"session_id": args.session, "actor": args.actor, "extra_s": args.seconds}
         if args.request:
             return "session.extension_request", extension, DEADLINE_S

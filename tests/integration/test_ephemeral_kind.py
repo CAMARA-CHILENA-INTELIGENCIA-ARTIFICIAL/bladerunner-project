@@ -515,8 +515,8 @@ class _Ingest:
     def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> str:
         return str(self.sessions.sensor_attached(session_id, sensor, target_container))
 
-    def status(self, session_id: str, status: str, reason: str) -> str:
-        return str(self.sessions.sensor_status(session_id, status, reason))
+    def status(self, session_id: str, sensor: str, status: str, reason: str) -> str:
+        return str(self.sessions.sensor_status(session_id, sensor, status, reason))
 
 
 def test_an_extended_sessions_next_sensor_follows_the_first_ones_end(

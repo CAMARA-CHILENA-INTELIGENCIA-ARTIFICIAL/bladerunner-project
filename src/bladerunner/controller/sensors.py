@@ -168,6 +168,12 @@ class PodSensors:
         with self._lock:
             return list(self._sensors)
 
+    def generation(self, session_id: str) -> int:
+        """The generation of the session's last sensor tried (0 for none)."""
+        with self._lock:
+            sensor = self._sensors.get(session_id)
+            return sensor.generation if sensor is not None else 0
+
     def stream(self, session_id: str) -> SensorStream:
         """The stream of a started session (``KeyError`` otherwise)."""
         with self._lock:
@@ -233,7 +239,7 @@ class PodSensors:
         return SensorStream(
             session_id,
             functools.partial(self._ingest.ingest, sensor=name),
-            self._ingest.status,
+            lambda sid, state, code: self._ingest.status(sid, name, state, code),
             expires_at=sensor.expires_at,
             generation=generation,
             after_seq=after_seq,

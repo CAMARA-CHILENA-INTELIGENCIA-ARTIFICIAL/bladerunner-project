@@ -33,6 +33,7 @@
     "sources": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/name"}},
     "signals": {"type": "array", "maxItems": 1024, "items": {"$ref": "#/$defs/signal"}},
     "sensors_unavailable": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/name"}},
+    "sensors_degraded": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/name"}},
     "limits_hit": {"type": "array", "maxItems": 1024, "items": {"type": "string", "maxLength": 256}},
     "head_seq": {"$ref": "#/$defs/counter"},
     "head_sha256": {"$ref": "#/$defs/sha256"}

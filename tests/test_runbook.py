@@ -161,10 +161,22 @@ case "$*" in
     [[ -e "$state/rb-gone" ]] || echo "agents br-hs-1-observe bladerunner-session-observe"
     echo "agents keep-me view"; exit 0 ;;
   *"delete rolebinding br-hs-1-observe"*) touch "$state/rb-gone"; exit 0 ;;
+  *"get roles --all-namespaces"*"target-pod"*)
+    echo "agents br-hs-0123456789abcdef-contain pod=agent-0 pod-uid=0b5e7f9a replicaset=web-7d9f deployment=web hpa=web-hpa isolation-policy=br-hs-0123456789abcdef-isolate"
+    echo "agents br-hs-0123456789abcdef-observe pod=agent-0 pod-uid= replicaset= deployment= hpa= isolation-policy="
+    echo "agents bladerunner-granter pod= pod-uid= replicaset= deployment= hpa= isolation-policy="
+    exit 0 ;;
+  *"get pods --all-namespaces"*) echo "agents agent-0 hs-0123456789abcdef"; exit 0 ;;
+  *"get deployments.apps --all-namespaces"*) echo "agents web"; exit 0 ;;
+  *"get horizontalpodautoscalers.autoscaling --all-namespaces"*) echo "agents web-hpa"; exit 0 ;;
   *"get roles --all-namespaces"*)
     [[ -e "$state/role-gone" ]] || echo "agents br-hs-0123456789abcdef-observe"
+    [[ -e "$state/contain-gone" ]] || echo "agents br-hs-0123456789abcdef-contain"
     echo "agents bladerunner-granter"; exit 0 ;;
   *"delete role br-hs-0123456789abcdef-observe"*) touch "$state/role-gone"; exit 0 ;;
+  *"delete role br-hs-0123456789abcdef-contain"*) touch "$state/contain-gone"; exit 0 ;;
+  *"get networkpolicies.crd.projectcalico.org --all-namespaces"*)
+    echo "agents br-hs-0123456789abcdef-isolate"; echo "agents allow-dns"; exit 0 ;;
   *"get clusterrolebindings"*)
     [[ -e "$state/crb-gone" ]] || echo "br-wide bladerunner-session-contain"
     echo "cluster-admin cluster-admin"; exit 0 ;;
@@ -295,7 +307,152 @@ def test_only_the_reserved_session_role_shape_is_deleted(tmp_path: Path) -> None
 def test_the_runbook_names_no_wider_session_glob() -> None:
     code = script()
     assert "br-hs-*" not in code
-    assert "^br-hs-[0-9a-f]{16}-observe$" in code
+    assert "^br-hs-[0-9a-f]{16}-(observe|contain)$" in code
+
+
+# --- ADR-015 item 7: the contain Role goes, the containment stays -------------------------------
+
+
+def test_the_runbook_deletes_contain_roles(tmp_path: Path) -> None:
+    done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    assert "delete role br-hs-0123456789abcdef-contain" in calls
+    assert "delete role br-hs-0123456789abcdef-observe" in calls
+    assert "unexpected" not in done.stderr
+
+
+def test_the_runbook_keeps_isolation_policies(tmp_path: Path) -> None:
+    """The isolation policy is containment, not a right: it is listed, read only, with the
+    command that removes it, and never deleted; neither is any other containment."""
+    code = script()
+    # The commands that undo a containment are printed for a person, never run.
+    run = "\n".join(line for line in code.splitlines() if not line.lstrip().startswith("echo "))
+    assert not re.search(r"delete\s+networkpolic", run, re.IGNORECASE)
+    assert not re.search(r"kubectl[^\n]*\b(label|annotate|patch)\b[^\n]*\bpods?\b", run)
+    assert not re.search(r"kubectl[^\n]*\bpatch\b[^\n]*horizontalpodautoscaler", run)
+    assert "rollout resume" not in run and "SIGCONT" not in code
+    done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    assert "get networkpolicies.crd.projectcalico.org --all-namespaces" in calls
+    executed = "\n".join(line for line in calls.splitlines() if "auth can-i" not in line)
+    for undo in ("delete networkpolic", "label pod", "rollout resume", "patch horizontal"):
+        assert undo not in executed, undo
+    assert "br-hs-0123456789abcdef-isolate" in done.stdout  # named as left in place
+    assert "allow-dns" not in done.stdout
+
+
+def test_a_cluster_without_calico_still_completes_the_run(tmp_path: Path) -> None:
+    """Listing the isolation policies is information: a cluster without the Calico CRD (the
+    list fails) does not fail the shutdown."""
+    global FAKE_KUBECTL
+    clean = (
+        FAKE_KUBECTL.replace('*"wait --for=delete"*) exit 1 ;;', '*"wait --for=delete"*) exit 0 ;;')
+        .replace(
+            '*"get pods"*) echo "pod/bladerunner-actuator-0"; exit 0 ;;', '*"get pods"*) exit 0 ;;'
+        )
+        .replace(
+            'echo "agents br-hs-0123456789abcdef-isolate"; echo "agents allow-dns"; exit 0 ;;',
+            'echo "error: the server doesn\'t have a resource type" >&2; exit 1 ;;',
+        )
+    )
+    saved, FAKE_KUBECTL = FAKE_KUBECTL, clean
+    try:
+        done, _ = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    finally:
+        FAKE_KUBECTL = saved
+    assert "the emergency shutdown is complete" in done.stdout, done.stdout + done.stderr
+    assert done.returncode == 0
+
+
+def test_the_runbook_lists_what_stays_in_place_with_its_manual_command() -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    section = text[text.index("## What stays in place") : text.index("## After the shutdown")]
+    for needle in [
+        "br-<session>-isolate",
+        "kubectl -n",
+        "delete networkpolicies.crd.projectcalico.org",
+        "bladerunner.io/quarantine-",
+        "rollout resume",
+        '"selectPolicy":"Max"',
+        "kustomize.toolkit.fluxcd.io/reconcile",
+        "SIGCONT",
+    ]:
+        assert needle in section, needle
+    # The actuator never writes the deletion cost or the HPA's bounds: nothing to undo there.
+    assert "pod-deletion-cost" not in section and "minReplicas" not in section
+
+
+def test_the_runbook_prints_what_each_contain_grant_named_before_deleting_it(
+    tmp_path: Path,
+) -> None:
+    """The contain Role is the last place that names the objects a contain grant touched once
+    the controller and its evidence are gone: step 3 prints its annotations (read only) before
+    deleting it, and step 5 prints them again."""
+    done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    named = (
+        "contain grant br-hs-0123456789abcdef-contain in agents: pod=agent-0 pod-uid=0b5e7f9a"
+        " replicaset=web-7d9f deployment=web hpa=web-hpa"
+        " isolation-policy=br-hs-0123456789abcdef-isolate"
+    )
+    assert done.stdout.count(named) == 2, done.stdout
+    assert "bladerunner-granter pod=" not in done.stdout  # only the contain Roles
+    assert "br-hs-0123456789abcdef-observe pod=" not in done.stdout
+    read = calls.index("target-pod")
+    assert read < calls.index("delete role br-hs-0123456789abcdef-contain")
+
+
+def test_the_last_step_lists_the_containment_left_with_the_command_that_undoes_it(
+    tmp_path: Path,
+) -> None:
+    done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    assert "get pods --all-namespaces -l bladerunner.io/quarantine" in calls
+    assert "get deployments.apps --all-namespaces" in calls
+    assert "get horizontalpodautoscalers.autoscaling --all-namespaces" in calls
+    out = done.stdout
+    assert "quarantined pod agent-0 in agents (session hs-0123456789abcdef)" in out
+    assert "kubectl -n agents label pod agent-0 bladerunner.io/quarantine-" in out
+    assert "paused Deployment web in agents" in out
+    assert "kubectl -n agents rollout resume deployment web" in out
+    assert "pinned HPA web-hpa in agents" in out
+    assert (
+        "kubectl -n agents patch horizontalpodautoscalers.autoscaling web-hpa --type=merge -p"
+        """ '{"spec":{"behavior":{"scaleUp":{"selectPolicy":"Max"},"""
+        """"scaleDown":{"selectPolicy":"Max"}}}}'"""
+    ) in out
+    assert "kubectl -n agents delete networkpolicies.crd.projectcalico.org" in out
+
+
+def test_a_containment_listing_that_fails_prints_its_error(tmp_path: Path) -> None:
+    """A failed listing of what stays in place is named with kubectl's own error, never read as
+    an empty list (and, being information, it does not fail the shutdown)."""
+    global FAKE_KUBECTL
+    failing = FAKE_KUBECTL.replace(
+        '*"get deployments.apps --all-namespaces"*) echo "agents web"; exit 0 ;;',
+        '*"get deployments.apps --all-namespaces"*) echo "error: forbidden: list deployments"'
+        " >&2; exit 1 ;;",
+    ).replace(
+        'echo "agents br-hs-0123456789abcdef-isolate"; echo "agents allow-dns"; exit 0 ;;',
+        'echo "error: the server doesn\'t have a resource type" >&2; exit 1 ;;',
+    )
+    saved, FAKE_KUBECTL = FAKE_KUBECTL, failing
+    try:
+        done, _ = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    finally:
+        FAKE_KUBECTL = saved
+    assert "could not list the paused Deployments: error: forbidden: list deployments" in (
+        done.stderr
+    )
+    assert "could not list the isolation policies: error: the server doesn't have" in done.stderr
+    assert "paused Deployment web" not in done.stdout
+
+
+def test_the_last_check_asks_can_i_for_the_actuators_contain_rights() -> None:
+    code = script()
+    last = code[code.index("still=0") :]
+    for right in (
+        '"patch pods"',
+        '"patch deployments.apps"',
+        '"create networkpolicies.crd.projectcalico.org"',
+    ):
+        assert right in last, right
 
 
 # --- V1 fix wave V2 (security I2): the last check finds a session object, not only a right ----

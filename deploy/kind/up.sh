@@ -77,11 +77,26 @@ KIND="$KIND" "$PYTHON" -I "$(native "$REPO_DIR/scripts/build_images.py")" --kind
 k apply -f "$(native "$KIND_DIR/agents-namespace.yaml")"
 k apply -f "$(native "$REPO_DIR/deploy/k8s/bladerunner-system/namespace.yaml")"
 policies="$REPO_DIR/policies"
+# The kind test signer: one ed25519 key, made once under .tools/ (git-ignored, 0600), and
+# its public half added to a copy of allowed_signers in the work folder. policies/ is only read:
+# the repository's own allowed_signers stays as it is. The principal is an operator, which holds
+# extend_ttl and promote_enforce in policies/policy.json.
+mkdir -p "$SIGNER_DIR"
+[ -f "$SIGNER_DIR/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C kind-operator@operator \
+  -f "$(native "$SIGNER_DIR/id_ed25519")"
+chmod 0600 "$SIGNER_DIR/id_ed25519"
+if command -v icacls >/dev/null 2>&1; then  # Windows: OpenSSH refuses a key other users can read
+  MSYS2_ARG_CONV_EXCL='*' icacls "$(native "$SIGNER_DIR/id_ed25519")" /inheritance:r /grant:r "$(whoami):F" >/dev/null
+fi
+{
+  cat "$policies/allowed_signers"
+  echo "kind-operator@operator namespaces=\"bladerunner-approval\" $(cut -d' ' -f1,2 "$SIGNER_DIR/id_ed25519.pub")"
+} | tr -d '\r' > "$work/allowed_signers"
 k -n bladerunner-system create configmap bladerunner-policy --dry-run=client -o yaml \
   --from-file="$(native "$policies/policy.json")" \
   --from-file="$(native "$policies/namespaces.json")" \
   --from-file="$(native "$policies/thresholds.json")" \
-  --from-file="$(native "$policies/allowed_signers")" \
+  --from-file="$(native "$work/allowed_signers")" \
   --from-file="$(native "$policies/schema/policy.schema.json")" \
   --from-file="$(native "$policies/schema/namespaces.schema.json")" \
   --from-file="$(native "$policies/schema/thresholds.schema.json")" > "$work/policy.yaml"
@@ -116,22 +131,31 @@ YAML
 images="$(grep -E '^\s*(- )?image:' "$work/bladerunner-system.yaml" | awk '{print $NF}' | sort -u)"
 [ "$images" = "$IMAGE_NAME@$digest" ] || die "rendered images are not $IMAGE_NAME@$digest: $images"
 k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.yaml")"
-# Without any of its three admission policy bindings the granter can bind itself anything and the
-# controller can attach anything (SECURITY.md): each is read back, must bind the policy of its
-# name and must deny (security M5, review M-6); the sensor-attach one must select the observe
-# RoleBindings, the only ones its policy lets the controller attach through.
-for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach; do
+# Without any of its admission policy bindings the granter can bind itself anything, the
+# controller can attach anything and the actuator can create any Calico policy or change any field
+# of what its contain Role names (SECURITY.md, ADR-015 item 6): each is read back, must bind the
+# policy of its name and must deny (security M5, review M-6); the sensor-attach one must select the
+# observe RoleBindings, the only ones its policy lets the controller attach through, and the others
+# select nothing narrower than every request.
+for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach \
+  bladerunner-isolation-policy bladerunner-actuator-writes; do
   actions="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.validationActions}' | tr -d '\r')"
   [[ "$actions" == *Deny* ]] || die "the admission policy binding $vapb is missing or does not deny"
   bound="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.policyName}' | tr -d '\r')"
   [[ "$bound" == "$vapb" ]] || die "the admission policy binding $vapb binds '$bound', not $vapb"
 done
+for vapb in bladerunner-isolation-policy bladerunner-actuator-writes; do
+  scoped="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.matchResources}' | tr -d '\r')"
+  [[ -z "$scoped" || "$scoped" == "{}" ]] || die "the admission policy binding $vapb is narrowed: $scoped"
+done
 selector="$(k get validatingadmissionpolicybinding bladerunner-sensor-attach \
   -o jsonpath='{.spec.paramRef.selector.matchLabels}' | tr -d '\r ')"
 [[ "$selector" == '{"bladerunner.io/mode":"observe"}' ]] ||
   die "the sensor-attach binding selects '$selector', not bladerunner.io/mode=observe"
-# E5: the observe ClusterRole of earlier deployments is gone (a session's own Role replaced it).
+# E5 and ADR-015 item 5: the observe and contain ClusterRoles of earlier deployments are gone (a
+# session's own Roles replaced them); a server-side apply never prunes them.
 k delete clusterrole bladerunner-session-observe --ignore-not-found
+k delete clusterrole bladerunner-session-contain --ignore-not-found
 # The policy files are mounted with subPath, which never sees a ConfigMap update: restart the
 # pods that read it so a policy change takes effect (docs/deployment.md).
 k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bladerunner-granter

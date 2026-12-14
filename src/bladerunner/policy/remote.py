@@ -11,14 +11,19 @@ expiry, the nonce and the target before any call to the cluster (``k8s.actuator`
 
 The transport is plain HTTP from the standard library to ``<url>/v1/orders``, inside the cluster
 and behind a ``NetworkPolicy`` that admits the controller pod only; the MAC gives the integrity.
-The answer must be ``{"ok": bool, "detail": <code>}`` in at most ``MAX_ANSWER_BYTES``; anything
-else, or no answer within ``timeout_s``, raises, and the engine records ``actuator_error``.
+The answer must be ``{"ok": bool, "detail": <code>}`` in at most ``MAX_ANSWER_BYTES``. A
+connection that cannot be made is known to come before the send (``NotSent``): it raises, and the
+engine records ``actuator_error``. Once connected, the order may have reached the actuator
+process and been applied: no answer within ``timeout_s``, a status other than 200 or an answer
+that is not that shape is ``REMOTE_UNANSWERED``, a ``partial_`` code that the session records as
+authorized (possibly applied), never ``apply_failed``.
 """
 
 from __future__ import annotations
 
 import http.client
 import json
+import logging
 import re
 from typing import Final
 from urllib.parse import urlsplit
@@ -31,9 +36,17 @@ from bladerunner.policy.actuators import (
 )
 from bladerunner.policy.models import ActionName, Rung
 
+logger = logging.getLogger(__name__)
+
 ORDERS_PATH: Final = "/v1/orders"
 MAX_ANSWER_BYTES: Final = 4096
+# The order was sent, or may have been, and no usable answer came: it may have been applied.
+REMOTE_UNANSWERED: Final = "partial_remote_unanswered"
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+class NotSent(ConnectionError):
+    """The connection to the receiver could not be made: nothing was sent."""
 
 
 def parse_url(url: str) -> tuple[str, int]:
@@ -57,8 +70,81 @@ def post_envelope(host: str, port: int, envelope: bytes, timeout_s: float) -> tu
     Raises for no answer within ``timeout_s``, a status other than 200, an answer over
     ``MAX_ANSWER_BYTES`` or one that is not ``{"ok": bool, "detail": <code>}``.
     """
+    answer = _post(host, port, envelope, timeout_s)
+    if (
+        type(answer) is not dict
+        or type(answer.get("ok")) is not bool
+        or type(answer.get("detail")) is not str
+        or not _DETAIL.fullmatch(answer["detail"])
+    ):
+        raise ValueError("the receiver's answer is malformed")
+    return answer["ok"], answer["detail"]
+
+
+def post_grant_envelope(
+    host: str, port: int, envelope: bytes, timeout_s: float
+) -> tuple[bool, str, dict[str, object] | None]:
+    """``post_envelope`` for the granter: its answer may also carry a contain grant's scope
+    (``read_grant_answer``)."""
+    return read_grant_answer(_post(host, port, envelope, timeout_s))
+
+
+_SCOPE_KEYS: Final = frozenset({"pod", "replicaset", "deployment", "hpa", "isolation_policy"})
+_OBJECT_NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+_OBJECT_UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
+_ISOLATION: Final = re.compile(r"^br-hs-[0-9a-f]{16}-isolate$")
+
+
+def _named(value: object, *, optional: bool) -> dict[str, str] | None:
+    if value is None and optional:
+        return None
+    if (
+        type(value) is not dict
+        or set(value) != {"name", "uid"}
+        or type(value["name"]) is not str
+        or not _OBJECT_NAME.fullmatch(value["name"])
+        or type(value["uid"]) is not str
+        or not _OBJECT_UID.fullmatch(value["uid"])
+    ):
+        raise ValueError("a scope part is a name and a uid")
+    return {"name": value["name"], "uid": value["uid"]}
+
+
+def read_grant_answer(answer: object) -> tuple[bool, str, dict[str, object] | None]:
+    """``(ok, detail, scope)`` of a granter's answer, or ``ValueError``. Only a grant that was
+    made carries a scope (ADR-015 item 5): the target pod, its ReplicaSet, Deployment and HPA (each
+    a name and a uid, or None) and the session's isolation policy."""
+    if (
+        type(answer) is not dict
+        or not set(answer) <= {"ok", "detail", "scope"}
+        or type(answer.get("ok")) is not bool
+        or type(answer.get("detail")) is not str
+        or not _DETAIL.fullmatch(answer["detail"])
+    ):
+        raise ValueError("the receiver's answer is malformed")
+    if "scope" not in answer:
+        return answer["ok"], answer["detail"], None
+    scope = answer["scope"]
+    if answer["ok"] is not True or type(scope) is not dict or set(scope) != _SCOPE_KEYS:
+        raise ValueError("the scope is malformed")
+    isolation = scope["isolation_policy"]
+    if type(isolation) is not str or not _ISOLATION.fullmatch(isolation):
+        raise ValueError("the scope's isolation policy is malformed")
+    read: dict[str, object] = {"pod": _named(scope["pod"], optional=False)}
+    for key in ("replicaset", "deployment", "hpa"):
+        read[key] = _named(scope[key], optional=True)
+    read["isolation_policy"] = isolation
+    return True, answer["detail"], read
+
+
+def _post(host: str, port: int, envelope: bytes, timeout_s: float) -> object:
+    """The receiver's answer as JSON, or raises (see ``post_envelope``)."""
     connection = http.client.HTTPConnection(host, port, timeout=timeout_s)
     try:
+        try:
+            connection.connect()
+        except OSError as exc:
+            raise NotSent(type(exc).__name__) from exc
         connection.request(
             "POST", ORDERS_PATH, body=envelope, headers={"Content-Type": "application/json"}
         )
@@ -69,15 +155,8 @@ def post_envelope(host: str, port: int, envelope: bytes, timeout_s: float) -> tu
         connection.close()
     if status != 200 or len(raw) > MAX_ANSWER_BYTES:
         raise ConnectionError(f"the receiver answered {status}")
-    answer = json.loads(raw)
-    if (
-        type(answer) is not dict
-        or type(answer.get("ok")) is not bool
-        or type(answer.get("detail")) is not str
-        or not _DETAIL.fullmatch(answer["detail"])
-    ):
-        raise ValueError("the receiver's answer is malformed")
-    return answer["ok"], answer["detail"]
+    answer: object = json.loads(raw)
+    return answer
 
 
 class RemoteActuator(GuardedActuator):
@@ -93,5 +172,11 @@ class RemoteActuator(GuardedActuator):
     def _apply(self, order: ActionOrder) -> ActionResult:
         if order.signed is None:
             raise CapabilityRefused("no_signed_order")
-        ok, detail = post_envelope(self._host, self._port, order.signed, self._timeout_s)
+        try:
+            ok, detail = post_envelope(self._host, self._port, order.signed, self._timeout_s)
+        except NotSent:
+            raise  # before the send: the engine records ``actuator_error``
+        except Exception:  # noqa: BLE001 - sent, or may have been: possibly applied
+            logger.error("%s: no usable answer from the actuator process", order.decision_id)
+            return ActionResult(order.decision_id, self.action, False, REMOTE_UNANSWERED)
         return ActionResult(order.decision_id, self.action, ok, detail)

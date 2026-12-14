@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import re
 import ssl
 import threading
 from collections.abc import Callable, Iterator, Mapping
@@ -14,7 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from bladerunner.k8s.client import NotFound
 from tests.tls_fakes import TlsFiles, make_tls
+
+_NAMED = re.compile(r"/namespaces/[^/]+/[^/]+/[^/]+$")  # one object, not a collection
 
 
 @dataclass
@@ -120,7 +124,9 @@ def fake_api(folder: Path, *, ip: bool = True) -> Iterator[FakeApi]:
 class SpyClient:
     """Stands for ``KubeClient``: records each call and answers from ``answers`` by path.
 
-    A path not in ``answers`` gets ``{}`` (a GET of a role list, an empty list); an answer that is an exception is raised.
+    A path not in ``answers`` gets ``{}`` (a GET of a role list, an empty list), except a GET of
+    one named object, which raises ``NotFound`` as the API's 404 does; an answer that is an
+    exception is raised.
     """
 
     def __init__(self, answers: Mapping[str, object] | None = None) -> None:
@@ -132,6 +138,8 @@ class SpyClient:
         # A role list nobody set up is empty: the granter and the reaper read the session Roles
         # (E5) wherever they read the session bindings.
         empty = {"items": []} if method == "GET" and path.endswith("/roles") else {}
+        if path not in self.answers and method == "GET" and _NAMED.search(path):
+            raise NotFound(404, method)  # the real client: an object that is not there
         answer = self.answers.get(path, empty)
         if isinstance(answer, BaseException):
             raise answer

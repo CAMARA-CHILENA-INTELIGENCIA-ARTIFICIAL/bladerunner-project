@@ -492,17 +492,23 @@ def test_credentials_the_sensor_does_not_catch_are_redacted_by_the_controller(na
 def test_the_ingest_sends_a_status_to_the_engine() -> None:
     sent: list[tuple[str, dict[str, Any]]] = []
     ingest = SensorIngest(lambda kind, args: sent.append((kind, dict(args))) or {"ok": True})
-    ingest.status(SESSION, "DEGRADED", "sequence_gap")
+    sensor = f"br-sensor-{SESSION}-1"
+    ingest.status(SESSION, sensor, "DEGRADED", "sequence_gap")
     assert sent == [
         (
             "session.sensor_status",
-            {"session_id": SESSION, "status": "DEGRADED", "reason": "sequence_gap"},
+            {
+                "session_id": SESSION,
+                "sensor": sensor,
+                "status": "DEGRADED",
+                "reason": "sequence_gap",
+            },
         )
     ]
     with pytest.raises(ValueError):
-        ingest.status(SESSION, "AVAILABLE", "sequence_gap")
+        ingest.status(SESSION, sensor, "AVAILABLE", "sequence_gap")
     with pytest.raises(ValueError):
-        ingest.status(SESSION, "DEGRADED", "Free text")
+        ingest.status(SESSION, sensor, "DEGRADED", "Free text")
 
 
 def test_the_module_reads_no_token_and_runs_no_process() -> None:

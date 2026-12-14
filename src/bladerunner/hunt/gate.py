@@ -34,6 +34,14 @@ _TOKEN: Final = object()
 # ``authorized``.
 CANCELED_AFTER_START: Final = "canceled_after_start"
 
+PARTIAL_PREFIX: Final = "partial_"
+CANCELED_PARTIAL: Final = "canceled_partial"
+
+
+def possibly_applied(detail: str) -> bool:
+    """Whether a failed action's ``detail`` says a call was made: the action may have applied."""
+    return detail in (CANCELED_AFTER_START, CANCELED_PARTIAL) or detail.startswith(PARTIAL_PREFIX)
+
 
 class EngineBinding:
     """The tie between one session and the one engine bound to it. Only the session makes one."""

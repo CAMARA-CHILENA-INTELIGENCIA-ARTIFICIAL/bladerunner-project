@@ -39,7 +39,7 @@ What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerf
 | Deployment | Containers | ServiceAccount and token | Keys |
 |---|---|---|---|
 | `bladerunner-controller` (1 replica, `Recreate`) | `controller` (target resolver, sensor ingest: normalizer and one redaction worker per session, operator socket) and `engine` (sessions, policy engines, signature verifier, nonce store, evidence, cancel sender) | `bladerunner-controller`; the token is projected into the `controller` container only | the `engine` mounts `K_act`, `K_grant` and the immutable `bladerunner-signer` ConfigMap; the `controller` mounts none |
-| `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings and the session Roles `br-<session>-observe` (`escalate` and `bind` on roles, bounded by the `bladerunner-session-role` and `bladerunner-session-rolebinding` admission policies), and binds `bladerunner-session-contain` | `K_grant` |
+| `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings and the session Roles `br-<session>-observe` and `br-<session>-contain` (`escalate` and `bind` on roles, bounded by the `bladerunner-session-role` and `bladerunner-session-rolebinding` admission policies), and reads what a contain grant names (`get` pods, ReplicaSets and Deployments, `list` HPAs); it binds no cluster role | `K_grant` |
 | `bladerunner-actuator` | `actuator` | `bladerunner-actuator`: nothing at rest | `K_act` |
 
 A fourth ServiceAccount, `bladerunner-cchia` (`rbac-cchia.yaml`, TASK-014 E7b), runs no pod: it is
@@ -58,12 +58,35 @@ There is no inference ServiceAccount. At rest the controller only reads (`get`, 
 pods, deployments, replicasets, statefulsets and rolebindings in each huntable namespace. A
 session gets its permissions through a RoleBinding that the granter creates and deletes: for
 observe, to the session's own Role `br-<session>-observe`, whose rules name the target pod only;
-for contain, to `bladerunner-session-contain`. Three `ValidatingAdmissionPolicy` objects limit the
-shape of those Roles and bindings and what the sensor attach may add to a pod. `deploy/kind/up.sh`
+for contain (only after a signed promotion, ADR-015), to the session's own Role
+`br-<session>-contain`, whose rules name the target pod, the ReplicaSet, Deployment and HPA that
+own and scale it (read by the granter itself, never taken from the order) and the session's
+isolation policy `br-<session>-isolate`, plus `create` on `crd.projectcalico.org` network
+policies. Five `ValidatingAdmissionPolicy` objects, all `failurePolicy: Fail` and each binding
+checked by `deploy/kind/up.sh`, limit the shape of those Roles and bindings
+(`bladerunner-session-role`, `bladerunner-session-rolebinding`), what the sensor attach may add
+to a pod (`bladerunner-sensor-attach`), the only Calico policy the actuator may create or delete
+(`bladerunner-isolation-policy`: the session's deny-all on its quarantine label) and the fields
+the actuator may change on the pod, the Deployment and the HPA (`bladerunner-actuator-writes`; the actuator may not write the pod deletion cost or an HPA's
+`minReplicas` and `maxReplicas`, and an HPA is pinned through its `behavior` only). `deploy/kind/up.sh`
+stops unless each of the five bindings exists with `Deny` and its policy name, and unless the two
+new ones (isolation policy and actuator writes) carry no `matchResources` of their own; it deletes the retired cluster
+role `bladerunner-session-contain` from an earlier deployment. Every session opens in `observe`
+and holds no contain right until `bladerunner-ctl hunt promote` is signed: the granter creates the
+contain Role once, at the promotion, and revoke, the reaper and the runbook delete it, never the
+containment (the isolation policy and the quarantine label stay, listed by the runbook). On kind,
+`up.sh` also makes a test signer (an ed25519 key under `.tools/kind-bladerunner/signer/`,
+git-ignored and owner-only, listed as `kind-operator@operator` in a copy of `allowed_signers` that
+goes to the cluster) so a promotion can be signed on a workstation; it exists only on kind, and a
+real deployment lists its own people's keys and never this one. `deploy/kind/up.sh`
 also deploys the benign test agent (`deploy/k8s/test-agent`, TASK-014 E6) with a fake-credential
-Secret `fake-creds` made at deploy time, never committed. The engine orders `grant_observe` when a session opens, `grant_contain` just
-before an action (a later action of the same session finds its binding `already_granted`),
-`regrant` on a signed extension and `revoke` when the session closes, is aborted or expires. A
+Secret `fake-creds` made at deploy time, never committed. The engine orders `grant_observe` when a session opens, `grant_contain` once
+when a signed promotion to `enforce` is accepted (marked `promoted`; the granter refuses it
+otherwise, and answers the scope it resolved, which the engine records),
+`regrant` on a signed extension (marked `promoted` for a session that holds contain, which is
+waited for and recorded; the granter never widens or moves the contain scope, `scope_changed`,
+and a refused one ends contain at its old expiry) and `revoke` when the session closes, is
+aborted or expires. A
 revoke the granter does not acknowledge is retried with backoff (0.5 s up to 15 s) until it is,
 or until the binding's expiry; the engine's `status` shows those still pending
 (`pending_revokes`). Every binding carries its `bladerunner.io/expires-at`, and the granter's

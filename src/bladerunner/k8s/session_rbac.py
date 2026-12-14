@@ -6,8 +6,8 @@ The granter creates one RoleBinding per session and mode in the target's namespa
 ``br-<session>-<mode>``:
 
 * ``observe`` binds the session's own Role ``br-<session>-observe`` (``session_role``, E5) to
-  the controller's ServiceAccount, ``contain`` binds the cluster role
-  ``bladerunner-session-contain`` to the actuator's;
+  the controller's ServiceAccount, ``contain`` binds the session's own Role
+  ``br-<session>-contain`` (``contain_role``, ADR-015 item 5) to the actuator's;
 * the labels ``bladerunner.io/session`` and ``bladerunner.io/mode``;
 * the annotations ``bladerunner.io/target-pod`` (the session's pod) and
   ``bladerunner.io/expires-at`` (RFC 3339, UTC, to the second), which the granter copies from
@@ -18,6 +18,15 @@ before the observe binding. Its two rules name the target pod only: ``patch`` on
 ``pods/ephemeralcontainers`` and ``get`` on ``pods/log``, each with ``resourceNames: [<pod>]``. It
 carries the same labels and annotations as the binding, so revoke, regrant and the reaper treat
 it the same way.
+
+The contain Role (ADR-015 items 5 and 8) is created by the granter for a promoted session, from the
+owners it resolved with its own reads (``ContainScope``). Each rule has one API group, one
+resource, fixed verbs, no wildcard and, but for ``create``, one ``resourceName``: ``get`` and
+``patch`` on the target pod, ``get`` on its ReplicaSet, ``get`` and ``patch`` on its Deployment and
+on the HPA that scales it, ``get`` and ``delete`` on the session's isolation policy
+``br-<session>-isolate`` and ``create`` on ``crd.projectcalico.org`` network policies (RBAC cannot
+name a ``create``; the ``bladerunner-isolation-policy`` admission policy pins it). An owner that
+does not exist has no rule. The names and uids are annotations of the Role.
 
 The admission policies ``bladerunner-session-rolebinding`` and ``bladerunner-session-role``
 refuse any other shape, and any ``expires-at`` more than 8 hours after the object's
@@ -38,6 +47,12 @@ SESSION_LABEL: Final = "bladerunner.io/session"
 MODE_LABEL: Final = "bladerunner.io/mode"
 TARGET_POD_ANNOTATION: Final = "bladerunner.io/target-pod"
 EXPIRES_AT_ANNOTATION: Final = "bladerunner.io/expires-at"
+TARGET_POD_UID_ANNOTATION: Final = "bladerunner.io/target-pod-uid"
+ISOLATION_ANNOTATION: Final = "bladerunner.io/isolation-policy"
+OWNER_REPLICASET_ANNOTATION: Final = "bladerunner.io/owner-replicaset"
+OWNER_DEPLOYMENT_ANNOTATION: Final = "bladerunner.io/owner-deployment"
+HPA_ANNOTATION: Final = "bladerunner.io/hpa"
+CALICO_GROUP: Final = "crd.projectcalico.org"
 SESSION_ROLE_PREFIX: Final = "bladerunner-session-"
 SYSTEM_NAMESPACE: Final = "bladerunner-system"
 SUBJECTS: Final = {OBSERVE: "bladerunner-controller", CONTAIN: "bladerunner-actuator"}
@@ -50,17 +65,30 @@ _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
-_SESSION_ROLE: Final = re.compile(r"^br-hs-[0-9a-f]{16}-observe$")
+_SESSION_ROLE: Final = re.compile(r"^br-hs-[0-9a-f]{16}-(observe|contain)$")
 
 
-def role_name(session_id: str) -> str:
-    """The name of the session's observe Role (the same as its observe binding's)."""
-    return f"br-{session_id}-{OBSERVE}"
+def role_name(session_id: str, mode: str = OBSERVE) -> str:
+    """The name of the session's Role of ``mode`` (the same as its binding's of that mode)."""
+    return f"br-{session_id}-{mode}"
+
+
+def isolation_name(session_id: str) -> str:
+    """The name of the session's Calico isolation policy (rung 2)."""
+    return f"br-{session_id}-isolate"
 
 
 def is_session_role(name: object) -> bool:
-    """Whether ``name`` is the name of a session's observe Role."""
+    """Whether ``name`` is the name of a session's Role: ``br-<session>-(observe|contain)``."""
     return type(name) is str and _SESSION_ROLE.fullmatch(name) is not None
+
+
+def role_mode(name: object) -> str | None:
+    """The mode of a session's Role, by its name, or None for any other name."""
+    if type(name) is not str:
+        return None
+    match = _SESSION_ROLE.fullmatch(name)
+    return match.group(1) if match else None
 
 
 def roles_path(namespace: str) -> str:
@@ -72,10 +100,11 @@ def role_of(mode: str) -> str:
 
 
 def mode_of(role: str) -> str | None:
-    """The mode of a session role (a session cluster role or a session's observe Role), or None
+    """The mode of a session role (a session's Role, or a legacy session cluster role), or None
     for any other role."""
-    if is_session_role(role):
-        return OBSERVE
+    found = role_mode(role)
+    if found is not None:
+        return found
     for mode in MODES:
         if role == role_of(mode):
             return mode
@@ -173,10 +202,7 @@ def session_binding(
     if mode not in MODES:
         raise ValueError("bad parts for a session object")
     _check_parts(session_id, namespace, target_pod, expires_at)
-    if mode == OBSERVE:
-        role_ref = {"apiGroup": RBAC_GROUP, "kind": "Role", "name": role_name(session_id)}
-    else:
-        role_ref = {"apiGroup": RBAC_GROUP, "kind": "ClusterRole", "name": role_of(mode)}
+    role_ref = {"apiGroup": RBAC_GROUP, "kind": "Role", "name": role_name(session_id, mode)}
     return {
         "apiVersion": f"{RBAC_GROUP}/v1",
         "kind": "RoleBinding",
@@ -188,6 +214,132 @@ def session_binding(
             {"kind": "ServiceAccount", "name": SUBJECTS[mode], "namespace": SYSTEM_NAMESPACE}
         ],
     }
+
+
+@dataclass(frozen=True)
+class Owner:
+    """An object the contain Role names: its name and its uid."""
+
+    name: str
+    uid: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.name) is not str
+            or not _NAME.fullmatch(self.name)
+            or type(self.uid) is not str
+            or not _UID.fullmatch(self.uid)
+        ):
+            raise ValueError("an owner is a DNS name and a uid")
+
+    def answer(self) -> dict[str, str]:
+        return {"name": self.name, "uid": self.uid}
+
+
+@dataclass(frozen=True)
+class ContainScope:
+    """What a contain grant names, resolved by the granter with its own reads: the target pod,
+    its controlling ReplicaSet, that ReplicaSet's Deployment and the HPA that scales it. An owner
+    is present only if its parent is."""
+
+    pod: Owner
+    replicaset: Owner | None = None
+    deployment: Owner | None = None
+    hpa: Owner | None = None
+
+    def __post_init__(self) -> None:
+        owners = (self.pod, self.replicaset, self.deployment, self.hpa)
+        if type(self.pod) is not Owner or any(
+            o is not None and type(o) is not Owner for o in owners
+        ):
+            raise ValueError("the scope's parts are owners")
+        if (self.deployment is not None and self.replicaset is None) or (
+            self.hpa is not None and self.deployment is None
+        ):
+            raise ValueError("an owner without its parent")
+
+    def answer(self, session_id: str) -> dict[str, object]:
+        """The scope as the granter answers it, and the engine records it."""
+
+        def part(owner: Owner | None) -> dict[str, str] | None:
+            return None if owner is None else owner.answer()
+
+        return {
+            "pod": self.pod.answer(),
+            "replicaset": part(self.replicaset),
+            "deployment": part(self.deployment),
+            "hpa": part(self.hpa),
+            "isolation_policy": isolation_name(session_id),
+        }
+
+
+def contain_role(
+    *, session_id: str, namespace: str, scope: ContainScope, expires_at: int
+) -> dict[str, Any]:
+    """The contain Role of ``session_id`` (ADR-015 item 5): its rules name ``scope`` only."""
+    if type(scope) is not ContainScope:
+        raise ValueError("bad parts for a session object")
+    _check_parts(session_id, namespace, scope.pod.name, expires_at)
+    metadata = _metadata(
+        role_name(session_id, CONTAIN), session_id, CONTAIN, namespace, scope.pod.name, expires_at
+    )
+    isolate = isolation_name(session_id)
+    annotations = metadata["annotations"]
+    annotations[TARGET_POD_UID_ANNOTATION] = scope.pod.uid
+    annotations[ISOLATION_ANNOTATION] = isolate
+
+    def rule(group: str, resource: str, verbs: list[str], name: str | None) -> dict[str, Any]:
+        found: dict[str, Any] = {"apiGroups": [group], "resources": [resource], "verbs": verbs}
+        if name is not None:
+            found["resourceNames"] = [name]
+        return found
+
+    rules = [rule("", "pods", ["get", "patch"], scope.pod.name)]
+    for owner, key, group, resource, verbs in (
+        (scope.replicaset, OWNER_REPLICASET_ANNOTATION, "apps", "replicasets", ["get"]),
+        (scope.deployment, OWNER_DEPLOYMENT_ANNOTATION, "apps", "deployments", ["get", "patch"]),
+        (scope.hpa, HPA_ANNOTATION, "autoscaling", "horizontalpodautoscalers", ["get", "patch"]),
+    ):
+        if owner is None:
+            continue
+        annotations[key] = owner.name
+        annotations[f"{key}-uid"] = owner.uid
+        rules.append(rule(group, resource, verbs, owner.name))
+    rules.append(rule(CALICO_GROUP, "networkpolicies", ["get", "delete"], isolate))
+    rules.append(rule(CALICO_GROUP, "networkpolicies", ["create"], None))
+    return {
+        "apiVersion": f"{RBAC_GROUP}/v1",
+        "kind": "Role",
+        "metadata": metadata,
+        "rules": rules,
+    }
+
+
+def granted_scope(role: object) -> ContainScope:
+    """The scope a contain Role was granted on, read from its annotations (``contain_role``), or
+    ``ValueError``. The regrant checks it again and never moves it."""
+    metadata = role.get("metadata") if type(role) is dict else None
+    annotations = metadata.get("annotations") if type(metadata) is dict else None
+    if type(annotations) is not dict:
+        raise ValueError("not a contain Role")
+
+    def owner(key: str, uid_key: str) -> Owner | None:
+        name, uid = annotations.get(key), annotations.get(uid_key)
+        if name is None and uid is None:
+            return None
+        if type(name) is not str or type(uid) is not str:
+            raise ValueError("an owner annotation without its uid")
+        return Owner(name, uid)
+
+    pod = owner(TARGET_POD_ANNOTATION, TARGET_POD_UID_ANNOTATION)
+    if pod is None:
+        raise ValueError("a contain Role names its target pod")
+    return ContainScope(
+        pod=pod,
+        replicaset=owner(OWNER_REPLICASET_ANNOTATION, f"{OWNER_REPLICASET_ANNOTATION}-uid"),
+        deployment=owner(OWNER_DEPLOYMENT_ANNOTATION, f"{OWNER_DEPLOYMENT_ANNOTATION}-uid"),
+        hpa=owner(HPA_ANNOTATION, f"{HPA_ANNOTATION}-uid"),
+    )
 
 
 @dataclass(frozen=True)

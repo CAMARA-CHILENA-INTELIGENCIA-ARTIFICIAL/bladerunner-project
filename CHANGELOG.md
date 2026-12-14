@@ -6,6 +6,160 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Signed promotion and a scoped contain grant (ADR-015). A session always opens in `observe` and
+  reaches `enforce` only through `bladerunner-ctl hunt promote`, signed by an `operator` or
+  `security` principal; at the promotion the granter creates one Role per session, scoped to the
+  target pod and its owners, and admission policies bound what the actuator may write. The
+  entries below give each part.
+- ADR-015 items 4 to 8: a contain Role per session. The cluster role `bladerunner-session-contain`
+  is removed (and `deploy/kind/up.sh` deletes it from an earlier deployment), and the granter no
+  longer binds any cluster role. For a `grant_contain` order marked `promoted` (`not_promoted`
+  otherwise) the granter resolves the scope with its own reads (`k8s/contain_scope.py`): the pod,
+  whose uid must be the order's (`target_recreated`), its controlling ReplicaSet and that
+  ReplicaSet's Deployment, each checked by uid (`owner_recreated`), and the one HPA whose
+  `scaleTargetRef` is that Deployment (`ambiguous_hpa` for two); a StatefulSet, DaemonSet or Job
+  gets no owner rule. It creates the Role `br-<session>-contain` (`session_rbac.contain_role`):
+  `get`/`patch` on the pod, `get` on the ReplicaSet, `get`/`patch` on the Deployment and the HPA,
+  `get`/`delete` on the isolation policy `br-<session>-isolate` and `create` on
+  `crd.projectcalico.org` network policies, each with one `resourceName` but the `create`; no
+  `networking.k8s.io` or `projectcalico.org`, and no `pods/ephemeralcontainers` or `pods/log` yet
+  (TASK-016). Names and uids are annotations of the Role (`bladerunner.io/owner-replicaset`,
+  `bladerunner.io/owner-deployment`, `bladerunner.io/hpa`, `bladerunner.io/isolation-policy`,
+  `bladerunner.io/target-pod-uid` and the `-uid` of each owner). The contain binding refers to that
+  Role. The granter's answer carries the scope (`GrantOutcome.scope`, read strictly by
+  `policy.remote.read_grant_answer`); `GrantSender.contain_scope` keeps it when it names the order's
+  pod and the session's isolation policy, and the engine records it in the `contain_grant` event.
+  `regrant` makes each Role fresh in its own shape and never widens or moves the contain scope:
+  contain is regranted only for an order marked `promoted` (`not_promoted`) whose target is the
+  pod the contain Role names, and only if the granter's own reads find exactly the owners the
+  Role's annotations name (`scope_changed` for a pod or owner recreated or deleted, an HPA added,
+  removed or replaced, the contain Role gone, or, for an order marked `promoted`, the contain
+  binding gone); on a refusal the contain Role and binding are left to expire and the observe
+  ones are still regranted. A contain regrant answers the scope, and the engine reads an ok to a
+  `grant_contain` or to a promoted `regrant` that names no scope as `unknown` (`scope_missing`),
+  never as granted. The engine regrants a session that
+  holds contain with `GrantSender.ask_regrant` (marked promoted, waited for), records the answer
+  in a `contain_regrant` event (the new expiry and, for a grant, the scope, which must be the one
+  kept for the grant), and `contain_granted` holds only until the expiry last granted to the
+  contain binding, so a refused regrant ends contain at its old expiry.
+  Revoke, the reaper and the emergency shutdown runbook delete `br-<session>-contain` too and never
+  a containment object. The granter gains `get` on pods, ReplicaSets and Deployments and `list` on
+  HPAs in the huntable namespaces.
+- Admission policies for the contain grant, all `failurePolicy: Fail`, each binding checked by
+  `deploy/kind/up.sh`: `bladerunner-session-role` admits the `br-<session>-contain` form (exactly
+  the rules above, a subset when an owner is absent, names equal to the annotations, the observe
+  Role's expiry rules); `bladerunner-session-rolebinding` binds contain only to the Role
+  `br-<session>-contain`, with the actuator as the only subject; new `bladerunner-isolation-policy`
+  pins every create and delete of a Calico network policy by the actuator (name
+  `br-<session>-isolate`, selector exactly the session's quarantine label, types Ingress and Egress,
+  one `Deny` each way with no source, destination or other match, order 10, no service account
+  selector); new `bladerunner-actuator-writes` limits the actuator's updates by field (pod: only the
+  quarantine label and `bladerunner.io/` annotations, never the pod deletion cost; Deployment:
+  only `spec.paused` and `bladerunner.io/` annotations; HPA: only the pin, `selectPolicy:
+  Disabled` in both directions of the behaviour with every other behaviour field as it was (or
+  the API's defaults, without a tolerance, on an HPA that had none), and `bladerunner.io/`
+  annotations, never `minReplicas` or `maxReplicas`; never owner references or finalizers).
+  `tests/integration/test_actuator_writes_kind.py` checks on kind that the actuator cannot move an
+  HPA's bounds or set the deletion cost, and pins an HPA by its behaviour only.
+- The emergency shutdown runbook deletes the contain Roles (`^br-hs-[0-9a-f]{16}-(observe|contain)$`),
+  printing first, read only, what each one names (the target pod and its uid, the ReplicaSet,
+  the Deployment, the HPA and the isolation policy). Its last step lists, read only, the
+  containment left in place with the command that undoes each item: what the contain Roles named,
+  the isolation policies, the pods with the quarantine label, the paused Deployments and the HPAs
+  pinned in both directions; a listing that fails is named with kubectl's error. Its "What stays
+  in place" section gives the same commands.
+- Kind integration tests of the contain grant (`tests/integration/test_contain_role_kind.py` and
+  additions to the existing files): with a two-replica Deployment and its HPA and a second
+  Deployment and HPA, the contain Role the real granter makes lets the actuator patch the target
+  pod, its Deployment and its HPA and no other (a real PATCH answers 403), create only the
+  session's isolation policy in its shape, and get and delete only that one; revoke and the
+  reaper delete the contain Role and binding and leave the isolation policy. The session-role and
+  session-rolebinding policies refuse a contain Role without `resourceNames`, with a wildcard or
+  an extra rule, and a contain binding to a ClusterRole. At rest no ClusterRole grants contain
+  and the actuator can write nothing. The runbook leaves no contain right and leaves the
+  isolation policy and the quarantine label, listed. An open in `enforce` sent to the deployed
+  pod's operator or engine socket is refused with `open_is_observe_only`; `hunt promote`, signed
+  with the kind test key, makes the contain Role on the target pod and the abort revokes it. The
+  actuator cannot change a pod's or a Deployment's image. A regrant after the contain Role or its
+  binding was deleted answers `scope_changed` and makes observe fresh.
+- A test signer on kind. `deploy/kind/up.sh` makes one ed25519 key under
+  `.tools/kind-bladerunner/signer/` (git-ignored, owner-only) and adds its public half, as
+  `kind-operator@operator`, to a copy of `allowed_signers` in its work folder that goes to the
+  `bladerunner-policy` ConfigMap; `policies/` is only read and the repository's `allowed_signers`
+  is unchanged. The principal is an operator, so it may sign `extend_ttl` and `promote_enforce`.
+  `tests/integration/cluster.py` has `Cluster.sign` (through the project's fixed `ssh-keygen`
+  path), `Cluster.new_key` and `Cluster.exec_stdin`; `hunt extend` is now tested end to end
+  through the deployed controller, and a key that is not listed is rejected.
+  The bladerunner image also gets a passwd entry for the engine's uid (10002): `ssh-keygen`
+  refuses to run as a uid without one, so the deployed engine could not verify any signature.
+- ADR-015 items 1 to 4: signed promotion from `observe` to `enforce`. Every
+  session the engine socket opens is `observe`: `session.open` with `mode: "enforce"` is refused with
+  `open_is_observe_only` whatever else it carries (the wire keeps the `mode` key), `EngineSessions.open`
+  has no `mode`, and `bladerunner-ctl hunt start` loses `--mode` and `--policy`. New lifecycle event
+  `promote`, a gated self-loop on `observing` and `proposal` (`apply` refuses it), taken only by
+  `HuntSession.promote` (new mixin `hunt/promotion.py`) with a `promote_enforce` approval: payload v2,
+  rung 0, no proposal, verdicts or skip, `session_expires_at` equal to the current expiry, verified by
+  `ApprovalVerifier.promotion_verifier` with the approval checks; new reason `already_promoted`; an
+  `extend_ttl` approval cannot promote and a promotion approval cannot extend (`wrong_action`). The
+  session keeps its opening mode in `SessionInfo.mode` and gains the effective `HuntSession.mode`, which
+  every enforce check reads; no demotion. Events `mode_promoted` (actor, principals, payload hash, signed
+  head), `promotion_rejected` (its `reason` a fixed code: the verifier's, `wrong_session_expiry`,
+  `transitions_since`, `session_closed`, `not_promotable` with the state in `detail`,
+  `no_promotion_verifier`, `already_promoted` or `signature_rejected`) and `contain_grant`.
+  `promote_enforce` is a signer right in `signer_roles`
+  (policy and schema: `operator` and `security`). Engine and operator commands
+  `session.promotion_request` and `session.promote`, relayed by the controller like `session.extend`,
+  and `bladerunner-ctl hunt promote SESSION --actor X (--request | --signed)`; `session.status`
+  reports the effective mode. At an accepted promotion the engine asks the granter for `grant_contain`
+  once (`GrantSender.ask_contain`, the order carries `promoted: true`) and records its answer
+  (`granted`, `refused`, or `unknown` when no answer came); `execute` no longer asks for it and calls the
+  actuator only if that grant was granted (`contain_not_granted` otherwise). An open proposal is decided
+  again after the promotion, on a new checkpoint. The promotion is taken only if the session's expiry
+  and its transitions are still those the verifier settled (a signed extension or a proposal opened in
+  between refuses it with `wrong_session_expiry` or `transitions_since`). Hypothesis machines: a mode never goes back from
+  `enforce` to `observe`, and `authorize` never happens in `observe`.
+- A target resolver that fails while an approval is checked is recorded as the new
+  reason `target_unresolved`, not `target_recreated`.
+- Sensor statuses carry the sensor's generation. The engine request `session.sensor_status` now
+  carries `sensor` (the session's own `br-sensor-<session>[-<n>]`, otherwise `bad_request`); the
+  status event names that generation's sensor instead of `pod`, the repeat key is
+  `(sensor, status, reason)` and the headroom bound `MAX_SENSOR_STATUSES` applies per generation.
+  A second sensor's `sensor_terminated` is now written. `SensorIngest.status` takes the sensor; a
+  failed extension is declared against the current generation (new `Sensors.generation`).
+- A sensor reported `UNAVAILABLE` stays in `sensors_unavailable` of every later window until a
+  later sensor is attached (an `AVAILABLE` of the same name, of a later generation, or of any
+  sensor for the legacy name `pod`), so a window nobody could read no longer looks covered and
+  empty. `DEGRADED` is carried the same way in the new optional window field `sensors_degraded`
+  (`window.v1`, absent when empty, so older windows keep their bytes).
+- A failure after the actuator's first call is recorded as `authorized` ("authorized, possibly
+  applied"), never `apply_failed`: `canceled_partial` and every `partial_<detail>` (the Kubernetes
+  actuator prefixes the detail when a call had returned before the failure). A failure before any
+  call stays `apply_failed`. A failure of the first call that may have applied (a lost answer, a
+  5xx, an unexpected error) is `partial_` too; a 409, 422 or other 4xx refusal stays clean.
+- The `contain_grant` event records the expiry the grant asked for (`expires_at`), as
+  `contain_regrant` does: when a signed extension lands while the contain answer is awaited, its
+  plain regrant leaves contain at that expiry, and the evidence now says when contain ends.
+- A contain grant or regrant that the granter answers with its own failure (`api_unreachable`,
+  `api_error_5xx`, `malformed_answer`) is recorded `unknown`, not `refused`: the granter may have
+  deleted and made the binding again before the failure. The engine still acts only on `granted`.
+- `session.promote` (and `bladerunner-ctl hunt promote --signed`) answers the granter's answer to
+  the contain grant as `contain` (`answer` and `outcome`) next to the mode: a session in `enforce`
+  whose contain was refused or got no answer is no longer shown as if it could act.
+- The windows read a sensor's generation with the same parser as the engine
+  (`hunt.sensor_names.parse_sensor_name`): a session id of digits only no longer reads as a later
+  generation, which kept a generation-0 `UNAVAILABLE` from being cleared by its extension's sensor.
+- The engine refuses `session.sensor_attached` for an extension's sensor whose generation is past
+  the signed extensions the session accepted (`no_signed_extension`): a compromised controller can
+  no longer declare a later sensor attached, with no extension behind it, to make the windows stop
+  listing the earlier sensor as unavailable.
+- The engine's client of the actuator process (`RemoteActuator`) records an order that was sent
+  with no usable answer (a timeout, a status other than 200, a malformed answer, the actuator pod
+  restarted) as `partial_remote_unanswered`, so the session records it as authorized (possibly
+  applied), not `apply_failed`. Failures known to come before the send (a connection that could not be made, a refused
+  capability, no signed order, a cancel before the start) stay `actuator_error`.
+- The pod sensor's `truncated` flag reaches the `(pod, exec)` event as a boolean field (optional
+  in `event.v1`); a true flag adds the `argv_truncated` note, a non-boolean value is `wrong_type`,
+  an absent flag stays absent.
 - Phase M1-C demo (F1) and TASK-014, batch e4. `examples/cluster_session_demo.md`: the six steps
   of the local demo on `kind-bladerunner` (cluster with Calico, `bladerunner-system`, an
   `observe` session on `benign-agent`, the session's RoleBinding and ephemeral sensor, the close

@@ -38,8 +38,8 @@ The result has not been through the redactor: ``raw_view`` is for memory only.
 
 The vocabulary: this module writes ``text_truncated``, ``event_size``, ``nodes``, ``depth``,
 ``items``, ``key_too_long``, ``non_str_key``, ``unknown_field``, ``unsupported_type``,
-``wrong_type``, ``out_of_range``, ``int_too_large``, ``non_finite_float``,
-``changed_while_read`` and, past the cap of notes, ``notes_omitted``. Others add to the same list: the session
+``wrong_type``, ``out_of_range``, ``int_too_large``, ``non_finite_float``, ``argv_truncated`` (the sensor's ``truncated`` flag of an
+exec was true: the argv is partial), ``changed_while_read`` and, past the cap of notes, ``notes_omitted``. Others add to the same list: the session
 ``normalization_failed: payload``, ``signals_omitted: signals`` and
 ``signals_omitted: sensor_signals``, and the redactor ``key_collision: fields``.
 
@@ -117,7 +117,7 @@ class Limits:
 class _Kind:
     """How a field of a registered pair is read."""
 
-    name: str  # text, texts, int, choice or namespace
+    name: str  # text, texts, int, choice, namespace or flag
     low: int = 0
     high: int = 0  # for a choice: the length of its longest name
     choices: frozenset[str] = frozenset()
@@ -126,6 +126,7 @@ class _Kind:
 _TEXT = _Kind("text")
 _TEXTS = _Kind("texts")
 _NAMESPACE = _Kind("namespace")
+_FLAG = _Kind("flag")  # exactly ``True`` or ``False``; anything else is ``wrong_type``
 
 
 def _int(high: int) -> _Kind:
@@ -147,6 +148,7 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
         "uid": _int(4_294_967_294),  # 2^32 - 1 is the invalid uid
         "cwd": _TEXT,
         "namespace": _NAMESPACE,
+        "truncated": _FLAG,  # the sensor cut the argv: it is partial, never the whole command
     },
     ("node", "net"): {
         "dst": _TEXT,
@@ -321,6 +323,13 @@ def _node(state: _State, path: tuple[object, ...] | None) -> bool:
 def _typed(state: _State, kind: _Kind, value: object, path: tuple[object, ...]) -> object:
     """A field of a registered pair, decided on the original value and its exact type."""
     vtype = type(value)
+    if kind is _FLAG:
+        if vtype is bool:
+            if value:
+                state.note("argv_truncated", (path[0], "argv"))
+            return _value(state, value, path, 2)
+        state.note("wrong_type", path)
+        return _value(state, None, path, 2)
     if vtype is str:
         text: str = value  # type: ignore[assignment]
         if (kind.name == "choice" and len(text) <= kind.high and text in kind.choices) or (

@@ -14,9 +14,16 @@ from datetime import datetime
 from typing import Any
 
 from bladerunner.approval.doubles import StaticTargetResolver
+from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.gate import EngineBinding, EngineView, Settlement, decision_bytes
 from bladerunner.hunt.lifecycle import Event, State
-from bladerunner.hunt.proposals import PolicyRef, ProposalDraft, ProposalRecord, TargetRef
+from bladerunner.hunt.proposals import (
+    ApprovalRequest,
+    PolicyRef,
+    ProposalDraft,
+    ProposalRecord,
+    TargetRef,
+)
 from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.session import HuntSession
 
@@ -119,6 +126,20 @@ class FakeRecorder:
 
     def of_type(self, type: str) -> list[dict[str, object]]:
         return [payload for _, event_type, payload in self.events if event_type == type]
+
+
+def accept_promotion(info: Any, actor: str, approval: Any) -> tuple[str, ...]:
+    """A promotion verifier double that accepts any request: for the tests about what follows a
+    promotion (ADR-015). The promotion's own checks run with real signatures
+    (``tests/test_approval_promotion.py``)."""
+    return ("test@security",)
+
+
+# What a test promotes with when its verifier is ``accept_promotion``: a payload with a head.
+TEST_PROMOTION = ApprovalRequest(
+    canonical({"action": "promote_enforce", "evidence": {"seq": 0, "sha256": "0" * 64}}),
+    (b"-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----\n",),
+)
 
 
 class FakeTargetResolver(StaticTargetResolver):

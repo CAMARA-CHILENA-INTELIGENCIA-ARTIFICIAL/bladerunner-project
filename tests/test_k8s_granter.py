@@ -42,6 +42,8 @@ POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
 SESSION = "hs-0123456789abcdef"
 BINDINGS = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents/rolebindings"
 ROLES = "/apis/rbac.authorization.k8s.io/v1/namespaces/agents/roles"
+POD_PATH = "/api/v1/namespaces/agents/pods/agent-0"
+BARE_POD = {"metadata": {"name": "agent-0", "namespace": "agents", "uid": UID}}
 
 
 def _envelope(
@@ -61,6 +63,7 @@ def _envelope(
         target=target,
         now=now,
         expires_at=expires_at,
+        promoted=True if action == "grant_contain" else None,  # ADR-015 item 4
     )
     return sign_order(key, order)
 
@@ -110,7 +113,7 @@ def test_revoke_deletes_the_session_bindings_with_their_uid() -> None:
 UNTIL = int(NOW) + 1800
 
 
-@pytest.mark.parametrize("mode", ["observe", "contain"])
+@pytest.mark.parametrize("mode", ["observe"])  # contain: tests/test_k8s_granter_contain.py
 def test_a_grant_creates_the_session_binding_of_its_mode(mode: str) -> None:
     spy = SpyClient()
     outcome = _granter(spy).perform(_envelope(f"grant_{mode}", expires_at=UNTIL))
@@ -167,7 +170,6 @@ def test_regrant_deletes_and_creates_each_session_binding_with_the_new_expiry() 
             BINDINGS: {
                 "items": [
                     _binding(f"br-{SESSION}-observe", "bladerunner-session-observe", "1111-0001"),
-                    _binding(f"br-{SESSION}-contain", "bladerunner-session-contain", "1111-0002"),
                     _binding("someone-else", "admin", "1111-0003"),
                     _binding("br-other", "bladerunner-session-other", "1111-0004"),
                 ]
@@ -193,9 +195,7 @@ def test_regrant_deletes_and_creates_each_session_binding_with_the_new_expiry() 
     assert spy.calls[1:] == [
         ("DELETE", f"{BINDINGS}/br-{SESSION}-observe", {"uid": "1111-0001", "propagation": None}),
         created("observe"),
-        ("DELETE", f"{BINDINGS}/br-{SESSION}-contain", {"uid": "1111-0002", "propagation": None}),
-        created("contain"),
-    ]
+    ]  # the contain binding and Role: tests/test_k8s_granter_contain.py
     assert not any(call[0] in ("PATCH", "MERGE") for call in spy.calls)  # never a patch
 
 
@@ -359,17 +359,22 @@ CONTAIN = f"{BINDINGS}/br-{SESSION}-contain"
 
 
 def test_a_contain_grant_that_already_exists_with_the_same_shape_is_already_granted() -> None:
-    spy = SpyClient({BINDINGS: Conflict(409, "POST"), CONTAIN: _existing()})
+    spy = SpyClient({POD_PATH: BARE_POD, BINDINGS: Conflict(409, "POST"), CONTAIN: _existing()})
     outcome = _granter(spy).perform(_envelope("grant_contain", expires_at=UNTIL))
-    assert outcome == GrantOutcome(True, "already_granted")
-    assert [call[:2] for call in spy.calls] == [("POST", BINDINGS), ("GET", CONTAIN)]
+    assert outcome.ok and outcome.detail == "already_granted"
+    assert [call[:2] for call in spy.calls] == [
+        ("GET", POD_PATH),
+        ("POST", ROLES),
+        ("POST", BINDINGS),
+        ("GET", CONTAIN),
+    ]
 
 
 @pytest.mark.parametrize(
     "change",
     [
         {"roleRef.name": "bladerunner-session-observe"},
-        {"roleRef.kind": "Role"},
+        {"roleRef.kind": "ClusterRole"},
         {"subjects.0.name": "bladerunner-controller"},
         {"subjects.0.namespace": "default"},
         {"metadata.labels.bladerunner.io/session": "hs-ffffffffffffffff"},
@@ -391,14 +396,17 @@ def test_an_existing_contain_binding_of_another_shape_is_refused(change: dict[st
         node[f"bladerunner.io/{key}"] = value
     else:
         existing = _existing(**{path: value})
-    spy = SpyClient({BINDINGS: Conflict(409, "POST"), CONTAIN: existing})
+    spy = SpyClient({POD_PATH: BARE_POD, BINDINGS: Conflict(409, "POST"), CONTAIN: existing})
     outcome = _granter(spy).perform(_envelope("grant_contain", expires_at=UNTIL))
     assert outcome == GrantOutcome(False, "binding_mismatch")
-    assert [call[0] for call in spy.calls] == ["POST", "GET"]  # nothing deleted or changed
+    # The pod read, the Role and the binding tried, the binding read: nothing deleted or changed.
+    assert [call[0] for call in spy.calls] == ["GET", "POST", "POST", "GET"]
 
 
 def test_an_existing_binding_that_cannot_be_read_is_coded() -> None:
-    spy = SpyClient({BINDINGS: Conflict(409, "POST"), CONTAIN: Forbidden(403, "GET")})
+    spy = SpyClient(
+        {POD_PATH: BARE_POD, BINDINGS: Conflict(409, "POST"), CONTAIN: Forbidden(403, "GET")}
+    )
     outcome = _granter(spy).perform(_envelope("grant_contain", expires_at=UNTIL))
     assert outcome == GrantOutcome(False, "api_error_403")
 

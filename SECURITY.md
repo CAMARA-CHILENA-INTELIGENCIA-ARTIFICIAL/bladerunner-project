@@ -31,6 +31,11 @@ fingerprints. The details are in
   the cut and so hide its end from the stored evidence and from the detectors. The cut is always
   noted (`text_truncated`), so it means "no evidence", never "clean"; detectors (TASK-026) should
   treat `text_truncated` on `exec` and `argv` as suspicious.
+- The pod sensor marks an argv it had to cut (too many items, an item over its length, a cmdline over
+  the bytes it reads, or the scan budget an agent can force) with `truncated: true`; the normalizer keeps
+  that flag in the `exec` event's `fields` and notes `argv_truncated`. The flag is the sensor's, not the
+  agent's, but the agent can cause the cut: a truncated argv is partial, so it means "no evidence",
+  never "clean". An absent flag is only what the sensor said.
 - Redaction is over-cautious at the cut: the whole word that ends a cut text is hidden, so a long
   text with no spaces before the cut keeps only fingerprints.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of
@@ -169,7 +174,8 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   settlement before it takes the lock, and the check under the lock compares that value. A
   resolver that fails is a refusal: `target_unresolved` (`DecisionRefused`) at `propose`, where
   it is recorded as a `policy_decision` reject, and at `execute`, before the decision is used;
-  `target_recreated` for an approval.
+  `target_unresolved` for an approval too: an unknown UID is not evidence that the object was
+  recreated.
 - A held containment that is left in `verifying` past its deadline aborts with
   `unverified_action: true`. The deadline governs until the operator concludes the session or
   continues the hunt. The label is noisy, but it fails closed.
@@ -191,6 +197,89 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   the engine reject an approval whose hash is not that of the recorded verdicts.
 - The legacy `enforce` mode of the v0.1 watcher is disabled, so nothing in the repository kills a
   process on its own.
+- Every session the engine socket opens is `observe` (ADR-015): `session.open` with `enforce` is
+  refused (`open_is_observe_only`) and `bladerunner-ctl hunt start` has no `--mode`. Only a signed
+  `promote_enforce` approval, verified like any other, takes a session to `enforce`; the in-process
+  `HuntSession(mode=Mode.ENFORCE)` constructor stays for tests and the in-process demo, and no
+  deployed path builds one. The trust boundary is the engine socket. The contain grant is asked
+  once, at the promotion, and the order marks the session promoted; the granter refuses a contain
+  order without that mark (`not_promoted`).
+- The contain grant is a Role per session, `br-<session>-contain` (ADR-015 items 5 to 8): each
+  rule names one group, one resource and, but for `create` on `crd.projectcalico.org` network
+  policies, one object: the target pod, the ReplicaSet, Deployment and HPA that own and scale it,
+  and the session's isolation policy `br-<session>-isolate`. The granter resolves those owners
+  with its own reads (the pod's uid must be the order's; two HPAs are refused), never from the
+  order. The namespace-wide `bladerunner-session-contain` cluster role is gone. Admission
+  policies pin the Role's shape (`bladerunner-session-role`), its binding
+  (`bladerunner-session-rolebinding`), the one Calico policy the actuator may create or delete
+  (`bladerunner-isolation-policy`) and the fields it may change (`bladerunner-actuator-writes`:
+  never an image, a template, `spec.replicas`, an HPA's `minReplicas` or `maxReplicas`, or the
+  pod deletion cost; the HPA pin is `selectPolicy: Disabled` in both directions of its behaviour,
+  every other behaviour field as it was). Raising an HPA's bounds would scale out the suspect into
+  pods that carry no quarantine label; a low deletion cost with a scale-down would let the
+  ReplicaSet remove the quarantined pod. A signed extension regrants contain only for an order
+  marked promoted and never widens or moves its scope: the granter checks the scope its contain
+  Role names again with its own reads, and anything added, removed or changed, or a contain Role
+  or binding that is gone, is refused (`scope_changed`), leaving contain to expire at its old
+  expiry; the engine records the answer (`contain_regrant`) and stops treating contain as granted
+  from then on. An ok to a contain order that names no scope is never read as granted
+  (`scope_missing`). Revoke, the reaper and
+  the emergency shutdown runbook delete the contain Role and binding, never the containment; the
+  runbook prints what each contain Role named before deleting it.
+- Residual risks of the contain grant (ADR-015, consequences), accepted for M1:
+  - without the `bladerunner-isolation-policy` admission policy or its binding, the actuator can
+    create any Calico network policy in the namespace while a contain binding lives;
+    `deploy/kind/up.sh` checks that binding, and the policy fails closed;
+  - the policy cannot check that the session in the isolation policy's name is the Role's
+    session: while a contain binding lives the actuator may create well-formed isolation policies
+    for other session ids. What is left is an extra deny on pods already labelled with that
+    session's quarantine value, clutter (or a quota exhausted) in the namespace, and a policy
+    made ahead for a later session, whose own create then finds it (same shape, nothing lost);
+  - the actuator may remove the target's quarantine label, or change its value, while it holds
+    the grant: that undoes the isolation. It is no more than the `delete` it already holds on
+    `br-<session>-isolate`, and it ends at revoke or at the reaper;
+  - the `bladerunner-session-role` policy cannot check that the Deployment or HPA it admits are
+    the target's real owners: it trusts the granter's reads, as the annotations record them;
+  - an HPA created after the grant is not covered: the Role names the HPA that existed then, and
+    a signed extension refuses to add it (`scope_changed`, contain then expires);
+  - a suspect that may create HPAs in its namespace can block the contain grant, and any regrant
+    of it, by adding a second HPA on its Deployment (`ambiguous_hpa`, `scope_changed`):
+    containment then fails closed into "not achievable". The test agent's ServiceAccount holds
+    no such right. An HPA that targets the ReplicaSet directly, or the Deployment through an API
+    group other than `apps`, is not found either: there is then no HPA rule, and no HPA pin;
+  - the HPA pin on an HPA that had no behaviour admits exactly the defaults the API fills in
+    (`autoscaling/v2`, measured on Kubernetes 1.37): a later change of those defaults refuses the
+    pin, it never widens it. The Deployment's spec is compared field by field: a `DeploymentSpec`
+    field that a later Kubernetes adds is not compared;
+  - the granter's `get` on pods lets it read the literal `env` of the pods of the huntable
+    namespaces (no Secret, but any value set inline);
+  - the isolation targets `crd.projectcalico.org/v1` only: `projectcalico.org/v3` through the
+    Calico API server is an aggregated API that admission does not see, and the contain Role never
+    names it;
+  - RBAC cannot name an object on `create`, so the `create` rule on `crd.projectcalico.org`
+    network policies has no `resourceNames`: what bounds it is the `bladerunner-isolation-policy`
+    admission policy alone (the first item above), which fails closed;
+  - `resourceNames` on `patch pods` names the pod but does not limit which fields change: the
+    fields are bounded by `bladerunner-actuator-writes`, and the same holds for the Deployment
+    and the HPA;
+  - the admission policies do not see `pods/ephemeralcontainers`, a subresource: the suspend
+    container's shape is pinned by its own policy in TASK-016, and the contain Role carries no
+    rule for it until then;
+  - revoke, the reaper and the emergency-shutdown runbook delete the contain Role and binding but
+    leave the containment itself (the isolation policy, the quarantine label, a paused
+    Deployment, a pinned HPA) until a person reverts it. This is by design: a revoke must never
+    undo a containment. The runbook lists what stays, with the command that removes each item;
+  - a promotion is signed by one person, an `operator` or `security` principal. The lead
+    maintainer decided on 2026-12-14 that one signature is enough to take a session to
+    `enforce`; rungs 3 and 4 keep their own signature rules.
+- Open risk of the contain grant, not accepted: it must be decided by an ADR before rung 2 is
+  deployed (TASK-016). A contained pod that is evicted (for example a suspect that writes past
+  its own `emptyDir` `sizeLimit`, or past memory with `emptyDir: medium: Memory`) is replaced by
+  its ReplicaSet, which a paused Deployment and a pinned HPA do not stop. The replacement has no
+  quarantine label, so `br-<session>-isolate` does not select it and it has full network access;
+  the contain Role names the evicted pod only, so the actuator cannot touch the replacement, and
+  a signed extension's regrant refuses to follow it (`scope_changed`). The suspect needs no API
+  right for this.
 
 ## Control-plane deployment
 
@@ -275,7 +364,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   user in group 61000 runs with gid 61000 among its groups (seen on kind, V1 adversarial review).
   No control over the sensor was gained that way (signals, ptrace, `/proc/<sensor>/fd` and
   `process_vm_writev` need the sensor's uid); refusing a pod whose runtime identity
-  (`status.containerStatuses[*].user.linux`) holds 61000 is carried to M1-D. The
+  (`status.containerStatuses[*].user.linux`) holds 61000 is carried to TASK-027, before it runs hostile agents. The
   policy's own rules are also tested on kind with the namespace's enforcement in place;
   `procMount: Unmasked` is refused first by the API's own validation.
 - **One sensor per pod, from the pod's memory.** An ephemeral container has no resources of its
@@ -315,7 +404,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   (50 events a second, 50 MB a sensor) count normalized bytes, while the quota counts a 4 KiB
   block for each stored event (about 800 bytes), so one agent that churns sockets can spend about
   half the quota (about 400 MiB) in about 35 minutes, and two such hunts the rest (V1 adversarial
-  review; charging the sensor's limits in blocks is carried to M1-D). Every
+  review; charging the sensor's limits in blocks is carried to TASK-027, before it runs hostile agents). Every
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.
 - **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
   request not sent whole within 10 s, serve at most 16 at once and close any connection past
@@ -336,7 +425,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   old session's binding and Role stay until their expiry, the new controller pod can still read
   the old target's log through them, and every new open in that namespace is refused
   (`attach_invalid`, two observe bindings) until the reaper deletes them. Revoking the orphans
-  at the engine's start is carried to M1-D.
+  at the engine's start is carried to TASK-027, before it runs hostile agents.
 - **The contain binding outlives the action** until the session closes, is aborted or expires.
 - **An abort or the emergency-shutdown runbook does not revert containment.** A suspended or
   isolated pod stays so until a person reverts it.
@@ -353,7 +442,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   and the same first 64 KiB of argv is not. The first 4 KiB of every cmdline are read at each
   scan; a cmdline whose first 4 KiB are full is read up to 64 KiB for its hash, within 8 MiB a
   scan, the processes checked longest ago first; past the budget the rest wait for the next scan
-  and the sensor declares DEGRADED `read budget reached` (round 2 review I-1: an `exec` that kept
+  and the sensor declares DEGRADED `read budget reached` (an `exec` that kept
   the first 4 KiB of argv had gone unreported). One scan parses at most 256 KiB of new argv
   (past it, each new process gets its first 1 KiB, marked `truncated`). Each heartbeat carries
   `poll_s`, the longest time between the starts of two scans since the last one; past 10 s the

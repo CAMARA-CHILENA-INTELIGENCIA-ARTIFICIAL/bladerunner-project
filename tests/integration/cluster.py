@@ -26,6 +26,7 @@ from typing import Any
 
 import yaml
 
+from bladerunner.approval import sshsig
 from bladerunner.k8s.client import ApiConfig, KubeClient
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +35,8 @@ CONTEXT = f"kind-{CLUSTER}"
 KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
 SYSTEM = "bladerunner-system"
 AGENTS = "agents"
+SIGNER_KEY = ROOT / ".tools" / "kind-bladerunner" / "signer" / "id_ed25519"
+SIGNER_PRINCIPAL = "kind-operator@operator"  # an operator: extend_ttl and promote_enforce
 
 
 class ClusterUnavailable(RuntimeError):
@@ -188,6 +191,41 @@ class Cluster:
             "--",
             *command,
             check=check,
+        )
+
+    def sign(self, payload: bytes, key: Path | None = None) -> bytes:
+        """``payload`` signed with the kind test key (``deploy/kind/up.sh`` makes it), or with
+        ``key``: ``ssh-keygen -Y sign`` through the project's fixed path, never ``PATH``."""
+        chosen = SIGNER_KEY if key is None else key
+        assert chosen.is_file(), "run deploy/kind/up.sh: it makes the kind test signer"
+        # Windows OpenSSH armors with CRLF; the controller reads the signature as LF text.
+        return sshsig.sign(payload, chosen).replace(b"\r\n", b"\n")
+
+    def new_key(self, path: Path) -> Path:
+        """A fresh ed25519 key that no ``allowed_signers`` lists."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        keygen = sshsig.configured_path()
+        assert keygen is not None
+        subprocess.run(  # nosec B603 - fixed argv, no shell
+            [keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(path)], check=True, timeout=60
+        )
+        return path
+
+    def exec_stdin(
+        self, data: bytes, container: str, *command: str
+    ) -> subprocess.CompletedProcess[str]:
+        """Like ``exec`` with ``data`` on stdin, byte for byte (a text pipe would turn the
+        signature's newlines into CRLF on Windows)."""
+        argv = [
+            self._kubectl, "--kubeconfig", str(self.kubeconfig), "--context", CONTEXT,
+            "exec", "-i", "-n", SYSTEM, "deploy/bladerunner-controller", "-c", container,
+            "--", *command,
+        ]  # fmt: skip
+        done = subprocess.run(  # nosec B603 - argv built here, no shell
+            argv, input=data, capture_output=True, timeout=180, check=False
+        )
+        return subprocess.CompletedProcess(
+            argv, done.returncode, done.stdout.decode(), done.stderr.decode()
         )
 
 

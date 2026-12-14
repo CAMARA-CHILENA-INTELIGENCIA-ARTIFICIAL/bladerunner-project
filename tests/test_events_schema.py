@@ -668,3 +668,17 @@ def test_contains_must_be_a_valid_schema_and_counts_towards_the_depth() -> None:
     check_schema({"contains": {"$ref": "#/$defs/a"}, "$defs": {"a": {"type": "string"}}})
     with pytest.raises(SchemaError):
         check_schema({"contains": {"$ref": "#/$defs/missing"}})
+
+
+def test_a_truncated_exec_validates_against_event_v1() -> None:
+    from bladerunner.hunt.events.normalizer import normalize
+    from bladerunner.hunt.events.schema import validate_event
+
+    for value in (True, False, "yes"):
+        event = normalize(
+            "pod",
+            "exec",
+            {"argv": ["ls"], "truncated": value},
+            fingerprint=lambda t: "secret:hmac-sha256:" + "0" * 16,
+        ).event
+        assert validate_event(event) == []

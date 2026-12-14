@@ -56,7 +56,9 @@ ORDER = [
     "wrong_rung",
     "wrong_target",
     "wrong_session_expiry",
+    "already_promoted",
     "corroborations_mismatch",
+    "target_unresolved",
     "target_recreated",
     "checkpoint_not_found",
     "checkpoint_superseded",
@@ -451,6 +453,7 @@ def test_corroborations_mismatch_comes_after_the_target_and_before_the_object(
     reject(bench, signed(bench, corroborations_sha256=other), ReasonCode.CORROBORATIONS_MISMATCH)
 
 
+# A failing resolver is ``target_unresolved``, not ``target_recreated`` (see the end of this file).
 @pytest.mark.parametrize("how", ["recreated", "deleted", "failing"])
 def test_target_recreated(tmp_path: Path, approval_keys: Keys, how: str) -> None:
     bench = Bench(tmp_path, approval_keys)
@@ -465,7 +468,8 @@ def test_target_recreated(tmp_path: Path, approval_keys: Keys, how: str) -> None
             raise RuntimeError("api down")
 
         bench.resolver.current_uid = fail  # type: ignore[method-assign]
-    reject(bench, request, ReasonCode.TARGET_RECREATED)
+    failed = how == "failing"
+    reject(bench, request, ReasonCode.TARGET_UNRESOLVED if failed else ReasonCode.TARGET_RECREATED)
 
 
 def test_checkpoint_not_found_for_an_event_that_is_not_a_checkpoint(
@@ -1361,3 +1365,24 @@ def test_verify_is_private_and_needs_the_engine_binding(
     verified = bench.verifier._verify(request, bench.session, binding_of(bench.session))
     assert verified.payload.nonce == bench.cp.nonce
     assert len(bench.events("approval_accepted")) == 1
+
+
+class _FailingResolver:
+    """A resolver that cannot answer: the target's UID is unknown, not another one."""
+
+    def current_uid(self, ref: Any) -> str | None:
+        raise OSError("the controller did not answer")
+
+
+def test_a_resolver_failure_is_not_target_recreated(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    # A resolver that fails says nothing about the object; the evidence must not claim it
+    # was recreated. The approval is still refused (fail closed), with its own code.
+    bench = Bench(tmp_path, approval_keys, resolver=_FailingResolver())
+    prepared = bench.verifier.prepare(bench.request())
+    assert bench.session.inspect_approval(prepared.settlement.check) == "target_unresolved"
+    with pytest.raises(ApprovalRejected) as caught:
+        verify_approval(bench.verifier, bench.request(), bench.session)
+    assert caught.value.reason is ReasonCode.TARGET_UNRESOLVED
+    assert bench.rejections() == ["target_unresolved"]

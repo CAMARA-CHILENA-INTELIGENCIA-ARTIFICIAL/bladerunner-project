@@ -387,3 +387,42 @@ def test_a_well_signed_order_with_a_wrong_expiry_field_is_refused(
         fields.update(change)  # type: ignore[call-overload]
     envelope = json.dumps({"order": fields, "mac": key._mac(canonical(fields))}).encode()
     assert _refused(verifier, envelope) == "malformed"
+
+
+def test_only_a_grant_contain_order_carries_promoted() -> None:
+    # ADR-015 item 4: the contain order marks the session promoted; the granter will require it.
+    from bladerunner.policy.capability import KIND_ACT, KIND_GRANT, OrderTarget, new_order
+
+    target = OrderTarget(kind="Pod", namespace="agents", name="a", uid="0f6c2b1e")
+    grant = {"kind": KIND_GRANT, "session_id": "hs-0123456789abcdef", "decision_id": None}
+    order = new_order(**grant, action="grant_contain", target=target, now=1000, promoted=True)
+    assert order.fields()["promoted"] is True
+    plain = new_order(**grant, action="grant_observe", target=target, now=1000)
+    assert "promoted" not in plain.fields()
+    for wrong in (
+        {**grant, "action": "grant_observe", "promoted": True},
+        {**grant, "action": "grant_contain", "promoted": "yes"},
+        {
+            "kind": KIND_ACT,
+            "session_id": "hs-0123456789abcdef",
+            "decision_id": "dc-1",
+            "action": "suspend",
+            "promoted": True,
+        },
+    ):
+        with pytest.raises(ValueError):
+            new_order(target=target, now=1000, **wrong)
+
+
+def test_a_regrant_of_a_contained_session_carries_promoted() -> None:
+    """The extension of a session that holds contain: the granter regrants contain only for an
+    order marked promoted, as it grants it."""
+    from bladerunner.policy.capability import KIND_GRANT, OrderTarget, new_order
+
+    target = OrderTarget(kind="Pod", namespace="agents", name="a", uid="0f6c2b1e")
+    grant = {"kind": KIND_GRANT, "session_id": "hs-0123456789abcdef", "decision_id": None}
+    order = new_order(**grant, action="regrant", target=target, now=1000, promoted=True)
+    assert order.fields()["promoted"] is True
+    for action in ("grant_observe", "revoke"):
+        with pytest.raises(ValueError):
+            new_order(**grant, action=action, target=target, now=1000, promoted=True)

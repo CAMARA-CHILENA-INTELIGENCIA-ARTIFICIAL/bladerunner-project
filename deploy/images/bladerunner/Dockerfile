@@ -28,6 +28,9 @@ RUN pip install --no-deps --no-index --no-build-isolation /build \
 
 # A user that is not root; each container also sets runAsUser and runAsNonRoot.
 RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin bladerunner
+# The engine runs as 10002 (configmaps.yaml engine_uid): ssh-keygen refuses to run as a uid with no
+# passwd entry, and the engine verifies every signature with it.
+RUN useradd --uid 10002 --user-group --no-create-home --shell /usr/sbin/nologin bladerunner-engine
 USER 10001:10001
 
 ENTRYPOINT ["bladerunner-controller"]

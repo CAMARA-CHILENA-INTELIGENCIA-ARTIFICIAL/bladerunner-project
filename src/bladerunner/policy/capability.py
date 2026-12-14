@@ -70,6 +70,9 @@ _ORDER_FIELDS: Final = frozenset(
     {"order_id", "kind", "session_id", "decision_id", "action", "target", "exp", "nonce"}
 )
 _GRANT_FIELDS: Final = _ORDER_FIELDS | {"expires_at"}
+# A ``grant_contain`` order, and the ``regrant`` of a session that holds contain, also carry
+# ``promoted``: the session was promoted to enforce (ADR-015).
+_PROMOTED_ACTIONS: Final = frozenset({"grant_contain", "regrant"})
 _TARGET_FIELDS: Final = frozenset({"kind", "namespace", "name", "uid"})
 
 
@@ -146,7 +149,9 @@ class OrderTarget:
 @dataclass(frozen=True)
 class Order:
     """One order. Granter orders (``KIND_GRANT``) have no ``decision_id``; actuator orders must.
-    Only a granter order may carry ``expires_at``, the expiry of the binding it grants."""
+    Only a granter order may carry ``expires_at``, the expiry of the binding it grants, and only a
+    ``grant_contain`` or a ``regrant`` carries ``promoted`` (always True): the engine asks for
+    contain, and regrants it, only for a session promoted to ``enforce`` (ADR-015 item 4)."""
 
     order_id: str
     kind: str
@@ -157,6 +162,7 @@ class Order:
     exp: int
     nonce: str
     expires_at: int | None = None
+    promoted: bool | None = None
 
     def __post_init__(self) -> None:
         ok = bool(
@@ -187,6 +193,12 @@ class Order:
                 and type(self.expires_at) is int
                 and 0 < self.expires_at < 2**53
             )
+        if self.promoted is not None:
+            ok = ok and (
+                self.kind == KIND_GRANT
+                and self.action in _PROMOTED_ACTIONS
+                and self.promoted is True
+            )
         if not ok:
             raise ValueError("malformed order")
 
@@ -210,6 +222,8 @@ class Order:
         }
         if self.kind == KIND_GRANT:
             fields["expires_at"] = self.expires_at
+        if self.promoted is not None:
+            fields["promoted"] = self.promoted
         return fields
 
 
@@ -223,6 +237,7 @@ def new_order(
     now: float,
     ttl_s: int = DEFAULT_ORDER_TTL_S,
     expires_at: int | None = None,
+    promoted: bool | None = None,
 ) -> Order:
     """A fresh order with a random id and nonce, valid ``ttl_s`` seconds from ``now``.
     ``expires_at`` is the expiry of the binding a granter order grants."""
@@ -238,6 +253,7 @@ def new_order(
         exp=int(now) + ttl_s,
         nonce=secrets.token_hex(16),
         expires_at=expires_at,
+        promoted=promoted,
     )
 
 
@@ -251,7 +267,9 @@ def sign_order(key: OrderKey, order: Order) -> bytes:
 
 
 def _parse(fields: Mapping[str, object]) -> Order:
-    if set(fields) != (_GRANT_FIELDS if fields.get("kind") == KIND_GRANT else _ORDER_FIELDS):
+    grant = fields.get("kind") == KIND_GRANT
+    allowed = (_GRANT_FIELDS, _GRANT_FIELDS | {"promoted"}) if grant else (_ORDER_FIELDS,)
+    if frozenset(fields) not in allowed:
         raise ValueError("order fields")
     target = fields["target"]
     if type(target) is not dict or set(target) != _TARGET_FIELDS:
@@ -266,6 +284,7 @@ def _parse(fields: Mapping[str, object]) -> Order:
         exp=fields["exp"],  # type: ignore[arg-type]
         nonce=fields["nonce"],  # type: ignore[arg-type]
         expires_at=fields.get("expires_at"),  # type: ignore[arg-type]
+        promoted=fields.get("promoted"),  # type: ignore[arg-type]
     )
 
 
