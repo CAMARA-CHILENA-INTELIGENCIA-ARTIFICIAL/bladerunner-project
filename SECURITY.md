@@ -318,7 +318,11 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   policy needs rights on `admissionregistration.k8s.io`, which no bladerunner account holds; the
   deployment must apply both policies and their bindings and check they are present
   (`tests/integration/test_session_role_kind.py::test_the_granter_cannot_make_or_bind_an_arbitrary_role`
-  shows both refusing an unrelated, unlabelled `*`/`*` Role and a binding to it).
+  shows both refusing an unrelated, unlabelled `*`/`*` Role and a binding to it, and
+  `tests/integration/test_without_a_policy_binding_kind.py::test_without_the_role_policy_binding_the_granter_can_make_an_arbitrary_role`
+  and `::test_without_the_rolebinding_policy_binding_the_granter_can_bind_an_arbitrary_role`
+  show the residual: with either binding deleted, the granter makes that Role, or binds it to
+  itself; each test restores the binding and waits until the policy denies again).
   `deploy/kind/up.sh` reads the three policy bindings back after it applies them and stops
   unless each one denies; nothing checks them while the control plane runs (the granter does not
   refuse a grant when one is missing). The attach is further pinned to the
