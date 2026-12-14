@@ -78,6 +78,7 @@ DECISION_RETENTION_S: Final = 600
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DETAIL_MAX: Final = 64
+_AMBIGUOUS: Final = re.compile(r"^(api_unreachable|actuator_error|api_error_5[0-9]{2})$")
 _PARTIAL: Final = "partial_"  # a failure after a call returned: the target may be changed
 _PATCH_OPS: Final = frozenset({"add", "remove", "replace", "test"})
 _SEALED: Final = frozenset({"__init__", "perform", "_perform"})
@@ -115,6 +116,11 @@ class ActionRefused(Exception):
 
 class _Canceled(Exception):
     """The decision was canceled before a call: the call is not made."""
+
+
+def _ambiguous(detail: str) -> bool:
+    """Whether a failed call may still have applied: its answer was lost, or it is a 5xx."""
+    return _AMBIGUOUS.fullmatch(detail) is not None
 
 
 @dataclass
@@ -248,8 +254,14 @@ class KubernetesActuator:
         with self.__lock:
             if state.refused:  # whatever the hook returned or swallowed
                 return Outcome(False, "canceled_partial" if state.started else "canceled")
-            if not outcome.ok and state.completed and not outcome.detail.startswith(_PARTIAL):
-                # A call returned before the failure: the target may be changed (rule 5).
+            if (
+                not outcome.ok
+                and (state.completed or (state.started and _ambiguous(outcome.detail)))
+                and not outcome.detail.startswith(_PARTIAL)
+            ):
+                # A call returned, or the first one was sent and may have applied (a lost answer,
+                # a 5xx, an unexpected error): the target may be changed (rule 5). A refusal
+                # (409, 422, other 4xx) of the first call is a clean failure.
                 return Outcome(False, (_PARTIAL + outcome.detail)[:_DETAIL_MAX])
         return outcome
 

@@ -13,7 +13,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - I-4 (M1-D 0.2): a failure after the actuator's first call is recorded as `authorized` ("authorized,
   possibly applied"), never `apply_failed`: `canceled_partial` and every `partial_<detail>` (the Kubernetes
   actuator prefixes the detail when a call had returned before the failure). A failure before any call
-  stays `apply_failed`.
+  stays `apply_failed`. A failure of the first call that may have applied (a lost answer, a 5xx, an
+  unexpected error) is `partial_` too; a 409, 422 or other 4xx refusal stays clean.
 - H2 (M1-D 0.1): the pod sensor's `truncated` flag reaches the `(pod, exec)` event as a boolean field
   (optional in `event.v1`); a true flag adds the `argv_truncated` note, a non-boolean value is
   `wrong_type`, an absent flag stays absent.

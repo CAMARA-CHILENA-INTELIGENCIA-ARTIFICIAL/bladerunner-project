@@ -385,12 +385,16 @@ class _Builder:
     """The window being filled."""
 
     def __init__(
-        self, unavailable: frozenset[str] = frozenset(), degraded: frozenset[str] = frozenset()
+        self,
+        unavailable: frozenset[str] = frozenset(),
+        degraded: frozenset[str] = frozenset(),
+        lost: bool = False,
     ) -> None:
         self.entries: list[_Entry] = []
         self.citations: list[Citation] = []
         self.signals: list[Signal] = []
-        self.notes: list[str] = []
+        # A name the carry could not hold is told in every later window, never dropped silently.
+        self.notes: list[str] = ["carried: sensors_omitted"] if lost else []
         self.sensors: set[str] = set(unavailable)  # carried in, then this window's own
         self.degraded: set[str] = set(degraded)
         self.start: int | None = None  # time of the first cited event
@@ -459,24 +463,35 @@ class _Builder:
 
 def _later(attached: str, name: str) -> bool:
     """Whether the attach of ``attached`` ends the unavailability of ``name``."""
+    if attached == INVALID_SENSOR:
+        return False  # two different bad names are not the same sensor
     if attached == name:
         return True
     if name == _LEGACY_SENSOR:
-        return attached != INVALID_SENSOR
+        return True
     old, new = _GENERATION.fullmatch(name), _GENERATION.fullmatch(attached)
     return bool(old and new and old[1] == new[1] and int(new[2] or 0) > int(old[2] or 0))
 
 
-def _track(down: set[str], weak: set[str], entry: _Entry) -> None:
+def _track(down: set[str], weak: set[str], entry: _Entry) -> bool:
     """Carry what a status says to the windows that follow: a sensor stays down or degraded
-    until a later sensor is attached; the absence of data is never "covered"."""
-    if entry.sensor is not None and (entry.sensor in down or len(down) < MAX_SENSORS):
-        down.add(entry.sensor)
-    if entry.degraded is not None and (entry.degraded in weak or len(weak) < MAX_SENSORS):
+    until a later sensor is attached; the absence of data is never "covered". True when a name did
+    not fit the carry."""
+    lost = False
+    if entry.sensor is not None:
+        lost = entry.sensor not in down and len(down) >= MAX_SENSORS
+        if not lost:
+            down.add(entry.sensor)
+    if entry.degraded is not None and not lost:
+        lost = entry.degraded not in weak and len(weak) >= MAX_SENSORS
+        if not lost:
+            weak.add(entry.degraded)
+    elif entry.degraded is not None and entry.degraded not in weak and len(weak) < MAX_SENSORS:
         weak.add(entry.degraded)
     if entry.attached is not None:
         for names in (down, weak):
             names.difference_update({n for n in names if _later(entry.attached, n)})
+    return lost
 
 
 def _cut(
@@ -490,15 +505,16 @@ def _cut(
     result: list[Window] = []
     down: set[str] = set()  # sensors unavailable since their status, until a later attach
     weak: set[str] = set()
+    lost = False  # a name did not fit the carry: later windows say so
     current = _Builder()
     try:
         for entry in entries:
             if current.entries and not current.fits(entry, max_events, max_micros):
                 result.append(current.build(session_id, len(result), head_seq, head_sha))
-                current = _Builder(frozenset(down), frozenset(weak))
+                current = _Builder(frozenset(down), frozenset(weak), lost)
             current.add(entry)
             if entry.citation is not None:
-                _track(down, weak, entry)
+                lost = _track(down, weak, entry) or lost
         if current.entries:
             result.append(current.build(session_id, len(result), head_seq, head_sha))
     except ValueError as exc:  # stored content that no window can hold: never another error

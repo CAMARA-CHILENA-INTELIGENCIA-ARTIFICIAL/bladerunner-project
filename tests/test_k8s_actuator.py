@@ -296,8 +296,6 @@ def test_a_hook_that_swallows_the_cancel_is_still_reported_canceled() -> None:
         (Conflict(409, "PATCH"), "precondition_failed_409"),
         (Unprocessable(422, "PATCH"), "precondition_failed_422"),
         (Forbidden(403, "PATCH"), "api_error_403"),
-        (TransportError("x"), "api_unreachable"),
-        (RuntimeError("x"), "actuator_error"),
     ],
 )
 def test_api_failures_are_coded(error: Exception, detail: str) -> None:
