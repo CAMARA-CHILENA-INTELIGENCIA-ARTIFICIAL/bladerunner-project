@@ -7,24 +7,24 @@ argv (``cmdline``) and uid (``status``), and the TCP sockets of ``/proc/net/tcp`
 It never reads a process's environment, executable link, working folder, open files or memory.
 It does not see file events: it says so ("file events: no evidence"), it does not report "clean".
 
-It writes one JSON object per line on stdout, ASCII only, each line at most ``MAX_LINE_BYTES``,
-with a rising sequence number and a heartbeat; the controller reads that stream as hostile data
+It writes one JSON object per line on stdout, ASCII only, each line at most ``MAX_LINE_BYTES``, with
+a rising sequence number and a heartbeat; the controller reads that stream as hostile data
 (``pods/log``). Each argv is bounded (``MAX_ARGV_ITEMS`` items of ``MAX_ARG_CHARS``), and the
-high-confidence secret shapes are omitted before anything is written, because the kubelet keeps
-this stdout as the container's log for the pod's life (W3): the value after a flag whose name looks
+high-confidence secret shapes are omitted before anything is written, because the kubelet keeps this
+stdout as the container's log for the pod's life (W3): the value after a flag whose name looks
 sensitive, the values of the ``Authorization``, ``Cookie``, ``Private-Token`` and ``X-*-Key``,
-``X-*-Token`` and ``X-*-Secret`` headers, ``Bearer`` and ``Basic`` tokens, the password of a URL
-and an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` and
-``NAME: value`` assignments (quoted or not; names ending in KEY, TOKEN, SECRET, PASSWORD, PASSWD,
-PASS or PWD), the well-known token prefixes (``AKIA``/``ASIA``, ``sk-``, ``xox?-``, ``gh?_``,
-``github_pat_``, ``glpat-`` and a JWT), the glued ``-p`` of mysql and mariadb, the ``-p`` of
-sshpass and the ``-a`` of redis-cli (glued or apart, a value that starts with ``-`` too),
-the password of curl's ``-u`` and ``--user``, and ``aws configure set``'s secret. The tool is
-recognised anywhere in the command line, behind ``sudo``, ``env``, ``timeout`` and the like, and
-with options before ``aws``'s subcommand. Where a bound cuts an item (its length, or the bytes of
-the cmdline read), the word at the cut, or the quoted value the cut left open, is omitted whole
-before the ``[truncated]`` mark: a secret the cut split is one no pattern sees whole. The
-controller redacts again before storing (ADR-011).
+``X-*-Token`` and ``X-*-Secret`` headers, ``Bearer`` and ``Basic`` tokens, the password of a URL and
+an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` and ``NAME: value``
+assignments (spaces around ``=`` too; quoted or not, a backslash escaping inside the quotes; names
+ending in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS or PWD), the well-known token prefixes
+(``AKIA``/``ASIA``, ``sk-``, ``xox?-``, ``gh?_``, ``github_pat_``, ``glpat-`` and a JWT), the glued
+``-p`` of mysql and mariadb, the ``-p`` of sshpass and the ``-a`` of redis-cli (glued or apart, a
+value that starts with ``-`` too), the password of curl's ``-u`` and ``--user``, and ``aws configure
+set``'s secret. The tool is recognised anywhere in the command line, behind ``sudo``, ``env``,
+``timeout`` and the like, and with options before ``aws``'s subcommand. Where a bound cuts an item
+(its length, or the bytes of the cmdline read), the word at the cut, or the quoted value the cut
+left open, is omitted whole before the ``[truncated]`` mark: a secret the cut split is one no
+pattern sees whole. The controller redacts again before storing (ADR-011).
 
 A scan's work is bounded whatever the agent runs (V1, security I1): a process is known by its
 pid, its start time and ``comm`` (``/proc/<pid>/stat``; an ``exec`` sets ``comm`` to the new
@@ -111,8 +111,9 @@ _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
 # agent left it open, to the end of the item. Inside it a backslash escapes the next character, so
 # an escaped quote (``\"``) does not end it.
 _QUOTED = r"'(?:[^'\\]|\\[\s\S])*(?:'|\\?\Z)|\"(?:[^\"\\]|\\[\s\S])*(?:\"|\\?\Z)"
+# ``NAME=value``, with spaces or tabs around ``=`` too (``password = 'x y'``).
 _ASSIGNED = re.compile(
-    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd))="
+    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)[ \t]*=[ \t]*)"
     rf"(?:{_QUOTED}|[^\s&;\"']+)"
 )
 # ``password: x``, ``DB_PASSWORD:'x y'`` and ``"password": "x"``: the name, then a colon.
@@ -318,7 +319,7 @@ def _redact(argv: list[str]) -> list[str]:
         text = _BEARER.sub(lambda m: m.group(1) + OMITTED, text)
         text = _USERINFO.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _URL_TOKEN.sub(lambda m: m.group(1) + OMITTED + "@", text)
-        text = _ASSIGNED.sub(lambda m: m.group(1) + "=" + OMITTED, text)
+        text = _ASSIGNED.sub(lambda m: m.group(1) + OMITTED, text)
         text = _COLON.sub(_colon_value, text)
         text = _PREFIXED.sub(OMITTED, text)
         out.append(text)

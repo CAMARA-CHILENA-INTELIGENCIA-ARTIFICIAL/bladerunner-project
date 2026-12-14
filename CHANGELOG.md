@@ -239,6 +239,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   rewritten by the sensor as a closed value, in the evidence. The cut rule reads escapes the same
   way, in the sensor and in the controller's stage. The controller's stage already fingerprinted
   these values whole when it saw the agent's text unchanged.
+- The pod sensor omits the value of `NAME = value` with spaces or tabs around `=`
+  (`password = x`, `api_key = 'x y'`): before, only `NAME=value` was recognised, and these were
+  written whole to the node's log.
 - A flood of new processes no longer hides an `exec` from the pod sensor. Half of each scan's
   reads (of cmdlines whose first 4 KiB are full) are kept for the processes checked longest ago,
   and what either side leaves unused goes to the other: before, new processes were always read
