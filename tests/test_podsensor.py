@@ -1233,6 +1233,22 @@ def test_a_quote_before_a_delimiter_closes_the_value(item: str, expected: str) -
     assert out == expected
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        "pa" + "ss=token: QZXJ",
+        "pass" + "word =token: QZXJ",
+        "pass" + "word = QZkey: XJV",
+        "pa" + "ss=QZsecret: 'XJ VQ'",
+    ],
+)
+def test_a_colon_assignment_right_after_an_equals_is_omitted_whole(item: str) -> None:
+    """``pass=NAME: value``, with or without spaces around ``=``: the colon assignment is the
+    value of the ``=`` under one reading and a value of its own under the other, so both go."""
+    (out,) = sensor._redact([item])
+    assert not any(marker in out for marker in "QZXJV"), out
+
+
 GLUED_REOPEN = [
     "pa" + 'ss="QZX"J" VQZ XJV ZQJ"',
     "pass" + 'word: "QZX"J" VQZ XJV ZQJ"',
