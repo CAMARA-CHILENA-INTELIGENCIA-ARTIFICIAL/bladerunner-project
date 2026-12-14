@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """The engine's sender of ``K_grant`` orders (C17): ``grant_observe`` when a session opens,
-``grant_contain`` when the engine authorizes containment, ``regrant`` on a signed extension and
+``grant_contain`` (``ask_contain``) once, when a signed promotion is accepted, ``regrant`` on a signed extension and
 ``revoke`` when the session closes, is aborted or expires.
 
 Orders leave in the order they were asked for, from one thread. A revoke never waits: it marks
@@ -27,7 +27,7 @@ from bladerunner.policy.capability import (
     OrderTarget,
     OrderVerifier,
 )
-from bladerunner.policy.grants import MAX_GRANT_OUTCOMES, MAX_PENDING, GrantSender
+from bladerunner.policy.grants import GRANTED, MAX_GRANT_OUTCOMES, MAX_PENDING, GrantSender
 
 K_GRANT = OrderKey(b"g" * 32)
 URL = "http://granter:8080"
@@ -134,7 +134,7 @@ def test_no_grant_is_sent_once_the_session_is_revoked() -> None:
     sender.grant_observe(S1, UNTIL)
     sender.revoke(S1)  # before the grant left: the grant is never sent
     sender.regrant(S1, UNTIL)
-    assert sender.grant_contain(S1, UNTIL, wait_s=0.01) is False
+    assert sender.ask_contain(S1, UNTIL, wait_s=0.01)[0] != GRANTED
     sender.send_pending()
     assert granter.orders == []  # nothing left, so nothing to revoke
     assert sender.outcomes() == [
@@ -259,9 +259,9 @@ def test_grant_contain_waits_for_the_granters_answer() -> None:
     sender = _registered(granter, S1, S2)
     sender.start()
     try:
-        assert sender.grant_contain(S1, UNTIL, wait_s=5) is True
+        assert sender.ask_contain(S1, UNTIL, wait_s=5)[0] == GRANTED
         granter.answer = (False, "api_error_409")
-        assert sender.grant_contain(S2, UNTIL, wait_s=5) is False
+        assert sender.ask_contain(S2, UNTIL, wait_s=5)[0] != GRANTED
     finally:
         sender.close()
     assert granter.sent() == [(S1, "grant_contain", UNTIL), (S2, "grant_contain", UNTIL)]
@@ -271,7 +271,7 @@ def test_grant_contain_gives_up_after_its_wait() -> None:
     granter = Granter()
     sender = _registered(granter, S1)  # never started: nothing is sent
     started = time.monotonic()
-    assert sender.grant_contain(S1, UNTIL, wait_s=0.05) is False
+    assert sender.ask_contain(S1, UNTIL, wait_s=0.05)[0] != GRANTED
     assert time.monotonic() - started < 2
 
 
@@ -282,7 +282,7 @@ def test_a_contain_grant_whose_waiter_gave_up_is_never_sent() -> None:
     dropped (``waiter_gone``); the evidence and the cluster agree."""
     granter = Granter()
     sender = _registered(granter, S1)  # not started: the order waits in the queue
-    assert sender.grant_contain(S1, UNTIL, wait_s=0.05) is False
+    assert sender.ask_contain(S1, UNTIL, wait_s=0.05)[0] != GRANTED
     sender.send_pending()
     assert granter.sent() == []
     assert sender.outcomes() == [(S1, "grant_contain", "waiter_gone")]
@@ -298,7 +298,7 @@ def test_a_contain_grant_already_sent_is_waited_for_to_its_answer() -> None:
     try:
         result: list[bool] = []
         waiter = threading.Thread(
-            target=lambda: result.append(sender.grant_contain(S1, UNTIL, wait_s=0.2))
+            target=lambda: result.append(sender.ask_contain(S1, UNTIL, wait_s=0.2)[0] == GRANTED)
         )
         waiter.start()
         time.sleep(0.5)  # past the wait: the order is with the granter
@@ -424,7 +424,7 @@ def test_grant_contain_is_false_when_the_queue_is_full() -> None:
     granter = Granter()
     sender = _registered(granter, S1, max_pending=1)
     sender.grant_observe(S1, UNTIL)
-    assert sender.grant_contain(S1, UNTIL, wait_s=5) is False
+    assert sender.ask_contain(S1, UNTIL, wait_s=5)[0] != GRANTED
 
 
 # --- a revoke is retried until the granter answers (fix round 1, I2) ---------------------------
