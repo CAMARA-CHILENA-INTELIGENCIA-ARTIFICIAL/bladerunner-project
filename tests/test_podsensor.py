@@ -1214,3 +1214,11 @@ def test_a_flood_of_new_connections_does_not_starve_one_left_over_by_the_cap(
     nets = {e["data"]["dst"]: e["ts"] for e in _lines(out) if e["kind"] == "net"}
     # 10.0.0.4 and 10.0.0.5 were left at the first scan: reported at the second, ahead of the flood
     assert nets["10.0.0.4"] == nets["10.0.0.5"] == 1000.0 + sensor.INTERVAL_S
+
+
+def test_the_documented_bounds_follow_from_the_constants() -> None:
+    """The guides say a re-check waits at most ceil(N/64) scans and a scan reports 64 new
+    connections: both numbers follow from the sensor's constants."""
+    reads = sensor.MAX_SCAN_READ_BYTES // sensor.MAX_CMDLINE_BYTES
+    assert int(reads * sensor.RECHECK_SHARE) == 64
+    assert sensor.MAX_NETS_PER_SCAN == 64

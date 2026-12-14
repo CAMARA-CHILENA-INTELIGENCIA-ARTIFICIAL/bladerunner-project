@@ -169,8 +169,8 @@ evidence; a heartbeat that reports a poll longer than 10 s (`poll_s`: processes 
 gone unseen) is declared DEGRADED `scan_slow`; a poll between 2 s and 10 s is not declared, and
 a scan that leaves cmdlines for a later one (its 8 MiB read budget) is declared DEGRADED by the
 sensor; half of each scan's reads go to the processes checked longest ago, so a flood of new
-processes delays a re-check by a bounded number of scans. The controller's config is an immutable ConfigMap named by the hash of its content,
-`bladerunner-controller-config-<10 hex>`: the kubelet keeps an immutable ConfigMap it has read
+processes delays a re-check by a bounded number of scans. The controller's config is an
+immutable ConfigMap named by the hash of its content, `bladerunner-controller-config-<10 hex>`: the kubelet keeps an immutable ConfigMap it has read
 under its name, so new content needs a new name. `scripts/build_images.py --write-policy` renames
 it in `configmaps.yaml` and `controller.yaml`, and `deploy/kind/up.sh` deletes the earlier ones
 once the controller runs on the new one. So never `kubectl rollout undo` the controller (its

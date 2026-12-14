@@ -450,9 +450,11 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   4 KiB delays the re-check of N processes by at most ⌈N/64⌉ scans (an `exec` that kept
   the first 4 KiB of argv had gone unreported). One scan parses at most 256 KiB of new argv
   (past it, each new process gets its first 1 KiB, marked `truncated`). One scan reports at most
-  64 new TCP connections, after its `exec` events, and the rest at the next scans, declared
-  DEGRADED `net cap reached`: a socket flood cannot hide an `exec` within one scan (the source's
-  rate limit is still shared by `exec` and `net`). Each heartbeat carries
+  64 new TCP connections, after its `exec` events, declared DEGRADED `net cap reached`; the rest
+  wait ahead of newer ones, oldest first, so a connection that stays open is reported within
+  ⌈backlog/64⌉ scans, and one that closes before its turn is not reported (the cap was declared).
+  A socket flood cannot hide an `exec` within one scan (the source's rate limit is still shared by
+  `exec` and `net`). Each heartbeat carries
   `poll_s`, the longest time between the starts of two scans since the last one; past 10 s the
   heartbeat is sent at once and the reader declares DEGRADED `scan_slow` (V1 adversarial review:
   four sleeping processes with large argv had stretched the poll to about 70 s, under the 90 s

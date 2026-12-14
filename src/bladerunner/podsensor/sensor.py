@@ -35,11 +35,15 @@ at each scan; one whose first ``MAX_KEY_BYTES`` are full is read up to ``MAX_CMD
 for its hash, within ``MAX_SCAN_READ_BYTES`` a scan; past it the rest wait for a later scan,
 declared DEGRADED (``read budget reached``). ``RECHECK_SHARE`` (half) of each scan's reads go to
 the processes checked longest ago, and what either side leaves unused goes to the other: a flood
-of new processes delays the re-check of ``N`` processes by at most ``ceil(N / 64)`` scans. One scan
+of new processes delays the re-check of ``N`` processes by at most ``ceil(N / 64)`` scans (64 is
+half of ``MAX_SCAN_READ_BYTES // MAX_CMDLINE_BYTES``). New processes are read in pid order, not in
+the order they appeared, so under a lasting flood a new one may wait longer. One scan
 parses at most ``MAX_SCAN_ARGV_BYTES`` of new argv, past which each new process gets its first
 ``MIN_ARGV_BYTES``, marked ``truncated``. One scan reports at most ``MAX_NETS_PER_SCAN`` new
-connections, after its ``exec`` events; past it the rest wait for the next scan, declared DEGRADED
-(``net cap reached``). Each heartbeat carries ``poll_s``, the longest time
+connections, after its ``exec`` events; past it the rest wait ahead of newer ones, oldest first,
+declared DEGRADED (``net cap reached``): a connection still open is reported within
+``ceil(backlog / MAX_NETS_PER_SCAN)`` scans, and one that closes before its turn is not reported.
+Each heartbeat carries ``poll_s``, the longest time
 between the starts of two scans since the last one: the window in which a process could come and
 go unseen. A poll longer than ``SCAN_SLOW_S`` sends the heartbeat at once, and the reader declares
 it (DEGRADED ``scan_slow``).
@@ -77,7 +81,7 @@ MAX_SCAN_ARGV_BYTES = 256 * 1024  # of new argv parsed in one scan
 MAX_SCAN_READ_BYTES = 8 * 1024 * 1024  # of cmdlines read in full for their hash in one scan
 MIN_ARGV_BYTES = 1024  # of a new process's cmdline once the scan's budget is spent
 RECHECK_SHARE = 0.5  # of the read budget kept for the processes already checked
-MAX_NETS_PER_SCAN = 64  # new connections reported in one scan; the rest wait for the next
+MAX_NETS_PER_SCAN = 64  # new connections reported in one scan; the rest wait, oldest first
 MAX_SEEN = 65536
 OMITTED = "[omitted]"
 TRUNCATED = "[truncated]"
@@ -475,6 +479,7 @@ def _loop(
     capped = False  # declared when the cap is reached, again only after it was left
     deferring = False  # the same for the read budget
     net_capped = False  # the same for the net cap
+    pending: dict[Any, dict[str, Any]] = {}  # new connections the cap left, oldest first
     checked: dict[int, int] = {}
     scan = 0
     last_beat = clock()
@@ -499,18 +504,24 @@ def _loop(
         capped = listed > MAX_PROCS_PER_SCAN
         for data in found:
             emitter.emit("pod", "exec", data)
-        fresh: dict[Any, dict[str, Any]] = {}  # the new connections, each once, in /proc order
+        # The connections the cap left wait ahead of newer ones, oldest first, while they stay
+        # open: one that closes before its turn is not reported (the cap was declared).
+        now_open: dict[Any, dict[str, Any]] = {}
         for data in _connections(proc):
             key = tuple(sorted(data.items()))
             if key not in nets:
-                fresh.setdefault(key, data)
-        left = len(fresh) - MAX_NETS_PER_SCAN
+                now_open.setdefault(key, data)
+        pending = {key: data for key, data in pending.items() if key in now_open}
+        for key, data in now_open.items():
+            pending.setdefault(key, data)
+        left = len(pending) - MAX_NETS_PER_SCAN
         if left > 0 and not net_capped:
             emitter.status(
                 "DEGRADED", f"net cap reached: {left} connections left for the next scan"
             )
         net_capped = left > 0
-        for key, data in list(fresh.items())[:MAX_NETS_PER_SCAN]:  # after the exec events
+        for key, data in list(pending.items())[:MAX_NETS_PER_SCAN]:  # after the exec events
+            del pending[key]
             nets.add(key)
             emitter.emit("pod", "net", data)
         if (procs.forgot or nets.forgot) and not declared_forgetting:
