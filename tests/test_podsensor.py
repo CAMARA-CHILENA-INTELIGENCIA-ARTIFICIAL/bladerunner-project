@@ -1233,6 +1233,34 @@ def test_a_quote_before_a_delimiter_closes_the_value(item: str, expected: str) -
     assert out == expected
 
 
+GLUED_REOPEN = [
+    "pa" + 'ss="QZX"J" VQZ XJV ZQJ"',
+    "pass" + 'word: "QZX"J" VQZ XJV ZQJ"',
+    "pa" + 'ss="QZX"" VQZ XJV ZQJ"',
+    "pa" + "ss='QZX'J TO" + "KEN=' VQZ XJV'",
+]
+
+
+@pytest.mark.parametrize("item", GLUED_REOPEN)
+def test_a_glued_quote_runs_the_value_to_the_end_of_the_item(item: str) -> None:
+    """A quote of the value's kind followed by more text is not a close, and a shell may read the
+    next one as an opening quote (``"a"b" c d"`` is ``ab c d``): the value runs to the end of the
+    item, uncut and at every cut, in the node's log and in the stored evidence."""
+    from bladerunner.hunt.events.normalizer import normalize
+    from bladerunner.hunt.redaction import Redactor
+
+    def shown(argv: list[str]) -> str:
+        event = normalize(
+            "pod", "exec", {"argv": argv, "pid": 9, "uid": 1}, fingerprint=lambda t: "x"
+        ).event
+        return json.dumps(argv) + json.dumps(Redactor(b"k").redact(event).content)
+
+    raw = ("tool\0" + item + "\0").encode()
+    for cut in range(len("tool\0") + item.index("VQZ") + 1, len(raw) + 1):
+        argv, _ = sensor._bounded_argv(raw[:cut], cut < len(raw))
+        assert not any(marker in shown(argv) for marker in "QZXJV"), cut
+
+
 SHELL_OPERATORS = [
     "PASS" + "WORD='hunter2'&&TO" + "KEN=' plover quartz'",
     "SSH_" + "KEY='x'|TO" + "KEN=' plover quartz'",
