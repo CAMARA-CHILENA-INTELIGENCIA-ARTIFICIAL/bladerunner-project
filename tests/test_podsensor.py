@@ -1126,8 +1126,10 @@ def test_a_quoted_equals_value_open_to_the_end_is_omitted_whole(quote: str) -> N
 def test_the_sensor_and_the_controller_hide_the_same_part_of_a_cut(text: str) -> None:
     """The sensor cannot import the controller's rule, so it holds a copy: both hide the same
     part of a cut text."""
-    from bladerunner.hunt.redaction import _start_of_cut
+    from bladerunner.hunt.redaction import _ASSIGNMENT_MARK, _start_of_cut
 
+    assert sensor._ASSIGNMENT_MARK.pattern == _ASSIGNMENT_MARK.pattern
+    assert sensor._start_of_cut(text) == _start_of_cut(text)
     start = _start_of_cut(text)
     expected = text[:start] + sensor.OMITTED if start < len(text) else text
     assert sensor._hide_cut(text) == expected
