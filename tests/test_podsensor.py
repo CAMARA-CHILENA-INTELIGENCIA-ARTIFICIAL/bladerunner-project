@@ -1029,3 +1029,67 @@ def test_no_known_token_shape_survives_a_cut_as_a_prefix(
     (data,) = [e["data"] for e in events if e["kind"] == "exec"]
     assert value[:8] not in json.dumps(data)
     assert data["truncated"] is True
+
+
+# --- the read budget: half of it goes to re-checks ------------------------------------------------
+
+
+def _flood(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, per_scan: int, ticks: int
+) -> list[dict[str, Any]]:
+    """Pid 10, whose first 4 KiB of cmdline are full, is reported, then execs in place keeping
+    them; each scan ``per_scan`` new processes with a full first 4 KiB appear. The budget holds
+    four full reads a scan."""
+    monkeypatch.setattr(sensor, "MAX_SCAN_READ_BYTES", 4 * sensor.MAX_CMDLINE_BYTES)
+    pad = b"P" * sensor.MAX_KEY_BYTES
+    proc = _proc(tmp_path)
+    folder = _process(proc, 10, [pad, b"benign"])
+    now, out, scans, pids = [1000.0], io.StringIO(), [0], [100]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        if scans[0] == 1:
+            (folder / "cmdline").write_bytes(pad + b"\0nc\0-l\0-p\0" + b"4444\0")
+        for _ in range(per_scan):
+            pids[0] += 1
+            _process(proc, pids[0], [pad, b"new"])
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + ticks * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    return _lines(out)  # type: ignore[return-value]
+
+
+def test_a_flood_of_new_full_head_processes_does_not_starve_a_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More new processes with a full first 4 KiB every scan than the budget reads: the
+    processes already checked still get half the reads, the ones checked longest ago first, so
+    the exec of pid 10 is reported at the next scan."""
+    events = _flood(tmp_path, monkeypatch, per_scan=5, ticks=6)
+    tens = [e for e in events if e["kind"] == "exec" and e["data"]["pid"] == 10]
+    assert len(tens) == 2
+    assert tens[1]["data"]["argv"][-4:] == ["nc", "-l", "-p", "4444"]
+    assert tens[1]["ts"] == 1000.0 + sensor.INTERVAL_S  # the scan right after the exec
+    reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]
+    assert reasons and reasons[0].startswith("read budget reached")
+
+
+def test_new_processes_still_get_the_unused_share_of_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no process to re-check, the whole budget goes to new ones: four reads, four new
+    processes, all reported in the first scan and nothing deferred."""
+    monkeypatch.setattr(sensor, "MAX_SCAN_READ_BYTES", 4 * sensor.MAX_CMDLINE_BYTES)
+    proc = _proc(tmp_path)
+    for pid in (5, 6, 7, 8):
+        _process(proc, pid, [b"q" * 5000])
+    _, events = _run(proc, tmp_path)
+    assert sorted(e["data"]["pid"] for e in events if e["kind"] == "exec") == [5, 6, 7, 8]
+    assert [s for s in _statuses(events) if s["status"] == "DEGRADED"] == []

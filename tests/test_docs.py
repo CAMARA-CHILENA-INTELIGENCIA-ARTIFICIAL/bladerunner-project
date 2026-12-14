@@ -110,3 +110,14 @@ def test_every_test_the_documents_cite_exists() -> None:
         if not path.is_file() or name not in _defined(path):
             dead.append(reference)
     assert dead == []
+
+
+RECHECK_SHARE_RULE = "half of each scan's reads go to the processes checked longest ago"
+
+
+def test_the_guides_state_the_sensor_read_budget_share() -> None:
+    """A flood of new processes cannot hold back a re-check: the guides say how the budget is
+    shared, not that the rest simply wait for the next scan."""
+    for name in ("SECURITY.md", "docs/deployment.md"):
+        text = " ".join((ROOT / name).read_text(encoding="utf-8").split())
+        assert RECHECK_SHARE_RULE in text, f"{name} does not state the read budget share"
