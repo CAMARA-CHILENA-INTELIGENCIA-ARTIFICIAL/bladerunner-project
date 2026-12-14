@@ -201,13 +201,21 @@ def with_config_names(
     return texts
 
 
-def write_config_names(system: Path) -> None:
-    """Rename the immutable ConfigMaps of ``system`` for their content, in place."""
+def write_config_names(system: Path, changed: dict[str, str] | None = None) -> None:
+    """Rename the immutable ConfigMaps of ``system`` for their content, in place. ``changed``
+    holds new texts of files of ``system`` (by name): every text is computed before any file is
+    written, so a failure leaves the folder as it was."""
     names = ["configmaps.yaml", *sorted({m for mounts in CONFIGS.values() for m in mounts})]
-    texts = {name: (system / name).read_bytes().decode("utf-8") for name in names}
-    written = with_config_names(texts["configmaps.yaml"], {n: texts[n] for n in names[1:]})
+    on_disk = {
+        name: (system / name).read_bytes().decode("utf-8") for name in {*names, *(changed or {})}
+    }
+    texts = {**on_disk, **(changed or {})}
+    written = {
+        **texts,
+        **with_config_names(texts["configmaps.yaml"], {n: texts[n] for n in names[1:]}),
+    }
     for name, text in written.items():
-        if text != texts[name]:
+        if text != on_disk[name]:
             (system / name).write_text(text, encoding="utf-8", newline="")
 
 
@@ -281,11 +289,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             digest = build(archive)
             if args.write_policy:
-                text = VAP.read_bytes().decode("utf-8")
-                VAP.write_text(with_policy_image(text, digest), encoding="utf-8", newline="")
+                policy = with_policy_image(VAP.read_bytes().decode("utf-8"), digest)
                 config = with_config_image(CONFIG.read_bytes().decode("utf-8"), digest)
-                CONFIG.write_text(config, encoding="utf-8", newline="")
-                write_config_names(SYSTEM)
+                write_config_names(SYSTEM, {VAP.name: policy, CONFIG.name: config})
             if args.kind_load:
                 require_pinned(digest, VAP.read_bytes().decode("utf-8"))
                 kind_load(archive, args.kind_load, digest)

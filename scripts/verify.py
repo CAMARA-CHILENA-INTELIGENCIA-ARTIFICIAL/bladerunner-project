@@ -1266,7 +1266,7 @@ def _sha256_of(path: str) -> str | None:
 
 
 def _cluster_tool(name: str) -> str | None:
-    """``kind`` or ``kubectl`` whose sha256 is the pin of this OS (c4a2 review M2): the first of
+    """``kind`` or ``kubectl`` whose sha256 is the pin of this OS: the first of
     the ``KIND`` or ``KUBECTL`` variable, the local copy under ``.tools/`` (deploy/kind/lib.sh
     keeps it) and the one on PATH that matches; None if none does, and the check is NOT RUN."""
     pin = _tool_pin(name)
@@ -1385,12 +1385,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--integration-only",
         action="store_true",
-        help="run only the integration check, judged as the gate judges it (the CI job)",
+        help=(
+            "run only the integration check, judged as the gate judges it, then the cluster demo"
+            " (the CI job)"
+        ),
     )
     args = parser.parse_args(argv)
     if args.integration_only:
         _step("integration")
-        return _finish([integration_check()], args.report)
+        results = [integration_check()]
+        # Last: the demo's runbook scales the control plane down and up again.
+        _step("cluster demo")
+        results.append(cluster_demo_check())
+        return _finish(results, args.report)
     if args.report:  # if the gate crashes, the report of an earlier run must not remain
         write_report(args.report, [_not_run("gate", "the gate did not finish")])
     _step("gate tools")
