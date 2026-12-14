@@ -1178,3 +1178,39 @@ def test_the_pod_sensor_caps_net_events_per_scan_and_declares_it(
     assert sorted(nets) == sorted(f"10.0.0.{i + 1}" for i in range(5))
     reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]
     assert reasons == ["net cap reached: 2 connections left for the next scan"]
+
+
+def test_a_flood_of_new_connections_does_not_starve_one_left_over_by_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The connections the cap left are reported before the next scan's new ones, oldest first:
+    a flood that lists new sockets ahead of them in ``/proc`` cannot hold them back."""
+    monkeypatch.setattr(sensor, "MAX_NETS_PER_SCAN", 3)
+    proc = _proc(tmp_path)
+    tcp = proc / "net" / "tcp"
+
+    def row(host: int) -> str:
+        return f"   0: 0100007F:C350 {host:02X}00000A:01BB 01 00000000:00000000 00:00000000 0  1000"
+
+    rows = [row(host) for host in range(1, 6)]  # 10.0.0.1 to 10.0.0.5: two left by the cap
+    tcp.write_text("  sl  local_address rem_address   st\n" + "\n".join(rows) + "\n")
+    now, out, scans = [1000.0], io.StringIO(), [0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        fresh = [row(10 * scans[0] + n) for n in range(4)]  # more new ones than the cap
+        rows[:0] = fresh  # listed ahead of the older ones
+        tcp.write_text("  sl  local_address rem_address   st\n" + "\n".join(rows) + "\n")
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + 3 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    nets = {e["data"]["dst"]: e["ts"] for e in _lines(out) if e["kind"] == "net"}
+    # 10.0.0.4 and 10.0.0.5 were left at the first scan: reported at the second, ahead of the flood
+    assert nets["10.0.0.4"] == nets["10.0.0.5"] == 1000.0 + sensor.INTERVAL_S
