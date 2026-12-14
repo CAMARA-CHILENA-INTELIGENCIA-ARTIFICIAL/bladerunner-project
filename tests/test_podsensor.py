@@ -1234,6 +1234,25 @@ def test_a_quote_before_a_delimiter_closes_the_value(item: str, expected: str) -
 
 
 @pytest.mark.parametrize(
+    "item", ["pa" + "ss=QZXtoken:JVQZ", "pa" + "ss=QZXkey:", "SSH_" + "KEY=QZpass:XJV"]
+)
+def test_a_sensitive_name_inside_an_unquoted_value_does_not_shorten_it(item: str) -> None:
+    """Only a spaced ``=`` followed by a whole ``NAME: `` leaves the rest to the colon's pattern:
+    a sensitive word inside an unquoted value is part of the value, which is omitted whole, in
+    the node's log and in the stored evidence."""
+    from bladerunner.hunt.events.normalizer import normalize
+    from bladerunner.hunt.redaction import Redactor
+
+    (out,) = sensor._redact([item])
+    assert out == item.split("=")[0] + "=" + sensor.OMITTED
+    event = normalize(
+        "pod", "exec", {"argv": ["app", out], "pid": 9, "uid": 1}, fingerprint=lambda t: "x"
+    ).event
+    stored = json.dumps(Redactor(b"k").redact(event).content)
+    assert not any(marker in stored for marker in "QZXJV")
+
+
+@pytest.mark.parametrize(
     "item", ["pass" + "word = token: plover", "api" + "_key= pass" + "word: plover"]
 )
 def test_a_spaced_equals_does_not_take_a_colon_name_as_its_value(item: str) -> None:
