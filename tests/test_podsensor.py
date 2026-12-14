@@ -1214,6 +1214,15 @@ def test_a_quote_before_a_delimiter_closes_the_value(item: str, expected: str) -
 
 
 @pytest.mark.parametrize(
+    "item", ["pass" + "word = token: plover", "api" + "_key= pass" + "word: plover"]
+)
+def test_a_spaced_equals_does_not_take_a_colon_name_as_its_value(item: str) -> None:
+    """``password = token: x``: the colon assignment after the ``=`` keeps its value hidden."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out
+
+
+@pytest.mark.parametrize(
     "item",
     [
         "pa" + "ss=$'plover quartz'",
