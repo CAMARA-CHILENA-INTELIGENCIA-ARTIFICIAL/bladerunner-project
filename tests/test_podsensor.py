@@ -1285,6 +1285,21 @@ def test_a_value_opened_inside_another_value_is_omitted_under_both_readings(item
     assert not any(marker in out for marker in "QZXJV"), out
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        "TO" + 'KEN: "VJXJQ\\\\\\" ZJXVX", db_secret = JQQ\'JQXX XVZ QV\'',
+        "pa" + "ss=QZ'VX JQ'",
+        "pa" + "ss: 'QZ VX'",
+    ],
+)
+def test_a_quote_that_ends_a_cut_text_closes_nothing(item: str) -> None:
+    """What follows the cut is unknown, so a quote right before it may be glued to more text: the
+    value stays open, and is hidden from the start of the word that holds its opening quote."""
+    argv, _ = sensor._bounded_argv(("tool\0" + item).encode(), True)
+    assert not any(marker in argv[1] for marker in "QZXJV"), argv
+
+
 GLUED_REOPEN = [
     "pa" + 'ss="QZX"J" VQZ XJV ZQJ"',
     "pass" + 'word: "QZX"J" VQZ XJV ZQJ"',
