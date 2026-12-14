@@ -752,8 +752,9 @@ def test_the_argv_bytes_one_scan_parses_are_capped(
     _, events = _run(proc, tmp_path)
     data = {e["data"]["pid"]: e["data"] for e in events if e["kind"] == "exec"}
     assert "truncated" not in data[5] and data[5]["argv"] == ["a" * 3999, "b" * 3999]
-    assert data[6]["truncated"] is True and data[6]["argv"] == ["a" * 2000]
-    assert data[7]["truncated"] is True and data[7]["argv"] == ["a" * 1024]
+    # the item each cut splits is hidden: it may hold a secret that no pattern sees whole
+    assert data[6]["truncated"] is True and data[6]["argv"] == [sensor.OMITTED]
+    assert data[7]["truncated"] is True and data[7]["argv"] == [sensor.OMITTED]
 
 
 def test_a_process_reads_at_most_its_cmdline_cap(
@@ -765,7 +766,7 @@ def test_a_process_reads_at_most_its_cmdline_cap(
     _, events = _run(proc, tmp_path)
     (data,) = [e["data"] for e in events if e["kind"] == "exec"]
     assert data["truncated"] is True
-    assert data["argv"] == ["b" * 3000, "c" * 999]
+    assert data["argv"] == ["b" * 3000, sensor.OMITTED]
 
 
 def test_the_heartbeat_reports_the_longest_poll_and_comes_at_once_after_a_slow_one(
@@ -939,3 +940,92 @@ def test_the_emitter_never_writes_a_non_finite_number() -> None:
     with pytest.raises(ValueError):
         emitter.emit("pod", "exec", {"argv": ["x"], "pid": 1, "uid": 0})
     assert out.getvalue() == ""
+
+
+# --- a cut leaves no prefix of a secret -----------------------------------------------------------
+# A cut can split a token so that no pattern sees it whole: the word at the cut (the run of
+# non-space characters before it) is hidden, as the controller's stage does. The values are joined
+# at run time, so no line of this file holds a credential shape.
+
+_ALNUM = "Q7w9Zx3Kp2Lm8Nv4Bc6Hd1Fg5Jt0Rs7Yu3Ea9Wi2"
+
+
+def test_a_token_cut_by_the_item_limit_leaves_no_prefix_in_the_output(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    token = "gh" + "p_" + _ALNUM[:36]
+    _process(proc, 9, [b"tool", ("a" * 4090 + token).encode()])
+    _, events = _run(proc, tmp_path)
+    (data,) = [e["data"] for e in events if e["kind"] == "exec"]
+    assert "gh" + "p_" not in json.dumps(events)
+    assert data["argv"][1].endswith(sensor.OMITTED + sensor.TRUNCATED)
+    assert data["truncated"] is True
+
+
+def test_a_token_cut_by_the_cmdline_byte_limit_leaves_no_prefix_in_the_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scan's argv budget is spent: the process gets its first ``MIN_ARGV_BYTES`` only, and
+    the token crosses that byte."""
+    proc = _proc(tmp_path)
+    token = "gh" + "p_" + _ALNUM[:36]
+    _process(proc, 9, [b"tool", b"x" * 1000, b"--key " + token.encode()])
+    monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 0)
+    monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+    _, events = _run(proc, tmp_path)
+    (data,) = [e["data"] for e in events if e["kind"] == "exec"]
+    assert "gh" + "p_" not in json.dumps(events)
+    assert data["argv"] == ["tool", "x" * 1000, "--key " + sensor.OMITTED]
+    assert data["truncated"] is True
+
+
+def test_a_cut_at_an_item_boundary_hides_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cut that falls on a NUL, or right before one, splits no item: the last item is whole and
+    kept as it is."""
+    monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 0)
+    monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+    proc = _proc(tmp_path)
+    _process(proc, 8, [b"a" * 1023, b"b" * 50])  # the cut falls just after the first NUL
+    _process(proc, 9, [b"c" * 1024, b"d" * 50])  # the cut falls just before the first NUL
+    _, events = _run(proc, tmp_path)
+    data = {e["data"]["pid"]: e["data"] for e in events if e["kind"] == "exec"}
+    assert data[8]["argv"] == ["a" * 1023]
+    assert data[9]["argv"] == ["c" * 1024]
+    assert data[8]["truncated"] is True and data[9]["truncated"] is True
+
+
+_SHAPES = {
+    "aws": ("", "AK" + "IA" + _ALNUM.upper()[:16]),
+    "openai": ("", "s" + "k-" + _ALNUM[:24]),
+    "slack": ("", "xo" + "xb-" + _ALNUM[:20]),
+    "gitlab": ("", "gl" + "pat-" + _ALNUM[:24]),
+    "jwt": ("", "ey" + "J" + _ALNUM[:20] + "." + _ALNUM[:20] + "." + _ALNUM[:20]),
+    "bearer": ("Bear" + "er ", _ALNUM[:30]),
+    "assigned": ("", "pa" + "ss=" + _ALNUM[:30]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_SHAPES))
+@pytest.mark.parametrize("limit", ["item", "bytes"])
+def test_no_known_token_shape_survives_a_cut_as_a_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, limit: str
+) -> None:
+    """Each shape, cut after its first eight characters, by either limit: nothing of what was
+    kept of it reaches the output."""
+    head, value = _SHAPES[name]
+    kept = (head + value)[: len(head) + 8]
+    if limit == "item":
+        pad = "." * (sensor.MAX_ARG_CHARS - len(kept) - 1) + " "
+        argv = [b"tool", (pad + head + value).encode()]
+    else:
+        monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 0)
+        monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+        pad = "." * (1024 - len(b"tool\0") - len(kept) - 1) + " "
+        argv = [b"tool", (pad + head + value).encode()]
+    proc = _proc(tmp_path)
+    _process(proc, 9, argv)
+    _, events = _run(proc, tmp_path)
+    (data,) = [e["data"] for e in events if e["kind"] == "exec"]
+    assert value[:8] not in json.dumps(data)
+    assert data["truncated"] is True
