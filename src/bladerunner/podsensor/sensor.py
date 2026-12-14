@@ -118,10 +118,12 @@ _QUOTED = (
     rf"\$?(?:'(?:[^'\\]|\\\\|\\(?!')|\\'(?!{_CLOSES})|'(?!{_CLOSES}))*(?:\\'[\s\S]*|'?)"
     rf"|\"(?:[^\"\\]|\\[\s\S]?|\"(?!{_CLOSES}))*\"?)"
 )
-# ``NAME=value``, with spaces or tabs around ``=`` too (``password = 'x y'``).
+# ``NAME=value``, with spaces or tabs around ``=`` too (``password = 'x y'``). A value that is
+# itself a sensitive name and a colon (``password = token: x``) is left to the colon's pattern.
+_NAME = r"[a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)"
 _ASSIGNED = re.compile(
-    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)[ \t]*=[ \t]*)"
-    rf"(?:{_QUOTED}|[^\s&;\"']+)"
+    rf"(?i)\b({_NAME}[ \t]*=[ \t]*)"
+    rf"(?:{_QUOTED}|(?!{_NAME}[\"']?\s*:)[^\s&;\"']+)"
 )
 # ``password: x``, ``DB_PASSWORD:'x y'`` and ``"password": "x"``: the name, then a colon.
 _COLON = re.compile(
@@ -336,9 +338,8 @@ def _redact(argv: list[str]) -> list[str]:
         text = _BEARER.sub(lambda m: m.group(1) + OMITTED, text)
         text = _USERINFO.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _URL_TOKEN.sub(lambda m: m.group(1) + OMITTED + "@", text)
-        # the colon first: in ``password = token: x`` the ``=`` would take ``token:`` as its value
-        text = _COLON.sub(_colon_value, text)
         text = _ASSIGNED.sub(lambda m: m.group(1) + OMITTED, text)
+        text = _COLON.sub(_colon_value, text)
         text = _PREFIXED.sub(OMITTED, text)
         out.append(text)
         previous = text
