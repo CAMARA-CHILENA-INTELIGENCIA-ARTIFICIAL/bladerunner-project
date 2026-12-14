@@ -121,16 +121,18 @@ _QUOTED = (
 )
 # ``NAME=value``, with spaces or tabs around ``=`` too (``password = 'x y'``). A value that is a
 # sensitive name, a colon and a value of its own (``password = token: x``) is omitted whole, both
-# readings at once; a sensitive word inside an unquoted value (``pass=Xkey:Y``) is part of it.
+# readings at once; a sensitive word inside an unquoted value (``pass=Xkey:Y``) is part of it, and
+# so is a quoted part glued to it (``x'a b'``, one word to a shell).
 _NAME = r"[a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)"
 _ASSIGNED = re.compile(
     rf"(?i)\b({_NAME}[ \t]*=[ \t]*)"
-    rf"(?:{_NAME}[\"']?[ \t]*:[ \t]*(?:{_QUOTED}|[^\s&;\"']+)|{_QUOTED}|[^\s&;\"']+)"
+    rf"(?:{_NAME}[\"']?[ \t]*:[ \t]*(?:{_QUOTED}|[^\s&;\"']+{_QUOTED}?)|{_QUOTED}"
+    rf"|[^\s&;\"']+{_QUOTED}?)"
 )
 # ``password: x``, ``DB_PASSWORD:'x y'`` and ``"password": "x"``: the name, then a colon.
 _COLON = re.compile(
     r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)[\"']?\s*:[ \t]*)"
-    rf"({_QUOTED}|[^\s\"']+)"
+    rf"({_QUOTED}|[^\s\"']+{_QUOTED}?)"
 )
 # Well-known token prefixes, each where no letter or digit stands before it (V6, security M3).
 # A JWT only after a character that cannot be part of it, as the controller's stage: after a

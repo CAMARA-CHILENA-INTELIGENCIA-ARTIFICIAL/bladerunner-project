@@ -252,7 +252,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   node's log. A sensitive name, a colon and a value right after the `=` (`password = token: x`,
   `pass=token: x`) are omitted together, since either may be the secret, while a sensitive word
   inside an unquoted value (`pass=Xkey:Y`) stays part of the omitted value, and `$'...'` is read as
-  a quoted value, omitted whole.
+  a quoted value, omitted whole. A quoted part glued to an unquoted value (`pass=x'a b'`, one word
+  to a shell) is omitted with it.
 - A flood of new processes no longer hides an `exec` from the pod sensor. Half of each scan's
   reads (of cmdlines whose first 4 KiB are full) are kept for the processes checked longest ago,
   and what either side leaves unused goes to the other: before, new processes were always read
