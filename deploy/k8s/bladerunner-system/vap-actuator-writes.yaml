@@ -3,13 +3,20 @@
 # template or a replica count. It applies to every update (a patch is an update) of a pod, a
 # Deployment or an HPA by the actuator:
 # - pod: the spec is unchanged; of the labels only bladerunner.io/quarantine may change; of the
-#   annotations only bladerunner.io/* and controller.kubernetes.io/pod-deletion-cost; owner
-#   references and finalizers are unchanged;
+#   annotations only bladerunner.io/* ones; owner references and finalizers are unchanged. The
+#   pod deletion cost is not admitted: with a scale-down it would let the ReplicaSet remove the
+#   quarantined pod and keep an unquarantined one;
 # - Deployment: only spec.paused and bladerunner.io/* annotations; every other spec field, the
-#   labels, owner references and finalizers are unchanged;
-# - HPA (autoscaling/v2): only minReplicas, maxReplicas and the scale-down behaviour, and
-#   bladerunner.io/* annotations; the scale target, the metrics, the scale-up behaviour, the
-#   labels, owner references and finalizers are unchanged.
+#   labels, owner references and finalizers are unchanged. The spec is compared field by field
+#   (apps/v1 DeploymentSpec); a field a later Kubernetes adds is not compared;
+# - HPA (autoscaling/v2): only the pin and bladerunner.io/* annotations. minReplicas and
+#   maxReplicas never change (raising them scales out the suspect, and the new pods carry no
+#   quarantine label; lowering them scales it down). The pin sets selectPolicy Disabled in both
+#   directions of the behaviour; every other behaviour field stays as it was or, on an HPA that
+#   had no behaviour, is exactly what the API fills in (autoscaling/v2 defaults, measured on
+#   Kubernetes 1.37), with no tolerance. A change of those defaults refuses the pin, never
+#   widens it. The scale target, the metrics, the labels, owner references and finalizers are
+#   unchanged.
 # A Flux reconcile annotation is not admitted: TASK-016 adds it only if its measurement shows it
 # holds the containment. It does not see pods/ephemeralcontainers (a subresource): the suspend
 # container gets its own admission policy (TASK-016). An evaluation error denies (failurePolicy
@@ -53,17 +60,13 @@ spec:
       expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
     - name: freeLabel
       expression: "variables.kind == 'pods' ? 'bladerunner.io/quarantine' : ''"
-    - name: freeAnnotation
-      expression: >-
-        variables.kind == 'pods' ? 'controller.kubernetes.io/pod-deletion-cost' : ''
-    # An HPA that had no behaviour: setting the scale-down one makes the API fill the scale-up
-    # one with its defaults (autoscaling/v2), which is the behaviour the HPA already had.
-    - name: defaultScaleUp
+    # An HPA that had no behaviour: the pin makes the API fill in each direction's defaults
+    # (autoscaling/v2); those, and nothing else, are admitted besides selectPolicy.
+    - name: scaleUpDefault
       expression: >-
         has(object.spec.behavior.scaleUp.stabilizationWindowSeconds) &&
         object.spec.behavior.scaleUp.stabilizationWindowSeconds == 0 &&
-        has(object.spec.behavior.scaleUp.selectPolicy) &&
-        object.spec.behavior.scaleUp.selectPolicy == 'Max' &&
+        !has(object.spec.behavior.scaleUp.tolerance) &&
         has(object.spec.behavior.scaleUp.policies) &&
         size(object.spec.behavior.scaleUp.policies) == 2 &&
         object.spec.behavior.scaleUp.policies[0].type == 'Pods' &&
@@ -72,6 +75,62 @@ spec:
         object.spec.behavior.scaleUp.policies[1].type == 'Percent' &&
         object.spec.behavior.scaleUp.policies[1].value == 100 &&
         object.spec.behavior.scaleUp.policies[1].periodSeconds == 15
+    - name: scaleDownDefault
+      expression: >-
+        !has(object.spec.behavior.scaleDown.stabilizationWindowSeconds) &&
+        !has(object.spec.behavior.scaleDown.tolerance) &&
+        has(object.spec.behavior.scaleDown.policies) &&
+        size(object.spec.behavior.scaleDown.policies) == 1 &&
+        object.spec.behavior.scaleDown.policies[0].type == 'Percent' &&
+        object.spec.behavior.scaleDown.policies[0].value == 100 &&
+        object.spec.behavior.scaleDown.policies[0].periodSeconds == 15
+    # An HPA that had a behaviour (the API fills in both directions): every field of each
+    # direction but selectPolicy is as it was.
+    - name: scaleUpKept
+      expression: >-
+        has(oldObject.spec.behavior.scaleUp) &&
+        has(object.spec.behavior.scaleUp.stabilizationWindowSeconds) ==
+          has(oldObject.spec.behavior.scaleUp.stabilizationWindowSeconds) &&
+        (!has(object.spec.behavior.scaleUp.stabilizationWindowSeconds) ||
+         object.spec.behavior.scaleUp.stabilizationWindowSeconds ==
+           oldObject.spec.behavior.scaleUp.stabilizationWindowSeconds) &&
+        has(object.spec.behavior.scaleUp.tolerance) ==
+          has(oldObject.spec.behavior.scaleUp.tolerance) &&
+        (!has(object.spec.behavior.scaleUp.tolerance) ||
+         object.spec.behavior.scaleUp.tolerance == oldObject.spec.behavior.scaleUp.tolerance) &&
+        has(object.spec.behavior.scaleUp.policies) ==
+          has(oldObject.spec.behavior.scaleUp.policies) &&
+        (!has(object.spec.behavior.scaleUp.policies) ||
+         object.spec.behavior.scaleUp.policies == oldObject.spec.behavior.scaleUp.policies)
+    - name: scaleDownKept
+      expression: >-
+        has(oldObject.spec.behavior.scaleDown) &&
+        has(object.spec.behavior.scaleDown.stabilizationWindowSeconds) ==
+          has(oldObject.spec.behavior.scaleDown.stabilizationWindowSeconds) &&
+        (!has(object.spec.behavior.scaleDown.stabilizationWindowSeconds) ||
+         object.spec.behavior.scaleDown.stabilizationWindowSeconds ==
+           oldObject.spec.behavior.scaleDown.stabilizationWindowSeconds) &&
+        has(object.spec.behavior.scaleDown.tolerance) ==
+          has(oldObject.spec.behavior.scaleDown.tolerance) &&
+        (!has(object.spec.behavior.scaleDown.tolerance) ||
+         object.spec.behavior.scaleDown.tolerance ==
+           oldObject.spec.behavior.scaleDown.tolerance) &&
+        has(object.spec.behavior.scaleDown.policies) ==
+          has(oldObject.spec.behavior.scaleDown.policies) &&
+        (!has(object.spec.behavior.scaleDown.policies) ||
+         object.spec.behavior.scaleDown.policies == oldObject.spec.behavior.scaleDown.policies)
+    # The pin: both directions Disabled, every other behaviour field kept or the API's default.
+    - name: hpaPin
+      expression: >-
+        has(object.spec.behavior) &&
+        has(object.spec.behavior.scaleUp) && has(object.spec.behavior.scaleDown) &&
+        has(object.spec.behavior.scaleUp.selectPolicy) &&
+        object.spec.behavior.scaleUp.selectPolicy == 'Disabled' &&
+        has(object.spec.behavior.scaleDown.selectPolicy) &&
+        object.spec.behavior.scaleDown.selectPolicy == 'Disabled' &&
+        (has(oldObject.spec.behavior) ?
+          (variables.scaleUpKept && variables.scaleDownKept) :
+          (variables.scaleUpDefault && variables.scaleDownDefault))
   validations:
     - expression: >-
         variables.labels.all(k, k == variables.freeLabel ||
@@ -80,13 +139,9 @@ spec:
       message: the actuator changes no label but the quarantine label of a pod
     - expression: >-
         variables.annotations.all(k, k.startsWith('bladerunner.io/') ||
-          k == variables.freeAnnotation ||
           (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.annotations[k])) &&
-        variables.oldAnnotations.all(k, k.startsWith('bladerunner.io/') ||
-          k == variables.freeAnnotation || k in variables.annotations)
-      message: >-
-        the actuator changes no annotation but bladerunner.io/ ones and, on a pod, the pod
-        deletion cost
+        variables.oldAnnotations.all(k, k.startsWith('bladerunner.io/') || k in variables.annotations)
+      message: the actuator changes no annotation but bladerunner.io/ ones
     - expression: >-
         has(object.metadata.ownerReferences) == has(oldObject.metadata.ownerReferences) &&
         (!has(object.metadata.ownerReferences) ||
@@ -121,16 +176,16 @@ spec:
         object.spec.scaleTargetRef == oldObject.spec.scaleTargetRef &&
         has(object.spec.metrics) == has(oldObject.spec.metrics) &&
         (!has(object.spec.metrics) || object.spec.metrics == oldObject.spec.metrics) &&
-        (has(oldObject.spec.behavior) ?
-          (has(object.spec.behavior) &&
-           has(object.spec.behavior.scaleUp) == has(oldObject.spec.behavior.scaleUp) &&
-           (!has(object.spec.behavior.scaleUp) ||
-            object.spec.behavior.scaleUp == oldObject.spec.behavior.scaleUp)) :
-          (!has(object.spec.behavior) || !has(object.spec.behavior.scaleUp) ||
-           variables.defaultScaleUp)))
+        has(object.spec.minReplicas) == has(oldObject.spec.minReplicas) &&
+        (!has(object.spec.minReplicas) ||
+         object.spec.minReplicas == oldObject.spec.minReplicas) &&
+        object.spec.maxReplicas == oldObject.spec.maxReplicas &&
+        ((has(object.spec.behavior) == has(oldObject.spec.behavior) &&
+          (!has(object.spec.behavior) || object.spec.behavior == oldObject.spec.behavior)) ||
+         variables.hpaPin))
       message: >-
-        the actuator changes nothing in an HPA's spec but minReplicas, maxReplicas and the
-        scale-down behaviour
+        the actuator changes nothing in an HPA's spec but the pin: selectPolicy Disabled in both
+        directions of the behaviour, every other field as it was
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
