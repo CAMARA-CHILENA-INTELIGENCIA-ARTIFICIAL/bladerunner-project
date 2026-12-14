@@ -276,7 +276,7 @@ def test_it_never_reads_environ_exe_cwd_or_fd() -> None:
         assert name not in text
 
 
-# --- fix round 1 --------------------------------------------------------------------------------
+# ------------------------------------------------------------------------------------
 
 
 def _statuses(events: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -286,7 +286,7 @@ def _statuses(events: list[dict[str, object]]) -> list[dict[str, object]]:
 def test_a_scan_over_the_process_cap_is_declared_once_and_keeps_the_newest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Final review m-11 (W11): the cap is declared when it is first reached, not at every 2 s
+    """The cap is declared when it is first reached, not at every 2 s
     scan (about 7200 records in 4 h)."""
     proc = _proc(tmp_path)
     for pid in (5, 6, 7):
@@ -341,7 +341,7 @@ def test_the_dedupe_key_is_a_fixed_size_digest() -> None:
     huge = sensor._proc_key(6, b"100", b"x" * 1_000_000)
     assert len(small) == len(huge) == 16
     assert small != sensor._proc_key(7, b"100", b"a\0")
-    assert small != sensor._proc_key(6, b"101", b"a\0")  # V1: a reused pid is a new process
+    assert small != sensor._proc_key(6, b"101", b"a\0")  # a reused pid is a new process
 
 
 def test_a_full_dedupe_set_forgets_the_oldest_and_says_so(
@@ -418,7 +418,7 @@ def test_the_line_cap_counts_the_newline(tmp_path: Path) -> None:
     )
 
 
-# --- fix wave W3: the sensor redacts the high-confidence shapes before it writes -----------------
+# --- the sensor redacts the high-confidence shapes before it writes -----------------
 # The kubelet keeps the sensor's stdout as the container's log for the pod's life (SECURITY.md):
 # what it writes must already be redacted. The made-up value is joined to each shape at run time,
 # so no line of this file holds a credential shape.
@@ -468,7 +468,7 @@ REDACTED = {
     ),
 }
 
-# Round 2 (re-review I1): the tool anywhere in the command line, behind a wrapper or with global
+# The tool anywhere in the command line, behind a wrapper or with global
 # options before its subcommand, and the cheap forms both stages redact.
 REDACTED.update(
     {
@@ -528,7 +528,7 @@ REDACTED.update(
 )
 
 
-# V1 fix wave V6 (code M-6, security M3): a password that starts with ``-`` after the ``-a`` of
+# A password that starts with ``-`` after the ``-a`` of
 # redis-cli or the ``-p`` of sshpass (both always take a value), the sensitive headers, the
 # well-known token prefixes and ``password:``. Made-up values, joined at run time.
 _AKIA = "AKIA" + "Q7W9" * 4
@@ -559,7 +559,7 @@ REDACTED.update(
         "password_colon_space": (["app", "password: " + _FAKE], ["app", "password: " + _O]),
         "password_colon": (["app", "DB" + "_PASSWORD:" + _FAKE], ["app", "DB_PASSWORD:" + _O]),
         "password_equals": (["app", "password=" + _FAKE], ["app", "password=" + _O]),
-        # round 2 (review M-5): a JSON key quoted before its colon, and Stripe's live keys
+        # round 2: a JSON key quoted before its colon, and Stripe's live keys
         "json_password": (
             ["curl", "-d", '{"password":"' + _FAKE + '"}'],
             ["curl", "-d", '{"password":"' + _O + '"}'],
@@ -606,7 +606,7 @@ def test_what_is_not_a_secret_is_kept(tmp_path: Path, argv: list[str]) -> None:
     assert next(e for e in events if e["kind"] == "exec")["data"]["argv"] == argv
 
 
-# --- V1 fix wave (security I1): large-argv sleepers cannot stretch the poll in silence ----------
+# --- large-argv sleepers cannot stretch the poll in silence ----------
 # Attack 7.6: four sleeping processes with 120 argv items of about 4 KB each stretched the 2 s
 # poll to about 68 s, because every scan parsed and redacted every process's argv again.
 
@@ -809,7 +809,7 @@ def test_the_heartbeat_reports_the_longest_poll_and_comes_at_once_after_a_slow_o
     assert polls[-1] == sensor.INTERVAL_S
 
 
-# --- V1 fix wave round 2 -------------------------------------------------------------------------
+# -----------------------------------------------------------------------------------------------
 
 
 def _exec_in_place(tmp_path: Path, first: bytes, second: bytes, *, comm: str = "x) (y z") -> list:
@@ -1361,7 +1361,7 @@ SHELL_OPERATORS = [
 
 @pytest.mark.parametrize("item", SHELL_OPERATORS)
 def test_a_shell_operator_after_a_close_ends_the_value(item: str) -> None:
-    """``&``, ``|``, ``<``, ``>`` and ``:`` after a quote close the value as a space does, so the
+    """``&``, ``|``, ``<`` and ``>`` after a quote close the value as a space does, so the
     next value's opening quote stays an opening quote, in the node's log and at every cut."""
     (out,) = sensor._redact([item])
     assert "plover" not in out and "quartz" not in out

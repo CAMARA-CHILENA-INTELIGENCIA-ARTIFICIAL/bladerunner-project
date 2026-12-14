@@ -102,7 +102,7 @@ details, the `allowed_signers` format and the limits are in
   maintains that file is **one person, one principal**: each person has exactly one principal
   and one key in it, a principal is never shared, and every change to the file is reviewed by
   someone other than the person it adds or changes. A persona field that would let the engine
-  refuse two principals of the same person is proposed for M2 (D19); it is not implemented.
+  refuse two principals of the same person is proposed for M2; it is not implemented.
 - Python is not a sandbox: these checks do not protect against code that runs inside the
   engine's own process, which verifies the signatures. The signers' private keys never go to the
   cluster: each stays on its person's workstation, where `bladerunner approve` signs.
@@ -377,7 +377,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   (`allowPrivilegeEscalation: false`, every capability dropped), so it is not expected, but the
   controller does not prove it. A supplementary group is not visible in the pod spec either:
   with the default `supplementalGroupsPolicy: Merge`, an agent image whose `/etc/group` lists its
-  user in group 61000 runs with gid 61000 among its groups (seen on kind, V1 adversarial review).
+  user in group 61000 runs with gid 61000 among its groups (seen on kind in an adversarial review).
   No control over the sensor was gained that way (signals, ptrace, `/proc/<sensor>/fd` and
   `process_vm_writev` need the sensor's uid); refusing a pod whose runtime identity
   (`status.containerStatuses[*].user.linux`) holds 61000 is carried to TASK-027, before it runs hostile agents. The
@@ -419,8 +419,8 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   quota is shared by every session, and the observed agent can spend it: the sensor's limits
   (50 events a second, 50 MB a sensor) count normalized bytes, while the quota counts a 4 KiB
   block for each stored event (about 800 bytes), so one agent that churns sockets can spend about
-  half the quota (about 400 MiB) in about 35 minutes, and two such hunts the rest (V1 adversarial
-  review; charging the sensor's limits in blocks is carried to TASK-027, before it runs hostile agents). Every
+  half the quota (about 400 MiB) in about 35 minutes, and two such hunts the rest (seen in an
+  adversarial review; charging the sensor's limits in blocks is carried to TASK-027, before it runs hostile agents). Every
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.
 - **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
   request not sent whole within 10 s, serve at most 16 at once and close any connection past
@@ -469,7 +469,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   A socket flood cannot hide an `exec` within one scan (the source's rate limit is still shared by
   `exec` and `net`). Each heartbeat carries
   `poll_s`, the longest time between the starts of two scans since the last one; past 10 s the
-  heartbeat is sent at once and the reader declares DEGRADED `scan_slow` (V1 adversarial review:
+  heartbeat is sent at once and the reader declares DEGRADED `scan_slow` (seen in an adversarial review:
   four sleeping processes with large argv had stretched the poll to about 70 s, under the 90 s
   heartbeat bound, with nothing declared). A poll between 2 s and 10 s is not declared: the
   processes that lived less than such a poll may be unseen with nothing in the evidence. **The
@@ -488,7 +488,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   process exits, crashes or is OOM-killed (after filling the pod's memory through a
   memory-backed volume or shared memory, say), the container restarts and the sensor dies with
   it. On kind, in each of three OOMs the agent was `OOMKilled` and the sensor ended with exit
-  code 137 at the same moment (V1 adversarial review). The cost to the agent is a visible restart
+  code 137 at the same moment (seen in an adversarial review). The cost to the agent is a visible restart
   of its container. It is declared in the evidence within about a second (UNAVAILABLE
   `sensor_terminated`); the session stays `observing`, unobserved, until its TTL or an
   extension: a replacement sensor follows only in an extended session, at most 4 times, and

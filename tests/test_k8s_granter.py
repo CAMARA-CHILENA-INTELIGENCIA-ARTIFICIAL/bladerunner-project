@@ -334,7 +334,7 @@ def test_a_malformed_binding_in_the_list_is_refused(item: object) -> None:
     assert [call[0] for call in spy.calls] == ["GET"]
 
 
-# --- grant_contain is idempotent for its session (fix round 1, I1) ------------------------------
+# --- grant_contain is idempotent for its session ------------------------------
 
 
 def _existing(**changes: Any) -> dict[str, Any]:
@@ -411,7 +411,7 @@ def test_an_existing_binding_that_cannot_be_read_is_coded() -> None:
     assert outcome == GrantOutcome(False, "api_error_403")
 
 
-# --- fix wave W5: grant_observe is idempotent for its session (final review I-3, SR M2) -------
+# --- grant_observe is idempotent for its session -------
 
 ROLE = f"{ROLES}/br-{SESSION}-observe"
 OBSERVE = f"{BINDINGS}/br-{SESSION}-observe"

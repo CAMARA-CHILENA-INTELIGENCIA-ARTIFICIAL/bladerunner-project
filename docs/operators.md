@@ -158,7 +158,7 @@ one rule: **one person, one principal**.
 - When a person leaves or loses a key, their line is removed before a new key is added.
 
 A persona field, which would let the engine refuse two principals of the same person on a
-two-person rung, is proposed for M2 (D19). It is not implemented: until then the rule above is
+two-person rung, is proposed for M2. It is not implemented: until then the rule above is
 the only control.
 
 ## Signing an approval

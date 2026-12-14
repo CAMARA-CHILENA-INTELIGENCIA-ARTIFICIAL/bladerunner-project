@@ -276,7 +276,7 @@ def test_grant_contain_gives_up_after_its_wait() -> None:
 
 
 def test_a_contain_grant_whose_waiter_gave_up_is_never_sent() -> None:
-    """V1 fix wave V5 (code M-1): the engine recorded ``contain_not_granted`` when its wait
+    """The engine recorded ``contain_not_granted`` when its wait
     ended, and the order, still queued, was sent and granted after it: the actuator's binding
     existed while the evidence said it did not. A grant whose waiter gave up before it left is
     dropped (``waiter_gone``); the evidence and the cluster agree."""
@@ -427,7 +427,7 @@ def test_grant_contain_is_false_when_the_queue_is_full() -> None:
     assert sender.ask_contain(S1, UNTIL, wait_s=5)[0] != GRANTED
 
 
-# --- a revoke is retried until the granter answers (fix round 1, I2) ---------------------------
+# --- a revoke is retried until the granter answers ---------------------------
 
 
 class Flaky(Granter):
@@ -553,7 +553,7 @@ def test_close_drains_the_pending_revokes_within_a_bound() -> None:
     assert other.pending_revokes() == [S1]
 
 
-# --- fix wave W5: a lost observe grant is retried -----------------------------------------------
+# --- a lost observe grant is retried -----------------------------------------------
 
 
 class FlakyGrant(Granter):

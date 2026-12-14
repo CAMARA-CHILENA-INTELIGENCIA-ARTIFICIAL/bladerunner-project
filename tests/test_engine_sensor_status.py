@@ -104,7 +104,7 @@ def test_a_bad_status_request_is_refused(args: dict[str, object], code: str) -> 
     assert sessions.seen == []
 
 
-# --- fix round 1, I2: the real EngineSessions, with the quota spent ---------------------------------
+# --- the real EngineSessions, with the quota spent ---------------------------------
 
 
 def test_a_sensor_status_is_written_when_the_quota_is_spent(tmp_path: Any) -> None:
@@ -186,7 +186,7 @@ def test_the_headroom_for_sensor_statuses_is_bounded_per_session(tmp_path: Any) 
         rig.close()
 
 
-# --- e2 re-review N6: the engine trusts the source ``sensors`` only from the session itself ----------
+# --- the engine trusts the source ``sensors`` only from the session itself ----------
 
 
 @pytest.mark.parametrize("kind", ["sensor_status", "heartbeat", "observation"])
@@ -213,7 +213,7 @@ def test_the_controller_cannot_record_under_the_sessions_own_source(
         rig.close()
 
 
-# --- e4 fold-ins (e3 re-review 2, m-2): ``session.sensor_attached`` on the real EngineSessions ----
+# --- ``session.sensor_attached`` on the real EngineSessions ----
 
 
 def _attached(session_id: str, n: int = 1, container: str = "agent") -> dict[str, object]:

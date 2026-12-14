@@ -151,7 +151,7 @@ def test_what_carries_a_token_is_checked() -> None:
         )
 
 
-# --- fix round 2, N1: only a cancel before the hook started is recorded as canceled ------------
+# --- only a cancel before the hook started is recorded as canceled ------------
 
 AFTER_START = "canceled_after_start"
 

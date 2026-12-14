@@ -19,7 +19,7 @@ verifies each download against it when it is used, and fails closed there.
 ``kubectl_sha256`` gives the sha256 of the pinned ``kubectl`` of an OS from that section: the
 only pin the CCHIA runner accepts for its cluster collectors (``bladerunner.cchia.runner``,
 TASK-014 E7b), never one its caller gives. The runner reads it from ``k8s_pins.json``, shipped
-with its package and written from the lock by ``--write-cchia-pins`` (final review M-5).
+with its package and written from the lock by ``--write-cchia-pins``.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ def kubectl_sha256(tool_os: str | None = None, *, lock: Path = TOOL_LOCK) -> str
 
 def cchia_pins(*, lock: Path = TOOL_LOCK) -> dict[str, dict[str, str]]:
     """The content of ``src/bladerunner/cchia/k8s_pins.json``, the kubectl pins the CCHIA runner
-    ships with (final review M-5): regenerate it with ``--write-cchia-pins`` when the lock's
+    ships with: regenerate it with ``--write-cchia-pins`` when the lock's
     kubectl changes; a test checks they agree."""
     pins = {}
     for tool_os in ("linux", "windows"):

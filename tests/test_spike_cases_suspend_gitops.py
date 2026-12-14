@@ -344,7 +344,7 @@ def test_sigstop_live_events_drop_deletions_of_old_events() -> None:
     assert sigstop.EVENT_WATCH[-1].startswith("jsonpath={.type} {.object.involvedObject.name}")
 
 
-# --- fix round 1 ------------------------------------------------------------------
+# ----------------------------------------------------------------------
 
 
 def test_gitops_resume_note_makes_no_timing_claim_and_own_policy_is_labelled() -> None:

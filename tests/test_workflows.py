@@ -133,7 +133,7 @@ def _job(path: Path, name: str) -> list[str]:
 def test_ci_has_an_integration_job_on_kind_bladerunner() -> None:
     """C22: the integration job brings up kind-bladerunner with the same script as the
     workstation and runs the marked tests through the gate's judge, so all skipped or none
-    collected fails the job as it fails the gate (c4a2 review M4)."""
+    collected fails the job as it fails the gate."""
     job = [line.strip() for line in _job(CI, "integration")]
     assert "runs-on: ubuntu-latest" in job
     assert "run: bash deploy/kind/up.sh" in job

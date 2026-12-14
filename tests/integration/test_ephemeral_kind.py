@@ -67,7 +67,7 @@ _SIGNAL = (
     "            print(p)\n"
 )
 SIGKILL, SIGSTOP = 9, 19
-# Attack 7.6 of the V1 adversarial review (security I1), run in the agent's container: four
+# An attack from an adversarial review, run in the agent's container: four
 # sleeping processes (a parent and three forks) whose argv holds 120 items of about 4 KB, then
 # ``argv[2]`` short-lived markers named ``argv[1]-<n>``, each living 5 s, one every 6 s.
 _STRETCH = (
@@ -351,7 +351,7 @@ def test_a_hunt_attaches_the_pinned_sensor_and_records_what_the_agent_runs(
 def test_large_argv_sleepers_do_not_blind_the_sensor_in_silence(
     cluster: Cluster, pods: Pods
 ) -> None:
-    """V1 (security I1), attack 7.6 on a pod with benign-agent's 100m of CPU: four sleepers with
+    """An attack on a pod with benign-agent's 100m of CPU: four sleepers with
     about 480 KB of argv each stretched the sensor's 2 s poll to about 70 s, under the heartbeat
     timeout, and no marker that lived 5 s was seen, with nothing declared. Each marker is now
     seen, or the gap is declared (DEGRADED ``scan_slow``, or UNAVAILABLE ``heartbeat_missing``)."""
@@ -474,7 +474,7 @@ def test_the_running_sensor_has_no_shell(cluster: Cluster, pods: Pods) -> None:
     _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
 
 
-# --- e3 fix round 1: a signed extension attaches a fresh sensor ----------------------------------
+# --- a signed extension attaches a fresh sensor ----------------------------------
 
 
 @pytest.fixture(scope="module")
@@ -627,7 +627,7 @@ def test_an_extended_sessions_next_sensor_follows_the_first_ones_end(
             )  # fmt: skip
 
 
-# --- fix wave W1: one sensor per pod ---------------------------------------------------------------
+# --- one sensor per pod ---------------------------------------------------------------
 
 
 def test_a_pod_holds_one_sensor_so_a_second_open_is_refused(cluster: Cluster, pods: Pods) -> None:
@@ -702,7 +702,7 @@ def test_the_policy_admits_no_second_sensor_while_one_runs(cluster: Cluster, pod
     _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
 
 
-# --- fix wave W2: the target's identity is declared and safe, in a restricted namespace ----------
+# --- the target's identity is declared and safe, in a restricted namespace ----------
 
 
 def test_the_benign_agent_in_a_restricted_namespace_is_attached(
@@ -764,7 +764,7 @@ def test_a_pod_whose_uid_is_undeclared_is_refused(cluster: Cluster, pods: Pods) 
         pods.delete(undeclared)
 
 
-# --- fix wave W4: the sensor-attach policy pins the remaining fields ------------------------------
+# --- the sensor-attach policy pins the remaining fields ------------------------------
 
 
 def test_the_policy_refuses_a_sensor_with_another_termination_message_or_pull_policy(
@@ -826,7 +826,7 @@ def _controller_restarts(cluster: Cluster) -> int:
 def test_a_session_whose_reader_was_lost_in_a_controller_restart_is_aborted(
     cluster: Cluster, pods: Pods
 ) -> None:
-    """Final review I-4 (W7): the controller container restarts with a session open; the engine
+    """The controller container restarts with a session open; the engine
     still holds it, but nobody reads its sensor. At its start the controller declares it
     UNAVAILABLE reader_lost and aborts it: no hunt goes on unread."""
     name = f"it-w7-{secrets.token_hex(3)}"

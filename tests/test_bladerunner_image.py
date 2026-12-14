@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""The ``bladerunner`` image (ADR-014, D8; C16): one image for controller, engine, granter and
+"""The ``bladerunner`` image (ADR-014): one image for controller, engine, granter and
 actuator. The base is pinned by digest and ``openssh-client`` by its exact apt version, both in
 ``deploy/pins.json``, which ``scripts/k8s_pins.py`` checks; Python packages are installed from a
 hashed requirements file that matches the gate's lock; the user is not root; ``vendor/`` is not

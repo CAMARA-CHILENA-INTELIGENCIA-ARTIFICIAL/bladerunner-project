@@ -2,7 +2,7 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """The engine's side of ADR-014 (C15): the engine signs each actuator order with K_act, a
 ``RemoteActuator`` carries it over HTTP to the actuator process, and no subclass or impostor of
-``GuardedActuator`` gets a valid order from the engine (deferred finding M4 of the c1 review)."""
+``GuardedActuator`` gets a valid order from the engine."""
 
 from __future__ import annotations
 
@@ -350,7 +350,7 @@ def test_a_signed_order_is_bytes() -> None:
         ActionOrder("dc-1", TARGET, None, signed="text")  # type: ignore[arg-type]
 
 
-# --- fix round 1, I1: the sealed path holds against instance attributes and lying hooks --------
+# --- the sealed path holds against instance attributes and lying hooks --------
 
 
 class _GuardOnInstance(SpyActuator):

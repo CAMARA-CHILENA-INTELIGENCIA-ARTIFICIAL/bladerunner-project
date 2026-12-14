@@ -69,7 +69,7 @@ HOOK_ALLOWLIST = frozenset(
     }
 )
 
-# The capability issuer, public before the V1 correction and private since. Any reference to
+# The capability issuer, public once and private since. Any reference to
 # either name (a call, an attribute, a name, an import) outside these modules is a violation.
 ISSUER_NAMES = frozenset({"issue_capability", "_issue_capability"})
 ISSUER_MODULES = frozenset(
@@ -561,7 +561,7 @@ def run(actuator, target, ActionOrder):
             "import m\nx = m.ProcessKillerActuator(1)\n",
             "ProcessKillerActuator is instantiated",
         ),
-        # Route 1 of the V1 review: the public issuer and the engine's apply step.
+        # The public issuer and the engine's apply step.
         (check_issuer, "examples/x.py", ROUTE_ONE, "references issue_capability"),
         (check_hooks, "examples/x.py", ROUTE_ONE, "engine.PolicyEngine._apply is not allowlisted"),
         # Route 2: the hook itself, with no capability at all.
@@ -670,7 +670,7 @@ def test_definitions_and_allowed_sites_are_not_reported() -> None:
     assert check_k8s_actuator([(K8S_ACTUATOR_PATH, own)]) == []
 
 
-# --- e4 (e3 re-review 2 side note): the engine reaches no Kubernetes code ------------------------
+# --- the engine reaches no Kubernetes code ------------------------
 
 
 def check_engine_imports(sources: list[tuple[str, str]]) -> list[str]:

@@ -50,7 +50,7 @@ def test_the_document_has_a_setup_and_the_six_steps_in_order() -> None:
     assert all(b.title and b.code.strip() for b in _doc_blocks())
 
 
-# What each step of the phase opening (APERTURA.md, section 3) asks the commands to do.
+# What each step of the demo must ask the commands to do.
 STEP_NEEDS = {
     "1": ["deploy/kind/up.sh", "kind get clusters", "calico-node"],
     "2": [
@@ -234,13 +234,13 @@ def test_up_sh_keeps_the_rendered_test_agent_for_the_demo() -> None:
     assert 'cp "$work/test-agent.yaml" "$KEPT_AGENT"' in up
 
 
-# --- fix wave W11: a hung step is bounded; bash is found where Git for Windows puts it ----------
+# --- a hung step is bounded; bash is found where Git for Windows puts it ----------
 
 
 def test_a_hung_step_is_killed_after_its_own_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Final review W11: a step that hangs with no output (a kubectl that never answers) is
+    """A step that hangs with no output (a kubectl that never answers) is
     killed by the per-step watchdog and reported, instead of holding the gate."""
     import time
 
@@ -298,7 +298,7 @@ def test_find_bash_takes_a_bash_on_the_path_but_never_the_wsl_launcher(
 def test_a_whole_demo_timeout_is_named_as_such(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Re-review M10: the message names the bound that fired."""
+    """The message names the bound that fired."""
     demo = _demo()
     monkeypatch.setattr(demo, "TIMEOUT_S", 2.0)
     steps = ["sleep 60\n", "true\n", "true\n", "true\n", "true\n", "true\n"]
@@ -311,7 +311,7 @@ def test_a_whole_demo_timeout_is_named_as_such(
 def test_a_bash_that_outlives_its_kill_is_still_reported_as_timed_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Re-review M10: if bash does not end within its wait after the kill, the run still ends
+    """If bash does not end within its wait after the kill, the run still ends
     with TIMED OUT, not a traceback."""
     import subprocess
 

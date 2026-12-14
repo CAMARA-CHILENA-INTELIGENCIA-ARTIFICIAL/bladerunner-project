@@ -1435,7 +1435,7 @@ def test_a_key_that_the_note_path_cuts_is_hidden() -> None:
     assert re.search(rf"\['{PRINT}'\]$", note)
 
 
-# --- final fix wave: attached logins, capitalized pairs, key kinds, and commands ------------------
+# --- attached logins, capitalized pairs, key kinds, and commands ------------------
 
 
 @pytest.mark.parametrize(

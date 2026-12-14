@@ -275,11 +275,11 @@ def test_the_blocks_are_valid_bash() -> None:
     assert done.returncode == 0, done.stderr
 
 
-# --- fix wave W9: only the reserved session names are deleted -----------------------------------
+# --- only the reserved session names are deleted -----------------------------------
 
 
 def test_only_the_reserved_session_role_shape_is_deleted(tmp_path: Path) -> None:
-    """Security re-review M5: a Role or a binding whose name only looks like a session's
+    """A Role or a binding whose name only looks like a session's
     (``br-hs-*-observe`` as a glob) is someone else's: it is never deleted. The runbook takes
     ``^br-hs-[0-9a-f]{16}-observe$`` only."""
     global FAKE_KUBECTL
@@ -455,7 +455,7 @@ def test_the_last_check_asks_can_i_for_the_actuators_contain_rights() -> None:
         assert right in last, right
 
 
-# --- V1 fix wave V2 (security I2): the last check finds a session object, not only a right ----
+# --- the last check finds a session object, not only a right ----
 
 
 def test_a_session_binding_back_after_step_4_fails_the_last_check(tmp_path: Path) -> None:
@@ -512,7 +512,7 @@ def test_with_nothing_left_the_last_check_passes(tmp_path: Path) -> None:
     assert done.returncode == 0, done.stderr
 
 
-# --- V1 fix wave round 2 (review I-2): a failed listing is never read as "nothing left" -------
+# --- a failed listing is never read as "nothing left" -------
 
 UNREACHABLE = (
     'echo "Error from server (ServiceUnavailable): the server is currently unable to handle'

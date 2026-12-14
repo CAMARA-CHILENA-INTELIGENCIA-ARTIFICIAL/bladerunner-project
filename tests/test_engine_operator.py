@@ -723,7 +723,7 @@ def test_every_open_is_recorded_with_its_actor_and_channel(rig: OperatorRig) -> 
     assert [(e["actor"], e["detail"]) for e in prepare] == [("alice", "operator_socket")]
 
 
-# --- e3 fix round 1: the sensor and its target container are in the evidence ----------------------
+# --- the sensor and its target container are in the evidence ----------------------
 
 
 def test_sensors_ready_records_the_sensor_and_the_container_it_shares(rig: OperatorRig) -> None:

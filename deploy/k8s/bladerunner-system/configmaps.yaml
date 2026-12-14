@@ -15,7 +15,7 @@ metadata:
     app.kubernetes.io/part-of: bladerunner
 immutable: true
 data:
-  # ADR-014 6 and D8: read once by the engine at start (bladerunner.config.start_signer).
+  # ADR-014 6: read once by the engine at start (bladerunner.config.start_signer).
   config.json: |
     {"ssh_keygen": "/usr/bin/ssh-keygen"}
 ---

@@ -445,7 +445,7 @@ def test_the_rolebinding_shape_policy_limits_the_granter() -> None:
 
 
 def test_only_the_granter_sets_the_label_the_sensor_attach_policy_selects() -> None:
-    """V1 fix wave V7 (code M-7): the sensor-attach policy's parameter is every RoleBinding of the
+    """The sensor-attach policy's parameter is every RoleBinding of the
     namespace labelled ``bladerunner.io/mode=observe``; a labelled binding to any other role,
     made by someone else, would deny every attach there. The rolebinding policy matches every
     binding that carries a bladerunner session or mode label, so only the granter makes one."""
@@ -759,7 +759,7 @@ def test_the_cchia_account_only_gets_and_lists_in_the_huntable_namespaces() -> N
         assert doc["spec"]["template"]["spec"].get("serviceAccountName") != "bladerunner-cchia"
 
 
-# --- e3 fix round 1: a fresh sensor per signed extension ------------------------------------------
+# --- a fresh sensor per signed extension ------------------------------------------
 
 
 def test_the_sensor_attach_policy_admits_one_numbered_sensor_per_extension() -> None:
@@ -777,7 +777,7 @@ def test_the_sensor_attach_policy_admits_one_numbered_sensor_per_extension() -> 
     assert rules["a patch adds one sensor"] == "size(variables.added) == 1"
 
 
-# --- e3 fix round 1 (review I2): the controller's immutable config is named by its content -------
+# --- The controller's immutable config is named by its content -------
 
 CONTROLLER_CONFIG = "bladerunner-controller-config-"
 
@@ -851,7 +851,7 @@ def test_no_immutable_configmap_has_a_fixed_name() -> None:
         assert name.rsplit("-", 1)[0] in IMMUTABLE_CONFIGS, name
 
 
-# --- fix wave W1: the sensor-attach policy admits one sensor per pod -----------------------------
+# --- the sensor-attach policy admits one sensor per pod -----------------------------
 
 
 def test_the_sensor_attach_policy_admits_no_sensor_while_another_has_not_terminated() -> None:
@@ -871,7 +871,7 @@ def test_the_sensor_attach_policy_admits_no_sensor_while_another_has_not_termina
         assert needle in live, needle
 
 
-# --- fix wave W2: the sensor goes to a namespace that enforces restricted ------------------------
+# --- the sensor goes to a namespace that enforces restricted ------------------------
 
 
 def test_the_sensor_attach_policy_needs_a_restricted_namespace() -> None:
@@ -885,7 +885,7 @@ def test_the_sensor_attach_policy_needs_a_restricted_namespace() -> None:
         assert needle in rules[message], needle
 
 
-# --- fix wave W4: the sensor-attach policy pins the remaining fields ------------------------------
+# --- the sensor-attach policy pins the remaining fields ------------------------------
 
 
 def test_the_sensor_attach_policy_pins_the_termination_message_and_the_pull_policy() -> None:

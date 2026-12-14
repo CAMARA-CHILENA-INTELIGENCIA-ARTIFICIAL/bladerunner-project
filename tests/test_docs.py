@@ -43,7 +43,7 @@ GOVERNANCE_RULE = "one person, one principal"
 
 
 def test_two_persons_means_distinct_principals_governed_by_the_signers_file() -> None:
-    """D19: the engine counts principals, not people. The guides say so and state the rule that
+    """The engine counts principals, not people. The guides say so and state the rule that
     the owners of ``allowed_signers`` follow; a persona field is only proposed for M2."""
     for name in ("SECURITY.md", "docs/operators.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
@@ -84,8 +84,8 @@ def _defined(path: Path) -> set[str]:
 
 
 def test_every_test_the_documents_cite_exists() -> None:
-    """V1 fix wave (code I-1, QA I-1): a criterion that cites a renamed test is a dead reference
-    Cowork's closing check finds. Every ``tests/<file>.py::<name>`` cited in TASKS.md, SECURITY.md
+    """A criterion that cites a renamed test is a dead reference that an independent check of the
+    criteria finds. Every ``tests/<file>.py::<name>`` cited in TASKS.md, SECURITY.md
     and docs/ names a test that is defined."""
     import re
 
@@ -93,7 +93,7 @@ def test_every_test_the_documents_cite_exists() -> None:
     cited: set[str] = set()
     shorthand = 0
     for document in documents:
-        last = None  # a ``::name`` continues the last file cited before it (review M-3)
+        last = None  # a ``::name`` continues the last file cited before it
         for match in re.finditer(
             r"(tests/[\w/]+\.py)?::(\w+(?:::\w+)?)", document.read_text("utf-8")
         ):

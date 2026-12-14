@@ -56,7 +56,7 @@ def _guard() -> ModuleType:
 def tool(name: str) -> str | None:
     """``kind`` or ``kubectl`` as the gate finds it (``scripts/verify.py``): the ``KIND`` /
     ``KUBECTL`` variable, the copy deploy/kind/lib.sh keeps under ``.tools/`` or the one on
-    PATH, and only if its sha256 is the pin of this OS (c4a2 review M2)."""
+    PATH, and only if its sha256 is the pin of this OS."""
     spec = importlib.util.spec_from_file_location("br_verify_gate", ROOT / "scripts" / "verify.py")
     assert spec is not None and spec.loader is not None
     gate = importlib.util.module_from_spec(spec)
