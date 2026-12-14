@@ -24,7 +24,7 @@ from bladerunner.k8s.actuator import (
     QuarantineLabelActuator,
     make_server,
 )
-from bladerunner.k8s.client import Conflict, Forbidden, TransportError, Unprocessable
+from bladerunner.k8s.client import ApiError, Conflict, Forbidden, TransportError, Unprocessable
 from bladerunner.policy.capability import (
     KIND_ACT,
     MAX_ENVELOPE_BYTES,
@@ -698,3 +698,34 @@ def test_a_failure_before_any_call_is_not_partial() -> None:
     outcome = _sequence(spy, "patch", "patch").perform(_envelope("sequence_test"))
     assert outcome == Outcome(False, "precondition_failed_409")
     assert len(spy.calls) == 1
+
+
+# --- a first call that may have applied is partial too (I-4, review I-1) ---------------------
+
+
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        (TransportError("x"), "partial_api_unreachable"),
+        (ApiError(500, "PATCH"), "partial_api_error_500"),
+        (ApiError(504, "PATCH"), "partial_api_error_504"),
+        (RuntimeError("x"), "partial_actuator_error"),
+    ],
+)
+def test_a_first_call_that_may_have_applied_is_partial(error: Exception, detail: str) -> None:
+    spy = SpyClient({POD_PATH: error})
+    assert _quarantine(spy).perform(_envelope()) == Outcome(False, detail)
+
+
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        (Conflict(409, "PATCH"), "precondition_failed_409"),
+        (Unprocessable(422, "PATCH"), "precondition_failed_422"),
+        (Forbidden(403, "PATCH"), "api_error_403"),
+        (ApiError(404, "PATCH"), "api_error_404"),
+    ],
+)
+def test_a_first_call_that_was_refused_stays_unprefixed(error: Exception, detail: str) -> None:
+    spy = SpyClient({POD_PATH: error})
+    assert _quarantine(spy).perform(_envelope()) == Outcome(False, detail)

@@ -844,3 +844,26 @@ def test_a_window_without_degraded_sensors_keeps_the_old_form(ev: Evidence) -> N
     (window,) = evidence_windows(ev.path)
     assert window.sensors_degraded == ()
     assert "sensors_degraded" not in window.as_dict()
+
+
+def test_an_invalid_name_attach_does_not_clear_another_invalid_name(ev: Evidence) -> None:
+    _status(ev, "Bad Name", "UNAVAILABLE")
+    ev.exec(at=1)
+    _status(ev, "Other Bad", "AVAILABLE", at=2)
+    ev.exec(at=3)
+    _first, second = evidence_windows(ev.path, max_events=3)
+    assert second.sensors_unavailable == (windows.INVALID_SENSOR,)
+
+
+def test_names_dropped_past_the_cap_are_noted_in_every_later_window(
+    ev: Evidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(windows, "MAX_SENSORS", 2)
+    for name in ("a", "b", "c"):
+        _status(ev, name, "UNAVAILABLE")
+    for at in (1, 2, 3):
+        ev.exec(at=at)
+    result = evidence_windows(ev.path, max_events=2)
+    assert len(result) >= 3
+    for window in result[1:]:
+        assert any(note.endswith("sensors_omitted") for note in window.limits_hit)
