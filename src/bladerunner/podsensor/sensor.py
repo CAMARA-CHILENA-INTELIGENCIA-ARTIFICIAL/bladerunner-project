@@ -145,14 +145,14 @@ class _Emitter:
             "kind": kind,
             "data": data,
         }
-        line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
+        line = json.dumps(event, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
         argv = data.get("argv")
         while len(line) + 1 > MAX_LINE_BYTES and isinstance(argv, list) and argv:
             # halve while far over the cap, then drop one item at a time; the cap counts the "\n"
             keep = len(argv) // 2 if len(line) > 2 * MAX_LINE_BYTES else len(argv) - 1
             del argv[keep:]
             data["truncated"] = True
-            line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
+            line = json.dumps(event, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
         self._out.write(line + "\n")
         self._out.flush()
 

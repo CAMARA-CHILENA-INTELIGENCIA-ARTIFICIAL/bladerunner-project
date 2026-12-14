@@ -25,7 +25,8 @@ A line of the pod sensor (``podsensor.sensor``) is one ASCII JSON object with ex
   ``sensors``, which only the session writes;
 * anything else is **rejected** and counted: a line over ``MAX_LINE_BYTES`` (the sensor's own
   cap, its newline counted), bytes that are not ASCII JSON, any other shape, field, source or
-  kind, and a ``seq`` that does not rise (a replay). The first rejection declares the sensor
+  kind, a ``ts`` that is not finite (``NaN``, ``Infinity``), and a ``seq`` that does not rise
+  (a replay). The first rejection declares the sensor
   DEGRADED (``line_rejected``): its data has gaps. The session is never broken by a line.
 
 Gaps and silence are never "clean" (rule 5): a ``seq`` that skips, or a first line read that is
@@ -368,6 +369,8 @@ class SensorStream:
             raise _Rejected("replay")
         if type(stamp) not in (int, float) or type(data) is not dict:
             raise _Rejected("shape")
+        if type(stamp) is float and not math.isfinite(stamp):
+            raise _Rejected("ts")  # only a float can be other than finite: an int never overflows
         if (source, kind) == (SENSORS, "sensor_status"):
             if set(data) != {"sensor", "status", "reason"} or data["status"] not in (
                 "AVAILABLE",
