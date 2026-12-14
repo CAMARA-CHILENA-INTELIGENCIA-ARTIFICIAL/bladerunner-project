@@ -676,6 +676,9 @@ def test_a_truncated_exec_validates_against_event_v1() -> None:
 
     for value in (True, False, "yes"):
         event = normalize(
-            "pod", "exec", {"argv": ["ls"], "truncated": value}, fingerprint=lambda t: "secret:hmac-sha256:" + "0" * 16
+            "pod",
+            "exec",
+            {"argv": ["ls"], "truncated": value},
+            fingerprint=lambda t: "secret:hmac-sha256:" + "0" * 16,
         ).event
         assert validate_event(event) == []

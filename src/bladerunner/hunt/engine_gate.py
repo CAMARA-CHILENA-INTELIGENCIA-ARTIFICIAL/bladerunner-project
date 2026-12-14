@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.gate import (
-    CANCELED_AFTER_START,
     CancelToken,
     EngineBinding,
     EngineView,
@@ -23,6 +22,7 @@ from bladerunner.hunt.gate import (
     Settlement,
     decision_fields,
     new_binding,
+    possibly_applied,
 )
 from bladerunner.hunt.lifecycle import Event, State
 
@@ -491,7 +491,7 @@ class _EngineGate:
         self._advance(Event.ACTION_FINISHED, actor, active.decision_id, extra=extra)
         self._apply_ttl()
         active.phase = _session._FINISHED
-        if detail == CANCELED_AFTER_START:  # the actuator had started: it may have applied
+        if not ok and possibly_applied(detail):  # a call was made: it may have applied
             active.entry["status"] = "authorized"
         else:
             active.entry["status"] = "applied" if ok else "apply_failed"

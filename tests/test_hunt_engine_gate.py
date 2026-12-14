@@ -879,7 +879,7 @@ def test_canceled_partial_is_recorded_as_authorized_not_apply_failed(detail: str
     gate.engine.finish(ok=False, detail=detail)
     gate.session.apply(Event.ABORT, actor="alice")
     assert [e["status"] for e in _active(gate)] == ["authorized"]
-    (finished,) = gate.recorder.of_type("action_finished")
+    finished = next(t for t in gate.recorder.of_type("transition") if "result" in t)
     assert finished["result"] == detail  # the evidence keeps what the actuator said
 
 
