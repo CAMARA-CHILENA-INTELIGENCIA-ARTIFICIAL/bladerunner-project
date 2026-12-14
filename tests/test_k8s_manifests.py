@@ -926,10 +926,10 @@ def test_the_isolation_policy_vap_admits_only_the_session_deny() -> None:
 
 def test_the_actuator_writes_policy_is_bound_fail_closed() -> None:
     """ADR-015 item 6: RBAC names the object, this policy the field. The actuator's updates of a
-    pod change only the quarantine label, BladeRunner annotations and the pod deletion cost; of
-    a Deployment only ``spec.paused`` and BladeRunner annotations; of an HPA only the scale-down
-    behaviour, ``minReplicas``/``maxReplicas`` and BladeRunner annotations. No Flux annotation
-    yet (TASK-016, only if its measurement holds)."""
+    pod change only the quarantine label and BladeRunner annotations; of a Deployment only
+    ``spec.paused`` and BladeRunner annotations; of an HPA only the pin (both directions of the
+    behaviour ``Disabled``, every other behaviour field as it was or the API's default) and
+    BladeRunner annotations. No Flux annotation yet (TASK-016, only if its measurement holds)."""
     policy, binding = _policy_and_binding("bladerunner-actuator-writes")
     rules = policy["spec"]["matchConstraints"]["resourceRules"]
     matched = {(g, r) for rule in rules for g in rule["apiGroups"] for r in rule["resources"]}
@@ -946,7 +946,6 @@ def test_the_actuator_writes_policy_is_bound_fail_closed() -> None:
     for needle in [
         "object.spec == oldObject.spec",
         "bladerunner.io/quarantine",
-        "controller.kubernetes.io/pod-deletion-cost",
         "startsWith('bladerunner.io/')",
         "spec.template",
         "spec.replicas",
@@ -955,8 +954,17 @@ def test_the_actuator_writes_policy_is_bound_fail_closed() -> None:
         "scaleUp",
         "ownerReferences",
         "finalizers",
+        "object.spec.maxReplicas == oldObject.spec.maxReplicas",
+        "object.spec.minReplicas == oldObject.spec.minReplicas",
+        "object.spec.behavior.scaleUp.selectPolicy == 'Disabled'",
+        "object.spec.behavior.scaleDown.selectPolicy == 'Disabled'",
+        "!has(object.spec.behavior.scaleUp.tolerance)",
+        "!has(object.spec.behavior.scaleDown.tolerance)",
     ]:
         assert needle in text, needle
+    # The actuator may not write the deletion cost: with it and a scale-down, the ReplicaSet
+    # would remove the quarantined pod and keep an unquarantined one.
+    assert "pod-deletion-cost" not in text
     assert "fluxcd" not in text
     assert binding["spec"]["policyName"] == "bladerunner-actuator-writes"
     assert _kustomized("vap-actuator-writes.yaml")
