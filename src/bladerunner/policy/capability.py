@@ -70,8 +70,9 @@ _ORDER_FIELDS: Final = frozenset(
     {"order_id", "kind", "session_id", "decision_id", "action", "target", "exp", "nonce"}
 )
 _GRANT_FIELDS: Final = _ORDER_FIELDS | {"expires_at"}
-# A ``grant_contain`` order also carries ``promoted``: the session was promoted to enforce (ADR-015).
-_PROMOTED_ACTION: Final = "grant_contain"
+# A ``grant_contain`` order, and the ``regrant`` of a session that holds contain, also carry
+# ``promoted``: the session was promoted to enforce (ADR-015).
+_PROMOTED_ACTIONS: Final = frozenset({"grant_contain", "regrant"})
 _TARGET_FIELDS: Final = frozenset({"kind", "namespace", "name", "uid"})
 
 
@@ -149,8 +150,8 @@ class OrderTarget:
 class Order:
     """One order. Granter orders (``KIND_GRANT``) have no ``decision_id``; actuator orders must.
     Only a granter order may carry ``expires_at``, the expiry of the binding it grants, and only a
-    ``grant_contain`` carries ``promoted`` (always True): the engine asks for contain only for a
-    session promoted to ``enforce`` (ADR-015 item 4)."""
+    ``grant_contain`` or a ``regrant`` carries ``promoted`` (always True): the engine asks for
+    contain, and regrants it, only for a session promoted to ``enforce`` (ADR-015 item 4)."""
 
     order_id: str
     kind: str
@@ -195,7 +196,7 @@ class Order:
         if self.promoted is not None:
             ok = ok and (
                 self.kind == KIND_GRANT
-                and self.action == _PROMOTED_ACTION
+                and self.action in _PROMOTED_ACTIONS
                 and self.promoted is True
             )
         if not ok:

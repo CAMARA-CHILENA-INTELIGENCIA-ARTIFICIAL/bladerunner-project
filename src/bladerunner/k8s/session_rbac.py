@@ -315,6 +315,33 @@ def contain_role(
     }
 
 
+def granted_scope(role: object) -> ContainScope:
+    """The scope a contain Role was granted on, read from its annotations (``contain_role``), or
+    ``ValueError``. The regrant checks it again and never moves it."""
+    metadata = role.get("metadata") if type(role) is dict else None
+    annotations = metadata.get("annotations") if type(metadata) is dict else None
+    if type(annotations) is not dict:
+        raise ValueError("not a contain Role")
+
+    def owner(key: str, uid_key: str) -> Owner | None:
+        name, uid = annotations.get(key), annotations.get(uid_key)
+        if name is None and uid is None:
+            return None
+        if type(name) is not str or type(uid) is not str:
+            raise ValueError("an owner annotation without its uid")
+        return Owner(name, uid)
+
+    pod = owner(TARGET_POD_ANNOTATION, TARGET_POD_UID_ANNOTATION)
+    if pod is None:
+        raise ValueError("a contain Role names its target pod")
+    return ContainScope(
+        pod=pod,
+        replicaset=owner(OWNER_REPLICASET_ANNOTATION, f"{OWNER_REPLICASET_ANNOTATION}-uid"),
+        deployment=owner(OWNER_DEPLOYMENT_ANNOTATION, f"{OWNER_DEPLOYMENT_ANNOTATION}-uid"),
+        hpa=owner(HPA_ANNOTATION, f"{HPA_ANNOTATION}-uid"),
+    )
+
+
 @dataclass(frozen=True)
 class ListedBinding:
     """What the granter reads of one listed rolebinding. A time it cannot read is None."""

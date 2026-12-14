@@ -15,7 +15,7 @@ import pytest
 
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.remote import read_grant_answer
-from tests.test_policy_grants import K_GRANT, POD, S1, UID, UNTIL, Granter, _registered
+from tests.test_policy_grants import K_GRANT, NOW, POD, S1, UID, UNTIL, Granter, _registered
 
 SCOPE: dict[str, Any] = {
     "pod": {"name": "agent-0", "uid": UID},
@@ -209,7 +209,7 @@ def _contained(granter: Granter, wall: list[float]) -> GrantSender:
 
 
 def test_a_granted_regrant_keeps_contain_until_the_new_expiry() -> None:
-    wall = [float(UNTIL - 1000)]
+    wall = [NOW]
     granter = RegrantGranter()
     sender = _contained(granter, wall)
     try:
@@ -238,7 +238,7 @@ def test_a_refused_regrant_ends_contain_at_the_old_expiry(
 ) -> None:
     """The granter left the contain Role to expire at its old ``expires-at``: the engine stops
     treating contain as granted then, though the session goes on."""
-    wall = [float(UNTIL - 1000)]
+    wall = [NOW]
     sender = _contained(RegrantGranter(answer), wall)
     try:
         assert sender.ask_regrant(S1, UNTIL + 1800, wait_s=5) == expected
@@ -252,7 +252,7 @@ def test_a_refused_regrant_ends_contain_at_the_old_expiry(
 def test_a_regrant_answering_another_scope_is_not_a_grant() -> None:
     """A regrant never moves the scope: one that answers another scope is not read as a grant
     (``unknown``), and contain ends at the old expiry."""
-    wall = [float(UNTIL - 1000)]
+    wall = [NOW]
     moved = {**SCOPE, "hpa": {"name": "agent-hpa", "uid": "3b5e7f9a-1111"}}
     sender = _contained(RegrantGranter(scope=moved), wall)
     try:

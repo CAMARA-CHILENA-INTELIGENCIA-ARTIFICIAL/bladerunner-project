@@ -32,10 +32,15 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
 * ``regrant`` (a signed TTL extension): for each Role and then each binding of the session,
   delete it with its uid as a precondition and create it again, in its own shape, with the
   order's ``expires_at``. A Role is made fresh only while the binding of its mode is there; with
-  no session binding at all nothing is touched (``nothing_to_regrant``). The contain Role's
-  owners are read again; if that is refused (the pod recreated, two HPAs), the contain Role and
-  binding are left to expire, the observe ones are still made fresh, and the answer is the
-  refusal. Never a patch: the granter holds no ``update`` or ``patch``;
+  no session binding at all nothing is touched (``nothing_to_regrant``). A regrant never widens
+  or moves the contain scope: contain is regranted only for an order marked ``promoted``
+  (``not_promoted``) whose target is the pod the contain Role was granted on, and only if the
+  granter's own reads still find the owners that Role's annotations name, no more and no fewer
+  (``scope_changed``: the pod or an owner recreated, an HPA added, removed or replaced). On a
+  refusal the contain Role and binding are left to expire at their ``expires-at``, nothing else
+  is deleted, the observe ones are still made fresh, and the answer is the refusal; a contain
+  regrant answers the scope, which the engine records. Never a patch: the granter holds no
+  ``update`` or ``patch``;
 * ``revoke``: lists the rolebindings of the namespace with the session's label and deletes each
   one whose ``roleRef`` is a session role, then the session's Roles (observe and contain), each
   with its uid as a precondition. It never touches a containment object: the isolation policy,
@@ -75,15 +80,18 @@ from bladerunner.k8s.session_rbac import (
     TARGET_POD_ANNOTATION,
     ContainScope,
     ListedBinding,
+    Owner,
     binding_name,
     bindings_path,
     contain_role,
+    granted_scope,
     is_session_ref,
     is_session_role,
     mode_of,
     read_binding,
     read_role,
     role_mode,
+    role_name,
     roles_path,
     session_binding,
     session_role,
@@ -109,6 +117,7 @@ ALREADY_GRANTED: Final = "already_granted"
 BINDING_MISMATCH: Final = "binding_mismatch"
 ROLE_MISMATCH: Final = "role_mismatch"
 NOT_PROMOTED: Final = "not_promoted"
+SCOPE_CHANGED: Final = "scope_changed"
 DONE: Final = frozenset({"granted", ALREADY_GRANTED, "regranted", "revoked"})
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -186,6 +195,8 @@ class Granter:
         try:
             if order.action == GRANT_CONTAIN:
                 return self._grant_contain(order, expires_at)
+            if order.action == REGRANT:
+                return self._regrant(order, expires_at)
             detail = self._carry_out(order, expires_at)
         except _Malformed:
             return GrantOutcome(False, "malformed_answer")
@@ -216,8 +227,6 @@ class Granter:
             for role in self._session_roles(order):
                 self._client.delete(f"{roles}/{role.name}", uid=role.uid)
             return "revoked"
-        if order.action == REGRANT:
-            return self._regrant(order, expires_at)
         try:
             self._create_role(order, expires_at)
         except Conflict:
@@ -250,21 +259,19 @@ class Granter:
             return GrantOutcome(False, detail)
         return GrantOutcome(True, detail, scope.answer(order.session_id))
 
-    def _regrant(self, order: Order, expires_at: int) -> str:
+    def _regrant(self, order: Order, expires_at: int) -> GrantOutcome:
         """Each Role and binding of the session made fresh in its own shape. See the module."""
         collection = bindings_path(order.target.namespace)
         roles = roles_path(order.target.namespace)
         bindings = self._session_bindings(order)
         modes = {mode_of(binding.role) for binding in bindings} - {None}
         if not modes:
-            return NOTHING_TO_REGRANT  # no Role is made fresh without a binding to use it
+            return GrantOutcome(False, NOTHING_TO_REGRANT)  # no Role without a binding to use it
         scope: ContainScope | None = None
         refusal: str | None = None
         if CONTAIN in modes:
             try:
-                scope = resolve_scope(
-                    self._client, order.target.namespace, order.target.name, order.target.uid
-                )
+                scope = self._granted_scope(order)
             except ScopeRefused as exc:
                 refusal = exc.reason  # contain is left to expire; observe is still regranted
                 modes.discard(CONTAIN)
@@ -286,8 +293,35 @@ class Granter:
             self._create(order, mode, expires_at)
             regranted = True
         if refusal is not None:
-            return refusal
-        return "regranted" if regranted else NOTHING_TO_REGRANT
+            return GrantOutcome(False, refusal)
+        if not regranted:
+            return GrantOutcome(False, NOTHING_TO_REGRANT)
+        answer = None if scope is None else scope.answer(order.session_id)
+        return GrantOutcome(True, "regranted", answer)
+
+    def _granted_scope(self, order: Order) -> ContainScope:
+        """The scope the contain Role was granted on, if the order is promoted, names that Role's
+        target pod and the granter's own reads still find the same owners; ``ScopeRefused``
+        otherwise (``not_promoted``, ``scope_changed``): a regrant never widens or moves it."""
+        if order.promoted is not True:
+            raise ScopeRefused(NOT_PROMOTED)
+        namespace = order.target.namespace
+        found = self._client.get(f"{roles_path(namespace)}/{role_name(order.session_id, CONTAIN)}")
+        try:
+            granted = granted_scope(found)
+        except ValueError:
+            raise ScopeRefused(SCOPE_CHANGED) from None
+        if granted.pod != Owner(order.target.name, order.target.uid):
+            raise ScopeRefused(SCOPE_CHANGED)
+        try:
+            now = resolve_scope(self._client, namespace, granted.pod.name, granted.pod.uid)
+        except ScopeRefused as exc:
+            if exc.reason == "malformed_answer":
+                raise
+            raise ScopeRefused(SCOPE_CHANGED) from None
+        if now != granted:
+            raise ScopeRefused(SCOPE_CHANGED)
+        return granted
 
     def _contain_role(self, order: Order, scope: ContainScope, expires_at: int) -> dict[str, Any]:
         return contain_role(

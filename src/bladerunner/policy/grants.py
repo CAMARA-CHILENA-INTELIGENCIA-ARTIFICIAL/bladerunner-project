@@ -17,7 +17,11 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
   waiter gave up before it left is never sent (``waiter_gone``); one already on its way is waited
   for to its answer, within the post's own timeout (V1 fix wave V5): what the engine records and
   what the cluster holds agree;
-* ``regrant`` when a signed extension is accepted;
+* ``regrant`` when a signed extension is accepted. For a session that holds contain it is
+  ``ask_regrant``: marked promoted and waited for as ``ask_contain``; a grant answers the same
+  scope (any other is ``unknown``), and only a grant moves the end of contain to the new expiry.
+  Otherwise the contain binding expires when it did, and ``contain_granted`` turns False then:
+  it holds only until the expiry last granted to the contain binding;
 * ``revoke`` when the session closes, is aborted or its TTL expires.
 
 Orders leave one at a time, in the order they were asked for, from the sender's thread
@@ -159,6 +163,7 @@ class GrantSender:
         self._retries: dict[str, _Retry] = {}  # grant_observe not yet acknowledged (W5)
         self._expiry: dict[str, int] = {}  # the latest expiry sent for each session
         self._contained: set[str] = set()  # sessions whose contain grant was granted
+        self._contain_until: dict[str, int] = {}  # the expiry granted to each contain binding
         self._scopes: dict[str, dict[str, object]] = {}  # the scope of each contain grant
         self._outcomes: deque[tuple[str, str, str]] = deque(maxlen=MAX_GRANT_OUTCOMES)
         self._wake = threading.Event()
@@ -188,8 +193,18 @@ class GrantSender:
         Returns the answer (``granted``, ``refused``, or ``unknown`` when no answer came and the
         binding may exist) and the sender's outcome. An order never sent is ``refused``: the
         cluster holds no binding, and the evidence says so."""
+        return self._ask(session_id, GRANT_CONTAIN, expires_at, wait_s)
+
+    def ask_regrant(self, session_id: str, expires_at: int, *, wait_s: float) -> tuple[str, str]:
+        """Regrant a session that holds contain (a signed extension), marked promoted, and wait
+        for the granter as ``ask_contain`` does. Only a ``granted`` answer moves the end of
+        contain to ``expires_at``; otherwise the contain binding expires when it did, and
+        ``contain_granted`` turns False then."""
+        return self._ask(session_id, REGRANT, expires_at, wait_s)
+
+    def _ask(self, session_id: str, action: str, expires_at: int, wait_s: float) -> tuple[str, str]:
         done = threading.Event()
-        pending = _Pending(session_id, GRANT_CONTAIN, expires_at, done, promoted=True)
+        pending = _Pending(session_id, action, expires_at, done, promoted=True)
         if not self._enqueue(pending):
             return REFUSED, NOT_QUEUED
         if not done.wait(wait_s):
@@ -203,15 +218,21 @@ class GrantSender:
         outcome = pending.outcome[0]
         if pending.ok == [True]:
             with self._lock:
-                if session_id not in self._revoked:
+                if session_id not in self._revoked and (
+                    action == GRANT_CONTAIN or session_id in self._contained
+                ):
                     self._contained.add(session_id)
+                    self._contain_until[session_id] = expires_at
             return GRANTED, outcome
         return (UNKNOWN if outcome == SEND_FAILED else REFUSED), outcome
 
     def contain_granted(self, session_id: str) -> bool:
-        """Whether the session's contain grant was granted and not revoked since."""
+        """Whether the session's contain grant was granted, not revoked since, and its binding
+        has not reached the expiry the granter last granted it (a refused regrant leaves it)."""
         with self._lock:
-            return session_id in self._contained
+            until = self._contain_until.get(session_id)
+            contained = session_id in self._contained
+        return contained and until is not None and self._clock() < until
 
     def contain_scope(self, session_id: str) -> dict[str, object] | None:
         """The scope the granter answered to the session's contain grant, until the revoke."""
@@ -225,6 +246,7 @@ class GrantSender:
         with self._lock:
             self._revoked[session_id] = None
             self._contained.discard(session_id)
+            self._contain_until.pop(session_id, None)
             self._scopes.pop(session_id, None)
             while len(self._revoked) > MAX_REVOKED:
                 self._revoked.popitem(last=False)
@@ -402,10 +424,11 @@ class GrantSender:
         self, session_id: str, action: str, target: OrderTarget, ok: bool, scope: object
     ) -> None:
         """Keep a contain grant's scope if it names the order's pod and the session's isolation
-        policy; ``ValueError`` otherwise (the answer is then not read as a grant)."""
+        policy, and a regrant's if it is the scope kept for the grant (a regrant never moves it);
+        ``ValueError`` otherwise (the answer is then not read as a grant)."""
         pod = scope.get("pod") if type(scope) is dict else None
         if (
-            action != GRANT_CONTAIN
+            action not in (GRANT_CONTAIN, REGRANT)
             or ok is not True
             or type(scope) is not dict
             or pod != {"name": target.name, "uid": target.uid}
@@ -413,6 +436,8 @@ class GrantSender:
         ):
             raise ValueError("the scope is not this grant's")
         with self._lock:
+            if action == REGRANT and self._scopes.get(session_id) != scope:
+                raise ValueError("a regrant answered another scope")
             if session_id not in self._revoked:
                 self._scopes[session_id] = dict(scope)
 

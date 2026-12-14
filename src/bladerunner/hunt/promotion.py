@@ -18,6 +18,9 @@ an abort), and the result is written under the lock again.
 * ``record_contain_grant`` writes the granter's answer to the contain grant the engine asks for
   once, at the promotion (``contain_grant``), with the scope the granter resolved (the target
   pod, its owners and the isolation policy, ADR-015 item 5): never for an ``observe`` session.
+* ``record_contain_regrant`` writes the granter's answer to each regrant of that contain grant
+  (a signed extension, ``contain_regrant``), with the new expiry and, for a grant, the scope. A
+  regrant never moves the scope; a refused one leaves contain to end at its old expiry.
 
 The verifier is bound once (``bind_promotion_verifier``); a session without one never promotes.
 """
@@ -42,7 +45,7 @@ if TYPE_CHECKING:
 
 # What a promotion verifier returns: the principals that signed, or None if it was not accepted.
 PromotionVerifier = Callable[["SessionInfo", str, "ApprovalRequest"], "tuple[str, ...] | None"]
-PROMOTION_TYPES: Final = ("mode_promoted", "promotion_rejected", "contain_grant")
+PROMOTION_TYPES: Final = ("mode_promoted", "promotion_rejected", "contain_grant", "contain_regrant")
 # The granter's answer to the contain grant asked for at the promotion.
 CONTAIN_ANSWERS: Final = frozenset({"granted", "refused", "unknown"})
 _OUTCOME_MAX: Final = 64
@@ -140,6 +143,27 @@ class _Promotion:
         ``policy.remote.read_grant_answer``), only with ``granted``. Only for a promoted session:
         ``PromotionRejected`` otherwise.
         """
+        payload = self._contain_payload(answer, outcome, scope)
+        return self._run(lambda: self._contain_grant(payload), PromotionRejected)
+
+    def record_contain_regrant(
+        self,
+        answer: str,
+        outcome: str,
+        expires_at: int,
+        scope: Mapping[str, object] | None = None,
+    ) -> str:
+        """Write the granter's answer to a regrant of the contain grant until ``expires_at``,
+        as ``record_contain_grant`` does, for each signed extension of a promoted session."""
+        if type(expires_at) is not int or expires_at <= 0:
+            raise ValueError("expires_at must be a positive integer")
+        payload = self._contain_payload(answer, outcome, scope)
+        payload["expires_at"] = expires_at
+        return self._run(lambda: self._contain_regrant(payload), PromotionRejected)
+
+    def _contain_payload(
+        self, answer: str, outcome: str, scope: Mapping[str, object] | None
+    ) -> dict[str, object]:
         if answer not in CONTAIN_ANSWERS:
             raise ValueError(f"answer must be one of {sorted(CONTAIN_ANSWERS)}")
         if scope is not None and (answer != "granted" or not isinstance(scope, Mapping)):
@@ -149,7 +173,7 @@ class _Promotion:
         payload: dict[str, object] = {"answer": answer, "outcome": outcome[:_OUTCOME_MAX]}
         if scope is not None:
             payload["scope"] = json.loads(json.dumps(dict(scope)))  # plain JSON values only
-        return self._run(lambda: self._contain_grant(payload), PromotionRejected)
+        return payload
 
     # --- Everything below runs inside _run ---
 
@@ -214,6 +238,13 @@ class _Promotion:
         citation = self._write(_session._SESSION, "contain_grant", dict(payload))
         self._contain_recorded = True
         return citation
+
+    def _contain_regrant(self, payload: Mapping[str, object]) -> str:
+        if not self._promoted:
+            raise PromotionRejected("contain is only regranted to a promoted session")
+        if self._current() is State.CLOSED:
+            raise PromotionRejected("the session is closed")
+        return self._write(_session._SESSION, "contain_regrant", dict(payload))
 
     def _reject_promotion(self, reason: str, actor: str) -> NoReturn:
         """Record why, within the caps of the no-proposal key and the session, and raise."""

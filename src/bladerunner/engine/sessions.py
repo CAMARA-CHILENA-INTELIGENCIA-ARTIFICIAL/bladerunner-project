@@ -24,7 +24,8 @@ container, which sends the engine each observation already normalized and redact
   the session opens, until its expiry, on the pod the resolver reports; ``revoke`` when it is
   aborted (asked for at once, sent from the sender's thread) and when ``sweep`` finds it closed
   in any other way (its TTL, a conclusion), which the sweep thread does every
-  ``SWEEP_PERIOD_S``; ``regrant`` until the new expiry when ``extend`` is accepted. The granter's
+  ``SWEEP_PERIOD_S``; ``regrant`` until the new expiry when ``extend`` is accepted (for a session
+  that holds contain, waited for and recorded, ``contain_regrant``). The granter's
   reaper deletes whatever these orders miss at its ``expires-at``.
 * The evidence quota (``EvidenceQuota``): one byte budget over every session of the process,
   open and closed, counted in blocks of ``BLOCK_BYTES`` as the kubelet counts the evidence
@@ -566,12 +567,26 @@ class EngineSessions:
         self, session_id: str, extra: timedelta, *, actor: str, approval: ApprovalRequest
     ) -> None:
         """Extend the session's TTL (``ExtensionRejected`` if refused), then regrant its
-        bindings until the new expiry."""
+        bindings until the new expiry. A session that holds contain is regranted marked promoted,
+        and the granter's answer is waited for and recorded (``contain_regrant``) with the scope
+        it answered: a regrant never moves it. If it was not granted, contain ends at its old
+        expiry: ``GrantSender.contain_granted`` is False from then on, and no action runs."""
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
         session.extend_ttl(extra, actor=actor, approval=approval)
-        self._grants.regrant(session_id, int(session.expires_at.timestamp()))
+        until = int(session.expires_at.timestamp())
+        if not self._grants.contain_granted(session_id):
+            self._grants.regrant(session_id, until)
+            return
+        answer, outcome = self._grants.ask_regrant(session_id, until, wait_s=GRANT_WAIT_S)
+        scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
+        try:
+            session.record_contain_regrant(answer, outcome, until, scope)
+        except (PromotionRejected, EvidenceError) as exc:
+            logger.error(
+                "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
+            )
 
     def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> None:
         """Promote the session to ``enforce`` with a signed ``promote_enforce`` approval

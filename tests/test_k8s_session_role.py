@@ -49,7 +49,7 @@ def _envelope(action: str, expires_at: int | None = None) -> bytes:
         target=POD,
         now=NOW,
         expires_at=expires_at,
-        promoted=True if action == "grant_contain" else None,
+        promoted=True if action in ("grant_contain", "regrant") else None,
     )
     return sign_order(K_GRANT, order)
 
@@ -327,8 +327,9 @@ def test_regrant_without_a_binding_leaves_the_session_role_alone() -> None:
 
 
 def test_regrant_with_only_the_contain_binding_left_leaves_the_observe_role_alone() -> None:
-    """e2 re-review N5: the observe Role is made fresh only for an observe binding that uses it;
-    with only the contain binding left, a regrant refreshes that binding and touches no Role."""
+    """The observe Role is made fresh only for an observe binding that uses it. With only the
+    contain binding left and no contain Role to read the granted scope from, the regrant cannot
+    check that scope: contain is left to expire (``scope_changed``) and nothing is touched."""
     from bladerunner.k8s.session_rbac import binding_name
 
     contain = binding_name(SESSION, "contain")
@@ -350,6 +351,7 @@ def test_regrant_with_only_the_contain_binding_left_leaves_the_observe_role_alon
             },
         }
     )
-    assert _granter(spy).perform(_envelope("regrant", UNTIL)) == GrantOutcome(True, "regranted")
-    writes = [(m, p) for m, p, _ in spy.calls if m != "GET"]
-    assert writes == [("DELETE", f"{BINDINGS}/{contain}"), ("POST", BINDINGS)]
+    assert _granter(spy).perform(_envelope("regrant", UNTIL)) == GrantOutcome(
+        False, "scope_changed"
+    )
+    assert [(m, p) for m, p, _ in spy.calls if m != "GET"] == []
