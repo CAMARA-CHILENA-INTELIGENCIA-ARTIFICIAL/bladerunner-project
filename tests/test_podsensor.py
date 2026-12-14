@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from bladerunner.podsensor import sensor
 
@@ -1003,6 +1005,9 @@ _SHAPES = {
     "jwt": ("", "ey" + "J" + _ALNUM[:20] + "." + _ALNUM[:20] + "." + _ALNUM[:20]),
     "bearer": ("Bear" + "er ", _ALNUM[:30]),
     "assigned": ("", "pa" + "ss=" + _ALNUM[:30]),
+    # a quoted value holds spaces: cut inside its second word, its first one must not survive
+    "single_quoted": ("pa" + "ss='", "Q7w9 Zx3Kp2 Lm8Nv4 Bc6Hd1'"),
+    "double_quoted": ("PASS" + 'WORD="', 'Q7w9 Zx3Kp2 Lm8Nv4 Bc6Hd1"'),
 }
 
 
@@ -1011,8 +1016,8 @@ _SHAPES = {
 def test_no_known_token_shape_survives_a_cut_as_a_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, limit: str
 ) -> None:
-    """Each shape, cut after its first eight characters, by either limit: nothing of what was
-    kept of it reaches the output."""
+    """Each shape, cut after the first eight characters of its value, by either limit: no word
+    of what was kept of it reaches the output."""
     head, value = _SHAPES[name]
     kept = (head + value)[: len(head) + 8]
     if limit == "item":
@@ -1027,8 +1032,59 @@ def test_no_known_token_shape_survives_a_cut_as_a_prefix(
     _process(proc, 9, argv)
     _, events = _run(proc, tmp_path)
     (data,) = [e["data"] for e in events if e["kind"] == "exec"]
-    assert value[:8] not in json.dumps(data)
+    written = json.dumps(data)
+    assert [word for word in value[:8].split() if word in written] == []
     assert data["truncated"] is True
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_a_quoted_value_cut_inside_leaves_no_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quote: str
+) -> None:
+    """A quoted value may hold spaces: once a cut takes its closing quote, no pattern sees it,
+    so the cut hides from its opening quote, not from the last space only."""
+    monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 0)
+    monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+    value = "plover quartz zephyr walrus"
+    item = "pa" + "ss=" + quote + value + quote
+    pad = "." * (1024 - len(b"tool\0") - len("pass=") - len("plover quartz ze") - 2) + " "
+    proc = _proc(tmp_path)
+    _process(proc, 9, [b"tool", (pad + item).encode()])
+    _, events = _run(proc, tmp_path)
+    (data,) = [e["data"] for e in events if e["kind"] == "exec"]
+    written = json.dumps(data)
+    assert "plover" not in written and "quartz" not in written
+    assert data["argv"][1] == pad + "pa" + "ss=" + sensor.OMITTED
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    words=st.lists(st.text("abcdefgh", min_size=4, max_size=8), min_size=2, max_size=5),
+    quote=st.sampled_from(["'", '"']),
+    data=st.data(),
+)
+def test_a_quoted_value_cut_anywhere_keeps_none_of_its_words(
+    words: list[str], quote: str, data: st.DataObject
+) -> None:
+    """Wherever a byte cut falls inside a quoted value with spaces, none of its words is kept."""
+    value = " ".join(words)
+    head = "tool\0pa" + "ss=" + quote
+    raw = (head + value + quote + "\0").encode()
+    cut = data.draw(st.integers(len(head) + 1, len(head) + len(value)))
+    argv, _ = sensor._bounded_argv(raw[:cut], True)
+    assert argv[1] == "pa" + "ss=" + sensor.OMITTED
+
+
+@settings(max_examples=300, deadline=None)
+@given(st.text("ab '\"=\t", max_size=30))
+def test_the_sensor_and_the_controller_hide_the_same_part_of_a_cut(text: str) -> None:
+    """The sensor cannot import the controller's rule, so it holds a copy: both hide the same
+    part of a cut text."""
+    from bladerunner.hunt.redaction import _start_of_cut
+
+    start = _start_of_cut(text)
+    expected = text[:start] + sensor.OMITTED if start < len(text) else text
+    assert sensor._hide_cut(text) == expected
 
 
 # --- the read budget: half of it goes to re-checks ------------------------------------------------

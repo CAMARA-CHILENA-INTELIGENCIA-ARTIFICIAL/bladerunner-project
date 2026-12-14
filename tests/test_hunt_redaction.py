@@ -1257,6 +1257,19 @@ def test_a_secret_cut_by_the_normalizer_is_hidden_whole(name: str) -> None:
         assert record["quoted"].startswith("a" * 100)
 
 
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_a_quoted_value_cut_inside_leaves_no_prefix(quote: str) -> None:
+    """A quoted value may hold spaces: once the normalizer's cut takes its closing quote, the cut
+    hides from its opening quote, not from the last space only."""
+    secret = "pa" + "ss=" + quote + "plover quartz zephyr walrus" + quote
+    stored = pipeline({"t": cut_text(secret, len("pass=") + len("plover quartz ze") + 1)})
+    record = stored["fields"]["t"]
+    assert record["truncated"] is True
+    written = json.dumps(stored)
+    assert "plover" not in written and "quartz" not in written
+    assert re.fullmatch("a+ " + "pa" + "ss=" + PRINT, record["quoted"])
+
+
 def test_only_the_word_at_the_cut_is_hidden() -> None:
     stored = pipeline({"t": " " * (LIMITS.text - 100) + "z" * 200})
     assert re.fullmatch(" " * (LIMITS.text - 100) + PRINT, stored["fields"]["t"]["quoted"])
