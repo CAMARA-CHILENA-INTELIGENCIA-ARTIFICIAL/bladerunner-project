@@ -309,6 +309,24 @@ def test_the_promotion_records_the_granter_answer(
         assert recorded["scope"]["pod"] == {"name": "suspect-0", "uid": UID}
 
 
+def test_the_contain_grant_records_the_expiry_it_asked_for(tmp_path: Path) -> None:
+    # A signed extension that lands while the answer is awaited regrants contain unpromoted, and
+    # the granter keeps the old expiry: the evidence must say when contain ends.
+    rig = Rig(tmp_path, promotion_verifiers=lambda session: accept_promotion)
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        session = rig.sessions._session(session_id)
+        assert session is not None
+        until = int(session.expires_at.timestamp())
+        rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)
+    finally:
+        rig.grants.close()
+    (recorded,) = _events(rig, session_id, "contain_grant")
+    (order,) = [o for o in rig.granter.orders if o["action"] == "grant_contain"]
+    assert recorded["expires_at"] == order["expires_at"] == until
+
+
 def test_contain_is_never_asked_for_an_observe_session(tmp_path: Path) -> None:
     rig = Rig(tmp_path, promotion_verifiers=lambda session: lambda info, actor, request: None)
     rig.grants.start()
