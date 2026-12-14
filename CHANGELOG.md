@@ -226,6 +226,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   scan's argv budget is spent), the word at the cut is omitted whole before the `[truncated]`
   mark: a token split there matched no pattern, and its first characters reached the node's log
   and the evidence. A cut that falls between two items hides nothing.
+- A flood of new processes no longer hides an `exec` from the pod sensor. Half of each scan's
+  reads (of cmdlines whose first 4 KiB are full) are kept for the processes checked longest ago,
+  and what either side leaves unused goes to the other: before, new processes were always read
+  first, so with more than 128 of them a scan an `exec` under a known pid went unreported for as
+  long as the flood lasted. A re-check of N processes now waits at most ⌈N/64⌉ scans.
+- The sensor stream refuses a line whose `ts` is not finite (`NaN`, `Infinity`; `json.loads`
+  accepts both) with its own reason (`rejected_ts`, declared DEGRADED `line_rejected`); an integer
+  too large for a float is still kept as its text. The pod sensor never writes a non-finite number.
 - Phase M1-C, V1 fix wave (2026-12-13; the phase's independent code, QA and adversarial
   security reviews). V1 (security I1): four sleeping processes with large argv no longer blind
   the pod sensor in silence. It reads, parses and redacts a process's argv once, when the process

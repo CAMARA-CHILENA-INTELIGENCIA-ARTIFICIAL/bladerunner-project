@@ -441,8 +441,10 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   program's name or any byte of the first 64 KiB of argv; an `exec` of a file with the same name
   and the same first 64 KiB of argv is not. The first 4 KiB of every cmdline are read at each
   scan; a cmdline whose first 4 KiB are full is read up to 64 KiB for its hash, within 8 MiB a
-  scan, the processes checked longest ago first; past the budget the rest wait for the next scan
-  and the sensor declares DEGRADED `read budget reached` (an `exec` that kept
+  scan; past the budget the rest wait for a later scan and the sensor declares DEGRADED `read
+  budget reached`. Half of each scan's reads go to the processes checked longest ago, and what
+  either side leaves unused goes to the other, so a flood of new processes with a full first
+  4 KiB delays the re-check of N processes by at most ⌈N/64⌉ scans (an `exec` that kept
   the first 4 KiB of argv had gone unreported). One scan parses at most 256 KiB of new argv
   (past it, each new process gets its first 1 KiB, marked `truncated`). Each heartbeat carries
   `poll_s`, the longest time between the starts of two scans since the last one; past 10 s the

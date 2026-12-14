@@ -32,8 +32,10 @@ parsed and redacted once, when it is new. An ``exec`` under the same pid is new 
 changes the program's name or any byte of the first ``MAX_CMDLINE_BYTES`` of its argv; one that
 changes neither is not reported. The cmdline of every process is read up to ``MAX_KEY_BYTES``
 at each scan; one whose first ``MAX_KEY_BYTES`` are full is read up to ``MAX_CMDLINE_BYTES``
-for its hash, within ``MAX_SCAN_READ_BYTES`` a scan, the ones checked longest ago first; past
-it the rest are left for the next scan, declared DEGRADED (``read budget reached``). One scan
+for its hash, within ``MAX_SCAN_READ_BYTES`` a scan; past it the rest wait for a later scan,
+declared DEGRADED (``read budget reached``). ``RECHECK_SHARE`` (half) of each scan's reads go to
+the processes checked longest ago, and what either side leaves unused goes to the other: a flood
+of new processes delays the re-check of ``N`` processes by at most ``ceil(N / 64)`` scans. One scan
 parses at most ``MAX_SCAN_ARGV_BYTES`` of new argv, past which each new process gets its first
 ``MIN_ARGV_BYTES``, marked ``truncated``. Each heartbeat carries ``poll_s``, the longest time
 between the starts of two scans since the last one: the window in which a process could come and
@@ -72,6 +74,7 @@ MAX_CMDLINE_BYTES = 64 * 1024  # of a new process's cmdline: a line holds no mor
 MAX_SCAN_ARGV_BYTES = 256 * 1024  # of new argv parsed in one scan
 MAX_SCAN_READ_BYTES = 8 * 1024 * 1024  # of cmdlines read in full for their hash in one scan
 MIN_ARGV_BYTES = 1024  # of a new process's cmdline once the scan's budget is spent
+RECHECK_SHARE = 0.5  # of the read budget kept for the processes already checked
 MAX_SEEN = 65536
 OMITTED = "[omitted]"
 TRUNCATED = "[truncated]"
@@ -316,12 +319,16 @@ def _processes(
             keys[pid] = _proc_key(pid, identity, head)
         else:
             full.append((checked.get(pid, -1), pid, folder, identity))
-    reads, deferred = MAX_SCAN_READ_BYTES, 0
-    for _, pid, folder, identity in sorted(full):  # the ones checked longest ago first
-        if reads < MAX_CMDLINE_BYTES:
-            deferred += 1
-            continue
-        reads -= MAX_CMDLINE_BYTES
+    # The reads are shared: ``RECHECK_SHARE`` of them is kept for the processes already checked,
+    # the ones checked longest ago first, and the rest go to new ones in pid order; what one side
+    # leaves unused goes to the other. A flood of new processes cannot hold back a re-check.
+    recheck = sorted(item for item in full if item[0] >= 0)
+    new = [item for item in full if item[0] < 0]
+    reads = MAX_SCAN_READ_BYTES // MAX_CMDLINE_BYTES
+    old = min(len(recheck), max(int(reads * RECHECK_SHARE), reads - len(new)))
+    fresh = min(len(new), reads - old)
+    deferred = len(full) - old - fresh
+    for _, pid, folder, identity in recheck[:old] + new[:fresh]:
         try:
             keys[pid] = _proc_key(pid, identity, _read_head(folder / "cmdline", MAX_CMDLINE_BYTES))
         except OSError:

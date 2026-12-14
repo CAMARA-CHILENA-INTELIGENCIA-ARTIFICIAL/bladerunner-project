@@ -119,5 +119,5 @@ def test_the_guides_state_the_sensor_read_budget_share() -> None:
     """A flood of new processes cannot hold back a re-check: the guides say how the budget is
     shared, not that the rest simply wait for the next scan."""
     for name in ("SECURITY.md", "docs/deployment.md"):
-        text = " ".join((ROOT / name).read_text(encoding="utf-8").split())
+        text = " ".join((ROOT / name).read_text(encoding="utf-8").split()).lower()
         assert RECHECK_SHARE_RULE in text, f"{name} does not state the read budget share"
