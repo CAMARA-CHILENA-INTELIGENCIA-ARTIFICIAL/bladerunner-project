@@ -12,7 +12,9 @@ name another Deployment.
    (StatefulSet, DaemonSet, Job) gets no owner rule.
 3. The ReplicaSet's controller, if it is an ``apps`` Deployment, the same way.
 4. ``LIST`` the HPAs of the namespace (``autoscaling/v2``): the one whose ``scaleTargetRef`` is that
-   Deployment. None: no HPA rule; more than one: ``ambiguous_hpa``.
+   Deployment. None: no HPA rule; more than one: ``ambiguous_hpa``. An HPA that targets the
+   ReplicaSet, or the Deployment through another group than ``apps``, is not found: no HPA
+   rule, so no HPA pin (fails closed).
 
 An answer that is not shaped as expected is ``malformed_answer``. An API error propagates
 (``ApiError``, ``KubeError``) and the granter codes it.

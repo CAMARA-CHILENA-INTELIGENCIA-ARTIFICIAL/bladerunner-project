@@ -213,18 +213,42 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   policies pin the Role's shape (`bladerunner-session-role`), its binding
   (`bladerunner-session-rolebinding`), the one Calico policy the actuator may create or delete
   (`bladerunner-isolation-policy`) and the fields it may change (`bladerunner-actuator-writes`:
-  never an image, a template or a replica count). Revoke, the reaper and the emergency shutdown
-  runbook delete the contain Role and binding, never the containment.
+  never an image, a template, `spec.replicas`, an HPA's `minReplicas` or `maxReplicas`, or the
+  pod deletion cost; the HPA pin is `selectPolicy: Disabled` in both directions of its behaviour,
+  every other behaviour field as it was). Raising an HPA's bounds would scale out the suspect into
+  pods that carry no quarantine label; a low deletion cost with a scale-down would let the
+  ReplicaSet remove the quarantined pod. A signed extension regrants contain only for an order
+  marked promoted and never widens or moves its scope: the granter checks the scope its contain
+  Role names again with its own reads, and anything added, removed or changed is refused
+  (`scope_changed`), leaving contain to expire at its old expiry; the engine records the answer
+  (`contain_regrant`) and stops treating contain as granted from then on. Revoke, the reaper and
+  the emergency shutdown runbook delete the contain Role and binding, never the containment; the
+  runbook prints what each contain Role named before deleting it.
 - Residual risks of the contain grant (ADR-015, consequences), accepted for M1:
   - without the `bladerunner-isolation-policy` admission policy or its binding, the actuator can
     create any Calico network policy in the namespace while a contain binding lives;
     `deploy/kind/up.sh` checks that binding, and the policy fails closed;
   - the policy cannot check that the session in the isolation policy's name is the Role's
-    session: what is left is an extra deny on pods already labelled for quarantine;
+    session: while a contain binding lives the actuator may create well-formed isolation policies
+    for other session ids. What is left is an extra deny on pods already labelled with that
+    session's quarantine value, clutter (or a quota exhausted) in the namespace, and a policy
+    made ahead for a later session, whose own create then finds it (same shape, nothing lost);
+  - the actuator may remove the target's quarantine label, or change its value, while it holds
+    the grant: that undoes the isolation. It is no more than the `delete` it already holds on
+    `br-<session>-isolate`, and it ends at revoke or at the reaper;
   - the `bladerunner-session-role` policy cannot check that the Deployment or HPA it admits are
     the target's real owners: it trusts the granter's reads, as the annotations record them;
-  - an HPA created after the grant is not covered: the Role names the HPA that existed then (a
-    signed extension reads the owners again);
+  - an HPA created after the grant is not covered: the Role names the HPA that existed then, and
+    a signed extension refuses to add it (`scope_changed`, contain then expires);
+  - a suspect that may create HPAs in its namespace can block the contain grant, and any regrant
+    of it, by adding a second HPA on its Deployment (`ambiguous_hpa`, `scope_changed`):
+    containment then fails closed into "not achievable". The test agent's ServiceAccount holds
+    no such right. An HPA that targets the ReplicaSet directly, or the Deployment through an API
+    group other than `apps`, is not found either: there is then no HPA rule, and no HPA pin;
+  - the HPA pin on an HPA that had no behaviour admits exactly the defaults the API fills in
+    (`autoscaling/v2`, measured on Kubernetes 1.37): a later change of those defaults refuses the
+    pin, it never widens it. The Deployment's spec is compared field by field: a `DeploymentSpec`
+    field that a later Kubernetes adds is not compared;
   - the granter's `get` on pods lets it read the literal `env` of the pods of the huntable
     namespaces (no Secret, but any value set inline);
   - the isolation targets `crd.projectcalico.org/v1` only: `projectcalico.org/v3` through the

@@ -24,8 +24,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
   Role. The granter's answer carries the scope (`GrantOutcome.scope`, read strictly by
   `policy.remote.read_grant_answer`); `GrantSender.contain_scope` keeps it when it names the order's
   pod and the session's isolation policy, and the engine records it in the `contain_grant` event.
-  `regrant` makes each Role fresh in its own shape, reading the owners again; if that is refused,
-  the contain Role and binding are left to expire and the observe ones are still regranted.
+  `regrant` makes each Role fresh in its own shape and never widens or moves the contain scope:
+  contain is regranted only for an order marked `promoted` (`not_promoted`) whose target is the
+  pod the contain Role names, and only if the granter's own reads find exactly the owners the
+  Role's annotations name (`scope_changed` for a pod or owner recreated, an HPA added, removed or
+  replaced); on a refusal the contain Role and binding are left to expire and the observe ones
+  are still regranted. A contain regrant answers the scope. The engine regrants a session that
+  holds contain with `GrantSender.ask_regrant` (marked promoted, waited for), records the answer
+  in a `contain_regrant` event (the new expiry and, for a grant, the scope, which must be the one
+  kept for the grant), and `contain_granted` holds only until the expiry last granted to the
+  contain binding, so a refused regrant ends contain at its old expiry.
   Revoke, the reaper and the emergency shutdown runbook delete `br-<session>-contain` too and never
   a containment object. The granter gains `get` on pods, ReplicaSets and Deployments and `list` on
   HPAs in the huntable namespaces.
@@ -38,12 +46,20 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `br-<session>-isolate`, selector exactly the session's quarantine label, types Ingress and Egress,
   one `Deny` each way with no source, destination or other match, order 10, no service account
   selector); new `bladerunner-actuator-writes` limits the actuator's updates by field (pod: only the
-  quarantine label, `bladerunner.io/` annotations and the pod deletion cost; Deployment: only
-  `spec.paused` and `bladerunner.io/` annotations; HPA: only `minReplicas`, `maxReplicas`, the
-  scale-down behaviour and `bladerunner.io/` annotations; never owner references or finalizers).
+  quarantine label and `bladerunner.io/` annotations, never the pod deletion cost; Deployment:
+  only `spec.paused` and `bladerunner.io/` annotations; HPA: only the pin, `selectPolicy:
+  Disabled` in both directions of the behaviour with every other behaviour field as it was (or
+  the API's defaults, without a tolerance, on an HPA that had none), and `bladerunner.io/`
+  annotations, never `minReplicas` or `maxReplicas`; never owner references or finalizers).
+  `tests/integration/test_actuator_writes_kind.py` checks on kind that the actuator cannot move an
+  HPA's bounds or set the deletion cost, and pins an HPA by its behaviour only.
 - The emergency shutdown runbook deletes the contain Roles (`^br-hs-[0-9a-f]{16}-(observe|contain)$`),
-  lists the isolation policies left in place, read only, and has a "What stays in place" section
-  with the command that removes each piece of containment.
+  printing first, read only, what each one names (the target pod and its uid, the ReplicaSet,
+  the Deployment, the HPA and the isolation policy). Its last step lists, read only, the
+  containment left in place with the command that undoes each item: what the contain Roles named,
+  the isolation policies, the pods with the quarantine label, the paused Deployments and the HPAs
+  pinned in both directions; a listing that fails is named with kubectl's error. Its "What stays
+  in place" section gives the same commands.
 - A test signer on kind. `deploy/kind/up.sh` makes one ed25519 key under
   `.tools/kind-bladerunner/signer/` (git-ignored, owner-only) and adds its public half, as
   `kind-operator@operator`, to a copy of `allowed_signers` in its work folder that goes to the

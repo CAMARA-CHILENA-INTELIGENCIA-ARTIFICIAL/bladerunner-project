@@ -72,7 +72,10 @@ also deploys the benign test agent (`deploy/k8s/test-agent`, TASK-014 E6) with a
 Secret `fake-creds` made at deploy time, never committed. The engine orders `grant_observe` when a session opens, `grant_contain` once
 when a signed promotion to `enforce` is accepted (marked `promoted`; the granter refuses it
 otherwise, and answers the scope it resolved, which the engine records),
-`regrant` on a signed extension and `revoke` when the session closes, is aborted or expires. A
+`regrant` on a signed extension (marked `promoted` for a session that holds contain, which is
+waited for and recorded; the granter never widens or moves the contain scope, `scope_changed`,
+and a refused one ends contain at its old expiry) and `revoke` when the session closes, is
+aborted or expires. A
 revoke the granter does not acknowledge is retried with backoff (0.5 s up to 15 s) until it is,
 or until the binding's expiry; the engine's `status` shows those still pending
 (`pending_revokes`). Every binding carries its `bladerunner.io/expires-at`, and the granter's
