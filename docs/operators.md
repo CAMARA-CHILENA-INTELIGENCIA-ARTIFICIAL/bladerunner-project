@@ -133,11 +133,14 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   pod refuse it (`promotion_rejected`; the reason is in the evidence). Anything signed before the
   promotion is stale after it. There is no demotion: an `enforce` session ends by close, abort or
   TTL. At the promotion the engine asks the granter for the contain binding once and records its
-  answer (`contain_grant`); an open proposal is evaluated again on a new checkpoint.
+  answer (`contain_grant`); the reply shows it as `contain` (`answer` `granted`, `refused` or
+  `unknown`, and the sender's `outcome`). A session in `enforce` whose contain was not granted
+  runs no action. An open proposal is evaluated again on a new checkpoint.
   The request prints the bytes to sign (payload v2, action `promote_enforce`); sign them with
   `bladerunner approve` and send the bytes and the signature back with `--signed`. One person's
-  signature is enough. The contain Role `br-<session>-contain` exists from the promotion until
-  the session closes, is aborted or expires; the granter refuses a contain order that is not
+  signature is enough. When it is granted, the contain Role `br-<session>-contain` exists from the
+  promotion until the session closes, is aborted or expires, or until the expiry it was last
+  granted to, if a signed extension's regrant of it was refused; the granter refuses a contain order that is not
   marked as promoted. On the local kind cluster the key `deploy/kind/up.sh` makes under
   `.tools/` signs for `kind-operator@operator`; it is a test key and a real deployment never
   lists it.

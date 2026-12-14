@@ -65,8 +65,9 @@
   - Partly applied, then cancelled: the `canceled_partial` above must not end as the
     `apply_failed` label in the evidence (`k8s/actuator.py`, `hunt/engine_gate.py`).
   - **Resolved:** the contain grant is asked once, at the promotion, and the granter's answer,
-    with the scope it resolved, is recorded (`contain_grant`); the engine treats contain as granted
-    only on a recorded `granted`. As it stood:
+    with the scope it resolved, is recorded (`contain_grant`) and shown in the promote reply; the
+    engine treats contain as granted only on the granter's `granted` answer, which it keeps in
+    memory (if recording it fails, the log keeps it). As it stood:
   - A contain grant's `started` flag (V1 fix wave, V5) is set before the granter resolves the
     target, and the extra wait for a started grant is bounded (`timeout_s + 1`): a client that
     times out after that may report "not granted" for a grant the granter applied. Before rungs

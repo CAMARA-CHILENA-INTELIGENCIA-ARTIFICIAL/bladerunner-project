@@ -333,12 +333,13 @@ class Operations:
         actor = _text(args, "actor", ACTOR)
         approval = _approval(args)
         try:
-            self._sessions.promote(session_id, actor=actor, approval=approval)
+            answer, outcome = self._sessions.promote(session_id, actor=actor, approval=approval)
         except KeyError:
             raise RequestRefused("no_session") from None
         except PromotionRejected:
             raise RequestRefused("promotion_rejected") from None
-        return self._status(session)
+        # The mode alone says nothing of contain: no action runs unless the granter granted it.
+        return {**self._status(session), "contain": {"answer": answer, "outcome": outcome}}
 
     def extend(self, args: Mapping[str, object]) -> object:
         _keys(args, "session_id", "actor", "extra_s", "request", "signatures")

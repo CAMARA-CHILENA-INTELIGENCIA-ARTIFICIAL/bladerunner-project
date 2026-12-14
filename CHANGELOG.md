@@ -136,6 +136,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   actuator prefixes the detail when a call had returned before the failure). A failure before any
   call stays `apply_failed`. A failure of the first call that may have applied (a lost answer, a
   5xx, an unexpected error) is `partial_` too; a 409, 422 or other 4xx refusal stays clean.
+- `session.promote` (and `bladerunner-ctl hunt promote --signed`) answers the granter's answer to
+  the contain grant as `contain` (`answer` and `outcome`) next to the mode: a session in `enforce`
+  whose contain was refused or got no answer is no longer shown as if it could act.
 - The windows read a sensor's generation with the same parser as the engine
   (`hunt.sensor_names.parse_sensor_name`): a session id of digits only no longer reads as a later
   generation, which kept a generation-0 `UNAVAILABLE` from being cleared by its extension's sensor.

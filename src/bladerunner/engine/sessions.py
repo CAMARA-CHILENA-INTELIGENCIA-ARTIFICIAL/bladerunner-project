@@ -605,9 +605,10 @@ class EngineSessions:
                 "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
             )
 
-    def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> None:
+    def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> tuple[str, str]:
         """Promote the session to ``enforce`` with a signed ``promote_enforce`` approval
-        (``PromotionRejected`` if refused; ``KeyError`` if it is not open).
+        (``PromotionRejected`` if refused; ``KeyError`` if it is not open). Returns the granter's
+        answer to the contain grant and the sender's outcome, which the operator is shown.
 
         Then, once (ADR-015 item 4): ask the granter for the contain binding, marked promoted, and
         record its answer and the scope it resolved (``contain_grant``); and evaluate an open proposal again, on a new
@@ -618,7 +619,7 @@ class EngineSessions:
             raise KeyError(session_id)
         session.promote(actor=actor, approval=approval)
         if session.mode is not Mode.ENFORCE:  # explicit: an observe session never holds contain
-            return
+            return "refused", "not_promoted"
         until = int(session.expires_at.timestamp())
         answer, outcome = self._grants.ask_contain(session_id, until, wait_s=GRANT_WAIT_S)
         scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
@@ -629,6 +630,7 @@ class EngineSessions:
                 "%s: the contain answer was not recorded: %s", session_id, type(exc).__name__
             )
         self._evaluate_again(session_id, session, engine)
+        return answer, outcome
 
     def _evaluate_again(self, session_id: str, session: HuntSession, engine: PolicyEngine) -> None:
         """The open proposal, if any, decided again after the promotion, on a new checkpoint."""
