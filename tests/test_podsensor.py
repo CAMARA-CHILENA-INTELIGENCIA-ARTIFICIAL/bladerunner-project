@@ -1300,6 +1300,28 @@ def test_a_quote_that_ends_a_cut_text_closes_nothing(item: str) -> None:
     assert not any(marker in argv[1] for marker in "QZXJV"), argv
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        "db_sec" + "ret = JQQ'JQXX XVZ QV' after",
+        "pa" + 'ss=QZ"VX JQ"',
+        "pass" + "word: QZ'VX JQ' after",
+    ],
+)
+def test_a_quote_glued_to_an_unquoted_value_continues_it(item: str) -> None:
+    """A shell reads ``x'a b'`` as one word, so the quoted part glued to an unquoted value is
+    omitted with it, in the node's log and in the stored evidence."""
+    from bladerunner.hunt.events.normalizer import normalize
+    from bladerunner.hunt.redaction import Redactor
+
+    (out,) = sensor._redact([item])
+    event = normalize(
+        "pod", "exec", {"argv": ["app", out], "pid": 9, "uid": 1}, fingerprint=lambda t: "x"
+    ).event
+    stored = json.dumps(Redactor(b"k").redact(event).content)
+    assert not any(marker in out + stored for marker in "QZXJV"), out
+
+
 GLUED_REOPEN = [
     "pa" + 'ss="QZX"J" VQZ XJV ZQJ"',
     "pass" + 'word: "QZX"J" VQZ XJV ZQJ"',
