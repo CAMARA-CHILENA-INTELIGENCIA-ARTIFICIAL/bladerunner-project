@@ -37,7 +37,9 @@ declared DEGRADED (``read budget reached``). ``RECHECK_SHARE`` (half) of each sc
 the processes checked longest ago, and what either side leaves unused goes to the other: a flood
 of new processes delays the re-check of ``N`` processes by at most ``ceil(N / 64)`` scans. One scan
 parses at most ``MAX_SCAN_ARGV_BYTES`` of new argv, past which each new process gets its first
-``MIN_ARGV_BYTES``, marked ``truncated``. Each heartbeat carries ``poll_s``, the longest time
+``MIN_ARGV_BYTES``, marked ``truncated``. One scan reports at most ``MAX_NETS_PER_SCAN`` new
+connections, after its ``exec`` events; past it the rest wait for the next scan, declared DEGRADED
+(``net cap reached``). Each heartbeat carries ``poll_s``, the longest time
 between the starts of two scans since the last one: the window in which a process could come and
 go unseen. A poll longer than ``SCAN_SLOW_S`` sends the heartbeat at once, and the reader declares
 it (DEGRADED ``scan_slow``).
@@ -75,6 +77,7 @@ MAX_SCAN_ARGV_BYTES = 256 * 1024  # of new argv parsed in one scan
 MAX_SCAN_READ_BYTES = 8 * 1024 * 1024  # of cmdlines read in full for their hash in one scan
 MIN_ARGV_BYTES = 1024  # of a new process's cmdline once the scan's budget is spent
 RECHECK_SHARE = 0.5  # of the read budget kept for the processes already checked
+MAX_NETS_PER_SCAN = 64  # new connections reported in one scan; the rest wait for the next
 MAX_SEEN = 65536
 OMITTED = "[omitted]"
 TRUNCATED = "[truncated]"
@@ -109,7 +112,7 @@ _COLON = re.compile(
 )
 # Well-known token prefixes, each where no letter or digit stands before it (V6, security M3).
 # A JWT only after a character that cannot be part of it, as the controller's stage: after a
-# ``-`` it was tried at every ``eyJ`` and scanned to the item's end (review M-1).
+# ``-`` it was tried at every ``eyJ`` and scanned to the item's end (quadratic).
 _PREFIXED = re.compile(
     r"(?<![A-Za-z0-9])(?:(?:AKIA|ASIA)[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|xox[a-z]-[A-Za-z0-9-]{10,}"
     r"|[rs]k_(?:live|test|prod)_[A-Za-z0-9]{16,}|gh[a-z]_[A-Za-z0-9]{36,}|github_pat_\w{22,}"
@@ -461,6 +464,7 @@ def _loop(
     declared_forgetting = False
     capped = False  # declared when the cap is reached, again only after it was left
     deferring = False  # the same for the read budget
+    net_capped = False  # the same for the net cap
     checked: dict[int, int] = {}
     scan = 0
     last_beat = clock()
@@ -485,9 +489,20 @@ def _loop(
         capped = listed > MAX_PROCS_PER_SCAN
         for data in found:
             emitter.emit("pod", "exec", data)
+        fresh: dict[Any, dict[str, Any]] = {}  # the new connections, each once, in /proc order
         for data in _connections(proc):
-            if nets.add(tuple(sorted(data.items()))):
-                emitter.emit("pod", "net", data)
+            key = tuple(sorted(data.items()))
+            if key not in nets:
+                fresh.setdefault(key, data)
+        left = len(fresh) - MAX_NETS_PER_SCAN
+        if left > 0 and not net_capped:
+            emitter.status(
+                "DEGRADED", f"net cap reached: {left} connections left for the next scan"
+            )
+        net_capped = left > 0
+        for key, data in list(fresh.items())[:MAX_NETS_PER_SCAN]:  # after the exec events
+            nets.add(key)
+            emitter.emit("pod", "net", data)
         if (procs.forgot or nets.forgot) and not declared_forgetting:
             emitter.status(
                 "DEGRADED", "dedupe cap reached: oldest entries forgotten, repeats possible"
