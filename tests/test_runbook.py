@@ -163,8 +163,12 @@ case "$*" in
   *"delete rolebinding br-hs-1-observe"*) touch "$state/rb-gone"; exit 0 ;;
   *"get roles --all-namespaces"*)
     [[ -e "$state/role-gone" ]] || echo "agents br-hs-0123456789abcdef-observe"
+    [[ -e "$state/contain-gone" ]] || echo "agents br-hs-0123456789abcdef-contain"
     echo "agents bladerunner-granter"; exit 0 ;;
   *"delete role br-hs-0123456789abcdef-observe"*) touch "$state/role-gone"; exit 0 ;;
+  *"delete role br-hs-0123456789abcdef-contain"*) touch "$state/contain-gone"; exit 0 ;;
+  *"get networkpolicies.crd.projectcalico.org --all-namespaces"*)
+    echo "agents br-hs-0123456789abcdef-isolate"; echo "agents allow-dns"; exit 0 ;;
   *"get clusterrolebindings"*)
     [[ -e "$state/crb-gone" ]] || echo "br-wide bladerunner-session-contain"
     echo "cluster-admin cluster-admin"; exit 0 ;;
@@ -295,7 +299,82 @@ def test_only_the_reserved_session_role_shape_is_deleted(tmp_path: Path) -> None
 def test_the_runbook_names_no_wider_session_glob() -> None:
     code = script()
     assert "br-hs-*" not in code
-    assert "^br-hs-[0-9a-f]{16}-observe$" in code
+    assert "^br-hs-[0-9a-f]{16}-(observe|contain)$" in code
+
+
+# --- ADR-015 item 7: the contain Role goes, the containment stays -------------------------------
+
+
+def test_the_runbook_deletes_contain_roles(tmp_path: Path) -> None:
+    done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    assert "delete role br-hs-0123456789abcdef-contain" in calls
+    assert "delete role br-hs-0123456789abcdef-observe" in calls
+    assert "unexpected" not in done.stderr
+
+
+def test_the_runbook_keeps_isolation_policies(tmp_path: Path) -> None:
+    """The isolation policy is containment, not a right: it is listed, read only, with the
+    command that removes it, and never deleted; neither is any other containment."""
+    code = script()
+    assert not re.search(r"delete\s+networkpolic", code, re.IGNORECASE)
+    assert not re.search(r"kubectl[^\n]*\b(label|annotate|patch)\b[^\n]*\bpods?\b", code)
+    assert "rollout resume" not in code and "SIGCONT" not in code
+    done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    assert "get networkpolicies.crd.projectcalico.org --all-namespaces" in calls
+    assert "delete networkpolic" not in calls
+    assert "br-hs-0123456789abcdef-isolate" in done.stdout  # named as left in place
+    assert "allow-dns" not in done.stdout
+
+
+def test_a_cluster_without_calico_still_completes_the_run(tmp_path: Path) -> None:
+    """Listing the isolation policies is information: a cluster without the Calico CRD (the
+    list fails) does not fail the shutdown."""
+    global FAKE_KUBECTL
+    clean = (
+        FAKE_KUBECTL.replace('*"wait --for=delete"*) exit 1 ;;', '*"wait --for=delete"*) exit 0 ;;')
+        .replace(
+            '*"get pods"*) echo "pod/bladerunner-actuator-0"; exit 0 ;;', '*"get pods"*) exit 0 ;;'
+        )
+        .replace(
+            'echo "agents br-hs-0123456789abcdef-isolate"; echo "agents allow-dns"; exit 0 ;;',
+            'echo "error: the server doesn\'t have a resource type" >&2; exit 1 ;;',
+        )
+    )
+    saved, FAKE_KUBECTL = FAKE_KUBECTL, clean
+    try:
+        done, _ = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    finally:
+        FAKE_KUBECTL = saved
+    assert "the emergency shutdown is complete" in done.stdout, done.stdout + done.stderr
+    assert done.returncode == 0
+
+
+def test_the_runbook_lists_what_stays_in_place_with_its_manual_command() -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    section = text[text.index("## What stays in place") : text.index("## After the shutdown")]
+    for needle in [
+        "br-<session>-isolate",
+        "kubectl -n",
+        "delete networkpolicies.crd.projectcalico.org",
+        "bladerunner.io/quarantine-",
+        "rollout resume",
+        "minReplicas",
+        "controller.kubernetes.io/pod-deletion-cost-",
+        "kustomize.toolkit.fluxcd.io/reconcile",
+        "SIGCONT",
+    ]:
+        assert needle in section, needle
+
+
+def test_the_last_check_asks_can_i_for_the_actuators_contain_rights() -> None:
+    code = script()
+    last = code[code.index("still=0") :]
+    for right in (
+        '"patch pods"',
+        '"patch deployments.apps"',
+        '"create networkpolicies.crd.projectcalico.org"',
+    ):
+        assert right in last, right
 
 
 # --- V1 fix wave V2 (security I2): the last check finds a session object, not only a right ----

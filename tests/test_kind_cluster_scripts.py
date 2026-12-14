@@ -244,6 +244,8 @@ def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
         "bladerunner-session-rolebinding",
         "bladerunner-session-role",
         "bladerunner-sensor-attach",
+        "bladerunner-isolation-policy",  # ADR-015 item 6
+        "bladerunner-actuator-writes",
     ):
         assert name in text, name
     assert "validationActions" in text and "Deny" in text
@@ -274,3 +276,10 @@ def test_up_sh_never_writes_policies_allowed_signers() -> None:
     assert any(".tools/kind-bladerunner/signer" in line or "$SIGNER_DIR" in line for line in lines)
     assert any("ssh-keygen" in line and "ed25519" in line for line in lines)
     assert "SIGNER_DIR=" in (KIND_DIR / "lib.sh").read_text(encoding="utf-8")
+
+
+def test_up_deletes_the_retired_contain_cluster_role() -> None:
+    """ADR-015 item 5: a server-side apply never prunes, so the namespace-wide contain cluster role
+    of earlier deployments is deleted by name, as the observe one was."""
+    text = "\n".join(_up_lines())
+    assert "delete clusterrole bladerunner-session-contain --ignore-not-found" in text

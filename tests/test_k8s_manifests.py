@@ -28,8 +28,8 @@ IMAGE = re.compile(
     r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$"
 )
 WRITE_VERBS = {"create", "update", "patch", "delete", "deletecollection", "escalate", "bind", "*"}
-SESSION_ROLES = {"bladerunner-session-contain"}  # observe is a Role per session (E5)
-SESSION_ROLE = re.compile(r"^br-hs-[0-9a-f]{16}-observe$")
+# Observe (E5) and contain (ADR-015 item 5) are each a Role per session; no session cluster role.
+SESSION_ROLE = re.compile(r"^br-hs-[0-9a-f]{16}-(observe|contain)$")
 SA_PREFIX = f"system:serviceaccount:{NAMESPACE}:"
 
 
@@ -226,7 +226,16 @@ def test_the_controller_role_lists_the_objects_of_section_3() -> None:
 
 def test_no_standing_binding_grants_a_session_role() -> None:
     for binding in _of("RoleBinding") + _of("ClusterRoleBinding"):
-        assert binding["roleRef"]["name"] not in SESSION_ROLES
+        name = binding["roleRef"]["name"]
+        assert not name.startswith("bladerunner-session-") and not SESSION_ROLE.match(name)
+
+
+def test_no_session_cluster_role_is_deployed() -> None:
+    """ADR-015 item 5: the namespace-wide ``bladerunner-session-contain`` is gone; contain is the
+    session's own Role ``br-<session>-contain``, made by the granter."""
+    assert not (SYSTEM / "clusterroles-session.yaml").exists()
+    for role in _of("ClusterRole"):
+        assert not role["metadata"]["name"].startswith("bladerunner-session-"), role["metadata"]
 
 
 # --- tokens and keys in the controller pod --------------------------------------------------------
@@ -331,10 +340,12 @@ def test_the_key_secrets_are_examples_never_applied() -> None:
 # --- the granter ----------------------------------------------------------------------------------
 
 
-def test_the_granter_binds_only_the_session_roles_and_escalates_roles_only() -> None:
-    """E5: creating the session Role needs ``escalate`` on roles (the API's minimum: holding the
-    Role's rights would give the granter the logs of every pod), and binding it ``bind`` on roles;
-    both are pinned by the ``bladerunner-session-role`` and ``-rolebinding`` admission policies."""
+def test_the_granter_binds_no_cluster_role() -> None:
+    """E5 and ADR-015 item 5: creating a session Role needs ``escalate`` on roles (the API's
+    minimum: holding the Roles' rights would give the granter the logs of, and patch on, every pod),
+    and binding it ``bind`` on roles; both are pinned by the ``bladerunner-session-role`` and
+    ``-rolebinding`` admission policies. It binds no cluster role, and reads what a contain grant
+    names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs, never more."""
     pairs = _bound_roles(SA_PREFIX + "bladerunner-granter")
     assert {binding["metadata"]["namespace"] for binding, _ in pairs} == set(_huntable())
     for binding, role in pairs:
@@ -342,17 +353,18 @@ def test_the_granter_binds_only_the_session_roles_and_escalates_roles_only() -> 
         verbs_by_resource: dict[str, set[str]] = {}
         for rule in _rules_of(role):
             assert not set(rule["verbs"]) & {"update", "patch", "*"}, rule
+            assert "resourceNames" not in rule, rule
             if "escalate" in rule["verbs"]:
                 assert rule["resources"] == ["roles"], rule
             for resource in rule["resources"]:
                 verbs_by_resource.setdefault(resource, set()).update(rule["verbs"])
-            if "clusterroles" in rule["resources"]:
-                assert rule["verbs"] == ["bind"]
-                assert set(rule["resourceNames"]) == SESSION_ROLES
         assert verbs_by_resource == {
             "rolebindings": {"create", "delete", "get", "list", "watch"},
             "roles": {"create", "delete", "get", "list", "escalate", "bind"},
-            "clusterroles": {"bind"},
+            "pods": {"get"},
+            "replicasets": {"get"},
+            "deployments": {"get"},
+            "horizontalpodautoscalers": {"list"},
         }
 
 
@@ -376,16 +388,6 @@ def test_no_cluster_role_grants_observe_on_every_pod() -> None:
         for rule in _rules_of(role):
             touched = set(rule.get("resources", [])) & {"pods/ephemeralcontainers", "pods/log"}
             assert not touched, (role["metadata"]["name"], rule)
-
-
-def test_the_contain_role_writes_namespaced_objects_and_the_calico_policy() -> None:
-    grants = _grants(_named("ClusterRole", "bladerunner-session-contain"))
-    assert grants[("", "pods")] == {"patch"}
-    assert grants[("networking.k8s.io", "networkpolicies")] == {"create", "get", "delete"}
-    assert grants[("projectcalico.org", "networkpolicies")] == {"create", "get", "delete"}
-    for (group, resource), verbs in grants.items():
-        assert "*" not in verbs and "escalate" not in verbs and "bind" not in verbs
-        assert resource not in {"secrets", "pods/exec", "rolebindings", "clusterrolebindings"}
 
 
 # --- the admission policies -----------------------------------------------------------------------
@@ -416,8 +418,8 @@ def test_the_rolebinding_shape_policy_limits_the_granter() -> None:
     text = _expressions(policy)
     for needle in [
         "object.roleRef.kind == 'Role'",
-        "'-observe'",
-        "bladerunner-session-contain",
+        "'br-' + variables.session + '-' + variables.mode",
+        "^br-hs-[0-9a-f]{16}-(observe|contain)$",
         "bladerunner-controller",
         "bladerunner-actuator",
         SA_PREFIX + "bladerunner-granter",
@@ -427,6 +429,9 @@ def test_the_rolebinding_shape_policy_limits_the_granter() -> None:
         "duration('8h')",
     ]:
         assert needle in text, needle
+    assert "bladerunner-session-contain" not in text  # ADR-015: only the session's own Roles
+    conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
+    assert "^br-hs-[0-9a-f]{16}-(observe|contain)$" in conditions
 
 
 def test_only_the_granter_sets_the_label_the_sensor_attach_policy_selects() -> None:
@@ -699,7 +704,7 @@ def test_the_session_role_policy_pins_the_roles_shape_and_its_author() -> None:
     ]:
         assert needle in text, needle
     conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
-    assert "bladerunner-granter" in conditions and "-observe" in conditions
+    assert "bladerunner-granter" in conditions and "observe" in conditions
     kustomization = yaml.safe_load((SYSTEM / "kustomization.yaml").read_text(encoding="utf-8"))
     assert "vap-session-role.yaml" in kustomization["resources"]
 
@@ -843,3 +848,120 @@ def test_the_sensor_attach_policy_pins_the_termination_message_and_the_pull_poli
         "(!has(c.imagePullPolicy) || c.imagePullPolicy == 'Never')",
     ]:
         assert needle in rules[message], needle
+
+
+# --- ADR-015 item 6: the contain Role, the isolation policy and the actuator's writes ----------
+
+ACTUATOR = SA_PREFIX + "bladerunner-actuator"
+
+
+def _kustomized(name: str) -> bool:
+    kustomization = yaml.safe_load((SYSTEM / "kustomization.yaml").read_text(encoding="utf-8"))
+    return name in kustomization["resources"]
+
+
+def test_the_session_role_policy_matches_contain_roles() -> None:
+    """``bladerunner-session-role`` admits a second form, ``br-<session>-contain``: exactly the
+    rules of ADR-015 item 5 (a subset when an owner is absent), each name equal to its
+    annotation, and the same expiry rules as the observe Role."""
+    policy, _ = _policy_and_binding("bladerunner-session-role")
+    conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
+    assert "^br-hs-[0-9a-f]{16}-(observe|contain)$" in conditions
+    text = _expressions(policy)
+    for needle in [
+        "'|pods|get,patch|' + variables.pod",
+        "'apps|replicasets|get|'",
+        "'apps|deployments|get,patch|'",
+        "'autoscaling|horizontalpodautoscalers|get,patch|'",
+        "'crd.projectcalico.org|networkpolicies|get,delete|' + variables.isolation",
+        "'crd.projectcalico.org|networkpolicies|create|'",
+        "bladerunner.io/isolation-policy",
+        "bladerunner.io/owner-replicaset",
+        "bladerunner.io/owner-deployment",
+        "bladerunner.io/hpa",
+        "'-isolate'",
+        "!has(r.nonResourceURLs)",
+        "size(r.apiGroups) == 1",
+        "size(r.resources) == 1",
+        "variables.signatures == variables.expected",
+    ]:
+        assert needle in text, needle
+    for group in ("networking.k8s.io", "'projectcalico.org"):
+        assert group not in text, group
+    for resource in ("pods/ephemeralcontainers|", "pods/log|"):  # TASK-016, with its policy
+        assert resource not in text, resource
+
+
+def test_the_isolation_policy_vap_admits_only_the_session_deny() -> None:
+    """ADR-015 item 6: every create and delete of a Calico network policy by the actuator is
+    ``br-<session>-isolate``, selects exactly the session's quarantine label, has types Ingress
+    and Egress, one ``Deny`` rule each way with no source or destination, and the fixed order."""
+    policy, binding = _policy_and_binding("bladerunner-isolation-policy")
+    (rule,) = policy["spec"]["matchConstraints"]["resourceRules"]
+    assert rule["apiGroups"] == ["crd.projectcalico.org"]
+    assert rule["resources"] == ["networkpolicies"]
+    assert set(rule["operations"]) == {"CREATE", "DELETE"}
+    conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
+    assert ACTUATOR in conditions
+    text = _expressions(policy)
+    for needle in [
+        "^br-hs-[0-9a-f]{16}-isolate$",
+        "bladerunner.io/quarantine == '",
+        "'Ingress'",
+        "'Egress'",
+        "'Deny'",
+        "object.spec.order == 10.0",
+        "!has(r.source)",
+        "!has(r.destination)",
+        "!has(r.protocol)",
+        "!has(object.spec.serviceAccountSelector)",
+        "size(object.spec.ingress) == 1",
+        "size(object.spec.egress) == 1",
+    ]:
+        assert needle in text, needle
+    assert "'Allow'" not in text and "'Pass'" not in text
+    assert binding["spec"]["policyName"] == "bladerunner-isolation-policy"
+    assert _kustomized("vap-isolation-policy.yaml")
+
+
+def test_the_actuator_writes_policy_is_bound_fail_closed() -> None:
+    """ADR-015 item 6: RBAC names the object, this policy the field. The actuator's updates of a
+    pod change only the quarantine label, BladeRunner annotations and the pod deletion cost; of
+    a Deployment only ``spec.paused`` and BladeRunner annotations; of an HPA only the scale-down
+    behaviour, ``minReplicas``/``maxReplicas`` and BladeRunner annotations. No Flux annotation
+    yet (TASK-016, only if its measurement holds)."""
+    policy, binding = _policy_and_binding("bladerunner-actuator-writes")
+    rules = policy["spec"]["matchConstraints"]["resourceRules"]
+    matched = {(g, r) for rule in rules for g in rule["apiGroups"] for r in rule["resources"]}
+    assert matched == {
+        ("", "pods"),
+        ("apps", "deployments"),
+        ("autoscaling", "horizontalpodautoscalers"),
+    }
+    for rule in rules:
+        assert rule["operations"] == ["UPDATE"], rule
+    conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
+    assert ACTUATOR in conditions
+    text = _expressions(policy)
+    for needle in [
+        "object.spec == oldObject.spec",
+        "bladerunner.io/quarantine",
+        "controller.kubernetes.io/pod-deletion-cost",
+        "startsWith('bladerunner.io/')",
+        "spec.template",
+        "spec.replicas",
+        "scaleTargetRef",
+        "metrics",
+        "scaleUp",
+        "ownerReferences",
+        "finalizers",
+    ]:
+        assert needle in text, needle
+    assert "fluxcd" not in text
+    assert binding["spec"]["policyName"] == "bladerunner-actuator-writes"
+    assert _kustomized("vap-actuator-writes.yaml")
+
+
+def test_the_actuator_holds_no_right_at_rest() -> None:
+    """Its rights are the session's contain Role only, bound by the granter while it lives."""
+    assert _bound_roles(ACTUATOR) == []
