@@ -164,6 +164,11 @@ class EventTooLarge(ValueError):
     """An event from the controller is over the normalizer's limit."""
 
 
+class NoSignedExtension(ValueError):
+    """An extension's sensor of a generation that no accepted signed extension of the session
+    made."""
+
+
 class CheckpointLimit(Exception):
     """The session took ``MAX_RELAYED_CHECKPOINTS`` checkpoints from relayed commands."""
 
@@ -335,6 +340,7 @@ class EngineSessions:
         self._signer_config = signer_config
         self._quota = EvidenceQuota.on_disk(evidence_root, evidence_quota)
         self._checkpoints: dict[str, int] = {}  # relayed checkpoints taken, per open session
+        self._extended: dict[str, int] = {}  # signed extensions accepted, per open session
         # The pod sensor's statuses written from the headroom, per session (fix round 1, I2).
         self._sensor_statuses: dict[str, dict[tuple[str, str, str], str]] = {}
         self._factory = engine_factory
@@ -364,6 +370,7 @@ class EngineSessions:
         for session_id in [i for i, (s, _) in self._sessions.items() if s.state is State.CLOSED]:
             del self._sessions[session_id]
             self._checkpoints.pop(session_id, None)
+            self._extended.pop(session_id, None)
             self._sensor_statuses.pop(session_id, None)
             with self._revoke_lock:
                 asked = session_id in self._revoke_asked
@@ -491,9 +498,11 @@ class EngineSessions:
     def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> str:
         """Record that a signed extension's sensor (``br-sensor-<session>-<n>``) was attached,
         sharing ``target_container``'s process namespace (TASK-014 E7); ``ValueError`` for any
-        other sensor or a container name that is not one, ``KeyError`` if it is not open. Like
-        the sensor statuses, it is written from the headroom within ``MAX_SENSOR_STATUSES`` of its
-        generation."""
+        other sensor or a container name that is not one, ``KeyError`` if it is not open, and
+        ``NoSignedExtension`` for a generation past the signed extensions the session accepted:
+        an attach nobody signed for never ends the earlier sensor's unavailability in the windows.
+        Like the sensor statuses, it is written from the headroom within ``MAX_SENSOR_STATUSES``
+        of its generation."""
         if not _own_sensor(session_id, sensor, extension=True) or not _CONTAINER.fullmatch(
             target_container
         ):
@@ -501,6 +510,11 @@ class EngineSessions:
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
+        parsed = parse_sensor_name(sensor)
+        with self._lock:
+            accepted = self._extended.get(session_id, 0)
+        if parsed is None or parsed[1] > accepted:
+            raise NoSignedExtension("no signed extension of the session made this sensor")
         key = (sensor, "AVAILABLE", "")
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
@@ -575,6 +589,8 @@ class EngineSessions:
         if session is None:
             raise KeyError(session_id)
         session.extend_ttl(extra, actor=actor, approval=approval)
+        with self._lock:
+            self._extended[session_id] = self._extended.get(session_id, 0) + 1
         until = int(session.expires_at.timestamp())
         if not self._grants.contain_granted(session_id):
             self._grants.regrant(session_id, until)
@@ -743,6 +759,8 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
         )
         try:
             citation = sessions.sensor_attached(session_id, sensor, target)
+        except NoSignedExtension:
+            raise RequestRefused("no_signed_extension") from None
         except ValueError:
             raise RequestRefused("bad_request") from None
         except KeyError:

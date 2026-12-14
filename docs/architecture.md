@@ -250,7 +250,9 @@ fixed code (`(sensors, sensor_status)`, `sensor_reported_degraded` or
 (`br-sensor-<session>[-<n>]`; the engine request `session.sensor_status` carries `sensor` and refuses
 a name that is not one of the session's), so the end of a later sensor is recorded even when an
 earlier one ended the same way. Evidence written before the generations names the sensor `pod`, which
-is read as generation 0.
+is read as generation 0. The engine accepts `session.sensor_attached` for an extension's sensor only
+up to the number of signed extensions the session accepted (`no_signed_extension` otherwise), so an
+attach that no signed extension made never ends the earlier sensor's unavailability in the windows.
 
 `observed_at` is a raw stamp that nobody checks: windows order by the acceptance time that the
 session writes, never by it. The normalizer keeps 64 characters of it, but the schema bounds it only
