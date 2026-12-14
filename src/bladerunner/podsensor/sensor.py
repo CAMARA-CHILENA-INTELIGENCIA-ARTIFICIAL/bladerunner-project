@@ -108,13 +108,13 @@ _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 _USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
 _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
 # A quoted value is taken whole, spaces included: it ends at the first quote of its kind followed
-# by the end of the item, a space or one of ``,;}])&|<>:``, or, when there is none, at the end of
+# by the end of the item, a space or one of ``,;}])&|<>``, or, when there is none, at the end of
 # the item. Inside double quotes a backslash escapes the next character (``\"``). A first quote
 # of its kind glued to more text (``"a"b" c"``: a shell reopens there), or, inside single quotes,
 # after an odd run of backslashes (a shell ends the value there, a language does not), runs the
 # value to the end of the item, which hides every reading.
 # ``$'...'`` is a quoted value too.
-_CLOSES = r"(?=[\s,;}\])&|<>:]|\Z)"
+_CLOSES = r"(?=[\s,;}\])&|<>]|\Z)"
 _QUOTED = (
     rf"\$?(?:'(?:[^'\\]|\\\\|\\(?!'))*(?:'{_CLOSES}|[\s\S]*)"
     rf"|\"(?:[^\"\\]|\\[\s\S]?)*(?:\"{_CLOSES}|[\s\S]*))"
@@ -203,9 +203,9 @@ def _open_quote(text: str, begin: int) -> int:
     """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
     ``begin`` as the patterns read them but closing fewer: a value closes at the first quote of
     its kind followed by a space or one of ``,;}])`` (not by the cut, whose next character is
-    unknown, and not by ``&|<>:``, which the patterns also accept, so that the ``"`` of
-    ``{"name":`` stays open at a cut), and inside double quotes a backslash escapes the next
-    character. A value opens at the start of the word glued to its opening quote. A first such
+    unknown, and not by ``&|<>``, which the patterns also accept: a cut only hides more), and
+    inside double quotes a backslash escapes the next character. A value opens at the start of
+    the word glued to its opening quote. A first such
     quote glued to more text, or, inside single quotes, after an odd run of backslashes (a shell
     ends the value there and a language that escapes it does not), leaves the value open to the
     end, which hides every reading. ``len(text)`` when none is open."""

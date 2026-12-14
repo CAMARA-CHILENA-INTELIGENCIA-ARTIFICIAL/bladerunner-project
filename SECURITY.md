@@ -43,16 +43,17 @@ fingerprints. The details are in
   (`it's pass='…`) cannot pair with the value's opening quote and make it look closed. A long text
   with no spaces before the cut, or a stray quote early in it, keeps only fingerprints after that
   point. A quoted value ends at the first quote of its kind followed by the end, a space or one of
-  `,;}])&|<>:` (at the cut, only `,;}])`, so that the quote of `{"name":` stays open there); inside
-  double quotes a backslash escapes the next character (`\"` does not end the value), inside single
-  quotes it does not, as in a shell. But a single-quoted `\'` before such a delimiter ends the value
-  for a shell (`'C:\'`) and not for a language that escapes it (`'it\' s'`), so the value then runs
-  to the end of the text, hiding both readings. A first quote of the value's kind glued to more text
-  (`"a"b" c d"`, where a shell reopens at the next quote) runs the value to the end of the text too.
-  A sensitive assignment inside a quoted value that opens a quote closing after it (`key = 'a ;
-  pass= ' b c '`) has the text up to that later close omitted as well. At the cut, a quote right
-  before it closes nothing (what follows is unknown), and a word glued to an opening quote (`x'a b`)
-  is hidden with it.
+  `,;}])&|<>` (at the cut, only `,;}])`), but not `:`, since `'x':y` is one value to a shell;
+  inside double quotes a backslash escapes the next character (`\"` does not end the value), inside
+  single quotes it does not, as in a shell. But a single-quoted `\'` before such a delimiter ends the
+  value for a shell (`'C:\'`) and not for a language that escapes it (`'it\' s'`), so the value then
+  runs to the end of the text, hiding both readings. A first quote of the value's kind glued to more
+  text (`"a"b" c d"`, where a shell reopens at the next quote) runs the value to the end of the text
+  too. In the pod sensor only, a sensitive assignment inside a quoted value that opens a quote
+  closing after it (`key = 'a ; pass= ' b c '`) has the text up to that later close omitted as well;
+  a text that reaches the controller without the sensor keeps the inner reading there. At the cut,
+  a quote right before it closes nothing (what follows is unknown), and a word glued to an opening
+  quote (`x'a b`) is hidden with it.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of
   its command: `mysql -pX`, `docker login -p X`, `curl -ubob:x` and `curl -u` with a user longer
   than 256 characters are hidden only in `argv` lists. `-U` and options such as `-su` count as
@@ -503,7 +504,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   `=` too) and `NAME: value` assignments whose name ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
   `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`), the value quoted or not: a
   value in `'` or `"` is omitted whole, spaces included, up to its closing quote (one followed by
-  the end, a space or one of `,;}])&|<>:`; inside double quotes a backslash escapes the next
+  the end, a space or one of `,;}])&|<>`; inside double quotes a backslash escapes the next
   character, so `"a\" b"` is one value; a first quote of its kind glued to more text, or a
   single-quoted `\'` before a delimiter, runs the value to the end of the item) or, when none
   follows, to the end of the item (a quoted part glued to an unquoted value, `x'a b'`, is omitted

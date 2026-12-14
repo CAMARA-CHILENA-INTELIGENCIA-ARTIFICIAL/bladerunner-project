@@ -182,13 +182,13 @@ _WORD = re.compile(r"(?:\S*[^\s\"'])?")
 # A quote can be tripled or, inside other quotes, doubled. An empty value also has two quotes.
 _QUOTE = re.compile(r"""(["'])(?:\1\1|\1(?=[^\s"',;}\])]))?""")
 # A quoted value ends at the first quote of its kind followed by the end, a space or one of
-# ``,;}])&|<>:``; inside double quotes a backslash escapes the next character. A first quote of
+# ``,;}])&|<>``; inside double quotes a backslash escapes the next character. A first quote of
 # its kind glued to more text, or, inside single quotes, after an odd run of backslashes, runs the
 # value to the end, which hides every reading. The pod sensor reads quotes the same way, and the
 # cut rule too, except that there only ``,;}])`` may follow a closing quote.
 _UNTIL_QUOTE = {
-    '"': re.compile(r'(?:[^"\\]+|\\.?)*(?:(?="(?:[\s,;}\])&|<>:]|\Z))|.*)', re.DOTALL),
-    "'": re.compile(r"(?:[^'\\]+|\\\\|\\(?!'))*(?:(?='(?:[\s,;}\])&|<>:]|\Z))|.*)", re.DOTALL),
+    '"': re.compile(r'(?:[^"\\]+|\\.?)*(?:(?="(?:[\s,;}\])&|<>]|\Z))|.*)', re.DOTALL),
+    "'": re.compile(r"(?:[^'\\]+|\\\\|\\(?!'))*(?:(?='(?:[\s,;}\])&|<>]|\Z))|.*)", re.DOTALL),
 }
 # JSON values that are not secrets.
 _LITERAL = re.compile(r"(?:null|true|false)(?=\s*[,}\]])")
@@ -501,9 +501,9 @@ def _open_quote(text: str, begin: int) -> int:
     """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
     ``begin`` as the patterns read them but closing fewer: a value closes at the first quote of
     its kind followed by a space or one of ``,;}])`` (not by the cut, whose next character is
-    unknown, and not by ``&|<>:``, which the patterns also accept, so that the ``"`` of
-    ``{"name":`` stays open at a cut), and inside double quotes a backslash escapes the next
-    character. A value opens at the start of the word glued to its opening quote. A first such
+    unknown, and not by ``&|<>``, which the patterns also accept: a cut only hides more), and
+    inside double quotes a backslash escapes the next character. A value opens at the start of
+    the word glued to its opening quote. A first such
     quote glued to more text, or, inside single quotes, after an odd run of backslashes (a shell
     ends the value there and a language that escapes it does not), leaves the value open to the
     end, which hides every reading. ``len(text)`` when none is open."""

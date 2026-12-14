@@ -234,7 +234,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   'x'`, `DB_PASSWORD:'x'` and `api_key: 'x'` were written unchanged, and `password: "a b c"` kept
   every word after the first. A value in `'` or `"` after `NAME=` or `NAME:` is now omitted up to
   its closing quote, spaces included, or to the end of the item when it never closes. A quoted value
-  ends only at a quote of its kind followed by the end, a space or one of `,;}])&|<>:`, and inside
+  ends only at a quote of its kind followed by the end, a space or one of `,;}])&|<>`, and inside
   double quotes a backslash escapes the next character: before, an escaped or glued quote ended the
   value, so `{"password": "x\" y z"}` kept `y z` in the node's log and, rewritten by the sensor as a
   closed value, in the evidence. Inside single quotes a backslash escapes nothing, but a `\'` before
