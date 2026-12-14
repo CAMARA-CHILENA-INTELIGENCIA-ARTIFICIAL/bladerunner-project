@@ -1249,6 +1249,23 @@ def test_a_colon_assignment_right_after_an_equals_is_omitted_whole(item: str) ->
     assert not any(marker in out for marker in "QZXJV"), out
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        '{"auth_' + "token\": QVZ'VVVV QJXZZ VJZVV'",
+        '{"sec' + "ret\": JVJQV'VVX QXQV'",
+        '{"TO' + "KEN\": 'QQJJ')JQXZ} ",
+        '{"k' + "ey\": 'XJX',JVX} ",
+    ],
+)
+def test_a_cut_reads_a_colon_after_a_quote_as_no_close(item: str) -> None:
+    """The cut rule closes a quote before fewer characters than the patterns do: ``:`` and the
+    shell's operators do not close it there, so the quote of ``{"name":`` stays open at a cut and
+    a value glued to quotes after it (``x'a b'``, ``'a')b``) keeps none of its words."""
+    argv, _ = sensor._bounded_argv(("tool\0" + item).encode(), True)
+    assert not any(marker in argv[1] for marker in "QZXJV"), argv
+
+
 GLUED_REOPEN = [
     "pa" + 'ss="QZX"J" VQZ XJV ZQJ"',
     "pass" + 'word: "QZX"J" VQZ XJV ZQJ"',
