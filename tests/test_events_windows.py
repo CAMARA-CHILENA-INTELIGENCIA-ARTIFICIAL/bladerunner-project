@@ -781,3 +781,63 @@ def test_a_marker_with_a_reason_outside_the_vocabulary_is_not_a_refusal(
     ev.store.append("pod", "unserializable", {"type": "exec", "reason": reason})
     (window,) = evidence_windows(ev.path)
     assert window.limits_hit == (f"{ref(seq)}: unregistered_pair",)
+
+
+# --- unavailability stays until a later sensor is attached (I-3) -----------------------------
+
+
+def _status(ev: Evidence, sensor: str, status: str, at: float = 0) -> int:
+    return ev.observe("sensors", "sensor_status", {"sensor": sensor, "status": status}, at=at)
+
+
+def test_unavailability_stays_until_a_later_sensor_is_attached(ev: Evidence) -> None:
+    _status(ev, "br-sensor-s", "UNAVAILABLE")
+    ev.exec(at=1)
+    ev.exec(at=2)
+    first, second = evidence_windows(ev.path, max_events=2)
+    assert first.sensors_unavailable == ("br-sensor-s",)
+    assert second.sensors_unavailable == ("br-sensor-s",)  # nothing attached since
+
+
+def test_a_window_after_terminated_and_before_the_next_attach_is_not_covered(
+    ev: Evidence,
+) -> None:
+    _status(ev, "br-sensor-s", "AVAILABLE")
+    _status(ev, "br-sensor-s", "UNAVAILABLE", at=1)  # the sensor terminated
+    for at in (2, 3, 4):
+        ev.exec(at=at)
+    windows_ = evidence_windows(ev.path, max_events=2)
+    assert len(windows_) == 3
+    assert all(w.sensors_unavailable == ("br-sensor-s",) for w in windows_)
+    _status(ev, "br-sensor-s-1", "AVAILABLE", at=5)  # the next generation is attached
+    ev.exec(at=6)
+    *_, last = evidence_windows(ev.path, max_events=2)
+    assert last.sensors_unavailable == ()
+
+
+def test_the_legacy_pod_name_is_cleared_by_any_later_attach(ev: Evidence) -> None:
+    _status(ev, "pod", "UNAVAILABLE")
+    ev.exec(at=1)
+    _status(ev, "br-sensor-s", "AVAILABLE", at=2)
+    ev.exec(at=3)
+    first, second = evidence_windows(ev.path, max_events=3)
+    assert first.sensors_unavailable == ("pod",)
+    assert second.sensors_unavailable == ()
+
+
+def test_degraded_is_listed_in_every_later_window_until_attached(ev: Evidence) -> None:
+    _status(ev, "br-sensor-s", "DEGRADED")
+    ev.exec(at=1)
+    ev.exec(at=2)
+    first, second = evidence_windows(ev.path, max_events=2)
+    assert first.sensors_degraded == ("br-sensor-s",)
+    assert second.sensors_degraded == ("br-sensor-s",)
+    assert second.sensors_unavailable == ()
+    assert validate(second.as_dict(), load_schema("window.v1")) == []
+
+
+def test_a_window_without_degraded_sensors_keeps_the_old_form(ev: Evidence) -> None:
+    ev.exec()
+    (window,) = evidence_windows(ev.path)
+    assert window.sensors_degraded == ()
+    assert "sensors_degraded" not in window.as_dict()
