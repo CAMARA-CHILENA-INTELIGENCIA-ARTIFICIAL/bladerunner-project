@@ -31,9 +31,11 @@ from bladerunner.engine.resolver import RemoteTargetResolver
 from bladerunner.engine.sessions import EngineSessions, engine_handlers
 from bladerunner.hunt.evidence import verify_evidence
 from bladerunner.hunt.lifecycle import Event
+from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.engine import CancelSender
 from bladerunner.policy.grants import GrantSender
+from tests.test_engine_session_grants import accept_extension
 from tests.test_engine_sessions import make_factory
 from tests.test_hunt_evidence import UNSEALED
 from tests.test_policy_abort_cancel import K_ACT
@@ -84,6 +86,7 @@ def _pod(tmp_path: Path, transport: str) -> Iterator[tuple[SensorIngest, EngineS
         cancel_sender=CancelSender(K_ACT, "http://127.0.0.1:9"),
         grant_sender=GrantSender(OrderKey(b"g" * 32), "http://127.0.0.1:9"),
         engine_factory=make_factory("http://127.0.0.1:9"),
+        extension_verifiers=accept_extension,
     )
     allow = lambda conn: True
     with (
@@ -287,6 +290,13 @@ def test_an_extensions_sensor_and_its_container_are_named_in_the_evidence(
 ) -> None:
     with _pod(tmp_path, transport) as (ingest, sessions):
         session_id = _open(sessions)
+        for _ in range(2):  # the second extension's sensor needs two signed extensions
+            sessions.extend(
+                session_id,
+                timedelta(minutes=5),
+                actor="carol",
+                approval=ApprovalRequest(b"{}", ()),
+            )
         citation = ingest.sensor_attached(session_id, f"br-sensor-{session_id}-2", "agent")
         for sensor, container in [
             (f"br-sensor-{session_id}", "agent"),  # the open's is named by sensors_ready
