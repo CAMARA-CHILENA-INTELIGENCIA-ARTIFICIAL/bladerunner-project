@@ -14,7 +14,7 @@ import pytest
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.operator import CLOSE_DETAIL
 from bladerunner.hunt.lifecycle import State
-from tests.operator_rig import FakeContainmentChecker, OperatorRig
+from tests.operator_rig import FakeContainmentChecker, OperatorRig, actions_accepted
 
 
 @pytest.fixture
@@ -233,7 +233,7 @@ def test_list_and_show_the_open_proposal_with_the_bytes_to_sign(signed: Operator
     assert shown["proposal"]["action"] == "terminate"
     request = shown["request"]
     assert f'"proposal_id":"{proposal_id}"' in request and '"rung":4' in request
-    (checkpoint,) = signed.events(session_id, "checkpoint")
+    (checkpoint,) = [c for c in signed.events(session_id, "checkpoint") if c["proposal_id"]]
     assert checkpoint["proposal_id"] == proposal_id
     assert (
         refused(signed, "proposals.show", session_id=session_id, proposal_id="pr-9", actor="carol")
@@ -257,7 +257,7 @@ def test_submit_with_two_rung_four_signatures_executes_with_two_person_satisfied
         signatures=signed.sign(request, "carol@security", "dave@security"),
     )
     assert (answer["outcome"], answer["executing"]) == ("execute", True)
-    (accepted,) = signed.events(session_id, "approval_accepted")
+    (accepted,) = actions_accepted(signed, session_id)
     assert accepted["two_person"] == "satisfied"
     assert sorted(accepted["principals"]) == ["carol@security", "dave@security"]
     (call,) = [c for spy in signed.spies.values() for c in spy.calls]
@@ -281,7 +281,7 @@ def test_one_rung_four_signature_decides_without_acting(signed: OperatorRig) -> 
         signatures=signed.sign(request, "carol@security"),
     )
     assert (answer["outcome"], answer["executing"]) == ("propose_only", False)
-    assert signed.events(session_id, "approval_accepted") == []
+    assert actions_accepted(signed, session_id) == []
     assert not [c for spy in signed.spies.values() for c in spy.calls]
 
 

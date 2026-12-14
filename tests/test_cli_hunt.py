@@ -25,7 +25,7 @@ from bladerunner.controller.ingest import SensorIngest, engine_caller
 from bladerunner.controller.operator import SIGNED_DEADLINE_S, operator_handlers
 from bladerunner.controller.server import ControlServer
 from bladerunner.controller.wire import Handler
-from tests.operator_rig import OperatorRig
+from tests.operator_rig import OperatorRig, actions_accepted
 from tests.test_controller_ingest import FakeWorker
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -227,7 +227,7 @@ def test_submit_approval_with_two_rung_four_signatures_reaches_the_engine_two_pe
     session_id, proposal_id, bundle = _signed_request(signed, "carol@security", "dave@security")
     answer = signed.json("proposals", "submit-approval", session_id, proposal_id, stdin=bundle)
     assert (answer["outcome"], answer["executing"]) == ("execute", True)
-    (accepted,) = signed.rig.events(session_id, "approval_accepted")
+    (accepted,) = actions_accepted(signed.rig, session_id)
     assert accepted["two_person"] == "satisfied"
     assert sorted(accepted["principals"]) == ["carol@security", "dave@security"]
 
@@ -300,7 +300,7 @@ def test_the_operator_guide_procedure_runs_through_the_cli(
     bundle = b"".join(Path(f"{request}{suffix}").read_bytes() for suffix in ("", ".sig", ".sig2"))
     answer = signed.json("proposals", "submit-approval", session_id, proposal_id, stdin=bundle)
     assert answer["executing"] is True
-    (accepted,) = signed.rig.events(session_id, "approval_accepted")
+    (accepted,) = actions_accepted(signed.rig, session_id)
     assert accepted["two_person"] == "satisfied"
     guide = (ROOT / "docs" / "operators.md").read_text(encoding="utf-8")
     assert "bladerunner-ctl proposals submit-approval" in guide

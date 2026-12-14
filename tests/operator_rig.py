@@ -197,10 +197,17 @@ class OperatorRig:
         return found
 
 
+def actions_accepted(rig: OperatorRig, session_id: str) -> list[dict[str, Any]]:
+    """The ``approval_accepted`` events of actions: a session in ``enforce`` also has its
+    promotion's (``promote_enforce``)."""
+    accepted = rig.events(session_id, "approval_accepted")
+    return [event for event in accepted if event.get("action") != "promote_enforce"]
+
+
 def _plain_policy() -> Policy:
     from tests.test_policy_engine import POLICY
 
     return POLICY
 
 
-__all__ = ["FakeContainmentChecker", "OperatorRig"]
+__all__ = ["FakeContainmentChecker", "OperatorRig", "actions_accepted"]

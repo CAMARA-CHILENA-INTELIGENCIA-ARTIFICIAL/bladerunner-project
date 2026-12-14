@@ -65,6 +65,7 @@ from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.events.normalizer import Limits
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.promotion import PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
 from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.sensor_names import parse_sensor_name
@@ -298,11 +299,13 @@ class EngineSessions:
         clock: Clock | None = None,
         max_sessions: int = MAX_SESSIONS,
         extension_verifiers: Callable[[HuntSession], ExtensionVerifier] | None = None,
+        promotion_verifiers: Callable[[HuntSession], PromotionVerifier] | None = None,
         signer_config: str | None = None,
         evidence_quota: int = EVIDENCE_QUOTA_BYTES,
     ) -> None:
         """``extension_verifiers`` gives each session its extension verifier; without it every
-        extension is denied. ``signer_config`` is the path the process loaded its signer
+        extension is denied. ``promotion_verifiers`` gives each its promotion verifier (ADR-015);
+        without it no session is ever promoted to ``enforce``. ``signer_config`` is the path the process loaded its signer
         configuration from: every session records it in ``session.json``.
         ``evidence_quota`` is the bytes the evidence of every session may take (see the module);
         what is under ``evidence_root`` already counts."""
@@ -319,6 +322,7 @@ class EngineSessions:
         self._sender = cancel_sender
         self._grants = grant_sender
         self._extensions = extension_verifiers
+        self._promotions = promotion_verifiers
         self._signer_config = signer_config
         self._quota = EvidenceQuota.on_disk(evidence_root, evidence_quota)
         self._checkpoints: dict[str, int] = {}  # relayed checkpoints taken, per open session
@@ -385,9 +389,11 @@ class EngineSessions:
         name: str,
         ttl: timedelta,
         opened_by: str,
-        mode: Mode = Mode.OBSERVE,
     ) -> HuntSession:
-        """Open a session on one object of the configured cluster, with its policy engine."""
+        """Open a session on one object of the configured cluster, with its policy engine.
+
+        Always in ``observe`` (ADR-015): only a signed promotion (``promote``) makes it ``enforce``.
+        """
         scope = Scope(cluster=self._cluster, namespace=namespace, kind=kind, name=name)
         with self._lock:
             if len(self._open_ones()) >= self._max:
@@ -399,7 +405,7 @@ class EngineSessions:
                 opened_by=opened_by,
                 open_recorder=self._store,
                 policy=self._policy.ref(),
-                mode=mode,
+                mode=Mode.OBSERVE,
                 clock=self._clock,
                 extension_verifier_factory=self._extensions,
                 signer_config=self._signer_config,
@@ -415,6 +421,8 @@ class EngineSessions:
                 if getattr(engine, "_grant_sender", None) is not self._grants:
                     raise EngineError("the session's engine does not carry the grant sender")
                 engine.bind(session)
+                if self._promotions is not None:
+                    session.bind_promotion_verifier(self._promotions(session))
             except Exception:
                 session.apply(Event.ABORT, actor="engine", detail="engine_not_built")
                 raise
@@ -556,6 +564,14 @@ class EngineSessions:
             raise KeyError(session_id)
         session.extend_ttl(extra, actor=actor, approval=approval)
         self._grants.regrant(session_id, int(session.expires_at.timestamp()))
+
+    def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> None:
+        """Promote the session to ``enforce`` with a signed ``promote_enforce`` approval
+        (``PromotionRejected`` if refused; ``KeyError`` if it is not open)."""
+        session = self._session(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        session.promote(actor=actor, approval=approval)
 
     def sweep(self) -> None:
         """Forget the sessions that are closed, and ask for their revoke."""

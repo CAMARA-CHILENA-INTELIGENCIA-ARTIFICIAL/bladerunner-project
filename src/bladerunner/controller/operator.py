@@ -72,8 +72,14 @@ DECLARED: Final = pod_sensors.DECLARED | frozenset(
     ("UNAVAILABLE", code)
     for code in (SENSOR_LEFT, SENSOR_UNCONFIRMED, READER_LOST, EXTENSION_SENSOR)
 )
-_PLAIN: Final = ("session.status", "session.extension_request", "proposals.list", "proposals.show")
-_SIGNED: Final = ("session.extend", "proposals.submit_approval")
+_PLAIN: Final = (
+    "session.status",
+    "session.extension_request",
+    "session.promotion_request",
+    "proposals.list",
+    "proposals.show",
+)
+_SIGNED: Final = ("session.extend", "session.promote", "proposals.submit_approval")
 _CLOSING: Final = ("session.abort", "session.close")
 OPERATOR_COMMANDS: Final = ("session.open", *_PLAIN, *_SIGNED, *_CLOSING)
 

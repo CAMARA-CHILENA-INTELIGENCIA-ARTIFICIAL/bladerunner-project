@@ -355,6 +355,7 @@ def test_the_registry_checks_its_limits_and_its_factory(
         "resolver": sessions.resolver,
         "grant_sender": GrantSender(K_GRANT, silent_actuator),
         "engine_factory": make_factory(silent_actuator),
+        "promotion_verifiers": lambda session: accept_promotion,
     }
     with pytest.raises(TypeError):
         EngineSessions(cancel_sender=object(), **options)  # type: ignore[arg-type]

@@ -34,6 +34,7 @@ from bladerunner.controller.wire import Handler
 from bladerunner.engine.operator import Operations, operator_handlers
 from bladerunner.engine.resolver import RemoteTargetResolver
 from bladerunner.engine.sessions import EngineFactory, EngineParts, EngineSessions, engine_handlers
+from bladerunner.hunt.promotion import PromotionVerifier
 from bladerunner.hunt.proposals import TargetResolver
 from bladerunner.hunt.session import ExtensionVerifier, HuntSession
 from bladerunner.policy.capability import OrderKey
@@ -107,6 +108,18 @@ def production_extensions(
     return make
 
 
+def production_promotions(
+    policy: Policy, nonces: NonceStore, resolver: TargetResolver
+) -> Callable[[HuntSession], PromotionVerifier]:
+    """What checks a session's signed promotion to ``enforce`` (ADR-015): the same verifier,
+    signers and nonces as its approvals (``ApprovalVerifier.promotion_verifier``)."""
+
+    def make(session: HuntSession) -> PromotionVerifier:
+        return session_verifier(policy, nonces, resolver).promotion_verifier(session)
+
+    return make
+
+
 @dataclass
 class EngineRuntime:
     settings: EngineSettings
@@ -169,6 +182,7 @@ def build_engine(
         grant_sender=grants,
         engine_factory=production_engines(policy, k_act, settings.actuator_url, nonces),
         extension_verifiers=production_extensions(policy, nonces, resolver),
+        promotion_verifiers=production_promotions(policy, nonces, resolver),
         signer_config=str(signer.config_path),
     )
 
