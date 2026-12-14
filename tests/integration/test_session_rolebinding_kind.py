@@ -31,7 +31,7 @@ from bladerunner.engine.engine_process import production_engines
 from bladerunner.engine.sessions import EngineParts, EngineSessions
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef
-from bladerunner.hunt.session import HuntSession, Mode
+from bladerunner.hunt.session import HuntSession
 from bladerunner.k8s.client import ApiError
 from bladerunner.k8s.reaper import Reaper
 from bladerunner.k8s.resolver import KubeTargetResolver
@@ -50,6 +50,7 @@ from bladerunner.policy.engine import CancelSender, PolicyEngine
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.models import Proposal
+from tests.hunt_fakes import TEST_PROMOTION, accept_promotion
 from tests.integration.cluster import AGENTS, CONTEXT, ROOT, SYSTEM, Cluster
 from tests.integration.conftest import Pods
 from tests.test_engine_sessions import controller_event
@@ -196,14 +197,19 @@ class Engine:
             engine_factory=factory
             or production_engines(policy, K_ACT, NOWHERE, NonceStore(evidence)),
             extension_verifiers=accept if accept_extensions else None,
+            promotion_verifiers=lambda session: accept_promotion,
         )
         self.grants.start()
         self.sessions.start(period_s=0.5)
 
-    def open(self, pod: str, ttl: timedelta, mode: Mode = Mode.OBSERVE) -> HuntSession:
-        return self.sessions.open(
-            namespace=AGENTS, kind="Pod", name=pod, ttl=ttl, opened_by="it", mode=mode
-        )
+    def open(self, pod: str, ttl: timedelta) -> HuntSession:
+        """Every open is observe (ADR-015)."""
+        return self.sessions.open(namespace=AGENTS, kind="Pod", name=pod, ttl=ttl, opened_by="it")
+
+    def promote(self, session: HuntSession) -> None:
+        """Observe to enforce with the injected promotion verifier; the signed path itself is
+        tested on kind with the kind test signer."""
+        self.sessions.promote(session.info.session_id, actor="it", approval=TEST_PROMOTION)
 
     def stop(self) -> None:
         """What the engine's death looks like from the granter: no order ever again."""
@@ -467,11 +473,12 @@ def test_the_bindings_are_absent_after_a_close(
         )
 
     found = engine(factory=factory)
-    session = found.open(pod, timedelta(minutes=10), mode=Mode.ENFORCE)
+    session = found.open(pod, timedelta(minutes=10))
     session_id = session.info.session_id
     _granted(cluster, found, session, pod)
     session.apply(Event.PREPARE, actor="it")
     session.apply(Event.SENSORS_READY, actor="it")
+    found.promote(session)
     seen = found.sessions.record(session_id, "netflow", "observation", controller_event())
     policy_engine = found.sessions.engine(session_id)
     assert policy_engine is not None
@@ -497,8 +504,8 @@ def test_the_bindings_are_absent_after_a_close(
     assert _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
     assert not _can_i(cluster, ACTUATOR, "patch", "pods", "default")
     assert policy_engine.verify(decision).held
-    # Fix round 1, I1: the next rung in the same session asks for grant_contain again, and the
-    # granter answers already_granted for the binding it made (409, same shape).
+    # ADR-015: the contain binding is asked for once, at the promotion; the next rung of the same
+    # session asks for no other grant.
     policy_engine.continue_hunt(decision)
     second = policy_engine.decide(
         policy_engine.propose(
@@ -517,7 +524,7 @@ def test_the_bindings_are_absent_after_a_close(
     again = policy_engine.execute(second)
     assert again.ok, again
     contains = [o for s, a, o in found.grants.outcomes() if a == "grant_contain"]
-    assert contains == ["granted", "already_granted"]
+    assert contains == ["granted"]
     still = _binding(cluster, session_id, "contain")
     assert still is not None
     assert still["metadata"]["uid"] == contain["metadata"]["uid"]  # left as it was
