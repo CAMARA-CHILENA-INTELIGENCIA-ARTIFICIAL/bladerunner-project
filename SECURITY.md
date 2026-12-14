@@ -43,12 +43,12 @@ fingerprints. The details are in
   (`it's pass='…`) cannot pair with the value's opening quote and make it look closed. A long text
   with no spaces before the cut, or a stray quote early in it, keeps only fingerprints after that
   point. A quoted value ends at the first quote of its kind followed by the end, a space or one of
-  `,;}])&|<>:`; inside double quotes a backslash escapes the next character (`\"` does not end the
-  value), inside single quotes it does not, as in a shell. But a single-quoted `\'` before such a
-  delimiter ends the value for a shell (`'C:\'`) and not for a language that escapes it (`'it\'
-  s'`), so the value then runs to the end of the text, hiding both readings. A first quote of the
-  value's kind glued to more text (`"a"b" c d"`, where a shell reopens at the next quote) runs the
-  value to the end of the text too.
+  `,;}])&|<>:` (at the cut, only `,;}])`, so that the quote of `{"name":` stays open there); inside
+  double quotes a backslash escapes the next character (`\"` does not end the value), inside single
+  quotes it does not, as in a shell. But a single-quoted `\'` before such a delimiter ends the value
+  for a shell (`'C:\'`) and not for a language that escapes it (`'it\' s'`), so the value then runs
+  to the end of the text, hiding both readings. A first quote of the value's kind glued to more text
+  (`"a"b" c d"`, where a shell reopens at the next quote) runs the value to the end of the text too.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of
   its command: `mysql -pX`, `docker login -p X`, `curl -ubob:x` and `curl -u` with a user longer
   than 256 characters are hidden only in `argv` lists. `-U` and options such as `-su` count as

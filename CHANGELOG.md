@@ -241,8 +241,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   a delimiter, which a shell reads as the end and a language as an escaped quote, runs the value to
   the end of the item: `SSH_KEY='C:\' TOKEN='x'` and `pass='a\' b c'` hide both readings, as does a
   first quote glued to more text, where a shell reopens at the next quote (`"a"b" c d"`). The cut
-  rule and the controller's stage read quotes the same way. The controller's stage already
-  fingerprinted these values whole when it saw the agent's text unchanged.
+  rule and the controller's stage read quotes the same way, except that at a cut only `,;}])` may
+  follow a closing quote. The controller's stage already fingerprinted these values whole when it
+  saw the agent's text unchanged.
 - The pod sensor omits the value of `NAME = value` with spaces or tabs around `=` (`password = x`,
   `api_key = 'x y'`): before, only `NAME=value` was recognised, and these were written whole to the
   node's log. A sensitive name, a colon and a value right after the `=` (`password = token: x`,

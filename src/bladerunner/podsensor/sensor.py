@@ -199,11 +199,13 @@ _ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
 
 def _open_quote(text: str, begin: int) -> int:
     """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
-    ``begin`` as the patterns read them: a value closes at the first quote of its kind followed by
-    the end, a space or one of ``,;}])&|<>:``, and inside double quotes a backslash escapes the next
-    character. A first such quote glued to more text, or, inside single quotes, after an odd run
-    of backslashes (a shell ends the value there and a language that escapes it does not), leaves
-    the value open to the end, which hides every reading. ``len(text)`` when none is open."""
+    ``begin`` as the patterns read them but closing fewer: a value closes at the first quote of its
+    kind followed by the end, a space or one of ``,;}])`` (not ``&|<>:``, which the patterns also
+    accept, so that the ``"`` of ``{"name":`` stays open at a cut), and inside double quotes a
+    backslash escapes the next character. A first such quote glued to more text, or, inside single
+    quotes, after an odd run of backslashes (a shell ends the value there and a language that
+    escapes it does not), leaves the value open to the end, which hides every reading. ``len(text)``
+    when none is open."""
     quote, opened, escaped, backslashes = "", len(text), False, 0
     for index in range(begin, len(text)):
         char = text[index]
@@ -216,7 +218,7 @@ def _open_quote(text: str, begin: int) -> int:
                 if backslashes % 2 or not (
                     index + 1 == len(text)
                     or text[index + 1].isspace()
-                    or text[index + 1] in ",;}])&|<>:"
+                    or text[index + 1] in ",;}])"
                 ):
                     return opened  # glued to more text, or ``\'``: open to the end
                 quote = ""
