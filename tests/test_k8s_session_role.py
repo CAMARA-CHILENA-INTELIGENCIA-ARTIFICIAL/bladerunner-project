@@ -49,6 +49,7 @@ def _envelope(action: str, expires_at: int | None = None) -> bytes:
         target=POD,
         now=NOW,
         expires_at=expires_at,
+        promoted=True if action == "grant_contain" else None,
     )
     return sign_order(K_GRANT, order)
 
@@ -194,10 +195,17 @@ def test_grant_observe_creates_the_role_then_the_binding() -> None:
     ]
 
 
-def test_grant_contain_creates_no_role() -> None:
-    spy = SpyClient()
+def test_grant_contain_creates_the_contain_role_then_its_binding() -> None:
+    """ADR-015 item 5: the contain Role is the session's own, like the observe Role."""
+    pod = "/api/v1/namespaces/agents/pods/agent-0"
+    spy = SpyClient({pod: {"metadata": {"name": "agent-0", "uid": POD.uid}}})
     assert _granter(spy).perform(_envelope("grant_contain", UNTIL)).ok
-    assert [path for _, path, _ in spy.calls] == [BINDINGS]
+    assert [(method, path) for method, path, _ in spy.calls] == [
+        ("GET", pod),
+        ("POST", ROLES),
+        ("POST", BINDINGS),
+    ]
+    assert spy.calls[1][2]["metadata"]["name"] == role_name(SESSION, "contain")
 
 
 def test_revoke_deletes_the_session_roles_after_the_bindings() -> None:
@@ -321,16 +329,19 @@ def test_regrant_without_a_binding_leaves_the_session_role_alone() -> None:
 def test_regrant_with_only_the_contain_binding_left_leaves_the_observe_role_alone() -> None:
     """e2 re-review N5: the observe Role is made fresh only for an observe binding that uses it;
     with only the contain binding left, a regrant refreshes that binding and touches no Role."""
-    from bladerunner.k8s.session_rbac import binding_name, role_of
+    from bladerunner.k8s.session_rbac import binding_name
 
     contain = binding_name(SESSION, "contain")
     spy = SpyClient(
         {
+            "/api/v1/namespaces/agents/pods/agent-0": {
+                "metadata": {"name": "agent-0", "uid": POD.uid}
+            },
             BINDINGS: {
                 "items": [
                     {
                         "metadata": {"name": contain, "uid": "1111-0002"},
-                        "roleRef": {"kind": "ClusterRole", "name": role_of("contain")},
+                        "roleRef": {"kind": "Role", "name": role_name(SESSION, "contain")},
                     }
                 ]
             },
