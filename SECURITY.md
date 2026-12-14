@@ -46,8 +46,9 @@ fingerprints. The details are in
   `,;}])&|<>:`; inside double quotes a backslash escapes the next character (`\"` does not end the
   value), inside single quotes it does not, as in a shell. But a single-quoted `\'` before such a
   delimiter ends the value for a shell (`'C:\'`) and not for a language that escapes it (`'it\'
-  s'`), so the value then runs to the end of the text, hiding both readings. A quote glued to more
-  text (`"abc"def`) does not end the value either.
+  s'`), so the value then runs to the end of the text, hiding both readings. A first quote of the
+  value's kind glued to more text (`"a"b" c d"`, where a shell reopens at the next quote) runs the
+  value to the end of the text too.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of
   its command: `mysql -pX`, `docker login -p X`, `curl -ubob:x` and `curl -u` with a user longer
   than 256 characters are hidden only in `argv` lists. `-U` and options such as `-su` count as
@@ -499,32 +500,32 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`), the value quoted or not: a
   value in `'` or `"` is omitted whole, spaces included, up to its closing quote (one followed by
   the end, a space or one of `,;}])&|<>:`; inside double quotes a backslash escapes the next
-  character, so `"a\" b"` is one value; a single-quoted `\'` before a delimiter runs the value to
-  the end of the item) or, when none follows, to the end of the item, the well-known token shapes
-  (`AKIA`/`ASIA`, `sk-`, `sk_live_`/`rk_test_` and the like, `xox?-`, `gh?_`, `github_pat_`,
-  `glpat-`, a JWT after a character that cannot be part of it), the glued `-p<pw>` of mysql and
-  mariadb (`mysql -p X` takes `X` as the database, so it is kept), the `-p` of sshpass and the `-a`
-  of redis-cli, glued or apart (the value after them also when it starts with `-`, in both stages),
-  the password of curl's `-u` and `--user`, the value after an option whose name looks sensitive,
-  and `aws configure set <sensitive name> <v>`; each tool is recognised anywhere in the command
-  line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and with options before `aws`'s
-  subcommand. Where one of its bounds cuts an argv item (an item over 4096 characters, or a cmdline
-  over the bytes it reads), the sensor omits the word at the cut whole (the run of non-space
-  characters before it), or, when the cut falls inside a quoted value, everything from its opening
-  quote (a quoted value may hold spaces; the quotes are read again from the last `key=` or `key:`,
-  so a stray quote earlier in the item does not hide the open one), because a value the cut splits
-  matches no pattern: no prefix of a shape it redacts reaches the node's log. The controller's stage
-  (`hunt/redaction.py`, ADR-011) redacts each of these shapes too, and more (see its module); both
-  miss a secret inside a shell's text when it follows a tool's flag (`sh -c "mysql -pX"`), and a
-  secret of another shape or with no shape (a `docker login -p X`, `htpasswd`'s or `az login -p`'s
-  positional password, `vault login <token>`, the value of `-k`, an ssh remote command, a literal in
-  a script) can still reach the node's log; the controller's stage misses those with no shape too.
-  The sensor reads only `'`, `"` and `$'` as quotes: a value in typographic or other quotes (`“…”`,
-  `‘…’`, `«…»`, a backtick) has only its first word omitted, and its later words reach the node's
-  log (the controller's stage fingerprints the rest when it knows the name; with a name it does not
-  treat as sensitive, such as `ssh_key`, it stores what the sensor wrote). A quoted name before `=`
-  (`"password" = 'x y'`, as in TOML) is not recognised. Exclude `br-sensor-*` containers from log
-  shippers (docs/deployment.md).
+  character, so `"a\" b"` is one value; a first quote of its kind glued to more text, or a
+  single-quoted `\'` before a delimiter, runs the value to the end of the item) or, when none
+  follows, to the end of the item, the well-known token shapes (`AKIA`/`ASIA`, `sk-`,
+  `sk_live_`/`rk_test_` and the like, `xox?-`, `gh?_`, `github_pat_`, `glpat-`, a JWT after a
+  character that cannot be part of it), the glued `-p<pw>` of mysql and mariadb (`mysql -p X` takes
+  `X` as the database, so it is kept), the `-p` of sshpass and the `-a` of redis-cli, glued or apart
+  (the value after them also when it starts with `-`, in both stages), the password of curl's `-u`
+  and `--user`, the value after an option whose name looks sensitive, and `aws configure set
+  <sensitive name> <v>`; each tool is recognised anywhere in the command line, behind `sudo`, `env`,
+  `timeout`, `nice` or `nohup`, and with options before `aws`'s subcommand. Where one of its bounds
+  cuts an argv item (an item over 4096 characters, or a cmdline over the bytes it reads), the sensor
+  omits the word at the cut whole (the run of non-space characters before it), or, when the cut
+  falls inside a quoted value, everything from its opening quote (a quoted value may hold spaces;
+  the quotes are read again from the last `key=` or `key:`, so a stray quote earlier in the item
+  does not hide the open one), because a value the cut splits matches no pattern: no prefix of a
+  shape it redacts reaches the node's log. The controller's stage (`hunt/redaction.py`, ADR-011)
+  redacts each of these shapes too, and more (see its module); both miss a secret inside a shell's
+  text when it follows a tool's flag (`sh -c "mysql -pX"`), and a secret of another shape or with no
+  shape (a `docker login -p X`, `htpasswd`'s or `az login -p`'s positional password, `vault login
+  <token>`, the value of `-k`, an ssh remote command, a literal in a script) can still reach the
+  node's log; the controller's stage misses those with no shape too. The sensor reads only `'`, `"`
+  and `$'` as quotes: a value in typographic or other quotes (`“…”`, `‘…’`, `«…»`, a backtick) has
+  only its first word omitted, and its later words reach the node's log (the controller's stage
+  fingerprints the rest when it knows the name; with a name it does not treat as sensitive, such as
+  `ssh_key`, it stores what the sensor wrote). A quoted name before `=` (`"password" = 'x y'`, as in
+  TOML) is not recognised. Exclude `br-sensor-*` containers from log shippers (docs/deployment.md).
 - **Secrets and policy are out of band.** `K_act`, `K_grant` and the policy ConfigMap are created
   by hand and never committed. The policy files are `subPath` mounts, so a policy change needs a
   rollout restart of the controller and the granter. Rotating a key is a manual step.

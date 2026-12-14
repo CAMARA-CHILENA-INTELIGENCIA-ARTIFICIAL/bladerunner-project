@@ -239,7 +239,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   value, so `{"password": "x\" y z"}` kept `y z` in the node's log and, rewritten by the sensor as a
   closed value, in the evidence. Inside single quotes a backslash escapes nothing, but a `\'` before
   a delimiter, which a shell reads as the end and a language as an escaped quote, runs the value to
-  the end of the item: `SSH_KEY='C:\' TOKEN='x'` and `pass='a\' b c'` hide both readings. The cut
+  the end of the item: `SSH_KEY='C:\' TOKEN='x'` and `pass='a\' b c'` hide both readings, as does a
+  first quote glued to more text, where a shell reopens at the next quote (`"a"b" c d"`). The cut
   rule and the controller's stage read quotes the same way. The controller's stage already
   fingerprinted these values whole when it saw the agent's text unchanged.
 - The pod sensor omits the value of `NAME = value` with spaces or tabs around `=` (`password = x`,

@@ -382,8 +382,8 @@ def test_a_fingerprint_depends_on_the_secret_and_on_the_key() -> None:
     first = fingerprint(SECRET)
     assert redact({"password": SECRET}) == {"password": first}
     assert redact(f"password={SECRET}") == f"password={first}"
-    # a doubled quote closes at its second quote, which is the one followed by the end
-    assert redact(f"password=''{SECRET}''") == f"password=''{fingerprint(SECRET + chr(39))}'"
+    # the second quote is glued to the secret, so the value runs from it to the end
+    assert redact(f"password=''{SECRET}''") == f"password=''{fingerprint(SECRET + chr(39) * 2)}"
     other = redact({"password": "other"})  # pragma: allowlist secret - dummy value
     assert other["password"] != first
     assert redact({"password": SECRET}, b"another key")["password"] != first
