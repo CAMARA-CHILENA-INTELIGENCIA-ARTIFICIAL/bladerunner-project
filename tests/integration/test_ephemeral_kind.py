@@ -198,12 +198,73 @@ def _abort(cluster: Cluster, session_id: str) -> None:
     ctl(cluster, "hunt", "abort", session_id, "--actor", "it-operator", check=False)
 
 
-def _signal(cluster: Cluster, name: str, session_id: str, signal: int) -> None:
+def _signal(cluster: Cluster, name: str, session_id: str, signal: int) -> str:
+    """Send ``signal`` to the pod's sensor; the sensor's pid. The exec must end with 0."""
     done = cluster.kubectl(
         "exec", "-n", AGENTS, name, "-c", ephemeral.sensor_name(session_id), "--",
         SENSOR_PYTHON, "-I", "-c", _SIGNAL, str(signal),
     )  # fmt: skip
-    assert done.stdout.strip(), "the sensor process was not found"
+    pid = done.stdout.strip()
+    assert pid.isdigit(), f"the sensor process was not found: {done.stdout!r}"
+    return pid
+
+
+# Run in the sensor container: kill the sensor, then outlive it for 2 s before saying so.
+_KILL_THEN_WAIT = _SIGNAL.replace("            print(p)\n", "") + (
+    "import time\ntime.sleep(2)\nprint('the exec outlived the sensor')\n"
+)
+
+
+def _sensor_running(cluster: Cluster, pods: Pods, prefix: str) -> tuple[str, str]:
+    """A fresh agent pod with a running sensor: its name and the session's id."""
+    name = f"{prefix}-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    session_id = _start(cluster, name)
+    _until(
+        lambda: _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id)) == "running",
+        90,
+        "the sensor to run",
+    )
+    return name, session_id
+
+
+def test_an_exec_in_the_sensor_container_dies_with_the_sensor(cluster: Cluster, pods: Pods) -> None:
+    """The sensor is the main process of its ephemeral container: when it dies, the runtime kills
+    every other process of that container with SIGKILL, a ``kubectl exec`` in it included. An exec
+    that outlives the sensor by 2 s therefore ends with 137 and says nothing. This is why the
+    tests signal the sensor from a process that is no longer the exec's (``_SIGNAL``)."""
+    name, session_id = _sensor_running(cluster, pods, "it-exec")
+    try:
+        done = cluster.kubectl(
+            "exec", "-n", AGENTS, name, "-c", ephemeral.sensor_name(session_id), "--",
+            SENSOR_PYTHON, "-I", "-c", _KILL_THEN_WAIT, str(SIGKILL),
+            check=False,
+        )  # fmt: skip
+        assert done.returncode == 137, (done.returncode, done.stdout, done.stderr)
+        assert "outlived" not in done.stdout
+    finally:
+        _abort(cluster, session_id)
+
+
+def test_signalling_the_sensor_returns_its_pid_and_exit_0(cluster: Cluster, pods: Pods) -> None:
+    """Ten SIGKILLs in a row, each to the sensor of a fresh pod: every exec ends with 0 and names
+    the pid, and every sensor is then ``terminated``."""
+    for _ in range(10):
+        name, session_id = _sensor_running(cluster, pods, "it-kill")
+        try:
+            assert _signal(cluster, name, session_id, SIGKILL)
+            sensor = ephemeral.sensor_name(session_id)
+            _until(
+                lambda name=name, sensor=sensor: (
+                    _sensor_states(pods.get(name)).get(sensor) == "terminated"
+                ),
+                90,
+                "the sensor to terminate",
+            )
+        finally:
+            _abort(cluster, session_id)
+        _until(lambda: _sessions_gone(cluster), 60, "the session's bindings to go")
 
 
 def _can_i(cluster: Cluster, verb: str, subresource: str, name: str) -> bool:
