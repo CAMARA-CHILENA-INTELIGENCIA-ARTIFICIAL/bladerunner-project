@@ -370,9 +370,11 @@ def test_promotion_rejections_are_fixed_codes(tmp_path: Path, approval_keys: Key
             clock=bench.clock,
             policy=TEST_POLICY,
         )
+        session.apply(Event.PREPARE, actor="alice")  # preparing: not promotable
         if verifier:
             session.bind_promotion_verifier(lambda info, actor, approval: ("carol@security",))
-        session.apply(Event.PREPARE, actor="alice")  # preparing: not promotable
+        else:  # observing, but nothing checks a promotion
+            session.apply(Event.SENSORS_READY, actor="alice")
         return session
 
     for folder, verifier, code, detail in (

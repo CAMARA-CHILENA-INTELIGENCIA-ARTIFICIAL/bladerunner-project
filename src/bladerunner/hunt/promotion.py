@@ -49,6 +49,13 @@ PROMOTION_TYPES: Final = ("mode_promoted", "promotion_rejected", "contain_grant"
 # The granter's answer to the contain grant asked for at the promotion.
 CONTAIN_ANSWERS: Final = frozenset({"granted", "refused", "unknown"})
 _OUTCOME_MAX: Final = 64
+# Why a promotion was refused (``promotion_rejected``'s ``reason``), besides the verifier's own
+# ``wrong_session_expiry`` and ``transitions_since``: fixed codes; any more is in ``detail``.
+SESSION_CLOSED: Final = "session_closed"
+NOT_PROMOTABLE: Final = "not_promotable"  # detail: the state
+NO_PROMOTION_VERIFIER: Final = "no_promotion_verifier"
+ALREADY_PROMOTED: Final = "already_promoted"
+SIGNATURE_REJECTED: Final = "signature_rejected"
 
 
 class PromotionRejected(Exception):
@@ -131,7 +138,7 @@ class _Promotion:
                 lambda: self._promote(recorded, approval, principals, before), PromotionRejected
             )
             if self._current() is State.CLOSED:
-                raise PromotionRejected("the session was closed during the promotion")
+                raise PromotionRejected(SESSION_CLOSED)
 
     def record_contain_grant(
         self, answer: str, outcome: str, scope: Mapping[str, object] | None = None
@@ -189,12 +196,12 @@ class _Promotion:
         self._apply_ttl()
         state = self._current()
         if state is State.CLOSED:
-            self._reject_promotion("the session is expired or closed", actor)
+            self._reject_promotion(SESSION_CLOSED, actor)
         if (state, Event.PROMOTE) not in _session.TRANSITIONS:
-            self._reject_promotion(f"promote is not allowed in {state.value}", actor)
+            self._reject_promotion(NOT_PROMOTABLE, actor, state.value)
         verifier = self._verify_promotion
         if verifier is None:
-            self._reject_promotion("the session has no promotion verifier", actor)
+            self._reject_promotion(NO_PROMOTION_VERIFIER, actor)
         return verifier
 
     def _promote(
@@ -213,9 +220,9 @@ class _Promotion:
         if self._transitions != before[1]:
             self._reject_promotion("transitions_since", actor)
         if self.mode is _session.Mode.ENFORCE:
-            self._reject_promotion("the session is already in enforce", actor)
+            self._reject_promotion(ALREADY_PROMOTED, actor)
         if principals is None:
-            self._reject_promotion("the signature was not accepted", actor)
+            self._reject_promotion(SIGNATURE_REJECTED, actor)
         data = approval.payload
         head = json.loads(data)["evidence"]  # canonical and checked: the verifier accepted it
         promoted = {
@@ -246,12 +253,13 @@ class _Promotion:
             raise PromotionRejected("the session is closed")
         return self._write(_session._SESSION, "contain_regrant", dict(payload))
 
-    def _reject_promotion(self, reason: str, actor: str) -> NoReturn:
-        """Record why, within the caps of the no-proposal key and the session, and raise."""
+    def _reject_promotion(self, reason: str, actor: str, detail: str = "") -> NoReturn:
+        """Record why (``reason``, a fixed code; ``detail``, anything more), within the caps of
+        the no-proposal key and the session, and raise."""
         if self._current() is not State.CLOSED and not self._within_caps(None):
             self._suppress_rejection()
         else:
-            self._record_rejection("promotion_rejected", reason, actor)
+            self._record_rejection("promotion_rejected", reason, actor, detail)
             self._charge_rejection(None)
         raise PromotionRejected(reason)
 

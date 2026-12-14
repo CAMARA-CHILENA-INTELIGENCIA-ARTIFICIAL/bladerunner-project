@@ -103,7 +103,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `extend_ttl` approval cannot promote and a promotion approval cannot extend (`wrong_action`). The
   session keeps its opening mode in `SessionInfo.mode` and gains the effective `HuntSession.mode`, which
   every enforce check reads; no demotion. Events `mode_promoted` (actor, principals, payload hash, signed
-  head), `promotion_rejected` and `contain_grant`. `promote_enforce` is a signer right in `signer_roles`
+  head), `promotion_rejected` (its `reason` a fixed code: the verifier's, `wrong_session_expiry`,
+  `transitions_since`, `session_closed`, `not_promotable` with the state in `detail`,
+  `no_promotion_verifier`, `already_promoted` or `signature_rejected`) and `contain_grant`.
+  `promote_enforce` is a signer right in `signer_roles`
   (policy and schema: `operator` and `security`). Engine and operator commands
   `session.promotion_request` and `session.promote`, relayed by the controller like `session.extend`,
   and `bladerunner-ctl hunt promote SESSION --actor X (--request | --signed)`; `session.status`
