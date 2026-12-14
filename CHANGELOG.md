@@ -6,6 +6,44 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- ADR-015 items 4 to 8: a contain Role per session. The cluster role `bladerunner-session-contain`
+  is removed (and `deploy/kind/up.sh` deletes it from an earlier deployment), and the granter no
+  longer binds any cluster role. For a `grant_contain` order marked `promoted` (`not_promoted`
+  otherwise) the granter resolves the scope with its own reads (`k8s/contain_scope.py`): the pod,
+  whose uid must be the order's (`target_recreated`), its controlling ReplicaSet and that
+  ReplicaSet's Deployment, each checked by uid (`owner_recreated`), and the one HPA whose
+  `scaleTargetRef` is that Deployment (`ambiguous_hpa` for two); a StatefulSet, DaemonSet or Job
+  gets no owner rule. It creates the Role `br-<session>-contain` (`session_rbac.contain_role`):
+  `get`/`patch` on the pod, `get` on the ReplicaSet, `get`/`patch` on the Deployment and the HPA,
+  `get`/`delete` on the isolation policy `br-<session>-isolate` and `create` on
+  `crd.projectcalico.org` network policies, each with one `resourceName` but the `create`; no
+  `networking.k8s.io` or `projectcalico.org`, and no `pods/ephemeralcontainers` or `pods/log` yet
+  (TASK-016). Names and uids are annotations of the Role (`bladerunner.io/owner-replicaset`,
+  `bladerunner.io/owner-deployment`, `bladerunner.io/hpa`, `bladerunner.io/isolation-policy`,
+  `bladerunner.io/target-pod-uid` and the `-uid` of each owner). The contain binding refers to that
+  Role. The granter's answer carries the scope (`GrantOutcome.scope`, read strictly by
+  `policy.remote.read_grant_answer`); `GrantSender.contain_scope` keeps it when it names the order's
+  pod and the session's isolation policy, and the engine records it in the `contain_grant` event.
+  `regrant` makes each Role fresh in its own shape, reading the owners again; if that is refused,
+  the contain Role and binding are left to expire and the observe ones are still regranted.
+  Revoke, the reaper and the emergency shutdown runbook delete `br-<session>-contain` too and never
+  a containment object. The granter gains `get` on pods, ReplicaSets and Deployments and `list` on
+  HPAs in the huntable namespaces.
+- Admission policies for the contain grant, all `failurePolicy: Fail`, each binding checked by
+  `deploy/kind/up.sh`: `bladerunner-session-role` admits the `br-<session>-contain` form (exactly
+  the rules above, a subset when an owner is absent, names equal to the annotations, the observe
+  Role's expiry rules); `bladerunner-session-rolebinding` binds contain only to the Role
+  `br-<session>-contain`, with the actuator as the only subject; new `bladerunner-isolation-policy`
+  pins every create and delete of a Calico network policy by the actuator (name
+  `br-<session>-isolate`, selector exactly the session's quarantine label, types Ingress and Egress,
+  one `Deny` each way with no source, destination or other match, order 10, no service account
+  selector); new `bladerunner-actuator-writes` limits the actuator's updates by field (pod: only the
+  quarantine label, `bladerunner.io/` annotations and the pod deletion cost; Deployment: only
+  `spec.paused` and `bladerunner.io/` annotations; HPA: only `minReplicas`, `maxReplicas`, the
+  scale-down behaviour and `bladerunner.io/` annotations; never owner references or finalizers).
+- The emergency shutdown runbook deletes the contain Roles (`^br-hs-[0-9a-f]{16}-(observe|contain)$`),
+  lists the isolation policies left in place, read only, and has a "What stays in place" section
+  with the command that removes each piece of containment.
 - A test signer on kind. `deploy/kind/up.sh` makes one ed25519 key under
   `.tools/kind-bladerunner/signer/` (git-ignored, owner-only) and adds its public half, as
   `kind-operator@operator`, to a copy of `allowed_signers` in its work folder that goes to the

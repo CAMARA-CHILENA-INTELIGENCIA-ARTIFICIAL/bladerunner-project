@@ -202,9 +202,34 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   `promote_enforce` approval, verified like any other, takes a session to `enforce`; the in-process
   `HuntSession(mode=Mode.ENFORCE)` constructor stays for tests and the in-process demo, and no
   deployed path builds one. The trust boundary is the engine socket. The contain grant is asked
-  once, at the promotion, and the order marks the session promoted; until the granter checks that
-  mark and the per-session contain Role exists (ADR-015 items 4 to 6, a later block), the granter
-  still binds the namespace-wide contain cluster role.
+  once, at the promotion, and the order marks the session promoted; the granter refuses a contain
+  order without that mark (`not_promoted`).
+- The contain grant is a Role per session, `br-<session>-contain` (ADR-015 items 5 to 8): each
+  rule names one group, one resource and, but for `create` on `crd.projectcalico.org` network
+  policies, one object: the target pod, the ReplicaSet, Deployment and HPA that own and scale it,
+  and the session's isolation policy `br-<session>-isolate`. The granter resolves those owners
+  with its own reads (the pod's uid must be the order's; two HPAs are refused), never from the
+  order. The namespace-wide `bladerunner-session-contain` cluster role is gone. Admission
+  policies pin the Role's shape (`bladerunner-session-role`), its binding
+  (`bladerunner-session-rolebinding`), the one Calico policy the actuator may create or delete
+  (`bladerunner-isolation-policy`) and the fields it may change (`bladerunner-actuator-writes`:
+  never an image, a template or a replica count). Revoke, the reaper and the emergency shutdown
+  runbook delete the contain Role and binding, never the containment.
+- Residual risks of the contain grant (ADR-015, consequences), accepted for M1:
+  - without the `bladerunner-isolation-policy` admission policy or its binding, the actuator can
+    create any Calico network policy in the namespace while a contain binding lives;
+    `deploy/kind/up.sh` checks that binding, and the policy fails closed;
+  - the policy cannot check that the session in the isolation policy's name is the Role's
+    session: what is left is an extra deny on pods already labelled for quarantine;
+  - the `bladerunner-session-role` policy cannot check that the Deployment or HPA it admits are
+    the target's real owners: it trusts the granter's reads, as the annotations record them;
+  - an HPA created after the grant is not covered: the Role names the HPA that existed then (a
+    signed extension reads the owners again);
+  - the granter's `get` on pods lets it read the literal `env` of the pods of the huntable
+    namespaces (no Secret, but any value set inline);
+  - the isolation targets `crd.projectcalico.org/v1` only: `projectcalico.org/v3` through the
+    Calico API server is an aggregated API that admission does not see, and the contain Role never
+    names it.
 
 ## Control-plane deployment
 
