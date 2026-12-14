@@ -6,6 +6,12 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- I-3 (M1-D 0.5, engine and controller): the engine request `session.sensor_status` now carries `sensor`
+  (the session's own `br-sensor-<session>[-<n>]`, otherwise `bad_request`); the status event names that
+  generation's sensor instead of `pod`, the repeat key is `(sensor, status, reason)` and the headroom
+  bound `MAX_SENSOR_STATUSES` applies per generation. A second sensor's `sensor_terminated` is now
+  written. `SensorIngest.status` takes the sensor; a failed extension is declared against the current
+  generation (new `Sensors.generation`).
 - I-3 (M1-D 0.3, windows): a sensor reported `UNAVAILABLE` stays in `sensors_unavailable` of every later
   window until a later sensor is attached (an `AVAILABLE` of the same name, of a later generation, or of
   any sensor for the legacy name `pod`); `DEGRADED` is carried the same way in the new optional window

@@ -33,8 +33,8 @@ container, which sends the engine each observation already normalized and redact
   ``sizeLimit`` (``EVIDENCE_VOLUME_BYTES``): what a compromised controller can make the engine
   write (events, opens, checkpoints) is refused with ``EvidenceQuotaExceeded`` once it would not
   fit; what ends a session (its transitions, its seal), the nonce store and up to
-  ``MAX_SENSOR_STATUSES`` distinct pod sensor statuses per session (``sensor_status``) are always
-  written, from the headroom, so the pod is never evicted for its evidence. That count is checked
+  ``MAX_SENSOR_STATUSES`` distinct sensor statuses per sensor of the session, one sensor per
+  generation (``sensor_status``), are always written, from the headroom, so the pod is never evicted for its evidence. That count is checked
   before the write and stored after it, outside the lock: concurrent status requests can pass it
   by the requests in flight (at most the engine socket's 8 general connections), a bounded
   overshoot. An event from the controller
@@ -42,8 +42,8 @@ container, which sends the engine each observation already normalized and redact
   the checkpoints written by an unsigned relayed command by ``MAX_RELAYED_CHECKPOINTS`` per
   session (``CheckpointLimit``).
 * ``engine_handlers`` answers the controller on the engine socket: ``session.record``,
-  ``session.sensor_status`` (the pod sensor's DEGRADED or UNAVAILABLE, with a fixed code of the
-  controller's stream reader, TASK-014 E4) and ``session.abort``, each argument checked as
+  ``session.sensor_status`` (a sensor's DEGRADED or UNAVAILABLE, named by its generation, with a
+  fixed code of the controller's stream reader, TASK-014 E4) and ``session.abort``, each argument checked as
   hostile input.
 """
 
@@ -92,16 +92,17 @@ _OPTIONAL_KEYS: Final = frozenset({"observed_at"})
 _UNTRUSTED_KEYS: Final = frozenset({"untrusted", "quoted", "truncated", "length", "fingerprint"})
 _MAX_TEXT_LENGTH: Final = 1024 * 1024 * 1024  # as event.v1.json bounds it
 _ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
-POD_SENSOR: Final = "pod"  # the sensor of ``session.sensor_status`` (TASK-014, E4)
+POD_SENSOR: Final = "pod"  # what evidence before the generations names; read as generation 0
 SENSOR_STATES: Final = frozenset({"DEGRADED", "UNAVAILABLE"})
 _SENSORS_SOURCE: Final = "sensors"  # the session's own source, never the controller's
-# Distinct (status, code) pairs per session written from the headroom, never refused for the
-# quota; more of them are ordinary writes. Each is one small fixed-shape event. 32 holds every pair
-# the controller can declare for one session (``controller.operator.DECLARED``: 10 UNAVAILABLE
-# codes, 7 DEGRADED ones and one ``handover_gap_<n>`` per extension) and the naming of each
-# extension's sensor (``sensor_attached``): 25, with room for a few more
-# (tests/test_controller_sensors.py counts it from that list). It was 24 until round 2 of the
-# block e fix wave (``sensor_stuck_waiting``).
+# Distinct (status, code) pairs per sensor (one per generation) written from the headroom, never
+# refused for the quota; more of them are ordinary writes. Each is one small fixed-shape event.
+# 32 holds every pair the controller can declare for one sensor (``controller.operator.DECLARED``:
+# 10 UNAVAILABLE codes, 7 DEGRADED ones and one ``handover_gap_<n>`` per extension, 18 at most
+# for one sensor) and the naming of that sensor (``sensor_attached``): 19, with room for a few
+# more (tests/test_controller_sensors.py counts it from that list). The sensors of a session are
+# at most ``MAX_EXTENSIONS + 1``: 32 x 5 = 160 events of 2 KiB plus a 4 KiB block each, under 1 MiB
+# of the 256 MiB headroom per session.
 MAX_SENSOR_STATUSES: Final = 32
 _CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _CONTAINER: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
@@ -322,7 +323,7 @@ class EngineSessions:
         self._quota = EvidenceQuota.on_disk(evidence_root, evidence_quota)
         self._checkpoints: dict[str, int] = {}  # relayed checkpoints taken, per open session
         # The pod sensor's statuses written from the headroom, per session (fix round 1, I2).
-        self._sensor_statuses: dict[str, dict[tuple[str, str], str]] = {}
+        self._sensor_statuses: dict[str, dict[tuple[str, str, str], str]] = {}
         self._factory = engine_factory
         self._clock = clock or SystemClock()
         self._max = max_sessions
@@ -464,11 +465,18 @@ class EngineSessions:
         self._quota.require(size + EVENT_ENVELOPE_BYTES)
         return session.record(source, type, event, sensor=sensor)
 
+    def _headroom_left(self, session_id: str, sensor: str) -> bool:
+        """Whether ``sensor`` (a generation's) may still write a status from the headroom. Under
+        the lock."""
+        known = self._sensor_statuses.setdefault(session_id, {})
+        return sum(1 for key in known if key[0] == sensor) < MAX_SENSOR_STATUSES
+
     def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> str:
         """Record that a signed extension's sensor (``br-sensor-<session>-<n>``) was attached,
         sharing ``target_container``'s process namespace (TASK-014 E7); ``ValueError`` for any
         other sensor or a container name that is not one, ``KeyError`` if it is not open. Like
-        the sensor statuses, it is written from the headroom within ``MAX_SENSOR_STATUSES``."""
+        the sensor statuses, it is written from the headroom within ``MAX_SENSOR_STATUSES`` of its
+        generation."""
         if not _own_sensor(session_id, sensor, extension=True) or not _CONTAINER.fullmatch(
             target_container
         ):
@@ -476,40 +484,43 @@ class EngineSessions:
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
-        key = ("AVAILABLE", sensor)
+        key = (sensor, "AVAILABLE", "")
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
             if key in known:
                 return known[key]
-            if len(known) >= MAX_SENSOR_STATUSES:
+            if not self._headroom_left(session_id, sensor):
                 self._quota.require(EVENT_ENVELOPE_BYTES)
         citation = session.record_sensor_attached(sensor, target_container)
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
-            if len(known) < MAX_SENSOR_STATUSES:
+            if self._headroom_left(session_id, sensor):
                 known[key] = citation
         return citation
 
-    def sensor_status(self, session_id: str, status: str, reason: str) -> str:
-        """Record the controller's ``DEGRADED`` or ``UNAVAILABLE`` for the session's pod sensor
-        (TASK-014, E4), with the controller's fixed code; ``KeyError`` if it is not open."""
+    def sensor_status(self, session_id: str, sensor: str, status: str, reason: str) -> str:
+        """Record the controller's ``DEGRADED`` or ``UNAVAILABLE`` for ``sensor``, one of the
+        session's own (``br-sensor-<session>[-<n>]``, a generation's), with the controller's fixed
+        code (TASK-014, E4); ``ValueError`` for any other sensor, ``KeyError`` if it is not open."""
+        if not _own_sensor(session_id, sensor, extension=None):
+            raise ValueError("not a sensor of this session")
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
-        key = (status, reason)
+        key = (sensor, status, reason)
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
             if key in known:
                 return known[key]  # a repeat writes nothing more
-            if len(known) >= MAX_SENSOR_STATUSES:
+            if not self._headroom_left(session_id, sensor):
                 # Past the bound a status is an ordinary write: under the quota.
                 self._quota.require(EVENT_ENVELOPE_BYTES)
         # Within the bound it is written from the headroom, like a transition: the declaration
         # that the sensor's data stopped must be recorded even once the quota is spent.
-        citation = session.record_unavailable(POD_SENSOR, reason, status=status)
+        citation = session.record_unavailable(sensor, reason, status=status)
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
-            if len(known) < MAX_SENSOR_STATUSES:
+            if self._headroom_left(session_id, sensor):
                 known[key] = citation
         return citation
 
@@ -637,13 +648,17 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
         return {"sessions": sessions.summary(), "pending_revokes": sessions.pending_revokes()}
 
     def sensor_status(args: Mapping[str, object]) -> object:
-        if set(args) != {"session_id", "status", "reason"}:
+        if set(args) != {"session_id", "sensor", "status", "reason"}:
             raise RequestRefused("bad_request")
-        session_id, state, reason = (_text(args, n) for n in ("session_id", "status", "reason"))
+        session_id, sensor, state, reason = (
+            _text(args, n) for n in ("session_id", "sensor", "status", "reason")
+        )
         if state not in SENSOR_STATES or not _CODE.fullmatch(reason):
             raise RequestRefused("bad_request")
         try:
-            citation = sessions.sensor_status(session_id, state, reason)
+            citation = sessions.sensor_status(session_id, sensor, state, reason)
+        except ValueError:
+            raise RequestRefused("bad_request") from None
         except KeyError:
             raise RequestRefused("no_session") from None
         except EvidenceQuotaExceeded:

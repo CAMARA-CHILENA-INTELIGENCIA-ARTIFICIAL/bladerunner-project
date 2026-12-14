@@ -569,7 +569,7 @@ def test_an_open_session_with_no_reader_is_declared_reader_lost_and_aborted() ->
     sensors.open.append(read)
     engine.open_ids = [lost, read]
     statuses: list[tuple[str, str, str]] = []
-    ingest.status = lambda s, st, r: statuses.append((s, st, r))  # type: ignore[method-assign]
+    ingest.status = lambda s, sn, st, r: statuses.append((s, st, r))  # type: ignore[method-assign]
     handlers["session.open"](dict(OPEN))
     assert statuses == [(lost, "UNAVAILABLE", "reader_lost")]
     aborts = [args for _, kind, args in engine.calls if kind == "session.abort"]
@@ -586,7 +586,7 @@ def test_the_reader_check_runs_alone_at_the_controllers_start() -> None:
         worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
     )
     statuses: list[tuple[str, str, str]] = []
-    ingest.status = lambda s, st, r: statuses.append((s, st, r))  # type: ignore[method-assign]
+    ingest.status = lambda s, sn, st, r: statuses.append((s, st, r))  # type: ignore[method-assign]
     engine.open_ids = [SID]
     handlers, forget_lost = operator_service(
         engine.sender("plain"), engine.sender("signed"), ingest, sensors=FakeSensors()
@@ -647,7 +647,7 @@ def test_a_sensor_attached_after_a_racing_close_is_logged_with_its_pod(
     engine.answers["session.open"] = OPENED
     engine.answers["session.sensors_ready"] = RequestRefused("no_session")
 
-    def refused(session_id: str, status: str, reason: str) -> None:
+    def refused(session_id: str, sensor: str, status: str, reason: str) -> None:
         raise RequestRefused("no_session")
 
     ingest.status = refused  # type: ignore[method-assign]
@@ -708,7 +708,7 @@ def test_an_open_aborts_a_bounded_number_of_lost_sessions() -> None:
     engine.answers["session.open"] = OPENED
     lost = [f"hs-{n:016x}" for n in range(1, 5)]
     engine.open_ids = list(lost)
-    ingest.status = lambda s, st, r: None  # type: ignore[method-assign]
+    ingest.status = lambda s, sn, st, r: None  # type: ignore[method-assign]
     handlers["session.open"](dict(OPEN))
     aborted = [a["session_id"] for _, k, a in engine.calls if k == "session.abort"]
     assert aborted == lost[: operator.MAX_LOST_PER_OPEN]
@@ -724,7 +724,7 @@ def test_the_start_check_aborts_every_lost_session_and_fails_when_an_abort_fails
         lambda kind, args: None,
         worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
     )
-    ingest.status = lambda s, st, r: None  # type: ignore[method-assign]
+    ingest.status = lambda s, sn, st, r: None  # type: ignore[method-assign]
     lost = [f"hs-{n:016x}" for n in range(1, 5)]
     engine.open_ids = list(lost)
     _, forget_lost = operator_service(

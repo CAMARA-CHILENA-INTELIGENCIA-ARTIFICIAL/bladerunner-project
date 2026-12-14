@@ -151,12 +151,13 @@ class SensorIngest:
             return _empty(source, kind, REDACTION_REFUSED, {})
         return redacted.content
 
-    def status(self, session_id: str, status: str, reason: str) -> object:
-        """Declare the session's pod sensor ``DEGRADED`` or ``UNAVAILABLE`` with a fixed code
-        (the stream reader's, TASK-014 E4; never the sensor's text)."""
+    def status(self, session_id: str, sensor: str, status: str, reason: str) -> object:
+        """Declare the session's ``sensor`` (a generation's, ``br-sensor-<session>[-<n>]``)
+        ``DEGRADED`` or ``UNAVAILABLE`` with a fixed code (the stream reader's, TASK-014 E4;
+        never the sensor's text)."""
         if status not in ("DEGRADED", "UNAVAILABLE") or not _CODE.fullmatch(reason):
             raise ValueError("a status is DEGRADED or UNAVAILABLE with an identifier code")
-        args = {"session_id": session_id, "status": status, "reason": reason}
+        args = {"session_id": session_id, "sensor": sensor, "status": status, "reason": reason}
         return self._send("session.sensor_status", args)
 
     def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> object:

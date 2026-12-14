@@ -229,7 +229,11 @@ The pod sensor's own status lines are recorded as `(pod, sensor_report)`, which 
 registered pair: its `status` and `reason` are kept as untrusted text, never trusted as the
 sensor's state. A DEGRADED or UNAVAILABLE one is also declared by the controller with its own
 fixed code (`(sensors, sensor_status)`, `sensor_reported_degraded` or
-`sensor_reported_unavailable`).
+`sensor_reported_unavailable`). Each such status names the sensor of its generation
+(`br-sensor-<session>[-<n>]`; the engine request `session.sensor_status` carries `sensor` and refuses
+a name that is not one of the session's), so the end of a later sensor is recorded even when an
+earlier one ended the same way. Evidence written before the generations names the sensor `pod`, which
+is read as generation 0.
 
 `observed_at` is a raw stamp that nobody checks: windows order by the acceptance time that the
 session writes, never by it. The normalizer keeps 64 characters of it, but the schema bounds it only
