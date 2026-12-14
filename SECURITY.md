@@ -40,9 +40,9 @@ fingerprints. The details are in
   the cut falls inside a quoted value (an opening `'` or `"` with no closing one before the cut),
   everything from that opening quote, spaces included. The quotes are read twice, from the text's
   start and from the last assignment's name (`key=`, `key:`), so a stray quote earlier in the text
-  (`it's pass='…`) cannot pair with the value's opening quote and make it look closed. A long text with no spaces before the cut,
-  or a stray quote early in it, keeps only fingerprints after that point. Quotes are read as the
-  patterns read them, without escapes.
+  (`it's pass='…`) cannot pair with the value's opening quote and make it look closed. A long text
+  with no spaces before the cut, or a stray quote early in it, keeps only fingerprints after that
+  point. Quotes are read as the patterns read them, without escapes.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of
   its command: `mysql -pX`, `docker login -p X`, `curl -ubob:x` and `curl -u` with a user longer
   than 256 characters are hidden only in `argv` lists. `-U` and options such as `-su` count as

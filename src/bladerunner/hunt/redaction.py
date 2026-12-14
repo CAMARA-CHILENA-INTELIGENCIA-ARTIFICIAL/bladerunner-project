@@ -46,8 +46,8 @@ is kept (``key_collision: fields``), and an event that still does not validate i
 other payload with such keys is refused: no key is ever renamed.
 
 What the normalizer cut is hidden where a secret can have been split: the word at the end of a
-text it cut (``truncated``), or from the opening of a quoted value the cut left open, and in a note, every key it changed (``~`` and its mark) and the key
-that the length of the path cut.
+text it cut (``truncated``), or from the opening of a quoted value the cut left open, and in a
+note, every key it changed (``~`` and its mark) and the key that the length of the path cut.
 
 The input is hostile: reading it must take linear time. While a pattern runs, no other thread does,
 so a slow one would also delay whoever wants to abort the session.

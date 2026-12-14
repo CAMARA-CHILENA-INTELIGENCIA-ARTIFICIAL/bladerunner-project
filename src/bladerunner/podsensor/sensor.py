@@ -23,7 +23,8 @@ the password of curl's ``-u`` and ``--user``, and ``aws configure set``'s secret
 recognised anywhere in the command line, behind ``sudo``, ``env``, ``timeout`` and the like, and
 with options before ``aws``'s subcommand. Where a bound cuts an item (its length, or the bytes of
 the cmdline read), the word at the cut, or the quoted value the cut left open, is omitted whole
-before the ``[truncated]`` mark: a secret the cut split is one no pattern sees whole. The controller redacts again before storing (ADR-011).
+before the ``[truncated]`` mark: a secret the cut split is one no pattern sees whole. The
+controller redacts again before storing (ADR-011).
 
 A scan's work is bounded whatever the agent runs (V1, security I1): a process is known by its
 pid, its start time and ``comm`` (``/proc/<pid>/stat``; an ``exec`` sets ``comm`` to the new

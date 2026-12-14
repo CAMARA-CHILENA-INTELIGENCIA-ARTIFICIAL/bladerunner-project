@@ -227,7 +227,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   mark, or, when the cut falls inside a quoted value, everything from its opening quote: a value
   split there matched no pattern, and its first characters (the first words of a quoted value
   with spaces) reached the node's log and the evidence. A cut that falls between two items hides
-  nothing. The controller's stage applies the same rule to a text the normalizer cut.
+  nothing. The quotes are read again from the last `key=` or `key:`, so a stray quote earlier in
+  the item (`it's pass='…`) cannot make a cut value look closed. The controller's stage applies
+  the same rule to a text the normalizer cut.
 - The pod sensor omits a quoted value after a sensitive name and a colon whole: before,
   `password: 'x'`, `DB_PASSWORD:'x'` and `api_key: 'x'` were written unchanged, and
   `password: "a b c"` kept every word after the first. A value in `'` or `"` after `NAME=` or
@@ -239,10 +241,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   first, so with more than 128 of them a scan an `exec` under a known pid went unreported for as
   long as the flood lasted. A re-check of N processes now waits at most ⌈N/64⌉ scans.
 - The pod sensor reports at most 64 new TCP connections a scan (`MAX_NETS_PER_SCAN`), after the
-  scan's `exec` events, declared once DEGRADED `net cap reached: <n> connections left for the
-  next scan`. The rest wait ahead of newer connections, oldest first: one that stays open is
-  reported within ⌈backlog/64⌉ scans, and one that closes before its turn is not reported. Before, a socket flood emitted every
-  new connection in the same scan and spent the rate the `pod` source shares with `exec`.
+  scan's `exec` events, declared once DEGRADED `net cap reached: <n> connections left for the next
+  scan`. The rest wait ahead of newer connections, oldest first: one that stays open is reported
+  within ⌈backlog/64⌉ scans, and one that closes before its turn is not reported. Before, a socket
+  flood emitted every new connection in the same scan and spent the rate the `pod` source shares
+  with `exec`.
 - The sensor stream refuses a line whose `ts` is not finite (`NaN`, `Infinity`; `json.loads`
   accepts both) with its own reason (`rejected_ts`, declared DEGRADED `line_rejected`); an integer
   too large for a float is still kept as its text. The pod sensor never writes a non-finite number.

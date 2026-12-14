@@ -1197,7 +1197,7 @@ def test_new_processes_still_get_the_unused_share_of_reads(
     assert [s for s in _statuses(events) if s["status"] == "DEGRADED"] == []
 
 
-# --- a cap on net events per scan -------------------------------------------------------------------
+# --- a cap on net events per scan ----------------------------------------------------------------
 
 
 def test_the_pod_sensor_caps_net_events_per_scan_and_declares_it(
