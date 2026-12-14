@@ -72,14 +72,17 @@ def test_abort_from_the_cli_closes_the_session_and_its_binding_goes(
         ctl(cluster, "hunt", "abort", session_id, "--actor", "it-operator", check=False)
 
 
-def test_enforce_without_the_policy_is_refused_in_the_pod(cluster: Cluster, pods: Pods) -> None:
+def test_an_open_takes_no_mode_and_a_session_stays_observe_until_promoted(
+    cluster: Cluster, pods: Pods
+) -> None:
+    """Every open is observe (ADR-015): ``--mode enforce`` is not an option any more."""
     name = "it-ctl-enforce"
     pods.create(name)
     done = ctl(
         cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
         "--mode", "enforce", "--actor", "it-operator", check=False,
     )  # fmt: skip
-    assert done.returncode == 1 and "refused: enforce_needs_policy" in done.stderr
+    assert done.returncode == 2 and "unrecognized arguments: --mode" in done.stderr
 
 
 def _signed_ctl(

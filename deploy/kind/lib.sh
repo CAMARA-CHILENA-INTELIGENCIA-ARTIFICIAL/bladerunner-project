@@ -15,6 +15,8 @@ KEPT_KUBECONFIG="$REPO_DIR/.tools/kind-bladerunner/kubeconfig"
 # And the test agent as up.sh rendered it (its image by digest): the cluster demo and the
 # integration tests recreate benign-agent from it, since a pod holds one sensor at a time (W1).
 KEPT_AGENT="$REPO_DIR/.tools/kind-bladerunner/test-agent.yaml"
+# The kind test signer (design D32): an ed25519 key that exists only on kind, never under policies/.
+SIGNER_DIR="$REPO_DIR/.tools/kind-bladerunner/signer"
 
 if [ -z "${PYTHON:-}" ]; then
   for candidate in "$REPO_DIR/.venv/Scripts/python.exe" "$REPO_DIR/.venv/bin/python"; do

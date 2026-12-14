@@ -6,6 +6,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- A test signer on kind. `deploy/kind/up.sh` makes one ed25519 key under
+  `.tools/kind-bladerunner/signer/` (git-ignored, owner-only) and adds its public half, as
+  `kind-operator@operator`, to a copy of `allowed_signers` in its work folder that goes to the
+  `bladerunner-policy` ConfigMap; `policies/` is only read and the repository's `allowed_signers`
+  is unchanged. The principal is an operator, so it may sign `extend_ttl` and `promote_enforce`.
+  `tests/integration/cluster.py` has `Cluster.sign` (through the project's fixed `ssh-keygen`
+  path), `Cluster.new_key` and `Cluster.exec_stdin`; `hunt extend` is now tested end to end
+  through the deployed controller, and a key that is not listed is rejected.
+  The bladerunner image also gets a passwd entry for the engine's uid (10002): `ssh-keygen`
+  refuses to run as a uid without one, so the deployed engine could not verify any signature.
 - ADR-015 items 1 to 4: signed promotion from `observe` to `enforce`. Every
   session the engine socket opens is `observe`: `session.open` with `mode: "enforce"` is refused with
   `open_is_observe_only` whatever else it carries (the wire keeps the `mode` key), `EngineSessions.open`

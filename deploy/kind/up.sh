@@ -77,11 +77,26 @@ KIND="$KIND" "$PYTHON" -I "$(native "$REPO_DIR/scripts/build_images.py")" --kind
 k apply -f "$(native "$KIND_DIR/agents-namespace.yaml")"
 k apply -f "$(native "$REPO_DIR/deploy/k8s/bladerunner-system/namespace.yaml")"
 policies="$REPO_DIR/policies"
+# The kind test signer (D32): one ed25519 key, made once under .tools/ (git-ignored, 0600), and
+# its public half added to a copy of allowed_signers in the work folder. policies/ is only read:
+# the repository's own allowed_signers stays as it is. The principal is an operator, which holds
+# extend_ttl and promote_enforce in policies/policy.json.
+mkdir -p "$SIGNER_DIR"
+[ -f "$SIGNER_DIR/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C kind-operator@operator \
+  -f "$(native "$SIGNER_DIR/id_ed25519")"
+chmod 0600 "$SIGNER_DIR/id_ed25519"
+if command -v icacls >/dev/null 2>&1; then  # Windows: OpenSSH refuses a key other users can read
+  MSYS2_ARG_CONV_EXCL='*' icacls "$(native "$SIGNER_DIR/id_ed25519")" /inheritance:r /grant:r "$(whoami):F" >/dev/null
+fi
+{
+  cat "$policies/allowed_signers"
+  echo "kind-operator@operator namespaces=\"bladerunner-approval\" $(cut -d' ' -f1,2 "$SIGNER_DIR/id_ed25519.pub")"
+} | tr -d '\r' > "$work/allowed_signers"
 k -n bladerunner-system create configmap bladerunner-policy --dry-run=client -o yaml \
   --from-file="$(native "$policies/policy.json")" \
   --from-file="$(native "$policies/namespaces.json")" \
   --from-file="$(native "$policies/thresholds.json")" \
-  --from-file="$(native "$policies/allowed_signers")" \
+  --from-file="$(native "$work/allowed_signers")" \
   --from-file="$(native "$policies/schema/policy.schema.json")" \
   --from-file="$(native "$policies/schema/namespaces.schema.json")" \
   --from-file="$(native "$policies/schema/thresholds.schema.json")" > "$work/policy.yaml"
