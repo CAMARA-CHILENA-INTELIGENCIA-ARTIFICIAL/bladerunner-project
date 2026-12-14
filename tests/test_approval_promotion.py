@@ -93,6 +93,7 @@ class Promotion:
         valid_for: timedelta = timedelta(minutes=5),
         expires: Any = None,
         session_id: str | None = None,
+        name: str = "suspect-0",
     ) -> ApprovalRequest:
         checkpoint = self.session.checkpoint(actor="carol")
         data = self.session.approval_request(
@@ -100,7 +101,7 @@ class Promotion:
             checkpoint,
             action=action,
             rung=0,
-            target=target(),
+            target=target(name),
             valid_for=valid_for,
             session_expires_at=self.session.expires_at if expires is None else expires,
         )
@@ -279,3 +280,66 @@ def test_a_session_without_a_promotion_verifier_never_promotes(
     assert session.mode is Mode.OBSERVE
     with pytest.raises(RuntimeError):
         bench.session.bind_promotion_verifier(bench.verifier.promotion_verifier(bench.session))
+
+
+def test_a_promotion_on_a_superseded_checkpoint_is_rejected(bench: Promotion) -> None:
+    request = bench.request()
+    bench.session.checkpoint(actor="carol")  # a later checkpoint supersedes the signed one
+    bench.refused(request, ReasonCode.CHECKPOINT_SUPERSEDED)
+
+
+def test_a_promotion_for_another_target_is_rejected(bench: Promotion) -> None:
+    bench.resolver._uids[("local", "agents", "Pod", "other")] = UID
+    bench.refused(bench.request(name="other"), ReasonCode.WRONG_TARGET)
+
+
+def test_replaying_the_accepted_signed_bytes_is_rejected(bench: Promotion) -> None:
+    request = bench.request()
+    bench.promote(request)
+    with pytest.raises(PromotionRejected):
+        bench.promote(request)  # the exact bytes and signatures that were accepted
+    assert bench.rejections()[-1] == ReasonCode.ALREADY_PROMOTED.value
+    assert len(bench.events("mode_promoted")) == 1
+
+
+def _interleaved(bench: Promotion, step: Any) -> None:
+    """Run ``step`` after the verifier settled the promotion and before the session takes it,
+    as another thread could."""
+    real = bench.session._verify_promotion
+    assert real is not None
+
+    def verify(info: Any, actor: str, approval: ApprovalRequest) -> Any:
+        principals = real(info, actor, approval)
+        step()
+        return principals
+
+    bench.session._verify_promotion = verify
+
+
+def test_an_extension_between_the_settlement_and_the_promotion_is_refused(
+    bench: Promotion,
+) -> None:
+    # The signer saw one expiry; a signed extension that lands in between changes it.
+    request = bench.request()
+    signed_expiry = bench.session.expires_at
+    extension = bench.request(action="extend_ttl", expires=signed_expiry + TTL)
+    _interleaved(bench, lambda: bench.session.extend_ttl(TTL, actor="carol", approval=extension))
+    with pytest.raises(PromotionRejected):
+        bench.promote(request)
+    assert bench.session.expires_at == signed_expiry + TTL  # the extension itself stands
+    assert bench.session.mode is Mode.OBSERVE
+    assert bench.events("mode_promoted") == []
+    assert bench.events("promotion_rejected")[-1]["reason"] == "wrong_session_expiry"
+
+
+def test_a_transition_between_the_settlement_and_the_promotion_is_refused(
+    bench: Promotion,
+) -> None:
+    # A proposal opened in between: the signer signed a head without it.
+    request = bench.request()
+    _interleaved(bench, lambda: open_proposal(bench.session, draft(3), actor="eng"))
+    with pytest.raises(PromotionRejected):
+        bench.promote(request)
+    assert bench.session.state is State.PROPOSAL
+    assert bench.session.mode is Mode.OBSERVE
+    assert bench.events("promotion_rejected")[-1]["reason"] == "transitions_since"
