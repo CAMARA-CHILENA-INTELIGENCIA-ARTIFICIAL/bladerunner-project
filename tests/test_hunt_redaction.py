@@ -1289,6 +1289,27 @@ def test_a_quoted_colon_value_is_omitted_whole(
 @pytest.mark.parametrize(
     "item",
     [
+        "KEY_PATH=x SSH_" + "KEY='C:\\' TO" + "KEN='plover'",
+        "SSH_" + "KEY='C:\\keys\\' ; DB_PASS" + "WORD='plover quartz'",
+        "pa" + "ss='C:\\' token: 'plover quartz'",
+        "pa" + 'ss="abc"plover quartz',
+        "pa" + "ss='it\\'s plover quartz'",
+    ],
+)
+def test_a_quoted_value_ending_in_a_backslash_does_not_swallow_the_next_value(item: str) -> None:
+    """The controller's twin, uncut and with the normalizer's cut inside the last value."""
+    for stored in (
+        pipeline({"t": item}),
+        redact(["run", text_record(item)]),
+        pipeline({"t": cut_text(item, len(item) - 3)}),
+    ):
+        written = json.dumps(stored)
+        assert "plover" not in written and "quartz" not in written
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
         "pass" + "word = plover",
         "pass" + "word =plover",
         "pass" + "word= 'plover quartz'",

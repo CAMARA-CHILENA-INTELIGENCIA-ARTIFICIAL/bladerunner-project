@@ -1066,27 +1066,39 @@ _CUT_NAMES = [
 ]
 
 
-@settings(max_examples=300, deadline=None)
+@settings(max_examples=400, deadline=None)
 @given(
     words=st.lists(st.text("abcdefgh", min_size=4, max_size=8), min_size=2, max_size=5),
     quote=st.sampled_from(["'", '"']),
     stray=st.sampled_from(["", "it's ", 'say "hi ', "x='y' ", "a'b\"c "]),
     name=st.sampled_from(_CUT_NAMES),
     escaped=st.booleans(),
+    ending=st.sampled_from(["", "\\", "C:\\"]),
+    after=st.sampled_from(["", " next", "glued", " TO" + "KEN={q}wwww xxxx{q}"]),
     data=st.data(),
 )
 def test_a_quoted_value_cut_anywhere_keeps_none_of_its_words(
-    words: list[str], quote: str, stray: str, name: str, escaped: bool, data: st.DataObject
+    words: list[str],
+    quote: str,
+    stray: str,
+    name: str,
+    escaped: bool,
+    ending: str,
+    after: str,
+    data: st.DataObject,
 ) -> None:
-    """Wherever a byte cut falls inside a quoted value with spaces, none of its words is kept,
-    also behind a stray quote earlier in the same item and past an escaped quote in the value."""
-    value = (" \\" + quote if escaped else " ").join(words)
+    """Wherever a byte cut falls inside a quoted value with spaces, or with no cut at all, none of
+    its words is kept: also behind a stray quote earlier in the same item, past an escaped quote in
+    the value, with a value that ends in a backslash, and with a closing quote glued to more text.
+    A sensitive value after it is never revealed either."""
+    value = (" \\" + quote if escaped else " ").join(words) + ending
     head = "tool\0" + stray + name + quote
-    raw = (head + value + quote + "\0").encode()
-    cut = data.draw(st.integers(len(head) + 1, len(head) + len(value)))
-    argv, _ = sensor._bounded_argv(raw[:cut], True)
-    assert [word for word in words if word in argv[1]] == []
-    assert argv[1].endswith(sensor.OMITTED)
+    raw = (head + value + quote + after.format(q=quote) + "\0").encode()
+    cut = data.draw(st.integers(len(head) + 1, len(head) + len(value)) | st.just(len(raw)))
+    argv, _ = sensor._bounded_argv(raw[:cut], cut < len(raw))
+    secret = words + (after.split() if "glued" in after else []) + ["wwww", "xxxx"]
+    assert [word for word in secret if word in argv[1]] == []
+    assert sensor.OMITTED in argv[1]
 
 
 def test_a_stray_quote_before_the_value_does_not_reveal_a_cut_quoted_value(
@@ -1150,6 +1162,57 @@ def test_spaces_around_the_equals_sign_do_not_reveal_the_value(item: str) -> Non
     assert out.endswith(sensor.OMITTED)
 
 
+BACKSLASH_ENDED = [
+    "KEY_PATH=x SSH_" + "KEY='C:\\' TO" + "KEN='plover'",
+    "SSH_" + "KEY='C:\\keys\\' ; DB_PASS" + "WORD='plover quartz'",
+    "pa" + "ss='C:\\' token: 'plover quartz'",
+    "KEY=" + '"C:\\" PASS' + 'WORD="plover quartz"',
+]
+
+
+@pytest.mark.parametrize("item", BACKSLASH_ENDED)
+def test_a_quoted_value_ending_in_a_backslash_does_not_swallow_the_next_value(item: str) -> None:
+    """A quote closes a value only when the end of the item, a space or one of ``,;}])`` follows
+    it, and a backslash escapes inside double quotes only: a single-quoted value that ends in a
+    backslash closes there, so the next value's opening quote stays an opening quote."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+    raw = ("tool\0" + item + "\0").encode()
+    for cut in range(len("tool\0") + item.index("plover") + 1, len(raw)):
+        argv, _ = sensor._bounded_argv(raw[:cut], True)
+        assert "plover" not in argv[1] and "quartz" not in argv[1], cut
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "pa" + 'ss="abc"plover quartz',
+        "pa" + "ss='abc'plover quartz",
+        "pass" + "word: 'abc'plover quartz",
+        "pa" + "ss='it\\'s plover quartz'",
+        "pass" + 'word: "x\\"plover quartz"',
+    ],
+)
+def test_a_quote_glued_to_more_text_does_not_end_the_value(item: str) -> None:
+    """A quote followed by more text is not a closing quote: the value goes on, to a closing
+    quote followed by a space, one of ``,;}])`` or the end of the item."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        ('{"pass' + 'word":"x","user":"bob"}', '{"pass' + 'word":"[omitted]","user":"bob"}'),
+        ("pa" + "ss='x'; echo after", "pa" + "ss=[omitted]; echo after"),
+        ("pa" + "ss='x y' after", "pa" + "ss=[omitted] after"),
+    ],
+)
+def test_a_quote_before_a_delimiter_closes_the_value(item: str, expected: str) -> None:
+    (out,) = sensor._redact([item])
+    assert out == expected
+
+
 ESCAPED_FORMS = {
     "colon": ("pass" + "word: {q}", "{q}"),
     "equals": ("pa" + "ss={q}", "{q}"),
@@ -1170,7 +1233,7 @@ def test_an_escaped_quote_does_not_end_a_quoted_secret(form: str, quote: str) ->
 
 
 @settings(max_examples=300, deadline=None)
-@given(st.text("ab '\"=:\t\\", max_size=40))
+@given(st.text("ab '\"=:\t\\,}$", max_size=40))
 def test_the_sensor_and_the_controller_hide_the_same_part_of_a_cut(text: str) -> None:
     """The sensor cannot import the controller's rule, so it holds a copy: both hide the same
     part of a cut text."""
