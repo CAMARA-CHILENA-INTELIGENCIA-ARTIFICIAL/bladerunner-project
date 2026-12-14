@@ -118,12 +118,13 @@ _QUOTED = (
     rf"\$?(?:'(?:[^'\\]|\\\\|\\(?!')|\\'(?!{_CLOSES})|'(?!{_CLOSES}))*(?:\\'[\s\S]*|'?)"
     rf"|\"(?:[^\"\\]|\\[\s\S]?|\"(?!{_CLOSES}))*\"?)"
 )
-# ``NAME=value``, with spaces or tabs around ``=`` too (``password = 'x y'``). A value that is
-# itself a sensitive name and a colon (``password = token: x``) is left to the colon's pattern.
+# ``NAME=value``, with spaces or tabs around ``=`` too (``password = 'x y'``). Only after a space
+# or a tab, a whole sensitive name, a colon and a space (``password = token: x``) is left to the
+# colon's pattern; a sensitive word inside an unquoted value (``pass=Xkey:Y``) is part of it.
 _NAME = r"[a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)"
 _ASSIGNED = re.compile(
     rf"(?i)\b({_NAME}[ \t]*=[ \t]*)"
-    rf"(?:{_QUOTED}|(?!{_NAME}[\"']?\s*:)[^\s&;\"']+)"
+    rf"(?:{_QUOTED}|(?!(?<=[ \t]){_NAME}[\"']?[ \t]*:\s)[^\s&;\"']+)"
 )
 # ``password: x``, ``DB_PASSWORD:'x y'`` and ``"password": "x"``: the name, then a colon.
 _COLON = re.compile(
