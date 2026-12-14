@@ -9,10 +9,11 @@ resources:
   - rbac-controller.yaml
   - rbac-granter.yaml
   - rbac-cchia.yaml
-  - clusterroles-session.yaml
   - vap-session-rolebinding.yaml
   - vap-session-role.yaml
   - vap-sensor-attach.yaml
+  - vap-isolation-policy.yaml
+  - vap-actuator-writes.yaml
   - configmaps.yaml
   - controller.yaml
   - granter.yaml

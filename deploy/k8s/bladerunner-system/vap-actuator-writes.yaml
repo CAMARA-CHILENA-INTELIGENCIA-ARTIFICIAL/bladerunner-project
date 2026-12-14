@@ -1,0 +1,143 @@
+# The fields the actuator may change (ADR-015 item 6). The session's contain Role names the
+# objects (RBAC); this policy names the fields, so the contain grant cannot change an image, a
+# template or a replica count. It applies to every update (a patch is an update) of a pod, a
+# Deployment or an HPA by the actuator:
+# - pod: the spec is unchanged; of the labels only bladerunner.io/quarantine may change; of the
+#   annotations only bladerunner.io/* and controller.kubernetes.io/pod-deletion-cost; owner
+#   references and finalizers are unchanged;
+# - Deployment: only spec.paused and bladerunner.io/* annotations; every other spec field, the
+#   labels, owner references and finalizers are unchanged;
+# - HPA (autoscaling/v2): only minReplicas, maxReplicas and the scale-down behaviour, and
+#   bladerunner.io/* annotations; the scale target, the metrics, the scale-up behaviour, the
+#   labels, owner references and finalizers are unchanged.
+# A Flux reconcile annotation is not admitted: TASK-016 adds it only if its measurement shows it
+# holds the containment. It does not see pods/ephemeralcontainers (a subresource): the suspend
+# container gets its own admission policy (TASK-016). An evaluation error denies (failurePolicy
+# Fail).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-actuator-writes
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["deployments"]
+      - apiGroups: ["autoscaling"]
+        apiVersions: ["v2"]
+        operations: ["UPDATE"]
+        resources: ["horizontalpodautoscalers"]
+  matchConditions:
+    - name: the-actuator
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-actuator'
+  variables:
+    - name: kind
+      expression: "request.resource.resource"
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: oldLabels
+      expression: "has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"
+    - name: annotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnnotations
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: freeLabel
+      expression: "variables.kind == 'pods' ? 'bladerunner.io/quarantine' : ''"
+    - name: freeAnnotation
+      expression: >-
+        variables.kind == 'pods' ? 'controller.kubernetes.io/pod-deletion-cost' : ''
+    # An HPA that had no behaviour: setting the scale-down one makes the API fill the scale-up
+    # one with its defaults (autoscaling/v2), which is the behaviour the HPA already had.
+    - name: defaultScaleUp
+      expression: >-
+        has(object.spec.behavior.scaleUp.stabilizationWindowSeconds) &&
+        object.spec.behavior.scaleUp.stabilizationWindowSeconds == 0 &&
+        has(object.spec.behavior.scaleUp.selectPolicy) &&
+        object.spec.behavior.scaleUp.selectPolicy == 'Max' &&
+        has(object.spec.behavior.scaleUp.policies) &&
+        size(object.spec.behavior.scaleUp.policies) == 2 &&
+        object.spec.behavior.scaleUp.policies[0].type == 'Pods' &&
+        object.spec.behavior.scaleUp.policies[0].value == 4 &&
+        object.spec.behavior.scaleUp.policies[0].periodSeconds == 15 &&
+        object.spec.behavior.scaleUp.policies[1].type == 'Percent' &&
+        object.spec.behavior.scaleUp.policies[1].value == 100 &&
+        object.spec.behavior.scaleUp.policies[1].periodSeconds == 15
+  validations:
+    - expression: >-
+        variables.labels.all(k, k == variables.freeLabel ||
+          (k in variables.oldLabels && variables.oldLabels[k] == variables.labels[k])) &&
+        variables.oldLabels.all(k, k == variables.freeLabel || k in variables.labels)
+      message: the actuator changes no label but the quarantine label of a pod
+    - expression: >-
+        variables.annotations.all(k, k.startsWith('bladerunner.io/') ||
+          k == variables.freeAnnotation ||
+          (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.annotations[k])) &&
+        variables.oldAnnotations.all(k, k.startsWith('bladerunner.io/') ||
+          k == variables.freeAnnotation || k in variables.annotations)
+      message: >-
+        the actuator changes no annotation but bladerunner.io/ ones and, on a pod, the pod
+        deletion cost
+    - expression: >-
+        has(object.metadata.ownerReferences) == has(oldObject.metadata.ownerReferences) &&
+        (!has(object.metadata.ownerReferences) ||
+         object.metadata.ownerReferences == oldObject.metadata.ownerReferences) &&
+        has(object.metadata.finalizers) == has(oldObject.metadata.finalizers) &&
+        (!has(object.metadata.finalizers) ||
+         object.metadata.finalizers == oldObject.metadata.finalizers)
+      message: the actuator changes no owner reference and no finalizer
+    - expression: >-
+        variables.kind != 'pods' || object.spec == oldObject.spec
+      message: the actuator changes nothing in a pod's spec
+    - expression: >-
+        variables.kind != 'deployments' || (
+        object.spec.template == oldObject.spec.template &&
+        object.spec.selector == oldObject.spec.selector &&
+        has(object.spec.replicas) == has(oldObject.spec.replicas) &&
+        (!has(object.spec.replicas) || object.spec.replicas == oldObject.spec.replicas) &&
+        has(object.spec.strategy) == has(oldObject.spec.strategy) &&
+        (!has(object.spec.strategy) || object.spec.strategy == oldObject.spec.strategy) &&
+        has(object.spec.minReadySeconds) == has(oldObject.spec.minReadySeconds) &&
+        (!has(object.spec.minReadySeconds) ||
+         object.spec.minReadySeconds == oldObject.spec.minReadySeconds) &&
+        has(object.spec.revisionHistoryLimit) == has(oldObject.spec.revisionHistoryLimit) &&
+        (!has(object.spec.revisionHistoryLimit) ||
+         object.spec.revisionHistoryLimit == oldObject.spec.revisionHistoryLimit) &&
+        has(object.spec.progressDeadlineSeconds) == has(oldObject.spec.progressDeadlineSeconds) &&
+        (!has(object.spec.progressDeadlineSeconds) ||
+         object.spec.progressDeadlineSeconds == oldObject.spec.progressDeadlineSeconds))
+      message: the actuator changes nothing in a Deployment's spec but spec.paused
+    - expression: >-
+        variables.kind != 'horizontalpodautoscalers' || (
+        object.spec.scaleTargetRef == oldObject.spec.scaleTargetRef &&
+        has(object.spec.metrics) == has(oldObject.spec.metrics) &&
+        (!has(object.spec.metrics) || object.spec.metrics == oldObject.spec.metrics) &&
+        (has(oldObject.spec.behavior) ?
+          (has(object.spec.behavior) &&
+           has(object.spec.behavior.scaleUp) == has(oldObject.spec.behavior.scaleUp) &&
+           (!has(object.spec.behavior.scaleUp) ||
+            object.spec.behavior.scaleUp == oldObject.spec.behavior.scaleUp)) :
+          (!has(object.spec.behavior) || !has(object.spec.behavior.scaleUp) ||
+           variables.defaultScaleUp)))
+      message: >-
+        the actuator changes nothing in an HPA's spec but minReplicas, maxReplicas and the
+        scale-down behaviour
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-actuator-writes
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-actuator-writes
+  validationActions: ["Deny"]

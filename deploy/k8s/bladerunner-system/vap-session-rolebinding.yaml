@@ -1,13 +1,13 @@
-# The shape of a session RoleBinding (ADR-014 4; diseño §4 item 5). It applies to every
-# rolebinding that refers to a bladerunner-session-* role or to a session's observe Role
-# br-hs-<16 hex>-observe, to every rolebinding that carries the bladerunner.io/session or
+# The shape of a session RoleBinding (ADR-014 4; diseño §4 item 5; ADR-015 item 6). It applies to
+# every rolebinding that refers to a bladerunner-session-* role or to a session's Role
+# br-hs-<16 hex>-(observe|contain), to every rolebinding that carries the bladerunner.io/session or
 # bladerunner.io/mode label (V1 fix wave V7: the sensor-attach policy's parameter is every
 # RoleBinding labelled bladerunner.io/mode=observe, so only the granter may set that label, at
 # creation or by relabelling), and to every rolebinding the granter creates, whatever it refers to.
 # Such a binding must:
-# - be created by the granter, and refer either to the Role br-<its session>-observe (observe,
-#   TASK-014 E5: the Role whose rules name the target pod only, bladerunner-session-role) or to
-#   the cluster role bladerunner-session-contain (contain);
+# - be created by the granter, and refer to the Role br-<its session>-<its mode>: observe
+#   (TASK-014 E5) or contain (ADR-015 item 5), both pinned by bladerunner-session-role. No
+#   session binding refers to a cluster role;
 # - have one subject: the controller's ServiceAccount for observe, the actuator's for contain;
 # - carry the session label, the mode label of its role, the target-pod annotation, and an
 #   expires-at annotation (RFC 3339, UTC) at most 8 hours after its creation.
@@ -31,7 +31,7 @@ spec:
     - name: session-binding-or-granter
       expression: >-
         object.roleRef.name.startsWith('bladerunner-session-') ||
-        object.roleRef.name.matches('^br-hs-[0-9a-f]{16}-observe$') ||
+        object.roleRef.name.matches('^br-hs-[0-9a-f]{16}-(observe|contain)$') ||
         (has(object.metadata.labels) &&
          ('bladerunner.io/session' in object.metadata.labels ||
           'bladerunner.io/mode' in object.metadata.labels)) ||
@@ -42,28 +42,26 @@ spec:
     - name: session
       expression: >-
         'bladerunner.io/session' in variables.labels ? variables.labels['bladerunner.io/session'] : ''
-    - name: observe
-      expression: "object.roleRef.kind == 'Role'"
+    - name: mode
+      expression: >-
+        'bladerunner.io/mode' in variables.labels ? variables.labels['bladerunner.io/mode'] : ''
     - name: annotations
       expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
     - name: subject
-      expression: "variables.observe ? 'bladerunner-controller' : 'bladerunner-actuator'"
-    - name: mode
-      expression: "variables.observe ? 'observe' : 'contain'"
+      expression: "variables.mode == 'observe' ? 'bladerunner-controller' : 'bladerunner-actuator'"
   validations:
     - expression: >-
         request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
       message: only the granter creates session bindings
     - expression: >-
-        object.roleRef.apiGroup == 'rbac.authorization.k8s.io' && (
-          (object.roleRef.kind == 'Role' &&
-           variables.session.matches('^hs-[0-9a-f]{16}$') &&
-           object.roleRef.name == 'br-' + variables.session + '-observe') ||
-          (object.roleRef.kind == 'ClusterRole' &&
-           object.roleRef.name == 'bladerunner-session-contain'))
+        object.roleRef.apiGroup == 'rbac.authorization.k8s.io' &&
+        object.roleRef.kind == 'Role' &&
+        variables.session.matches('^hs-[0-9a-f]{16}$') &&
+        variables.mode in ['observe', 'contain'] &&
+        object.roleRef.name == 'br-' + variables.session + '-' + variables.mode
       message: >-
-        a session binding refers to its session's Role br-<session>-observe or to
-        bladerunner-session-contain
+        a session binding refers to its session's Role br-<session>-observe (observe) or
+        br-<session>-contain (contain)
     - expression: >-
         has(object.subjects) && size(object.subjects) == 1 &&
         object.subjects[0].kind == 'ServiceAccount' &&
@@ -73,8 +71,7 @@ spec:
     - expression: >-
         'bladerunner.io/session' in variables.labels &&
         variables.labels['bladerunner.io/session'].matches('^hs-[0-9a-f]{16}$') &&
-        'bladerunner.io/mode' in variables.labels &&
-        variables.labels['bladerunner.io/mode'] == variables.mode
+        variables.mode in ['observe', 'contain']
       message: a session binding carries its session and mode labels
     - expression: >-
         'bladerunner.io/target-pod' in variables.annotations &&

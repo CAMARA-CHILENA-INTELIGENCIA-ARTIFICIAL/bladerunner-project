@@ -700,7 +700,7 @@ def test_the_session_role_policy_pins_the_roles_shape_and_its_author() -> None:
         "bladerunner.io/target-pod",
         "bladerunner.io/expires-at",
         "duration('8h')",
-        "^br-hs-[0-9a-f]{16}-observe$",
+        "^br-hs-[0-9a-f]{16}-(observe|contain)$",
     ]:
         assert needle in text, needle
     conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])

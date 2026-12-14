@@ -131,22 +131,31 @@ YAML
 images="$(grep -E '^\s*(- )?image:' "$work/bladerunner-system.yaml" | awk '{print $NF}' | sort -u)"
 [ "$images" = "$IMAGE_NAME@$digest" ] || die "rendered images are not $IMAGE_NAME@$digest: $images"
 k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.yaml")"
-# Without any of its three admission policy bindings the granter can bind itself anything and the
-# controller can attach anything (SECURITY.md): each is read back, must bind the policy of its
-# name and must deny (security M5, review M-6); the sensor-attach one must select the observe
-# RoleBindings, the only ones its policy lets the controller attach through.
-for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach; do
+# Without any of its admission policy bindings the granter can bind itself anything, the
+# controller can attach anything and the actuator can create any Calico policy or change any field
+# of what its contain Role names (SECURITY.md, ADR-015 item 6): each is read back, must bind the
+# policy of its name and must deny (security M5, review M-6); the sensor-attach one must select the
+# observe RoleBindings, the only ones its policy lets the controller attach through, and the others
+# select nothing narrower than every request.
+for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach \
+  bladerunner-isolation-policy bladerunner-actuator-writes; do
   actions="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.validationActions}' | tr -d '\r')"
   [[ "$actions" == *Deny* ]] || die "the admission policy binding $vapb is missing or does not deny"
   bound="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.policyName}' | tr -d '\r')"
   [[ "$bound" == "$vapb" ]] || die "the admission policy binding $vapb binds '$bound', not $vapb"
 done
+for vapb in bladerunner-isolation-policy bladerunner-actuator-writes; do
+  scoped="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.matchResources}' | tr -d '\r')"
+  [[ -z "$scoped" || "$scoped" == "{}" ]] || die "the admission policy binding $vapb is narrowed: $scoped"
+done
 selector="$(k get validatingadmissionpolicybinding bladerunner-sensor-attach \
   -o jsonpath='{.spec.paramRef.selector.matchLabels}' | tr -d '\r ')"
 [[ "$selector" == '{"bladerunner.io/mode":"observe"}' ]] ||
   die "the sensor-attach binding selects '$selector', not bladerunner.io/mode=observe"
-# E5: the observe ClusterRole of earlier deployments is gone (a session's own Role replaced it).
+# E5 and ADR-015 item 5: the observe and contain ClusterRoles of earlier deployments are gone (a
+# session's own Roles replaced them); a server-side apply never prunes them.
 k delete clusterrole bladerunner-session-observe --ignore-not-found
+k delete clusterrole bladerunner-session-contain --ignore-not-found
 # The policy files are mounted with subPath, which never sees a ConfigMap update: restart the
 # pods that read it so a policy change takes effect (docs/deployment.md).
 k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bladerunner-granter
