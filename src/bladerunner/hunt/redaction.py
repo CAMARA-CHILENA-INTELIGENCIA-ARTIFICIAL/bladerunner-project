@@ -486,24 +486,42 @@ def _is_plain(payload: object) -> bool:
     return True
 
 
+# The end of an assignment's name, ``key=`` or ``key:`` (a JSON key's closing quote too): a cut
+# reads the quotes again from the last one, so a stray quote before it cannot pair with the
+# opening quote of its value. A copy of this rule is in the other redaction stage.
+_ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
+
+
+def _open_quote(text: str, begin: int) -> int:
+    """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
+    ``begin`` as the patterns read them (no escapes); ``len(text)`` when none is open."""
+    quote, opened = "", len(text)
+    for index in range(begin, len(text)):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote, opened = char, index
+    return opened if quote else len(text)
+
+
 def _start_of_cut(text: str) -> int:
-    """Where the part of a cut ``text`` to hide starts: the earlier of the start of its last word
-    (the run of non-space characters at its end) and the opening of a quoted value still open at
-    the cut, which may hold spaces. The pod sensor holds a copy of this rule.
+    """Where the part of a cut ``text`` to hide starts: the earliest of the start of its last word
+    (the run of non-space characters at its end), the opening of a quoted value still open at the
+    cut, read from the text's start, and the same read from the last assignment's name, which a
+    stray quote earlier in the text cannot hide. A quoted value may hold spaces.
 
     It is hidden whole, however long: any bound would split a secret that straddles it.
     """
     start = len(text)
     while start > 0 and not text[start - 1].isspace():
         start -= 1
-    quote, opened = "", len(text)
-    for index, char in enumerate(text):  # the quotes as the patterns read them: no escapes
-        if quote:
-            if char == quote:
-                quote = ""
-        elif char in "'\"":
-            quote, opened = char, index
-    return min(start, opened) if quote else start
+    mark = None
+    for mark in _ASSIGNMENT_MARK.finditer(text):
+        pass
+    after_mark = _open_quote(text, mark.end()) if mark is not None else len(text)
+    return min(start, _open_quote(text, 0), after_mark)
 
 
 def _cut(text: str) -> str:

@@ -38,7 +38,9 @@ fingerprints. The details are in
   never "clean". An absent flag is only what the sensor said.
 - Redaction is over-cautious at the cut: the whole word that ends a cut text is hidden, and, when
   the cut falls inside a quoted value (an opening `'` or `"` with no closing one before the cut),
-  everything from that opening quote, spaces included. A long text with no spaces before the cut,
+  everything from that opening quote, spaces included. The quotes are read twice, from the text's
+  start and from the last assignment's name (`key=`, `key:`), so a stray quote earlier in the text
+  (`it's pass='…`) cannot pair with the value's opening quote and make it look closed. A long text with no spaces before the cut,
   or a stray quote early in it, keeps only fingerprints after that point. Quotes are read as the
   patterns read them, without escapes.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of
@@ -501,8 +503,10 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   `aws`'s subcommand. Where one of its bounds cuts an argv item (an item over 4096 characters, or
   a cmdline over the bytes it reads), the sensor omits the word at the cut whole (the run of
   non-space characters before it), or, when the cut falls inside a quoted value, everything from
-  its opening quote (a quoted value may hold spaces), because a value the cut splits matches no
-  pattern: no prefix of a shape it redacts reaches the node's log. The
+  its opening quote (a quoted value may hold spaces; the quotes are read again from the last
+  `key=` or `key:`, so a stray quote earlier in the item does not hide the open one), because a
+  value the cut splits matches no pattern: no prefix of a shape it redacts reaches the node's
+  log. The
   controller's stage (`hunt/redaction.py`, ADR-011) redacts each of these shapes too, and more
   (see its module); both miss a secret inside a shell's text when it follows a tool's flag
   (`sh -c "mysql -pX"`), and a secret of another shape or with no shape (a

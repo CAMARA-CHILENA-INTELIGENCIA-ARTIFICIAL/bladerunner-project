@@ -172,23 +172,49 @@ class _Emitter:
         self.emit("sensors", "sensor_status", {"sensor": "pod", "status": status, "reason": reason})
 
 
-def _hide_cut(text: str) -> str:
-    """``text``, cut at its end, with its end omitted from the earlier of the start of its last
-    word (the run of non-space characters at its end) and the opening of a quoted value still
-    open at the cut, which may hold spaces. It is hidden whole, however long: a secret split by
-    the cut is one no pattern sees whole, and any bound would split it again. A copy of the
-    controller's rule (``_start_of_cut``), which this file cannot import."""
-    start = len(text)
-    while start > 0 and not text[start - 1].isspace():
-        start -= 1
+# The end of an assignment's name, ``key=`` or ``key:`` (a JSON key's closing quote too): a cut
+# reads the quotes again from the last one, so a stray quote before it cannot pair with the
+# opening quote of its value. A copy of the controller's rule (``hunt/redaction.py``), which
+# this file cannot import.
+_ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
+
+
+def _open_quote(text: str, begin: int) -> int:
+    """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
+    ``begin`` as the patterns read them (no escapes); ``len(text)`` when none is open."""
     quote, opened = "", len(text)
-    for index, char in enumerate(text):  # the quotes as the patterns read them: no escapes
+    for index in range(begin, len(text)):
+        char = text[index]
         if quote:
             if char == quote:
                 quote = ""
         elif char in "'\"":
             quote, opened = char, index
-    start = min(start, opened) if quote else start
+    return opened if quote else len(text)
+
+
+def _start_of_cut(text: str) -> int:
+    """Where the part of a cut ``text`` to hide starts: the earliest of the start of its last word
+    (the run of non-space characters at its end), the opening of a quoted value still open at the
+    cut, read from the text's start, and the same read from the last assignment's name, which a
+    stray quote earlier in the text cannot hide. A quoted value may hold spaces.
+
+    It is hidden whole, however long: any bound would split a secret that straddles it.
+    """
+    start = len(text)
+    while start > 0 and not text[start - 1].isspace():
+        start -= 1
+    mark = None
+    for mark in _ASSIGNMENT_MARK.finditer(text):
+        pass
+    after_mark = _open_quote(text, mark.end()) if mark is not None else len(text)
+    return min(start, _open_quote(text, 0), after_mark)
+
+
+def _hide_cut(text: str) -> str:
+    """``text``, cut at its end, with its end omitted from ``_start_of_cut``: a secret split by the
+    cut is one no pattern sees whole, and any bound would split it again."""
+    start = _start_of_cut(text)
     return text[:start] + OMITTED if start < len(text) else text
 
 
