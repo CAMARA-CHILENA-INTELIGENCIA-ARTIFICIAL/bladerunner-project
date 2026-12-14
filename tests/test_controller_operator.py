@@ -271,6 +271,10 @@ class FakeSensors:
         self.refuse_start: BaseException | None = None
         self.refuse_extend: BaseException | None = None
         self.open: list[str] = []
+        self.current = 0  # the generation of the sensor last tried
+
+    def generation(self, session_id: str) -> int:
+        return self.current
 
     def attach(self, opened: Mapping[str, object]) -> str | None:
         self.calls.append(("attach", dict(opened)))
@@ -462,8 +466,9 @@ def declaring_rig() -> tuple[Engine, FakeSensors, dict[str, Any], list[tuple[str
     return engine, sensors, handlers, declared
 
 
-def _left(code: str) -> tuple[str, object]:
-    status = {"session_id": SID, "status": "UNAVAILABLE", "reason": code}
+def _left(code: str, generation: int = 0) -> tuple[str, object]:
+    sensor = f"br-sensor-{SID}" + (f"-{generation}" if generation else "")
+    status = {"session_id": SID, "sensor": sensor, "status": "UNAVAILABLE", "reason": code}
     return ("session.sensor_status", status)
 
 
@@ -534,6 +539,22 @@ def test_an_accepted_extension_whose_sensor_cannot_follow_is_declared_and_answer
     # the extension stands: the answer is the engine's, plus what happened to the sensor
     assert answer == {**accepted, "sensor": "extension_sensor_not_attached"}
     assert declared == [_left("extension_sensor_not_attached")]
+
+
+def test_an_extension_sensor_that_is_not_attached_is_declared_for_the_current_generation() -> None:
+    engine, sensors, handlers, declared = declaring_rig()
+    sensors.refuse_extend = RuntimeError("can't start new thread")
+    sensors.current = 2
+    args = {
+        "session_id": SID,
+        "actor": "alice",
+        "extra_s": 600,
+        "request": "r",
+        "signatures": ["s"],
+    }
+    engine.answers["session.extend"] = {"expires_at": 1234.0}
+    handlers["session.extend"](dict(args))
+    assert declared == [_left("extension_sensor_not_attached", 2)]
 
 
 # --- fix wave W7: a session nobody reads is not left open --------------------------------------
