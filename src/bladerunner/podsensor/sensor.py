@@ -11,7 +11,7 @@ It writes one JSON object per line on stdout, ASCII only, each line at most ``MA
 a rising sequence number and a heartbeat; the controller reads that stream as hostile data
 (``pods/log``). Each argv is bounded (``MAX_ARGV_ITEMS`` items of ``MAX_ARG_CHARS``), and the
 high-confidence secret shapes are omitted before anything is written, because the kubelet keeps this
-stdout as the container's log for the pod's life (W3): the value after a flag whose name looks
+stdout as the container's log for the pod's life: the value after a flag whose name looks
 sensitive, the values of the ``Authorization``, ``Cookie``, ``Private-Token`` and ``X-*-Key``,
 ``X-*-Token`` and ``X-*-Secret`` headers, ``Bearer`` and ``Basic`` tokens, the password of a URL and
 an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` and ``NAME: value``
@@ -26,7 +26,7 @@ set``'s secret. The tool is recognised anywhere in the command line, behind ``su
 left open, is omitted whole before the ``[truncated]`` mark: a secret the cut split is one no
 pattern sees whole. The controller redacts again before storing (ADR-011).
 
-A scan's work is bounded whatever the agent runs (V1, security I1): a process is known by its
+A scan's work is bounded whatever the agent runs: a process is known by its
 pid, its start time and ``comm`` (``/proc/<pid>/stat``; an ``exec`` sets ``comm`` to the new
 file's name) and a hash of its ``cmdline`` read up to ``MAX_CMDLINE_BYTES``, so its argv is
 parsed and redacted once, when it is new. An ``exec`` under the same pid is new again when it
@@ -95,7 +95,7 @@ EXIT_NO_PROC = 4
 EXIT_FS_ERROR = 5
 
 _SENSITIVE = re.compile(r"pass|secret|token|key|credential|auth|cookie|session", re.IGNORECASE)
-# The high-confidence shapes, redacted before anything is written (W3): the kubelet keeps this
+# The high-confidence shapes, redacted before anything is written: the kubelet keeps this
 # stdout as the container's log for the pod's life, outside Bladerunner. The controller redacts
 # again before storing (ADR-011).
 _HEADER = re.compile(
@@ -104,7 +104,7 @@ _HEADER = re.compile(
 )
 _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 # The scheme starts where no scheme character stands before it: tried at every position of a long
-# item, the pattern scanned to the item's end from each one (quadratic; V1, security I1).
+# item, the pattern scanned to the item's end from each one (quadratic).
 _USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
 _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
 # A quoted value is taken whole, spaces included: it ends at the first quote of its kind followed
@@ -134,7 +134,7 @@ _COLON = re.compile(
     r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)[\"']?\s*:[ \t]*)"
     rf"({_QUOTED}|[^\s\"']+{_QUOTED}?)"
 )
-# Well-known token prefixes, each where no letter or digit stands before it (V6, security M3).
+# Well-known token prefixes, each where no letter or digit stands before it.
 # A JWT only after a character that cannot be part of it, as the controller's stage: after a
 # ``-`` it was tried at every ``eyJ`` and scanned to the item's end (quadratic).
 _PREFIXED = re.compile(
@@ -144,7 +144,7 @@ _PREFIXED = re.compile(
     r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*"
 )
 # Tools whose short flag takes a password: written together (``-pX``) and, for some, apart; apart,
-# the next item is always the value, also when it starts with ``-`` (V6, code M-6).
+# the next item is always the value, also when it starts with ``-``.
 _GLUED_FLAG = {"mysql": "-p", "mariadb": "-p", "sshpass": "-p", "redis-cli": "-a"}
 _APART_FLAG = {"sshpass": "-p", "redis-cli": "-a"}
 _TCP_STATES = {
@@ -343,8 +343,8 @@ def _widen(text: str) -> str:
 
 
 def _redact(argv: list[str]) -> list[str]:
-    """``argv`` with the high-confidence secret shapes omitted (W3). The tool is recognised at any
-    position (round 2, I1), as the controller's stage does: a wrapper or the tool's own options
+    """``argv`` with the high-confidence secret shapes omitted. The tool is recognised at any
+    position, as the controller's stage does: a wrapper or the tool's own options
     before its subcommand never hide it."""
     out: list[str] = []
     glued: str | None = None
