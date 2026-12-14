@@ -50,7 +50,9 @@ fingerprints. The details are in
   to the end of the text, hiding both readings. A first quote of the value's kind glued to more text
   (`"a"b" c d"`, where a shell reopens at the next quote) runs the value to the end of the text too.
   A sensitive assignment inside a quoted value that opens a quote closing after it (`key = 'a ;
-  pass= ' b c '`) has the text up to that later close omitted as well.
+  pass= ' b c '`) has the text up to that later close omitted as well. At the cut, a quote right
+  before it closes nothing (what follows is unknown), and a word glued to an opening quote (`x'a b`)
+  is hidden with it.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of
   its command: `mysql -pX`, `docker login -p X`, `curl -ubob:x` and `curl -u` with a user longer
   than 256 characters are hidden only in `argv` lists. `-U` and options such as `-su` count as
