@@ -894,3 +894,19 @@ def test_redaction_time_grows_linearly_with_the_item(
 
     small, large = cost(8192), cost(32768)
     assert large < 6 * small + 0.002
+
+
+def test_a_cut_argv_from_the_sensor_is_marked_in_the_evidence(tmp_path: Path) -> None:
+    """The line the sensor writes for a cut argv reaches the normalized event marked."""
+    from bladerunner.hunt.events.normalizer import normalize
+    from bladerunner.hunt.events.schema import validate_event
+
+    proc = _proc(tmp_path)
+    _process(proc, 9, [b"x"] * 300)
+    _code, lines = _run(proc, tmp_path)
+    line = next(item for item in lines if item["kind"] == "exec")
+    assert line["data"]["truncated"] is True  # type: ignore[index]
+    event = normalize("pod", "exec", line["data"], fingerprint=lambda t: "secret:x")
+    assert event.event["fields"]["truncated"] is True  # type: ignore[index]
+    assert "argv_truncated: fields['argv']" in event.limits_hit
+    assert validate_event(event.event) == []
