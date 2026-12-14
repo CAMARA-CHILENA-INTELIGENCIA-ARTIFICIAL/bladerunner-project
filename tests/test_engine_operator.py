@@ -761,3 +761,19 @@ def test_sensors_ready_refuses_any_other_sensor_or_container(
     args = {k: (v.replace("{own}", own) if isinstance(v, str) else v) for k, v in extra.items()}
     assert refused(rig, "session.sensors_ready", session_id=session_id, **args) == "bad_request"
     assert rig.call("session.status", session_id=session_id)["state"] == "preparing"
+
+
+# --- the operator sees the granter's answer to the contain grant -------------------------------
+
+
+def test_the_promote_reply_carries_the_contain_answer(
+    rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    promoted = rig.promote(rig.start("observe"))
+    assert promoted["contain"] == {"answer": "granted", "outcome": "granted"}
+    monkeypatch.setattr(
+        rig.grants, "ask_contain", lambda *args, **kwargs: ("refused", "target_recreated")
+    )
+    promoted = rig.promote(rig.start("observe"))
+    assert promoted["mode"] == "enforce"
+    assert promoted["contain"] == {"answer": "refused", "outcome": "target_recreated"}
