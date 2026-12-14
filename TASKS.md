@@ -42,18 +42,27 @@
   - [ ] In `observe`, both remain proposals.
   - [ ] Integration test on kind or k3d with Calico.
 - **Known limits (carried from TASK-024):**
+  - **Resolved:** `canceled_partial` is recorded as `authorized`, possibly applied. As it stood:
   - The actuator's `canceled_partial` (a cancel after a call had started) is recorded by the
     engine as `apply_failed`. For a rung actuator that makes more than one call that is a
     negative claim against rule 5: map `canceled_partial` to "authorized, possibly applied".
 - **Known limits (carried from the M1-C V1 review, code I-2 and I-4):**
+  - **Resolved (signed promotion, ADR-015):** an `enforce` open is refused
+    (`open_is_observe_only`) and a session reaches `enforce` only through a signed
+    `promote_enforce` approval. The text that follows is the limit as it stood.
   - `enforce` sessions open without a signature: `session.open` only checks the loaded policy
     version, which a compromised controller can read. Harmless while nothing proposes; before
     rungs 1–2 run unsigned from detectors (with TASK-026), an `enforce` open (or a promotion
     from `observe` to `enforce`) must need a signature the engine verifies, or a compromised
     controller could open `enforce`, feed forged events and get rung 1–2 containment with no
     person.
+  - **Resolved:** a failure after the actuator's first call, or a first call that may have
+    applied, is recorded as `authorized` (possibly applied), never `apply_failed`. As it stood:
   - Partly applied, then cancelled: the `canceled_partial` above must not end as the
     `apply_failed` label in the evidence (`k8s/actuator.py`, `hunt/engine_gate.py`).
+  - **Resolved:** the contain grant is asked once, at the promotion, and the granter's answer,
+    with the scope it resolved, is recorded (`contain_grant`); the engine treats contain as granted
+    only on a recorded `granted`. As it stood:
   - A contain grant's `started` flag (V1 fix wave, V5) is set before the granter resolves the
     target, and the extra wait for a started grant is bounded (`timeout_s + 1`): a client that
     times out after that may report "not granted" for a grant the granter applied. Before rungs
@@ -98,11 +107,15 @@
         from the arena (TASK-027) and stored as the baseline.
   - [ ] The remaining six behaviors are covered before TASK-029 starts.
 - **Known limits (carried from the M1-C V1 review, code I-2 and I-3, security M1, M2, M4):**
+  - **Resolved:** sensor statuses carry the sensor's generation and an unavailable or degraded
+    sensor stays declared in every later window until a later sensor is attached. As it stood:
   - Sensor statuses are kept once per session and `(status, code)`, with no sensor generation:
     in an extended session a second sensor's `sensor_terminated` writes nothing, so a later
     window that nobody read can look covered and empty, that is clean (rule 5). Before a
     detector reads windows, statuses need a generation (or unavailability must stay until a
     sensor is read again).
+  - **Resolved:** the signed promotion above is that signature; detectors may propose in
+    `enforce` sessions only after it. As it stood:
   - Detectors that propose from controller-fed events need the signed `enforce` open of
     TASK-016's carried limit first.
   - Before TASK-027 runs hostile agents: refuse a pod whose runtime identity

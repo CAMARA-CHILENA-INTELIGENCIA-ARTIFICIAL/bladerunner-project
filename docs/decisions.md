@@ -1389,6 +1389,20 @@ extended session and at most 4 times. Declared risks, accepted with the memory b
    quarantine label, the paused Deployment, the HPA pin, the
    `pod-deletion-cost` annotation, any Flux annotation and processes left
    stopped. Abort does not revert containment (ADR-010).
+
+   > **Amendment, 2026-12-14 (lead maintainer), to items 6 and 7.** After the
+   > security review of the implementation, the actuator cannot write
+   > `controller.kubernetes.io/pod-deletion-cost` and cannot change an HPA's
+   > `minReplicas` or `maxReplicas`: raising the bounds would scale the suspect
+   > out into pods without the quarantine label, and a low deletion cost would
+   > let the ReplicaSet remove the quarantined pod on a scale-down. The HPA pin
+   > is set only through `behavior`: `selectPolicy: Disabled` in both
+   > directions, every other behaviour field as it was. `regrant` never widens
+   > or moves the contain scope: it re-reads the owners and answers
+   > `scope_changed` for any difference, and an ok answer to a contain order
+   > always carries its scope. This hardens the decision; the status stays
+   > accepted. The pod-deletion-cost annotation leaves the list of what stays
+   > in place in item 7.
 8. **Amendment of ADR-013 item 2 for M1:** the contain grant names only
    `crd.projectcalico.org/v1` network policies. `networking.k8s.io` and
    `projectcalico.org` are dropped. An aggregated API such as

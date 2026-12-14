@@ -51,6 +51,13 @@ read. There is no demotion. The promotion writes `mode_promoted`; the engine the
 for the contain binding once and records the answer (`contain_grant`), and decides an open proposal
 again on a new checkpoint. Approvals signed before the promotion are stale (`transitions_since`).
 
+The contain Role `br-<session>-contain` is granted once, at the promotion, and four admission
+policies bound what it can do: `bladerunner-session-role` and `bladerunner-session-rolebinding`
+fix the Role's and the binding's shape, `bladerunner-isolation-policy` pins the one Calico policy
+the actuator may create or delete, and `bladerunner-actuator-writes` pins the fields it may change
+(never the pod deletion cost or an HPA's bounds). `deploy/kind/up.sh` checks each binding. The
+kind test signer is described in [deployment.md](deployment.md#local-cluster-kind-bladerunner).
+
 Known limits:
 
 - The TTL is evaluated when the session is used, so its owner must poll `state`.

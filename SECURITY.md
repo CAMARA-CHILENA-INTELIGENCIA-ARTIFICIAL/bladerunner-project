@@ -255,7 +255,23 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     namespaces (no Secret, but any value set inline);
   - the isolation targets `crd.projectcalico.org/v1` only: `projectcalico.org/v3` through the
     Calico API server is an aggregated API that admission does not see, and the contain Role never
-    names it.
+    names it;
+  - RBAC cannot name an object on `create`, so the `create` rule on `crd.projectcalico.org`
+    network policies has no `resourceNames`: what bounds it is the `bladerunner-isolation-policy`
+    admission policy alone (the first item above), which fails closed;
+  - `resourceNames` on `patch pods` names the pod but does not limit which fields change: the
+    fields are bounded by `bladerunner-actuator-writes`, and the same holds for the Deployment
+    and the HPA;
+  - the admission policies do not see `pods/ephemeralcontainers`, a subresource: the suspend
+    container's shape is pinned by its own policy in TASK-016, and the contain Role carries no
+    rule for it until then;
+  - revoke, the reaper and the emergency-shutdown runbook delete the contain Role and binding but
+    leave the containment itself (the isolation policy, the quarantine label, a paused
+    Deployment, a pinned HPA) until a person reverts it. This is by design: a revoke must never
+    undo a containment. The runbook lists what stays, with the command that removes each item;
+  - a promotion is signed by one person, an `operator` or `security` principal. The lead
+    maintainer decided on 2026-12-14 that one signature is enough to take a session to
+    `enforce`; rungs 3 and 4 keep their own signature rules.
 
 ## Control-plane deployment
 
@@ -340,7 +356,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   user in group 61000 runs with gid 61000 among its groups (seen on kind, V1 adversarial review).
   No control over the sensor was gained that way (signals, ptrace, `/proc/<sensor>/fd` and
   `process_vm_writev` need the sensor's uid); refusing a pod whose runtime identity
-  (`status.containerStatuses[*].user.linux`) holds 61000 is carried to M1-D. The
+  (`status.containerStatuses[*].user.linux`) holds 61000 is carried to TASK-027, before it runs hostile agents. The
   policy's own rules are also tested on kind with the namespace's enforcement in place;
   `procMount: Unmasked` is refused first by the API's own validation.
 - **One sensor per pod, from the pod's memory.** An ephemeral container has no resources of its
@@ -380,7 +396,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   (50 events a second, 50 MB a sensor) count normalized bytes, while the quota counts a 4 KiB
   block for each stored event (about 800 bytes), so one agent that churns sockets can spend about
   half the quota (about 400 MiB) in about 35 minutes, and two such hunts the rest (V1 adversarial
-  review; charging the sensor's limits in blocks is carried to M1-D). Every
+  review; charging the sensor's limits in blocks is carried to TASK-027, before it runs hostile agents). Every
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.
 - **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
   request not sent whole within 10 s, serve at most 16 at once and close any connection past
@@ -401,7 +417,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   old session's binding and Role stay until their expiry, the new controller pod can still read
   the old target's log through them, and every new open in that namespace is refused
   (`attach_invalid`, two observe bindings) until the reaper deletes them. Revoking the orphans
-  at the engine's start is carried to M1-D.
+  at the engine's start is carried to TASK-027, before it runs hostile agents.
 - **The contain binding outlives the action** until the session closes, is aborted or expires.
 - **An abort or the emergency-shutdown runbook does not revert containment.** A suspended or
   isolated pod stays so until a person reverts it.
@@ -418,7 +434,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   and the same first 64 KiB of argv is not. The first 4 KiB of every cmdline are read at each
   scan; a cmdline whose first 4 KiB are full is read up to 64 KiB for its hash, within 8 MiB a
   scan, the processes checked longest ago first; past the budget the rest wait for the next scan
-  and the sensor declares DEGRADED `read budget reached` (round 2 review I-1: an `exec` that kept
+  and the sensor declares DEGRADED `read budget reached` (an `exec` that kept
   the first 4 KiB of argv had gone unreported). One scan parses at most 256 KiB of new argv
   (past it, each new process gets its first 1 KiB, marked `truncated`). Each heartbeat carries
   `poll_s`, the longest time between the starts of two scans since the last one; past 10 s the

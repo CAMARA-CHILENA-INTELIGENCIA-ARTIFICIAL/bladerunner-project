@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Signed promotion and a scoped contain grant (ADR-015). A session always opens in `observe` and
+  reaches `enforce` only through `bladerunner-ctl hunt promote`, signed by an `operator` or
+  `security` principal; at the promotion the granter creates one Role per session, scoped to the
+  target pod and its owners, and admission policies bound what the actuator may write. The
+  entries below give each part.
 - ADR-015 items 4 to 8: a contain Role per session. The cluster role `bladerunner-session-contain`
   is removed (and `deploy/kind/up.sh` deletes it from an earlier deployment), and the granter no
   longer binds any cluster role. For a `grant_contain` order marked `promoted` (`not_promoted`
@@ -112,24 +117,25 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `enforce` to `observe`, and `authorize` never happens in `observe`.
 - A target resolver that fails while an approval is checked is recorded as the new
   reason `target_unresolved`, not `target_recreated`.
-- I-3 (M1-D 0.5, engine and controller): the engine request `session.sensor_status` now carries `sensor`
-  (the session's own `br-sensor-<session>[-<n>]`, otherwise `bad_request`); the status event names that
-  generation's sensor instead of `pod`, the repeat key is `(sensor, status, reason)` and the headroom
-  bound `MAX_SENSOR_STATUSES` applies per generation. A second sensor's `sensor_terminated` is now
-  written. `SensorIngest.status` takes the sensor; a failed extension is declared against the current
-  generation (new `Sensors.generation`).
-- I-3 (M1-D 0.3, windows): a sensor reported `UNAVAILABLE` stays in `sensors_unavailable` of every later
-  window until a later sensor is attached (an `AVAILABLE` of the same name, of a later generation, or of
-  any sensor for the legacy name `pod`); `DEGRADED` is carried the same way in the new optional window
-  field `sensors_degraded` (`window.v1`, absent when empty, so older windows keep their bytes).
-- I-4 (M1-D 0.2): a failure after the actuator's first call is recorded as `authorized` ("authorized,
-  possibly applied"), never `apply_failed`: `canceled_partial` and every `partial_<detail>` (the Kubernetes
-  actuator prefixes the detail when a call had returned before the failure). A failure before any call
-  stays `apply_failed`. A failure of the first call that may have applied (a lost answer, a 5xx, an
-  unexpected error) is `partial_` too; a 409, 422 or other 4xx refusal stays clean.
-- H2 (M1-D 0.1): the pod sensor's `truncated` flag reaches the `(pod, exec)` event as a boolean field
-  (optional in `event.v1`); a true flag adds the `argv_truncated` note, a non-boolean value is
-  `wrong_type`, an absent flag stays absent.
+- Sensor statuses carry the sensor's generation. The engine request `session.sensor_status` now
+  carries `sensor` (the session's own `br-sensor-<session>[-<n>]`, otherwise `bad_request`); the
+  status event names that generation's sensor instead of `pod`, the repeat key is
+  `(sensor, status, reason)` and the headroom bound `MAX_SENSOR_STATUSES` applies per generation.
+  A second sensor's `sensor_terminated` is now written. `SensorIngest.status` takes the sensor; a
+  failed extension is declared against the current generation (new `Sensors.generation`).
+- A sensor reported `UNAVAILABLE` stays in `sensors_unavailable` of every later window until a
+  later sensor is attached (an `AVAILABLE` of the same name, of a later generation, or of any
+  sensor for the legacy name `pod`), so a window nobody could read no longer looks covered and
+  empty. `DEGRADED` is carried the same way in the new optional window field `sensors_degraded`
+  (`window.v1`, absent when empty, so older windows keep their bytes).
+- A failure after the actuator's first call is recorded as `authorized` ("authorized, possibly
+  applied"), never `apply_failed`: `canceled_partial` and every `partial_<detail>` (the Kubernetes
+  actuator prefixes the detail when a call had returned before the failure). A failure before any
+  call stays `apply_failed`. A failure of the first call that may have applied (a lost answer, a
+  5xx, an unexpected error) is `partial_` too; a 409, 422 or other 4xx refusal stays clean.
+- The pod sensor's `truncated` flag reaches the `(pod, exec)` event as a boolean field (optional
+  in `event.v1`); a true flag adds the `argv_truncated` note, a non-boolean value is `wrong_type`,
+  an absent flag stays absent.
 - Phase M1-C demo (F1) and TASK-014, batch e4. `examples/cluster_session_demo.md`: the six steps
   of the local demo on `kind-bladerunner` (cluster with Calico, `bladerunner-system`, an
   `observe` session on `benign-agent`, the session's RoleBinding and ephemeral sensor, the close
