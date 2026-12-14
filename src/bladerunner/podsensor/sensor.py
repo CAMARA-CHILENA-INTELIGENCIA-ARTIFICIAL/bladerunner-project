@@ -21,7 +21,9 @@ PASS or PWD), the well-known token prefixes (``AKIA``/``ASIA``, ``sk-``, ``xox?-
 sshpass and the ``-a`` of redis-cli (glued or apart, a value that starts with ``-`` too),
 the password of curl's ``-u`` and ``--user``, and ``aws configure set``'s secret. The tool is
 recognised anywhere in the command line, behind ``sudo``, ``env``, ``timeout`` and the like, and
-with options before ``aws``'s subcommand. The controller redacts again before storing (ADR-011).
+with options before ``aws``'s subcommand. Where a bound cuts an item (its length, or the bytes of
+the cmdline read), the word at the cut is omitted whole before the ``[truncated]`` mark: a secret
+the cut split is one no pattern sees whole. The controller redacts again before storing (ADR-011).
 
 A scan's work is bounded whatever the agent runs (V1, security I1): a process is known by its
 pid, its start time and ``comm`` (``/proc/<pid>/stat``; an ``exec`` sets ``comm`` to the new
@@ -160,15 +162,29 @@ class _Emitter:
         self.emit("sensors", "sensor_status", {"sensor": "pod", "status": status, "reason": reason})
 
 
-def _bounded_argv(raw: bytes) -> tuple[list[str], bool]:
+def _hide_cut(text: str) -> str:
+    """``text`` with the run of non-space characters at its end, where it was cut, omitted. It is
+    hidden whole, however long: a secret split by the cut is one no pattern sees whole, and any
+    bound would split it again. The controller's stage does the same."""
+    start = len(text)
+    while start > 0 and not text[start - 1].isspace():
+        start -= 1
+    return text[:start] + OMITTED if start < len(text) else text
+
+
+def _bounded_argv(raw: bytes, cut_tail: bool = False) -> tuple[list[str], bool]:
+    """The argv in ``raw``, bounded and redacted. ``cut_tail``: ``raw`` ends inside an item (the
+    cmdline was read up to a limit), whose last word is then hidden."""
     items = raw.rstrip(b"\0").split(b"\0")
     truncated = len(items) > MAX_ARGV_ITEMS
     argv: list[str] = []
     omit_next = False
-    for item in items[:MAX_ARGV_ITEMS]:
+    for index, item in enumerate(items[:MAX_ARGV_ITEMS]):
         text = item.decode("utf-8", errors="backslashreplace")
+        if cut_tail and index == len(items) - 1:
+            text = _hide_cut(text)
         if len(text) > MAX_ARG_CHARS:
-            text = text[:MAX_ARG_CHARS] + TRUNCATED
+            text = _hide_cut(text[:MAX_ARG_CHARS]) + TRUNCATED
             truncated = True
         if omit_next:
             argv.append(OMITTED)
@@ -329,7 +345,9 @@ def _processes(
             continue
         seen.add(key)
         budget = max(0, budget - min(len(raw), limit))
-        argv, truncated = _bounded_argv(raw[:limit])
+        # a cut that splits an item: neither the last byte kept nor the first one left is a NUL
+        cut_tail = len(raw) > limit and raw[limit - 1] != 0 and raw[limit] != 0
+        argv, truncated = _bounded_argv(raw[:limit], cut_tail)
         data: dict[str, Any] = {"argv": argv, "pid": pid, "uid": uid}
         if truncated or len(raw) > limit:
             data["truncated"] = True

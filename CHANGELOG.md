@@ -221,6 +221,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Security
+- The pod sensor no longer writes the start of a secret that one of its bounds cut. Where an argv
+  item is cut (over 4096 characters, or a cmdline over the bytes the sensor reads, 1 KiB once a
+  scan's argv budget is spent), the word at the cut is omitted whole before the `[truncated]`
+  mark: a token split there matched no pattern, and its first characters reached the node's log
+  and the evidence. A cut that falls between two items hides nothing.
 - Phase M1-C, V1 fix wave (2026-12-13; the phase's independent code, QA and adversarial
   security reviews). V1 (security I1): four sleeping processes with large argv no longer blind
   the pod sensor in silence. It reads, parses and redacts a process's argv once, when the process

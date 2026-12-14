@@ -623,9 +623,9 @@ def test_a_process_argv_is_parsed_once_not_at_every_scan(
     parsed: list[int] = []
     real = sensor._bounded_argv
 
-    def spy(raw: bytes) -> tuple[list[str], bool]:
+    def spy(raw: bytes, cut_tail: bool = False) -> tuple[list[str], bool]:
         parsed.append(len(raw))
-        return real(raw)
+        return real(raw, cut_tail)
 
     monkeypatch.setattr(sensor, "_bounded_argv", spy)
     _, events = _run(proc, tmp_path, ticks=6)

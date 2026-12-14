@@ -488,7 +488,10 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   stages), the password of curl's `-u` and `--user`, the value after an option whose name
   looks sensitive, and `aws configure set <sensitive name> <v>`; each tool is recognised anywhere
   in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and with options before
-  `aws`'s subcommand. The
+  `aws`'s subcommand. Where one of its bounds cuts an argv item (an item over 4096 characters, or
+  a cmdline over the bytes it reads), the sensor omits the word at the cut whole (the run of
+  non-space characters before it), because a token the cut splits matches no pattern: no prefix
+  of it reaches the node's log. The
   controller's stage (`hunt/redaction.py`, ADR-011) redacts each of these shapes too, and more
   (see its module); both miss a secret inside a shell's text when it follows a tool's flag
   (`sh -c "mysql -pX"`), and a secret of another shape or with no shape (a
