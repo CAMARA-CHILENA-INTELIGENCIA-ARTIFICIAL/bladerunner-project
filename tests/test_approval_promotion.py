@@ -343,3 +343,47 @@ def test_a_transition_between_the_settlement_and_the_promotion_is_refused(
     assert bench.session.state is State.PROPOSAL
     assert bench.session.mode is Mode.OBSERVE
     assert bench.events("promotion_rejected")[-1]["reason"] == "transitions_since"
+
+
+# --- a promotion's refusal reason is a fixed code; anything more goes in its detail ----------
+
+
+def test_promotion_rejections_are_fixed_codes(tmp_path: Path, approval_keys: Keys) -> None:
+    import re
+
+    bench = Promotion(tmp_path, approval_keys)
+    request = bench.request()
+    with pytest.raises(PromotionRejected, match="^signature_rejected$"):
+        bench.promote(ApprovalRequest(request.payload, ()))
+    bench.promote(bench.request())
+    with pytest.raises(PromotionRejected, match="^already_promoted$"):
+        bench.promote(bench.request())
+    reasons = [event["reason"] for event in bench.events("promotion_rejected")]
+    assert reasons == ["signature_rejected", "already_promoted"]
+
+    def unpromotable(folder: str, verifier: bool) -> HuntSession:
+        session = HuntSession(
+            SCOPE,
+            TTL,
+            opened_by="alice",
+            open_recorder=lambda info: EvidenceStore(tmp_path / folder, info, clock=bench.clock),
+            clock=bench.clock,
+            policy=TEST_POLICY,
+        )
+        if verifier:
+            session.bind_promotion_verifier(lambda info, actor, approval: ("carol@security",))
+        session.apply(Event.PREPARE, actor="alice")  # preparing: not promotable
+        return session
+
+    for folder, verifier, code, detail in (
+        ("a", True, "not_promotable", "preparing"),
+        ("b", False, "no_promotion_verifier", ""),
+    ):
+        session = unpromotable(folder, verifier)
+        with pytest.raises(PromotionRejected, match=f"^{code}$"):
+            session.promote(actor="carol", approval=ApprovalRequest(b"{}", (b"sig",)))
+        events = sorted((tmp_path / folder / session.info.session_id / "events").iterdir())
+        payloads = [json.loads(e.read_bytes()) for e in events]
+        (rejected,) = [p["payload"] for p in payloads if p.get("type") == "promotion_rejected"]
+        assert (rejected["reason"], rejected["detail"]) == (code, detail)
+        assert re.fullmatch(r"[a-z][a-z0-9_]{0,63}", rejected["reason"])
