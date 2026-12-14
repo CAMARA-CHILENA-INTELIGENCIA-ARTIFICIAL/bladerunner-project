@@ -20,8 +20,9 @@ container, which sends the engine each observation already normalized and redact
 * ``abort`` flips the session to closed: the decision's token is cancelled at once and the
   sender posts the signed ``cancel`` from its own thread. The abort waits for nobody.
 * The session's RoleBindings (C17), through the process's ``GrantSender``, which every session's
-  engine must also carry (it asks for ``grant_contain`` before an action): ``grant_observe`` when
-  the session opens, until its expiry, on the pod the resolver reports; ``revoke`` when it is
+  engine must also carry (``execute`` reads whether contain is granted, and asks for nothing):
+  ``grant_contain`` once, when a signed promotion is accepted (``promote``, ADR-015 item 4);
+  ``grant_observe`` when the session opens, until its expiry, on the pod the resolver reports; ``revoke`` when it is
   aborted (asked for at once, sent from the sender's thread) and when ``sweep`` finds it closed
   in any other way (its TTL, a conclusion), which the sweep thread does every
   ``SWEEP_PERIOD_S``; ``regrant`` until the new expiry when ``extend`` is accepted (for a session

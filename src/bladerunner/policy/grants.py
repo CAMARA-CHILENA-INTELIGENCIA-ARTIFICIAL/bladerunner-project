@@ -184,10 +184,6 @@ class GrantSender:
     def regrant(self, session_id: str, expires_at: int) -> None:
         self._enqueue(_Pending(session_id, REGRANT, expires_at))
 
-    def grant_contain(self, session_id: str, expires_at: int, *, wait_s: float) -> bool:
-        """``ask_contain``: True if granted."""
-        return self.ask_contain(session_id, expires_at, wait_s=wait_s)[0] == GRANTED
-
     def ask_contain(self, session_id: str, expires_at: int, *, wait_s: float) -> tuple[str, str]:
         """Grant containment to a promoted session and wait for the granter, at most ``wait_s``.
 
