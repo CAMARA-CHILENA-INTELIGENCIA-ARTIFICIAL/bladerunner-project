@@ -1287,6 +1287,24 @@ def test_a_quoted_colon_value_is_omitted_whole(
 
 
 @pytest.mark.parametrize(
+    "item",
+    [
+        "pass" + "word = plover",
+        "pass" + "word =plover",
+        "pass" + "word= 'plover quartz'",
+        "pa" + "ss ='plover quartz'",
+        "api" + "_key = 'plover quartz'",
+        "TO" + 'KEN\t=\t"plover quartz"',
+    ],
+)
+def test_spaces_around_the_equals_sign_do_not_reveal_the_value(item: str) -> None:
+    """The controller's twin: spaces or tabs around ``=`` do not reveal the value."""
+    for stored in (pipeline({"t": item}), redact(["run", text_record(item)])):
+        written = json.dumps(stored)
+        assert "plover" not in written and "quartz" not in written
+
+
+@pytest.mark.parametrize(
     "head", ["pass" + "word: {q}", "pa" + "ss={q}", "{{{q}pass" + "word{q}: {q}"]
 )
 @pytest.mark.parametrize("quote", ["'", '"'])

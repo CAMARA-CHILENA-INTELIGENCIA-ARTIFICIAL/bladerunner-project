@@ -1057,7 +1057,13 @@ def test_a_quoted_value_cut_inside_leaves_no_prefix(
     assert data["argv"][1] == pad + "pa" + "ss=" + sensor.OMITTED
 
 
-_CUT_NAMES = ["pa" + "ss=", "pass" + "word: ", '{"pass' + 'word": ']
+_CUT_NAMES = [
+    "pa" + "ss=",
+    "pa" + "ss = ",
+    "pass" + "word\t=",
+    "pass" + "word: ",
+    '{"pass' + 'word": ',
+]
 
 
 @settings(max_examples=300, deadline=None)
@@ -1124,6 +1130,24 @@ def test_a_quoted_colon_value_is_omitted_whole(
 def test_a_quoted_equals_value_open_to_the_end_is_omitted_whole(quote: str) -> None:
     (out,) = sensor._redact(["pa" + "ss=" + quote + "correct horse battery"])
     assert out == "pa" + "ss=" + sensor.OMITTED
+
+
+SPACED_EQUALS = [
+    "pass" + "word = plover",
+    "pass" + "word =plover",
+    "pass" + "word= 'plover quartz'",
+    "pa" + "ss ='plover quartz'",
+    "api" + "_key = 'plover quartz'",
+    "TO" + 'KEN\t=\t"plover quartz"',
+]
+
+
+@pytest.mark.parametrize("item", SPACED_EQUALS)
+def test_spaces_around_the_equals_sign_do_not_reveal_the_value(item: str) -> None:
+    """Spaces or tabs around ``=`` are allowed, as after a colon: the value is still omitted."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+    assert out.endswith(sensor.OMITTED)
 
 
 ESCAPED_FORMS = {
