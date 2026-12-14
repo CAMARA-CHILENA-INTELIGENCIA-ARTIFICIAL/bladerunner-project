@@ -11,14 +11,19 @@ expiry, the nonce and the target before any call to the cluster (``k8s.actuator`
 
 The transport is plain HTTP from the standard library to ``<url>/v1/orders``, inside the cluster
 and behind a ``NetworkPolicy`` that admits the controller pod only; the MAC gives the integrity.
-The answer must be ``{"ok": bool, "detail": <code>}`` in at most ``MAX_ANSWER_BYTES``; anything
-else, or no answer within ``timeout_s``, raises, and the engine records ``actuator_error``.
+The answer must be ``{"ok": bool, "detail": <code>}`` in at most ``MAX_ANSWER_BYTES``. A
+connection that cannot be made is known to come before the send (``NotSent``): it raises, and the
+engine records ``actuator_error``. Once connected, the order may have reached the actuator
+process and been applied: no answer within ``timeout_s``, a status other than 200 or an answer
+that is not that shape is ``REMOTE_UNANSWERED``, a ``partial_`` code that the session records as
+authorized (possibly applied), never ``apply_failed``.
 """
 
 from __future__ import annotations
 
 import http.client
 import json
+import logging
 import re
 from typing import Final
 from urllib.parse import urlsplit
@@ -31,9 +36,17 @@ from bladerunner.policy.actuators import (
 )
 from bladerunner.policy.models import ActionName, Rung
 
+logger = logging.getLogger(__name__)
+
 ORDERS_PATH: Final = "/v1/orders"
 MAX_ANSWER_BYTES: Final = 4096
+# The order was sent, or may have been, and no usable answer came: it may have been applied.
+REMOTE_UNANSWERED: Final = "partial_remote_unanswered"
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+class NotSent(ConnectionError):
+    """The connection to the receiver could not be made: nothing was sent."""
 
 
 def parse_url(url: str) -> tuple[str, int]:
@@ -128,6 +141,10 @@ def _post(host: str, port: int, envelope: bytes, timeout_s: float) -> object:
     """The receiver's answer as JSON, or raises (see ``post_envelope``)."""
     connection = http.client.HTTPConnection(host, port, timeout=timeout_s)
     try:
+        try:
+            connection.connect()
+        except OSError as exc:
+            raise NotSent(type(exc).__name__) from exc
         connection.request(
             "POST", ORDERS_PATH, body=envelope, headers={"Content-Type": "application/json"}
         )
@@ -155,5 +172,11 @@ class RemoteActuator(GuardedActuator):
     def _apply(self, order: ActionOrder) -> ActionResult:
         if order.signed is None:
             raise CapabilityRefused("no_signed_order")
-        ok, detail = post_envelope(self._host, self._port, order.signed, self._timeout_s)
+        try:
+            ok, detail = post_envelope(self._host, self._port, order.signed, self._timeout_s)
+        except NotSent:
+            raise  # before the send: the engine records ``actuator_error``
+        except Exception:  # noqa: BLE001 - sent, or may have been: possibly applied
+            logger.error("%s: no usable answer from the actuator process", order.decision_id)
+            return ActionResult(order.decision_id, self.action, False, REMOTE_UNANSWERED)
         return ActionResult(order.decision_id, self.action, ok, detail)

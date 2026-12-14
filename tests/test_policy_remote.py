@@ -10,7 +10,7 @@ import http.server
 import json
 import threading
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -432,7 +432,7 @@ def test_a_remote_canceled_answer_counts_only_for_a_cancel_before_the_send() -> 
 class _Silent(http.server.BaseHTTPRequestHandler):
     """An actuator endpoint that reads the order and never answers in time."""
 
-    received: list[bytes] = []
+    received: ClassVar[list[bytes]] = []
 
     def do_POST(self) -> None:
         self.received.append(self.rfile.read(int(self.headers["Content-Length"])))

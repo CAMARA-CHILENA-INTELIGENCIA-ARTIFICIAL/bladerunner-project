@@ -133,6 +133,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   actuator prefixes the detail when a call had returned before the failure). A failure before any
   call stays `apply_failed`. A failure of the first call that may have applied (a lost answer, a
   5xx, an unexpected error) is `partial_` too; a 409, 422 or other 4xx refusal stays clean.
+- The engine's client of the actuator process (`RemoteActuator`) records an order that was sent
+  with no usable answer (a timeout, a status other than 200, a malformed answer, the actuator pod
+  restarted) as `partial_remote_unanswered`, so the session records it as authorized (possibly
+  applied), not `apply_failed`. Only a connection that could not be made, which is known to come
+  before the send, stays `actuator_error`.
 - The pod sensor's `truncated` flag reaches the `(pod, exec)` event as a boolean field (optional
   in `event.v1`); a true flag adds the `argv_truncated` note, a non-boolean value is `wrong_type`,
   an absent flag stays absent.

@@ -1019,7 +1019,9 @@ class PolicyEngine:
         Then the actuator of the action gets an order with a one-use capability, outside the
         session's lock, unless the session closed meanwhile. ``action_finished`` follows with
         what it reported; if it raised, with ``ok: false`` and ``actuator_error``, so the
-        session goes on to ``verifying`` and its deadline still applies. The result is returned
+        session goes on to ``verifying`` and its deadline still applies (a ``RemoteActuator``
+        that sent the order and got no usable answer reports ``partial_remote_unanswered``
+        instead: possibly applied). The result is returned
         in every case. If the session closed while the actuator ran, ``action_finished`` cannot
         be recorded: the error is logged and ``containment_active`` lists the action as
         authorized. The order carries a ``CancelToken`` that the session cancels when it stops the

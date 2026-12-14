@@ -783,7 +783,9 @@ decision outside `enforce`, a second line behind `evaluate`.
    `KubernetesActuator` checks the MAC, the expiry, the nonce and the target before any call, and
    every change it makes is conditioned on the target's uid.
 4. `action_finished` is recorded whatever the actuator did. If it raised, the result is
-   `actuator_error` and the session still moves on to `verifying`, so its deadline applies.
+   `actuator_error` and the session still moves on to `verifying`, so its deadline applies. An
+   order that `RemoteActuator` sent with no usable answer is `partial_remote_unanswered`: it may
+   have been applied, and its entry stays `authorized`.
 
 Nothing calls an actuator's `revert` in M1-B: it is part of the interface only, and a test fails if
 anything under `src/` calls it. A containment stays in place until a person undoes it.

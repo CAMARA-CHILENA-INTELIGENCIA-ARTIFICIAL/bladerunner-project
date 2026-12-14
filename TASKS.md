@@ -57,7 +57,11 @@
     controller could open `enforce`, feed forged events and get rung 1–2 containment with no
     person.
   - **Resolved:** a failure after the actuator's first call, or a first call that may have
-    applied, is recorded as `authorized` (possibly applied), never `apply_failed`. As it stood:
+    applied, is recorded as `authorized` (possibly applied), never `apply_failed`, in the
+    Kubernetes actuator and at the engine's side of the actuator process: an order sent with no
+    usable answer (a timeout, a status other than 200, a malformed answer, the actuator pod
+    restarted) is `partial_remote_unanswered`. Only a connection that could not be made, known to
+    come before the send, stays `actuator_error`. As it stood:
   - Partly applied, then cancelled: the `canceled_partial` above must not end as the
     `apply_failed` label in the evidence (`k8s/actuator.py`, `hunt/engine_gate.py`).
   - **Resolved:** the contain grant is asked once, at the promotion, and the granter's answer,
