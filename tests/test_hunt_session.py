@@ -350,7 +350,8 @@ def gated_evidence(hunt: Hunt, state: State, event: Event) -> list[tuple[str, st
     return [verified, *listed, ("session", "transition", step)]
 
 
-@pytest.mark.parametrize("event", sorted(GATED_EVENTS, key=lambda e: e.value))
+# The promotion is gated too, but goes through a signed promotion, not the engine: its own tests.
+@pytest.mark.parametrize("event", sorted(GATED_EVENTS - {Event.PROMOTE}, key=lambda e: e.value))
 @pytest.mark.parametrize("state", list(State))
 def test_every_state_and_gated_event_through_the_engine(state: State, event: Event) -> None:
     hunt = Hunt(state)

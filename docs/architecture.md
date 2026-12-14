@@ -22,6 +22,8 @@ stateDiagram-v2
     preparing --> observing: sensors_ready
     observing --> proposal: propose
     proposal --> observing: reject
+    observing --> observing: promote
+    proposal --> proposal: promote
     proposal --> containing: authorize (enforce only)
     containing --> verifying: action_finished
     verifying --> closed: containment_held

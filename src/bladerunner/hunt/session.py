@@ -219,18 +219,13 @@ MAX_REJECTIONS_PER_SESSION = 256
 # (``pr-<n>``) can be this text, so refused transitions never use up a proposal's count.
 _TRANSITIONS_KEY = "~transitions"
 
-# Events that only the bound policy engine can cause, each through its own method. ``apply``
-# refuses them; ``open_proposal`` (PROPOSE) needs the binding as well.
+# Events that only the bound policy engine can cause, each through its own method, and PROMOTE,
+# which only a signed promotion causes (``promote``). ``apply`` refuses them all.
 GATED_EVENTS = frozenset(
-    {
-        Event.PROPOSE,
-        Event.AUTHORIZE,
-        Event.ACTION_FINISHED,
-        Event.CONTAINMENT_HELD,
-        Event.CONTAINMENT_FAILED,
-        Event.CONTINUE_HUNT,
-    }
+    {Event.PROPOSE, Event.PROMOTE, Event.AUTHORIZE, Event.ACTION_FINISHED, Event.CONTINUE_HUNT}
+    | {Event.CONTAINMENT_HELD, Event.CONTAINMENT_FAILED}
 )
+_GATES = ("the policy engine", "a signed promotion")
 _EXECUTE = "execute"
 _REJECT = "reject"
 _OUTCOMES = frozenset({_EXECUTE, "propose_only", _REJECT})
@@ -1167,7 +1162,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords):
     def _transition(self, event: Event, actor: str, detail: str) -> State:
         self._apply_ttl()
         if event in GATED_EVENTS:
-            reason = f"{event.value} only goes through the policy engine"
+            reason = f"{event.value} only goes through {_GATES[event is Event.PROMOTE]}"
             self._record_rejection("transition_rejected", reason, actor, detail)
             raise TransitionRejected(reason)
         state = self._current()
