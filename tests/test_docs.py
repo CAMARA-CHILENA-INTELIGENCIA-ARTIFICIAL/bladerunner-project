@@ -121,3 +121,51 @@ def test_the_guides_state_the_sensor_read_budget_share() -> None:
     for name in ("SECURITY.md", "docs/deployment.md"):
         text = " ".join((ROOT / name).read_text(encoding="utf-8").split()).lower()
         assert RECHECK_SHARE_RULE in text, f"{name} does not state the read budget share"
+
+
+# The words of the project's private planning process, kept here only as SHA-256 of the lower-case
+# word so that this test does not itself name them. The private notes live in a folder that is
+# never committed; no tracked file may name its documents or point inside it.
+_PRIVATE_WORDS = frozenset(
+    {
+        "0945e5bdf749c7d131724366ab90f18bcc9c1bafdb9231906a9585ad3842a47c",
+        "750bd39768d2b52a276a0f16e37e8d89cc51808ed2aee34292a613728c215aec",
+        "7450c776c02e9ac0d31eb600635042c2b78b9281aa184d8ecb51274ed65f8523",
+    }
+)
+# Files that may point inside the private folder: the ignore rules themselves (.gitignore,
+# .dockerignore), the test that checks the docker ignore rule with a path inside it, and the
+# historical bootstrap script, which created that folder before the project went public and is kept
+# as it ran.
+_MAY_POINT_INSIDE = frozenset(
+    {".gitignore", ".dockerignore", "tests/test_dockerignore.py", "BUILD_INSTRUCTIONS.md"}
+)
+
+
+def test_no_tracked_file_names_the_internal_process() -> None:
+    """Public text never names the private planning process or points at a file inside the private
+    folder. Saying the folder must not be committed (a bare ``.ai/``) is allowed."""
+    import hashlib
+    import re
+    import subprocess  # nosec B404 - runs git with fixed arguments
+
+    listed = subprocess.run(  # nosec B603 B607 - fixed arguments
+        ["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True
+    ).stdout.decode("utf-8")
+    word = re.compile(r"[A-Za-z]+")
+    inside = re.compile(r"(?<![\w.])\.ai/[\w*]")
+    found: list[str] = []
+    for name in filter(None, listed.split("\0")):
+        path = ROOT / name
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        tokens = {w.lower() for w in word.findall(text) if 6 <= len(w) <= 8}
+        if any(hashlib.sha256(t.encode()).hexdigest() in _PRIVATE_WORDS for t in tokens):
+            found.append(f"{name}: names the private process")
+        if name not in _MAY_POINT_INSIDE and inside.search(text):
+            found.append(f"{name}: points inside the private folder")
+    assert not found, found
