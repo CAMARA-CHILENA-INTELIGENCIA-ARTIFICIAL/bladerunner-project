@@ -238,7 +238,8 @@ def test_a_signed_promotion_through_the_deployed_controller(cluster: Cluster, po
         assert ctl(cluster, "hunt", "status", session_id)["mode"] == "observe"
         assert not contained() and can_patch() == "no"
         argv = ("hunt", "promote", session_id, "--actor", "it-operator")
-        _signed_ctl(cluster, argv, argv)
+        promoted = _signed_ctl(cluster, argv, argv)
+        assert (promoted["mode"], promoted["contain"]["answer"]) == ("enforce", "granted")
         assert ctl(cluster, "hunt", "status", session_id)["mode"] == "enforce"
         _until(contained, 30, "the contain Role and binding")
         role = cluster.get("role", contain, "-n", AGENTS)
