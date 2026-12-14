@@ -13,13 +13,13 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
   asks nothing more. The granter answers a grant with the scope it resolved itself (ADR-015
   item 5), which ``contain_scope`` keeps until the revoke and the engine records; a scope that
   does not name the order's pod and the session's isolation policy is not read as a grant
-  (``unknown``). A grant whose
+  (``unknown``), and neither is an ok that names no scope (``scope_missing``). A grant whose
   waiter gave up before it left is never sent (``waiter_gone``); one already on its way is waited
   for to its answer, within the post's own timeout (V1 fix wave V5): what the engine records and
   what the cluster holds agree;
 * ``regrant`` when a signed extension is accepted. For a session that holds contain it is
   ``ask_regrant``: marked promoted and waited for as ``ask_contain``; a grant answers the same
-  scope (any other is ``unknown``), and only a grant moves the end of contain to the new expiry.
+  scope (any other, or none, is ``unknown``), and only a grant moves the end of contain to the new expiry.
   Otherwise the contain binding expires when it did, and ``contain_granted`` turns False then:
   it holds only until the expiry last granted to the contain binding;
 * ``revoke`` when the session closes, is aborted or its TTL expires.
@@ -82,6 +82,7 @@ GRANT_RETRY_S: Final = 60.0  # how long a lost grant_observe is sent again
 RETRY_GIVEN_UP: Final = "retry_given_up"
 WAITER_GONE: Final = "waiter_gone"  # a grant_contain whose waiter gave up before it left
 NOT_QUEUED: Final = "not_queued"  # too many orders waited: never sent
+SCOPE_MISSING: Final = "scope_missing"  # an ok to a contain order that names no scope
 GRANTED: Final = "granted"
 REFUSED: Final = "refused"
 UNKNOWN: Final = "unknown"
@@ -224,7 +225,7 @@ class GrantSender:
                     self._contained.add(session_id)
                     self._contain_until[session_id] = expires_at
             return GRANTED, outcome
-        return (UNKNOWN if outcome == SEND_FAILED else REFUSED), outcome
+        return (UNKNOWN if outcome in (SEND_FAILED, SCOPE_MISSING) else REFUSED), outcome
 
     def contain_granted(self, session_id: str) -> bool:
         """Whether the session's contain grant was granted, not revoked since, and its binding
@@ -414,6 +415,10 @@ class GrantSender:
             scope = answer[2] if len(answer) > 2 else None
             if scope is not None:
                 self._keep_scope(session_id, action, target, ok, scope)
+            elif ok and (action == GRANT_CONTAIN or (action == REGRANT and promoted is True)):
+                # The granter answers every contain grant with its scope: absence is not granted.
+                logger.error("%s: %s answered ok without a scope", session_id, action)
+                return False, SCOPE_MISSING
         except Exception as exc:  # noqa: BLE001 - a failed send is recorded, never raised
             logger.error("%s: %s was not sent: %s", session_id, action, type(exc).__name__)
             return False, SEND_FAILED

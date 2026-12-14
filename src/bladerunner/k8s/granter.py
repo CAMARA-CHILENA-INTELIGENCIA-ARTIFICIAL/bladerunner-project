@@ -36,7 +36,9 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
   or moves the contain scope: contain is regranted only for an order marked ``promoted``
   (``not_promoted``) whose target is the pod the contain Role was granted on, and only if the
   granter's own reads still find the owners that Role's annotations name, no more and no fewer
-  (``scope_changed``: the pod or an owner recreated, an HPA added, removed or replaced). On a
+  (``scope_changed``: the pod or an owner recreated or deleted, an HPA added, removed or
+  replaced, the contain Role gone, or, for an order marked ``promoted``, the contain binding
+  gone: an ok never comes without the scope it regranted). On a
   refusal the contain Role and binding are left to expire at their ``expires-at``, nothing else
   is deleted, the observe ones are still made fresh, and the answer is the refusal; a contain
   regrant answers the scope, which the engine records. Never a patch: the granter holds no
@@ -63,7 +65,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
-from bladerunner.k8s.client import ApiError, Conflict, KubeError
+from bladerunner.k8s.client import ApiError, Conflict, KubeError, NotFound
 from bladerunner.k8s.contain_scope import ScopeRefused, resolve_scope
 from bladerunner.k8s.reaper import MAX_LIFETIME
 from bladerunner.k8s.receiver import (
@@ -275,6 +277,9 @@ class Granter:
             except ScopeRefused as exc:
                 refusal = exc.reason  # contain is left to expire; observe is still regranted
                 modes.discard(CONTAIN)
+        elif order.promoted is True:
+            # Asked for contain, but its binding is gone: never an ok without the scope.
+            refusal = SCOPE_CHANGED
         for role in self._session_roles(order):
             mode = role_mode(role.name)
             if mode not in modes:
@@ -306,15 +311,19 @@ class Granter:
         if order.promoted is not True:
             raise ScopeRefused(NOT_PROMOTED)
         namespace = order.target.namespace
-        found = self._client.get(f"{roles_path(namespace)}/{role_name(order.session_id, CONTAIN)}")
         try:
+            found = self._client.get(
+                f"{roles_path(namespace)}/{role_name(order.session_id, CONTAIN)}"
+            )
             granted = granted_scope(found)
-        except ValueError:
+        except (NotFound, ValueError):  # the contain Role is gone, or not in its shape
             raise ScopeRefused(SCOPE_CHANGED) from None
         if granted.pod != Owner(order.target.name, order.target.uid):
             raise ScopeRefused(SCOPE_CHANGED)
         try:
             now = resolve_scope(self._client, namespace, granted.pod.name, granted.pod.uid)
+        except NotFound:  # the pod or an owner it names is gone
+            raise ScopeRefused(SCOPE_CHANGED) from None
         except ScopeRefused as exc:
             if exc.reason == "malformed_answer":
                 raise
