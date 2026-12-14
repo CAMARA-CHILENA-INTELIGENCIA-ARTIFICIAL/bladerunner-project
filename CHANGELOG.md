@@ -234,10 +234,12 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `password: 'x'`, `DB_PASSWORD:'x'` and `api_key: 'x'` were written unchanged, and
   `password: "a b c"` kept every word after the first. A value in `'` or `"` after `NAME=` or
   `NAME:` is now omitted up to its closing quote, spaces included, or to the end of the item when
-  it never closes. Inside a quoted value a backslash escapes the next character: before, an
-  escaped quote ended the value, so `{"password": "x\" y z"}` kept `y z` in the node's log and,
-  rewritten by the sensor as a closed value, in the evidence. The cut rule reads escapes the same
-  way, in the sensor and in the controller's stage. The controller's stage already fingerprinted
+  it never closes. A quoted value ends only at a quote of its kind followed by the end, a space or
+  one of `,;}])`, and inside double quotes a backslash escapes the next character: before, an
+  escaped or glued quote ended the value, so `{"password": "x\" y z"}` kept `y z` in the node's
+  log and, rewritten by the sensor as a closed value, in the evidence. Inside single quotes a
+  backslash escapes nothing, so `SSH_KEY='C:\' TOKEN='x'` hides both values. The cut rule and the
+  controller's stage read quotes the same way. The controller's stage already fingerprinted
   these values whole when it saw the agent's text unchanged.
 - The pod sensor omits the value of `NAME = value` with spaces or tabs around `=`
   (`password = x`, `api_key = 'x y'`): before, only `NAME=value` was recognised, and these were

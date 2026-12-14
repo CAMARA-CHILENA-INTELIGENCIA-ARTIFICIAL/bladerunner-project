@@ -382,7 +382,8 @@ def test_a_fingerprint_depends_on_the_secret_and_on_the_key() -> None:
     first = fingerprint(SECRET)
     assert redact({"password": SECRET}) == {"password": first}
     assert redact(f"password={SECRET}") == f"password={first}"
-    assert redact(f"password=''{SECRET}''") == f"password=''{first}''"
+    # a doubled quote closes at its second quote, which is the one followed by the end
+    assert redact(f"password=''{SECRET}''") == f"password=''{fingerprint(SECRET + chr(39))}'"
     other = redact({"password": "other"})  # pragma: allowlist secret - dummy value
     assert other["password"] != first
     assert redact({"password": SECRET}, b"another key")["password"] != first
@@ -1332,7 +1333,8 @@ def test_spaces_around_the_equals_sign_do_not_reveal_the_value(item: str) -> Non
 def test_an_escaped_quote_does_not_end_a_quoted_secret(head: str, quote: str) -> None:
     """The controller's twin: an escaped quote inside a quoted value does not end it, uncut and
     at a cut."""
-    item = head.format(q=quote) + "a\\" + quote + " plover quartz zephyr walrus" + quote
+    inner = " plover quartz zephyr walrus" if quote == '"' else "s plover quartz zephyr walrus"
+    item = head.format(q=quote) + "a\\" + quote + inner + quote
     for stored in (
         pipeline({"t": item}),
         redact(["run", text_record(item)]),

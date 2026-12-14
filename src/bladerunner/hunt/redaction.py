@@ -181,9 +181,12 @@ _BEFORE_VALUE = re.compile(r"\s*(?:(?:bearer|basic)\s+)?", re.IGNORECASE)
 _WORD = re.compile(r"(?:\S*[^\s\"'])?")
 # A quote can be tripled or, inside other quotes, doubled. An empty value also has two quotes.
 _QUOTE = re.compile(r"""(["'])(?:\1\1|\1(?=[^\s"',;}\])]))?""")
+# A quoted value ends at the first quote of its kind followed by the end, a space or one of
+# ``,;}])``; inside double quotes a backslash escapes the next character. The pod sensor and the cut
+# rule read quotes the same way.
 _UNTIL_QUOTE = {
-    '"': re.compile(r'(?:[^"\\]+|\\.)*', re.DOTALL),
-    "'": re.compile(r"(?:[^'\\]+|\\.)*", re.DOTALL),
+    '"': re.compile(r'(?:[^"\\]+|\\.?|"(?![\s,;}\])]|\Z))*', re.DOTALL),
+    "'": re.compile(r"(?:[^']+|'(?![\s,;}\])]|\Z))*"),
 }
 # JSON values that are not secrets.
 _LITERAL = re.compile(r"(?:null|true|false)(?=\s*[,}\]])")
@@ -494,7 +497,8 @@ _ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
 
 def _open_quote(text: str, begin: int) -> int:
     """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
-    ``begin`` as the patterns read them: inside a quoted value a backslash escapes the next
+    ``begin`` as the patterns read them: a value closes at the first quote of its kind followed by
+    the end, a space or one of ``,;}])``, and inside double quotes a backslash escapes the next
     character. ``len(text)`` when none is open."""
     quote, opened, escaped = "", len(text), False
     for index in range(begin, len(text)):
@@ -502,9 +506,11 @@ def _open_quote(text: str, begin: int) -> int:
         if escaped:
             escaped = False
         elif quote:
-            if char == "\\":
+            if char == "\\" and quote == '"':
                 escaped = True
-            elif char == quote:
+            elif char == quote and (
+                index + 1 == len(text) or text[index + 1].isspace() or text[index + 1] in ",;}])"
+            ):
                 quote = ""
         elif char in "'\"":
             quote, opened = char, index

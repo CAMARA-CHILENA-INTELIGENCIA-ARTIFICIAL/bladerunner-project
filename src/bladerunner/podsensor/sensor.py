@@ -107,10 +107,14 @@ _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 # item, the pattern scanned to the item's end from each one (quadratic; V1, security I1).
 _USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
 _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
-# A quoted value is taken whole, spaces included, up to its closing quote or, when a cut or the
-# agent left it open, to the end of the item. Inside it a backslash escapes the next character, so
-# an escaped quote (``\"``) does not end it.
-_QUOTED = r"'(?:[^'\\]|\\[\s\S])*(?:'|\\?\Z)|\"(?:[^\"\\]|\\[\s\S])*(?:\"|\\?\Z)"
+# A quoted value is taken whole, spaces included: it ends at the first quote of its kind followed
+# by the end of the item, a space or one of ``,;}])``, or, when there is none, at the end of the
+# item. Inside double quotes a backslash escapes the next character (``\"``).
+_CLOSES = r"(?=[\s,;}\])]|\Z)"
+_QUOTED = (
+    rf"(?:'(?:[^']|'(?!{_CLOSES}))*'?"
+    rf"|\"(?:[^\"\\]|\\[\s\S]?|\"(?!{_CLOSES}))*\"?)"
+)
 # ``NAME=value``, with spaces or tabs around ``=`` too (``password = 'x y'``).
 _ASSIGNED = re.compile(
     r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)[ \t]*=[ \t]*)"
@@ -188,7 +192,8 @@ _ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
 
 def _open_quote(text: str, begin: int) -> int:
     """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
-    ``begin`` as the patterns read them: inside a quoted value a backslash escapes the next
+    ``begin`` as the patterns read them: a value closes at the first quote of its kind followed by
+    the end, a space or one of ``,;}])``, and inside double quotes a backslash escapes the next
     character. ``len(text)`` when none is open."""
     quote, opened, escaped = "", len(text), False
     for index in range(begin, len(text)):
@@ -196,9 +201,11 @@ def _open_quote(text: str, begin: int) -> int:
         if escaped:
             escaped = False
         elif quote:
-            if char == "\\":
+            if char == "\\" and quote == '"':
                 escaped = True
-            elif char == quote:
+            elif char == quote and (
+                index + 1 == len(text) or text[index + 1].isspace() or text[index + 1] in ",;}])"
+            ):
                 quote = ""
         elif char in "'\"":
             quote, opened = char, index
