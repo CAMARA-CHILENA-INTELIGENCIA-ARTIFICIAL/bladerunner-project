@@ -47,6 +47,9 @@ starts from a fresh `benign-agent` pod, recreated from the manifest `deploy/kind
 (`.tools/kind-bladerunner/test-agent.yaml`). Deleting a workload's pod is an administrator's act,
 outside Bladerunner.
 
+On WSL over a Windows checkout, use a Linux venv and set `PYTHON` before running the demo (see
+`docs/testing.md`, "Integration and the cluster demo").
+
 <!-- demo:setup -->
 ### Setup
 

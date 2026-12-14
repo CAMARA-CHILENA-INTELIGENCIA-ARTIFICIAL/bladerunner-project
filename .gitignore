@@ -50,3 +50,4 @@ coverage.xml
 
 # Pinned kind and kubectl, and the kind-bladerunner kubeconfig (deploy/kind/lib.sh)
 .tools/
+.venv-linux/

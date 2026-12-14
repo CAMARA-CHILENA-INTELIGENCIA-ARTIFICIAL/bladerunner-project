@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Kind tests that show the declared residual of the session admission policies: with the
+  binding of `bladerunner-session-role` or `bladerunner-session-rolebinding` deleted, the granter
+  makes an arbitrary Role or binds it to itself. Each test restores the binding and waits until
+  the policy denies again. A kind test also shows a retried observe grant meeting the session's
+  Role (409): the same order is `already_granted`, another Role is `role_mismatch`.
 - Signed promotion and a scoped contain grant (ADR-015). A session always opens in `observe` and
   reaches `enforce` only through `bladerunner-ctl hunt promote`, signed by an `operator` or
   `security` principal; at the promotion the granter creates one Role per session, scoped to the
@@ -221,6 +226,18 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
+- `scripts/verify.py --integration-only` (the CI integration job) also runs the cluster demo, as a
+  `demo` row after the integration tests; a `NOT RUN` demo fails the job.
+- `deploy/kind/lib.sh` takes the Windows venv (`.venv/Scripts/python.exe`) only in Git Bash on
+  Windows. On WSL it was taken by interop and could not read the `/mnt/c` paths, so `up.sh`
+  failed; the cluster demo now runs on WSL with a Linux venv (`docs/testing.md`).
+- `scripts/build_images.py --write-policy` computes the policy, the config and every rename before
+  it writes any file, so a failure leaves the manifests as they were.
+- The integration tests signal the pod sensor from a forked child once the `kubectl exec` has
+  ended. The exec used to end with 137 now and then: when the sensor (its container's main
+  process) dies, the runtime kills every process left in that container.
+- A test fails if a tracked file names the project's private planning process or points inside
+  its private folder; internal review and design ids were removed from comments and docstrings.
 - Every immutable ConfigMap of `bladerunner-system` (signer, controller, engine, granter and
   actuator configs) is named by the hash of its content, `<prefix>-<10 hex>`; before, only the
   controller's was, and a change to another one was refused by `kubectl apply` or never reached a

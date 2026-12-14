@@ -50,6 +50,34 @@ Thresholds:
 - sensors/actuators: >80%
 - global: >80%
 
+## Integration and the cluster demo
+
+`python scripts/verify.py --integration-only` (the CI `integration` job) runs the integration
+tests against `kind-bladerunner`, judged as the gate judges them, and then the cluster demo
+(`scripts/cluster_demo.py --require-cluster`) as its own `demo` row. The demo runs last because
+its emergency-shutdown runbook scales the control plane to 0 and back. A `NOT RUN` row in either
+fails the job. `tests/integration/test_without_a_policy_binding_kind.py` deletes one admission
+policy binding at a time and restores it; its name sorts after every other module, so it runs
+last.
+
+The integration tests signal a pod sensor from a forked child of the `kubectl exec`, after the
+exec has ended: the sensor is its container's main process, and when it dies the runtime kills
+every process left in that container, an exec included (exit 137).
+
+On Linux or WSL the scripts take `.venv/bin/python`, or `python3`; `.venv/Scripts/python.exe` is
+taken only in Git Bash on Windows (`deploy/kind/lib.sh`). On WSL over the Windows checkout, `.venv`
+is the Windows venv, so make a Linux one and point `PYTHON` at it. Docker Desktop with WSL
+integration serves the same cluster to both sides, and `.tools/linux` and `.tools/win` hold each
+OS's pinned `kind` and `kubectl`:
+
+```bash
+cd /mnt/c/<path>/bladerunner-project
+python3 -m venv .venv-linux && .venv-linux/bin/pip install -e .
+export PYTHON="$PWD/.venv-linux/bin/python"
+bash deploy/kind/up.sh
+"$PYTHON" scripts/cluster_demo.py --require-cluster
+```
+
 ## Verification gate
 
 `python scripts/verify.py [--report <path.md>] [--require-gitleaks]` (`make verify`) is the single entry point
