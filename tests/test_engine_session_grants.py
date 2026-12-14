@@ -25,6 +25,7 @@ from bladerunner.hunt.session import ExtensionRejected, HuntSession, SessionInfo
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
 from bladerunner.policy.grants import GrantSender
+from tests.hunt_fakes import TEST_PROMOTION, accept_promotion
 from tests.test_engine_sessions import make_factory
 from tests.test_policy_abort_cancel import K_ACT
 from tests.test_policy_engine import POLICY, UID
@@ -264,3 +265,101 @@ def test_the_engine_status_shows_the_revokes_not_yet_acknowledged(tmp_path: Path
     assert status({})["pending_revokes"] == [session_id]
     rig.send()
     assert status({})["pending_revokes"] == [session_id]
+
+
+# --- contain at the promotion (ADR-015 item 4) -------------------------------------------------
+
+
+def _events(rig: Rig, session_id: str, type: str) -> list[dict[str, Any]]:
+    folder = rig.sessions._root / session_id / "events"
+    found = [json.loads(name.read_bytes()) for name in sorted(folder.iterdir())]
+    return [e["payload"] for e in found if e["source"] == "session" and e["type"] == type]
+
+
+def _observing(rig: Rig) -> str:
+    session = rig.open()
+    session.apply(Event.PREPARE, actor="alice")
+    session.apply(Event.SENSORS_READY, actor="alice")
+    return session.info.session_id
+
+
+@pytest.mark.parametrize(
+    ("fail", "expected"),
+    [(False, {"answer": "granted", "outcome": "granted"}), (True, None)],
+)
+def test_the_promotion_records_the_granter_answer(
+    tmp_path: Path, fail: bool, expected: dict[str, str] | None
+) -> None:
+    rig = Rig(tmp_path, promotion_verifiers=lambda session: accept_promotion)
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        rig.granter.fail = fail
+        rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)
+    finally:
+        rig.grants.close()
+    (recorded,) = _events(rig, session_id, "contain_grant")
+    if expected is None:  # the granter never answered: the grant may or may not exist
+        assert recorded == {"answer": "unknown", "outcome": "send_failed"}
+    else:
+        assert recorded == expected
+        (order,) = [o for o in rig.granter.orders if o["action"] == "grant_contain"]
+        assert (order["session_id"], order["promoted"]) == (session_id, True)
+
+
+def test_contain_is_never_asked_for_an_observe_session(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, promotion_verifiers=lambda session: lambda info, actor, request: None)
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        from bladerunner.hunt.promotion import PromotionRejected
+
+        with pytest.raises(PromotionRejected):
+            rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)
+        rig.grants.send_pending()
+    finally:
+        rig.grants.close()
+    assert [o for o in rig.granter.orders if o["action"] == "grant_contain"] == []
+    assert _events(rig, session_id, "contain_grant") == []
+    assert rig.grants.contain_granted(session_id) is False
+
+
+def test_an_open_proposal_is_evaluated_again_after_promotion(tmp_path: Path) -> None:
+    from bladerunner.policy.models import Proposal
+    from tests.test_engine_sessions import controller_event
+    from tests.test_policy_engine import TARGET
+
+    rig = Rig(tmp_path, promotion_verifiers=lambda session: accept_promotion)
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        citation = rig.sessions.record(session_id, "netflow", "observation", controller_event())
+        engine = rig.sessions.engine(session_id)
+        assert engine is not None
+        proposal = Proposal(
+            action="suspend",
+            rung=1,
+            target=TARGET,
+            evidence_refs=(citation,),
+            skip_from_rung=None,
+            justification_sha256=None,
+            corroborations=(),
+            skip_justification=None,
+        )
+        proposal_id = engine.propose(proposal).proposal_id
+        engine.decide(proposal_id)  # in observe: never execute
+        rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)
+    finally:
+        rig.grants.close()
+    decisions = _events(rig, session_id, "policy_decision")
+    assert [d["decision"]["proposal_id"] for d in decisions] == [proposal_id, proposal_id]
+    assert decisions[0]["decision"]["outcome"] == "propose_only"
+    assert decisions[1]["decision"]["transitions"] > decisions[0]["decision"]["transitions"]
+    # A new checkpoint of the proposal, taken after the promotion, for whoever signs next.
+    folder = rig.sessions._root / session_id / "events"
+    order = [json.loads(n.read_bytes()) for n in sorted(folder.iterdir())]
+    kinds = [
+        (e["type"], e["payload"].get("proposal_id")) for e in order if e["source"] == "session"
+    ]
+    promoted = kinds.index(("mode_promoted", None))
+    assert ("checkpoint", proposal_id) in kinds[promoted:]

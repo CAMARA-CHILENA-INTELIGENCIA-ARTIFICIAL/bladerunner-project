@@ -611,3 +611,56 @@ def test_a_grant_retry_stops_once_the_session_is_revoked() -> None:
         mono.t += 15
         sender.send_pending()
     assert granter.grant_attempts == 1
+
+
+# --- contain at the promotion (ADR-015 item 4) -------------------------------------------------
+
+
+def test_a_grant_contain_marks_the_session_promoted_and_no_other_order_does() -> None:
+    granter = Granter()
+    sender = _registered(granter, S1)
+    sender.start()
+    try:
+        sender.grant_observe(S1, UNTIL)
+        assert sender.ask_contain(S1, UNTIL, wait_s=5) == ("granted", "granted")
+    finally:
+        sender.close()
+    observe, contain = granter.orders
+    assert observe.promoted is None and "promoted" not in observe.fields()
+    assert contain.action == "grant_contain" and contain.promoted is True
+    assert contain.fields()["promoted"] is True
+
+
+@pytest.mark.parametrize(
+    ("answer", "error", "expected"),
+    [
+        ((True, "granted"), None, ("granted", "granted")),
+        ((False, "api_error_403"), None, ("refused", "api_error_403")),
+        ((True, "granted"), OSError("no answer"), ("unknown", "send_failed")),
+    ],
+)
+def test_ask_contain_gives_the_granters_answer(
+    answer: tuple[bool, str], error: Exception | None, expected: tuple[str, str]
+) -> None:
+    granter = Granter(answer)
+    granter.error = error
+    sender = _registered(granter, S1)
+    sender.start()
+    try:
+        assert sender.ask_contain(S1, UNTIL, wait_s=5) == expected
+        assert sender.contain_granted(S1) is (expected[0] == "granted")
+    finally:
+        sender.close()
+
+
+def test_a_contain_grant_is_forgotten_at_the_revoke() -> None:
+    granter = Granter()
+    sender = _registered(granter, S1)
+    sender.start()
+    try:
+        assert sender.ask_contain(S1, UNTIL, wait_s=5)[0] == "granted"
+        sender.revoke(S1)
+        assert sender.contain_granted(S1) is False
+    finally:
+        sender.close()
+    assert sender.contain_granted(S2) is False

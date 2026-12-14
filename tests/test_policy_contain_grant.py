@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""When the engine authorizes containment it asks the granter for the session's contain binding
-first (C17): the actuator's ServiceAccount holds nothing at rest. The actuator is called only once
-the granter answered that it granted; otherwise the action is not attempted and the session
-records ``contain_not_granted``."""
+"""The engine asks the granter for the session's contain binding once, when a signed promotion to
+``enforce`` is accepted (ADR-015 item 4; C17): the actuator's ServiceAccount holds nothing at rest
+and an ``observe`` session never holds contain rights. ``execute`` asks nothing: the actuator is
+called only if that grant was granted; otherwise the action is not attempted and the session
+records ``contain_not_granted``. Here ``ask_contain`` stands for the promotion's request."""
 
 from __future__ import annotations
 
@@ -52,6 +53,12 @@ def _rig(answer: tuple[bool, str]) -> tuple[Rig, GrantSender, Granter]:
     return rig, sender, granter
 
 
+def _promoted(rig: Rig, sender: GrantSender) -> tuple[str, str]:
+    """What the promotion asks the granter (``EngineSessions.promote``)."""
+    until = int(rig.session.expires_at.timestamp())
+    return sender.ask_contain(rig.session.info.session_id, until, wait_s=5)
+
+
 def _decided(rig: Rig) -> Any:
     record = rig.engine.propose(rig.proposal())
     return rig.engine.decide(record.proposal_id)
@@ -61,22 +68,40 @@ def test_the_contain_binding_is_granted_before_the_actuator_is_called() -> None:
     rig, sender, granter = _rig((True, "granted"))
     sender.start()
     try:
+        assert _promoted(rig, sender) == ("granted", "granted")
         result = rig.engine.execute(_decided(rig))
     finally:
         sender.close()
     assert result.ok
-    (order,) = granter.orders
+    (order,) = granter.orders  # execute asked nothing more
     assert order["action"] == "grant_contain"
+    assert order["promoted"] is True
     assert order["session_id"] == rig.session.info.session_id
     assert order["expires_at"] == int(rig.session.expires_at.timestamp())
     assert granter.actuator_calls_before == [0]
     assert len(rig.spies[ActionName.SUSPEND].calls) == 1
 
 
+def test_contain_is_never_granted_without_promotion() -> None:
+    # An enforce session that no promotion took there (in process) asks nothing at execute: no
+    # grant was made, so the actuator is not called and the action is recorded as not granted.
+    rig, sender, granter = _rig((True, "granted"))
+    sender.start()
+    try:
+        result = rig.engine.execute(_decided(rig))
+    finally:
+        sender.close()
+    assert (result.ok, result.detail) == (False, CONTAIN_NOT_GRANTED)
+    assert granter.orders == []
+    assert rig.spies[ActionName.SUSPEND].calls == []
+    assert rig.session.state is State.VERIFYING
+
+
 def test_a_contain_binding_not_granted_stops_the_action() -> None:
     rig, sender, _ = _rig((False, "api_error_403"))
     sender.start()
     try:
+        assert _promoted(rig, sender) == ("refused", "api_error_403")
         result = rig.engine.execute(_decided(rig))
     finally:
         sender.close()
@@ -99,8 +124,8 @@ def test_the_engine_takes_only_a_grant_sender() -> None:
 
 
 def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> None:
-    """Fix round 1, I1: the second execute of a session asks for grant_contain again; the
-    granter finds the binding it made and answers already_granted, so the rung-2 action runs."""
+    """Fix round 1, I1, as amended by ADR-015: the contain binding granted at the promotion is the
+    one every action of the session uses; no execute asks for it again."""
     from bladerunner.k8s.client import Conflict
     from bladerunner.k8s.granter import Granter as RealGranter
     from tests.k8s_fakes import SpyClient
@@ -149,6 +174,8 @@ def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> N
     rig.engine._grant_sender = sender
     sender.start()
     try:
+        until = int(rig.session.expires_at.timestamp())
+        assert sender.ask_contain(session_id, until, wait_s=5)[0] == "granted"
         first = _decided(rig)
         assert rig.engine.execute(first).ok
         assert rig.engine.verify(first).held
@@ -159,8 +186,5 @@ def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> N
     finally:
         sender.close()
     assert result.ok, result
-    assert [o for s, a, o in sender.outcomes() if a == "grant_contain"] == [
-        "granted",
-        "already_granted",
-    ]
+    assert [o for s, a, o in sender.outcomes() if a == "grant_contain"] == ["granted"]
     assert list(api.made) == [f"br-{session_id}-contain"]
