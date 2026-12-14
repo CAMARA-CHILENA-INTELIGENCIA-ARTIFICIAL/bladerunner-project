@@ -21,7 +21,13 @@ if TYPE_CHECKING:
 
     from bladerunner.hunt.clock import Clock
     from bladerunner.hunt.proposals import NonceConsumer, ProposalRecord
-    from bladerunner.hunt.session import ApprovalCheck, ApprovalContext, Recorder, SessionInfo
+    from bladerunner.hunt.session import (
+        ApprovalCheck,
+        ApprovalContext,
+        Mode,
+        Recorder,
+        SessionInfo,
+    )
 
     T = TypeVar("T")
 
@@ -47,6 +53,8 @@ class _ApprovalGate:
         _rejected_total: int
         _suppressed: int
 
+        @property
+        def mode(self) -> Mode: ...
         def _run(self, operation: Callable[[], T], rejection: type[Exception]) -> T: ...
         def _current(self) -> State: ...
         def _head(self, expected: int) -> tuple[int, str]: ...
@@ -109,6 +117,7 @@ class _ApprovalGate:
             now_wall=self._clock.now(),
             now_mono=self._clock.monotonic(),
             recorder=self._recorder,
+            mode=self.mode,
         )
 
     def _settle(

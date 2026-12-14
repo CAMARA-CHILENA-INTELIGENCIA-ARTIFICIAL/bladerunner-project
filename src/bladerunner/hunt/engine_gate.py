@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
     from bladerunner.hunt.clock import Clock
     from bladerunner.hunt.proposals import NonceConsumer, PolicyRef, ProposalRecord
-    from bladerunner.hunt.session import ApprovalCheck, ApprovalContext, SessionInfo
+    from bladerunner.hunt.session import ApprovalCheck, ApprovalContext, Mode, SessionInfo
 
     T = TypeVar("T")
 
@@ -58,6 +58,10 @@ class _EngineGate:
         _decisions: int
         _executable: dict[str, str]
         _spent_decisions: set[str]
+
+        @property
+        def mode(self) -> Mode: ...
+
         _active: _session._Active | None
         _containment: list[dict[str, object]]
         _highest_verified: int
@@ -304,7 +308,7 @@ class _EngineGate:
         state = self._current()
         transition = _session.TRANSITIONS.get((state, event))
         if transition is None or (
-            transition.enforce_only and self._info.mode is not _session.Mode.ENFORCE
+            transition.enforce_only and self.mode is not _session.Mode.ENFORCE
         ):
             self._refuse(f"{event.value} is not allowed in {state.value}", actor, event.value)
 
@@ -317,7 +321,7 @@ class _EngineGate:
         return EngineView(
             session_id=self._info.session_id,
             state=self._current(),
-            mode=self._info.mode,
+            mode=self.mode,
             scope=self._info.scope,
             expires_wall=self._expires_at,
             expires_mono=self._deadline,
@@ -383,7 +387,7 @@ class _EngineGate:
         decision_id = cast(str, fields["decision_id"])
         if decision_id != f"dc-{self._decisions + 1}":
             self._refuse("the decision does not have the next id", actor, "decide")
-        if fields["outcome"] == _session._EXECUTE and self._info.mode is not _session.Mode.ENFORCE:
+        if fields["outcome"] == _session._EXECUTE and self.mode is not _session.Mode.ENFORCE:
             # A second line: ``evaluate`` never decides to execute in observe either.
             self._refuse("an execute decision needs enforce mode", actor, "decide")
         payload = {"actor": actor, "decision": fields, "approvals": notes}

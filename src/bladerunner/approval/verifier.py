@@ -36,12 +36,14 @@ from bladerunner.approval.signers import AllowedSigners
 from bladerunner.hunt.corroborations import corroborations_sha256
 from bladerunner.hunt.gate import EngineBinding, Settlement
 from bladerunner.hunt.lifecycle import State
+from bladerunner.hunt.promotion import PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, NonceConsumer, TargetResolver
 from bladerunner.hunt.session import (
     ApprovalContext,
     EvidenceError,
     ExtensionVerifier,
     HuntSession,
+    Mode,
     SessionInfo,
     TransitionRejected,
 )
@@ -248,10 +250,35 @@ class ApprovalVerifier:
 
         return verify_extension
 
+    def promotion_verifier(self, session: HuntSession) -> PromotionVerifier:
+        """What ``session`` calls to accept a promotion to ``enforce`` (ADR-015): the checks of
+        ``_verify``, for a payload ``promote_enforce`` on a checkpoint without proposal that names
+        the session's current expiry, signed by a role with the ``promote_enforce`` right. It
+        returns the principals that signed, or None."""
+
+        def verify_promotion(
+            info: SessionInfo, actor: str, request: ApprovalRequest
+        ) -> tuple[str, ...] | None:
+            if info.session_id != session.info.session_id:
+                return None  # another session's: nothing is checked or written
+            try:
+                verified = self._settle_signed(request, session, None, promotion=True)
+            except ApprovalRejected:
+                return None
+            return verified.principals
+
+        return verify_promotion
+
     def _settle_signed(
-        self, request: ApprovalRequest, session: HuntSession, extension: datetime | None
+        self,
+        request: ApprovalRequest,
+        session: HuntSession,
+        extension: datetime | None,
+        *,
+        promotion: bool = False,
     ) -> VerifiedApproval:
-        """``extension`` is the expiry an extension would give, or None for an action."""
+        """``extension`` is the expiry an extension would give, or None for an action or a
+        promotion (``promotion``)."""
         signed = self._signatures(request)  # ssh-keygen: outside the session's lock
         payload = signed.payload
         uid = self._resolved(signed)  # the resolver's I/O: outside the session's lock too
@@ -260,7 +287,7 @@ class ApprovalVerifier:
         def check(context: ApprovalContext) -> ReasonCode | None:
             reason = signed.reason
             if reason is None and payload is not None:
-                reason = self._session_checks(payload, context, extension, uid)
+                reason = self._session_checks(payload, context, extension, uid, promotion)
             outcome.append(reason)
             return reason
 
@@ -466,13 +493,18 @@ class ApprovalVerifier:
         context: ApprovalContext,
         extension: datetime | None,
         uid: str | ReasonCode | None,
+        promotion: bool = False,
     ) -> ReasonCode | None:
         if payload.session_id != context.info.session_id:
             return ReasonCode.WRONG_SESSION
         if (payload.action == EXTEND_TTL) != (extension is not None):
             return ReasonCode.WRONG_ACTION  # an extension goes only through ``extend_ttl``
+        if (payload.action == PROMOTE_ENFORCE) != promotion:
+            return ReasonCode.WRONG_ACTION  # a promotion goes only through ``promote``
         if extension is not None:
             reason = _extension(payload, context, extension)
+        elif promotion:
+            reason = _promotion(payload, context)
         else:
             reason = _proposal(payload, context)
         return reason or self._object(payload, context, uid)
@@ -562,6 +594,17 @@ def _extension(
     if payload.target.model_dump(exclude={"uid"}) != context.info.scope.model_dump():
         return ReasonCode.WRONG_TARGET
     if payload.session_expires_at != expires_at.astimezone(timezone.utc).strftime(_STAMP):
+        return ReasonCode.WRONG_SESSION_EXPIRY
+    return None
+
+
+def _promotion(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
+    """Step 3 for a promotion: not promoted yet, the session's scope, and its current expiry."""
+    if context.mode is Mode.ENFORCE:
+        return ReasonCode.ALREADY_PROMOTED
+    if payload.target.model_dump(exclude={"uid"}) != context.info.scope.model_dump():
+        return ReasonCode.WRONG_TARGET
+    if payload.session_expires_at != context.expires_at.astimezone(timezone.utc).strftime(_STAMP):
         return ReasonCode.WRONG_SESSION_EXPIRY
     return None
 

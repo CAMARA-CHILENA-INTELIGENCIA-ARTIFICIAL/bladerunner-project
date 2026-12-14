@@ -98,6 +98,7 @@ from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.gate import CancelToken, EngineBinding
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
+from bladerunner.hunt.promotion import PROMOTION_TYPES, _Promotion
 from bladerunner.hunt.redaction import Redacted, redact
 from bladerunner.hunt.sensor_records import _SensorRecords
 
@@ -134,6 +135,7 @@ _SESSION_TYPES = (
     "containment_active",
     "cchia_assessment",
     "cchia_unavailable",
+    *PROMOTION_TYPES,
 )
 _CCHIA_TYPES = ("cchia_assessment", "cchia_unavailable")
 # An abort or an expiry waits for nobody: it never runs the assessment, it records why not.
@@ -309,7 +311,8 @@ class Scope(BaseModel, frozen=True, revalidate_instances="always"):
 
 
 class SessionInfo(BaseModel, frozen=True):
-    """What was decided when the session was opened. Extensions do not change it."""
+    """What was decided when the session was opened: extensions and a promotion do not change it
+    (``mode`` is the opening mode; ``HuntSession.mode`` is the effective one, ADR-015)."""
 
     session_id: str
     scope: Scope
@@ -435,6 +438,7 @@ class ApprovalContext:
     now_wall: datetime
     now_mono: float
     recorder: Recorder
+    mode: Mode  # the effective mode: ``enforce`` once promoted
 
 
 # Returns why the approval is rejected, or None. It must not write anything.
@@ -626,7 +630,7 @@ def _with_signals(normalized: Normalized) -> Normalized:
     return dataclasses.replace(normalized, event=event, limits_hit=hit)
 
 
-class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords):
+class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
     def __init__(
         self,
         scope: Scope,
@@ -662,6 +666,9 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords):
         read here, capped at ``MAX_ACTION_DEADLINE_S``: each entry into ``containing`` or
         ``verifying`` gets that long on both clocks, and the first poll past it aborts the session
         with ``unverified_action``.
+
+        ``mode=Mode.ENFORCE`` is for tests and the in-process demo: no deployed path builds one
+        (the engine socket opens ``observe`` only, and ``promote`` takes it to ``enforce``).
 
         ``signer_config`` is the path the process loaded its signer configuration from
         (``bladerunner.config.start_signer``); it is recorded in ``session.json``.
@@ -1170,7 +1177,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords):
         if (
             transition is None
             or event is Event.TTL_EXPIRED  # only the clock emits it
-            or (transition.enforce_only and self._info.mode is not Mode.ENFORCE)
+            or (transition.enforce_only and self.mode is not Mode.ENFORCE)
         ):
             reason = f"{event.value} is not allowed in {state.value}"
             self._record_rejection("transition_rejected", reason, actor, detail)
