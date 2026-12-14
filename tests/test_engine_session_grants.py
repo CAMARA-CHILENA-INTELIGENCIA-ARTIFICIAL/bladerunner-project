@@ -363,3 +363,68 @@ def test_an_open_proposal_is_evaluated_again_after_promotion(tmp_path: Path) -> 
     ]
     promoted = kinds.index(("mode_promoted", None))
     assert ("checkpoint", proposal_id) in kinds[promoted:]
+
+
+@pytest.mark.parametrize(
+    ("answer", "recorded", "held"),
+    [
+        ((True, "regranted"), {"answer": "granted", "outcome": "regranted"}, True),
+        ((False, "scope_changed"), {"answer": "refused", "outcome": "scope_changed"}, False),
+    ],
+)
+def test_the_engine_records_the_regrant_answer(
+    tmp_path: Path, answer: tuple[bool, str], recorded: dict[str, Any], held: bool
+) -> None:
+    """A signed extension of a session that holds contain regrants it marked promoted, waits for
+    the granter's answer and records it (``contain_regrant``) with the new expiry and, for a
+    grant, the scope; a refused one leaves contain to end at the old expiry, and the engine
+    stops treating it as granted then."""
+    rig = Rig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+    )
+    plain = rig.granter
+    scopes: list[dict[str, Any]] = []
+
+    def scoped(url: str, envelope: bytes, timeout_s: float) -> Any:
+        ok, detail = plain(url, envelope, timeout_s)
+        order = json.loads(envelope)["order"]
+        target = order["target"]
+        scope = {
+            "pod": {"name": target["name"], "uid": target["uid"]},
+            "replicaset": None,
+            "deployment": None,
+            "hpa": None,
+            "isolation_policy": f"br-{order['session_id']}-isolate",
+        }
+        if order["action"] == "grant_contain":
+            scopes.append(scope)
+            return ok, detail, scope
+        if order["action"] == "regrant":
+            return (*answer, scope) if answer[0] else answer
+        return ok, detail
+
+    rig.grants._post = scoped
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)
+        session = rig.sessions._session(session_id)
+        assert session is not None
+        old = int(session.expires_at.timestamp())
+        rig.sessions.extend(
+            session_id, timedelta(minutes=10), actor="carol", approval=ApprovalRequest(b"{}", ())
+        )
+        new = int(session.expires_at.timestamp())
+    finally:
+        rig.grants.close()
+    (regrant,) = [o for o in rig.granter.orders if o["action"] == "regrant"]
+    assert (regrant["promoted"], regrant["expires_at"]) == (True, new)
+    (event,) = _events(rig, session_id, "contain_regrant")
+    expected = {**recorded, "expires_at": new}
+    if held:
+        expected["scope"] = scopes[0]
+    assert event == expected
+    rig.clock.advance(timedelta(seconds=old - START.timestamp() + 1))
+    assert rig.grants.contain_granted(session_id) is held

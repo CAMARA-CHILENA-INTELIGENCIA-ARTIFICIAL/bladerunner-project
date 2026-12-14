@@ -174,3 +174,91 @@ def test_the_promotion_records_the_scope(tmp_path: Path) -> None:
         rig.grants.close()
     (recorded,) = _events(rig, session_id, "contain_grant")
     assert recorded == {"answer": "granted", "outcome": "granted", "scope": sent[0]}
+
+
+# --- the regrant of a contained session (a signed extension) ------------------------------------
+
+
+class RegrantGranter(Granter):
+    """Grants contain with ``SCOPE`` and answers each regrant ``regrant`` (with ``SCOPE`` when
+    it is a grant)."""
+
+    def __init__(self, regrant: tuple[bool, str] = (True, "regranted"), scope: Any = SCOPE):
+        super().__init__()
+        self.regrant = regrant
+        self.scope = scope
+
+    def __call__(self, url: str, envelope: bytes, timeout_s: float) -> Any:
+        ok, detail = super().__call__(url, envelope, timeout_s)
+        action = self.orders[-1].action
+        if action == "grant_contain":
+            return ok, detail, SCOPE
+        if action == "regrant":
+            return (*self.regrant, self.scope) if self.regrant[0] else self.regrant
+        return ok, detail
+
+
+def _contained(granter: Granter, wall: list[float]) -> GrantSender:
+    from tests.test_policy_grants import URL
+
+    sender = GrantSender(K_GRANT, URL, post=granter, clock=lambda: wall[0])
+    sender.register(S1, lambda: POD)
+    sender.start()
+    assert sender.ask_contain(S1, UNTIL, wait_s=5) == ("granted", "granted")
+    return sender
+
+
+def test_a_granted_regrant_keeps_contain_until_the_new_expiry() -> None:
+    wall = [float(UNTIL - 1000)]
+    granter = RegrantGranter()
+    sender = _contained(granter, wall)
+    try:
+        later = UNTIL + 1800
+        assert sender.ask_regrant(S1, later, wait_s=5) == ("granted", "regranted")
+        regrant = granter.orders[-1]
+        assert (regrant.action, regrant.expires_at, regrant.promoted) == ("regrant", later, True)
+        wall[0] = float(UNTIL + 1)
+        assert sender.contain_granted(S1) is True
+        assert sender.contain_scope(S1) == SCOPE
+        wall[0] = float(later)
+        assert sender.contain_granted(S1) is False  # its binding expires then
+    finally:
+        sender.close()
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ((False, "scope_changed"), ("refused", "scope_changed")),
+        ((False, "not_promoted"), ("refused", "not_promoted")),
+    ],
+)
+def test_a_refused_regrant_ends_contain_at_the_old_expiry(
+    answer: tuple[bool, str], expected: tuple[str, str]
+) -> None:
+    """The granter left the contain Role to expire at its old ``expires-at``: the engine stops
+    treating contain as granted then, though the session goes on."""
+    wall = [float(UNTIL - 1000)]
+    sender = _contained(RegrantGranter(answer), wall)
+    try:
+        assert sender.ask_regrant(S1, UNTIL + 1800, wait_s=5) == expected
+        assert sender.contain_granted(S1) is True  # until the old expiry
+        wall[0] = float(UNTIL)
+        assert sender.contain_granted(S1) is False
+    finally:
+        sender.close()
+
+
+def test_a_regrant_answering_another_scope_is_not_a_grant() -> None:
+    """A regrant never moves the scope: one that answers another scope is not read as a grant
+    (``unknown``), and contain ends at the old expiry."""
+    wall = [float(UNTIL - 1000)]
+    moved = {**SCOPE, "hpa": {"name": "agent-hpa", "uid": "3b5e7f9a-1111"}}
+    sender = _contained(RegrantGranter(scope=moved), wall)
+    try:
+        assert sender.ask_regrant(S1, UNTIL + 1800, wait_s=5) == ("unknown", "send_failed")
+        assert sender.contain_scope(S1) == SCOPE
+        wall[0] = float(UNTIL)
+        assert sender.contain_granted(S1) is False
+    finally:
+        sender.close()

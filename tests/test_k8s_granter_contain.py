@@ -57,17 +57,21 @@ FULL = ContainScope(
 
 
 def _envelope(
-    action: str, *, promoted: bool | None = True, expires_at: int | None = UNTIL
+    action: str,
+    *,
+    promoted: bool | None = True,
+    expires_at: int | None = UNTIL,
+    target: OrderTarget = TARGET,
 ) -> bytes:
     order = new_order(
         kind=KIND_GRANT,
         session_id=SESSION,
         decision_id=None,
         action=action,
-        target=TARGET,
+        target=target,
         now=NOW,
         expires_at=expires_at,
-        promoted=promoted if action == "grant_contain" else None,
+        promoted=promoted if action in ("grant_contain", "regrant") else None,
     )
     return sign_order(K_GRANT, order)
 
@@ -293,6 +297,7 @@ def _both() -> dict[str, object]:
     answers[ROLES] = {
         "items": [_listed(OBSERVE_NAME, "2222-0001"), _listed(CONTAIN_NAME, "2222-0002")]
     }
+    answers[f"{ROLES}/{CONTAIN_NAME}"] = _role()  # the scope the contain grant named
     return answers
 
 
@@ -313,7 +318,9 @@ def test_revoke_deletes_the_contain_role() -> None:
 
 def test_regrant_recreates_the_contain_role_in_its_contain_shape() -> None:
     spy = SpyClient(_both())
-    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(True, "regranted")
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(
+        True, "regranted", FULL.answer(SESSION)
+    )
     writes = [(m, p, b) for m, p, b in spy.calls if m != "GET"]
     observe_role = session_role(
         session_id=SESSION, namespace="agents", target_pod=POD_NAME, expires_at=UNTIL
@@ -343,7 +350,7 @@ def test_regrant_on_a_recreated_pod_leaves_contain_to_expire_and_regrants_observ
     answers[POD_PATH] = _object(POD_NAME, "9b5e7f9a-1111")
     spy = SpyClient(answers)
     outcome = _granter(spy).perform(_envelope("regrant"))
-    assert outcome == GrantOutcome(False, "target_recreated")
+    assert outcome == GrantOutcome(False, "scope_changed")
     assert [(m, p) for m, p in _writes(spy)] == [
         ("DELETE", f"{ROLES}/{OBSERVE_NAME}"),
         ("POST", ROLES),
@@ -356,9 +363,93 @@ def test_regrant_with_two_hpas_now_leaves_contain_to_expire() -> None:
     answers = _both()
     answers[HPAS] = {"items": [_hpa("agent-hpa", HPA_UID), _hpa("agent-hpa-2", "6b5e7f9a-1111")]}
     spy = SpyClient(answers)
-    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "ambiguous_hpa")
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
     assert ("DELETE", f"{ROLES}/{CONTAIN_NAME}") not in _writes(spy)
     assert ("DELETE", f"{BINDINGS}/{CONTAIN_NAME}") not in _writes(spy)
+
+
+OTHER_UID = "7b5e7f9a-1111-4222-8333-944455556666"
+OBSERVE_ONLY = [
+    ("DELETE", f"{ROLES}/{OBSERVE_NAME}"),
+    ("POST", ROLES),
+    ("DELETE", f"{BINDINGS}/{OBSERVE_NAME}"),
+    ("POST", BINDINGS),
+]
+
+
+@pytest.mark.parametrize(
+    ("granted", "now"),
+    [
+        # An HPA appeared on the Deployment since the grant: never added to the contain Role.
+        (ContainScope(FULL.pod, FULL.replicaset, FULL.deployment), {}),
+        # The HPA the grant named is gone.
+        (FULL, {HPAS: {"items": []}}),
+        # Another HPA of the same name (a new uid).
+        (FULL, {HPAS: {"items": [_hpa("agent-hpa", OTHER_UID)]}}),
+        # Another HPA under another name.
+        (FULL, {HPAS: {"items": [_hpa("agent-hpa-2", HPA_UID)]}}),
+        # The pod's ReplicaSet is now another one.
+        (
+            FULL,
+            {
+                POD_PATH: _object(POD_NAME, UID, _ref("ReplicaSet", "agent-8e0a", OTHER_UID)),
+                "/apis/apps/v1/namespaces/agents/replicasets/agent-8e0a": _object(
+                    "agent-8e0a", OTHER_UID, _ref("Deployment", "agent", DEPLOY_UID)
+                ),
+            },
+        ),
+        # The ReplicaSet lost its Deployment.
+        (FULL, {RS_PATH: _object("agent-7d9f", RS_UID)}),
+        # Two HPAs now: the set differs.
+        (FULL, {HPAS: {"items": [_hpa("agent-hpa", HPA_UID), _hpa("agent-hpa-2", OTHER_UID)]}}),
+        # The pod was recreated under its name.
+        (FULL, {POD_PATH: _object(POD_NAME, OTHER_UID)}),
+    ],
+)
+def test_regrant_refuses_a_changed_contain_scope(
+    granted: ContainScope, now: dict[str, object]
+) -> None:
+    """A regrant never widens or moves the contain scope: it reads the scope the grant named
+    from the contain Role's annotations and checks it again with its own reads. Any owner added,
+    removed or changed is ``scope_changed``: the contain Role and binding are left to expire at
+    their own ``expires-at``, nothing else is deleted, and observe is still made fresh."""
+    answers = _both()
+    answers[f"{ROLES}/{CONTAIN_NAME}"] = _role(granted)
+    answers.update(now)
+    spy = SpyClient(answers)
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _writes(spy) == OBSERVE_ONLY
+
+
+def test_regrant_never_moves_the_contain_role_to_another_pod() -> None:
+    """An order that names another pod than the one the contain Role was granted on moves
+    nothing: ``scope_changed``, and that other pod is never read."""
+    other = OrderTarget(kind="Pod", namespace="agents", name="other-pod", uid=OTHER_UID)
+    answers = _both()
+    answers["/api/v1/namespaces/agents/pods/other-pod"] = _object("other-pod", OTHER_UID)
+    spy = SpyClient(answers)
+    outcome = _granter(spy).perform(_envelope("regrant", target=other))
+    assert outcome == GrantOutcome(False, "scope_changed")
+    assert "/api/v1/namespaces/agents/pods/other-pod" not in [p for _, p, _ in spy.calls]
+    assert ("DELETE", f"{ROLES}/{CONTAIN_NAME}") not in _writes(spy)
+    assert ("DELETE", f"{BINDINGS}/{CONTAIN_NAME}") not in _writes(spy)
+
+
+def test_regrant_of_contain_requires_an_order_marked_promoted() -> None:
+    spy = SpyClient(_both())
+    outcome = _granter(spy).perform(_envelope("regrant", promoted=None))
+    assert outcome == GrantOutcome(False, "not_promoted")
+    assert POD_PATH not in [p for _, p, _ in spy.calls]
+    assert _writes(spy) == OBSERVE_ONLY
+
+
+def test_regrant_with_no_contain_role_to_read_leaves_contain_to_expire() -> None:
+    answers = _both()
+    del answers[f"{ROLES}/{CONTAIN_NAME}"]
+    answers[ROLES] = {"items": [_listed(OBSERVE_NAME, "2222-0001")]}
+    spy = SpyClient(answers)
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _writes(spy) == OBSERVE_ONLY
 
 
 def test_regrant_of_observe_only_reads_no_owner() -> None:
