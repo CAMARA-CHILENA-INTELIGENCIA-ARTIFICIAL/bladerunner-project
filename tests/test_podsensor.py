@@ -1093,3 +1093,31 @@ def test_new_processes_still_get_the_unused_share_of_reads(
     _, events = _run(proc, tmp_path)
     assert sorted(e["data"]["pid"] for e in events if e["kind"] == "exec") == [5, 6, 7, 8]
     assert [s for s in _statuses(events) if s["status"] == "DEGRADED"] == []
+
+
+# --- a cap on net events per scan -------------------------------------------------------------------
+
+
+def test_the_pod_sensor_caps_net_events_per_scan_and_declares_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A flood of sockets cannot spend the pod source's rate on ``net`` alone: a scan reports at
+    most ``MAX_NETS_PER_SCAN`` new connections, after its ``exec`` events, and declares the cap
+    once (DEGRADED ``net cap reached``); the rest are reported at the next scans."""
+    monkeypatch.setattr(sensor, "MAX_NETS_PER_SCAN", 3)
+    proc = _proc(tmp_path)
+    rows = [
+        f"   {i}: 0100007F:C350 0{i + 1}00000A:01BB 01 00000000:00000000 00:00000000 00000000  1000"
+        for i in range(5)
+    ]
+    (proc / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st\n" + "\n".join(rows) + "\n", encoding="ascii"
+    )
+    _process(proc, 6, [b"agent"])
+    _, events = _run(proc, tmp_path, ticks=3)
+    first = [e for e in events if e["ts"] == 1000.0 and e["source"] == "pod"]
+    assert [e["kind"] for e in first] == ["exec", "net", "net", "net"]
+    nets = [e["data"]["dst"] for e in events if e["kind"] == "net"]
+    assert sorted(nets) == sorted(f"10.0.0.{i + 1}" for i in range(5))
+    reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]
+    assert reasons == ["net cap reached: 2 connections left for the next scan"]
