@@ -53,9 +53,15 @@ _DUMP = (
     "    with open(os.path.join(d, f), encoding='utf-8') as h:\n"
     "        print(json.dumps(json.load(h)))\n"
 )
-# Run in the sensor container (uid 61000, the sensor's own): send a signal to the sensor.
-_SIGNAL = (
-    "import os, sys\n"
+# Run in the sensor container (uid 61000, the sensor's own): send a signal to the sensor. The
+# sensor is its container's main process, so when it dies the runtime kills every process left in
+# that container, this exec included (exit 137, see
+# test_an_exec_in_the_sensor_container_dies_with_the_sensor). So the exec prints the pid and ends
+# at once, and a forked child in its own session, with no stream of the exec, sends the signal
+# once the exec is gone.
+_FIND = (
+    "import os, sys, time\n"
+    "pid = 0\n"
     "for p in os.listdir('/proc'):\n"
     "    if p.isdigit() and int(p) != os.getpid():\n"
     "        try:\n"
@@ -63,8 +69,23 @@ _SIGNAL = (
     "        except OSError:\n"
     "            continue\n"
     "        if b'podsensor.py' in line:\n"
-    "            os.kill(int(p), int(sys.argv[1]))\n"
-    "            print(p)\n"
+    "            pid = int(p)\n"
+)
+_SIGNAL = _FIND + (
+    "if not pid:\n"
+    "    sys.exit(1)\n"
+    "print(pid, flush=True)\n"
+    "parent = os.getpid()\n"
+    "if os.fork():\n"
+    "    os._exit(0)\n"
+    "os.setsid()\n"
+    "null = os.open('/dev/null', os.O_RDWR)\n"
+    "for fd in (0, 1, 2):\n"
+    "    os.dup2(null, fd)\n"
+    "deadline = time.monotonic() + 10\n"
+    "while os.getppid() == parent and time.monotonic() < deadline:\n"
+    "    time.sleep(0.05)\n"
+    "os.kill(pid, int(sys.argv[1]))\n"
 )
 SIGKILL, SIGSTOP = 9, 19
 # An attack from an adversarial review, run in the agent's container: four
@@ -210,8 +231,8 @@ def _signal(cluster: Cluster, name: str, session_id: str, signal: int) -> str:
 
 
 # Run in the sensor container: kill the sensor, then outlive it for 2 s before saying so.
-_KILL_THEN_WAIT = _SIGNAL.replace("            print(p)\n", "") + (
-    "import time\ntime.sleep(2)\nprint('the exec outlived the sensor')\n"
+_KILL_THEN_WAIT = _FIND + (
+    "os.kill(pid, int(sys.argv[1]))\ntime.sleep(2)\nprint('the exec outlived the sensor')\n"
 )
 
 
