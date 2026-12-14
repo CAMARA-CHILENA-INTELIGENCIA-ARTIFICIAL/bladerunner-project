@@ -48,6 +48,7 @@ PODS = f"/api/v1/namespaces/{AGENTS}/pods"
 DEPLOYMENTS = f"/apis/apps/v1/namespaces/{AGENTS}/deployments"
 HPAS = f"/apis/autoscaling/v2/namespaces/{AGENTS}/horizontalpodautoscalers"
 REAPER_PERIOD_S = 15
+REAPED_IN_S = 45  # the reaped session's contain grant expires this far ahead
 
 
 @dataclass
@@ -263,16 +264,20 @@ def test_revoke_and_reaper_delete_the_contain_role_but_not_the_isolation_policy(
     try:
         with granter_sender(cluster) as sender:
             grant_contain(sender, revoked, contained.target, contained.target_uid, _expiry(3600))
-            reaped_at = _expiry(20)
-            grant_contain(sender, reaped, contained.target, contained.target_uid, reaped_at)
-            for session_id in (revoked, reaped):
-                assert _contain_objects(cluster, session_id) == [True, True]
-                admitted, error = create_as_actuator(cluster, isolation_policy(session_id))
-                assert admitted, error
+            assert _contain_objects(cluster, revoked) == [True, True]
+            admitted, error = create_as_actuator(cluster, isolation_policy(revoked))
+            assert admitted, error
             sender.revoke(revoked)
             until(lambda: (revoked, "revoke", "revoked") in sender.outcomes(), 30, "the revoke")
-        assert _contain_objects(cluster, revoked) == [False, False]
-        assert present(cluster, CALICO_POLICIES, isolation_name(revoked))
+            assert _contain_objects(cluster, revoked) == [False, False]
+            assert present(cluster, CALICO_POLICIES, isolation_name(revoked))
+            # Taken right before its grant, with room for the reads and the create below before
+            # the reaper (every REAPER_PERIOD_S) may delete it.
+            reaped_at = _expiry(REAPED_IN_S)
+            grant_contain(sender, reaped, contained.target, contained.target_uid, reaped_at)
+            assert _contain_objects(cluster, reaped) == [True, True]
+            admitted, error = create_as_actuator(cluster, isolation_policy(reaped))
+            assert admitted, error
         until(
             lambda: _contain_objects(cluster, reaped) == [False, False],
             max(0.0, reaped_at - time.time()) + REAPER_PERIOD_S + 30,

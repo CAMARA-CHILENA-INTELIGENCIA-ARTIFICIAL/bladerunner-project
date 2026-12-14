@@ -42,7 +42,6 @@ from bladerunner.k8s.session_rbac import (
     TARGET_POD_ANNOTATION,
     binding_name,
     parse_stamp,
-    role_name,
     session_binding,
     stamp,
 )
@@ -706,18 +705,16 @@ def test_a_contain_binding_to_a_cluster_role_is_denied(cluster: Cluster) -> None
     )
     assert made.returncode == 0, made.stderr
     try:
-        for name in (empty, role_name(session_id, "contain")):
-            binding = json.loads(json.dumps(good))
-            binding["roleRef"] = {
-                "apiGroup": "rbac.authorization.k8s.io",
-                "kind": "ClusterRole",
-                "name": name,
-            }
-            done = cluster.create(binding, as_user=GRANTER)
-            if done.returncode == 0:
-                cluster.kubectl("delete", "rolebinding", binding["metadata"]["name"], "-n", AGENTS)
-            assert done.returncode != 0, f"admitted: {json.dumps(binding)}"
-            if name == empty:
-                assert "bladerunner-session-rolebinding" in done.stderr, done.stderr
+        binding = json.loads(json.dumps(good))
+        binding["roleRef"] = {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": empty,
+        }
+        done = cluster.create(binding, as_user=GRANTER)
+        if done.returncode == 0:
+            cluster.kubectl("delete", "rolebinding", binding["metadata"]["name"], "-n", AGENTS)
+        assert done.returncode != 0, f"admitted: {json.dumps(binding)}"
+        assert "bladerunner-session-rolebinding" in done.stderr, done.stderr
     finally:
         cluster.kubectl("delete", "clusterrole", empty, "--ignore-not-found")

@@ -183,21 +183,29 @@ def test_hunt_start_enforce_is_refused_through_the_controller(cluster: Cluster, 
         "namespace": AGENTS, "kind": "Pod", "name": name, "ttl_s": 600,
         "mode": "enforce", "policy": None, "actor": "it-operator",
     }  # fmt: skip
-    before = ctl(cluster, "status")["engine"]["sessions"]
-    for path in (OPERATOR_SOCKET, ENGINE_SOCKET):
-        assert _ask(cluster, path, "session.open", args) == {"refused": "open_is_observe_only"}
-    assert ctl(cluster, "status")["engine"]["sessions"] == before
-    labelled = cluster.kubectl(
-        "get", "rolebindings", "-n", AGENTS, "-l", "bladerunner.io/session", "-o", "json"
-    ).stdout
-    assert [
-        b for b in json.loads(labelled)["items"]
-        if b["metadata"].get("annotations", {}).get("bladerunner.io/target-pod") == name
-    ] == []  # fmt: skip
-    opened = _ask(cluster, OPERATOR_SOCKET, "session.open", {**args, "mode": "observe"})
-    assert "result" in opened, opened
-    session_id = opened["result"]["session_id"]  # type: ignore[index]
-    ctl(cluster, "hunt", "abort", session_id, "--actor", "it-operator", check=False)
+
+    def session_ids() -> set[str]:
+        return {str(item["session_id"]) for item in ctl(cluster, "status")["engine"]["sessions"]}
+
+    before = session_ids()
+    try:
+        for path in (OPERATOR_SOCKET, ENGINE_SOCKET):
+            answer = _ask(cluster, path, "session.open", args)
+            assert answer == {"refused": "open_is_observe_only"}
+        assert session_ids() - before == set()  # no session opened (others may have ended)
+        labelled = cluster.kubectl(
+            "get", "rolebindings", "-n", AGENTS, "-l", "bladerunner.io/session", "-o", "json"
+        ).stdout
+        assert [
+            b for b in json.loads(labelled)["items"]
+            if b["metadata"].get("annotations", {}).get("bladerunner.io/target-pod") == name
+        ] == []  # fmt: skip
+        opened = _ask(cluster, OPERATOR_SOCKET, "session.open", {**args, "mode": "observe"})
+        assert "result" in opened, opened
+        assert session_ids() - before == {opened["result"]["session_id"]}  # type: ignore[index]
+    finally:
+        for session_id in session_ids() - before:  # whatever this test opened, even by mistake
+            ctl(cluster, "hunt", "abort", session_id, "--actor", "it-operator", check=False)
 
 
 def test_a_signed_promotion_through_the_deployed_controller(cluster: Cluster, pods: Pods) -> None:

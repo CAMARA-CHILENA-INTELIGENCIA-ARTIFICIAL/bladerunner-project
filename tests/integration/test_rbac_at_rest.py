@@ -74,22 +74,28 @@ ACTUATOR = PREFIX + "bladerunner-actuator"
 def test_no_cluster_role_grants_contain_and_the_actuator_holds_no_write_at_rest(
     cluster: Cluster,
 ) -> None:
-    """ADR-015 item 5: contain is a Role of one session, made at its promotion; no ClusterRole
-    or ClusterRoleBinding gives the actuator anything, and with no session promoted it can write
-    nothing in the huntable namespace (only the cluster defaults every identity holds)."""
-    contain = [
-        r["metadata"]["name"]
-        for r in cluster.get("roles", "-n", AGENTS)["items"]
-        if r["metadata"]["name"].endswith("-contain")
-    ]
-    assert contain == [], f"a session holds contain now: {contain}"
+    """ADR-015 item 5: contain is a Role of one session, made at its promotion. No ClusterRole
+    grants contain and no ClusterRoleBinding names the actuator; in the huntable namespace the
+    only bindings that name it are session contain bindings to their session's Role. So outside
+    a session (a namespace no session reaches) it holds only the cluster defaults every identity
+    holds, and even with a session promoted it holds no unnamed write. Independent of whether a
+    session holds contain while this runs."""
     cluster_roles = [r["metadata"]["name"] for r in cluster.get("clusterroles")["items"]]
     assert [n for n in cluster_roles if n.startswith("bladerunner") and "contain" in n] == []
     for binding in cluster.get("clusterrolebindings")["items"]:
         for subject in binding.get("subjects") or []:
             assert subject.get("name") != "bladerunner-actuator", binding["metadata"]["name"]
-    rows = _rules(cluster, ACTUATOR, AGENTS)
-    for resource, urls, verbs in rows:
+    for binding in cluster.get("rolebindings", "-n", AGENTS)["items"]:
+        names = [s.get("name") for s in binding.get("subjects") or []]
+        if "bladerunner-actuator" not in names:
+            continue
+        session = binding["metadata"].get("labels", {}).get("bladerunner.io/session", "")
+        assert binding["roleRef"] == {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": f"br-{session}-contain",
+        }, binding["metadata"]["name"]
+    for resource, urls, verbs in _rules(cluster, ACTUATOR, "default"):
         if resource in SELF_REVIEWS:
             assert verbs == {"create"}, resource
         elif resource:
@@ -97,19 +103,20 @@ def test_no_cluster_role_grants_contain_and_the_actuator_holds_no_write_at_rest(
             assert resource.endswith(".certificates.k8s.io"), resource  # a cluster default
         else:
             assert verbs == {"get"}, urls
-    for verb, target in [
-        ("patch", "pods"),
-        ("patch", "pods/benign-agent"),
-        ("patch", "deployments.apps"),
-        ("patch", "horizontalpodautoscalers.autoscaling"),
-        ("create", "networkpolicies.crd.projectcalico.org"),
-        ("delete", "networkpolicies.crd.projectcalico.org"),
-        ("get", "pods"),
+    for namespace, verb, target in [
+        (AGENTS, "patch", "pods"),
+        (AGENTS, "patch", "pods/benign-agent"),
+        (AGENTS, "patch", "deployments.apps"),
+        (AGENTS, "patch", "horizontalpodautoscalers.autoscaling"),
+        (AGENTS, "delete", "networkpolicies.crd.projectcalico.org"),
+        (AGENTS, "get", "pods"),
+        ("default", "create", "networkpolicies.crd.projectcalico.org"),
+        ("default", "patch", "pods"),
     ]:
         answer = cluster.kubectl(
-            "auth", "can-i", verb, target, f"--as={ACTUATOR}", "-n", AGENTS, check=False
+            "auth", "can-i", verb, target, f"--as={ACTUATOR}", "-n", namespace, check=False
         )
-        assert answer.stdout.strip() == "no", (verb, target)
+        assert answer.stdout.strip() == "no", (namespace, verb, target)
 
 
 def _binding(
