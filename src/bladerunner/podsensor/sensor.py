@@ -108,12 +108,12 @@ _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 _USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
 _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
 # A quoted value is taken whole, spaces included: it ends at the first quote of its kind followed
-# by the end of the item, a space or one of ``,;}])``, or, when there is none, at the end of the
-# item. Inside double quotes a backslash escapes the next character (``\"``). Inside single
+# by the end of the item, a space or one of ``,;}])&|<>:``, or, when there is none, at the end of
+# the item. Inside double quotes a backslash escapes the next character (``\"``). Inside single
 # quotes, an odd run of backslashes before such a closing quote ends the value for a shell and not
 # for a language that escapes it: the value then runs to the end of the item, hiding both.
 # ``$'...'`` is a quoted value too.
-_CLOSES = r"(?=[\s,;}\])]|\Z)"
+_CLOSES = r"(?=[\s,;}\])&|<>:]|\Z)"
 _QUOTED = (
     rf"\$?(?:'(?:[^'\\]|\\\\|\\(?!')|\\'(?!{_CLOSES})|'(?!{_CLOSES}))*(?:\\'[\s\S]*|'?)"
     rf"|\"(?:[^\"\\]|\\[\s\S]?|\"(?!{_CLOSES}))*\"?)"
@@ -199,7 +199,7 @@ _ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
 def _open_quote(text: str, begin: int) -> int:
     """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
     ``begin`` as the patterns read them: a value closes at the first quote of its kind followed by
-    the end, a space or one of ``,;}])``, and inside double quotes a backslash escapes the next
+    the end, a space or one of ``,;}])&|<>:``, and inside double quotes a backslash escapes the next
     character. Inside single quotes, an odd run of backslashes before such a closing quote leaves
     the value open to the end: a shell ends it there and a language that escapes it does not, so
     both readings are hidden. ``len(text)`` when none is open."""
@@ -212,7 +212,9 @@ def _open_quote(text: str, begin: int) -> int:
             if char == "\\" and quote == '"':
                 escaped = True
             elif char == quote and (
-                index + 1 == len(text) or text[index + 1].isspace() or text[index + 1] in ",;}])"
+                index + 1 == len(text)
+                or text[index + 1].isspace()
+                or text[index + 1] in ",;}])&|<>:"
             ):
                 if backslashes % 2:
                     return opened  # a shell ends it here, a language does not: open to the end

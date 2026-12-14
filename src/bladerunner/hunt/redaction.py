@@ -182,14 +182,15 @@ _WORD = re.compile(r"(?:\S*[^\s\"'])?")
 # A quote can be tripled or, inside other quotes, doubled. An empty value also has two quotes.
 _QUOTE = re.compile(r"""(["'])(?:\1\1|\1(?=[^\s"',;}\])]))?""")
 # A quoted value ends at the first quote of its kind followed by the end, a space or one of
-# ``,;}])``; inside double quotes a backslash escapes the next character. Inside single quotes, an
-# odd run of backslashes before such a closing quote ends the value for a shell and not for a
-# language that escapes it: the value then runs to the end, hiding both. The pod sensor and the cut
-# rule read quotes the same way.
+# ``,;}])&|<>:``; inside double quotes a backslash escapes the next character. Inside single
+# quotes, an odd run of backslashes before such a closing quote ends the value for a shell and not
+# for a language that escapes it: the value then runs to the end, hiding both. The pod sensor and
+# the cut rule read quotes the same way.
 _UNTIL_QUOTE = {
-    '"': re.compile(r'(?:[^"\\]+|\\.?|"(?![\s,;}\])]|\Z))*', re.DOTALL),
+    '"': re.compile(r'(?:[^"\\]+|\\.?|"(?![\s,;}\])&|<>:]|\Z))*', re.DOTALL),
     "'": re.compile(
-        r"(?:[^'\\]+|\\\\|\\(?!')|\\'(?![\s,;}\])]|\Z)|'(?![\s,;}\])]|\Z))*(?:\\'.*)?", re.DOTALL
+        r"(?:[^'\\]+|\\\\|\\(?!')|\\'(?![\s,;}\])&|<>:]|\Z)|'(?![\s,;}\])&|<>:]|\Z))*(?:\\'.*)?",
+        re.DOTALL,
     ),
 }
 # JSON values that are not secrets.
@@ -502,7 +503,7 @@ _ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
 def _open_quote(text: str, begin: int) -> int:
     """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
     ``begin`` as the patterns read them: a value closes at the first quote of its kind followed by
-    the end, a space or one of ``,;}])``, and inside double quotes a backslash escapes the next
+    the end, a space or one of ``,;}])&|<>:``, and inside double quotes a backslash escapes the next
     character. Inside single quotes, an odd run of backslashes before such a closing quote leaves
     the value open to the end: a shell ends it there and a language that escapes it does not, so
     both readings are hidden. ``len(text)`` when none is open."""
@@ -515,7 +516,9 @@ def _open_quote(text: str, begin: int) -> int:
             if char == "\\" and quote == '"':
                 escaped = True
             elif char == quote and (
-                index + 1 == len(text) or text[index + 1].isspace() or text[index + 1] in ",;}])"
+                index + 1 == len(text)
+                or text[index + 1].isspace()
+                or text[index + 1] in ",;}])&|<>:"
             ):
                 if backslashes % 2:
                     return opened  # a shell ends it here, a language does not: open to the end

@@ -230,25 +230,24 @@ Versioning: [Semantic Versioning](https://semver.org/).
   nothing. The quotes are read again from the last `key=` or `key:`, so a stray quote earlier in
   the item (`it's pass='…`) cannot make a cut value look closed. The controller's stage applies
   the same rule to a text the normalizer cut.
-- The pod sensor omits a quoted value after a sensitive name and a colon whole: before,
-  `password: 'x'`, `DB_PASSWORD:'x'` and `api_key: 'x'` were written unchanged, and
-  `password: "a b c"` kept every word after the first. A value in `'` or `"` after `NAME=` or
-  `NAME:` is now omitted up to its closing quote, spaces included, or to the end of the item when
-  it never closes. A quoted value ends only at a quote of its kind followed by the end, a space or
-  one of `,;}])`, and inside double quotes a backslash escapes the next character: before, an
-  escaped or glued quote ended the value, so `{"password": "x\" y z"}` kept `y z` in the node's
-  log and, rewritten by the sensor as a closed value, in the evidence. Inside single quotes a
-  backslash escapes nothing, but a `\'` before a delimiter, which a shell reads as the end and a
-  language as an escaped quote, runs the value to the end of the item: `SSH_KEY='C:\' TOKEN='x'`
-  and `pass='a\' b c'` hide both readings. The cut rule and the
-  controller's stage read quotes the same way. The controller's stage already fingerprinted
-  these values whole when it saw the agent's text unchanged.
-- The pod sensor omits the value of `NAME = value` with spaces or tabs around `=`
-  (`password = x`, `api_key = 'x y'`): before, only `NAME=value` was recognised, and these were
-  written whole to the node's log. A colon assignment after a spaced `=` (`password = token: x`)
-  is left to the colon's pattern, so its value stays hidden, while a sensitive word inside an
-  unquoted value (`pass=Xkey:Y`) stays part of the omitted value, and `$'...'` is read as a quoted value,
-  omitted whole.
+- The pod sensor omits a quoted value after a sensitive name and a colon whole: before, `password:
+  'x'`, `DB_PASSWORD:'x'` and `api_key: 'x'` were written unchanged, and `password: "a b c"` kept
+  every word after the first. A value in `'` or `"` after `NAME=` or `NAME:` is now omitted up to
+  its closing quote, spaces included, or to the end of the item when it never closes. A quoted value
+  ends only at a quote of its kind followed by the end, a space or one of `,;}])&|<>:`, and inside
+  double quotes a backslash escapes the next character: before, an escaped or glued quote ended the
+  value, so `{"password": "x\" y z"}` kept `y z` in the node's log and, rewritten by the sensor as a
+  closed value, in the evidence. Inside single quotes a backslash escapes nothing, but a `\'` before
+  a delimiter, which a shell reads as the end and a language as an escaped quote, runs the value to
+  the end of the item: `SSH_KEY='C:\' TOKEN='x'` and `pass='a\' b c'` hide both readings. The cut
+  rule and the controller's stage read quotes the same way. The controller's stage already
+  fingerprinted these values whole when it saw the agent's text unchanged.
+- The pod sensor omits the value of `NAME = value` with spaces or tabs around `=` (`password = x`,
+  `api_key = 'x y'`): before, only `NAME=value` was recognised, and these were written whole to the
+  node's log. A colon assignment after a spaced `=` (`password = token: x`) is left to the colon's
+  pattern, so its value stays hidden, while a sensitive word inside an unquoted value
+  (`pass=Xkey:Y`) stays part of the omitted value, and `$'...'` is read as a quoted value, omitted
+  whole.
 - A flood of new processes no longer hides an `exec` from the pod sensor. Half of each scan's
   reads (of cmdlines whose first 4 KiB are full) are kept for the processes checked longest ago,
   and what either side leaves unused goes to the other: before, new processes were always read

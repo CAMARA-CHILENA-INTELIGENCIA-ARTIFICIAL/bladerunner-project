@@ -42,12 +42,12 @@ fingerprints. The details are in
   start and from the last assignment's name (`key=`, `key:`), so a stray quote earlier in the text
   (`it's pass='…`) cannot pair with the value's opening quote and make it look closed. A long text
   with no spaces before the cut, or a stray quote early in it, keeps only fingerprints after that
-  point. A quoted value ends at the first quote of its kind followed by the end, a space or one
-  of `,;}])`; inside double quotes a backslash escapes the next character (`\"` does not end the
+  point. A quoted value ends at the first quote of its kind followed by the end, a space or one of
+  `,;}])&|<>:`; inside double quotes a backslash escapes the next character (`\"` does not end the
   value), inside single quotes it does not, as in a shell. But a single-quoted `\'` before such a
-  delimiter ends the value for a shell (`'C:\'`) and not for a language that escapes it
-  (`'it\' s'`), so the value then runs to the end of the text, hiding both readings. A quote glued
-  to more text (`"abc"def`) does not end the value either.
+  delimiter ends the value for a shell (`'C:\'`) and not for a language that escapes it (`'it\'
+  s'`), so the value then runs to the end of the text, hiding both readings. A quote glued to more
+  text (`"abc"def`) does not end the value either.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of
   its command: `mysql -pX`, `docker login -p X`, `curl -ubob:x` and `curl -u` with a user longer
   than 256 characters are hidden only in `argv` lists. `-U` and options such as `-su` count as
@@ -498,9 +498,9 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   `=` too) and `NAME: value` assignments whose name ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
   `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`), the value quoted or not: a
   value in `'` or `"` is omitted whole, spaces included, up to its closing quote (one followed by
-  the end, a space or one of `,;}])`; inside double quotes a backslash escapes the next character,
-  so `"a\" b"` is one value; a single-quoted `\'` before a delimiter runs the value to the end of
-  the item) or, when none follows, to the end of the item, the well-known token shapes
+  the end, a space or one of `,;}])&|<>:`; inside double quotes a backslash escapes the next
+  character, so `"a\" b"` is one value; a single-quoted `\'` before a delimiter runs the value to
+  the end of the item) or, when none follows, to the end of the item, the well-known token shapes
   (`AKIA`/`ASIA`, `sk-`, `sk_live_`/`rk_test_` and the like, `xox?-`, `gh?_`, `github_pat_`,
   `glpat-`, a JWT after a character that cannot be part of it), the glued `-p<pw>` of mysql and
   mariadb (`mysql -p X` takes `X` as the database, so it is kept), the `-p` of sshpass and the `-a`
