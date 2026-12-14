@@ -878,7 +878,9 @@ def test_the_available_status_says_which_polls_are_declared(tmp_path: Path) -> N
     assert "a poll over 10 s is declared, a shorter one is not" in reason
 
 
-@pytest.mark.parametrize("unit", ["-eyJ", "eyJ-", "x-", "a://b:", "sk-", "pass:", "X-a-"])
+@pytest.mark.parametrize(
+    "unit", ["-eyJ", "eyJ-", "x-", "a://b:", "sk-", "pass:", "X-a-", "\"pass:'", 'pwd: "a" pwd: \'']
+)
 def test_redaction_time_grows_linearly_with_the_item(
     unit: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

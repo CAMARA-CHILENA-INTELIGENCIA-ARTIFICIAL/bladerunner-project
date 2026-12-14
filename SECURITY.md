@@ -49,6 +49,8 @@ fingerprints. The details are in
   for a shell (`'C:\'`) and not for a language that escapes it (`'it\' s'`), so the value then runs
   to the end of the text, hiding both readings. A first quote of the value's kind glued to more text
   (`"a"b" c d"`, where a shell reopens at the next quote) runs the value to the end of the text too.
+  A sensitive assignment inside a quoted value that opens a quote closing after it (`key = 'a ;
+  pass= ' b c '`) has the text up to that later close omitted as well.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of
   its command: `mysql -pX`, `docker login -p X`, `curl -ubob:x` and `curl -u` with a user longer
   than 256 characters are hidden only in `argv` lists. `-U` and options such as `-su` count as

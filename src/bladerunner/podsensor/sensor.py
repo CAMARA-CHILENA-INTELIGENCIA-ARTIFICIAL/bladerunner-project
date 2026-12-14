@@ -305,6 +305,39 @@ def _colon_value(match: re.Match[str]) -> str:
     return match.group(1) + dollar + quote + OMITTED + closing
 
 
+_WORD_START = re.compile(r"\b\w")
+_QUOTED_ASSIGNMENT = (
+    re.compile(rf"(?i)\b{_NAME}[ \t]*=[ \t]*{_QUOTED}"),
+    re.compile(rf"(?i)\b{_NAME}[\"']?\s*:[ \t]*{_QUOTED}"),
+)
+
+
+def _widen(text: str) -> str:
+    """``text`` with what follows a quoted sensitive value omitted when a sensitive assignment
+    inside that value opens a quote that closes after it (``key = 'a ; pass= ' b c '``): one
+    reading ends the outer value first and the other the inner one, so the text up to the later
+    end goes too. Each inner value either ends inside the outer one or ends the search."""
+    kept, cursor = [], 0
+    for outer in sorted(
+        (m for pattern in _QUOTED_ASSIGNMENT for m in pattern.finditer(text)),
+        key=lambda m: m.start(),
+    ):
+        if outer.start() < cursor:
+            continue
+        end = outer.end()
+        for word in _WORD_START.finditer(text, outer.start() + 1, outer.end()):
+            for pattern in _QUOTED_ASSIGNMENT:
+                inner = pattern.match(text, word.start())
+                if inner is not None and inner.end() > end:
+                    end = inner.end()
+            if end == len(text):
+                break
+        if end > outer.end():
+            kept += [text[cursor : outer.end()], OMITTED]
+            cursor = end
+    return "".join(kept) + text[cursor:]
+
+
 def _redact(argv: list[str]) -> list[str]:
     """``argv`` with the high-confidence secret shapes omitted (W3). The tool is recognised at any
     position (round 2, I1), as the controller's stage does: a wrapper or the tool's own options
@@ -344,7 +377,7 @@ def _redact(argv: list[str]) -> list[str]:
         text = _BEARER.sub(lambda m: m.group(1) + OMITTED, text)
         text = _USERINFO.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _URL_TOKEN.sub(lambda m: m.group(1) + OMITTED + "@", text)
-        text = _ASSIGNED.sub(lambda m: m.group(1) + OMITTED, text)
+        text = _ASSIGNED.sub(lambda m: m.group(1) + OMITTED, _widen(text))
         text = _COLON.sub(_colon_value, text)
         text = _PREFIXED.sub(OMITTED, text)
         out.append(text)
