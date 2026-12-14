@@ -219,7 +219,8 @@ whether it succeeds or fails, and keeps one file: that kubeconfig, at
 integration tests as `BLADERUNNER_IT_KUBECONFIG`. `bash deploy/kind/down.sh` deletes that cluster
 only. The integration tests run against it with `pytest -m integration` (deselected by default)
 or `python scripts/verify.py --require-integration`, which is NOT RUN without the cluster;
-`python scripts/verify.py --integration-only` runs that check alone (the CI job). The gate and the
+`python scripts/verify.py --integration-only` runs that check and the cluster demo (a `demo`
+row) alone, as the CI job does. The gate and the
 tests use kind and kubectl only if their sha256 is the pin of this OS in
 `spikes/containment/pins.json`. Each new huntable namespace needs its own controller, granter and
 CCHIA Role and RoleBinding.
