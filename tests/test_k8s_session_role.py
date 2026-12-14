@@ -146,14 +146,15 @@ def test_the_observe_binding_refers_to_the_session_role() -> None:
     contain = session_binding(
         session_id=SESSION, mode="contain", namespace="agents", target_pod="p", expires_at=UNTIL
     )
-    assert contain["roleRef"]["kind"] == "ClusterRole"
-    assert contain["roleRef"]["name"] == "bladerunner-session-contain"
+    assert contain["roleRef"]["kind"] == "Role"  # ADR-015: its own Role, not a cluster role
+    assert contain["roleRef"]["name"] == f"br-{SESSION}-contain"
 
 
 def test_a_session_role_is_told_by_its_name() -> None:
     assert is_session_role(f"br-{SESSION}-observe")
     assert mode_of(f"br-{SESSION}-observe") == "observe"
-    for other in ("br-hs-1-observe", f"br-{SESSION}-contain", "bladerunner-granter", "view"):
+    assert is_session_role(f"br-{SESSION}-contain")  # ADR-015: the contain Role too
+    for other in ("br-hs-1-observe", f"br-{SESSION}-isolate", "bladerunner-granter", "view"):
         assert not is_session_role(other)
     assert roles_path("agents") == ROLES
 
