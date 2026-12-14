@@ -298,7 +298,7 @@ class _Odd(http.server.BaseHTTPRequestHandler):
         (200, b"{" + b" " * 5000 + b"}"),
     ],
 )
-def test_an_odd_answer_is_an_actuator_error(status: int, reply: bytes) -> None:
+def test_an_odd_answer_after_the_send_is_possibly_applied(status: int, reply: bytes) -> None:
     handler = type("Odd", (_Odd,), {"reply": reply, "status": status})
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(
@@ -311,13 +311,15 @@ def test_an_odd_answer_is_an_actuator_error(status: int, reply: bytes) -> None:
             actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)], order_key=K_ACT
         )
         result = rig.engine.execute(_decided(rig))
-        assert (result.ok, result.detail) == (False, "actuator_error")
+        # The order was sent: with no usable answer, the actuator may have applied it.
+        assert (result.ok, result.detail) == (False, "partial_remote_unanswered")
     finally:
         server.shutdown()
         server.server_close()
 
 
 def test_an_unreachable_actuator_is_an_actuator_error() -> None:
+    """A refused connection is known to come before the send: nothing was applied."""
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Odd) as closed:
         url = f"http://127.0.0.1:{closed.server_address[1]}"
     rig = Rig(
@@ -422,3 +424,43 @@ def test_a_remote_canceled_answer_counts_only_for_a_cancel_before_the_send() -> 
     finally:
         server.shutdown()
         server.server_close()
+
+
+# --- a lost answer after the order was sent: the action may have been applied ---------------
+
+
+class _Silent(http.server.BaseHTTPRequestHandler):
+    """An actuator endpoint that reads the order and never answers in time."""
+
+    received: list[bytes] = []
+
+    def do_POST(self) -> None:
+        self.received.append(self.rfile.read(int(self.headers["Content-Length"])))
+        threading.Event().wait(1.0)  # past the client's timeout
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def test_a_lost_actuator_answer_is_recorded_possibly_applied() -> None:
+    handler = type("Silent", (_Silent,), {"received": []})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        rig = Rig(
+            actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url, timeout_s=0.3)],
+            order_key=K_ACT,
+        )
+        result = rig.engine.execute(_decided(rig))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert handler.received  # the order reached the actuator process
+    assert (result.ok, result.detail) == (False, "partial_remote_unanswered")
+    rig.session.apply(Event.ABORT, actor="alice")
+    (listed,) = rig.recorder.of_type("containment_active")
+    assert [entry["status"] for entry in listed["rungs"]] == ["authorized"]
