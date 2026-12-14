@@ -1233,6 +1233,27 @@ def test_a_quote_before_a_delimiter_closes_the_value(item: str, expected: str) -
     assert out == expected
 
 
+SHELL_OPERATORS = [
+    "PASS" + "WORD='hunter2'&&TO" + "KEN=' plover quartz'",
+    "SSH_" + "KEY='x'|TO" + "KEN=' plover quartz'",
+    "pa" + "ss='x'&&to" + 'ken="users\' plover quartz"',
+    "pa" + "ss='x'>out TO" + "KEN=' plover quartz'",
+    "pa" + "ss='x':TO" + "KEN=' plover quartz'",
+]
+
+
+@pytest.mark.parametrize("item", SHELL_OPERATORS)
+def test_a_shell_operator_after_a_close_ends_the_value(item: str) -> None:
+    """``&``, ``|``, ``<``, ``>`` and ``:`` after a quote close the value as a space does, so the
+    next value's opening quote stays an opening quote, in the node's log and at every cut."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+    raw = ("tool\0" + item + "\0").encode()
+    for cut in range(len("tool\0") + item.index("plover") + 1, len(raw)):
+        argv, _ = sensor._bounded_argv(raw[:cut], True)
+        assert "plover" not in argv[1] and "quartz" not in argv[1], cut
+
+
 @pytest.mark.parametrize(
     "item", ["pa" + "ss=QZXtoken:JVQZ", "pa" + "ss=QZXkey:", "SSH_" + "KEY=QZpass:XJV"]
 )

@@ -1297,6 +1297,8 @@ def test_a_quoted_colon_value_is_omitted_whole(
         "pa" + "ss='it\\'s plover quartz'",
         "pass" + "word: 'a\\' plover quartz'",
         "pa" + "ss='a\\' plover quartz' after",
+        "PASS" + "WORD='hunter2'&&TO" + "KEN=' plover quartz'",
+        "pa" + "ss='x'&&to" + 'ken="users\' plover quartz"',
     ],
 )
 def test_a_quoted_value_ending_in_a_backslash_does_not_swallow_the_next_value(item: str) -> None:
