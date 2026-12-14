@@ -136,12 +136,12 @@ def no_session_bindings_left(cluster: Cluster) -> Iterator[None]:
     cluster.kubectl("delete", "role", "-n", AGENTS, "-l", SESSION_LABEL, "--ignore-not-found")
 
 
-def _role(cluster: Cluster, session_id: str) -> dict[str, Any] | None:
-    """The session's observe Role (E5), or None."""
+def _role(cluster: Cluster, session_id: str, mode: str = "observe") -> dict[str, Any] | None:
+    """The session's Role of ``mode`` (E5, ADR-015), or None."""
     done = cluster.kubectl(
         "get",
         "role",
-        f"br-{session_id}-observe",
+        f"br-{session_id}-{mode}",
         "-n",
         AGENTS,
         "-o",
@@ -284,7 +284,7 @@ def test_the_binding_is_present_while_open_and_absent_after_an_abort(
     assert not _can_i(cluster, CONTROLLER, "get", "pods/log", AGENTS)  # not every pod
     assert not _can_i(cluster, CONTROLLER, "patch", "pods/ephemeralcontainers", "default", pod)
     assert not _can_i(cluster, CONTROLLER, "get", "pods/log", "default", pod)
-    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)  # observe binds no actuator
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS, pod)  # observe binds no actuator
     started = time.monotonic()
     assert found.sessions.abort(session_id, "it") is State.CLOSED
     assert time.monotonic() - started < 1  # the abort does not wait for the granter
@@ -501,8 +501,24 @@ def test_the_bindings_are_absent_after_a_close(
     contain = _binding(cluster, session_id, "contain")
     assert contain is not None  # granted before the actuator was called
     assert contain["subjects"][0]["name"] == "bladerunner-actuator"
-    assert _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
-    assert not _can_i(cluster, ACTUATOR, "patch", "pods", "default")
+    assert contain["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": f"br-{session_id}-contain",
+    }
+    contain_role = _role(cluster, session_id, "contain")
+    assert contain_role is not None
+    assert contain_role["rules"][0]["resourceNames"] == [pod]  # a bare pod: pod and isolation
+    assert [r["resources"][0] for r in contain_role["rules"]] == [
+        "pods",
+        "networkpolicies",
+        "networkpolicies",
+    ]
+    # ADR-015 item 5: the session's contain Role names the target pod, not every pod.
+    assert _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS, pod)
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS, "benign-agent")
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", "default", pod)
     assert policy_engine.verify(decision).held
     # ADR-015: the contain binding is asked for once, at the promotion; the next rung of the same
     # session asks for no other grant.
@@ -532,11 +548,15 @@ def test_the_bindings_are_absent_after_a_close(
     assert policy_engine.verify(decision).held
     assert policy_engine.conclude(decision) is State.CLOSED
     _until(
-        lambda: _gone(cluster, session_id) and _binding(cluster, session_id, "contain") is None,
+        lambda: (
+            _gone(cluster, session_id)
+            and _binding(cluster, session_id, "contain") is None
+            and _role(cluster, session_id, "contain") is None
+        ),
         30,
         "the revoke after the close",
     )
-    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
+    assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS, pod)
 
 
 def test_the_binding_is_absent_after_the_ttl(

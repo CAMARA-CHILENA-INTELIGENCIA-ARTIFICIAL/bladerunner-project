@@ -70,14 +70,14 @@ def test_the_controller_at_rest_in_the_huntable_namespace(cluster: Cluster) -> N
 
 def _binding(
     *,
-    role: str | None = None,  # None: observe's own Role br-<session>-observe (E5)
+    role: str | None = None,  # None: the session's own Role br-<session>-<mode> (E5, ADR-015)
     subject: str = "bladerunner-controller",
     mode: str = "observe",
     expires_in: timedelta = timedelta(hours=1),
 ) -> dict[str, Any]:
     expires = (datetime.now(timezone.utc) + expires_in).strftime("%Y-%m-%dT%H:%M:%SZ")
     session = f"hs-{secrets.token_hex(8)}"
-    kind, name = ("Role", f"br-{session}-observe") if role is None else ("ClusterRole", role)
+    kind, name = ("Role", f"br-{session}-{mode}") if role is None else ("ClusterRole", role)
     return {
         "apiVersion": "rbac.authorization.k8s.io/v1",
         "kind": "RoleBinding",
@@ -116,16 +116,24 @@ def _refusal(cluster: Cluster, binding: dict[str, Any], user: str = GRANTER) -> 
 
 def test_the_granter_creates_a_well_formed_session_binding(cluster: Cluster) -> None:
     assert _admitted(cluster, _binding())
-    contain = _binding(
+    contain = _binding(subject="bladerunner-actuator", mode="contain")
+    assert contain["roleRef"]["name"].endswith("-contain")  # the session's contain Role
+    assert _admitted(cluster, contain)
+
+
+def test_the_retired_contain_cluster_role_is_gone_and_unbindable(cluster: Cluster) -> None:
+    """ADR-015 item 5: no session cluster role; a contain binding to one is refused."""
+    gone = cluster.kubectl("get", "clusterrole", "bladerunner-session-contain", check=False)
+    assert gone.returncode != 0 and "NotFound" in gone.stderr, gone.stdout
+    legacy = _binding(
         role="bladerunner-session-contain", subject="bladerunner-actuator", mode="contain"
     )
-    assert _admitted(cluster, contain)
+    assert _refusal(cluster, legacy)  # RBAC (no bind on it) or the policy
 
 
 def test_the_policy_refuses_a_granter_binding_with_another_subject(cluster: Cluster) -> None:
     """C16: contain binds the actuator, observe the controller, and nobody else."""
-    wrong = _binding(role="bladerunner-session-contain", subject="bladerunner-controller")
-    wrong["metadata"]["labels"]["bladerunner.io/mode"] = "contain"
+    wrong = _binding(subject="bladerunner-controller", mode="contain")
     refusal = _refusal(cluster, wrong)
     assert "bladerunner-session-rolebinding" in refusal
     assert "observe binds the controller, contain binds the actuator" in refusal
