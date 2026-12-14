@@ -234,7 +234,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `password: 'x'`, `DB_PASSWORD:'x'` and `api_key: 'x'` were written unchanged, and
   `password: "a b c"` kept every word after the first. A value in `'` or `"` after `NAME=` or
   `NAME:` is now omitted up to its closing quote, spaces included, or to the end of the item when
-  it never closes. The controller's stage already fingerprinted these values whole.
+  it never closes. Inside a quoted value a backslash escapes the next character: before, an
+  escaped quote ended the value, so `{"password": "x\" y z"}` kept `y z` in the node's log and,
+  rewritten by the sensor as a closed value, in the evidence. The cut rule reads escapes the same
+  way, in the sensor and in the controller's stage. The controller's stage already fingerprinted
+  these values whole when it saw the agent's text unchanged.
 - A flood of new processes no longer hides an `exec` from the pod sensor. Half of each scan's
   reads (of cmdlines whose first 4 KiB are full) are kept for the processes checked longest ago,
   and what either side leaves unused goes to the other: before, new processes were always read

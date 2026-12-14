@@ -108,8 +108,9 @@ _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 _USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
 _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
 # A quoted value is taken whole, spaces included, up to its closing quote or, when a cut or the
-# agent left it open, to the end of the item.
-_QUOTED = r"'[^']*(?:'|\Z)|\"[^\"]*(?:\"|\Z)"
+# agent left it open, to the end of the item. Inside it a backslash escapes the next character, so
+# an escaped quote (``\"``) does not end it.
+_QUOTED = r"'(?:[^'\\]|\\[\s\S])*(?:'|\\?\Z)|\"(?:[^\"\\]|\\[\s\S])*(?:\"|\\?\Z)"
 _ASSIGNED = re.compile(
     r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd))="
     rf"(?:{_QUOTED}|[^\s&;\"']+)"
@@ -186,12 +187,17 @@ _ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
 
 def _open_quote(text: str, begin: int) -> int:
     """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
-    ``begin`` as the patterns read them (no escapes); ``len(text)`` when none is open."""
-    quote, opened = "", len(text)
+    ``begin`` as the patterns read them: inside a quoted value a backslash escapes the next
+    character. ``len(text)`` when none is open."""
+    quote, opened, escaped = "", len(text), False
     for index in range(begin, len(text)):
         char = text[index]
-        if quote:
-            if char == quote:
+        if escaped:
+            escaped = False
+        elif quote:
+            if char == "\\":
+                escaped = True
+            elif char == quote:
                 quote = ""
         elif char in "'\"":
             quote, opened = char, index

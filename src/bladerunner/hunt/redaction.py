@@ -494,12 +494,17 @@ _ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
 
 def _open_quote(text: str, begin: int) -> int:
     """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
-    ``begin`` as the patterns read them (no escapes); ``len(text)`` when none is open."""
-    quote, opened = "", len(text)
+    ``begin`` as the patterns read them: inside a quoted value a backslash escapes the next
+    character. ``len(text)`` when none is open."""
+    quote, opened, escaped = "", len(text), False
     for index in range(begin, len(text)):
         char = text[index]
-        if quote:
-            if char == quote:
+        if escaped:
+            escaped = False
+        elif quote:
+            if char == "\\":
+                escaped = True
+            elif char == quote:
                 quote = ""
         elif char in "'\"":
             quote, opened = char, index
