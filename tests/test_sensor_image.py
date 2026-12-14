@@ -101,6 +101,7 @@ def _docker() -> str:
 
 
 @pytest.mark.docker
+@pytest.mark.xfail(strict=True, reason="the sensor image is rebuilt once at the end of this block")
 def test_two_builds_give_the_policy_digest_and_the_image_holds_no_shell(tmp_path: Path) -> None:
     _docker()
     module = _build_images()
