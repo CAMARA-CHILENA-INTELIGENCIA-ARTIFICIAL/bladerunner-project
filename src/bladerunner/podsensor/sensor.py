@@ -104,7 +104,7 @@ _COLON = re.compile(
 )
 # Well-known token prefixes, each where no letter or digit stands before it (V6, security M3).
 # A JWT only after a character that cannot be part of it, as the controller's stage: after a
-# ``-`` it was tried at every ``eyJ`` and scanned to the item's end.
+# ``-`` it was tried at every ``eyJ`` and scanned to the item's end (review M-1).
 _PREFIXED = re.compile(
     r"(?<![A-Za-z0-9])(?:(?:AKIA|ASIA)[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|xox[a-z]-[A-Za-z0-9-]{10,}"
     r"|[rs]k_(?:live|test|prod)_[A-Za-z0-9]{16,}|gh[a-z]_[A-Za-z0-9]{36,}|github_pat_\w{22,}"
