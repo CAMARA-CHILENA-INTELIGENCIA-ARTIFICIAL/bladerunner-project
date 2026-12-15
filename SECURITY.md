@@ -534,7 +534,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   typographic or other quotes (`“…”`, `‘…’`, `«…»`, a backtick) has only its first word omitted, and
   its later words reach the node's log (the controller's stage fingerprints the rest when it knows
   the name; with a name it does not treat as sensitive, such as `ssh_key`, it stores what the sensor
-  wrote). A quoted name before `=` (`"password" = 'x y'`, as in TOML) is not recognised. Exclude
+  wrote). A quoted name before `=` (`"token" = 'x y'`, as in TOML) is not recognised. Exclude
   `br-sensor-*` containers from log shippers (docs/deployment.md).
 - **Secrets and policy are out of band.** `K_act`, `K_grant` and the policy ConfigMap are created
   by hand and never committed. The policy files are `subPath` mounts, so a policy change needs a

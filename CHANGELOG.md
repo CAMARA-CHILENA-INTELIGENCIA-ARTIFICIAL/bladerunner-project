@@ -267,7 +267,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   its closing quote, spaces included, or to the end of the item when it never closes. A quoted value
   ends only at a quote of its kind followed by the end, a space or one of `,;}])&|<>`, and inside
   double quotes a backslash escapes the next character: before, an escaped or glued quote ended the
-  value, so `{"password": "x\" y z"}` kept `y z` in the node's log and, rewritten by the sensor as a
+  value, so `{"token": "x\" y z"}` kept `y z` in the node's log and, rewritten by the sensor as a
   closed value, in the evidence. Inside single quotes a backslash escapes nothing, but a `\'` before
   a delimiter, which a shell reads as the end and a language as an escaped quote, runs the value to
   the end of the item: `SSH_KEY='C:\' TOKEN='x'` and `pass='a\' b c'` hide both readings, as does a
@@ -279,7 +279,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   The controller's stage already fingerprinted these values whole when it saw the agent's text
   unchanged.
 - The pod sensor omits the value of `NAME = value` with spaces or tabs around `=` (`password = x`,
-  `api_key = 'x y'`): before, only `NAME=value` was recognised, and these were written whole to the
+  `token = 'x y'`): before, only `NAME=value` was recognised, and these were written whole to the
   node's log. A sensitive name, a colon and a value right after the `=` (`password = token: x`,
   `pass=token: x`) are omitted together, since either may be the secret, while a sensitive word
   inside an unquoted value (`pass=Xkey:Y`) stays part of the omitted value, and `$'...'` is read as

@@ -128,9 +128,9 @@ def test_the_guides_state_the_sensor_read_budget_share() -> None:
 # never committed; no tracked file may name its documents or point inside it.
 _PRIVATE_WORDS = frozenset(
     {
-        "0945e5bdf749c7d131724366ab90f18bcc9c1bafdb9231906a9585ad3842a47c",
-        "750bd39768d2b52a276a0f16e37e8d89cc51808ed2aee34292a613728c215aec",
-        "7450c776c02e9ac0d31eb600635042c2b78b9281aa184d8ecb51274ed65f8523",
+        "0945e5bdf749c7d131724366ab90f18bcc9c1bafdb9231906a9585ad3842a47c",  # pragma: allowlist secret - public hash of a word
+        "750bd39768d2b52a276a0f16e37e8d89cc51808ed2aee34292a613728c215aec",  # pragma: allowlist secret - public hash of a word
+        "7450c776c02e9ac0d31eb600635042c2b78b9281aa184d8ecb51274ed65f8523",  # pragma: allowlist secret - public hash of a word
     }
 )
 # Files that may point inside the private folder: the ignore rules themselves (.gitignore,

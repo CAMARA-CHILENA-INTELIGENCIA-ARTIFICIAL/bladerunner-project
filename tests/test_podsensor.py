@@ -951,7 +951,7 @@ def test_the_emitter_never_writes_a_non_finite_number() -> None:
 # non-space characters before it) is hidden, as the controller's stage does. The values are joined
 # at run time, so no line of this file holds a credential shape.
 
-_ALNUM = "Q7w9Zx3Kp2Lm8Nv4Bc6Hd1Fg5Jt0Rs7Yu3Ea9Wi2"
+_ALNUM = "Q7w9Zx3Kp2Lm8Nv4Bc6Hd1Fg5Jt0Rs7Yu3Ea9Wi2"  # pragma: allowlist secret - made-up value
 
 
 def test_a_token_cut_by_the_item_limit_leaves_no_prefix_in_the_output(tmp_path: Path) -> None:
@@ -1241,7 +1241,7 @@ def test_a_quote_before_a_delimiter_closes_the_value(item: str, expected: str) -
         "pa" + "ss=token: QZXJ",
         "pass" + "word =token: QZXJ",
         "pass" + "word = QZkey: XJV",
-        "pa" + "ss=QZsecret: 'XJ VQ'",
+        "pa" + "ss=QZsecret: 'XJ VQ'",  # pragma: allowlist secret - made-up value
     ],
 )
 def test_a_colon_assignment_right_after_an_equals_is_omitted_whole(item: str) -> None:
