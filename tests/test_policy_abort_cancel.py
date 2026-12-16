@@ -5,17 +5,25 @@ off the abort path: an abort waits for nobody, and the outcome of the send is re
 
 from __future__ import annotations
 
+import json
 import threading
 import time
+from datetime import timedelta
 from typing import Any
 
 import pytest
 
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.policy.actuators import ActionOrder, ActionResult
-from bladerunner.policy.capability import KIND_ACT, OrderKey, OrderVerifier
+from bladerunner.policy.capability import (
+    DEFAULT_ORDER_TTL_S,
+    KIND_ACT,
+    OrderKey,
+    OrderVerifier,
+)
 from bladerunner.policy.engine import CancelSender, PolicyEngine
 from bladerunner.policy.models import ActionName
+from bladerunner.policy.remote import REMOTE_UNANSWERED
 from tests.test_policy_engine import UID, Rig
 
 K_ACT = OrderKey(b"a" * 32)
@@ -221,3 +229,94 @@ def test_the_sender_starts_once_and_closes_without_a_start() -> None:
         other.close()
     with pytest.raises(ValueError):
         CancelSender(K_ACT, URL, poll_s=0)
+
+
+# --- an action whose answer never came -------------------------------------------------------
+
+
+def _unanswered(rig: Rig) -> Any:
+    """Execute an action whose order left and got no usable answer. Returns its decision."""
+    spy = rig.spies[ActionName.SUSPEND]
+
+    def lost(order: ActionOrder) -> ActionResult:
+        return ActionResult(order.decision_id, ActionName.SUSPEND, False, REMOTE_UNANSWERED)
+
+    spy._apply = lost  # type: ignore[method-assign]
+    decision = _decided(rig)
+    assert rig.engine.execute(decision).detail == REMOTE_UNANSWERED
+    return decision
+
+
+def test_an_abort_after_an_unanswered_action_sends_one_cancel() -> None:
+    """The engine stopped waiting, but the actuator may still be working: the abort reaches it."""
+    posts = Posts()
+    rig, sender = _rig(posts)
+    decision = _unanswered(rig)
+    sender.poll_once()
+    assert posts.sent == []  # nobody stopped it
+    assert sender.watched() == 1
+    rig.session.apply(Event.ABORT, actor="alice", detail="operator")
+    for _ in range(3):
+        sender.poll_once()
+    assert len(posts.sent) == 1
+    order = json.loads(posts.sent[0][1])["order"]
+    assert (order["action"], order["decision_id"]) == ("cancel", decision.decision_id)
+    assert sender.watched() == 0
+
+
+def test_an_abort_still_cancels_an_unanswered_action_after_its_verification_failed() -> None:
+    posts = Posts()
+    rig, sender = _rig(posts)
+    decision = _unanswered(rig)
+    rig.checker.held = False
+    rig.engine.verify(decision)
+    assert rig.session.state is not State.CLOSED
+    rig.session.apply(Event.ABORT, actor="alice")
+    sender.poll_once()
+    sender.poll_once()
+    assert len(posts.sent) == 1
+
+
+def test_an_unanswered_action_is_watched_only_until_its_order_expires() -> None:
+    posts = Posts()
+    rig, sender = _rig(posts)
+    _unanswered(rig)
+    rig.clock.advance(timedelta(seconds=DEFAULT_ORDER_TTL_S - 2))
+    sender.poll_once()
+    assert sender.watched() == 1
+    rig.clock.advance(timedelta(seconds=2))
+    sender.poll_once()
+    assert sender.watched() == 0  # the actuator makes no call after it
+    rig.session.apply(Event.ABORT, actor="alice")
+    sender.poll_once()
+    assert posts.sent == []
+
+
+def test_an_abort_while_the_action_hangs_does_not_wait_for_it() -> None:
+    posts = Posts()
+    rig, sender = _rig(posts)
+    spy = rig.spies[ActionName.SUSPEND]
+    entered, release = threading.Event(), threading.Event()
+
+    def hung(order: ActionOrder) -> ActionResult:
+        entered.set()
+        release.wait(10)
+        return ActionResult(order.decision_id, ActionName.SUSPEND, False, REMOTE_UNANSWERED)
+
+    spy._apply = hung  # type: ignore[method-assign]
+    decision = _decided(rig)
+    action = threading.Thread(target=rig.engine.execute, args=(decision,), daemon=True)
+    action.start()
+    try:
+        assert entered.wait(5)
+        started = time.monotonic()
+        rig.session.apply(Event.ABORT, actor="alice")
+        assert time.monotonic() - started < 2
+        assert action.is_alive()
+        sender.poll_once()
+        assert len(posts.sent) == 1  # sent while the action still hangs
+    finally:
+        release.set()
+        action.join(5)
+    sender.poll_once()
+    assert len(posts.sent) == 1

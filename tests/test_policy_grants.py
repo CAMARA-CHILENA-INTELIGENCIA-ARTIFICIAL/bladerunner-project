@@ -950,3 +950,44 @@ def test_a_granter_failure_after_a_possible_change_is_unknown(detail: str, answe
         assert sender.ask_contain(S1, UNTIL, wait_s=5) == (answer, detail)
     finally:
         sender.close()
+
+
+def test_a_forced_pass_sends_each_revoke_once() -> None:
+    granter = Granter()
+    sender = _registered(granter, S1, S2)
+    for session_id in (S1, S2):
+        sender.grant_observe(session_id, UNTIL)
+    sender.send_pending()
+    granter.answer = (False, "api_error_503")
+    sender.revoke(S1)
+    sender.send_pending()  # fails: not due again for half a second
+    sender.revoke(S2)
+    granter.orders.clear()
+    sender.send_pending(force=True)
+    assert [(o.session_id, o.action) for o in granter.orders] == [(S2, "revoke"), (S1, "revoke")]
+
+
+def test_a_contain_grant_waits_for_one_revoke_not_for_all_those_due() -> None:
+    """Three revokes to a granter that does not answer would use up the time a promotion waits.
+    The contain order of a revoked session still never leaves."""
+    granter = Granter()
+    others = [f"hs-{n:016x}" for n in range(3)]
+    sender = _registered(granter, S1, *others)
+    for session_id in others:
+        sender.grant_observe(session_id, UNTIL)
+    sender.send_pending()
+    granter.orders.clear()
+    waiters = [_ask_in_background(sender, S1), _ask_in_background(sender, others[2])]
+    for session_id in others:
+        sender.revoke(session_id)
+    sender.send_pending()
+    for waiter in waiters:
+        waiter.join(5)
+    assert [(o.session_id, o.action) for o in granter.orders] == [
+        (others[0], "revoke"),
+        (S1, "grant_contain"),
+        (others[1], "revoke"),
+        (others[2], "revoke"),
+    ]
+    own = [(action, outcome) for s, action, outcome in sender.outcomes() if s == others[2]]
+    assert own[1:] == [("grant_contain", "session_revoked"), ("revoke", "revoked")]

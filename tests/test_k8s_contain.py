@@ -88,14 +88,16 @@ def _envelope(
     isolation: OrderIsolation | None = None,
     now: float = NOW,
     ttl_s: int = DEFAULT_ORDER_TTL_S,
+    session_id: str = SESSION,
+    target: OrderTarget = POD,
 ) -> bytes:
     cancel = action == CANCEL_ACTION
     order = new_order(
         kind=KIND_ACT,
-        session_id=SESSION,
+        session_id=session_id,
         decision_id="dc-1",
         action=action,
-        target=POD,
+        target=target,
         now=now,
         ttl_s=ttl_s,
         scope=None if cancel else scope,
@@ -510,3 +512,129 @@ def test_every_outcome_code_fits_the_answer() -> None:
 
     codes = [v for n, v in vars(contain).items() if n.isupper() and re.fullmatch("[a-z_]+", str(v))]
     assert codes and all(len("partial_" + code) <= 64 for code in codes)
+
+
+# --- two sessions number their decisions alike -----------------------------------------------
+
+OTHER_SESSION = "hs-fedcba9876543210"
+OTHER_POD = OrderTarget(kind="Pod", namespace="agents", name="agent-1", uid="7777-dddd")
+OTHER_SCOPE = OrderScope(OrderObject(OTHER_POD.name, OTHER_POD.uid))
+
+
+def _two_pods() -> ContainSpy:
+    path = "/api/v1/namespaces/agents/pods/agent-1"
+    return ContainSpy(objects={**_objects(), path: _owned(OTHER_POD.name, OTHER_POD.uid)})
+
+
+def test_the_same_decision_number_in_another_session_acts_on_its_own_pod() -> None:
+    spy = _two_pods()
+    actuator = _actuator(spy, _patch_pod)
+    assert actuator.perform(_envelope()).ok
+    other = _envelope(session_id=OTHER_SESSION, target=OTHER_POD, scope=OTHER_SCOPE)
+    assert actuator.perform(other) == Outcome(True, "done")
+    assert [path.rsplit("/", 1)[1] for _, path, _ in spy.calls] == ["agent-0", "agent-1"]
+
+
+def test_a_cancel_of_one_session_leaves_the_next_session_on_the_pod_alone() -> None:
+    spy = _spy()
+    actuator = _actuator(spy, _patch_pod)
+    assert actuator.perform(_envelope(CANCEL_ACTION)) == Outcome(True, "canceled_clean")
+    assert actuator.perform(_envelope(session_id=OTHER_SESSION)) == Outcome(True, "done")
+    assert actuator.perform(_envelope()) == Outcome(False, "canceled")  # its own still counts
+
+
+def test_a_cancel_of_another_session_does_not_stop_a_running_action() -> None:
+    spy = _spy()
+    actuator = _actuator(spy, _patch_pod, _patch_deployment)
+    cancel = _envelope(CANCEL_ACTION, session_id=OTHER_SESSION)
+    replies: list[Outcome] = []
+    _during(spy, "PATCH", lambda: replies.append(actuator.perform(cancel)))
+    assert actuator.perform(_envelope()) == Outcome(True, "done")
+    assert replies == [Outcome(True, "canceled_clean")]
+    assert len(spy.calls) == 2
+
+
+# --- a refusal the hook swallows -------------------------------------------------------------
+
+
+def _careless(*steps: Step) -> Step:
+    """A hook that goes on after each step that fails, as one that records a failed pin does."""
+
+    def run(cluster: ScopedCluster) -> None:
+        for step in steps:
+            try:
+                step(cluster)
+            except Exception:  # noqa: BLE001, S110 - what is tested
+                pass
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("review", "detail"),
+    [
+        ({"status": {"allowed": False}}, "contain_not_bound"),
+        ({}, "rights_unknown"),
+        (Forbidden(403, "POST"), "api_error_403"),
+        (TransportError("x"), "api_unreachable"),
+    ],
+)
+def test_a_swallowed_refusal_of_the_rights_is_final_and_is_the_outcome(
+    review: object, detail: str
+) -> None:
+    """The hook tries again and the API would now say yes: still no write and no success."""
+    spy = _spy(review=review)
+
+    def now_allowed(cluster: ScopedCluster) -> None:
+        spy.review = {"status": {"allowed": True}}
+
+    hook = _careless(_patch_pod, now_allowed, _patch_pod, _patch_deployment)
+    assert _actuator(spy, hook).perform(_envelope()) == Outcome(False, detail)
+    assert spy.calls == []
+    assert len(spy.trace) == 1
+
+
+def test_a_swallowed_scope_mismatch_is_final_and_is_the_outcome() -> None:
+    spy = _spy()
+    envelope = _envelope(scope=OrderScope(FULL.pod, RS))
+    outcome = _actuator(spy, _careless(_patch_pod, _patch_pod)).perform(envelope)
+    assert outcome == Outcome(False, "scope_mismatch")
+    assert spy.calls == []
+
+
+def test_a_swallowed_not_in_scope_is_the_outcome_only_if_nothing_was_written() -> None:
+    objects = {POD_PATH: _owned(POD.name, UID)}
+    envelope = _envelope(scope=OrderScope(FULL.pod))
+    nothing = _actuator(ContainSpy(objects=objects), _careless(_patch_hpa))
+    assert nothing.perform(envelope) == Outcome(False, "not_in_scope")
+    pinned_less = _actuator(ContainSpy(objects=objects), _careless(_patch_hpa, _patch_pod))
+    assert pinned_less.perform(envelope) == Outcome(True, "done")
+
+
+def test_an_action_past_its_deadline_at_its_first_call_asks_the_api_nothing() -> None:
+    clocks, spy = _Clocks(), _spy()
+    slow: Step = lambda cluster: clocks.advance(ACTION_DEADLINE_S)
+    outcome = _actuator(spy, slow, _patch_pod, clocks=clocks).perform(_envelope())
+    assert outcome == Outcome(False, "deadline_exceeded")
+    assert spy.trace == []
+
+
+def test_a_controller_of_another_api_group_is_not_an_owner() -> None:
+    objects = _objects()
+    objects[POD_PATH]["metadata"]["ownerReferences"][0]["apiVersion"] = "example.com/v1"
+    spy = ContainSpy(objects=objects)
+    assert _actuator(spy, _patch_pod).perform(_envelope()) == Outcome(False, "scope_mismatch")
+    assert _actuator(spy, _patch_pod).perform(_envelope(scope=OrderScope(FULL.pod))).ok
+
+
+@pytest.mark.parametrize("status", [204, 302, 408, 500, 504])
+def test_a_status_that_is_not_a_refusal_of_the_api_may_have_applied(status: int) -> None:
+    spy = ContainSpy({POD_PATH: ApiError(status, "PATCH")}, objects=_objects())
+    outcome = _actuator(spy, _patch_pod).perform(_envelope())
+    assert outcome == Outcome(False, f"partial_api_error_{status}")
+
+
+@pytest.mark.parametrize("status", [400, 429])
+def test_a_refusal_of_the_api_applied_nothing(status: int) -> None:
+    spy = ContainSpy({POD_PATH: ApiError(status, "PATCH")}, objects=_objects())
+    assert _actuator(spy, _patch_pod).perform(_envelope()) == Outcome(False, f"api_error_{status}")
