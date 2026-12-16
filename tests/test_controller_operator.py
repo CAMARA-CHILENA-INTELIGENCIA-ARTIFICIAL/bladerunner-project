@@ -429,7 +429,7 @@ def test_an_accepted_extension_moves_the_sensors_expiry_and_a_refused_one_does_n
 
 
 def test_the_ctl_waits_for_the_sensor_attach_too() -> None:
-    """Re-review M6: the ctl's start deadline covers the controller's worst case, part by part,
+    """The ctl's start deadline covers the controller's worst case, part by part,
     so a start it reports as refused or timed out is never completed silently."""
     from bladerunner.controller import ctl, operator
     from bladerunner.controller.wire import DEFAULT_DEADLINE_S
@@ -448,7 +448,7 @@ def test_the_ctl_waits_for_the_sensor_attach_too() -> None:
     assert ctl.START_DEADLINE_S >= worst + 10
 
 
-# --- e3 fix round 1 -------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------------------
 
 
 def declaring_rig() -> tuple[Engine, FakeSensors, dict[str, Any], list[tuple[str, object]]]:
@@ -484,7 +484,7 @@ def test_the_sensors_ready_names_the_sensor_and_its_target_container() -> None:
 
 
 def test_a_start_whose_reading_does_not_start_is_rolled_back() -> None:
-    """e3 review M1: a session is never left observing with nobody reading its sensor."""
+    """A session is never left observing with nobody reading its sensor."""
     engine, sensors, handlers, declared = declaring_rig()
     sensors.refuse_start = RuntimeError("can't start new thread")
     with pytest.raises(RequestRefused, match="not_started"):
@@ -499,7 +499,7 @@ def test_a_start_whose_reading_does_not_start_is_rolled_back() -> None:
 
 
 def test_a_start_not_marked_ready_records_the_sensor_it_leaves() -> None:
-    """e3 review M2: a rolled-back session whose sensor runs on says so in its evidence."""
+    """A rolled-back session whose sensor runs on says so in its evidence."""
     engine, _sensors, handlers, declared = declaring_rig()
     engine.answers["session.sensors_ready"] = RequestRefused("bad_state")
     with pytest.raises(RequestRefused, match="not_started"):
@@ -524,7 +524,7 @@ def test_a_refused_attach_records_nothing_about_a_sensor() -> None:
     assert declared == []
 
 
-# --- e3 fix round 2 (re-review M-4) ---------------------------------------------------------------
+# --- --------------------------------------------------------------
 
 
 def test_an_accepted_extension_whose_sensor_cannot_follow_is_declared_and_answered() -> None:
@@ -561,11 +561,11 @@ def test_an_extension_sensor_that_is_not_attached_is_declared_for_the_current_ge
     assert declared == [_left("extension_sensor_not_attached", 2)]
 
 
-# --- fix wave W7: a session nobody reads is not left open --------------------------------------
+# --- a session nobody reads is not left open --------------------------------------
 
 
 def test_an_open_session_with_no_reader_is_declared_reader_lost_and_aborted() -> None:
-    """Final review I-4: after a controller restart the engine still holds the session, but no
+    """After a controller restart the engine still holds the session, but no
     one reads its sensor: it is declared UNAVAILABLE reader_lost and aborted at the next open."""
     engine, ingest, sensors, handlers = sensor_rig()
     engine.answers["session.open"] = OPENED
@@ -644,7 +644,7 @@ def test_the_controller_runtime_checks_the_readers_at_its_start(tmp_path: Any) -
 def test_a_sensor_attached_after_a_racing_close_is_logged_with_its_pod(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Final review m-10 (W11): a close lands while the open attaches; the engine has closed the
+    """A close lands while the open attaches; the engine has closed the
     session, so sensor_left_attached cannot go on its record: the controller's log names the
     session, the sensor and the pod instead (declared in docs/deployment.md)."""
     engine, ingest, _, handlers = sensor_rig()
@@ -719,7 +719,7 @@ def test_an_open_aborts_a_bounded_number_of_lost_sessions() -> None:
 
 
 def test_the_start_check_aborts_every_lost_session_and_fails_when_an_abort_fails() -> None:
-    """Re-review M7: an abort the engine does not take leaves the session unread; the start
+    """An abort the engine does not take leaves the session unread; the start
     check raises, so ``check_readers`` tries it again."""
     from bladerunner.controller.operator import operator_service
 
@@ -743,7 +743,7 @@ def test_the_start_check_aborts_every_lost_session_and_fails_when_an_abort_fails
 
 
 def test_a_start_the_ctl_gave_up_on_points_at_hunt_status() -> None:
-    """Re-review M6: if the ctl's deadline passes, the open may still complete in the
+    """If the ctl's deadline passes, the open may still complete in the
     controller; the operator is told where to find it, never only 'unreachable'."""
     import io
     import socket

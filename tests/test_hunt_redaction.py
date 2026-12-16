@@ -382,7 +382,8 @@ def test_a_fingerprint_depends_on_the_secret_and_on_the_key() -> None:
     first = fingerprint(SECRET)
     assert redact({"password": SECRET}) == {"password": first}
     assert redact(f"password={SECRET}") == f"password={first}"
-    assert redact(f"password=''{SECRET}''") == f"password=''{first}''"
+    # the second quote is glued to the secret, so the value runs from it to the end
+    assert redact(f"password=''{SECRET}''") == f"password=''{fingerprint(SECRET + chr(39) * 2)}"
     other = redact({"password": "other"})  # pragma: allowlist secret - dummy value
     assert other["password"] != first
     assert redact({"password": SECRET}, b"another key")["password"] != first
@@ -1257,6 +1258,116 @@ def test_a_secret_cut_by_the_normalizer_is_hidden_whole(name: str) -> None:
         assert record["quoted"].startswith("a" * 100)
 
 
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_a_quoted_value_cut_inside_leaves_no_prefix(quote: str) -> None:
+    """A quoted value may hold spaces: once the normalizer's cut takes its closing quote, the cut
+    hides from its opening quote, not from the last space only."""
+    item = "pa" + "ss=" + quote + "plover quartz zephyr walrus" + quote
+    stored = pipeline({"t": cut_text(item, len("pass=") + len("plover quartz ze") + 1)})
+    record = stored["fields"]["t"]
+    assert record["truncated"] is True
+    written = json.dumps(stored)
+    assert "plover" not in written and "quartz" not in written
+    assert record["quoted"].startswith("a" * 100)
+
+
+@pytest.mark.parametrize("key", ["password", "PASSWORD", "DB_PASSWORD", "api_key", "token"])
+@pytest.mark.parametrize("sep", [": ", ":"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("value", ["hunter2", "correct horse battery"])
+@pytest.mark.parametrize("closed", [True, False])
+def test_a_quoted_colon_value_is_omitted_whole(
+    key: str, sep: str, quote: str, value: str, closed: bool
+) -> None:
+    """The controller's twin of the sensor's rule: a quoted value after ``NAME:``, with spaces or
+    not, closed or open to the text's end, keeps none of its words, as text and as an argument."""
+    item = key + sep + quote + value + (quote if closed else "")
+    for stored in (pipeline({"t": item}), redact(["run", text_record(item)])):
+        written = json.dumps(stored)
+        assert [word for word in value.split() if word in written] == []
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "KEY_PATH=x SSH_" + "KEY='C:\\' TO" + "KEN='plover'",
+        "SSH_" + "KEY='C:\\keys\\' ; DB_PASS" + "WORD='plover quartz'",
+        "pa" + "ss='C:\\' token: 'plover quartz'",
+        "pa" + 'ss="abc"plover quartz',
+        "pa" + "ss='it\\'s plover quartz'",
+        "pass" + "word: 'a\\' plover quartz'",
+        "pa" + "ss='a\\' plover quartz' after",
+        "PASS" + "WORD='hunter2'&&TO" + "KEN=' plover quartz'",
+        "pa" + "ss='x'&&to" + 'ken="users\' plover quartz"',
+    ],
+)
+def test_a_quoted_value_ending_in_a_backslash_does_not_swallow_the_next_value(item: str) -> None:
+    """The controller's twin, uncut and with the normalizer's cut inside the last value."""
+    for stored in (
+        pipeline({"t": item}),
+        redact(["run", text_record(item)]),
+        pipeline({"t": cut_text(item, len(item) - 3)}),
+    ):
+        written = json.dumps(stored)
+        assert "plover" not in written and "quartz" not in written
+
+
+@pytest.mark.parametrize("item", ["pa" + "ss='hunter2':plover", "pass" + 'word: "abc":plover'])
+def test_a_colon_glued_after_a_close_does_not_end_the_value(item: str) -> None:
+    """The controller's twin: ``:`` is not a shell operator, so a quote glued to ``:`` and more
+    text does not close the value."""
+    for stored in (pipeline({"t": item}), redact(["run", text_record(item)])):
+        written = json.dumps(stored)
+        assert "plover" not in written
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "pass" + "word = plover",
+        "pass" + "word =plover",
+        "pass" + "word= 'plover quartz'",
+        "pa" + "ss ='plover quartz'",
+        "api" + "_key = 'plover quartz'",
+        "TO" + 'KEN\t=\t"plover quartz"',
+    ],
+)
+def test_spaces_around_the_equals_sign_do_not_reveal_the_value(item: str) -> None:
+    """The controller's twin: spaces or tabs around ``=`` do not reveal the value."""
+    for stored in (pipeline({"t": item}), redact(["run", text_record(item)])):
+        written = json.dumps(stored)
+        assert "plover" not in written and "quartz" not in written
+
+
+@pytest.mark.parametrize(
+    "head", ["pass" + "word: {q}", "pa" + "ss={q}", "{{{q}pass" + "word{q}: {q}"]
+)
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_an_escaped_quote_does_not_end_a_quoted_secret(head: str, quote: str) -> None:
+    """The controller's twin: an escaped quote inside a quoted value does not end it, uncut and
+    at a cut."""
+    inner = " plover quartz zephyr walrus" if quote == '"' else "s plover quartz zephyr walrus"
+    item = head.format(q=quote) + "a\\" + quote + inner + quote
+    for stored in (
+        pipeline({"t": item}),
+        redact(["run", text_record(item)]),
+        pipeline({"t": cut_text(item, len(item) - 8)}),
+    ):
+        written = json.dumps(stored)
+        assert "plover" not in written and "quartz" not in written
+
+
+@pytest.mark.parametrize(("stray", "quote"), [("it's ", "'"), ('say "hi ', '"')])
+def test_a_stray_quote_before_the_value_does_not_reveal_a_cut_quoted_value(
+    stray: str, quote: str
+) -> None:
+    secret = stray + "pa" + "ss=" + quote + "plover quartz zephyr walrus" + quote
+    kept = len(stray) + len("pass=") + len("plover quartz ze") + 1
+    stored = pipeline({"t": cut_text(secret, kept)})
+    written = json.dumps(stored)
+    assert "plover" not in written and "quartz" not in written
+
+
 def test_only_the_word_at_the_cut_is_hidden() -> None:
     stored = pipeline({"t": " " * (LIMITS.text - 100) + "z" * 200})
     assert re.fullmatch(" " * (LIMITS.text - 100) + PRINT, stored["fields"]["t"]["quoted"])
@@ -1324,7 +1435,7 @@ def test_a_key_that_the_note_path_cuts_is_hidden() -> None:
     assert re.search(rf"\['{PRINT}'\]$", note)
 
 
-# --- final fix wave: attached logins, capitalized pairs, key kinds, and commands ------------------
+# --- attached logins, capitalized pairs, key kinds, and commands ------------------
 
 
 @pytest.mark.parametrize(

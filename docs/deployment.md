@@ -38,7 +38,7 @@ What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerf
 
 | Deployment | Containers | ServiceAccount and token | Keys |
 |---|---|---|---|
-| `bladerunner-controller` (1 replica, `Recreate`) | `controller` (target resolver, sensor ingest: normalizer and one redaction worker per session, operator socket) and `engine` (sessions, policy engines, signature verifier, nonce store, evidence, cancel sender) | `bladerunner-controller`; the token is projected into the `controller` container only | the `engine` mounts `K_act`, `K_grant` and the immutable `bladerunner-signer` ConfigMap; the `controller` mounts none |
+| `bladerunner-controller` (1 replica, `Recreate`) | `controller` (target resolver, sensor ingest: normalizer and one redaction worker per session, operator socket) and `engine` (sessions, policy engines, signature verifier, nonce store, evidence, cancel sender) | `bladerunner-controller`; the token is projected into the `controller` container only | the `engine` mounts `K_act`, `K_grant` and the immutable `bladerunner-signer-<10 hex>` ConfigMap; the `controller` mounts none |
 | `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings and the session Roles `br-<session>-observe` and `br-<session>-contain` (`escalate` and `bind` on roles, bounded by the `bladerunner-session-role` and `bladerunner-session-rolebinding` admission policies), and reads what a contain grant names (`get` pods, ReplicaSets and Deployments, `list` HPAs); it binds no cluster role | `K_grant` |
 | `bladerunner-actuator` | `actuator` | `bladerunner-actuator`: nothing at rest | `K_act` |
 
@@ -167,13 +167,19 @@ to `hunt extend` when it cannot even start), and the extension stands. A sensor 
 heartbeats or terminates, or whose pod is gone (`target_gone`), is declared UNAVAILABLE in the
 evidence; a heartbeat that reports a poll longer than 10 s (`poll_s`: processes may have come and
 gone unseen) is declared DEGRADED `scan_slow`; a poll between 2 s and 10 s is not declared, and
-a scan that leaves cmdlines for the next one (its 8 MiB read budget) is declared DEGRADED by the
-sensor. The controller's config is an immutable ConfigMap named by the hash of its content,
-`bladerunner-controller-config-<10 hex>`: the kubelet keeps an immutable ConfigMap it has read
-under its name, so new content needs a new name. `scripts/build_images.py --write-policy` renames
-it in `configmaps.yaml` and `controller.yaml`, and `deploy/kind/up.sh` deletes the earlier ones
-once the controller runs on the new one. So never `kubectl rollout undo` the controller (its
-previous ConfigMap is gone): redeploy the previous manifests instead.
+a scan that leaves cmdlines for a later one (its 8 MiB read budget) is declared DEGRADED by the
+sensor; half of each scan's reads go to the processes checked longest ago, so a flood of new
+processes delays a re-check by a bounded number of scans. Each process's config
+(`bladerunner-signer`, `bladerunner-controller-config`, `bladerunner-engine-config`,
+`bladerunner-granter-config` and `bladerunner-actuator-config`) is an immutable ConfigMap named by
+the hash of its content, `<prefix>-<10 hex>`: the kubelet keeps an immutable ConfigMap it has read
+under its name, and `kubectl apply` refuses new content under an old name, so new content needs a
+new name. After editing a config in `configmaps.yaml`, run
+`python scripts/build_images.py --write-config-names` (it builds nothing) to rename it there and in
+the Deployments that mount it; `--write-policy` does the same after a new sensor image.
+`deploy/kind/up.sh` deletes the earlier names of each prefix once the pods run on the new ones. So
+never `kubectl rollout undo` a Deployment (its previous ConfigMap is gone): redeploy the previous
+manifests instead.
 
 ```bash
 # 1. The image (from the repository root), then load it into the cluster.
@@ -213,7 +219,8 @@ whether it succeeds or fails, and keeps one file: that kubeconfig, at
 integration tests as `BLADERUNNER_IT_KUBECONFIG`. `bash deploy/kind/down.sh` deletes that cluster
 only. The integration tests run against it with `pytest -m integration` (deselected by default)
 or `python scripts/verify.py --require-integration`, which is NOT RUN without the cluster;
-`python scripts/verify.py --integration-only` runs that check alone (the CI job). The gate and the
+`python scripts/verify.py --integration-only` runs that check and the cluster demo (a `demo`
+row) alone, as the CI job does. The gate and the
 tests use kind and kubectl only if their sha256 is the pin of this OS in
 `spikes/containment/pins.json`. Each new huntable namespace needs its own controller, granter and
 CCHIA Role and RoleBinding.

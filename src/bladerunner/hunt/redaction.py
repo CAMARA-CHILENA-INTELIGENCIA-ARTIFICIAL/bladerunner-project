@@ -46,8 +46,8 @@ is kept (``key_collision: fields``), and an event that still does not validate i
 other payload with such keys is refused: no key is ever renamed.
 
 What the normalizer cut is hidden where a secret can have been split: the word at the end of a
-text it cut (``truncated``), and in a note, every key it changed (``~`` and its mark) and the key
-that the length of the path cut.
+text it cut (``truncated``), or from the opening of a quoted value the cut left open, and in a
+note, every key it changed (``~`` and its mark) and the key that the length of the path cut.
 
 The input is hostile: reading it must take linear time. While a pattern runs, no other thread does,
 so a slow one would also delay whoever wants to abort the session.
@@ -181,9 +181,14 @@ _BEFORE_VALUE = re.compile(r"\s*(?:(?:bearer|basic)\s+)?", re.IGNORECASE)
 _WORD = re.compile(r"(?:\S*[^\s\"'])?")
 # A quote can be tripled or, inside other quotes, doubled. An empty value also has two quotes.
 _QUOTE = re.compile(r"""(["'])(?:\1\1|\1(?=[^\s"',;}\])]))?""")
+# A quoted value ends at the first quote of its kind followed by the end, a space or one of
+# ``,;}])&|<>``; inside double quotes a backslash escapes the next character. A first quote of
+# its kind glued to more text, or, inside single quotes, after an odd run of backslashes, runs the
+# value to the end, which hides every reading. The pod sensor reads quotes the same way, and the
+# cut rule too, except that there only ``,;}])`` may follow a closing quote.
 _UNTIL_QUOTE = {
-    '"': re.compile(r'(?:[^"\\]+|\\.)*', re.DOTALL),
-    "'": re.compile(r"(?:[^'\\]+|\\.)*", re.DOTALL),
+    '"': re.compile(r'(?:[^"\\]+|\\.?)*(?:(?="(?:[\s,;}\])&|<>]|\Z))|.*)', re.DOTALL),
+    "'": re.compile(r"(?:[^'\\]+|\\\\|\\(?!'))*(?:(?='(?:[\s,;}\])&|<>]|\Z))|.*)", re.DOTALL),
 }
 # JSON values that are not secrets.
 _LITERAL = re.compile(r"(?:null|true|false)(?=\s*[,}\]])")
@@ -257,7 +262,7 @@ class Redactor:
             if record["truncated"] is True:
                 # The normalizer cut it: the word at the cut can be part of a secret that no
                 # pattern sees whole, so it is hidden.
-                start = _start_of_last_word(text)
+                start = _start_of_cut(text)
                 redacted = self._redact_text(text[:start], is_argument)
                 if start < len(text):
                     redacted += self._fingerprint(text[start:])
@@ -486,15 +491,61 @@ def _is_plain(payload: object) -> bool:
     return True
 
 
-def _start_of_last_word(text: str) -> int:
-    """Where the run of non-space characters at the end of ``text`` starts.
+# The end of an assignment's name, ``key=`` or ``key:`` (a JSON key's closing quote too): a cut
+# reads the quotes again from the last one, so a stray quote before it cannot pair with the
+# opening quote of its value. A copy of this rule is in the other redaction stage.
+_ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
+
+
+def _open_quote(text: str, begin: int) -> int:
+    """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
+    ``begin`` as the patterns read them but closing fewer: a value closes at the first quote of
+    its kind followed by a space or one of ``,;}])`` (not by the cut, whose next character is
+    unknown, and not by ``&|<>``, which the patterns also accept: a cut only hides more), and
+    inside double quotes a backslash escapes the next character. A value opens at the start of
+    the word glued to its opening quote. A first such
+    quote glued to more text, or, inside single quotes, after an odd run of backslashes (a shell
+    ends the value there and a language that escapes it does not), leaves the value open to the
+    end, which hides every reading. ``len(text)`` when none is open."""
+    quote, opened, escaped, backslashes = "", len(text), False, 0
+    for index in range(begin, len(text)):
+        char = text[index]
+        if escaped:
+            escaped = False
+        elif quote:
+            if char == "\\" and quote == '"':
+                escaped = True
+            elif char == quote:
+                if backslashes % 2 or not (
+                    index + 1 < len(text)
+                    and (text[index + 1].isspace() or text[index + 1] in ",;}])")
+                ):
+                    return opened  # glued to more text, or ``\'``: open to the end
+                quote = ""
+        elif char in "'\"":
+            quote, opened = char, index
+            while opened > begin and text[opened - 1] not in " \t\n=:,;{}[]()\"'":
+                opened -= 1  # a word glued to the quote is part of the value (``x'a b'``)
+        backslashes = backslashes + 1 if char == "\\" else 0
+    return opened if quote else len(text)
+
+
+def _start_of_cut(text: str) -> int:
+    """Where the part of a cut ``text`` to hide starts: the earliest of the start of its last word
+    (the run of non-space characters at its end), the opening of a quoted value still open at the
+    cut, read from the text's start, and the same read from the last assignment's name, which a
+    stray quote earlier in the text cannot hide. A quoted value may hold spaces.
 
     It is hidden whole, however long: any bound would split a secret that straddles it.
     """
     start = len(text)
     while start > 0 and not text[start - 1].isspace():
         start -= 1
-    return start
+    mark = None
+    for mark in _ASSIGNMENT_MARK.finditer(text):
+        pass
+    after_mark = _open_quote(text, mark.end()) if mark is not None else len(text)
+    return min(start, _open_quote(text, 0), after_mark)
 
 
 def _cut(text: str) -> str:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess  # nosec B404 - runs bash on the repo's own helper with fixed arguments
+import sys
 from pathlib import Path
 
 import pytest
@@ -121,6 +122,40 @@ def test_the_tools_are_those_of_this_os(uname: str, key_os: str, folder: str, ex
     assert found["EXE"] == exe
 
 
+@pytest.mark.parametrize(
+    ("uname", "windows"),
+    [("MINGW64_NT-10.0-19045", True), ("MSYS_NT-10.0-19045", True), ("Linux", False)],
+)
+def test_lib_sh_picks_the_windows_venv_only_on_windows(
+    uname: str, windows: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On WSL the repository's Windows venv is reachable and executable by interop, but it cannot
+    read the /mnt/c paths the scripts hand it: lib.sh takes ``.venv/Scripts/python.exe`` only on
+    Windows, and on Linux ``.venv/bin/python``. Run on a copy of the scripts that holds both
+    venvs, so the answer does not depend on the venv of the machine that runs the test."""
+    monkeypatch.delenv("PYTHON", raising=False)
+    for script in (KIND_DIR / "lib.sh", SPIKE_PINS.with_name("tools.sh")):
+        copy = tmp_path / script.relative_to(ROOT)
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(script.read_bytes())
+    for python in ("Scripts/python.exe", "bin/python"):
+        fake = tmp_path / ".venv" / python
+        fake.parent.mkdir(parents=True)
+        fake.write_bytes(b"#!/bin/sh\n")
+        fake.chmod(0o755)
+    command = (
+        f"uname() {{ echo {uname}; }}; "
+        f'source "{_posix(tmp_path / "deploy" / "kind" / "lib.sh")}"; echo "PYTHON=$PYTHON"'
+    )
+    proc = subprocess.run(
+        [_bash(), "-c", command], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    found = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+    expected = "/.venv/Scripts/python.exe" if windows else "/.venv/bin/python"
+    assert found["PYTHON"].endswith(expected), found["PYTHON"]
+
+
 def test_every_tool_of_both_oses_is_pinned() -> None:
     downloads = json.loads(SPIKE_PINS.read_text(encoding="utf-8"))["downloads"]
     for key in ("kind", "kubectl"):
@@ -171,7 +206,7 @@ def _up_lines() -> list[str]:
 
 
 def test_up_restarts_the_controller_and_the_granter_after_the_policy() -> None:
-    """c4a2 review M1: the policy files are mounted with subPath, which never sees a ConfigMap
+    """The policy files are mounted with subPath, which never sees a ConfigMap
     update, so a policy change needs a rollout restart."""
     lines = _up_lines()
     policy = max(i for i, line in enumerate(lines) if "policy.yaml" in line and " apply " in line)
@@ -185,7 +220,7 @@ def test_up_restarts_the_controller_and_the_granter_after_the_policy() -> None:
 
 
 def test_up_removes_its_temporary_folder_on_exit_whatever_happens() -> None:
-    """c4a2 review M3: the trap is set as soon as the folder exists, before any key is
+    """The trap is set as soon as the folder exists, before any key is
     written to it, so a failed Secret creation removes the key too."""
     lines = _up_lines()
     made = next(i for i, line in enumerate(lines) if line.startswith('work="$(scratch)"'))
@@ -207,7 +242,7 @@ def test_up_keeps_only_the_isolated_kubeconfig_at_its_documented_path() -> None:
 def test_the_integration_tests_use_the_gates_pinned_tools(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """c4a2 review M2: a kubectl that is not the pinned one is never used by the tests."""
+    """A kubectl that is not the pinned one is never used by the tests."""
     from tests.integration import cluster
 
     impostor = tmp_path / "kubectl"
@@ -218,9 +253,8 @@ def test_the_integration_tests_use_the_gates_pinned_tools(
 
 
 def test_up_prunes_the_controller_configs_of_earlier_contents() -> None:
-    """e3 review I2 and concern 4: a new content is a new immutable ConfigMap name; once the
-    controller runs on it, up.sh deletes the earlier ones (the -v2 of e3 and the unsuffixed
-    one before it included)."""
+    """A new content is a new immutable ConfigMap name; once the controller runs on it, up.sh
+    deletes the earlier ones, the old fixed names included."""
     lines = _up_lines()
     rolled = max(i for i, line in enumerate(lines) if "rollout status" in line)
     prune = [i for i, line in enumerate(lines) if "bladerunner-controller-config" in line]
@@ -228,10 +262,18 @@ def test_up_prunes_the_controller_configs_of_earlier_contents() -> None:
     text = "\n".join(lines[min(prune) :])
     assert "delete configmap" in text
     assert "$current" in text  # the rendered name is kept
+    loop = re.search(r"for prefix in ([^;]+);", text.replace("\\\n", " "))
+    assert loop, "up.sh has no prune loop over the prefixes"
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import build_images
+    finally:
+        sys.path.pop(0)
+    assert set(loop.group(1).split()) == set(build_images.CONFIGS)
 
 
 def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
-    """V1 fix wave V8 (security M5): with a policy binding missing, the granter can bind itself
+    """With a policy binding missing, the granter can bind itself
     anything and the controller can attach anything. After applying the manifests, up.sh reads
     each of the three bindings back and stops unless it exists with ``Deny``."""
     lines = _up_lines()
@@ -254,7 +296,7 @@ def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
 
 
 def test_up_checks_what_each_policy_binding_binds_and_the_attach_selector() -> None:
-    """V1 fix wave round 2 (review M-6): a binding with the right name but another policyName, or
+    """A binding with the right name but another policyName, or
     a sensor-attach binding whose paramRef selects other RoleBindings, is not the deployment's."""
     text = "\n".join(_up_lines())
     assert "{.spec.policyName}" in text

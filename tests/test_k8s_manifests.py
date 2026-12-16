@@ -64,6 +64,17 @@ def _named(kind: str, name: str) -> dict[str, Any]:
     return matches[0]
 
 
+def _config(prefix: str) -> dict[str, Any]:
+    """The immutable ConfigMap ``prefix``, named ``<prefix>-<10 hex>``."""
+    matches = [
+        d
+        for d in _of("ConfigMap")
+        if re.fullmatch(re.escape(prefix) + "-[0-9a-f]{10}", d["metadata"]["name"])
+    ]
+    assert len(matches) == 1, f"ConfigMap/{prefix}-*: {len(matches)} found"
+    return matches[0]
+
+
 def _huntable() -> list[str]:
     path = ROOT / "policies" / "namespaces.json"
     if path.is_file():
@@ -268,7 +279,8 @@ def test_the_engine_mounts_the_signer_configmap_and_shares_only_a_socket_folder(
     signer = [
         n
         for n in _mounts(engine)
-        if volumes[n].get("configMap", {}).get("name") == "bladerunner-signer"
+        if volumes[n].get("configMap", {}).get("name")
+        == _config("bladerunner-signer")["metadata"]["name"]
     ]
     assert len(signer) == 1
     shared = _mounts(engine) & _mounts(controller)
@@ -277,9 +289,7 @@ def test_the_engine_mounts_the_signer_configmap_and_shares_only_a_socket_folder(
     assert spec.get("shareProcessNamespace", False) is False
     uids = {c["name"]: c["securityContext"]["runAsUser"] for c in spec["containers"]}
     assert uids["engine"] != uids["controller"]
-    engine_config = json.loads(
-        _named("ConfigMap", "bladerunner-engine-config")["data"]["config.json"]
-    )
+    engine_config = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
     assert engine_config["controller_uid"] == uids["controller"]
 
 
@@ -321,7 +331,7 @@ def test_every_container_is_restricted() -> None:
 
 
 def test_the_signer_configmap_is_immutable_and_names_the_image_ssh_keygen() -> None:
-    signer = _named("ConfigMap", "bladerunner-signer")
+    signer = _config("bladerunner-signer")
     assert signer["immutable"] is True
     assert json.loads(signer["data"]["config.json"]) == {"ssh_keygen": "/usr/bin/ssh-keygen"}
 
@@ -435,7 +445,7 @@ def test_the_rolebinding_shape_policy_limits_the_granter() -> None:
 
 
 def test_only_the_granter_sets_the_label_the_sensor_attach_policy_selects() -> None:
-    """V1 fix wave V7 (code M-7): the sensor-attach policy's parameter is every RoleBinding of the
+    """The sensor-attach policy's parameter is every RoleBinding of the
     namespace labelled ``bladerunner.io/mode=observe``; a labelled binding to any other role,
     made by someone else, would deny every attach there. The rolebinding policy matches every
     binding that carries a bladerunner session or mode label, so only the granter makes one."""
@@ -528,9 +538,7 @@ def test_the_sessions_evidence_lives_in_the_engine_and_the_controller_knows_no_k
     assert _volume_mounts(controller)["resolver-socket"].get("readOnly", False) is False
     assert "emptyDir" in volumes["resolver-socket"]
     controller_config = json.loads(_controller_config()["data"]["config.json"])
-    engine_config = json.loads(
-        _named("ConfigMap", "bladerunner-engine-config")["data"]["config.json"]
-    )
+    engine_config = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
     assert not [k for k in controller_config if "key" in k or k.startswith("k_")]
     assert not [v for v in controller_config.values() if "/keys/" in str(v)]
     assert "evidence_dir" not in controller_config
@@ -751,7 +759,7 @@ def test_the_cchia_account_only_gets_and_lists_in_the_huntable_namespaces() -> N
         assert doc["spec"]["template"]["spec"].get("serviceAccountName") != "bladerunner-cchia"
 
 
-# --- e3 fix round 1: a fresh sensor per signed extension ------------------------------------------
+# --- a fresh sensor per signed extension ------------------------------------------
 
 
 def test_the_sensor_attach_policy_admits_one_numbered_sensor_per_extension() -> None:
@@ -769,7 +777,7 @@ def test_the_sensor_attach_policy_admits_one_numbered_sensor_per_extension() -> 
     assert rules["a patch adds one sensor"] == "size(variables.added) == 1"
 
 
-# --- e3 fix round 1 (review I2): the controller's immutable config is named by its content -------
+# --- The controller's immutable config is named by its content -------
 
 CONTROLLER_CONFIG = "bladerunner-controller-config-"
 
@@ -799,7 +807,51 @@ def test_the_controllers_config_is_named_by_the_hash_of_its_content() -> None:
     ]
 
 
-# --- fix wave W1: the sensor-attach policy admits one sensor per pod -----------------------------
+# Each immutable ConfigMap and the Deployments that mount it.
+IMMUTABLE_CONFIGS = {
+    "bladerunner-signer": ["bladerunner-controller"],
+    "bladerunner-controller-config": ["bladerunner-controller"],
+    "bladerunner-engine-config": ["bladerunner-controller"],
+    "bladerunner-granter-config": ["bladerunner-granter"],
+    "bladerunner-actuator-config": ["bladerunner-actuator"],
+}
+
+
+def _of_prefix(prefix: str, names: list[str]) -> list[str]:
+    return [n for n in names if re.fullmatch(re.escape(prefix) + r"(?:-[0-9a-z]+)?", n)]
+
+
+@pytest.mark.parametrize("prefix", sorted(IMMUTABLE_CONFIGS))
+def test_every_immutable_config_is_named_by_the_hash_of_its_content(prefix: str) -> None:
+    """The kubelet keeps an immutable ConfigMap it read under its name, and ``kubectl apply``
+    refuses a new content under an old name: each one is named by its content, and each
+    Deployment that mounts it names only the current one."""
+    import hashlib
+
+    (config,) = [c for c in _of("ConfigMap") if _of_prefix(prefix, [c["metadata"]["name"]])]
+    assert config["immutable"] is True
+    canonical = json.dumps(
+        json.loads(config["data"]["config.json"]), sort_keys=True, separators=(",", ":")
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:10]
+    assert config["metadata"]["name"] == f"{prefix}-{digest}"
+    for deployment in IMMUTABLE_CONFIGS[prefix]:
+        spec = _named("Deployment", deployment)["spec"]["template"]["spec"]
+        named = [v["configMap"]["name"] for v in spec["volumes"] if "configMap" in v]
+        assert _of_prefix(prefix, named) == [config["metadata"]["name"]], deployment
+
+
+def test_no_immutable_configmap_has_a_fixed_name() -> None:
+    """Every immutable ConfigMap ends in the 10 hex of its content, and is one of the known ones
+    (``scripts/build_images.py`` renames those and ``deploy/kind/up.sh`` prunes them)."""
+    immutable = [c["metadata"]["name"] for c in _of("ConfigMap") if c.get("immutable")]
+    assert immutable
+    for name in immutable:
+        assert re.fullmatch(r".+-[0-9a-f]{10}", name), name
+        assert name.rsplit("-", 1)[0] in IMMUTABLE_CONFIGS, name
+
+
+# --- the sensor-attach policy admits one sensor per pod -----------------------------
 
 
 def test_the_sensor_attach_policy_admits_no_sensor_while_another_has_not_terminated() -> None:
@@ -819,7 +871,7 @@ def test_the_sensor_attach_policy_admits_no_sensor_while_another_has_not_termina
         assert needle in live, needle
 
 
-# --- fix wave W2: the sensor goes to a namespace that enforces restricted ------------------------
+# --- the sensor goes to a namespace that enforces restricted ------------------------
 
 
 def test_the_sensor_attach_policy_needs_a_restricted_namespace() -> None:
@@ -833,7 +885,7 @@ def test_the_sensor_attach_policy_needs_a_restricted_namespace() -> None:
         assert needle in rules[message], needle
 
 
-# --- fix wave W4: the sensor-attach policy pins the remaining fields ------------------------------
+# --- the sensor-attach policy pins the remaining fields ------------------------------
 
 
 def test_the_sensor_attach_policy_pins_the_termination_message_and_the_pull_policy() -> None:

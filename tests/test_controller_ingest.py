@@ -257,7 +257,7 @@ def test_the_ingest_checks_its_limits_and_the_engine_answer() -> None:
     ingest.close("s-1")  # closing twice is harmless
 
 
-# --- e3 fix round 2 (re-review M-2): which sensor read each record, and each extension's sensor --
+# --- which sensor read each record, and each extension's sensor --
 
 
 @pytest.mark.parametrize("transport", TRANSPORTS)

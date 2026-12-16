@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Kind tests that show the declared residual of the session admission policies: with the
+  binding of `bladerunner-session-role` or `bladerunner-session-rolebinding` deleted, the granter
+  makes an arbitrary Role or binds it to itself. Each test restores the binding and waits until
+  the policy denies again. A kind test also shows a retried observe grant meeting the session's
+  Role (409): the same order is `already_granted`, another Role is `role_mismatch`.
 - Signed promotion and a scoped contain grant (ADR-015). A session always opens in `observe` and
   reaches `enforce` only through `bladerunner-ctl hunt promote`, signed by an `operator` or
   `security` principal; at the promotion the granter creates one Role per session, scoped to the
@@ -220,7 +225,80 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (a `test` on `/metadata/uid` first), and refuses a pod that declares uid or gid 61000
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
+### Changed
+- `scripts/verify.py --integration-only` (the CI integration job) also runs the cluster demo, as a
+  `demo` row after the integration tests; a `NOT RUN` demo fails the job.
+- `deploy/kind/lib.sh` takes the Windows venv (`.venv/Scripts/python.exe`) only in Git Bash on
+  Windows. On WSL it was taken by interop and could not read the `/mnt/c` paths, so `up.sh`
+  failed; the cluster demo now runs on WSL with a Linux venv (`docs/testing.md`).
+- `scripts/build_images.py --write-policy` computes the policy, the config and every rename before
+  it writes any file, so a failure leaves the manifests as they were.
+- The integration tests signal the pod sensor from a forked child once the `kubectl exec` has
+  ended. The exec used to end with 137 now and then: when the sensor (its container's main
+  process) dies, the runtime kills every process left in that container.
+- A test fails if a tracked file names the project's private planning process or points inside
+  its private folder; internal review and design ids were removed from comments and docstrings.
+- Every immutable ConfigMap of `bladerunner-system` (signer, controller, engine, granter and
+  actuator configs) is named by the hash of its content, `<prefix>-<10 hex>`; before, only the
+  controller's was, and a change to another one was refused by `kubectl apply` or never reached a
+  new pod, since the kubelet keeps an immutable ConfigMap under its name.
+  `scripts/build_images.py --write-config-names` renames them in `configmaps.yaml` and in the
+  Deployments that mount them without building an image (`--write-policy` does it too), and
+  `deploy/kind/up.sh` deletes the earlier names of each one once the pods run on the new ones.
+
 ### Security
+- A `:` right after a closing quote no longer ends a quoted value, in the pod sensor and in the
+  controller: `:` is not a shell operator, so `pass='hunter2':plover` is one value to a shell and
+  is omitted whole, where `:plover` stayed visible. The cut rule was already unaffected. The pod
+  sensor image is rebuilt with this and the redaction and scan-budget changes below: new sensor
+  image digest in the sensor-attach policy and the controller's config.
+- The pod sensor no longer writes the start of a secret that one of its bounds cut. Where an argv
+  item is cut (over 4096 characters, or a cmdline over the bytes the sensor reads, 1 KiB once a
+  scan's argv budget is spent), the word at the cut is omitted whole before the `[truncated]`
+  mark, or, when the cut falls inside a quoted value, everything from its opening quote: a value
+  split there matched no pattern, and its first characters (the first words of a quoted value
+  with spaces) reached the node's log and the evidence. A cut that falls between two items hides
+  nothing. The quotes are read again from the last `key=` or `key:`, so a stray quote earlier in
+  the item (`it's pass='…`) cannot make a cut value look closed. The controller's stage applies
+  the same rule to a text the normalizer cut.
+- The pod sensor omits a quoted value after a sensitive name and a colon whole: before, `password:
+  'x'`, `DB_PASSWORD:'x'` and `api_key: 'x'` were written unchanged, and `password: "a b c"` kept
+  every word after the first. A value in `'` or `"` after `NAME=` or `NAME:` is now omitted up to
+  its closing quote, spaces included, or to the end of the item when it never closes. A quoted value
+  ends only at a quote of its kind followed by the end, a space or one of `,;}])&|<>`, and inside
+  double quotes a backslash escapes the next character: before, an escaped or glued quote ended the
+  value, so `{"token": "x\" y z"}` kept `y z` in the node's log and, rewritten by the sensor as a
+  closed value, in the evidence. Inside single quotes a backslash escapes nothing, but a `\'` before
+  a delimiter, which a shell reads as the end and a language as an escaped quote, runs the value to
+  the end of the item: `SSH_KEY='C:\' TOKEN='x'` and `pass='a\' b c'` hide both readings, as does a
+  first quote glued to more text, where a shell reopens at the next quote (`"a"b" c d"`). The cut
+  rule and the controller's stage read quotes the same way, except that at a cut only `,;}])` may
+  follow a closing quote, a quote right before the cut closes nothing, and a word glued to an
+  opening quote is hidden with it. When a sensitive assignment inside a quoted value opens a quote
+  that closes after it (`key = 'a ; pass= ' b c '`), the text up to that later close is omitted too.
+  The controller's stage already fingerprinted these values whole when it saw the agent's text
+  unchanged.
+- The pod sensor omits the value of `NAME = value` with spaces or tabs around `=` (`password = x`,
+  `token = 'x y'`): before, only `NAME=value` was recognised, and these were written whole to the
+  node's log. A sensitive name, a colon and a value right after the `=` (`password = token: x`,
+  `pass=token: x`) are omitted together, since either may be the secret, while a sensitive word
+  inside an unquoted value (`pass=Xkey:Y`) stays part of the omitted value, and `$'...'` is read as
+  a quoted value, omitted whole. A quoted part glued to an unquoted value (`pass=x'a b'`, one word
+  to a shell) is omitted with it.
+- A flood of new processes no longer hides an `exec` from the pod sensor. Half of each scan's
+  reads (of cmdlines whose first 4 KiB are full) are kept for the processes checked longest ago,
+  and what either side leaves unused goes to the other: before, new processes were always read
+  first, so with more than 128 of them a scan an `exec` under a known pid went unreported for as
+  long as the flood lasted. A re-check of N processes now waits at most ⌈N/64⌉ scans.
+- The pod sensor reports at most 64 new TCP connections a scan (`MAX_NETS_PER_SCAN`), after the
+  scan's `exec` events, declared once DEGRADED `net cap reached: <n> connections left for the next
+  scan`. The rest wait ahead of newer connections, oldest first: one that stays open is reported
+  within ⌈backlog/64⌉ scans, and one that closes before its turn is not reported. Before, a socket
+  flood emitted every new connection in the same scan and spent the rate the `pod` source shares
+  with `exec`.
+- The sensor stream refuses a line whose `ts` is not finite (`NaN`, `Infinity`; `json.loads`
+  accepts both) with its own reason (`rejected_ts`, declared DEGRADED `line_rejected`); an integer
+  too large for a float is still kept as its text. The pod sensor never writes a non-finite number.
 - Phase M1-C, V1 fix wave (2026-12-13; the phase's independent code, QA and adversarial
   security reviews). V1 (security I1): four sleeping processes with large argv no longer blind
   the pod sensor in silence. It reads, parses and redacts a process's argv once, when the process

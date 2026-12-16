@@ -295,6 +295,41 @@ def test_the_binding_is_present_while_open_and_absent_after_an_abort(
     assert not _can_i(cluster, CONTROLLER, "get", "pods/log", AGENTS, pod)
 
 
+def test_a_retried_observe_grant_with_another_role_is_refused_on_kind(
+    cluster: Cluster, pods: Pods, engine: Callable[..., Engine]
+) -> None:
+    """A retried ``grant_observe`` meets the session's Role already there (409 from the API
+    server). The same order again is ``already_granted``; one whose Role would differ (another
+    expiry) is ``role_mismatch``, and the Role and binding stay as they were."""
+    pod = f"it-{secrets.token_hex(4)}"
+    pods.create(pod)
+    found = engine()
+    session = found.open(pod, timedelta(minutes=10))
+    session_id = session.info.session_id
+    binding = _granted(cluster, found, session, pod)
+    role = _role(cluster, session_id)
+    assert role is not None
+    expires_at = int(session.expires_at.timestamp())
+
+    def answers() -> list[str]:
+        return [o for s, a, o in found.grants.outcomes() if (s, a) == (session_id, "grant_observe")]
+
+    found.grants.grant_observe(session_id, expires_at)
+    _until(lambda: len(answers()) >= 2, 30, "the answer to the same order")
+    assert answers()[1] == "already_granted"
+    found.grants.grant_observe(session_id, expires_at - 60)
+    _until(lambda: len(answers()) >= 3, 30, "the answer to another Role")
+    assert answers()[2] == "role_mismatch"
+    after = _role(cluster, session_id)
+    assert after is not None
+    assert after["metadata"]["uid"] == role["metadata"]["uid"]
+    assert after["metadata"]["annotations"] == role["metadata"]["annotations"]
+    now = _binding(cluster, session_id)
+    assert now is not None and now["metadata"]["uid"] == binding["metadata"]["uid"]
+    assert found.sessions.abort(session_id, "it") is State.CLOSED
+    _until(lambda: _gone(cluster, session_id), 30, "the revoke after the abort")
+
+
 def _pinned_sensor_image() -> str:
     """The sensor image the ``bladerunner-sensor-attach`` admission policy admits."""
     import yaml

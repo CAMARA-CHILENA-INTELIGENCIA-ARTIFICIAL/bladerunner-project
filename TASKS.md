@@ -545,8 +545,6 @@
     that pod is refused (`sensor_running`) until then.
   - The sensor draws on the target pod's memory (about 23 MiB resident, measured on kind): a pod
     with no headroom may be OOM-killed by it (declared risk).
-  - The other immutable ConfigMaps (engine, granter, actuator, signer) keep fixed names
-    (e3 re-review 1, M-6, deferred).
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
 
 ### [TASK-024] Controller deployment, just-in-time RBAC and emergency shutdown
@@ -634,8 +632,8 @@
     containment.
   - The CI `integration` job, with the Linux path of `deploy/kind/up.sh`, runs on
     `ubuntu-latest` (green on main, run 49082358424). The cluster demo
-    (`scripts/cluster_demo.py`) has run only on Windows (Git Bash): the CI job
-    runs `verify.py --integration-only`, which does not run it.
+    (`scripts/cluster_demo.py`) runs there too: `verify.py --integration-only`
+    runs it as its `demo` row, and it also runs on Linux and WSL.
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
   `SECURITY.md`.
 

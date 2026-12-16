@@ -251,7 +251,7 @@ def test_the_timer_period_is_the_readers() -> None:
     assert sensors_module.CHECK_PERIOD_S == sensor_stream.CHECK_PERIOD_S
 
 
-# --- fix wave W1: one sensor per pod; an extension's sensor follows the current one's end ---------
+# --- one sensor per pod; an extension's sensor follows the current one's end ---------
 
 LATER = datetime(2099, 1, 1, 11, 0, tzinfo=UTC).isoformat()  # far ahead: no expiry in a test
 PAST = datetime(2000, 1, 1, tzinfo=UTC).isoformat()
@@ -475,7 +475,7 @@ def test_the_last_sensor_has_no_successor(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_a_pod_that_is_gone_is_target_gone(monkeypatch: pytest.MonkeyPatch) -> None:
-    """e3 review M5: the reader stops at a deleted pod instead of reading it every 30 s."""
+    """The reader stops at a deleted pod instead of reading it every 30 s."""
 
     class Gone(Patches):
         def get(self, path: str, query: Any = None) -> dict[str, Any]:
@@ -492,7 +492,7 @@ def test_a_pod_that_is_gone_is_target_gone(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_an_extension_after_the_expiry_close_reads_the_same_sensor_on() -> None:
-    """e3 review I1: the expiry close is not final while the engine can still extend. The
+    """The expiry close is not final while the engine can still extend. The
     sensor still runs (one per pod): its log is read again from where the reading stopped."""
     api = Patches()
     sensors, _, ingest, spawned = _sensors(api)
@@ -561,7 +561,7 @@ def _line(seq: int) -> bytes:
 
 
 def test_each_record_names_the_sensor_that_read_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    """e3 re-review M-2: the name is the controller's, never the line's."""
+    """The name is the controller's, never the line's."""
     sensors, api, ingest, spawned, readers = _extended(monkeypatch)
     sensors.stream(SID).feed(_line(1))
     api.pod = _ended(0)
@@ -648,7 +648,7 @@ def test_a_successor_whose_thread_cannot_start_leaves_the_end_declared(
 def test_every_status_a_session_can_be_declared_fits_the_headroom() -> None:
     """Each (status, code) pair the controller can declare for one session, and each extension
     sensor it can name, is written from the engine's headroom: never refused for the quota. The
-    pairs are the code's own list (final review W11), which the next test keeps whole."""
+    pairs are the code's own list, which the next test keeps whole."""
     from bladerunner.controller import operator
     from bladerunner.engine.sessions import MAX_SENSOR_STATUSES
 
@@ -703,7 +703,7 @@ def _waiting(reason: str = "ErrImageNeverPull") -> dict[str, Any]:
 
 
 def test_a_sensor_stuck_waiting_past_its_bound_is_declared(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Re-review M4: a sensor that never starts (its image never pulled) is declared
+    """A sensor that never starts (its image never pulled) is declared
     UNAVAILABLE sensor_stuck_waiting once it waited past ``SENSOR_WAITING_S``; the pod then
     needs a restart by an administrator (docs/deployment.md)."""
     readers = Readers(monkeypatch)

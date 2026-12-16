@@ -169,7 +169,7 @@ def test_the_subresource_path() -> None:
         ephemeral.ephemeral_path("agents", "../x")
 
 
-# --- fix round 1 --------------------------------------------------------------------------------
+# ------------------------------------------------------------------------------------
 
 OTHER_SID = "hs-fedcba9876543210"
 
@@ -200,7 +200,7 @@ def test_only_an_exact_sensor_is_exempt_from_the_uid_check(impostor: dict[str, A
     assert _refused(_pod(ephemeralContainers=[impostor])) == ephemeral.REFUSED_SENSOR_UID
 
 
-# --- e3 fix round 1: a fresh sensor per signed extension (br-sensor-<session>-<n>) ------------------
+# --- a fresh sensor per signed extension (br-sensor-<session>-<n>) ------------------
 
 
 @pytest.mark.parametrize("generation", range(1, MAX_EXTENSIONS + 1))
@@ -283,7 +283,7 @@ def test_a_numbered_impostor_is_not_exempt_from_the_uid_check() -> None:
     assert _refused(_pod(ephemeralContainers=[impostor])) == ephemeral.REFUSED_SENSOR_UID
 
 
-# --- fix wave W1: one sensor per pod --------------------------------------------------------------
+# --- one sensor per pod --------------------------------------------------------------
 
 
 def _earlier(state: dict[str, Any] | None, status_name: str | None = None) -> dict[str, Any]:
@@ -366,7 +366,7 @@ def test_the_exit_code_of_a_terminated_sensor_is_read(state: Any, code: int | No
     assert ephemeral.sensor_exit_code(pod, SID, 1) is None
 
 
-# --- fix wave W2: the agent's identity must be declared and safe ---------------------------------
+# --- the agent's identity must be declared and safe ---------------------------------
 
 
 def _ctx(spec: dict[str, Any], **values: Any) -> None:
@@ -443,7 +443,7 @@ def test_a_declared_sensor_uid_keeps_its_own_code() -> None:
     ],
 )
 def test_a_debug_container_or_the_sensors_group_in_the_pod_is_unsafe(mutate: Any) -> None:
-    """Re-review M2: a non-sensor ephemeral container (``kubectl debug``) is checked like the
+    """A non-sensor ephemeral container (``kubectl debug``) is checked like the
     others, and a pod whose supplementalGroups or fsGroup hold the sensor's gid is refused."""
     pod = _pod()
     mutate(pod["spec"])

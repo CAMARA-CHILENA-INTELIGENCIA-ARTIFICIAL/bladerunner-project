@@ -379,7 +379,7 @@ def test_a_refusal_code_that_is_not_a_code_becomes_internal_error() -> None:
 
 def test_the_server_bounds_the_whole_request_not_each_read() -> None:
     """A peer that trickles its frame, one byte inside each read's timeout, is dropped once the
-    request's time is up (M3 of the c4a3 review)."""
+    request's time is up."""
     listener = socket.create_server(("127.0.0.1", 0))
     server = ControlServer(
         listener, {"ping": lambda args: "pong"}, authorize=lambda c: True, timeout_s=0.5

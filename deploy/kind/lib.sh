@@ -18,10 +18,14 @@ KEPT_AGENT="$REPO_DIR/.tools/kind-bladerunner/test-agent.yaml"
 # The kind test signer: an ed25519 key that exists only on kind, never under policies/.
 SIGNER_DIR="$REPO_DIR/.tools/kind-bladerunner/signer"
 
+# The repository's venv of this OS. On WSL the Windows venv is executable by interop but cannot
+# read the /mnt/c paths the scripts pass, so .venv/Scripts/python.exe is taken only on Windows.
 if [ -z "${PYTHON:-}" ]; then
-  for candidate in "$REPO_DIR/.venv/Scripts/python.exe" "$REPO_DIR/.venv/bin/python"; do
-    if [ -x "$candidate" ]; then PYTHON="$candidate"; break; fi
-  done
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) candidate="$REPO_DIR/.venv/Scripts/python.exe" ;;
+    *) candidate="$REPO_DIR/.venv/bin/python" ;;
+  esac
+  if [ -x "$candidate" ]; then PYTHON="$candidate"; fi
 fi
 PYTHON="${PYTHON:-python3}"
 PY="$PYTHON"

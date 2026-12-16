@@ -204,7 +204,7 @@ def test_silence_is_never_clean() -> None:
 
 
 def test_a_slow_poll_the_heartbeat_reports_is_declared_degraded() -> None:
-    """V1 (security I1): the sensor's heartbeat carries ``poll_s``, the longest time between the
+    """The sensor's heartbeat carries ``poll_s``, the longest time between the
     starts of two of its scans since the last heartbeat. Past ``SCAN_SLOW_S`` processes may have
     come and gone unseen for that long: DEGRADED ``scan_slow``, though the heartbeat came in time."""
     spy = Spy()
@@ -238,6 +238,28 @@ def test_a_heartbeat_whose_poll_is_not_finite_is_rejected(text: bytes) -> None:
         b'"poll_s":0', b'"poll_s":' + text
     )
     assert stream.feed(line).startswith("rejected")
+
+
+@pytest.mark.parametrize("text", [b"NaN", b"Infinity", b"-Infinity"])
+def test_a_line_whose_ts_is_not_finite_is_rejected(text: bytes) -> None:
+    """``json.loads`` accepts ``NaN`` and ``Infinity``: a stamp that is not a time is refused with
+    its own reason, declared, and nothing is recorded."""
+    spy = Spy()
+    stream = _stream(spy)
+    line = _line(1).replace(b'"ts":1765411200.5', b'"ts":' + text)
+    assert stream.feed(line) == "rejected_ts"
+    assert spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]
+    assert spy.records == []
+
+
+def test_a_huge_integer_ts_is_kept_as_text_without_overflow() -> None:
+    """Only a float can be other than finite: an integer too large for a float is not checked
+    with ``math.isfinite`` (which would overflow) and is kept as its text."""
+    spy = Spy()
+    stream = _stream(spy)
+    line = _line(1).replace(b'"ts":1765411200.5', b'"ts":' + b"9" * 400)
+    assert stream.feed(line) == "recorded"
+    assert spy.records[0][4] == "9" * 400
 
 
 def test_the_slow_poll_bound_is_the_sensors() -> None:
@@ -415,13 +437,13 @@ SECRETS = {
     "url": (["git", "clone", "https://bob:" + _FAKE + "@example.com/r.git"], _FAKE),
     "key_value": (["env", "API" + "_KEY=" + _FAKE], _FAKE),
     "password_value": (["env", "DB" + "_PASSWORD=" + _FAKE], _FAKE),
-    # W3 (final security review M1): positional secrets after the short flags of known tools
+    # Positional secrets after the short flags of known tools
     "sshpass": (["sshpass", "-p", _FAKE, "ssh", "h"], _FAKE),
     "sshpass_glued": (["sshpass", "-p" + _FAKE, "ssh", "h"], _FAKE),
     "redis_cli": (["redis-cli", "-a", _FAKE], _FAKE),
     "redis_cli_glued": (["/usr/bin/redis-cli", "-a" + _FAKE, "ping"], _FAKE),
     "aws_configure": (["aws", "configure", "set", "aws_secret_access_key", _FAKE], _FAKE),
-    # Round 2 (re-review I1): the same shapes as the sensor, behind wrappers and options
+    # The same shapes as the sensor, behind wrappers and options
     "sudo_mysql": (["sudo", "mysql", "-p" + _FAKE], _FAKE),
     "sudo_user_sshpass": (["sudo", "-u", "app", "sshpass", "-p", _FAKE, "ssh", "h"], _FAKE),
     "env_sshpass": (["env", "sshpass", "-p", _FAKE, "ssh"], _FAKE),
@@ -443,7 +465,7 @@ SECRETS = {
 }
 
 
-# V1 fix wave V6 (code M-6, security M3): a password that starts with ``-`` after the ``-a`` of
+# A password that starts with ``-`` after the ``-a`` of
 # redis-cli or the ``-p`` of sshpass (both always take a value), the sensitive headers, the
 # well-known token prefixes and ``password:``. Made-up values, joined at run time.
 _AKIA = "AKIA" + "Q7W9" * 4
@@ -680,7 +702,7 @@ def test_the_stream_read_timeout_must_be_a_positive_number(
     assert api.requests == []
 
 
-# --- e2 re-review N7: a declaration is kept until it is sent ---------------------------------------
+# --- a declaration is kept until it is sent ---------------------------------------
 
 
 class _Flaky:
@@ -713,7 +735,7 @@ def test_a_declaration_lost_on_the_wire_is_sent_again() -> None:
 
 
 def test_a_declaration_is_kept_until_it_is_sent_or_the_session_ends() -> None:
-    """e3 review M3: a status is never given up while the session runs; the close ends it."""
+    """A status is never given up while the session runs; the close ends it."""
     spy, flaky = Spy(), _Flaky(200)
     stream = SensorStream(SESSION, spy.record, flaky, clock=Clock())
     stream.feed(b"not json")
@@ -744,7 +766,7 @@ def test_a_declaration_is_not_sent_after_the_close() -> None:
     assert flaky.sent == []
 
 
-# --- e2 re-review N1: the heartbeat is checked on its own timer --------------------------------------
+# --- the heartbeat is checked on its own timer --------------------------------------
 
 
 def _endless(stream: SensorStream, line: Any) -> Iterator[bytes | None]:
@@ -840,7 +862,7 @@ def test_the_stream_closes_at_the_sessions_expiry_and_an_extension_moves_it() ->
     assert stream.feed(_line(1)) == "closed"
 
 
-# --- e2 re-review N2: a terminated sensor's log is not read again and again ------------------------
+# --- a terminated sensor's log is not read again and again ------------------------
 
 
 def test_after_the_sensor_terminated_the_log_is_read_no_more() -> None:
@@ -907,7 +929,7 @@ def test_a_failing_check_does_not_stop_the_timer() -> None:
     assert len(calls) == 2
 
 
-# --- e3 fix round 1: a fresh stream per sensor ----------------------------------------------------
+# --- a fresh stream per sensor ----------------------------------------------------
 
 
 def test_the_log_of_an_extensions_sensor_is_its_own() -> None:
@@ -919,7 +941,7 @@ def test_the_log_of_an_extensions_sensor_is_its_own() -> None:
         sensor_stream.log_query(SESSION, 99)
 
 
-# --- e3 fix round 1: a fresh stream per sensor, and the hand-over ---------------------------------
+# --- a fresh stream per sensor, and the hand-over ---------------------------------
 
 
 def test_a_stream_reads_the_log_of_its_own_generation() -> None:
@@ -951,7 +973,7 @@ def test_after_seq_must_be_a_seq(after_seq: object) -> None:
 
 
 def test_a_sensor_whose_pod_is_gone_is_declared_with_that_code() -> None:
-    """e3 review M5: the reader's ``terminated`` may name its code: the pod is gone."""
+    """The reader's ``terminated`` may name its code: the pod is gone."""
     spy = Spy()
     stream = _stream(spy)
     client = _Connections([_line(1)])
@@ -962,11 +984,11 @@ def test_a_sensor_whose_pod_is_gone_is_declared_with_that_code() -> None:
     assert len(client.asked) == 1
 
 
-# --- e3 fix round 2 -------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------------------
 
 
 def test_a_retrying_stream_only_sends_its_statuses_then_ends() -> None:
-    """re-review M-3: the stream of an extension sensor that was never attached declares no
+    """The stream of an extension sensor that was never attached declares no
     heartbeat; once its statuses are sent it closes, so its timer ends."""
     spy, flaky, clock = Spy(), _Flaky(1), Clock()
     stream = SensorStream(SESSION, spy.record, flaky, clock=clock, generation=1)
@@ -990,7 +1012,7 @@ def test_a_gap_is_declared_degraded() -> None:
     assert len(spy.statuses) == 1
 
 
-# --- fix wave W6: an engine socket error never loses an observation silently --------------------
+# --- an engine socket error never loses an observation silently --------------------
 
 
 class _SocketDown(Spy):
@@ -1021,7 +1043,7 @@ def _pid_line(seq: int, pid: int) -> bytes:
     ],
 )
 def test_a_record_lost_on_the_engine_socket_is_declared_and_read_again(error: OSError) -> None:
-    """Final review I-1: three lines, the engine socket fails on the second. It is declared
+    """Three lines, the engine socket fails on the second. It is declared
     DEGRADED (record_failed), the connection ends without taking the line, and the next one,
     which gives the log again from its start, records it: nothing is lost in silence."""
     spy = _SocketDown(error)

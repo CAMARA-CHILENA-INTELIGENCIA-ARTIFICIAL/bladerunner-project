@@ -158,7 +158,7 @@ one rule: **one person, one principal**.
 - When a person leaves or loses a key, their line is removed before a new key is added.
 
 A persona field, which would let the engine refuse two principals of the same person on a
-two-person rung, is proposed for M2 (D19). It is not implemented: until then the rule above is
+two-person rung, is proposed for M2. It is not implemented: until then the rule above is
 the only control.
 
 ## Signing an approval
@@ -175,7 +175,8 @@ the only control.
 
 The engine and verifier process calls `bladerunner.config.start_signer(path)` at startup, before
 it builds an `ApprovalVerifier`. In Kubernetes `path` is
-`/etc/bladerunner/signer/config.json`, a file of the immutable ConfigMap `bladerunner-signer`:
+`/etc/bladerunner/signer/config.json`, a file of the immutable ConfigMap
+`bladerunner-signer-<10 hex>`, named by its content:
 
 ```json
 {"ssh_keygen": "/usr/bin/ssh-keygen"}

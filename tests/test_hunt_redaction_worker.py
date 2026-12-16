@@ -395,7 +395,7 @@ def test_a_worker_that_already_exited_is_lost_on_write() -> None:
         gone.close()
 
 
-# --- fix round 1, I2: one worker per session, a deadline from receipt, a stop that kills --------
+# --- one worker per session, a deadline from receipt, a stop that kills --------
 
 
 def test_a_hostile_event_in_session_a_does_not_change_session_b_s_redaction(

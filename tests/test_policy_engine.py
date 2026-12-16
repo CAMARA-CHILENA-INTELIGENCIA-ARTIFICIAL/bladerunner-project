@@ -1624,7 +1624,7 @@ def test_a_verifier_may_hold_approvals_for_less_time_than_the_policy() -> None:
     assert PolicyEngine(rig.policy, spies, verifier, rig.checker, rig.clock).policy is rig.policy
 
 
-# --- verify is spent only once it is recorded (D8b) -----------------------------------------
+# --- verify is spent only once it is recorded -----------------------------------------
 
 
 def test_a_verify_while_the_actuator_runs_is_refused_and_spends_nothing() -> None:
@@ -1745,7 +1745,7 @@ def test_two_executes_of_one_decision_run_one_action() -> None:
     assert len(rig.calls()) == 1
 
 
-# --- A broken evidence store is a refusal, never a raw error (D8b) --------------------------
+# --- A broken evidence store is a refusal, never a raw error --------------------------
 
 
 def test_execute_refuses_when_the_evidence_fails_at_authorize() -> None:

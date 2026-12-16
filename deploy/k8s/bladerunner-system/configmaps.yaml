@@ -1,24 +1,28 @@
 # The configuration of each process (bladerunner.controller.settings): one JSON file per process,
-# passed with --config. They hold paths and addresses, never a key. Immutable: a change is a new
-# ConfigMap and a new rollout. The policy itself (ConfigMap bladerunner-policy, from policies/)
-# is created by the deployment script (docs/deployment.md).
+# passed with --config. They hold paths and addresses, never a key. Immutable, and named by the
+# first 10 hex of the SHA-256 of their config.json, canonical: the kubelet keeps an immutable
+# ConfigMap it has read under its name, so new content needs a new name. After a change, run
+# scripts/build_images.py --write-config-names, which renames them here and in the Deployments;
+# tests/test_k8s_manifests.py checks it; deploy/kind/up.sh deletes the earlier ones. The policy
+# itself (ConfigMap bladerunner-policy, from policies/) is created by the deployment script
+# (docs/deployment.md).
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-signer
+  name: bladerunner-signer-5528777952
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
 immutable: true
 data:
-  # ADR-014 6 and D8: read once by the engine at start (bladerunner.config.start_signer).
+  # ADR-014 6: read once by the engine at start (bladerunner.config.start_signer).
   config.json: |
     {"ssh_keygen": "/usr/bin/ssh-keygen"}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-controller-config-70c339da56
+  name: bladerunner-controller-config-01f07ced97
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
@@ -26,11 +30,8 @@ immutable: true
 data:
   # cluster: the name the resolver accepts in a proposal's target (diseño §5).
   # sensor_image: the pod sensor attached at a session's open (TASK-014 E7), the image the
-  # bladerunner-sensor-attach policy admits; scripts/build_images.py --write-policy writes both.
-  # The name ends in the first 10 hex of the SHA-256 of this config.json, canonical: the kubelet
-  # keeps an immutable ConfigMap it has read under its name, so new content needs a new name.
-  # scripts/build_images.py --write-policy renames it here and in controller.yaml;
-  # tests/test_k8s_manifests.py checks it; deploy/kind/up.sh deletes the earlier ones.
+  # bladerunner-sensor-attach policy admits; scripts/build_images.py --write-policy writes both
+  # and renames this ConfigMap for its new content.
   config.json: |
     {
       "cluster": "kind-bladerunner",
@@ -39,13 +40,13 @@ data:
       "engine_socket": "/run/bladerunner/engine/engine.sock",
       "resolver_socket": "/run/bladerunner/resolver/resolver.sock",
       "engine_uid": 10002,
-      "sensor_image": "bladerunner-pod-sensor@sha256:0e7ca08f63957d336d31c2d7f79ac56d45548b6d0b1bc980f144b6abe217a4a5"
+      "sensor_image": "bladerunner-pod-sensor@sha256:b15ecc5b7032c75a9f9f02cebaba4dc175913fb135f38e576442b634b7f805eb"
     }
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-engine-config
+  name: bladerunner-engine-config-c49cf6ed25
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
@@ -70,7 +71,7 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-granter-config
+  name: bladerunner-granter-config-a8fcf600b7
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
@@ -88,7 +89,7 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-actuator-config
+  name: bladerunner-actuator-config-23ca3a0348
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner

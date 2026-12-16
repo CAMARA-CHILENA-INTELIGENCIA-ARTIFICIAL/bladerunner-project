@@ -236,7 +236,7 @@ def test_only_the_granter_creates_a_session_binding(cluster: Cluster) -> None:
 
 
 def test_only_the_granter_makes_a_binding_with_a_session_label(cluster: Cluster) -> None:
-    """V1 fix wave V7 (code M-7): a RoleBinding labelled ``bladerunner.io/mode=observe`` to any
+    """A RoleBinding labelled ``bladerunner.io/mode=observe`` to any
     role is a parameter of the sensor-attach policy, and a second one denies every attach in the
     namespace: the hunted agent, if it could create rolebindings, would deny its own sensor. Only
     the granter makes a binding with a session or mode label, at creation or by relabelling."""

@@ -2,8 +2,8 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """The deployment's signer configuration, loaded once when the engine and verifier process starts.
 
-In Kubernetes it is a JSON file from an immutable ConfigMap (``bladerunner-signer``) mounted in the
-``engine`` container at ``SIGNER_CONFIG_PATH`` (ADR-014, D8). Its only field names the
+In Kubernetes it is a JSON file from an immutable ConfigMap (``bladerunner-signer-<hash>``)
+mounted in the ``engine`` container at ``SIGNER_CONFIG_PATH`` (ADR-014). Its only field names the
 ``ssh-keygen`` to use::
 
     {"ssh_keygen": "/usr/bin/ssh-keygen"}

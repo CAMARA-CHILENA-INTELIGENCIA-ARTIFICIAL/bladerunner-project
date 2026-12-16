@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""c4a3 review M2: until TASK-016 brings the containment checker, a containment step that has no
+"""Until TASK-016 brings the containment checker, a containment step that has no
 checker is recorded as unverified, never as failed (rule 5: no data is "no evidence"). The
 session stays in ``verifying``, the ladder does not move, and the verifying deadline closes it
 with ``unverified_action``."""

@@ -522,7 +522,7 @@ def _k8s_pins() -> Any:
 
 
 def test_the_runner_takes_the_kubectl_pin_from_its_packaged_data() -> None:
-    """Final review M-5 (W8): the pin is a JSON file shipped with the package, the same as
+    """The pin is a JSON file shipped with the package, the same as
     scripts/k8s_pins.py gives; the runner never runs a file found by a path."""
     pins = _k8s_pins()
     packaged = Path(runner.__file__).with_name("k8s_pins.json")

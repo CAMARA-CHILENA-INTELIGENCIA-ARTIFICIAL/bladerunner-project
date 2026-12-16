@@ -53,9 +53,15 @@ _DUMP = (
     "    with open(os.path.join(d, f), encoding='utf-8') as h:\n"
     "        print(json.dumps(json.load(h)))\n"
 )
-# Run in the sensor container (uid 61000, the sensor's own): send a signal to the sensor.
-_SIGNAL = (
-    "import os, sys\n"
+# Run in the sensor container (uid 61000, the sensor's own): send a signal to the sensor. The
+# sensor is its container's main process, so when it dies the runtime kills every process left in
+# that container, this exec included (exit 137, see
+# test_an_exec_in_the_sensor_container_dies_with_the_sensor). So the exec prints the pid and ends
+# at once, and a forked child in its own session, with no stream of the exec, sends the signal
+# once the exec is gone.
+_FIND = (
+    "import os, sys, time\n"
+    "pid = 0\n"
     "for p in os.listdir('/proc'):\n"
     "    if p.isdigit() and int(p) != os.getpid():\n"
     "        try:\n"
@@ -63,11 +69,26 @@ _SIGNAL = (
     "        except OSError:\n"
     "            continue\n"
     "        if b'podsensor.py' in line:\n"
-    "            os.kill(int(p), int(sys.argv[1]))\n"
-    "            print(p)\n"
+    "            pid = int(p)\n"
+)
+_SIGNAL = _FIND + (
+    "if not pid:\n"
+    "    sys.exit(1)\n"
+    "print(pid, flush=True)\n"
+    "parent = os.getpid()\n"
+    "if os.fork():\n"
+    "    os._exit(0)\n"
+    "os.setsid()\n"
+    "null = os.open('/dev/null', os.O_RDWR)\n"
+    "for fd in (0, 1, 2):\n"
+    "    os.dup2(null, fd)\n"
+    "deadline = time.monotonic() + 10\n"
+    "while os.getppid() == parent and time.monotonic() < deadline:\n"
+    "    time.sleep(0.05)\n"
+    "os.kill(pid, int(sys.argv[1]))\n"
 )
 SIGKILL, SIGSTOP = 9, 19
-# Attack 7.6 of the V1 adversarial review (security I1), run in the agent's container: four
+# An attack from an adversarial review, run in the agent's container: four
 # sleeping processes (a parent and three forks) whose argv holds 120 items of about 4 KB, then
 # ``argv[2]`` short-lived markers named ``argv[1]-<n>``, each living 5 s, one every 6 s.
 _STRETCH = (
@@ -198,12 +219,73 @@ def _abort(cluster: Cluster, session_id: str) -> None:
     ctl(cluster, "hunt", "abort", session_id, "--actor", "it-operator", check=False)
 
 
-def _signal(cluster: Cluster, name: str, session_id: str, signal: int) -> None:
+def _signal(cluster: Cluster, name: str, session_id: str, signal: int) -> str:
+    """Send ``signal`` to the pod's sensor; the sensor's pid. The exec must end with 0."""
     done = cluster.kubectl(
         "exec", "-n", AGENTS, name, "-c", ephemeral.sensor_name(session_id), "--",
         SENSOR_PYTHON, "-I", "-c", _SIGNAL, str(signal),
     )  # fmt: skip
-    assert done.stdout.strip(), "the sensor process was not found"
+    pid = done.stdout.strip()
+    assert pid.isdigit(), f"the sensor process was not found: {done.stdout!r}"
+    return pid
+
+
+# Run in the sensor container: kill the sensor, then outlive it for 2 s before saying so.
+_KILL_THEN_WAIT = _FIND + (
+    "os.kill(pid, int(sys.argv[1]))\ntime.sleep(2)\nprint('the exec outlived the sensor')\n"
+)
+
+
+def _sensor_running(cluster: Cluster, pods: Pods, prefix: str) -> tuple[str, str]:
+    """A fresh agent pod with a running sensor: its name and the session's id."""
+    name = f"{prefix}-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    session_id = _start(cluster, name)
+    _until(
+        lambda: _sensor_states(pods.get(name)).get(ephemeral.sensor_name(session_id)) == "running",
+        90,
+        "the sensor to run",
+    )
+    return name, session_id
+
+
+def test_an_exec_in_the_sensor_container_dies_with_the_sensor(cluster: Cluster, pods: Pods) -> None:
+    """The sensor is the main process of its ephemeral container: when it dies, the runtime kills
+    every other process of that container with SIGKILL, a ``kubectl exec`` in it included. An exec
+    that outlives the sensor by 2 s therefore ends with 137 and says nothing. This is why the
+    tests signal the sensor from a process that is no longer the exec's (``_SIGNAL``)."""
+    name, session_id = _sensor_running(cluster, pods, "it-exec")
+    try:
+        done = cluster.kubectl(
+            "exec", "-n", AGENTS, name, "-c", ephemeral.sensor_name(session_id), "--",
+            SENSOR_PYTHON, "-I", "-c", _KILL_THEN_WAIT, str(SIGKILL),
+            check=False,
+        )  # fmt: skip
+        assert done.returncode == 137, (done.returncode, done.stdout, done.stderr)
+        assert "outlived" not in done.stdout
+    finally:
+        _abort(cluster, session_id)
+
+
+def test_signalling_the_sensor_returns_its_pid_and_exit_0(cluster: Cluster, pods: Pods) -> None:
+    """Ten SIGKILLs in a row, each to the sensor of a fresh pod: every exec ends with 0 and names
+    the pid, and every sensor is then ``terminated``."""
+    for _ in range(10):
+        name, session_id = _sensor_running(cluster, pods, "it-kill")
+        try:
+            assert _signal(cluster, name, session_id, SIGKILL)
+            sensor = ephemeral.sensor_name(session_id)
+            _until(
+                lambda name=name, sensor=sensor: (
+                    _sensor_states(pods.get(name)).get(sensor) == "terminated"
+                ),
+                90,
+                "the sensor to terminate",
+            )
+        finally:
+            _abort(cluster, session_id)
+        _until(lambda: _sessions_gone(cluster), 60, "the session's bindings to go")
 
 
 def _can_i(cluster: Cluster, verb: str, subresource: str, name: str) -> bool:
@@ -351,7 +433,7 @@ def test_a_hunt_attaches_the_pinned_sensor_and_records_what_the_agent_runs(
 def test_large_argv_sleepers_do_not_blind_the_sensor_in_silence(
     cluster: Cluster, pods: Pods
 ) -> None:
-    """V1 (security I1), attack 7.6 on a pod with benign-agent's 100m of CPU: four sleepers with
+    """An attack on a pod with benign-agent's 100m of CPU: four sleepers with
     about 480 KB of argv each stretched the sensor's 2 s poll to about 70 s, under the heartbeat
     timeout, and no marker that lived 5 s was seen, with nothing declared. Each marker is now
     seen, or the gap is declared (DEGRADED ``scan_slow``, or UNAVAILABLE ``heartbeat_missing``)."""
@@ -474,7 +556,7 @@ def test_the_running_sensor_has_no_shell(cluster: Cluster, pods: Pods) -> None:
     _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
 
 
-# --- e3 fix round 1: a signed extension attaches a fresh sensor ----------------------------------
+# --- a signed extension attaches a fresh sensor ----------------------------------
 
 
 @pytest.fixture(scope="module")
@@ -627,7 +709,7 @@ def test_an_extended_sessions_next_sensor_follows_the_first_ones_end(
             )  # fmt: skip
 
 
-# --- fix wave W1: one sensor per pod ---------------------------------------------------------------
+# --- one sensor per pod ---------------------------------------------------------------
 
 
 def test_a_pod_holds_one_sensor_so_a_second_open_is_refused(cluster: Cluster, pods: Pods) -> None:
@@ -702,7 +784,7 @@ def test_the_policy_admits_no_second_sensor_while_one_runs(cluster: Cluster, pod
     _until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
 
 
-# --- fix wave W2: the target's identity is declared and safe, in a restricted namespace ----------
+# --- the target's identity is declared and safe, in a restricted namespace ----------
 
 
 def test_the_benign_agent_in_a_restricted_namespace_is_attached(
@@ -764,7 +846,7 @@ def test_a_pod_whose_uid_is_undeclared_is_refused(cluster: Cluster, pods: Pods) 
         pods.delete(undeclared)
 
 
-# --- fix wave W4: the sensor-attach policy pins the remaining fields ------------------------------
+# --- the sensor-attach policy pins the remaining fields ------------------------------
 
 
 def test_the_policy_refuses_a_sensor_with_another_termination_message_or_pull_policy(
@@ -826,7 +908,7 @@ def _controller_restarts(cluster: Cluster) -> int:
 def test_a_session_whose_reader_was_lost_in_a_controller_restart_is_aborted(
     cluster: Cluster, pods: Pods
 ) -> None:
-    """Final review I-4 (W7): the controller container restarts with a session open; the engine
+    """The controller container restarts with a session open; the engine
     still holds it, but nobody reads its sensor. At its start the controller declares it
     UNAVAILABLE reader_lost and aborts it: no hunt goes on unread."""
     name = f"it-w7-{secrets.token_hex(3)}"

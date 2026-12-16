@@ -7,33 +7,44 @@ argv (``cmdline``) and uid (``status``), and the TCP sockets of ``/proc/net/tcp`
 It never reads a process's environment, executable link, working folder, open files or memory.
 It does not see file events: it says so ("file events: no evidence"), it does not report "clean".
 
-It writes one JSON object per line on stdout, ASCII only, each line at most ``MAX_LINE_BYTES``,
-with a rising sequence number and a heartbeat; the controller reads that stream as hostile data
+It writes one JSON object per line on stdout, ASCII only, each line at most ``MAX_LINE_BYTES``, with
+a rising sequence number and a heartbeat; the controller reads that stream as hostile data
 (``pods/log``). Each argv is bounded (``MAX_ARGV_ITEMS`` items of ``MAX_ARG_CHARS``), and the
-high-confidence secret shapes are omitted before anything is written, because the kubelet keeps
-this stdout as the container's log for the pod's life (W3): the value after a flag whose name looks
+high-confidence secret shapes are omitted before anything is written, because the kubelet keeps this
+stdout as the container's log for the pod's life: the value after a flag whose name looks
 sensitive, the values of the ``Authorization``, ``Cookie``, ``Private-Token`` and ``X-*-Key``,
-``X-*-Token`` and ``X-*-Secret`` headers, ``Bearer`` and ``Basic`` tokens, the password of a URL
-and an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` and
-``NAME: value`` assignments (quoted or not; names ending in KEY, TOKEN, SECRET, PASSWORD, PASSWD,
-PASS or PWD), the well-known token prefixes (``AKIA``/``ASIA``, ``sk-``, ``xox?-``, ``gh?_``,
-``github_pat_``, ``glpat-`` and a JWT), the glued ``-p`` of mysql and mariadb, the ``-p`` of
-sshpass and the ``-a`` of redis-cli (glued or apart, a value that starts with ``-`` too),
-the password of curl's ``-u`` and ``--user``, and ``aws configure set``'s secret. The tool is
-recognised anywhere in the command line, behind ``sudo``, ``env``, ``timeout`` and the like, and
-with options before ``aws``'s subcommand. The controller redacts again before storing (ADR-011).
+``X-*-Token`` and ``X-*-Secret`` headers, ``Bearer`` and ``Basic`` tokens, the password of a URL and
+an http(s) URL's token alone (``https://TOKEN@host``), sensitive ``NAME=value`` and ``NAME: value``
+assignments (spaces around ``=`` too; quoted or not, a backslash escaping inside the quotes; names
+ending in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS or PWD), the well-known token prefixes
+(``AKIA``/``ASIA``, ``sk-``, ``xox?-``, ``gh?_``, ``github_pat_``, ``glpat-`` and a JWT), the glued
+``-p`` of mysql and mariadb, the ``-p`` of sshpass and the ``-a`` of redis-cli (glued or apart, a
+value that starts with ``-`` too), the password of curl's ``-u`` and ``--user``, and ``aws configure
+set``'s secret. The tool is recognised anywhere in the command line, behind ``sudo``, ``env``,
+``timeout`` and the like, and with options before ``aws``'s subcommand. Where a bound cuts an item
+(its length, or the bytes of the cmdline read), the word at the cut, or the quoted value the cut
+left open, is omitted whole before the ``[truncated]`` mark: a secret the cut split is one no
+pattern sees whole. The controller redacts again before storing (ADR-011).
 
-A scan's work is bounded whatever the agent runs (V1, security I1): a process is known by its
+A scan's work is bounded whatever the agent runs: a process is known by its
 pid, its start time and ``comm`` (``/proc/<pid>/stat``; an ``exec`` sets ``comm`` to the new
 file's name) and a hash of its ``cmdline`` read up to ``MAX_CMDLINE_BYTES``, so its argv is
 parsed and redacted once, when it is new. An ``exec`` under the same pid is new again when it
 changes the program's name or any byte of the first ``MAX_CMDLINE_BYTES`` of its argv; one that
 changes neither is not reported. The cmdline of every process is read up to ``MAX_KEY_BYTES``
 at each scan; one whose first ``MAX_KEY_BYTES`` are full is read up to ``MAX_CMDLINE_BYTES``
-for its hash, within ``MAX_SCAN_READ_BYTES`` a scan, the ones checked longest ago first; past
-it the rest are left for the next scan, declared DEGRADED (``read budget reached``). One scan
+for its hash, within ``MAX_SCAN_READ_BYTES`` a scan; past it the rest wait for a later scan,
+declared DEGRADED (``read budget reached``). ``RECHECK_SHARE`` (half) of each scan's reads go to
+the processes checked longest ago, and what either side leaves unused goes to the other: a flood
+of new processes delays the re-check of ``N`` processes by at most ``ceil(N / 64)`` scans (64 is
+half of ``MAX_SCAN_READ_BYTES // MAX_CMDLINE_BYTES``). New processes are read in pid order, not in
+the order they appeared, so under a lasting flood a new one may wait longer. One scan
 parses at most ``MAX_SCAN_ARGV_BYTES`` of new argv, past which each new process gets its first
-``MIN_ARGV_BYTES``, marked ``truncated``. Each heartbeat carries ``poll_s``, the longest time
+``MIN_ARGV_BYTES``, marked ``truncated``. One scan reports at most ``MAX_NETS_PER_SCAN`` new
+connections, after its ``exec`` events; past it the rest wait ahead of newer ones, oldest first,
+declared DEGRADED (``net cap reached``): a connection still open is reported within
+``ceil(backlog / MAX_NETS_PER_SCAN)`` scans, and one that closes before its turn is not reported.
+Each heartbeat carries ``poll_s``, the longest time
 between the starts of two scans since the last one: the window in which a process could come and
 go unseen. A poll longer than ``SCAN_SLOW_S`` sends the heartbeat at once, and the reader declares
 it (DEGRADED ``scan_slow``).
@@ -70,6 +81,8 @@ MAX_CMDLINE_BYTES = 64 * 1024  # of a new process's cmdline: a line holds no mor
 MAX_SCAN_ARGV_BYTES = 256 * 1024  # of new argv parsed in one scan
 MAX_SCAN_READ_BYTES = 8 * 1024 * 1024  # of cmdlines read in full for their hash in one scan
 MIN_ARGV_BYTES = 1024  # of a new process's cmdline once the scan's budget is spent
+RECHECK_SHARE = 0.5  # of the read budget kept for the processes already checked
+MAX_NETS_PER_SCAN = 64  # new connections reported in one scan; the rest wait, oldest first
 MAX_SEEN = 65536
 OMITTED = "[omitted]"
 TRUNCATED = "[truncated]"
@@ -82,7 +95,7 @@ EXIT_NO_PROC = 4
 EXIT_FS_ERROR = 5
 
 _SENSITIVE = re.compile(r"pass|secret|token|key|credential|auth|cookie|session", re.IGNORECASE)
-# The high-confidence shapes, redacted before anything is written (W3): the kubelet keeps this
+# The high-confidence shapes, redacted before anything is written: the kubelet keeps this
 # stdout as the container's log for the pod's life, outside Bladerunner. The controller redacts
 # again before storing (ADR-011).
 _HEADER = re.compile(
@@ -91,20 +104,39 @@ _HEADER = re.compile(
 )
 _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 # The scheme starts where no scheme character stands before it: tried at every position of a long
-# item, the pattern scanned to the item's end from each one (quadratic; V1, security I1).
+# item, the pattern scanned to the item's end from each one (quadratic).
 _USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
 _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
+# A quoted value is taken whole, spaces included: it ends at the first quote of its kind followed
+# by the end of the item, a space or one of ``,;}])&|<>``, or, when there is none, at the end of
+# the item. Inside double quotes a backslash escapes the next character (``\"``). A first quote
+# of its kind glued to more text (``"a"b" c"``: a shell reopens there), or, inside single quotes,
+# after an odd run of backslashes (a shell ends the value there, a language does not), runs the
+# value to the end of the item, which hides every reading.
+# ``$'...'`` is a quoted value too.
+_CLOSES = r"(?=[\s,;}\])&|<>]|\Z)"
+_QUOTED = (
+    rf"\$?(?:'(?:[^'\\]|\\\\|\\(?!'))*(?:'{_CLOSES}|[\s\S]*)"
+    rf"|\"(?:[^\"\\]|\\[\s\S]?)*(?:\"{_CLOSES}|[\s\S]*))"
+)
+# ``NAME=value``, with spaces or tabs around ``=`` too (``token = 'x y'``). A value that is a
+# sensitive name, a colon and a value of its own (``password = token: x``) is omitted whole, both
+# readings at once; a sensitive word inside an unquoted value (``pass=Xkey:Y``) is part of it, and
+# so is a quoted part glued to it (``x'a b'``, one word to a shell).
+_NAME = r"[a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)"
 _ASSIGNED = re.compile(
-    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd))="
-    r"(?:'[^']*'|\"[^\"]*\"|[^\s&;\"']+)"
+    rf"(?i)\b({_NAME}[ \t]*=[ \t]*)"
+    rf"(?:{_NAME}[\"']?[ \t]*:[ \t]*(?:{_QUOTED}|[^\s&;\"']+{_QUOTED}?)|{_QUOTED}"
+    rf"|[^\s&;\"']+{_QUOTED}?)"
 )
-# ``password: x`` and ``DB_PASSWORD:x``: the name, then a colon (V6, security M3).
+# ``password: x``, ``DB_TOKEN:'x y'`` and ``"password": "x"``: the name, then a colon.
 _COLON = re.compile(
-    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)\"?\s*:[ \t]*\"?)[^\s\"']+"
+    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)[\"']?\s*:[ \t]*)"
+    rf"({_QUOTED}|[^\s\"']+{_QUOTED}?)"
 )
-# Well-known token prefixes, each where no letter or digit stands before it (V6, security M3).
+# Well-known token prefixes, each where no letter or digit stands before it.
 # A JWT only after a character that cannot be part of it, as the controller's stage: after a
-# ``-`` it was tried at every ``eyJ`` and scanned to the item's end (review M-1).
+# ``-`` it was tried at every ``eyJ`` and scanned to the item's end (quadratic).
 _PREFIXED = re.compile(
     r"(?<![A-Za-z0-9])(?:(?:AKIA|ASIA)[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|xox[a-z]-[A-Za-z0-9-]{10,}"
     r"|[rs]k_(?:live|test|prod)_[A-Za-z0-9]{16,}|gh[a-z]_[A-Za-z0-9]{36,}|github_pat_\w{22,}"
@@ -112,7 +144,7 @@ _PREFIXED = re.compile(
     r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*"
 )
 # Tools whose short flag takes a password: written together (``-pX``) and, for some, apart; apart,
-# the next item is always the value, also when it starts with ``-`` (V6, code M-6).
+# the next item is always the value, also when it starts with ``-``.
 _GLUED_FLAG = {"mysql": "-p", "mariadb": "-p", "sshpass": "-p", "redis-cli": "-a"}
 _APART_FLAG = {"sshpass": "-p", "redis-cli": "-a"}
 _TCP_STATES = {
@@ -145,14 +177,14 @@ class _Emitter:
             "kind": kind,
             "data": data,
         }
-        line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
+        line = json.dumps(event, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
         argv = data.get("argv")
         while len(line) + 1 > MAX_LINE_BYTES and isinstance(argv, list) and argv:
             # halve while far over the cap, then drop one item at a time; the cap counts the "\n"
             keep = len(argv) // 2 if len(line) > 2 * MAX_LINE_BYTES else len(argv) - 1
             del argv[keep:]
             data["truncated"] = True
-            line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
+            line = json.dumps(event, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
         self._out.write(line + "\n")
         self._out.flush()
 
@@ -160,15 +192,84 @@ class _Emitter:
         self.emit("sensors", "sensor_status", {"sensor": "pod", "status": status, "reason": reason})
 
 
-def _bounded_argv(raw: bytes) -> tuple[list[str], bool]:
+# The end of an assignment's name, ``key=`` or ``key:`` (a JSON key's closing quote too): a cut
+# reads the quotes again from the last one, so a stray quote before it cannot pair with the
+# opening quote of its value. A copy of the controller's rule (``hunt/redaction.py``), which
+# this file cannot import.
+_ASSIGNMENT_MARK = re.compile(r"\w[\"']?[ \t]*[=:]")
+
+
+def _open_quote(text: str, begin: int) -> int:
+    """Where the quoted value still open at the end of ``text`` opened, reading its quotes from
+    ``begin`` as the patterns read them but closing fewer: a value closes at the first quote of
+    its kind followed by a space or one of ``,;}])`` (not by the cut, whose next character is
+    unknown, and not by ``&|<>``, which the patterns also accept: a cut only hides more), and
+    inside double quotes a backslash escapes the next character. A value opens at the start of
+    the word glued to its opening quote. A first such
+    quote glued to more text, or, inside single quotes, after an odd run of backslashes (a shell
+    ends the value there and a language that escapes it does not), leaves the value open to the
+    end, which hides every reading. ``len(text)`` when none is open."""
+    quote, opened, escaped, backslashes = "", len(text), False, 0
+    for index in range(begin, len(text)):
+        char = text[index]
+        if escaped:
+            escaped = False
+        elif quote:
+            if char == "\\" and quote == '"':
+                escaped = True
+            elif char == quote:
+                if backslashes % 2 or not (
+                    index + 1 < len(text)
+                    and (text[index + 1].isspace() or text[index + 1] in ",;}])")
+                ):
+                    return opened  # glued to more text, or ``\'``: open to the end
+                quote = ""
+        elif char in "'\"":
+            quote, opened = char, index
+            while opened > begin and text[opened - 1] not in " \t\n=:,;{}[]()\"'":
+                opened -= 1  # a word glued to the quote is part of the value (``x'a b'``)
+        backslashes = backslashes + 1 if char == "\\" else 0
+    return opened if quote else len(text)
+
+
+def _start_of_cut(text: str) -> int:
+    """Where the part of a cut ``text`` to hide starts: the earliest of the start of its last word
+    (the run of non-space characters at its end), the opening of a quoted value still open at the
+    cut, read from the text's start, and the same read from the last assignment's name, which a
+    stray quote earlier in the text cannot hide. A quoted value may hold spaces.
+
+    It is hidden whole, however long: any bound would split a secret that straddles it.
+    """
+    start = len(text)
+    while start > 0 and not text[start - 1].isspace():
+        start -= 1
+    mark = None
+    for mark in _ASSIGNMENT_MARK.finditer(text):
+        pass
+    after_mark = _open_quote(text, mark.end()) if mark is not None else len(text)
+    return min(start, _open_quote(text, 0), after_mark)
+
+
+def _hide_cut(text: str) -> str:
+    """``text``, cut at its end, with its end omitted from ``_start_of_cut``: a secret split by the
+    cut is one no pattern sees whole, and any bound would split it again."""
+    start = _start_of_cut(text)
+    return text[:start] + OMITTED if start < len(text) else text
+
+
+def _bounded_argv(raw: bytes, cut_tail: bool = False) -> tuple[list[str], bool]:
+    """The argv in ``raw``, bounded and redacted. ``cut_tail``: ``raw`` ends inside an item (the
+    cmdline was read up to a limit), whose last word is then hidden."""
     items = raw.rstrip(b"\0").split(b"\0")
     truncated = len(items) > MAX_ARGV_ITEMS
     argv: list[str] = []
     omit_next = False
-    for item in items[:MAX_ARGV_ITEMS]:
+    for index, item in enumerate(items[:MAX_ARGV_ITEMS]):
         text = item.decode("utf-8", errors="backslashreplace")
+        if cut_tail and index == len(items) - 1:
+            text = _hide_cut(text)
         if len(text) > MAX_ARG_CHARS:
-            text = text[:MAX_ARG_CHARS] + TRUNCATED
+            text = _hide_cut(text[:MAX_ARG_CHARS]) + TRUNCATED
             truncated = True
         if omit_next:
             argv.append(OMITTED)
@@ -198,9 +299,52 @@ def _curl_login(text: str) -> str:
     return user + ":" + OMITTED if sep else text
 
 
+def _colon_value(match: re.Match[str]) -> str:
+    """The name and its colon, then the value omitted; a quoted value keeps its quotes."""
+    value = match.group(2)
+    dollar = "$" if value[:2] in ("$'", '$"') else ""
+    value = value[len(dollar) :]
+    quote = value[0] if value[0] in "'\"" else ""
+    closing = quote if quote and len(value) > 1 and value.endswith(quote) else ""
+    return match.group(1) + dollar + quote + OMITTED + closing
+
+
+_WORD_START = re.compile(r"\b\w")
+_QUOTED_ASSIGNMENT = (
+    re.compile(rf"(?i)\b{_NAME}[ \t]*=[ \t]*{_QUOTED}"),
+    re.compile(rf"(?i)\b{_NAME}[\"']?\s*:[ \t]*{_QUOTED}"),
+)
+
+
+def _widen(text: str) -> str:
+    """``text`` with what follows a quoted sensitive value omitted when a sensitive assignment
+    inside that value opens a quote that closes after it (``key = 'a ; pass= ' b c '``): one
+    reading ends the outer value first and the other the inner one, so the text up to the later
+    end goes too. Each inner value either ends inside the outer one or ends the search."""
+    kept, cursor = [], 0
+    for outer in sorted(
+        (m for pattern in _QUOTED_ASSIGNMENT for m in pattern.finditer(text)),
+        key=lambda m: m.start(),
+    ):
+        if outer.start() < cursor:
+            continue
+        end = outer.end()
+        for word in _WORD_START.finditer(text, outer.start() + 1, outer.end()):
+            for pattern in _QUOTED_ASSIGNMENT:
+                inner = pattern.match(text, word.start())
+                if inner is not None and inner.end() > end:
+                    end = inner.end()
+            if end == len(text):
+                break
+        if end > outer.end():
+            kept += [text[cursor : outer.end()], OMITTED]
+            cursor = end
+    return "".join(kept) + text[cursor:]
+
+
 def _redact(argv: list[str]) -> list[str]:
-    """``argv`` with the high-confidence secret shapes omitted (W3). The tool is recognised at any
-    position (round 2, I1), as the controller's stage does: a wrapper or the tool's own options
+    """``argv`` with the high-confidence secret shapes omitted. The tool is recognised at any
+    position, as the controller's stage does: a wrapper or the tool's own options
     before its subcommand never hide it."""
     out: list[str] = []
     glued: str | None = None
@@ -237,8 +381,8 @@ def _redact(argv: list[str]) -> list[str]:
         text = _BEARER.sub(lambda m: m.group(1) + OMITTED, text)
         text = _USERINFO.sub(lambda m: m.group(1) + OMITTED + "@", text)
         text = _URL_TOKEN.sub(lambda m: m.group(1) + OMITTED + "@", text)
-        text = _ASSIGNED.sub(lambda m: m.group(1) + "=" + OMITTED, text)
-        text = _COLON.sub(lambda m: m.group(1) + OMITTED, text)
+        text = _ASSIGNED.sub(lambda m: m.group(1) + OMITTED, _widen(text))
+        text = _COLON.sub(_colon_value, text)
         text = _PREFIXED.sub(OMITTED, text)
         out.append(text)
         previous = text
@@ -300,12 +444,16 @@ def _processes(
             keys[pid] = _proc_key(pid, identity, head)
         else:
             full.append((checked.get(pid, -1), pid, folder, identity))
-    reads, deferred = MAX_SCAN_READ_BYTES, 0
-    for _, pid, folder, identity in sorted(full):  # the ones checked longest ago first
-        if reads < MAX_CMDLINE_BYTES:
-            deferred += 1
-            continue
-        reads -= MAX_CMDLINE_BYTES
+    # The reads are shared: ``RECHECK_SHARE`` of them is kept for the processes already checked,
+    # the ones checked longest ago first, and the rest go to new ones in pid order; what one side
+    # leaves unused goes to the other. A flood of new processes cannot hold back a re-check.
+    recheck = sorted(item for item in full if item[0] >= 0)
+    new = [item for item in full if item[0] < 0]
+    reads = MAX_SCAN_READ_BYTES // MAX_CMDLINE_BYTES
+    old = min(len(recheck), max(int(reads * RECHECK_SHARE), reads - len(new)))
+    fresh = min(len(new), reads - old)
+    deferred = len(full) - old - fresh
+    for _, pid, folder, identity in recheck[:old] + new[:fresh]:
         try:
             keys[pid] = _proc_key(pid, identity, _read_head(folder / "cmdline", MAX_CMDLINE_BYTES))
         except OSError:
@@ -329,7 +477,9 @@ def _processes(
             continue
         seen.add(key)
         budget = max(0, budget - min(len(raw), limit))
-        argv, truncated = _bounded_argv(raw[:limit])
+        # a cut that splits an item: neither the last byte kept nor the first one left is a NUL
+        cut_tail = len(raw) > limit and raw[limit - 1] != 0 and raw[limit] != 0
+        argv, truncated = _bounded_argv(raw[:limit], cut_tail)
         data: dict[str, Any] = {"argv": argv, "pid": pid, "uid": uid}
         if truncated or len(raw) > limit:
             data["truncated"] = True
@@ -436,6 +586,8 @@ def _loop(
     declared_forgetting = False
     capped = False  # declared when the cap is reached, again only after it was left
     deferring = False  # the same for the read budget
+    net_capped = False  # the same for the net cap
+    pending: dict[Any, dict[str, Any]] = {}  # new connections the cap left, oldest first
     checked: dict[int, int] = {}
     scan = 0
     last_beat = clock()
@@ -460,9 +612,26 @@ def _loop(
         capped = listed > MAX_PROCS_PER_SCAN
         for data in found:
             emitter.emit("pod", "exec", data)
+        # The connections the cap left wait ahead of newer ones, oldest first, while they stay
+        # open: one that closes before its turn is not reported (the cap was declared).
+        now_open: dict[Any, dict[str, Any]] = {}
         for data in _connections(proc):
-            if nets.add(tuple(sorted(data.items()))):
-                emitter.emit("pod", "net", data)
+            key = tuple(sorted(data.items()))
+            if key not in nets:
+                now_open.setdefault(key, data)
+        pending = {key: data for key, data in pending.items() if key in now_open}
+        for key, data in now_open.items():
+            pending.setdefault(key, data)
+        left = len(pending) - MAX_NETS_PER_SCAN
+        if left > 0 and not net_capped:
+            emitter.status(
+                "DEGRADED", f"net cap reached: {left} connections left for the next scan"
+            )
+        net_capped = left > 0
+        for key, data in list(pending.items())[:MAX_NETS_PER_SCAN]:  # after the exec events
+            del pending[key]
+            nets.add(key)
+            emitter.emit("pod", "net", data)
         if (procs.forgot or nets.forgot) and not declared_forgetting:
             emitter.status(
                 "DEGRADED", "dedupe cap reached: oldest entries forgotten, repeats possible"

@@ -409,7 +409,7 @@ def test_the_receiver_needs_a_length(served: tuple[SpyClient, int]) -> None:
     assert spy.calls == []
 
 
-# --- a pod with no labels map (c3 review M7) ---------------------------------------------------
+# --- a pod with no labels map ---------------------------------------------------
 
 
 class _NoLabelsSpy(SpyClient):

@@ -195,7 +195,7 @@ def test_the_pod_path_is_checked() -> None:
         ephemeral.pod_path("Agents", "agent-0")
 
 
-# --- e3 fix round 1: an extension's sensor, and a patch whose answer was lost ----------------------
+# --- an extension's sensor, and a patch whose answer was lost ----------------------
 
 
 def test_an_extensions_sensor_is_attached_and_its_state_read_by_its_own_name() -> None:
@@ -255,7 +255,7 @@ def test_a_lost_answer_that_cannot_be_checked_is_unconfirmed() -> None:
     assert refused.value.code == ephemeral.REFUSED_UNCONFIRMED == "attach_unconfirmed"
 
 
-# --- fix wave W2: the target namespace enforces the restricted Pod Security Standard -------------
+# --- the target namespace enforces the restricted Pod Security Standard -------------
 
 
 @pytest.mark.parametrize(

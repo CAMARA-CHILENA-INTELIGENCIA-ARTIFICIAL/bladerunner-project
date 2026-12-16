@@ -338,7 +338,7 @@ exec "$real" "$@"
 def test_a_binding_put_back_after_step_4_fails_the_runbook(
     cluster: Cluster, pods: Pods, restored: None, tmp_path: Path
 ) -> None:
-    """V1 fix wave V2 (security I2, attack 5c): an observe binding that comes back after step 4
+    """An observe binding that comes back after step 4
     (a granter credential that outlived its pod, a GitOps re-apply) grants ``pods/log`` and the
     attach on one named pod, which ``can-i`` without a name never sees. Step 5 lists the session
     objects again: the run fails and names it; it never says that no session right is left."""

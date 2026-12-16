@@ -3,6 +3,7 @@
 Usage::
 
     python scripts/build_images.py [--archive FILE] [--write-policy] [--kind-load CLUSTER]
+    python scripts/build_images.py --write-config-names
 
 It runs ``docker buildx build`` on ``deploy/images/pod-sensor/Dockerfile`` with a fixed
 ``SOURCE_DATE_EPOCH`` and ``rewrite-timestamp=true`` into an OCI archive, and prints the
@@ -10,10 +11,12 @@ manifest digest read from the archive's ``index.json``: two builds of the same s
 same digest. ``--write-policy`` writes ``bladerunner-pod-sensor@<digest>`` into the
 ``sensorImage`` variable of ``deploy/k8s/bladerunner-system/vap-sensor-attach.yaml``, the only
 image the admission policy lets a sensor run, and into the controller's ``sensor_image``
-(``configmaps.yaml``), the image it attaches; that immutable ConfigMap is named by the hash of
-its content (``bladerunner-controller-config-<10 hex>``, the kubelet keeps an immutable ConfigMap
-under its name), so the name changes with it, in ``configmaps.yaml`` and ``controller.yaml``
-(``with_config_name``). ``--kind-load`` loads the archive into a kind
+(``configmaps.yaml``), the image it attaches. Every immutable ConfigMap of ``configmaps.yaml``
+(``CONFIGS``) is named by the hash of its content (``<prefix>-<10 hex>``: the kubelet keeps an
+immutable ConfigMap under its name, and ``kubectl apply`` refuses new content under an old one),
+so ``--write-policy`` renames them, in ``configmaps.yaml`` and in the Deployments that mount them
+(``with_config_names``). ``--write-config-names`` does only that, without building an image, after
+a change to a config. ``--kind-load`` loads the archive into a kind
 cluster (``kind load image-archive``), which keeps the manifest digest. Standard library only;
 anything unexpected fails closed with a non-zero exit.
 """
@@ -34,11 +37,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = ROOT / "deploy" / "images" / "pod-sensor" / "Dockerfile"
-VAP = ROOT / "deploy" / "k8s" / "bladerunner-system" / "vap-sensor-attach.yaml"
+SYSTEM = ROOT / "deploy" / "k8s" / "bladerunner-system"
+VAP = SYSTEM / "vap-sensor-attach.yaml"
 # The controller's config names the same image: the sensor it attaches at a session's open.
-CONFIG = ROOT / "deploy" / "k8s" / "bladerunner-system" / "configmaps.yaml"
-CONTROLLER = ROOT / "deploy" / "k8s" / "bladerunner-system" / "controller.yaml"
+CONFIG = SYSTEM / "configmaps.yaml"
+CONTROLLER = SYSTEM / "controller.yaml"
 CONFIG_PREFIX = "bladerunner-controller-config"
+# Each immutable ConfigMap of configmaps.yaml and the manifests (in SYSTEM) that mount it.
+CONFIGS = {
+    "bladerunner-signer": ("controller.yaml",),
+    CONFIG_PREFIX: ("controller.yaml",),
+    "bladerunner-engine-config": ("controller.yaml",),
+    "bladerunner-granter-config": ("granter.yaml",),
+    "bladerunner-actuator-config": ("actuator.yaml",),
+}
 IMAGE = "bladerunner-pod-sensor"
 TAG = f"{IMAGE}:build"
 SOURCE_DATE_EPOCH = "1765411200"  # 2025-12-11T00:00:00Z, fixed so that builds are reproducible
@@ -130,28 +142,32 @@ def with_config_image(text: str, digest: str) -> str:
     return "".join(out)
 
 
-_CONFIG_NAME = re.compile(re.escape(CONFIG_PREFIX) + r"(?:-[0-9a-z]+)?(?![-0-9a-z])")
+def config_name_pattern(prefix: str) -> re.Pattern[str]:
+    """A name of the ConfigMap ``prefix``: the prefix alone or with one suffix (``-<10 hex>``, or
+    an older ``-v2``), as a whole word."""
+    return re.compile(r"(?<![-0-9a-z])" + re.escape(prefix) + r"(?:-[0-9a-z]+)?(?![-0-9a-z])")
 
 
-def _controller_document(text: str) -> str:
-    """The YAML document of the controller's ConfigMap in ``configmaps.yaml``."""
+def _config_document(text: str, prefix: str) -> str:
+    """The YAML document of the ConfigMap ``prefix`` in ``configmaps.yaml``."""
+    name = config_name_pattern(prefix).pattern
     found = [
         doc
         for doc in re.split(r"^---\s*$", text, flags=re.MULTILINE)
-        if re.search(r"^\s*name: " + re.escape(CONFIG_PREFIX), doc, flags=re.MULTILINE)
+        if re.search(r"^\s*name: " + name + r"\s*$", doc, flags=re.MULTILINE)
     ]
     if len(found) != 1:
-        raise ValueError("the controller's ConfigMap is not found once")
+        raise ValueError(f"the ConfigMap {prefix} is not found once")
     return found[0]
 
 
-def config_name(text: str) -> str:
-    """The name of the controller's ConfigMap for its content: ``CONFIG_PREFIX`` and the first 10
-    hex of the SHA-256 of its ``config.json``, canonical (sorted keys, no spaces)."""
-    lines = _controller_document(text).splitlines()
+def config_name(text: str, prefix: str = CONFIG_PREFIX) -> str:
+    """The name of the ConfigMap ``prefix`` for its content: the prefix and the first 10 hex of
+    the SHA-256 of its ``config.json``, canonical (sorted keys, no spaces)."""
+    lines = _config_document(text, prefix).splitlines()
     start = next((i for i, line in enumerate(lines) if line.strip() == "config.json: |"), None)
     if start is None:
-        raise ValueError("the controller's ConfigMap has no config.json")
+        raise ValueError(f"the ConfigMap {prefix} has no config.json")
     indent = len(lines[start]) - len(lines[start].lstrip())
     body = []
     for line in lines[start + 1 :]:
@@ -159,15 +175,48 @@ def config_name(text: str) -> str:
             break
         body.append(line)
     canonical = json.dumps(json.loads("\n".join(body)), sort_keys=True, separators=(",", ":"))
-    return f"{CONFIG_PREFIX}-{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:10]}"
+    return f"{prefix}-{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:10]}"
 
 
 def with_config_name(configmaps: str, controller: str) -> tuple[str, str]:
     """Both manifests with the controller's ConfigMap named for its content (``config_name``)."""
-    name = config_name(configmaps)
-    if not _CONFIG_NAME.search(controller):
-        raise ValueError("the controller names no config")
-    return _CONFIG_NAME.sub(name, configmaps), _CONFIG_NAME.sub(name, controller)
+    texts = with_config_names(configmaps, {"controller.yaml": controller}, [CONFIG_PREFIX])
+    return texts["configmaps.yaml"], texts["controller.yaml"]
+
+
+def with_config_names(
+    configmaps: str, mounts: dict[str, str], prefixes: list[str] | None = None
+) -> dict[str, str]:
+    """``configmaps.yaml`` and the manifests that mount its ConfigMaps (by file name), each
+    ConfigMap of ``prefixes`` (all of ``CONFIGS`` by default) named for its content."""
+    texts = {"configmaps.yaml": configmaps, **mounts}
+    for prefix in CONFIGS if prefixes is None else prefixes:
+        name = config_name(configmaps, prefix)
+        pattern = config_name_pattern(prefix)
+        for mount in CONFIGS[prefix]:
+            if not pattern.search(texts[mount]):
+                raise ValueError(f"{mount} names no {prefix}")
+            texts[mount] = pattern.sub(name, texts[mount])
+        texts["configmaps.yaml"] = pattern.sub(name, texts["configmaps.yaml"])
+    return texts
+
+
+def write_config_names(system: Path, changed: dict[str, str] | None = None) -> None:
+    """Rename the immutable ConfigMaps of ``system`` for their content, in place. ``changed``
+    holds new texts of files of ``system`` (by name): every text is computed before any file is
+    written, so a failure leaves the folder as it was."""
+    names = ["configmaps.yaml", *sorted({m for mounts in CONFIGS.values() for m in mounts})]
+    on_disk = {
+        name: (system / name).read_bytes().decode("utf-8") for name in {*names, *(changed or {})}
+    }
+    texts = {**on_disk, **(changed or {})}
+    written = {
+        **texts,
+        **with_config_names(texts["configmaps.yaml"], {n: texts[n] for n in names[1:]}),
+    }
+    for name, text in written.items():
+        if text != on_disk[name]:
+            (system / name).write_text(text, encoding="utf-8", newline="")
 
 
 def require_pinned(digest: str, policy_text: str) -> None:
@@ -221,19 +270,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--archive", type=Path, default=None)
     parser.add_argument("--write-policy", action="store_true")
     parser.add_argument("--kind-load", metavar="CLUSTER", default=None)
+    parser.add_argument("--write-config-names", action="store_true")
     args = parser.parse_args(argv)
+    if args.write_config_names:
+        if args.write_policy or args.kind_load or args.archive:
+            print(
+                "build_images: --write-config-names builds nothing; use it alone", file=sys.stderr
+            )
+            return 2
+        try:
+            write_config_names(SYSTEM)
+        except (OSError, ValueError) as exc:
+            print(f"build_images: {exc}", file=sys.stderr)
+            return 1
+        return 0
     with tempfile.TemporaryDirectory() as tmp:
         archive = args.archive or Path(tmp) / "pod-sensor.tar"
         try:
             digest = build(archive)
             if args.write_policy:
-                text = VAP.read_bytes().decode("utf-8")
-                VAP.write_text(with_policy_image(text, digest), encoding="utf-8", newline="")
+                policy = with_policy_image(VAP.read_bytes().decode("utf-8"), digest)
                 config = with_config_image(CONFIG.read_bytes().decode("utf-8"), digest)
-                controller = CONTROLLER.read_bytes().decode("utf-8")
-                config, controller = with_config_name(config, controller)
-                CONFIG.write_text(config, encoding="utf-8", newline="")
-                CONTROLLER.write_text(controller, encoding="utf-8", newline="")
+                write_config_names(SYSTEM, {VAP.name: policy, CONFIG.name: config})
             if args.kind_load:
                 require_pinned(digest, VAP.read_bytes().decode("utf-8"))
                 kind_load(archive, args.kind_load, digest)

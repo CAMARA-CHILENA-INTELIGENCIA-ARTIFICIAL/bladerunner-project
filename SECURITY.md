@@ -36,8 +36,24 @@ fingerprints. The details are in
   that flag in the `exec` event's `fields` and notes `argv_truncated`. The flag is the sensor's, not the
   agent's, but the agent can cause the cut: a truncated argv is partial, so it means "no evidence",
   never "clean". An absent flag is only what the sensor said.
-- Redaction is over-cautious at the cut: the whole word that ends a cut text is hidden, so a long
-  text with no spaces before the cut keeps only fingerprints.
+- Redaction is over-cautious at the cut: the whole word that ends a cut text is hidden, and, when
+  the cut falls inside a quoted value (an opening `'` or `"` with no closing one before the cut),
+  everything from that opening quote, spaces included. The quotes are read twice, from the text's
+  start and from the last assignment's name (`key=`, `key:`), so a stray quote earlier in the text
+  (`it's pass='…`) cannot pair with the value's opening quote and make it look closed. A long text
+  with no spaces before the cut, or a stray quote early in it, keeps only fingerprints after that
+  point. A quoted value ends at the first quote of its kind followed by the end, a space or one of
+  `,;}])&|<>` (at the cut, only `,;}])`), but not `:`, since `'x':y` is one value to a shell;
+  inside double quotes a backslash escapes the next character (`\"` does not end the value), inside
+  single quotes it does not, as in a shell. But a single-quoted `\'` before such a delimiter ends the
+  value for a shell (`'C:\'`) and not for a language that escapes it (`'it\' s'`), so the value then
+  runs to the end of the text, hiding both readings. A first quote of the value's kind glued to more
+  text (`"a"b" c d"`, where a shell reopens at the next quote) runs the value to the end of the text
+  too. In the pod sensor only, a sensitive assignment inside a quoted value that opens a quote
+  closing after it (`key = 'a ; pass= ' b c '`) has the text up to that later close omitted as well;
+  a text that reaches the controller without the sensor keeps the inner reading there. At the cut,
+  a quote right before it closes nothing (what follows is unknown), and a word glued to an opening
+  quote (`x'a b`) is hidden with it.
 - A command line given as one free-text string, not as an `argv` list, does not get the rules of
   its command: `mysql -pX`, `docker login -p X`, `curl -ubob:x` and `curl -u` with a user longer
   than 256 characters are hidden only in `argv` lists. `-U` and options such as `-su` count as
@@ -86,7 +102,7 @@ details, the `allowed_signers` format and the limits are in
   maintains that file is **one person, one principal**: each person has exactly one principal
   and one key in it, a principal is never shared, and every change to the file is reviewed by
   someone other than the person it adds or changes. A persona field that would let the engine
-  refuse two principals of the same person is proposed for M2 (D19); it is not implemented.
+  refuse two principals of the same person is proposed for M2; it is not implemented.
 - Python is not a sandbox: these checks do not protect against code that runs inside the
   engine's own process, which verifies the signatures. The signers' private keys never go to the
   cluster: each stays on its person's workstation, where `bladerunner approve` signs.
@@ -302,7 +318,11 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   policy needs rights on `admissionregistration.k8s.io`, which no bladerunner account holds; the
   deployment must apply both policies and their bindings and check they are present
   (`tests/integration/test_session_role_kind.py::test_the_granter_cannot_make_or_bind_an_arbitrary_role`
-  shows both refusing an unrelated, unlabelled `*`/`*` Role and a binding to it).
+  shows both refusing an unrelated, unlabelled `*`/`*` Role and a binding to it, and
+  `tests/integration/test_without_a_policy_binding_kind.py::test_without_the_role_policy_binding_the_granter_can_make_an_arbitrary_role`
+  and `::test_without_the_rolebinding_policy_binding_the_granter_can_bind_an_arbitrary_role`
+  show the residual: with either binding deleted, the granter makes that Role, or binds it to
+  itself; each test restores the binding and waits until the policy denies again).
   `deploy/kind/up.sh` reads the three policy bindings back after it applies them and stops
   unless each one denies; nothing checks them while the control plane runs (the granter does not
   refuse a grant when one is missing). The attach is further pinned to the
@@ -361,7 +381,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   (`allowPrivilegeEscalation: false`, every capability dropped), so it is not expected, but the
   controller does not prove it. A supplementary group is not visible in the pod spec either:
   with the default `supplementalGroupsPolicy: Merge`, an agent image whose `/etc/group` lists its
-  user in group 61000 runs with gid 61000 among its groups (seen on kind, V1 adversarial review).
+  user in group 61000 runs with gid 61000 among its groups (seen on kind in an adversarial review).
   No control over the sensor was gained that way (signals, ptrace, `/proc/<sensor>/fd` and
   `process_vm_writev` need the sensor's uid); refusing a pod whose runtime identity
   (`status.containerStatuses[*].user.linux`) holds 61000 is carried to TASK-027, before it runs hostile agents. The
@@ -403,8 +423,8 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   quota is shared by every session, and the observed agent can spend it: the sensor's limits
   (50 events a second, 50 MB a sensor) count normalized bytes, while the quota counts a 4 KiB
   block for each stored event (about 800 bytes), so one agent that churns sockets can spend about
-  half the quota (about 400 MiB) in about 35 minutes, and two such hunts the rest (V1 adversarial
-  review; charging the sensor's limits in blocks is carried to TASK-027, before it runs hostile agents). Every
+  half the quota (about 400 MiB) in about 35 minutes, and two such hunts the rest (seen in an
+  adversarial review; charging the sensor's limits in blocks is carried to TASK-027, before it runs hostile agents). Every
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.
 - **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
   request not sent whole within 10 s, serve at most 16 at once and close any connection past
@@ -441,12 +461,19 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   program's name or any byte of the first 64 KiB of argv; an `exec` of a file with the same name
   and the same first 64 KiB of argv is not. The first 4 KiB of every cmdline are read at each
   scan; a cmdline whose first 4 KiB are full is read up to 64 KiB for its hash, within 8 MiB a
-  scan, the processes checked longest ago first; past the budget the rest wait for the next scan
-  and the sensor declares DEGRADED `read budget reached` (an `exec` that kept
+  scan; past the budget the rest wait for a later scan and the sensor declares DEGRADED `read
+  budget reached`. Half of each scan's reads go to the processes checked longest ago, and what
+  either side leaves unused goes to the other, so a flood of new processes with a full first
+  4 KiB delays the re-check of N processes by at most ⌈N/64⌉ scans (an `exec` that kept
   the first 4 KiB of argv had gone unreported). One scan parses at most 256 KiB of new argv
-  (past it, each new process gets its first 1 KiB, marked `truncated`). Each heartbeat carries
+  (past it, each new process gets its first 1 KiB, marked `truncated`). One scan reports at most
+  64 new TCP connections, after its `exec` events, declared DEGRADED `net cap reached`; the rest
+  wait ahead of newer ones, oldest first, so a connection that stays open is reported within
+  ⌈backlog/64⌉ scans, and one that closes before its turn is not reported (the cap was declared).
+  A socket flood cannot hide an `exec` within one scan (the source's rate limit is still shared by
+  `exec` and `net`). Each heartbeat carries
   `poll_s`, the longest time between the starts of two scans since the last one; past 10 s the
-  heartbeat is sent at once and the reader declares DEGRADED `scan_slow` (V1 adversarial review:
+  heartbeat is sent at once and the reader declares DEGRADED `scan_slow` (seen in an adversarial review:
   four sleeping processes with large argv had stretched the poll to about 70 s, under the 90 s
   heartbeat bound, with nothing declared). A poll between 2 s and 10 s is not declared: the
   processes that lived less than such a poll may be unseen with nothing in the evidence. **The
@@ -465,7 +492,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   process exits, crashes or is OOM-killed (after filling the pod's memory through a
   memory-backed volume or shared memory, say), the container restarts and the sensor dies with
   it. On kind, in each of three OOMs the agent was `OOMKilled` and the sensor ended with exit
-  code 137 at the same moment (V1 adversarial review). The cost to the agent is a visible restart
+  code 137 at the same moment (seen in an adversarial review). The cost to the agent is a visible restart
   of its container. It is declared in the evidence within about a second (UNAVAILABLE
   `sensor_terminated`); the session stays `observing`, unobserved, until its TTL or an
   extension: a replacement sensor follows only in an extended session, at most 4 times, and
@@ -476,25 +503,38 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
 - **The sensor's log stays on the node.** The kubelet keeps each container's log, the sensor's
   included, for the pod's life. The sensor omits, before it writes: the values of the
   `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
-  `X-*-Token` and `X-*-Secret` headers, `Bearer` and `Basic` values, the
-  password of a URL and an http(s) URL's token alone (`https://TOKEN@host`), sensitive
-  `NAME=value` and `NAME: value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`,
-  `SECRET`, `PASSWORD`, `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`),
-  the well-known token shapes (`AKIA`/`ASIA`, `sk-`, `sk_live_`/`rk_test_` and the like,
-  `xox?-`, `gh?_`, `github_pat_`, `glpat-`, a JWT after a character that cannot be part of it),
-  the glued `-p<pw>` of mysql and
-  mariadb (`mysql -p X` takes `X` as the database, so it is kept), the `-p` of sshpass and the
-  `-a` of redis-cli, glued or apart (the value after them also when it starts with `-`, in both
-  stages), the password of curl's `-u` and `--user`, the value after an option whose name
-  looks sensitive, and `aws configure set <sensitive name> <v>`; each tool is recognised anywhere
-  in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and with options before
-  `aws`'s subcommand. The
-  controller's stage (`hunt/redaction.py`, ADR-011) redacts each of these shapes too, and more
-  (see its module); both miss a secret inside a shell's text when it follows a tool's flag
-  (`sh -c "mysql -pX"`), and a secret of another shape or with no shape (a
-  `docker login -p X`, `htpasswd`'s or `az login -p`'s positional password, `vault login
-  <token>`, the value of `-k`, an ssh remote command, a literal in a script) can still reach the
-  node's log; the controller's stage misses those with no shape too. Exclude
+  `X-*-Token` and `X-*-Secret` headers, `Bearer` and `Basic` values, the password of a URL and an
+  http(s) URL's token alone (`https://TOKEN@host`), sensitive `NAME=value` (spaces or tabs around
+  `=` too) and `NAME: value` assignments whose name ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
+  `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`), the value quoted or not: a
+  value in `'` or `"` is omitted whole, spaces included, up to its closing quote (one followed by
+  the end, a space or one of `,;}])&|<>`; inside double quotes a backslash escapes the next
+  character, so `"a\" b"` is one value; a first quote of its kind glued to more text, or a
+  single-quoted `\'` before a delimiter, runs the value to the end of the item) or, when none
+  follows, to the end of the item (a quoted part glued to an unquoted value, `x'a b'`, is omitted
+  with it), the well-known token shapes (`AKIA`/`ASIA`, `sk-`, `sk_live_`/`rk_test_` and the like,
+  `xox?-`, `gh?_`, `github_pat_`, `glpat-`, a JWT after a character that cannot be part of it), the
+  glued `-p<pw>` of mysql and mariadb (`mysql -p X` takes `X` as the database, so it is kept), the
+  `-p` of sshpass and the `-a` of redis-cli, glued or apart (the value after them also when it
+  starts with `-`, in both stages), the password of curl's `-u` and `--user`, the value after an
+  option whose name looks sensitive, and `aws configure set <sensitive name> <v>`; each tool is
+  recognised anywhere in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and
+  with options before `aws`'s subcommand. Where one of its bounds cuts an argv item (an item over
+  4096 characters, or a cmdline over the bytes it reads), the sensor omits the word at the cut whole
+  (the run of non-space characters before it), or, when the cut falls inside a quoted value,
+  everything from its opening quote (a quoted value may hold spaces; the quotes are read again from
+  the last `key=` or `key:`, so a stray quote earlier in the item does not hide the open one),
+  because a value the cut splits matches no pattern: no prefix of a shape it redacts reaches the
+  node's log. The controller's stage (`hunt/redaction.py`, ADR-011) redacts each of these shapes
+  too, and more (see its module); both miss a secret inside a shell's text when it follows a tool's
+  flag (`sh -c "mysql -pX"`), and a secret of another shape or with no shape (a `docker login -p X`,
+  `htpasswd`'s or `az login -p`'s positional password, `vault login <token>`, the value of `-k`, an
+  ssh remote command, a literal in a script) can still reach the node's log; the controller's stage
+  misses those with no shape too. The sensor reads only `'`, `"` and `$'` as quotes: a value in
+  typographic or other quotes (`“…”`, `‘…’`, `«…»`, a backtick) has only its first word omitted, and
+  its later words reach the node's log (the controller's stage fingerprints the rest when it knows
+  the name; with a name it does not treat as sensitive, such as `ssh_key`, it stores what the sensor
+  wrote). A quoted name before `=` (`"token" = 'x y'`, as in TOML) is not recognised. Exclude
   `br-sensor-*` containers from log shippers (docs/deployment.md).
 - **Secrets and policy are out of band.** `K_act`, `K_grant` and the policy ConfigMap are created
   by hand and never committed. The policy files are `subPath` mounts, so a policy change needs a

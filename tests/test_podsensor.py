@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from bladerunner.podsensor import sensor
 
@@ -274,7 +276,7 @@ def test_it_never_reads_environ_exe_cwd_or_fd() -> None:
         assert name not in text
 
 
-# --- fix round 1 --------------------------------------------------------------------------------
+# ------------------------------------------------------------------------------------
 
 
 def _statuses(events: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -284,7 +286,7 @@ def _statuses(events: list[dict[str, object]]) -> list[dict[str, object]]:
 def test_a_scan_over_the_process_cap_is_declared_once_and_keeps_the_newest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Final review m-11 (W11): the cap is declared when it is first reached, not at every 2 s
+    """The cap is declared when it is first reached, not at every 2 s
     scan (about 7200 records in 4 h)."""
     proc = _proc(tmp_path)
     for pid in (5, 6, 7):
@@ -339,7 +341,7 @@ def test_the_dedupe_key_is_a_fixed_size_digest() -> None:
     huge = sensor._proc_key(6, b"100", b"x" * 1_000_000)
     assert len(small) == len(huge) == 16
     assert small != sensor._proc_key(7, b"100", b"a\0")
-    assert small != sensor._proc_key(6, b"101", b"a\0")  # V1: a reused pid is a new process
+    assert small != sensor._proc_key(6, b"101", b"a\0")  # a reused pid is a new process
 
 
 def test_a_full_dedupe_set_forgets_the_oldest_and_says_so(
@@ -416,7 +418,7 @@ def test_the_line_cap_counts_the_newline(tmp_path: Path) -> None:
     )
 
 
-# --- fix wave W3: the sensor redacts the high-confidence shapes before it writes -----------------
+# --- the sensor redacts the high-confidence shapes before it writes -----------------
 # The kubelet keeps the sensor's stdout as the container's log for the pod's life (SECURITY.md):
 # what it writes must already be redacted. The made-up value is joined to each shape at run time,
 # so no line of this file holds a credential shape.
@@ -466,7 +468,7 @@ REDACTED = {
     ),
 }
 
-# Round 2 (re-review I1): the tool anywhere in the command line, behind a wrapper or with global
+# The tool anywhere in the command line, behind a wrapper or with global
 # options before its subcommand, and the cheap forms both stages redact.
 REDACTED.update(
     {
@@ -526,7 +528,7 @@ REDACTED.update(
 )
 
 
-# V1 fix wave V6 (code M-6, security M3): a password that starts with ``-`` after the ``-a`` of
+# A password that starts with ``-`` after the ``-a`` of
 # redis-cli or the ``-p`` of sshpass (both always take a value), the sensitive headers, the
 # well-known token prefixes and ``password:``. Made-up values, joined at run time.
 _AKIA = "AKIA" + "Q7W9" * 4
@@ -557,7 +559,7 @@ REDACTED.update(
         "password_colon_space": (["app", "password: " + _FAKE], ["app", "password: " + _O]),
         "password_colon": (["app", "DB" + "_PASSWORD:" + _FAKE], ["app", "DB_PASSWORD:" + _O]),
         "password_equals": (["app", "password=" + _FAKE], ["app", "password=" + _O]),
-        # round 2 (review M-5): a JSON key quoted before its colon, and Stripe's live keys
+        # round 2: a JSON key quoted before its colon, and Stripe's live keys
         "json_password": (
             ["curl", "-d", '{"password":"' + _FAKE + '"}'],
             ["curl", "-d", '{"password":"' + _O + '"}'],
@@ -604,7 +606,7 @@ def test_what_is_not_a_secret_is_kept(tmp_path: Path, argv: list[str]) -> None:
     assert next(e for e in events if e["kind"] == "exec")["data"]["argv"] == argv
 
 
-# --- V1 fix wave (security I1): large-argv sleepers cannot stretch the poll in silence ----------
+# --- large-argv sleepers cannot stretch the poll in silence ----------
 # Attack 7.6: four sleeping processes with 120 argv items of about 4 KB each stretched the 2 s
 # poll to about 68 s, because every scan parsed and redacted every process's argv again.
 
@@ -623,9 +625,9 @@ def test_a_process_argv_is_parsed_once_not_at_every_scan(
     parsed: list[int] = []
     real = sensor._bounded_argv
 
-    def spy(raw: bytes) -> tuple[list[str], bool]:
+    def spy(raw: bytes, cut_tail: bool = False) -> tuple[list[str], bool]:
         parsed.append(len(raw))
-        return real(raw)
+        return real(raw, cut_tail)
 
     monkeypatch.setattr(sensor, "_bounded_argv", spy)
     _, events = _run(proc, tmp_path, ticks=6)
@@ -752,8 +754,9 @@ def test_the_argv_bytes_one_scan_parses_are_capped(
     _, events = _run(proc, tmp_path)
     data = {e["data"]["pid"]: e["data"] for e in events if e["kind"] == "exec"}
     assert "truncated" not in data[5] and data[5]["argv"] == ["a" * 3999, "b" * 3999]
-    assert data[6]["truncated"] is True and data[6]["argv"] == ["a" * 2000]
-    assert data[7]["truncated"] is True and data[7]["argv"] == ["a" * 1024]
+    # the item each cut splits is hidden: it may hold a secret that no pattern sees whole
+    assert data[6]["truncated"] is True and data[6]["argv"] == [sensor.OMITTED]
+    assert data[7]["truncated"] is True and data[7]["argv"] == [sensor.OMITTED]
 
 
 def test_a_process_reads_at_most_its_cmdline_cap(
@@ -765,7 +768,7 @@ def test_a_process_reads_at_most_its_cmdline_cap(
     _, events = _run(proc, tmp_path)
     (data,) = [e["data"] for e in events if e["kind"] == "exec"]
     assert data["truncated"] is True
-    assert data["argv"] == ["b" * 3000, "c" * 999]
+    assert data["argv"] == ["b" * 3000, sensor.OMITTED]
 
 
 def test_the_heartbeat_reports_the_longest_poll_and_comes_at_once_after_a_slow_one(
@@ -806,7 +809,7 @@ def test_the_heartbeat_reports_the_longest_poll_and_comes_at_once_after_a_slow_o
     assert polls[-1] == sensor.INTERVAL_S
 
 
-# --- V1 fix wave round 2 -------------------------------------------------------------------------
+# -----------------------------------------------------------------------------------------------
 
 
 def _exec_in_place(tmp_path: Path, first: bytes, second: bytes, *, comm: str = "x) (y z") -> list:
@@ -875,7 +878,9 @@ def test_the_available_status_says_which_polls_are_declared(tmp_path: Path) -> N
     assert "a poll over 10 s is declared, a shorter one is not" in reason
 
 
-@pytest.mark.parametrize("unit", ["-eyJ", "eyJ-", "x-", "a://b:", "sk-", "pass:", "X-a-"])
+@pytest.mark.parametrize(
+    "unit", ["-eyJ", "eyJ-", "x-", "a://b:", "sk-", "pass:", "X-a-", "\"pass:'", 'pwd: "a" pwd: \'']
+)
 def test_redaction_time_grows_linearly_with_the_item(
     unit: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -929,3 +934,682 @@ def test_a_cut_argv_from_the_sensor_is_stored_marked_and_read_back(tmp_path: Pat
     payload = content["payload"]
     assert payload["fields"]["truncated"] is True  # type: ignore[index]
     assert "argv_truncated: fields['argv']" in payload["limits_hit"]  # type: ignore[index]
+
+
+def test_the_emitter_never_writes_a_non_finite_number() -> None:
+    """A clock that gives ``nan`` makes ``emit`` fail rather than write ``NaN``, which is not JSON
+    and which no reader can take as a time."""
+    out = io.StringIO()
+    emitter = sensor._Emitter(out, lambda: float("nan"))
+    with pytest.raises(ValueError):
+        emitter.emit("pod", "exec", {"argv": ["x"], "pid": 1, "uid": 0})
+    assert out.getvalue() == ""
+
+
+# --- a cut leaves no prefix of a secret -----------------------------------------------------------
+# A cut can split a token so that no pattern sees it whole: the word at the cut (the run of
+# non-space characters before it) is hidden, as the controller's stage does. The values are joined
+# at run time, so no line of this file holds a credential shape.
+
+_ALNUM = "Q7w9Zx3Kp2Lm8Nv4Bc6Hd1Fg5Jt0Rs7Yu3Ea9Wi2"  # pragma: allowlist secret - made-up value
+
+
+def test_a_token_cut_by_the_item_limit_leaves_no_prefix_in_the_output(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    token = "gh" + "p_" + _ALNUM[:36]
+    _process(proc, 9, [b"tool", ("a" * 4090 + token).encode()])
+    _, events = _run(proc, tmp_path)
+    (data,) = [e["data"] for e in events if e["kind"] == "exec"]
+    assert "gh" + "p_" not in json.dumps(events)
+    assert data["argv"][1].endswith(sensor.OMITTED + sensor.TRUNCATED)
+    assert data["truncated"] is True
+
+
+def test_a_token_cut_by_the_cmdline_byte_limit_leaves_no_prefix_in_the_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scan's argv budget is spent: the process gets its first ``MIN_ARGV_BYTES`` only, and
+    the token crosses that byte."""
+    proc = _proc(tmp_path)
+    token = "gh" + "p_" + _ALNUM[:36]
+    _process(proc, 9, [b"tool", b"x" * 1000, b"--key " + token.encode()])
+    monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 0)
+    monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+    _, events = _run(proc, tmp_path)
+    (data,) = [e["data"] for e in events if e["kind"] == "exec"]
+    assert "gh" + "p_" not in json.dumps(events)
+    assert data["argv"] == ["tool", "x" * 1000, "--key " + sensor.OMITTED]
+    assert data["truncated"] is True
+
+
+def test_a_cut_at_an_item_boundary_hides_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cut that falls on a NUL, or right before one, splits no item: the last item is whole and
+    kept as it is."""
+    monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 0)
+    monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+    proc = _proc(tmp_path)
+    _process(proc, 8, [b"a" * 1023, b"b" * 50])  # the cut falls just after the first NUL
+    _process(proc, 9, [b"c" * 1024, b"d" * 50])  # the cut falls just before the first NUL
+    _, events = _run(proc, tmp_path)
+    data = {e["data"]["pid"]: e["data"] for e in events if e["kind"] == "exec"}
+    assert data[8]["argv"] == ["a" * 1023]
+    assert data[9]["argv"] == ["c" * 1024]
+    assert data[8]["truncated"] is True and data[9]["truncated"] is True
+
+
+_SHAPES = {
+    "aws": ("", "AK" + "IA" + _ALNUM.upper()[:16]),
+    "openai": ("", "s" + "k-" + _ALNUM[:24]),
+    "slack": ("", "xo" + "xb-" + _ALNUM[:20]),
+    "gitlab": ("", "gl" + "pat-" + _ALNUM[:24]),
+    "jwt": ("", "ey" + "J" + _ALNUM[:20] + "." + _ALNUM[:20] + "." + _ALNUM[:20]),
+    "bearer": ("Bear" + "er ", _ALNUM[:30]),
+    "assigned": ("", "pa" + "ss=" + _ALNUM[:30]),
+    # a quoted value holds spaces: cut inside its second word, its first one must not survive
+    "single_quoted": ("pa" + "ss='", "Q7w9 Zx3Kp2 Lm8Nv4 Bc6Hd1'"),
+    "double_quoted": ("PASS" + 'WORD="', 'Q7w9 Zx3Kp2 Lm8Nv4 Bc6Hd1"'),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_SHAPES))
+@pytest.mark.parametrize("limit", ["item", "bytes"])
+def test_no_known_token_shape_survives_a_cut_as_a_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, limit: str
+) -> None:
+    """Each shape, cut after the first eight characters of its value, by either limit: no word
+    of what was kept of it reaches the output."""
+    head, value = _SHAPES[name]
+    kept = (head + value)[: len(head) + 8]
+    if limit == "item":
+        pad = "." * (sensor.MAX_ARG_CHARS - len(kept) - 1) + " "
+        argv = [b"tool", (pad + head + value).encode()]
+    else:
+        monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 0)
+        monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+        pad = "." * (1024 - len(b"tool\0") - len(kept) - 1) + " "
+        argv = [b"tool", (pad + head + value).encode()]
+    proc = _proc(tmp_path)
+    _process(proc, 9, argv)
+    _, events = _run(proc, tmp_path)
+    (data,) = [e["data"] for e in events if e["kind"] == "exec"]
+    written = json.dumps(data)
+    assert [word for word in value[:8].split() if word in written] == []
+    assert data["truncated"] is True
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_a_quoted_value_cut_inside_leaves_no_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quote: str
+) -> None:
+    """A quoted value may hold spaces: once a cut takes its closing quote, no pattern sees it,
+    so the cut hides from its opening quote, not from the last space only."""
+    monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 0)
+    monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+    value = "plover quartz zephyr walrus"
+    item = "pa" + "ss=" + quote + value + quote
+    pad = "." * (1024 - len(b"tool\0") - len("pass=") - len("plover quartz ze") - 2) + " "
+    proc = _proc(tmp_path)
+    _process(proc, 9, [b"tool", (pad + item).encode()])
+    _, events = _run(proc, tmp_path)
+    (data,) = [e["data"] for e in events if e["kind"] == "exec"]
+    written = json.dumps(data)
+    assert "plover" not in written and "quartz" not in written
+    assert data["argv"][1] == pad + "pa" + "ss=" + sensor.OMITTED
+
+
+_CUT_NAMES = [
+    "pa" + "ss=",
+    "pa" + "ss = ",
+    "pass" + "word\t=",
+    "pass" + "word: ",
+    '{"pass' + 'word": ',
+]
+
+
+@settings(max_examples=400, deadline=None)
+@given(
+    words=st.lists(st.text("abcdefgh", min_size=4, max_size=8), min_size=2, max_size=5),
+    quote=st.sampled_from(["'", '"']),
+    stray=st.sampled_from(["", "it's ", 'say "hi ', "x='y' ", "a'b\"c "]),
+    name=st.sampled_from(_CUT_NAMES),
+    escaped=st.booleans(),
+    ending=st.sampled_from(["", "\\", "C:\\"]),
+    after=st.sampled_from(["", " next", "glued", " TO" + "KEN={q}wwww xxxx{q}"]),
+    data=st.data(),
+)
+def test_a_quoted_value_cut_anywhere_keeps_none_of_its_words(
+    words: list[str],
+    quote: str,
+    stray: str,
+    name: str,
+    escaped: bool,
+    ending: str,
+    after: str,
+    data: st.DataObject,
+) -> None:
+    """Wherever a byte cut falls inside a quoted value with spaces, or with no cut at all, none of
+    its words is kept: also behind a stray quote earlier in the same item, past an escaped quote in
+    the value, with a value that ends in a backslash, and with a closing quote glued to more text.
+    A sensitive value after it is never revealed either."""
+    value = (" \\" + quote if escaped else " ").join(words) + ending
+    head = "tool\0" + stray + name + quote
+    raw = (head + value + quote + after.format(q=quote) + "\0").encode()
+    cut = data.draw(st.integers(len(head) + 1, len(head) + len(value)) | st.just(len(raw)))
+    argv, _ = sensor._bounded_argv(raw[:cut], cut < len(raw))
+    secret = words + (after.split() if "glued" in after else []) + ["wwww", "xxxx"]
+    assert [word for word in secret if word in argv[1]] == []
+    assert sensor.OMITTED in argv[1]
+
+
+def test_a_stray_quote_before_the_value_does_not_reveal_a_cut_quoted_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unbalanced quote earlier in the item must not pair with the value's opening quote and
+    make the cut value look closed."""
+    monkeypatch.setattr(sensor, "MAX_SCAN_ARGV_BYTES", 0)
+    monkeypatch.setattr(sensor, "MIN_ARGV_BYTES", 1024)
+    proc = _proc(tmp_path)
+    pid = 20
+    for stray, quote in (("it's ", "'"), ('say "hi ', '"')):
+        item = stray + "pa" + "ss=" + quote + "plover quartz zephyr walrus" + quote
+        kept = len(stray) + len("pass=") + len("plover quartz ze") + 1
+        pad = "." * (1024 - len(b"tool\0") - kept - 1) + " "
+        _process(proc, pid, [b"tool", (pad + item).encode()])
+        pid += 1
+    _, events = _run(proc, tmp_path)
+    written = json.dumps([e["data"] for e in events if e["kind"] == "exec"])
+    # hiding more is allowed: a quote that never closes may hide from the stray one
+    assert "plover" not in written and "quartz" not in written
+
+
+@pytest.mark.parametrize("key", ["password", "PASSWORD", "DB_PASSWORD", "api_key", "token"])
+@pytest.mark.parametrize("sep", [": ", ":"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("value", ["hunter2", "correct horse battery"])
+@pytest.mark.parametrize("closed", [True, False])
+def test_a_quoted_colon_value_is_omitted_whole(
+    key: str, sep: str, quote: str, value: str, closed: bool
+) -> None:
+    """``NAME: 'value'`` and ``NAME: "value"``, with spaces or not, closed or open to the item's
+    end: the whole value is omitted, none of its words is kept."""
+    item = key + sep + quote + value + (quote if closed else "")
+    (out,) = sensor._redact([item])
+    assert [word for word in value.split() if word in out] == []
+    assert sensor.OMITTED in out and out.startswith(key)
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_a_quoted_equals_value_open_to_the_end_is_omitted_whole(quote: str) -> None:
+    (out,) = sensor._redact(["pa" + "ss=" + quote + "correct horse battery"])
+    assert out == "pa" + "ss=" + sensor.OMITTED
+
+
+SPACED_EQUALS = [
+    "pass" + "word = plover",
+    "pass" + "word =plover",
+    "pass" + "word= 'plover quartz'",
+    "pa" + "ss ='plover quartz'",
+    "api" + "_key = 'plover quartz'",
+    "TO" + 'KEN\t=\t"plover quartz"',
+]
+
+
+@pytest.mark.parametrize("item", SPACED_EQUALS)
+def test_spaces_around_the_equals_sign_do_not_reveal_the_value(item: str) -> None:
+    """Spaces or tabs around ``=`` are allowed, as after a colon: the value is still omitted."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+    assert out.endswith(sensor.OMITTED)
+
+
+BACKSLASH_ENDED = [
+    "KEY_PATH=x SSH_" + "KEY='C:\\' TO" + "KEN='plover'",
+    "SSH_" + "KEY='C:\\keys\\' ; DB_PASS" + "WORD='plover quartz'",
+    "pa" + "ss='C:\\' token: 'plover quartz'",
+    "KEY=" + '"C:\\" PASS' + 'WORD="plover quartz"',
+]
+
+
+@pytest.mark.parametrize("item", BACKSLASH_ENDED)
+def test_a_quoted_value_ending_in_a_backslash_does_not_swallow_the_next_value(item: str) -> None:
+    """A quote closes a value only when the end of the item, a space or one of ``,;}])`` follows
+    it, and a backslash escapes inside double quotes only: a single-quoted value that ends in a
+    backslash closes there, so the next value's opening quote stays an opening quote."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+    raw = ("tool\0" + item + "\0").encode()
+    for cut in range(len("tool\0") + item.index("plover") + 1, len(raw)):
+        argv, _ = sensor._bounded_argv(raw[:cut], True)
+        assert "plover" not in argv[1] and "quartz" not in argv[1], cut
+
+
+SINGLE_BACKSLASH_QUOTE = [
+    "pass" + "word: 'a\\' plover quartz'",
+    "pa" + "ss='a\\' plover quartz' after",
+    "{'pass" + "word': 'a\\', plover quartz'}",
+    "SSH_" + "KEY='C:\\' TO" + "KEN=' plover quartz'",
+]
+
+
+@pytest.mark.parametrize("item", SINGLE_BACKSLASH_QUOTE)
+def test_a_backslash_quote_in_single_quotes_hides_the_rest_of_the_item(item: str) -> None:
+    """Inside single quotes ``\\'`` before a delimiter closes the value for a shell and not for
+    a language that escapes it: both readings are hidden, so the value runs to the item's end."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+    raw = ("tool\0" + item + "\0").encode()
+    for cut in range(len("tool\0") + item.index("plover") + 1, len(raw)):
+        argv, _ = sensor._bounded_argv(raw[:cut], True)
+        assert "plover" not in argv[1] and "quartz" not in argv[1], cut
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "pa" + 'ss="abc"plover quartz',
+        "pa" + "ss='abc'plover quartz",
+        "pass" + "word: 'abc'plover quartz",
+        "pa" + "ss='it\\'s plover quartz'",
+        "pass" + 'word: "x\\"plover quartz"',
+    ],
+)
+def test_a_quote_glued_to_more_text_does_not_end_the_value(item: str) -> None:
+    """A quote followed by more text is not a closing quote: the value goes on, to a closing
+    quote followed by a space, one of ``,;}])`` or the end of the item."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        ('{"pass' + 'word":"x","user":"bob"}', '{"pass' + 'word":"[omitted]","user":"bob"}'),
+        ("pa" + "ss='x'; echo after", "pa" + "ss=[omitted]; echo after"),
+        ("pa" + "ss='x y' after", "pa" + "ss=[omitted] after"),
+    ],
+)
+def test_a_quote_before_a_delimiter_closes_the_value(item: str, expected: str) -> None:
+    (out,) = sensor._redact([item])
+    assert out == expected
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "pa" + "ss=token: QZXJ",
+        "pass" + "word =token: QZXJ",
+        "pass" + "word = QZkey: XJV",
+        "pa" + "ss=QZsecret: 'XJ VQ'",  # pragma: allowlist secret - made-up value
+    ],
+)
+def test_a_colon_assignment_right_after_an_equals_is_omitted_whole(item: str) -> None:
+    """``pass=NAME: value``, with or without spaces around ``=``: the colon assignment is the
+    value of the ``=`` under one reading and a value of its own under the other, so both go."""
+    (out,) = sensor._redact([item])
+    assert not any(marker in out for marker in "QZXJV"), out
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        '{"auth_' + "token\": QVZ'VVVV QJXZZ VJZVV'",
+        '{"sec' + "ret\": JVJQV'VVX QXQV'",
+        '{"TO' + "KEN\": 'QQJJ')JQXZ} ",
+        '{"k' + "ey\": 'XJX',JVX} ",
+    ],
+)
+def test_a_cut_reads_a_colon_after_a_quote_as_no_close(item: str) -> None:
+    """The cut rule closes a quote before fewer characters than the patterns do: ``:`` and the
+    shell's operators do not close it there, so the quote of ``{"name":`` stays open at a cut and
+    a value glued to quotes after it (``x'a b'``, ``'a')b``) keeps none of its words."""
+    argv, _ = sensor._bounded_argv(("tool\0" + item).encode(), True)
+    assert not any(marker in argv[1] for marker in "QZXJV"), argv
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "api_" + "key =\"VQZQQ XJ JX pwd='VX\" ZXZJJ QQXZQ'",
+        "ke" + "y = 'JXQQ VVJXZ ab ; db_secret= ' ZVXXV JQ VXQXX '",
+        "ke" + 'y ="XJQV\\" db_secret = " QQ ZX XQV "',
+        "pass" + "word: 'QZ VX token=\"JQ' XZ VQ\"",
+    ],
+)
+def test_a_value_opened_inside_another_value_is_omitted_under_both_readings(item: str) -> None:
+    """A sensitive assignment inside another's quoted value may open a quote that closes after
+    it: one reading ends the outer value first, the other the inner one, so the text up to the
+    later end is omitted."""
+    (out,) = sensor._redact([item])
+    assert not any(marker in out for marker in "QZXJV"), out
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "TO" + 'KEN: "VJXJQ\\\\\\" ZJXVX", db_secret = JQQ\'JQXX XVZ QV\'',
+        "pa" + "ss=QZ'VX JQ'",
+        "pa" + "ss: 'QZ VX'",
+    ],
+)
+def test_a_quote_that_ends_a_cut_text_closes_nothing(item: str) -> None:
+    """What follows the cut is unknown, so a quote right before it may be glued to more text: the
+    value stays open, and is hidden from the start of the word that holds its opening quote."""
+    argv, _ = sensor._bounded_argv(("tool\0" + item).encode(), True)
+    assert not any(marker in argv[1] for marker in "QZXJV"), argv
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "db_sec" + "ret = JQQ'JQXX XVZ QV' after",
+        "pa" + 'ss=QZ"VX JQ"',
+        "pass" + "word: QZ'VX JQ' after",
+    ],
+)
+def test_a_quote_glued_to_an_unquoted_value_continues_it(item: str) -> None:
+    """A shell reads ``x'a b'`` as one word, so the quoted part glued to an unquoted value is
+    omitted with it, in the node's log and in the stored evidence."""
+    from bladerunner.hunt.events.normalizer import normalize
+    from bladerunner.hunt.redaction import Redactor
+
+    (out,) = sensor._redact([item])
+    event = normalize(
+        "pod", "exec", {"argv": ["app", out], "pid": 9, "uid": 1}, fingerprint=lambda t: "x"
+    ).event
+    stored = json.dumps(Redactor(b"k").redact(event).content)
+    assert not any(marker in out + stored for marker in "QZXJV"), out
+
+
+GLUED_REOPEN = [
+    "pa" + 'ss="QZX"J" VQZ XJV ZQJ"',
+    "pass" + 'word: "QZX"J" VQZ XJV ZQJ"',
+    "pa" + 'ss="QZX"" VQZ XJV ZQJ"',
+    "pa" + "ss='QZX'J TO" + "KEN=' VQZ XJV'",
+]
+
+
+@pytest.mark.parametrize("item", GLUED_REOPEN)
+def test_a_glued_quote_runs_the_value_to_the_end_of_the_item(item: str) -> None:
+    """A quote of the value's kind followed by more text is not a close, and a shell may read the
+    next one as an opening quote (``"a"b" c d"`` is ``ab c d``): the value runs to the end of the
+    item, uncut and at every cut, in the node's log and in the stored evidence."""
+    from bladerunner.hunt.events.normalizer import normalize
+    from bladerunner.hunt.redaction import Redactor
+
+    def shown(argv: list[str]) -> str:
+        event = normalize(
+            "pod", "exec", {"argv": argv, "pid": 9, "uid": 1}, fingerprint=lambda t: "x"
+        ).event
+        return json.dumps(argv) + json.dumps(Redactor(b"k").redact(event).content)
+
+    raw = ("tool\0" + item + "\0").encode()
+    for cut in range(len("tool\0") + item.index("VQZ") + 1, len(raw) + 1):
+        argv, _ = sensor._bounded_argv(raw[:cut], cut < len(raw))
+        assert not any(marker in shown(argv) for marker in "QZXJV"), cut
+
+
+SHELL_OPERATORS = [
+    "PASS" + "WORD='hunter2'&&TO" + "KEN=' plover quartz'",
+    "SSH_" + "KEY='x'|TO" + "KEN=' plover quartz'",
+    "pa" + "ss='x'&&to" + 'ken="users\' plover quartz"',
+    "pa" + "ss='x'>out TO" + "KEN=' plover quartz'",
+    "pa" + "ss='x':TO" + "KEN=' plover quartz'",
+]
+
+
+@pytest.mark.parametrize("item", SHELL_OPERATORS)
+def test_a_shell_operator_after_a_close_ends_the_value(item: str) -> None:
+    """``&``, ``|``, ``<`` and ``>`` after a quote close the value as a space does, so the
+    next value's opening quote stays an opening quote, in the node's log and at every cut."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+    raw = ("tool\0" + item + "\0").encode()
+    for cut in range(len("tool\0") + item.index("plover") + 1, len(raw)):
+        argv, _ = sensor._bounded_argv(raw[:cut], True)
+        assert "plover" not in argv[1] and "quartz" not in argv[1], cut
+
+
+@pytest.mark.parametrize(
+    "item",
+    ["pa" + "ss='hunter2':plover", "SSH_" + "KEY='x':plover", "PASS" + 'WORD="abc":plover'],
+)
+def test_a_colon_glued_after_a_close_does_not_end_the_value(item: str) -> None:
+    """``:`` is not a shell operator: in ``NAME='x':y`` the shell's value is ``x:y``, so the whole
+    value is omitted, in the node's log, at every cut and in the stored evidence."""
+    from bladerunner.hunt.events.normalizer import normalize
+    from bladerunner.hunt.redaction import Redactor
+
+    (out,) = sensor._redact([item])
+    assert out == item.split("=")[0] + "=" + sensor.OMITTED
+    event = normalize(
+        "pod", "exec", {"argv": ["app", out], "pid": 9, "uid": 1}, fingerprint=lambda t: "x"
+    ).event
+    stored = json.dumps(Redactor(b"k").redact(event).content)
+    assert "plover" not in stored
+    raw = ("tool\0" + item + "\0").encode()
+    for cut in range(len("tool\0") + item.index("plover") + 1, len(raw)):
+        argv, _ = sensor._bounded_argv(raw[:cut], True)
+        assert "plo" not in argv[1], cut
+
+
+@pytest.mark.parametrize(
+    "item", ["pa" + "ss=QZXtoken:JVQZ", "pa" + "ss=QZXkey:", "SSH_" + "KEY=QZpass:XJV"]
+)
+def test_a_sensitive_name_inside_an_unquoted_value_does_not_shorten_it(item: str) -> None:
+    """Only a spaced ``=`` followed by a whole ``NAME: `` leaves the rest to the colon's pattern:
+    a sensitive word inside an unquoted value is part of the value, which is omitted whole, in
+    the node's log and in the stored evidence."""
+    from bladerunner.hunt.events.normalizer import normalize
+    from bladerunner.hunt.redaction import Redactor
+
+    (out,) = sensor._redact([item])
+    assert out == item.split("=")[0] + "=" + sensor.OMITTED
+    event = normalize(
+        "pod", "exec", {"argv": ["app", out], "pid": 9, "uid": 1}, fingerprint=lambda t: "x"
+    ).event
+    stored = json.dumps(Redactor(b"k").redact(event).content)
+    assert not any(marker in stored for marker in "QZXJV")
+
+
+@pytest.mark.parametrize(
+    "item", ["pass" + "word = token: plover", "api" + "_key= pass" + "word: plover"]
+)
+def test_a_spaced_equals_does_not_take_a_colon_name_as_its_value(item: str) -> None:
+    """``password = token: x``: the colon assignment after the ``=`` keeps its value hidden."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "pa" + "ss=$'plover quartz'",
+        "PASS" + "WORD=$'plover\\nquartz'",
+        "pass" + "word: $'plover quartz'",
+        "api" + "_key = $'plover quartz",
+    ],
+)
+def test_a_dollar_quoted_value_is_omitted_whole(item: str) -> None:
+    """``$'...'`` is a quoted value: it is omitted whole, not just its ``$``."""
+    (out,) = sensor._redact([item])
+    assert "plover" not in out and "quartz" not in out
+
+
+ESCAPED_FORMS = {
+    "colon": ("pass" + "word: {q}", "{q}"),
+    "equals": ("pa" + "ss={q}", "{q}"),
+    "json": ("{{{q}pass" + "word{q}: {q}", "{q}}}"),
+}
+
+
+@pytest.mark.parametrize("form", sorted(ESCAPED_FORMS))
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_an_escaped_quote_does_not_end_a_quoted_secret(form: str, quote: str) -> None:
+    """Inside double quotes a backslash escapes the next character, so ``\\"`` does not end the
+    value; inside single quotes it does not (as in a shell), but ``\\'`` followed by more text is
+    not a closing quote either. An escaped backslash before the real closing quote ends it."""
+    head, tail = (part.format(q=quote) for part in ESCAPED_FORMS[form])
+    inner = " plover quartz" if quote == '"' else "s plover quartz"
+    (out,) = sensor._redact([head + "a\\" + quote + inner + tail])
+    assert "plover" not in out and "quartz" not in out
+    (out,) = sensor._redact([head + "plover\\\\" + tail + " after"])
+    assert "plover" not in out and out.endswith(" after")
+
+
+@settings(max_examples=300, deadline=None)
+@given(st.text("ab '\"=:\t\\,}$", max_size=40))
+def test_the_sensor_and_the_controller_hide_the_same_part_of_a_cut(text: str) -> None:
+    """The sensor cannot import the controller's rule, so it holds a copy: both hide the same
+    part of a cut text."""
+    import inspect
+
+    from bladerunner.hunt import redaction
+    from bladerunner.hunt.redaction import _ASSIGNMENT_MARK, _start_of_cut
+
+    assert sensor._ASSIGNMENT_MARK.pattern == _ASSIGNMENT_MARK.pattern
+    for name in ("_open_quote", "_start_of_cut"):
+        assert inspect.getsource(getattr(sensor, name)) == inspect.getsource(
+            getattr(redaction, name)
+        )
+    assert sensor._start_of_cut(text) == _start_of_cut(text)
+    start = _start_of_cut(text)
+    expected = text[:start] + sensor.OMITTED if start < len(text) else text
+    assert sensor._hide_cut(text) == expected
+
+
+# --- the read budget: half of it goes to re-checks ------------------------------------------------
+
+
+def _flood(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, per_scan: int, ticks: int
+) -> list[dict[str, Any]]:
+    """Pid 10, whose first 4 KiB of cmdline are full, is reported, then execs in place keeping
+    them; each scan ``per_scan`` new processes with a full first 4 KiB appear. The budget holds
+    four full reads a scan."""
+    monkeypatch.setattr(sensor, "MAX_SCAN_READ_BYTES", 4 * sensor.MAX_CMDLINE_BYTES)
+    pad = b"P" * sensor.MAX_KEY_BYTES
+    proc = _proc(tmp_path)
+    folder = _process(proc, 10, [pad, b"benign"])
+    now, out, scans, pids = [1000.0], io.StringIO(), [0], [100]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        if scans[0] == 1:
+            (folder / "cmdline").write_bytes(pad + b"\0nc\0-l\0-p\0" + b"4444\0")
+        for _ in range(per_scan):
+            pids[0] += 1
+            _process(proc, pids[0], [pad, b"new"])
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + ticks * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    return _lines(out)  # type: ignore[return-value]
+
+
+def test_a_flood_of_new_full_head_processes_does_not_starve_a_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More new processes with a full first 4 KiB every scan than the budget reads: the
+    processes already checked still get half the reads, the ones checked longest ago first, so
+    the exec of pid 10 is reported at the next scan."""
+    events = _flood(tmp_path, monkeypatch, per_scan=5, ticks=6)
+    tens = [e for e in events if e["kind"] == "exec" and e["data"]["pid"] == 10]
+    assert len(tens) == 2
+    assert tens[1]["data"]["argv"][-4:] == ["nc", "-l", "-p", "4444"]
+    assert tens[1]["ts"] == 1000.0 + sensor.INTERVAL_S  # the scan right after the exec
+    reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]
+    assert reasons and reasons[0].startswith("read budget reached")
+
+
+def test_new_processes_still_get_the_unused_share_of_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no process to re-check, the whole budget goes to new ones: four reads, four new
+    processes, all reported in the first scan and nothing deferred."""
+    monkeypatch.setattr(sensor, "MAX_SCAN_READ_BYTES", 4 * sensor.MAX_CMDLINE_BYTES)
+    proc = _proc(tmp_path)
+    for pid in (5, 6, 7, 8):
+        _process(proc, pid, [b"q" * 5000])
+    _, events = _run(proc, tmp_path)
+    assert sorted(e["data"]["pid"] for e in events if e["kind"] == "exec") == [5, 6, 7, 8]
+    assert [s for s in _statuses(events) if s["status"] == "DEGRADED"] == []
+
+
+# --- a cap on net events per scan ----------------------------------------------------------------
+
+
+def test_the_pod_sensor_caps_net_events_per_scan_and_declares_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A flood of sockets cannot spend the pod source's rate on ``net`` alone: a scan reports at
+    most ``MAX_NETS_PER_SCAN`` new connections, after its ``exec`` events, and declares the cap
+    once (DEGRADED ``net cap reached``); the rest are reported at the next scans."""
+    monkeypatch.setattr(sensor, "MAX_NETS_PER_SCAN", 3)
+    proc = _proc(tmp_path)
+    rows = [
+        f"   {i}: 0100007F:C350 0{i + 1}00000A:01BB 01 00000000:00000000 00:00000000 00000000  1000"
+        for i in range(5)
+    ]
+    (proc / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st\n" + "\n".join(rows) + "\n", encoding="ascii"
+    )
+    _process(proc, 6, [b"agent"])
+    _, events = _run(proc, tmp_path, ticks=3)
+    first = [e for e in events if e["ts"] == 1000.0 and e["source"] == "pod"]
+    assert [e["kind"] for e in first] == ["exec", "net", "net", "net"]
+    nets = [e["data"]["dst"] for e in events if e["kind"] == "net"]
+    assert sorted(nets) == sorted(f"10.0.0.{i + 1}" for i in range(5))
+    reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]
+    assert reasons == ["net cap reached: 2 connections left for the next scan"]
+
+
+def test_a_flood_of_new_connections_does_not_starve_one_left_over_by_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The connections the cap left are reported before the next scan's new ones, oldest first:
+    a flood that lists new sockets ahead of them in ``/proc`` cannot hold them back."""
+    monkeypatch.setattr(sensor, "MAX_NETS_PER_SCAN", 3)
+    proc = _proc(tmp_path)
+    tcp = proc / "net" / "tcp"
+
+    def row(host: int) -> str:
+        return f"   0: 0100007F:C350 {host:02X}00000A:01BB 01 00000000:00000000 00:00000000 0  1000"
+
+    rows = [row(host) for host in range(1, 6)]  # 10.0.0.1 to 10.0.0.5: two left by the cap
+    tcp.write_text("  sl  local_address rem_address   st\n" + "\n".join(rows) + "\n")
+    now, out, scans = [1000.0], io.StringIO(), [0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        scans[0] += 1
+        fresh = [row(10 * scans[0] + n) for n in range(4)]  # more new ones than the cap
+        rows[:0] = fresh  # listed ahead of the older ones
+        tcp.write_text("  sl  local_address rem_address   st\n" + "\n".join(rows) + "\n")
+
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + 3 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    nets = {e["data"]["dst"]: e["ts"] for e in _lines(out) if e["kind"] == "net"}
+    # 10.0.0.4 and 10.0.0.5 were left at the first scan: reported at the second, ahead of the flood
+    assert nets["10.0.0.4"] == nets["10.0.0.5"] == 1000.0 + sensor.INTERVAL_S
+
+
+def test_the_documented_bounds_follow_from_the_constants() -> None:
+    """The guides say a re-check waits at most ceil(N/64) scans and a scan reports 64 new
+    connections: both numbers follow from the sensor's constants."""
+    reads = sensor.MAX_SCAN_READ_BYTES // sensor.MAX_CMDLINE_BYTES
+    assert int(reads * sensor.RECHECK_SHARE) == 64
+    assert sensor.MAX_NETS_PER_SCAN == 64
