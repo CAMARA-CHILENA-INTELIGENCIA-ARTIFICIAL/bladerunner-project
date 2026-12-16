@@ -320,3 +320,18 @@ def test_an_abort_while_the_action_hangs_does_not_wait_for_it() -> None:
         action.join(5)
     sender.poll_once()
     assert len(posts.sent) == 1
+
+
+def test_a_conclusion_after_an_unanswered_action_sends_one_cancel() -> None:
+    """Any close counts, not only an abort: nothing of a closed session goes on writing."""
+    posts = Posts()
+    rig, sender = _rig(posts)
+    decision = _unanswered(rig)
+    assert rig.engine.verify(decision).held
+    sender.poll_once()
+    assert posts.sent == []
+    rig.engine.conclude(decision)
+    assert rig.session.state is State.CLOSED
+    sender.poll_once()
+    sender.poll_once()
+    assert len(posts.sent) == 1
