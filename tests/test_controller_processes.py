@@ -490,7 +490,7 @@ def test_a_main_that_starts_runs_until_its_signal(
     from bladerunner.controller import actuator_process
 
     monkeypatch.setattr(actuator_process, "load_order_key", _keys)
-    monkeypatch.setattr(actuator_process, "in_cluster_client", lambda env: SpyClient())
+    monkeypatch.setattr(actuator_process, "in_cluster_client", lambda env, **_: SpyClient())
     monkeypatch.setattr(processes, "_wait_for_signal", lambda: None)
     config = _write(
         tmp_path,
@@ -572,3 +572,29 @@ def test_the_controller_talks_only_to_an_engine_socket_served_by_engine_uid(
     finally:
         for far in far_ends:
             far.close()
+
+
+def test_only_the_actuators_client_has_the_short_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.k8s.client import DEFAULT_TIMEOUT_S, ApiConfig
+    from bladerunner.policy.capability import ACTUATOR_CLIENT_TIMEOUT_S
+
+    made: list[float] = []
+
+    def client(config: ApiConfig) -> SpyClient:
+        made.append(config.timeout_s)
+        return SpyClient()
+
+    monkeypatch.setattr(processes, "KubeClient", client)
+    env = {"KUBERNETES_SERVICE_HOST": "10.0.0.1", "KUBERNETES_SERVICE_PORT": "443"}
+    listen = {"listen_host": "127.0.0.1", "listen_port": _free_port()}
+    actuator = {"k_act_file": "/keys/k_act", **listen}
+    granter = {"k_grant_file": "/keys/k_grant", "namespaces": ["agents"], **listen}
+    build_actuator(
+        ActuatorSettings.load(_write(tmp_path, "actuator.json", actuator)), env=env, load_key=_keys
+    ).stop()
+    build_granter(
+        GranterSettings.load(_write(tmp_path, "granter.json", granter)), env=env, load_key=_keys
+    ).stop()
+    assert made == [ACTUATOR_CLIENT_TIMEOUT_S, DEFAULT_TIMEOUT_S]

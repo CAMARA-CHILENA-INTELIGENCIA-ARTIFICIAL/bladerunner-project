@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from bladerunner.hunt.gate import CancelToken
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.policy.actuators import ActionOrder, ActionResult
 from bladerunner.policy.capability import (
@@ -203,7 +204,6 @@ def test_the_sender_posts_over_http_to_the_actuator_process() -> None:
 
 
 def test_the_watch_table_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    from bladerunner.hunt.gate import CancelToken
     from bladerunner.policy import engine as engine_module
 
     monkeypatch.setattr(engine_module, "MAX_WATCHED", 1)
@@ -335,3 +335,100 @@ def test_a_conclusion_after_an_unanswered_action_sends_one_cancel() -> None:
     sender.poll_once()
     sender.poll_once()
     assert len(posts.sent) == 1
+
+
+# --- a new action of a session with an unanswered one ----------------------------------------
+
+
+def _act_again(rig: Rig, first: Any, posts: Posts) -> list[int]:
+    """Fail the verification of ``first`` and execute another decision of the session. Returns
+    how many cancels had been sent when its actuator was called."""
+    rig.checker.held = False
+    rig.engine.verify(first)
+    spy = rig.spies[ActionName.SUSPEND]
+    before: list[int] = []
+
+    def answered(order: ActionOrder) -> ActionResult:
+        before.append(len(posts.sent))
+        return ActionResult(order.decision_id, ActionName.SUSPEND, True, "done")
+
+    spy._apply = answered  # type: ignore[method-assign]
+    assert rig.engine.execute(rig.engine.decide(first.proposal_id)).ok
+    return before
+
+
+def test_a_new_action_first_cancels_the_unanswered_one_once() -> None:
+    posts = Posts()
+    rig, sender = _rig(posts)
+    first = _unanswered(rig)
+    assert _act_again(rig, first, posts) == [1]  # sent before the new order left
+    order = json.loads(posts.sent[0][1])["order"]
+    assert (order["action"], order["decision_id"]) == ("cancel", first.decision_id)
+    rig.session.apply(Event.ABORT, actor="alice")
+    sender.poll_once()
+    assert len(posts.sent) == 1  # the abort sends no second one
+    assert sender.watched() == 0
+
+
+def test_a_new_action_goes_on_if_that_cancel_gets_no_answer() -> None:
+    posts = Posts()
+    rig, sender = _rig(posts)
+
+    def lost(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+        posts.sent.append((url, envelope, timeout_s))
+        raise TimeoutError
+
+    sender._post = lost
+    first = _unanswered(rig)
+    assert _act_again(rig, first, posts) == [1]
+    assert sender.outcomes() == [(first.decision_id, "send_failed")]
+    sender.poll_once()
+    assert len(posts.sent) == 1  # once, also when nobody answered
+
+
+def test_a_new_action_cancels_nothing_of_another_session_nor_an_expired_order() -> None:
+    posts = Posts()
+    rig, sender = _rig(posts)
+    target = rig.proposal().target
+    other, expired, running = CancelToken(), CancelToken(), CancelToken()
+    now = int(rig.clock.now().timestamp())
+    mine, theirs = "hs-0123456789abcdef", "hs-fedcba9876543210"
+    sender.watch(other, theirs, "dc-1", target)
+    sender.keep(other, until=now + 20, stopped=lambda: False)
+    sender.watch(expired, mine, "dc-1", target)
+    sender.keep(expired, until=now, stopped=lambda: False)
+    sender.watch(running, mine, "dc-2", target)  # not unanswered: the engine still waits for it
+    sender.cancel_unanswered(mine)
+    assert posts.sent == []
+    assert sender.watched() == 2
+
+
+def test_the_cancels_before_a_new_action_take_one_timeout_in_all() -> None:
+    """The new order is signed already: its life must not run out behind earlier ones. What does
+    not fit is left to the sender's thread, and is still sent once."""
+    posts = Posts()
+    mono = [0.0]
+
+    def slow(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+        posts.sent.append((url, envelope, timeout_s))
+        mono[0] += timeout_s
+        raise TimeoutError
+
+    sender = CancelSender(
+        K_ACT, URL, post=slow, timeout_s=1.5, clock=lambda: 1000.0, monotonic=lambda: mono[0]
+    )
+    target = Rig().proposal().target
+    session = "hs-0123456789abcdef"
+    for number in (1, 2, 3):
+        token = CancelToken()
+        sender.watch(token, session, f"dc-{number}", target)
+        sender.keep(token, until=1020, stopped=lambda: False)
+    sender.cancel_unanswered(session)
+    assert len(posts.sent) == 1
+    sender.poll_once()
+    sender.poll_once()
+    assert [json.loads(e)["order"]["decision_id"] for _, e, _ in posts.sent] == [
+        "dc-1",
+        "dc-2",
+        "dc-3",
+    ]

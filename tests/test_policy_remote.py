@@ -465,3 +465,73 @@ def test_a_lost_actuator_answer_is_recorded_possibly_applied() -> None:
     rig.session.apply(Event.ABORT, actor="alice")
     (listed,) = rig.recorder.of_type("containment_active")
     assert [entry["status"] for entry in listed["rungs"]] == ["authorized"]
+
+
+# --- how long the engine waits ---------------------------------------------------------------
+
+
+def test_the_wait_is_over_the_action_deadline_and_under_the_life_of_an_order() -> None:
+    """The actuator starts no call after its deadline and its last one ends within its client's
+    timeout, so the engine hears of every action that is not stuck, while its order still lives."""
+    from bladerunner.k8s import contain
+    from bladerunner.policy import capability, remote
+
+    longest_action = capability.ACTION_DEADLINE_S + capability.ACTUATOR_CLIENT_TIMEOUT_S
+    shortest_life = capability.DEFAULT_ORDER_TTL_S - 1  # ``exp`` is rounded down to a second
+    assert longest_action < remote.ACTION_WAIT_S < shortest_life
+    assert (remote.ACTION_WAIT_S, capability.ACTUATOR_CLIENT_TIMEOUT_S) == (26, 5)
+    assert contain.ACTION_DEADLINE_S is capability.ACTION_DEADLINE_S  # one number, not two
+
+
+def test_remote_actuator_timeout_exceeds_the_action_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bladerunner.policy import remote
+
+    waits: list[float] = []
+
+    def post(host: str, port: int, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+        waits.append(timeout_s)
+        return True, "done"
+
+    monkeypatch.setattr(remote, "post_envelope", post)
+    actuator = RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, "http://127.0.0.1:1")
+    rig = Rig(actuators=[actuator], order_key=K_ACT)
+    assert rig.engine.execute(_decided(rig)).ok
+    assert waits == [remote.ACTION_WAIT_S]
+
+
+def test_the_long_wait_is_for_the_answer_not_for_the_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An actuator that cannot be reached is known within 5 s: nothing was sent."""
+    import http.client
+
+    from bladerunner.policy import remote
+
+    seen: list[float | None] = []
+
+    class Socket:
+        def settimeout(self, timeout_s: float) -> None:
+            seen.append(timeout_s)
+
+    class Connection:
+        sock = Socket()
+
+        def __init__(self, host: str, port: int, timeout: float) -> None:
+            seen.append(timeout)
+
+        def connect(self) -> None:
+            pass
+
+        def request(self, *args: object, **kwargs: object) -> None:
+            raise ConnectionResetError
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", Connection)
+    for wait_s in (26.0, 2.0):  # an action's, and a cancel's, which stays as short as it was
+        with pytest.raises(ConnectionResetError):
+            remote.post_envelope("127.0.0.1", 1, b"{}", wait_s)
+    assert seen == [5.0, 26.0, 2.0, 2.0]
