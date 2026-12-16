@@ -11,7 +11,13 @@ from typing import Any
 import pytest
 
 from bladerunner.k8s.actuator import CANCEL_ACTION, KubernetesActuator, Outcome
-from bladerunner.k8s.client import ApiError, Conflict, Forbidden, TransportError
+from bladerunner.k8s.client import (
+    ApiError,
+    Conflict,
+    Forbidden,
+    TransportError,
+    Unprocessable,
+)
 from bladerunner.k8s.contain import ACCESS_REVIEWS_PATH, ScopedCluster
 from bladerunner.policy.capability import (
     ACTION_DEADLINE_S,
@@ -639,3 +645,34 @@ def test_a_status_that_is_not_a_refusal_of_the_api_may_have_applied(status: int)
 def test_a_refusal_of_the_api_applied_nothing(status: int) -> None:
     spy = ContainSpy({POD_PATH: ApiError(status, "PATCH")}, objects=_objects())
     assert _actuator(spy, _patch_pod).perform(_envelope()) == Outcome(False, f"api_error_{status}")
+
+
+@pytest.mark.parametrize("status", [400, 403, 409, 422, 429])
+def test_a_swallowed_refusal_of_every_write_is_not_a_success(status: int) -> None:
+    """The API refused the only write and the hook goes on: nothing was written, so not ok."""
+    error = {409: Conflict, 422: Unprocessable, 403: Forbidden}.get(status, ApiError)
+    spy = ContainSpy({POD_PATH: error(status, "PATCH")}, objects=_objects())
+    outcome = _actuator(spy, _careless(_patch_pod)).perform(_envelope())
+    code = "precondition_failed" if status in (409, 422) else "api_error"
+    assert outcome == Outcome(False, f"{code}_{status}")
+
+
+def test_a_refused_write_before_one_that_landed_stays_a_success() -> None:
+    """A pin that fails does not undo what came after it: the hook reports the pin itself."""
+    spy = ContainSpy({DEPLOY_PATH: Forbidden(403, "PATCH")}, objects=_objects())
+    outcome = _actuator(spy, _careless(_patch_deployment, _patch_pod)).perform(_envelope())
+    assert outcome == Outcome(True, "done")
+
+
+def test_a_swallowed_recreation_seen_by_a_later_read_is_the_outcome() -> None:
+    """The checks passed; the pod is recreated before the hook's own read, which it swallows."""
+    spy = _spy()
+
+    def recreated(cluster: ScopedCluster) -> None:
+        cluster.read_pod()
+        spy.objects[POD_PATH] = _owned(POD.name, "9999-ffff", "ReplicaSet", RS)
+
+    hook = _careless(lambda cluster: cluster.read_pod())
+    outcome = _actuator(spy, recreated, hook).perform(_envelope())
+    assert outcome == Outcome(False, "target_recreated")
+    assert spy.calls == []
