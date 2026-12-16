@@ -127,24 +127,33 @@ def test_the_tools_are_those_of_this_os(uname: str, key_os: str, folder: str, ex
     [("MINGW64_NT-10.0-19045", True), ("MSYS_NT-10.0-19045", True), ("Linux", False)],
 )
 def test_lib_sh_picks_the_windows_venv_only_on_windows(
-    uname: str, windows: bool, monkeypatch: pytest.MonkeyPatch
+    uname: str, windows: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """On WSL the repository's Windows venv is reachable and executable by interop, but it cannot
     read the /mnt/c paths the scripts hand it: lib.sh takes ``.venv/Scripts/python.exe`` only on
-    Windows, and on Linux ``.venv/bin/python`` or ``python3``."""
+    Windows, and on Linux ``.venv/bin/python``. Run on a copy of the scripts that holds both
+    venvs, so the answer does not depend on the venv of the machine that runs the test."""
     monkeypatch.delenv("PYTHON", raising=False)
-    script = (
+    for script in (KIND_DIR / "lib.sh", SPIKE_PINS.with_name("tools.sh")):
+        copy = tmp_path / script.relative_to(ROOT)
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(script.read_bytes())
+    for python in ("Scripts/python.exe", "bin/python"):
+        fake = tmp_path / ".venv" / python
+        fake.parent.mkdir(parents=True)
+        fake.write_bytes(b"#!/bin/sh\n")
+        fake.chmod(0o755)
+    command = (
         f"uname() {{ echo {uname}; }}; "
-        f'source "{_posix(KIND_DIR / "lib.sh")}"; echo "PYTHON=$PYTHON"'
+        f'source "{_posix(tmp_path / "deploy" / "kind" / "lib.sh")}"; echo "PYTHON=$PYTHON"'
     )
     proc = subprocess.run(
-        [_bash(), "-c", script], capture_output=True, text=True, timeout=60, check=False
+        [_bash(), "-c", command], capture_output=True, text=True, timeout=60, check=False
     )
     assert proc.returncode == 0, proc.stderr
     found = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
-    assert found["PYTHON"].endswith("/.venv/Scripts/python.exe") is windows, found["PYTHON"]
-    if not windows:
-        assert found["PYTHON"].endswith(("/.venv/bin/python", "python3")), found["PYTHON"]
+    expected = "/.venv/Scripts/python.exe" if windows else "/.venv/bin/python"
+    assert found["PYTHON"].endswith(expected), found["PYTHON"]
 
 
 def test_every_tool_of_both_oses_is_pinned() -> None:
