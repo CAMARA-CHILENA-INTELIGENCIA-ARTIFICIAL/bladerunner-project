@@ -14,16 +14,22 @@ which a subclass cannot redefine, runs these steps for every envelope:
    (``canceled_late``) or not (``canceled_clean``);
 3. a decision stays bound to the first target (with its uid) an order named for it: an order of
    that decision for another object or uid is refused (``target_mismatch``);
-4. the target's kind must be one the resolver knows (``k8s.resolver.KINDS``);
-5. the hook ``_run`` of the subclass gets the order and a ``Mutations``, the only path it has to
-   the cluster. ``Mutations`` acts on the order's target only, reads the cancel table right
-   before each call, starts every JSON patch with ``{"op": "test", "path": "/metadata/uid"}``
-   and sends every DELETE with ``preconditions.uid``, so a pod recreated under the same name is
-   never touched (409 or 422).
+4. the hook ``_run`` of the subclass gets the order and a ``ScopedCluster`` (``k8s.contain``), the
+   only path it has to the cluster: the objects of the order's scope, once the actuator's own
+   rights and the scope were checked, each write with a test of the uid of the object it writes;
+5. right before each call, a read included, the cancel table, the action's deadline
+   (``ACTION_DEADLINE_S`` from here, on the monotonic clock) and the order's expiry are read.
+   Past any of them no further call is made.
 
-An outcome is a fixed code. A canceled decision is ``canceled`` only if none of its calls had
+An order issued before this actuator was built is refused (``issued_before_start``): the nonces
+and the cancel table it may have been in are gone.
+
+An outcome is a fixed code. A canceled decision is ``canceled`` only if none of its writes had
 started; once one had, it is ``canceled_partial``, whatever the hook returned or swallowed: the
-evidence can never say ``canceled`` for something that was applied.
+evidence can never say ``canceled`` for something that was applied. In the same way an action cut
+by its deadline or its order's expiry is ``deadline_exceeded`` or ``order_expired``, with the prefix
+``partial_`` once a write had started, and any other failure has that prefix once a write
+returned or may have applied. A read changes nothing and never makes an outcome partial.
 
 ``QuarantineLabelActuator`` is the only action in M1-C: the test label
 ``bladerunner.io/quarantine`` on a pod. It is on no rung of the ladder and nothing in the
@@ -47,9 +53,15 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Final, Protocol
+from typing import Any, ClassVar, Final
 
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, Unprocessable
+from bladerunner.k8s.contain import (
+    ACTION_DEADLINE_S,
+    ActionRefused,
+    ContainClient,
+    ScopedCluster,
+)
 from bladerunner.k8s.receiver import (
     MAX_HANDLERS,
     READ_DEADLINE_S,
@@ -57,7 +69,6 @@ from bladerunner.k8s.receiver import (
     OrderServer,
     make_order_server,
 )
-from bladerunner.k8s.resolver import KINDS, object_path
 from bladerunner.policy.capability import (
     CANCEL_ACTION,
     KIND_ACT,
@@ -78,9 +89,9 @@ DECISION_RETENTION_S: Final = 600
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DETAIL_MAX: Final = 64
-_AMBIGUOUS: Final = re.compile(r"^(api_unreachable|actuator_error|api_error_5[0-9]{2})$")
-_PARTIAL: Final = "partial_"  # a failure after a call returned: the target may be changed
-_PATCH_OPS: Final = frozenset({"add", "remove", "replace", "test"})
+_PARTIAL: Final = "partial_"  # a failure after a write: the cluster may be changed
+DEADLINE_EXCEEDED: Final = "deadline_exceeded"
+ORDER_EXPIRED: Final = "order_expired"
 _SEALED: Final = frozenset({"__init__", "perform", "_perform"})
 
 
@@ -96,31 +107,12 @@ class Outcome:
             raise ValueError("detail must be an identifier code")
 
 
-class MutatingClient(Protocol):
-    """What the actuator needs of ``KubeClient``."""
-
-    def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]: ...
-
-    def delete(
-        self, path: str, *, uid: str | None = None, propagation: str | None = None
-    ) -> dict[str, Any]: ...
-
-
-class ActionRefused(Exception):
-    """Raised by a hook that refuses its order: the outcome is ``detail``, not ok."""
-
-    def __init__(self, detail: str) -> None:
-        super().__init__(detail)
-        self.detail = detail
-
-
 class _Canceled(Exception):
     """The decision was canceled before a call: the call is not made."""
 
 
-def _ambiguous(detail: str) -> bool:
-    """Whether a failed call may still have applied: its answer was lost, or it is a 5xx."""
-    return _AMBIGUOUS.fullmatch(detail) is not None
+class _Stopped(Exception):
+    """The action is past its deadline or its order's expiry: the call is not made."""
 
 
 @dataclass
@@ -128,55 +120,9 @@ class _Decision:
     target: OrderTarget
     until: float  # on the receiver's clock, the one the orders' expiry is read on
     canceled: bool = False
-    started: bool = False
-    completed: int = 0  # calls that returned
+    started: bool = False  # a write was about to be sent
+    landed: bool = False  # a write returned, or may have applied
     refused: bool = field(default=False)  # a call was refused after the cancel
-
-
-class Mutations:
-    """The only way a hook changes the cluster: on the order's target, with its uid."""
-
-    __slots__ = ("_client", "_done", "_path", "_proceed", "_uid")
-
-    def __init__(
-        self,
-        client: MutatingClient,
-        target: OrderTarget,
-        proceed: Callable[[], None],
-        done: Callable[[], None] = lambda: None,
-    ):
-        self._done = done  # told after each call that returned
-        self._client = client
-        self._path = object_path(target.kind, target.namespace, target.name)
-        self._uid = target.uid
-        self._proceed = proceed
-
-    def patch(self, ops: list[dict[str, object]]) -> dict[str, Any]:
-        """A JSON patch of the target, after a test of its uid."""
-        if type(ops) is not list or not ops:
-            raise ValueError("ops must be a non-empty list")
-        for op in ops:
-            if (
-                type(op) is not dict
-                or op.get("op") not in _PATCH_OPS
-                or type(op.get("path")) is not str
-            ):
-                raise ValueError("each op must be an add, remove, replace or test with a path")
-        self._proceed()  # right before the call
-        body: list[dict[str, object]] = [
-            {"op": "test", "path": "/metadata/uid", "value": self._uid},
-            *ops,
-        ]
-        result = self._client.patch(self._path, body)
-        self._done()
-        return result
-
-    def delete(self, *, propagation: str | None = None) -> dict[str, Any]:
-        """Delete the target, on the condition that its uid is the order's."""
-        self._proceed()  # right before the call
-        result = self._client.delete(self._path, uid=self._uid, propagation=propagation)
-        self._done()
-        return result
 
 
 class KubernetesActuator:
@@ -195,16 +141,26 @@ class KubernetesActuator:
             raise TypeError(f"{cls.__name__} redefines sealed {sorted(redefined)}")
 
     def __init__(
-        self, client: MutatingClient, key: OrderKey, *, clock: Callable[[], float] = time.time
+        self,
+        client: ContainClient,
+        key: OrderKey,
+        *,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         actions = type(self).actions
         if type(actions) is not frozenset or not actions or CANCEL_ACTION in actions:
             raise ValueError("an actuator names the actions it executes, never cancel")
         self.__client = client
         self.__verifier = OrderVerifier(
-            key, kind=KIND_ACT, actions=actions | {CANCEL_ACTION}, clock=clock
+            key,
+            kind=KIND_ACT,
+            actions=actions | {CANCEL_ACTION},
+            clock=clock,
+            not_before=clock(),
         )
         self.__clock = clock
+        self.__monotonic = monotonic
         self.__lock = threading.Lock()
         self.__decisions: dict[str, _Decision] = {}
         self._max_decisions = MAX_DECISIONS
@@ -218,6 +174,7 @@ class KubernetesActuator:
         return self._perform(order)
 
     def _perform(self, order: Order) -> Outcome:
+        deadline = self.__monotonic() + ACTION_DEADLINE_S
         decision_id = str(order.decision_id)  # an act order always names one (Order checks it)
         with self.__lock:
             now = self.__clock()
@@ -236,40 +193,45 @@ class KubernetesActuator:
                 return Outcome(False, "target_mismatch")
             if state.canceled:
                 return Outcome(False, "canceled")
-        if order.target.kind not in KINDS:
-            return Outcome(False, "unsupported_target")
+        stopped: list[str] = []  # why a call was refused for the time it took
 
-        def proceed() -> None:
+        def proceed(write: bool) -> None:
             with self.__lock:
                 if state.canceled:
                     state.refused = True
                     raise _Canceled
-                state.started = True
+                if not stopped and not self.__monotonic() < deadline:
+                    stopped.append(DEADLINE_EXCEEDED)
+                if not stopped and not self.__clock() < order.exp:
+                    stopped.append(ORDER_EXPIRED)
+                if stopped:
+                    raise _Stopped
+                state.started = state.started or write
 
-        def done() -> None:
+        def landed() -> None:
             with self.__lock:
-                state.completed += 1
+                state.landed = True
 
-        outcome = self.__run(order, Mutations(self.__client, order.target, proceed, done))
+        outcome = self.__run(order, ScopedCluster(self.__client, order, proceed, landed))
         with self.__lock:
             if state.refused:  # whatever the hook returned or swallowed
                 return Outcome(False, "canceled_partial" if state.started else "canceled")
-            if (
-                not outcome.ok
-                and (state.completed or (state.started and _ambiguous(outcome.detail)))
-                and not outcome.detail.startswith(_PARTIAL)
-            ):
-                # A call returned, or the first one was sent and may have applied (a lost answer,
-                # a 5xx, an unexpected error): the target may be changed (rule 5). A refusal
-                # (409, 422, other 4xx) of the first call is a clean failure.
+            if stopped:  # the same
+                return Outcome(False, (_PARTIAL if state.started else "") + stopped[0])
+            if not outcome.ok and state.landed and not outcome.detail.startswith(_PARTIAL):
+                # A write returned, or was sent and may have applied (a lost answer, a 5xx, an
+                # unexpected error): the cluster may be changed (rule 5). A refusal (409, 422,
+                # other 4xx) of the only write is a clean failure.
                 return Outcome(False, (_PARTIAL + outcome.detail)[:_DETAIL_MAX])
         return outcome
 
-    def __run(self, order: Order, mutations: Mutations) -> Outcome:
+    def __run(self, order: Order, cluster: ScopedCluster) -> Outcome:
         try:
-            detail = self._run(order, mutations)
+            detail = self._run(order, cluster)
         except _Canceled:
-            return Outcome(False, "canceled")  # corrected by the caller if a call had started
+            return Outcome(False, "canceled")  # corrected by the caller if a write had started
+        except _Stopped:
+            return Outcome(False, DEADLINE_EXCEEDED)  # the caller says which, and if partial
         except ActionRefused as exc:
             return Outcome(False, exc.detail)
         except (Conflict, Unprocessable) as exc:
@@ -285,8 +247,8 @@ class KubernetesActuator:
             return Outcome(False, "actuator_bad_result")
         return Outcome(True, detail)
 
-    def _run(self, order: Order, mutations: Mutations) -> str:
-        """The action: return a detail code. Change the cluster through ``mutations`` only."""
+    def _run(self, order: Order, cluster: ScopedCluster) -> str:
+        """The action: return a detail code. Reach the cluster through ``cluster`` only."""
         raise NotImplementedError
 
 
@@ -307,16 +269,14 @@ class QuarantineLabelActuator(KubernetesActuator):
 
     actions = frozenset({QUARANTINE_ACTION})
 
-    def _run(self, order: Order, mutations: Mutations) -> str:
-        if order.target.kind != "Pod":
-            raise ActionRefused("unsupported_target")
+    def _run(self, order: Order, cluster: ScopedCluster) -> str:
         label = QUARANTINE_LABEL.replace("~", "~0").replace("/", "~1")
         try:
-            mutations.patch(
+            cluster.patch_pod(
                 [{"op": "add", "path": f"/metadata/labels/{label}", "value": order.session_id}]
             )
         except Unprocessable:  # no labels map, or another uid: both are tested again
-            mutations.patch(
+            cluster.patch_pod(
                 [
                     {"op": "test", "path": "/metadata/labels", "value": None},
                     {

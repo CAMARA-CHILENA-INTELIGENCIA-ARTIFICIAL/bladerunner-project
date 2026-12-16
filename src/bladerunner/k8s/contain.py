@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The only path from an actuator's hook to the cluster: the objects of its order's scope.
+
+``ScopedCluster`` reads and writes the pod, the ReplicaSet (read only), the Deployment and the HPA
+that the signed order names (ADR-015 item 5), each by its name and its uid. It offers no list, no
+other path and no client. What it enforces, whatever the hook does:
+
+1. **Before its first call for the hook**, once, it checks
+
+   * the actuator's own rights, with a ``SelfSubjectAccessReview`` of ``patch`` on the target pod,
+     which every contain Role grants. A "no" is ``contain_not_bound``; an answer that says neither,
+     or a "no" with an evaluation error, is ``rights_unknown``;
+   * the order's scope against its own reads: the pod's controller is the ReplicaSet the order
+     names, that one's is the Deployment, and the HPA scales that Deployment; the order names no
+     owner that is not there, nor leaves one out (``scope_mismatch``). A pod with another uid is
+     ``target_recreated``. In the wide isolation form the order's hash is the ReplicaSet's
+     ``pod-template-hash`` label, never read from its name.
+
+   Neither check changes anything, so a refusal here leaves nothing applied. The contain Role lets
+   the actuator read one HPA by name and list none: an HPA the order does not name is not seen.
+2. **Every read** is refused if the object found has another uid.
+3. **Every write** is a JSON patch that starts with ``{"op": "test", "path": "/metadata/uid"}`` with
+   the uid of the object it writes, so an object recreated under the same name is never changed
+   (409 or 422).
+4. **Right before every call**, the ones above included, ``proceed`` is asked: the base actuator
+   refuses there a canceled decision, an action past ``ACTION_DEADLINE_S`` and an order past its
+   expiry (``k8s.actuator``). ``proceed`` is told whether the call is a write.
+5. A write that returned, or that may have applied (its answer was lost, or a 5xx), is told to
+   ``landed``, also if the hook swallows the failure: from then on no outcome of the action can say
+   that nothing was applied.
+
+A call already sent when the deadline passes is not cut: it ends within the client's own timeout.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from typing import Any, Final, Protocol
+
+from bladerunner.k8s.client import ApiError
+from bladerunner.k8s.contain_scope import (
+    MALFORMED,
+    TARGET_RECREATED,
+    ScopeRefused,
+    apps_path,
+    controller_of,
+    hpas_path,
+    metadata_of,
+    pod_path,
+    scales_deployment,
+)
+from bladerunner.policy.capability import WIDE, Order, OrderIsolation, OrderObject, OrderScope
+
+ACTION_DEADLINE_S: Final = 20.0  # how long one action may keep making calls
+ACCESS_REVIEWS_PATH: Final = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+TEMPLATE_HASH_LABEL: Final = "pod-template-hash"
+
+CONTAIN_NOT_BOUND: Final = "contain_not_bound"
+RIGHTS_UNKNOWN: Final = "rights_unknown"
+SCOPE_MISMATCH: Final = "scope_mismatch"
+NOT_IN_SCOPE: Final = "not_in_scope"  # the hook asked for an owner the order does not name
+
+_POD: Final = "pod"
+_REPLICASET: Final = "replicaset"
+_DEPLOYMENT: Final = "deployment"
+_HPA: Final = "hpa"
+_PATCH_OPS: Final = frozenset({"add", "remove", "replace", "test"})
+
+Ops = list[dict[str, object]]
+
+
+class ActionRefused(Exception):
+    """An action refused before its next call: the outcome is ``detail``, not ok."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+class ContainClient(Protocol):
+    """What the actuator needs of ``KubeClient``."""
+
+    def get(self, path: str, query: Mapping[str, str] | None = None) -> dict[str, Any]: ...
+
+    def create(self, path: str, obj: Mapping[str, object]) -> dict[str, Any]: ...
+
+    def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]: ...
+
+
+def _check_ops(ops: object) -> None:
+    if type(ops) is not list or not ops:
+        raise ValueError("ops must be a non-empty list")
+    for op in ops:
+        if (
+            type(op) is not dict
+            or op.get("op") not in _PATCH_OPS
+            or type(op.get("path")) is not str
+        ):
+            raise ValueError("each op must be an add, remove, replace or test with a path")
+
+
+def _check_rights(client: ContainClient, namespace: str, pod: str) -> None:
+    review = client.create(
+        ACCESS_REVIEWS_PATH,
+        {
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SelfSubjectAccessReview",
+            "spec": {
+                "resourceAttributes": {
+                    "group": "",
+                    "resource": "pods",
+                    "verb": "patch",
+                    "namespace": namespace,
+                    "name": pod,
+                }
+            },
+        },
+    )
+    status = review.get("status")
+    allowed = status.get("allowed") if type(status) is dict else None
+    if allowed is True:
+        return
+    if type(status) is dict and allowed is False and not status.get("evaluationError"):
+        raise ActionRefused(CONTAIN_NOT_BOUND)
+    raise ActionRefused(RIGHTS_UNKNOWN)
+
+
+def _check_controller(found: object, kind: str, named: OrderObject | None) -> None:
+    """The ``apps`` ``kind`` that controls ``found`` is ``named``, or neither exists."""
+    controller = controller_of(found)
+    actual = None
+    if controller is not None:
+        api, found_kind, name, uid = controller
+        if found_kind == kind and api.split("/")[0] == "apps":
+            actual = (name, uid)
+    if actual != (None if named is None else (named.name, named.uid)):
+        raise ActionRefused(SCOPE_MISMATCH)
+
+
+def _check_scope(
+    read: Callable[[str], dict[str, Any]], scope: OrderScope, isolation: OrderIsolation
+) -> None:
+    pod = read(_POD)
+    _check_controller(pod, "ReplicaSet", scope.replicaset)
+    if scope.replicaset is None:
+        return
+    replicaset = read(_REPLICASET)
+    _check_controller(replicaset, "Deployment", scope.deployment)
+    if isolation.form == WIDE:
+        labels = metadata_of(replicaset).get("labels")
+        if type(labels) is not dict or labels.get(TEMPLATE_HASH_LABEL) != isolation.hash:
+            raise ActionRefused(SCOPE_MISMATCH)
+    if scope.deployment is None:
+        return
+    read(_DEPLOYMENT)
+    if scope.hpa is not None and not scales_deployment(read(_HPA), scope.deployment.name):
+        raise ActionRefused(SCOPE_MISMATCH)
+
+
+class ScopedCluster:
+    """What a hook gets instead of a client. See the module.
+
+    Its two attributes are the checked calls themselves: there is no unchecked one to reach."""
+
+    __slots__ = ("_read", "_write")
+
+    def __init__(
+        self,
+        client: ContainClient,
+        order: Order,
+        proceed: Callable[[bool], None],
+        landed: Callable[[], None],
+    ) -> None:
+        scope, isolation = order.scope, order.isolation
+        if scope is None or isolation is None:
+            raise ValueError("the order names no scope")
+        namespace = order.target.namespace
+        objects: dict[str, tuple[str, OrderObject]] = {
+            _POD: (pod_path(namespace, scope.pod.name), scope.pod)
+        }
+        if scope.replicaset is not None:
+            name = scope.replicaset.name
+            objects[_REPLICASET] = (apps_path(namespace, "replicasets", name), scope.replicaset)
+        if scope.deployment is not None:
+            name = scope.deployment.name
+            objects[_DEPLOYMENT] = (apps_path(namespace, "deployments", name), scope.deployment)
+        if scope.hpa is not None:
+            objects[_HPA] = (f"{hpas_path(namespace)}/{scope.hpa.name}", scope.hpa)
+        checked = False
+
+        def fetch(part: str) -> dict[str, Any]:
+            path, named = objects[part]
+            proceed(False)  # right before the call
+            found = client.get(path)
+            metadata = metadata_of(found)
+            if (metadata.get("name"), metadata.get("uid")) != (named.name, named.uid):
+                raise ActionRefused(TARGET_RECREATED if part == _POD else SCOPE_MISMATCH)
+            return found
+
+        def check(part: str) -> None:
+            nonlocal checked
+            if part not in objects:
+                raise ActionRefused(NOT_IN_SCOPE)
+            if checked:
+                return
+            proceed(False)
+            _check_rights(client, namespace, scope.pod.name)
+            _check_scope(fetch, scope, isolation)
+            checked = True
+
+        def read(part: str) -> dict[str, Any]:
+            try:
+                check(part)
+                return fetch(part)
+            except ScopeRefused:  # an answer that is not shaped as the object
+                raise ActionRefused(MALFORMED) from None
+
+        def write(part: str, ops: Ops) -> dict[str, Any]:
+            _check_ops(ops)
+            try:
+                check(part)
+            except ScopeRefused:
+                raise ActionRefused(MALFORMED) from None
+            path, named = objects[part]
+            body: Ops = [{"op": "test", "path": "/metadata/uid", "value": named.uid}, *ops]
+            proceed(True)  # right before the call
+            try:
+                result = client.patch(path, body)
+            except ApiError as exc:
+                if exc.status >= 500:
+                    landed()
+                raise
+            except BaseException:
+                landed()
+                raise
+            landed()
+            return result
+
+        self._read = read
+        self._write = write
+
+    def read_pod(self) -> dict[str, Any]:
+        return self._read(_POD)
+
+    def read_replicaset(self) -> dict[str, Any]:
+        return self._read(_REPLICASET)
+
+    def read_deployment(self) -> dict[str, Any]:
+        return self._read(_DEPLOYMENT)
+
+    def read_hpa(self) -> dict[str, Any]:
+        return self._read(_HPA)
+
+    def patch_pod(self, ops: Ops) -> dict[str, Any]:
+        """A JSON patch of the target pod, after a test of its uid."""
+        return self._write(_POD, ops)
+
+    def patch_deployment(self, ops: Ops) -> dict[str, Any]:
+        """A JSON patch of the Deployment the order names, after a test of its uid."""
+        return self._write(_DEPLOYMENT, ops)
+
+    def patch_hpa(self, ops: Ops) -> dict[str, Any]:
+        """A JSON patch of the HPA the order names, after a test of its uid."""
+        return self._write(_HPA, ops)

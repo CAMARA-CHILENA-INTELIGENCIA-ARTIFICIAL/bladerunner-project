@@ -6,6 +6,20 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The actuator reaches the cluster only through `ScopedCluster` (`k8s/contain.py`), which replaces
+  `Mutations`: the pod, ReplicaSet (read only), Deployment and HPA its order names, each write with
+  a test of that object's uid. Before the first call of an action it asks the API whether it may
+  patch the pod (`contain_not_bound`, or `rights_unknown` for an unclear answer) and compares the
+  order's scope with its own reads (`scope_mismatch`, `target_recreated`), with nothing applied on a
+  refusal. An action makes no further call 20 s after it starts (`deadline_exceeded`) or once its
+  order expires (`order_expired`); after a write these and any failure carry `partial_`. A read
+  no longer counts as a change. The actuator no longer deletes anything.
+- Orders to the actuator carry the scope the granter answered, the isolation form (`narrow`, or
+  `wide` with the pod template hash; the engine sends `narrow`) and the time they were issued. A
+  missing or unknown field is refused, as is a target that is not a pod. The actuator refuses an
+  order issued before it started (`issued_before_start`). A granted session whose scope the engine
+  does not hold calls no actuator (`contain_scope_missing`). The engine and the actuator must be
+  upgraded together: neither version accepts the other's orders.
 - `GrantSender.contain_answer` says what is known of a session's contain binding: `granted`,
   `refused` or `unknown` (an order left and no usable answer came in time, until the expiry it
   asked for). An action of a session whose answer is `unknown` calls no actuator and

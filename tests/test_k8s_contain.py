@@ -251,7 +251,7 @@ def test_the_rights_are_checked_once_for_an_action() -> None:
     spy = _spy()
     assert _actuator(spy, _patch_pod, _patch_deployment).perform(_envelope()).ok
     assert [m for m, _, _ in spy.trace].count("POST") == 1
-    assert [m for m, _, _ in spy.trace][0] == "POST"
+    assert spy.trace[0][0] == "POST"
 
 
 @pytest.mark.parametrize(

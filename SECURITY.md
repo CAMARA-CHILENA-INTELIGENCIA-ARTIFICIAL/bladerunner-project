@@ -184,8 +184,11 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   still means that the action may have been applied. The window that remains is a call the
   actuator already made (or passed the token for) when the cancel arrives: it is not undone.
 - The target is resolved again just before an action, but a window remains between that check and
-  the action. The Kubernetes actuator of M1-C must apply its change with the UID as a precondition
-  (`metadata.uid`) and let the cluster refuse a change to another object. The resolver never
+  the action. The Kubernetes actuator puts the UID of the object in every write as a precondition
+  (`metadata.uid`), so the cluster refuses a change to another object. It also compares the owners
+  the order names with its own reads, once, before its first write: an owner reference that changes
+  after that is not seen. It cannot list HPAs, so one that the order does not name is not seen
+  either. The resolver never
   runs under the session's lock: the verifier reads the UID in `check`, `prepare` and its own
   settlement before it takes the lock, and the check under the lock compares that value. A
   resolver that fails is a refusal: `target_unresolved` (`DecisionRefused`) at `propose`, where
@@ -433,9 +436,13 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   handler busy can still delay an order (the engine sends a cancel once; the actuator then stops
   at the order's own expiry, 60 s at most).
 - **Replay after a receiver restart.** The granter's and the actuator's nonces and the
-  actuator's cancel table are in memory. An order captured on the wire (plain HTTP inside the
-  cluster) can be replayed within its 60 s if that receiver restarts in that window, including an
-  order of a decision cancelled before the restart. Capturing it needs a network position on the
+  actuator's cancel table are in memory. The actuator refuses an order issued before it started
+  (`issued_before_start`), so one captured on the wire (plain HTTP inside the cluster) before a
+  restart is not replayed after it, cancelled or not. The times are the engine's and the actuator's
+  own clocks: if the engine's is ahead, an order issued that many seconds or less before the
+  restart still passes; if it is behind, the actuator refuses good orders for as long after it
+  starts. The granter has no such check: an order to it can be replayed within its 60 s if it
+  restarts in that window. Capturing it needs a network position on the
   node or the CNI; the controller container has no `NET_RAW`. Declared, not fixed in M1.
 - **A revoke can be lost.** The engine retries a revoke with backoff (0.5 s up to 15 s) until the
   granter acknowledges it, or until the binding's expiry. If the engine dies first, the backstop

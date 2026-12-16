@@ -782,8 +782,18 @@ decision outside `enforce`, a second line behind `evaluate`.
    actuator's) counts only when the order's token was canceled before the base started the hook;
    any other one is `canceled_after_start`, and the entry stays `authorized`. When it holds `K_act` (ADR-014) the order also carries its
    signed form, which `RemoteActuator` sends to the actuator process; there
-   `KubernetesActuator` checks the MAC, the expiry, the nonce and the target before any call, and
-   every change it makes is conditioned on the target's uid.
+   `KubernetesActuator` checks the MAC, the expiry, when it was issued, the nonce and the target
+   before any call. The signed order also names the scope the granter answered (the pod and its
+   ReplicaSet, Deployment and HPA, by name and uid), the isolation form (`narrow` until the granter
+   decides it) and the time it was issued. A granted session whose scope the engine does not hold
+   calls no actuator (`contain_scope_missing`). An action reaches the cluster only through
+   `ScopedCluster` (`k8s/contain.py`): it asks the API whether the actuator may patch the pod
+   (`contain_not_bound` on a "no"), compares the scope with its own reads (`scope_mismatch`,
+   `target_recreated`), conditions every write on the uid of the object it writes, and makes no
+   call once the decision is canceled, 20 s have passed (`deadline_exceeded`) or the order has
+   expired (`order_expired`). After a write, a failure carries the prefix `partial_`. The engine
+   waits 5 s for the answer, less than those 20 s: past it the action is recorded as possibly
+   applied while the actuator may still be working.
 4. `action_finished` is recorded whatever the actuator did. If it raised, the result is
    `actuator_error` and the session still moves on to `verifying`, so its deadline applies. An
    order that `RemoteActuator` sent with no usable answer is `partial_remote_unanswered`: it may
