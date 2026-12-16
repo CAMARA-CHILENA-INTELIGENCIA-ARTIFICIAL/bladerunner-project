@@ -317,6 +317,30 @@ def test_the_promotion_records_the_granter_answer(
         assert recorded["scope"]["pod"] == {"name": "suspect-0", "uid": UID}
 
 
+@pytest.mark.parametrize(
+    ("answer", "recorded"),
+    [
+        ((False, "ambiguous_hpa"), ("refused", "ambiguous_hpa")),
+        ((False, "api_unreachable"), ("unknown", "api_unreachable")),
+    ],
+)
+def test_the_granter_answer_is_recorded_in_the_evidence(
+    tmp_path: Path, answer: tuple[bool, str], recorded: tuple[str, str]
+) -> None:
+    """The code the granter answered, not only that contain was not granted."""
+    rig = Rig(tmp_path, promotion_verifiers=lambda session: accept_promotion)
+    rig.grants._post = lambda url, envelope, timeout_s: answer
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        assert rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION) == recorded
+        (event,) = _events(rig, session_id, "contain_grant")
+    finally:
+        rig.grants.close(drain_s=0)
+    assert (event["answer"], event["outcome"]) == recorded
+    assert "scope" not in event
+
+
 def test_the_contain_grant_records_the_expiry_it_asked_for(tmp_path: Path) -> None:
     # A signed extension that lands while the answer is awaited regrants contain unpromoted, and
     # the granter keeps the old expiry: the evidence must say when contain ends.
