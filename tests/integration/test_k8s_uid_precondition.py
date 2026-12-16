@@ -35,6 +35,7 @@ from bladerunner.k8s.client import ApiError, Conflict, KubeClient, Unprocessable
 from bladerunner.policy.capability import KIND_ACT, OrderKey, OrderTarget, new_order, sign_order
 from tests.integration.cluster import AGENTS, Cluster
 from tests.integration.conftest import Pods
+from tests.k8s_fakes import act_parts
 
 pytestmark = pytest.mark.integration
 
@@ -113,13 +114,15 @@ def _path(name: str) -> str:
 
 
 def _order(name: str, uid: str) -> bytes:
+    target = OrderTarget(kind="Pod", namespace=AGENTS, name=name, uid=uid)
     order = new_order(
         kind=KIND_ACT,
         session_id=SESSION,
         decision_id=f"dc-{secrets.randbelow(10**9)}",
         action=QUARANTINE_ACTION,
-        target=OrderTarget(kind="Pod", namespace=AGENTS, name=name, uid=uid),
-        now=time.time(),
+        target=target,
+        now=time.time() + 1,  # its time is in whole seconds: never before the actuator started
+        **act_parts(target),
     )
     return sign_order(K_ACT, order)
 

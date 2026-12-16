@@ -16,9 +16,26 @@ from pathlib import Path
 from typing import Any
 
 from bladerunner.k8s.client import NotFound
+from bladerunner.policy.capability import (
+    CANCEL_ACTION,
+    NARROW,
+    OrderIsolation,
+    OrderObject,
+    OrderScope,
+    OrderTarget,
+)
 from tests.tls_fakes import TlsFiles, make_tls
 
 _NAMED = re.compile(r"/namespaces/[^/]+/[^/]+/[^/]+$")  # one object, not a collection
+
+
+def act_parts(target: OrderTarget, action: str = "") -> dict[str, Any]:
+    """The ``scope`` and ``isolation`` of an actuator order on a pod with no owner; none of them
+    for a ``cancel``."""
+    if action == CANCEL_ACTION:
+        return {}
+    scope = OrderScope(pod=OrderObject(target.name, target.uid))
+    return {"scope": scope, "isolation": OrderIsolation(NARROW)}
 
 
 @dataclass

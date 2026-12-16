@@ -59,6 +59,7 @@ from bladerunner.k8s.receiver import (
 )
 from bladerunner.k8s.resolver import KINDS, object_path
 from bladerunner.policy.capability import (
+    CANCEL_ACTION,
     KIND_ACT,
     Order,
     OrderKey,
@@ -71,7 +72,6 @@ logger = logging.getLogger(__name__)
 
 QUARANTINE_ACTION: Final = "quarantine_label_test"
 QUARANTINE_LABEL: Final = "bladerunner.io/quarantine"
-CANCEL_ACTION: Final = "cancel"
 MAX_DECISIONS: Final = 4096
 # How long a decision is remembered (its target and whether it was canceled), in seconds.
 DECISION_RETENTION_S: Final = 600

@@ -50,7 +50,7 @@ from bladerunner.policy.capability import (
     sign_order,
 )
 from bladerunner.policy.engine import CancelSender, NoContainmentChecker
-from tests.k8s_fakes import SpyClient
+from tests.k8s_fakes import SpyClient, act_parts
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICIES = ROOT / "policies"
@@ -235,7 +235,8 @@ def test_the_actuator_process_serves_orders_signed_with_k_act(tmp_path: Path) ->
             decision_id="dc-1",
             action="quarantine_label_test",
             target=POD,
-            now=__import__("time").time(),
+            now=__import__("time").time() + 1,  # never before the actuator started
+            **act_parts(POD),
         )
         assert _post(port, sign_order(K_ACT, order)) == {"ok": True, "detail": "quarantined"}
     finally:

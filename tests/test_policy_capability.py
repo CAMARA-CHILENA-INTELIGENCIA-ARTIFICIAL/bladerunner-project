@@ -20,10 +20,10 @@ from bladerunner.policy.capability import (
     MAX_ORDER_TTL_S,
     MIN_KEY_BYTES,
     Order,
-    OrderKey,
-    OrderRefused,
     OrderIsolation,
+    OrderKey,
     OrderObject,
+    OrderRefused,
     OrderScope,
     OrderTarget,
     OrderVerifier,
@@ -116,6 +116,9 @@ def test_the_mac_covers_the_canonical_order() -> None:
         "target",
         "exp",
         "nonce",
+        "scope",
+        "isolation",
+        "issued_at",
     }
     assert set(envelope["order"]["target"]) == {"kind", "namespace", "name", "uid"}
     assert len(envelope["mac"]) == 64
@@ -141,6 +144,9 @@ def test_an_altered_mac_is_refused() -> None:
         {"session_id": "hs-ffffffffffffffff"},
         {"exp": int(NOW) + 59},
         {"nonce": "0" * 32},
+        {"scope": None},
+        {"isolation": {"form": "wide", "hash": "7d9f"}},
+        {"issued_at": int(NOW) + 1},
     ],
 )
 def test_any_field_changed_after_signing_is_refused(change: dict[str, object]) -> None:

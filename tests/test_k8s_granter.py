@@ -32,7 +32,7 @@ from bladerunner.policy.capability import (
     new_order,
     sign_order,
 )
-from tests.k8s_fakes import SpyClient
+from tests.k8s_fakes import SpyClient, act_parts
 
 K_ACT = OrderKey(b"a" * 32)
 K_GRANT = OrderKey(b"g" * 32)
@@ -64,6 +64,7 @@ def _envelope(
         now=now,
         expires_at=expires_at,
         promoted=True if action == "grant_contain" else None,  # ADR-015 item 4
+        **(act_parts(target, action) if kind == KIND_ACT else {}),
     )
     return sign_order(key, order)
 

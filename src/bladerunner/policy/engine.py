@@ -108,7 +108,19 @@ from bladerunner.policy.actuators import (
     GuardedActuator,
     _issue_capability,
 )
-from bladerunner.policy.capability import KIND_ACT, OrderKey, OrderTarget, new_order, sign_order
+from bladerunner.policy.capability import (
+    CANCEL_ACTION,
+    KIND_ACT,
+    NARROW,
+    OrderIsolation,
+    OrderKey,
+    OrderObject,
+    OrderScope,
+    OrderTarget,
+    new_order,
+    read_scope,
+    sign_order,
+)
 from bladerunner.policy.grants import GRANTED, REFUSED, UNKNOWN, GrantSender
 from bladerunner.policy.loader import (
     MAX_DECLARED_CORROBORATIONS,
@@ -501,6 +513,7 @@ CONTAIN_NOT_GRANTED = "contain_not_granted"
 # A contain order left and no usable answer came in time, so the binding may exist until the expiry
 # it asked for: the actuator is not called either, and the evidence does not say "not granted".
 CONTAIN_GRANT_UNKNOWN = "contain_grant_unknown"
+CONTAIN_SCOPE_MISSING = "contain_scope_missing"
 # How long the promotion waits for the granter's answer to ``grant_contain``.
 GRANT_WAIT_S = 5.0
 # Approvals that one ``decide`` or ``execute`` takes: as many as one request may carry signatures,
@@ -617,7 +630,7 @@ def _check_verifier(verifier: ApprovalVerifier, policy: Policy) -> None:
 
 
 # The action of a cancel order, which every actuator process executes (``k8s.actuator``).
-CANCEL_ORDER = "cancel"
+CANCEL_ORDER = CANCEL_ACTION
 MAX_WATCHED = 4096
 MAX_CANCEL_OUTCOMES = 256
 SEND_FAILED = "send_failed"
@@ -1095,6 +1108,10 @@ class PolicyEngine:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
         refusal = self._contain_refusal(session, binding.session_id)
+        if refusal is None and self._order_key is not None and signed is None:
+            # Granted, but its scope was not known when the order was to be signed.
+            logger.error("%s: no action without the contain scope", decision.decision_id)
+            refusal = CONTAIN_SCOPE_MISSING
         if refusal is None:
             capability = _issue_capability(decision.decision_id, action, target)
             order = ActionOrder(decision.decision_id, target, capability, token, signed)
@@ -1189,10 +1206,23 @@ class PolicyEngine:
 
         Made before ``authorize``: an order that cannot be signed refuses the decision with
         nothing authorized (``order_unsignable``). It expires ``DEFAULT_ORDER_TTL_S`` later.
+
+        It carries the scope the granter answered to the session's contain grant (ADR-015 item
+        5), and no order is made while there is none: ``execute`` then calls no actuator. Without
+        a grant sender nobody resolved the owners and the scope is the target pod alone. The
+        isolation form is ``narrow``: it covers the pod and never its replacement (ADR-016 item 2).
         """
         if self._order_key is None:
             return None
+        grants = self._grant_sender
+        granted = None if grants is None else grants.contain_scope(binding.session_id)
+        if grants is not None and granted is None:
+            return None
         try:
+            if granted is None:
+                scope = OrderScope(pod=OrderObject(target.name, target.uid))
+            else:
+                scope = read_scope({k: v for k, v in granted.items() if k != "isolation_policy"})
             order = new_order(
                 kind=KIND_ACT,
                 session_id=binding.session_id,
@@ -1205,6 +1235,8 @@ class PolicyEngine:
                     uid=target.uid,
                 ),
                 now=self._clock.now().timestamp(),
+                scope=scope,
+                isolation=OrderIsolation(NARROW),
             )
         except ValueError as exc:
             raise DecisionRefused(ORDER_UNSIGNABLE) from exc

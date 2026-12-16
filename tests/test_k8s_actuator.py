@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 
 import pytest
 
+from bladerunner.hunt.canonical import canonical
 from bladerunner.k8s.actuator import (
     CANCEL_ACTION,
     DECISION_RETENTION_S,
@@ -35,7 +36,7 @@ from bladerunner.policy.capability import (
     sign_order,
 )
 from bladerunner.policy.models import ACTION_RUNGS, ActionName
-from tests.k8s_fakes import SpyClient
+from tests.k8s_fakes import SpyClient, act_parts
 
 K_ACT = OrderKey(b"a" * 32)
 K_GRANT = OrderKey(b"g" * 32)
@@ -63,6 +64,7 @@ def _envelope(
         action=action,
         target=target,
         now=NOW,
+        **act_parts(target, action),
     )
     return sign_order(key, order)
 
@@ -93,21 +95,17 @@ def test_the_quarantine_action_is_on_no_rung() -> None:
     assert QUARANTINE_ACTION not in {action.value for action in ACTION_RUNGS}
 
 
-def test_quarantine_refuses_a_target_that_is_not_a_pod() -> None:
+@pytest.mark.parametrize("kind", ["Deployment", "Secret"])
+def test_an_order_whose_target_is_not_a_pod_is_refused_before_the_hook(kind: str) -> None:
+    """Only a pod is contained: such an order cannot be made, and one signed anyway is refused."""
+    other = OrderTarget(kind=kind, namespace="agents", name="agent-0", uid=UID)
+    with pytest.raises(ValueError):
+        _envelope(target=other)
+    fields = json.loads(_envelope())["order"]
+    fields["target"]["kind"] = kind
+    envelope = json.dumps({"order": fields, "mac": K_ACT._mac(canonical(fields))}).encode()
     spy = SpyClient()
-    deployment = OrderTarget(kind="Deployment", namespace="agents", name="agent", uid=UID)
-    assert _quarantine(spy).perform(_envelope(target=deployment)) == Outcome(
-        False, "unsupported_target"
-    )
-    assert spy.calls == []
-
-
-def test_a_kind_outside_the_allow_list_is_refused_before_the_hook() -> None:
-    spy = SpyClient()
-    secret = OrderTarget(kind="Secret", namespace="agents", name="s", uid=UID)
-    assert _quarantine(spy).perform(_envelope(target=secret)) == Outcome(
-        False, "unsupported_target"
-    )
+    assert _quarantine(spy).perform(envelope) == Outcome(False, "malformed")
     assert spy.calls == []
 
 
@@ -234,6 +232,7 @@ def test_a_decision_is_forgotten_after_its_retention() -> None:
         action=QUARANTINE_ACTION,
         target=POD,
         now=now[0],
+        **act_parts(POD),
     )
     assert actuator.perform(sign_order(K_ACT, later)).ok
 

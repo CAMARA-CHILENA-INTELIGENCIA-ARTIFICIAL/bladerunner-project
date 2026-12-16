@@ -16,9 +16,26 @@ ahead of the receiver's clock. A granter order also carries ``expires_at``: the 
 session binding it grants, in whole seconds since the epoch (C17), or null (``revoke``); an
 actuator order has no such field.
 
+An actuator order also carries (ADR-015 item 5, ADR-016 items 2 and 9):
+
+* ``scope``: the name and uid of the target pod, its ReplicaSet, its Deployment and its HPA, each
+  owner null if the grant names none. The actuator touches nothing else and compares it with its
+  own reads;
+* ``isolation``: ``{form, hash}``, the form of the isolation decided for it: ``narrow`` (hash null)
+  or ``wide`` with the pod template hash;
+* ``issued_at``: when it was signed, in whole seconds since the epoch, at most
+  ``MAX_ORDER_TTL_S`` before ``exp``. A receiver refuses one issued before it started
+  (``not_before``, ``issued_before_start``), so an order captured before a restart, which empties
+  the table of nonces, is not replayed after it. The time is the engine's clock: an engine ahead
+  of the receiver by some seconds leaves that window open for as long.
+
+``scope`` and ``isolation`` are null in a ``cancel``, which touches nothing, and in no other actuator
+order. A field that is missing, or that is not one of these, is refused (``malformed``).
+
 The receiver (``OrderVerifier``) checks, in this order and before anything else: the size and
 shape of the envelope, the MAC (``hmac.compare_digest``), the shape of the order, that it
-executes that kind and that action, the expiry, and that the nonce was never seen. Nonces are kept
+executes that kind and that action, the expiry, that it was not issued before the receiver
+started, and that the nonce was never seen. Nonces are kept
 in memory until their order expires, at most ``max_nonces`` at a time; with the table full a new
 order is refused (``busy``): fail closed. Each refusal raises ``OrderRefused`` with a fixed
 reason, never with the key or the order's text.
@@ -46,6 +63,9 @@ from bladerunner.hunt.canonical import CanonicalError, canonical
 
 KIND_ACT: Final = "act"
 KIND_GRANT: Final = "grant"
+CANCEL_ACTION: Final = "cancel"  # an actuator order that stops a decision and touches nothing
+NARROW: Final = "narrow"
+WIDE: Final = "wide"
 MAX_ORDER_TTL_S: Final = 60
 DEFAULT_ORDER_TTL_S: Final = 30
 MAX_ENVELOPE_BYTES: Final = 16 * 1024
@@ -70,10 +90,15 @@ _ORDER_FIELDS: Final = frozenset(
     {"order_id", "kind", "session_id", "decision_id", "action", "target", "exp", "nonce"}
 )
 _GRANT_FIELDS: Final = _ORDER_FIELDS | {"expires_at"}
+_ACT_FIELDS: Final = _ORDER_FIELDS | {"scope", "isolation", "issued_at"}
 # A ``grant_contain`` order, and the ``regrant`` of a session that holds contain, also carry
 # ``promoted``: the session was promoted to enforce (ADR-015).
 _PROMOTED_ACTIONS: Final = frozenset({"grant_contain", "regrant"})
 _TARGET_FIELDS: Final = frozenset({"kind", "namespace", "name", "uid"})
+_SCOPE_FIELDS: Final = frozenset({"pod", "replicaset", "deployment", "hpa"})
+_OBJECT_FIELDS: Final = frozenset({"name", "uid"})
+_ISOLATION_FIELDS: Final = frozenset({"form", "hash"})
+_HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")  # a ``pod-template-hash``
 
 
 class OrderRefused(PermissionError):
@@ -147,8 +172,102 @@ class OrderTarget:
 
 
 @dataclass(frozen=True)
+class OrderObject:
+    """One object of an order's scope: its name and its uid."""
+
+    name: str
+    uid: str
+
+    def __post_init__(self) -> None:
+        if not (
+            type(self.name) is str
+            and len(self.name) <= 253
+            and _NAME.fullmatch(self.name)
+            and type(self.uid) is str
+            and _UID.fullmatch(self.uid)
+        ):
+            raise ValueError("malformed object of a scope")
+
+    def fields(self) -> dict[str, object]:
+        return {"name": self.name, "uid": self.uid}
+
+
+@dataclass(frozen=True)
+class OrderScope:
+    """The objects an actuator order may touch: the target pod and the owners the contain grant
+    names. An owner is present only if its parent is."""
+
+    pod: OrderObject
+    replicaset: OrderObject | None = None
+    deployment: OrderObject | None = None
+    hpa: OrderObject | None = None
+
+    def __post_init__(self) -> None:
+        owners = (self.replicaset, self.deployment, self.hpa)
+        if type(self.pod) is not OrderObject or any(
+            owner is not None and type(owner) is not OrderObject for owner in owners
+        ):
+            raise ValueError("the parts of a scope are objects")
+        if (self.deployment is not None and self.replicaset is None) or (
+            self.hpa is not None and self.deployment is None
+        ):
+            raise ValueError("an owner without its parent")
+
+    def fields(self) -> dict[str, object]:
+        def part(owner: OrderObject | None) -> dict[str, object] | None:
+            return None if owner is None else owner.fields()
+
+        return {
+            "pod": self.pod.fields(),
+            "replicaset": part(self.replicaset),
+            "deployment": part(self.deployment),
+            "hpa": part(self.hpa),
+        }
+
+
+def read_scope(value: object) -> OrderScope:
+    """The scope in ``value``, exactly its four parts, or ``ValueError``."""
+    if type(value) is not dict or set(value) != _SCOPE_FIELDS:
+        raise ValueError("scope fields")
+    parts: dict[str, OrderObject | None] = {}
+    for key, part in value.items():
+        if part is not None and (type(part) is not dict or set(part) != _OBJECT_FIELDS):
+            raise ValueError("the fields of an object of the scope")
+        parts[key] = None if part is None else OrderObject(**part)
+    return OrderScope(**parts)  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True)
+class OrderIsolation:
+    """The form of the isolation an order carries (ADR-016 items 1 and 2): ``narrow``, or ``wide``
+    with the hash of the pod template."""
+
+    form: str
+    hash: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.form == NARROW:
+            ok = self.hash is None
+        else:
+            ok = self.form == WIDE and type(self.hash) is str and bool(_HASH.fullmatch(self.hash))
+        if not ok:
+            raise ValueError("malformed isolation")
+
+    def fields(self) -> dict[str, object]:
+        return {"form": self.form, "hash": self.hash}
+
+
+def _read_isolation(value: object) -> OrderIsolation:
+    if type(value) is not dict or set(value) != _ISOLATION_FIELDS:
+        raise ValueError("isolation fields")
+    return OrderIsolation(**value)
+
+
+@dataclass(frozen=True)
 class Order:
     """One order. Granter orders (``KIND_GRANT``) have no ``decision_id``; actuator orders must.
+    Only an actuator order carries ``issued_at`` (always), and ``scope`` and ``isolation`` (all but a
+    ``cancel``): its scope's pod is its target.
     Only a granter order may carry ``expires_at``, the expiry of the binding it grants, and only a
     ``grant_contain`` or a ``regrant`` carries ``promoted`` (always True): the engine asks for
     contain, and regrants it, only for a session promoted to ``enforce`` (ADR-015 item 4)."""
@@ -163,6 +282,9 @@ class Order:
     nonce: str
     expires_at: int | None = None
     promoted: bool | None = None
+    issued_at: int | None = None
+    scope: OrderScope | None = None
+    isolation: OrderIsolation | None = None
 
     def __post_init__(self) -> None:
         ok = bool(
@@ -184,9 +306,13 @@ class Order:
                 ok
                 and type(self.decision_id) is str
                 and bool(_DECISION_ID.fullmatch(self.decision_id))
+                and type(self.issued_at) is int
+                and 0 < self.issued_at < self.exp <= self.issued_at + MAX_ORDER_TTL_S
+                and self._scope_fits()
             )
         else:
             ok = ok and self.decision_id is None
+            ok = ok and self.issued_at is None and self.scope is None and self.isolation is None
         if self.expires_at is not None:
             ok = ok and (
                 self.kind == KIND_GRANT
@@ -201,6 +327,19 @@ class Order:
             )
         if not ok:
             raise ValueError("malformed order")
+
+    def _scope_fits(self) -> bool:
+        scope, isolation = self.scope, self.isolation
+        if self.action == CANCEL_ACTION:
+            return scope is None and isolation is None
+        return (
+            type(scope) is OrderScope
+            and type(isolation) is OrderIsolation
+            and self.target.kind == "Pod"
+            and scope.pod == OrderObject(self.target.name, self.target.uid)
+            # The wide form covers the pods of one Deployment's template (ADR-016 item 1).
+            and (isolation.form != WIDE or scope.deployment is not None)
+        )
 
     def fields(self) -> dict[str, object]:
         """The order as plain JSON values: what the MAC covers."""
@@ -222,6 +361,10 @@ class Order:
         }
         if self.kind == KIND_GRANT:
             fields["expires_at"] = self.expires_at
+        else:
+            fields["issued_at"] = self.issued_at
+            fields["scope"] = None if self.scope is None else self.scope.fields()
+            fields["isolation"] = None if self.isolation is None else self.isolation.fields()
         if self.promoted is not None:
             fields["promoted"] = self.promoted
         return fields
@@ -238,9 +381,12 @@ def new_order(
     ttl_s: int = DEFAULT_ORDER_TTL_S,
     expires_at: int | None = None,
     promoted: bool | None = None,
+    scope: OrderScope | None = None,
+    isolation: OrderIsolation | None = None,
 ) -> Order:
-    """A fresh order with a random id and nonce, valid ``ttl_s`` seconds from ``now``.
-    ``expires_at`` is the expiry of the binding a granter order grants."""
+    """A fresh order with a random id and nonce, valid ``ttl_s`` seconds from ``now``, which an
+    actuator order carries as ``issued_at``. ``expires_at`` is the expiry of the binding a granter
+    order grants; ``scope`` and ``isolation`` are those of an actuator order."""
     if type(ttl_s) is not int or not 0 < ttl_s <= MAX_ORDER_TTL_S:
         raise ValueError(f"ttl_s must be in (0, {MAX_ORDER_TTL_S}]")
     return Order(
@@ -254,6 +400,9 @@ def new_order(
         nonce=secrets.token_hex(16),
         expires_at=expires_at,
         promoted=promoted,
+        issued_at=int(now) if kind == KIND_ACT else None,
+        scope=scope,
+        isolation=isolation,
     )
 
 
@@ -268,12 +417,13 @@ def sign_order(key: OrderKey, order: Order) -> bytes:
 
 def _parse(fields: Mapping[str, object]) -> Order:
     grant = fields.get("kind") == KIND_GRANT
-    allowed = (_GRANT_FIELDS, _GRANT_FIELDS | {"promoted"}) if grant else (_ORDER_FIELDS,)
+    allowed = (_GRANT_FIELDS, _GRANT_FIELDS | {"promoted"}) if grant else (_ACT_FIELDS,)
     if frozenset(fields) not in allowed:
         raise ValueError("order fields")
     target = fields["target"]
     if type(target) is not dict or set(target) != _TARGET_FIELDS:
         raise ValueError("target fields")
+    scope, isolation = fields.get("scope"), fields.get("isolation")
     return Order(
         order_id=fields["order_id"],  # type: ignore[arg-type]
         kind=fields["kind"],  # type: ignore[arg-type]
@@ -285,11 +435,18 @@ def _parse(fields: Mapping[str, object]) -> Order:
         nonce=fields["nonce"],  # type: ignore[arg-type]
         expires_at=fields.get("expires_at"),  # type: ignore[arg-type]
         promoted=fields.get("promoted"),  # type: ignore[arg-type]
+        issued_at=fields.get("issued_at"),  # type: ignore[arg-type]
+        scope=None if scope is None else read_scope(scope),
+        isolation=None if isolation is None else _read_isolation(isolation),
     )
 
 
 class OrderVerifier:
-    """The receiver's check of each order: one verifier per receiver, used from any thread."""
+    """The receiver's check of each order: one verifier per receiver, used from any thread.
+
+    ``not_before`` is when the receiver started, on ``clock``: an actuator order issued before it is
+    refused. An order's time is in whole seconds, rounded down, so one issued within the second
+    the receiver started in may be refused too."""
 
     def __init__(
         self,
@@ -299,6 +456,7 @@ class OrderVerifier:
         actions: frozenset[str],
         clock: Callable[[], float] = time.time,
         max_nonces: int = DEFAULT_MAX_NONCES,
+        not_before: float | None = None,
     ) -> None:
         if type(key) is not OrderKey:
             raise TypeError("key must be an OrderKey")
@@ -315,6 +473,7 @@ class OrderVerifier:
         self._actions = actions
         self._clock = clock
         self._max_nonces = max_nonces
+        self._not_before = not_before
         self._nonces: dict[str, int] = {}  # nonce -> exp of its order
         self._lock = threading.Lock()
 
@@ -350,6 +509,9 @@ class OrderVerifier:
             raise OrderRefused("expired")
         if order.exp > now + MAX_ORDER_TTL_S:
             raise OrderRefused("too_long")
+        started = self._not_before
+        if started is not None and order.issued_at is not None and order.issued_at < started:
+            raise OrderRefused("issued_before_start")
         with self._lock:
             for nonce in [n for n, exp in self._nonces.items() if not now < exp]:
                 del self._nonces[nonce]
