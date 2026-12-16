@@ -1539,8 +1539,10 @@ Written red first:
    narrow one, the reason; the engine records it. For this the granter gains
    `list` on pods and ReplicaSets in the huntable namespaces. Time passes
    between the promotion and the action, so the engine asks the granter again
-   right before it. That answer, and a regrant, may turn wide into narrow, never
-   the reverse, and a change of form is not `scope_changed`.
+   right before it. That answer may turn wide into narrow, never the reverse;
+   without an answer the form is narrow. The order carries the form decided, and
+   from the creation of the policy on it is fixed: a regrant keeps it, and the
+   verification compares the policy with that form, not with the Role.
 3. **Admission checks the hash against the Role.** `bladerunner-isolation-policy`
    takes the session's contain Role as its parameter and admits exactly the two
    forms, the wide one only with the Role's hash. With no contain Role, or with
@@ -1557,11 +1559,12 @@ Written red first:
    verifies the isolation and then suspends, if that is achievable. A pin that
    fails is recorded and does not stop the isolation. The wide policy acts when
    it is created, before the label is set, so the pod's UID is checked before
-   that. The evidence keeps two results, `isolation` and `suspension`. Both
+   that. If the label then fails, the result is partial with the isolation in
+   force when the form is wide, and not isolated when it is narrow. The evidence keeps two results, `isolation` and `suspension`. Both
    verified: rung 1. Isolation verified and suspension `not_achievable` or
-   `unverified`: rung 2, with the reason. The rung a policy demands a signature
-   for must be the same for 1 and 2: the loader refuses a policy that signs
-   rung 2 and not rung 1, because `suspend` also isolates. The signed step from
+   `unverified`: rung 2, with the reason. Rungs 1 and 2 must need the same authority,
+   because `suspend` also isolates: the loader refuses a policy that signs one
+   and not the other, or that moves `isolate_network` to another rung. The signed step from
    2 to 3 does not change.
 6. **The suspend container.** An ephemeral container `br-stop-<session>-<n>`,
    with an image of ours by digest, the target container's UID and GID (never 0
@@ -1572,7 +1575,8 @@ Written red first:
    on `pods/ephemeralcontainers`, only together with that policy. It does not get
    `pods/log`: the result is the container's exit code in the pod status, so the
    actuator reads no text of the suspect. A pod with a container of another UID
-   is `not_achievable`.
+   is `not_achievable`. The container draws on the pod's memory, so a suspect at
+   its limit can have it killed; the suspension is then `unverified`.
 7. **Held means checked by two parties.** The actuator answers for its own work,
    and the granter, which takes no data from the suspect, reads again on an order
    of the engine: the target exists with its UID, is `Running` and has its label;
@@ -1582,7 +1586,9 @@ Written red first:
    `pod_replaced_isolated`, `pod_replaced_not_isolated` or `target_lost`, never
    held. For a suspension, the sensor reports how many processes of the pod are
    **not** stopped, threads included; held needs zero in a scan that began after
-   the suspend container ended. A count of stopped processes would not do: the
+   the suspend container ended. The count leaves out only the sensor itself, the
+   pause process and zombies with no live thread, the first two named by PID and
+   start time, never by a name the suspect can copy. A count of stopped processes would not do: the
    suspect can stop decoys. If a source is missing or a scan is partial, the
    answer is `unverified`.
 
@@ -1601,21 +1607,27 @@ Written red first:
    and what was applied, so it also works after the pod was replaced; the steps
    that need the pod are then `not_applicable`. It runs `SIGCONT`, policy, label,
    pins: the agent resumes while still isolated, and one step opens the network.
-   A step is done when its effect is seen, not because a container exists. A
+   A step is done when its effect is seen, not because a container exists. With no
+   sensor to see it, `SIGCONT` counts by the exit code 0 of its container and is
+   recorded as `resume_unverified`, so a dead sensor does not block the release.
+   The action is a self-loop of the state the session is in, like the promotion,
+   and never passes through `verifying`. A
    release that stops half way is `release_partial`, with the steps done, and
    each new attempt needs a new signature. A complete release sets the verified
-   rung back to 0 and leaves `containment_active`. The actuator refuses orders
-   issued before its process started, so a captured release cannot be replayed
-   after a restart. `bladerunner-actuator-writes` admits the return of a pinned
-   HPA to its prior values only. The engine keeps those values in the evidence
-   and the order carries them; a Deployment that was already paused stays
-   paused. Close, abort and TTL leave the containment in place; after them an
+   rung back to 0 and leaves `containment_active`. Orders gain the time they were
+   issued, and the actuator refuses one issued before its process started, so a
+   captured release cannot be replayed after a restart. The granter writes the
+   HPA's prior behaviour into the contain Role, and the admission policy of the
+   HPA, with that Role as parameter, admits its return to those values only. If
+   the HPA changed between the grant and the pin, it is not pinned and the
+   evidence says so. A Deployment that was already paused stays paused. Close, abort and TTL leave the containment in place; after them an
    administrator undoes it with the runbook. This replaces "at session close" in
    ADR-013 item 5.
 10. **Evidence before the action.** The sensor sends a bounded inventory of
     processes and connections at intervals, and the engine writes
     `pre_action_evidence` before `authorize`, with the last inventory and its
-    age. With none, or one older than two intervals, the event says
+    age. It reaches the engine through the controller, so a compromised one can
+    forge it, and the event says where it came from. With none, or one older than two intervals, the event says
     `no_evidence` and the action goes on: containing blind at a reversible rung
     is the smaller harm.
 11. **Every action has a maximum time.** Past it the actuator makes no further
@@ -1647,6 +1659,13 @@ Written red first:
   verification reports it.
 - A new pod template has a new hash and is not covered. Changing it needs API
   rights, and the pause holds the rollout.
+- After the check before the action turns wide into narrow, admission still
+  accepts the wide form for that session: a compromised actuator could isolate
+  the healthy pods of the same ReplicaSet, never another workload's unless its
+  template is identical. Accepted for M1 and declared in `SECURITY.md`.
+- The granter also gains `get` on the session's Calico policy and `list` on
+  those of the namespace, for item 7. Its lists are filtered by label and
+  bounded; one that does not fit gives the narrow form or `unverified`.
 - The granter can list the pods of the huntable namespaces. It could already
   read any of them by name, with its literal `env`.
 - Suspension is not a boundary against another process with the same UID, which
