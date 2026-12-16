@@ -14,10 +14,12 @@ Versioning: [Semantic Versioning](https://semver.org/).
   made is `not_sent`, so a contain grant is then `refused`.
 - A `grant_contain` goes ahead of the observe grants and regrants waiting, and of the observe
   grants being sent again, so a burst of other sessions does not use up the time a promotion waits
-  for it. A revoke that is due is still sent before it.
+  for it. A revoke that is due goes before both: it waits for the order in progress and for other
+  revokes, no longer for the queued grants of other sessions. An order counts as sent only once
+  its target is resolved, so a waiter that gives up before is told `refused` and nothing is sent.
 - The granter's HTTP receiver keeps 2 handlers that answer only `revoke`, as the actuator's does
-  for `cancel`: peers that hold its 16 general handlers can no longer keep a session's rights from
-  being revoked. Any other order that lands on a reserved handler is answered 503.
+  for `cancel`, so a revoke is served while peers hold its 16 general handlers. Peers that hold every
+  handler, the reserved ones too, can still delay it. Any other order that lands on a reserved handler is answered 503.
 - Kind tests that show the declared residual of the session admission policies: with the
   binding of `bladerunner-session-role` or `bladerunner-session-rolebinding` deleted, the granter
   makes an arbitrary Role or binds it to itself. Each test restores the binding and waits until

@@ -26,16 +26,18 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
 * ``revoke`` when the session closes, is aborted or its TTL expires.
 
 Orders leave one at a time, in the order they were asked for, from the sender's thread
-(``start``). Only a ``grant_contain``, which a promotion waits for, goes ahead of the observe
-grants and regrants waiting and of the observe grants sent again; among the latter a revoke due
-by then is sent before it, so no revoke is delayed. Each order is signed when it leaves, so its
+(``start``), but for two that go ahead. Before each order, the revokes due by then are sent: a
+revoke waits for the order in progress and for other due revokes, not for the queued orders of
+other sessions; the orders of its own session asked for before it are settled first. Then a
+``grant_contain``, which a promotion waits for, goes before the observe grants and regrants
+waiting and the observe grants sent again. Each order is signed when it leaves, so its
 60 s do not run while it waits. The session's target is resolved in the sender's thread the first time an order needs it (``register``), and
 kept: a session whose target was never resolved was never granted, so its revoke has nothing to
 send. At most ``max_pending`` grant orders wait; past it a grant is not sent (logged).
 
 A ``revoke`` never waits and is never dropped (fix round 1, I2): it marks the session revoked at
 once, so no grant of that session still waiting is sent after it, and it is kept, one per
-session, apart from the queue. The sender's thread sends it after the grants waiting, and again
+session, apart from the queue. The sender's thread sends it before its next order, and again
 after each failure (no answer, or any answer but ``revoked``) with a backoff of 0.5 s doubling up
 to 15 s, until the granter answers ``revoked`` or, after the first attempt, the latest expiry granted
 to the session has passed (``binding_expired``: the granter's reaper deletes it then). ``pending_revokes`` lists the
@@ -108,7 +110,7 @@ class _Pending:
     expires_at: int
     done: threading.Event | None = None
     ok: list[bool] = field(default_factory=list)
-    started: bool = False  # it left the queue: on its way to the granter
+    started: bool = False  # its target is resolved: on its way to the granter
     outcome: list[str] = field(default_factory=list)
     promoted: bool | None = None
     abandoned: bool = False  # its waiter gave up before it left: never sent
@@ -237,7 +239,9 @@ class GrantSender:
             return GRANTED, outcome
         if _maybe_granted(outcome):
             return UNKNOWN, outcome
-        with self._lock:  # this order changed nothing; one before it may still be unknown
+        # This order granted nothing (a refused regrant may have deleted the binding before it was
+        # refused: rights are lost then, never gained). One before it may still be unknown.
+        with self._lock:
             if pending.unknown_before is None:
                 self._contain_unknown.pop(session_id, None)
             elif session_id not in self._revoked:
@@ -308,33 +312,32 @@ class GrantSender:
     # --- the sender's thread ---
 
     def send_pending(self, *, force: bool = False) -> None:
-        """Send every grant waiting, in order, then each revoke that is due (all if ``force``).
-        Before each grant, the contain grants waiting by then. See the module."""
+        """Send every grant waiting, in order, then each revoke left (all if ``force``). Before
+        each grant, the revokes due and the contain grants waiting by then. See the module."""
         with self._send_lock:
             while True:
+                self._send_first()
                 with self._lock:
-                    queue = self._contain or self._pending
-                    if not queue:
+                    if not self._pending:
                         break
-                    pending = queue.popleft()
+                    pending = self._pending.popleft()
                 self._send(pending)
             now = self._monotonic()
             with self._lock:
                 retries = [s for s, r in self._retries.items() if r.next_at <= now]
             for session_id in retries:
-                self._send_contain_between_retries()
+                self._send_first()
                 self._send_retry(session_id)
             self._send_revokes(force=force)
 
-    def _send_contain_between_retries(self) -> None:
-        """Send the contain grants asked for since the queue was emptied, each after the revokes
-        due by then, which would otherwise wait for one order more."""
+    def _send_first(self) -> None:
+        """What goes before the next grant: the revokes due, then each contain grant waiting,
+        with the revokes due by then before it."""
         while True:
+            self._send_revokes()
             with self._lock:
                 if not self._contain:
                     return
-            self._send_revokes()
-            with self._lock:
                 pending = self._contain.popleft()
             self._send(pending)
 
@@ -343,7 +346,21 @@ class GrantSender:
         with self._lock:
             due = [s for s, r in self._revokes.items() if force or r.next_at <= now]
         for session_id in due:
+            self._settle_queued(session_id)
             self._send_revoke(session_id)
+
+    def _settle_queued(self, session_id: str) -> None:
+        """Settle the session's own orders still queued (``session_revoked``: none is sent)
+        before its revoke, so that grant and revoke keep their order."""
+        own: list[_Pending] = []
+        with self._lock:
+            for queue in (self._contain, self._pending):
+                own += [pending for pending in queue if pending.session_id == session_id]
+                others = [pending for pending in queue if pending.session_id != session_id]
+                queue.clear()
+                queue.extend(others)
+        for pending in own:
+            self._send(pending)
 
     def _send_retry(self, session_id: str) -> None:
         """Send a lost ``grant_observe`` again, or give it up (W5)."""
@@ -420,26 +437,32 @@ class GrantSender:
 
     def _carry(self, pending: _Pending) -> tuple[bool, str]:
         session_id = pending.session_id
-        with self._lock:
-            revoked = session_id in self._revoked
-            pending.started = not (revoked or pending.abandoned)
-        if revoked:
-            return False, SESSION_REVOKED
-        if pending.abandoned:
-            return False, WAITER_GONE
+        stopped = self._stopped(pending)  # before its target, which may take I/O
+        if stopped is not None:
+            return False, stopped
         target = self._target(session_id)
         if target is None:
             return False, TARGET_UNRESOLVED
-        with self._lock:
+        with self._lock:  # the look that counts, taken with the marks: from here on it leaves
+            stopped = self._stopped(pending)
+            if stopped is not None:
+                return False, stopped
+            pending.started = True
             latest = self._expiry.get(session_id, 0)
             self._expiry[session_id] = max(latest, pending.expires_at)
-            if pending.promoted is True and session_id not in self._revoked:
+            if pending.promoted is True:
                 before = self._contain_unknown.get(session_id)
                 pending.unknown_before = before
                 self._contain_unknown[session_id] = max(before or 0, pending.expires_at)
         return self._post_order(
             session_id, pending.action, target, pending.expires_at, pending.promoted
         )
+
+    def _stopped(self, pending: _Pending) -> str | None:
+        """Why ``pending`` must not leave, or None."""
+        if pending.session_id in self._revoked:
+            return SESSION_REVOKED
+        return WAITER_GONE if pending.abandoned else None
 
     def _post_order(
         self,

@@ -13,8 +13,9 @@ bounds what one can hold:
   once. ``reserved_handlers`` more (``RESERVED_HANDLERS``) take a request only when every other
   one is busy, and answer only an order whose action is ``reserved_action`` (503 otherwise),
   with ``RESERVED_READ_DEADLINE_S``. The actuator reserves them for ``cancel`` and the
-  granter for ``revoke``, so the peers that hold the general handlers cannot starve either. Past every handler a connection is closed
-  at once, never queued. A handler is free again before its answer is written, so a peer that
+  granter for ``revoke``, so either is served while peers hold the general handlers only. A
+  connection takes a handler before its action is known, so peers that also hold the reserved
+  ones still hold it back. Past every handler a connection is closed at once, never queued. A handler is free again before its answer is written, so a peer that
   has its answer can send its next order at once.
 
 What a peer that keeps every handler busy can still do is delay an order: the engine's cancel is
