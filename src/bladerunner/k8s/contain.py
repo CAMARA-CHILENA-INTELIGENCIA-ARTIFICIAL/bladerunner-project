@@ -32,12 +32,12 @@ other path and no client. What it enforces, whatever the hook does:
    server says that it did not apply; a lost answer, a 5xx, a 408 (which a proxy can answer) or any
    other status may hide one that did. It is told also if the hook swallows the failure: from then on no outcome of the action can say
    that nothing was applied.
-6. A failed check, and any other refusal of its own (an owner the order does not name, an object
-   with another uid), is told to ``refused``, so a hook that swallows it cannot report a success
+6. A failed check, any other refusal of its own (an owner the order does not name, an object
+   with another uid) and a write the API server refused are told to ``refused``, so a hook that swallows it cannot report a success
    when nothing was written.
 
-A call already sent when the deadline passes is not cut: it ends within the client's own timeout
-(``ACTUATOR_CLIENT_TIMEOUT_S``, for each wait on the socket).
+A call already sent when the deadline passes is not cut: each step of it (the connection, the TLS
+handshake, each read) may wait for the client's own timeout (``ACTUATOR_CLIENT_TIMEOUT_S``).
 """
 
 from __future__ import annotations
@@ -260,6 +260,8 @@ class ScopedCluster:
             except ApiError as exc:
                 if not 400 <= exc.status < 500 or exc.status == 408:
                     landed()
+                else:
+                    refused(exc)  # the API refused it: this write changed nothing
                 raise
             except BaseException:
                 landed()

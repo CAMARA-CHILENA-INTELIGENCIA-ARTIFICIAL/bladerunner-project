@@ -737,8 +737,9 @@ class CancelSender:
         """For the engine, before ``session_id`` acts again: send the cancel of each of its orders
         that was never answered and has not expired, so the earlier action makes no further call.
 
-        In the caller's thread, so that the cancel leaves before the new order, for about
-        ``timeout_s`` in all: the new order is signed already and its life is running. A cancel
+        In the caller's thread, so that the cancel leaves before the new order. No cancel is started
+        after ``timeout_s``, and one already started may take twice that (its connection and its
+        answer), so about 4 s at most: the new order is signed already and its life is running. A cancel
         that gets no answer is recorded and the new action goes on; the cancels that did not fit
         are left to this sender's thread. Each is sent once."""
         now = self._clock()

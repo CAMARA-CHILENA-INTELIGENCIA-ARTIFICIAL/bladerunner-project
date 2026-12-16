@@ -31,8 +31,8 @@ evidence can never say ``canceled`` for something that was applied. In the same 
 by its deadline or its order's expiry is ``deadline_exceeded`` or ``order_expired``, with the prefix
 ``partial_`` once a write had started, and any other failure has that prefix once a write
 returned or may have applied. A read changes nothing and never makes an outcome partial.
-A hook that swallows a refusal of ``ScopedCluster`` and returns a success is not believed unless
-a write returned: the outcome is the refusal's.
+A hook that swallows a refusal of ``ScopedCluster`` or of the API server and returns a success is
+not believed unless a write returned: the outcome is the refusal's.
 
 ``QuarantineLabelActuator`` is the only action in M1-C: the test label
 ``bladerunner.io/quarantine`` on a pod. It is on no rung of the ladder and nothing in the

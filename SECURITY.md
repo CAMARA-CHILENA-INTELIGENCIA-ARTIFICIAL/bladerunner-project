@@ -188,8 +188,10 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   until it expires, and past its expiry the actuator makes no further call. A `cancel` that does
   not arrive leaves only that expiry and the action's own 20 s.
 - Two actions of one session can overlap on the same pod. The engine waits longer (26 s) than an
-  action may take (20 s and the 5 s of its last call), so this needs a lost answer or an actuator
-  that cannot be heard. Before the session acts again the engine sends the `cancel` of the earlier
+  action normally takes (20 s and the 5 s of its last call), so this needs a lost answer, an
+  actuator that cannot be heard or a slow API: the 5 s apply to each step of a call (the
+  connection, the TLS handshake, each read), so one that is slow in several steps can outlast the
+  26 s. Before the session acts again the engine sends the `cancel` of the earlier
   action, but it does not hold the new action back if that `cancel` gets no answer, and a call the
   earlier action already made is not undone. The earlier action can then go on writing until its
   deadline or its order's expiry, 30 s at most after it was signed, and its last call can land

@@ -794,12 +794,14 @@ decision outside `enforce`, a second line behind `evaluate`.
    expired (`order_expired`). After a write, a failure carries the prefix `partial_`. The engine
    waits 26 s for the answer (`ACTION_WAIT_S`): those 20 s, the 5 s timeout of the actuator's
    Kubernetes client (the other processes' is 10 s) and one more, which is less than the 29 to 30 s
-   an order lives. A connection that cannot be made is given up after 5 s, with nothing sent. With
+   an order lives. The client's timeout applies to each step of a call (the connection, the TLS
+   handshake, each read), so an API that is slow in several steps can outlast the 26 s; the action
+   is then recorded as possibly applied. A connection that cannot be made is given up after 5 s, with nothing sent. With
    no usable answer the action is recorded as possibly applied (`partial_remote_unanswered`): the
    answer may be lost while the actuator is still working. The cancel sender keeps watching that
    order until it expires. An abort, any other close of the session or a new action of the session
-   sends its `cancel`, once; the new action waits about 2 s for the answers to those cancels and
-   then goes on. The actuator names a decision by its session and its number.
+   sends its `cancel`, once; the new action can wait about 4 s for those cancels (2 s to
+   connect, 2 s for the answer) and then goes on. The actuator names a decision by its session and its number.
 4. `action_finished` is recorded whatever the actuator did. If it raised, the result is
    `actuator_error` and the session still moves on to `verifying`, so its deadline applies. An
    order that `RemoteActuator` sent with no usable answer is `partial_remote_unanswered`: it may
