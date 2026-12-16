@@ -428,7 +428,8 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.
 - **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
   request not sent whole within 10 s, serve at most 16 at once and close any connection past
-  that; the actuator keeps 2 more handlers that answer only `cancel`. A peer that keeps every
+  that; the actuator keeps 2 more handlers that answer only `cancel`, and the granter 2 more that
+  answer only `revoke`. A peer that keeps every
   handler busy can still delay an order (the engine sends a cancel once; the actuator then stops
   at the order's own expiry, 60 s at most).
 - **Replay after a receiver restart.** The granter's and the actuator's nonces and the

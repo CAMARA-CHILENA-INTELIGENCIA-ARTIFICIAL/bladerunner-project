@@ -6,6 +6,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The granter's HTTP receiver keeps 2 handlers that answer only `revoke`, as the actuator's does
+  for `cancel`: peers that hold its 16 general handlers can no longer keep a session's rights from
+  being revoked. Any other order that lands on a reserved handler is answered 503.
 - Kind tests that show the declared residual of the session admission policies: with the
   binding of `bladerunner-session-role` or `bladerunner-session-rolebinding` deleted, the granter
   makes an arbitrary Role or binds it to itself. Each test restores the binding and waits until

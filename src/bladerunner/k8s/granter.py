@@ -53,7 +53,8 @@ The reaper (``k8s.reaper``) runs in the same process and deletes what is due eve
 
 ``make_server`` is the receiver (``k8s.receiver``): plain HTTP from the standard library,
 ``POST /v1/orders``, inside the cluster behind a ``NetworkPolicy`` that admits the controller pod
-only, each request bounded in time and the handlers in number. The MAC gives the integrity. An outcome is a fixed code, never free text.
+only, each request bounded in time and the handlers in number, with handlers reserved for
+``revoke``. The MAC gives the integrity. An outcome is a fixed code, never free text.
 """
 
 from __future__ import annotations
@@ -71,6 +72,7 @@ from bladerunner.k8s.reaper import MAX_LIFETIME
 from bladerunner.k8s.receiver import (
     MAX_HANDLERS,
     READ_DEADLINE_S,
+    RESERVED_HANDLERS,
     OrderServer,
     make_order_server,
 )
@@ -451,8 +453,16 @@ def make_server(
     *,
     read_deadline_s: float = READ_DEADLINE_S,
     max_handlers: int = MAX_HANDLERS,
+    reserved_handlers: int = RESERVED_HANDLERS,
 ) -> OrderServer:
-    """The HTTP receiver of ``granter`` on ``address``: ``POST /v1/orders``. Not started."""
+    """The HTTP receiver of ``granter`` on ``address``: ``POST /v1/orders``. Not started.
+
+    Its reserved handlers answer only ``revoke`` (``k8s.receiver``)."""
     return make_order_server(
-        granter, address, read_deadline_s=read_deadline_s, max_handlers=max_handlers
+        granter,
+        address,
+        read_deadline_s=read_deadline_s,
+        max_handlers=max_handlers,
+        reserved_handlers=reserved_handlers,
+        reserved_action=REVOKE,
     )

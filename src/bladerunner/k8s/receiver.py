@@ -12,8 +12,8 @@ bounds what one can hold:
 * **the handler threads**: at most ``max_handlers`` (``MAX_HANDLERS``) requests are served at
   once. ``reserved_handlers`` more (``RESERVED_HANDLERS``) take a request only when every other
   one is busy, and answer only an order whose action is ``reserved_action`` (503 otherwise),
-  with ``RESERVED_READ_DEADLINE_S``. The actuator reserves them for ``cancel``, so the peers
-  that hold the general handlers cannot starve it. Past every handler a connection is closed
+  with ``RESERVED_READ_DEADLINE_S``. The actuator reserves them for ``cancel`` and the
+  granter for ``revoke``, so the peers that hold the general handlers cannot starve either. Past every handler a connection is closed
   at once, never queued. A handler is free again before its answer is written, so a peer that
   has its answer can send its next order at once.
 
