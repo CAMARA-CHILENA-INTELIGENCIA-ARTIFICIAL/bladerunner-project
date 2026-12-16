@@ -1497,8 +1497,9 @@ Written red first:
 - **Status:** accepted (2026-12-15, by delegation of the lead maintainer),
   except item 8, which waits for its measurement
 - **Tasks:** TASK-016 (actuators of rungs 1 and 2), TASK-027 (minimal arena).
-  Amends ADR-010 items 3 and 5, ADR-013 items 1, 2, 5 and 6, ADR-014's grant
-  table and ADR-015 items 5 and 6. Closes the open risk noted in ADR-015.
+  Amends ADR-010 items 3 and 5, ADR-013 items 1, 2, 4, 5 and 6, ADR-014's
+  grant table and item 3 (the UID bound through the label) and ADR-015 items 5
+  and 6. Closes the open risk noted in ADR-015.
 
 ### Context
 
@@ -1525,64 +1526,100 @@ Written red first:
    - wide: `bladerunner.io/quarantine == '<session>' || pod-template-hash ==
      '<hash>'`.
 
-   The wide one is used only when all of this holds at the grant: a Deployment
-   owns the target through its ReplicaSet, `spec.replicas` is 1, the ReplicaSet
-   carries the `pod-template-hash` label, and the target is the only pod of the
-   namespace with that label value. The last check is needed because two
-   Deployments with the same template share the hash.
+   The wide one needs all of this: a Deployment owns the target through its
+   ReplicaSet; `spec.replicas` is 1; no rollout is in progress and no other
+   ReplicaSet of the Deployment has replicas; the ReplicaSet carries the
+   `pod-template-hash` label; and no other pod of the namespace has that label
+   value. Pods that already ended (`Failed`, `Succeeded`) and belong to the same
+   ReplicaSet, by UID, do not count: otherwise a suspect that evicts itself once
+   before the hunt would force the narrow form.
 2. **The granter decides, not the actuator.** It reads the label of the
-   ReplicaSet, never the suffix of its name (an adopted ReplicaSet can have a
-   name whose suffix is not a hash), and writes the value into an annotation of
-   the contain Role. Its answer carries the form and, for the narrow one, the
-   reason. The engine records it before any action. For this the granter gains
-   `list` on pods in the huntable namespaces.
+   ReplicaSet, never the suffix of its name, and writes the value into an
+   annotation of the contain Role. Its answer carries the form and, for the
+   narrow one, the reason; the engine records it. For this the granter gains
+   `list` on pods and ReplicaSets in the huntable namespaces. Time passes
+   between the promotion and the action, so the engine asks the granter again
+   right before it. That answer, and a regrant, may turn wide into narrow, never
+   the reverse, and a change of form is not `scope_changed`.
 3. **Admission checks the hash against the Role.** `bladerunner-isolation-policy`
    takes the session's contain Role as its parameter and admits exactly the two
-   forms, the wide one only with the Role's hash. With no contain Role the
-   request is refused. With two contain Roles in one namespace each request is
-   checked against both and refused; M1 already hunts one session per
-   namespace.
-4. **A narrow isolation is declared.** The evidence says
+   forms, the wide one only with the Role's hash. With no contain Role, or with
+   two in the namespace, it refuses. So the engine refuses a promotion while
+   another contain grant lives in the namespace, and never runs a regrant at the
+   same time as a contain or release action. `bladerunner-session-role` also
+   matches a Role that carries only the contain mode label, and checks the shape
+   of the hash: without that, anyone who can create Roles there could block the
+   isolation.
+4. **What is not covered is declared.** A narrow isolation writes
    `replacement_not_covered`, with its reason, before the action, and the
-   operator notice repeats it. A replaced pod is never reported as held: the
-   verification compares the UID and answers `pod_replaced_isolated` or
-   `pod_replaced_not_isolated`, and both go to a person.
+   operator notice repeats it.
 5. **Order inside rung 1.** The action `suspend` pins the controllers, isolates,
-   verifies the isolation and then suspends, if suspension is achievable. The
-   wide policy acts when it is created, before the label is set, so the UID of
-   the pod is checked before that. If the suspension holds, the verified rung is
-   1. If it is `not_achievable`, what was verified is the isolation, and
-   `containment_verified` says rung 2, `isolate_network`. Rungs 1 and 2 have the
-   same authority (the policy, in a promoted session), so this skips no
-   signature. The signed step from 2 to 3 does not change.
-6. **The suspend container.** An ephemeral container `br-stop-<session>` with
-   an image of ours by digest, the target container's UID and GID (never 0 or
-   61000), no capability, no command, environment or mount, and the argument
-   `stop`; `br-cont-<session>` with `cont` undoes it. A new admission policy,
-   `bladerunner-stopper-attach`, pins that shape for the actuator. The contain
-   Role gains `patch` on `pods/ephemeralcontainers` and `get` on `pods/log` of
-   the target pod, only together with that policy.
-7. **Verification needs two sources for a suspension:** the result of the
-   suspend container, which shares its UID with the suspect and is read as
-   hostile data, and the number of stopped processes in the sensor's heartbeat.
-   With one missing the answer is `unverified`. The actuator verifies with its
-   own service account, on an order of the engine.
+   verifies the isolation and then suspends, if that is achievable. A pin that
+   fails is recorded and does not stop the isolation. The wide policy acts when
+   it is created, before the label is set, so the pod's UID is checked before
+   that. The evidence keeps two results, `isolation` and `suspension`. Both
+   verified: rung 1. Isolation verified and suspension `not_achievable` or
+   `unverified`: rung 2, with the reason. The rung a policy demands a signature
+   for must be the same for 1 and 2: the loader refuses a policy that signs
+   rung 2 and not rung 1, because `suspend` also isolates. The signed step from
+   2 to 3 does not change.
+6. **The suspend container.** An ephemeral container `br-stop-<session>-<n>`,
+   with an image of ours by digest, the target container's UID and GID (never 0
+   or 61000), no capability, command, environment or mount, and the argument
+   `stop`; `br-cont-<session>-<n>` with `cont` undoes it. `<n>` is a bounded
+   attempt number, one live at a time. A new admission policy,
+   `bladerunner-stopper-attach`, pins that shape. The contain Role gains `patch`
+   on `pods/ephemeralcontainers`, only together with that policy. It does not get
+   `pods/log`: the result is the container's exit code in the pod status, so the
+   actuator reads no text of the suspect. A pod with a container of another UID
+   is `not_achievable`.
+7. **Held means checked by two parties.** The actuator answers for its own work,
+   and the granter, which takes no data from the suspect, reads again on an order
+   of the engine: the target exists with its UID, is `Running` and has its label;
+   the policy exists with its exact spec; and which other live pods the same
+   ReplicaSet owns. An evicted pod keeps its UID in phase `Failed`, so the UID
+   alone proves nothing. A target that is gone or not running is
+   `pod_replaced_isolated`, `pod_replaced_not_isolated` or `target_lost`, never
+   held. For a suspension, the sensor reports how many processes of the pod are
+   **not** stopped, threads included; held needs zero in a scan that began after
+   the suspend container ended. A count of stopped processes would not do: the
+   suspect can stop decoys. If a source is missing or a scan is partial, the
+   answer is `unverified`.
+
+   The verification repeats while the session lives, and a change writes
+   `containment_lost` and notifies a person. After the session closes nothing
+   watches. The name of the result is `isolation_policy_in_place`, not "no
+   traffic": it always says `established_connections_may_persist`, and lists any
+   Calico policy of the namespace that is evaluated before ours.
 8. **GitOps (open).** Whether `kustomize.toolkit.fluxcd.io/reconcile: disabled`
    on the Deployment and the HPA holds the pins is being measured. Until this
    item is settled, ADR-013 item 6 stands: `not_achievable`, a declared human
    step.
-9. **Release is a signed action.** `release_containment` goes through the
-   policy engine with the approval of one person, `operator` or `security`,
-   while the session lives. It runs in the order `SIGCONT`, label, policy, pins.
-   Every step that finds its work done counts as done, so a release that
-   stopped half way can be repeated. Close, abort and TTL leave the containment
-   in place; after them an administrator undoes it with the runbook. This
-   replaces "at session close" in ADR-013 item 5.
+9. **Release is a signed action on the containment, not on the pod.**
+   `release_containment` is a signer right of its own, for `operator` and
+   `security`, one person, rung 0, while the session lives. It names the session
+   and what was applied, so it also works after the pod was replaced; the steps
+   that need the pod are then `not_applicable`. It runs `SIGCONT`, policy, label,
+   pins: the agent resumes while still isolated, and one step opens the network.
+   A step is done when its effect is seen, not because a container exists. A
+   release that stops half way is `release_partial`, with the steps done, and
+   each new attempt needs a new signature. A complete release sets the verified
+   rung back to 0 and leaves `containment_active`. The actuator refuses orders
+   issued before its process started, so a captured release cannot be replayed
+   after a restart. `bladerunner-actuator-writes` admits the return of a pinned
+   HPA to its prior values only. The engine keeps those values in the evidence
+   and the order carries them; a Deployment that was already paused stays
+   paused. Close, abort and TTL leave the containment in place; after them an
+   administrator undoes it with the runbook. This replaces "at session close" in
+   ADR-013 item 5.
 10. **Evidence before the action.** The sensor sends a bounded inventory of
     processes and connections at intervals, and the engine writes
-    `pre_action_evidence` before `authorize`, with the last inventory it has. If
-    there is no fresh one, the event says `no_evidence` and the action goes on:
-    containing blind at a reversible rung is the smaller harm.
+    `pre_action_evidence` before `authorize`, with the last inventory and its
+    age. With none, or one older than two intervals, the event says
+    `no_evidence` and the action goes on: containing blind at a reversible rung
+    is the smaller harm.
+11. **Every action has a maximum time.** Past it the actuator makes no further
+    call, and what was done is recorded as partial.
 
 ### Alternatives
 
@@ -1598,11 +1635,13 @@ Written red first:
 
 ### Consequences
 
-- A suspect with one replica stays isolated after its own eviction: 40 of 40
-  replacements, with none of 193,367 connection attempts and none of 95,843
-  datagrams through, and the same over three evictions in a row.
+- On one node, a suspect with one replica stays isolated after its eviction: 40
+  of 40 replacements, with none of 193,367 connection attempts and none of 95,843
+  datagrams through. One run of three evictions in a row gave the same.
 - A suspect with more than one replica can still escape isolation by getting
-  itself evicted. This is declared and detected, not prevented.
+  itself evicted, and one behind an HPA can reach that state by itself, with CPU
+  load before the promotion. This is declared, and detected while the session
+  lives, not prevented.
 - `spec.replicas` is 1 only when it is read. If someone scales the Deployment
   later, the new pods are born isolated, also with the Deployment paused; the
   verification reports it.
@@ -1621,7 +1660,11 @@ probe inside the replacement cannot see the 47 to 68 ms in which its
 interpreter starts; in the 20 runs whose Calico log was still available, the
 endpoint was already programmed 57 to 101 ms before the process started. Not
 measured: more than one node, eviction by node pressure, and the product's own
-actuator, whose kind test is a criterion of TASK-016.
+actuator, whose kind test is a criterion of TASK-016. The evictions were caused
+from a `kubectl exec`, not by the pod's own process. In 2 of 10 runs the policy
+took 178 and 400 ms to act after its creation, for a cause not investigated. The
+admission test took the hash from the ReplicaSet's name; taking it from the
+annotation, as decided here, is still to be tested.
 
 ## How to add an ADR
 
