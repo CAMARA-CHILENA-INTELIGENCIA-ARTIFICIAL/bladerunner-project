@@ -36,7 +36,8 @@ other path and no client. What it enforces, whatever the hook does:
    with another uid), is told to ``refused``, so a hook that swallows it cannot report a success
    when nothing was written.
 
-A call already sent when the deadline passes is not cut: it ends within the client's own timeout.
+A call already sent when the deadline passes is not cut: it ends within the client's own timeout
+(``ACTUATOR_CLIENT_TIMEOUT_S``, for each wait on the socket).
 """
 
 from __future__ import annotations
@@ -56,9 +57,14 @@ from bladerunner.k8s.contain_scope import (
     pod_path,
     scales_deployment,
 )
-from bladerunner.policy.capability import WIDE, Order, OrderIsolation, OrderObject, OrderScope
+from bladerunner.policy.capability import (
+    WIDE,
+    Order,
+    OrderIsolation,
+    OrderObject,
+    OrderScope,
+)
 
-ACTION_DEADLINE_S: Final = 20.0  # how long one action may keep making calls
 ACCESS_REVIEWS_PATH: Final = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
 TEMPLATE_HASH_LABEL: Final = "pod-template-hash"
 

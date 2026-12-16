@@ -68,6 +68,11 @@ NARROW: Final = "narrow"
 WIDE: Final = "wide"
 MAX_ORDER_TTL_S: Final = 60
 DEFAULT_ORDER_TTL_S: Final = 30
+# How long one action may keep making calls in the actuator process (ADR-016 item 11), and how long
+# each of its calls to the API may wait. Both here, where the engine's wait is derived from them
+# (``policy.remote.ACTION_WAIT_S``): the engine imports nothing of the actuator process.
+ACTION_DEADLINE_S: Final = 20.0
+ACTUATOR_CLIENT_TIMEOUT_S: Final = 5.0
 MAX_ENVELOPE_BYTES: Final = 16 * 1024
 MIN_KEY_BYTES: Final = 32
 MAX_KEY_BYTES: Final = 4096

@@ -187,6 +187,13 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   engine has stopped waiting for the action's answer: an order that was not answered stays watched
   until it expires, and past its expiry the actuator makes no further call. A `cancel` that does
   not arrive leaves only that expiry and the action's own 20 s.
+- Two actions of one session can overlap on the same pod. The engine waits longer (26 s) than an
+  action may take (20 s and the 5 s of its last call), so this needs a lost answer or an actuator
+  that cannot be heard. Before the session acts again the engine sends the `cancel` of the earlier
+  action, but it does not hold the new action back if that `cancel` gets no answer, and a call the
+  earlier action already made is not undone. The earlier action can then go on writing until its
+  deadline or its order's expiry, 30 s at most after it was signed, and its last call can land
+  after the new action's, or after a verification.
 - The target is resolved again just before an action, but a window remains between that check and
   the action. The Kubernetes actuator puts the UID of the object in every write as a precondition
   (`metadata.uid`), so the cluster refuses a change to another object. It also compares the owners

@@ -12,8 +12,9 @@ import pytest
 
 from bladerunner.k8s.actuator import CANCEL_ACTION, KubernetesActuator, Outcome
 from bladerunner.k8s.client import ApiError, Conflict, Forbidden, TransportError
-from bladerunner.k8s.contain import ACCESS_REVIEWS_PATH, ACTION_DEADLINE_S, ScopedCluster
+from bladerunner.k8s.contain import ACCESS_REVIEWS_PATH, ScopedCluster
 from bladerunner.policy.capability import (
+    ACTION_DEADLINE_S,
     DEFAULT_ORDER_TTL_S,
     KIND_ACT,
     NARROW,

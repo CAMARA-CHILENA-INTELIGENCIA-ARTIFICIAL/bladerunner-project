@@ -17,6 +17,12 @@ engine records ``actuator_error``. Once connected, the order may have reached th
 process and been applied: no answer within ``timeout_s``, a status other than 200 or an answer
 that is not that shape is ``REMOTE_UNANSWERED``, a ``partial_`` code that the session records as
 authorized (possibly applied), never ``apply_failed``.
+
+The wait for an action is ``ACTION_WAIT_S``: longer than the actuator's deadline plus the timeout of
+the last call it may have started, so an action that ends is heard of, and shorter than the life
+of its order (``DEFAULT_ORDER_TTL_S``, less the second its expiry is rounded down by). It is the wait
+for the answer; a connection is given ``CONNECT_TIMEOUT_S`` at most. The actuator client's timeout
+runs for each wait on its socket, so an API server that trickles an answer can still outlast it.
 """
 
 from __future__ import annotations
@@ -34,12 +40,15 @@ from bladerunner.policy.actuators import (
     CapabilityRefused,
     GuardedActuator,
 )
+from bladerunner.policy.capability import ACTION_DEADLINE_S, ACTUATOR_CLIENT_TIMEOUT_S
 from bladerunner.policy.models import ActionName, Rung
 
 logger = logging.getLogger(__name__)
 
 ORDERS_PATH: Final = "/v1/orders"
 MAX_ANSWER_BYTES: Final = 4096
+ACTION_WAIT_S: Final = ACTION_DEADLINE_S + ACTUATOR_CLIENT_TIMEOUT_S + 1.0
+CONNECT_TIMEOUT_S: Final = 5.0
 # The order was sent, or may have been, and no usable answer came: it may have been applied.
 REMOTE_UNANSWERED: Final = "partial_remote_unanswered"
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -139,12 +148,13 @@ def read_grant_answer(answer: object) -> tuple[bool, str, dict[str, object] | No
 
 def _post(host: str, port: int, envelope: bytes, timeout_s: float) -> object:
     """The receiver's answer as JSON, or raises (see ``post_envelope``)."""
-    connection = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    connection = http.client.HTTPConnection(host, port, timeout=min(timeout_s, CONNECT_TIMEOUT_S))
     try:
         try:
             connection.connect()
         except OSError as exc:
             raise NotSent(type(exc).__name__) from exc
+        connection.sock.settimeout(timeout_s)
         connection.request(
             "POST", ORDERS_PATH, body=envelope, headers={"Content-Type": "application/json"}
         )
@@ -162,7 +172,9 @@ def _post(host: str, port: int, envelope: bytes, timeout_s: float) -> object:
 class RemoteActuator(GuardedActuator):
     """Carries the engine's signed orders of one action to the actuator process at ``url``."""
 
-    def __init__(self, action: ActionName, rung: Rung, url: str, *, timeout_s: float = 5.0) -> None:
+    def __init__(
+        self, action: ActionName, rung: Rung, url: str, *, timeout_s: float = ACTION_WAIT_S
+    ) -> None:
         super().__init__(action, rung)
         self._host, self._port = parse_url(url)
         if not timeout_s > 0:

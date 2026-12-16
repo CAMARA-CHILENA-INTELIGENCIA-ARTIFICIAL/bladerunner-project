@@ -60,7 +60,6 @@ from typing import Any, ClassVar, Final
 
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, Unprocessable
 from bladerunner.k8s.contain import (
-    ACTION_DEADLINE_S,
     ActionRefused,
     ContainClient,
     ScopedCluster,
@@ -73,6 +72,7 @@ from bladerunner.k8s.receiver import (
     make_order_server,
 )
 from bladerunner.policy.capability import (
+    ACTION_DEADLINE_S,
     CANCEL_ACTION,
     KIND_ACT,
     Order,

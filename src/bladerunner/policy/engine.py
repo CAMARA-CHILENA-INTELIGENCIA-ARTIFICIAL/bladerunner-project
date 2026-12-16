@@ -658,7 +658,8 @@ class CancelSender:
     ``poll_s`` and, for each one canceled, signs a fresh cancel order and posts it, at most
     ``timeout_s`` per post, once per decision. An action that finished uncanceled is forgotten.
     One whose answer never came may still be running, so it stays watched until its order expires
-    (``keep``): if its session is stopped by then, its cancel is sent, once.
+    (``keep``): if its session is stopped by then, or is about to act again
+    (``cancel_unanswered``), its cancel is sent, once.
     The outcome of each send, the actuator's detail (``canceled_late``, ``canceled_clean``) or
     ``send_failed``, is logged and kept, the last ``MAX_CANCEL_OUTCOMES`` (``outcomes``): the
     session is closed by then and records nothing more. At most ``MAX_WATCHED`` orders are
@@ -675,6 +676,7 @@ class CancelSender:
         poll_s: float = 0.05,
         clock: Callable[[], float] = time.time,
         post: Callable[[str, bytes, float], tuple[bool, str]] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if type(key) is not OrderKey:
             raise TypeError("key must be an OrderKey")
@@ -690,6 +692,7 @@ class CancelSender:
         self._timeout_s = timeout_s
         self._poll_s = poll_s
         self._clock = clock
+        self._monotonic = monotonic
         self._post = post if post is not None else post_http
         self._lock = threading.Lock()
         self._watched: dict[CancelToken, _Watch] = {}
@@ -729,6 +732,32 @@ class CancelSender:
             watch = self._watched.get(token)
             if watch is not None:  # else its cancel was sent already, or it was never watched
                 watch.until, watch.stopped = until, stopped
+
+    def cancel_unanswered(self, session_id: str) -> None:
+        """For the engine, before ``session_id`` acts again: send the cancel of each of its orders
+        that was never answered and has not expired, so the earlier action makes no further call.
+
+        In the caller's thread, so that the cancel leaves before the new order, for about
+        ``timeout_s`` in all: the new order is signed already and its life is running. A cancel
+        that gets no answer is recorded and the new action goes on; the cancels that did not fit
+        are left to this sender's thread. Each is sent once."""
+        now = self._clock()
+        with self._lock:
+            mine = [
+                (token, watch)
+                for token, watch in self._watched.items()
+                if watch.session_id == session_id and watch.until is not None
+            ]
+            for token, _ in mine:
+                del self._watched[token]
+        mine = [(t, w) for t, w in mine if w.until is not None and now < w.until]
+        started = self._monotonic()
+        while mine and self._monotonic() - started < self._timeout_s:
+            self._send(mine.pop(0)[1])
+        with self._lock:
+            for token, watch in mine:
+                watch.stopped = lambda: True
+                self._watched[token] = watch
 
     def watched(self) -> int:
         with self._lock:
@@ -1142,6 +1171,7 @@ class PolicyEngine:
             order = ActionOrder(decision.decision_id, target, capability, token, signed)
             sender = self._cancel_sender
             if sender is not None and signed is not None:
+                sender.cancel_unanswered(binding.session_id)  # an earlier action may still run
                 sender.watch(token, binding.session_id, decision.decision_id, target)
             unanswered = False
             try:

@@ -473,14 +473,12 @@ def test_a_lost_actuator_answer_is_recorded_possibly_applied() -> None:
 def test_the_wait_is_over_the_action_deadline_and_under_the_life_of_an_order() -> None:
     """The actuator starts no call after its deadline and its last one ends within its client's
     timeout, so the engine hears of every action that is not stuck, while its order still lives."""
-    from bladerunner.k8s import contain
     from bladerunner.policy import capability, remote
 
     longest_action = capability.ACTION_DEADLINE_S + capability.ACTUATOR_CLIENT_TIMEOUT_S
     shortest_life = capability.DEFAULT_ORDER_TTL_S - 1  # ``exp`` is rounded down to a second
     assert longest_action < remote.ACTION_WAIT_S < shortest_life
     assert (remote.ACTION_WAIT_S, capability.ACTUATOR_CLIENT_TIMEOUT_S) == (26, 5)
-    assert contain.ACTION_DEADLINE_S is capability.ACTION_DEADLINE_S  # one number, not two
 
 
 def test_remote_actuator_timeout_exceeds_the_action_deadline(

@@ -591,10 +591,20 @@ def test_only_the_actuators_client_has_the_short_timeout(
     listen = {"listen_host": "127.0.0.1", "listen_port": _free_port()}
     actuator = {"k_act_file": "/keys/k_act", **listen}
     granter = {"k_grant_file": "/keys/k_grant", "namespaces": ["agents"], **listen}
-    build_actuator(
-        ActuatorSettings.load(_write(tmp_path, "actuator.json", actuator)), env=env, load_key=_keys
-    ).stop()
-    build_granter(
-        GranterSettings.load(_write(tmp_path, "granter.json", granter)), env=env, load_key=_keys
-    ).stop()
+    runtimes: list[Callable[[], Any]] = [
+        lambda: build_actuator(
+            ActuatorSettings.load(_write(tmp_path, "actuator.json", actuator)),
+            env=env,
+            load_key=_keys,
+        ),
+        lambda: build_granter(
+            GranterSettings.load(_write(tmp_path, "granter.json", granter)),
+            env=env,
+            load_key=_keys,
+        ),
+    ]
+    for build in runtimes:
+        runtime = build()
+        runtime.start()  # a server that never started cannot be stopped
+        runtime.stop()
     assert made == [ACTUATOR_CLIENT_TIMEOUT_S, DEFAULT_TIMEOUT_S]

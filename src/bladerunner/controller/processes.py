@@ -28,13 +28,13 @@ import signal
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 from bladerunner.controller.server import ControlServer, allow_uids, unix_listener
 from bladerunner.controller.wire import Handler
-from bladerunner.k8s.client import ApiConfig, KubeClient
+from bladerunner.k8s.client import DEFAULT_TIMEOUT_S, ApiConfig, KubeClient
 
 # The engine's and the resolver's sockets are shared between the two containers of the
 # controller pod through its fsGroup; each answers only the other container's uid.
@@ -46,9 +46,11 @@ ClientFactory = Callable[[Mapping[str, str]], Any]
 S = TypeVar("S")
 
 
-def in_cluster_client(env: Mapping[str, str]) -> KubeClient:
+def in_cluster_client(
+    env: Mapping[str, str], *, timeout_s: float = DEFAULT_TIMEOUT_S
+) -> KubeClient:
     """A client with the pod's ServiceAccount token and CA, over verified TLS."""
-    return KubeClient(ApiConfig.in_cluster(env))
+    return KubeClient(replace(ApiConfig.in_cluster(env), timeout_s=timeout_s))
 
 
 class Runtime(Protocol):

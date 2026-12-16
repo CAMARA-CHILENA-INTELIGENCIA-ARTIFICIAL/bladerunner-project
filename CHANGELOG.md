@@ -20,7 +20,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   alike, so an order of one session could have another's refused for 10 minutes, and a `cancel` of
   one could stop another's action.
 - An abort or any other close of a session reaches an action whose answer never came: the engine
-  watches its order until it expires and sends its `cancel`, once. It used to forget it.
+  watches its order until it expires and sends its `cancel`, once. It used to forget it. A new
+  action of the session sends that `cancel` first, and goes on if it gets no answer.
+- The engine waits 26 s for an action's answer instead of 5 s: the action's 20 s, the timeout of
+  the actuator's Kubernetes client, now 5 s instead of 10 s, and one more. The connection to the
+  actuator is still given up after 5 s.
 - The actuator's ServiceAccount needs `create` on `selfsubjectaccessreviews`, which Kubernetes
   grants by default to authenticated users (`docs/deployment.md`).
 - Orders to the actuator carry the scope the granter answered, the isolation form (`narrow`, or

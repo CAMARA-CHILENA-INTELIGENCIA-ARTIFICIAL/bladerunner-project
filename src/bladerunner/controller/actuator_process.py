@@ -14,7 +14,7 @@ from bladerunner.controller.processes import ClientFactory, HttpRuntime, _main, 
 from bladerunner.controller.settings import ActuatorSettings
 from bladerunner.k8s.actuator import QuarantineLabelActuator
 from bladerunner.k8s.actuator import make_server as actuator_server
-from bladerunner.policy.capability import OrderKey
+from bladerunner.policy.capability import ACTUATOR_CLIENT_TIMEOUT_S, OrderKey
 
 
 def build_actuator(
@@ -24,9 +24,14 @@ def build_actuator(
     load_key: Callable[[Path], OrderKey] | None = None,
     client_factory: ClientFactory | None = None,
 ) -> HttpRuntime:
-    """The actuator process: ``K_act`` and its ServiceAccount's client."""
+    """The actuator process: ``K_act`` and its ServiceAccount's client, whose timeout is shorter
+    than the other processes' so that the engine can wait for an action's last call."""
     key = (load_key or load_order_key)(Path(settings.k_act_file))
-    actuator = QuarantineLabelActuator((client_factory or in_cluster_client)(env), key)
+    if client_factory is None:
+        client = in_cluster_client(env, timeout_s=ACTUATOR_CLIENT_TIMEOUT_S)
+    else:
+        client = client_factory(env)
+    actuator = QuarantineLabelActuator(client, key)
     return HttpRuntime(actuator_server(actuator, (settings.listen_host, settings.listen_port)))
 
 
