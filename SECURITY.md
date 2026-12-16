@@ -182,7 +182,11 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   ask it again just before each call that changes the cluster. The status `canceled` means that
   the token was canceled before any attempt started: nothing was applied. The status `authorized`
   still means that the action may have been applied. The window that remains is a call the
-  actuator already made (or passed the token for) when the cancel arrives: it is not undone.
+  actuator already made (or passed the token for) when the cancel arrives: it is not undone. The
+  actuator process is told with a signed `cancel`, sent once, outside the abort path, also when the
+  engine has stopped waiting for the action's answer: an order that was not answered stays watched
+  until it expires, and past its expiry the actuator makes no further call. A `cancel` that does
+  not arrive leaves only that expiry and the action's own 20 s.
 - The target is resolved again just before an action, but a window remains between that check and
   the action. The Kubernetes actuator puts the UID of the object in every write as a precondition
   (`metadata.uid`), so the cluster refuses a change to another object. It also compares the owners

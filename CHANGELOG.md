@@ -13,7 +13,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
   order's scope with its own reads (`scope_mismatch`, `target_recreated`), with nothing applied on a
   refusal. An action makes no further call 20 s after it starts (`deadline_exceeded`) or once its
   order expires (`order_expired`); after a write these and any failure carry `partial_`. A read
-  no longer counts as a change. The actuator no longer deletes anything.
+  no longer counts as a change. The actuator no longer deletes anything. A failed check is final
+  for the action, and a hook that swallows a refusal cannot report a success with nothing
+  written. Only a 4xx other than 408 says that a write did not apply; any other failure is partial.
+- The actuator names a decision by its session and its number. Sessions number their decisions
+  alike, so an order of one session could have another's refused for 10 minutes, and a `cancel` of
+  one could stop another's action.
+- An abort or any other close of a session reaches an action whose answer never came: the engine
+  watches its order until it expires and sends its `cancel`, once. It used to forget it.
+- The actuator's ServiceAccount needs `create` on `selfsubjectaccessreviews`, which Kubernetes
+  grants by default to authenticated users (`docs/deployment.md`).
 - Orders to the actuator carry the scope the granter answered, the isolation form (`narrow`, or
   `wide` with the pod template hash; the engine sends `narrow`) and the time they were issued. A
   missing or unknown field is refused, as is a target that is not a pod. The actuator refuses an
@@ -28,9 +37,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
   made is `not_sent`, so a contain grant is then `refused`.
 - A `grant_contain` goes ahead of the observe grants and regrants waiting, and of the observe
   grants being sent again, so a burst of other sessions does not use up the time a promotion waits
-  for it. A revoke that is due goes before both: it waits for the order in progress and for other
-  revokes, no longer for the queued grants of other sessions. An order counts as sent only once
-  its target is resolved, so a waiter that gives up before is told `refused` and nothing is sent.
+  for it. A revoke that is due goes before both: it waits for the order in progress, for other
+  revokes and for contain grants (one waits for at most one of the revokes due), no longer for the
+  queued observe grants of other sessions. An order counts as sent only once its target is
+  resolved, so a waiter that gives up before is told `refused` and nothing is sent.
 - The granter's HTTP receiver keeps 2 handlers that answer only `revoke`, as the actuator's does
   for `cancel`, so a revoke is served while peers hold its 16 general handlers. Peers that hold every
   handler, the reserved ones too, can still delay it. Any other order that lands on a reserved handler is answered 503.

@@ -12,6 +12,7 @@ which a subclass cannot redefine, runs these steps for every envelope:
 2. a ``cancel`` order marks its decision canceled: a later order of that decision does nothing,
    and a hook still running makes no further call. The answer says whether a call had started
    (``canceled_late``) or not (``canceled_clean``);
+   Sessions number their decisions alike, so a decision is named by its session too;
 3. a decision stays bound to the first target (with its uid) an order named for it: an order of
    that decision for another object or uid is refused (``target_mismatch``);
 4. the hook ``_run`` of the subclass gets the order and a ``ScopedCluster`` (``k8s.contain``), the
@@ -30,6 +31,8 @@ evidence can never say ``canceled`` for something that was applied. In the same 
 by its deadline or its order's expiry is ``deadline_exceeded`` or ``order_expired``, with the prefix
 ``partial_`` once a write had started, and any other failure has that prefix once a write
 returned or may have applied. A read changes nothing and never makes an outcome partial.
+A hook that swallows a refusal of ``ScopedCluster`` and returns a success is not believed unless
+a write returned: the outcome is the refusal's.
 
 ``QuarantineLabelActuator`` is the only action in M1-C: the test label
 ``bladerunner.io/quarantine`` on a pod. It is on no rung of the ladder and nothing in the
@@ -162,7 +165,7 @@ class KubernetesActuator:
         self.__clock = clock
         self.__monotonic = monotonic
         self.__lock = threading.Lock()
-        self.__decisions: dict[str, _Decision] = {}
+        self.__decisions: dict[tuple[str, str], _Decision] = {}
         self._max_decisions = MAX_DECISIONS
 
     def perform(self, envelope: bytes) -> Outcome:
@@ -175,17 +178,18 @@ class KubernetesActuator:
 
     def _perform(self, order: Order) -> Outcome:
         deadline = self.__monotonic() + ACTION_DEADLINE_S
-        decision_id = str(order.decision_id)  # an act order always names one (Order checks it)
+        # An act order always names its decision (Order checks it), numbered within its session.
+        decision = (order.session_id, str(order.decision_id))
         with self.__lock:
             now = self.__clock()
             for stale in [d for d, state in self.__decisions.items() if not now < state.until]:
                 del self.__decisions[stale]
-            state = self.__decisions.get(decision_id)
+            state = self.__decisions.get(decision)
             if state is None:
                 if len(self.__decisions) >= self._max_decisions:
                     return Outcome(False, "busy")
                 state = _Decision(order.target, now + DECISION_RETENTION_S)
-                self.__decisions[decision_id] = state
+                self.__decisions[decision] = state
             if order.action == CANCEL_ACTION:
                 state.canceled = True
                 return Outcome(True, "canceled_late" if state.started else "canceled_clean")
@@ -212,12 +216,16 @@ class KubernetesActuator:
             with self.__lock:
                 state.landed = True
 
-        outcome = self.__run(order, ScopedCluster(self.__client, order, proceed, landed))
+        refusals: list[Exception] = []
+        cluster = ScopedCluster(self.__client, order, proceed, landed, refusals.append)
+        outcome = self.__run(order, cluster)
         with self.__lock:
             if state.refused:  # whatever the hook returned or swallowed
                 return Outcome(False, "canceled_partial" if state.started else "canceled")
             if stopped:  # the same
                 return Outcome(False, (_PARTIAL if state.started else "") + stopped[0])
+            if outcome.ok and refusals and not state.landed:  # swallowed, and nothing was written
+                return self.__coded(order, refusals[0])
             if not outcome.ok and state.landed and not outcome.detail.startswith(_PARTIAL):
                 # A write returned, or was sent and may have applied (a lost answer, a 5xx, an
                 # unexpected error): the cluster may be changed (rule 5). A refusal (409, 422,
@@ -228,24 +236,29 @@ class KubernetesActuator:
     def __run(self, order: Order, cluster: ScopedCluster) -> Outcome:
         try:
             detail = self._run(order, cluster)
-        except _Canceled:
-            return Outcome(False, "canceled")  # corrected by the caller if a write had started
-        except _Stopped:
-            return Outcome(False, DEADLINE_EXCEEDED)  # the caller says which, and if partial
-        except ActionRefused as exc:
-            return Outcome(False, exc.detail)
-        except (Conflict, Unprocessable) as exc:
-            return Outcome(False, f"precondition_failed_{exc.status}")
-        except ApiError as exc:
-            return Outcome(False, f"api_error_{exc.status}")
-        except KubeError:
-            return Outcome(False, "api_unreachable")
         except Exception as exc:  # noqa: BLE001 - any failure is a failed action, never a crash
-            logger.error("%s: the actuator failed: %s", order.decision_id, type(exc).__name__)
-            return Outcome(False, "actuator_error")
+            return self.__coded(order, exc)
         if type(detail) is not str or not _DETAIL.fullmatch(detail):
             return Outcome(False, "actuator_bad_result")
         return Outcome(True, detail)
+
+    @staticmethod
+    def __coded(order: Order, exc: Exception) -> Outcome:
+        """The outcome of an action that ended with ``exc``."""
+        if isinstance(exc, _Canceled):
+            return Outcome(False, "canceled")  # corrected by the caller if a write had started
+        if isinstance(exc, _Stopped):
+            return Outcome(False, DEADLINE_EXCEEDED)  # the caller says which, and if partial
+        if isinstance(exc, ActionRefused):
+            return Outcome(False, exc.detail)
+        if isinstance(exc, (Conflict, Unprocessable)):
+            return Outcome(False, f"precondition_failed_{exc.status}")
+        if isinstance(exc, ApiError):
+            return Outcome(False, f"api_error_{exc.status}")
+        if isinstance(exc, KubeError):
+            return Outcome(False, "api_unreachable")
+        logger.error("%s: the actuator failed: %s", order.decision_id, type(exc).__name__)
+        return Outcome(False, "actuator_error")
 
     def _run(self, order: Order, cluster: ScopedCluster) -> str:
         """The action: return a detail code. Reach the cluster through ``cluster`` only."""

@@ -462,6 +462,11 @@ class _EngineGate:
             cancel.set_deadline(self._clock.monotonic, deadline)
         return reached
 
+    def engine_stopped(self) -> bool:
+        """Whether the session is closed or a close was requested. No lock, and it applies no TTL:
+        the sender of cancels asks it again and again for an order whose answer never came."""
+        return bool(self._closing) or self._position is State.CLOSED
+
     def _cancel_action(self) -> None:
         """Cancel the order of the authorized action that has not finished, if it has a token.
         If no attempt of the actuator had started, its entry says ``canceled``. No lock, no

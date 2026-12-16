@@ -138,7 +138,7 @@ from bladerunner.policy.models import (
     Proposal,
     Rung,
 )
-from bladerunner.policy.remote import parse_url, post_envelope
+from bladerunner.policy.remote import REMOTE_UNANSWERED, parse_url, post_envelope
 
 logger = logging.getLogger(__name__)
 
@@ -641,6 +641,11 @@ class _Watch:
     session_id: str
     decision_id: str
     target: OrderTarget
+    until: int | None = None  # of an unanswered order: when it expires, on the sender's clock
+    stopped: Callable[[], bool] | None = None  # of the same: whether its session was stopped
+
+    def due(self, token: CancelToken) -> bool:
+        return token.canceled or (self.stopped is not None and self.stopped())
 
 
 class CancelSender:
@@ -652,6 +657,8 @@ class CancelSender:
     when the call returns; a thread of this sender (``start``) polls the watched tokens every
     ``poll_s`` and, for each one canceled, signs a fresh cancel order and posts it, at most
     ``timeout_s`` per post, once per decision. An action that finished uncanceled is forgotten.
+    One whose answer never came may still be running, so it stays watched until its order expires
+    (``keep``): if its session is stopped by then, its cancel is sent, once.
     The outcome of each send, the actuator's detail (``canceled_late``, ``canceled_clean``) or
     ``send_failed``, is logged and kept, the last ``MAX_CANCEL_OUTCOMES`` (``outcomes``): the
     session is closed by then and records nothing more. At most ``MAX_WATCHED`` orders are
@@ -713,6 +720,16 @@ class CancelSender:
             if not token.canceled:
                 self._watched.pop(token, None)
 
+    def keep(self, token: CancelToken, *, until: int, stopped: Callable[[], bool]) -> None:
+        """For the engine, instead of ``unwatch``, for an order that was sent and not answered:
+        watch it until ``until``, its expiry, past which the actuator makes no further call.
+        Its action is over for the session, which cancels its token no more, so ``stopped`` says
+        whether the session was: it is asked by this sender's thread and must take no lock."""
+        with self._lock:
+            watch = self._watched.get(token)
+            if watch is not None:  # else its cancel was sent already, or it was never watched
+                watch.until, watch.stopped = until, stopped
+
     def watched(self) -> int:
         with self._lock:
             return len(self._watched)
@@ -723,9 +740,16 @@ class CancelSender:
             return list(self._outcomes)
 
     def poll_once(self) -> None:
-        """Send the cancel of every watched order whose token is canceled."""
+        """Send the cancel of every watched order that was stopped, and forget the unanswered
+        ones whose order has expired."""
+        now = self._clock()
         with self._lock:
-            due = [token for token in self._watched if token.canceled]
+            expired = [
+                t for t, w in self._watched.items() if w.until is not None and now >= w.until
+            ]
+            for token in expired:
+                del self._watched[token]
+            due = [token for token, watch in self._watched.items() if watch.due(token)]
             sends = [self._watched.pop(token) for token in due]
         for watch in sends:
             self._send(watch)
@@ -1079,7 +1103,8 @@ class PolicyEngine:
             raise DecisionRefused(TARGET_NOT_FOUND)
         if current != entry.proposal.target.uid:
             raise DecisionRefused(TARGET_UID_MISMATCH)
-        signed = self._signed(binding, decision.decision_id, action, entry.proposal.target)
+        made = self._signed(binding, decision.decision_id, action, entry.proposal.target)
+        signed, expires = made if made is not None else (None, 0)
         with self._lock:  # the look that counts, taken with the mark
             if entry.used:
                 raise DecisionRefused("decision_used")
@@ -1118,11 +1143,16 @@ class PolicyEngine:
             sender = self._cancel_sender
             if sender is not None and signed is not None:
                 sender.watch(token, binding.session_id, decision.decision_id, target)
+            unanswered = False
             try:
                 result = self._apply(actuator, order)
+                unanswered = result.detail == REMOTE_UNANSWERED
             finally:
                 if sender is not None and signed is not None:
-                    sender.unwatch(token)
+                    if unanswered:  # the actuator may still be working
+                        sender.keep(token, until=expires, stopped=session.engine_stopped)
+                    else:
+                        sender.unwatch(token)
         else:
             result = ActionResult(decision.decision_id, action, False, refusal)
         try:
@@ -1201,8 +1231,9 @@ class PolicyEngine:
 
     def _signed(
         self, binding: EngineBinding, decision_id: str, action: ActionName, target: TargetRef
-    ) -> bytes | None:
-        """The order signed with ``K_act`` for the actuator process, if the engine holds it.
+    ) -> tuple[bytes, int] | None:
+        """The order signed with ``K_act`` for the actuator process, if the engine holds it, and
+        its expiry.
 
         Made before ``authorize``: an order that cannot be signed refuses the decision with
         nothing authorized (``order_unsignable``). It expires ``DEFAULT_ORDER_TTL_S`` later.
@@ -1240,7 +1271,7 @@ class PolicyEngine:
             )
         except ValueError as exc:
             raise DecisionRefused(ORDER_UNSIGNABLE) from exc
-        return sign_order(self._order_key, order)
+        return sign_order(self._order_key, order), order.exp
 
     @staticmethod
     def _apply(actuator: Actuator, order: ActionOrder) -> ActionResult:

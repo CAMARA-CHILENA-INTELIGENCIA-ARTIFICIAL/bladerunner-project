@@ -42,6 +42,14 @@ What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerf
 | `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings and the session Roles `br-<session>-observe` and `br-<session>-contain` (`escalate` and `bind` on roles, bounded by the `bladerunner-session-role` and `bladerunner-session-rolebinding` admission policies), and reads what a contain grant names (`get` pods, ReplicaSets and Deployments, `list` HPAs); it binds no cluster role | `K_grant` |
 | `bladerunner-actuator` | `actuator` | `bladerunner-actuator`: nothing at rest | `K_act` |
 
+The actuator asks the API about its own rights before it acts, so its ServiceAccount must be able to
+`create` `selfsubjectaccessreviews.authorization.k8s.io`. No manifest here grants it: it comes from
+the default ClusterRoleBinding `system:basic-user`, which Kubernetes gives to every authenticated
+user. On a cluster where that binding was removed, every action ends `api_error_403` with nothing
+applied; grant that one verb to `bladerunner-actuator` there. Check it with
+`kubectl auth can-i create selfsubjectaccessreviews.authorization.k8s.io
+--as=system:serviceaccount:bladerunner-system:bladerunner-actuator --as-group=system:authenticated`.
+
 A fourth ServiceAccount, `bladerunner-cchia` (`rbac-cchia.yaml`, TASK-014 E7b), runs no pod: it is
 the account of CCHIA's cluster collectors (`kubectl-rbac`, `kubectl-workloads`), which only `get`
 and `list` pods, apps workloads, jobs, cronjobs, roles and rolebindings in each huntable namespace

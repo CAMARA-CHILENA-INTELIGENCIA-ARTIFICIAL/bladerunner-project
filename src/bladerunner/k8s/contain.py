@@ -17,7 +17,9 @@ other path and no client. What it enforces, whatever the hook does:
      ``target_recreated``. In the wide isolation form the order's hash is the ReplicaSet's
      ``pod-template-hash`` label, never read from its name.
 
-   Neither check changes anything, so a refusal here leaves nothing applied. The contain Role lets
+   Neither check changes anything, so a refusal here leaves nothing applied. It is final, as is a
+   check that fails for any other reason: a hook that swallows it and tries again gets the same
+   failure, with no call made. The contain Role lets
    the actuator read one HPA by name and list none: an HPA the order does not name is not seen.
 2. **Every read** is refused if the object found has another uid.
 3. **Every write** is a JSON patch that starts with ``{"op": "test", "path": "/metadata/uid"}`` with
@@ -26,9 +28,13 @@ other path and no client. What it enforces, whatever the hook does:
 4. **Right before every call**, the ones above included, ``proceed`` is asked: the base actuator
    refuses there a canceled decision, an action past ``ACTION_DEADLINE_S`` and an order past its
    expiry (``k8s.actuator``). ``proceed`` is told whether the call is a write.
-5. A write that returned, or that may have applied (its answer was lost, or a 5xx), is told to
-   ``landed``, also if the hook swallows the failure: from then on no outcome of the action can say
+5. A write that returned, or that may have applied, is told to ``landed``. Only a 4xx of the API
+   server says that it did not apply; a lost answer, a 5xx, a 408 (which a proxy can answer) or any
+   other status may hide one that did. It is told also if the hook swallows the failure: from then on no outcome of the action can say
    that nothing was applied.
+6. A failed check, and any other refusal of its own (an owner the order does not name, an object
+   with another uid), is told to ``refused``, so a hook that swallows it cannot report a success
+   when nothing was written.
 
 A call already sent when the deadline passes is not cut: it ends within the client's own timeout.
 """
@@ -171,6 +177,7 @@ class ScopedCluster:
         order: Order,
         proceed: Callable[[bool], None],
         landed: Callable[[], None],
+        refused: Callable[[Exception], None],
     ) -> None:
         scope, isolation = order.scope, order.isolation
         if scope is None or isolation is None:
@@ -188,6 +195,7 @@ class ScopedCluster:
         if scope.hpa is not None:
             objects[_HPA] = (f"{hpas_path(namespace)}/{scope.hpa.name}", scope.hpa)
         checked = False
+        failure: Exception | None = None  # of the checks: final
 
         def fetch(part: str) -> dict[str, Any]:
             path, named = objects[part]
@@ -199,36 +207,52 @@ class ScopedCluster:
             return found
 
         def check(part: str) -> None:
-            nonlocal checked
+            nonlocal checked, failure
             if part not in objects:
                 raise ActionRefused(NOT_IN_SCOPE)
+            if failure is not None:
+                raise failure
             if checked:
                 return
-            proceed(False)
-            _check_rights(client, namespace, scope.pod.name)
-            _check_scope(fetch, scope, isolation)
+            try:
+                proceed(False)
+                _check_rights(client, namespace, scope.pod.name)
+                _check_scope(fetch, scope, isolation)
+            except ScopeRefused:  # an answer that is not shaped as the object
+                failure = ActionRefused(MALFORMED)
+            except Exception as exc:  # noqa: BLE001 - whatever it was, nothing is written
+                failure = exc
+            if failure is not None:
+                refused(failure)
+                raise failure
             checked = True
 
         def read(part: str) -> dict[str, Any]:
             try:
                 check(part)
                 return fetch(part)
-            except ScopeRefused:  # an answer that is not shaped as the object
-                raise ActionRefused(MALFORMED) from None
+            except ScopeRefused:
+                malformed = ActionRefused(MALFORMED)
+                refused(malformed)
+                raise malformed from None
+            except ActionRefused as exc:
+                refused(exc)
+                raise
 
         def write(part: str, ops: Ops) -> dict[str, Any]:
             _check_ops(ops)
             try:
                 check(part)
-            except ScopeRefused:
-                raise ActionRefused(MALFORMED) from None
+            except ActionRefused as exc:
+                refused(exc)
+                raise
             path, named = objects[part]
             body: Ops = [{"op": "test", "path": "/metadata/uid", "value": named.uid}, *ops]
             proceed(True)  # right before the call
             try:
                 result = client.patch(path, body)
             except ApiError as exc:
-                if exc.status >= 500:
+                if not 400 <= exc.status < 500 or exc.status == 408:
                     landed()
                 raise
             except BaseException:

@@ -27,10 +27,11 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
 
 Orders leave one at a time, in the order they were asked for, from the sender's thread
 (``start``), but for two that go ahead. Before each order, the revokes due by then are sent: a
-revoke waits for the order in progress and for other due revokes, not for the queued orders of
-other sessions; the orders of its own session asked for before it are settled first. Then a
-``grant_contain``, which a promotion waits for, goes before the observe grants and regrants
-waiting and the observe grants sent again. Each order is signed when it leaves, so its
+revoke waits for the order in progress, for other due revokes and for the contain grants waiting,
+not for the other queued orders of other sessions; the orders of its own session asked for before
+it are settled first. A ``grant_contain``, which a promotion waits for, goes after at most one
+of those revokes, and before the observe grants and regrants waiting and the observe grants sent
+again. Each order is signed when it leaves, so its
 60 s do not run while it waits. The session's target is resolved in the sender's thread the first time an order needs it (``register``), and
 kept: a session whose target was never resolved was never granted, so its revoke has nothing to
 send. At most ``max_pending`` grant orders wait; past it a grant is not sent (logged).
@@ -314,9 +315,10 @@ class GrantSender:
     def send_pending(self, *, force: bool = False) -> None:
         """Send every grant waiting, in order, then each revoke left (all if ``force``). Before
         each grant, the revokes due and the contain grants waiting by then. See the module."""
+        tried: set[str] = set()  # the sessions whose revoke this pass sent
         with self._send_lock:
             while True:
-                self._send_first()
+                self._send_first(tried)
                 with self._lock:
                     if not self._pending:
                         break
@@ -326,28 +328,41 @@ class GrantSender:
             with self._lock:
                 retries = [s for s, r in self._retries.items() if r.next_at <= now]
             for session_id in retries:
-                self._send_first()
+                self._send_first(tried)
                 self._send_retry(session_id)
-            self._send_revokes(force=force)
+            self._send_first(tried, force=force)
 
-    def _send_first(self) -> None:
-        """What goes before the next grant: the revokes due, then each contain grant waiting,
-        with the revokes due by then before it."""
+    def _send_first(self, tried: set[str], *, force: bool = False) -> None:
+        """What goes before the next grant: each revoke due, with the contain grants waiting by
+        then after each, so that a promotion waits for one revoke and not for all of them. With
+        ``force``, every revoke that ``tried`` does not hold, due or not."""
         while True:
-            self._send_revokes()
+            now = self._monotonic()
+            with self._lock:
+                due = [
+                    session_id
+                    for session_id, revoke in self._revokes.items()
+                    if (session_id not in tried if force else revoke.next_at <= now)
+                ]
+            sent = False
+            for session_id in due:
+                self._settle_queued(session_id)
+                self._send_revoke(session_id)
+                tried.add(session_id)
+                sent = self._send_contain() or sent
+            if not self._send_contain() and not sent:
+                return  # else a revoke asked for meanwhile goes before the next grant too
+
+    def _send_contain(self) -> bool:
+        """Send the contain grants waiting, in order. Whether there was any."""
+        sent = False
+        while True:
             with self._lock:
                 if not self._contain:
-                    return
+                    return sent
                 pending = self._contain.popleft()
             self._send(pending)
-
-    def _send_revokes(self, *, force: bool = False) -> None:
-        now = self._monotonic()
-        with self._lock:
-            due = [s for s, r in self._revokes.items() if force or r.next_at <= now]
-        for session_id in due:
-            self._settle_queued(session_id)
-            self._send_revoke(session_id)
+            sent = True
 
     def _settle_queued(self, session_id: str) -> None:
         """Settle the session's own orders still queued (``session_revoked``: none is sent)

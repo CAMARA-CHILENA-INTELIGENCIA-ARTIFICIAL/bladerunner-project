@@ -793,7 +793,9 @@ decision outside `enforce`, a second line behind `evaluate`.
    call once the decision is canceled, 20 s have passed (`deadline_exceeded`) or the order has
    expired (`order_expired`). After a write, a failure carries the prefix `partial_`. The engine
    waits 5 s for the answer, less than those 20 s: past it the action is recorded as possibly
-   applied while the actuator may still be working.
+   applied (`partial_remote_unanswered`) while the actuator may still be working. The cancel sender
+   keeps watching that order until it expires, so an abort or any other close of the session still
+   sends its `cancel`, once. The actuator names a decision by its session and its number.
 4. `action_finished` is recorded whatever the actuator did. If it raised, the result is
    `actuator_error` and the session still moves on to `verifying`, so its deadline applies. An
    order that `RemoteActuator` sent with no usable answer is `partial_remote_unanswered`: it may
