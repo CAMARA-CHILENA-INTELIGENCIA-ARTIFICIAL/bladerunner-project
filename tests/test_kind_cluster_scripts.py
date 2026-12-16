@@ -156,6 +156,29 @@ def test_lib_sh_picks_the_windows_venv_only_on_windows(
     assert found["PYTHON"].endswith(expected), found["PYTHON"]
 
 
+def test_lib_sh_falls_back_to_python3_without_a_venv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With no venv in the repository, on either OS, the scripts use the ``python3`` on PATH. Run
+    on a copy of the scripts that holds no venv."""
+    monkeypatch.delenv("PYTHON", raising=False)
+    for script in (KIND_DIR / "lib.sh", SPIKE_PINS.with_name("tools.sh")):
+        copy = tmp_path / script.relative_to(ROOT)
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(script.read_bytes())
+    for uname in ("MINGW64_NT-10.0-19045", "Linux"):
+        command = (
+            f"uname() {{ echo {uname}; }}; "
+            f'source "{_posix(tmp_path / "deploy" / "kind" / "lib.sh")}"; '
+            'echo "PYTHON=$PYTHON"; echo "PY=$PY"'
+        )
+        proc = subprocess.run(
+            [_bash(), "-c", command], capture_output=True, text=True, timeout=60, check=False
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.splitlines()[-2:] == ["PYTHON=python3", "PY=python3"], uname
+
+
 def test_every_tool_of_both_oses_is_pinned() -> None:
     downloads = json.loads(SPIKE_PINS.read_text(encoding="utf-8"))["downloads"]
     for key in ("kind", "kubectl"):
