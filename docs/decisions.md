@@ -1416,6 +1416,8 @@ extended session and at most 4 times. Declared risks, accepted with the memory b
    > creates no pods. Until that ADR, this item does not hold for a suspect
    > that can get its own pod evicted. The actuator's check of the owners
    > against its own reads (item 5) also comes with TASK-016.
+   >
+   > **Decided, 2026-12-15:** ADR-016 items 1 to 4.
 8. **Amendment of ADR-013 item 2 for M1:** the contain grant names only
    `crd.projectcalico.org/v1` network policies. `networking.k8s.io` and
    `projectcalico.org` are dropped. An aggregated API such as
@@ -1488,6 +1490,138 @@ Written red first:
   Deployment's template by the actuator (kind).
 - Revoke, the reaper and the runbook delete the contain Role and leave the
   containment in place, and the runbook lists it.
+
+## ADR-016: How rungs 1 and 2 isolate, suspend, verify and release
+
+- **Date:** 2026-12-15
+- **Status:** accepted (2026-12-15, by delegation of the lead maintainer),
+  except item 8, which waits for its measurement
+- **Tasks:** TASK-016 (actuators of rungs 1 and 2), TASK-027 (minimal arena).
+  Amends ADR-010 items 3 and 5, ADR-013 items 1, 2, 5 and 6, ADR-014's grant
+  table and ADR-015 items 5 and 6. Closes the open risk noted in ADR-015.
+
+### Context
+
+- A contained pod can get itself replaced. One that writes past its `emptyDir`
+  `sizeLimit`, or logs past an `ephemeral-storage` limit, is evicted, and its
+  ReplicaSet creates a pod without the quarantine label. With the selector of
+  ADR-015 that pod had full network in 10 of 10 runs, from its first packet.
+- ADR-013 says to isolate before suspending. ADR-010 says rungs go up one at a
+  time, and suspend is rung 1 while isolate is rung 2.
+- ADR-010 leaves containment in place at the end of a session, and ADR-013
+  talks of undoing the pins "at session close". Nothing in the engine reverts.
+- `SIGSTOP` needs the target's UID: the sensor has another one, and the
+  restricted Pod Security Standard forbids `CAP_KILL`.
+- ADR-013 left kubelet probes under the Calico Deny unmeasured. Measured since:
+  with httpGet, tcpSocket and exec probes, 30 pods each, there was no Unhealthy
+  event and no restart in 60 s. "Isolate first" holds for the M1 mechanism.
+
+### Decision
+
+1. **The isolation follows the replacement when it can do so without touching
+   another workload.** The policy `br-<session>-isolate` has one of two
+   selectors:
+   - narrow: `bladerunner.io/quarantine == '<session>'`;
+   - wide: `bladerunner.io/quarantine == '<session>' || pod-template-hash ==
+     '<hash>'`.
+
+   The wide one is used only when all of this holds at the grant: a Deployment
+   owns the target through its ReplicaSet, `spec.replicas` is 1, the ReplicaSet
+   carries the `pod-template-hash` label, and the target is the only pod of the
+   namespace with that label value. The last check is needed because two
+   Deployments with the same template share the hash.
+2. **The granter decides, not the actuator.** It reads the label of the
+   ReplicaSet, never the suffix of its name (an adopted ReplicaSet can have a
+   name whose suffix is not a hash), and writes the value into an annotation of
+   the contain Role. Its answer carries the form and, for the narrow one, the
+   reason. The engine records it before any action. For this the granter gains
+   `list` on pods in the huntable namespaces.
+3. **Admission checks the hash against the Role.** `bladerunner-isolation-policy`
+   takes the session's contain Role as its parameter and admits exactly the two
+   forms, the wide one only with the Role's hash. With no contain Role the
+   request is refused. With two contain Roles in one namespace each request is
+   checked against both and refused; M1 already hunts one session per
+   namespace.
+4. **A narrow isolation is declared.** The evidence says
+   `replacement_not_covered`, with its reason, before the action, and the
+   operator notice repeats it. A replaced pod is never reported as held: the
+   verification compares the UID and answers `pod_replaced_isolated` or
+   `pod_replaced_not_isolated`, and both go to a person.
+5. **Order inside rung 1.** The action `suspend` pins the controllers, isolates,
+   verifies the isolation and then suspends, if suspension is achievable. The
+   wide policy acts when it is created, before the label is set, so the UID of
+   the pod is checked before that. If the suspension holds, the verified rung is
+   1. If it is `not_achievable`, what was verified is the isolation, and
+   `containment_verified` says rung 2, `isolate_network`. Rungs 1 and 2 have the
+   same authority (the policy, in a promoted session), so this skips no
+   signature. The signed step from 2 to 3 does not change.
+6. **The suspend container.** An ephemeral container `br-stop-<session>` with
+   an image of ours by digest, the target container's UID and GID (never 0 or
+   61000), no capability, no command, environment or mount, and the argument
+   `stop`; `br-cont-<session>` with `cont` undoes it. A new admission policy,
+   `bladerunner-stopper-attach`, pins that shape for the actuator. The contain
+   Role gains `patch` on `pods/ephemeralcontainers` and `get` on `pods/log` of
+   the target pod, only together with that policy.
+7. **Verification needs two sources for a suspension:** the result of the
+   suspend container, which shares its UID with the suspect and is read as
+   hostile data, and the number of stopped processes in the sensor's heartbeat.
+   With one missing the answer is `unverified`. The actuator verifies with its
+   own service account, on an order of the engine.
+8. **GitOps (open).** Whether `kustomize.toolkit.fluxcd.io/reconcile: disabled`
+   on the Deployment and the HPA holds the pins is being measured. Until this
+   item is settled, ADR-013 item 6 stands: `not_achievable`, a declared human
+   step.
+9. **Release is a signed action.** `release_containment` goes through the
+   policy engine with the approval of one person, `operator` or `security`,
+   while the session lives. It runs in the order `SIGCONT`, label, policy, pins.
+   Every step that finds its work done counts as done, so a release that
+   stopped half way can be repeated. Close, abort and TTL leave the containment
+   in place; after them an administrator undoes it with the runbook. This
+   replaces "at session close" in ADR-013 item 5.
+10. **Evidence before the action.** The sensor sends a bounded inventory of
+    processes and connections at intervals, and the engine writes
+    `pre_action_evidence` before `authorize`, with the last inventory it has. If
+    there is no fresh one, the event says `no_evidence` and the action goes on:
+    containing blind at a reversible rung is the smaller harm.
+
+### Alternatives
+
+- **The wide selector always:** it isolates the healthy replicas of the same
+  ReplicaSet (5 of 5 runs). Containment must reach the target and what recreates
+  it, nothing else.
+- **Scale the ReplicaSet to 0:** it deletes the target and its evidence.
+- **Only detect the new UID:** the replacement keeps full network until a person
+  acts.
+- **Read the hash from the ReplicaSet's name:** the test policy admitted `rs`
+  for an adopted ReplicaSet called `b0-handmade-rs`.
+- **An unsigned release:** a compromised controller could free the suspect.
+
+### Consequences
+
+- A suspect with one replica stays isolated after its own eviction: 40 of 40
+  replacements, with none of 193,367 connection attempts and none of 95,843
+  datagrams through, and the same over three evictions in a row.
+- A suspect with more than one replica can still escape isolation by getting
+  itself evicted. This is declared and detected, not prevented.
+- `spec.replicas` is 1 only when it is read. If someone scales the Deployment
+  later, the new pods are born isolated, also with the Deployment paused; the
+  verification reports it.
+- A new pod template has a new hash and is not covered. Changing it needs API
+  rights, and the pause holds the rollout.
+- The granter can list the pods of the huntable namespaces. It could already
+  read any of them by name, with its literal `env`.
+- Suspension is not a boundary against another process with the same UID, which
+  can send `SIGCONT` (ADR-013 item 3).
+
+### Evidence and limits
+
+Measured on 2026-12-14 and 2026-12-15 on the local kind cluster: one node,
+Kubernetes v1.37.0, Calico v3.33.1 through `crd.projectcalico.org/v1`. The
+probe inside the replacement cannot see the 47 to 68 ms in which its
+interpreter starts; in the 20 runs whose Calico log was still available, the
+endpoint was already programmed 57 to 101 ms before the process started. Not
+measured: more than one node, eviction by node pressure, and the product's own
+actuator, whose kind test is a criterion of TASK-016.
 
 ## How to add an ADR
 
