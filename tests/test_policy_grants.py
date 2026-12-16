@@ -367,6 +367,81 @@ def test_a_contain_grant_on_its_way_is_unknown_until_its_answer() -> None:
         sender.close()
 
 
+def _ask_in_background(sender: GrantSender, session_id: str) -> threading.Thread:
+    """``ask_contain`` in a thread, returned once its order is queued."""
+    queued = threading.Event()
+    enqueue = sender._enqueue
+
+    def enqueued(pending: Any) -> bool:
+        accepted = enqueue(pending)
+        queued.set()
+        return accepted
+
+    sender._enqueue = enqueued  # type: ignore[method-assign]
+    waiter = threading.Thread(
+        target=sender.ask_contain, args=(session_id, UNTIL), kwargs={"wait_s": 10}, daemon=True
+    )
+    waiter.start()
+    assert queued.wait(5), "the contain order was not queued"
+    sender._enqueue = enqueue  # type: ignore[method-assign]
+    return waiter
+
+
+def test_contain_grants_jump_the_observe_queue() -> None:
+    """The promotion waits for its contain grant a bounded time, so the observe grants and
+    regrants of other sessions, however many, do not go before it."""
+    granter = Granter()
+    others = [f"hs-{n:016x}" for n in range(100)]
+    sender = _registered(granter, S1, S2, *others)
+    for session_id in others:
+        sender.grant_observe(session_id, UNTIL)
+    sender.regrant(S2, UNTIL)
+    waiter = _ask_in_background(sender, S1)
+    sender.send_pending()
+    waiter.join(5)
+    sent = [(o.session_id, o.action) for o in granter.orders]
+    assert sent[0] == (S1, "grant_contain")
+    assert sent[1:] == [(s, "grant_observe") for s in others] + [(S2, "regrant")]
+    assert sender.contain_answer(S1) == GRANTED
+
+
+def test_a_contain_grant_jumps_the_observe_retries_but_never_a_due_revoke() -> None:
+    """A contain grant asked for while lost observe grants are sent again goes before the next
+    one; a revoke due by then still goes first, as it would have without the contain grant."""
+    others = [f"hs-{n:016x}" for n in range(3)]
+    mono = Mono()
+    granter = Granter()
+    sender = _registered(granter, S1, S2, *others, monotonic=mono)
+    sender.grant_observe(S2, UNTIL)
+    sender.send_pending()
+    granter.answer = (False, "api_error_503")
+    for session_id in others:
+        sender.grant_observe(session_id, UNTIL)
+    sender.send_pending()
+    granter.answer = (True, "granted")
+    granter.orders.clear()
+    mono.t += 0.5  # every retry is due
+    waiters: list[threading.Thread] = []
+    post = sender._post
+
+    def first_then_ask(url: str, envelope: bytes, timeout_s: float) -> Any:
+        sender._post = post
+        sender.revoke(S2)
+        waiters.append(_ask_in_background(sender, S1))
+        return post(url, envelope, timeout_s)
+
+    sender._post = first_then_ask
+    sender.send_pending()
+    waiters[0].join(5)
+    assert [(o.session_id, o.action) for o in granter.orders] == [
+        (others[0], "grant_observe"),
+        (S2, "revoke"),
+        (S1, "grant_contain"),
+        (others[1], "grant_observe"),
+        (others[2], "grant_observe"),
+    ]
+
+
 def test_a_revoke_never_waits_for_a_hung_granter() -> None:
     granter = Granter()
     granter.hang = threading.Event()
