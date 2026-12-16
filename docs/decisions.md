@@ -1494,8 +1494,8 @@ Written red first:
 ## ADR-016: How rungs 1 and 2 isolate, suspend, verify and release
 
 - **Date:** 2026-12-15
-- **Status:** accepted (2026-12-15, by delegation of the lead maintainer),
-  except item 8, which waits for its measurement
+- **Status:** accepted (2026-12-15, by delegation of the lead maintainer);
+  item 8 closed on 2026-12-16, after its measurement
 - **Tasks:** TASK-016 (actuators of rungs 1 and 2), TASK-027 (minimal arena).
   Amends ADR-010 items 3 and 5, ADR-013 items 1, 2, 4, 5 and 6, ADR-014's
   grant table and item 3 (the UID bound through the label) and ADR-015 items 5
@@ -1597,10 +1597,26 @@ Written red first:
    watches. The name of the result is `isolation_policy_in_place`, not "no
    traffic": it always says `established_connections_may_persist`, and lists any
    Calico policy of the namespace that is evaluated before ours.
-8. **GitOps (open).** Whether `kustomize.toolkit.fluxcd.io/reconcile: disabled`
-   on the Deployment and the HPA holds the pins is being measured. Until this
-   item is settled, ADR-013 item 6 stands: `not_achievable`, a declared human
-   step.
+8. **GitOps: the annotation holds the pins of a Flux Kustomization.** Measured
+   with Flux v2.10.1 at a 30 s interval: with
+   `kustomize.toolkit.fluxcd.io/reconcile: disabled` every pin stayed, 40 of 40,
+   through three intervals and a forced reconcile. Without it, Flux reverted the
+   HPA pin whenever Git declares `behavior` (10 of 10).
+   - It is written in the same patch as the pin, on the Deployment and the HPA
+     only, and only when the object carries both
+     `kustomize.toolkit.fluxcd.io/name` and `/namespace`. Those labels are a hint:
+     without them the record says there is no sign of Flux, never that the object
+     is not managed. An annotation that was already there is kept and not removed.
+   - It freezes the whole object: Flux applies no new image and no deletion to it,
+     and its Kustomization still reports Ready. The action declares this
+     (`gitops_object_held`) before it acts. An object dropped from Git while held
+     stays after the release with nothing managing it; a person decides.
+   - The release removes the annotation first and then undoes the pins. It does
+     not wait for Flux, whose interval can be longer than an action may last, so
+     our client can stay the owner of a restored field, and a later removal of
+     that field in Git then has no effect. The release declares it.
+   - For a HelmRelease, Argo CD or another controller nothing was measured:
+     ADR-013 item 6 stands, `not_achievable`, a declared human step.
 9. **Release is a signed action on the containment, not on the pod.**
    `release_containment` is a signer right of its own, for `operator` and
    `security`, one person, rung 0, while the session lives. It names the session
