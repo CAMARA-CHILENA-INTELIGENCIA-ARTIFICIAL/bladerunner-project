@@ -83,6 +83,65 @@ def test_the_contain_binding_is_granted_before_the_actuator_is_called() -> None:
     assert len(rig.spies[ActionName.SUSPEND].calls) == 1
 
 
+def _orders_sent(rig: Rig) -> list[dict[str, Any]]:
+    """The orders the engine signed, as the spy actuator got them."""
+    calls = rig.spies[ActionName.SUSPEND].calls
+    return [json.loads(order.signed or b"{}")["order"] for _, order in calls]
+
+
+def test_the_order_carries_the_scope_the_granter_answered_and_the_narrow_form() -> None:
+    rig, sender, _ = _rig((True, "granted"))
+    owners: dict[str, object] = {
+        "replicaset": {"name": "suspect-7d9f", "uid": "1111-aaaa"},
+        "deployment": {"name": "suspect", "uid": "2222-bbbb"},
+        "hpa": {"name": "suspect-hpa", "uid": "3333-cccc"},
+    }
+    post = sender._post
+
+    def with_owners(url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
+        ok, detail, scope = post(url, envelope, timeout_s)
+        assert isinstance(scope, dict)
+        return ok, detail, {**scope, **owners}
+
+    sender._post = with_owners
+    sender.start()
+    try:
+        assert _promoted(rig, sender) == ("granted", "granted")
+        before = int(rig.clock.now().timestamp())
+        assert rig.engine.execute(_decided(rig)).ok
+    finally:
+        sender.close()
+    (order,) = _orders_sent(rig)
+    assert order["scope"] == {"pod": {"name": POD.name, "uid": POD.uid}, **owners}
+    assert order["isolation"] == {"form": "narrow", "hash": None}
+    assert before <= order["issued_at"] <= int(rig.clock.now().timestamp())
+
+
+def test_no_action_runs_on_a_contain_grant_whose_scope_is_not_known() -> None:
+    rig, sender, _ = _rig((True, "granted"))
+    sender.start()
+    try:
+        _promoted(rig, sender)
+        sender._scopes.clear()
+        result = rig.engine.execute(_decided(rig))
+    finally:
+        sender.close()
+    assert (result.ok, result.detail) == (False, "contain_scope_missing")
+    assert rig.spies[ActionName.SUSPEND].calls == []
+
+
+def test_without_a_grant_sender_the_order_names_the_target_pod_only() -> None:
+    rig = Rig(order_key=K_ACT)
+    assert rig.engine.execute(_decided(rig)).ok
+    (order,) = _orders_sent(rig)
+    assert order["scope"] == {
+        "pod": {"name": POD.name, "uid": POD.uid},
+        "replicaset": None,
+        "deployment": None,
+        "hpa": None,
+    }
+
+
 def test_contain_is_never_granted_without_promotion() -> None:
     # An enforce session that no promotion took there (in process) asks nothing at execute: no
     # grant was made, so the actuator is not called and the action is recorded as not granted.
