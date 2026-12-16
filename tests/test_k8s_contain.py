@@ -38,7 +38,7 @@ RS = OrderObject("agent-7d9f", "1111-aaaa")
 DEPLOY = OrderObject("agent", "2222-bbbb")
 HPA = OrderObject("agent-hpa", "3333-cccc")
 FULL = OrderScope(OrderObject(POD.name, UID), RS, DEPLOY, HPA)
-HASH = "7d9f8c6b5"
+HASH = "7d9f7d9f"
 
 POD_PATH = "/api/v1/namespaces/agents/pods/agent-0"
 RS_PATH = "/apis/apps/v1/namespaces/agents/replicasets/agent-7d9f"
