@@ -15,7 +15,8 @@ from typing import Any, ClassVar
 import pytest
 
 from bladerunner.hunt.lifecycle import Event, State
-from bladerunner.k8s.actuator import KubernetesActuator, Mutations, make_server
+from bladerunner.k8s.actuator import KubernetesActuator, make_server
+from bladerunner.k8s.contain import ScopedCluster
 from bladerunner.policy import engine as engine_module
 from bladerunner.policy.actuators import (
     CANCELED,
@@ -35,7 +36,7 @@ from bladerunner.policy.capability import (
 from bladerunner.policy.doubles import SpyActuator
 from bladerunner.policy.models import ActionName, Rung
 from bladerunner.policy.remote import RemoteActuator
-from tests.k8s_fakes import SpyClient
+from tests.k8s_fakes import ContainSpy
 from tests.test_policy_engine import UID, Rig
 
 K_ACT = OrderKey(b"a" * 32)
@@ -184,15 +185,15 @@ class SuspendForTest(KubernetesActuator):
 
     actions = frozenset({"suspend"})
 
-    def _run(self, order: Order, mutations: Mutations) -> str:
-        mutations.patch([{"op": "add", "path": "/metadata/labels/suspended", "value": "true"}])
+    def _run(self, order: Order, cluster: ScopedCluster) -> str:
+        cluster.patch_pod([{"op": "add", "path": "/metadata/labels/suspended", "value": "true"}])
         return "suspended_test"
 
 
 @pytest.fixture
-def actuator_process() -> Iterator[tuple[SpyClient, list[float], str]]:
+def actuator_process() -> Iterator[tuple[ContainSpy, list[float], str]]:
     """The actuator's side, on 127.0.0.1, with a clock the test sets to the rig's."""
-    spy = SpyClient()
+    spy = ContainSpy(pod=("agents", "suspect-0", UID))
     now = [0.0]
     server = make_server(SuspendForTest(spy, K_ACT, clock=lambda: now[0]), ("127.0.0.1", 0))
     thread = threading.Thread(
@@ -207,7 +208,7 @@ def actuator_process() -> Iterator[tuple[SpyClient, list[float], str]]:
 
 
 def test_a_remote_actuator_carries_the_signed_order(
-    actuator_process: tuple[SpyClient, list[float], str],
+    actuator_process: tuple[ContainSpy, list[float], str],
 ) -> None:
     spy, now, url = actuator_process
     rig = Rig(actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)], order_key=K_ACT)
@@ -226,7 +227,7 @@ def test_a_remote_actuator_carries_the_signed_order(
 
 
 def test_a_remote_refusal_is_a_failed_action(
-    actuator_process: tuple[SpyClient, list[float], str],
+    actuator_process: tuple[ContainSpy, list[float], str],
 ) -> None:
     spy, now, url = actuator_process
     rig = Rig(actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)], order_key=K_ACT)
@@ -237,7 +238,7 @@ def test_a_remote_refusal_is_a_failed_action(
 
 
 def test_a_remote_actuator_without_a_signed_order_sends_nothing(
-    actuator_process: tuple[SpyClient, list[float], str],
+    actuator_process: tuple[ContainSpy, list[float], str],
 ) -> None:
     spy, now, url = actuator_process
     rig = Rig(actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)])
@@ -248,7 +249,7 @@ def test_a_remote_actuator_without_a_signed_order_sends_nothing(
 
 
 def test_a_canceled_token_stops_the_remote_actuator_before_it_sends(
-    actuator_process: tuple[SpyClient, list[float], str],
+    actuator_process: tuple[ContainSpy, list[float], str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     spy, now, url = actuator_process

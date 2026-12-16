@@ -50,7 +50,7 @@ from bladerunner.policy.capability import (
     sign_order,
 )
 from bladerunner.policy.engine import CancelSender, NoContainmentChecker
-from tests.k8s_fakes import SpyClient, act_parts
+from tests.k8s_fakes import ContainSpy, SpyClient, act_parts
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICIES = ROOT / "policies"
@@ -225,7 +225,7 @@ def test_the_actuator_process_serves_orders_signed_with_k_act(tmp_path: Path) ->
             {"k_act_file": "/keys/k_act", "listen_host": "127.0.0.1", "listen_port": port},
         )
     )
-    spy = SpyClient()
+    spy = ContainSpy(pod=(POD.namespace, POD.name, POD.uid))
     runtime = build_actuator(settings, env={}, load_key=_keys, client_factory=lambda env: spy)
     runtime.start()
     try:

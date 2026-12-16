@@ -1,0 +1,512 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The actuator's scoped path to the cluster: what it offers, what it checks and when it stops."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import pytest
+
+from bladerunner.k8s.actuator import CANCEL_ACTION, KubernetesActuator, Outcome
+from bladerunner.k8s.client import ApiError, Conflict, Forbidden, TransportError
+from bladerunner.k8s.contain import ACCESS_REVIEWS_PATH, ACTION_DEADLINE_S, ScopedCluster
+from bladerunner.policy.capability import (
+    DEFAULT_ORDER_TTL_S,
+    KIND_ACT,
+    NARROW,
+    WIDE,
+    Order,
+    OrderIsolation,
+    OrderKey,
+    OrderObject,
+    OrderScope,
+    OrderTarget,
+    new_order,
+    sign_order,
+)
+from tests.k8s_fakes import ContainSpy
+
+K_ACT = OrderKey(b"a" * 32)
+NOW = 1_800_000_000.0
+SESSION = "hs-0123456789abcdef"
+UID = "0b5e7f9a-1111-4222-8333-944455556666"
+POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
+RS = OrderObject("agent-7d9f", "1111-aaaa")
+DEPLOY = OrderObject("agent", "2222-bbbb")
+HPA = OrderObject("agent-hpa", "3333-cccc")
+FULL = OrderScope(OrderObject(POD.name, UID), RS, DEPLOY, HPA)
+HASH = "7d9f8c6b5"
+
+POD_PATH = "/api/v1/namespaces/agents/pods/agent-0"
+RS_PATH = "/apis/apps/v1/namespaces/agents/replicasets/agent-7d9f"
+DEPLOY_PATH = "/apis/apps/v1/namespaces/agents/deployments/agent"
+HPA_PATH = "/apis/autoscaling/v2/namespaces/agents/horizontalpodautoscalers/agent-hpa"
+OPS: list[dict[str, object]] = [{"op": "replace", "path": "/spec/x", "value": 1}]
+
+
+def _owned(name: str, uid: str, kind: str = "", owner: OrderObject | None = None) -> dict[str, Any]:
+    metadata: dict[str, Any] = {"name": name, "uid": uid}
+    if owner is not None:
+        metadata["ownerReferences"] = [
+            {
+                "apiVersion": "apps/v1",
+                "kind": kind,
+                "name": owner.name,
+                "uid": owner.uid,
+                "controller": True,
+            }
+        ]
+    return {"metadata": metadata}
+
+
+def _objects() -> dict[str, dict[str, Any]]:
+    """A pod of a Deployment with an HPA, as the API answers them."""
+    replicaset = _owned(RS.name, RS.uid, "Deployment", DEPLOY)
+    replicaset["metadata"]["labels"] = {"pod-template-hash": HASH}
+    hpa = _owned(HPA.name, HPA.uid)
+    hpa["spec"] = {
+        "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": DEPLOY.name}
+    }
+    return {
+        POD_PATH: _owned(POD.name, UID, "ReplicaSet", RS),
+        RS_PATH: replicaset,
+        DEPLOY_PATH: _owned(DEPLOY.name, DEPLOY.uid),
+        HPA_PATH: hpa,
+    }
+
+
+def _spy(**options: Any) -> ContainSpy:
+    return ContainSpy(objects=_objects(), **options)
+
+
+def _envelope(
+    action: str = "steps_test",
+    scope: OrderScope = FULL,
+    isolation: OrderIsolation | None = None,
+    now: float = NOW,
+    ttl_s: int = DEFAULT_ORDER_TTL_S,
+) -> bytes:
+    cancel = action == CANCEL_ACTION
+    order = new_order(
+        kind=KIND_ACT,
+        session_id=SESSION,
+        decision_id="dc-1",
+        action=action,
+        target=POD,
+        now=now,
+        ttl_s=ttl_s,
+        scope=None if cancel else scope,
+        isolation=None if cancel else isolation or OrderIsolation(NARROW),
+    )
+    return sign_order(K_ACT, order)
+
+
+class _Clocks:
+    def __init__(self) -> None:
+        self.wall = NOW
+        self.mono = 100.0
+
+    def advance(self, seconds: float) -> None:
+        self.wall += seconds
+        self.mono += seconds
+
+
+Step = Callable[[ScopedCluster], object]
+
+
+def _actuator(spy: ContainSpy, *steps: Step, clocks: _Clocks | None = None) -> KubernetesActuator:
+    """An actuator whose action is ``steps``, in order."""
+    times = clocks or _Clocks()
+
+    class Steps(KubernetesActuator):
+        actions = frozenset({"steps_test"})
+
+        def _run(self, order: Order, cluster: ScopedCluster) -> str:
+            for step in steps:
+                step(cluster)
+            return "done"
+
+    return Steps(spy, K_ACT, clock=lambda: times.wall, monotonic=lambda: times.mono)
+
+
+def _patch_pod(cluster: ScopedCluster) -> object:
+    return cluster.patch_pod(list(OPS))
+
+
+def _patch_deployment(cluster: ScopedCluster) -> object:
+    return cluster.patch_deployment(list(OPS))
+
+
+def _patch_hpa(cluster: ScopedCluster) -> object:
+    return cluster.patch_hpa(list(OPS))
+
+
+# --- what it offers --------------------------------------------------------------------------
+
+
+def test_contain_scope_offers_no_raw_client() -> None:
+    """No attribute is the client or has its verbs, and the hook cannot add or reach one."""
+    spy = _spy()
+    seen: list[ScopedCluster] = []
+    assert _actuator(spy, seen.append).perform(_envelope()).ok
+    (cluster,) = seen
+    assert not hasattr(cluster, "__dict__")
+    values = [getattr(cluster, name) for name in type(cluster).__slots__]
+    assert all(value is not spy for value in values)
+    verbs = ("get", "create", "patch", "merge_patch", "delete", "stream_lines")
+    for thing in (cluster, *values):
+        assert not any(hasattr(thing, verb) for verb in verbs)
+    assert {name for name in dir(cluster) if not name.startswith("_")} == {
+        "read_pod",
+        "read_replicaset",
+        "read_deployment",
+        "read_hpa",
+        "patch_pod",
+        "patch_deployment",
+        "patch_hpa",
+    }
+
+
+def test_a_hook_that_reaches_for_the_client_fails() -> None:
+    spy = _spy()
+    outcome = _actuator(spy, lambda c: c._client.patch(POD_PATH, OPS)).perform(  # type: ignore[attr-defined]
+        _envelope()
+    )
+    assert outcome == Outcome(False, "actuator_error")
+    assert spy.trace == []
+
+
+def test_reads_return_the_objects_of_the_scope() -> None:
+    spy = _spy()
+    found: list[object] = []
+    steps: list[Step] = [
+        lambda c: found.append(c.read_pod()),
+        lambda c: found.append(c.read_replicaset()),
+        lambda c: found.append(c.read_deployment()),
+        lambda c: found.append(c.read_hpa()),
+    ]
+    assert _actuator(spy, *steps).perform(_envelope()).ok
+    assert found == list(_objects().values())
+    assert spy.calls == []
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        _patch_deployment,
+        _patch_hpa,
+        lambda c: c.read_replicaset(),
+        lambda c: c.read_deployment(),
+        lambda c: c.read_hpa(),
+    ],
+)
+def test_an_owner_the_order_does_not_name_is_out_of_reach(step: Step) -> None:
+    spy = ContainSpy(objects={POD_PATH: _owned(POD.name, UID)})
+    scope = OrderScope(FULL.pod)
+    assert _actuator(spy, step).perform(_envelope(scope=scope)) == Outcome(False, "not_in_scope")
+    assert spy.trace == []
+
+
+# --- every write tests the uid ---------------------------------------------------------------
+
+
+def test_every_write_tests_the_uid_of_the_object_it_writes() -> None:
+    spy = _spy()
+    outcome = _actuator(spy, _patch_deployment, _patch_hpa, _patch_pod).perform(_envelope())
+    assert outcome == Outcome(True, "done")
+    assert [(method, path) for method, path, _ in spy.calls] == [
+        ("PATCH", DEPLOY_PATH),
+        ("PATCH", HPA_PATH),
+        ("PATCH", POD_PATH),
+    ]
+    for (_, _, ops), uid in zip(spy.calls, (DEPLOY.uid, HPA.uid, UID), strict=True):
+        assert ops == [{"op": "test", "path": "/metadata/uid", "value": uid}, *OPS]
+
+
+# --- the actuator's own rights ---------------------------------------------------------------
+
+
+def test_the_actuator_checks_its_own_rights_before_acting() -> None:
+    spy = _spy(review={"status": {"allowed": False}})
+    assert _actuator(spy, _patch_pod).perform(_envelope()) == Outcome(False, "contain_not_bound")
+    assert spy.calls == []
+    ((method, path, body),) = spy.trace  # nothing else was asked of the API
+    assert (method, path) == ("POST", ACCESS_REVIEWS_PATH)
+    assert body["kind"] == "SelfSubjectAccessReview"
+    assert body["spec"] == {
+        "resourceAttributes": {
+            "group": "",
+            "resource": "pods",
+            "verb": "patch",
+            "namespace": "agents",
+            "name": "agent-0",
+        }
+    }
+
+
+def test_the_rights_are_checked_once_for_an_action() -> None:
+    spy = _spy()
+    assert _actuator(spy, _patch_pod, _patch_deployment).perform(_envelope()).ok
+    assert [m for m, _, _ in spy.trace].count("POST") == 1
+    assert [m for m, _, _ in spy.trace][0] == "POST"
+
+
+@pytest.mark.parametrize(
+    "review",
+    [
+        {},
+        {"status": None},
+        {"status": {}},
+        {"status": {"allowed": "true"}},
+        {"status": {"allowed": False, "evaluationError": "role not found"}},
+    ],
+)
+def test_an_unclear_answer_about_the_rights_is_not_a_no_and_stops_the_action(
+    review: dict[str, Any],
+) -> None:
+    spy = _spy(review=review)
+    assert _actuator(spy, _patch_pod).perform(_envelope()) == Outcome(False, "rights_unknown")
+    assert spy.calls == []
+
+
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        (Forbidden(403, "POST"), "api_error_403"),
+        (ApiError(500, "POST"), "api_error_500"),
+        (TransportError("x"), "api_unreachable"),
+    ],
+)
+def test_a_failed_review_applies_nothing_and_is_not_partial(error: Exception, detail: str) -> None:
+    spy = _spy(review=error)
+    assert _actuator(spy, _patch_pod).perform(_envelope()) == Outcome(False, detail)
+    assert spy.calls == []
+
+
+# --- the order's scope against the actuator's own reads --------------------------------------
+
+
+def _without(path: str, key: str) -> Callable[[dict[str, Any]], None]:
+    return lambda objects: objects[path]["metadata"].pop(key)
+
+
+def _with_uid(path: str, uid: str) -> Callable[[dict[str, Any]], None]:
+    return lambda objects: objects[path]["metadata"].update(uid=uid)
+
+
+def _other_hpa_target(objects: dict[str, Any]) -> None:
+    objects[HPA_PATH]["spec"]["scaleTargetRef"]["name"] = "another"
+
+
+@pytest.mark.parametrize(
+    ("change", "detail"),
+    [
+        (_with_uid(POD_PATH, "f" * 36), "target_recreated"),
+        (_without(POD_PATH, "ownerReferences"), "scope_mismatch"),
+        (_with_uid(RS_PATH, "9999"), "scope_mismatch"),
+        (_without(RS_PATH, "ownerReferences"), "scope_mismatch"),
+        (_with_uid(DEPLOY_PATH, "9999"), "scope_mismatch"),
+        (_with_uid(HPA_PATH, "9999"), "scope_mismatch"),
+        (_other_hpa_target, "scope_mismatch"),
+        (lambda o: o[POD_PATH].update(metadata="x"), "malformed_answer"),
+        (lambda o: o[HPA_PATH].update(spec=None), "malformed_answer"),
+    ],
+)
+def test_a_scope_that_does_not_match_the_granter_read_is_refused(
+    change: Callable[[dict[str, Any]], None], detail: str
+) -> None:
+    objects = _objects()
+    change(objects)
+    spy = ContainSpy(objects=objects)
+    assert _actuator(spy, _patch_pod).perform(_envelope()) == Outcome(False, detail)
+    assert spy.calls == []
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        OrderScope(FULL.pod),  # the pod has a ReplicaSet the order leaves out
+        OrderScope(FULL.pod, RS),
+        OrderScope(FULL.pod, OrderObject("other", RS.uid), DEPLOY, HPA),
+        OrderScope(FULL.pod, RS, OrderObject("agent", "9999"), HPA),
+    ],
+)
+def test_an_order_that_names_other_owners_is_refused(scope: OrderScope) -> None:
+    spy = _spy()
+    outcome = _actuator(spy, _patch_pod).perform(_envelope(scope=scope))
+    assert outcome == Outcome(False, "scope_mismatch")
+    assert spy.calls == []
+
+
+def test_a_pod_of_another_controller_has_no_owner_in_the_scope() -> None:
+    objects = {POD_PATH: _owned(POD.name, UID, "StatefulSet", OrderObject("db", "77"))}
+    spy = ContainSpy(objects=objects)
+    assert _actuator(spy, _patch_pod).perform(_envelope(scope=OrderScope(FULL.pod))).ok
+
+
+def test_the_wide_hash_must_be_the_label_of_the_replicaset() -> None:
+    wide = _envelope(isolation=OrderIsolation(WIDE, HASH))
+    assert _actuator(_spy(), _patch_pod).perform(wide).ok
+    spy = _spy()
+    wrong = _envelope(isolation=OrderIsolation(WIDE, "7d9f"))  # the suffix of its name
+    assert _actuator(spy, _patch_pod).perform(wrong) == Outcome(False, "scope_mismatch")
+    assert spy.calls == []
+
+
+# --- when it stops ---------------------------------------------------------------------------
+
+
+def _during(spy: ContainSpy, when: str, act: Callable[[], object]) -> None:
+    """Run ``act`` as the API answers the first call of kind ``when`` (``PATCH`` or ``GET``)."""
+    original = spy.record
+    pending = [act]
+
+    def record(method: str, path: str, body: Any) -> None:
+        original(method, path, body)
+        if method == when and pending:
+            pending.pop()()
+
+    spy.record = record  # type: ignore[method-assign]
+
+
+def test_an_action_past_its_deadline_makes_no_further_call() -> None:
+    assert ACTION_DEADLINE_S == 20
+    clocks, spy = _Clocks(), _spy()
+    _during(spy, "PATCH", lambda: clocks.advance(ACTION_DEADLINE_S))
+    outcome = _actuator(spy, _patch_pod, _patch_deployment, clocks=clocks).perform(_envelope())
+    assert outcome == Outcome(False, "partial_deadline_exceeded")
+    assert [path for _, path, _ in spy.calls] == [POD_PATH]
+
+
+def test_an_action_past_its_deadline_before_any_write_applied_nothing() -> None:
+    clocks, spy = _Clocks(), _spy()
+    _during(spy, "GET", lambda: clocks.advance(ACTION_DEADLINE_S))
+    outcome = _actuator(spy, _patch_pod, clocks=clocks).perform(_envelope())
+    assert outcome == Outcome(False, "deadline_exceeded")
+    assert len(spy.trace) == 2  # the review and the read it passed during
+    assert spy.calls == []
+
+
+def test_the_deadline_is_not_moved_by_a_step_of_the_wall_clock() -> None:
+    clocks, spy = _Clocks(), _spy()
+
+    def step_back() -> None:
+        clocks.mono += ACTION_DEADLINE_S
+        clocks.wall -= 3600
+
+    _during(spy, "PATCH", step_back)
+    outcome = _actuator(spy, _patch_pod, _patch_pod, clocks=clocks).perform(_envelope())
+    assert outcome == Outcome(False, "partial_deadline_exceeded")
+
+
+@pytest.mark.parametrize(
+    ("when", "detail"), [("GET", "order_expired"), ("PATCH", "partial_order_expired")]
+)
+def test_an_action_past_the_order_expiry_makes_no_further_call(when: str, detail: str) -> None:
+    """An order that arrives late has less than the deadline left: its expiry counts first."""
+    clocks, spy = _Clocks(), _spy()
+    envelope = _envelope(ttl_s=5)
+    _during(spy, when, lambda: clocks.advance(5))
+    outcome = _actuator(spy, _patch_pod, _patch_deployment, clocks=clocks).perform(envelope)
+    assert outcome == Outcome(False, detail)
+    assert len(spy.calls) == (0 if when == "GET" else 1)
+
+
+def test_a_hook_that_swallows_the_deadline_is_still_reported_past_it() -> None:
+    clocks, spy = _Clocks(), _spy()
+    _during(spy, "PATCH", lambda: clocks.advance(ACTION_DEADLINE_S))
+
+    def careless(cluster: ScopedCluster) -> None:
+        for _ in range(2):
+            try:
+                cluster.patch_pod(list(OPS))
+            except Exception:  # noqa: BLE001, S110 - what a careless hook would do
+                pass
+
+    outcome = _actuator(spy, careless, clocks=clocks).perform(_envelope())
+    assert outcome == Outcome(False, "partial_deadline_exceeded")
+
+
+def test_an_action_that_ends_within_its_last_call_is_done() -> None:
+    """The deadline stops calls; it does not turn what was done into a failure."""
+    clocks, spy = _Clocks(), _spy()
+    _during(spy, "PATCH", lambda: clocks.advance(ACTION_DEADLINE_S + 1))
+    assert _actuator(spy, _patch_pod, clocks=clocks).perform(_envelope()) == Outcome(True, "done")
+
+
+@pytest.mark.parametrize(
+    ("when", "reply", "detail"),
+    [("GET", "canceled_clean", "canceled"), ("PATCH", "canceled_late", "canceled_partial")],
+)
+def test_the_cancel_is_read_before_every_call_and_a_read_changed_nothing(
+    when: str, reply: str, detail: str
+) -> None:
+    spy = _spy()
+    actuator = _actuator(spy, _patch_pod, _patch_deployment)
+    replies: list[Outcome] = []
+    _during(spy, when, lambda: replies.append(actuator.perform(_envelope(CANCEL_ACTION))))
+    assert actuator.perform(_envelope()) == Outcome(False, detail)
+    assert replies == [Outcome(True, reply)]
+    assert len(spy.calls) == (0 if when == "GET" else 1)
+
+
+# --- after a write, a failure is partial -----------------------------------------------------
+
+
+def test_a_failed_read_after_a_write_is_partial() -> None:
+    spy = _spy()
+
+    def gone(cluster: ScopedCluster) -> None:
+        spy.objects.pop(DEPLOY_PATH)
+        cluster.read_deployment()
+
+    outcome = _actuator(spy, _patch_pod, gone).perform(_envelope())
+    assert outcome == Outcome(False, "partial_api_error_404")
+
+
+def test_a_write_that_may_have_applied_makes_a_later_clean_refusal_partial() -> None:
+    """The first answer was lost and the hook went on; the second write is refused: the outcome
+    may not say that nothing was applied."""
+    errors: Mapping[str, object] = {
+        POD_PATH: TransportError("lost"),
+        DEPLOY_PATH: Conflict(409, "PATCH"),
+    }
+    spy = ContainSpy(errors, objects=_objects())
+
+    def swallow(cluster: ScopedCluster) -> None:
+        with pytest.raises(TransportError):
+            cluster.patch_pod(list(OPS))
+
+    outcome = _actuator(spy, swallow, _patch_deployment).perform(_envelope())
+    assert outcome == Outcome(False, "partial_precondition_failed_409")
+
+
+def test_a_failed_read_after_a_refused_write_is_not_partial() -> None:
+    """A write the API refused (422) changed nothing, so neither did the action."""
+    spy = ContainSpy({POD_PATH: Conflict(409, "PATCH")}, objects=_objects())
+
+    def swallow(cluster: ScopedCluster) -> None:
+        with pytest.raises(Conflict):
+            cluster.patch_pod(list(OPS))
+        spy.objects[POD_PATH] = TransportError("x")
+        cluster.read_pod()
+
+    assert _actuator(spy, swallow).perform(_envelope()) == Outcome(False, "api_unreachable")
+
+
+def test_an_actuator_refuses_an_order_issued_before_it_started() -> None:
+    spy = _spy()
+    envelope = _envelope(now=NOW - 1)  # captured, and sent again after a restart
+    outcome = _actuator(spy, _patch_pod).perform(envelope)
+    assert outcome == Outcome(False, "issued_before_start")
+    assert spy.trace == []
+
+
+def test_every_outcome_code_fits_the_answer() -> None:
+    from bladerunner.k8s import contain
+
+    codes = [v for n, v in vars(contain).items() if n.isupper() and re.fullmatch("[a-z_]+", str(v))]
+    assert codes and all(len("partial_" + code) <= 64 for code in codes)
