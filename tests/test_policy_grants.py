@@ -36,6 +36,7 @@ from bladerunner.policy.grants import (
     UNKNOWN,
     GrantSender,
 )
+from bladerunner.policy.remote import NotSent
 
 K_GRANT = OrderKey(b"g" * 32)
 URL = "http://granter:8080"
@@ -713,6 +714,8 @@ def test_a_grant_contain_marks_the_session_promoted_and_no_other_order_does() ->
         ((True, "granted"), None, ("granted", "granted")),
         ((False, "api_error_403"), None, ("refused", "api_error_403")),
         ((True, "granted"), OSError("no answer"), ("unknown", "send_failed")),
+        # The connection was never made, so the order did not leave: no binding can exist.
+        ((True, "granted"), NotSent("ConnectionRefusedError"), ("refused", "not_sent")),
     ],
 )
 def test_ask_contain_gives_the_granters_answer(
@@ -725,6 +728,7 @@ def test_ask_contain_gives_the_granters_answer(
     try:
         assert sender.ask_contain(S1, UNTIL, wait_s=5) == expected
         assert sender.contain_granted(S1) is (expected[0] == "granted")
+        assert sender.contain_answer(S1) == expected[0]
     finally:
         sender.close()
 
