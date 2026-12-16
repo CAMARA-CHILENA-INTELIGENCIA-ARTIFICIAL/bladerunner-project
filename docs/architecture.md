@@ -865,7 +865,10 @@ orders the granter (signed with `K_grant`) to create the session's Role `br-<ses
 `grant_contain` comes once, when a signed promotion to `enforce` is accepted (ADR-015): the
 granter reads the pod and its owners itself and creates the session's Role
 `br-<session>-contain`, whose rules name the pod, its ReplicaSet, Deployment and HPA and the
-session's isolation policy, bound to the actuator; `revoke` comes when the session closes, is
+session's isolation policy, bound to the actuator. That grant goes ahead of the observe grants
+and regrants waiting, and the evidence records the granter's answer: `granted`, `refused`, or
+`unknown` when the order left and no usable answer came in time, in which case no actuator is
+called. `revoke` comes when the session closes, is
 aborted or expires, and deletes the Roles and bindings, never the containment. A revoke is retried until the granter acknowledges it,
 and the granter's reaper deletes any binding past its `bladerunner.io/expires-at` (or 8 hours
 old) even with the controller down. A change to a pod goes to the actuator as a `K_act` order
