@@ -147,9 +147,9 @@ def test_no_grant_is_sent_once_the_session_is_revoked() -> None:
     sender.send_pending()
     assert granter.orders == []  # nothing left, so nothing to revoke
     assert sender.outcomes() == [
+        (S1, "grant_contain", "session_revoked"),  # contain grants go first
         (S1, "grant_observe", "session_revoked"),
         (S1, "regrant", "session_revoked"),
-        (S1, "grant_contain", "session_revoked"),
         (S1, "revoke", "nothing_granted"),  # revokes go after the grants waiting
     ]
 
@@ -777,7 +777,7 @@ def test_a_grant_contain_marks_the_session_promoted_and_no_other_order_does() ->
         assert sender.ask_contain(S1, UNTIL, wait_s=5) == ("granted", "granted")
     finally:
         sender.close()
-    observe, contain = granter.orders
+    contain, observe = sorted(granter.orders, key=lambda order: order.action)  # either goes first
     assert observe.promoted is None and "promoted" not in observe.fields()
     assert contain.action == "grant_contain" and contain.promoted is True
     assert contain.fields()["promoted"] is True

@@ -12,6 +12,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `action_finished` records `contain_grant_unknown`; it used to say `contain_not_granted`, though
   the binding could exist. An order that never left because no connection to the granter could be
   made is `not_sent`, so a contain grant is then `refused`.
+- A `grant_contain` goes ahead of the observe grants and regrants waiting, and of the observe
+  grants being sent again, so a burst of other sessions does not use up the time a promotion waits
+  for it. A revoke that is due is still sent before it.
 - The granter's HTTP receiver keeps 2 handlers that answer only `revoke`, as the actuator's does
   for `cancel`: peers that hold its 16 general handlers can no longer keep a session's rights from
   being revoked. Any other order that lands on a reserved handler is answered 503.

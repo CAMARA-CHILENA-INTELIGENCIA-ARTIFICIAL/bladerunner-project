@@ -26,8 +26,10 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
 * ``revoke`` when the session closes, is aborted or its TTL expires.
 
 Orders leave one at a time, in the order they were asked for, from the sender's thread
-(``start``), each signed when it leaves so its 60 s do not run while it waits. The session's
-target is resolved in the sender's thread the first time an order needs it (``register``), and
+(``start``). Only a ``grant_contain``, which a promotion waits for, goes ahead of the observe
+grants and regrants waiting and of the observe grants sent again; among the latter a revoke due
+by then is sent before it, so no revoke is delayed. Each order is signed when it leaves, so its
+60 s do not run while it waits. The session's target is resolved in the sender's thread the first time an order needs it (``register``), and
 kept: a session whose target was never resolved was never granted, so its revoke has nothing to
 send. At most ``max_pending`` grant orders wait; past it a grant is not sent (logged).
 
@@ -165,6 +167,7 @@ class GrantSender:
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()  # one order at a time, in order
         self._pending: deque[_Pending] = deque()
+        self._contain: deque[_Pending] = deque()  # grant_contain: before ``_pending``
         self._sources: dict[str, TargetSource] = {}
         self._targets: dict[str, OrderTarget] = {}
         self._revoked: OrderedDict[str, None] = OrderedDict()
@@ -292,36 +295,55 @@ class GrantSender:
 
     def _enqueue(self, pending: _Pending) -> bool:
         with self._lock:
-            if len(self._pending) >= self._max_pending:
+            if len(self._pending) + len(self._contain) >= self._max_pending:
                 logger.error(
                     "%s: %s not sent: too many orders wait", pending.session_id, pending.action
                 )
                 return False
-            self._pending.append(pending)
+            first = pending.action == GRANT_CONTAIN
+            (self._contain if first else self._pending).append(pending)
         self._wake.set()
         return True
 
     # --- the sender's thread ---
 
     def send_pending(self, *, force: bool = False) -> None:
-        """Send every grant waiting, in order, then each revoke that is due (all if ``force``)."""
+        """Send every grant waiting, in order, then each revoke that is due (all if ``force``).
+        Before each grant, the contain grants waiting by then. See the module."""
         with self._send_lock:
             while True:
                 with self._lock:
-                    if not self._pending:
+                    queue = self._contain or self._pending
+                    if not queue:
                         break
-                    pending = self._pending.popleft()
+                    pending = queue.popleft()
                 self._send(pending)
             now = self._monotonic()
             with self._lock:
                 retries = [s for s, r in self._retries.items() if r.next_at <= now]
             for session_id in retries:
+                self._send_contain_between_retries()
                 self._send_retry(session_id)
-            now = self._monotonic()
+            self._send_revokes(force=force)
+
+    def _send_contain_between_retries(self) -> None:
+        """Send the contain grants asked for since the queue was emptied, each after the revokes
+        due by then, which would otherwise wait for one order more."""
+        while True:
             with self._lock:
-                due = [s for s, r in self._revokes.items() if force or r.next_at <= now]
-            for session_id in due:
-                self._send_revoke(session_id)
+                if not self._contain:
+                    return
+            self._send_revokes()
+            with self._lock:
+                pending = self._contain.popleft()
+            self._send(pending)
+
+    def _send_revokes(self, *, force: bool = False) -> None:
+        now = self._monotonic()
+        with self._lock:
+            due = [s for s, r in self._revokes.items() if force or r.next_at <= now]
+        for session_id in due:
+            self._send_revoke(session_id)
 
     def _send_retry(self, session_id: str) -> None:
         """Send a lost ``grant_observe`` again, or give it up (W5)."""
