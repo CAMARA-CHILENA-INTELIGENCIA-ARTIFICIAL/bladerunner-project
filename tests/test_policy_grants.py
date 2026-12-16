@@ -15,6 +15,7 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -27,7 +28,14 @@ from bladerunner.policy.capability import (
     OrderTarget,
     OrderVerifier,
 )
-from bladerunner.policy.grants import GRANTED, MAX_GRANT_OUTCOMES, MAX_PENDING, GrantSender
+from bladerunner.policy.grants import (
+    GRANTED,
+    MAX_GRANT_OUTCOMES,
+    MAX_PENDING,
+    REFUSED,
+    UNKNOWN,
+    GrantSender,
+)
 
 K_GRANT = OrderKey(b"g" * 32)
 URL = "http://granter:8080"
@@ -308,6 +316,54 @@ def test_a_contain_grant_already_sent_is_waited_for_to_its_answer() -> None:
         sender.close()
     assert result == [True]
     assert granter.sent() == [(S1, "grant_contain", UNTIL)]
+
+
+def _eventually(check: Callable[[], bool], what: str, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not check():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.01)
+
+
+def test_a_started_contain_grant_answered_late_is_unknown_not_refused() -> None:
+    """The order left and the granter granted it after the waiter's last wait: the answer is
+    ``unknown`` from the moment the order leaves, and the late grant does not change it, since
+    the evidence never recorded it."""
+    granter = Granter()
+    granter.hang = threading.Event()
+    sender = _registered(granter, S1, timeout_s=0.05)
+    assert sender.contain_answer(S1) == REFUSED  # never asked: nothing can exist
+    sender.start()
+    try:
+        assert sender.ask_contain(S1, UNTIL, wait_s=0.2) == (UNKNOWN, "send_failed")
+        assert sender.contain_answer(S1) == UNKNOWN
+        granter.hang.set()
+        _eventually(lambda: bool(sender.outcomes()), "the late answer")
+        assert sender.outcomes() == [(S1, "grant_contain", "granted")]
+        assert sender.contain_answer(S1) == UNKNOWN
+        assert sender.contain_granted(S1) is False
+        sender.revoke(S1)
+        assert sender.contain_answer(S1) == REFUSED  # no action runs in a revoked session
+    finally:
+        granter.hang.set()
+        sender.close()
+
+
+def test_a_contain_grant_on_its_way_is_unknown_until_its_answer() -> None:
+    granter = Granter()
+    granter.hang = threading.Event()
+    sender = _registered(granter, S1)
+    sender.start()
+    waiter = threading.Thread(target=sender.ask_contain, args=(S1, UNTIL), kwargs={"wait_s": 5})
+    try:
+        waiter.start()
+        _eventually(lambda: sender.contain_answer(S1) == UNKNOWN, "the order to leave")
+        granter.hang.set()
+        waiter.join(5)
+        assert sender.contain_answer(S1) == GRANTED
+    finally:
+        granter.hang.set()
+        sender.close()
 
 
 def test_a_revoke_never_waits_for_a_hung_granter() -> None:

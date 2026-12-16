@@ -4,7 +4,7 @@
 ``enforce`` is accepted (ADR-015 item 4; C17): the actuator's ServiceAccount holds nothing at rest
 and an ``observe`` session never holds contain rights. ``execute`` asks nothing: the actuator is
 called only if that grant was granted; otherwise the action is not attempted and the session
-records ``contain_not_granted``. Here ``ask_contain`` stands for the promotion's request."""
+records ``contain_not_granted``, or ``contain_grant_unknown`` if the binding may exist. Here ``ask_contain`` stands for the promotion's request."""
 
 from __future__ import annotations
 
@@ -109,6 +109,27 @@ def test_a_contain_binding_not_granted_stops_the_action() -> None:
     assert (result.ok, result.detail) == (False, CONTAIN_NOT_GRANTED)
     assert rig.spies[ActionName.SUSPEND].calls == []
     assert rig.session.state is State.VERIFYING  # action_finished recorded, ok false
+
+
+def test_an_unknown_contain_grant_calls_no_actuator_and_is_recorded_as_unknown() -> None:
+    """The order left and no usable answer came: the binding may exist. No actuator is called,
+    and ``action_finished`` says unknown, never that contain was not granted."""
+    rig, sender, _ = _rig((False, "api_unreachable"))
+    sender.start()
+    try:
+        assert _promoted(rig, sender) == ("unknown", "api_unreachable")
+        result = rig.engine.execute(_decided(rig))
+    finally:
+        sender.close()
+    assert (result.ok, result.detail) == (False, "contain_grant_unknown")
+    assert rig.spies[ActionName.SUSPEND].calls == []
+    finished = [
+        payload
+        for _, type_, payload in rig.recorder.events
+        if type_ == "transition" and payload["event"] == "action_finished"
+    ]
+    assert [p["result"] for p in finished] == ["contain_grant_unknown"]
+    assert rig.session.state is State.VERIFYING
 
 
 def test_the_engine_takes_only_a_grant_sender() -> None:

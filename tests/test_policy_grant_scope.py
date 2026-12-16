@@ -255,6 +255,27 @@ def test_a_refused_regrant_ends_contain_at_the_old_expiry(
         sender.close()
 
 
+def test_an_unknown_regrant_leaves_contain_unknown_after_the_old_expiry() -> None:
+    """The regrant left and its answer is unknown: contain is granted until the old expiry, and
+    from then until the new one the binding may exist, so it is unknown, never refused. A later
+    refusal tells nothing of the regrant before it."""
+    wall = [NOW]
+    granter = RegrantGranter((False, "api_unreachable"))
+    sender = _contained(granter, wall)
+    try:
+        assert sender.ask_regrant(S1, UNTIL + 1800, wait_s=5) == ("unknown", "api_unreachable")
+        assert sender.contain_answer(S1) == "granted"
+        granter.regrant = (False, "scope_changed")
+        assert sender.ask_regrant(S1, UNTIL + 3600, wait_s=5) == ("refused", "scope_changed")
+        wall[0] = float(UNTIL)
+        assert sender.contain_granted(S1) is False
+        assert sender.contain_answer(S1) == "unknown"
+        wall[0] = float(UNTIL + 1800)  # the latest expiry the binding can have
+        assert sender.contain_answer(S1) == "refused"
+    finally:
+        sender.close()
+
+
 def test_a_regrant_answering_another_scope_is_not_a_grant() -> None:
     """A regrant never moves the scope: one that answers another scope is not read as a grant
     (``unknown``), and contain ends at the old expiry."""
