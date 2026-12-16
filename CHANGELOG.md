@@ -10,7 +10,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `refused` or `unknown` (an order left and no usable answer came in time, until the expiry it
   asked for). An action of a session whose answer is `unknown` calls no actuator and
   `action_finished` records `contain_grant_unknown`; it used to say `contain_not_granted`, though
-  the binding could exist.
+  the binding could exist. An order that never left because no connection to the granter could be
+  made is `not_sent`, so a contain grant is then `refused`.
 - The granter's HTTP receiver keeps 2 handlers that answer only `revoke`, as the actuator's does
   for `cancel`: peers that hold its 16 general handlers can no longer keep a session's rights from
   being revoked. Any other order that lands on a reserved handler is answered 503.

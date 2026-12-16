@@ -60,7 +60,7 @@ from dataclasses import dataclass, field
 from typing import Final
 
 from bladerunner.policy.capability import KIND_GRANT, OrderKey, OrderTarget, new_order, sign_order
-from bladerunner.policy.remote import parse_url, post_grant_envelope
+from bladerunner.policy.remote import NotSent, parse_url, post_grant_envelope
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +75,8 @@ REVOKE: Final = "revoke"
 MAX_PENDING: Final = 1024
 MAX_GRANT_OUTCOMES: Final = 256
 MAX_REVOKED: Final = 4096  # sessions remembered as revoked
-SEND_FAILED: Final = "send_failed"
+SEND_FAILED: Final = "send_failed"  # it left, or may have, and no usable answer came
+NOT_SENT: Final = "not_sent"  # no connection to the granter: the order did not leave
 REVOKED: Final = "revoked"
 BINDING_EXPIRED: Final = "binding_expired"
 FIRST_BACKOFF_S: Final = 0.5
@@ -448,6 +449,9 @@ class GrantSender:
                 # The granter answers every contain grant with its scope: absence is not granted.
                 logger.error("%s: %s answered ok without a scope", session_id, action)
                 return False, SCOPE_MISSING
+        except NotSent:
+            logger.error("%s: %s was not sent: no connection", session_id, action)
+            return False, NOT_SENT
         except Exception as exc:  # noqa: BLE001 - a failed send is recorded, never raised
             logger.error("%s: %s was not sent: %s", session_id, action, type(exc).__name__)
             return False, SEND_FAILED
