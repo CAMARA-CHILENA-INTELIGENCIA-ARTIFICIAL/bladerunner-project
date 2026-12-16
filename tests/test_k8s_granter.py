@@ -319,6 +319,49 @@ def test_the_receiver_refuses_other_paths_large_bodies_and_no_length(
     assert spy.calls == []
 
 
+def test_the_receiver_reserves_handlers_for_revoke() -> None:
+    """With every general handler held by a grant the API does not answer, a ``revoke`` is still
+    served, on a reserved handler; any other order that lands there is answered 503."""
+    go_on = threading.Event()
+    held = threading.Semaphore(0)
+
+    class SlowCreate(SpyClient):
+        def create(self, path: str, obj: Any) -> dict[str, Any]:
+            held.release()
+            go_on.wait(20)
+            return super().create(path, obj)
+
+    spy = SlowCreate({BINDINGS: {"items": []}, ROLES: {"items": []}})
+    server = make_server(_granter(spy), ("127.0.0.1", 0), max_handlers=2)
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
+    port = server.server_address[1]
+    expires_at = int(NOW) + 1800
+    grants = [
+        threading.Thread(
+            target=_post,
+            args=(port, "/v1/orders", _envelope("grant_observe", expires_at=expires_at)),
+            daemon=True,
+        )
+        for _ in range(2)
+    ]
+    try:
+        for grant in grants:
+            grant.start()
+        for _ in grants:
+            assert held.acquire(timeout=5), "a general handler was not taken"
+        assert _post(port, "/v1/orders", _envelope()) == (200, {"ok": True, "detail": "revoked"})
+        status, _ = _post(port, "/v1/orders", _envelope("grant_observe", expires_at=expires_at))
+        assert status == 503
+    finally:
+        go_on.set()
+        for grant in grants:
+            grant.join(5)
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.mark.parametrize(
     "item",
     [
