@@ -135,7 +135,8 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   TTL. At the promotion the engine asks the granter for the contain binding once and records its
   answer (`contain_grant`); the reply shows it as `contain` (`answer` `granted`, `refused` or
   `unknown`, and the sender's `outcome`). A session in `enforce` whose contain was not granted
-  runs no action. An open proposal is evaluated again on a new checkpoint.
+  runs no action: the evidence says `contain_not_granted`, or `contain_grant_unknown` when the
+  order left and no usable answer came, so the binding may exist. An open proposal is evaluated again on a new checkpoint.
   The request prints the bytes to sign (payload v2, action `promote_enforce`); sign them with
   `bladerunner approve` and send the bytes and the signature back with `--signed`. One person's
   signature is enough. When it is granted, the contain Role `br-<session>-contain` exists from the

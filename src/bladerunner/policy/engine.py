@@ -109,7 +109,7 @@ from bladerunner.policy.actuators import (
     _issue_capability,
 )
 from bladerunner.policy.capability import KIND_ACT, OrderKey, OrderTarget, new_order, sign_order
-from bladerunner.policy.grants import GrantSender
+from bladerunner.policy.grants import GRANTED, REFUSED, UNKNOWN, GrantSender
 from bladerunner.policy.loader import (
     MAX_DECLARED_CORROBORATIONS,
     MIN_CORROBORATIONS_FLOOR,
@@ -495,8 +495,12 @@ ACTUATOR_TAMPERED = "actuator_tampered"
 SESSION_CLOSED = "session_closed"
 # ``execute`` could not sign the order for the actuator process: nothing was authorized.
 ORDER_UNSIGNABLE = "order_unsignable"
-# The granter did not grant the session's contain binding in time: the actuator is not called.
+# The session holds no contain binding (refused, never asked, or expired): the actuator is not
+# called.
 CONTAIN_NOT_GRANTED = "contain_not_granted"
+# A contain order left and no usable answer came in time, so the binding may exist until the expiry
+# it asked for: the actuator is not called either, and the evidence does not say "not granted".
+CONTAIN_GRANT_UNKNOWN = "contain_grant_unknown"
 # How long the promotion waits for the granter's answer to ``grant_contain``.
 GRANT_WAIT_S = 5.0
 # Approvals that one ``decide`` or ``execute`` takes: as many as one request may carry signatures,
@@ -1090,7 +1094,8 @@ class PolicyEngine:
         if closed:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
-        if self._contain_granted(session, binding.session_id):
+        refusal = self._contain_refusal(session, binding.session_id)
+        if refusal is None:
             capability = _issue_capability(decision.decision_id, action, target)
             order = ActionOrder(decision.decision_id, target, capability, token, signed)
             sender = self._cancel_sender
@@ -1102,7 +1107,7 @@ class PolicyEngine:
                 if sender is not None and signed is not None:
                     sender.unwatch(token)
         else:
-            result = ActionResult(decision.decision_id, action, False, CONTAIN_NOT_GRANTED)
+            result = ActionResult(decision.decision_id, action, False, refusal)
         try:
             session.engine_finish(
                 binding, decision, actor=ENGINE_ACTOR, ok=result.ok, detail=result.detail
@@ -1117,17 +1122,19 @@ class PolicyEngine:
         entry.order = shown  # only now can the containment be verified
         return result
 
-    def _contain_granted(self, session: HuntSession, session_id: str) -> bool:
-        """With a grant sender, whether the granter granted the contain binding when the session
-        was promoted (ADR-015 item 4: asked once, then, never here); without one, True: nothing
-        to grant in this deployment."""
+    def _contain_refusal(self, session: HuntSession, session_id: str) -> str | None:
+        """Why no actuator may be called, or None. With a grant sender, what the granter answered
+        when the session was promoted (ADR-015 item 4: asked once, then, never here):
+        ``contain_grant_unknown`` if the binding may exist, ``contain_not_granted`` if it was not
+        granted. Without one, None: nothing to grant in this deployment."""
         grants = self._grant_sender
         if grants is None:
-            return True
-        granted = session.mode is Mode.ENFORCE and grants.contain_granted(session_id)
-        if not granted:
-            logger.error("%s: the contain binding was not granted", session_id)
-        return granted
+            return None
+        answer = grants.contain_answer(session_id) if session.mode is Mode.ENFORCE else REFUSED
+        if answer == GRANTED:
+            return None
+        logger.error("%s: no action without the contain binding: %s", session_id, answer)
+        return CONTAIN_GRANT_UNKNOWN if answer == UNKNOWN else CONTAIN_NOT_GRANTED
 
     def _match_approvals(
         self, decision: Decision, entry: _Entry, prepared: tuple[PreparedApproval, ...]

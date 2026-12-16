@@ -10,7 +10,8 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
   (ADR-015 item 4), marked ``promoted``: the only call that waits for the granter's answer, at
   most ``wait_s``. Its answer is ``granted``, ``refused`` or ``unknown`` (no answer came, or the
   granter's own API failed after it may have changed the binding: the binding may exist), and ``contain_granted`` remembers a grant until the revoke; ``execute``
-  asks nothing more. The granter answers a grant with the scope it resolved itself (ADR-015
+  asks nothing more but ``contain_answer``: from the moment a contain order leaves until a usable
+  answer comes, or the expiry it asked for, what is not granted is ``unknown``, not ``refused``. The granter answers a grant with the scope it resolved itself (ADR-015
   item 5), which ``contain_scope`` keeps until the revoke and the engine records; a scope that
   does not name the order's pod and the session's isolation policy is not read as a grant
   (``unknown``), and neither is an ok that names no scope (``scope_missing``). A grant whose
@@ -108,6 +109,7 @@ class _Pending:
     outcome: list[str] = field(default_factory=list)
     promoted: bool | None = None
     abandoned: bool = False  # its waiter gave up before it left: never sent
+    unknown_before: int | None = None  # what ``_contain_unknown`` held when it left
 
 
 @dataclass
@@ -170,6 +172,8 @@ class GrantSender:
         self._expiry: dict[str, int] = {}  # the latest expiry sent for each session
         self._contained: set[str] = set()  # sessions whose contain grant was granted
         self._contain_until: dict[str, int] = {}  # the expiry granted to each contain binding
+        # Until when a contain binding may exist by an order that left with no usable answer yet.
+        self._contain_unknown: dict[str, int] = {}
         self._scopes: dict[str, dict[str, object]] = {}  # the scope of each contain grant
         self._outcomes: deque[tuple[str, str, str]] = deque(maxlen=MAX_GRANT_OUTCOMES)
         self._wake = threading.Event()
@@ -225,8 +229,16 @@ class GrantSender:
                 ):
                     self._contained.add(session_id)
                     self._contain_until[session_id] = expires_at
+                self._contain_unknown.pop(session_id, None)
             return GRANTED, outcome
-        return (UNKNOWN if _maybe_granted(outcome) else REFUSED), outcome
+        if _maybe_granted(outcome):
+            return UNKNOWN, outcome
+        with self._lock:  # this order changed nothing; one before it may still be unknown
+            if pending.unknown_before is None:
+                self._contain_unknown.pop(session_id, None)
+            elif session_id not in self._revoked:
+                self._contain_unknown[session_id] = pending.unknown_before
+        return REFUSED, outcome
 
     def contain_granted(self, session_id: str) -> bool:
         """Whether the session's contain grant was granted, not revoked since, and its binding
@@ -235,6 +247,17 @@ class GrantSender:
             until = self._contain_until.get(session_id)
             contained = session_id in self._contained
         return contained and until is not None and self._clock() < until
+
+    def contain_answer(self, session_id: str) -> str:
+        """What is known of the session's contain binding now: ``granted`` (``contain_granted``);
+        ``unknown`` if a contain order left and no usable answer came in time, until the expiry
+        it asked for (a late answer does not change it: it is not in the evidence); ``refused``
+        otherwise (refused, never asked, never sent, expired or revoked)."""
+        if self.contain_granted(session_id):
+            return GRANTED
+        with self._lock:
+            until = self._contain_unknown.get(session_id)
+        return UNKNOWN if until is not None and self._clock() < until else REFUSED
 
     def contain_scope(self, session_id: str) -> dict[str, object] | None:
         """The scope the granter answered to the session's contain grant, until the revoke."""
@@ -249,6 +272,7 @@ class GrantSender:
             self._revoked[session_id] = None
             self._contained.discard(session_id)
             self._contain_until.pop(session_id, None)
+            self._contain_unknown.pop(session_id, None)
             self._scopes.pop(session_id, None)
             while len(self._revoked) > MAX_REVOKED:
                 self._revoked.popitem(last=False)
@@ -386,6 +410,10 @@ class GrantSender:
         with self._lock:
             latest = self._expiry.get(session_id, 0)
             self._expiry[session_id] = max(latest, pending.expires_at)
+            if pending.promoted is True and session_id not in self._revoked:
+                before = self._contain_unknown.get(session_id)
+                pending.unknown_before = before
+                self._contain_unknown[session_id] = max(before or 0, pending.expires_at)
         return self._post_order(
             session_id, pending.action, target, pending.expires_at, pending.promoted
         )
