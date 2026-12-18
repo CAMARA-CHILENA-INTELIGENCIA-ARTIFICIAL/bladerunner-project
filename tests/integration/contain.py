@@ -19,6 +19,9 @@ from tests.integration.cluster import AGENTS, SYSTEM, Cluster
 
 GRANTER = f"system:serviceaccount:{SYSTEM}:bladerunner-granter"
 ACTUATOR = f"system:serviceaccount:{SYSTEM}:bladerunner-actuator"
+# An administrator as bladerunner-quarantine-label and bladerunner-calico-precedence exempt one
+# (ADR-016, third amendment): kind's own admin is in kubeadm:cluster-admins, not system:masters.
+MASTERS = ("--as=bladerunner-it-admin", "--as-group=system:masters")
 CALICO_POLICIES = f"networkpolicies.{CALICO_GROUP}"
 
 

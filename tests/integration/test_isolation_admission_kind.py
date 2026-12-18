@@ -43,6 +43,7 @@ from tests.integration.contain import (
     ACTUATOR,
     CALICO_POLICIES,
     GRANTER,
+    MASTERS,
     can_i,
     create_as_actuator,
     isolation_policy,
@@ -92,7 +93,7 @@ def _create(cluster: Cluster, obj: dict[str, Any], *args: str) -> tuple[bool, st
 
 
 def _as_admin(cluster: Cluster, obj: dict[str, Any], *, dry_run: bool = True) -> tuple[bool, str]:
-    return _create(cluster, obj, *(["--dry-run=server"] if dry_run else []))
+    return _create(cluster, obj, *MASTERS, *(["--dry-run=server"] if dry_run else []))
 
 
 def _granted(cluster: Cluster, role: dict[str, Any], *, bind: bool = False) -> None:

@@ -14,11 +14,15 @@ import json
 from typing import Any
 
 import pytest
+
+from bladerunner.k8s.actuator import IsolateActuator, Outcome
+from bladerunner.k8s.client import ApiError, Conflict, Forbidden, Unprocessable
 from bladerunner.k8s.isolate import (
     ESTABLISHED_CONNECTIONS_MAY_PERSIST,
     ISOLATE_NETWORK,
     ISOLATION_APPLIED,
     ISOLATION_NOT_VERIFIED,
+    ISOLATION_POLICY_ALREADY_PRESENT,
     ISOLATION_POLICY_APPLIED,
     ISOLATION_POLICY_DIFFERS,
     LABEL_NOT_APPLICABLE,
@@ -30,9 +34,6 @@ from bladerunner.k8s.isolate import (
     policies_path,
     same_policy,
 )
-
-from bladerunner.k8s.actuator import IsolateActuator, Outcome
-from bladerunner.k8s.client import ApiError, Conflict, Forbidden, Unprocessable
 from bladerunner.policy.capability import (
     CANCEL_ACTION,
     NARROW,
@@ -179,19 +180,20 @@ def test_the_narrow_form_writes_the_narrow_selector() -> None:
 
 
 class _Recreated(ContainSpy):
-    """The pod is recreated under its name right after the scope check read it."""
+    """The pod is recreated under its name once ``after`` reads of it were answered."""
 
-    def __init__(self) -> None:
+    def __init__(self, after: int = 1) -> None:
         objects = _objects()
         objects[POD_PATH]["status"] = {"phase": "Running"}
         super().__init__(objects=objects)
         self.reads = 0
+        self.after = after
 
     def get(self, path: str, query: Any = None) -> dict[str, Any]:
         found = super().get(path, query)
         if path == POD_PATH:
             self.reads += 1
-            if self.reads > 1:
+            if self.reads > self.after:
                 return {**found, "metadata": {**found["metadata"], "uid": "another-uid"}}
         return found
 
@@ -202,14 +204,22 @@ def test_a_pod_recreated_before_the_policy_gets_no_policy() -> None:
     assert spy.calls == []
 
 
+def test_a_pod_recreated_after_the_hooks_own_read_gets_no_policy() -> None:
+    """``ScopedCluster.isolate`` reads the uid itself, whatever the hook read before it: the scope
+    check and the hook's read see the pod, the read right before the create sees another."""
+    spy = _Recreated(after=2)
+    assert _isolate(spy).perform(_order(WIDE_FORM)) == Outcome(False, "target_recreated")
+    assert spy.reads == 3
+    assert spy.calls == []
+
+
 def test_an_identical_policy_of_its_own_is_taken_as_made_and_never_written_again() -> None:
     spy = _spy(errors={POLICIES: Conflict(409, "POST")})
     stored = isolation_policy(SESSION, "agents", WIDE_FORM)
     stored["spec"]["tier"] = "default"
     spy.objects[POLICY_PATH] = stored
-    assert _isolate(spy).perform(_order(WIDE_FORM)) == Outcome(
-        True, ISOLATION_APPLIED, APPLIED_NOTES
-    )
+    present = (ISOLATION_POLICY_ALREADY_PRESENT, *APPLIED_NOTES[1:])
+    assert _isolate(spy).perform(_order(WIDE_FORM)) == Outcome(True, ISOLATION_APPLIED, present)
     assert [method for method, _, _ in spy.calls] == ["POST", "PATCH"]
     assert ("GET", POLICY_PATH) in _methods(spy)
 

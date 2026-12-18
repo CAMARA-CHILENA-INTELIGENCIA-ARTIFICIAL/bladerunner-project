@@ -1083,3 +1083,149 @@ def test_the_actuator_writes_policy_is_bound_fail_closed() -> None:
 def test_the_actuator_holds_no_right_at_rest() -> None:
     """Its rights are the session's contain Role only, bound by the granter while it lives."""
     assert _bound_roles(ACTUATOR) == []
+
+
+# The CEL of the isolation policies, whitespace collapsed, in order: a dropped or inverted term
+# changes the text and fails here. What each expression does is measured on kind
+# (tests/integration/test_isolation_admission_kind.py, test_quarantine_kind.py).
+ACTUATOR_USER = f"{SA_PREFIX}bladerunner-actuator"
+
+
+def _cel(policy: dict[str, Any]) -> dict[str, list[str]]:
+    spec = policy["spec"]
+
+    def flat(items: list[dict[str, Any]]) -> list[str]:
+        return [" ".join(str(item["expression"]).split()) for item in items]
+
+    return {
+        "matchConditions": flat(spec.get("matchConditions", [])),
+        "variables": flat(spec.get("variables", [])),
+        "validations": flat(spec.get("validations", [])),
+    }
+
+
+def _huntable_scope(binding: dict[str, Any]) -> None:
+    assert binding["spec"]["matchResources"] == {
+        "namespaceSelector": {
+            "matchExpressions": [
+                {"key": "kubernetes.io/metadata.name", "operator": "In", "values": _huntable()}
+            ]
+        }
+    }
+
+
+def test_the_quarantine_label_vap_keeps_the_labels_of_a_quarantined_pod() -> None:
+    policy, binding = _policy_and_binding("bladerunner-quarantine-label")
+    assert policy["spec"]["matchConstraints"] == {
+        "resourceRules": [
+            {
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "operations": ["UPDATE"],
+                "resources": ["pods", "pods/status"],
+            }
+        ]
+    }
+    assert _cel(policy) == {
+        "matchConditions": [
+            (
+                "has(oldObject.metadata.labels) && 'bladerunner.io/quarantine' in "
+                "oldObject.metadata.labels"
+            ),
+            "!('system:masters' in request.userInfo.groups)",
+        ],
+        "variables": [
+            "has(object.metadata.labels) ? object.metadata.labels : {}",
+            "oldObject.metadata.labels",
+        ],
+        "validations": [
+            (
+                "('pod-template-hash' in variables.labels) == ('pod-template-hash' in "
+                "variables.oldLabels) && (!('pod-template-hash' in variables.oldLabels) || "
+                "variables.labels['pod-template-hash'] == variables.oldLabels['pod-template-hash'])"
+            ),
+            (
+                f"request.userInfo.username == '{ACTUATOR_USER}' || ('bladerunner.io/quarantine' in "
+                "variables.labels && variables.labels['bladerunner.io/quarantine'] == "
+                "variables.oldLabels['bladerunner.io/quarantine'])"
+            ),
+        ],
+    }
+    assert [v["name"] for v in policy["spec"]["variables"]] == ["labels", "oldLabels"]
+    _huntable_scope(binding)
+    assert "paramRef" not in binding["spec"]
+
+
+def test_the_calico_precedence_vap_keeps_other_policies_after_the_isolation() -> None:
+    policy, binding = _policy_and_binding("bladerunner-calico-precedence")
+    assert policy["spec"]["matchConstraints"] == {
+        "resourceRules": [
+            {
+                "apiGroups": ["crd.projectcalico.org"],
+                "apiVersions": ["*"],
+                "operations": ["CREATE", "UPDATE"],
+                "resources": ["networkpolicies"],
+            }
+        ]
+    }
+    assert _cel(policy) == {
+        "matchConditions": [
+            f"request.userInfo.username != '{ACTUATOR_USER}'",
+            "!('system:masters' in request.userInfo.groups)",
+        ],
+        "variables": [],
+        "validations": [
+            "!has(object.spec.tier) || object.spec.tier == 'default'",
+            "!has(object.spec.order) || object.spec.order > 10.0",
+        ],
+    }
+    _huntable_scope(binding)
+    assert "paramRef" not in binding["spec"]
+
+
+def test_the_isolation_policy_cel_is_pinned() -> None:
+    policy, _ = _policy_and_binding("bladerunner-isolation-policy")
+    hash_key = "'bladerunner.io/pod-template-hash'"
+    assert _cel(policy) == {
+        "matchConditions": [],
+        "variables": [
+            (
+                "has(object.metadata.labels) && 'bladerunner.io/session' in object.metadata.labels ? "
+                "object.metadata.labels['bladerunner.io/session'] : ''"
+            ),
+            (
+                f"has(params.metadata.annotations) && {hash_key} in params.metadata.annotations ? "
+                f"params.metadata.annotations[{hash_key}] : ''"
+            ),
+            '"bladerunner.io/quarantine == \'" + variables.session + "\'"',
+        ],
+        "validations": [
+            (
+                "variables.session.matches('^hs-[0-9a-f]{16}$') && has(params.metadata.labels) && "
+                "'bladerunner.io/session' in params.metadata.labels && "
+                "params.metadata.labels['bladerunner.io/session'] == variables.session && "
+                "params.metadata.name == 'br-' + variables.session + '-contain'"
+            ),
+            (
+                "has(object.spec.selector) && (object.spec.selector == variables.narrow || "
+                "(variables.hash != '' && object.spec.selector == variables.narrow + "
+                '" || pod-template-hash == \'" + variables.hash + "\'"))'
+            ),
+        ],
+    }
+
+
+def test_the_session_role_hash_rule_is_pinned() -> None:
+    policy, _ = _policy_and_binding("bladerunner-session-role")
+    rule = (
+        "!('bladerunner.io/pod-template-hash' in variables.annotations) || ( "
+        "variables.mode == 'contain' && variables.deployment != '' && "
+        "variables.annotations['bladerunner.io/pod-template-hash'].matches('^[a-z0-9]{1,63}$'))"
+    )
+    assert rule in _cel(policy)["validations"]
+
+
+def test_the_new_isolation_policies_are_applied() -> None:
+    text = (SYSTEM / "kustomization.yaml").read_text(encoding="utf-8")
+    assert "- vap-quarantine-label.yaml" in text
+    assert "- vap-calico-precedence.yaml" in text

@@ -62,6 +62,7 @@ from tests.integration.cluster import AGENTS, CONTEXT, ROOT, Cluster
 from tests.integration.conftest import Pods
 from tests.integration.contain import (
     CALICO_POLICIES,
+    MASTERS,
     create_as_actuator,
     isolation_policy,
     remove_session,
@@ -853,7 +854,7 @@ def test_the_sensor_keeps_reporting_while_the_pod_is_isolated(cluster: Cluster, 
     assert reach() == "reached"
     session_id = _start(cluster, name)
     denied = isolation_policy(session_id)
-    del denied["metadata"]["labels"]  # the administrator's, not a session's: no Role needed
+    del denied["metadata"]["labels"]  # an administrator's (system:masters), not a session's
     denied["metadata"]["name"] = f"it-rk-k4-{secrets.token_hex(3)}"
     try:
         until(
@@ -879,7 +880,9 @@ def test_the_sensor_keeps_reporting_while_the_pod_is_isolated(cluster: Cluster, 
             "the sensor's first report",
         )
         cluster.kubectl("label", "pod", name, "-n", AGENTS, f"{QUARANTINE}={session_id}")
-        done = cluster.create(denied)
+        done = cluster.kubectl(
+            "create", *MASTERS, "-o", "json", "-f", "-", input=json.dumps(denied), check=False
+        )
         assert done.returncode == 0, done.stderr
         until(lambda: reach() == "denied", 30, "the pod to be isolated")
         isolated = time.monotonic()

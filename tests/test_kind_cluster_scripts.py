@@ -343,6 +343,34 @@ def test_up_checks_the_isolation_bindings_and_the_contain_role_parameter() -> No
     assert '{"bladerunner.io/mode":"contain"}' in text
 
 
+def test_up_checks_the_quarantine_and_precedence_bindings_cover_the_huntable_namespaces() -> None:
+    """ADR-016, third amendment: both bindings are read back as denying, binding their policy,
+    and scoped to exactly the huntable namespaces of policies/namespaces.json."""
+    lines = _up_lines()
+    loops = [line for line in lines if line.lstrip().startswith("for vapb in")]
+    denied = next(line for line in loops if "bladerunner-session-rolebinding" in line)
+    block = "\n".join(lines[lines.index(denied) : lines.index(denied) + 3])
+    for name in ("bladerunner-quarantine-label", "bladerunner-calico-precedence"):
+        assert name in block
+    scoped = next(
+        line for line in loops if "bladerunner-quarantine-label" in line and line not in denied
+    )
+    assert "bladerunner-calico-precedence" in scoped
+    text = "\n".join(lines)
+    assert "namespaces.json" in text and '["huntable"]' in text
+    assert "{.spec.matchResources.namespaceSelector.matchExpressions}" in text
+
+
+def test_up_refuses_a_mode_labelled_role_that_is_not_a_sessions() -> None:
+    """A Role with the mode label made before bladerunner-session-role matched it: up.sh lists
+    them all and stops unless each is br-<session>-<mode>, with a hash only on contain."""
+    text = "\n".join(_up_lines())
+    assert "get roles --all-namespaces -l bladerunner.io/mode" in text
+    assert '"$name" == "br-$session-$mode"' in text
+    assert "^hs-[0-9a-f]{16}$" in text and "^[a-z0-9]{1,63}$" in text
+    assert '"$mode" == contain' in text
+
+
 def test_up_sh_never_writes_policies_allowed_signers() -> None:
     """The kind test signer is added to a copy in the work folder; policies/ is only read."""
     lines = _up_lines()
