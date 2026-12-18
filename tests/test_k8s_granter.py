@@ -80,8 +80,9 @@ def _granter(spy: SpyClient, now: float = NOW) -> Granter:
     return Granter(spy, K_GRANT, namespaces=frozenset({"agents"}), clock=lambda: now)
 
 
-def test_the_granter_executes_the_four_grant_actions() -> None:
-    assert frozenset({"grant_observe", "grant_contain", "revoke", "regrant"}) == GRANT_ACTIONS
+def test_the_granter_executes_the_five_grant_actions() -> None:
+    expected = {"grant_observe", "grant_contain", "revoke", "regrant", "check_isolation"}
+    assert frozenset(expected) == GRANT_ACTIONS
 
 
 def test_revoke_deletes_the_session_bindings_with_their_uid() -> None:
@@ -407,6 +408,7 @@ def test_a_contain_grant_that_already_exists_with_the_same_shape_is_already_gran
     outcome = _granter(spy).perform(_envelope("grant_contain", expires_at=UNTIL))
     assert outcome.ok and outcome.detail == "already_granted"
     assert [call[:2] for call in spy.calls] == [
+        ("GET", ROLES),  # no contain Role of another session in the namespace
         ("GET", POD_PATH),
         ("POST", ROLES),
         ("POST", BINDINGS),
@@ -443,8 +445,9 @@ def test_an_existing_contain_binding_of_another_shape_is_refused(change: dict[st
     spy = SpyClient({POD_PATH: BARE_POD, BINDINGS: Conflict(409, "POST"), CONTAIN: existing})
     outcome = _granter(spy).perform(_envelope("grant_contain", expires_at=UNTIL))
     assert outcome == GrantOutcome(False, "binding_mismatch")
-    # The pod read, the Role and the binding tried, the binding read: nothing deleted or changed.
-    assert [call[0] for call in spy.calls] == ["GET", "POST", "POST", "GET"]
+    # The contain Roles and the pod read, the Role and the binding tried, the binding read:
+    # nothing deleted or changed.
+    assert [call[0] for call in spy.calls] == ["GET", "GET", "POST", "POST", "GET"]
 
 
 def test_an_existing_binding_that_cannot_be_read_is_coded() -> None:

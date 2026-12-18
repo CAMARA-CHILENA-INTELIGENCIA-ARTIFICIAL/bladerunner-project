@@ -6,7 +6,8 @@ It runs in its own Deployment (``bladerunner-granter``) with its own ServiceAcco
 ``create``, ``delete``, ``get``, ``list`` and ``watch`` rolebindings in the huntable namespaces,
 ``create``, ``delete``, ``get``, ``list``, ``escalate`` and ``bind`` roles there (the session's
 observe and contain Roles, whose shape the ``bladerunner-session-role`` admission policy pins),
-and read what a contain grant names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs;
+and read what a contain grant names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs,
+and, to decide the isolation form, ``list`` pods and ReplicaSets, filtered by label and bounded;
 never ``update`` or ``patch`` (``deploy/k8s/bladerunner-system``). It holds ``K_grant`` and acts on nothing but an order signed
 with it. ``Granter.perform`` checks, for every envelope:
 
@@ -23,9 +24,14 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
   observe Role's rules name the order's target pod only. ``grant_contain`` is carried out only
   for an order marked ``promoted`` (``not_promoted`` otherwise, ADR-015 item 4); its Role names
   the scope the granter resolves with its own reads (``k8s.contain_scope``: ``target_recreated``,
-  ``owner_recreated``, ``ambiguous_hpa``), and its answer carries that scope. A retried grant
-  whose Role exists (409) goes on only if that Role is exactly the one it would make
-  (``role_mismatch``); a contain binding that exists with the order's role, subject, session and
+  ``owner_recreated``, ``ambiguous_hpa``), and its answer carries that scope. It also decides the
+  form of the isolation (``k8s.isolation_form``, ADR-016 items 1 and 2): for ``wide`` the Role
+  carries the ``pod-template-hash`` as an annotation, and the answer carries the form and, for
+  ``narrow``, the reason. A contain grant is refused while a contain Role of another session is
+  in the namespace (``contain_grant_in_namespace``): admission refuses an isolation policy with
+  two. A retried grant whose Role exists (409) goes on only if that Role is the one it would make
+  but for the hash (``role_mismatch``), and answers the form that Role allows: never wide if the
+  Role holds no hash or another one; a contain binding that exists with the order's role, subject, session and
   mode labels and target-pod annotation is ``already_granted`` and left as it is (its
   ``expires-at`` is extended only by ``regrant``); any other shape is refused
   (``binding_mismatch``);
@@ -41,8 +47,15 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
   gone: an ok never comes without the scope it regranted). On a
   refusal the contain Role and binding are left to expire at their ``expires-at``, nothing else
   is deleted, the observe ones are still made fresh, and the answer is the refusal; a contain
-  regrant answers the scope, which the engine records. Never a patch: the granter holds no
-  ``update`` or ``patch``;
+  regrant answers the scope, which the engine records. It keeps the hash the contain Role held,
+  without deciding the form again: from the creation of the policy on the form is fixed (a hash
+  of another shape is ``scope_changed``). Never a patch: the granter holds no ``update`` or
+  ``patch``;
+* ``check_isolation`` (read-only, right before an action, ADR-016 item 2): reads the session's
+  contain Role, which must name the order's pod (``no_contain_role``, ``scope_changed``), and
+  decides the form again. It answers ``checked`` with the form: ``wide`` only if the Role holds a
+  hash and the reads now give wide with that same hash; narrow otherwise, with the reason
+  (``granted_narrow``, ``hash_changed`` or the reads' own). It writes nothing;
 * ``revoke``: lists the rolebindings of the namespace with the session's label and deletes each
   one whose ``roleRef`` is a session role, then the session's Roles (observe and contain), each
   with its uid as a precondition. It never touches a containment object: the isolation policy,
@@ -68,6 +81,7 @@ from typing import Any, Final, Protocol
 
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, NotFound
 from bladerunner.k8s.contain_scope import ScopeRefused, resolve_scope
+from bladerunner.k8s.isolation_form import decide_form
 from bladerunner.k8s.reaper import MAX_LIFETIME
 from bladerunner.k8s.receiver import (
     MAX_HANDLERS,
@@ -82,12 +96,14 @@ from bladerunner.k8s.session_rbac import (
     OBSERVE,
     SESSION_LABEL,
     TARGET_POD_ANNOTATION,
+    TEMPLATE_HASH_ANNOTATION,
     ContainScope,
     ListedBinding,
     Owner,
     binding_name,
     bindings_path,
     contain_role,
+    granted_hash,
     granted_scope,
     is_session_ref,
     is_session_role,
@@ -107,6 +123,12 @@ from bladerunner.policy.capability import (
     OrderRefused,
     OrderVerifier,
 )
+from bladerunner.policy.isolation import (
+    GRANTED_NARROW,
+    HASH_CHANGED,
+    WIDE,
+    IsolationChoice,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +136,8 @@ GRANT_OBSERVE: Final = "grant_observe"
 GRANT_CONTAIN: Final = "grant_contain"
 REVOKE: Final = "revoke"
 REGRANT: Final = "regrant"
-GRANT_ACTIONS: Final = frozenset({GRANT_OBSERVE, GRANT_CONTAIN, REVOKE, REGRANT})
+CHECK_ISOLATION: Final = "check_isolation"
+GRANT_ACTIONS: Final = frozenset({GRANT_OBSERVE, GRANT_CONTAIN, REVOKE, REGRANT, CHECK_ISOLATION})
 GRANT_MODES: Final = {GRANT_OBSERVE: OBSERVE, GRANT_CONTAIN: CONTAIN}
 NOTHING_TO_REGRANT: Final = "nothing_to_regrant"
 ALREADY_GRANTED: Final = "already_granted"
@@ -122,6 +145,11 @@ BINDING_MISMATCH: Final = "binding_mismatch"
 ROLE_MISMATCH: Final = "role_mismatch"
 NOT_PROMOTED: Final = "not_promoted"
 SCOPE_CHANGED: Final = "scope_changed"
+CONTAIN_IN_NAMESPACE: Final = "contain_grant_in_namespace"
+NO_CONTAIN_ROLE: Final = "no_contain_role"
+CHECKED: Final = "checked"
+# Orders that grant nothing and carry no binding expiry.
+_NO_EXPIRY: Final = frozenset({REVOKE, CHECK_ISOLATION})
 DONE: Final = frozenset({"granted", ALREADY_GRANTED, "regranted", "revoked"})
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -131,11 +159,13 @@ _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 @dataclass(frozen=True)
 class GrantOutcome:
     """What the granter answers: ``detail`` is an identifier code, never free text. A contain
-    grant also answers its ``scope`` (``ContainScope.answer``), which the engine records."""
+    grant also answers its ``scope`` (``ContainScope.answer``), which the engine records, and the
+    form of the isolation (``IsolationChoice.answer``), which ``check_isolation`` answers alone."""
 
     ok: bool
     detail: str
     scope: Mapping[str, object] | None = None
+    isolation: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         if type(self.detail) is not str or not _DETAIL.fullmatch(self.detail):
@@ -191,7 +221,7 @@ class Granter:
         if order.action == GRANT_CONTAIN and order.promoted is not True:
             return GrantOutcome(False, NOT_PROMOTED)
         expires_at = 0
-        if order.action != REVOKE:
+        if order.action not in _NO_EXPIRY:
             refusal = self._expiry_refusal(order.expires_at)
             if refusal is not None:
                 return GrantOutcome(False, refusal)
@@ -201,6 +231,8 @@ class Granter:
                 return self._grant_contain(order, expires_at)
             if order.action == REGRANT:
                 return self._regrant(order, expires_at)
+            if order.action == CHECK_ISOLATION:
+                return self._check_isolation(order)
             detail = self._carry_out(order, expires_at)
         except _Malformed:
             return GrantOutcome(False, "malformed_answer")
@@ -247,13 +279,24 @@ class Granter:
     def _grant_contain(self, order: Order, expires_at: int) -> GrantOutcome:
         """The contain Role of the scope the granter resolves itself, then its binding."""
         namespace = order.target.namespace
+        if self._other_contain(order):
+            return GrantOutcome(False, CONTAIN_IN_NAMESPACE)
         scope = resolve_scope(self._client, namespace, order.target.name, order.target.uid)
-        role = self._contain_role(order, scope, expires_at)
+        choice = decide_form(self._client, namespace, scope)
+        held = choice.hash if choice.form == WIDE else None
+        role = self._contain_role(order, scope, expires_at, held)
         try:
             self._client.create(roles_path(namespace), role)
         except Conflict:
-            if not self._same(roles_path(namespace), role):
+            # A retried grant: the Role it would make but for the hash, whose form it answers.
+            found = self._client.get(f"{roles_path(namespace)}/{role['metadata']['name']}")
+            try:
+                existing = granted_hash(found)
+            except ValueError:
                 return GrantOutcome(False, ROLE_MISMATCH)
+            if not _matches(found, role, ignore=TEMPLATE_HASH_ANNOTATION):
+                return GrantOutcome(False, ROLE_MISMATCH)
+            choice = _allowed(existing, choice)
         detail = "granted"
         try:
             self._create(order, CONTAIN, expires_at)
@@ -261,7 +304,45 @@ class Granter:
             detail = self._existing_contain(order)
         if detail == BINDING_MISMATCH:
             return GrantOutcome(False, detail)
-        return GrantOutcome(True, detail, scope.answer(order.session_id))
+        return GrantOutcome(True, detail, scope.answer(order.session_id), choice.answer())
+
+    def _other_contain(self, order: Order) -> bool:
+        """Whether a contain Role of another session is in the order's namespace."""
+        found = self._client.get(
+            roles_path(order.target.namespace), {"labelSelector": f"{MODE_LABEL}={CONTAIN}"}
+        )
+        items = found.get("items")
+        if type(items) is not list:
+            raise _Malformed
+        for item in items:
+            metadata = item.get("metadata") if type(item) is dict else None
+            labels = metadata.get("labels") if type(metadata) is dict else None
+            if type(labels) is not dict:
+                raise _Malformed
+            if labels.get(SESSION_LABEL) != order.session_id:
+                return True
+        return False
+
+    def _check_isolation(self, order: Order) -> GrantOutcome:
+        """The form the session's contain Role allows now. See the module. Writes nothing."""
+        namespace = order.target.namespace
+        try:
+            found = self._client.get(
+                f"{roles_path(namespace)}/{role_name(order.session_id, CONTAIN)}"
+            )
+            granted = granted_scope(found)
+            held = granted_hash(found)
+        except NotFound:
+            return GrantOutcome(False, NO_CONTAIN_ROLE)
+        except ValueError:
+            return GrantOutcome(False, SCOPE_CHANGED)
+        if granted.pod != Owner(order.target.name, order.target.uid):
+            return GrantOutcome(False, SCOPE_CHANGED)
+        if held is None:
+            choice = IsolationChoice.narrow(GRANTED_NARROW)  # narrow never turns wide
+        else:
+            choice = _allowed(held, decide_form(self._client, namespace, granted))
+        return GrantOutcome(True, CHECKED, None, choice.answer())
 
     def _regrant(self, order: Order, expires_at: int) -> GrantOutcome:
         """Each Role and binding of the session made fresh in its own shape. See the module."""
@@ -272,10 +353,11 @@ class Granter:
         if not modes:
             return GrantOutcome(False, NOTHING_TO_REGRANT)  # no Role without a binding to use it
         scope: ContainScope | None = None
+        held: str | None = None
         refusal: str | None = None
         if CONTAIN in modes:
             try:
-                scope = self._granted_scope(order)
+                scope, held = self._granted_scope(order)
             except ScopeRefused as exc:
                 refusal = exc.reason  # contain is left to expire; observe is still regranted
                 modes.discard(CONTAIN)
@@ -288,7 +370,7 @@ class Granter:
                 continue  # a Role is made fresh only for the binding of its mode
             self._client.delete(f"{roles}/{role.name}", uid=role.uid)
             if mode == CONTAIN and scope is not None:
-                self._client.create(roles, self._contain_role(order, scope, expires_at))
+                self._client.create(roles, self._contain_role(order, scope, expires_at, held))
             else:
                 self._create_role(order, expires_at)
         regranted = False
@@ -306,10 +388,11 @@ class Granter:
         answer = None if scope is None else scope.answer(order.session_id)
         return GrantOutcome(True, "regranted", answer)
 
-    def _granted_scope(self, order: Order) -> ContainScope:
-        """The scope the contain Role was granted on, if the order is promoted, names that Role's
-        target pod and the granter's own reads still find the same owners; ``ScopeRefused``
-        otherwise (``not_promoted``, ``scope_changed``): a regrant never widens or moves it."""
+    def _granted_scope(self, order: Order) -> tuple[ContainScope, str | None]:
+        """The scope the contain Role was granted on, and the hash it holds, if the order is
+        promoted, names that Role's target pod and the granter's own reads still find the same
+        owners; ``ScopeRefused`` otherwise (``not_promoted``, ``scope_changed``): a regrant never
+        widens or moves it, and keeps the form."""
         if order.promoted is not True:
             raise ScopeRefused(NOT_PROMOTED)
         namespace = order.target.namespace
@@ -318,8 +401,11 @@ class Granter:
                 f"{roles_path(namespace)}/{role_name(order.session_id, CONTAIN)}"
             )
             granted = granted_scope(found)
+            held = granted_hash(found)
         except (NotFound, ValueError):  # the contain Role is gone, or not in its shape
             raise ScopeRefused(SCOPE_CHANGED) from None
+        if held is not None and granted.deployment is None:
+            raise ScopeRefused(SCOPE_CHANGED)
         if granted.pod != Owner(order.target.name, order.target.uid):
             raise ScopeRefused(SCOPE_CHANGED)
         try:
@@ -332,29 +418,28 @@ class Granter:
             raise ScopeRefused(SCOPE_CHANGED) from None
         if now != granted:
             raise ScopeRefused(SCOPE_CHANGED)
-        return granted
+        return granted, held
 
-    def _contain_role(self, order: Order, scope: ContainScope, expires_at: int) -> dict[str, Any]:
+    def _contain_role(
+        self,
+        order: Order,
+        scope: ContainScope,
+        expires_at: int,
+        template_hash: str | None = None,
+    ) -> dict[str, Any]:
         return contain_role(
             session_id=order.session_id,
             namespace=order.target.namespace,
             scope=scope,
             expires_at=expires_at,
+            template_hash=template_hash,
         )
 
     def _same(self, collection: str, expected: dict[str, Any]) -> bool:
         """Whether the object of ``expected``'s name in ``collection`` is ``expected``: its labels,
         annotations, rules, roleRef and subjects, every one (a retried grant_observe, W5)."""
         found = self._client.get(f"{collection}/{expected['metadata']['name']}")
-        metadata = found.get("metadata")
-        if type(metadata) is not dict:
-            return False
-        want = expected["metadata"]
-        return (
-            metadata.get("labels") == want.get("labels")
-            and metadata.get("annotations") == want.get("annotations")
-            and all(found.get(key) == expected.get(key) for key in ("rules", "roleRef", "subjects"))
-        )
+        return _matches(found, expected)
 
     def _existing_contain(self, order: Order) -> str:
         """``already_granted`` if the session's contain binding is the one this order would
@@ -445,6 +530,37 @@ class Granter:
                 continue
             session.append(binding)
         return session
+
+
+def _matches(found: object, expected: dict[str, Any], *, ignore: str | None = None) -> bool:
+    """Whether ``found`` is ``expected``: its labels, annotations (but ``ignore``), rules,
+    roleRef and subjects, every one."""
+    metadata = found.get("metadata") if type(found) is dict else None
+    if type(found) is not dict or type(metadata) is not dict:
+        return False
+    want = expected["metadata"]
+    annotations = metadata.get("annotations")
+    wanted = want.get("annotations")
+    if ignore is not None and type(annotations) is dict and type(wanted) is dict:
+        annotations = {k: v for k, v in annotations.items() if k != ignore}
+        wanted = {k: v for k, v in wanted.items() if k != ignore}
+    return (
+        metadata.get("labels") == want.get("labels")
+        and annotations == wanted
+        and all(found.get(key) == expected.get(key) for key in ("rules", "roleRef", "subjects"))
+    )
+
+
+def _allowed(held: str | None, choice: IsolationChoice) -> IsolationChoice:
+    """The form a contain Role that holds ``held`` allows, given the reads' ``choice``: wide only
+    if both are wide with the same hash; a narrow choice keeps its own reason."""
+    if choice.form != WIDE:
+        return choice
+    if held is None:
+        return IsolationChoice.narrow(GRANTED_NARROW)
+    if held != choice.hash:
+        return IsolationChoice.narrow(HASH_CHANGED)
+    return choice
 
 
 def make_server(

@@ -26,7 +26,10 @@ resource, fixed verbs, no wildcard and, but for ``create``, one ``resourceName``
 on the HPA that scales it, ``get`` and ``delete`` on the session's isolation policy
 ``br-<session>-isolate`` and ``create`` on ``crd.projectcalico.org`` network policies (RBAC cannot
 name a ``create``; the ``bladerunner-isolation-policy`` admission policy pins it). An owner that
-does not exist has no rule. The names and uids are annotations of the Role.
+does not exist has no rule. The names and uids are annotations of the Role, and so is the
+``pod-template-hash`` of the wide isolation form when the granter decided it
+(``bladerunner.io/pod-template-hash``, ADR-016 item 2): with it admission accepts the wide
+selector for that session, without it only the narrow one.
 
 The admission policies ``bladerunner-session-rolebinding`` and ``bladerunner-session-role``
 refuse any other shape, and any ``expires-at`` more than 8 hours after the object's
@@ -52,6 +55,7 @@ ISOLATION_ANNOTATION: Final = "bladerunner.io/isolation-policy"
 OWNER_REPLICASET_ANNOTATION: Final = "bladerunner.io/owner-replicaset"
 OWNER_DEPLOYMENT_ANNOTATION: Final = "bladerunner.io/owner-deployment"
 HPA_ANNOTATION: Final = "bladerunner.io/hpa"
+TEMPLATE_HASH_ANNOTATION: Final = "bladerunner.io/pod-template-hash"
 CALICO_GROUP: Final = "crd.projectcalico.org"
 SESSION_ROLE_PREFIX: Final = "bladerunner-session-"
 SYSTEM_NAMESPACE: Final = "bladerunner-system"
@@ -66,6 +70,7 @@ _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
 _SESSION_ROLE: Final = re.compile(r"^br-hs-[0-9a-f]{16}-(observe|contain)$")
+_TEMPLATE_HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")
 
 
 def role_name(session_id: str, mode: str = OBSERVE) -> str:
@@ -274,10 +279,22 @@ class ContainScope:
 
 
 def contain_role(
-    *, session_id: str, namespace: str, scope: ContainScope, expires_at: int
+    *,
+    session_id: str,
+    namespace: str,
+    scope: ContainScope,
+    expires_at: int,
+    template_hash: str | None = None,
 ) -> dict[str, Any]:
-    """The contain Role of ``session_id`` (ADR-015 item 5): its rules name ``scope`` only."""
+    """The contain Role of ``session_id`` (ADR-015 item 5): its rules name ``scope`` only. With
+    ``template_hash`` (the wide isolation form, ADR-016 item 2) it carries it as an annotation."""
     if type(scope) is not ContainScope:
+        raise ValueError("bad parts for a session object")
+    if template_hash is not None and (
+        type(template_hash) is not str
+        or not _TEMPLATE_HASH.fullmatch(template_hash)
+        or scope.deployment is None
+    ):
         raise ValueError("bad parts for a session object")
     _check_parts(session_id, namespace, scope.pod.name, expires_at)
     metadata = _metadata(
@@ -305,6 +322,8 @@ def contain_role(
         annotations[key] = owner.name
         annotations[f"{key}-uid"] = owner.uid
         rules.append(rule(group, resource, verbs, owner.name))
+    if template_hash is not None:
+        annotations[TEMPLATE_HASH_ANNOTATION] = template_hash
     rules.append(rule(CALICO_GROUP, "networkpolicies", ["get", "delete"], isolate))
     rules.append(rule(CALICO_GROUP, "networkpolicies", ["create"], None))
     return {
@@ -340,6 +359,21 @@ def granted_scope(role: object) -> ContainScope:
         deployment=owner(OWNER_DEPLOYMENT_ANNOTATION, f"{OWNER_DEPLOYMENT_ANNOTATION}-uid"),
         hpa=owner(HPA_ANNOTATION, f"{HPA_ANNOTATION}-uid"),
     )
+
+
+def granted_hash(role: object) -> str | None:
+    """The ``pod-template-hash`` a contain Role holds (the wide form), None if it holds none (the
+    narrow form), or ``ValueError`` for a value of another shape. A regrant keeps it as it is."""
+    metadata = role.get("metadata") if type(role) is dict else None
+    annotations = metadata.get("annotations") if type(metadata) is dict else None
+    if type(annotations) is not dict:
+        raise ValueError("not a contain Role")
+    found = annotations.get(TEMPLATE_HASH_ANNOTATION)
+    if found is None:
+        return None
+    if type(found) is not str or not _TEMPLATE_HASH.fullmatch(found):
+        raise ValueError("a pod-template-hash of another shape")
+    return found
 
 
 @dataclass(frozen=True)

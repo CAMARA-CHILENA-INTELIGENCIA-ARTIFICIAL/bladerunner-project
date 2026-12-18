@@ -206,6 +206,9 @@ def make_order_server(
             scope = getattr(outcome, "scope", None)  # a contain grant's (ADR-015 item 5)
             if scope is not None:
                 answer["scope"] = dict(scope)
+            isolation = getattr(outcome, "isolation", None)  # its form (ADR-016 item 2)
+            if isolation is not None:
+                answer["isolation"] = dict(isolation)
             self._answer(200, answer)
 
         def _answer(self, status: int, value: object) -> None:

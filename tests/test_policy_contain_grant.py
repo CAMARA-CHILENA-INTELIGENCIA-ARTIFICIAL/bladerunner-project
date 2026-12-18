@@ -237,6 +237,8 @@ def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> N
             self.calls.append(("GET", path, query))
             if path == f"/api/v1/namespaces/agents/pods/{POD.name}":  # the granter's own read
                 return {"metadata": {"name": POD.name, "uid": POD.uid}}
+            if path.endswith("/roles"):  # the contain Roles of the namespace: none of another
+                return {"items": []}
             return self.made[path]
 
     api = Api()

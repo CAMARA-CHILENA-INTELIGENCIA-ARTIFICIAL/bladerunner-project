@@ -41,6 +41,7 @@ from bladerunner.policy.actuators import (
     GuardedActuator,
 )
 from bladerunner.policy.capability import ACTION_DEADLINE_S, ACTUATOR_CLIENT_TIMEOUT_S
+from bladerunner.policy.isolation import IsolationChoice
 from bladerunner.policy.models import ActionName, Rung
 
 logger = logging.getLogger(__name__)
@@ -92,9 +93,9 @@ def post_envelope(host: str, port: int, envelope: bytes, timeout_s: float) -> tu
 
 def post_grant_envelope(
     host: str, port: int, envelope: bytes, timeout_s: float
-) -> tuple[bool, str, dict[str, object] | None]:
-    """``post_envelope`` for the granter: its answer may also carry a contain grant's scope
-    (``read_grant_answer``)."""
+) -> tuple[bool, str, dict[str, object] | None, dict[str, object] | None]:
+    """``post_envelope`` for the granter: its answer may also carry a contain grant's scope and
+    the form of the isolation (``read_grant_answer``)."""
     return read_grant_answer(_post(host, port, envelope, timeout_s))
 
 
@@ -119,31 +120,40 @@ def _named(value: object, *, optional: bool) -> dict[str, str] | None:
     return {"name": value["name"], "uid": value["uid"]}
 
 
-def read_grant_answer(answer: object) -> tuple[bool, str, dict[str, object] | None]:
-    """``(ok, detail, scope)`` of a granter's answer, or ``ValueError``. Only a grant that was
-    made carries a scope (ADR-015 item 5): the target pod, its ReplicaSet, Deployment and HPA (each
-    a name and a uid, or None) and the session's isolation policy."""
+def read_grant_answer(
+    answer: object,
+) -> tuple[bool, str, dict[str, object] | None, dict[str, object] | None]:
+    """``(ok, detail, scope, isolation)`` of a granter's answer, or ``ValueError``. Only a grant
+    that was made carries a scope (ADR-015 item 5): the target pod, its ReplicaSet, Deployment and
+    HPA (each a name and a uid, or None) and the session's isolation policy. Only an ok carries
+    the form of the isolation (ADR-016 item 2): ``wide`` with the hash, or ``narrow`` with the
+    reason (``policy.isolation.IsolationChoice``)."""
     if (
         type(answer) is not dict
-        or not set(answer) <= {"ok", "detail", "scope"}
+        or not set(answer) <= {"ok", "detail", "scope", "isolation"}
         or type(answer.get("ok")) is not bool
         or type(answer.get("detail")) is not str
         or not _DETAIL.fullmatch(answer["detail"])
     ):
         raise ValueError("the receiver's answer is malformed")
+    isolation = None
+    if "isolation" in answer:
+        if answer["ok"] is not True:
+            raise ValueError("the isolation form comes with an ok only")
+        isolation = IsolationChoice.read(answer["isolation"]).answer()
     if "scope" not in answer:
-        return answer["ok"], answer["detail"], None
+        return answer["ok"], answer["detail"], None, isolation
     scope = answer["scope"]
     if answer["ok"] is not True or type(scope) is not dict or set(scope) != _SCOPE_KEYS:
         raise ValueError("the scope is malformed")
-    isolation = scope["isolation_policy"]
-    if type(isolation) is not str or not _ISOLATION.fullmatch(isolation):
+    policy = scope["isolation_policy"]
+    if type(policy) is not str or not _ISOLATION.fullmatch(policy):
         raise ValueError("the scope's isolation policy is malformed")
     read: dict[str, object] = {"pod": _named(scope["pod"], optional=False)}
     for key in ("replicaset", "deployment", "hpa"):
         read[key] = _named(scope[key], optional=True)
-    read["isolation_policy"] = isolation
-    return True, answer["detail"], read
+    read["isolation_policy"] = policy
+    return True, answer["detail"], read, isolation
 
 
 def _post(host: str, port: int, envelope: bytes, timeout_s: float) -> object:

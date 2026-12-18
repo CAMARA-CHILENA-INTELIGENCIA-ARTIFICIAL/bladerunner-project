@@ -201,11 +201,12 @@ def test_grant_contain_creates_the_contain_role_then_its_binding() -> None:
     spy = SpyClient({pod: {"metadata": {"name": "agent-0", "uid": POD.uid}}})
     assert _granter(spy).perform(_envelope("grant_contain", UNTIL)).ok
     assert [(method, path) for method, path, _ in spy.calls] == [
+        ("GET", ROLES),  # no contain Role of another session in the namespace
         ("GET", pod),
         ("POST", ROLES),
         ("POST", BINDINGS),
     ]
-    assert spy.calls[1][2]["metadata"]["name"] == role_name(SESSION, "contain")
+    assert spy.calls[2][2]["metadata"]["name"] == role_name(SESSION, "contain")
 
 
 def test_revoke_deletes_the_session_roles_after_the_bindings() -> None:

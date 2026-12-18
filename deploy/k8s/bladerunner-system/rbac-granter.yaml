@@ -15,6 +15,9 @@
 # - pods, replicasets, deployments (get) and horizontalpodautoscalers (list): the reads with which
 #   it resolves what a contain grant names, never from the order (ADR-015 item 5). get on pods
 #   lets it read the literal env of the pods it may hunt (SECURITY.md).
+# - pods and replicasets (list): to decide the form of a session's isolation (ADR-016 items 1
+#   and 2), each list filtered by label and bounded to 500 items; one that does not fit gives the
+#   narrow form. It could already read any of these pods by name.
 # - No cluster role: the namespace-wide bladerunner-session-contain is gone.
 # Declared (SECURITY.md): it can delete other rolebindings and roles of these namespaces, a
 # denial of service, not an escalation.
@@ -34,10 +37,10 @@ rules:
     verbs: ["create", "delete", "get", "list", "escalate", "bind"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get"]
+    verbs: ["get", "list"]
   - apiGroups: ["apps"]
     resources: ["replicasets"]
-    verbs: ["get"]
+    verbs: ["get", "list"]
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get"]
