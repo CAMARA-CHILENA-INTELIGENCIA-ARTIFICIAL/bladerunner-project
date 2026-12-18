@@ -140,6 +140,11 @@ _SESSION_TYPES = (
 _CCHIA_TYPES = ("cchia_assessment", "cchia_unavailable")
 # An abort or an expiry waits for nobody: it never runs the assessment, it records why not.
 _NO_AFTER_PASS = {Event.ABORT: "aborted", Event.TTL_EXPIRED: "expired"}
+# The after-pass ends this long before the TTL, on whichever clock is shorter, so the seal and the
+# revoke still fall within the session's rights; with less than the minimum left it does not run
+# (``ttl_short``, ADR-017 item 5).
+AFTER_PASS_MARGIN_S = 5.0
+AFTER_PASS_MIN_S = 10.0
 
 # Source of the events that the session writes about its sensors: that one gave no data
 # (``record_unavailable``) or went over a limit.
@@ -383,13 +388,22 @@ class Assessor(Protocol):
 
     It returns the type, ``cchia_assessment`` or ``cchia_unavailable``, and the payload of the
     session event. Whatever it raises or returns otherwise is recorded as ``cchia_unavailable``.
-    It runs with the session's lock held, so it must end: it bounds its own time. ``before`` runs
-    when the session opens and ``after`` on a normal close only: an abort or an expiry never waits
-    for it, and records ``cchia_unavailable`` with ``reason`` ``aborted`` or ``expired``.
+    It runs with the session's lock held, so it must end: it bounds its own time, and never past
+    ``deadline_s`` when that is not None (the after-pass's share of the TTL, ADR-017). Any other
+    call on the session meanwhile is refused at once. ``cancel`` is set by an abort: the run must
+    stop at once. ``before`` runs when the session opens and ``after`` on a normal close only: an
+    abort or an expiry never waits for it, and records ``cchia_unavailable`` with ``reason``
+    ``aborted`` or ``expired``.
     """
 
     def __call__(
-        self, phase: str, info: SessionInfo, recorder: Recorder
+        self,
+        phase: str,
+        info: SessionInfo,
+        recorder: Recorder,
+        *,
+        deadline_s: float | None = None,
+        cancel: threading.Event | None = None,
     ) -> tuple[str, Mapping[str, object]]: ...
 
 
@@ -719,6 +733,9 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
         self._on_normalized = on_normalized
         self._max_extension = min(max_extension, MAX_EXTENSION)
         self._lock = threading.RLock()
+        # Set by an abort, without the lock: a CCHIA run in progress stops (ADR-017 item 6).
+        self._assess_cancel = threading.Event()
+        self._assessing: int | None = None  # the thread running the assessor, while it runs
         self._busy = False
         # The session is closed if either of these says so, and neither can be undone:
         # the table has no way out of CLOSED, and a request is never withdrawn.
@@ -1075,6 +1092,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
         request = (Event.ABORT, actor, detail)
         if self._position is not State.CLOSED:
             self._closing.append(request)  # closed from here on
+            self._assess_cancel.set()  # a CCHIA run in progress is killed, never waited for
             self._cancel_action()  # no lock and no write: the actuator stops before it starts
             self._recorder.stop_redaction()  # a kill, never a wait
         if not self._closing or self._closing[0] is not request:
@@ -1151,7 +1169,12 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
     # --- One operation at a time ---
 
     def _run(self, operation: Callable[[], T], rejection: type[Exception]) -> T:
-        """Run one operation. A call that arrives in the middle of another is rejected."""
+        """Run one operation. A call that arrives in the middle of another is rejected; so is one
+        from another thread while the assessor runs, at once and without waiting for the lock."""
+        assessing = self._assessing
+        if assessing is not None and assessing != threading.get_ident():
+            logger.warning("%s: rejected a call during the CCHIA pass", self._info.session_id)
+            raise rejection("another operation is in progress")
         with self._lock:
             if self._busy:
                 logger.warning("%s: rejected a nested operation", self._info.session_id)
@@ -1632,11 +1655,34 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
             self._failed_rung = None  # a failed rung is retried on its own proposal only
 
     def _assess(self, phase: str) -> None:
-        """Run the assessor, if there is one, and record what it found or that it gave nothing."""
+        """Run the assessor, if there is one, and record what it found or that it gave nothing.
+
+        The after-pass gets what is left of the TTL minus ``AFTER_PASS_MARGIN_S``; with less than
+        ``AFTER_PASS_MIN_S`` it does not run and records ``ttl_short``."""
         if self._assessor is None:
             return
+        deadline_s = None
+        if phase == "after":
+            left = min(
+                (self._expires_at - self._clock.now()).total_seconds(),
+                self._deadline - self._clock.monotonic(),
+            )
+            deadline_s = left - AFTER_PASS_MARGIN_S
+            if deadline_s < AFTER_PASS_MIN_S:
+                self._skip_assess("ttl_short")
+                return
         try:
-            kind, found = self._assessor(phase, self._info, self._recorder)
+            self._assessing = threading.get_ident()
+            try:
+                kind, found = self._assessor(
+                    phase,
+                    self._info,
+                    self._recorder,
+                    deadline_s=deadline_s,
+                    cancel=self._assess_cancel,
+                )
+            finally:
+                self._assessing = None
             if kind not in _CCHIA_TYPES:
                 raise ValueError("the assessor returned another event type")
             payload: dict[str, object] = {**dict(found), "phase": phase}

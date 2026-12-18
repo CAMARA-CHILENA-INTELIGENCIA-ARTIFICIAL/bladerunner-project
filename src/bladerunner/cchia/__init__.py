@@ -11,9 +11,11 @@ CCHIA only observes: nothing it writes reaches the policy engine or any actuator
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import shutil
 import sys
+import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -38,16 +40,30 @@ def default_config(root: Path, **overrides: Any) -> CchiaConfig:
     return CchiaConfig(python=python, entry=entry, **overrides)
 
 
+PHASES = ("before", "after")
+
+
 class CchiaAssessor:
-    """Run CCHIA for a session phase and return the event the session records."""
+    """Run CCHIA for a session phase and return the event the session records.
+
+    Each run gets the shortest of ``config.deadline_s``, the phase's entry in ``deadlines`` and the
+    session's ``deadline_s`` (its TTL, ADR-017), and the session's ``cancel``: an abort kills it.
+    """
 
     def __init__(
         self,
         config: CchiaConfig,
         *,
         schema: dict[str, Any] | None = None,
-        runner: Callable[[CchiaConfig, Path, str], RunResult] = run,
+        runner: Callable[..., RunResult] = run,
+        deadlines: Mapping[str, float] | None = None,
     ) -> None:
+        found = dict(deadlines or {})
+        if set(found) - set(PHASES) or not all(
+            type(value) in (int, float) and 0 < value < float("inf") for value in found.values()
+        ):
+            raise ValueError("deadlines must map before or after to a positive number of seconds")
+        self._deadlines = found
         self._config = config
         # Loaded and checked once, before any run: CCHIA (or a changed worktree) cannot change
         # the schema that its own output is validated against. ValueError if it is unusable.
@@ -55,7 +71,13 @@ class CchiaAssessor:
         self._run = runner
 
     def __call__(
-        self, phase: str, info: SessionInfo, recorder: Recorder
+        self,
+        phase: str,
+        info: SessionInfo,
+        recorder: Recorder,
+        *,
+        deadline_s: float | None = None,
+        cancel: threading.Event | None = None,
     ) -> tuple[str, Mapping[str, object]]:
         if not isinstance(recorder, EvidenceStore):
             return _unavailable("no_evidence_store")
@@ -65,7 +87,9 @@ class CchiaAssessor:
             return _unavailable("output_unavailable")
         done: RunResult | None = None
         try:
-            done = self._run(self._config, output, info.scope.namespace)
+            done = self._run(
+                self._phase_config(phase, deadline_s), output, info.scope.namespace, cancel=cancel
+            )
         except Exception:  # noqa: BLE001 - a runner failure is no evidence, never a broken seal
             done = RunResult("error", None, output)
         finally:
@@ -80,6 +104,12 @@ class CchiaAssessor:
         if done.outcome != "completed":
             return _unavailable(done.outcome)
         return ASSESSMENT, _ingest.ingest(output, self._schema).payload(phase)
+
+    def _phase_config(self, phase: str, deadline_s: float | None) -> CchiaConfig:
+        limits = [self._config.deadline_s, self._deadlines.get(phase, float("inf"))]
+        if deadline_s is not None:
+            limits.append(deadline_s)
+        return dataclasses.replace(self._config, deadline_s=min(limits))
 
 
 def _account(

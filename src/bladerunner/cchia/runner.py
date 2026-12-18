@@ -46,6 +46,8 @@ import signal
 import subprocess  # nosec B404 - fixed argv lists, never a shell
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -98,7 +100,7 @@ class CchiaConfig:
 
 @dataclasses.dataclass(frozen=True)
 class RunResult:
-    """``outcome``: completed, failed, timeout, error, output_exists or not_started."""
+    """``outcome``: completed, failed, timeout, cancelled, error, output_exists or not_started."""
 
     outcome: str
     returncode: int | None
@@ -311,11 +313,14 @@ def run(
     namespace: str,
     *,
     tree_factory: Callable[[], ProcessTree] = default_tree,
+    cancel: threading.Event | None = None,
 ) -> RunResult:
     """Run CCHIA once into ``output``, which must not exist; its parent must.
 
     It never raises once ``output`` exists: every failure is an outcome, so the caller can always
-    account for what is in it.
+    account for what is in it. When ``cancel`` is set (an abort, ADR-017 item 6) the run's whole
+    tree is killed within ``CANCEL_POLL_S`` and the outcome is ``cancelled``; set before the start,
+    nothing starts.
     """
     pin = pinned_kubectl_sha256() if config.collectors else None
     if config.collectors and (config.kubectl is None or pin is None):
@@ -326,6 +331,8 @@ def run(
         return RunResult("output_exists", None, output)
     except OSError:
         return RunResult("not_started", None, output)
+    if cancel is not None and cancel.is_set():
+        return RunResult("cancelled", None, output)
     try:
         with tempfile.TemporaryDirectory(prefix="cchia-", ignore_cleanup_errors=True) as work:
             target = Path(work) / "target"
@@ -338,7 +345,15 @@ def run(
                 if kubectl_dir is None:
                     return RunResult("not_started", None, output, "kubectl_sha256_mismatch")
             return _run_in(
-                config, output, namespace, Path(work), target, kubectl_dir, temp_dir, tree_factory
+                config,
+                output,
+                namespace,
+                Path(work),
+                target,
+                kubectl_dir,
+                temp_dir,
+                tree_factory,
+                cancel,
             )
     except Exception:  # noqa: BLE001 - the output exists: the caller must get an outcome
         return RunResult("error", None, output)
@@ -356,6 +371,32 @@ def _stage_kubectl(config: CchiaConfig, folder: Path, pin: str) -> Path | None:
     return folder if digest == pin.lower() else None
 
 
+CANCEL_POLL_S = 0.05
+
+
+class _Cancelled(Exception):
+    """The run's ``cancel`` was set."""
+
+
+def _wait(
+    process: subprocess.Popen[bytes], deadline_s: float, cancel: threading.Event | None
+) -> int:
+    """The exit code within ``deadline_s``; ``_Cancelled`` as soon as ``cancel`` is set."""
+    if cancel is None:
+        return process.wait(timeout=deadline_s)
+    end = time.monotonic() + deadline_s
+    while True:
+        if cancel.is_set():
+            raise _Cancelled
+        left = end - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(process.args, deadline_s)
+        try:
+            return process.wait(timeout=min(CANCEL_POLL_S, left))
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def _run_in(
     config: CchiaConfig,
     output: Path,
@@ -365,6 +406,7 @@ def _run_in(
     kubectl_dir: Path | None,
     temp_dir: Path,
     tree_factory: Callable[[], ProcessTree],
+    cancel: threading.Event | None = None,
 ) -> RunResult:
     try:
         tree = tree_factory()
@@ -386,7 +428,9 @@ def _run_in(
             return RunResult("not_started", None, output)
         try:
             tree.attach(process)
-            code = process.wait(timeout=config.deadline_s)
+            code = _wait(process, config.deadline_s, cancel)
+        except _Cancelled:
+            return RunResult("cancelled", None, output)
         except subprocess.TimeoutExpired:
             return RunResult("timeout", None, output)
         except OSError:
