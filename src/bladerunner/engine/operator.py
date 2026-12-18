@@ -348,12 +348,15 @@ class Operations:
         extra = _seconds(args, "extra_s", MAX_EXTENSION)
         approval = _approval(args)
         try:
-            self._sessions.extend(session_id, extra, actor=actor, approval=approval)
+            regrant = self._sessions.extend(session_id, extra, actor=actor, approval=approval)
         except KeyError:
             raise RequestRefused("no_session") from None
         except ExtensionRejected:
             raise RequestRefused("extension_rejected") from None
-        return {"expires_at": session.expires_at.isoformat()}
+        reply: dict[str, object] = {"expires_at": session.expires_at.isoformat()}
+        if regrant is not None:  # a session that holds contain: what its regrant answered
+            reply["contain_regrant"] = {"answer": regrant[0], "outcome": regrant[1]}
+        return reply
 
     # --- proposals ---
 

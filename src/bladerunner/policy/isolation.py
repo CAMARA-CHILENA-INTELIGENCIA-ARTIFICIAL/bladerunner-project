@@ -30,6 +30,8 @@ REPLICAS_NOT_ONE: Final = "replicas_not_one"
 ROLLOUT_IN_PROGRESS: Final = "rollout_in_progress"
 OTHER_REPLICASET_ACTIVE: Final = "other_replicaset_active"
 NO_TEMPLATE_HASH: Final = "no_template_hash"  # the ReplicaSet has no usable hash label
+# The ReplicaSet's hash label is not the hash its (immutable) selector holds.
+TEMPLATE_HASH_MISMATCH: Final = "template_hash_mismatch"
 HASH_SHARED: Final = "hash_shared"  # a pod of another owner has the same hash
 TWO_LIVE_PODS: Final = "two_live_pods"  # the ReplicaSet has two live pods
 LIST_TOO_LONG: Final = "list_too_long"
@@ -40,6 +42,10 @@ GRANTED_NARROW: Final = "granted_narrow"  # the contain Role holds no hash: it n
 HASH_CHANGED: Final = "hash_changed"  # the check found another hash than the Role's
 NO_ANSWER: Final = "no_answer"  # the check before the action got no usable answer
 ISOLATION_UNKNOWN: Final = "isolation_unknown"  # the grant answered no form
+NO_GRANTER: Final = "no_granter"  # an engine with no grant sender: nothing decided a form
+# The granter refuses a contain grant, and the engine a promotion, while another session holds a
+# contain grant in the namespace (ADR-016 item 3).
+CONTAIN_IN_NAMESPACE: Final = "contain_grant_in_namespace"
 
 _CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")  # as ``policy.capability`` reads a hash

@@ -91,9 +91,8 @@ from bladerunner.policy.engine import (
     EngineError,
     PolicyEngine,
 )
-from bladerunner.policy.grants import GRANTED, GrantSender
-
-CONTAIN_IN_NAMESPACE: Final = "contain_grant_in_namespace"
+from bladerunner.policy.grants import GRANTED, QUEUED, GrantSender
+from bladerunner.policy.isolation import CONTAIN_IN_NAMESPACE
 from bladerunner.policy.loader import Policy
 
 logger = logging.getLogger(__name__)
@@ -585,12 +584,18 @@ class EngineSessions:
 
     def extend(
         self, session_id: str, extra: timedelta, *, actor: str, approval: ApprovalRequest
-    ) -> None:
+    ) -> tuple[str, str] | None:
         """Extend the session's TTL (``ExtensionRejected`` if refused), then regrant its
         bindings until the new expiry. A session that holds contain is regranted marked promoted,
         and the granter's answer is waited for and recorded (``contain_regrant``) with the scope
         it answered: a regrant never moves it. If it was not granted, contain ends at its old
-        expiry: ``GrantSender.contain_granted`` is False from then on, and no action runs."""
+        expiry: ``GrantSender.contain_granted`` is False from then on, and no action runs.
+
+        Returns the answer to the contain regrant and its outcome, or None for a session that
+        holds no contain. A regrant held back by an action of the session (ADR-016 item 3) is
+        not waited for past ``GRANT_WAIT_S``, since the operator's call has a deadline: the
+        answer is then ``queued`` (``regrant_queued``), and ``contain_regrant`` is recorded when
+        the granter answers."""
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
@@ -600,15 +605,23 @@ class EngineSessions:
         until = int(session.expires_at.timestamp())
         if not self._grants.contain_granted(session_id):
             self._grants.regrant(session_id, until)
-            return
-        answer, outcome = self._grants.ask_regrant(session_id, until, wait_s=GRANT_WAIT_S)
-        scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
-        try:
-            session.record_contain_regrant(answer, outcome, until, scope)
-        except (PromotionRejected, EvidenceError) as exc:
-            logger.error(
-                "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
-            )
+            return None
+
+        def record(answer: str, outcome: str) -> None:
+            scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
+            try:
+                session.record_contain_regrant(answer, outcome, until, scope)
+            except (PromotionRejected, EvidenceError) as exc:
+                logger.error(
+                    "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
+                )
+
+        answer, outcome = self._grants.ask_regrant(
+            session_id, until, wait_s=GRANT_WAIT_S, on_late=record
+        )
+        if answer != QUEUED:
+            record(answer, outcome)
+        return answer, outcome
 
     def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> tuple[str, str]:
         """Promote the session to ``enforce`` with a signed ``promote_enforce`` approval

@@ -42,7 +42,8 @@ D = TypeVar("D", bound=GatedDecision)
 _UNVERIFIED = "unverified"
 # What the narrow form does not cover (ADR-016 item 4); its event type is in ``ISOLATION_TYPES``.
 REPLACEMENT_NOT_COVERED: Final = "replacement_not_covered"
-_ISOLATION_SOURCES: Final = frozenset({"granted", "checked", "fixed"})
+# ``engine``: an engine with no grant sender, which declares the narrow form itself.
+_ISOLATION_SOURCES: Final = frozenset({"granted", "checked", "fixed", "engine"})
 _TEMPLATE_HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")
 
 
@@ -270,8 +271,8 @@ class _EngineGate:
     ) -> None:
         """Write the form of the isolation for the authorized decision, before its actuator is
         called (ADR-016 items 2 and 4): ``isolation_form`` with ``form``, ``hash``, ``reason`` and
-        where it came from (``granted``, ``checked`` or ``fixed``), and, for the narrow form,
-        ``replacement_not_covered`` with its reason."""
+        where it came from (``granted``, ``checked``, ``fixed``, or ``engine`` for an engine with
+        no grant sender), and, for the narrow form, ``replacement_not_covered`` with its reason."""
         _session._require_text("actor", actor)
         actor = _session._recordable(actor)
         payload = _isolation_payload(isolation, source)

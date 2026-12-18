@@ -5,16 +5,22 @@
 ``decide_form`` reads, with the granter's own rights and never from the order, starting from the
 scope it resolved (``k8s.contain_scope``):
 
-1. the ReplicaSet of the scope (``GET``): same uid, still controlled by the scope's Deployment, and
-   its ``pod-template-hash`` label, read from the label and never from the suffix of its name;
+1. the ReplicaSet of the scope (``GET``): same uid, still controlled by the scope's Deployment,
+   one replica in its spec and at most one in its status, and its ``pod-template-hash`` label,
+   read from the label and never from the suffix of its name. The label can be patched and its
+   selector cannot: the label must be the hash the selector holds (``template_hash_mismatch``
+   otherwise), which is the one every replacement carries;
 2. the Deployment (``GET``): same uid, ``spec.replicas`` 1, and no rollout in progress:
    ``status.observedGeneration`` equal to ``metadata.generation``, ``status.replicas`` and
    ``status.updatedReplicas`` 1. Readiness is not asked for: the suspect controls it;
 3. the ReplicaSets of the namespace (``LIST``, filtered by the Deployment's ``matchLabels``): no
    other one controlled by the Deployment has replicas, in its spec or its status;
-4. the pods of the namespace with that hash (``LIST``, filtered by the label): each is owned by
-   the scope's ReplicaSet, by uid, whatever its phase (the target and its replacements, not other
-   pods), and at most one of them is live (neither ``Failed`` nor ``Succeeded``).
+4. the live pods of the namespace with that hash (``LIST``, filtered by the label and by a field
+   selector that leaves out ``Failed`` and ``Succeeded``): each is owned by the scope's
+   ReplicaSet, by uid (the target and its replacements, not other pods), and at most one of them
+   is listed. An ended pod is not isolated by either form, so it changes nothing of what the wide
+   policy covers; listing it would let a suspect that evicts itself again and again fill the list
+   and force the narrow form by itself.
 
 All of it gives ``wide`` with the hash. Anything else is ``narrow`` with its reason; so is an API
 error (``read_failed``), an answer of another shape (``malformed_answer``) and a list that does
@@ -40,6 +46,7 @@ from bladerunner.policy.isolation import (
     READ_FAILED,
     REPLICAS_NOT_ONE,
     ROLLOUT_IN_PROGRESS,
+    TEMPLATE_HASH_MISMATCH,
     TWO_LIVE_PODS,
     IsolationChoice,
     is_template_hash,
@@ -48,6 +55,7 @@ from bladerunner.policy.isolation import (
 TEMPLATE_HASH_LABEL: Final = "pod-template-hash"
 LIST_LIMIT: Final = 500
 _ENDED: Final = frozenset({"Failed", "Succeeded"})
+LIVE_ONLY: Final = "status.phase!=Failed,status.phase!=Succeeded"
 
 
 class ReadClient(Protocol):
@@ -85,6 +93,16 @@ def _wide_hash(client: ReadClient, namespace: str, replicaset: Owner, deployment
     template_hash = _labels(rs).get(TEMPLATE_HASH_LABEL)
     if not is_template_hash(template_hash):
         raise _Narrow(NO_TEMPLATE_HASH)
+    rs_spec = _part(rs, "spec")
+    selected = _part(_part(rs_spec, "selector"), "matchLabels").get(TEMPLATE_HASH_LABEL)
+    if selected is None:
+        raise _Narrow(NO_TEMPLATE_HASH)
+    if selected != template_hash:
+        raise _Narrow(TEMPLATE_HASH_MISMATCH)
+    if _count(rs_spec, "replicas", default=None) != 1:
+        raise _Narrow(REPLICAS_NOT_ONE)
+    if (_count(_part(rs, "status", optional=True), "replicas") or 0) > 1:
+        raise _Narrow(REPLICAS_NOT_ONE)
     found = client.get(apps_path(namespace, "deployments", deployment.name))
     if not _is(found, deployment):
         raise _Narrow(OWNER_CHANGED)
@@ -108,14 +126,17 @@ def _wide_hash(client: ReadClient, namespace: str, replicaset: Owner, deployment
             raise _Narrow(OTHER_REPLICASET_ACTIVE)
     live = 0
     pods = _list(
-        client, f"/api/v1/namespaces/{namespace}/pods", {TEMPLATE_HASH_LABEL: template_hash}
+        client,
+        f"/api/v1/namespaces/{namespace}/pods",
+        {TEMPLATE_HASH_LABEL: template_hash},
+        LIVE_ONLY,
     )
     for pod in pods:
         owner = controller_of(pod)
         if owner is None or owner[1] != "ReplicaSet" or owner[3] != replicaset.uid:
             raise _Narrow(HASH_SHARED)
         if _part(pod, "status", optional=True).get("phase") not in _ENDED:
-            live += 1
+            live += 1  # an API that ignored the field selector is still read right
     if live > 1:
         raise _Narrow(TWO_LIVE_PODS)
     return str(template_hash)
@@ -155,9 +176,9 @@ def _count(part: Mapping[str, Any], key: str, default: int | None = 0) -> int | 
     return value
 
 
-def _list(client: ReadClient, path: str, labels: object) -> list[object]:
-    """The items of a list filtered by ``labels`` (a ``matchLabels``), bounded by
-    ``LIST_LIMIT``: ``_Narrow`` (``list_too_long``) if it does not fit."""
+def _list(client: ReadClient, path: str, labels: object, fields: str | None = None) -> list[object]:
+    """The items of a list filtered by ``labels`` (a ``matchLabels``) and ``fields`` (a field
+    selector), bounded by ``LIST_LIMIT``: ``_Narrow`` (``list_too_long``) if it does not fit."""
     if type(labels) is not dict or not all(
         type(k) is str and type(v) is str for k, v in labels.items()
     ):
@@ -165,6 +186,9 @@ def _list(client: ReadClient, path: str, labels: object) -> list[object]:
     query = {"limit": str(LIST_LIMIT)}
     if labels:
         query = {"labelSelector": ",".join(f"{k}={v}" for k, v in labels.items()), **query}
+    if fields is not None:
+        query = {**{k: v for k, v in query.items() if k != "limit"}, "fieldSelector": fields}
+        query["limit"] = str(LIST_LIMIT)
     found = client.get(path, query)
     items = found.get("items") if type(found) is dict else None
     metadata = found.get("metadata", {}) if type(found) is dict else None

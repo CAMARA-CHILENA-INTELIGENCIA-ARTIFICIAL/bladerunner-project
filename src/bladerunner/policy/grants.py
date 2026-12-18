@@ -34,8 +34,9 @@ One contain grant lives per namespace (ADR-016 item 3): ``contain_live_in`` says
 other than the one asking holds one, from the moment its contain order leaves until its revoke is
 acknowledged or its binding expires. A contain regrant of a session never runs while an action of
 that session holds the turn (``policy.contain_turn``: ``begin_action``, ``end_action``): it is held
-back in the queue, and ``ask_regrant`` waits for it past ``wait_s`` while it is held, at most
-``MAX_ORDER_TTL_S`` more (the longest an action may hold the turn).
+back in the queue. ``ask_regrant`` still waits no more than ``wait_s``, since a signed extension
+has a deadline: a regrant held past it answers ``queued`` (``regrant_queued``), stays queued, and
+leaves once the turn is free; its answer then goes to ``on_late``, from the sender's thread.
 
 Orders leave one at a time, in the order they were asked for, from the sender's thread
 (``start``), but for two that go ahead. Before each order, the revokes due by then are sent: a
@@ -78,7 +79,6 @@ from typing import Final
 
 from bladerunner.policy.capability import (
     KIND_GRANT,
-    MAX_ORDER_TTL_S,
     OrderKey,
     OrderTarget,
     new_order,
@@ -116,6 +116,9 @@ GRANT_RETRY_S: Final = 60.0  # how long a lost grant_observe is sent again
 RETRY_GIVEN_UP: Final = "retry_given_up"
 WAITER_GONE: Final = "waiter_gone"  # a grant_contain whose waiter gave up before it left
 NOT_QUEUED: Final = "not_queued"  # too many orders waited: never sent
+# A contain regrant held back by an action of its session past the wait: answered later.
+QUEUED: Final = "queued"
+REGRANT_QUEUED: Final = "regrant_queued"
 SCOPE_MISSING: Final = "scope_missing"  # an ok to a contain order that names no scope
 GRANTED: Final = "granted"
 REFUSED: Final = "refused"
@@ -127,6 +130,8 @@ _LOCAL: Final = frozenset(
 _FIRST: Final = frozenset({GRANT_CONTAIN, CHECK_ISOLATION})  # ahead of the queued observe orders
 
 TargetSource = Callable[[], "OrderTarget | None"]
+# What a queued contain regrant answers, once it does: ``(answer, outcome)``.
+LateAnswer = Callable[[str, str], None]
 # What a post answers: ``(ok, detail)``, or ``(ok, detail, scope)`` from the granter.
 GrantPost = Callable[[str, bytes, float], Sequence[object]]
 
@@ -144,6 +149,8 @@ class _Pending:
     abandoned: bool = False  # its waiter gave up before it left: never sent
     unknown_before: int | None = None  # what ``_contain_unknown`` held when it left
     isolation: list[IsolationChoice] = field(default_factory=list)  # the form it answered
+    queued: bool = False  # its waiter was answered ``queued``: settled from the sender's thread
+    late: LateAnswer | None = None
 
     @property
     def contain_regrant(self) -> bool:
@@ -243,14 +250,32 @@ class GrantSender:
         cluster holds no binding, and the evidence says so."""
         return self._ask(session_id, GRANT_CONTAIN, expires_at, wait_s)
 
-    def ask_regrant(self, session_id: str, expires_at: int, *, wait_s: float) -> tuple[str, str]:
+    def ask_regrant(
+        self,
+        session_id: str,
+        expires_at: int,
+        *,
+        wait_s: float,
+        on_late: LateAnswer | None = None,
+    ) -> tuple[str, str]:
         """Regrant a session that holds contain (a signed extension), marked promoted, and wait
         for the granter as ``ask_contain`` does. Only a ``granted`` answer moves the end of
         contain to ``expires_at``; otherwise the contain binding expires when it did, and
-        ``contain_granted`` turns False then."""
-        return self._ask(session_id, REGRANT, expires_at, wait_s)
+        ``contain_granted`` turns False then.
 
-    def _ask(self, session_id: str, action: str, expires_at: int, wait_s: float) -> tuple[str, str]:
+        If an action of the session still holds the turn once ``wait_s`` has passed, the answer
+        is ``queued`` (``regrant_queued``): the regrant leaves when the turn is free, and its
+        answer goes to ``on_late`` then, from the sender's thread."""
+        return self._ask(session_id, REGRANT, expires_at, wait_s, on_late)
+
+    def _ask(
+        self,
+        session_id: str,
+        action: str,
+        expires_at: int,
+        wait_s: float,
+        on_late: LateAnswer | None = None,
+    ) -> tuple[str, str]:
         done = threading.Event()
         pending = _Pending(session_id, action, expires_at, done, promoted=True)
         if pending.contain_regrant:
@@ -260,13 +285,25 @@ class GrantSender:
                 self._turn.regrant_done(session_id)
             return REFUSED, NOT_QUEUED
         if not done.wait(wait_s) and pending.contain_regrant:
-            self._wait_held(pending, wait_s)
+            with self._lock:  # the look that counts: ``_send`` settles under the same lock
+                held = (
+                    not pending.started and not pending.outcome and self._turn.in_force(session_id)
+                )
+                if held:
+                    pending.queued, pending.late = True, on_late
+            if held:
+                return QUEUED, REGRANT_QUEUED
         if not done.is_set():
             with self._lock:
                 pending.abandoned = not pending.started
             if pending.abandoned:
                 return REFUSED, WAITER_GONE  # never sent: nothing was granted
             done.wait(self._timeout_s + 1.0)  # on its way: its answer, within the post's timeout
+        return self._answer(pending)
+
+    def _answer(self, pending: _Pending) -> tuple[str, str]:
+        """What the order answered, as ``_ask`` returns it, and what the sender keeps of it."""
+        session_id, action, expires_at = pending.session_id, pending.action, pending.expires_at
         if not pending.outcome:
             return UNKNOWN, SEND_FAILED
         outcome = pending.outcome[0]
@@ -289,22 +326,6 @@ class GrantSender:
             elif session_id not in self._revoked:
                 self._contain_unknown[session_id] = pending.unknown_before
         return REFUSED, outcome
-
-    def _wait_held(self, pending: _Pending, wait_s: float) -> None:
-        """Wait for a contain regrant held back by an action of its session: while the action
-        holds the turn (at most ``MAX_ORDER_TTL_S``), then ``wait_s`` more for it to leave."""
-        assert pending.done is not None  # nosec B101 - only a waited order is held
-        limit = time.monotonic() + MAX_ORDER_TTL_S + wait_s
-        held = False
-        while not pending.done.is_set() and time.monotonic() < limit:
-            with self._lock:
-                started = pending.started
-            if started or not self._turn.in_force(pending.session_id):
-                break
-            held = True
-            pending.done.wait(self._poll_s)
-        if held and not pending.done.is_set():
-            pending.done.wait(wait_s)  # its turn came: as long again for it to leave
 
     def contain_granted(self, session_id: str) -> bool:
         """Whether the session's contain grant was granted, not revoked since, and its binding
@@ -570,11 +591,10 @@ class GrantSender:
         try:
             ok, outcome = self._carry(pending)
         finally:
-            pending.ok.append(ok)
-            pending.outcome.append(outcome)
-            if pending.contain_regrant:
-                self._turn.regrant_done(pending.session_id)
-            with self._lock:
+            with self._lock:  # with ``_ask``'s look at a held regrant
+                pending.ok.append(ok)
+                pending.outcome.append(outcome)
+                queued = pending.queued
                 self._outcomes.append((pending.session_id, pending.action, outcome))
                 retried = pending.action == GRANT_OBSERVE and outcome != SESSION_REVOKED
                 if retried and not ok and pending.session_id not in self._retries:
@@ -582,8 +602,26 @@ class GrantSender:
                     self._retries[pending.session_id] = _Retry(
                         pending, now, now + FIRST_BACKOFF_S, FIRST_BACKOFF_S
                     )
+            if pending.contain_regrant:
+                self._turn.regrant_done(pending.session_id)
             if pending.done is not None:
                 pending.done.set()
+            if queued:
+                self._answer_late(pending)
+
+    def _answer_late(self, pending: _Pending) -> None:
+        """Settle a regrant whose waiter was answered ``queued``, and hand its answer on."""
+        answer = self._answer(pending)
+        if pending.late is None:
+            return
+        try:
+            pending.late(*answer)
+        except Exception as exc:  # noqa: BLE001 - the sender's thread goes on
+            logger.error(
+                "%s: the late regrant answer was not taken: %s",
+                pending.session_id,
+                type(exc).__name__,
+            )
 
     def _carry(self, pending: _Pending) -> tuple[bool, str]:
         session_id = pending.session_id

@@ -44,7 +44,12 @@ goes through the session's gated methods, which check its MAC'd decisions:
   isolation (ADR-016 items 2 to 4): the one fixed by an earlier action of the session that may have
   created the policy; else the one the granter answered at the promotion, asked again right before
   the action if it is wide (``check_isolation``: it may turn wide into narrow, never the reverse;
-  without an answer it is narrow). The order carries it; ``isolation_form`` is written after
+  without an answer it is narrow). Each check narrows the form granted, never one checked before:
+  an action that created nothing fixes nothing, so the next one asks again and may get wide,
+  which is still the granted form. An engine with no grant sender declares the narrow form
+  (``no_granter``). If another action of the session fixed another form while this one asked,
+  this one is refused (``isolation_changed``) with nothing spent. The order carries it;
+  ``isolation_form`` is written after
   ``authorize`` and before the actuator, with ``replacement_not_covered`` for the narrow form,
   which ``action_finished`` repeats in its ``notes``. A regrant of contain never runs at the same
   time as an action of the session: ``execute`` takes the session's turn first, and is refused
@@ -133,7 +138,7 @@ from bladerunner.policy.capability import (
     sign_order,
 )
 from bladerunner.policy.grants import GRANTED, REFUSED, UNKNOWN, GrantSender
-from bladerunner.policy.isolation import WIDE, IsolationChoice, settle
+from bladerunner.policy.isolation import NO_GRANTER, WIDE, IsolationChoice, settle
 from bladerunner.policy.loader import (
     MAX_DECLARED_CORROBORATIONS,
     MIN_CORROBORATIONS_FLOOR,
@@ -538,6 +543,8 @@ TURN_WAIT_S = 5.0
 REGRANT_IN_PROGRESS = "regrant_in_progress"
 # The form of the isolation could not be written: the actuator is not called.
 ISOLATION_NOT_RECORDED = "isolation_not_recorded"
+# Another action of the session fixed another form while this one asked the granter.
+ISOLATION_CHANGED = "isolation_changed"
 REPLACEMENT_NOT_COVERED = "replacement_not_covered"
 # Approvals that one ``decide`` or ``execute`` takes: as many as one request may carry signatures,
 # which covers the two people of a two-person rung.
@@ -1189,6 +1196,8 @@ class PolicyEngine:
         with self._lock:  # the look that counts, taken with the mark
             if entry.used:
                 raise DecisionRefused("decision_used")
+            if choice is not None and self._fixed is not None and self._fixed != choice:
+                raise DecisionRefused(ISOLATION_CHANGED)  # not spent: it may be run again
             entry.used = True
         token = CancelToken()  # the session cancels it if it stops the action
         try:
@@ -1239,7 +1248,7 @@ class PolicyEngine:
                         sender.keep(token, until=expires, stopped=session.engine_stopped)
                     else:
                         sender.unwatch(token)
-            if choice is not None and (result.ok or possibly_applied(result.detail)):
+            if choice is not None and _may_have_applied(result):
                 with self._lock:  # the policy may exist: its form is fixed from now on
                     self._fixed = choice
         else:
@@ -1268,11 +1277,13 @@ class PolicyEngine:
 
     def _isolation(self, session_id: str, action: ActionName) -> tuple[IsolationChoice, str] | None:
         """The form of the isolation for an action that isolates, and where it came from
-        (``fixed``, ``granted`` or ``checked``); None for any other action, or without a grant
-        sender (nothing decided a form: the order is narrow). See the module."""
+        (``fixed``, ``granted``, ``checked``, or ``engine`` without a grant sender); None for any
+        other action. See the module."""
         grants = self._grant_sender
-        if grants is None or action not in ISOLATING_ACTIONS:
+        if action not in ISOLATING_ACTIONS:
             return None
+        if grants is None:  # nothing decided a form: narrow, and declared as any narrow one
+            return IsolationChoice.narrow(NO_GRANTER), "engine"
         with self._lock:
             fixed = self._fixed
         if fixed is not None:
@@ -1560,3 +1571,10 @@ def _requests(approvals: Sequence[ApprovalRequest]) -> tuple[ApprovalRequest, ..
     if any(type(request) is not ApprovalRequest for request in requests):
         raise TypeError("approvals must be ApprovalRequest: the signed bytes, not a result")
     return requests
+
+
+def _may_have_applied(result: ActionResult) -> bool:
+    """Whether the isolation policy may exist after ``result``: an ok, a call that may have
+    applied, or an actuator that raised or answered nonsense, which says nothing of its calls."""
+    detail = result.detail
+    return result.ok or possibly_applied(detail) or detail in (ACTUATOR_ERROR, ACTUATOR_BAD_RESULT)

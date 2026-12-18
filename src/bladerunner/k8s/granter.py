@@ -124,6 +124,7 @@ from bladerunner.policy.capability import (
     OrderVerifier,
 )
 from bladerunner.policy.isolation import (
+    CONTAIN_IN_NAMESPACE,
     GRANTED_NARROW,
     HASH_CHANGED,
     WIDE,
@@ -145,7 +146,8 @@ BINDING_MISMATCH: Final = "binding_mismatch"
 ROLE_MISMATCH: Final = "role_mismatch"
 NOT_PROMOTED: Final = "not_promoted"
 SCOPE_CHANGED: Final = "scope_changed"
-CONTAIN_IN_NAMESPACE: Final = "contain_grant_in_namespace"
+# How many contain Roles one list may answer: past it the grant is refused.
+ROLE_LIST_LIMIT: Final = 500
 NO_CONTAIN_ROLE: Final = "no_contain_role"
 CHECKED: Final = "checked"
 # Orders that grant nothing and carry no binding expiry.
@@ -307,13 +309,23 @@ class Granter:
         return GrantOutcome(True, detail, scope.answer(order.session_id), choice.answer())
 
     def _other_contain(self, order: Order) -> bool:
-        """Whether a contain Role of another session is in the order's namespace."""
+        """Whether a contain Role of another session is in the order's namespace, or may be: a
+        list that does not fit in ``ROLE_LIST_LIMIT`` items, or says more are left, cannot say
+        there is none, and refuses the grant as one found does."""
         found = self._client.get(
-            roles_path(order.target.namespace), {"labelSelector": f"{MODE_LABEL}={CONTAIN}"}
+            roles_path(order.target.namespace),
+            {"labelSelector": f"{MODE_LABEL}={CONTAIN}", "limit": str(ROLE_LIST_LIMIT)},
         )
         items = found.get("items")
-        if type(items) is not list:
+        metadata = found.get("metadata", {})
+        if type(items) is not list or type(metadata) is not dict:
             raise _Malformed
+        if (
+            metadata.get("continue")
+            or metadata.get("remainingItemCount")
+            or len(items) > ROLE_LIST_LIMIT
+        ):
+            return True
         for item in items:
             metadata = item.get("metadata") if type(item) is dict else None
             labels = metadata.get("labels") if type(metadata) is dict else None
