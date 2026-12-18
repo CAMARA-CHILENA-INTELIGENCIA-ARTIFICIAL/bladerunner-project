@@ -476,3 +476,25 @@ def test_abort_and_ttl_still_record_no_after_pass() -> None:
         assert spy.phases == ["before"], end
         reason = "aborted" if end == "abort" else "expired"
         assert _closing_cchia(hunt) == {"phase": "after", "status": "no_evidence", "reason": reason}
+
+
+def test_a_deferred_before_pass_runs_once_when_asked() -> None:
+    from tests.test_hunt_session import Hunt, Mode, State
+
+    spy = SpyAssessor()
+    hunt = Hunt(State.TRIGGERED, assessor=spy, mode=Mode.OBSERVE, assess_before=False)
+    assert spy.phases == []
+    hunt.session.assess_before()
+    hunt.session.assess_before()
+    assert spy.phases == ["before"]
+    assert [p["phase"] for p in hunt.recorder.of_type("cchia_unavailable")] == ["before"]
+
+
+def test_a_before_pass_asked_for_after_an_abort_does_not_run() -> None:
+    from tests.test_hunt_session import Hunt, Mode, State
+
+    spy = SpyAssessor()
+    hunt = Hunt(State.TRIGGERED, assessor=spy, mode=Mode.OBSERVE, assess_before=False)
+    hunt.apply(Event.ABORT)
+    hunt.session.assess_before()
+    assert spy.phases == []

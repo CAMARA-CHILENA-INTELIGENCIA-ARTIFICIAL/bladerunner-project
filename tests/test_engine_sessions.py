@@ -111,7 +111,9 @@ def _granting_sender() -> GrantSender:
     return sender
 
 
-def _sessions(tmp_path: Path, url: str, **options: Any) -> tuple[EngineSessions, CancelSender]:
+def _sessions(
+    tmp_path: Path, url: str, *, assessor: Any = None, **options: Any
+) -> tuple[EngineSessions, CancelSender]:
     sender = CancelSender(K_ACT, url, timeout_s=0.3, poll_s=0.01)
     resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
     sessions = EngineSessions(
@@ -123,6 +125,7 @@ def _sessions(tmp_path: Path, url: str, **options: Any) -> tuple[EngineSessions,
         grant_sender=_granting_sender(),
         engine_factory=make_factory(url, **options),
         promotion_verifiers=lambda session: accept_promotion,
+        assessor=assessor,
     )
     return sessions, sender
 
@@ -443,3 +446,42 @@ def test_the_engine_refuses_a_resolver_server_of_another_uid(
     with pytest.raises(ConnectionRefusedError):
         engine_process.controller_connector(Path("/r.sock"), 10003)()
     assert closed == [True]
+
+
+# --- TASK-034 (ADR-017 item 4): the before-pass, outside the registry's lock -----------------
+
+
+def test_the_before_pass_runs_outside_the_registry_lock(
+    tmp_path: Path, silent_actuator: str
+) -> None:
+    armed, started, release = threading.Event(), threading.Event(), threading.Event()
+    phases: list[tuple[str, str]] = []
+
+    def slow(phase: str, info: Any, recorder: Any, **limits: Any) -> tuple[str, dict[str, Any]]:
+        phases.append((phase, info.session_id))
+        if phase == "before" and armed.is_set():
+            started.set()
+            release.wait(10)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "slow"}
+
+    sessions, _ = _sessions(tmp_path, silent_actuator, assessor=slow)
+    first = _open(sessions, Mode.OBSERVE)
+    armed.set()
+    opened: list[str] = []
+    opener = threading.Thread(target=lambda: opened.append(_open(sessions, Mode.OBSERVE)))
+    opener.start()
+    try:
+        assert started.wait(5)
+        # While the second session's before-pass runs, the others are answered at once.
+        began = time.monotonic()
+        sessions.record(first, "netflow", "observation", controller_event())
+        listed = sessions.summary()
+        assert time.monotonic() - began < 2
+        assert opener.is_alive() and not opened
+        assert first in [item["session_id"] for item in listed]
+    finally:
+        release.set()
+        opener.join(10)
+    assert opened and [phase for phase, _ in phases] == ["before", "before"]
+    second = sessions.session(opened[0])
+    assert second is not None and second.state is State.OBSERVING
