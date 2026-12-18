@@ -556,6 +556,50 @@ detectors that would produce real verdicts arrive with TASK-026 (M1-D).
 - Policies with a threshold on rungs 1–2 stop loading until TASK-026.
 - The demo and every test that builds an approval change to `v: 2`.
 
+### Amendment (TASK-026): the binding as built
+
+- **Date:** 2026-12-18
+- **Status:** accepted (2026-12-18, by delegation of the lead maintainer)
+
+1. **The pattern is policy.** What a detector compares evidence with lives in
+   `policies/detectors.json`, checked against `policies/schema/detectors.schema.json`. The loader
+   reads both with the rest of the policy, so they are part of `Policy.sha256`: the hash a session
+   records and a signed promotion to `enforce` names (ADR-015). Nothing of the pattern comes from
+   the workload (no pod annotations): the owner of a workload does not decide what is out of
+   pattern for it. A pod that no `workloads` entry selects has no pattern, and the rules that need
+   one give `no_evidence` for it.
+2. **Honeytokens are named by where they live and where they lead.** An entry gives the path of
+   the planted file and the endpoint the fake credential points to, never its value: the pod
+   sensor and the controller redact values before they are stored (ADR-011), and a list of
+   secret values in the engine would be a store of secrets. A connection to the endpoint is use;
+   the path in a command is access.
+3. **Outcomes.** A verdict is `detected`, `no_evidence` or `not_detected`; there is no `clean`.
+   Every verdict cites at least one stored event with its SHA-256. `not_detected` needs proven
+   coverage of the window and carries a fixed scope ("exec >= 2 s, TCP only; file, UDP,
+   environment and API: no evidence"); any gap gives `no_evidence`.
+4. **The binding of section 5 is built.** Detectors write `verdict` events under the reserved
+   source `detectors`. The normalizer refuses that source from sensors and the controller,
+   `HuntSession.record` refuses it, and only the engine's detector runner holds the capability
+   that writes it. A verdict in a proposal that cites such an event is recorded with
+   `declared_by: "detectors"`; the engine checks that the event exists, comes from `detectors`,
+   and names the same detector and outcome, and that its own citations exist. Only a bound
+   `detected` verdict corroborates. Any other verdict stays `declared_by: "proposer"`. The signed
+   `corroborations_sha256` does not change: it never covered `declared_by`.
+5. **Rungs 1 and 2 keep a threshold of 0.** Section 5 allowed a threshold above 0 on rungs 1 and 2
+   once verdicts were bound. It is not used: on those rungs the detector runner is the proposer,
+   so a bound verdict would corroborate its own proposal. What stands behind an automatic rung 1
+   or 2 is the signed promotion to `enforce` (ADR-015) and the engine's other checks. The loader
+   still refuses `min_corroborations > 0` on rungs 1 and 2. Bound verdicts serve rungs 3 and 4. In M1, where no actuator of rungs 3 and 4
+   exists, a corroboration declared by a person who signs still counts toward their
+   threshold; counting only bound verdicts there is left to M2.
+6. **A destructive command without a corroborating connection** gives `detected` under the rule
+   `destructive_cli_unconfirmed`, which proposes rung 1 at most. The policy file states it as a
+   constant and cannot change it. In `observe` it only proposes.
+
+Alternatives: the pattern as pod annotations (mixes policy with the workload it judges);
+honeytokens by keyed fingerprint of the value (a secret store in the engine, deferred to M2 with
+TASK-020); rung 1-2 thresholds over bound verdicts (self-corroboration).
+
 ## ADR-013: Suspend mechanism and the rule for pods with probes
 
 - **Date:** 2026-12-09
