@@ -4,6 +4,7 @@ Usage::
 
     python scripts/build_images.py [--archive FILE] [--write-policy] [--kind-load CLUSTER]
     python scripts/build_images.py --write-config-names
+    python scripts/build_images.py --stopper [--archive FILE]
 
 It runs ``docker buildx build`` on ``deploy/images/pod-sensor/Dockerfile`` with a fixed
 ``SOURCE_DATE_EPOCH`` and ``rewrite-timestamp=true`` into an OCI archive, and prints the
@@ -17,7 +18,9 @@ immutable ConfigMap under its name, and ``kubectl apply`` refuses new content un
 so ``--write-policy`` renames them, in ``configmaps.yaml`` and in the Deployments that mount them
 (``with_config_names``). ``--write-config-names`` does only that, without building an image, after
 a change to a config. ``--kind-load`` loads the archive into a kind
-cluster (``kind load image-archive``), which keeps the manifest digest. Standard library only;
+cluster (``kind load image-archive``), which keeps the manifest digest. ``--stopper`` builds the
+pod stopper image (``deploy/images/pod-stopper``, TASK-016) the same way and prints its digest; it
+writes nothing into the deployment and loads nothing into a cluster. Standard library only;
 anything unexpected fails closed with a non-zero exit.
 """
 
@@ -53,6 +56,9 @@ CONFIGS = {
 }
 IMAGE = "bladerunner-pod-sensor"
 TAG = f"{IMAGE}:build"
+STOPPER_DOCKERFILE = ROOT / "deploy" / "images" / "pod-stopper" / "Dockerfile"
+STOPPER_IMAGE = "bladerunner-pod-stopper"
+STOPPER_TAG = f"{STOPPER_IMAGE}:build"
 SOURCE_DATE_EPOCH = "1765411200"  # 2025-12-11T00:00:00Z, fixed so that builds are reproducible
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _POLICY_LINE = re.compile(
@@ -84,12 +90,13 @@ def digest_of(archive: Path) -> str:
     return digest
 
 
-def build(archive: Path) -> str:
-    """Build the sensor image into ``archive`` (OCI) and return its manifest digest."""
+def build(archive: Path, dockerfile: Path = DOCKERFILE, tag: str = TAG) -> str:
+    """Build an image (the sensor's by default) into ``archive`` (OCI) and return its manifest
+    digest."""
     env = dict(os.environ, SOURCE_DATE_EPOCH=SOURCE_DATE_EPOCH)
     command = [
         _tool("docker"), "buildx", "build", "--provenance=false", "--sbom=false",
-        "--platform", "linux/amd64", "-f", str(DOCKERFILE), "-t", TAG,
+        "--platform", "linux/amd64", "-f", str(dockerfile), "-t", tag,
         "--output", f"type=oci,dest={archive},rewrite-timestamp=true", str(ROOT),
     ]  # fmt: skip
     subprocess.run(command, check=True, env=env, capture_output=True)  # nosec B603 - fixed docker or kind arguments, no shell
@@ -265,13 +272,32 @@ def kind_load(archive: Path, cluster: str, digest: str) -> None:
             raise RuntimeError(f"{named} on {node} is not the same image as {TAG}")
 
 
+def _build_stopper(archive: Path | None) -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            digest = build(
+                archive or Path(tmp) / "pod-stopper.tar", STOPPER_DOCKERFILE, STOPPER_TAG
+            )
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as exc:
+            print(f"build_images: {exc}", file=sys.stderr)
+            return 1
+    print(f"{STOPPER_IMAGE}@{digest}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--archive", type=Path, default=None)
     parser.add_argument("--write-policy", action="store_true")
     parser.add_argument("--kind-load", metavar="CLUSTER", default=None)
     parser.add_argument("--write-config-names", action="store_true")
+    parser.add_argument("--stopper", action="store_true")
     args = parser.parse_args(argv)
+    if args.stopper:
+        if args.write_policy or args.kind_load or args.write_config_names:
+            print("build_images: --stopper builds and prints only; use it alone", file=sys.stderr)
+            return 2
+        return _build_stopper(args.archive)
     if args.write_config_names:
         if args.write_policy or args.kind_load or args.archive:
             print(
