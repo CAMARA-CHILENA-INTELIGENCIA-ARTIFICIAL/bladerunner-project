@@ -4,18 +4,23 @@
 
 ``EvidenceReader.read_new`` returns the events written since its last call, up to the head that
 ``head`` gives (the store's ``chain_head``, which is read under the store's lock, so no event is
-read half written; without it, the files on disk). Each call:
+read half written). Without ``head`` only sealed evidence is read, up to its last file: the last
+file of evidence in progress may be half written. Each call:
 
 1. reads the last event it returned again and checks it still has the hash it had: a rewritten
    boundary is tampering;
 2. every ``full_check_every`` calls, checks the whole prefix up to that event (``verify_prefix``):
    an event rewritten earlier is tampering too;
-3. reads each new event once, checks that it says its number, its session and the hash of the one
-   before, and that the last one read has the hash of the head.
+3. reads each new event once, checks that it says its number (an exact ``int``), its session and
+   the hash of the one before, and that the last one read has the hash of the head. A read that
+   stops before the head (at ``max_events`` events or ``max_bytes`` bytes of files, and always
+   after at least one event) first follows the links from there to the head without keeping
+   anything, so no event is returned that the head does not confirm.
 
 Any failure raises ``EvidenceTampered`` and the reader stays stopped: every later call raises too,
-so no verdict is ever made over evidence that was found altered. A call reads at most
-``max_events`` events; ``Batch.complete`` says whether it reached the head.
+so no verdict is ever made over evidence that was found altered. ``Batch.complete`` says whether a
+call reached the head. The reader keeps no payload: each batch is the caller's, and the caller
+drops it when it is done.
 
 Each event is classified as ``windows`` does, but the session's own events (``source ==
 "session"``, as ``sensors_ready``) are kept, because coverage depends on them. An observation is
@@ -45,6 +50,7 @@ from bladerunner.hunt.session import SESSION_ID, EvidenceError
 
 DEFAULT_FULL_CHECK_EVERY = 30  # with a 2 s runner, the whole prefix about once a minute
 DEFAULT_MAX_EVENTS = 4096
+DEFAULT_MAX_BYTES = 16 * 1024 * 1024  # of event files kept in one batch
 _VERSION = 1
 _SESSION = "session"
 _UNSERIALIZABLE = "unserializable"
@@ -119,12 +125,16 @@ class EvidenceReader:
         head: Head | None = None,
         full_check_every: int = DEFAULT_FULL_CHECK_EVERY,
         max_events: int = DEFAULT_MAX_EVENTS,
+        max_bytes: int = DEFAULT_MAX_BYTES,
     ) -> None:
         self._path = Path(os.path.abspath(path))
         if SESSION_ID.fullmatch(self._path.name) is None:
             raise ValueError("not the folder of a session")
         self._full_every = _positive("full_check_every", full_check_every)
         self._max_events = _positive("max_events", max_events)
+        self._max_bytes = _positive("max_bytes", max_bytes)
+        if head is None and not (self._path / "manifest.json").is_file():
+            raise ValueError("evidence in progress is read only with the store's head")
         self._head_of: Head = head if head is not None else self._disk_head
         self._seq = -1  # nothing read yet, not even session.json
         self._sha = ""
@@ -149,7 +159,7 @@ class EvidenceReader:
         except EvidenceTampered:
             self._stopped = True
             raise
-        except (OSError, ValueError, RecursionError, EvidenceError) as exc:
+        except (OSError, ValueError, TypeError, RecursionError, EvidenceError) as exc:
             self._stopped = True
             raise EvidenceTampered("the evidence cannot be read as a chain") from exc
 
@@ -165,23 +175,48 @@ class EvidenceReader:
         for folder in (self._path, self._path / "events"):
             if _is_link(folder) or not folder.is_dir():
                 raise self._stop("the evidence folder is missing or is a link")
-        head_seq, head_sha = self._head_of()
-        if type(head_seq) is not int or head_seq < max(self._seq, 0):
+        head = self._head_of()
+        if type(head) is not tuple or len(head) != 2:
+            raise self._stop("the head is not a number and a hash")
+        head_seq, head_sha = head
+        if type(head_seq) is not int or type(head_sha) is not str:
+            raise self._stop("the head is not a number and a hash")
+        if head_seq < max(self._seq, 0):
             raise self._stop("the head went back")
         if self._seq < 0:
             self._start()
         else:
             self._check_boundary()
-        last = min(head_seq, self._seq + self._max_events)
-        events = [self._next() for _ in range(self._seq + 1, last + 1)]
-        complete = last == head_seq
-        if complete and self._sha != head_sha:
+        events: list[ReadEvent] = []
+        size = 0
+        while self._seq < head_seq and len(events) < self._max_events:
+            event, length = self._next()
+            events.append(event)
+            size += length
+            if size >= self._max_bytes:
+                break
+        if self._seq < head_seq:
+            self._follow(head_seq, head_sha)
+        elif self._sha != head_sha:
             raise self._stop("the last event is not the head")
         events.sort(key=lambda event: event.key)
-        return Batch(tuple(events), self._seq, self._sha, complete)
+        return Batch(tuple(events), self._seq, self._sha, self._seq == head_seq)
+
+    def _follow(self, head_seq: int, head_sha: str) -> None:
+        """Check the links from the last event read to the head, keeping nothing."""
+        seq, previous = self._seq, self._sha
+        while seq < head_seq:
+            seq += 1
+            digest, content, _ = self._read(seq)
+            if not self._links(content, seq, previous):
+                raise self._stop(f"events/{seq:06d} does not follow the event before it")
+            previous = digest
+            del content
+        if previous != head_sha:
+            raise self._stop("the last event is not the head")
 
     def _start(self) -> None:
-        digest, content = self._read(0)
+        digest, content, _ = self._read(0)
         if content.get("session_id") != self._path.name:
             raise self._stop("the evidence is of another session")
         self._seq, self._sha = 0, digest
@@ -194,23 +229,30 @@ class EvidenceReader:
         ):
             raise self._stop("the prefix already read is not intact")
 
-    def _read(self, seq: int) -> tuple[str, dict[str, object]]:
+    def _read(self, seq: int) -> tuple[str, dict[str, object], int]:
+        """The hash, content and size of event ``seq``."""
         name = "session.json" if seq == 0 else f"events/{seq:06d}.json"
         entry = self._path / name
         if _is_link(entry) or not entry.is_file():
             raise self._stop(f"{name} is missing or is a link")
-        return read_event(self._path, seq)
+        size = entry.stat().st_size
+        digest, content = read_event(self._path, seq)
+        return digest, content, size
 
-    def _next(self) -> ReadEvent:
+    def _links(self, content: dict[str, object], seq: int, previous: str) -> bool:
+        link = {"v": _VERSION, "seq": seq, "session_id": self._path.name, "prev_hash": previous}
+        return all(
+            type(content.get(key)) is type(value) and content.get(key) == value
+            for key, value in link.items()
+        )
+
+    def _next(self) -> tuple[ReadEvent, int]:
         seq = self._seq + 1
-        digest, content = self._read(seq)
-        link = {"v": _VERSION, "seq": seq, "session_id": self._path.name, "prev_hash": self._sha}
-        if any(
-            content.get(key) != value or content.get(key) is True for key, value in link.items()
-        ):
+        digest, content, size = self._read(seq)
+        if not self._links(content, seq, self._sha):
             raise self._stop(f"events/{seq:06d} does not follow the event before it")
         self._seq, self._sha = seq, digest
-        return _classify(seq, digest, content)
+        return _classify(seq, digest, content), size
 
 
 def _time(stamp: object) -> int | None:

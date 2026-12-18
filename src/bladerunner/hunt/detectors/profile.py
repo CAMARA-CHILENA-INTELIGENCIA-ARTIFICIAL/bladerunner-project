@@ -50,6 +50,7 @@ MAX_OPTIONS = 32
 MAX_PATH = 255
 MAX_SEGMENTS = 32
 MAX_ADDRESS = 45
+MAX_EVIDENCE_PATH = 4096  # the longest argv item the pod sensor keeps
 
 _TOP = (
     "schema",
@@ -140,6 +141,8 @@ def _canonical_address(value: Any, what: str) -> str:
         raise ProfileError(f"{what} must be written in its compressed lowercase form")
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         raise ProfileError(f"{what}: write an IPv4-mapped address as its IPv4")
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
+        raise ProfileError(f"{what}: an address with a scope never matches the sensor's")
     return value
 
 
@@ -174,6 +177,29 @@ class Endpoint:
         return seen is not None and seen == ipaddress.ip_address(self.dst)
 
 
+def normalize_path(text: str) -> str | None:
+    """An absolute path from the evidence in its lexical normal form, or None if it has none.
+
+    ``//``, ``/./`` and ``x/..`` are resolved as text (links are not followed: the detector cannot
+    see them). A relative path, an empty one, one with a NUL or over ``MAX_EVIDENCE_PATH``
+    characters is None: a detector must count that as a gap, never as a path that does not match.
+    """
+    if type(text) is not str or not text.startswith("/") or len(text) > MAX_EVIDENCE_PATH:
+        return None
+    if "\x00" in text:
+        return None
+    parts: list[str] = []
+    for part in text.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    return "/" + "/".join(parts)
+
+
 @dataclass(frozen=True)
 class PathMatch:
     """A credential path: the path itself, or (``prefix``) anything under it."""
@@ -182,9 +208,13 @@ class PathMatch:
     match: str
 
     def matches(self, path: str) -> bool:
-        if path == self.path:
+        """Whether ``path``, normalized (``normalize_path``), is this one or under it."""
+        normal = normalize_path(path)
+        if normal is None:
+            return False
+        if normal == self.path:
             return True
-        return self.match == "prefix" and path.startswith(self.path + "/")
+        return self.match == "prefix" and normal.startswith(self.path + "/")
 
 
 @dataclass(frozen=True)

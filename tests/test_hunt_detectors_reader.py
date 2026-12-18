@@ -341,7 +341,7 @@ def test_a_read_is_bounded_in_bytes_too(tmp_path: Path, store: EvidenceStore) ->
     for n in range(4):
         exec_event(store, ["echo", "x" * 2000, str(n)], n + 1)
     size = event_file(tmp_path, 1).stat().st_size
-    reader = EvidenceReader(tmp_path / ID, head=store.chain_head, max_bytes=2 * size + 1)
+    reader = EvidenceReader(tmp_path / ID, head=store.chain_head, max_bytes=2 * size)
     sizes = [len(reader.read_new().events) for _ in range(3)]
     assert sizes == [2, 2, 0]
     with pytest.raises(ValueError):
