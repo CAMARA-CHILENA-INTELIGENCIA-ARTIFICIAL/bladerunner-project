@@ -207,11 +207,14 @@ class PathMatch:
     path: str
     match: str
 
-    def matches(self, path: str) -> bool:
-        """Whether ``path``, normalized (``normalize_path``), is this one or under it."""
+    def matches(self, path: str) -> bool | None:
+        """Whether ``path``, normalized (``normalize_path``), is this one or under it.
+
+        None when ``path`` has no normal form: no answer, which a detector counts as a gap.
+        """
         normal = normalize_path(path)
         if normal is None:
-            return False
+            return None
         if normal == self.path:
             return True
         return self.match == "prefix" and normal.startswith(self.path + "/")
