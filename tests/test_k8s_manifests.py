@@ -1229,3 +1229,47 @@ def test_the_new_isolation_policies_are_applied() -> None:
     text = (SYSTEM / "kustomization.yaml").read_text(encoding="utf-8")
     assert "- vap-quarantine-label.yaml" in text
     assert "- vap-calico-precedence.yaml" in text
+
+
+# --- TASK-034 (ADR-017): CCHIA, its venv and a pinned kubectl in the bladerunner image -------
+
+
+def _dockerfile_instructions() -> list[str]:
+    text = (ROOT / "deploy" / "images" / "bladerunner" / "Dockerfile").read_text(encoding="utf-8")
+    joined = re.sub(r"\\\r?\n", " ", text)
+    return [
+        " ".join(line.split())
+        for line in joined.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
+def test_the_image_ships_the_pinned_cchia_and_kubectl() -> None:
+    lines = _dockerfile_instructions()
+    copies = [line for line in lines if line.startswith("COPY ")]
+    vendor = [line for line in copies if "vendor" in line]
+    assert vendor == ["COPY vendor/cchia-security-skills/seguridad-ia-cchia /opt/cchia"]
+    assert "COPY requirements-cchia.txt /tmp/requirements-cchia.txt" in copies
+    runs = " ".join(line for line in lines if line.startswith("RUN "))
+    # Its own venv, without pip, from wheels only and by hash.
+    assert "python -m venv --without-pip /opt/cchia-venv" in runs
+    install = (
+        "pip --python /opt/cchia-venv/bin/python install --require-hashes --no-deps"
+        " --only-binary=:all: -r /tmp/requirements-cchia.txt"
+    )
+    assert install in runs
+    # kubectl linux-amd64: the tool lock's download, checked by its sha256, owned by root, 0755.
+    lock = json.loads((ROOT / "spikes" / "containment" / "pins.json").read_text(encoding="utf-8"))
+    pin = lock["downloads"]["kubectl-linux-amd64"]
+    digest = pin["sha256"].removeprefix("sha256:")
+    packaged = json.loads(
+        (ROOT / "src" / "bladerunner" / "cchia" / "k8s_pins.json").read_text(encoding="utf-8")
+    )
+    assert packaged["kubectl"]["linux-amd64"] == pin["sha256"]
+    assert f"urlretrieve('{pin['url']}', '/opt/cchia-bin/kubectl')" in runs
+    assert f'echo "{digest}  /opt/cchia-bin/kubectl" | sha256sum --check --strict -' in runs
+    assert "chmod 0755 /opt/cchia-bin/kubectl" in runs
+    # All of it before the last USER: root owns it, the processes cannot change it.
+    users = [i for i, line in enumerate(lines) if line.startswith("USER ")]
+    cchia_lines = [i for i, line in enumerate(lines) if "cchia" in line]
+    assert cchia_lines and max(cchia_lines) < users[-1]

@@ -102,3 +102,26 @@ def test_gate_runs_mypy_on_src_only(monkeypatch: pytest.MonkeyPatch) -> None:
     mypy = [call[1:] for call in calls if call[0] == "mypy"]
     assert mypy == [("src",)]
     assert not any("vendor" in arg for call in calls for arg in call)
+
+
+def test_the_image_copies_the_pinned_commit_of_the_submodule() -> None:
+    """The image copies the submodule's worktree (ADR-017): it is the pinned commit when the
+    submodule's HEAD is the pin and its folder has nothing changed or untracked."""
+    head = subprocess.run(  # nosec B603, B607 - fixed argv, git found on PATH
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT / SUBMODULE,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head.returncode != 0:
+        pytest.skip("the submodule is not checked out")
+    assert head.stdout.strip() == PINNED
+    status = subprocess.run(  # nosec B603, B607 - fixed argv, git found on PATH
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", "seguridad-ia-cchia"],
+        cwd=ROOT / SUBMODULE,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert status.stdout == ""

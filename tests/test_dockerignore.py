@@ -46,7 +46,23 @@ FORBIDDEN = [
     "build/lib/x",
     "src/bladerunner.egg-info/PKG-INFO",
 ]
-KEPT = ["pyproject.toml", "src/bladerunner/cli.py", "README.md", "LICENSE"]
+KEPT = [
+    "pyproject.toml",
+    "src/bladerunner/cli.py",
+    "README.md",
+    "LICENSE",
+    "requirements-cchia.txt",
+    # CCHIA ships in the image (ADR-017): its skill folder only.
+    "vendor/cchia-security-skills/seguridad-ia-cchia/scripts/cchia.py",
+]
+# Still out: the rest of the submodule and anything generated inside the skill folder.
+VENDOR_OUT = [
+    "vendor/cchia-security-skills/README.md",
+    "vendor/cchia-security-skills/.git",
+    "vendor/other/x",
+    "vendor/cchia-security-skills/seguridad-ia-cchia/scripts/__pycache__/cchia.cpython-312.pyc",
+    "vendor/cchia-security-skills/seguridad-ia-cchia/x.pyc",
+]
 
 
 def _patterns() -> list[str]:
@@ -98,6 +114,11 @@ def is_excluded(path: str) -> bool:
 
 @pytest.mark.parametrize("path", FORBIDDEN)
 def test_forbidden_paths_are_excluded(path: str) -> None:
+    assert is_excluded(path), f"{path} would enter the build context"
+
+
+@pytest.mark.parametrize("path", VENDOR_OUT)
+def test_only_the_cchia_skill_folder_of_vendor_is_kept(path: str) -> None:
     assert is_excluded(path), f"{path} would enter the build context"
 
 
