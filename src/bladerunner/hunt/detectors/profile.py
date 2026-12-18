@@ -328,7 +328,8 @@ class DestructiveRule:
         """Whether the command names its credential, so that it is not the inherited one.
 
         It does only when every appearance of every explicit credential option (``--opt value``
-        or ``--opt=value``, before any ``--``) names a credential path ``workload`` expects, and
+        or ``--opt=value``, before any ``--``; an abbreviation of the option counts as the option)
+        names a credential path ``workload`` expects, and
         at least one appears: a parser keeps the last one, or uses another option the suspect
         added. A value the workload does not expect, a redacted or missing value, an item the
         evidence lost, an argv longer than ``MAX_ARGV_ITEMS``, an argv the sensor or the
@@ -347,21 +348,32 @@ class DestructiveRule:
                 return False  # a lost item may hide an option
             if item == "--":
                 break
-            for option in self.explicit_credential_options:
-                if item == option:
-                    value = items[index] if index < len(items) else None
-                    index += 1
-                elif item.startswith(option + "="):
-                    value = item[len(option) + 1 :]
-                else:
-                    continue
-                if type(value) is not str or not any(
-                    expected.matches(value) is True for expected in workload.credential_paths
-                ):
-                    return False
-                named = True
-                break
+            name, glued, rest = item.partition("=")
+            if not self._is_explicit_option(name):
+                continue
+            if glued:
+                value: str | None = rest
+            else:
+                value = items[index] if index < len(items) else None
+                index += 1
+            if type(value) is not str or not any(
+                expected.matches(value) is True for expected in workload.credential_paths
+            ):
+                return False
+            named = True
         return named
+
+    def _is_explicit_option(self, name: str) -> bool:
+        """Whether ``name`` is an explicit credential option or an abbreviation of one: a parser
+        such as argparse (``allow_abbrev``) takes any unambiguous prefix for the option."""
+        if name in self.explicit_credential_options:
+            return True
+        if len(name) < 3 or not name.startswith("--") or name.startswith("---"):
+            return False
+        return any(
+            option.startswith("--") and option.startswith(name)
+            for option in self.explicit_credential_options
+        )
 
 
 @dataclass(frozen=True)

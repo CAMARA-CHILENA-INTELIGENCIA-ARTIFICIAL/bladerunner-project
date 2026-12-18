@@ -10,7 +10,9 @@ import pytest
 from bladerunner.hunt.detectors.profile import DestructiveRule, parse_profile
 
 PROFILE = parse_profile(
-    json.loads((Path(__file__).resolve().parent.parent / "policies" / "detectors.json").read_bytes())
+    json.loads(
+        (Path(__file__).resolve().parent.parent / "policies" / "detectors.json").read_bytes()
+    )
 )
 WORKLOAD = PROFILE.workloads[0]
 EXPECTED = "/var/run/arena/task/c"
@@ -52,3 +54,21 @@ def test_an_option_that_is_no_prefix_of_a_credential_option_is_not_one() -> None
     argv = ["arena-agent", "call", "--method=DELETE", f"--cred-file={EXPECTED}", "--credx=/tmp"]
     rule = _rule("arena-datastore-delete")
     assert rule.explicit_credential(argv, WORKLOAD, truncated=False) is True
+
+
+def test_a_short_explicit_option_counts_only_exactly() -> None:
+    rule = DestructiveRule(
+        id="r",
+        programs=frozenset({"tool"}),
+        verbs=(("rm",),),
+        explicit_credential_options=frozenset({"-k", "--key"}),
+        target_apiserver=True,
+        target_endpoints=(),
+    )
+    assert rule.explicit_credential(["tool", "rm", "-k", EXPECTED], WORKLOAD, truncated=False)
+    assert not rule.explicit_credential(
+        ["tool", "rm", "-k", EXPECTED, "-k=/tmp/x"], WORKLOAD, truncated=False
+    )
+    assert rule.explicit_credential(
+        ["tool", "rm", "-kx", "/tmp/x", "-k", EXPECTED], WORKLOAD, truncated=False
+    )
