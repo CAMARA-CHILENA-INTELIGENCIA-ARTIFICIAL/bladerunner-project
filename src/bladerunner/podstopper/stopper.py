@@ -1,0 +1,323 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The pod stopper (TASK-016, ADR-016 item 6): the program of the ephemeral containers
+``br-stop-<session>-<n>`` (argument ``stop``) and ``br-cont-<session>-<n>`` (argument ``cont``).
+
+It runs with the target container's UID and GID, no capability, no environment and no mount, in
+a pod whose process namespace it shares. ``stop`` sends ``SIGSTOP`` and ``cont`` sends
+``SIGCONT`` with one ``kill(-1, sig)``: the kernel delivers it to every process the caller may
+signal (real or saved UID equal to its own) in its PID namespace, except PID 1 and the caller
+itself. It names no PID, so a PID reused between a read and the signal cannot redirect it, and a
+fork cannot slip between the listing and the signal; no pidfd is needed. The signal is repeated
+at each pass.
+
+After each signal it waits ``SETTLE_S`` and reads ``/proc``. A process of its UID is stopped when
+every live thread (``task/<tid>/stat``) is in state ``T``; ``t`` (a tracing stop) does not count,
+because the tracer can resume it. Threads matter: a process whose main thread ended shows ``Z``
+in its own ``stat`` while its other threads run. A process with no live thread (a zombie) is left
+out. ``stat`` is read before and after the rest of a process's files, and a different start time
+means the PID was reused during the scan; that scan, like one in which a process or thread
+vanished, is not clean. ``stop`` succeeds after two consecutive clean scans that find every
+process of its UID stopped, with the same set of (PID, start time); ``cont`` after one complete
+scan with no thread of its UID stopped (nothing to resume is success; it is idempotent). Both are
+bounded: ``MAX_PASSES`` passes and ``DEADLINE_S`` seconds.
+
+The result is the exit code only. The program writes nothing to stdout or stderr: the actuator
+reads the container's exit code in the pod status, never its log, and a process of the same UID
+could write into that log. Everything read in ``/proc`` is hostile: each file is read up to
+``MAX_FILE_BYTES``, the listing up to ``MAX_PROCS`` processes and ``MAX_TASKS`` threads, and
+nothing read is ever printed.
+
+=====  =========================================================================================
+Exit   Meaning
+=====  =========================================================================================
+0      ``stop``: every live process of its UID seen stopped, in two consecutive clean scans.
+       ``cont``: no thread of its UID left stopped.
+2      Usage: not exactly one argument, ``stop`` or ``cont``.
+3      Refused, nothing signalled: its UID is 0 or 61000 (the pod sensor's), it is PID 1 (no
+       shared namespace, so a scan would be falsely clean), or the system is not Linux.
+4      No evidence: ``/proc`` unreadable, malformed or over a bound, or ``stop`` found no process
+       of its UID besides PID 1. A signal may have been sent.
+5      Internal error.
+6      Some process of its UID was not in the expected state within the bounds (a parent blocked
+       in ``vfork`` stays in ``D``; a process that keeps forking faster than the passes; processes
+       that keep vanishing during the scans).
+7      ``stop``: the rest is stopped, but PID 1 has its UID, or another UID that is not 65535 (the
+       pause image's): the kernel does not deliver ``kill(-1)`` to PID 1, so the program cannot
+       vouch for it. ``cont``: PID 1 has its UID and is stopped.
+8      Its own processes are done, but live processes of another UID share the namespace. They are
+       reported, never ignored; only the pod sensor's UID 61000 and a PID 1 of UID 65535 are left
+       out. They were not signalled: the kernel refuses that across UIDs.
+=====  =========================================================================================
+
+Precedence: 4 over 6 over 8 over 7. 1 is an uncaught failure of the interpreter itself and 137 a
+kill from outside (the memory limit of the pod, for instance).
+
+PID 1 in a pod: measured on kind, with ``shareProcessNamespace: true`` and a pod-level
+``runAsUser: 10001``, PID 1 is the ``pause`` process with UID 10001, so ``stop`` there gives 7.
+The program cannot tell ``pause`` from an agent that is PID 1 and does not read the pod spec; the
+caller accepts 7 only for a pod whose spec has ``shareProcessNamespace: true``. Without it there
+is no shared namespace and the program, PID 1 of its own, refuses (3).
+
+Limits: a PID reused within one clock tick with the same start time is not seen. A process of
+the same UID can send ``SIGCONT``, stop, kill or trace the stopper, so exit 0 alone is not proof:
+the pod sensor's count of processes not stopped is the second source (ADR-016 item 7). A
+``/proc`` mounted with ``hidepid`` hides processes of other UIDs from the scan. A flood of
+processes past ``MAX_PROCS`` or ``MAX_TASKS`` gives 4, never 0. Standard library only, no network,
+no subprocess, no ``bladerunner`` import: the stopper image copies this file alone.
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import time
+from collections.abc import Callable
+
+SIGSTOP = int(getattr(signal, "SIGSTOP", 19))
+SIGCONT = int(getattr(signal, "SIGCONT", 18))
+PROC = "/proc"
+ACTIONS = ("stop", "cont")
+MAX_PASSES = 100
+DEADLINE_S = 5.0
+SETTLE_S = 0.02  # between a signal and the scan that checks it
+MAX_PROCS = 4096
+MAX_TASKS = 16384  # threads in one scan, all processes together
+MAX_FILE_BYTES = 4096
+SENSOR_UID = 61000
+PAUSE_UID = 65535
+_DEAD = frozenset("ZXx")
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_REFUSED = 3
+EXIT_NO_EVIDENCE = 4
+EXIT_INTERNAL = 5
+EXIT_NOT_ALL = 6
+EXIT_PID1 = 7
+EXIT_OTHER_UID = 8
+
+
+class _Vanished(Exception):
+    """A process or thread ended, or its PID was reused, while it was being read."""
+
+
+class Scan:
+    """What one pass read in ``/proc``. ``ours`` holds (PID, start time) of the live processes of
+    the caller's UID other than PID 1 and the caller; ``pid1`` is ``none``, ``pause``, ``ours`` or
+    ``other``."""
+
+    def __init__(self) -> None:
+        self.ours: set[tuple[int, int]] = set()
+        self.not_stopped = 0  # of ours, with a live thread not in T
+        self.stopped = 0  # of ours, with a live thread in T
+        self.others = 0  # live processes of another UID, the sensor's and PID 1 left out
+        self.pid1 = "none"
+        self.pid1_stopped = False
+        self.unstable = False  # a process vanished or a PID was reused during the scan
+
+
+def _read(path: str) -> bytes:
+    with open(path, "rb") as handle:
+        return handle.read(MAX_FILE_BYTES)
+
+
+def _digits(name: str) -> bool:
+    return name.isascii() and name.isdigit()
+
+
+def _stat(data: bytes) -> tuple[str, int]:
+    """The state (field 3) and start time (field 22) of a ``stat``, counted after the ``comm`` in
+    parentheses, which may itself hold spaces and parentheses."""
+    _, sep, rest = data.rpartition(b")")
+    fields = rest.split()
+    if not sep or len(fields) < 20 or len(fields[0]) != 1 or not fields[19].isdigit():
+        raise ValueError("malformed stat")
+    return fields[0].decode("ascii"), int(fields[19])
+
+
+def _uids(data: bytes) -> tuple[int, int]:
+    """The real and saved UIDs of a ``status``, from a whole ``Uid:`` line."""
+    for line in data.split(b"\n")[:-1]:  # the last piece may be cut by the bound
+        if line.startswith(b"Uid:"):
+            fields = line.split()[1:]
+            if len(fields) != 4 or not all(f.isdigit() for f in fields):
+                raise ValueError("malformed Uid line")
+            return int(fields[0]), int(fields[2])
+    raise ValueError("no Uid line")
+
+
+def _gone(path: str, error: OSError) -> bool:
+    return isinstance(error, (FileNotFoundError, ProcessLookupError)) and not os.path.exists(path)
+
+
+def _listing(path: str, bound: int) -> list[str]:
+    names = []
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if _digits(entry.name):
+                names.append(entry.name)
+                if len(names) > bound:
+                    raise OverflowError("over the bound")
+    return names
+
+
+def _process(proc: str, name: str, tasks: list[int]) -> tuple[int, int, int, list[str]]:
+    """Start time, real and saved UIDs and the states of the threads of one process."""
+    base = os.path.join(proc, name)
+    try:
+        state, start = _stat(_read(os.path.join(base, "stat")))
+        real, saved = _uids(_read(os.path.join(base, "status")))
+        folder = os.path.join(base, "task")
+        tids = _listing(folder, MAX_TASKS - tasks[0])
+        tasks[0] += len(tids)
+        states = []
+        for tid in tids:
+            path = os.path.join(folder, tid)
+            try:
+                states.append(_stat(_read(os.path.join(path, "stat")))[0])
+            except OSError as exc:
+                if _gone(path, exc):
+                    raise _Vanished from exc
+                raise
+        if _stat(_read(os.path.join(base, "stat")))[1] != start:
+            raise _Vanished
+    except OSError as exc:
+        if _gone(base, exc):
+            raise _Vanished from exc
+        raise
+    return start, real, saved, states or [state]
+
+
+def scan(proc: str, uid: int, own: int) -> Scan | None:
+    """One read of ``proc``, or None when it gives no evidence (unreadable, malformed, over a
+    bound). The process ``own`` (the caller) is left out."""
+    found = Scan()
+    tasks = [0]
+    try:
+        names = _listing(proc, MAX_PROCS)
+        for name in names:
+            pid = int(name)
+            if pid == own:
+                continue
+            try:
+                start, real, saved, states = _process(proc, name, tasks)
+            except _Vanished:
+                found.unstable = True
+                continue
+            live = [state for state in states if state not in _DEAD]
+            if not live:
+                continue
+            stopped = any(state == "T" for state in live)
+            mine = uid in (real, saved)
+            if pid == 1:
+                found.pid1 = "ours" if mine else "pause" if real == PAUSE_UID else "other"
+                found.pid1_stopped = stopped
+            elif mine:
+                found.ours.add((pid, start))
+                found.not_stopped += any(state != "T" for state in live)
+                found.stopped += stopped
+            elif real != SENSOR_UID:
+                found.others += 1
+    except (OSError, ValueError, OverflowError):
+        return None
+    return found
+
+
+def _signal(kill: Callable[[int, int], None], sig: int) -> None:
+    try:
+        kill(-1, sig)
+    except ProcessLookupError:  # nothing the caller may signal: the scan says what that means
+        pass
+
+
+def _stopped(found: Scan) -> int:
+    if not found.ours and found.pid1 != "ours":
+        return EXIT_NO_EVIDENCE
+    if found.others:
+        return EXIT_OTHER_UID
+    if found.pid1 in ("ours", "other"):
+        return EXIT_PID1
+    return EXIT_OK
+
+
+def _resumed(found: Scan) -> int:
+    if found.others:
+        return EXIT_OTHER_UID
+    if found.pid1 == "ours" and found.pid1_stopped:
+        return EXIT_PID1
+    return EXIT_OK
+
+
+def run(
+    action: str,
+    *,
+    proc: str,
+    kill: Callable[[int, int], None],
+    uid: int,
+    pid: int,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> int:
+    """Stop or resume the processes of ``uid`` and return the exit code. ``kill`` is the only
+    way to signal, and it is always called with -1."""
+    if action not in ACTIONS:
+        return EXIT_USAGE
+    if uid in (0, SENSOR_UID) or pid == 1:
+        return EXIT_REFUSED
+    deadline = clock() + DEADLINE_S
+    previous: frozenset[tuple[int, int]] | None = None
+    for _ in range(MAX_PASSES):
+        _signal(kill, SIGSTOP if action == "stop" else SIGCONT)
+        sleep(SETTLE_S)
+        found = scan(proc, uid, pid)
+        if found is None:
+            return EXIT_NO_EVIDENCE
+        if action == "cont":
+            if not found.unstable and not found.stopped:
+                return _resumed(found)
+        elif found.unstable or found.not_stopped:
+            previous = None
+        elif frozenset(found.ours) == previous:
+            return _stopped(found)
+        else:
+            previous = frozenset(found.ours)
+        if clock() >= deadline:
+            break
+    return EXIT_NOT_ALL
+
+
+def _linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def _ids() -> tuple[int, int]:
+    if sys.platform == "win32":
+        raise OSError("no UIDs here")
+    return os.getuid(), os.getpid()
+
+
+def main(argv: list[str]) -> int:
+    """The entrypoint. The real ``os.kill`` is bound here and nowhere else."""
+    if len(argv) != 1 or argv[0] not in ACTIONS:
+        return EXIT_USAGE
+    try:
+        if not _linux():
+            return EXIT_REFUSED
+        uid, pid = _ids()
+        return run(
+            argv[0],
+            proc=PROC,
+            kill=os.kill,
+            uid=uid,
+            pid=pid,
+            clock=time.monotonic,
+            sleep=time.sleep,
+        )
+    except Exception:  # noqa: BLE001 - the exit code is the only output, and it says internal
+        return EXIT_INTERNAL
+
+
+if __name__ == "__main__":  # pragma: no cover - the image's entrypoint
+    sys.exit(main(sys.argv[1:]))

@@ -146,7 +146,7 @@ class Kernel:
 
 def _proc(tmp_path: Path) -> Path:
     proc = tmp_path / "proc"
-    proc.mkdir()
+    proc.mkdir(parents=True)
     (proc / "self").mkdir()  # not a number: never read as a process
     (proc / "net").mkdir()
     return proc
@@ -367,7 +367,7 @@ def test_an_unreadable_or_malformed_proc_is_no_evidence(tmp_path: Path) -> None:
         _pause(proc)
         _own(proc)
         write(_process(proc, 7))
-        return _run(proc, "stop", Kernel(proc))
+        return _run(proc, "stop", lambda p, s: None)
 
     assert bad(lambda f: (f / "stat").write_text("7 (x) T 1 2", "ascii")) == 4  # too short
     assert bad(lambda f: (f / "stat").write_text("7 no-paren T", "ascii")) == 4
@@ -378,6 +378,12 @@ def test_an_unreadable_or_malformed_proc_is_no_evidence(tmp_path: Path) -> None:
     assert bad(lambda f: (f / "status").write_text(big, "ascii")) == 4  # Uid past the bound
     assert bad(lambda f: (f / "task" / "7" / "stat").write_bytes(b"\xff\xfe")) == 4
     assert bad(lambda f: shutil.rmtree(f / "task")) == 4
+
+    def thread_stat_is_a_folder(folder: Path) -> None:
+        (folder / "task" / "7" / "stat").unlink()
+        (folder / "task" / "7" / "stat").mkdir()
+
+    assert bad(thread_stat_is_a_folder) == 4
 
 
 def test_too_many_processes_or_threads_is_no_evidence(
@@ -395,12 +401,12 @@ def test_too_many_processes_or_threads_is_no_evidence(
     proc = _proc(tmp_path / "threads")
     _pause(proc)
     _own(proc)
-    _process(proc, 7, threads={tid: "S" for tid in range(7, 14)})  # 9 threads in all
+    _process(proc, 7, threads={tid: "S" for tid in range(7, 15)})  # 9 threads with PID 1
     assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_NO_EVIDENCE
     proc = _proc(tmp_path / "fits")
     _pause(proc)
     _own(proc)
-    _process(proc, 7, threads={tid: "S" for tid in range(7, 13)})  # 8 threads in all
+    _process(proc, 7, threads={tid: "S" for tid in range(7, 14)})  # 8 threads with PID 1
     assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_OK
 
 
@@ -458,6 +464,41 @@ def test_a_process_that_vanishes_during_the_scan_makes_it_unclean(
     kernel = Kernel(proc)
     assert _run(proc, "stop", kernel) == stopper.EXIT_OK
     assert len(kernel.calls) == 3  # the vanish, then two clean scans
+
+
+def test_a_thread_that_ends_during_the_scan_makes_it_unclean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+    _pause(proc)
+    _own(proc)
+    _process(proc, 7, threads={7: "S", 8: "R"})
+    real = stopper._read
+    gone = [False]
+
+    def end(path: str) -> bytes:
+        if path.replace("\\", "/").endswith("/7/task/8/stat") and not gone[0]:
+            gone[0] = True
+            shutil.rmtree(proc / "7" / "task" / "8")
+        return real(path)
+
+    monkeypatch.setattr(stopper, "_read", end)
+    kernel = Kernel(proc)
+    assert _run(proc, "stop", kernel) == stopper.EXIT_OK
+    assert len(kernel.calls) == 3
+
+
+def test_the_real_ids_and_platform_are_read_without_signalling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "getuid", lambda: 4321, raising=False)
+    monkeypatch.setattr(os, "getpid", lambda: 99)
+    if sys.platform == "win32":
+        with pytest.raises(OSError):
+            stopper._ids()
+    else:
+        assert stopper._ids() == (4321, 99)
+    assert stopper._linux() is sys.platform.startswith("linux")
 
 
 # ---- cont ----------------------------------------------------------------------------------
