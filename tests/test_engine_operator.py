@@ -143,6 +143,21 @@ def test_opening_grants_observe_on_the_target(rig: OperatorRig) -> None:
 # --- hunt status, abort and close ---------------------------------------------------------
 
 
+def test_close_before_observing_is_still_an_abort(rig: OperatorRig) -> None:
+    opened = rig.call("session.open", **OPEN, mode="observe", policy=None)
+    session_id = opened["session_id"]
+    assert rig.call("session.close", session_id=session_id, actor="alice") == {
+        "state": "closed",
+        "closed_by": "close",
+    }
+    (closed,) = [t for t in rig.events(session_id, "transition") if t["event"] == "abort"]
+    assert (closed["from"], closed["actor"], closed["detail"]) == (
+        "preparing",
+        "alice",
+        CLOSE_DETAIL,
+    )
+
+
 @pytest.mark.parametrize("kind", ["session.status", "proposals.list", "session.sensors_ready"])
 def test_an_unknown_or_malformed_session_is_refused(rig: OperatorRig, kind: str) -> None:
     assert refused(rig, kind, session_id="hs-0000000000000000") == "no_session"
@@ -150,15 +165,18 @@ def test_an_unknown_or_malformed_session_is_refused(rig: OperatorRig, kind: str)
     assert refused(rig, kind, session_id=1) == "bad_request"
 
 
-def test_close_closes_an_idle_session_and_revokes(rig: OperatorRig) -> None:
+def test_close_of_an_observing_session_is_a_close_not_an_abort(rig: OperatorRig) -> None:
+    # ADR-017 item 3: the lifecycle's close, so the after-pass runs; the answer is unchanged.
     session_id = rig.start("observe")
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
     }
     assert rig.sessions.session(session_id) is None
-    (closed,) = [t for t in rig.events(session_id, "transition") if t["event"] == "abort"]
-    assert (closed["actor"], closed["detail"]) == ("alice", CLOSE_DETAIL)
+    transitions = rig.events(session_id, "transition")
+    assert not [t for t in transitions if t["event"] == "abort"]
+    closed = transitions[-1]
+    assert (closed["from"], closed["event"], closed["actor"]) == ("observing", "close", "alice")
     assert session_id in rig.grants.pending_revokes() or rig.grants.pending_revokes() == []
     assert refused(rig, "session.close", session_id=session_id, actor="alice") == "no_session"
 

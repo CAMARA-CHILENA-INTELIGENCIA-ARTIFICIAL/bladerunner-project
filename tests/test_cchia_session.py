@@ -444,3 +444,35 @@ def test_an_unusable_schema_is_refused_when_the_assessor_is_built(tmp_path: Path
     config = fake_config(tmp_path / "fake", "env")  # its folder has no schemas/
     with pytest.raises(ValueError):
         cchia.CchiaAssessor(config)
+
+
+# --- TASK-034 (ADR-017): a normal close for observe, and the passes in a deployed session ---
+
+
+def test_an_observe_close_runs_the_after_pass() -> None:
+    from tests.test_hunt_session import Hunt, Mode, State
+
+    spy = SpyAssessor()
+    hunt = Hunt(State.OBSERVING, assessor=spy, mode=Mode.OBSERVE)
+    assert hunt.session.close(actor="alice") is State.CLOSED
+    assert spy.phases == ["before", "after"]
+    assert _closing_cchia(hunt) == {"phase": "after", "status": "no_evidence", "reason": "spy"}
+    closing = hunt.recorder.of_type("transition")[-1]
+    assert (closing["event"], closing["to"]) == ("close", "closed")
+    assert hunt.session.manifest_sha256 is not None
+
+
+def test_abort_and_ttl_still_record_no_after_pass() -> None:
+    from tests.test_hunt_session import TTL, Hunt, Mode, State
+
+    for end in ("abort", "ttl"):
+        spy = SpyAssessor()
+        hunt = Hunt(State.OBSERVING, assessor=spy, mode=Mode.OBSERVE)
+        if end == "abort":
+            hunt.apply(Event.ABORT)
+        else:
+            hunt.clock.advance(TTL + timedelta(seconds=1))
+        assert hunt.session.state is State.CLOSED
+        assert spy.phases == ["before"], end
+        reason = "aborted" if end == "abort" else "expired"
+        assert _closing_cchia(hunt) == {"phase": "after", "status": "no_evidence", "reason": reason}
