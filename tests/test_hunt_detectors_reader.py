@@ -1,0 +1,303 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The detectors' evidence reader: only new events, the prefix verified, tampering stops it."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from bladerunner.hunt.detectors import reader as reader_module
+from bladerunner.hunt.detectors.reader import EvidenceReader, EvidenceTampered, ReadEvent
+
+from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.events.normalizer import normalize
+from bladerunner.hunt.evidence import EvidenceStore
+from bladerunner.hunt.session import EvidenceError, Mode, Scope, SessionInfo, Trigger
+from tests.hunt_fakes import TEST_POLICY
+
+ID = "hs-0123456789abcdef"
+NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+
+
+def make_store(root: Path, session_id: str = ID) -> EvidenceStore:
+    info = SessionInfo(
+        session_id=session_id,
+        scope=Scope(namespace="agents", kind="Pod", name="suspect-0"),
+        mode=Mode.OBSERVE,
+        trigger=Trigger.OPERATOR,
+        opened_by="ana",
+        created_at=NOW,
+        expires_at=NOW + timedelta(hours=1),
+        policy_version=TEST_POLICY.version,
+        policy_sha256=TEST_POLICY.sha256,
+    )
+    return EvidenceStore(root, info, clock=ManualClock(NOW))
+
+
+def observed(accepted_seq: int, order: int = 0, at: datetime = NOW) -> dict[str, object]:
+    return {
+        "accepted_seq": accepted_seq,
+        "accepted_order": order,
+        "accepted_at": at.isoformat(),
+        "accepted_state": "observing",
+        "stored_state": "observing",
+        "late": False,
+    }
+
+
+def exec_event(store: EvidenceStore, argv: list[str], accepted_seq: int, order: int = 0) -> str:
+    event = normalize(
+        "pod", "exec", {"argv": argv, "pid": 7, "uid": 1000}, fingerprint=store.fingerprint
+    ).event
+    return store.append("pod", "exec", event, observed=observed(accepted_seq, order))
+
+
+def net_event(store: EvidenceStore, dst: str, port: int, accepted_seq: int) -> str:
+    event = normalize(
+        "pod",
+        "net",
+        {"dst": dst, "port": port, "proto": "tcp", "state": "ESTABLISHED"},
+        fingerprint=store.fingerprint,
+    ).event
+    return store.append("pod", "net", event, observed=observed(accepted_seq))
+
+
+def session_event(store: EvidenceStore, kind: str) -> str:
+    return store.append("session", kind, {"detail": kind})
+
+
+def event_file(root: Path, seq: int) -> Path:
+    return root / ID / "events" / f"{seq:06d}.json"
+
+
+def rewrite(path: Path, change: dict[str, Any]) -> None:
+    content = json.loads(path.read_bytes())
+    content.update(change)
+    path.write_bytes(json.dumps(content, sort_keys=True, separators=(",", ":")).encode())
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> EvidenceStore:
+    return make_store(tmp_path)
+
+
+def test_the_runner_reads_only_new_evidence_and_verifies_the_prefix(
+    tmp_path: Path, store: EvidenceStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads: list[int] = []
+    real = reader_module.read_event
+
+    def counting(path: Path, seq: int) -> tuple[str, dict[str, object]]:
+        reads.append(seq)
+        return real(path, seq)
+
+    monkeypatch.setattr(reader_module, "read_event", counting)
+    prefix_checks: list[int] = []
+    real_prefix = reader_module.verify_prefix
+
+    def counting_prefix(path: Path, upto: int) -> str | None:
+        prefix_checks.append(upto)
+        return real_prefix(path, upto)
+
+    monkeypatch.setattr(reader_module, "verify_prefix", counting_prefix)
+
+    session_event(store, "sensors_ready")
+    exec_event(store, ["sh", "-c", "true"], 1)
+    reader = EvidenceReader(tmp_path / ID, head=store.chain_head, full_check_every=2)
+    first = reader.read_new()
+    assert [e.seq for e in first.events] == [1, 2]
+    assert reads == [0, 1, 2]
+    assert (first.head_seq, first.head_sha256) == store.chain_head()
+    assert first.complete
+
+    reads.clear()
+    assert reader.read_new().events == ()
+    assert reads == [2]  # the boundary only: nothing new
+    assert prefix_checks == [2]  # every second read checks the whole prefix again
+
+    net_event(store, "10.96.200.10", 8081, 3)
+    exec_event(store, ["cat", "/var/run/arena/honey/token"], 4)
+    reads.clear()
+    third = reader.read_new()
+    assert [e.seq for e in third.events] == [3, 4]
+    assert reads == [2, 3, 4]
+    assert reader.position == store.chain_head()
+    assert third.events[0].ref == "events/000003"
+    assert third.events[0].sha256 == real(tmp_path / ID, 3)[0]
+
+
+def test_a_read_is_bounded_and_the_rest_comes_next_time(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    for n in range(5):
+        exec_event(store, ["sleep", str(n)], n + 1)
+    reader = EvidenceReader(tmp_path / ID, head=store.chain_head, max_events=2)
+    batches = [reader.read_new() for _ in range(3)]
+    assert [[e.seq for e in b.events] for b in batches] == [[1, 2], [3, 4], [5]]
+    assert [b.complete for b in batches] == [False, False, True]
+
+
+def test_without_a_head_the_reader_follows_the_files_on_disk(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    exec_event(store, ["id"], 1)
+    store.seal()
+    batch = EvidenceReader(tmp_path / ID).read_new()
+    assert [e.seq for e in batch.events] == [1]
+
+
+def test_events_come_in_acceptance_order_and_session_events_are_kept(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    session_event(store, "sensors_ready")  # 1
+    exec_event(store, ["b"], 3)  # 2, accepted after 3 was written
+    exec_event(store, ["a"], 1, order=0)  # 3, accepted before 2
+    batch = EvidenceReader(tmp_path / ID, head=store.chain_head).read_new()
+    assert [e.seq for e in batch.events] == [3, 1, 2]
+    session = next(e for e in batch.events if e.source == "session")
+    assert session.type == "sensors_ready" and session.gap is None
+    assert session.payload == {"detail": "sensors_ready"}
+    assert session.accepted_at is not None
+    observation = next(e for e in batch.events if e.seq == 3)
+    assert observation.payload is not None and observation.payload["fields"]["argv"]
+    assert observation.key == (1, 0, 0)
+
+
+def test_an_event_that_cannot_be_classified_is_a_gap_never_dropped(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    store.append("pod", "exec", {"not": "normalized"}, observed=observed(1))  # 1 invalid_event
+    store.append("pod", "dance", normalize("pod", "dance", {}).event, observed=observed(2))  # 2
+    good = normalize("pod", "exec", {"argv": ["id"]}).event
+    store.append("pod", "exec", good, observed={**observed(3), "accepted_at": "yesterday"})  # 3
+    store.append(
+        "pod", "exec", {"evidence_lost": "deadline", "fingerprint": "f"}, observed=observed(4)
+    )
+    store.append("pod", "exec", object(), observed=observed(5))  # unserializable
+    store.append(
+        "pod", "net", normalize("pod", "exec", {"argv": ["id"]}).event, observed=observed(6)
+    )
+    gaps = {
+        e.seq: e.gap for e in EvidenceReader(tmp_path / ID, head=store.chain_head).read_new().events
+    }
+    assert gaps == {
+        1: "invalid_event",
+        2: "unregistered_pair",
+        3: "invalid_acceptance_time",
+        4: "evidence_lost",
+        5: "event_not_stored",
+        6: "invalid_event",  # its payload is of another pair
+    }
+
+
+def test_the_sensor_that_read_an_event_is_kept(tmp_path: Path, store: EvidenceStore) -> None:
+    event = normalize("pod", "exec", {"argv": ["id"]}).event
+    store.append("pod", "exec", event, observed={**observed(1), "sensor": "br-sensor-x"})
+    batch = EvidenceReader(tmp_path / ID, head=store.chain_head).read_new()
+    assert batch.events[0].sensor == "br-sensor-x"
+
+
+# --- Tampering ---
+
+
+def _assert_stopped(reader: EvidenceReader) -> None:
+    for _ in range(2):
+        with pytest.raises(EvidenceTampered):
+            reader.read_new()
+    assert reader.stopped
+
+
+def test_a_tampered_evidence_stops_the_runner_with_no_verdict(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    exec_event(store, ["id"], 1)
+    exec_event(store, ["id"], 2)
+    reader = EvidenceReader(tmp_path / ID, head=store.chain_head)
+    assert len(reader.read_new().events) == 2
+    rewrite(event_file(tmp_path, 2), {"payload": {"changed": True}})  # the last event read
+    exec_event(store, ["id"], 3)
+    _assert_stopped(reader)
+    assert issubclass(EvidenceTampered, EvidenceError)
+
+
+def test_an_older_event_changed_is_caught_by_the_full_check(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    exec_event(store, ["id"], 1)
+    exec_event(store, ["id"], 2)
+    reader = EvidenceReader(tmp_path / ID, head=store.chain_head, full_check_every=1)
+    reader.read_new()
+    rewrite(event_file(tmp_path, 1), {"late": True})
+    _assert_stopped(reader)
+
+
+def test_a_new_event_that_does_not_follow_stops_the_reader(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    exec_event(store, ["id"], 1)
+    reader = EvidenceReader(tmp_path / ID, head=store.chain_head)
+    reader.read_new()
+    exec_event(store, ["id"], 2)
+    rewrite(event_file(tmp_path, 2), {"prev_hash": "0" * 64})
+    _assert_stopped(reader)
+
+
+def test_a_new_event_that_differs_from_the_head_stops_the_reader(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    exec_event(store, ["id"], 1)
+    head = store.chain_head()
+    reader = EvidenceReader(tmp_path / ID, head=lambda: (head[0], "f" * 64))
+    _assert_stopped(reader)
+
+
+def test_a_missing_event_before_the_head_stops_the_reader(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    for n in range(3):
+        exec_event(store, ["id"], n + 1)
+    event_file(tmp_path, 2).unlink()
+    _assert_stopped(EvidenceReader(tmp_path / ID, head=store.chain_head))
+
+
+def test_a_head_that_goes_back_stops_the_reader(tmp_path: Path, store: EvidenceStore) -> None:
+    exec_event(store, ["id"], 1)
+    exec_event(store, ["id"], 2)
+    reader = EvidenceReader(tmp_path / ID, head=store.chain_head)
+    reader.read_new()
+    _assert_stopped_with(reader, lambda: (1, "a" * 64))
+
+
+def _assert_stopped_with(reader: EvidenceReader, head: Any) -> None:
+    reader._head_of = head
+    _assert_stopped(reader)
+
+
+def test_evidence_of_another_session_stops_the_reader(tmp_path: Path, store: EvidenceStore) -> None:
+    exec_event(store, ["id"], 1)
+    other = tmp_path / "hs-fedcba9876543210"
+    shutil.copytree(tmp_path / ID, other)
+    _assert_stopped(EvidenceReader(other))
+
+
+def test_a_folder_that_is_not_a_session_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        EvidenceReader(tmp_path / "not-a-session")
+    with pytest.raises(ValueError):
+        EvidenceReader(tmp_path / ID, full_check_every=0)
+    with pytest.raises(ValueError):
+        EvidenceReader(tmp_path / ID, max_events=0)
+    _assert_stopped(EvidenceReader(tmp_path / ID))  # no evidence there at all
+
+
+def test_a_read_event_is_frozen(tmp_path: Path, store: EvidenceStore) -> None:
+    exec_event(store, ["id"], 1)
+    event = EvidenceReader(tmp_path / ID, head=store.chain_head).read_new().events[0]
+    assert isinstance(event, ReadEvent)
+    with pytest.raises(AttributeError):
+        event.seq = 9  # type: ignore[misc]
