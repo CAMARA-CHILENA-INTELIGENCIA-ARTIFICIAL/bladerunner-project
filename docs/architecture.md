@@ -784,8 +784,17 @@ decision outside `enforce`, a second line behind `evaluate`.
    signed form, which `RemoteActuator` sends to the actuator process; there
    `KubernetesActuator` checks the MAC, the expiry, when it was issued, the nonce and the target
    before any call. The signed order also names the scope the granter answered (the pod and its
-   ReplicaSet, Deployment and HPA, by name and uid), the isolation form (`narrow` until the granter
-   decides it) and the time it was issued. A granted session whose scope the engine does not hold
+   ReplicaSet, Deployment and HPA, by name and uid), the isolation form and the time it was
+   issued. For an action that isolates (`suspend`, `isolate_network`) the form is the one fixed by
+   an earlier action of the session that may have created the isolation policy; otherwise the one
+   the granter answered at the promotion, asked again right before the action with the read-only
+   order `check_isolation` when it is wide: wide stays wide only if the granter answers wide with
+   the same hash, and no answer is narrow (ADR-016 item 2). After `authorize` and before the
+   actuator the engine writes `isolation_form` and, for the narrow form, `replacement_not_covered`
+   with its reason, which `action_finished` repeats in its `notes`; if they cannot be written no
+   actuator is called (`isolation_not_recorded`). The engine takes the session's turn before it
+   signs the order: a contain regrant of the session never runs while an action holds it, and an
+   action waits at most 5 s for one on its way (`regrant_in_progress`). A granted session whose scope the engine does not hold
    calls no actuator (`contain_scope_missing`). An action reaches the cluster only through
    `ScopedCluster` (`k8s/contain.py`): it asks the API whether the actuator may patch the pod
    (`contain_not_bound` on a "no"), compares the scope with its own reads (`scope_mismatch`,
@@ -883,7 +892,10 @@ orders the granter (signed with `K_grant`) to create the session's Role `br-<ses
 `grant_contain` comes once, when a signed promotion to `enforce` is accepted (ADR-015): the
 granter reads the pod and its owners itself and creates the session's Role
 `br-<session>-contain`, whose rules name the pod, its ReplicaSet, Deployment and HPA and the
-session's isolation policy, bound to the actuator. That grant goes ahead of the observe grants
+session's isolation policy, bound to the actuator. The granter also decides the form of the
+isolation, narrow or wide (ADR-016 items 1 and 2), writes the pod template hash of the wide form
+into that Role, and answers the form, which the evidence records; a contain grant is refused
+while another session holds one in the namespace. That grant goes ahead of the observe grants
 and regrants waiting, and the evidence records the granter's answer: `granted`, `refused`, or
 `unknown` when the order left and no usable answer came in time, in which case no actuator is
 called. `revoke` comes when the session closes, is

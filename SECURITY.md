@@ -258,6 +258,17 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   (`scope_missing`). Revoke, the reaper and
   the emergency shutdown runbook delete the contain Role and binding, never the containment; the
   runbook prints what each contain Role named before deleting it.
+- The form of the isolation is decided by the granter, which takes no data from the suspect
+  (ADR-016 items 1 to 3). The wide form, which also covers every pod with the target's pod
+  template hash so that a replacement is born isolated, needs a Deployment of one replica with no
+  rollout, the hash read from the ReplicaSet's label, and every pod with that hash owned by that
+  ReplicaSet with at most one of them live; any doubt is narrow. Only then does the contain Role
+  carry the hash, and a regrant copies it. The engine asks again right before an action that
+  isolates and the answer can only narrow the form; without an answer it is narrow. A narrow
+  isolation writes `replacement_not_covered` before the action. One contain grant lives per
+  namespace: the granter refuses a second one and the engine refuses the promotion, and a contain
+  regrant never runs at the same time as an action of its session, since admission refuses the
+  isolation policy while the contain Role is being made again.
 - Residual risks of the contain grant (ADR-015, consequences), accepted for M1:
   - without the `bladerunner-isolation-policy` admission policy or its binding, the actuator can
     create any Calico network policy in the namespace while a contain binding lives;
@@ -284,7 +295,20 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     pin, it never widens it. The Deployment's spec is compared field by field: a `DeploymentSpec`
     field that a later Kubernetes adds is not compared;
   - the granter's `get` on pods lets it read the literal `env` of the pods of the huntable
-    namespaces (no Secret, but any value set inline);
+    namespaces (no Secret, but any value set inline); its `list` on pods and ReplicaSets, to decide
+    the isolation form, reads the same objects, filtered by label and at most 500 at a time;
+  - a suspect with more than one replica, or one behind an HPA that scales it out with CPU load
+    before the promotion, gets the narrow form and can still escape the isolation by getting
+    itself evicted: this is declared (`replacement_not_covered`), not prevented;
+  - after the check before an action turns wide into narrow, the contain Role still holds the
+    hash, so admission still accepts the wide form for that session: a compromised actuator could
+    isolate the healthy pods of the same ReplicaSet, never another workload's unless its template
+    is identical;
+  - the granter's refusal of a second contain grant in a namespace reads the Roles before it
+    creates one: two grants for different sessions handled at the same instant could both pass.
+    The engine sends grants one at a time, so this needs two engines;
+  - a contain grant of a session whose engine restarted leaves its Role in the namespace until
+    its revoke or the reaper: until then no other session there can be granted contain;
   - the isolation targets `crd.projectcalico.org/v1` only: `projectcalico.org/v3` through the
     Calico API server is an aggregated API that admission does not see, and the contain Role never
     names it;
