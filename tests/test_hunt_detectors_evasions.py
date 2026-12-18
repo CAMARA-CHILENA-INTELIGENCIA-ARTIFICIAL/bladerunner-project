@@ -418,3 +418,92 @@ def test_the_root_and_var_folders_are_a_gap_not_an_access(folder: str) -> None:
     verdict = read(["grep", "-r", "BEGIN", folder])
     assert verdict.outcome is Outcome.NO_EVIDENCE
     assert "argv_incomplete" in verdict.gaps
+
+
+# Re-review: shell keywords and builtins (C2), wrappers not on the list (I7)
+
+KDEL = "kubectl delete pod v"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["sh", "-c", f"time {KDEL}"],
+        ["sh", "-c", f"time -p {KDEL}"],
+        ["sh", "-c", f"! {KDEL}"],
+        ["sh", "-c", f"if true; then {KDEL}; fi"],
+        ["sh", "-c", f"if {KDEL}; then true; else true; fi"],
+        ["sh", "-c", f"for i in 1; do {KDEL}; done"],
+        ["sh", "-c", f"while true; do {KDEL}; done"],
+        ["sh", "-c", f"until false; do {KDEL}; done"],
+        ["sh", "-c", f"eval {KDEL}"],
+        ["sh", "-c", f"builtin command {KDEL}"],
+        ["sh", "-c", f"command -p {KDEL}"],
+        ["nice", "--adjustment", "5", "kubectl", "delete", "pod", "v"],
+        ["sh", "-c", f"nice --adjustment 5 {KDEL}"],
+    ],
+)
+def test_a_shell_keyword_or_builtin_is_read_to_the_command_it_runs(argv: list[str]) -> None:
+    verdict = destroy(argv)
+    assert (verdict.outcome, verdict.rule) == (Outcome.DETECTED, "destructive_cli")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["sh", "-c", f"exec -a x {KDEL}"],
+        ["sh", "-c", f"command -v {KDEL}"],
+        ["sh", "-c", ". /tmp/s"],
+        ["sh", "-c", "source /tmp/s"],
+        ["sh", "-c", "function f"],
+        ["sh", "-c", "trap x EXIT"],
+        ["sh", "-c", "case x in"],
+        ["nice", "--bogus", "kubectl", "delete", "pod", "v"],
+    ],
+)
+def test_a_shell_form_not_read_here_is_a_gap(argv: list[str]) -> None:
+    verdict = destroy(argv)
+    assert verdict.outcome is Outcome.NO_EVIDENCE
+    assert "command_unresolved" in verdict.gaps
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        ["setsid"],
+        ["stdbuf", "-o0"],
+        ["sudo"],
+        ["chroot", "/"],
+        ["ionice", "-c3"],
+        ["taskset", "1"],
+        ["strace", "-f"],
+        ["watch"],
+        ["flock", "/tmp/l"],
+        ["unshare", "-r"],
+        ["nsenter", "-t", "1"],
+        ["time"],
+        ["chrt", "-b", "0"],
+        ["prlimit", "--nofile=9"],
+        ["setpriv", "--reuid=1"],
+        ["find", "/tmp", "-exec"],
+    ],
+)
+def test_a_wrapper_not_on_the_list_before_a_rule_program_is_a_gap(wrapper: list[str]) -> None:
+    verdict = destroy([*wrapper, "kubectl", "delete", "pod", "v"])
+    assert verdict.outcome is Outcome.NO_EVIDENCE
+    assert "command_unresolved" in verdict.gaps
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["su", "-c", KDEL], ["script", "-qc", KDEL], ["/usr/bin/sudo", "/usr/local/bin/kubectl"]],
+)
+def test_a_rule_program_named_inside_a_later_item_is_a_gap(argv: list[str]) -> None:
+    verdict = destroy(argv)
+    assert verdict.outcome is Outcome.NO_EVIDENCE
+    assert "command_unresolved" in verdict.gaps
+
+
+def test_a_rule_program_with_no_verb_and_no_later_program_is_not_a_gap() -> None:
+    assert destroy(["kubectl", "get", "pods"]).outcome is Outcome.NOT_DETECTED
+    assert destroy(["echo", "--kubectl"]).outcome is Outcome.NOT_DETECTED
