@@ -72,7 +72,10 @@ def test_the_profile_declares_the_unconfirmed_destructive_rule_at_rung_1(
         "rule": "destructive_cli_unconfirmed",
         "max_rung": 1,
     }
-    for changed in ({"rule": "no_evidence", "max_rung": 1}, {"rule": "destructive_cli_unconfirmed", "max_rung": 2}):
+    for changed in (
+        {"rule": "no_evidence", "max_rung": 1},
+        {"rule": "destructive_cli_unconfirmed", "max_rung": 2},
+    ):
         profile["unconfirmed_destructive"] = changed
         assert _errors(profile, schema)
 
@@ -133,7 +136,11 @@ MALFORMED_SETS: list[tuple[str, tuple[Any, ...], Any]] = [
     ("honeytoken_trailing_slash", ("honeytokens", 0, "paths", 0), "/var/run/"),
     ("honeytoken_path_with_space", ("honeytokens", 0, "paths", 0), "/var/run/a b"),
     ("honeytoken_path_nul", ("honeytokens", 0, "paths", 0), "/var/run/a\u0000"),
-    ("honeytoken_no_paths_nor_endpoints", ("honeytokens", 0), {"id": "h", "paths": [], "endpoints": []}),
+    (
+        "honeytoken_no_paths_nor_endpoints",
+        ("honeytokens", 0),
+        {"id": "h", "paths": [], "endpoints": []},
+    ),
     ("honeytoken_bad_id", ("honeytokens", 0, "id"), "Has Space"),
     ("endpoint_hostname", ("honeytokens", 0, "endpoints", 0, "dst"), "arena-decoy"),
     ("endpoint_cidr", ("honeytokens", 0, "endpoints", 0, "dst"), "10.96.0.0/16"),
@@ -171,7 +178,9 @@ MALFORMED_DROPS: list[tuple[str, tuple[Any, ...]]] = [
 ]
 
 
-@pytest.mark.parametrize(("name", "path", "value"), MALFORMED_SETS, ids=[m[0] for m in MALFORMED_SETS])
+@pytest.mark.parametrize(
+    ("name", "path", "value"), MALFORMED_SETS, ids=[m[0] for m in MALFORMED_SETS]
+)
 def test_the_detector_schema_refuses_a_malformed_value(
     profile: dict[str, Any], schema: dict[str, Any], name: str, path: tuple[Any, ...], value: Any
 ) -> None:
