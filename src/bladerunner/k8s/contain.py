@@ -3,8 +3,9 @@
 """The only path from an actuator's hook to the cluster: the objects of its order's scope.
 
 ``ScopedCluster`` reads and writes the pod, the ReplicaSet (read only), the Deployment and the HPA
-that the signed order names (ADR-015 item 5), each by its name and its uid. It offers no list, no
-other path and no client. What it enforces, whatever the hook does:
+that the signed order names (ADR-015 item 5), each by its name and its uid, and creates the
+session's isolation policy, which it builds itself from the order (``isolate``, ``k8s.isolate``):
+the uid of the pod is read right before. It offers no list, no other path and no client. What it enforces, whatever the hook does:
 
 1. **Before its first call for the hook**, once, it checks
 

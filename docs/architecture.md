@@ -51,11 +51,16 @@ read. There is no demotion. The promotion writes `mode_promoted`; the engine the
 for the contain binding once and records the answer (`contain_grant`), and decides an open proposal
 again on a new checkpoint. Approvals signed before the promotion are stale (`transitions_since`).
 
-The contain Role `br-<session>-contain` is granted once, at the promotion, and four admission
+The contain Role `br-<session>-contain` is granted once, at the promotion, and five admission
 policies bound what it can do: `bladerunner-session-role` and `bladerunner-session-rolebinding`
-fix the Role's and the binding's shape, `bladerunner-isolation-policy` pins the one Calico policy
-the actuator may create or delete, and `bladerunner-actuator-writes` pins the fields it may change
-(never the pod deletion cost or an HPA's bounds). `deploy/kind/up.sh` checks each binding. The
+fix the Role's and the binding's shape (a Role with only a mode label is a session Role too, so
+only the granter makes one), `bladerunner-isolation-shape` pins the one Calico policy the actuator
+may create or delete (its name, session label and Deny shape; no update),
+`bladerunner-isolation-policy` checks the selector of every Calico policy labelled with a session
+against that session's contain Role, its parameter (the narrow form, or the wide one with the hash
+the Role holds; no Role, or two, refuses), and `bladerunner-actuator-writes` pins the fields it may
+change (never the pod deletion cost or an HPA's bounds). `deploy/kind/up.sh` checks each binding
+and the parameter reference of the isolation policy's. The
 kind test signer is described in [deployment.md](deployment.md#local-cluster-kind-bladerunner).
 
 Known limits:
@@ -815,6 +820,19 @@ decision outside `enforce`, a second line behind `evaluate`.
    order until it expires. An abort, any other close of the session or a new action of the session
    sends its `cancel`, once; the new action can wait about 4 s for those cancels (2 s to
    connect, 2 s for the answer) and then goes on. The actuator names a decision by its session and its number.
+   The deployed actuator runs one action, `isolate_network` (`IsolateActuator`): through
+   `ScopedCluster.isolate` it reads the pod's uid and creates `br-<session>-isolate`
+   (`k8s/isolate.py`: the session label, order 10, Ingress and Egress each one `Deny`, the selector
+   of the order's form), then sets the quarantine label. The wide form acts on its creation, so the
+   uid is read right before it. An identical policy of its own is taken as made; another one under
+   that name is `isolation_policy_differs`, never overwritten. A failed label is
+   `partial_label_failed_isolated` in the wide form and `partial_label_failed_not_isolated` in the
+   narrow one. A target already ended (an evicted pod keeps its object and uid in `Failed`) gets
+   the wide policy, which covers its replacement, and no label; in the narrow form it gets nothing
+   (`target_ended`). The result's `notes` (`isolation_policy_applied`, `quarantine_label_applied`,
+   `established_connections_may_persist`, `isolation_not_verified`, ...) reach the engine, which
+   adds them to `action_finished` after its own. They say what was applied, never that it held:
+   checking the isolation again is a later step. `observe` calls no actuator.
 4. `action_finished` is recorded whatever the actuator did. If it raised, the result is
    `actuator_error` and the session still moves on to `verifying`, so its deadline applies. An
    order that `RemoteActuator` sent with no usable answer is `partial_remote_unanswered`: it may

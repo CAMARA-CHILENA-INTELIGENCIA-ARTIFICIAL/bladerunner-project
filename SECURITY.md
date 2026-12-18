@@ -244,7 +244,11 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   order. The namespace-wide `bladerunner-session-contain` cluster role is gone. Admission
   policies pin the Role's shape (`bladerunner-session-role`), its binding
   (`bladerunner-session-rolebinding`), the one Calico policy the actuator may create or delete
-  (`bladerunner-isolation-policy`) and the fields it may change (`bladerunner-actuator-writes`:
+  (`bladerunner-isolation-shape`: its name, the session label of that same session, order 10, one
+  Deny rule each way, no update), the selector of every Calico policy labelled with a session,
+  checked against that session's contain Role, the parameter of `bladerunner-isolation-policy`
+  (the narrow form, or the wide one only with the hash the Role holds; with no contain Role or
+  two in the namespace it refuses), and the fields it may change (`bladerunner-actuator-writes`:
   never an image, a template, `spec.replicas`, an HPA's `minReplicas` or `maxReplicas`, or the
   pod deletion cost; the HPA pin is `selectPolicy: Disabled` in both directions of its behaviour,
   every other behaviour field as it was). Raising an HPA's bounds would scale out the suspect into
@@ -276,15 +280,33 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   recorded when it comes. A queued regrant whose session is over (closed, aborted or past its
   expiry) never leaves (`session_closed`), so it cannot make the contain Role and binding again
   between the close and the sweep's revoke.
+- The isolation itself is the actuator's `isolate_network` (ADR-016 item 5): it reads the pod's
+  uid, creates `br-<session>-isolate` in the order's form (it builds the object; the hook chooses
+  neither name nor spec) and then sets the quarantine label. The wide form acts when it is
+  created, which is why the uid comes first. A policy already under that name is taken as made
+  only if it is identical but for the default tier, else refused (`isolation_policy_differs`) and
+  never overwritten. The result says what was applied and that it is not verified
+  (`isolation_not_verified`): nothing yet reads the isolation back, so no isolation is reported
+  as held. In one run on kind, with the product's granter, actuator and admission policies: no new
+  connection got through later than 0.6 s into the second in which the policy was created, under
+  a Kubernetes NetworkPolicy that allows everything; the node's address stopped answering; a pod
+  of another workload kept its network; and a pod of one replica that filled its own `emptyDir`
+  was evicted and its replacement, with no quarantine label, got nothing through (30 probes).
 - Residual risks of the contain grant (ADR-015, consequences), accepted for M1:
-  - without the `bladerunner-isolation-policy` admission policy or its binding, the actuator can
-    create any Calico network policy in the namespace while a contain binding lives;
-    `deploy/kind/up.sh` checks that binding, and the policy fails closed;
-  - the policy cannot check that the session in the isolation policy's name is the Role's
-    session: while a contain binding lives the actuator may create well-formed isolation policies
-    for other session ids. What is left is an extra deny on pods already labelled with that
-    session's quarantine value, clutter (or a quota exhausted) in the namespace, and a policy
-    made ahead for a later session, whose own create then finds it (same shape, nothing lost);
+  - without the `bladerunner-isolation-shape` admission policy or its binding, the actuator can
+    create any Calico network policy in the namespace while a contain binding lives (an
+    unlabelled one escapes `bladerunner-isolation-policy`); without
+    `bladerunner-isolation-policy`, it can write any selector into `br-<session>-isolate`.
+    `deploy/kind/up.sh` checks both bindings and the parameter reference of the second, and both
+    fail closed;
+  - `bladerunner-isolation-policy` matches every user's create of a labelled Calico policy, an
+    administrator's included: one labelled with a session is refused unless that session's
+    contain Role is the only one in the namespace. Unlabelled policies never meet it, so a missing
+    Role blocks no one else, and a session's policy can be deleted after its Role is gone;
+  - neither policy checks anyone but the actuator on the update or delete of a labelled policy,
+    and someone with rights on Calico policies can create `br-<session>-isolate` before the
+    actuator: the actuator then refuses it if it differs, and a later check of the isolation is
+    what would see a change made afterwards (not built yet);
   - the actuator may remove the target's quarantine label, or change its value, while it holds
     the grant: that undoes the isolation. It is no more than the `delete` it already holds on
     `br-<session>-isolate`, and it ends at revoke or at the reaper;
@@ -313,11 +335,11 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     the Deployment after the check (the suspect can drive its load), and the siblings born then
     from the same ReplicaSet carry the hash and are isolated too. They are the same workload;
     taking the HPA into the form is left for a later change;
-  - a Role that carries only the label `bladerunner.io/mode=contain`, made by anyone who may
-    create Roles in the namespace, makes the granter refuse every contain grant there
-    (`contain_grant_in_namespace`): containment there is then not achievable. The admission
-    policy for session Roles that closes this (it will match that label too) is a later change,
-    which must ship with this one;
+  - a Role that carries only the label `bladerunner.io/mode=contain` would make the granter
+    refuse every contain grant in its namespace (`contain_grant_in_namespace`) and the isolation
+    policy refuse every session's policy there. `bladerunner-session-role` matches a Role with a
+    mode label too, so only the granter can make one (refused on kind for the administrator), and
+    it holds a contain Role's hash annotation to the shape of a hash, on a Role with a Deployment;
   - a suspect with more than one replica, or one behind an HPA that scales it out with CPU load
     before the promotion, gets the narrow form and can still escape the isolation by getting
     itself evicted: this is declared (`replacement_not_covered`), not prevented;
@@ -334,8 +356,14 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     Calico API server is an aggregated API that admission does not see, and the contain Role never
     names it;
   - RBAC cannot name an object on `create`, so the `create` rule on `crd.projectcalico.org`
-    network policies has no `resourceNames`: what bounds it is the `bladerunner-isolation-policy`
-    admission policy alone (the first item above), which fails closed;
+    network policies has no `resourceNames`: what bounds it is the two isolation admission
+    policies (the first item above), which fail closed;
+  - a Calico `Deny` stops new connections only: a connection the suspect established before the
+    isolation goes on (measured on kind), and every isolation result says so
+    (`established_connections_may_persist`);
+  - a target that already ended gets the isolation only in the wide form, which covers its
+    replacement; in the narrow form nothing is applied (`target_ended`), since the narrow policy
+    would select no pod;
   - `resourceNames` on `patch pods` names the pod but does not limit which fields change: the
     fields are bounded by `bladerunner-actuator-writes`, and the same holds for the Deployment
     and the HPA;
@@ -349,14 +377,14 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   - a promotion is signed by one person, an `operator` or `security` principal. The lead
     maintainer decided on 2026-12-14 that one signature is enough to take a session to
     `enforce`; rungs 3 and 4 keep their own signature rules.
-- Open risk of the contain grant, not accepted: it must be decided by an ADR before rung 2 is
-  deployed (TASK-016). A contained pod that is evicted (for example a suspect that writes past
-  its own `emptyDir` `sizeLimit`, or past memory with `emptyDir: medium: Memory`) is replaced by
-  its ReplicaSet, which a paused Deployment and a pinned HPA do not stop. The replacement has no
-  quarantine label, so `br-<session>-isolate` does not select it and it has full network access;
-  the contain Role names the evicted pod only, so the actuator cannot touch the replacement, and
-  a signed extension's regrant refuses to follow it (`scope_changed`). The suspect needs no API
-  right for this.
+- A contained pod that gets itself evicted (for example by writing past its own `emptyDir`
+  `sizeLimit`) is replaced by its ReplicaSet, which a paused Deployment and a pinned HPA do not
+  stop, and the replacement carries no quarantine label. ADR-016 decides it: the wide form selects
+  the pod template hash too, so with one replica the replacement is born isolated (measured on
+  kind with the product's own parts, above). With more than one replica the form is narrow, the
+  replacement has full network access, and this is declared before the action
+  (`replacement_not_covered`, also in `action_finished`; measured on kind: the replacement reached
+  the peer), not prevented. The suspect needs no API right for this.
 
 ## Control-plane deployment
 

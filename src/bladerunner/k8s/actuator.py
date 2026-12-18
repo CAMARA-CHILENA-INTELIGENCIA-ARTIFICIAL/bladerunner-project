@@ -34,10 +34,14 @@ returned or may have applied. A read changes nothing and never makes an outcome 
 A hook that swallows a refusal of ``ScopedCluster`` or of the API server and returns a success is
 not believed unless a write returned: the outcome is the refusal's.
 
-``QuarantineLabelActuator`` is the only action in M1-C: the test label
-``bladerunner.io/quarantine`` on a pod. It is on no rung of the ladder and nothing in the
-engine sends it; only an order signed with ``K_act`` reaches it (diseño §12). The rung 1-2
-actuators are TASK-016.
+A hook may return an ``Outcome`` with up to ``MAX_NOTES`` distinct note codes, which the answer
+carries; a partial or ``canceled_partial`` outcome keeps them, a clean refusal has none.
+
+``IsolateActuator`` is the deployed action, ``isolate_network`` (rung 2, ADR-016 item 5): it
+creates the session's isolation policy in the order's form through ``ScopedCluster.isolate`` and
+then sets the quarantine label. Its notes say what it applied and that the isolation is not
+verified. ``QuarantineLabelActuator`` (the label alone) is kept for the tests and is not
+deployed. Suspend (rung 1) is not wired yet.
 
 ``make_server`` is the receiver (``k8s.receiver``): plain HTTP from the standard library,
 ``POST /v1/orders`` with the envelope as the body, inside the cluster behind a ``NetworkPolicy``

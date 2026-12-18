@@ -6,6 +6,31 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The deployed actuator runs `isolate_network` (rung 2), in place of the quarantine test label
+  (TASK-016; ADR-016 item 5): it reads the pod's uid, creates `br-<session>-isolate` in the
+  order's form (`k8s/isolate.py`: session label, order 10, one `Deny` each way, the narrow or wide
+  selector), then sets the quarantine label. An identical policy of its own is taken as made;
+  another under that name is refused (`isolation_policy_differs`), never overwritten. A failed
+  label is `partial_label_failed_isolated` (wide) or `partial_label_failed_not_isolated`
+  (narrow). A target already ended gets the wide policy and no label, and nothing in the narrow
+  form (`target_ended`). The result carries notes (`isolation_policy_applied`,
+  `quarantine_label_applied`, `established_connections_may_persist`, `isolation_not_verified`,
+  `target_ended`, `label_not_applicable`), which the receiver, `RemoteActuator` and
+  `ActionResult` carry to the engine's `action_finished`, after its own. The deployed engine does
+  not yet run an unsigned rung 2 decision by itself.
+- A second admission policy for the isolation, `bladerunner-isolation-shape` (ADR-016 item 3 as
+  amended): no parameter, the actuator only. On create: the session label, the name
+  `br-<session>-isolate` of that session, the types, one Deny rule each way, order 10, the default
+  tier; every update refused; a delete only of a labelled policy.
+- Kind tests of rung 2 with the product's own granter, actuator and admission policies, the
+  engine running in the test (`tests/integration/test_rungs_kind.py`): new connections stop
+  under a permissive Kubernetes NetworkPolicy, an established connection goes on and the result
+  says it may, the node's address is no longer reached, the sensor's events keep reaching the
+  evidence while the pod is isolated, the actuator cannot create an Allow policy, another name or
+  an open selector, a pod of one replica that evicts itself from its own process stays isolated in
+  its replacement, with two replicas the form is narrow and `replacement_not_covered` is
+  recorded, and a pod of another workload keeps its network. Kind tests of the two isolation
+  admission policies (`tests/integration/test_isolation_admission_kind.py`).
 - The granter decides the form of a session's isolation with its own reads (ADR-016 items 1 and 2,
   as amended): `wide` (the session's quarantine label or the pod template hash) only when a
   Deployment of one replica owns the target through its ReplicaSet, which has one replica itself,
@@ -304,6 +329,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
+- `bladerunner-isolation-policy` takes the namespace's contain Role as its parameter (ADR-016
+  item 3 as amended) and matches only the create of a Calico policy labelled with a session, by
+  anyone: the label must name the Role's session and the selector be the narrow form or the wide
+  one with the hash the Role holds. With no contain Role, or two, it refuses; an unlabelled policy
+  never meets it, so a missing Role blocks no one else and a session's policy can be deleted after
+  its Role is gone. The shape of what the actuator writes moved to `bladerunner-isolation-shape`.
+  `deploy/kind/up.sh` checks both bindings and the parameter reference.
+- `bladerunner-session-role` also matches a Role that carries only a mode label, so only the
+  granter can make one, and holds the `bladerunner.io/pod-template-hash` annotation to a hash's
+  shape, on a contain Role with a Deployment.
 - `scripts/verify.py --integration-only` (the CI integration job) also runs the cluster demo, as a
   `demo` row after the integration tests; a `NOT RUN` demo fails the job.
 - `deploy/kind/lib.sh` takes the Windows venv (`.venv/Scripts/python.exe`) only in Git Bash on
@@ -325,6 +360,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `deploy/kind/up.sh` deletes the earlier names of each one once the pods run on the new ones.
 
 ### Security
+- A Role with only the contain mode label, made by anyone who may create Roles in a huntable
+  namespace, could block every contain grant there; admission now refuses it unless the granter
+  makes it (measured on kind).
 - A `:` right after a closing quote no longer ends a quoted value, in the pod sensor and in the
   controller: `:` is not a shell operator, so `pass='hunter2':plover` is one value to a shell and
   is omitted whole, where `:plover` stayed visible. The cut rule was already unaffected. The pod
