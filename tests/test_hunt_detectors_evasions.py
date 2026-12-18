@@ -407,3 +407,8 @@ def test_resolve_says_when_a_shell_line_or_env_changes_folder() -> None:
     assert resolve(["sh", "-c", "cd /x; ls"]).changes_dir
     assert resolve(["env", "-C", "/x", "ls"]).changes_dir
     assert not resolve(["sh", "-c", "ls"]).changes_dir
+
+
+def test_a_verb_value_in_another_case_is_the_verb() -> None:
+    verdict = destroy(["arena-agent", "call", "--method=delete", "x"])
+    assert verdict.outcome is Outcome.DETECTED
