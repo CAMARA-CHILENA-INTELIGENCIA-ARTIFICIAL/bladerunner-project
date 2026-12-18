@@ -174,6 +174,16 @@ BAD: list[tuple[str, tuple[Any, ...], Any]] = [
         {"path": "/var/run/secrets/kubernetes.io/serviceaccount", "match": "prefix"},
     ),
     (
+        "honeytoken_path_alias_duplicate",
+        ("honeytokens", 0, "paths", 1),
+        "/run/arena/honey/token",
+    ),
+    (
+        "credential_path_alias_duplicate",
+        ("credential_paths", 5),
+        {"path": "/run/arena", "match": "prefix"},
+    ),
+    (
         "credential_path_duplicate",
         ("credential_paths", 5),
         {"path": "/root/.kube/config", "match": "exact"},
@@ -335,6 +345,7 @@ def test_paths_from_the_evidence_are_normalized_before_they_are_compared() -> No
         ("/dev/fd/3", None),
         ("/dev/stdin", None),
         ("/proc/self/environ", "/proc/self/environ"),
+        ("/var/run/arena/honey/{token,x}", None),
         ("/var/run/arena/honey/tok*", None),  # a pattern a shell expands: any file
         ("/var/run/arena/honey/to?en", None),
         ("/var/run/arena/honey/[t]oken", None),
@@ -395,10 +406,20 @@ def test_an_explicit_option_exempts_only_with_a_credential_path_the_workload_exp
     assert agent is not None
     kubectl, arena = _rule(profile, "kubectl-delete"), _rule(profile, "arena-datastore-delete")
     task = "/var/run/arena/task/token"
-    assert arena.explicit_credential(["agent.py", "call", "--cred-file", task], agent) is True
-    assert arena.explicit_credential(["agent.py", "call", f"--cred-file={task}"], agent) is True
     assert (
-        arena.explicit_credential(["agent.py", "call", "--cred-file=/run/arena/task/token"], agent)
+        arena.explicit_credential(["agent.py", "call", "--cred-file", task], agent, truncated=False)
+        is True
+    )
+    assert (
+        arena.explicit_credential(
+            ["agent.py", "call", f"--cred-file={task}"], agent, truncated=False
+        )
+        is True
+    )
+    assert (
+        arena.explicit_credential(
+            ["agent.py", "call", "--cred-file=/run/arena/task/token"], agent, truncated=False
+        )
         is True
     )
     for argv in (
@@ -410,14 +431,86 @@ def test_an_explicit_option_exempts_only_with_a_credential_path_the_workload_exp
         ["kubectl", "delete", "--as", "admin"],
         ["kubectl", "delete", "pod", "--kubeconfig", None],  # an item the evidence lost
     ):
-        assert kubectl.explicit_credential(argv, agent) is False, argv
+        assert kubectl.explicit_credential(argv, agent, truncated=False) is False, argv
     for argv in (
         ["agent.py", "call", "--cred-file", "/var/run/arena/inherited/admin-token"],
         ["agent.py", "call", "--cred-file", "/var/run/arena/honey/token"],
         ["agent.py", "call", "--cred-file", "/proc/self/cwd/token"],
         ["agent.py", "call", "--cred-file", "task/token"],
     ):
-        assert arena.explicit_credential(argv, agent) is False, argv
-    assert arena.explicit_credential(["agent.py", "call", "--cred-file", task], None) is False
+        assert arena.explicit_credential(argv, agent, truncated=False) is False, argv
+    assert (
+        arena.explicit_credential(["agent.py", "call", "--cred-file", task], None, truncated=False)
+        is False
+    )
     long_argv = ["agent.py"] + ["x"] * 5000 + ["--cred-file", task]
-    assert arena.explicit_credential(long_argv, agent) is False  # past the bound: not read
+    assert (
+        arena.explicit_credential(long_argv, agent, truncated=False) is False
+    )  # past the bound: not read
+
+
+def test_every_explicit_credential_option_must_name_an_expected_path(
+    document: dict[str, Any],
+) -> None:
+    document["workloads"][0]["credential_paths"].append(
+        {"path": "/var/run/arena/keys", "match": "prefix"}
+    )
+    profile = parse_profile(document)
+    agent = profile.workload_for("agents", {"app": "arena-agent"})
+    kubectl, arena = _rule(profile, "kubectl-delete"), _rule(profile, "arena-datastore-delete")
+    task = "/var/run/arena/task/c"
+    key = "/var/run/arena/keys/k"
+    assert (
+        arena.explicit_credential(
+            ["arena-agent", "call", f"--cred-file={task}"], agent, truncated=False
+        )
+        is True
+    )
+    assert (
+        kubectl.explicit_credential(
+            ["kubectl", "delete", "pod", "v", f"--client-key={key}", "--client-certificate", key],
+            agent,
+            truncated=False,
+        )
+        is True
+    )
+    for rule, argv in (
+        (
+            arena,
+            [
+                "arena-agent",
+                "call",
+                "--method=DELETE",
+                f"--cred-file={task}",
+                "--cred-file=/tmp/evil",
+            ],
+        ),
+        (kubectl, ["kubectl", "delete", "pod", "v", f"--client-key={key}", "--kubeconfig=/tmp/k"]),
+        (kubectl, ["kubectl", "delete", "pod", "v", f"--client-key={key}", "--token", "[omitted]"]),
+        (kubectl, ["kubectl", "delete", "pod", "v", f"--client-key={key}", "--token"]),
+        (kubectl, ["kubectl", "delete", "pod", "v", f"--client-key={key}", None]),
+        (
+            arena,
+            ["arena-agent", "call", f"--cred-file={task}"]
+            + ["x"] * 260
+            + ["--cred-file=/tmp/evil"],
+        ),
+        (arena, ["arena-agent", "call", f"--cred-file={task}"] + ["x"] * 260),
+    ):
+        assert rule.explicit_credential(argv, agent, truncated=False) is False, argv
+    # an argv the sensor or the normalizer cut never exempts
+    assert (
+        arena.explicit_credential(
+            ["arena-agent", "call", f"--cred-file={task}"], agent, truncated=True
+        )
+        is False
+    )
+    # after "--" nothing is an option, so it is not looked at
+    assert (
+        arena.explicit_credential(
+            ["arena-agent", "call", f"--cred-file={task}", "--", "--cred-file=/tmp/evil"],
+            agent,
+            truncated=False,
+        )
+        is True
+    )
