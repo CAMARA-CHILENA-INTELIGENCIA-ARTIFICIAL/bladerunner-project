@@ -70,7 +70,7 @@ def test_an_enforce_open_is_refused_with_a_fixed_code(
     named = rig.policy.version if policy == "loaded" else policy
     args = {**OPEN, **changes, "mode": "enforce", "policy": named}
     assert refused(rig, "session.open", **args) == "open_is_observe_only"
-    assert rig.call("status") == {"sessions": [], "pending_revokes": []}
+    assert rig.call("status") == {"sessions": [], "pending_revokes": [], "cchia": "off"}
     assert not rig.root.exists() or not list(rig.root.iterdir())
     assert rig.grants.outcomes() == []  # no grant_observe either
 
@@ -718,7 +718,7 @@ def test_what_the_controller_relays_unsigned_only_ever_grants_observe(signed: Op
 def test_an_open_on_anything_but_a_pod_is_refused(rig: OperatorRig, kind: str) -> None:
     args = {**OPEN, "kind": kind, "mode": "observe", "policy": None}
     assert refused(rig, "session.open", **args) == "not_a_pod"
-    assert rig.call("status") == {"sessions": [], "pending_revokes": []}
+    assert rig.call("status") == {"sessions": [], "pending_revokes": [], "cchia": "off"}
     assert _grant_actions(rig) == set()
 
 

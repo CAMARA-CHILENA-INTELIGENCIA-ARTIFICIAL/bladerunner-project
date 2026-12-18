@@ -47,3 +47,9 @@ def test_the_venv_python_is_where_venv_puts_it(tmp_path: Path) -> None:
     env = _load()
     expected = ("Scripts", "python.exe") if sys.platform == "win32" else ("bin", "python")
     assert env.venv_python(tmp_path) == tmp_path.joinpath(*expected)
+
+
+def test_install_uses_only_binary() -> None:
+    """Wheels only: no source distribution is built, so no build backend runs (ADR-017)."""
+    argv = _load().install_argv(Path("py"))
+    assert "--only-binary=:all:" in argv
