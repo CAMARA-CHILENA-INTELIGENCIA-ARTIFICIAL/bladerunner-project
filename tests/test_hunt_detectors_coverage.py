@@ -25,7 +25,8 @@ from tests.detector_events import SECOND, SENSOR, Timeline, started
 
 
 def report(events: list[ReadEvent]) -> CoverageReport:
-    return assess(events, head_seq=events[-1].seq, head_sha256=events[-1].sha256)
+    last = max(events, key=lambda event: event.seq)
+    return assess(events, head_seq=last.seq, head_sha256=last.sha256)
 
 
 def cited(result: CoverageReport) -> list[int]:

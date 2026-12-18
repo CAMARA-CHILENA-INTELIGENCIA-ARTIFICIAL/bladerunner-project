@@ -195,8 +195,8 @@ class DetectorVerdict:
             raise VerdictError(f"a verdict cites between 1 and {MAX_REFS} events")
         if len({r.seq for r in unique}) != len(unique):
             raise VerdictError("one event is cited with two hashes")
-        if unique[-1].seq > self.coverage.head_seq:
-            raise VerdictError("a citation comes after the head that was read")
+        if not self.coverage.from_seq <= unique[0].seq <= unique[-1].seq <= self.coverage.to_seq:
+            raise VerdictError("a citation lies outside the window the verdict covers")
         return tuple(unique)
 
     @staticmethod
