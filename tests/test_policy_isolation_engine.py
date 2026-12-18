@@ -543,6 +543,79 @@ def test_after_an_unanswered_action_a_regrant_waits_for_its_order_to_expire() ->
     assert late == [("granted", "granted")]
 
 
+def test_a_regrant_slow_to_leave_with_no_action_holding_the_turn_is_not_queued() -> None:
+    """``queued`` is only for a regrant held back by an action of its session. One that has not
+    left for another reason is given up as any waited order is (``waiter_gone``), never sent."""
+    rig, sender, granter = _rig(WIDE)
+    session_id = rig.session.info.session_id
+    _promoted_sync(rig, sender)
+    assert not sender.action_in_force(session_id)
+    until = int(rig.clock.now().timestamp()) + 3600
+    late: list[tuple[str, str]] = []
+    # No sender thread: nothing leaves while it waits.
+    answer = sender.ask_regrant(session_id, until, wait_s=0.1, on_late=lambda *a: late.append(a))
+    assert answer == ("refused", "waiter_gone")
+    sender.send_pending()
+    assert "regrant" not in granter.actions()
+    assert late == []
+
+
+def test_a_queued_regrant_never_leaves_once_its_session_is_closed() -> None:
+    """Between the close and the sweep's revoke, a regrant that was held must not make the contain
+    Role and binding again: it is refused (``session_closed``), and the late answer says so."""
+    rig, sender, granter = _rig(WIDE)
+    session_id = rig.session.info.session_id
+    _promoted_sync(rig, sender)
+    closed = threading.Event()
+    assert sender.begin_action(session_id, wait_s=1)
+    late: list[tuple[str, str]] = []
+    until = int(rig.clock.now().timestamp()) + 3600
+    answer = sender.ask_regrant(
+        session_id, until, wait_s=0.1, on_late=lambda *a: late.append(a), closed=closed.is_set
+    )
+    assert answer == ("queued", "regrant_queued")
+    closed.set()  # concluded, aborted or expired: the revoke comes with the next sweep
+    sender.end_action(session_id)
+    sender.send_pending()
+    assert "regrant" not in granter.actions()
+    assert late == [("refused", "session_closed")]
+    assert (session_id, "regrant", "session_closed") in sender.outcomes()
+
+
+def test_extend_passes_the_session_close_to_a_queued_regrant(tmp_path: Path) -> None:
+    """The engine's sessions tell the sender when the session is over: past its expiry, the
+    queued regrant of a signed extension is never sent."""
+    from bladerunner.hunt.proposals import ApprovalRequest
+    from tests.hunt_fakes import accept_promotion
+    from tests.test_engine_session_grants import Rig as SessionsRig
+    from tests.test_engine_session_grants import _observing, accept_extension
+
+    rig = SessionsRig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+    )
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        assert _promote(rig, session_id)[0] == "granted"
+        assert rig.grants.begin_action(session_id, wait_s=1)
+        answer = rig.sessions.extend(
+            session_id, timedelta(minutes=10), actor="carol", approval=ApprovalRequest(b"{}", ())
+        )
+        assert answer == ("queued", "regrant_queued")
+        rig.clock.advance(timedelta(hours=2))  # past the new expiry, before any sweep
+        rig.grants.end_action(session_id)
+        deadline = time.monotonic() + 5
+        while not any(o[1] == "regrant" for o in rig.grants.outcomes()):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+    finally:
+        rig.grants.close()
+    assert [o for o in rig.granter.orders if o["action"] == "regrant"] == []
+    assert (session_id, "regrant", "session_closed") in rig.grants.outcomes()
+
+
 def test_an_unanswered_action_holds_the_turn_until_its_order_expires() -> None:
     """``execute`` itself keeps the turn for an action whose answer never came: the actuator
     process may still act on its order until it expires."""
