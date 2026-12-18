@@ -30,6 +30,7 @@ def venv_python(where: Path) -> Path:
 def install_argv(python: Path, lock: Path = LOCK) -> list[str]:
     """Hash-checked install of exactly the lock, nothing resolved on the fly."""
     return [str(python), "-m", "pip", "install", "--require-hashes", "--no-deps"] + [
+        "--only-binary=:all:",  # wheels only: no source distribution is built (ADR-017)
         "--disable-pip-version-check",
         "-r",
         str(lock),

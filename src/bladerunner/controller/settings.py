@@ -124,19 +124,74 @@ def _namespaces(value: object, name: str) -> frozenset[str]:
     return frozenset(_label(item, name) for item in value)
 
 
+_CCHIA_KEYS: Final = frozenset(
+    {"python", "entry", "kubectl", "collectors", "before_deadline_s", "after_deadline_s"}
+)
+_CCHIA_COLLECTORS: Final = frozenset({"kubectl-rbac", "kubectl-workloads"})
+
+
+@dataclass(frozen=True)
+class CchiaSettings:
+    """The engine's ``cchia`` section (ADR-017): where CCHIA is installed in the image, its
+    collectors and the deadline of each pass (the before-pass at most ``MAX_BEFORE_DEADLINE_S``,
+    the after-pass at most ``MAX_AFTER_DEADLINE_S``). ``collectors`` must stay empty until the
+    granter hands the session's CCHIA token (TASK-034, e4): without it they could not read."""
+
+    python: str
+    entry: str
+    kubectl: str | None
+    collectors: tuple[str, ...]
+    before_deadline_s: float
+    after_deadline_s: float
+
+
+def _seconds(value: object, name: str, limit: float) -> float:
+    if type(value) not in (int, float) or not 0 < value <= limit:  # type: ignore[operator]
+        raise ConfigError(f"{name} must be a number of seconds above 0 and at most {limit:g}")
+    return float(value)  # type: ignore[arg-type]
+
+
+def _cchia(value: object, name: str) -> CchiaSettings | None:
+    if value is None:
+        return None
+    if type(value) is not dict or set(value) != _CCHIA_KEYS:
+        raise ConfigError(f"{name} must be null or an object with {sorted(_CCHIA_KEYS)}")
+    collectors = value["collectors"]
+    if type(collectors) is not list or any(
+        type(item) is not str or item not in _CCHIA_COLLECTORS for item in collectors
+    ):
+        raise ConfigError(f"{name}.collectors must be a list of {sorted(_CCHIA_COLLECTORS)}")
+    if collectors:
+        raise ConfigError(f"{name}.collectors need the session's CCHIA token (TASK-034 e4)")
+    kubectl = value["kubectl"]
+    return CchiaSettings(
+        python=_absolute(value["python"], f"{name}.python"),
+        entry=_absolute(value["entry"], f"{name}.entry"),
+        kubectl=None if kubectl is None else _absolute(kubectl, f"{name}.kubectl"),
+        collectors=tuple(collectors),
+        before_deadline_s=_seconds(
+            value["before_deadline_s"], f"{name}.before_deadline_s", MAX_BEFORE_DEADLINE_S
+        ),
+        after_deadline_s=_seconds(
+            value["after_deadline_s"], f"{name}.after_deadline_s", MAX_AFTER_DEADLINE_S
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class _Settings:
     _CHECKS: ClassVar[dict[str, Any]] = {}
+    _OPTIONAL: ClassVar[frozenset[str]] = frozenset()  # may be left out: their default then
 
     @classmethod
     def load(cls: type[T], path: Path) -> T:  # noqa: PYI019 - Self is Python 3.11
         """The settings in the file at ``path``, or ``ConfigError``."""
         body = read_config(path)
         names = {field.name for field in fields(cls)}
-        if set(body) != names:
+        if not names - cls._OPTIONAL <= set(body) <= names:
             missing, unknown = sorted(names - set(body)), sorted(set(body) - names)
             raise ConfigError(f"config fields: missing {missing}, unknown {unknown}")
-        return cls(**{name: cls._CHECKS[name](body[name], name) for name in names})
+        return cls(**{name: cls._CHECKS[name](body[name], name) for name in body})
 
 
 @dataclass(frozen=True)
@@ -174,7 +229,8 @@ class EngineSettings(_Settings):
     """``signer_config`` is the immutable ConfigMap file (``bladerunner.config``);
     ``controller_uid`` the only peer the engine socket answers, and the only server the engine
     accepts on ``resolver_socket``. The sessions and their evidence (``evidence_dir``) live in
-    the engine container (ADR-014 as amended on 2026-12-10)."""
+    the engine container (ADR-014 as amended on 2026-12-10). ``cchia``, optional, runs CCHIA in
+    every session (ADR-017); without it, or null, no session is assessed."""
 
     cluster: str
     evidence_dir: str
@@ -187,8 +243,11 @@ class EngineSettings(_Settings):
     granter_url: str
     engine_socket: str
     controller_uid: int
+    cchia: CchiaSettings | None = None
 
+    _OPTIONAL: ClassVar[frozenset[str]] = frozenset({"cchia"})
     _CHECKS: ClassVar[dict[str, Any]] = {
+        "cchia": _cchia,
         "cluster": _label,
         "evidence_dir": _absolute,
         "resolver_socket": _absolute,

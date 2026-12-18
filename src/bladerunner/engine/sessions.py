@@ -778,7 +778,11 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
         return {"state": state.value}
 
     def status(args: Mapping[str, object]) -> object:
-        return {"sessions": sessions.summary(), "pending_revokes": sessions.pending_revokes()}
+        return {
+            "sessions": sessions.summary(),
+            "pending_revokes": sessions.pending_revokes(),
+            "cchia": "on" if sessions.assessed else "off",  # off: no session is assessed (ADR-017)
+        }
 
     def sensor_status(args: Mapping[str, object]) -> object:
         if set(args) != {"session_id", "sensor", "status", "reason"}:

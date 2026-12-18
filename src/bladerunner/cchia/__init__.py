@@ -25,15 +25,30 @@ from bladerunner.cchia.runner import CchiaConfig, RunResult, run
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.session import EvidenceError, Recorder, SessionInfo
 
-__all__ = ["CchiaAssessor", "CchiaConfig", "RunResult", "default_config"]
+__all__ = [
+    "IMAGE_ENTRY",
+    "IMAGE_KUBECTL",
+    "IMAGE_PYTHON",
+    "CchiaAssessor",
+    "CchiaConfig",
+    "RunResult",
+    "default_config",
+]
 
 ASSESSMENT = "cchia_assessment"
 UNAVAILABLE = "cchia_unavailable"
 SUBMODULE = Path("vendor") / "cchia-security-skills" / "seguridad-ia-cchia"
+# Where the bladerunner image installs CCHIA (deploy/images/bladerunner/Dockerfile, ADR-017).
+IMAGE_PYTHON = Path("/opt/cchia-venv/bin/python")
+IMAGE_ENTRY = Path("/opt/cchia/scripts/cchia.py")
+IMAGE_KUBECTL = Path("/opt/cchia-bin/kubectl")
 
 
-def default_config(root: Path, **overrides: Any) -> CchiaConfig:
-    """The venv of ``scripts/cchia_env.py`` and the pinned submodule, under ``root``."""
+def default_config(root: Path, *, installed: bool = False, **overrides: Any) -> CchiaConfig:
+    """The venv of ``scripts/cchia_env.py`` and the pinned submodule, under ``root``; with
+    ``installed``, the image's copies instead (``IMAGE_PYTHON``, ``IMAGE_ENTRY``)."""
+    if installed:
+        return CchiaConfig(python=IMAGE_PYTHON, entry=IMAGE_ENTRY, **overrides)
     venv = root / ".cchia-venv"
     python = venv / "Scripts" / "python.exe" if sys.platform == "win32" else venv / "bin" / "python"
     entry = root / SUBMODULE / "scripts" / "cchia.py"

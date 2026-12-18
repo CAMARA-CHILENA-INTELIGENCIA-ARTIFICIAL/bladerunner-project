@@ -11,7 +11,10 @@ session's signed extension), one ``RemoteActuator`` per
 action of the policy, ``K_act`` for the orders, the process's ``CancelSender`` and the remote
 resolver, which asks the controller on ``resolver_socket`` and accepts only a server whose uid
 is ``controller_uid`` (the engine mounts that folder read-only). It answers the operator's
-commands the controller relays (``engine.operator``). Until TASK-016 brings the
+commands the controller relays (``engine.operator``). With a ``cchia`` section in its config it
+runs the CCHIA Security Compiler installed in the image in every session (``cchia_assessor``,
+ADR-017); without one no session is assessed, and ``status`` says ``cchia: "off"``. Until TASK-016
+brings the
 containment checker there is none (``NoContainmentChecker``): a containment is recorded as
 unverified, never as held or failed. It serves the engine socket, answered only to ``controller_uid``.
 """
@@ -29,14 +32,14 @@ from bladerunner.config import SignerConfig, start_signer
 from bladerunner.controller.files import load_order_key
 from bladerunner.controller.processes import ENGINE_SOCKET_MODE, SocketService, _main
 from bladerunner.controller.server import checked_unix_client
-from bladerunner.controller.settings import EngineSettings
+from bladerunner.controller.settings import CchiaSettings, EngineSettings
 from bladerunner.controller.wire import Handler
 from bladerunner.engine.operator import Operations, operator_handlers
 from bladerunner.engine.resolver import RemoteTargetResolver
 from bladerunner.engine.sessions import EngineFactory, EngineParts, EngineSessions, engine_handlers
 from bladerunner.hunt.promotion import PromotionVerifier
 from bladerunner.hunt.proposals import TargetResolver
-from bladerunner.hunt.session import ExtensionVerifier, HuntSession
+from bladerunner.hunt.session import Assessor, ExtensionVerifier, HuntSession
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.engine import CancelSender, NoContainmentChecker, PolicyEngine
 from bladerunner.policy.grants import GrantSender
@@ -44,6 +47,26 @@ from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.remote import RemoteActuator
 
 KeyLoader = Callable[[Path], OrderKey]
+
+
+def cchia_assessor(section: CchiaSettings | None) -> Assessor | None:
+    """The sessions' CCHIA assessor from the config's ``cchia`` section; None without one. An
+    unusable schema raises ``ValueError``: the engine does not start (fail closed)."""
+    if section is None:
+        return None
+    from bladerunner.cchia import CchiaAssessor, CchiaConfig  # only when CCHIA is configured
+
+    config = CchiaConfig(
+        python=Path(section.python),
+        entry=Path(section.entry),
+        deadline_s=max(section.before_deadline_s, section.after_deadline_s),
+        collectors=section.collectors,
+        kubectl=None if section.kubectl is None else Path(section.kubectl),
+    )
+    deadlines = {"before": section.before_deadline_s, "after": section.after_deadline_s}
+    return CchiaAssessor(config, deadlines=deadlines)
+
+
 CONNECT_TIMEOUT_S = 2.0
 
 
@@ -184,6 +207,7 @@ def build_engine(
         extension_verifiers=production_extensions(policy, nonces, resolver),
         promotion_verifiers=production_promotions(policy, nonces, resolver),
         signer_config=str(signer.config_path),
+        assessor=cchia_assessor(settings.cchia),
     )
 
     def ping(args: object) -> object:
