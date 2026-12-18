@@ -28,16 +28,26 @@ could write into that log. Everything read in ``/proc`` is hostile: each file is
 ``MAX_FILE_BYTES`` (``timers`` up to ``MAX_TIMERS_BYTES``), the listing up to ``MAX_PROCS``
 processes, ``MAX_TASKS`` threads and ``MAX_FDS`` descriptors, and nothing read is ever printed.
 
-Before anything else it makes itself not dumpable (``prctl(PR_SET_DUMPABLE, 0)``), so a process of
-the same UID can neither trace it nor read its ``/proc`` entry; if that fails it refuses (3).
+From its first line of Python it makes itself not dumpable (``prctl(PR_SET_DUMPABLE, 0)``): a
+process of the same UID can then not trace it, and its sensitive ``/proc`` files (``mem``,
+``environ``, ``fd``) are closed to it, while ``status``, ``stat``, ``cmdline`` and the folder's owner
+stay as they were. If that fails it refuses (3). During the interpreter's start-up, about 30 ms,
+it is still dumpable; under the precondition ``ptrace_scope >= 1`` (below) that window gives a
+process of the same UID nothing it could not already do: stop or kill it.
 
 A stopped process can arrange for the kernel to resume it later with no running process of its own
 (ADR-016, second amendment). So, once every process of its UID is seen stopped, ``stop`` refuses to
 vouch (9) when it sees a wake armed that it can detect: a POSIX timer (``/proc/<pid>/timers``)
-whose signal is ``SIGCONT`` or ``SIGKILL``, a descriptor whose ``fdinfo`` flags hold ``O_ASYNC``,
-or a process of its UID, or PID 1 of any UID, with a tracer (``TracerPid`` not 0). It also refuses
-when ``timers`` or ``fdinfo`` is missing, unreadable or malformed, when ``timers`` fills its bound,
-and when the descriptors exceed ``MAX_FDS``: absence of data is not "nothing armed". On a kernel
+whose signal is ``SIGCONT`` or ``SIGKILL``; a descriptor, in the table of any thread
+(``task/<tid>/fdinfo``: a thread can have a table of its own), whose flags hold ``O_ASYNC``; an
+open directory descriptor (a conservative cover for dnotify, ``F_NOTIFY``, which leaves no mark in
+``/proc``: ``fd/<n>`` is only ``stat``-ed, which the kernel resolves to the open file itself, so no
+path of the suspect's filesystem is looked up and nothing is opened); or a process of its UID, or
+PID 1 of any UID, with a tracer (``TracerPid`` not 0). A traced process of its UID shows ``t`` when
+signalled, so in practice it ends in 6, before this check; the tracer check bites for PID 1. It
+also refuses when ``timers``, ``fdinfo`` or ``fd`` is missing, unreadable or malformed, when
+``timers`` fills its bound, and when the check exceeds ``MAX_FDS`` descriptors, ``MAX_ARMED_BYTES``
+read, or ``DEADLINE_S`` more seconds: absence of data is not "nothing armed". On a kernel
 without the ``timers`` file (no ``CONFIG_CHECKPOINT_RESTORE``) ``stop`` therefore never gives 0.
 ``cont`` does none of this: it only resumes.
 
@@ -87,8 +97,11 @@ Limits:
 - A suspension by ``SIGSTOP`` is not durable against the suspect. Before it is stopped, a process
   can have the kernel send it ``SIGCONT`` later: a POSIX timer, a signal on an ``O_ASYNC``
   descriptor fired by outside input (an established connection included), a parent-death signal
-  (``PR_SET_PDEATHSIG``, not visible in ``/proc``), or the ``SIGHUP`` and ``SIGCONT`` the kernel
-  sends to a stopped process group that becomes orphaned. Only the first two are seen here. Exit 0
+  (``PR_SET_PDEATHSIG``), the ``SIGHUP`` and ``SIGCONT`` the kernel sends to a stopped process
+  group that becomes orphaned, or dnotify on a directory. The parent-death signal and dnotify are
+  not visible in ``/proc``: the refusal of any open directory descriptor is a conservative cover for
+  dnotify, a parent killed by a visible ``SIGKILL`` timer is refused, a parent killed another way
+  (the OOM killer, say) is not seen, and the sensor's counters are the backstop for all of them. Exit 0
   says the processes were stopped when it ended, not that they stay so: the pod sensor's counters
   against a baseline are the check that lasts (ADR-016 item 7, second amendment).
 - A process of the same UID can send ``SIGCONT``, stop, kill or trace other processes of that UID.
@@ -99,9 +112,9 @@ Limits:
 - The suspect can force 6 or 9 at will (trace its own child, ``vfork``, arm a timer): it can always
   turn rung 1 into rung 2. This is declared, not prevented.
 - A PID reused within one clock tick with the same start time is not seen. A ``/proc`` mounted with
-  ``hidepid`` hides processes of other UIDs from the scan. A thread with a descriptor table of its
-  own (``unshare(CLONE_FILES)``) is not read: only each process's ``fdinfo`` is. A flood of
-  processes past ``MAX_PROCS`` or ``MAX_TASKS`` gives 4, never 0.
+  ``hidepid`` hides processes of other UIDs from the scan. Every thread's descriptors count against
+  ``MAX_FDS``, shared tables once per thread, so a process with many threads and many descriptors
+  gives 9 (rung 2), never 0. A flood of processes past ``MAX_PROCS`` or ``MAX_TASKS`` gives 4.
 
 Standard library only, no network, no subprocess, no ``bladerunner`` import: the stopper image
 copies this file alone.
@@ -111,6 +124,7 @@ from __future__ import annotations
 
 import os
 import signal
+import stat
 import sys
 import time
 from collections.abc import Callable
@@ -129,7 +143,8 @@ MAX_PROCS = 4096
 MAX_TASKS = 16384  # threads in one scan, all processes together
 MAX_FILE_BYTES = 4096
 MAX_TIMERS_BYTES = 64 * 1024  # of one process's timers: a file that fills it is not read whole
-MAX_FDS = 16384  # descriptors read in one check, all processes together
+MAX_FDS = 16384  # descriptors read in one check, all threads of all processes together
+MAX_ARMED_BYTES = 8 * 1024 * 1024  # of timers and fdinfo read in one check, all together
 SENSOR_UID = 61000
 PAUSE_UID = 65535
 _DEAD = frozenset("ZXx")
@@ -296,12 +311,30 @@ def _timers_armed(data: bytes) -> bool:
     return False
 
 
-def _fds_armed(folder: str, budget: list[int]) -> bool:
-    """True when a descriptor has ``O_ASYNC``, or ``fdinfo`` cannot be read whole."""
-    for fd in _listing(folder, budget[0]):
-        budget[0] -= 1
+class _Budget:
+    """What one wake check may still read, and until when."""
+
+    def __init__(self, clock: Callable[[], float], deadline: float) -> None:
+        self.fds = MAX_FDS
+        self.bytes = MAX_ARMED_BYTES
+        self.clock, self.deadline = clock, deadline
+
+    def spend(self, data: bytes) -> bytes:
+        self.bytes -= len(data)
+        if self.bytes < 0 or self.clock() >= self.deadline:
+            raise OverflowError("over the budget of the wake check")
+        return data
+
+
+def _fds_armed(task: str, budget: _Budget) -> bool:
+    """True when a descriptor of one thread's table has ``O_ASYNC`` or is a directory, or the
+    table cannot be read whole. ``fd/<n>`` is only ``stat``-ed: the kernel resolves it to the open
+    file itself, so no path of the suspect's filesystem is looked up, and nothing is opened."""
+    folder = os.path.join(task, "fdinfo")
+    for fd in _listing(folder, budget.fds):
+        budget.fds -= 1
         flags = None
-        for line in _read(os.path.join(folder, fd)).split(b"\n")[:-1]:
+        for line in budget.spend(_read(os.path.join(folder, fd))).split(b"\n")[:-1]:
             if line.startswith(b"flags:"):
                 value = line.split(b":", 1)[1].strip()
                 if not value or any(c not in b"01234567" for c in value):
@@ -309,24 +342,30 @@ def _fds_armed(folder: str, budget: list[int]) -> bool:
                 flags = int(value, 8)
         if flags is None or flags & O_ASYNC:
             return True
+        if stat.S_ISDIR(os.stat(os.path.join(task, "fd", fd)).st_mode):
+            return True  # dnotify leaves no mark in /proc: a directory held open is refused
     return False
 
 
-def armed(proc: str, found: Scan) -> bool:
+def armed(proc: str, found: Scan, *, clock: Callable[[], float], deadline: float) -> bool:
     """True when ``stop`` must refuse to vouch: a tracer, a wake armed it can see, or missing data
-    to rule them out, for the processes of its UID (PID 1 included when it is of its UID)."""
+    to rule them out, for the processes of its UID (PID 1 included when it is of its UID). Every
+    thread's descriptor table is read (``task/<tid>/fdinfo``): a thread can have one of its own.
+    Past ``deadline``, ``MAX_FDS`` descriptors or ``MAX_ARMED_BYTES`` read, it refuses."""
     if found.traced:
         return True
     pids = sorted(pid for pid, _ in found.ours) + ([1] if found.pid1 == "ours" else [])
-    budget = [MAX_FDS]
+    budget = _Budget(clock, deadline)
     try:
         for pid in pids:
             base = os.path.join(proc, str(pid))
             with open(os.path.join(base, "timers"), "rb") as handle:
-                if _timers_armed(handle.read(MAX_TIMERS_BYTES)):
+                if _timers_armed(budget.spend(handle.read(MAX_TIMERS_BYTES))):
                     return True
-            if _fds_armed(os.path.join(base, "fdinfo"), budget):
-                return True
+            tasks = os.path.join(base, "task")
+            for tid in _listing(tasks, MAX_TASKS):
+                if _fds_armed(os.path.join(tasks, tid), budget):
+                    return True
     except (OSError, ValueError, OverflowError):
         return True
     return False
@@ -339,10 +378,10 @@ def _signal(kill: Callable[[int, int], None], sig: int) -> None:
         pass
 
 
-def _stopped(proc: str, found: Scan) -> int:
+def _stopped(proc: str, found: Scan, clock: Callable[[], float], deadline: float) -> int:
     if not found.ours and found.pid1 != "ours":
         return EXIT_NO_EVIDENCE
-    if armed(proc, found):
+    if armed(proc, found, clock=clock, deadline=deadline):
         return EXIT_ARMED
     if found.others:
         return EXIT_OTHER_UID
@@ -389,7 +428,7 @@ def run(
         elif found.unstable or found.not_stopped:
             previous = None
         elif frozenset(found.ours) == previous:
-            return _stopped(proc, found)
+            return _stopped(proc, found, clock, deadline + DEADLINE_S)
         else:
             previous = frozenset(found.ours)
         if clock() >= deadline:
@@ -407,7 +446,8 @@ def _undumpable() -> bool:
 
     try:
         libc = ctypes.CDLL(None, use_errno=True)
-        return int(libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) == 0
+        args = [ctypes.c_ulong(value) for value in (PR_SET_DUMPABLE, 0, 0, 0, 0)]
+        return int(libc.prctl(*args)) == 0
     except (OSError, AttributeError):
         return False
 

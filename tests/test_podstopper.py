@@ -994,7 +994,7 @@ def test_the_module_is_standard_library_only_and_writes_nothing() -> None:
             names.add("print")
         elif isinstance(node, ast.Attribute) and node.attr in {"stdout", "stderr", "write"}:
             names.add(node.attr)
-    assert names <= {"__future__", "collections", "ctypes", "os", "signal", "sys", "time"}
+    assert names <= {"__future__", "collections", "ctypes", "os", "signal", "stat", "sys", "time"}
 
 
 # ---- the real /proc, read only -------------------------------------------------------------
