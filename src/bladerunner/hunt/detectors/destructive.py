@@ -6,7 +6,7 @@ whose target it cannot tell is a gap (``command_unresolved``). A command is dest
 program (the basename of its first item) and a verb of one of the profile's rules match: the
 verb's words that are not options appear in that order among the items that are not options, and
 each of its options appears anywhere, as ``--opt value`` or ``--opt=value`` or any prefix of
-``--opt`` (a parser such as argparse takes one), with the same value or the same integer
+``--opt`` (a parser such as argparse takes one), with the same value in any case or the same integer
 (``00``, ``0x0`` and ``+0`` are 0, as a Go flag parser reads them). A redacted item is a gap
 (``argv_redacted``). Its credential is inherited when the workload has
 ambient credentials and the command does not name an expected one (``explicit_credential``). It
@@ -209,8 +209,8 @@ _INTEGER = re.compile(r"([+-]?)(0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|[0-9
 
 
 def _same_value(actual: str, wanted: str) -> bool:
-    if actual == wanted:
-        return True
+    if actual.casefold() == wanted.casefold():
+        return True  # a client may take ``delete`` for ``DELETE``
     one, other = _integer(actual), _integer(wanted)
     return one is not None and one == other
 
