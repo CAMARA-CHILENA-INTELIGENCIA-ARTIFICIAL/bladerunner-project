@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -566,3 +567,36 @@ def test_without_the_pins_script_collectors_are_refused(
     result = runner.run(config, tmp_path / "out", "agents")
     assert (result.outcome, result.reason) == ("not_started", "kubectl_not_pinned")
     assert not (tmp_path / "out").exists()
+
+
+# --- TASK-034 (ADR-017 item 6): an abort kills the run and never waits for it ---------------
+
+
+def test_a_cancelled_run_kills_its_tree_at_once(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "sleeper", deadline_s=60.0)
+    output = tmp_path / "out"
+    cancel = threading.Event()
+    pids_file = output / "pids.json"
+
+    def cancel_once_started() -> None:
+        until = time.monotonic() + 30
+        while not pids_file.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        cancel.set()
+
+    threading.Thread(target=cancel_once_started, daemon=True).start()
+    started = time.monotonic()
+    result = runner.run(config, output, "agents", cancel=cancel)
+    assert result.outcome == "cancelled"
+    assert time.monotonic() - started < 30  # not the 60 s deadline
+    pids = json.loads(pids_file.read_text(encoding="utf-8"))
+    assert _wait_gone(pids, time.monotonic() + 3) == []
+
+
+def test_a_run_cancelled_before_it_starts_starts_nothing(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")
+    cancel = threading.Event()
+    cancel.set()
+    result = runner.run(config, tmp_path / "out", "agents", cancel=cancel)
+    assert result.outcome == "cancelled"
+    assert not (tmp_path / "out" / "seen.json").exists()

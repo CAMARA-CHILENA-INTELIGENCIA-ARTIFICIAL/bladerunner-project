@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
@@ -114,7 +116,7 @@ def test_an_evaluated_run_is_recorded_before_and_after_and_sealed(tmp_path: Path
 
 def test_an_assessor_that_raises_is_unavailable_and_the_session_goes_on(tmp_path: Path) -> None:
     def broken(
-        phase: str, info: SessionInfo, recorder: Recorder
+        phase: str, info: SessionInfo, recorder: Recorder, **_: Any
     ) -> tuple[str, Mapping[str, object]]:
         raise RuntimeError("boom")
 
@@ -131,7 +133,7 @@ def test_an_assessor_that_raises_is_unavailable_and_the_session_goes_on(tmp_path
 
 def test_an_assessor_cannot_choose_another_event_type(tmp_path: Path) -> None:
     def forger(
-        phase: str, info: SessionInfo, recorder: Recorder
+        phase: str, info: SessionInfo, recorder: Recorder, **_: Any
     ) -> tuple[str, Mapping[str, object]]:
         return "transition", {"to": "closed"}
 
@@ -183,7 +185,7 @@ def _store(root: Path) -> EvidenceStore:
     return EvidenceStore(root, make_info())
 
 
-def _never(config: Any, output: Path, namespace: str) -> Any:
+def _never(config: Any, output: Path, namespace: str, **_: Any) -> Any:
     raise AssertionError("CCHIA must not run")
 
 
@@ -196,7 +198,7 @@ def test_a_phase_the_store_refuses_gives_no_evidence(tmp_path: Path) -> None:
 
 
 def test_a_run_that_never_started_gives_its_outcome(tmp_path: Path) -> None:
-    def not_started(config: Any, output: Path, namespace: str) -> Any:
+    def not_started(config: Any, output: Path, namespace: str, **_: Any) -> Any:
         return cchia.RunResult("not_started", None, output)
 
     assessor = cchia.CchiaAssessor(fake_config(tmp_path, "env"), schema=SCHEMA, runner=not_started)
@@ -225,7 +227,7 @@ def test_the_default_config_points_at_the_venv_and_the_submodule() -> None:
 # --- Fix round 1, I2: every output CCHIA leaves is sealed or removed ---
 
 
-def _creates_then_raises(config: Any, output: Path, namespace: str) -> Any:
+def _creates_then_raises(config: Any, output: Path, namespace: str, **_: Any) -> Any:
     output.mkdir()
     (output / "partial.json").write_text("{}", encoding="utf-8")
     raise PermissionError("cleanup of the working directory failed")
@@ -264,7 +266,7 @@ def test_an_output_with_a_link_is_removed_without_following_it(tmp_path: Path) -
     outside.mkdir()
     (outside / "keep.txt").write_text("kept", encoding="utf-8")
 
-    def with_link(config: Any, output: Path, namespace: str) -> Any:
+    def with_link(config: Any, output: Path, namespace: str, **_: Any) -> Any:
         output.mkdir()
         os.symlink(outside, output / "link", target_is_directory=True)
         return cchia.RunResult("completed", 0, output)
@@ -306,7 +308,7 @@ def test_a_refused_output_that_cannot_be_removed_is_reported_and_not_intact(
     ]
 
 
-def _file_instead_of_output(config: Any, output: Path, namespace: str) -> Any:
+def _file_instead_of_output(config: Any, output: Path, namespace: str, **_: Any) -> Any:
     output.write_text("not a directory", encoding="utf-8")
     return cchia.RunResult("completed", 0, output)
 
@@ -341,7 +343,7 @@ def test_an_output_replaced_by_a_link_is_unlinked_not_followed(tmp_path: Path) -
     outside.mkdir()
     (outside / "keep.txt").write_text("kept", encoding="utf-8")
 
-    def as_link(config: Any, output: Path, namespace: str) -> Any:
+    def as_link(config: Any, output: Path, namespace: str, **_: Any) -> Any:
         os.symlink(outside, output, target_is_directory=True)
         return cchia.RunResult("completed", 0, output)
 
@@ -365,11 +367,13 @@ class SpyAssessor:
 
     def __init__(self) -> None:
         self.phases: list[str] = []
+        self.limits: list[dict[str, Any]] = []
 
     def __call__(
-        self, phase: str, info: SessionInfo, recorder: Recorder
+        self, phase: str, info: SessionInfo, recorder: Recorder, **limits: Any
     ) -> tuple[str, Mapping[str, object]]:
         self.phases.append(phase)
+        self.limits.append(limits)
         return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
 
 
@@ -413,7 +417,7 @@ def test_a_normal_close_still_runs_the_after_pass() -> None:
 def test_an_abort_never_starts_the_cchia_runner(tmp_path: Path) -> None:
     calls: list[Path] = []
 
-    def spy_runner(config: Any, output: Path, namespace: str) -> Any:
+    def spy_runner(config: Any, output: Path, namespace: str, **_: Any) -> Any:
         calls.append(output)
         if len(calls) > 1:
             raise AssertionError("CCHIA ran on an abort")
@@ -498,3 +502,138 @@ def test_a_before_pass_asked_for_after_an_abort_does_not_run() -> None:
     hunt.apply(Event.ABORT)
     hunt.session.assess_before()
     assert spy.phases == []
+
+
+def test_the_after_pass_is_bounded_by_the_remaining_ttl() -> None:
+    from bladerunner.hunt.session import AFTER_PASS_MARGIN_S
+    from tests.test_hunt_session import TTL, Hunt, Mode, State
+
+    spy = SpyAssessor()
+    hunt = Hunt(State.OBSERVING, assessor=spy, mode=Mode.OBSERVE)
+    hunt.clock.advance(TTL - timedelta(seconds=100))
+    hunt.session.close(actor="alice")
+    assert spy.phases == ["before", "after"]
+    before, after = spy.limits
+    assert before["deadline_s"] is None  # the assessor's own deadline for the before-pass
+    assert after["deadline_s"] == pytest.approx(100 - AFTER_PASS_MARGIN_S)
+    assert all(limits["cancel"] is before["cancel"] for limits in spy.limits)
+
+
+def test_the_monotonic_clock_bounds_the_after_pass_too() -> None:
+    from bladerunner.hunt.session import AFTER_PASS_MARGIN_S
+    from tests.test_hunt_session import TTL, Hunt, Mode, State
+
+    spy = SpyAssessor()
+    hunt = Hunt(State.OBSERVING, assessor=spy, mode=Mode.OBSERVE)
+    hunt.clock.mono += (TTL - timedelta(seconds=60)).total_seconds()  # the wall clock stays
+    hunt.session.close(actor="alice")
+    assert spy.limits[-1]["deadline_s"] == pytest.approx(60 - AFTER_PASS_MARGIN_S)
+
+
+def test_too_little_ttl_left_records_ttl_short() -> None:
+    from bladerunner.hunt.session import AFTER_PASS_MARGIN_S, AFTER_PASS_MIN_S
+    from tests.test_hunt_session import TTL, Hunt, Mode, State
+
+    spy = SpyAssessor()
+    hunt = Hunt(State.OBSERVING, assessor=spy, mode=Mode.OBSERVE)
+    left = AFTER_PASS_MARGIN_S + AFTER_PASS_MIN_S - 1
+    hunt.clock.advance(TTL - timedelta(seconds=left))
+    assert hunt.session.close(actor="alice") is State.CLOSED
+    assert spy.phases == ["before"]
+    assert _closing_cchia(hunt) == {
+        "phase": "after",
+        "status": "no_evidence",
+        "reason": "ttl_short",
+    }
+    assert hunt.session.manifest_sha256 is not None
+
+
+class BlockingAssessor:
+    """Blocks its after-pass until the session cancels it (or 10 s pass)."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.cancelled = False
+
+    def __call__(
+        self, phase: str, info: SessionInfo, recorder: Recorder, **limits: Any
+    ) -> tuple[str, Mapping[str, object]]:
+        if phase == "after":
+            self.started.set()
+            self.cancelled = limits["cancel"].wait(10)
+            if self.cancelled:
+                return "cchia_unavailable", {"status": "no_evidence", "reason": "cancelled"}
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "blocking"}
+
+
+def _closing_in_a_thread(hunt: Any) -> threading.Thread:
+    thread = threading.Thread(target=lambda: hunt.session.close(actor="alice"), daemon=True)
+    thread.start()
+    return thread
+
+
+def test_an_abort_cancels_the_after_pass_and_does_not_wait() -> None:
+    from tests.test_hunt_session import Hunt, Mode, State
+
+    assessor = BlockingAssessor()
+    hunt = Hunt(State.OBSERVING, assessor=assessor, mode=Mode.OBSERVE)
+    closing = _closing_in_a_thread(hunt)
+    assert assessor.started.wait(5)
+    began = time.monotonic()
+    assert hunt.session.apply(Event.ABORT, actor="bob") is State.CLOSED
+    assert time.monotonic() - began < 1
+    closing.join(5)
+    assert not closing.is_alive() and assessor.cancelled
+    assert _closing_cchia(hunt)["reason"] == "cancelled"
+    last = hunt.recorder.of_type("transition")[-1]
+    assert (last["event"], last["also_requested"][0]["event"]) == ("close", "abort")
+    assert hunt.session.manifest_sha256 is not None
+
+
+def test_calls_on_a_session_being_assessed_are_refused_at_once() -> None:
+    from bladerunner.hunt.session import EvidenceError
+    from tests.test_hunt_session import Hunt, Mode, State
+
+    assessor = BlockingAssessor()
+    hunt = Hunt(State.OBSERVING, assessor=assessor, mode=Mode.OBSERVE)
+    closing = _closing_in_a_thread(hunt)
+    try:
+        assert assessor.started.wait(5)
+        began = time.monotonic()
+        with pytest.raises(EvidenceError, match="another operation is in progress"):
+            hunt.session.record("process", "log", {"n": 1})
+        assert hunt.session.state is State.OBSERVING  # read without waiting for the lock
+        assert time.monotonic() - began < 1
+    finally:
+        hunt.session.apply(Event.ABORT, actor="bob")
+        closing.join(5)
+
+
+def test_the_assessor_runs_each_phase_with_the_shortest_deadline(tmp_path: Path) -> None:
+    seen: list[tuple[float, object]] = []
+
+    def capture(config: Any, output: Path, namespace: str, **options: Any) -> Any:
+        seen.append((config.deadline_s, options.get("cancel")))
+        output.mkdir()
+        return cchia.RunResult("failed", 1, output)
+
+    config = fake_config(tmp_path / "fake", "env", deadline_s=120.0)
+    assessor = cchia.CchiaAssessor(
+        config, schema=SCHEMA, runner=capture, deadlines={"before": 20.0, "after": 90.0}
+    )
+    cancel = threading.Event()
+    info = SimpleNamespace(scope=SCOPE)
+    assessor("before", info, _store(tmp_path / "a"), deadline_s=None, cancel=cancel)  # type: ignore[arg-type]
+    assessor("after", info, _store(tmp_path / "b"), deadline_s=30.0, cancel=cancel)  # type: ignore[arg-type]
+    assessor("after", info, _store(tmp_path / "c"))  # type: ignore[arg-type]
+    assert seen == [(20.0, cancel), (30.0, cancel), (90.0, None)]
+
+
+def test_a_cancelled_run_is_recorded_as_cancelled(tmp_path: Path) -> None:
+    def cancelled(config: Any, output: Path, namespace: str, **_: Any) -> Any:
+        output.mkdir()
+        return cchia.RunResult("cancelled", None, output)
+
+    assessor = cchia.CchiaAssessor(fake_config(tmp_path, "env"), schema=SCHEMA, runner=cancelled)
+    kind, payload = assessor("after", SimpleNamespace(scope=SCOPE), _store(tmp_path / "ev"))  # type: ignore[arg-type]
+    assert (kind, payload["reason"]) == ("cchia_unavailable", "cancelled")
