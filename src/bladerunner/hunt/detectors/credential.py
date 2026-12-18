@@ -11,7 +11,7 @@ stored. The argv is the suspect's text: it is only compared with the profile. Ea
 at shell and list separators; a piece that is an absolute path is compared, a relative piece is
 resolved against the process's folder (``cwd``) when the command line does not change it. A path
 names a credential or a honeytoken when it is that path, under it, or a folder above it (copying
-or searching a folder reads what is in it). A path without a normal form, a relative piece that
+or searching a folder reads what is in it), except ``/`` and ``/var``, which are a gap. A path without a normal form, a relative piece that
 cannot be resolved and could end in a known path, a known path inside an item it cannot split,
 a redacted item (``argv_redacted``) and a wrapper or interpreter whose command it cannot read
 (``command.resolve``) are no answer: gaps, never ``not_detected``.
@@ -38,6 +38,7 @@ RULES = (
     "apiserver_unexpected",
 )
 _RUN = "/var/run/"
+_TOO_WIDE = frozenset({"/", "/var"})  # normal forms: a parent folder this wide is a gap
 _SEPARATORS = re.compile(r"[\s;&|:,='\"()<>`]+")
 
 
@@ -197,6 +198,9 @@ def _path(
     normal = normalize_path(path)
     if normal is None:
         findings.gap("argv_incomplete", event)
+        return True
+    if normal in _TOO_WIDE and any(_above_or_at(normal, known) for known in _known_paths(profile)):
+        findings.gap("argv_incomplete", event)  # too wide to call an access: no answer
         return True
     honey = [h.id for h in profile.honeytokens if any(_above_or_at(normal, p) for p in h.paths)]
     for honeytoken_id in honey:
