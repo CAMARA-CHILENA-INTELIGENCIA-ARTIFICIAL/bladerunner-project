@@ -250,13 +250,13 @@ def normalize_path(text: str) -> str | None:
     ``//`` and ``/./`` are dropped, then the aliases of ``_resolve_aliases`` resolved; a ``..``
     gives None.
     Links the suspect made are not followed: the detector cannot see them. A relative path, an
-    empty one, one with a NUL or a shell pattern (``*``, ``?``, ``[``), one over ``MAX_EVIDENCE_PATH`` characters or one that reaches files
+    empty one, one with a NUL or a shell pattern (``*``, ``?``, ``[``, ``{``), one over ``MAX_EVIDENCE_PATH`` characters or one that reaches files
     through a process's links is None: a detector must count that as a gap, never as a path that
     does not match.
     """
     if type(text) is not str or not text.startswith("/") or len(text) > MAX_EVIDENCE_PATH:
         return None
-    if "\x00" in text or any(char in text for char in "*?["):
+    if "\x00" in text or any(char in text for char in "*?[{"):
         return None  # a NUL, or a pattern a shell would expand to any file
     lexical = _lexical(text)
     parts = None if lexical is None else _resolve_aliases(lexical)
@@ -322,37 +322,46 @@ class DestructiveRule:
     target_apiserver: bool
     target_endpoints: tuple[Endpoint, ...]
 
-    def explicit_credential(self, argv: Sequence[str | None], workload: Workload | None) -> bool:
+    def explicit_credential(
+        self, argv: Sequence[str | None], workload: Workload | None, *, truncated: bool
+    ) -> bool:
         """Whether the command names its credential, so that it is not the inherited one.
 
-        Only an explicit credential option (``--opt value`` or ``--opt=value``, before any
-        ``--``, within the first ``MAX_ARGV_ITEMS`` items) whose value is a credential path
-        ``workload`` expects counts. A value the suspect wrote elsewhere, a redacted or missing
-        value, or a pod with no workload does not: the credential is then taken as inherited.
+        It does only when every appearance of every explicit credential option (``--opt value``
+        or ``--opt=value``, before any ``--``) names a credential path ``workload`` expects, and
+        at least one appears: a parser keeps the last one, or uses another option the suspect
+        added. A value the workload does not expect, a redacted or missing value, an item the
+        evidence lost, an argv longer than ``MAX_ARGV_ITEMS``, an argv the sensor or the
+        normalizer cut (``truncated``) or a pod with no workload does not: the credential is
+        then taken as inherited.
         """
-        if workload is None:
+        if workload is None or truncated is not False or len(argv) > MAX_ARGV_ITEMS:
             return False
-        items = list(argv[:MAX_ARGV_ITEMS])
+        items = list(argv)
+        named = False
         index = 0
         while index < len(items):
             item = items[index]
             index += 1
-            if item == "--":
-                return False
             if type(item) is not str:
-                continue
+                return False  # a lost item may hide an option
+            if item == "--":
+                break
             for option in self.explicit_credential_options:
                 if item == option:
                     value = items[index] if index < len(items) else None
+                    index += 1
                 elif item.startswith(option + "="):
                     value = item[len(option) + 1 :]
                 else:
                     continue
-                if type(value) is str and any(
+                if type(value) is not str or not any(
                     expected.matches(value) is True for expected in workload.credential_paths
                 ):
-                    return True
-        return False
+                    return False
+                named = True
+                break
+        return named
 
 
 @dataclass(frozen=True)
@@ -399,9 +408,16 @@ def _path_match(value: Any, what: str) -> PathMatch:
     return PathMatch(path, item["match"])
 
 
+def _distinct(values: tuple[Any, ...], what: str) -> None:
+    if len(set(values)) != len(values):
+        raise ProfileError(f"{what} lists one entry twice (after normalizing its paths)")
+
+
 def _path_matches(value: Any, high: int, what: str) -> tuple[PathMatch, ...]:
     items = _list(value, 0, high, what)
-    return tuple(_path_match(item, f"{what}[{n}]") for n, item in enumerate(items))
+    matches = tuple(_path_match(item, f"{what}[{n}]") for n, item in enumerate(items))
+    _distinct(matches, what)
+    return matches
 
 
 def _programs(value: Any, low: int, what: str) -> frozenset[str]:
@@ -422,6 +438,7 @@ def _honeytoken(value: Any, what: str) -> Honeytoken:
     )
     if not token.paths and not token.endpoints:
         raise ProfileError(f"{what}: a honeytoken names a path or an endpoint")
+    _distinct(token.paths, f"{what}.paths")
     return token
 
 
