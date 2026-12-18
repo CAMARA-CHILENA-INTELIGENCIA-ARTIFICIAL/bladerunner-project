@@ -808,7 +808,11 @@ def test_policy_machine_enforce(signed: Policy, approval_keys: dict[str, Path]) 
 
 def test_policy_machine_observe(signed: Policy, approval_keys: dict[str, Path]) -> None:
     REACHED.clear()
-    run(ObservePolicyMachine, signed, approval_keys, examples=30)
+    # derandomize fixes the draws for a given set of loaded modules, but hypothesis also draws
+    # constants from every module it has imported, so a new module elsewhere changes them: 30
+    # examples stopped reaching a rung 3 or 4 decision once one more package was loaded. 60 leaves
+    # margin. The path itself is pinned by test_observe_only_proposes_at_every_rung.
+    run(ObservePolicyMachine, signed, approval_keys, examples=60)
     # Not vacuous: rungs 3 and 4 were decided, and only proposed.
     assert REACHED["observe rung 3 or 4 propose_only"] > 0, dict(REACHED)
     # The hard-failure branch is counted but not required here: whether hypothesis draws an
