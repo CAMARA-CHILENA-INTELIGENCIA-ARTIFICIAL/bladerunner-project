@@ -616,8 +616,11 @@ class EngineSessions:
                     "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
                 )
 
+        def over() -> bool:  # no lock and no write: the sender's thread asks it
+            return session.engine_stopped() or self._clock.now() >= session.expires_at
+
         answer, outcome = self._grants.ask_regrant(
-            session_id, until, wait_s=GRANT_WAIT_S, on_late=record
+            session_id, until, wait_s=GRANT_WAIT_S, on_late=record, closed=over
         )
         if answer != QUEUED:
             record(answer, outcome)

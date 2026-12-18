@@ -36,7 +36,10 @@ acknowledged or its binding expires. A contain regrant of a session never runs w
 that session holds the turn (``policy.contain_turn``: ``begin_action``, ``end_action``): it is held
 back in the queue. ``ask_regrant`` still waits no more than ``wait_s``, since a signed extension
 has a deadline: a regrant held past it answers ``queued`` (``regrant_queued``), stays queued, and
-leaves once the turn is free; its answer then goes to ``on_late``, from the sender's thread.
+leaves once the turn is free; its answer then goes to ``on_late``, from the sender's thread. A
+queued regrant whose session is over by then (``closed``: concluded, aborted or past its expiry)
+never leaves (``session_closed``): between the close and the sweep's revoke it would make the
+contain Role and binding again.
 
 Orders leave one at a time, in the order they were asked for, from the sender's thread
 (``start``), but for two that go ahead. Before each order, the revokes due by then are sent: a
@@ -110,6 +113,7 @@ FIRST_BACKOFF_S: Final = 0.5
 MAX_BACKOFF_S: Final = 15.0
 DRAIN_S: Final = 3.0
 SESSION_REVOKED: Final = "session_revoked"
+SESSION_CLOSED: Final = "session_closed"  # a queued regrant whose session is over: never sent
 TARGET_UNRESOLVED: Final = "target_unresolved"
 NOTHING_GRANTED: Final = "nothing_granted"
 GRANT_RETRY_S: Final = 60.0  # how long a lost grant_observe is sent again
@@ -125,7 +129,15 @@ REFUSED: Final = "refused"
 UNKNOWN: Final = "unknown"
 # The sender's own codes: no answer of the granter's.
 _LOCAL: Final = frozenset(
-    {SEND_FAILED, NOT_SENT, SESSION_REVOKED, TARGET_UNRESOLVED, WAITER_GONE, NOT_QUEUED}
+    {
+        SEND_FAILED,
+        NOT_SENT,
+        SESSION_REVOKED,
+        TARGET_UNRESOLVED,
+        WAITER_GONE,
+        NOT_QUEUED,
+        SESSION_CLOSED,
+    }
 )
 _FIRST: Final = frozenset({GRANT_CONTAIN, CHECK_ISOLATION})  # ahead of the queued observe orders
 
@@ -151,6 +163,7 @@ class _Pending:
     isolation: list[IsolationChoice] = field(default_factory=list)  # the form it answered
     queued: bool = False  # its waiter was answered ``queued``: settled from the sender's thread
     late: LateAnswer | None = None
+    closed: Callable[[], bool] | None = None  # whether its session is over, for a queued one
 
     @property
     def contain_regrant(self) -> bool:
@@ -257,6 +270,7 @@ class GrantSender:
         *,
         wait_s: float,
         on_late: LateAnswer | None = None,
+        closed: Callable[[], bool] | None = None,
     ) -> tuple[str, str]:
         """Regrant a session that holds contain (a signed extension), marked promoted, and wait
         for the granter as ``ask_contain`` does. Only a ``granted`` answer moves the end of
@@ -265,8 +279,9 @@ class GrantSender:
 
         If an action of the session still holds the turn once ``wait_s`` has passed, the answer
         is ``queued`` (``regrant_queued``): the regrant leaves when the turn is free, and its
-        answer goes to ``on_late`` then, from the sender's thread."""
-        return self._ask(session_id, REGRANT, expires_at, wait_s, on_late)
+        answer goes to ``on_late`` then, from the sender's thread. If ``closed`` says the session
+        is over by then, it never leaves, and the answer is ``refused`` (``session_closed``)."""
+        return self._ask(session_id, REGRANT, expires_at, wait_s, on_late, closed)
 
     def _ask(
         self,
@@ -275,6 +290,7 @@ class GrantSender:
         expires_at: int,
         wait_s: float,
         on_late: LateAnswer | None = None,
+        closed: Callable[[], bool] | None = None,
     ) -> tuple[str, str]:
         done = threading.Event()
         pending = _Pending(session_id, action, expires_at, done, promoted=True)
@@ -290,7 +306,7 @@ class GrantSender:
                     not pending.started and not pending.outcome and self._turn.in_force(session_id)
                 )
                 if held:
-                    pending.queued, pending.late = True, on_late
+                    pending.queued, pending.late, pending.closed = True, on_late, closed
             if held:
                 return QUEUED, REGRANT_QUEUED
         if not done.is_set():
@@ -652,6 +668,8 @@ class GrantSender:
         """Why ``pending`` must not leave, or None."""
         if pending.session_id in self._revoked:
             return SESSION_REVOKED
+        if pending.queued and pending.closed is not None and _over(pending.closed):
+            return SESSION_CLOSED
         return WAITER_GONE if pending.abandoned else None
 
     def _post_order(
@@ -772,3 +790,11 @@ def _maybe_granted(outcome: str) -> bool:
     """Whether a contain answer that is not a grant may still have left a binding: no answer, an
     ok without a scope, or the granter's own failure after a possible change."""
     return outcome in (SEND_FAILED, SCOPE_MISSING) or _MAYBE_CHANGED.fullmatch(outcome) is not None
+
+
+def _over(closed: Callable[[], bool]) -> bool:
+    """Whether ``closed`` says the session is over; one that cannot say is taken as over."""
+    try:
+        return bool(closed())
+    except Exception:  # noqa: BLE001 - fail closed: a regrant never leaves on a doubt
+        return True
