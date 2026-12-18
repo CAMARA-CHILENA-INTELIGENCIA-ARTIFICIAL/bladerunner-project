@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from datetime import datetime, timedelta, timezone
@@ -290,7 +291,7 @@ def test_evidence_of_another_session_stops_the_reader(tmp_path: Path, store: Evi
     exec_event(store, ["id"], 1)
     other = tmp_path / "hs-fedcba9876543210"
     shutil.copytree(tmp_path / ID, other)
-    _assert_stopped(EvidenceReader(other))
+    _assert_stopped(EvidenceReader(other, head=lambda: (1, "a" * 64)))
 
 
 def test_a_folder_that_is_not_a_session_is_refused(tmp_path: Path) -> None:
@@ -300,7 +301,7 @@ def test_a_folder_that_is_not_a_session_is_refused(tmp_path: Path) -> None:
         EvidenceReader(tmp_path / ID, full_check_every=0)
     with pytest.raises(ValueError):
         EvidenceReader(tmp_path / ID, max_events=0)
-    _assert_stopped(EvidenceReader(tmp_path / ID))  # no evidence there at all
+    _assert_stopped(EvidenceReader(tmp_path / ID, head=lambda: (0, "a" * 64)))  # no evidence
 
 
 def test_a_read_event_is_frozen(tmp_path: Path, store: EvidenceStore) -> None:
@@ -309,3 +310,63 @@ def test_a_read_event_is_frozen(tmp_path: Path, store: EvidenceStore) -> None:
     assert isinstance(event, ReadEvent)
     with pytest.raises(AttributeError):
         event.seq = 9  # type: ignore[misc]
+
+
+def _forge(root: Path, argv: list[str]) -> None:
+    """Rewrite event 1 and every link after it, so the files on disk are a chain again."""
+    folder = root / ID
+    previous = hashlib.sha256((folder / "session.json").read_bytes()).hexdigest()
+    seq = 1
+    while (path := event_file(root, seq)).exists():
+        content = json.loads(path.read_bytes())
+        content["prev_hash"] = previous
+        if seq == 1:
+            content["payload"]["fields"]["argv"] = argv
+        data = json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
+        path.write_bytes(data)
+        previous = hashlib.sha256(data).hexdigest()
+        seq += 1
+
+
+def test_a_partial_read_is_linked_to_the_head_before_it_returns_anything(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    for n in range(3):
+        exec_event(store, ["ls"], n + 1)
+    _forge(tmp_path, ["kubectl", "delete", "ns", "x"])  # a consistent chain, not the store's
+    _assert_stopped(EvidenceReader(tmp_path / ID, head=store.chain_head, max_events=1))
+
+
+def test_a_read_is_bounded_in_bytes_too(tmp_path: Path, store: EvidenceStore) -> None:
+    for n in range(4):
+        exec_event(store, ["echo", "x" * 2000, str(n)], n + 1)
+    size = event_file(tmp_path, 1).stat().st_size
+    reader = EvidenceReader(tmp_path / ID, head=store.chain_head, max_bytes=2 * size + 1)
+    sizes = [len(reader.read_new().events) for _ in range(3)]
+    assert sizes == [2, 2, 0]
+    with pytest.raises(ValueError):
+        EvidenceReader(tmp_path / ID, max_bytes=0)
+    one = EvidenceReader(tmp_path / ID, head=store.chain_head, max_bytes=1)
+    assert len(one.read_new().events) == 1  # at least one event per read
+
+
+def test_without_a_head_only_sealed_evidence_is_read(tmp_path: Path, store: EvidenceStore) -> None:
+    exec_event(store, ["id"], 1)
+    with pytest.raises(ValueError):
+        EvidenceReader(tmp_path / ID)  # in progress: its last file may be half written
+
+
+@pytest.mark.parametrize(("key", "value"), [("seq", 1.0), ("v", 1.0), ("v", True), ("seq", "1")])
+def test_a_link_of_another_type_stops_the_reader(
+    tmp_path: Path, store: EvidenceStore, key: str, value: Any
+) -> None:
+    exec_event(store, ["id"], 1)
+    rewrite(event_file(tmp_path, 1), {key: value})
+    head = (1, hashlib.sha256(event_file(tmp_path, 1).read_bytes()).hexdigest())
+    _assert_stopped(EvidenceReader(tmp_path / ID, head=lambda: head))
+
+
+@pytest.mark.parametrize("head", [None, (1,), ("1", "a" * 64), (1, 2), (True, "a" * 64)])
+def test_a_malformed_head_stops_the_reader(tmp_path: Path, store: EvidenceStore, head: Any) -> None:
+    exec_event(store, ["id"], 1)
+    _assert_stopped(EvidenceReader(tmp_path / ID, head=lambda: head))

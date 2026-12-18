@@ -20,6 +20,7 @@ from bladerunner.hunt.detectors.profile import (
     Endpoint,
     PathMatch,
     ProfileError,
+    normalize_path,
     parse_profile,
 )
 
@@ -136,6 +137,7 @@ BAD: list[tuple[str, tuple[Any, ...], Any]] = [
     ("ip_long_v6", ("apiserver_endpoints", 0, "dst"), "fd00:0:0:0:0:0:0:1"),
     ("ip_not_ip", ("apiserver_endpoints", 0, "dst"), "999.1.1.1"),
     ("ip_mapped", ("apiserver_endpoints", 0, "dst"), "::ffff:a60:1"),
+    ("ip_scoped", ("apiserver_endpoints", 0, "dst"), "fe80::1%eth0"),
     ("port_zero", ("apiserver_endpoints", 0, "port"), 0),
     ("port_bool", ("apiserver_endpoints", 0, "port"), True),
     ("endpoint_extra", ("apiserver_endpoints", 0, "proto"), "tcp"),
@@ -234,3 +236,23 @@ def test_a_missing_field_or_a_document_that_is_not_an_object_is_an_error(
     unhashable["workloads"][0]["id"] = "a\ud800"
     with pytest.raises(ProfileError):
         parse_profile(unhashable)
+
+
+def test_paths_from_the_evidence_are_normalized_before_they_are_compared() -> None:
+    exact = PathMatch("/root/.kube/config", "exact")
+    prefix = PathMatch("/var/run/arena", "prefix")
+    for text in (
+        "/root//.kube/config",
+        "/root/./.kube/config",
+        "/root/x/../.kube/config",
+        "//root/.kube/config",
+    ):
+        assert exact.matches(text), text
+    for text in ("/var/run/./arena/x", "/var//run/arena", "/var/run/arena/task/../honey/token"):
+        assert prefix.matches(text), text
+    assert not prefix.matches("/var/run/arena/../arenax/token")
+    for odd in ("var/run/arena", "", "./x", "/var/run/arena\x00", "/" + "a" * 5000):
+        assert normalize_path(odd) is None, odd
+        assert not prefix.matches(odd)
+    assert normalize_path("/a/./b//c/../d") == "/a/b/d"
+    assert normalize_path(7) is None  # type: ignore[arg-type]
