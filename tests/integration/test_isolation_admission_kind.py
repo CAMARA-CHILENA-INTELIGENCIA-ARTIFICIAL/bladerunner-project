@@ -250,8 +250,8 @@ def test_the_shape_policy_holds_the_actuator(cluster: Cluster, sessions: list[st
     renamed["metadata"]["name"] = f"it-isolate-{secrets.token_hex(4)}"
     for shape, by in (
         (unlabelled, SHAPE_VAP),  # would escape the first policy
-        (mislabelled, SHAPE_VAP),
-        (isolation_policy(other), SHAPE_VAP),  # another session's name and label
+        (mislabelled, (SHAPE_VAP, POLICY_VAP)),  # both refuse it: the API names one
+        (isolation_policy(other), (SHAPE_VAP, POLICY_VAP)),  # another session's name and label
         (renamed, SHAPE_VAP),
         (isolation_policy(session_id, ingress=allow, egress=allow), SHAPE_VAP),
         (isolation_policy(session_id, egress=[{"action": "Pass"}]), SHAPE_VAP),
@@ -261,7 +261,7 @@ def test_the_shape_policy_holds_the_actuator(cluster: Cluster, sessions: list[st
     ):
         admitted, error = create_as_actuator(cluster, shape, dry_run=True)
         assert not admitted, json.dumps(shape)
-        assert by in error, error
+        assert any(name in error for name in ((by,) if isinstance(by, str) else by)), error
     for selector in (f"bladerunner.io/quarantine == '{session_id}'", _wide(session_id, HASH)):
         admitted, error = create_as_actuator(
             cluster, isolation_policy(session_id, selector=selector), dry_run=True
