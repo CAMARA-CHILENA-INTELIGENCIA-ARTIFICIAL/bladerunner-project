@@ -8,15 +8,18 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ### Added
 - The granter decides the form of a session's isolation with its own reads (ADR-016 items 1 and 2,
   as amended): `wide` (the session's quarantine label or the pod template hash) only when a
-  Deployment of one replica owns the target through its ReplicaSet, no rollout is in progress, no
-  other ReplicaSet of it has replicas, the ReplicaSet carries the `pod-template-hash` label (never
-  read from its name), every pod with that hash is owned by that ReplicaSet and at most one of
-  them is live. Anything else, an API error, a malformed answer or a list that does not fit in 500
-  items is `narrow`, with its reason. For `wide` the contain Role carries the hash as the
+  Deployment of one replica owns the target through its ReplicaSet, which has one replica itself,
+  no rollout is in progress, no other ReplicaSet of it has replicas, the ReplicaSet carries the
+  `pod-template-hash` label (never read from its name) and that label is the hash its immutable
+  selector holds (`template_hash_mismatch` otherwise), every live pod with that hash is owned by
+  that ReplicaSet and at most one is live. Only live pods are listed, so ended pods, which no
+  form isolates, cannot fill the list. Anything else, an API error, a malformed answer or a list
+  that does not fit in 500 items is `narrow`, with its reason. For `wide` the contain Role carries the hash as the
   annotation `bladerunner.io/pod-template-hash`; a regrant keeps it without deciding again. The
   granter's answer to a contain grant carries the form, which the engine records with the grant.
   The granter gains `list` on pods and ReplicaSets in the huntable namespaces, filtered by label.
-- The granter refuses a contain grant while a contain Role of another session is in the namespace
+- The granter refuses a contain grant while a contain Role of another session is in the namespace,
+  or while its list of contain Roles there does not fit in 500 items
   (`contain_grant_in_namespace`), and the engine refuses a promotion while another of its sessions
   may hold one there, recorded as `promotion_rejected`.
 - Right before an action that isolates (`suspend`, `isolate_network`), the engine asks the granter
@@ -25,9 +28,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
   carries the form. Once an action may have created the isolation policy, the form is fixed for
   the session. The engine writes `isolation_form` before the actuator is called and, for the
   narrow form, `replacement_not_covered` with its reason, which `action_finished` repeats in its
-  `notes`.
+  `notes`; if they cannot be written no actuator is called (`isolation_not_recorded`). An engine
+  with no grant sender declares the narrow form too (`no_granter`, source `engine`). An actuator
+  that raised or answered nonsense fixes the form, as one that may have applied does. An action
+  that finds another form fixed by another action of the session while it asked is refused
+  (`isolation_changed`) with nothing spent.
 - A regrant of contain never runs while an action of the same session holds its turn: it waits in
-  the queue, and an extension can then take up to the action's remaining time to answer. An
+  the queue. The extension does not wait for it past its usual 5 s: its reply carries
+  `contain_regrant` with `queued` (`regrant_queued`), the regrant leaves once the turn is free,
+  and its answer is recorded as `contain_regrant` then. The reply of an extension of a session
+  that holds contain now always carries `contain_regrant`, with the answer and its outcome. An
   action waits at most 5 s for a contain regrant on its way and is otherwise refused
   (`regrant_in_progress`) with nothing authorized. An action whose answer never came holds the
   turn until its order expires.

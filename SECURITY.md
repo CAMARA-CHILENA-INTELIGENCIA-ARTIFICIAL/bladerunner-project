@@ -261,14 +261,19 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
 - The form of the isolation is decided by the granter, which takes no data from the suspect
   (ADR-016 items 1 to 3). The wide form, which also covers every pod with the target's pod
   template hash so that a replacement is born isolated, needs a Deployment of one replica with no
-  rollout, the hash read from the ReplicaSet's label, and every pod with that hash owned by that
-  ReplicaSet with at most one of them live; any doubt is narrow. Only then does the contain Role
+  rollout, a ReplicaSet of one replica, the hash read from the ReplicaSet's label and equal to
+  the one its immutable selector holds, and every live pod with that hash owned by that
+  ReplicaSet with at most one of them; any doubt is narrow. Only live pods are listed: ended pods
+  are not isolated by either form, and listing them would let the suspect, by getting itself
+  evicted again and again, fill the list and force narrow. Only then does the contain Role
   carry the hash, and a regrant copies it. The engine asks again right before an action that
   isolates and the answer can only narrow the form; without an answer it is narrow. A narrow
   isolation writes `replacement_not_covered` before the action. One contain grant lives per
   namespace: the granter refuses a second one and the engine refuses the promotion, and a contain
   regrant never runs at the same time as an action of its session, since admission refuses the
-  isolation policy while the contain Role is being made again.
+  isolation policy while the contain Role is being made again. An extension does not wait for a
+  regrant held that way: it answers `queued` within its usual wait, and the regrant's answer is
+  recorded when it comes.
 - Residual risks of the contain grant (ADR-015, consequences), accepted for M1:
   - without the `bladerunner-isolation-policy` admission policy or its binding, the actuator can
     create any Calico network policy in the namespace while a contain binding lives;
@@ -297,6 +302,20 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   - the granter's `get` on pods lets it read the literal `env` of the pods of the huntable
     namespaces (no Secret, but any value set inline); its `list` on pods and ReplicaSets, to decide
     the isolation form, reads the same objects, filtered by label and at most 500 at a time;
+  - anyone who may create pods or ReplicaSets in the namespace can force the narrow form: one live
+    pod with the target's hash (`hash_shared`), or more than 500 ReplicaSets matching the
+    Deployment's labels (`list_too_long`). This denies the wide form, never widens it, and the
+    narrow one is declared (`replacement_not_covered`). The suspect itself cannot: it holds no
+    such right, and its ended pods are not listed;
+  - an HPA in the scope is not part of the decision: one whose `maxReplicas` is over 1 can scale
+    the Deployment after the check (the suspect can drive its load), and the siblings born then
+    from the same ReplicaSet carry the hash and are isolated too. They are the same workload;
+    taking the HPA into the form is left for a later change;
+  - a Role that carries only the label `bladerunner.io/mode=contain`, made by anyone who may
+    create Roles in the namespace, makes the granter refuse every contain grant there
+    (`contain_grant_in_namespace`): containment there is then not achievable. The admission
+    policy for session Roles that closes this (it will match that label too) is a later change,
+    which must ship with this one;
   - a suspect with more than one replica, or one behind an HPA that scales it out with CPU load
     before the promotion, gets the narrow form and can still escape the isolation by getting
     itself evicted: this is declared (`replacement_not_covered`), not prevented;

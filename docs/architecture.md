@@ -794,7 +794,10 @@ decision outside `enforce`, a second line behind `evaluate`.
    with its reason, which `action_finished` repeats in its `notes`; if they cannot be written no
    actuator is called (`isolation_not_recorded`). The engine takes the session's turn before it
    signs the order: a contain regrant of the session never runs while an action holds it, and an
-   action waits at most 5 s for one on its way (`regrant_in_progress`). A granted session whose scope the engine does not hold
+   action waits at most 5 s for one on its way (`regrant_in_progress`). A signed extension does
+   not wait for a regrant held that way past its usual 5 s: its reply says `queued`, and the
+   regrant's answer is recorded (`contain_regrant`) once the turn is free and the granter answers.
+   An engine with no grant sender declares the narrow form itself (`no_granter`). A granted session whose scope the engine does not hold
    calls no actuator (`contain_scope_missing`). An action reaches the cluster only through
    `ScopedCluster` (`k8s/contain.py`): it asks the API whether the actuator may patch the pod
    (`contain_not_bound` on a "no"), compares the scope with its own reads (`scope_mismatch`,
@@ -893,8 +896,9 @@ orders the granter (signed with `K_grant`) to create the session's Role `br-<ses
 granter reads the pod and its owners itself and creates the session's Role
 `br-<session>-contain`, whose rules name the pod, its ReplicaSet, Deployment and HPA and the
 session's isolation policy, bound to the actuator. The granter also decides the form of the
-isolation, narrow or wide (ADR-016 items 1 and 2), writes the pod template hash of the wide form
-into that Role, and answers the form, which the evidence records; a contain grant is refused
+isolation, narrow or wide (ADR-016 items 1 and 2), from its own reads of the Deployment, the
+ReplicaSet (its label must be the hash its selector holds) and the live pods with that hash,
+writes the pod template hash of the wide form into that Role, and answers the form, which the evidence records; a contain grant is refused
 while another session holds one in the namespace. That grant goes ahead of the observe grants
 and regrants waiting, and the evidence records the granter's answer: `granted`, `refused`, or
 `unknown` when the order left and no usable answer came in time, in which case no actuator is
