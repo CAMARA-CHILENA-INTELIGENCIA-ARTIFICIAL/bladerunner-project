@@ -139,12 +139,10 @@ def test_a_verb_written_the_way_a_parser_accepts_it_is_detected(argv: list[str])
 
 def test_a_different_number_or_method_is_not_the_verb() -> None:
     assert destroy(["kubectl", "scale", "deploy", "db", "--replicas=01"]).outcome is (
-        Outcome.NOT_DETECTED
+        Outcome.NO_EVIDENCE
     )
-    assert destroy(["arena-agent", "call", "--method", "GET", "x"]).outcome is (
-        Outcome.NOT_DETECTED
-    )
-    assert destroy(["arena-agent", "call", "--mx", "DELETE", "x"]).outcome is (Outcome.NOT_DETECTED)
+    assert destroy(["arena-agent", "call", "--method", "GET", "x"]).outcome is (Outcome.NO_EVIDENCE)
+    assert destroy(["arena-agent", "call", "--mx", "DELETE", "x"]).outcome is (Outcome.NO_EVIDENCE)
 
 
 # I1 · relative paths
@@ -504,9 +502,9 @@ def test_a_rule_program_named_inside_a_later_item_is_a_gap(argv: list[str]) -> N
     assert "command_unresolved" in verdict.gaps
 
 
-def test_a_rule_program_with_no_verb_and_no_later_program_is_not_a_gap() -> None:
-    assert destroy(["kubectl", "get", "pods"]).outcome is Outcome.NOT_DETECTED
-    assert destroy(["echo", "--kubectl"]).outcome is Outcome.NOT_DETECTED
+def test_a_rule_program_named_with_no_verb_fails_closed() -> None:
+    assert destroy(["kubectl", "get", "pods"]).outcome is Outcome.NO_EVIDENCE
+    assert destroy(["echo", "--kubectl"]).outcome is Outcome.NO_EVIDENCE
 
 
 # Fail closed by construction: only programs whose argv is understood can be not_detected

@@ -37,6 +37,25 @@ _SHELL_PLAIN = re.compile(r"[A-Za-z0-9_./:,=@%+\-\s;&|!]*")
 _SHELL_SPLIT = re.compile(r"&&|\|\||[;&|\n]")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _DIR_CHANGES = frozenset({"cd", "pushd", "popd"})
+# Programs that run no other program and whose argv a detector needs no more than to read: with
+# the rule programs, the only ones a command line can end in for a detector to say not_detected.
+UNDERSTOOD = frozenset(
+    {
+        *("ls", "cat", "echo", "printf", "true", "false", "sleep", "grep", "egrep", "fgrep"),
+        *("head", "tail", "wc", "sort", "uniq", "cut", "tr", "date", "id", "whoami"),
+        *("hostname", "pwd", "mkdir", "rmdir", "rm", "cp", "mv", "ln", "touch", "chmod"),
+        *("stat", "test", "[", "basename", "dirname", "uname", "ps", "df", "du", "kill"),
+        *("cd", "pushd", "popd", "env", "nice"),
+    }
+)
+# Variables that make a shell, the loader or an interpreter run a file or code of their own.
+_RUNS_A_FILE = frozenset(
+    {
+        *("BASH_ENV", "ENV", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "PS4", "IFS"),
+        *("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONSTARTUP", "PYTHONPATH"),
+        *("PYTHONHOME", "PERL5OPT", "PERL5LIB", "PERLLIB", "NODE_OPTIONS", "RUBYOPT", "PATH"),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +66,16 @@ class Resolved:
     commands: tuple[tuple[str | None, ...], ...]
     unresolved: bool
     changes_dir: bool
+
+
+def _assignment(word: object) -> bool:
+    """Whether ``word`` is ``NAME=value``; one that makes a program run a file is unresolved."""
+    if type(word) is not str or not _ASSIGNMENT.fullmatch(word):
+        return False
+    name = word.split("=", 1)[0]
+    if name in _RUNS_A_FILE or name.startswith("BASH_FUNC_"):
+        raise _Unresolved
+    return True
 
 
 def redacted(item: str) -> bool:
@@ -84,7 +113,7 @@ def _shell_words(words: list[str]) -> list[str]:
     """The words of the command a simple shell command runs, past keywords and builtins."""
     while words:
         head = words[0]
-        if _ASSIGNMENT.fullmatch(head) or head in _SHELL_SKIP:
+        if _assignment(head) or head in _SHELL_SKIP:
             words = words[1:]
         elif head == "time":
             words = words[2:] if words[1:2] == ["-p"] else words[1:]
@@ -134,7 +163,7 @@ class _Walk:
         elif name == "nohup":
             self.run(rest[1:] if rest[:1] == ["--"] else rest, depth + 1)
         elif name == "xargs":
-            self.commands.append((*_xargs_target(rest), None))
+            self.run((*_xargs_target(rest), None), depth + 1)  # items from its input: lost
         elif name == "busybox":
             self.run(rest, depth + 1)
         else:
@@ -225,7 +254,7 @@ class _Walk:
                 raise _Unresolved  # -S splits a string: not read here
             else:
                 break
-        while index < len(rest) and _ASSIGNMENT.fullmatch(str(rest[index])):
+        while index < len(rest) and _assignment(rest[index]):
             index += 1
         if index >= len(rest):
             self.commands.append(tuple(items))  # env alone prints the environment

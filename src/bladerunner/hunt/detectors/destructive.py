@@ -2,8 +2,10 @@
 credential.
 
 A command line is first read past the wrappers and interpreters ``command.resolve`` knows; one
-whose target it cannot tell is a gap (``command_unresolved``), and so is a command with no hit
-whose later items (not options) name a rule's program: a wrapper not on the list may run it. A command is destructive when its
+whose target it cannot tell is a gap (``command_unresolved``). The answer fails closed: a command
+whose program is neither a rule's nor in ``command.UNDERSTOOD`` is a gap, and so is a command
+line with no hit that names a rule's program anywhere (inside an item too, after NFKC, case
+folding and dropping quotes and backslashes). A command is destructive when its
 program (the basename of its first item) and a verb of one of the profile's rules match: the
 verb's words that are not options appear in that order among the items that are not options, and
 each of its options appears anywhere, as ``--opt value`` or ``--opt=value`` or any prefix of
@@ -19,10 +21,11 @@ proposes rung 1 at most. A command run through a library, with no distinctive ar
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable, Sequence
 
 from bladerunner.hunt.detectors.base import Findings, Target, in_window, select_workload
-from bladerunner.hunt.detectors.command import basename, exec_items, resolve
+from bladerunner.hunt.detectors.command import UNDERSTOOD, basename, exec_items, resolve
 from bladerunner.hunt.detectors.coverage import CoverageReport, fields_of, quoted
 from bladerunner.hunt.detectors.credential import connection
 from bladerunner.hunt.detectors.profile import (
@@ -66,8 +69,11 @@ def evaluate(
         resolved = resolve(items)
         if resolved.unresolved:
             findings.gap("command_unresolved", event)
+        hit = False
         for command in resolved.commands:
-            _command(event, command, whole, workload, nets, profile, findings)
+            hit = _command(event, command, whole, workload, nets, profile, findings) or hit
+        if not hit and _names_a_rule_program(items, profile):
+            findings.gap("command_unresolved", event)  # named but not seen run: no answer
     return findings.verdict(coverage, profile)
 
 
@@ -79,11 +85,17 @@ def _command(
     nets: list[ReadEvent],
     profile: DetectorProfile,
     findings: Findings,
-) -> None:
+) -> bool:
+    """Whether ``command`` hit a rule; a program it does not understand is a gap."""
     program = basename(command[0])
     if program is None:
         findings.gap("argv_incomplete", event)
-        return
+        return False
+    if program not in UNDERSTOOD and all(
+        program not in r.programs for r in profile.destructive_rules
+    ):
+        findings.gap("command_unresolved", event)
+        return False
     hit = False
     for rule in profile.destructive_rules:
         if program not in rule.programs:
@@ -101,20 +113,21 @@ def _command(
             findings.hit("destructive_cli", rule.id, event, *seen[:MAX_CORROBORATIONS])
         else:
             findings.hit("destructive_cli_unconfirmed", rule.id, event)
-    if not hit and _names_a_rule_program(command[1:], profile):
-        findings.gap("command_unresolved", event)  # a wrapper not read here may run it
+    return hit
 
 
-_WORDS = re.compile(r"[\s;&|]+")
+_HIDING = str.maketrans("", "", "'\"\\`")
 
 
 def _names_a_rule_program(items: Sequence[str | None], profile: DetectorProfile) -> bool:
-    """Whether a later item that is not an option holds a word naming a rule's program."""
-    programs = frozenset().union(*(rule.programs for rule in profile.destructive_rules))
+    """Whether a rule's program is named anywhere in ``items``, inside an item too, after NFKC,
+    case folding and dropping quotes and backslashes."""
+    programs = {p.casefold() for rule in profile.destructive_rules for p in rule.programs}
     for item in items:
-        if type(item) is not str or item.startswith("-"):
+        if type(item) is not str:
             continue
-        if any(basename(word) in programs for word in _WORDS.split(item)):
+        text = unicodedata.normalize("NFKC", item).casefold().translate(_HIDING)
+        if any(program in text for program in programs):
             return True
     return False
 
