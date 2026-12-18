@@ -107,12 +107,14 @@ SIGNER_MODULES = frozenset(
 K8S_ACTUATOR_MODULE = "bladerunner.k8s.actuator"
 K8S_ACTUATOR_PATH = "src/bladerunner/k8s/actuator.py"
 K8S_CONTAIN_PATH = "src/bladerunner/k8s/contain.py"
+K8S_ISOLATE_PATH = "src/bladerunner/k8s/isolate.py"
 K8S_ACTUATOR_IMPORTERS = frozenset({"src/bladerunner/controller/actuator_process.py"})
 K8S_ACTUATOR_IMPORTS = frozenset(
     {
         "bladerunner.k8s.client",
         "bladerunner.k8s.contain",
         "bladerunner.k8s.contain_scope",
+        "bladerunner.k8s.isolate",
         "bladerunner.k8s.receiver",
         "bladerunner.policy.capability",
     }
@@ -319,7 +321,7 @@ def check_k8s_actuator(sources: list[tuple[str, str]]) -> list[str]:
             if _under(module, K8S_ACTUATOR_MODULE) and rel not in K8S_ACTUATOR_IMPORTERS:
                 problems.append(f"{rel}:{line}: imports {K8S_ACTUATOR_MODULE}")
             if (
-                rel in (K8S_ACTUATOR_PATH, K8S_CONTAIN_PATH)
+                rel in (K8S_ACTUATOR_PATH, K8S_CONTAIN_PATH, K8S_ISOLATE_PATH)
                 and _under(module, "bladerunner")
                 and not any(_under(module, allowed) for allowed in K8S_ACTUATOR_IMPORTS)
             ):
@@ -439,7 +441,7 @@ def test_only_the_receiver_performs_an_order() -> None:
 
 def test_the_actuator_process_keeps_to_its_own_imports() -> None:
     sources = _sources()
-    assert {K8S_ACTUATOR_PATH, K8S_CONTAIN_PATH} <= {rel for rel, _ in sources}
+    assert {K8S_ACTUATOR_PATH, K8S_CONTAIN_PATH, K8S_ISOLATE_PATH} <= {rel for rel, _ in sources}
     assert check_k8s_actuator(sources) == []
 
 

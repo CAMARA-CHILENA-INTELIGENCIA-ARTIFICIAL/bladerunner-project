@@ -233,15 +233,34 @@ def test_the_actuator_process_serves_orders_signed_with_k_act(tmp_path: Path) ->
             kind=KIND_ACT,
             session_id="hs-0123456789abcdef",
             decision_id="dc-1",
-            action="quarantine_label_test",
+            action="isolate_network",
             target=POD,
             now=__import__("time").time() + 1,  # never before the actuator started
             **act_parts(POD),
         )
-        assert _post(port, sign_order(K_ACT, order)) == {"ok": True, "detail": "quarantined"}
+        assert _post(port, sign_order(K_ACT, order)) == {
+            "ok": True,
+            "detail": "isolation_applied",
+            "notes": [
+                "isolation_policy_applied",
+                "quarantine_label_applied",
+                "established_connections_may_persist",
+                "isolation_not_verified",
+            ],
+        }
+        legacy = new_order(
+            kind=KIND_ACT,
+            session_id="hs-0123456789abcdef",
+            decision_id="dc-2",
+            action="quarantine_label_test",
+            target=POD,
+            now=__import__("time").time() + 1,
+            **act_parts(POD),
+        )  # the test label is no action of the deployed actuator
+        assert _post(port, sign_order(K_ACT, legacy)) == {"ok": False, "detail": "unknown_action"}
     finally:
         runtime.stop()
-    assert [call[0] for call in spy.calls] == ["PATCH"]
+    assert [call[0] for call in spy.calls] == ["POST", "PATCH"]
 
 
 def test_the_granter_process_serves_orders_signed_with_k_grant(tmp_path: Path) -> None:

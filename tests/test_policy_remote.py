@@ -15,7 +15,7 @@ from typing import Any, ClassVar
 import pytest
 
 from bladerunner.hunt.lifecycle import Event, State
-from bladerunner.k8s.actuator import KubernetesActuator, make_server
+from bladerunner.k8s.actuator import KubernetesActuator, Outcome, make_server
 from bladerunner.k8s.contain import ScopedCluster
 from bladerunner.policy import engine as engine_module
 from bladerunner.policy.actuators import (
@@ -297,6 +297,14 @@ class _Odd(http.server.BaseHTTPRequestHandler):
         (200, json.dumps({"ok": True}).encode()),
         (500, json.dumps({"ok": True, "detail": "x"}).encode()),
         (200, b"{" + b" " * 5000 + b"}"),
+        (200, json.dumps({"ok": True, "detail": "x", "notes": "a"}).encode()),
+        (200, json.dumps({"ok": True, "detail": "x", "notes": ["Bad"]}).encode()),
+        (200, json.dumps({"ok": True, "detail": "x", "notes": ["a", "a"]}).encode()),
+        (
+            200,
+            json.dumps({"ok": True, "detail": "x", "notes": [f"n{i}" for i in range(9)]}).encode(),
+        ),
+        (200, json.dumps({"ok": True, "detail": "x", "other": 1}).encode()),
     ],
 )
 def test_an_odd_answer_after_the_send_is_possibly_applied(status: int, reply: bytes) -> None:
@@ -533,3 +541,44 @@ def test_the_long_wait_is_for_the_answer_not_for_the_connection(
         with pytest.raises(ConnectionResetError):
             remote.post_envelope("127.0.0.1", 1, b"{}", wait_s)
     assert seen == [5.0, 26.0, 2.0, 2.0]
+
+
+class NotingForTest(KubernetesActuator):
+    """An action whose result carries notes, as ``isolate_network``'s does."""
+
+    actions = frozenset({"suspend"})
+
+    def _run(self, order: Order, cluster: ScopedCluster) -> Outcome:
+        cluster.patch_pod([{"op": "add", "path": "/metadata/labels/suspended", "value": "true"}])
+        return Outcome(True, "noted_test", ("isolation_not_verified", "first_note"))
+
+
+def test_the_actuators_notes_reach_the_result_and_action_finished() -> None:
+    spy = ContainSpy(pod=("agents", "suspect-0", UID))
+    now = [0.0]
+    server = make_server(NotingForTest(spy, K_ACT, clock=lambda: now[0]), ("127.0.0.1", 0))
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        rig = Rig(
+            actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)], order_key=K_ACT
+        )
+        now[0] = _wall(rig)
+        result = rig.engine.execute(_decided(rig))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert (result.ok, result.detail) == (True, "noted_test")
+    assert result.notes == ("isolation_not_verified", "first_note")
+    (finished,) = [t for t in rig.recorder.of_type("transition") if t["event"] == "action_finished"]
+    assert finished["notes"][-2:] == ["isolation_not_verified", "first_note"]
+
+
+def test_an_action_result_takes_notes_as_codes() -> None:
+    assert ActionResult("dc-1", ActionName.SUSPEND, True, "x").notes == ()
+    for notes in (("Bad",), ("a", "a"), tuple(f"n{i}" for i in range(9))):
+        with pytest.raises(ValueError):
+            ActionResult("dc-1", ActionName.SUSPEND, True, "x", notes)

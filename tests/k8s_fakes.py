@@ -181,9 +181,22 @@ class ContainSpy:
         return self._give(self.objects[path])
 
     def create(self, path: str, obj: Mapping[str, object]) -> dict[str, Any]:
+        """The access review answers ``review``; a create of a Calico network policy is a write:
+        ``errors`` answers it by the collection's path, else the object is stored under its name
+        (with the ``tier: default`` the CRD adds) and returned."""
         self.record("POST", path, obj)
-        assert path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
-        return self._give(self.review)
+        if path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
+            return self._give(self.review)
+        assert path.endswith("/networkpolicies"), path
+        self.calls.append(("POST", path, obj))
+        if path in self.errors:
+            return self._give(self.errors[path])
+        metadata = obj["metadata"]
+        assert isinstance(metadata, dict)
+        stored = json.loads(json.dumps(obj))
+        stored["spec"]["tier"] = "default"
+        self.objects[f"{path}/{metadata['name']}"] = stored
+        return dict(stored)
 
     def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
         self.calls.append(("PATCH", path, ops))

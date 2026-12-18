@@ -271,6 +271,24 @@ def test_the_check_turns_wide_into_narrow_and_says_so_before_the_action() -> Non
     assert _finished(rig)["notes"] == ["replacement_not_covered"]
 
 
+def test_the_actuators_notes_follow_the_engines_in_action_finished() -> None:
+    rig, sender, _ = _rig(_narrow("two_live_pods"))
+    spy = rig.spies[ActionName.SUSPEND]
+
+    def noting(method: str, order: ActionOrder) -> ActionResult:
+        spy.calls.append((method, order))
+        notes = ("isolation_policy_applied", "replacement_not_covered", "isolation_not_verified")
+        return ActionResult(order.decision_id, spy.action, True, "isolation_applied", notes)
+
+    spy._record = noting  # type: ignore[method-assign]
+    assert _run(rig, sender).ok
+    assert _finished(rig)["notes"] == [
+        "replacement_not_covered",
+        "isolation_policy_applied",
+        "isolation_not_verified",
+    ]
+
+
 @pytest.mark.parametrize(
     ("check", "reason"),
     [

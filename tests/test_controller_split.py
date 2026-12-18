@@ -37,7 +37,7 @@ SCRIPTS = {
     "bladerunner-ctl": "bladerunner.controller.ctl:main",
 }
 CONSTRUCTED_ONLY_IN = {
-    "QuarantineLabelActuator": "controller/actuator_process.py",
+    "IsolateActuator": "controller/actuator_process.py",
     "Granter": "controller/granter_process.py",
     "EngineSessions": "engine/engine_process.py",
 }
