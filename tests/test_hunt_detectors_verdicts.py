@@ -191,6 +191,7 @@ def test_a_verdict_always_cites_at_least_one_stored_event_with_its_sha256(tmp_pa
         ("events/000002", "A" * 64),
         ("events/000002", SHA[:-1]),
         ("events/0000002", SHA),  # seven digits is only for numbers over 999999
+        ("events/1" + "0" * 5000, SHA),  # too many digits to be a number of the chain
     ):
         with pytest.raises(VerdictError):
             verdict(evidence_refs=(EvidenceRef(*bad),))
@@ -310,3 +311,10 @@ def test_the_corroboration_form_names_detector_outcome_and_refs() -> None:
         "verdict": "detected",
         "evidence_refs": ("events/000001", "events/000002"),
     }
+
+
+def test_a_citation_with_too_many_digits_is_a_verdict_error() -> None:
+    data = verdict().to_dict()
+    data["evidence_refs"] = [{"ref": "events/1" + "0" * 5000, "sha256": SHA}]
+    with pytest.raises(VerdictError):
+        DetectorVerdict.from_dict(data)

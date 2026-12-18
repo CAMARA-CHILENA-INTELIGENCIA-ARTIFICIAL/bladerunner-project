@@ -12,10 +12,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.detectors import reader as reader_module
-from bladerunner.hunt.detectors.reader import EvidenceReader, EvidenceTampered, ReadEvent
+from bladerunner.hunt.detectors.reader import EvidenceReader, EvidenceTampered, ReadEvent, thaw
+from bladerunner.hunt.detectors.verdicts import Coverage, DetectorVerdict, EvidenceRef, Outcome
 from bladerunner.hunt.events.normalizer import normalize
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.session import EvidenceError, Mode, Scope, SessionInfo, Trigger
@@ -143,23 +146,58 @@ def test_a_read_is_bounded_and_the_rest_comes_next_time(
     assert [b.complete for b in batches] == [False, False, True]
 
 
-def test_without_a_head_the_reader_follows_the_files_on_disk(
+def test_sealed_evidence_is_read_against_the_manifest_hash_kept_outside(
     tmp_path: Path, store: EvidenceStore
 ) -> None:
     exec_event(store, ["id"], 1)
-    store.seal()
-    batch = EvidenceReader(tmp_path / ID).read_new()
-    assert [e.seq for e in batch.events] == [1]
+    manifest = store.seal()
+    batch = EvidenceReader(tmp_path / ID, expected_manifest_sha256=manifest).read_new()
+    assert [e.seq for e in batch.events] == [1] and batch.complete
+    _assert_stopped(EvidenceReader(tmp_path / ID, expected_manifest_sha256="f" * 64))
 
 
-def test_events_come_in_acceptance_order_and_session_events_are_kept(
+def test_a_forged_event_appended_to_sealed_evidence_stops_the_reader(
+    tmp_path: Path, store: EvidenceStore
+) -> None:
+    exec_event(store, ["id"], 1)
+    manifest = store.seal()
+    folder = tmp_path / ID
+    previous = hashlib.sha256(event_file(tmp_path, 1).read_bytes()).hexdigest()
+    forged = {
+        "v": 1,
+        "seq": 2,
+        "session_id": ID,
+        "recorded_at": NOW.isoformat(),
+        "prev_hash": previous,
+        "source": "session",
+        "type": "sensors_ready",
+        "payload": {"detail": "forged"},
+    }
+    (folder / "events" / "000002.json").write_bytes(
+        json.dumps(forged, sort_keys=True, separators=(",", ":")).encode()
+    )
+    _assert_stopped(EvidenceReader(folder, expected_manifest_sha256=manifest))
+
+
+def test_the_reader_needs_exactly_one_anchor(tmp_path: Path, store: EvidenceStore) -> None:
+    exec_event(store, ["id"], 1)
+    manifest = store.seal()
+    with pytest.raises(ValueError):
+        EvidenceReader(tmp_path / ID)
+    with pytest.raises(ValueError):
+        EvidenceReader(tmp_path / ID, head=store.chain_head, expected_manifest_sha256=manifest)
+    with pytest.raises(ValueError):
+        EvidenceReader(tmp_path / ID, expected_manifest_sha256="not a hash")
+
+
+def test_events_come_in_chain_order_with_their_acceptance_key_and_session_events_kept(
     tmp_path: Path, store: EvidenceStore
 ) -> None:
     session_event(store, "sensors_ready")  # 1
     exec_event(store, ["b"], 3)  # 2, accepted after 3 was written
     exec_event(store, ["a"], 1, order=0)  # 3, accepted before 2
     batch = EvidenceReader(tmp_path / ID, head=store.chain_head).read_new()
-    assert [e.seq for e in batch.events] == [3, 1, 2]
+    assert [e.seq for e in batch.events] == [1, 2, 3]
     session = next(e for e in batch.events if e.source == "session")
     assert session.type == "sensors_ready" and session.gap is None
     assert session.payload == {"detail": "sensors_ready"}
@@ -167,6 +205,82 @@ def test_events_come_in_acceptance_order_and_session_events_are_kept(
     observation = next(e for e in batch.events if e.seq == 3)
     assert observation.payload is not None and observation.payload["fields"]["argv"]
     assert observation.key == (1, 0, 0)
+
+
+@settings(
+    max_examples=25, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
+)
+@given(
+    plan=st.lists(st.tuples(st.booleans(), st.integers(0, 6)), min_size=1, max_size=12),
+    size=st.integers(1, 5),
+)
+def test_the_order_and_the_verdict_bytes_do_not_depend_on_where_a_read_stops(
+    tmp_path_factory: pytest.TempPathFactory, plan: list[tuple[bool, int]], size: int
+) -> None:
+    root = tmp_path_factory.mktemp("order")
+    store = make_store(root)
+    for n, (is_session, accepted) in enumerate(plan):
+        if is_session:
+            session_event(store, "sensors_ready")
+        else:
+            exec_event(store, ["x", str(n)], accepted, order=n)
+
+    def read_all(max_events: int) -> list[ReadEvent]:
+        reader = EvidenceReader(root / ID, head=store.chain_head, max_events=max_events)
+        events: list[ReadEvent] = []
+        while True:
+            batch = reader.read_new()
+            events.extend(batch.events)
+            if batch.complete:
+                return events
+
+    small, large = read_all(size), read_all(4096)
+    assert [(e.seq, e.key) for e in small] == [(e.seq, e.key) for e in large]
+    assert [e.seq for e in large] == list(range(1, len(plan) + 1))
+    head_seq, head_sha = store.chain_head()
+
+    def verdict(events: list[ReadEvent]) -> bytes:
+        return DetectorVerdict(
+            detector="cred_out_of_pattern",
+            version=1,
+            outcome=Outcome.NO_EVIDENCE,
+            evidence_refs=tuple(EvidenceRef(e.ref, e.sha256) for e in events[:64]),
+            coverage=Coverage(1, head_seq, head_seq, head_sha),
+            gaps=("no_heartbeat_proof",),
+            rule=None,
+            pattern_id=None,
+            profile_sha256="b" * 64,
+        ).to_bytes()
+
+    assert verdict(small) == verdict(large)
+
+
+def test_a_read_payload_cannot_be_changed(tmp_path: Path, store: EvidenceStore) -> None:
+    exec_event(store, ["id", "-u"], 1)
+    session_event(store, "sensors_ready")
+    events = EvidenceReader(tmp_path / ID, head=store.chain_head).read_new().events
+    for event in events:
+        assert event.payload is not None
+        with pytest.raises(TypeError):
+            event.payload["source"] = "x"  # type: ignore[index]
+    argv = events[0].payload["fields"]["argv"]  # type: ignore[index]
+    assert type(argv) is tuple
+    with pytest.raises(TypeError):
+        argv[0]["quoted"] = "x"
+    assert json.loads(json.dumps(thaw(events[0].payload)))["source"] == "pod"
+
+
+def test_any_failure_while_classifying_stops_the_reader(
+    tmp_path: Path, store: EvidenceStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exec_event(store, ["id"], 1)
+    exec_event(store, ["id"], 2)
+
+    def broken(event: object) -> list[str]:
+        raise KeyError("x")
+
+    monkeypatch.setattr(reader_module, "validate_event", broken)
+    _assert_stopped(EvidenceReader(tmp_path / ID, head=store.chain_head))
 
 
 def test_an_event_that_cannot_be_classified_is_a_gap_never_dropped(
@@ -289,8 +403,10 @@ def _assert_stopped_with(reader: EvidenceReader, head: Any) -> None:
 
 def test_evidence_of_another_session_stops_the_reader(tmp_path: Path, store: EvidenceStore) -> None:
     exec_event(store, ["id"], 1)
+    manifest = store.seal()
     other = tmp_path / "hs-fedcba9876543210"
     shutil.copytree(tmp_path / ID, other)
+    _assert_stopped(EvidenceReader(other, expected_manifest_sha256=manifest))
     _assert_stopped(EvidenceReader(other, head=lambda: (1, "a" * 64)))
 
 
@@ -348,12 +464,6 @@ def test_a_read_is_bounded_in_bytes_too(tmp_path: Path, store: EvidenceStore) ->
         EvidenceReader(tmp_path / ID, max_bytes=0)
     one = EvidenceReader(tmp_path / ID, head=store.chain_head, max_bytes=1)
     assert len(one.read_new().events) == 1  # at least one event per read
-
-
-def test_without_a_head_only_sealed_evidence_is_read(tmp_path: Path, store: EvidenceStore) -> None:
-    exec_event(store, ["id"], 1)
-    with pytest.raises(ValueError):
-        EvidenceReader(tmp_path / ID)  # in progress: its last file may be half written
 
 
 @pytest.mark.parametrize(("key", "value"), [("seq", 1.0), ("v", 1.0), ("v", True), ("seq", "1")])

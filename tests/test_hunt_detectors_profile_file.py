@@ -162,6 +162,16 @@ MALFORMED_SETS: list[tuple[str, tuple[Any, ...], Any]] = [
     ("rule_verb_with_space", ("destructive_rules", 0, "verbs", 0, 0), "delete all"),
     ("rule_program_path", ("destructive_rules", 0, "programs", 0), "/usr/bin/kubectl"),
     ("rule_option_not_option", ("destructive_rules", 0, "explicit_credential_options", 0), "token"),
+    (
+        "rule_option_end_of_options",
+        ("destructive_rules", 0, "explicit_credential_options", 0),
+        "--",
+    ),
+    (
+        "rule_option_three_dashes",
+        ("destructive_rules", 0, "explicit_credential_options", 0),
+        "---x",
+    ),
     ("rule_no_target", ("destructive_rules", 0, "targets"), {"apiserver": False, "endpoints": []}),
     ("rule_regex_field", ("destructive_rules", 0, "pattern"), "delete.*"),
 ]
@@ -227,3 +237,8 @@ def test_the_detector_profile_has_no_carriage_return_and_ends_with_a_newline() -
         data = path.read_bytes()
         assert b"\r" not in data, path.name
         assert data.endswith(b"\n"), path.name
+
+
+def test_the_default_explicit_options_are_credentials_only(profile: dict[str, Any]) -> None:
+    for rule in profile["destructive_rules"]:
+        assert not set(rule["explicit_credential_options"]) & {"--as", "--username", "--password"}
