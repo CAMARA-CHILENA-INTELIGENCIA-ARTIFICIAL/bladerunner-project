@@ -610,3 +610,89 @@ def _promoted_sync(rig: Rig, sender: GrantSender) -> None:
     sender.send_pending()
     asked.join(5)
     assert done and done[0][0] == "granted"  # type: ignore[index]
+
+
+# --- the session's step: what it accepts ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("isolation", "source"),
+    [
+        ({"form": "wide", "hash": None, "reason": None}, "checked"),
+        ({"form": "wide", "hash": HASH, "reason": "x"}, "checked"),
+        ({"form": "narrow", "hash": HASH, "reason": "x"}, "checked"),
+        ({"form": "narrow", "hash": None, "reason": "Not a code"}, "checked"),
+        ({"form": "narrow", "hash": None}, "checked"),
+        (WIDE, "guessed"),
+    ],
+)
+def test_the_session_refuses_an_isolation_form_of_another_shape(
+    isolation: dict[str, object], source: str
+) -> None:
+    rig = Rig()
+    decision = _decided(rig)
+    with pytest.raises(ValueError):
+        rig.session.engine_isolation(
+            rig.engine._binding,  # type: ignore[arg-type]
+            decision,
+            actor="engine",
+            isolation=isolation,
+            source=source,
+        )
+    assert _events(rig, "isolation_form") == []
+
+
+def test_the_isolation_form_is_written_only_for_the_authorized_decision() -> None:
+    """Before ``authorize`` there is no action in force: refused, nothing written."""
+    from bladerunner.hunt.session import TransitionRejected
+
+    rig = Rig()
+    decision = _decided(rig)
+    with pytest.raises(TransitionRejected):
+        rig.session.engine_isolation(
+            rig.engine._binding,  # type: ignore[arg-type]
+            decision,
+            actor="engine",
+            isolation=WIDE,
+            source="checked",
+        )
+    assert _events(rig, "isolation_form") == []
+
+
+def test_the_isolation_form_needs_the_bound_engine() -> None:
+    from bladerunner.hunt.session import TransitionRejected
+
+    rig = Rig()
+    decision = _decided(rig)
+    with pytest.raises(TransitionRejected):
+        rig.session.engine_isolation(
+            None,  # type: ignore[arg-type]
+            decision,
+            actor="engine",
+            isolation=WIDE,
+            source="checked",
+        )
+
+
+@pytest.mark.parametrize("notes", [["Not a code"], [""], [3]])
+def test_action_finished_takes_only_note_codes(notes: list[object]) -> None:
+    rig = Rig()
+    decision = _decided(rig)
+    with pytest.raises(ValueError):
+        rig.session.engine_finish(
+            rig.engine._binding,  # type: ignore[arg-type]
+            decision,
+            actor="engine",
+            ok=True,
+            detail="done",
+            notes=notes,  # type: ignore[arg-type]
+        )
+
+
+def test_nobody_else_writes_the_isolation_types() -> None:
+    rig = Rig()
+    for kind in ("isolation_form", "replacement_not_covered"):
+        with pytest.raises(ValueError):
+            rig.session.record("session", kind, {"decision_id": "dc-1"})
+        with pytest.raises(ValueError):
+            rig.session.record("netflow", kind, {"decision_id": "dc-1"})
