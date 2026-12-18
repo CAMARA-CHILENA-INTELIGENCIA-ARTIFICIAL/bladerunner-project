@@ -780,3 +780,34 @@ def test_the_promote_reply_carries_the_contain_answer(
     promoted = rig.promote(rig.start("observe"))
     assert promoted["mode"] == "enforce"
     assert promoted["contain"] == {"answer": "refused", "outcome": "target_recreated"}
+
+
+@pytest.mark.parametrize(
+    ("regrant", "reply"),
+    [
+        (None, {}),
+        (("granted", "granted"), {"contain_regrant": {"answer": "granted", "outcome": "granted"}}),
+        # Held behind an action of the session: answered later, recorded as contain_regrant.
+        (
+            ("queued", "regrant_queued"),
+            {"contain_regrant": {"answer": "queued", "outcome": "regrant_queued"}},
+        ),
+    ],
+)
+def test_the_extend_reply_says_what_the_contain_regrant_answered(
+    rig: OperatorRig,
+    monkeypatch: pytest.MonkeyPatch,
+    regrant: tuple[str, str] | None,
+    reply: dict[str, object],
+) -> None:
+    session_id = rig.start("observe")
+    monkeypatch.setattr(rig.sessions, "extend", lambda *args, **kwargs: regrant)
+    answer = rig.call(
+        "session.extend",
+        session_id=session_id,
+        actor="carol",
+        extra_s=600,
+        request="{}",
+        signatures=["-----BEGIN SSH SIGNATURE-----\nx\n-----END SSH SIGNATURE-----\n"],
+    )
+    assert {k: v for k, v in answer.items() if k != "expires_at"} == reply
