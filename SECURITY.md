@@ -273,7 +273,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   regrant never runs at the same time as an action of its session, since admission refuses the
   isolation policy while the contain Role is being made again. An extension does not wait for a
   regrant held that way: it answers `queued` within its usual wait, and the regrant's answer is
-  recorded when it comes.
+  recorded when it comes. A queued regrant whose session is over (closed, aborted or past its
+  expiry) never leaves (`session_closed`), so it cannot make the contain Role and binding again
+  between the close and the sweep's revoke.
 - Residual risks of the contain grant (ADR-015, consequences), accepted for M1:
   - without the `bladerunner-isolation-policy` admission policy or its binding, the actuator can
     create any Calico network policy in the namespace while a contain binding lives;

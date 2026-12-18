@@ -796,7 +796,8 @@ decision outside `enforce`, a second line behind `evaluate`.
    signs the order: a contain regrant of the session never runs while an action holds it, and an
    action waits at most 5 s for one on its way (`regrant_in_progress`). A signed extension does
    not wait for a regrant held that way past its usual 5 s: its reply says `queued`, and the
-   regrant's answer is recorded (`contain_regrant`) once the turn is free and the granter answers.
+   regrant's answer is recorded (`contain_regrant`) once the turn is free and the granter answers;
+   if the session is over by then, it is never sent (`session_closed`).
    An engine with no grant sender declares the narrow form itself (`no_granter`). A granted session whose scope the engine does not hold
    calls no actuator (`contain_scope_missing`). An action reaches the cluster only through
    `ScopedCluster` (`k8s/contain.py`): it asks the API whether the actuator may patch the pod

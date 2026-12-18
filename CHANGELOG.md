@@ -36,7 +36,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - A regrant of contain never runs while an action of the same session holds its turn: it waits in
   the queue. The extension does not wait for it past its usual 5 s: its reply carries
   `contain_regrant` with `queued` (`regrant_queued`), the regrant leaves once the turn is free,
-  and its answer is recorded as `contain_regrant` then. The reply of an extension of a session
+  and its answer is recorded as `contain_regrant` then. A queued regrant whose session has
+  closed or expired by then is never sent (`session_closed`). The reply of an extension of a session
   that holds contain now always carries `contain_regrant`, with the answer and its outcome. An
   action waits at most 5 s for a contain regrant on its way and is otherwise refused
   (`regrant_in_progress`) with nothing authorized. An action whose answer never came holds the
