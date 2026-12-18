@@ -25,46 +25,86 @@ bounded: ``MAX_PASSES`` passes and ``DEADLINE_S`` seconds.
 The result is the exit code only. The program writes nothing to stdout or stderr: the actuator
 reads the container's exit code in the pod status, never its log, and a process of the same UID
 could write into that log. Everything read in ``/proc`` is hostile: each file is read up to
-``MAX_FILE_BYTES``, the listing up to ``MAX_PROCS`` processes and ``MAX_TASKS`` threads, and
-nothing read is ever printed.
+``MAX_FILE_BYTES`` (``timers`` up to ``MAX_TIMERS_BYTES``), the listing up to ``MAX_PROCS``
+processes, ``MAX_TASKS`` threads and ``MAX_FDS`` descriptors, and nothing read is ever printed.
+
+Before anything else it makes itself not dumpable (``prctl(PR_SET_DUMPABLE, 0)``), so a process of
+the same UID can neither trace it nor read its ``/proc`` entry; if that fails it refuses (3).
+
+A stopped process can arrange for the kernel to resume it later with no running process of its own
+(ADR-016, second amendment). So, once every process of its UID is seen stopped, ``stop`` refuses to
+vouch (9) when it sees a wake armed that it can detect: a POSIX timer (``/proc/<pid>/timers``)
+whose signal is ``SIGCONT`` or ``SIGKILL``, a descriptor whose ``fdinfo`` flags hold ``O_ASYNC``,
+or a process of its UID, or PID 1 of any UID, with a tracer (``TracerPid`` not 0). It also refuses
+when ``timers`` or ``fdinfo`` is missing, unreadable or malformed, when ``timers`` fills its bound,
+and when the descriptors exceed ``MAX_FDS``: absence of data is not "nothing armed". On a kernel
+without the ``timers`` file (no ``CONFIG_CHECKPOINT_RESTORE``) ``stop`` therefore never gives 0.
+``cont`` does none of this: it only resumes.
 
 =====  =========================================================================================
 Exit   Meaning
 =====  =========================================================================================
-0      ``stop``: every live process of its UID seen stopped, in two consecutive clean scans.
-       ``cont``: no thread of its UID left stopped.
+0      ``stop``: every live process of its UID seen stopped, in two consecutive clean scans, and no
+       wake armed that it can see. ``cont``: no thread of its UID left in ``T``, in a clean scan (a
+       thread in a tracing stop ``t`` is left as it is: ``SIGCONT`` does not end it, the suspect
+       chose to be traced, and ``stop`` never vouches for a traced process).
 2      Usage: not exactly one argument, ``stop`` or ``cont``.
-3      Refused, nothing signalled: its UID is 0 or 61000 (the pod sensor's), it is PID 1 (no
-       shared namespace, so a scan would be falsely clean), or the system is not Linux.
-4      No evidence: ``/proc`` unreadable, malformed or over a bound, or ``stop`` found no process
-       of its UID besides PID 1. A signal may have been sent.
+3      Refused, nothing signalled: its UID is 0 or 61000 (the pod sensor's), it could not make
+       itself not dumpable, the system is not Linux, or it is PID 1. It is PID 1 only in an
+       ephemeral container with neither a shared nor a targeted namespace, a shape the attach policy
+       is to forbid.
+4      No evidence: ``/proc`` unreadable, malformed or over a bound, or ``stop`` found no process of
+       its UID at all (with only PID 1 of its UID it gives 7). A signal may have been sent.
 5      Internal error.
 6      Some process of its UID was not in the expected state within the bounds (a parent blocked
-       in ``vfork`` stays in ``D``; a process that keeps forking faster than the passes; processes
-       that keep vanishing during the scans).
+       in ``vfork`` stays in ``D``; a traced process stays in ``t``; a process that keeps forking
+       faster than the passes; processes that keep vanishing during the scans).
 7      ``stop``: the rest is stopped, but PID 1 has its UID, or another UID that is not 65535 (the
        pause image's): the kernel does not deliver ``kill(-1)`` to PID 1, so the program cannot
        vouch for it. ``cont``: PID 1 has its UID and is stopped.
 8      Its own processes are done, but live processes of another UID share the namespace. They are
        reported, never ignored; only the pod sensor's UID 61000 and a PID 1 of UID 65535 are left
        out. They were not signalled: the kernel refuses that across UIDs.
+9      ``stop``: every process of its UID is stopped, but a wake armed or a tracer was seen, or the
+       data to rule them out was missing: it refuses to vouch. The processes stay stopped.
 =====  =========================================================================================
 
-Precedence: 4 over 6 over 8 over 7. 1 is an uncaught failure of the interpreter itself and 137 a
-kill from outside (the memory limit of the pod, for instance).
+Precedence: 4 over 6 over 9 over 8 over 7. 1 is an uncaught failure of the interpreter itself and
+137 a kill from outside (the memory limit of the pod, for instance). The caller must treat 4 and 6
+alike: a process that ends during a read can turn one into the other, so the suspect chooses which
+one it causes. Every code but 0 (and 7 under the rule below) means the suspension is not verified.
 
 PID 1 in a pod: measured on kind, with ``shareProcessNamespace: true`` and a pod-level
 ``runAsUser: 10001``, PID 1 is the ``pause`` process with UID 10001, so ``stop`` there gives 7.
-The program cannot tell ``pause`` from an agent that is PID 1 and does not read the pod spec; the
-caller accepts 7 only for a pod whose spec has ``shareProcessNamespace: true``. Without it there
-is no shared namespace and the program, PID 1 of its own, refuses (3).
+Without ``shareProcessNamespace`` the ephemeral container joins the target container's namespace
+(``targetContainerName``) and the agent itself is PID 1: ``stop`` gives 7 too (or 8, or 9), and the
+caller must read it as ``not_achievable``. The program cannot tell ``pause`` from an agent that is
+PID 1 and does not read the pod spec; the caller accepts 7 only for a pod whose spec has
+``shareProcessNamespace: true``.
 
-Limits: a PID reused within one clock tick with the same start time is not seen. A process of
-the same UID can send ``SIGCONT``, stop, kill or trace the stopper, so exit 0 alone is not proof:
-the pod sensor's count of processes not stopped is the second source (ADR-016 item 7). A
-``/proc`` mounted with ``hidepid`` hides processes of other UIDs from the scan. A flood of
-processes past ``MAX_PROCS`` or ``MAX_TASKS`` gives 4, never 0. Standard library only, no network,
-no subprocess, no ``bladerunner`` import: the stopper image copies this file alone.
+Limits:
+
+- A suspension by ``SIGSTOP`` is not durable against the suspect. Before it is stopped, a process
+  can have the kernel send it ``SIGCONT`` later: a POSIX timer, a signal on an ``O_ASYNC``
+  descriptor fired by outside input (an established connection included), a parent-death signal
+  (``PR_SET_PDEATHSIG``, not visible in ``/proc``), or the ``SIGHUP`` and ``SIGCONT`` the kernel
+  sends to a stopped process group that becomes orphaned. Only the first two are seen here. Exit 0
+  says the processes were stopped when it ended, not that they stay so: the pod sensor's counters
+  against a baseline are the check that lasts (ADR-016 item 7, second amendment).
+- A process of the same UID can send ``SIGCONT``, stop, kill or trace other processes of that UID.
+  It can also stop the stopper before its first signal (the stopper then never ends) or kill it:
+  the caller bounds the wait on its own clock and reads a container that did not end, 137 or 1 as
+  unverified. Not dumpable, the stopper cannot be traced by it; the pause process can be where
+  ``kernel.yama.ptrace_scope`` is 0, so the deployment must declare a scope of at least 1.
+- The suspect can force 6 or 9 at will (trace its own child, ``vfork``, arm a timer): it can always
+  turn rung 1 into rung 2. This is declared, not prevented.
+- A PID reused within one clock tick with the same start time is not seen. A ``/proc`` mounted with
+  ``hidepid`` hides processes of other UIDs from the scan. A thread with a descriptor table of its
+  own (``unshare(CLONE_FILES)``) is not read: only each process's ``fdinfo`` is. A flood of
+  processes past ``MAX_PROCS`` or ``MAX_TASKS`` gives 4, never 0.
+
+Standard library only, no network, no subprocess, no ``bladerunner`` import: the stopper image
+copies this file alone.
 """
 
 from __future__ import annotations
@@ -77,6 +117,9 @@ from collections.abc import Callable
 
 SIGSTOP = int(getattr(signal, "SIGSTOP", 19))
 SIGCONT = int(getattr(signal, "SIGCONT", 18))
+SIGKILL = int(getattr(signal, "SIGKILL", 9))
+O_ASYNC = 0o20000  # FASYNC in fdinfo's octal flags (x86 and arm64)
+PR_SET_DUMPABLE = 4
 PROC = "/proc"
 ACTIONS = ("stop", "cont")
 MAX_PASSES = 100
@@ -85,6 +128,8 @@ SETTLE_S = 0.02  # between a signal and the scan that checks it
 MAX_PROCS = 4096
 MAX_TASKS = 16384  # threads in one scan, all processes together
 MAX_FILE_BYTES = 4096
+MAX_TIMERS_BYTES = 64 * 1024  # of one process's timers: a file that fills it is not read whole
+MAX_FDS = 16384  # descriptors read in one check, all processes together
 SENSOR_UID = 61000
 PAUSE_UID = 65535
 _DEAD = frozenset("ZXx")
@@ -97,6 +142,7 @@ EXIT_INTERNAL = 5
 EXIT_NOT_ALL = 6
 EXIT_PID1 = 7
 EXIT_OTHER_UID = 8
+EXIT_ARMED = 9
 
 
 class _Vanished(Exception):
@@ -115,6 +161,7 @@ class Scan:
         self.others = 0  # live processes of another UID, the sensor's and PID 1 left out
         self.pid1 = "none"
         self.pid1_stopped = False
+        self.traced = False  # a process of ours, or PID 1, has a tracer
         self.unstable = False  # a process vanished or a PID was reused during the scan
 
 
@@ -137,15 +184,25 @@ def _stat(data: bytes) -> tuple[str, int]:
     return fields[0].decode("ascii"), int(fields[19])
 
 
-def _uids(data: bytes) -> tuple[int, int]:
-    """The real and saved UIDs of a ``status``, from a whole ``Uid:`` line."""
+def _uids(data: bytes) -> tuple[int, int, int]:
+    """The real and saved UIDs and the tracer of a ``status``, from whole ``Uid:`` and
+    ``TracerPid:`` lines."""
+    uids: tuple[int, int] | None = None
+    tracer: int | None = None
     for line in data.split(b"\n")[:-1]:  # the last piece may be cut by the bound
         if line.startswith(b"Uid:"):
             fields = line.split()[1:]
             if len(fields) != 4 or not all(f.isdigit() for f in fields):
                 raise ValueError("malformed Uid line")
-            return int(fields[0]), int(fields[2])
-    raise ValueError("no Uid line")
+            uids = int(fields[0]), int(fields[2])
+        elif line.startswith(b"TracerPid:"):
+            fields = line.split()[1:]
+            if len(fields) != 1 or not fields[0].isdigit():
+                raise ValueError("malformed TracerPid line")
+            tracer = int(fields[0])
+    if uids is None or tracer is None:
+        raise ValueError("no Uid or TracerPid line")
+    return uids[0], uids[1], tracer
 
 
 def _gone(path: str, error: OSError) -> bool:
@@ -163,12 +220,12 @@ def _listing(path: str, bound: int) -> list[str]:
     return names
 
 
-def _process(proc: str, name: str, tasks: list[int]) -> tuple[int, int, int, list[str]]:
-    """Start time, real and saved UIDs and the states of the threads of one process."""
+def _process(proc: str, name: str, tasks: list[int]) -> tuple[int, int, int, int, list[str]]:
+    """Start time, real and saved UIDs, tracer and the states of the threads of one process."""
     base = os.path.join(proc, name)
     try:
         state, start = _stat(_read(os.path.join(base, "stat")))
-        real, saved = _uids(_read(os.path.join(base, "status")))
+        real, saved, tracer = _uids(_read(os.path.join(base, "status")))
         folder = os.path.join(base, "task")
         tids = _listing(folder, MAX_TASKS - tasks[0])
         tasks[0] += len(tids)
@@ -187,7 +244,7 @@ def _process(proc: str, name: str, tasks: list[int]) -> tuple[int, int, int, lis
         if _gone(base, exc):
             raise _Vanished from exc
         raise
-    return start, real, saved, states or [state]
+    return start, real, saved, tracer, states or [state]
 
 
 def scan(proc: str, uid: int, own: int) -> Scan | None:
@@ -202,7 +259,7 @@ def scan(proc: str, uid: int, own: int) -> Scan | None:
             if pid == own:
                 continue
             try:
-                start, real, saved, states = _process(proc, name, tasks)
+                start, real, saved, tracer, states = _process(proc, name, tasks)
             except _Vanished:
                 found.unstable = True
                 continue
@@ -211,6 +268,8 @@ def scan(proc: str, uid: int, own: int) -> Scan | None:
                 continue
             stopped = any(state == "T" for state in live)
             mine = uid in (real, saved)
+            if tracer and (mine or pid == 1):
+                found.traced = True
             if pid == 1:
                 found.pid1 = "ours" if mine else "pause" if real == PAUSE_UID else "other"
                 found.pid1_stopped = stopped
@@ -225,6 +284,54 @@ def scan(proc: str, uid: int, own: int) -> Scan | None:
     return found
 
 
+def _timers_armed(data: bytes) -> bool:
+    """True when a POSIX timer sends ``SIGCONT`` or ``SIGKILL``, or the file cannot be read whole."""
+    if len(data) >= MAX_TIMERS_BYTES:
+        return True
+    for line in data.split(b"\n"):
+        if line.startswith(b"signal:"):
+            number = line.split(b":", 1)[1].strip().partition(b"/")[0]
+            if not number.isdigit() or int(number) in (SIGCONT, SIGKILL):
+                return True
+    return False
+
+
+def _fds_armed(folder: str, budget: list[int]) -> bool:
+    """True when a descriptor has ``O_ASYNC``, or ``fdinfo`` cannot be read whole."""
+    for fd in _listing(folder, budget[0]):
+        budget[0] -= 1
+        flags = None
+        for line in _read(os.path.join(folder, fd)).split(b"\n")[:-1]:
+            if line.startswith(b"flags:"):
+                value = line.split(b":", 1)[1].strip()
+                if not value or any(c not in b"01234567" for c in value):
+                    return True
+                flags = int(value, 8)
+        if flags is None or flags & O_ASYNC:
+            return True
+    return False
+
+
+def armed(proc: str, found: Scan) -> bool:
+    """True when ``stop`` must refuse to vouch: a tracer, a wake armed it can see, or missing data
+    to rule them out, for the processes of its UID (PID 1 included when it is of its UID)."""
+    if found.traced:
+        return True
+    pids = sorted(pid for pid, _ in found.ours) + ([1] if found.pid1 == "ours" else [])
+    budget = [MAX_FDS]
+    try:
+        for pid in pids:
+            base = os.path.join(proc, str(pid))
+            with open(os.path.join(base, "timers"), "rb") as handle:
+                if _timers_armed(handle.read(MAX_TIMERS_BYTES)):
+                    return True
+            if _fds_armed(os.path.join(base, "fdinfo"), budget):
+                return True
+    except (OSError, ValueError, OverflowError):
+        return True
+    return False
+
+
 def _signal(kill: Callable[[int, int], None], sig: int) -> None:
     try:
         kill(-1, sig)
@@ -232,9 +339,11 @@ def _signal(kill: Callable[[int, int], None], sig: int) -> None:
         pass
 
 
-def _stopped(found: Scan) -> int:
+def _stopped(proc: str, found: Scan) -> int:
     if not found.ours and found.pid1 != "ours":
         return EXIT_NO_EVIDENCE
+    if armed(proc, found):
+        return EXIT_ARMED
     if found.others:
         return EXIT_OTHER_UID
     if found.pid1 in ("ours", "other"):
@@ -280,7 +389,7 @@ def run(
         elif found.unstable or found.not_stopped:
             previous = None
         elif frozenset(found.ours) == previous:
-            return _stopped(found)
+            return _stopped(proc, found)
         else:
             previous = frozenset(found.ours)
         if clock() >= deadline:
@@ -290,6 +399,17 @@ def run(
 
 def _linux() -> bool:
     return sys.platform.startswith("linux")
+
+
+def _undumpable() -> bool:
+    """``prctl(PR_SET_DUMPABLE, 0)`` on this process: True when it took effect."""
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        return int(libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) == 0
+    except (OSError, AttributeError):
+        return False
 
 
 def _ids() -> tuple[int, int]:
@@ -303,7 +423,7 @@ def main(argv: list[str]) -> int:
     if len(argv) != 1 or argv[0] not in ACTIONS:
         return EXIT_USAGE
     try:
-        if not _linux():
+        if not _linux() or not _undumpable():
             return EXIT_REFUSED
         uid, pid = _ids()
         return run(

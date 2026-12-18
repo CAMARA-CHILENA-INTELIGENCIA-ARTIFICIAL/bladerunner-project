@@ -640,6 +640,9 @@ def test_a_status_without_tracerpid_is_no_evidence(tmp_path: Path) -> None:
     _stopped_pod(proc)
     (proc / "7" / "status").write_text("Name:\tx\nUid:\t10001 10001 10001 10001\n", "ascii")
     assert _run(proc, "stop", lambda p, s: None) == stopper.EXIT_NO_EVIDENCE
+    bad = "Name:\tx\nTracerPid:\t-1\nUid:\t10001 10001 10001 10001\n"
+    (proc / "7" / "status").write_text(bad, "ascii")
+    assert _run(proc, "stop", lambda p, s: None) == stopper.EXIT_NO_EVIDENCE
 
 
 def test_the_refusal_comes_after_6_and_before_8_and_7(tmp_path: Path) -> None:
@@ -892,7 +895,10 @@ def test_the_real_kill_and_ids_are_bound_only_in_main() -> None:
             assert node.module not in {"os", "posix", "signal", "ctypes"}, node.module
         if isinstance(node, ast.Call) and getattr(node.func, "id", "") in {"getattr", "__import__"}:
             first = node.args[0] if node.args else None
-            assert not (isinstance(first, ast.Name) and first.id in {"os", "signal", "ctypes"})
+            assert not (isinstance(first, ast.Name) and first.id in {"os", "ctypes"})
+            if isinstance(first, ast.Name) and first.id == "signal":  # signal numbers only
+                second = node.args[1]
+                assert isinstance(second, ast.Constant) and str(second.value).startswith("SIG")
     ctypes_in = {
         func.name
         for func in ast.walk(tree)
