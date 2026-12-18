@@ -1,7 +1,9 @@
 # The shape of a session's Roles: br-<session>-observe (TASK-014, E5; diseño D6) and
 # br-<session>-contain (ADR-015 items 5 and 6). It applies to every role named
-# br-hs-<16 hex>-(observe|contain) or labelled with a session, and to every role the granter
-# creates, whatever its name (the granter holds escalate on roles, which this policy bounds).
+# br-hs-<16 hex>-(observe|contain), labelled with a session or with a mode (a Role with only
+# bladerunner.io/mode=contain is a parameter of bladerunner-isolation-policy and would block every
+# contain grant in its namespace, ADR-016 item 3), and to every role the granter creates, whatever
+# its name (the granter holds escalate on roles, which this policy bounds).
 # Such a Role must:
 # - be created by the granter;
 # - be named br-<session>-<mode>, with the session label, the mode label, the target-pod
@@ -13,7 +15,10 @@
 #   one resource, fixed verbs and, but for create, one resourceName equal to its annotation:
 #   get, patch on the target pod; get on its ReplicaSet; get, patch on its Deployment; get, patch
 #   on its HPA; get, delete on the isolation policy br-<session>-isolate; create on
-#   crd.projectcalico.org networkpolicies (pinned by bladerunner-isolation-policy). An owner whose
+#   crd.projectcalico.org networkpolicies (pinned by bladerunner-isolation-shape and
+#   bladerunner-isolation-policy). The annotation bladerunner.io/pod-template-hash (the wide
+#   isolation form, ADR-016 item 2), if present, is on a contain Role with a Deployment and has the
+#   shape of a hash. An owner whose
 #   annotation is absent has no rule (a Deployment needs its ReplicaSet, an HPA its Deployment).
 #   Each rule is read as "group|resource|verbs|names" and the list must equal the expected one.
 # The RoleBinding that refers to it is checked by bladerunner-session-rolebinding. An evaluation
@@ -37,6 +42,7 @@ spec:
       expression: >-
         object.metadata.name.matches('^br-hs-[0-9a-f]{16}-(observe|contain)$') ||
         (has(object.metadata.labels) && 'bladerunner.io/session' in object.metadata.labels) ||
+        (has(object.metadata.labels) && 'bladerunner.io/mode' in object.metadata.labels) ||
         request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
   variables:
     - name: labels
@@ -136,6 +142,13 @@ spec:
       message: >-
         a contain role holds exactly the rules of its target pod, owners and isolation policy,
         each with one group, one resource and one resourceName (none for create)
+    - expression: >-
+        !('bladerunner.io/pod-template-hash' in variables.annotations) || (
+        variables.mode == 'contain' && variables.deployment != '' &&
+        variables.annotations['bladerunner.io/pod-template-hash'].matches('^[a-z0-9]{1,63}$'))
+      message: >-
+        only a contain role with a Deployment holds a pod-template-hash, of 1 to 63 lowercase
+        letters and digits
     - expression: >-
         'bladerunner.io/expires-at' in variables.annotations &&
         variables.annotations['bladerunner.io/expires-at'].matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') &&

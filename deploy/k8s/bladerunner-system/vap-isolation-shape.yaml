@@ -1,0 +1,88 @@
+# The shape of the Calico network policies the actuator writes (ADR-015 item 6; ADR-016 item 3,
+# as amended on 2026-12-18). A session's contain Role gives the actuator create on
+# crd.projectcalico.org networkpolicies, which RBAC cannot name, and get and delete on
+# br-<session>-isolate only. This policy has no parameter, so it holds while no contain Role
+# exists, and matches every request of the actuator on a Calico network policy:
+# - CREATE: the label bladerunner.io/session, the name br-<session>-isolate of that same session
+#   (so the policy cannot escape bladerunner-isolation-policy by leaving the label off, nor take
+#   another session's name), the types Ingress and Egress, one Deny rule each way with no source,
+#   destination, protocol or other match (so it also denies 0.0.0.0/0 and ::/0), the order 10, no
+#   service account selector and no tier but the default one. No Allow and no Pass. The selector
+#   is bladerunner-isolation-policy's to check, against the session's contain Role;
+# - UPDATE: refused. The actuator holds no update or patch on network policies either;
+# - DELETE: only of a policy br-<session>-isolate that carries the label of that session.
+# RBAC is the real bound on UPDATE and DELETE; this is a second check. projectcalico.org/v3 through
+# the Calico API server is an aggregated API that admission does not see: the contain Role never
+# names it (ADR-015 item 8). An evaluation error denies (failurePolicy Fail).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-isolation-shape
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["crd.projectcalico.org"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["networkpolicies"]
+  matchConditions:
+    - name: the-actuator
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-actuator'
+  variables:
+    - name: written
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+    - name: labels
+      expression: >-
+        has(variables.written.metadata.labels) ? variables.written.metadata.labels : {}
+    - name: session
+      expression: >-
+        'bladerunner.io/session' in variables.labels ? variables.labels['bladerunner.io/session'] : ''
+  validations:
+    - expression: "request.operation != 'UPDATE'"
+      message: the actuator never changes a network policy
+    - expression: >-
+        request.name.matches('^br-hs-[0-9a-f]{16}-isolate$') &&
+        variables.session.matches('^hs-[0-9a-f]{16}$') &&
+        request.name == 'br-' + variables.session + '-isolate' &&
+        variables.written.metadata.name == request.name
+      message: >-
+        the actuator creates and deletes only a session's isolation policy br-<session>-isolate,
+        labelled with that session
+    - expression: >-
+        request.operation == 'DELETE' || (
+        has(object.spec.types) && size(object.spec.types) == 2 &&
+        'Ingress' in object.spec.types && 'Egress' in object.spec.types)
+      message: an isolation policy has the types Ingress and Egress
+    - expression: >-
+        request.operation == 'DELETE' || (
+        has(object.spec.ingress) && size(object.spec.ingress) == 1 &&
+        has(object.spec.egress) && size(object.spec.egress) == 1 &&
+        [object.spec.ingress[0], object.spec.egress[0]].all(r,
+          has(r.action) && r.action == 'Deny' &&
+          !has(r.source) && !has(r.destination) && !has(r.protocol) && !has(r.notProtocol) &&
+          !has(r.icmp) && !has(r.notICMP) && !has(r.ipVersion) && !has(r.http) &&
+          !has(r.metadata)))
+      message: >-
+        an isolation policy holds one Deny rule each way, with no source, destination or other
+        match
+    - expression: >-
+        request.operation == 'DELETE' || (
+        has(object.spec.order) && object.spec.order == 10.0 &&
+        !has(object.spec.serviceAccountSelector) &&
+        !has(object.spec.performanceHints) &&
+        (!has(object.spec.tier) || object.spec.tier == 'default'))
+      message: an isolation policy has the order 10, no service account selector and the default tier
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-isolation-shape
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-isolation-shape
+  validationActions: ["Deny"]

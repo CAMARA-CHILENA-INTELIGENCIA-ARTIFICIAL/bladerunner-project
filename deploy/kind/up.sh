@@ -138,13 +138,13 @@ k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.y
 # observe RoleBindings, the only ones its policy lets the controller attach through, and the others
 # select nothing narrower than every request.
 for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach \
-  bladerunner-isolation-policy bladerunner-actuator-writes; do
+  bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes; do
   actions="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.validationActions}' | tr -d '\r')"
   [[ "$actions" == *Deny* ]] || die "the admission policy binding $vapb is missing or does not deny"
   bound="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.policyName}' | tr -d '\r')"
   [[ "$bound" == "$vapb" ]] || die "the admission policy binding $vapb binds '$bound', not $vapb"
 done
-for vapb in bladerunner-isolation-policy bladerunner-actuator-writes; do
+for vapb in bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes; do
   scoped="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.matchResources}' | tr -d '\r')"
   [[ -z "$scoped" || "$scoped" == "{}" ]] || die "the admission policy binding $vapb is narrowed: $scoped"
 done
@@ -152,6 +152,15 @@ selector="$(k get validatingadmissionpolicybinding bladerunner-sensor-attach \
   -o jsonpath='{.spec.paramRef.selector.matchLabels}' | tr -d '\r ')"
 [[ "$selector" == '{"bladerunner.io/mode":"observe"}' ]] ||
   die "the sensor-attach binding selects '$selector', not bladerunner.io/mode=observe"
+# ADR-016 item 3: the isolation policy's parameter is the namespace's contain Role, and no Role
+# denies; a binding that selected other Roles, or allowed a missing one, would admit any selector.
+selector="$(k get validatingadmissionpolicybinding bladerunner-isolation-policy \
+  -o jsonpath='{.spec.paramRef.selector.matchLabels}' | tr -d '\r ')"
+[[ "$selector" == '{"bladerunner.io/mode":"contain"}' ]] ||
+  die "the isolation-policy binding selects '$selector', not bladerunner.io/mode=contain"
+missing="$(k get validatingadmissionpolicybinding bladerunner-isolation-policy \
+  -o jsonpath='{.spec.paramRef.parameterNotFoundAction}' | tr -d '\r ')"
+[[ "$missing" == Deny ]] || die "the isolation-policy binding does not deny without a contain Role"
 # E5 and ADR-015 item 5: the observe and contain ClusterRoles of earlier deployments are gone (a
 # session's own Roles replaced them); a server-side apply never prunes them.
 k delete clusterrole bladerunner-session-observe --ignore-not-found

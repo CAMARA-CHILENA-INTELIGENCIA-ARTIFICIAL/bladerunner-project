@@ -1,18 +1,20 @@
-# The rung 2 isolation (ADR-015 item 6; ADR-013 item 2). A session's contain Role gives the
-# actuator create on crd.projectcalico.org networkpolicies, which RBAC cannot name, and get and
-# delete on br-<session>-isolate only. This policy pins every create and delete of a Calico
-# network policy by the actuator:
-# - its name is br-hs-<16 hex>-isolate;
-# - on create: its selector is exactly the session's quarantine label
-#   (bladerunner.io/quarantine == '<session>'), its types are Ingress and Egress, each way holds
-#   one Deny rule with no source, destination, protocol or other match (so it also denies
-#   0.0.0.0/0 and ::/0), its order is 10, and it has no service account selector and no tier but
-#   the default one. No Allow and no Pass.
-# The actuator holds no update or patch on network policies. projectcalico.org/v3 through the Calico
-# API server is an aggregated API that admission does not see: the contain Role never names it
-# (ADR-015 item 8). The policy cannot tell that the session in the name is the Role's; what is
-# left is an extra Deny on pods already in quarantine. An evaluation error denies (failurePolicy
-# Fail).
+# The selector of a session's isolation (ADR-016 items 1 to 3, as amended on 2026-12-18). Its
+# parameter is the namespace's contain Role (a Role labelled bladerunner.io/mode=contain, made by
+# the granter only: bladerunner-session-role). It matches the CREATE of a Calico network policy
+# that carries the label bladerunner.io/session, by anyone, and admits it only if:
+# - the label names the session of the contain Role, br-<session>-contain;
+# - the selector is exactly the narrow form, bladerunner.io/quarantine == '<session>', or the
+#   wide one, bladerunner.io/quarantine == '<session>' || pod-template-hash == '<hash>', with the
+#   hash the granter wrote into the Role's annotation bladerunner.io/pod-template-hash. A Role
+#   without that annotation admits the narrow form only.
+# With no contain Role in the namespace the parameter is not found and the request is denied; with
+# two, the request is checked against each and the other session's fails, so it is denied too.
+# The API resolves the parameter before any match condition, so the policy is narrowed by an
+# object selector instead: a Calico policy without the session label never meets it, and no
+# missing Role can block it (an administrator's policies, and the DELETE of a session's policy
+# after its Role is gone). The shape of what the actuator writes (the name, the types, the Deny
+# rules, the order), and that it cannot leave the label off, is bladerunner-isolation-shape's.
+# An evaluation error denies (failurePolicy Fail).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -21,54 +23,47 @@ metadata:
     app.kubernetes.io/part-of: bladerunner
 spec:
   failurePolicy: Fail
+  paramKind:
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: Role
   matchConstraints:
+    objectSelector:
+      matchExpressions:
+        - key: bladerunner.io/session
+          operator: Exists
     resourceRules:
       - apiGroups: ["crd.projectcalico.org"]
         apiVersions: ["*"]
-        operations: ["CREATE", "DELETE"]
+        operations: ["CREATE"]
         resources: ["networkpolicies"]
-  matchConditions:
-    - name: the-actuator
-      expression: >-
-        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-actuator'
   variables:
     - name: session
       expression: >-
-        request.name.matches('^br-hs-[0-9a-f]{16}-isolate$') ? request.name.substring(3, 22) : ''
+        has(object.metadata.labels) && 'bladerunner.io/session' in object.metadata.labels ?
+        object.metadata.labels['bladerunner.io/session'] : ''
+    - name: hash
+      expression: >-
+        has(params.metadata.annotations) &&
+        'bladerunner.io/pod-template-hash' in params.metadata.annotations &&
+        params.metadata.annotations['bladerunner.io/pod-template-hash'].matches('^[a-z0-9]{1,63}$') ?
+        params.metadata.annotations['bladerunner.io/pod-template-hash'] : ''
+    - name: narrow
+      expression: >-
+        "bladerunner.io/quarantine == '" + variables.session + "'"
   validations:
     - expression: >-
-        request.name.matches('^br-hs-[0-9a-f]{16}-isolate$')
-      message: the actuator creates and deletes only a session's isolation policy br-<session>-isolate
+        variables.session.matches('^hs-[0-9a-f]{16}$') &&
+        has(params.metadata.labels) && 'bladerunner.io/session' in params.metadata.labels &&
+        params.metadata.labels['bladerunner.io/session'] == variables.session &&
+        params.metadata.name == 'br-' + variables.session + '-contain'
+      message: an isolation policy is labelled with the session of the namespace's one contain Role
     - expression: >-
-        request.operation == 'DELETE' || (
-        object.metadata.name == request.name &&
-        has(object.spec.selector) &&
-        object.spec.selector == "bladerunner.io/quarantine == '" + variables.session + "'")
-      message: an isolation policy selects exactly its session's quarantine label
-    - expression: >-
-        request.operation == 'DELETE' || (
-        has(object.spec.types) && size(object.spec.types) == 2 &&
-        'Ingress' in object.spec.types && 'Egress' in object.spec.types)
-      message: an isolation policy has the types Ingress and Egress
-    - expression: >-
-        request.operation == 'DELETE' || (
-        has(object.spec.ingress) && size(object.spec.ingress) == 1 &&
-        has(object.spec.egress) && size(object.spec.egress) == 1 &&
-        [object.spec.ingress[0], object.spec.egress[0]].all(r,
-          has(r.action) && r.action == 'Deny' &&
-          !has(r.source) && !has(r.destination) && !has(r.protocol) && !has(r.notProtocol) &&
-          !has(r.icmp) && !has(r.notICMP) && !has(r.ipVersion) && !has(r.http) &&
-          !has(r.metadata)))
+        has(object.spec.selector) && (object.spec.selector == variables.narrow ||
+        (variables.hash != '' &&
+        object.spec.selector == variables.narrow + " || pod-template-hash == '" + variables.hash + "'"))
       message: >-
-        an isolation policy holds one Deny rule each way, with no source, destination or other
-        match
-    - expression: >-
-        request.operation == 'DELETE' || (
-        has(object.spec.order) && object.spec.order == 10.0 &&
-        !has(object.spec.serviceAccountSelector) &&
-        !has(object.spec.performanceHints) &&
-        (!has(object.spec.tier) || object.spec.tier == 'default'))
-      message: an isolation policy has the order 10, no service account selector and the default tier
+        an isolation policy selects its session's quarantine label, or that and the hash its
+        contain Role holds
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -79,3 +74,8 @@ metadata:
 spec:
   policyName: bladerunner-isolation-policy
   validationActions: ["Deny"]
+  paramRef:
+    selector:
+      matchLabels:
+        bladerunner.io/mode: contain
+    parameterNotFoundAction: Deny
