@@ -160,7 +160,8 @@ def test_every_session_engine_has_the_process_sender_and_resolver(
     tmp_path: Path, silent_actuator: str
 ) -> None:
     sessions, sender = _sessions(tmp_path, silent_actuator)
-    first, second = _open(sessions), _open(sessions)
+    # One contain grant per namespace (ADR-016 item 3): the second session stays in observe.
+    first, second = _open(sessions), _open(sessions, Mode.OBSERVE)
     engines = [sessions.engine(first), sessions.engine(second)]
     assert engines[0] is not engines[1]
     for engine in engines:

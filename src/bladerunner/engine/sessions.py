@@ -21,7 +21,10 @@ container, which sends the engine each observation already normalized and redact
   sender posts the signed ``cancel`` from its own thread. The abort waits for nobody.
 * The session's RoleBindings (C17), through the process's ``GrantSender``, which every session's
   engine must also carry (``execute`` reads whether contain is granted, and asks for nothing):
-  ``grant_contain`` once, when a signed promotion is accepted (``promote``, ADR-015 item 4);
+  ``grant_contain`` once, when a signed promotion is accepted (``promote``, ADR-015 item 4), with
+  the form of the isolation the granter answered; a promotion is refused
+  (``contain_grant_in_namespace``) while another session holds a contain grant in the namespace,
+  since admission refuses an isolation policy with two contain Roles there (ADR-016 item 3);
   ``grant_observe`` when the session opens, until its expiry, on the pod the resolver reports; ``revoke`` when it is
   aborted (asked for at once, sent from the sender's thread) and when ``sweep`` finds it closed
   in any other way (its TTL, a conclusion), which the sweep thread does every
@@ -89,6 +92,8 @@ from bladerunner.policy.engine import (
     PolicyEngine,
 )
 from bladerunner.policy.grants import GRANTED, GrantSender
+
+CONTAIN_IN_NAMESPACE: Final = "contain_grant_in_namespace"
 from bladerunner.policy.loader import Policy
 
 logger = logging.getLogger(__name__)
@@ -617,14 +622,19 @@ class EngineSessions:
         engine = self.engine(session_id)
         if session is None or engine is None:
             raise KeyError(session_id)
+        if self._grants.contain_live_in(session.info.scope.namespace, besides=session_id):
+            session.refuse_promotion(CONTAIN_IN_NAMESPACE, actor)
         session.promote(actor=actor, approval=approval)
         if session.mode is not Mode.ENFORCE:  # explicit: an observe session never holds contain
             return "refused", "not_promoted"
         until = int(session.expires_at.timestamp())
         answer, outcome = self._grants.ask_contain(session_id, until, wait_s=GRANT_WAIT_S)
         scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
+        form = self._grants.contain_isolation(session_id) if answer == GRANTED else None
         try:
-            session.record_contain_grant(answer, outcome, until, scope)
+            session.record_contain_grant(
+                answer, outcome, until, scope, None if form is None else form.answer()
+            )
         except (PromotionRejected, EvidenceError) as exc:
             logger.error(
                 "%s: the contain answer was not recorded: %s", session_id, type(exc).__name__

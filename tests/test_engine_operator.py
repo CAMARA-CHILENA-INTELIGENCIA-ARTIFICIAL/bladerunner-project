@@ -774,6 +774,9 @@ def test_the_promote_reply_carries_the_contain_answer(
     monkeypatch.setattr(
         rig.grants, "ask_contain", lambda *args, **kwargs: ("refused", "target_recreated")
     )
+    # The first session holds contain in the same namespace, which refuses a second promotion
+    # there (ADR-016 item 3, tests/test_policy_isolation_engine.py): set aside for this answer.
+    monkeypatch.setattr(rig.grants, "contain_live_in", lambda *args, **kwargs: False)
     promoted = rig.promote(rig.start("observe"))
     assert promoted["mode"] == "enforce"
     assert promoted["contain"] == {"answer": "refused", "outcome": "target_recreated"}

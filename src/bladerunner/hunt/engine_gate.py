@@ -10,8 +10,9 @@ when they run, so they see exactly what the rest of the session sees.
 from __future__ import annotations
 
 import hmac
+import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
+from typing import TYPE_CHECKING, Final, NoReturn, TypeVar, cast
 
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.gate import (
@@ -39,6 +40,10 @@ if TYPE_CHECKING:
 D = TypeVar("D", bound=GatedDecision)
 # The phase of an action whose containment no checker could verify: neither held nor failed.
 _UNVERIFIED = "unverified"
+# What the narrow form does not cover (ADR-016 item 4); its event type is in ``ISOLATION_TYPES``.
+REPLACEMENT_NOT_COVERED: Final = "replacement_not_covered"
+_ISOLATION_SOURCES: Final = frozenset({"granted", "checked", "fixed"})
+_TEMPLATE_HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")
 
 
 class _EngineGate:
@@ -229,17 +234,48 @@ class _EngineGate:
             return reached
 
     def engine_finish(
-        self, binding: EngineBinding, decision: GatedDecision, *, actor: str, ok: bool, detail: str
+        self,
+        binding: EngineBinding,
+        decision: GatedDecision,
+        *,
+        actor: str,
+        ok: bool,
+        detail: str,
+        notes: Sequence[str] = (),
     ) -> State:
         """Take ``action_finished`` for the authorized decision, with what the actuator reported:
-        ``ok`` and ``detail`` (an identifier code)."""
+        ``ok`` and ``detail`` (an identifier code), and the engine's ``notes`` on it (identifier
+        codes, such as ``replacement_not_covered``), if any."""
         _session._require_text("actor", actor)
         actor = _session._recordable(actor)
         if type(ok) is not bool:
             raise TypeError("ok must be a bool")
         if type(detail) is not str or not _session._CODE.fullmatch(detail):
             raise ValueError("detail must be an identifier code")
-        return self._engine_step(lambda: self._engine_finish(binding, decision, actor, ok, detail))
+        noted = tuple(notes)
+        if any(type(n) is not str or not _session._CODE.fullmatch(n) for n in noted):
+            raise ValueError("notes must be identifier codes")
+        return self._engine_step(
+            lambda: self._engine_finish(binding, decision, actor, ok, detail, noted)
+        )
+
+    def engine_isolation(
+        self,
+        binding: EngineBinding,
+        decision: GatedDecision,
+        *,
+        actor: str,
+        isolation: Mapping[str, object],
+        source: str,
+    ) -> None:
+        """Write the form of the isolation for the authorized decision, before its actuator is
+        called (ADR-016 items 2 and 4): ``isolation_form`` with ``form``, ``hash``, ``reason`` and
+        where it came from (``granted``, ``checked`` or ``fixed``), and, for the narrow form,
+        ``replacement_not_covered`` with its reason."""
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        payload = _isolation_payload(isolation, source)
+        self._engine_step(lambda: self._engine_isolation(binding, decision, actor, payload))
 
     def engine_verified(
         self, binding: EngineBinding, decision: GatedDecision, *, actor: str, held: bool
@@ -489,14 +525,38 @@ class _EngineGate:
             self._refuse(f"{step} is not the next step of {active.decision_id}", actor, step)
         return active
 
+    def _engine_isolation(
+        self, binding: object, decision: GatedDecision, actor: str, payload: dict[str, object]
+    ) -> State:
+        self._apply_ttl()
+        self._check_binding(binding, actor, "isolation_form")
+        if self._current() is State.CLOSED:
+            self._refuse("the session is closed", actor, "isolation_form")
+        active = self._checked_active(decision, _session._AUTHORIZED, actor, "isolation_form")
+        self._write(
+            _session._SESSION, "isolation_form", {"decision_id": active.decision_id, **payload}
+        )
+        if payload["form"] != "wide":
+            uncovered = {"decision_id": active.decision_id, "reason": payload["reason"]}
+            self._write(_session._SESSION, REPLACEMENT_NOT_COVERED, uncovered)
+        return self._current()
+
     def _engine_finish(
-        self, binding: object, decision: GatedDecision, actor: str, ok: bool, detail: str
+        self,
+        binding: object,
+        decision: GatedDecision,
+        actor: str,
+        ok: bool,
+        detail: str,
+        notes: tuple[str, ...] = (),
     ) -> State:
         self._apply_ttl()
         self._check_binding(binding, actor, "action_finished")
         self._check_transition(Event.ACTION_FINISHED, actor)
         active = self._checked_active(decision, _session._AUTHORIZED, actor, "action_finished")
-        extra = {"decision_id": active.decision_id, "ok": ok, "result": detail}
+        extra: dict[str, object] = {"decision_id": active.decision_id, "ok": ok, "result": detail}
+        if notes:
+            extra["notes"] = list(notes)
         self._advance(Event.ACTION_FINISHED, actor, active.decision_id, extra=extra)
         self._apply_ttl()
         active.phase = _session._FINISHED
@@ -577,3 +637,19 @@ class _EngineGate:
 
 # Last: the session module imports this one, and the methods above read its names when they run.
 from bladerunner.hunt import session as _session
+
+
+def _isolation_payload(isolation: Mapping[str, object], source: str) -> dict[str, object]:
+    """The fields of ``isolation_form``, checked: ``wide`` with a hash and no reason, or
+    ``narrow`` with no hash and a reason code; ``ValueError`` otherwise."""
+    if not isinstance(isolation, Mapping) or set(isolation) != {"form", "hash", "reason"}:
+        raise ValueError("isolation fields")
+    form, found, reason = isolation["form"], isolation["hash"], isolation["reason"]
+    if form == "wide":
+        ok = type(found) is str and _TEMPLATE_HASH.fullmatch(found) is not None and reason is None
+    else:
+        ok = form == "narrow" and found is None and type(reason) is str
+        ok = ok and _session._CODE.fullmatch(cast(str, reason)) is not None
+    if not ok or source not in _ISOLATION_SOURCES:
+        raise ValueError("malformed isolation form")
+    return {"form": form, "hash": found, "reason": reason, "source": source}

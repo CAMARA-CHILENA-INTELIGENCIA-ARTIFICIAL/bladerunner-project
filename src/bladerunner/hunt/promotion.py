@@ -17,7 +17,13 @@ an abort), and the result is written under the lock again.
   of the session, like an extension's; the verifier writes ``approval_rejected`` with its code.
 * ``record_contain_grant`` writes the granter's answer to the contain grant the engine asks for
   once, at the promotion (``contain_grant``), with the expiry it asked for and the scope the granter resolved (the target
-  pod, its owners and the isolation policy, ADR-015 item 5): never for an ``observe`` session.
+  pod, its owners and the isolation policy, ADR-015 item 5) and the form of the isolation it
+  decided (ADR-016 item 2): never for an ``observe`` session.
+* ``refuse_promotion`` records a promotion the engine refuses before the signature is checked,
+  as ``promotion_rejected`` with the engine's code (``contain_grant_in_namespace``: another
+  session holds a contain grant in the namespace, ADR-016 item 3).
+* The engine writes ``isolation_form`` and ``replacement_not_covered`` before an action that
+  isolates (``hunt.engine_gate``); their types are reserved here with the contain grant's.
 * ``record_contain_regrant`` writes the granter's answer to each regrant of that contain grant
   (a signed extension, ``contain_regrant``), with the new expiry and, for a grant, the scope. A
   regrant never moves the scope; a refused one leaves contain to end at its old expiry.
@@ -45,7 +51,16 @@ if TYPE_CHECKING:
 
 # What a promotion verifier returns: the principals that signed, or None if it was not accepted.
 PromotionVerifier = Callable[["SessionInfo", str, "ApprovalRequest"], "tuple[str, ...] | None"]
-PROMOTION_TYPES: Final = ("mode_promoted", "promotion_rejected", "contain_grant", "contain_regrant")
+# What the engine writes of the isolation form before an action that isolates (ADR-016 items 2
+# and 4): the form, and for the narrow one what the isolation does not cover.
+ISOLATION_TYPES: Final = ("isolation_form", "replacement_not_covered")
+PROMOTION_TYPES: Final = (
+    "mode_promoted",
+    "promotion_rejected",
+    "contain_grant",
+    "contain_regrant",
+    *ISOLATION_TYPES,
+)
 # The granter's answer to the contain grant asked for at the promotion.
 CONTAIN_ANSWERS: Final = frozenset({"granted", "refused", "unknown"})
 _OUTCOME_MAX: Final = 64
@@ -140,22 +155,38 @@ class _Promotion:
             if self._current() is State.CLOSED:
                 raise PromotionRejected(SESSION_CLOSED)
 
+    def refuse_promotion(self, reason: str, actor: str) -> NoReturn:
+        """Record that the engine refused the promotion for ``reason`` (a fixed code), within the
+        caps of rejections, and raise ``PromotionRejected``. Nothing changes."""
+        _session._require_text("actor", actor)
+        if type(reason) is not str or not _session._is_name(reason):
+            raise ValueError("reason must be an identifier code")
+        recorded = _session._recordable(actor)
+        self._run(lambda: self._reject_promotion(reason, recorded), PromotionRejected)
+        raise PromotionRejected(reason)  # pragma: no cover - _reject_promotion raised it
+
     def record_contain_grant(
         self,
         answer: str,
         outcome: str,
         expires_at: int,
         scope: Mapping[str, object] | None = None,
+        isolation: Mapping[str, object] | None = None,
     ) -> str:
         """Write the granter's answer to the contain grant asked for at the promotion, once.
 
         ``answer`` is ``granted``, ``refused`` or ``unknown`` (the wait ran out); ``outcome`` is
         the sender's code; ``expires_at`` the expiry the grant asked for, when contain ends unless
         a regrant moves it; ``scope`` what a grant names, as the granter answered it (read by
-        ``policy.remote.read_grant_answer``), only with ``granted``. Only for a promoted session:
+        ``policy.remote.read_grant_answer``), only with ``granted``, and so is ``isolation``, the
+        form of the isolation the granter decided. Only for a promoted session:
         ``PromotionRejected`` otherwise.
         """
         payload = self._contain_payload(answer, outcome, expires_at, scope)
+        if isolation is not None:
+            if answer != "granted" or not isinstance(isolation, Mapping):
+                raise ValueError("an isolation form comes with a grant only")
+            payload["isolation"] = json.loads(json.dumps(dict(isolation)))
         return self._run(lambda: self._contain_grant(payload), PromotionRejected)
 
     def record_contain_regrant(

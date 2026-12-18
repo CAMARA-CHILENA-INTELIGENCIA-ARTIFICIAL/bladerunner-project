@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -399,7 +400,13 @@ def test_once_an_action_may_have_created_the_policy_the_form_is_fixed() -> None:
 
 @pytest.mark.parametrize(
     ("detail", "fixed"),
-    [("contain_not_bound", False), ("partial_label_failed", True), ("canceled", False)],
+    [
+        ("contain_not_bound", False),
+        ("target_recreated", False),
+        ("partial_label_failed", True),
+        # A hook's own cancel may come after a change: the engine reads it as possibly applied.
+        ("canceled", True),
+    ],
 )
 def test_the_form_is_fixed_only_by_an_action_that_may_have_applied(
     detail: str, fixed: bool
@@ -513,13 +520,22 @@ def test_after_an_unanswered_action_a_regrant_waits_for_its_order_to_expire() ->
     assert sender.begin_action(session_id, wait_s=1)
     sender.end_action(session_id, until=now + 30)
     assert sender.action_in_force(session_id)
-    sender.regrant(session_id, int(now) + 3600)
+    answer: list[tuple[str, str]] = []
+    asked = threading.Thread(
+        target=lambda: answer.append(sender.ask_regrant(session_id, int(now) + 3600, wait_s=2))
+    )
+    asked.start()
+    deadline = time.monotonic() + 5
+    while not sender._pending and time.monotonic() < deadline:
+        time.sleep(0.01)
     sender.send_pending()
-    assert "regrant" not in granter.actions()
-    rig.clock.advance(30)
+    assert "regrant" not in granter.actions()  # held while the order may still be acted on
+    rig.clock.advance(timedelta(seconds=30))
     assert not sender.action_in_force(session_id)
     sender.send_pending()
+    asked.join(10)
     assert granter.actions()[-1] == "regrant"
+    assert answer == [("granted", "granted")]
 
 
 def test_an_observe_regrant_is_not_held_by_an_action() -> None:

@@ -40,6 +40,16 @@ goes through the session's gated methods, which check its MAC'd decisions:
   the session's lock, then calls the one actuator of the action, outside the lock, with a one-use
   capability (and, when the engine holds ``K_act``, the order signed for the actuator process,
   ADR-014), and records ``action_finished`` whatever the actuator did;
+* before an action that isolates (``ISOLATING_ACTIONS``), ``execute`` settles the form of the
+  isolation (ADR-016 items 2 to 4): the one fixed by an earlier action of the session that may have
+  created the policy; else the one the granter answered at the promotion, asked again right before
+  the action if it is wide (``check_isolation``: it may turn wide into narrow, never the reverse;
+  without an answer it is narrow). The order carries it; ``isolation_form`` is written after
+  ``authorize`` and before the actuator, with ``replacement_not_covered`` for the narrow form,
+  which ``action_finished`` repeats in its ``notes``. A regrant of contain never runs at the same
+  time as an action of the session: ``execute`` takes the session's turn first, and is refused
+  (``regrant_in_progress``) with nothing authorized if a regrant does not end within
+  ``TURN_WAIT_S``;
 * ``verify`` asks the ``ContainmentChecker`` whether the containment held and records it;
 * ``conclude`` closes with the containment in place, ``continue_hunt`` keeps hunting.
 
@@ -80,6 +90,7 @@ from bladerunner.hunt.gate import (
     EngineBinding,
     EngineView,
     decision_bytes,
+    possibly_applied,
 )
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import (
@@ -122,6 +133,7 @@ from bladerunner.policy.capability import (
     sign_order,
 )
 from bladerunner.policy.grants import GRANTED, REFUSED, UNKNOWN, GrantSender
+from bladerunner.policy.isolation import WIDE, IsolationChoice, settle
 from bladerunner.policy.loader import (
     MAX_DECLARED_CORROBORATIONS,
     MIN_CORROBORATIONS_FLOOR,
@@ -516,6 +528,17 @@ CONTAIN_GRANT_UNKNOWN = "contain_grant_unknown"
 CONTAIN_SCOPE_MISSING = "contain_scope_missing"
 # How long the promotion waits for the granter's answer to ``grant_contain``.
 GRANT_WAIT_S = 5.0
+# The actions that create the isolation policy (ADR-016 item 5: ``suspend`` isolates first).
+ISOLATING_ACTIONS = frozenset({ActionName.SUSPEND, ActionName.ISOLATE_NETWORK})
+# How long ``execute`` waits for the granter's answer to ``check_isolation``, and for a contain
+# regrant of the session to end before it takes the session's turn.
+CHECK_WAIT_S = 5.0
+TURN_WAIT_S = 5.0
+# A contain regrant of the session did not end in time: nothing was authorized.
+REGRANT_IN_PROGRESS = "regrant_in_progress"
+# The form of the isolation could not be written: the actuator is not called.
+ISOLATION_NOT_RECORDED = "isolation_not_recorded"
+REPLACEMENT_NOT_COVERED = "replacement_not_covered"
 # Approvals that one ``decide`` or ``execute`` takes: as many as one request may carry signatures,
 # which covers the two people of a two-person rung.
 MAX_APPROVALS = MAX_SIGNATURES
@@ -897,6 +920,8 @@ class PolicyEngine:
         self._binding: EngineBinding | None = None
         self._proposals: dict[str, Proposal] = {}
         self._entries: dict[str, _Entry] = {}
+        # The form of the isolation once an action may have created the policy: fixed from then.
+        self._fixed: IsolationChoice | None = None
 
     @property
     def policy(self) -> Policy:
@@ -1133,7 +1158,33 @@ class PolicyEngine:
             raise DecisionRefused(TARGET_NOT_FOUND)
         if current != entry.proposal.target.uid:
             raise DecisionRefused(TARGET_UID_MISMATCH)
-        made = self._signed(binding, decision.decision_id, action, entry.proposal.target)
+        grants = self._grant_sender
+        if grants is not None and not grants.begin_action(binding.session_id, wait_s=TURN_WAIT_S):
+            raise DecisionRefused(REGRANT_IN_PROGRESS)  # nothing authorized, nothing spent
+        held: list[float] = []  # an unanswered action keeps the turn until its order expires
+        try:
+            return self._execute_in_turn(
+                session, binding, decision, entry, action, actuator, prepared, held
+            )
+        finally:
+            if grants is not None:
+                grants.end_action(binding.session_id, until=held[0] if held else None)
+
+    def _execute_in_turn(
+        self,
+        session: HuntSession,
+        binding: EngineBinding,
+        decision: Decision,
+        entry: _Entry,
+        action: ActionName,
+        actuator: Actuator,
+        prepared: tuple[PreparedApproval, ...],
+        held: list[float],
+    ) -> ActionResult:
+        """``execute`` from the signing of the order on, with the session's turn taken."""
+        isolation = self._isolation(binding.session_id, action)
+        choice = None if isolation is None else isolation[0]
+        made = self._signed(binding, decision.decision_id, action, entry.proposal.target, choice)
         signed, expires = made if made is not None else (None, 0)
         with self._lock:  # the look that counts, taken with the mark
             if entry.used:
@@ -1167,6 +1218,8 @@ class PolicyEngine:
             # Granted, but its scope was not known when the order was to be signed.
             logger.error("%s: no action without the contain scope", decision.decision_id)
             refusal = CONTAIN_SCOPE_MISSING
+        if refusal is None and isolation is not None:
+            refusal = self._declare(session, binding, decision, *isolation)
         if refusal is None:
             capability = _issue_capability(decision.decision_id, action, target)
             order = ActionOrder(decision.decision_id, target, capability, token, signed)
@@ -1179,16 +1232,29 @@ class PolicyEngine:
                 result = self._apply(actuator, order)
                 unanswered = result.detail == REMOTE_UNANSWERED
             finally:
+                if unanswered and signed is not None:
+                    held.append(float(expires))
                 if sender is not None and signed is not None:
                     if unanswered:  # the actuator may still be working
                         sender.keep(token, until=expires, stopped=session.engine_stopped)
                     else:
                         sender.unwatch(token)
+            if choice is not None and (result.ok or possibly_applied(result.detail)):
+                with self._lock:  # the policy may exist: its form is fixed from now on
+                    self._fixed = choice
         else:
             result = ActionResult(decision.decision_id, action, False, refusal)
+        notes: tuple[str, ...] = ()
+        if refusal is None and choice is not None and choice.form != WIDE:
+            notes = (REPLACEMENT_NOT_COVERED,)
         try:
             session.engine_finish(
-                binding, decision, actor=ENGINE_ACTOR, ok=result.ok, detail=result.detail
+                binding,
+                decision,
+                actor=ENGINE_ACTOR,
+                ok=result.ok,
+                detail=result.detail,
+                notes=notes,
             )
         except (TransitionRejected, EvidenceError) as exc:
             logger.error(
@@ -1199,6 +1265,46 @@ class PolicyEngine:
             return result
         entry.order = shown  # only now can the containment be verified
         return result
+
+    def _isolation(self, session_id: str, action: ActionName) -> tuple[IsolationChoice, str] | None:
+        """The form of the isolation for an action that isolates, and where it came from
+        (``fixed``, ``granted`` or ``checked``); None for any other action, or without a grant
+        sender (nothing decided a form: the order is narrow). See the module."""
+        grants = self._grant_sender
+        if grants is None or action not in ISOLATING_ACTIONS:
+            return None
+        with self._lock:
+            fixed = self._fixed
+        if fixed is not None:
+            return fixed, "fixed"
+        granted = grants.contain_isolation(session_id)
+        if granted is None or granted.form != WIDE:
+            return settle(granted, None), "granted"  # narrow never turns wide: not asked again
+        checked = grants.check_isolation(session_id, wait_s=CHECK_WAIT_S)
+        return settle(granted, checked), "checked"
+
+    @staticmethod
+    def _declare(
+        session: HuntSession,
+        binding: EngineBinding,
+        decision: Decision,
+        choice: IsolationChoice,
+        source: str,
+    ) -> str | None:
+        """Write the form before the actuator is called (``isolation_form`` and, if narrow,
+        ``replacement_not_covered``); ``isolation_not_recorded`` if it could not be written."""
+        try:
+            session.engine_isolation(
+                binding, decision, actor=ENGINE_ACTOR, isolation=choice.answer(), source=source
+            )
+        except (TransitionRejected, EvidenceError) as exc:
+            logger.error(
+                "%s: the isolation form was not recorded: %s",
+                decision.decision_id,
+                type(exc).__name__,
+            )
+            return ISOLATION_NOT_RECORDED
+        return None
 
     def _contain_refusal(self, session: HuntSession, session_id: str) -> str | None:
         """Why no actuator may be called, or None. With a grant sender, what the granter answered
@@ -1261,7 +1367,12 @@ class PolicyEngine:
         return gate
 
     def _signed(
-        self, binding: EngineBinding, decision_id: str, action: ActionName, target: TargetRef
+        self,
+        binding: EngineBinding,
+        decision_id: str,
+        action: ActionName,
+        target: TargetRef,
+        choice: IsolationChoice | None = None,
     ) -> tuple[bytes, int] | None:
         """The order signed with ``K_act`` for the actuator process, if the engine holds it, and
         its expiry.
@@ -1272,7 +1383,8 @@ class PolicyEngine:
         It carries the scope the granter answered to the session's contain grant (ADR-015 item
         5), and no order is made while there is none: ``execute`` then calls no actuator. Without
         a grant sender nobody resolved the owners and the scope is the target pod alone. The
-        isolation form is ``narrow``: it covers the pod and never its replacement (ADR-016 item 2).
+        isolation form is ``choice``, as ``_isolation`` settled it, or ``narrow`` without one: it
+        covers the pod and never its replacement (ADR-016 item 2).
         """
         if self._order_key is None:
             return None
@@ -1298,7 +1410,7 @@ class PolicyEngine:
                 ),
                 now=self._clock.now().timestamp(),
                 scope=scope,
-                isolation=OrderIsolation(NARROW),
+                isolation=OrderIsolation(NARROW) if choice is None else choice.order(),
             )
         except ValueError as exc:
             raise DecisionRefused(ORDER_UNSIGNABLE) from exc

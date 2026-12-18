@@ -23,7 +23,19 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
   scope (any other, or none, is ``unknown``), and only a grant moves the end of contain to the new expiry.
   Otherwise the contain binding expires when it did, and ``contain_granted`` turns False then:
   it holds only until the expiry last granted to the contain binding;
-* ``revoke`` when the session closes, is aborted or its TTL expires.
+* ``revoke`` when the session closes, is aborted or its TTL expires;
+* ``check_isolation`` right before an action that isolates, when the form granted is wide
+  (ADR-016 item 2): a read-only order that goes ahead of the queued observe orders, as a contain
+  grant does, and whose answer is the form now (``IsolationChoice``), or None if no usable answer
+  came in time. The granter's answer to the contain grant carries the form too, which
+  ``contain_isolation`` keeps until the revoke.
+
+One contain grant lives per namespace (ADR-016 item 3): ``contain_live_in`` says whether a session
+other than the one asking holds one, from the moment its contain order leaves until its revoke is
+acknowledged or its binding expires. A contain regrant of a session never runs while an action of
+that session holds the turn (``policy.contain_turn``: ``begin_action``, ``end_action``): it is held
+back in the queue, and ``ask_regrant`` waits for it past ``wait_s`` while it is held, at most
+``MAX_ORDER_TTL_S`` more (the longest an action may hold the turn).
 
 Orders leave one at a time, in the order they were asked for, from the sender's thread
 (``start``), but for two that go ahead. Before each order, the revokes due by then are sent: a
@@ -64,7 +76,16 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
-from bladerunner.policy.capability import KIND_GRANT, OrderKey, OrderTarget, new_order, sign_order
+from bladerunner.policy.capability import (
+    KIND_GRANT,
+    MAX_ORDER_TTL_S,
+    OrderKey,
+    OrderTarget,
+    new_order,
+    sign_order,
+)
+from bladerunner.policy.contain_turn import ContainTurn
+from bladerunner.policy.isolation import IsolationChoice
 from bladerunner.policy.remote import NotSent, parse_url, post_grant_envelope
 
 logger = logging.getLogger(__name__)
@@ -77,6 +98,7 @@ GRANT_OBSERVE: Final = "grant_observe"
 GRANT_CONTAIN: Final = "grant_contain"
 REGRANT: Final = "regrant"
 REVOKE: Final = "revoke"
+CHECK_ISOLATION: Final = "check_isolation"
 MAX_PENDING: Final = 1024
 MAX_GRANT_OUTCOMES: Final = 256
 MAX_REVOKED: Final = 4096  # sessions remembered as revoked
@@ -98,6 +120,11 @@ SCOPE_MISSING: Final = "scope_missing"  # an ok to a contain order that names no
 GRANTED: Final = "granted"
 REFUSED: Final = "refused"
 UNKNOWN: Final = "unknown"
+# The sender's own codes: no answer of the granter's.
+_LOCAL: Final = frozenset(
+    {SEND_FAILED, NOT_SENT, SESSION_REVOKED, TARGET_UNRESOLVED, WAITER_GONE, NOT_QUEUED}
+)
+_FIRST: Final = frozenset({GRANT_CONTAIN, CHECK_ISOLATION})  # ahead of the queued observe orders
 
 TargetSource = Callable[[], "OrderTarget | None"]
 # What a post answers: ``(ok, detail)``, or ``(ok, detail, scope)`` from the granter.
@@ -116,6 +143,11 @@ class _Pending:
     promoted: bool | None = None
     abandoned: bool = False  # its waiter gave up before it left: never sent
     unknown_before: int | None = None  # what ``_contain_unknown`` held when it left
+    isolation: list[IsolationChoice] = field(default_factory=list)  # the form it answered
+
+    @property
+    def contain_regrant(self) -> bool:
+        return self.action == REGRANT and self.promoted is True
 
 
 @dataclass
@@ -182,6 +214,9 @@ class GrantSender:
         # Until when a contain binding may exist by an order that left with no usable answer yet.
         self._contain_unknown: dict[str, int] = {}
         self._scopes: dict[str, dict[str, object]] = {}  # the scope of each contain grant
+        self._isolations: dict[str, IsolationChoice] = {}  # the form each contain grant answered
+        self._had_contain: set[str] = set()  # a contain order left; cleared by the revoke's ack
+        self._turn = ContainTurn(clock)
         self._outcomes: deque[tuple[str, str, str]] = deque(maxlen=MAX_GRANT_OUTCOMES)
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -218,9 +253,15 @@ class GrantSender:
     def _ask(self, session_id: str, action: str, expires_at: int, wait_s: float) -> tuple[str, str]:
         done = threading.Event()
         pending = _Pending(session_id, action, expires_at, done, promoted=True)
+        if pending.contain_regrant:
+            self._turn.regrant_queued(session_id)
         if not self._enqueue(pending):
+            if pending.contain_regrant:
+                self._turn.regrant_done(session_id)
             return REFUSED, NOT_QUEUED
-        if not done.wait(wait_s):
+        if not done.wait(wait_s) and pending.contain_regrant:
+            self._wait_held(pending, wait_s)
+        if not done.is_set():
             with self._lock:
                 pending.abandoned = not pending.started
             if pending.abandoned:
@@ -249,6 +290,22 @@ class GrantSender:
                 self._contain_unknown[session_id] = pending.unknown_before
         return REFUSED, outcome
 
+    def _wait_held(self, pending: _Pending, wait_s: float) -> None:
+        """Wait for a contain regrant held back by an action of its session: while the action
+        holds the turn (at most ``MAX_ORDER_TTL_S``), then ``wait_s`` more for it to leave."""
+        assert pending.done is not None  # nosec B101 - only a waited order is held
+        limit = time.monotonic() + MAX_ORDER_TTL_S + wait_s
+        held = False
+        while not pending.done.is_set() and time.monotonic() < limit:
+            with self._lock:
+                started = pending.started
+            if started or not self._turn.in_force(pending.session_id):
+                break
+            held = True
+            pending.done.wait(self._poll_s)
+        if held and not pending.done.is_set():
+            pending.done.wait(wait_s)  # its turn came: as long again for it to leave
+
     def contain_granted(self, session_id: str) -> bool:
         """Whether the session's contain grant was granted, not revoked since, and its binding
         has not reached the expiry the granter last granted it (a refused regrant leaves it)."""
@@ -274,6 +331,66 @@ class GrantSender:
             scope = self._scopes.get(session_id)
             return None if scope is None else dict(scope)
 
+    def contain_isolation(self, session_id: str) -> IsolationChoice | None:
+        """The form of the isolation the granter answered to the session's contain grant, until
+        the revoke; None if it answered none."""
+        with self._lock:
+            return self._isolations.get(session_id)
+
+    def check_isolation(self, session_id: str, *, wait_s: float) -> IsolationChoice | None:
+        """Ask the granter for the form now (``check_isolation``) and wait, at most ``wait_s``
+        (and, once it left, for its answer within the post's timeout). The form it answered; the
+        narrow form with the granter's code if it refused; None if no usable answer came."""
+        done = threading.Event()
+        pending = _Pending(session_id, CHECK_ISOLATION, 0, done)
+        if not self._enqueue(pending):
+            return None
+        if not done.wait(wait_s):
+            with self._lock:
+                pending.abandoned = not pending.started
+            if pending.abandoned:
+                return None
+            done.wait(self._timeout_s + 1.0)
+        if not done.is_set() or not pending.outcome:
+            return None
+        if pending.isolation:
+            return pending.isolation[0]
+        outcome = pending.outcome[0]
+        if pending.ok == [False] and outcome not in _LOCAL and outcome != SCOPE_MISSING:
+            try:
+                return IsolationChoice.narrow(outcome)
+            except ValueError:
+                return None
+        return None
+
+    def contain_live_in(self, namespace: str, *, besides: str) -> bool:
+        """Whether a session other than ``besides`` may hold a contain binding in ``namespace``:
+        a contain order of it left, and its revoke is not acknowledged and its binding not
+        expired."""
+        with self._lock:
+            sessions = [s for s in self._had_contain if s != besides]
+            targets = {s: self._targets.get(s) for s in sessions}
+            unrevoked = {s for s in sessions if s in self._revokes}
+        for session_id in sessions:
+            target = targets[session_id]
+            if target is None or target.namespace != namespace:
+                continue
+            if session_id in unrevoked or self.contain_answer(session_id) != REFUSED:
+                return True
+        return False
+
+    def begin_action(self, session_id: str, *, wait_s: float) -> bool:
+        """Take the session's turn for an action (``policy.contain_turn``)."""
+        return self._turn.begin_action(session_id, wait_s=wait_s)
+
+    def end_action(self, session_id: str, *, until: float | None = None) -> None:
+        """Give the session's turn back; an unanswered action keeps it ``until`` then."""
+        self._turn.end_action(session_id, until=until)
+        self._wake.set()
+
+    def action_in_force(self, session_id: str) -> bool:
+        return self._turn.in_force(session_id)
+
     def revoke(self, session_id: str) -> None:
         """Revoke the session's bindings. Never waits and is never dropped: no later grant of it
         is sent, and it is sent again until acknowledged."""
@@ -283,6 +400,7 @@ class GrantSender:
             self._contain_until.pop(session_id, None)
             self._contain_unknown.pop(session_id, None)
             self._scopes.pop(session_id, None)
+            self._isolations.pop(session_id, None)
             while len(self._revoked) > MAX_REVOKED:
                 self._revoked.popitem(last=False)
             self._revokes.setdefault(session_id, _Revoke())
@@ -305,7 +423,7 @@ class GrantSender:
                     "%s: %s not sent: too many orders wait", pending.session_id, pending.action
                 )
                 return False
-            first = pending.action == GRANT_CONTAIN
+            first = pending.action in _FIRST
             (self._contain if first else self._pending).append(pending)
         self._wake.set()
         return True
@@ -319,10 +437,9 @@ class GrantSender:
         with self._send_lock:
             while True:
                 self._send_first(tried)
-                with self._lock:
-                    if not self._pending:
-                        break
-                    pending = self._pending.popleft()
+                pending = self._next_pending()
+                if pending is None:
+                    break
                 self._send(pending)
             now = self._monotonic()
             with self._lock:
@@ -331,6 +448,21 @@ class GrantSender:
                 self._send_first(tried)
                 self._send_retry(session_id)
             self._send_first(tried, force=force)
+
+    def _next_pending(self) -> _Pending | None:
+        """The first queued order that may leave now: a contain regrant whose session's turn is
+        taken by an action waits, and so do the orders of that session after it."""
+        with self._lock:
+            held: set[str] = set()
+            for index, pending in enumerate(self._pending):
+                if pending.session_id in held:
+                    continue
+                if pending.contain_regrant and self._turn.in_force(pending.session_id):
+                    held.add(pending.session_id)
+                    continue
+                del self._pending[index]
+                return pending
+        return None
 
     def _send_first(self, tried: set[str], *, force: bool = False) -> None:
         """What goes before the next grant: each revoke due, with the contain grants waiting by
@@ -409,6 +541,7 @@ class GrantSender:
             self._outcomes.append((session_id, REVOKE, outcome))
             if outcome in (REVOKED, NOTHING_GRANTED, BINDING_EXPIRED):
                 self._revokes.pop(session_id, None)
+                self._had_contain.discard(session_id)
                 self._targets.pop(session_id, None)
                 self._sources.pop(session_id, None)
                 self._expiry.pop(session_id, None)
@@ -439,6 +572,8 @@ class GrantSender:
         finally:
             pending.ok.append(ok)
             pending.outcome.append(outcome)
+            if pending.contain_regrant:
+                self._turn.regrant_done(pending.session_id)
             with self._lock:
                 self._outcomes.append((pending.session_id, pending.action, outcome))
                 retried = pending.action == GRANT_OBSERVE and outcome != SESSION_REVOKED
@@ -466,11 +601,13 @@ class GrantSender:
             latest = self._expiry.get(session_id, 0)
             self._expiry[session_id] = max(latest, pending.expires_at)
             if pending.promoted is True:
+                self._had_contain.add(session_id)
                 before = self._contain_unknown.get(session_id)
                 pending.unknown_before = before
                 self._contain_unknown[session_id] = max(before or 0, pending.expires_at)
+        expires_at = None if pending.action == CHECK_ISOLATION else pending.expires_at
         return self._post_order(
-            session_id, pending.action, target, pending.expires_at, pending.promoted
+            session_id, pending.action, target, expires_at, pending.promoted, pending.isolation
         )
 
     def _stopped(self, pending: _Pending) -> str | None:
@@ -486,6 +623,7 @@ class GrantSender:
         target: OrderTarget,
         expires_at: int | None,
         promoted: bool | None = None,
+        isolation: list[IsolationChoice] | None = None,
     ) -> tuple[bool, str]:
         try:
             order = new_order(
@@ -503,12 +641,20 @@ class GrantSender:
             if type(ok) is not bool or type(outcome) is not str:
                 raise ValueError("the granter's answer is malformed")
             scope = answer[2] if len(answer) > 2 else None
+            form = answer[3] if len(answer) > 3 else None
+            choice = None if form is None or ok is not True else IsolationChoice.read(form)
+            if choice is not None and action == CHECK_ISOLATION and isolation is not None:
+                isolation.append(choice)
             if scope is not None:
                 self._keep_scope(session_id, action, target, ok, scope)
             elif ok and (action == GRANT_CONTAIN or (action == REGRANT and promoted is True)):
                 # The granter answers every contain grant with its scope: absence is not granted.
                 logger.error("%s: %s answered ok without a scope", session_id, action)
                 return False, SCOPE_MISSING
+            if choice is not None and action == GRANT_CONTAIN:
+                with self._lock:
+                    if session_id not in self._revoked:
+                        self._isolations[session_id] = choice
         except NotSent:
             logger.error("%s: %s was not sent: no connection", session_id, action)
             return False, NOT_SENT
