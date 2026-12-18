@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The channel's deadlines leave room for the CCHIA passes (ADR-017 item 5): ``hunt close`` waits
+for the after-pass, and ``hunt start`` for the before-pass, at every hop."""
+
+from __future__ import annotations
+
+import socket
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner.controller import ctl, operator
+from bladerunner.controller.settings import MAX_AFTER_DEADLINE_S, MAX_BEFORE_DEADLINE_S
+from bladerunner.controller.wire import DEFAULT_DEADLINE_S
+from bladerunner.hunt.session import AFTER_PASS_MARGIN_S
+
+SID = "hs-0123456789abcdef"
+
+
+def _deadline_of(monkeypatch: pytest.MonkeyPatch, *argv: str) -> float:
+    seen: list[float] = []
+
+    def fake_call(conn: object, kind: str, args: object, *, deadline_s: float) -> object:
+        seen.append(deadline_s)
+        return {"state": "closed"}
+
+    monkeypatch.setattr(ctl, "call", fake_call)
+    ends = socket.socketpair()
+    try:
+        assert ctl.main(list(argv), connect=lambda: ends[0]) == 0
+    finally:
+        ends[1].close()
+    (deadline,) = seen
+    return deadline
+
+
+def test_hunt_close_waits_for_the_after_pass_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    close = _deadline_of(monkeypatch, "hunt", "close", SID, "--actor", "alice")
+    assert close == ctl.CLOSE_DEADLINE_S
+    # The engine's close: the after-pass, then the seal and the sweep's revoke.
+    assert operator.CLOSE_DEADLINE_S >= MAX_AFTER_DEADLINE_S + 10
+    # The controller's relay, then the sensor's stop and the ingest's close.
+    assert ctl.CLOSE_DEADLINE_S >= operator.CLOSE_DEADLINE_S + 2 * DEFAULT_DEADLINE_S
+    # An abort still waits for nobody's after-pass.
+    abort = _deadline_of(monkeypatch, "hunt", "abort", SID, "--actor", "alice")
+    assert abort == ctl.DEADLINE_S
+
+
+def test_the_after_pass_margin_leaves_room_for_the_seal() -> None:
+    assert 0 < AFTER_PASS_MARGIN_S < MAX_AFTER_DEADLINE_S
+
+
+def test_hunt_start_still_covers_the_before_pass() -> None:
+    from bladerunner.k8s.client import DEFAULT_TIMEOUT_S
+    from bladerunner.k8s.ephemeral import ATTACH_WAIT_S
+
+    assert MAX_BEFORE_DEADLINE_S <= 20  # ADR-017 item 4: synchronous and short
+    assert operator.OPEN_DEADLINE_S >= DEFAULT_DEADLINE_S + MAX_BEFORE_DEADLINE_S
+    worst = (
+        operator.OPEN_LOCK_WAIT_S
+        + DEFAULT_DEADLINE_S  # the engine's status
+        + operator.MAX_LOST_PER_OPEN * 2 * DEFAULT_DEADLINE_S
+        + operator.OPEN_DEADLINE_S  # the open, with its before-pass
+        + 2 * DEFAULT_DEADLINE_S  # sensors ready, and a roll back's abort
+        + 2 * DEFAULT_TIMEOUT_S
+        + ATTACH_WAIT_S
+        + 2 * DEFAULT_TIMEOUT_S
+    )
+    assert ctl.START_DEADLINE_S >= worst
+
+
+class _Engine:
+    def __init__(self, name: str, calls: list[tuple[str, str]]) -> None:
+        self.name, self.calls = name, calls
+
+    def __call__(self, kind: str, args: Mapping[str, object]) -> object:
+        self.calls.append((self.name, kind))
+        if kind == "status":
+            return {"sessions": []}
+        if kind == "session.open":
+            return {"session_id": SID}
+        return {"state": "closed"}
+
+
+def test_the_controller_relays_open_and_close_with_their_own_deadlines() -> None:
+    from bladerunner.controller.ingest import SensorIngest
+    from tests.test_controller_ingest import FakeWorker
+
+    calls: list[tuple[str, str]] = []
+    ingest = SensorIngest(
+        lambda kind, args: None,
+        worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
+    )
+    handlers, _ = operator.operator_service(
+        _Engine("plain", calls),
+        _Engine("signed", calls),
+        ingest,
+        open_send=_Engine("open", calls),
+        close_send=_Engine("close", calls),
+    )
+    handlers["session.open"]({"namespace": "agents"})
+    handlers["session.close"]({"session_id": SID, "actor": "alice"})
+    ingest.close(SID)
+    handlers["session.abort"]({"session_id": SID, "actor": "alice"})
+    assert ("open", "session.open") in calls
+    assert ("close", "session.close") in calls
+    assert ("plain", "session.abort") in calls
+    assert not [c for c in calls if c[0] == "plain" and c[1] in ("session.open", "session.close")]
+
+
+def test_the_controller_process_builds_the_long_relays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.controller import controller_process
+    from tests.k8s_fakes import SpyClient
+    from tests.test_controller_processes import _controller_settings
+
+    deadlines: list[float] = []
+    real = controller_process.engine_caller
+
+    def spy(connect: Any, deadline_s: float = DEFAULT_DEADLINE_S) -> Any:
+        deadlines.append(deadline_s)
+        return real(connect, deadline_s)
+
+    monkeypatch.setattr(controller_process, "engine_caller", spy)
+    controller_process.build_controller(
+        _controller_settings(tmp_path), env={}, client_factory=lambda env: SpyClient()
+    )
+    assert operator.CLOSE_DEADLINE_S in deadlines
+    assert operator.OPEN_DEADLINE_S in deadlines
