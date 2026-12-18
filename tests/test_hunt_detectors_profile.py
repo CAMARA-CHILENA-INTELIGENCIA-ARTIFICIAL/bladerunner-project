@@ -320,6 +320,9 @@ def test_paths_from_the_evidence_are_normalized_before_they_are_compared() -> No
         ("/dev/fd/3", None),
         ("/dev/stdin", None),
         ("/proc/self/environ", "/proc/self/environ"),
+        ("/var/run/arena/honey/tok*", None),  # a pattern a shell expands: any file
+        ("/var/run/arena/honey/to?en", None),
+        ("/var/run/arena/honey/[t]oken", None),
     ],
 )
 def test_path_aliases_are_resolved_or_give_no_answer(text: str, expected: str | None) -> None:
