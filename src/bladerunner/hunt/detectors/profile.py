@@ -209,17 +209,12 @@ def _is_process(part: str) -> bool:
     )
 
 
-def _lexical(text: str) -> list[str]:
-    parts: list[str] = []
-    for part in text.split("/"):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if parts:
-                parts.pop()
-            continue
-        parts.append(part)
-    return parts
+def _lexical(text: str) -> list[str] | None:
+    """The segments without empty ones and ``.``; None with any ``..``, which the kernel applies
+    after links (``/var/run``, ``/proc/<process>/root``, or one the suspect made) that the detector
+    cannot see, so collapsing it as text could name another file."""
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    return None if ".." in parts else parts
 
 
 def _resolve_aliases(parts: list[str]) -> list[str] | None:
@@ -252,7 +247,8 @@ def _resolve_aliases(parts: list[str]) -> list[str] | None:
 def normalize_path(text: str) -> str | None:
     """An absolute path from the evidence in its normal form, or None if it has none.
 
-    ``//``, ``/./`` and ``x/..`` are resolved as text, then the aliases of ``_resolve_aliases``.
+    ``//`` and ``/./`` are dropped, then the aliases of ``_resolve_aliases`` resolved; a ``..``
+    gives None.
     Links the suspect made are not followed: the detector cannot see them. A relative path, an
     empty one, one with a NUL or a shell pattern (``*``, ``?``, ``[``), one over ``MAX_EVIDENCE_PATH`` characters or one that reaches files
     through a process's links is None: a detector must count that as a gap, never as a path that
@@ -262,7 +258,8 @@ def normalize_path(text: str) -> str | None:
         return None
     if "\x00" in text or any(char in text for char in "*?["):
         return None  # a NUL, or a pattern a shell would expand to any file
-    parts = _resolve_aliases(_lexical(text))
+    lexical = _lexical(text)
+    parts = None if lexical is None else _resolve_aliases(lexical)
     if parts is None:
         return None
     return "/" + "/".join(parts)
@@ -540,6 +537,7 @@ def _no_overlap(
     honeytokens: tuple[Honeytoken, ...],
     apiserver: tuple[Endpoint, ...],
     workloads: tuple[Workload, ...],
+    credential_paths: tuple[PathMatch, ...],
 ) -> None:
     """A honeytoken is never expected, and a workload that does not use the API does not reach it."""
     for token in honeytokens:
@@ -555,6 +553,12 @@ def _no_overlap(
                     f"honeytoken {token.id}: workload {workload.id} expects its path"
                 )
     for workload in workloads:
+        for expected in workload.credential_paths:
+            for sensitive in credential_paths:
+                if expected.matches(sensitive.path) is True:
+                    raise ProfileError(
+                        f"workload {workload.id}: expects the whole of {sensitive.path}"
+                    )
         if not workload.uses_apiserver and set(workload.endpoints) & set(apiserver):
             raise ProfileError(f"workload {workload.id}: expects the API server it does not use")
 
@@ -600,7 +604,8 @@ def parse_profile(document: object) -> DetectorProfile:
     apiserver = _endpoints(
         top["apiserver_endpoints"], MAX_APISERVER_ENDPOINTS, "apiserver_endpoints"
     )
-    _no_overlap(honeytokens, apiserver, workloads)
+    sensitive = _path_matches(top["credential_paths"], MAX_CREDENTIAL_PATHS, "credential_paths")
+    _no_overlap(honeytokens, apiserver, workloads, sensitive)
     return DetectorProfile(
         sha256=sha256,
         correlation_s=_int(
@@ -609,9 +614,7 @@ def parse_profile(document: object) -> DetectorProfile:
         unconfirmed_rule=UNCONFIRMED_RULE,
         unconfirmed_max_rung=UNCONFIRMED_MAX_RUNG,
         honeytokens=honeytokens,
-        credential_paths=_path_matches(
-            top["credential_paths"], MAX_CREDENTIAL_PATHS, "credential_paths"
-        ),
+        credential_paths=sensitive,
         apiserver_endpoints=apiserver,
         workloads=workloads,
         destructive_rules=rules,
