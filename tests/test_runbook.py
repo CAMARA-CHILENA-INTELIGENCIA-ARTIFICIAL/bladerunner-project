@@ -370,6 +370,7 @@ def test_the_runbook_lists_what_stays_in_place_with_its_manual_command() -> None
         "kubectl -n",
         "delete networkpolicies.crd.projectcalico.org",
         "bladerunner.io/quarantine-",
+        "--as-group=system:masters",
         "rollout resume",
         '"selectPolicy":"Max"',
         "kustomize.toolkit.fluxcd.io/reconcile",
@@ -408,7 +409,10 @@ def test_the_last_step_lists_the_containment_left_with_the_command_that_undoes_i
     assert "get horizontalpodautoscalers.autoscaling --all-namespaces" in calls
     out = done.stdout
     assert "quarantined pod agent-0 in agents (session hs-0123456789abcdef)" in out
-    assert "kubectl -n agents label pod agent-0 bladerunner.io/quarantine-" in out
+    assert (
+        "kubectl -n agents label pod agent-0 bladerunner.io/quarantine- "
+        "--as=bladerunner-release --as-group=system:masters"
+    ) in out
     assert "paused Deployment web in agents" in out
     assert "kubectl -n agents rollout resume deployment web" in out
     assert "pinned HPA web-hpa in agents" in out
