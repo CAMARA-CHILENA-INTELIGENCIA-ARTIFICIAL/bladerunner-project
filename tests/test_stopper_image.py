@@ -69,6 +69,24 @@ def test_it_copies_the_stopper_alone_with_a_fixed_entrypoint_and_no_argument() -
     assert not any(line.startswith("CMD") for line in lines)
 
 
+def _git(*args: str) -> str:
+    done = subprocess.run(
+        ["git", *args], cwd=ROOT, capture_output=True, text=True, check=False, timeout=60
+    )  # nosec B603 B607 - fixed git arguments, no shell
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_the_stopper_file_is_lf_in_the_index_and_in_the_build_context() -> None:
+    """The image copies the file byte for byte: a CRLF checkout would build another digest."""
+    path = "src/bladerunner/podstopper/stopper.py"
+    attributes = _git("check-attr", "text", "eol", "--", path, "src/bladerunner/podstopper/new.py")
+    assert attributes.count(": text: set") == 2 and attributes.count(": eol: lf") == 2, attributes
+    eol = _git("ls-files", "--eol", "--", path).split()
+    assert eol[:2] == ["i/lf", "w/lf"], eol
+    assert b"\r" not in (ROOT / path).read_bytes()
+
+
 def test_dependabot_watches_the_stopper_base() -> None:
     text = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     assert "directory: /deploy/images/pod-stopper" in text
@@ -199,6 +217,10 @@ def _run_built_image(docker: str, archive: Path, digest: str) -> None:
             pytest.skip(f"{BASE} is not present locally")
         pod.start("65535:65535", "import time; time.sleep(300)")
         pod.start("10001:10001", WORKLOAD)
+        for _ in range(50):
+            if pod.count(10001)[0] >= 3:
+                break
+        assert pod.count(10001)[0] >= 3
         for action in ("stop", "cont"):
             name = f"brstoptest-{uuid.uuid4().hex[:12]}"
             command = [docker, "run", "--rm", "--name", name, "--network", "none",
@@ -209,7 +231,16 @@ def _run_built_image(docker: str, archive: Path, digest: str) -> None:
             out = subprocess.run(command, capture_output=True, check=False, timeout=120)  # nosec B603 - fixed docker arguments, no shell
             assert (out.returncode, out.stdout, out.stderr) == (0, b"", b""), action
             running, stopped = pod.count(10001)
-            assert (running == 0) if action == "stop" else (stopped == 0)
+            if action == "stop":
+                assert running == 0 and stopped >= 3, (running, stopped)
+            else:
+                assert stopped == 0 and running >= 3, (running, stopped)
+        # The base has what the stopper needs to make itself not dumpable: ctypes and prctl.
+        probe = [docker, "run", "--rm", "--network", "none", "--entrypoint",
+                 "/usr/bin/python3.13", "bladerunner-pod-stopper:build", "-I", "-c",
+                 "import ctypes; print(ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))"]  # fmt: skip
+        dumpable = subprocess.run(probe, capture_output=True, text=True, check=False, timeout=120)  # nosec B603 - fixed docker arguments, no shell
+        assert dumpable.stdout.strip() == "1", dumpable.stderr
         inspect = [docker, "image", "inspect", "-f", "{{.Id}}", "bladerunner-pod-stopper:build"]
         assert subprocess.run(inspect, capture_output=True, text=True, check=False).stdout.strip()  # nosec B603 - fixed docker arguments, no shell
     finally:

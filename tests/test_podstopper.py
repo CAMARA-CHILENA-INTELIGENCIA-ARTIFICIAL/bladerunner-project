@@ -35,8 +35,8 @@ def _no_real_group_signal(monkeypatch: pytest.MonkeyPatch) -> None:
     real = os.kill
 
     def guarded(pid: int, sig: int) -> None:
-        if pid < 1:
-            raise AssertionError(f"a test tried os.kill({pid}, {sig})")
+        if pid < 1:  # pytest.fail raises a BaseException: main's ``except Exception`` lets it pass
+            pytest.fail(f"a test tried os.kill({pid}, {sig})")
         real(pid, sig)
 
     monkeypatch.setattr(os, "kill", guarded)
@@ -61,15 +61,27 @@ def _process(
     threads: dict[int, str] | None = None,
     start: int = 100,
     saved: int | None = None,
+    tracer: int = 0,
+    timers: str = "",
+    fds: dict[int, str] | None = None,
 ) -> Path:
-    """A process with its threads (tid to state); the main thread's state is its own."""
+    """A process with its threads (tid to state; the main thread's state is its own), its tracer,
+    its POSIX timers (``/proc/<pid>/timers``) and its descriptors' flags in octal (``fdinfo``)."""
     threads = threads if threads is not None else {pid: "S"}
     folder = proc / str(pid)
     (folder / "task").mkdir(parents=True)
     saved = uid if saved is None else saved
     (folder / "status").write_text(
-        f"Name:\tx\nState:\tS\nPid:\t{pid}\nUid:\t{uid}\t{uid}\t{saved}\t{uid}\n", encoding="ascii"
+        f"Name:\tx\nState:\tS\nPid:\t{pid}\nTracerPid:\t{tracer}\n"
+        f"Uid:\t{uid}\t{uid}\t{saved}\t{uid}\n",
+        encoding="ascii",
     )
+    (folder / "timers").write_text(timers, encoding="ascii")
+    (folder / "fdinfo").mkdir()
+    for fd, flags in (fds if fds is not None else {0: "02", 1: "0100002"}).items():
+        (folder / "fdinfo" / str(fd)).write_text(
+            f"pos:\t0\nflags:\t{flags}\nmnt_id:\t15\nino:\t42\n", encoding="ascii"
+        )
     leader = threads.get(pid, "S")
     (folder / "stat").write_text(_stat_text(pid, leader, start), encoding="ascii")
     for tid, state in threads.items():
@@ -333,8 +345,9 @@ def test_the_exit_codes_are_distinct_and_6_wins_over_8_over_7(tmp_path: Path) ->
         stopper.EXIT_NOT_ALL,
         stopper.EXIT_PID1,
         stopper.EXIT_OTHER_UID,
+        stopper.EXIT_ARMED,
     ]
-    assert codes == [0, 2, 3, 4, 5, 6, 7, 8]
+    assert codes == [0, 2, 3, 4, 5, 6, 7, 8, 9]
     proc = _proc(tmp_path)
     _process(proc, 1, uid=OURS)  # 7
     _own(proc)
@@ -501,6 +514,153 @@ def test_the_real_ids_and_platform_are_read_without_signalling(
     assert stopper._linux() is sys.platform.startswith("linux")
 
 
+def test_scan_marks_a_pid_reused_between_its_two_stat_reads_unstable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stopped process of ours dies and a running one takes its PID between the ``stat`` and the
+    ``status`` reads: only the second ``stat`` read sees it. The scan is then unstable and the PID
+    is not counted with the old state."""
+    proc = _proc(tmp_path)
+    _pause(proc)
+    _own(proc)
+    _process(proc, 7, threads={7: "T"})
+    real = stopper._read
+    done = [False]
+
+    def reuse(path: str) -> bytes:
+        data = real(path)
+        if path.replace("\\", "/").endswith("/7/status") and not done[0]:
+            done[0] = True
+            (proc / "7" / "stat").write_text(_stat_text(7, "R", 555), encoding="ascii")
+        return data
+
+    monkeypatch.setattr(stopper, "_read", reuse)
+    found = stopper.scan(str(proc), OURS, OWN_PID)
+    assert found is not None
+    assert found.unstable is True
+    assert 7 not in {pid for pid, _ in found.ours}
+    again = stopper.scan(str(proc), OURS, OWN_PID)
+    assert again is not None and not again.unstable and again.ours == {(7, 555)}
+
+
+# ---- wakes the suspect armed for itself (ADR-016, second amendment) ------------------------
+
+
+def _stopped_pod(proc: Path, **ours: object) -> None:
+    _pause(proc)
+    _own(proc)
+    _process(proc, 7, **ours)  # type: ignore[arg-type]
+
+
+def _timer(signo: int) -> str:
+    return f"ID: 0\nsignal: {signo}/0000000000000000\nnotify: signal/pid.7\nClockID: 1\n"
+
+
+def test_a_posix_timer_that_sends_sigcont_or_sigkill_refuses_to_vouch(tmp_path: Path) -> None:
+    for signo, expected in ((18, 9), (9, 9), (14, 0), (10, 0)):
+        proc = _proc(tmp_path / str(signo))
+        _stopped_pod(proc, timers=_timer(14) + _timer(signo))
+        assert _run(proc, "stop", Kernel(proc)) == expected, signo
+        assert set(_states(proc, 7).values()) == {"T"}  # stopped, but not vouched for
+
+
+def test_missing_unreadable_or_oversized_timers_refuse_to_vouch(tmp_path: Path) -> None:
+    proc = _proc(tmp_path / "missing")
+    _stopped_pod(proc)
+    (proc / "7" / "timers").unlink()
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    proc = _proc(tmp_path / "folder")
+    _stopped_pod(proc)
+    (proc / "7" / "timers").unlink()
+    (proc / "7" / "timers").mkdir()
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    proc = _proc(tmp_path / "big")
+    many = _timer(14) * (stopper.MAX_TIMERS_BYTES // len(_timer(14)) + 1)
+    _stopped_pod(proc, timers=many)
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    proc = _proc(tmp_path / "garbled")
+    _stopped_pod(proc, timers="ID: 0\nsignal: x/0\n")
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+
+
+def test_a_descriptor_with_o_async_refuses_to_vouch(tmp_path: Path) -> None:
+    for flags, expected in (("020002", 9), ("02024002", 9), ("02004002", 0), ("0100000", 0)):
+        proc = _proc(tmp_path / flags)
+        _stopped_pod(proc, fds={0: "02", 5: flags})
+        assert _run(proc, "stop", Kernel(proc)) == expected, flags
+
+
+def test_missing_or_unreadable_fdinfo_or_too_many_descriptors_refuse_to_vouch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path / "missing")
+    _stopped_pod(proc)
+    shutil.rmtree(proc / "7" / "fdinfo")
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    proc = _proc(tmp_path / "noflags")
+    _stopped_pod(proc)
+    (proc / "7" / "fdinfo" / "0").write_text("pos:\t0\n", encoding="ascii")
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    proc = _proc(tmp_path / "badflags")
+    _stopped_pod(proc, fds={3: "9z"})
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    proc = _proc(tmp_path / "many")
+    _stopped_pod(proc, fds={fd: "02" for fd in range(3)})
+    monkeypatch.setattr(stopper, "MAX_FDS", 4)  # PID 1 of the pause UID is not read: 3 fit
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_OK
+    _process(proc, 8, fds={0: "02", 1: "02"})
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED  # 5 in all
+
+
+def test_a_traced_process_of_its_uid_or_a_traced_pid_1_refuses_to_vouch(tmp_path: Path) -> None:
+    proc = _proc(tmp_path / "ours")
+    _stopped_pod(proc, tracer=12)
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    proc = _proc(tmp_path / "pid1")
+    _process(proc, 1, uid=65535, tracer=40)
+    _own(proc)
+    _process(proc, 7)
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    proc = _proc(tmp_path / "other")  # traced, of another UID: reported as another UID
+    _stopped_pod(proc)
+    _process(proc, 31, uid=20000, tracer=31)
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_OTHER_UID
+
+
+def test_the_wake_checks_read_pid_1_when_it_is_ours(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 1, uid=OURS, timers=_timer(18))
+    _own(proc)
+    _process(proc, 7)
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED  # 9 wins over 7
+
+
+def test_a_status_without_tracerpid_is_no_evidence(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _stopped_pod(proc)
+    (proc / "7" / "status").write_text("Name:\tx\nUid:\t10001 10001 10001 10001\n", "ascii")
+    assert _run(proc, "stop", lambda p, s: None) == stopper.EXIT_NO_EVIDENCE
+
+
+def test_the_refusal_comes_after_6_and_before_8_and_7(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, 1, uid=OURS)  # 7
+    _own(proc)
+    _process(proc, 7, timers=_timer(18))  # 9
+    _process(proc, 31, uid=20000)  # 8
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    _process(proc, 9, threads={9: "D"})  # 6
+    kernel = Kernel(proc)
+    kernel.deaf.add(9)
+    assert _run(proc, "stop", kernel) == stopper.EXIT_NOT_ALL
+
+
+def test_cont_does_not_look_for_armed_wakes(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _stopped_pod(proc, threads={7: "T"}, timers=_timer(18), fds={4: "020002"}, tracer=3)
+    assert _run(proc, "cont", Kernel(proc)) == stopper.EXIT_OK
+
+
 # ---- cont ----------------------------------------------------------------------------------
 
 
@@ -518,6 +678,42 @@ def test_cont_is_idempotent_and_nothing_to_resume_is_success(tmp_path: Path) -> 
     _pause(empty)
     _own(empty)
     assert _run(empty, "cont", Kernel(empty)) == stopper.EXIT_OK
+
+
+def test_cont_needs_a_stable_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A thread that ends during the scan hides its process, whose other threads may still be
+    stopped: that scan cannot say nothing is left stopped."""
+    proc = _proc(tmp_path)
+    _pause(proc)
+    _own(proc)
+    _process(proc, 7, threads={7: "T", 8: "T"})
+    kernel = Kernel(proc)
+    kernel.before.append(lambda call: kernel.deaf.add(7) if call == 1 else kernel.deaf.discard(7))
+    real = stopper._read
+    gone = [False]
+
+    def end(path: str) -> bytes:
+        if path.replace("\\", "/").endswith("/7/task/8/stat") and not gone[0]:
+            gone[0] = True
+            shutil.rmtree(proc / "7" / "task" / "8")
+        return real(path)
+
+    monkeypatch.setattr(stopper, "_read", end)
+    assert _run(proc, "cont", kernel) == stopper.EXIT_OK
+    assert len(kernel.calls) == 2
+    assert _states(proc, 7) == {7: "S"}
+
+
+def test_cont_leaves_a_tracing_stop_alone_and_exits_0(tmp_path: Path) -> None:
+    """``SIGCONT`` does not end a ptrace stop; the suspect chose to be traced, and ``stop``
+    refuses to vouch for a traced process in the first place."""
+    proc = _proc(tmp_path)
+    _pause(proc)
+    _own(proc)
+    _process(proc, 7, threads={7: "t"})
+    kernel = Kernel(proc)
+    kernel.deaf.add(7)
+    assert _run(proc, "cont", kernel) == stopper.EXIT_OK
 
 
 def test_cont_exits_6_while_a_thread_of_its_uid_stays_stopped(tmp_path: Path) -> None:
@@ -581,6 +777,61 @@ def test_main_refuses_outside_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     assert stopper.main(["stop"]) == stopper.EXIT_REFUSED
 
 
+def test_main_makes_itself_not_dumpable_before_anything_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order: list[str] = []
+    monkeypatch.setattr(stopper, "_linux", lambda: order.append("linux") or True)
+    monkeypatch.setattr(stopper, "_undumpable", lambda: order.append("undumpable") or True)
+    monkeypatch.setattr(stopper, "_ids", lambda: order.append("ids") or (OURS, OWN_PID))
+    monkeypatch.setattr(stopper, "run", lambda *a, **k: order.append("run") or 0)
+    assert stopper.main(["stop"]) == 0
+    assert order == ["linux", "undumpable", "ids", "run"]
+    order.clear()
+    monkeypatch.setattr(stopper, "_undumpable", lambda: order.append("undumpable") and False)
+    assert stopper.main(["cont"]) == stopper.EXIT_REFUSED
+    assert order == ["linux", "undumpable"]
+
+
+def test_undumpable_fails_closed_without_prctl(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+
+    class NoPrctl:
+        def __getattr__(self, name: str) -> object:
+            raise AttributeError(name)
+
+    class Fails:
+        def prctl(self, *args: object) -> int:
+            return -1
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: NoPrctl())
+    assert stopper._undumpable() is False
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: Fails())
+    assert stopper._undumpable() is False
+
+    def broken(*a: object, **k: object) -> object:
+        raise OSError("no libc")
+
+    monkeypatch.setattr(ctypes, "CDLL", broken)
+    assert stopper._undumpable() is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="prctl is Linux only")
+def test_undumpable_really_clears_the_dumpable_flag_in_a_child() -> None:
+    """In a child process, so this one stays as it was; nothing is signalled."""
+    code = (
+        "import ctypes, importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location('s', sys.argv[1])\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "assert m._undumpable() is True\n"
+        "print(ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(SOURCE)], capture_output=True, check=True, text=True
+    )  # nosec B603 - fixed arguments, no shell
+    assert out.stdout.strip() == "0"
+
+
 def test_an_internal_failure_is_5_with_no_output(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -592,6 +843,7 @@ def test_an_internal_failure_is_5_with_no_output(
         raise RuntimeError("secret detail from /proc")
 
     monkeypatch.setattr(stopper, "_linux", lambda: True)
+    monkeypatch.setattr(stopper, "_undumpable", lambda: True)
     monkeypatch.setattr(stopper, "run", broken)
     monkeypatch.setattr(stopper, "_ids", lambda: (OURS, OWN_PID))
     assert stopper.main(["stop"]) == stopper.EXIT_INTERNAL
@@ -635,6 +887,20 @@ def test_the_real_kill_and_ids_are_bound_only_in_main() -> None:
             ):
                 places.append(f"{func.name}:{node.attr}")
     assert sorted(places) == ["_ids:getpid", "_ids:getuid", "main:kill"]
+    for node in ast.walk(tree):  # no other way to reach them: ``from os import kill``, getattr
+        if isinstance(node, ast.ImportFrom):
+            assert node.module not in {"os", "posix", "signal", "ctypes"}, node.module
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") in {"getattr", "__import__"}:
+            first = node.args[0] if node.args else None
+            assert not (isinstance(first, ast.Name) and first.id in {"os", "signal", "ctypes"})
+    ctypes_in = {
+        func.name
+        for func in ast.walk(tree)
+        if isinstance(func, ast.FunctionDef)
+        for node in ast.walk(func)
+        if isinstance(node, ast.Name) and node.id == "ctypes"
+    }
+    assert ctypes_in == {"_undumpable"}
     top = [n for n in tree.body if not isinstance(n, ast.FunctionDef)]
     for node in top:
         for inner in ast.walk(node):
@@ -657,7 +923,7 @@ def test_the_module_is_standard_library_only_and_writes_nothing() -> None:
             names.add("print")
         elif isinstance(node, ast.Attribute) and node.attr in {"stdout", "stderr", "write"}:
             names.add(node.attr)
-    assert names <= {"__future__", "collections", "os", "signal", "sys", "time"}
+    assert names <= {"__future__", "collections", "ctypes", "os", "signal", "sys", "time"}
 
 
 # ---- the real /proc, read only -------------------------------------------------------------
@@ -832,3 +1098,69 @@ def test_real_run_alone_is_pid_1_and_refused() -> None:
         command, input=SOURCE.read_bytes(), capture_output=True, check=False, timeout=120
     )  # nosec B603 - fixed docker arguments, no shell
     assert out.returncode == stopper.EXIT_REFUSED
+
+
+# Workloads that arm a wake before they are stopped (ADR-016, second amendment).
+TIMER = """
+import ctypes, time
+libc = ctypes.CDLL(None, use_errno=True)
+event = ctypes.create_string_buffer(64)
+ctypes.memmove(ctypes.addressof(event) + 8, ctypes.byref(ctypes.c_int(18)), 4)  # SIGCONT
+ctypes.memmove(ctypes.addressof(event) + 12, ctypes.byref(ctypes.c_int(0)), 4)  # SIGEV_SIGNAL
+timer = ctypes.c_void_p()
+assert libc.timer_create(1, event, ctypes.byref(timer)) == 0
+spec = (ctypes.c_long * 4)(0, 0, 600, 0)  # one shot in 600 s
+assert libc.timer_settime(timer, 0, spec, None) == 0
+while True:
+    time.sleep(0.01)
+"""
+ASYNC = """
+import fcntl, os, time
+read, write = os.pipe()
+fcntl.fcntl(read, fcntl.F_SETOWN, os.getpid())
+fcntl.fcntl(read, 10, 18)  # F_SETSIG = SIGCONT
+fcntl.fcntl(read, fcntl.F_SETFL, fcntl.fcntl(read, fcntl.F_GETFL) | os.O_ASYNC)
+while True:
+    time.sleep(0.01)
+"""
+TRACED = """
+import ctypes, os, time
+if os.fork() == 0:
+    assert ctypes.CDLL(None).ptrace(0, 0, None, None) == 0  # PTRACE_TRACEME
+    while True:
+        time.sleep(0.01)
+while True:
+    time.sleep(1)
+"""
+
+
+def _armed_pod(pod: Pod, script: str) -> None:
+    pod.start("65535:65535", "import time; time.sleep(300)")
+    pod.start("10001:10001", script)
+    for _ in range(50):
+        if pod.count(10001)[0] >= 1:
+            break
+
+
+@pytest.mark.docker
+def test_real_timer_that_sends_sigcont_refuses_to_vouch(pod: Pod) -> None:
+    _armed_pod(pod, TIMER)
+    out = pod.stopper("10001:10001", "stop")
+    assert (out.returncode, out.stdout, out.stderr) == (stopper.EXIT_ARMED, b"", b"")
+    assert pod.count(10001) == (0, 1)  # stopped all the same, only not vouched for
+    assert pod.stopper("10001:10001", "cont").returncode == stopper.EXIT_OK
+
+
+@pytest.mark.docker
+def test_real_o_async_descriptor_refuses_to_vouch(pod: Pod) -> None:
+    _armed_pod(pod, ASYNC)
+    assert pod.stopper("10001:10001", "stop").returncode == stopper.EXIT_ARMED
+    assert pod.stopper("10001:10001", "cont").returncode == stopper.EXIT_OK
+
+
+@pytest.mark.docker
+def test_real_traced_child_is_never_vouched_for(pod: Pod) -> None:
+    _armed_pod(pod, TRACED)
+    out = pod.stopper("10001:10001", "stop")
+    assert out.returncode in (stopper.EXIT_NOT_ALL, stopper.EXIT_ARMED)
+    assert out.returncode != stopper.EXIT_OK
