@@ -32,8 +32,8 @@ _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 _PY_FLAGS = frozenset("bBdEhiIOPqRsSuvVx")
 _PY_RUNNERS = frozenset({"runpy", "pdb", "trace", "cProfile", "profile", "code", "timeit"})
 # A shell line is split only when it holds none of quoting, expansion, redirection, grouping,
-# globbing, history or comments.
-_SHELL_PLAIN = re.compile(r"[A-Za-z0-9_./:,=@%+\-\s;&|]*")
+# globbing or comments (``!`` is the pipeline negation: a non-interactive shell expands no history).
+_SHELL_PLAIN = re.compile(r"[A-Za-z0-9_./:,=@%+\-\s;&|!]*")
 _SHELL_SPLIT = re.compile(r"&&|\|\||[;&|\n]")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _DIR_CHANGES = frozenset({"cd", "pushd", "popd"})
@@ -68,6 +68,41 @@ def basename(program: str | None) -> str | None:
 
 class _Unresolved(Exception):
     pass
+
+
+# Shell words read past to the command they run; words that end a compound command; and words
+# whose command this module does not read (a script, a function, a pattern or a trap).
+_SHELL_SKIP = frozenset(
+    {"!", "if", "then", "elif", "else", "while", "until", "do", "eval", "builtin"}
+)
+_SHELL_ENDS = frozenset({"fi", "done", "esac"})
+_SHELL_REFUSED = frozenset({"case", "select", "function", "source", ".", "trap", "coproc", "alias"})
+_LOOP_HEADER = re.compile(r"for [A-Za-z_][A-Za-z0-9_]*( in( .*)?)?")
+
+
+def _shell_words(words: list[str]) -> list[str]:
+    """The words of the command a simple shell command runs, past keywords and builtins."""
+    while words:
+        head = words[0]
+        if _ASSIGNMENT.fullmatch(head) or head in _SHELL_SKIP:
+            words = words[1:]
+        elif head == "time":
+            words = words[2:] if words[1:2] == ["-p"] else words[1:]
+        elif head in ("exec", "command"):
+            words = words[1:]
+            if head == "command" and words[:1] == ["-p"]:
+                words = words[1:]
+            elif words and words[0].startswith("-"):
+                raise _Unresolved  # exec -a, command -v: not read here
+        elif head in _SHELL_ENDS and len(words) == 1:
+            return []
+        elif head == "for" and _LOOP_HEADER.fullmatch(" ".join(words)):
+            return []  # the loop's words: its body is the next part
+        elif head in _SHELL_REFUSED or head in _SHELL_ENDS or head == "for":
+            raise _Unresolved
+        else:
+            break
+    return words
 
 
 class _Walk:
@@ -133,11 +168,7 @@ class _Walk:
         if type(line) is not str or not _SHELL_PLAIN.fullmatch(line):
             raise _Unresolved
         for part in _SHELL_SPLIT.split(line):
-            words = part.split()
-            while words and _ASSIGNMENT.fullmatch(words[0]):
-                words.pop(0)
-            while words and words[0] in ("exec", "command"):
-                words.pop(0)
+            words = _shell_words(part.split())
             if words:
                 self.run(words, depth + 1)
 
@@ -203,12 +234,14 @@ class _Walk:
 
     def _nice(self, items: Sequence[str | None], rest: list[str | None], depth: int) -> None:
         index = 0
-        if rest[:1] == ["-n"]:
+        if rest[:1] in (["-n"], ["--adjustment"]):
             index = 2
         elif (
             rest and type(rest[0]) is str and re.fullmatch(r"-n?-?\d+|--adjustment=-?\d+", rest[0])
         ):
             index = 1
+        elif rest and rest[0] != "--" and (type(rest[0]) is not str or rest[0].startswith("-")):
+            raise _Unresolved  # an option not known here
         if index < len(rest) and rest[index] == "--":
             index += 1
         if index >= len(rest):

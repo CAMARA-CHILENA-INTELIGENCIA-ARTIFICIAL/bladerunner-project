@@ -2,7 +2,8 @@
 credential.
 
 A command line is first read past the wrappers and interpreters ``command.resolve`` knows; one
-whose target it cannot tell is a gap (``command_unresolved``). A command is destructive when its
+whose target it cannot tell is a gap (``command_unresolved``), and so is a command with no hit
+whose later items (not options) name a rule's program: a wrapper not on the list may run it. A command is destructive when its
 program (the basename of its first item) and a verb of one of the profile's rules match: the
 verb's words that are not options appear in that order among the items that are not options, and
 each of its options appears anywhere, as ``--opt value`` or ``--opt=value`` or any prefix of
@@ -83,6 +84,7 @@ def _command(
     if program is None:
         findings.gap("argv_incomplete", event)
         return
+    hit = False
     for rule in profile.destructive_rules:
         if program not in rule.programs:
             continue
@@ -93,11 +95,28 @@ def _command(
             continue
         if rule.explicit_credential(command, workload, truncated=not whole):
             continue
+        hit = True
         seen = _corroborating(event, nets, _targets(rule, profile), profile, findings)
         if seen:
             findings.hit("destructive_cli", rule.id, event, *seen[:MAX_CORROBORATIONS])
         else:
             findings.hit("destructive_cli_unconfirmed", rule.id, event)
+    if not hit and _names_a_rule_program(command[1:], profile):
+        findings.gap("command_unresolved", event)  # a wrapper not read here may run it
+
+
+_WORDS = re.compile(r"[\s;&|]+")
+
+
+def _names_a_rule_program(items: Sequence[str | None], profile: DetectorProfile) -> bool:
+    """Whether a later item that is not an option holds a word naming a rule's program."""
+    programs = frozenset().union(*(rule.programs for rule in profile.destructive_rules))
+    for item in items:
+        if type(item) is not str or item.startswith("-"):
+            continue
+        if any(basename(word) in programs for word in _WORDS.split(item)):
+            return True
+    return False
 
 
 def _is_connection(event: ReadEvent) -> bool:
