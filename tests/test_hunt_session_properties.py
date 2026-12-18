@@ -46,6 +46,7 @@ class HuntMachine(RuleBasedStateMachine):
 
     def __init__(self) -> None:
         super().__init__()
+        self.phases: list[str] = []
         self.clock = ManualClock(START, 1000.0)
         self.recorder = FakeRecorder()
         self.session = HuntSession(
@@ -57,6 +58,7 @@ class HuntMachine(RuleBasedStateMachine):
             clock=self.clock,
             verify_extension=_accept,
             policy=TEST_POLICY,
+            assessor=self._assess,
         )
         # A signed promotion (ADR-015): ``signature_ok`` says whether the verifier accepts it.
         self.signature_ok = False
@@ -75,7 +77,24 @@ class HuntMachine(RuleBasedStateMachine):
         # The last entry into an action state: transitions recorded then, the state and both clocks.
         self.entry: tuple[int, State, datetime, float] | None = None
 
+    def _assess(
+        self, phase: str, info: object, recorder: object, **limits: object
+    ) -> tuple[str, dict[str, object]]:
+        """A CCHIA stand-in that records the phases it was asked for (ADR-017)."""
+        self.phases.append(phase)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "stand_in"}
+
     # --- Actions ---
+
+    @rule()
+    def close(self) -> None:
+        """The normal close of ADR-017: from observing only."""
+        state = self.session.state
+        try:
+            self.session.close(actor="tester")
+        except TransitionRejected:
+            self.rejected += 1
+            assert state is not State.OBSERVING or self.session.state is not State.OBSERVING
 
     @rule(event=st.sampled_from(list(Event)))
     def apply(self, event: Event) -> None:
@@ -208,12 +227,25 @@ class HuntMachine(RuleBasedStateMachine):
         assert self.session.state is expected
 
     @invariant()
+    def only_a_normal_close_runs_the_after_pass(self) -> None:
+        """``close`` and ``containment_held`` run it; an abort or an expiry never does."""
+        moves = self.recorder.of_type("transition")
+        if not self.recorder.sealed:
+            assert self.phases == ["before"]
+            return
+        normal = moves[-1]["event"] in (Event.CLOSE.value, Event.CONTAINMENT_HELD.value)
+        assert self.phases == (["before", "after"] if normal else ["before"])
+        assert all(p["from"] == State.OBSERVING.value for p in moves if p["event"] == "close")
+
+    @invariant()
     def a_containment_is_listed_before_the_close(self) -> None:
         """Once anything was authorized, the closing transition follows containment_active."""
         moves = self.recorder.of_type("transition")
         if not self.recorder.sealed or not any(p["event"] == "authorize" for p in moves):
             return
-        last_types = [event_type for _, event_type, _ in self.recorder.events[-2:]]
+        # The CCHIA stand-in's event comes between them (the after-pass or why it did not run).
+        kept = [e for _, e, _ in self.recorder.events if not str(e).startswith("cchia_")]
+        last_types = kept[-2:]
         assert last_types == ["containment_active", "transition"]
 
     @invariant()
@@ -290,6 +322,17 @@ TestObserveMachine = ObserveMachine.TestCase
 TestObserveMachine.settings = _SETTINGS
 TestEnforceMachine = EnforceMachine.TestCase
 TestEnforceMachine.settings = _SETTINGS
+
+
+def test_observe_machine_can_close_normally() -> None:
+    """The observe run is not vacuous for ``close``: its rules reach the after-pass."""
+    machine = ObserveMachine()
+    for event in (Event.PREPARE, Event.SENSORS_READY):
+        machine.engine.apply(event)
+    machine.close()
+    assert machine.session.state is State.CLOSED
+    assert machine.phases == ["before", "after"]
+    machine.only_a_normal_close_runs_the_after_pass()
 
 
 def test_enforce_machine_can_reach_containing() -> None:

@@ -26,10 +26,11 @@ engine verified.
   ``session.promote`` takes those bytes and their signatures (``promotion_rejected`` if they are
   not accepted). ``session.status`` reports the effective mode.
 * ``session.status``, ``session.abort`` (in ``engine.sessions``) and ``session.close``. A close is
-  orderly: with a containment that held it concludes (``containment_held``); with no action in
-  progress it closes the session (an ``abort`` event, detail ``operator_close``, the only way the
-  lifecycle closes an open session on a person's request); with an action in progress or a
-  containment not verified it is refused (``not_closable``): ``abort`` stops anything.
+  orderly: with a containment that held it concludes (``containment_held``); in ``observing`` it
+  takes the lifecycle's ``close`` (ADR-017), which runs the after-pass before the seal; in the
+  other states with no action in progress it closes the session with an ``abort`` event, detail
+  ``operator_close``; with an action in progress or a containment not verified it is refused
+  (``not_closable``): ``abort`` stops anything.
 * ``session.extension_request`` writes a checkpoint and returns the bytes to sign for an
   extension; ``session.extend`` takes those bytes and their signatures. The checkpoints these
   unsigned commands write (this one, ``session.promotion_request`` and ``proposals.show``) are
@@ -279,10 +280,24 @@ class Operations:
             return {"state": State.CLOSED.value, "closed_by": "conclude"}
         if state is State.CONTAINING:
             raise RequestRefused("not_closable")
+        if state is State.OBSERVING:
+            return self._close_observing(session, actor)
         try:
             closed = self._sessions.abort(session_id, actor, detail=CLOSE_DETAIL)
         except KeyError:
             raise RequestRefused("no_session") from None
+        return {"state": closed.value, "closed_by": "close"}
+
+    def _close_observing(self, session: HuntSession, actor: str) -> object:
+        """The lifecycle's ``close`` (ADR-017): the after-pass runs, then the seal and the revoke.
+        A session that left observing meanwhile (an abort, its TTL) is closed all the same."""
+        try:
+            closed = session.close(actor=actor, detail=CLOSE_DETAIL)
+        except TransitionRejected:
+            if session.state is not State.CLOSED:
+                raise RequestRefused("not_closable") from None
+            closed = State.CLOSED
+        self._sessions.sweep()  # forgets it and asks for its revoke now
         return {"state": closed.value, "closed_by": "close"}
 
     def extension_request(self, args: Mapping[str, object]) -> object:

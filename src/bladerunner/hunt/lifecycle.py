@@ -37,6 +37,7 @@ class Event(str, Enum):
     CONTINUE_HUNT = "continue_hunt"
     TTL_EXPIRED = "ttl_expired"
     ABORT = "abort"
+    CLOSE = "close"
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,8 @@ _RAW: dict[tuple[State, Event], Transition] = {
     (State.PREPARING, Event.SENSORS_READY): Transition(State.OBSERVING),
     (State.OBSERVING, Event.PROPOSE): Transition(State.PROPOSAL),
     (State.PROPOSAL, Event.REJECT): Transition(State.OBSERVING),
+    # A normal close for observe (ADR-017): from observing only, and it runs the after-pass.
+    (State.OBSERVING, Event.CLOSE): Transition(State.CLOSED),
     # A signed promotion to enforce (ADR-015): the mode changes, never the state.
     (State.OBSERVING, Event.PROMOTE): Transition(State.OBSERVING),
     (State.PROPOSAL, Event.PROMOTE): Transition(State.PROPOSAL),

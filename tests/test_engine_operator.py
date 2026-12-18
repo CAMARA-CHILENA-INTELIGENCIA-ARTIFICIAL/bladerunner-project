@@ -541,9 +541,11 @@ def test_a_session_that_vanishes_mid_command_is_no_session(
     rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session_id = rig.start("observe")
+    # A close in preparing is still an abort (ADR-017 item 3), the call that can find it gone.
+    preparing = rig.call("session.open", **OPEN, mode="observe", policy=None)["session_id"]
     monkeypatch.setattr(rig.sessions, "abort", _boom(KeyError(session_id)))
     monkeypatch.setattr(rig.sessions, "extend", _boom(KeyError(session_id)))
-    assert refused(rig, "session.close", session_id=session_id, actor="alice") == "no_session"
+    assert refused(rig, "session.close", session_id=preparing, actor="alice") == "no_session"
     assert (
         refused(
             rig,

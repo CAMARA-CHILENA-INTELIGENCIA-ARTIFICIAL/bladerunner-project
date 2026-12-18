@@ -883,6 +883,11 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
                 raise TransitionRejected("the session was closed during the transition")
             return reached
 
+    def close(self, *, actor: str, detail: str = "") -> State:
+        """Close an observing session normally (``close``, ADR-017): the after-pass runs, then the
+        evidence is sealed. Anywhere else it raises ``TransitionRejected`` and records why."""
+        return self.apply(Event.CLOSE, actor=actor, detail=detail)
+
     def open_proposal(
         self,
         draft: ProposalDraft,
