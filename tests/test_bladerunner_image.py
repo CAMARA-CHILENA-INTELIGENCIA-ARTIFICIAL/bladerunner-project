@@ -3,8 +3,9 @@
 """The ``bladerunner`` image (ADR-014): one image for controller, engine, granter and
 actuator. The base is pinned by digest and ``openssh-client`` by its exact apt version, both in
 ``deploy/pins.json``, which ``scripts/k8s_pins.py`` checks; Python packages are installed from a
-hashed requirements file that matches the gate's lock; the user is not root; ``vendor/`` is not
-copied. A ``docker`` test builds it and looks inside."""
+hashed requirements file that matches the gate's lock; the user is not root; of ``vendor/`` only
+CCHIA's skill folder is copied, to ``/opt/cchia`` (ADR-017). A ``docker`` test builds it and looks
+inside."""
 
 from __future__ import annotations
 
@@ -104,6 +105,9 @@ def test_python_packages_come_from_a_hashed_lock_that_matches_the_gate() -> None
     assert all("--hash=sha256:" in block for block in blocks if "==" in block)
 
 
+CCHIA_COPY = "COPY vendor/cchia-security-skills/seguridad-ia-cchia /opt/cchia"
+
+
 def test_the_image_runs_as_a_user_that_is_not_root_and_copies_no_vendor() -> None:
     lines = _instructions()
     users = [line.split()[1] for line in lines if line.upper().startswith("USER ")]
@@ -111,7 +115,9 @@ def test_the_image_runs_as_a_user_that_is_not_root_and_copies_no_vendor() -> Non
     copies = [line for line in lines if line.upper().startswith(("COPY ", "ADD "))]
     assert copies
     assert not any(line.upper().startswith("ADD ") for line in copies)
-    assert not any(re.search(r"\s\.\s", f" {line} ") or "vendor" in line for line in copies)
+    assert not any(re.search(r"\s\.\s", f" {line} ") for line in copies)
+    # Of vendor/, only CCHIA's skill folder (ADR-017).
+    assert [line for line in copies if "vendor" in line] == [CCHIA_COPY]
 
 
 @pytest.mark.docker
@@ -147,6 +153,11 @@ def test_the_image_builds_and_holds_what_the_processes_need() -> None:
         print(importlib.util.find_spec("setuptools") is None)
         import bladerunner.controller.processes, bladerunner.hunt.redaction_worker
         print(any("vendor" in name for name in os.listdir("/")))
+        # CCHIA (ADR-017): root-owned, its venv has no pip, kubectl is 0755.
+        kubectl = os.stat("/opt/cchia-bin/kubectl")
+        print(kubectl.st_uid, oct(stat.S_IMODE(kubectl.st_mode)))
+        print(os.stat("/opt/cchia/scripts/cchia.py").st_uid, os.path.isfile("/opt/cchia-venv/bin/python"))
+        print(os.path.exists("/opt/cchia-venv/bin/pip"))
         """
     )
     inside = subprocess.run(  # nosec B603 - fixed arguments
@@ -157,7 +168,9 @@ def test_the_image_builds_and_holds_what_the_processes_need() -> None:
         check=False,
     )
     assert inside.returncode == 0, inside.stderr
-    uid, ssh_keygen, scripts, no_setuptools, vendor = inside.stdout.splitlines()
+    uid, ssh_keygen, scripts, no_setuptools, vendor, kubectl, entry, pip = (
+        inside.stdout.splitlines()
+    )
     assert uid != "0"
     assert ssh_keygen == "0 0o755"
     assert scripts == str(
@@ -171,3 +184,53 @@ def test_the_image_builds_and_holds_what_the_processes_need() -> None:
     )
     assert no_setuptools == "True"
     assert vendor == "False"
+    assert kubectl == "0 0o755"
+    assert entry == "0 True"
+    assert pip == "False"
+    _check_cchia_inside(docker, tag)
+
+
+def _check_cchia_inside(docker: str, tag: str) -> None:
+    """The image's ``/opt/cchia`` holds exactly the submodule's skill folder, byte for byte (the
+    pinned commit: ``tests/test_cchia_vendor.py``); its venv runs CCHIA; kubectl is the pin."""
+    import hashlib
+
+    skill = ROOT / "vendor" / "cchia-security-skills" / "seguridad-ia-cchia"
+    listed = subprocess.run(  # nosec B603, B607 - fixed argv, git found on PATH
+        ["git", "ls-files", "-z"], cwd=skill, capture_output=True, check=True
+    ).stdout.decode("utf-8")
+    expected = {
+        name: hashlib.sha256((skill / name).read_bytes()).hexdigest()
+        for name in listed.split("\0")
+        if name
+    }
+    script = textwrap.dedent(
+        """
+        import hashlib, json, os, subprocess
+        found = {}
+        for folder, _, names in os.walk("/opt/cchia"):
+            for name in names:
+                path = os.path.join(folder, name)
+                with open(path, "rb") as handle:
+                    found[os.path.relpath(path, "/opt/cchia")] = hashlib.sha256(handle.read()).hexdigest()
+        with open("/opt/cchia-bin/kubectl", "rb") as handle:
+            kubectl = hashlib.sha256(handle.read()).hexdigest()
+        imported = subprocess.run(
+            ["/opt/cchia-venv/bin/python", "-I", "-c", "import yaml, jsonschema"], check=False
+        ).returncode
+        print(json.dumps({"files": found, "kubectl": kubectl, "imported": imported}))
+        """
+    )
+    inside = subprocess.run(  # nosec B603 - fixed arguments
+        [docker, "run", "--rm", "--entrypoint", "python", tag, "-I", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert inside.returncode == 0, inside.stderr
+    seen = json.loads(inside.stdout)
+    assert seen["files"] == expected
+    lock = json.loads((ROOT / "spikes" / "containment" / "pins.json").read_text(encoding="utf-8"))
+    assert "sha256:" + seen["kubectl"] == lock["downloads"]["kubectl-linux-amd64"]["sha256"]
+    assert seen["imported"] == 0

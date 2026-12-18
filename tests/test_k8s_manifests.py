@@ -1238,7 +1238,7 @@ def _dockerfile_instructions() -> list[str]:
     text = (ROOT / "deploy" / "images" / "bladerunner" / "Dockerfile").read_text(encoding="utf-8")
     joined = re.sub(r"\\\r?\n", " ", text)
     return [
-        " ".join(line.split())
+        line.strip()
         for line in joined.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]

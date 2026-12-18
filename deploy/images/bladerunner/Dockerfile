@@ -2,8 +2,9 @@
 # different command. Build from the repository root:
 #   docker build -f deploy/images/bladerunner/Dockerfile -t bladerunner:<version> .
 # Pins (deploy/pins.json, checked by scripts/k8s_pins.py): the base by digest, openssh-client by
-# its exact apt version, the Python packages by hash. .dockerignore keeps vendor/, .ai/, .git/
-# and the local environments out of the context; only what is named below is copied.
+# its exact apt version, the Python packages by hash. .dockerignore keeps vendor/ (but CCHIA's
+# skill folder), .ai/, .git/ and the local environments out of the context; only what is named
+# below is copied.
 FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -18,6 +19,20 @@ RUN apt-get update \
 
 COPY deploy/images/bladerunner/requirements.txt /tmp/requirements.txt
 RUN pip install --require-hashes --only-binary=:all: -r /tmp/requirements.txt
+
+# The CCHIA Security Compiler that the engine runs in each session (ADR-017), all owned by root:
+# the submodule's skill folder at the pinned commit (vendor/cchia-security-skills.pin), its own
+# venv from requirements-cchia.txt (wheels only, by hash, no pip left in it), and the kubectl of
+# the tool lock (spikes/containment/pins.json, the pin of bladerunner/cchia/k8s_pins.json).
+COPY vendor/cchia-security-skills/seguridad-ia-cchia /opt/cchia
+COPY requirements-cchia.txt /tmp/requirements-cchia.txt
+RUN python -m venv --without-pip /opt/cchia-venv \
+    && pip --python /opt/cchia-venv/bin/python install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements-cchia.txt \
+    && rm /tmp/requirements-cchia.txt
+RUN mkdir /opt/cchia-bin \
+    && python -c "import urllib.request; urllib.request.urlretrieve('https://dl.k8s.io/release/v1.36.1/bin/linux/amd64/kubectl', '/opt/cchia-bin/kubectl')" \
+    && echo "629d3f410e09bf49b64ae7079f7f0bda1191efed311f7d37fdbab0ad5b0ec2b7  /opt/cchia-bin/kubectl" | sha256sum --check --strict - \
+    && chmod 0755 /opt/cchia-bin/kubectl
 
 # The package only: no dependency resolution, no index, no build isolation.
 COPY pyproject.toml README.md LICENSE NOTICE /build/
