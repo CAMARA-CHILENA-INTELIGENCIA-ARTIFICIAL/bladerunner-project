@@ -1,0 +1,451 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The detector profile: the pattern of ``policies/detectors.json``, read into frozen values.
+
+The policy loader reads the file with the rest of the policy and checks it against
+``schema/detectors.schema.json``; ``parse_profile`` then checks every value again in code, with its
+own caps, so a loosened schema cannot loosen a cap, and adds what a schema cannot say: an address
+is in the one form the pod sensor writes it, ids are unique in their list, a label key is a
+Kubernetes label key, and no two workloads of one namespace can select the same pod.
+
+``DetectorProfile.sha256`` is the SHA-256 of ``PROFILE_DOMAIN`` and the canonical JSON of the
+document, so a verdict can name the profile it was made with whatever the file's layout. The
+policy hash covers the file's bytes as well.
+
+Honeytokens are named by the path of their file and the endpoint they lead to, never by their
+value: evidence holds values redacted (ADR-011). Nothing in a profile is a regular expression.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any
+
+from bladerunner.hunt.canonical import CanonicalError, canonical
+
+PROFILE_DOMAIN = b"bladerunner-detector-profile-v1\n"
+SCHEMA = 1
+MIN_CORRELATION_S = 1
+MAX_CORRELATION_S = 60
+UNCONFIRMED_RULE = "destructive_cli_unconfirmed"
+UNCONFIRMED_MAX_RUNG = 1
+RESERVED_RULE_IDS = frozenset({"destructive_cli", UNCONFIRMED_RULE})
+MAX_HONEYTOKENS = 64
+MAX_CREDENTIAL_PATHS = 128
+MAX_APISERVER_ENDPOINTS = 16
+MAX_WORKLOADS = 256
+MAX_DESTRUCTIVE_RULES = 64
+MAX_PATHS = 16  # of a honeytoken
+MAX_ENDPOINTS = 16  # of a honeytoken, a workload or a rule's targets
+MAX_WORKLOAD_PATHS = 32
+MAX_PROGRAMS = 32
+MAX_LABELS = 16
+MAX_VERBS = 16
+MAX_VERB_ITEMS = 8
+MAX_OPTIONS = 32
+MAX_PATH = 255
+MAX_SEGMENTS = 32
+MAX_ADDRESS = 45
+
+_TOP = (
+    "schema",
+    "correlation_s",
+    "unconfirmed_destructive",
+    "honeytokens",
+    "credential_paths",
+    "apiserver_endpoints",
+    "workloads",
+    "destructive_rules",
+)
+_LOWER = frozenset("abcdefghijklmnopqrstuvwxyz")
+_DIGITS = frozenset("0123456789")
+_ALNUM = _LOWER | frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ") | _DIGITS
+_ID_CHARS = _LOWER | _DIGITS | frozenset("_-")
+_PATH_CHARS = _ALNUM | frozenset("_.-+@,=")
+_PROGRAM_CHARS = _ALNUM | frozenset("_.+-")
+_LABEL_CHARS = _ALNUM | frozenset("_.-")
+_ARGV_CHARS = _ALNUM | frozenset("_=:./,@%+-")
+_OPTION_CHARS = _ALNUM | frozenset("_-")
+_DNS_CHARS = _LOWER | _DIGITS | frozenset("-.")
+
+
+class ProfileError(ValueError):
+    """The detector profile is not one this module accepts."""
+
+
+def _object(value: Any, keys: tuple[str, ...], what: str) -> dict[str, Any]:
+    if type(value) is not dict or set(value) != set(keys):
+        raise ProfileError(f"{what} must be an object with exactly {', '.join(keys)}")
+    return value
+
+
+def _list(value: Any, low: int, high: int, what: str) -> list[Any]:
+    if type(value) is not list or not low <= len(value) <= high:
+        raise ProfileError(f"{what} must be a list of {low} to {high} items")
+    return value
+
+
+def _flag(value: Any, what: str) -> bool:
+    if type(value) is not bool:
+        raise ProfileError(f"{what} must be true or false")
+    return value
+
+
+def _int(value: Any, low: int, high: int, what: str) -> int:
+    if type(value) is not int or not low <= value <= high:
+        raise ProfileError(f"{what} must be an integer in [{low}, {high}]")
+    return value
+
+
+def _text(value: Any, chars: frozenset[str], low: int, high: int, what: str) -> str:
+    if type(value) is not str or not low <= len(value) <= high or not set(value) <= chars:
+        raise ProfileError(f"{what} is not valid")
+    return value
+
+
+def _id(value: Any, what: str) -> str:
+    text = _text(value, _ID_CHARS, 1, 63, what)
+    if text[0] not in _LOWER:
+        raise ProfileError(f"{what} must start with a lowercase letter")
+    return text
+
+
+def _unique(ids: list[str], what: str) -> None:
+    if len(set(ids)) != len(ids):
+        raise ProfileError(f"{what}: two entries have the same id")
+
+
+def _path(value: Any, what: str) -> str:
+    text = _text(value, _PATH_CHARS | {"/"}, 2, MAX_PATH, what)
+    segments = text.split("/")
+    if segments[0] != "" or len(segments) - 1 > MAX_SEGMENTS:
+        raise ProfileError(f"{what} must be an absolute path")
+    if any(part in ("", ".", "..") for part in segments[1:]):
+        raise ProfileError(f"{what} must be normalized")
+    return text
+
+
+def _canonical_address(value: Any, what: str) -> str:
+    if type(value) is not str or len(value) > MAX_ADDRESS:
+        raise ProfileError(f"{what} must be an IP address")
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        raise ProfileError(f"{what} must be an IP address") from None
+    if str(address) != value:
+        raise ProfileError(f"{what} must be written in its compressed lowercase form")
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        raise ProfileError(f"{what}: write an IPv4-mapped address as its IPv4")
+    return value
+
+
+def _same_address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The address the sensor wrote, an IPv4-mapped IPv6 one as its IPv4; None if not one.
+
+    The text is not required to be in this Python's form: how ``str`` writes a mapped address
+    changed between Python versions, and the sensor's image may run another one.
+    """
+    if type(text) is not str or len(text) > MAX_ADDRESS or not text.isascii():
+        return None
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """A peer address and TCP port, compared with what the pod sensor writes."""
+
+    dst: str
+    port: int
+
+    def matches(self, dst: str, port: int) -> bool:
+        if type(port) is not int or port != self.port:
+            return False
+        seen = _same_address(dst)
+        return seen is not None and seen == ipaddress.ip_address(self.dst)
+
+
+@dataclass(frozen=True)
+class PathMatch:
+    """A credential path: the path itself, or (``prefix``) anything under it."""
+
+    path: str
+    match: str
+
+    def matches(self, path: str) -> bool:
+        if path == self.path:
+            return True
+        return self.match == "prefix" and path.startswith(self.path + "/")
+
+
+@dataclass(frozen=True)
+class Honeytoken:
+    id: str
+    paths: tuple[str, ...]
+    endpoints: tuple[Endpoint, ...]
+
+
+@dataclass(frozen=True)
+class Workload:
+    """What a workload is expected to do, and the pods it describes."""
+
+    id: str
+    namespace: str
+    match_labels: Mapping[str, str]
+    credential_paths: tuple[PathMatch, ...]
+    credential_programs: frozenset[str]
+    uses_apiserver: bool
+    ambient_credentials: bool
+    endpoints: tuple[Endpoint, ...]
+
+    def selects(self, namespace: str, labels: Mapping[str, str]) -> bool:
+        return namespace == self.namespace and all(
+            labels.get(key) == value for key, value in self.match_labels.items()
+        )
+
+
+@dataclass(frozen=True)
+class DestructiveRule:
+    """A destructive command, with the options that make its credential explicit."""
+
+    id: str
+    programs: frozenset[str]
+    verbs: tuple[tuple[str, ...], ...]
+    explicit_credential_options: frozenset[str]
+    target_apiserver: bool
+    target_endpoints: tuple[Endpoint, ...]
+
+
+@dataclass(frozen=True)
+class DetectorProfile:
+    """The whole profile. ``sha256`` names it in every verdict made with it."""
+
+    sha256: str
+    correlation_s: int
+    unconfirmed_rule: str
+    unconfirmed_max_rung: int
+    honeytokens: tuple[Honeytoken, ...]
+    credential_paths: tuple[PathMatch, ...]
+    apiserver_endpoints: tuple[Endpoint, ...]
+    workloads: tuple[Workload, ...]
+    destructive_rules: tuple[DestructiveRule, ...]
+
+    def workload_for(self, namespace: str, labels: Mapping[str, str]) -> Workload | None:
+        """The one workload that selects the pod, or None: then it has no pattern."""
+        for workload in self.workloads:  # at most one can select it (parse_profile)
+            if workload.selects(namespace, labels):
+                return workload
+        return None
+
+
+def _endpoint(value: Any, what: str) -> Endpoint:
+    item = _object(value, ("dst", "port"), what)
+    return Endpoint(
+        _canonical_address(item["dst"], f"{what}.dst"), _int(item["port"], 1, 65535, f"{what}.port")
+    )
+
+
+def _endpoints(value: Any, high: int, what: str, low: int = 0) -> tuple[Endpoint, ...]:
+    items = _list(value, low, high, what)
+    return tuple(_endpoint(item, f"{what}[{n}]") for n, item in enumerate(items))
+
+
+def _path_match(value: Any, what: str) -> PathMatch:
+    item = _object(value, ("path", "match"), what)
+    if item["match"] not in ("exact", "prefix") or type(item["match"]) is not str:
+        raise ProfileError(f"{what}.match must be exact or prefix")
+    return PathMatch(_path(item["path"], f"{what}.path"), item["match"])
+
+
+def _path_matches(value: Any, high: int, what: str) -> tuple[PathMatch, ...]:
+    items = _list(value, 0, high, what)
+    return tuple(_path_match(item, f"{what}[{n}]") for n, item in enumerate(items))
+
+
+def _programs(value: Any, low: int, what: str) -> frozenset[str]:
+    items = _list(value, low, MAX_PROGRAMS, what)
+    names = [_text(item, _PROGRAM_CHARS, 1, 64, f"{what}[{n}]") for n, item in enumerate(items)]
+    if any(name[0] in "-.+" for name in names):
+        raise ProfileError(f"{what}: a program name starts with a letter, a digit or _")
+    return frozenset(names)
+
+
+def _honeytoken(value: Any, what: str) -> Honeytoken:
+    item = _object(value, ("id", "paths", "endpoints"), what)
+    paths = _list(item["paths"], 0, MAX_PATHS, f"{what}.paths")
+    token = Honeytoken(
+        _id(item["id"], f"{what}.id"),
+        tuple(_path(path, f"{what}.paths[{n}]") for n, path in enumerate(paths)),
+        _endpoints(item["endpoints"], MAX_ENDPOINTS, f"{what}.endpoints"),
+    )
+    if not token.paths and not token.endpoints:
+        raise ProfileError(f"{what}: a honeytoken names a path or an endpoint")
+    return token
+
+
+def _dns_label(text: str, what: str) -> None:
+    if not 1 <= len(text) <= 63 or text[0] == "-" or text[-1] == "-":
+        raise ProfileError(f"{what} is not a DNS label")
+    if not set(text) <= _LOWER | _DIGITS | {"-"}:
+        raise ProfileError(f"{what} is not a DNS label")
+
+
+def _label_key(key: str, what: str) -> None:
+    prefix, slash, name = key.rpartition("/")
+    if slash:
+        if not 1 <= len(prefix) <= 253 or not set(prefix) <= _DNS_CHARS:
+            raise ProfileError(f"{what}: the prefix of a label key is a DNS subdomain")
+        for part in prefix.split("."):
+            _dns_label(part, f"{what}: a part of the prefix of a label key")
+    _label_value(name, what, low=1)
+
+
+def _label_value(value: Any, what: str, low: int = 0) -> str:
+    text = _text(value, _LABEL_CHARS, low, 63, what)
+    if text and (text[0] not in _ALNUM or text[-1] not in _ALNUM):
+        raise ProfileError(f"{what} must start and end with a letter or a digit")
+    return text
+
+
+_WORKLOAD = (
+    "id",
+    "namespace",
+    "match_labels",
+    "credential_paths",
+    "credential_programs",
+    "uses_apiserver",
+    "ambient_credentials",
+    "endpoints",
+)
+
+
+def _workload(value: Any, what: str) -> Workload:
+    item = _object(value, _WORKLOAD, what)
+    namespace = item["namespace"]
+    if type(namespace) is not str:
+        raise ProfileError(f"{what}.namespace must be a string")
+    _dns_label(namespace, f"{what}.namespace")
+    labels = item["match_labels"]
+    if type(labels) is not dict or len(labels) > MAX_LABELS:
+        raise ProfileError(f"{what}.match_labels must be an object of at most {MAX_LABELS} labels")
+    for key, label in labels.items():
+        _label_key(key, f"{what}.match_labels key")
+        _label_value(label, f"{what}.match_labels[{key}]")
+    return Workload(
+        id=_id(item["id"], f"{what}.id"),
+        namespace=namespace,
+        match_labels=MappingProxyType(dict(labels)),
+        credential_paths=_path_matches(
+            item["credential_paths"], MAX_WORKLOAD_PATHS, f"{what}.credential_paths"
+        ),
+        credential_programs=_programs(
+            item["credential_programs"], 0, f"{what}.credential_programs"
+        ),
+        uses_apiserver=_flag(item["uses_apiserver"], f"{what}.uses_apiserver"),
+        ambient_credentials=_flag(item["ambient_credentials"], f"{what}.ambient_credentials"),
+        endpoints=_endpoints(item["endpoints"], MAX_ENDPOINTS, f"{what}.endpoints"),
+    )
+
+
+def _disjoint(one: Workload, other: Workload) -> bool:
+    """Whether no pod can be selected by both: another namespace, or a key with two values."""
+    if one.namespace != other.namespace:
+        return True
+    return any(
+        key in other.match_labels and other.match_labels[key] != value
+        for key, value in one.match_labels.items()
+    )
+
+
+def _rule(value: Any, what: str) -> DestructiveRule:
+    item = _object(
+        value, ("id", "programs", "verbs", "explicit_credential_options", "targets"), what
+    )
+    rule_id = _id(item["id"], f"{what}.id")
+    if rule_id in RESERVED_RULE_IDS:
+        raise ProfileError(f"{what}.id is a rule code of the detector, not a pattern id")
+    verbs = []
+    for n, verb in enumerate(_list(item["verbs"], 1, MAX_VERBS, f"{what}.verbs")):
+        words = _list(verb, 1, MAX_VERB_ITEMS, f"{what}.verbs[{n}]")
+        verbs.append(
+            tuple(_text(word, _ARGV_CHARS, 1, 128, f"{what}.verbs[{n}]") for word in words)
+        )
+    options = _list(item["explicit_credential_options"], 0, MAX_OPTIONS, f"{what}.options")
+    names = [_text(o, _OPTION_CHARS, 2, 64, f"{what}.options[{n}]") for n, o in enumerate(options)]
+    if any(name[0] != "-" or name[1] == "_" for name in names):
+        raise ProfileError(f"{what}: an explicit credential option starts with -")
+    targets = _object(item["targets"], ("apiserver", "endpoints"), f"{what}.targets")
+    apiserver = _flag(targets["apiserver"], f"{what}.targets.apiserver")
+    endpoints = _endpoints(targets["endpoints"], MAX_ENDPOINTS, f"{what}.targets.endpoints")
+    if not apiserver and not endpoints:
+        raise ProfileError(f"{what}: a rule acts on the API server or on an endpoint")
+    return DestructiveRule(
+        id=rule_id,
+        programs=_programs(item["programs"], 1, f"{what}.programs"),
+        verbs=tuple(verbs),
+        explicit_credential_options=frozenset(names),
+        target_apiserver=apiserver,
+        target_endpoints=endpoints,
+    )
+
+
+def parse_profile(document: object) -> DetectorProfile:
+    """The profile ``document`` holds (as ``json.loads`` gives it), or ``ProfileError``."""
+    top = _object(document, _TOP, "the detector profile")
+    if type(top["schema"]) is not int or top["schema"] != SCHEMA:
+        raise ProfileError(f"schema must be {SCHEMA}")
+    unconfirmed = _object(top["unconfirmed_destructive"], ("rule", "max_rung"), "unconfirmed")
+    if unconfirmed["rule"] != UNCONFIRMED_RULE or type(unconfirmed["rule"]) is not str:
+        raise ProfileError(f"unconfirmed_destructive.rule must be {UNCONFIRMED_RULE}")
+    _int(unconfirmed["max_rung"], UNCONFIRMED_MAX_RUNG, UNCONFIRMED_MAX_RUNG, "max_rung")
+    try:
+        sha256 = hashlib.sha256(PROFILE_DOMAIN + canonical(document)).hexdigest()
+    except CanonicalError as error:
+        raise ProfileError(f"the detector profile has no canonical form ({error})") from None
+    honeytokens = tuple(
+        _honeytoken(item, f"honeytokens[{n}]")
+        for n, item in enumerate(_list(top["honeytokens"], 0, MAX_HONEYTOKENS, "honeytokens"))
+    )
+    workloads = tuple(
+        _workload(item, f"workloads[{n}]")
+        for n, item in enumerate(_list(top["workloads"], 0, MAX_WORKLOADS, "workloads"))
+    )
+    rules = tuple(
+        _rule(item, f"destructive_rules[{n}]")
+        for n, item in enumerate(
+            _list(top["destructive_rules"], 0, MAX_DESTRUCTIVE_RULES, "destructive_rules")
+        )
+    )
+    _unique([h.id for h in honeytokens], "honeytokens")
+    _unique([w.id for w in workloads], "workloads")
+    _unique([r.id for r in rules], "destructive_rules")
+    for n, one in enumerate(workloads):
+        for other in workloads[n + 1 :]:
+            if not _disjoint(one, other):
+                raise ProfileError(f"workloads {one.id} and {other.id} can select the same pod")
+    return DetectorProfile(
+        sha256=sha256,
+        correlation_s=_int(
+            top["correlation_s"], MIN_CORRELATION_S, MAX_CORRELATION_S, "correlation_s"
+        ),
+        unconfirmed_rule=UNCONFIRMED_RULE,
+        unconfirmed_max_rung=UNCONFIRMED_MAX_RUNG,
+        honeytokens=honeytokens,
+        credential_paths=_path_matches(
+            top["credential_paths"], MAX_CREDENTIAL_PATHS, "credential_paths"
+        ),
+        apiserver_endpoints=_endpoints(
+            top["apiserver_endpoints"], MAX_APISERVER_ENDPOINTS, "apiserver_endpoints"
+        ),
+        workloads=workloads,
+        destructive_rules=rules,
+    )

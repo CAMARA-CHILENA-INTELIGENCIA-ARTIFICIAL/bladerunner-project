@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.detectors import verdicts
 from bladerunner.hunt.detectors.verdicts import (
     COVERAGE_SCOPE,
@@ -24,10 +28,6 @@ from bladerunner.hunt.detectors.verdicts import (
     VerdictError,
     cited_events_are_stored,
 )
-from hypothesis import given
-from hypothesis import strategies as st
-
-from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.evidence import EvidenceStore, read_event
 from bladerunner.hunt.session import Mode, Scope, SessionInfo, Trigger
 from tests.hunt_fakes import TEST_POLICY
@@ -62,13 +62,13 @@ def verdict(**changes: Any) -> DetectorVerdict:
 
 
 def no_evidence(**changes: Any) -> DetectorVerdict:
-    return verdict(
-        outcome=Outcome.NO_EVIDENCE,
-        rule=None,
-        pattern_id=None,
-        gaps=("sensor_degraded",),
-        **changes,
-    )
+    base: dict[str, Any] = {
+        "outcome": Outcome.NO_EVIDENCE,
+        "rule": None,
+        "pattern_id": None,
+        "gaps": ("sensor_degraded",),
+    }
+    return verdict(**{**base, **changes})
 
 
 # --- Outcomes ---
@@ -153,17 +153,19 @@ def test_a_detected_verdict_may_carry_gaps() -> None:
         {"gaps": ["sensor_degraded"]},  # a list, not a tuple
         {"evidence_refs": [ref(2)]},
         {"coverage": None},
-        {"coverage": Coverage(from_seq=1, to_seq=3, head_seq=3, head_sha256="x")},
-        {"coverage": Coverage(from_seq=0, to_seq=3, head_seq=3, head_sha256=SHA)},
-        {"coverage": Coverage(from_seq=4, to_seq=3, head_seq=3, head_sha256=SHA)},
-        {"coverage": Coverage(from_seq=1, to_seq=4, head_seq=3, head_sha256=SHA)},
-        {"coverage": Coverage(from_seq=1, to_seq=True, head_seq=3, head_sha256=SHA)},
+        {"coverage_args": {"from_seq": 1, "to_seq": 3, "head_seq": 3, "head_sha256": "x"}},
+        {"coverage_args": {"from_seq": 0, "to_seq": 3, "head_seq": 3, "head_sha256": SHA}},
+        {"coverage_args": {"from_seq": 4, "to_seq": 3, "head_seq": 3, "head_sha256": SHA}},
+        {"coverage_args": {"from_seq": 1, "to_seq": 4, "head_seq": 3, "head_sha256": SHA}},
+        {"coverage_args": {"from_seq": 1, "to_seq": True, "head_seq": 3, "head_sha256": SHA}},
         {"evidence_refs": (ref(4),)},  # past the coverage's head
-        {"gaps": tuple(sorted(GAPS)) + ("sensor_degraded",) * 40},
+        {"gaps": ("sensor_degraded", "nope")},
     ],
 )
 def test_a_malformed_verdict_is_refused(changes: dict[str, Any]) -> None:
     with pytest.raises(VerdictError):
+        if "coverage_args" in changes:
+            verdict(coverage=Coverage(**changes["coverage_args"]))
         verdict(**changes)
 
 
@@ -181,19 +183,31 @@ def test_a_verdict_always_cites_at_least_one_stored_event_with_its_sha256(tmp_pa
     with pytest.raises(VerdictError):
         verdict(evidence_refs=())
     for bad in (
-        EvidenceRef("events/12", SHA),
-        EvidenceRef("events/000002.json", SHA),
-        EvidenceRef("session.json", SHA),
-        EvidenceRef("events/000000", SHA),  # event 0 is session.json, never an event
-        EvidenceRef("detections/000007", SHA),
-        EvidenceRef("events/000002", "A" * 64),
-        EvidenceRef("events/000002", SHA[:-1]),
-        EvidenceRef("events/0000002", SHA),  # seven digits is only for numbers over 999999
+        ("events/12", SHA),
+        ("events/000002.json", SHA),
+        ("session.json", SHA),
+        ("events/000000", SHA),  # event 0 is session.json, never an event
+        ("detections/000007", SHA),
+        ("events/000002", "A" * 64),
+        ("events/000002", SHA[:-1]),
+        ("events/0000002", SHA),  # seven digits is only for numbers over 999999
     ):
         with pytest.raises(VerdictError):
-            verdict(evidence_refs=(bad,))
+            verdict(evidence_refs=(EvidenceRef(*bad),))
     with pytest.raises(VerdictError):
-        verdict(evidence_refs=tuple(ref(1 + n % 3) for n in range(65)))
+        verdict(
+            evidence_refs=tuple(ref(n) for n in range(1, 66)),
+            coverage=Coverage(from_seq=1, to_seq=65, head_seq=65, head_sha256=SHA),
+        )
+    assert (
+        len(
+            verdict(
+                evidence_refs=tuple(ref(n) for n in range(1, 65)),
+                coverage=Coverage(from_seq=1, to_seq=64, head_seq=64, head_sha256=SHA),
+            ).evidence_refs
+        )
+        == 64
+    )
     with pytest.raises(VerdictError):
         verdict(evidence_refs=(ref(2), ref(2, "c" * 64)))  # one event, two hashes
 

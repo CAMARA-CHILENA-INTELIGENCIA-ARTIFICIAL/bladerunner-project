@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.detectors.profile import (
     PROFILE_DOMAIN,
     DetectorProfile,
@@ -20,8 +22,6 @@ from bladerunner.hunt.detectors.profile import (
     ProfileError,
     parse_profile,
 )
-
-from bladerunner.hunt.canonical import canonical
 
 PROFILE_FILE = Path(__file__).resolve().parent.parent / "policies" / "detectors.json"
 
@@ -85,9 +85,11 @@ def test_endpoints_match_the_sensor_forms_of_an_address() -> None:
     canary = Endpoint("10.96.200.10", 8081)
     assert canary.matches("10.96.200.10", 8081)
     assert canary.matches("::ffff:10.96.200.10", 8081)  # a tcp6 socket to an IPv4 peer
+    assert canary.matches("::ffff:a60:c80a", 8081)  # the same, as older Pythons write it
     assert not canary.matches("10.96.200.10", 8080)
     assert not canary.matches("10.96.200.11", 8081)
-    for odd in ("", "x" * 100, "10.96.200.010", "arena-decoy", "10.96.200.10\n"):
+    assert not canary.matches("10.96.200.10", True)  # type: ignore[arg-type]
+    for odd in ("", "x" * 100, "10.96.200.010", "arena-decoy", "10.96.200.10\n", "\u0661.1.1.1"):
         assert not canary.matches(odd, 8081)
     six = Endpoint("fd00::1", 443)
     assert six.matches("fd00::1", 443) and not six.matches("fd00::2", 443)
@@ -133,6 +135,7 @@ BAD: list[tuple[str, tuple[Any, ...], Any]] = [
     ("ip_upper_v6", ("apiserver_endpoints", 0, "dst"), "FD00::1"),
     ("ip_long_v6", ("apiserver_endpoints", 0, "dst"), "fd00:0:0:0:0:0:0:1"),
     ("ip_not_ip", ("apiserver_endpoints", 0, "dst"), "999.1.1.1"),
+    ("ip_mapped", ("apiserver_endpoints", 0, "dst"), "::ffff:a60:1"),
     ("port_zero", ("apiserver_endpoints", 0, "port"), 0),
     ("port_bool", ("apiserver_endpoints", 0, "port"), True),
     ("endpoint_extra", ("apiserver_endpoints", 0, "proto"), "tcp"),

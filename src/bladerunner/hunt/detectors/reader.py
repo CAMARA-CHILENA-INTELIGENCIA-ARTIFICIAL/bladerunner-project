@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The detectors' reader of a session's evidence: only what is new, and only an intact chain.
+
+``EvidenceReader.read_new`` returns the events written since its last call, up to the head that
+``head`` gives (the store's ``chain_head``, which is read under the store's lock, so no event is
+read half written; without it, the files on disk). Each call:
+
+1. reads the last event it returned again and checks it still has the hash it had: a rewritten
+   boundary is tampering;
+2. every ``full_check_every`` calls, checks the whole prefix up to that event (``verify_prefix``):
+   an event rewritten earlier is tampering too;
+3. reads each new event once, checks that it says its number, its session and the hash of the one
+   before, and that the last one read has the hash of the head.
+
+Any failure raises ``EvidenceTampered`` and the reader stays stopped: every later call raises too,
+so no verdict is ever made over evidence that was found altered. A call reads at most
+``max_events`` events; ``Batch.complete`` says whether it reached the head.
+
+Each event is classified as ``windows`` does, but the session's own events (``source ==
+"session"``, as ``sensors_ready``) are kept, because coverage depends on them. An observation is
+kept only if its pair is registered, its payload is a valid normalized event of that pair and its
+acceptance time can be read; otherwise it is returned with a ``gap`` of a fixed vocabulary and no
+payload, never dropped. A batch is in the order of ``timeline`` (where each observation was
+accepted). An observation stored late can be placed before events of an earlier batch: its
+``key`` says where.
+
+What the reader returns from an observation is the suspect's data, bounded by the normalizer: it is
+compared by the detectors, never followed.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from bladerunner.hunt.events.normalizer import REGISTERED_PAIRS
+from bladerunner.hunt.events.schema import validate_event
+from bladerunner.hunt.evidence import REASONS_NOT_STORED, chain_head, read_event, verify_prefix
+from bladerunner.hunt.session import SESSION_ID, EvidenceError
+
+DEFAULT_FULL_CHECK_EVERY = 30  # with a 2 s runner, the whole prefix about once a minute
+DEFAULT_MAX_EVENTS = 4096
+_VERSION = 1
+_SESSION = "session"
+_UNSERIALIZABLE = "unserializable"
+_MARKER_KEYS = frozenset({"type", "reason"})
+_LOST_KEYS = frozenset({"evidence_lost", "fingerprint"})
+_MAX_STAMP = 64
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MICROSECOND = timedelta(microseconds=1)
+
+Head = Callable[[], tuple[int, str]]
+
+
+class EvidenceTampered(EvidenceError):
+    """The evidence is not the chain the reader read, or not a chain at all. It stays stopped."""
+
+
+@dataclass(frozen=True)
+class ReadEvent:
+    """One stored event as a detector sees it.
+
+    ``payload`` is the normalized event of an observation, or what the session wrote about itself;
+    ``None`` when the event could not be classified, and then ``gap`` says why. ``key`` is its
+    place in ``timeline`` order; ``accepted_at`` is in microseconds since the epoch.
+    """
+
+    seq: int
+    sha256: str
+    source: str | None
+    type: str | None
+    key: tuple[int, int, int]
+    accepted_at: int | None
+    payload: Mapping[str, Any] | None
+    gap: str | None
+    sensor: str | None
+
+    @property
+    def ref(self) -> str:
+        return f"events/{self.seq:06d}"
+
+
+@dataclass(frozen=True)
+class Batch:
+    """The events of one read, in ``timeline`` order, and the head they were read up to."""
+
+    events: tuple[ReadEvent, ...]
+    head_seq: int
+    head_sha256: str
+    complete: bool
+
+
+def _positive(name: str, value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive int")
+    return value
+
+
+def _is_link(path: Path) -> bool:
+    try:
+        os.readlink(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+class EvidenceReader:
+    """Reads one session's evidence incrementally. One reader per session; not thread safe."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        head: Head | None = None,
+        full_check_every: int = DEFAULT_FULL_CHECK_EVERY,
+        max_events: int = DEFAULT_MAX_EVENTS,
+    ) -> None:
+        self._path = Path(os.path.abspath(path))
+        if SESSION_ID.fullmatch(self._path.name) is None:
+            raise ValueError("not the folder of a session")
+        self._full_every = _positive("full_check_every", full_check_every)
+        self._max_events = _positive("max_events", max_events)
+        self._head_of: Head = head if head is not None else self._disk_head
+        self._seq = -1  # nothing read yet, not even session.json
+        self._sha = ""
+        self._calls = 0
+        self._stopped = False
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    @property
+    def position(self) -> tuple[int, str]:
+        """The number and hash of the last event read; event 0 is ``session.json``."""
+        return self._seq, self._sha
+
+    def read_new(self) -> Batch:
+        """The events written since the last call. Raises ``EvidenceTampered``, then always."""
+        if self._stopped:
+            raise EvidenceTampered("the evidence was found altered; the reader is stopped")
+        try:
+            return self._read_new()
+        except EvidenceTampered:
+            self._stopped = True
+            raise
+        except (OSError, ValueError, RecursionError, EvidenceError) as exc:
+            self._stopped = True
+            raise EvidenceTampered("the evidence cannot be read as a chain") from exc
+
+    def _disk_head(self) -> tuple[int, str]:
+        return chain_head(self._path)
+
+    def _stop(self, why: str) -> EvidenceTampered:
+        self._stopped = True
+        return EvidenceTampered(why)
+
+    def _read_new(self) -> Batch:
+        self._calls += 1
+        for folder in (self._path, self._path / "events"):
+            if _is_link(folder) or not folder.is_dir():
+                raise self._stop("the evidence folder is missing or is a link")
+        head_seq, head_sha = self._head_of()
+        if type(head_seq) is not int or head_seq < max(self._seq, 0):
+            raise self._stop("the head went back")
+        if self._seq < 0:
+            self._start()
+        else:
+            self._check_boundary()
+        last = min(head_seq, self._seq + self._max_events)
+        events = [self._next() for _ in range(self._seq + 1, last + 1)]
+        complete = last == head_seq
+        if complete and self._sha != head_sha:
+            raise self._stop("the last event is not the head")
+        events.sort(key=lambda event: event.key)
+        return Batch(tuple(events), self._seq, self._sha, complete)
+
+    def _start(self) -> None:
+        digest, content = self._read(0)
+        if content.get("session_id") != self._path.name:
+            raise self._stop("the evidence is of another session")
+        self._seq, self._sha = 0, digest
+
+    def _check_boundary(self) -> None:
+        if self._read(self._seq)[0] != self._sha:
+            raise self._stop("an event already read changed")
+        if self._calls % self._full_every == 0 and (
+            verify_prefix(self._path, self._seq) != self._sha
+        ):
+            raise self._stop("the prefix already read is not intact")
+
+    def _read(self, seq: int) -> tuple[str, dict[str, object]]:
+        name = "session.json" if seq == 0 else f"events/{seq:06d}.json"
+        entry = self._path / name
+        if _is_link(entry) or not entry.is_file():
+            raise self._stop(f"{name} is missing or is a link")
+        return read_event(self._path, seq)
+
+    def _next(self) -> ReadEvent:
+        seq = self._seq + 1
+        digest, content = self._read(seq)
+        link = {"v": _VERSION, "seq": seq, "session_id": self._path.name, "prev_hash": self._sha}
+        if any(
+            content.get(key) != value or content.get(key) is True for key, value in link.items()
+        ):
+            raise self._stop(f"events/{seq:06d} does not follow the event before it")
+        self._seq, self._sha = seq, digest
+        return _classify(seq, digest, content)
+
+
+def _time(stamp: object) -> int | None:
+    """Microseconds since the epoch of an ISO 8601 time with its offset, or None."""
+    if type(stamp) is not str or len(stamp) > _MAX_STAMP:
+        return None
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    if moment.utcoffset() is None:
+        return None
+    return (moment - _EPOCH) // _MICROSECOND
+
+
+def _classify(seq: int, digest: str, content: dict[str, Any]) -> ReadEvent:
+    source, kind, payload = content.get("source"), content.get("type"), content.get("payload")
+    accepted_seq, order = content.get("accepted_seq"), content.get("accepted_order")
+    if type(accepted_seq) is int and type(order) is int:
+        key, stamp = (accepted_seq, 0, order), content.get("accepted_at")
+    else:
+        key, stamp = (seq, 1, 0), content.get("recorded_at")
+    sensor = content.get("sensor")
+    label = source if type(source) is str else None
+    name = kind if type(kind) is str else None
+
+    def event(gap: str | None, kept: Mapping[str, Any] | None, time: int | None) -> ReadEvent:
+        return ReadEvent(
+            seq=seq,
+            sha256=digest,
+            source=label,
+            type=name,
+            key=key,
+            accepted_at=time,
+            payload=kept,
+            gap=gap,
+            sensor=sensor if type(sensor) is str else None,
+        )
+
+    time = _time(stamp)
+    if (
+        kind == _UNSERIALIZABLE
+        and type(payload) is dict
+        and payload.keys() == _MARKER_KEYS
+        and type(payload["reason"]) is str
+        and payload["reason"] in REASONS_NOT_STORED
+    ):
+        return event("event_not_stored", None, time)
+    if type(payload) is dict and payload.keys() == _LOST_KEYS:
+        return event("evidence_lost", None, time)
+    if source == _SESSION:
+        if type(payload) is not dict or time is None:
+            return event("invalid_event", None, time)
+        return event(None, payload, time)
+    if label is None or name is None or (label, name) not in REGISTERED_PAIRS:
+        return event("unregistered_pair", None, time)
+    if (
+        type(payload) is not dict
+        or payload.get("source") != source
+        or payload.get("type") != kind
+        or validate_event(payload)
+    ):
+        return event("invalid_event", None, time)
+    if time is None:
+        return event("invalid_acceptance_time", None, None)
+    return event(None, payload, time)

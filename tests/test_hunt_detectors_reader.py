@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from bladerunner.hunt.detectors import reader as reader_module
-from bladerunner.hunt.detectors.reader import EvidenceReader, EvidenceTampered, ReadEvent
 
 from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.detectors import reader as reader_module
+from bladerunner.hunt.detectors.reader import EvidenceReader, EvidenceTampered, ReadEvent
 from bladerunner.hunt.events.normalizer import normalize
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.session import EvidenceError, Mode, Scope, SessionInfo, Trigger
@@ -107,7 +107,7 @@ def test_the_runner_reads_only_new_evidence_and_verifies_the_prefix(
     monkeypatch.setattr(reader_module, "verify_prefix", counting_prefix)
 
     session_event(store, "sensors_ready")
-    exec_event(store, ["sh", "-c", "true"], 1)
+    exec_event(store, ["sh", "-c", "true"], 2)
     reader = EvidenceReader(tmp_path / ID, head=store.chain_head, full_check_every=2)
     first = reader.read_new()
     assert [e.seq for e in first.events] == [1, 2]
@@ -172,15 +172,23 @@ def test_an_event_that_cannot_be_classified_is_a_gap_never_dropped(
     tmp_path: Path, store: EvidenceStore
 ) -> None:
     store.append("pod", "exec", {"not": "normalized"}, observed=observed(1))  # 1 invalid_event
-    store.append("pod", "dance", normalize("pod", "dance", {}).event, observed=observed(2))  # 2
-    good = normalize("pod", "exec", {"argv": ["id"]}).event
+    store.append(
+        "pod",
+        "dance",
+        normalize("pod", "dance", {}, fingerprint=store.fingerprint).event,
+        observed=observed(2),
+    )  # 2
+    good = normalize("pod", "exec", {"argv": ["id"]}, fingerprint=store.fingerprint).event
     store.append("pod", "exec", good, observed={**observed(3), "accepted_at": "yesterday"})  # 3
     store.append(
         "pod", "exec", {"evidence_lost": "deadline", "fingerprint": "f"}, observed=observed(4)
     )
     store.append("pod", "exec", object(), observed=observed(5))  # unserializable
     store.append(
-        "pod", "net", normalize("pod", "exec", {"argv": ["id"]}).event, observed=observed(6)
+        "pod",
+        "net",
+        normalize("pod", "exec", {"argv": ["id"]}, fingerprint=store.fingerprint).event,
+        observed=observed(6),
     )
     gaps = {
         e.seq: e.gap for e in EvidenceReader(tmp_path / ID, head=store.chain_head).read_new().events
@@ -196,7 +204,7 @@ def test_an_event_that_cannot_be_classified_is_a_gap_never_dropped(
 
 
 def test_the_sensor_that_read_an_event_is_kept(tmp_path: Path, store: EvidenceStore) -> None:
-    event = normalize("pod", "exec", {"argv": ["id"]}).event
+    event = normalize("pod", "exec", {"argv": ["id"]}, fingerprint=store.fingerprint).event
     store.append("pod", "exec", event, observed={**observed(1), "sensor": "br-sensor-x"})
     batch = EvidenceReader(tmp_path / ID, head=store.chain_head).read_new()
     assert batch.events[0].sensor == "br-sensor-x"
