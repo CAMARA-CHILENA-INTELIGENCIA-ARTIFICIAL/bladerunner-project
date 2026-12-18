@@ -1256,6 +1256,7 @@ class PolicyEngine:
         notes: tuple[str, ...] = ()
         if refusal is None and choice is not None and choice.form != WIDE:
             notes = (REPLACEMENT_NOT_COVERED,)
+        notes += tuple(note for note in result.notes if note not in notes)  # the actuator's
         try:
             session.engine_finish(
                 binding,

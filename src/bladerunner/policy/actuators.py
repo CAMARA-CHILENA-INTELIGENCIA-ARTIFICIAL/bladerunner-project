@@ -47,6 +47,8 @@ _DECISION_ID: Final = re.compile(r"^dc-[0-9]{1,9}$")
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 # What an actuator reports for an order whose token was canceled before it started.
 CANCELED: Final = "canceled"
+# The most notes an action's result carries.
+MAX_NOTES: Final = 8
 # What a subclass of GuardedActuator may not redefine.
 SEALED: Final = frozenset({"apply", "revert", "_guard"})
 
@@ -150,16 +152,31 @@ class ActionOrder:
 
 @dataclass(frozen=True)
 class ActionResult:
-    """What an actuator reports. ``detail`` is an identifier code, never free text."""
+    """What an actuator reports. ``detail`` is an identifier code, never free text, and
+    ``notes`` at most ``MAX_NOTES`` distinct codes of what it applied or did not check (the
+    Kubernetes actuator's, such as ``isolation_not_verified``)."""
 
     decision_id: str
     action: ActionName
     ok: bool
     detail: str
+    notes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not _DETAIL.fullmatch(self.detail):
             raise ValueError("detail must be an identifier code")
+        if not valid_notes(self.notes):
+            raise ValueError("notes must be distinct identifier codes")
+
+
+def valid_notes(notes: object) -> bool:
+    """Whether ``notes`` is a tuple of at most ``MAX_NOTES`` distinct identifier codes."""
+    return (
+        type(notes) is tuple
+        and len(notes) <= MAX_NOTES
+        and len(set(notes)) == len(notes)
+        and all(type(n) is str and _DETAIL.fullmatch(n) for n in notes)
+    )
 
 
 class Actuator(Protocol):

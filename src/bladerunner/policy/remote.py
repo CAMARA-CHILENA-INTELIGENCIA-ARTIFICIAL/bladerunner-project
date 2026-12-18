@@ -11,7 +11,8 @@ expiry, the nonce and the target before any call to the cluster (``k8s.actuator`
 
 The transport is plain HTTP from the standard library to ``<url>/v1/orders``, inside the cluster
 and behind a ``NetworkPolicy`` that admits the controller pod only; the MAC gives the integrity.
-The answer must be ``{"ok": bool, "detail": <code>}`` in at most ``MAX_ANSWER_BYTES``. A
+The answer must be ``{"ok": bool, "detail": <code>}``, with the action's ``notes`` (codes) if
+any, in at most ``MAX_ANSWER_BYTES``. A
 connection that cannot be made is known to come before the send (``NotSent``): it raises, and the
 engine records ``actuator_error``. Once connected, the order may have reached the actuator
 process and been applied: no answer within ``timeout_s``, a status other than 200 or an answer
@@ -39,6 +40,7 @@ from bladerunner.policy.actuators import (
     ActionResult,
     CapabilityRefused,
     GuardedActuator,
+    valid_notes,
 )
 from bladerunner.policy.capability import ACTION_DEADLINE_S, ACTUATOR_CLIENT_TIMEOUT_S
 from bladerunner.policy.isolation import IsolationChoice
@@ -80,15 +82,28 @@ def post_envelope(host: str, port: int, envelope: bytes, timeout_s: float) -> tu
     Raises for no answer within ``timeout_s``, a status other than 200, an answer over
     ``MAX_ANSWER_BYTES`` or one that is not ``{"ok": bool, "detail": <code>}``.
     """
+    ok, detail, _ = post_action_envelope(host, port, envelope, timeout_s)
+    return ok, detail
+
+
+def post_action_envelope(
+    host: str, port: int, envelope: bytes, timeout_s: float
+) -> tuple[bool, str, tuple[str, ...]]:
+    """``post_envelope`` for the actuator: its answer may also carry ``notes``, a list of at
+    most ``MAX_NOTES`` distinct codes. Any other key, or notes of another shape, is malformed."""
     answer = _post(host, port, envelope, timeout_s)
     if (
         type(answer) is not dict
+        or not set(answer) <= {"ok", "detail", "notes"}
         or type(answer.get("ok")) is not bool
         or type(answer.get("detail")) is not str
         or not _DETAIL.fullmatch(answer["detail"])
     ):
         raise ValueError("the receiver's answer is malformed")
-    return answer["ok"], answer["detail"]
+    notes = answer.get("notes", [])
+    if type(notes) is not list or not valid_notes(tuple(notes)):
+        raise ValueError("the receiver's notes are malformed")
+    return answer["ok"], answer["detail"], tuple(notes)
 
 
 def post_grant_envelope(
@@ -195,10 +210,12 @@ class RemoteActuator(GuardedActuator):
         if order.signed is None:
             raise CapabilityRefused("no_signed_order")
         try:
-            ok, detail = post_envelope(self._host, self._port, order.signed, self._timeout_s)
+            ok, detail, notes = post_action_envelope(
+                self._host, self._port, order.signed, self._timeout_s
+            )
         except NotSent:
             raise  # before the send: the engine records ``actuator_error``
         except Exception:  # noqa: BLE001 - sent, or may have been: possibly applied
             logger.error("%s: no usable answer from the actuator process", order.decision_id)
             return ActionResult(order.decision_id, self.action, False, REMOTE_UNANSWERED)
-        return ActionResult(order.decision_id, self.action, ok, detail)
+        return ActionResult(order.decision_id, self.action, ok, detail, notes)

@@ -64,6 +64,19 @@ from bladerunner.k8s.contain import (
     ContainClient,
     ScopedCluster,
 )
+from bladerunner.k8s.isolate import (
+    ENDED_PHASES,
+    ESTABLISHED_CONNECTIONS_MAY_PERSIST,
+    ISOLATE_NETWORK,
+    ISOLATION_APPLIED,
+    ISOLATION_NOT_VERIFIED,
+    ISOLATION_POLICY_APPLIED,
+    LABEL_NOT_APPLICABLE,
+    PARTIAL_LABEL_FAILED_ISOLATED,
+    PARTIAL_LABEL_FAILED_NOT_ISOLATED,
+    QUARANTINE_LABEL_APPLIED,
+    TARGET_ENDED,
+)
 from bladerunner.k8s.receiver import (
     MAX_HANDLERS,
     READ_DEADLINE_S,
@@ -75,6 +88,7 @@ from bladerunner.policy.capability import (
     ACTION_DEADLINE_S,
     CANCEL_ACTION,
     KIND_ACT,
+    WIDE,
     Order,
     OrderKey,
     OrderRefused,
@@ -92,6 +106,7 @@ DECISION_RETENTION_S: Final = 600
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DETAIL_MAX: Final = 64
+MAX_NOTES: Final = 8
 _PARTIAL: Final = "partial_"  # a failure after a write: the cluster may be changed
 DEADLINE_EXCEEDED: Final = "deadline_exceeded"
 ORDER_EXPIRED: Final = "order_expired"
@@ -100,14 +115,23 @@ _SEALED: Final = frozenset({"__init__", "perform", "_perform"})
 
 @dataclass(frozen=True)
 class Outcome:
-    """What the actuator answers: ``detail`` is an identifier code, never free text."""
+    """What the actuator answers: ``detail`` is an identifier code, never free text, and
+    ``notes`` at most ``MAX_NOTES`` distinct codes of what was applied or not checked."""
 
     ok: bool
     detail: str
+    notes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.detail) is not str or not _DETAIL.fullmatch(self.detail):
             raise ValueError("detail must be an identifier code")
+        if (
+            type(self.notes) is not tuple
+            or len(self.notes) > MAX_NOTES
+            or len(set(self.notes)) != len(self.notes)
+            or any(type(n) is not str or not _DETAIL.fullmatch(n) for n in self.notes)
+        ):
+            raise ValueError("notes must be distinct identifier codes")
 
 
 class _Canceled(Exception):
@@ -219,18 +243,23 @@ class KubernetesActuator:
         refusals: list[Exception] = []
         cluster = ScopedCluster(self.__client, order, proceed, landed, refusals.append)
         outcome = self.__run(order, cluster)
+        notes = outcome.notes  # what the hook says it applied: kept once a write had started
         with self.__lock:
             if state.refused:  # whatever the hook returned or swallowed
-                return Outcome(False, "canceled_partial" if state.started else "canceled")
+                if not state.started:
+                    return Outcome(False, "canceled")
+                return Outcome(False, "canceled_partial", notes)
             if stopped:  # the same
-                return Outcome(False, (_PARTIAL if state.started else "") + stopped[0])
+                if not state.started:
+                    return Outcome(False, stopped[0])
+                return Outcome(False, _PARTIAL + stopped[0], notes)
             if outcome.ok and refusals and not state.landed:  # swallowed, and nothing was written
                 return self.__coded(order, refusals[0])
             if not outcome.ok and state.landed and not outcome.detail.startswith(_PARTIAL):
                 # A write returned, or was sent and may have applied (a lost answer, a 5xx, an
                 # unexpected error): the cluster may be changed (rule 5). A refusal (409, 422,
                 # other 4xx) of the only write is a clean failure.
-                return Outcome(False, (_PARTIAL + outcome.detail)[:_DETAIL_MAX])
+                return Outcome(False, (_PARTIAL + outcome.detail)[:_DETAIL_MAX], notes)
         return outcome
 
     def __run(self, order: Order, cluster: ScopedCluster) -> Outcome:
@@ -238,6 +267,8 @@ class KubernetesActuator:
             detail = self._run(order, cluster)
         except Exception as exc:  # noqa: BLE001 - any failure is a failed action, never a crash
             return self.__coded(order, exc)
+        if type(detail) is Outcome:
+            return detail
         if type(detail) is not str or not _DETAIL.fullmatch(detail):
             return Outcome(False, "actuator_bad_result")
         return Outcome(True, detail)
@@ -260,8 +291,9 @@ class KubernetesActuator:
         logger.error("%s: the actuator failed: %s", order.decision_id, type(exc).__name__)
         return Outcome(False, "actuator_error")
 
-    def _run(self, order: Order, cluster: ScopedCluster) -> str:
-        """The action: return a detail code. Reach the cluster through ``cluster`` only."""
+    def _run(self, order: Order, cluster: ScopedCluster) -> str | Outcome:
+        """The action: return a detail code (a success), or an ``Outcome`` with its notes. Reach
+        the cluster through ``cluster`` only."""
         raise NotImplementedError
 
 
@@ -283,23 +315,73 @@ class QuarantineLabelActuator(KubernetesActuator):
     actions = frozenset({QUARANTINE_ACTION})
 
     def _run(self, order: Order, cluster: ScopedCluster) -> str:
-        label = QUARANTINE_LABEL.replace("~", "~0").replace("/", "~1")
-        try:
-            cluster.patch_pod(
-                [{"op": "add", "path": f"/metadata/labels/{label}", "value": order.session_id}]
-            )
-        except Unprocessable:  # no labels map, or another uid: both are tested again
-            cluster.patch_pod(
-                [
-                    {"op": "test", "path": "/metadata/labels", "value": None},
-                    {
-                        "op": "add",
-                        "path": "/metadata/labels",
-                        "value": {QUARANTINE_LABEL: order.session_id},
-                    },
-                ]
-            )
+        _label(order, cluster)
         return "quarantined"
+
+
+def _label(order: Order, cluster: ScopedCluster) -> None:
+    """The quarantine label on the target pod (see ``QuarantineLabelActuator``)."""
+    label = QUARANTINE_LABEL.replace("~", "~0").replace("/", "~1")
+    try:
+        cluster.patch_pod(
+            [{"op": "add", "path": f"/metadata/labels/{label}", "value": order.session_id}]
+        )
+    except Unprocessable:  # no labels map, or another uid: both are tested again
+        cluster.patch_pod(
+            [
+                {"op": "test", "path": "/metadata/labels", "value": None},
+                {
+                    "op": "add",
+                    "path": "/metadata/labels",
+                    "value": {QUARANTINE_LABEL: order.session_id},
+                },
+            ]
+        )
+
+
+class IsolateActuator(KubernetesActuator):
+    """``isolate_network`` (rung 2; ADR-016 items 1, 5, 7 and 11): the session's isolation policy
+    in the order's form, then the quarantine label. The deployed actuator.
+
+    The policy comes first: the wide form acts on its creation, so ``ScopedCluster.isolate``
+    reads the pod's uid right before it, and builds the object itself. An identical policy of the
+    session's own is taken as made; another under that name is ``isolation_policy_differs``, with
+    nothing written. Then the label, as ``QuarantineLabelActuator`` writes it. If it fails, the
+    action is ``partial_label_failed_isolated`` in the wide form (the policy covers the pod by
+    its hash) and ``partial_label_failed_not_isolated`` in the narrow one. A target that already
+    ended (``Failed``, ``Succeeded``: an evicted pod keeps its object and uid) gets the wide
+    policy, which covers its replacement, and no label (``target_ended``,
+    ``label_not_applicable``); in the narrow form it gets nothing (``target_ended``), since that
+    policy would select no pod.
+
+    Every result after the policy says ``isolation_policy_applied``,
+    ``established_connections_may_persist`` (a Calico Deny does not cut what was established) and
+    ``isolation_not_verified``: what was applied, never that it held. Checking it is a later
+    step of the engine.
+    """
+
+    actions = frozenset({ISOLATE_NETWORK})
+
+    def _run(self, order: Order, cluster: ScopedCluster) -> Outcome:
+        isolation = order.isolation
+        wide = isolation is not None and isolation.form == WIDE
+        status = cluster.read_pod().get("status")
+        phase = status.get("phase") if type(status) is dict else None
+        ended = phase in ENDED_PHASES
+        if ended and not wide:
+            return Outcome(False, TARGET_ENDED)
+        cluster.isolate()
+        applied = [ISOLATION_POLICY_APPLIED]
+        tail = (ESTABLISHED_CONNECTIONS_MAY_PERSIST, ISOLATION_NOT_VERIFIED)
+        if ended:
+            notes = (*applied, TARGET_ENDED, LABEL_NOT_APPLICABLE, *tail)
+            return Outcome(True, ISOLATION_APPLIED, notes)
+        try:
+            _label(order, cluster)
+        except Exception:  # noqa: BLE001 - the policy is there: the action is partial
+            failed = PARTIAL_LABEL_FAILED_ISOLATED if wide else PARTIAL_LABEL_FAILED_NOT_ISOLATED
+            return Outcome(False, failed, (*applied, *tail))
+        return Outcome(True, ISOLATION_APPLIED, (*applied, QUARANTINE_LABEL_APPLIED, *tail))
 
 
 def make_server(

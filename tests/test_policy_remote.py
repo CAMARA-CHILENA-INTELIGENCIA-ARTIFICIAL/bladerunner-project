@@ -496,11 +496,13 @@ def test_remote_actuator_timeout_exceeds_the_action_deadline(
 
     waits: list[float] = []
 
-    def post(host: str, port: int, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
+    def post(
+        host: str, port: int, envelope: bytes, timeout_s: float
+    ) -> tuple[bool, str, tuple[str, ...]]:
         waits.append(timeout_s)
-        return True, "done"
+        return True, "done", ()
 
-    monkeypatch.setattr(remote, "post_envelope", post)
+    monkeypatch.setattr(remote, "post_action_envelope", post)
     actuator = RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, "http://127.0.0.1:1")
     rig = Rig(actuators=[actuator], order_key=K_ACT)
     assert rig.engine.execute(_decided(rig)).ok

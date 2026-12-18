@@ -45,7 +45,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Protocol
 
-from bladerunner.k8s.client import ApiError
+from bladerunner.k8s.client import ApiError, Conflict
 from bladerunner.k8s.contain_scope import (
     MALFORMED,
     TARGET_RECREATED,
@@ -56,6 +56,13 @@ from bladerunner.k8s.contain_scope import (
     metadata_of,
     pod_path,
     scales_deployment,
+)
+from bladerunner.k8s.isolate import (
+    ISOLATION_POLICY_DIFFERS,
+    isolation_policy,
+    policies_path,
+    policy_name,
+    same_policy,
 )
 from bladerunner.policy.capability import (
     WIDE,
@@ -175,7 +182,7 @@ class ScopedCluster:
 
     Its two attributes are the checked calls themselves: there is no unchecked one to reach."""
 
-    __slots__ = ("_read", "_write")
+    __slots__ = ("_isolate", "_read", "_write")
 
     def __init__(
         self,
@@ -245,6 +252,23 @@ class ScopedCluster:
                 refused(exc)
                 raise
 
+        def sent(call: Callable[[], dict[str, Any]], *, conflict_refused: bool = True) -> Any:
+            """A write: told to ``landed`` unless the API refused it (rules 5 and 6)."""
+            proceed(True)  # right before the call
+            try:
+                result = call()
+            except ApiError as exc:
+                if not 400 <= exc.status < 500 or exc.status == 408:
+                    landed()
+                elif conflict_refused or not isinstance(exc, Conflict):
+                    refused(exc)  # the API refused it: this write changed nothing
+                raise
+            except BaseException:
+                landed()
+                raise
+            landed()
+            return result
+
         def write(part: str, ops: Ops) -> dict[str, Any]:
             _check_ops(ops)
             try:
@@ -254,21 +278,35 @@ class ScopedCluster:
                 raise
             path, named = objects[part]
             body: Ops = [{"op": "test", "path": "/metadata/uid", "value": named.uid}, *ops]
-            proceed(True)  # right before the call
-            try:
-                result = client.patch(path, body)
-            except ApiError as exc:
-                if not 400 <= exc.status < 500 or exc.status == 408:
-                    landed()
-                else:
-                    refused(exc)  # the API refused it: this write changed nothing
-                raise
-            except BaseException:
-                landed()
-                raise
-            landed()
+            result: dict[str, Any] = sent(lambda: client.patch(path, body))
             return result
 
+        def isolate() -> str:
+            wanted = isolation_policy(order.session_id, namespace, isolation)
+            try:
+                check(_POD)
+                fetch(_POD)  # the wide form acts on creation: the pod's uid right before it
+            except ScopeRefused:
+                malformed = ActionRefused(MALFORMED)
+                refused(malformed)
+                raise malformed from None
+            except ActionRefused as exc:
+                refused(exc)
+                raise
+            collection = policies_path(namespace)
+            try:
+                sent(lambda: client.create(collection, wanted), conflict_refused=False)
+            except Conflict:  # one is there already: its own if identical, never overwritten
+                proceed(False)
+                found = client.get(f"{collection}/{policy_name(order.session_id)}")
+                if not same_policy(found, wanted):
+                    differs = ActionRefused(ISOLATION_POLICY_DIFFERS)
+                    refused(differs)
+                    raise differs from None
+                return "present"
+            return "created"
+
+        self._isolate = isolate
         self._read = read
         self._write = write
 
@@ -295,3 +333,10 @@ class ScopedCluster:
     def patch_hpa(self, ops: Ops) -> dict[str, Any]:
         """A JSON patch of the HPA the order names, after a test of its uid."""
         return self._write(_HPA, ops)
+
+    def isolate(self) -> str:
+        """Create the session's isolation policy in the order's form (``k8s.isolate``), after a
+        read of the target pod's uid: ``created``, or ``present`` if an identical one of its own
+        is there. Another policy under that name is ``isolation_policy_differs``, never
+        overwritten. The object is built here: the hook chooses neither its name nor its spec."""
+        return self._isolate()
