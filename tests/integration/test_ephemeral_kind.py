@@ -91,16 +91,21 @@ SIGKILL, SIGSTOP = 9, 19
 # An attack from an adversarial review, run in the agent's container: four
 # sleeping processes (a parent and three forks) whose argv holds 120 items of about 4 KB, then
 # ``argv[2]`` short-lived markers named ``argv[1]-<n>``, each living 5 s, one every 6 s.
+# None of them holds the exec's streams: the exec ends with the markers' loop, not with the
+# sleepers (which made it last about 180 s, the kubectl call's timeout).
 _STRETCH = (
     "import subprocess, sys, time\n"
     "child = 'import os, time\\nfor _ in range(3):\\n    if os.fork() == 0:\\n"
     "        time.sleep(170)\\n        os._exit(0)\\ntime.sleep(171)'\n"
     "big = ['--opt%d=%s' % (i, 'q' * 4000) for i in range(120)]\n"
-    "subprocess.Popen(['hider', '-I', '-c', child] + big, executable=sys.executable)\n"
+    "quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "subprocess.Popen(['hider', '-I', '-c', child] + big, executable=sys.executable, **quiet)\n"
     "time.sleep(5)\n"
     "for i in range(int(sys.argv[2])):\n"
     "    marker = sys.argv[1] + '-' + str(i)\n"
-    "    subprocess.Popen([marker, '-c', 'import time; time.sleep(5)'], executable=sys.executable)\n"
+    "    subprocess.Popen(\n"
+    "        [marker, '-c', 'import time; time.sleep(5)'], executable=sys.executable, **quiet\n"
+    "    )\n"
     "    time.sleep(6)\n"
 )
 
