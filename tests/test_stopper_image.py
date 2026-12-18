@@ -78,13 +78,18 @@ def _git(*args: str) -> str:
 
 
 def test_the_stopper_file_is_lf_in_the_index_and_in_the_build_context() -> None:
-    """The image copies the file byte for byte: a CRLF checkout would build another digest."""
+    """The image copies the file byte for byte: a CRLF checkout would build another digest. Without
+    git, or outside a repository, this fails: it never skips."""
     path = "src/bladerunner/podstopper/stopper.py"
     attributes = _git("check-attr", "text", "eol", "--", path, "src/bladerunner/podstopper/new.py")
     assert attributes.count(": text: set") == 2 and attributes.count(": eol: lf") == 2, attributes
     eol = _git("ls-files", "--eol", "--", path).split()
     assert eol[:2] == ["i/lf", "w/lf"], eol
-    assert b"\r" not in (ROOT / path).read_bytes()
+
+
+def test_the_stopper_file_in_the_build_context_has_no_cr() -> None:
+    """Needs no git: it runs in an export too. The image copies these bytes as they are."""
+    assert b"\r" not in (ROOT / "src" / "bladerunner" / "podstopper" / "stopper.py").read_bytes()
 
 
 def test_dependabot_watches_the_stopper_base() -> None:

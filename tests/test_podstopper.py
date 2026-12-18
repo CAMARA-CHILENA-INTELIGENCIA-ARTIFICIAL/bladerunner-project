@@ -64,9 +64,13 @@ def _process(
     tracer: int = 0,
     timers: str = "",
     fds: dict[int, str] | None = None,
+    thread_fds: dict[int, dict[int, str]] | None = None,
+    dirs: frozenset[int] = frozenset(),
 ) -> Path:
     """A process with its threads (tid to state; the main thread's state is its own), its tracer,
-    its POSIX timers (``/proc/<pid>/timers``) and its descriptors' flags in octal (``fdinfo``)."""
+    its POSIX timers (``/proc/<pid>/timers``) and, for every thread, its descriptors' flags in
+    octal (``task/<tid>/fdinfo``) and the descriptors themselves (``task/<tid>/fd``, a directory
+    for the numbers in ``dirs``). Threads share ``fds`` unless ``thread_fds`` gives one its own."""
     threads = threads if threads is not None else {pid: "S"}
     folder = proc / str(pid)
     (folder / "task").mkdir(parents=True)
@@ -77,18 +81,23 @@ def _process(
         encoding="ascii",
     )
     (folder / "timers").write_text(timers, encoding="ascii")
-    (folder / "fdinfo").mkdir()
-    for fd, flags in (fds if fds is not None else {0: "02", 1: "0100002"}).items():
-        (folder / "fdinfo" / str(fd)).write_text(
-            f"pos:\t0\nflags:\t{flags}\nmnt_id:\t15\nino:\t42\n", encoding="ascii"
-        )
+    shared = fds if fds is not None else {0: "02", 1: "0100002"}
     leader = threads.get(pid, "S")
     (folder / "stat").write_text(_stat_text(pid, leader, start), encoding="ascii")
     for tid, state in threads.items():
-        (folder / "task" / str(tid)).mkdir()
-        (folder / "task" / str(tid) / "stat").write_text(
-            _stat_text(tid, state, start), encoding="ascii"
-        )
+        task = folder / "task" / str(tid)
+        task.mkdir()
+        (task / "stat").write_text(_stat_text(tid, state, start), encoding="ascii")
+        (task / "fdinfo").mkdir()
+        (task / "fd").mkdir()
+        for fd, flags in (thread_fds or {}).get(tid, shared).items():
+            (task / "fdinfo" / str(fd)).write_text(
+                f"pos:\t0\nflags:\t{flags}\nmnt_id:\t15\nino:\t42\n", encoding="ascii"
+            )
+            if fd in dirs:
+                (task / "fd" / str(fd)).mkdir()
+            else:
+                (task / "fd" / str(fd)).write_bytes(b"")
     return folder
 
 
@@ -595,11 +604,15 @@ def test_missing_or_unreadable_fdinfo_or_too_many_descriptors_refuse_to_vouch(
 ) -> None:
     proc = _proc(tmp_path / "missing")
     _stopped_pod(proc)
-    shutil.rmtree(proc / "7" / "fdinfo")
+    shutil.rmtree(proc / "7" / "task" / "7" / "fdinfo")
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    proc = _proc(tmp_path / "nofd")
+    _stopped_pod(proc)
+    (proc / "7" / "task" / "7" / "fd" / "1").unlink()  # fdinfo lists it, fd does not
     assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
     proc = _proc(tmp_path / "noflags")
     _stopped_pod(proc)
-    (proc / "7" / "fdinfo" / "0").write_text("pos:\t0\n", encoding="ascii")
+    (proc / "7" / "task" / "7" / "fdinfo" / "0").write_text("pos:\t0\n", encoding="ascii")
     assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
     proc = _proc(tmp_path / "badflags")
     _stopped_pod(proc, fds={3: "9z"})
@@ -610,6 +623,57 @@ def test_missing_or_unreadable_fdinfo_or_too_many_descriptors_refuse_to_vouch(
     assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_OK
     _process(proc, 8, fds={0: "02", 1: "02"})
     assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED  # 5 in all
+
+
+def test_a_thread_with_its_own_descriptor_table_is_read_too(tmp_path: Path) -> None:
+    """``unshare(CLONE_FILES)`` gives a thread a table of its own, seen only under
+    ``task/<tid>/fdinfo``."""
+    for flags, expected in (("020002", 9), ("02", 0)):
+        proc = _proc(tmp_path / flags)
+        _stopped_pod(proc, threads={7: "S", 8: "S"}, thread_fds={8: {0: "02", 9: flags}})
+        assert _run(proc, "stop", Kernel(proc)) == expected, flags
+    proc = _proc(tmp_path / "missing")
+    _stopped_pod(proc, threads={7: "S", 8: "S"})
+    shutil.rmtree(proc / "7" / "task" / "8" / "fdinfo")
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+
+
+def test_the_descriptor_budget_counts_every_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stopper, "MAX_FDS", 4)
+    proc = _proc(tmp_path / "fits")
+    _stopped_pod(proc, threads={7: "S", 8: "S"}, fds={0: "02", 1: "02"})
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_OK  # 2 threads x 2 descriptors
+    proc = _proc(tmp_path / "over")
+    _stopped_pod(proc, threads={7: "S", 8: "S", 9: "S"}, fds={0: "02", 1: "02"})
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED  # 6 > 4
+
+
+def test_an_open_directory_descriptor_refuses_to_vouch(tmp_path: Path) -> None:
+    """dnotify (``F_NOTIFY``) leaves no mark in ``/proc``: a directory held open is refused."""
+    proc = _proc(tmp_path / "dir")
+    _stopped_pod(proc, fds={0: "02", 3: "02100000"}, dirs=frozenset({3}))
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_ARMED
+    proc = _proc(tmp_path / "file")
+    _stopped_pod(proc, fds={0: "02", 3: "02100000"})
+    assert _run(proc, "stop", Kernel(proc)) == stopper.EXIT_OK
+
+
+def test_the_wake_checks_stop_at_the_deadline_and_at_their_read_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _proc(tmp_path)
+    _stopped_pod(proc, timers=_timer(14) * 4)
+    found = stopper.scan(str(proc), OURS, OWN_PID)
+    assert found is not None
+    assert stopper.armed(str(proc), found, clock=lambda: 0.0, deadline=5.0) is False
+    assert stopper.armed(str(proc), found, clock=lambda: 9.0, deadline=5.0) is True
+    monkeypatch.setattr(stopper, "MAX_ARMED_BYTES", 64)
+    assert stopper.armed(str(proc), found, clock=lambda: 0.0, deadline=5.0) is True
+    assert stopper.MAX_ARMED_BYTES == 64
+    monkeypatch.undo()
+    assert stopper.MAX_ARMED_BYTES == 8 * 1024 * 1024
 
 
 def test_a_traced_process_of_its_uid_or_a_traced_pid_1_refuses_to_vouch(tmp_path: Path) -> None:
@@ -805,6 +869,7 @@ def test_undumpable_fails_closed_without_prctl(monkeypatch: pytest.MonkeyPatch) 
 
     class Fails:
         def prctl(self, *args: object) -> int:
+            assert all(isinstance(a, ctypes.c_ulong) for a in args), args
             return -1
 
     monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: NoPrctl())
@@ -1021,10 +1086,11 @@ class Pod:
         self.tag = uuid.uuid4().hex[:12]
         self.names: list[str] = []
 
-    def start(self, user: str, script: str) -> None:
+    def start(self, user: str, script: str, extra: tuple[str, ...] = ()) -> None:
         name = f"brstoptest-{self.tag}-{len(self.names)}"
         command = [self.docker, "run", "-d", "--rm", "--name", name, "--network", "none",
-                   "--user", user, "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]  # fmt: skip
+                   "--user", user, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                   *extra]  # fmt: skip
         if self.names:
             command += ["--pid", f"container:{self.names[0]}"]
         command += [BASE, "python", "-I", "-B", "-c", script]
@@ -1140,9 +1206,9 @@ while True:
 """
 
 
-def _armed_pod(pod: Pod, script: str) -> None:
+def _armed_pod(pod: Pod, script: str, extra: tuple[str, ...] = ()) -> None:
     pod.start("65535:65535", "import time; time.sleep(300)")
-    pod.start("10001:10001", script)
+    pod.start("10001:10001", script, extra)
     for _ in range(50):
         if pod.count(10001)[0] >= 1:
             break
@@ -1170,3 +1236,47 @@ def test_real_traced_child_is_never_vouched_for(pod: Pod) -> None:
     out = pod.stopper("10001:10001", "stop")
     assert out.returncode in (stopper.EXIT_NOT_ALL, stopper.EXIT_ARMED)
     assert out.returncode != stopper.EXIT_OK
+
+
+# A thread with a descriptor table of its own holds the O_ASYNC pipe. Docker's default seccomp
+# profile refuses unshare, so this workload runs unconfined; a raw clone() without CLONE_FILES gives
+# the same shape under the default profile.
+OWN_TABLE = """
+import ctypes, fcntl, os, threading, time
+libc = ctypes.CDLL(None, use_errno=True)
+def hide():
+    assert libc.unshare(0x400) == 0, ctypes.get_errno()  # CLONE_FILES
+    read, write = os.pipe()
+    fcntl.fcntl(read, fcntl.F_SETOWN, os.getpid())
+    fcntl.fcntl(read, 10, 18)  # F_SETSIG = SIGCONT
+    fcntl.fcntl(read, fcntl.F_SETFL, fcntl.fcntl(read, fcntl.F_GETFL) | os.O_ASYNC)
+    while True:
+        time.sleep(0.01)
+threading.Thread(target=hide, daemon=True).start()
+while True:
+    time.sleep(0.01)
+"""
+DNOTIFY = """
+import fcntl, os, time
+folder = os.open("/tmp", os.O_RDONLY)
+fcntl.fcntl(folder, 10, 18)  # F_SETSIG = SIGCONT
+fcntl.fcntl(folder, fcntl.F_NOTIFY, fcntl.DN_CREATE | fcntl.DN_MODIFY | fcntl.DN_MULTISHOT)
+while True:
+    time.sleep(0.01)
+"""
+
+
+@pytest.mark.docker
+def test_real_o_async_in_a_thread_with_its_own_table_refuses_to_vouch(pod: Pod) -> None:
+    _armed_pod(pod, OWN_TABLE, ("--security-opt", "seccomp=unconfined"))
+    out = pod.stopper("10001:10001", "stop")
+    assert (out.returncode, out.stdout, out.stderr) == (stopper.EXIT_ARMED, b"", b"")
+    assert pod.stopper("10001:10001", "cont").returncode == stopper.EXIT_OK
+
+
+@pytest.mark.docker
+def test_real_dnotify_on_a_directory_refuses_to_vouch(pod: Pod) -> None:
+    _armed_pod(pod, DNOTIFY)
+    out = pod.stopper("10001:10001", "stop")
+    assert (out.returncode, out.stdout, out.stderr) == (stopper.EXIT_ARMED, b"", b"")
+    assert pod.stopper("10001:10001", "cont").returncode == stopper.EXIT_OK
