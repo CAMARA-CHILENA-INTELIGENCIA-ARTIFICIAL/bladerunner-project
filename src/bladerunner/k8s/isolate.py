@@ -40,6 +40,7 @@ PARTIAL_LABEL_FAILED_ISOLATED: Final = "partial_label_failed_isolated"
 PARTIAL_LABEL_FAILED_NOT_ISOLATED: Final = "partial_label_failed_not_isolated"
 # Notes of the action: what was applied and what was not checked.
 ISOLATION_POLICY_APPLIED: Final = "isolation_policy_applied"
+ISOLATION_POLICY_ALREADY_PRESENT: Final = "isolation_policy_already_present"  # none written
 QUARANTINE_LABEL_APPLIED: Final = "quarantine_label_applied"
 LABEL_NOT_APPLICABLE: Final = "label_not_applicable"
 ESTABLISHED_CONNECTIONS_MAY_PERSIST: Final = "established_connections_may_persist"

@@ -138,7 +138,8 @@ k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.y
 # observe RoleBindings, the only ones its policy lets the controller attach through, and the others
 # select nothing narrower than every request.
 for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach \
-  bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes; do
+  bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes \
+  bladerunner-quarantine-label bladerunner-calico-precedence; do
   actions="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.validationActions}' | tr -d '\r')"
   [[ "$actions" == *Deny* ]] || die "the admission policy binding $vapb is missing or does not deny"
   bound="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.policyName}' | tr -d '\r')"
@@ -161,6 +162,25 @@ selector="$(k get validatingadmissionpolicybinding bladerunner-isolation-policy 
 missing="$(k get validatingadmissionpolicybinding bladerunner-isolation-policy \
   -o jsonpath='{.spec.paramRef.parameterNotFoundAction}' | tr -d '\r ')"
 [[ "$missing" == Deny ]] || die "the isolation-policy binding does not deny without a contain Role"
+# ADR-016, third amendment: the quarantine label and Calico precedence bindings select exactly the
+# huntable namespaces of policies/namespaces.json, no fewer.
+huntable="$("$PYTHON" -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))["huntable"], separators=(",", ":")))' \
+  "$(native "$policies/namespaces.json")" | tr -d '\r')"
+for vapb in bladerunner-quarantine-label bladerunner-calico-precedence; do
+  scope="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.matchResources.namespaceSelector.matchExpressions}' | tr -d '\r ')"
+  [[ "$scope" == "[{\"key\":\"kubernetes.io/metadata.name\",\"operator\":\"In\",\"values\":$huntable}]" ]] ||
+    die "the admission policy binding $vapb selects '$scope', not the huntable namespaces $huntable"
+done
+# A Role with a bladerunner.io/mode label made before bladerunner-session-role matched such Roles
+# would block contain grants (or carry a hash of any shape into bladerunner-isolation-policy): every
+# one must be a session's own, br-<session>-<mode>, with a hash only on a contain Role.
+while IFS=' ' read -r ns name mode session hash; do
+  [ -n "$name" ] || continue
+  [[ "$session" =~ ^hs-[0-9a-f]{16}$ && "$mode" =~ ^(observe|contain)$ &&
+    "$name" == "br-$session-$mode" ]] || die "Role $ns/$name has the mode label but is not a session's"
+  [[ -z "$hash" || ( "$mode" == contain && "$hash" =~ ^[a-z0-9]{1,63}$ ) ]] ||
+    die "Role $ns/$name carries a template hash of another shape: $hash"
+done < <(k get roles --all-namespaces -l bladerunner.io/mode -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.metadata.labels.bladerunner\.io/mode}{" "}{.metadata.labels.bladerunner\.io/session}{" "}{.metadata.annotations.bladerunner\.io/pod-template-hash}{"\n"}{end}' | tr -d '\r')
 # E5 and ADR-015 item 5: the observe and contain ClusterRoles of earlier deployments are gone (a
 # session's own Roles replaced them); a server-side apply never prunes them.
 k delete clusterrole bladerunner-session-observe --ignore-not-found

@@ -1,0 +1,64 @@
+# The labels a quarantined pod keeps (ADR-016, third amendment of 2026-12-18). On a pod in a
+# huntable namespace that carries bladerunner.io/quarantine, only the actuator may change or remove
+# that label, and nobody may change, add or remove pod-template-hash: a user with the stock edit
+# role could otherwise reopen a narrow isolation by removing the label, or leave a wide one by
+# removing both (the ReplicaSet then lets the pod go and makes an isolated replacement). It
+# matches pods and pods/status, the two paths that change a pod's labels. Members of
+# system:masters are exempt, so a person can still release a pod by hand (the emergency-shutdown
+# runbook); the cluster's other administrators impersonate that group to do it. Adding the label
+# to a pod that has none is not matched. An evaluation error denies (failurePolicy Fail).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-quarantine-label
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods", "pods/status"]
+  matchConditions:
+    - name: a-quarantined-pod
+      expression: >-
+        has(oldObject.metadata.labels) && 'bladerunner.io/quarantine' in oldObject.metadata.labels
+    - name: not-system-masters
+      expression: "!('system:masters' in request.userInfo.groups)"
+  variables:
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: oldLabels
+      expression: "oldObject.metadata.labels"
+  validations:
+    - expression: >-
+        ('pod-template-hash' in variables.labels) == ('pod-template-hash' in variables.oldLabels) &&
+        (!('pod-template-hash' in variables.oldLabels) ||
+        variables.labels['pod-template-hash'] == variables.oldLabels['pod-template-hash'])
+      message: the pod-template-hash label of a quarantined pod never changes
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-actuator' ||
+        ('bladerunner.io/quarantine' in variables.labels &&
+        variables.labels['bladerunner.io/quarantine'] ==
+        variables.oldLabels['bladerunner.io/quarantine'])
+      message: only the actuator changes or removes the quarantine label of a pod
+---
+# One entry per huntable namespace (policies/namespaces.json), as for the Roles of the controller
+# and the granter.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-quarantine-label
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-quarantine-label
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: ["agents"]

@@ -6,7 +6,9 @@
 # - the selector is exactly the narrow form, bladerunner.io/quarantine == '<session>', or the
 #   wide one, bladerunner.io/quarantine == '<session>' || pod-template-hash == '<hash>', with the
 #   hash the granter wrote into the Role's annotation bladerunner.io/pod-template-hash. A Role
-#   without that annotation admits the narrow form only.
+#   without that annotation admits the narrow form only. The hash's shape is held by
+#   bladerunner-session-role (only the granter makes a mode-labelled Role) and, for a Role made
+#   before that policy, by deploy/kind/up.sh.
 # With no contain Role in the namespace the parameter is not found and the request is denied; with
 # two, the request is checked against each and the other session's fails, so it is denied too.
 # The API resolves the parameter before any match condition, so the policy is narrowed by an
@@ -44,8 +46,7 @@ spec:
     - name: hash
       expression: >-
         has(params.metadata.annotations) &&
-        'bladerunner.io/pod-template-hash' in params.metadata.annotations &&
-        params.metadata.annotations['bladerunner.io/pod-template-hash'].matches('^[a-z0-9]{1,63}$') ?
+        'bladerunner.io/pod-template-hash' in params.metadata.annotations ?
         params.metadata.annotations['bladerunner.io/pod-template-hash'] : ''
     - name: narrow
       expression: >-

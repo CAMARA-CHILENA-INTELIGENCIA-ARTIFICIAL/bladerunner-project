@@ -15,6 +15,8 @@ resources:
   - vap-isolation-policy.yaml
   - vap-isolation-shape.yaml
   - vap-actuator-writes.yaml
+  - vap-quarantine-label.yaml
+  - vap-calico-precedence.yaml
   - configmaps.yaml
   - controller.yaml
   - granter.yaml

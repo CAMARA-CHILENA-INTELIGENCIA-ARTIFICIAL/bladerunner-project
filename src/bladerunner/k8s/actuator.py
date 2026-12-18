@@ -74,6 +74,7 @@ from bladerunner.k8s.isolate import (
     ISOLATE_NETWORK,
     ISOLATION_APPLIED,
     ISOLATION_NOT_VERIFIED,
+    ISOLATION_POLICY_ALREADY_PRESENT,
     ISOLATION_POLICY_APPLIED,
     LABEL_NOT_APPLICABLE,
     PARTIAL_LABEL_FAILED_ISOLATED,
@@ -358,7 +359,8 @@ class IsolateActuator(KubernetesActuator):
     ``label_not_applicable``); in the narrow form it gets nothing (``target_ended``), since that
     policy would select no pod.
 
-    Every result after the policy says ``isolation_policy_applied``,
+    Every result after the policy says ``isolation_policy_applied`` (or
+    ``isolation_policy_already_present`` when an identical one was there and nothing was written),
     ``established_connections_may_persist`` (a Calico Deny does not cut what was established) and
     ``isolation_not_verified``: what was applied, never that it held. Checking it is a later
     step of the engine.
@@ -374,8 +376,10 @@ class IsolateActuator(KubernetesActuator):
         ended = phase in ENDED_PHASES
         if ended and not wide:
             return Outcome(False, TARGET_ENDED)
-        cluster.isolate()
-        applied = [ISOLATION_POLICY_APPLIED]
+        made = cluster.isolate()
+        applied = [
+            ISOLATION_POLICY_APPLIED if made == "created" else ISOLATION_POLICY_ALREADY_PRESENT
+        ]
         tail = (ESTABLISHED_CONNECTIONS_MAY_PERSIST, ISOLATION_NOT_VERIFIED)
         if ended:
             notes = (*applied, TARGET_ENDED, LABEL_NOT_APPLICABLE, *tail)
