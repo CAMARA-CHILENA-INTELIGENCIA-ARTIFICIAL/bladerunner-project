@@ -114,7 +114,9 @@ def _answers(**changes: object) -> dict[str, object]:
         POD_LIST: {"metadata": {}, "items": [_pod(POD.name, POD.uid)]},
     }
     for key, value in changes.items():
-        answers[{"rs": RS_PATH, "deploy": DEPLOY_PATH, "rss": RS_LIST, "pods": POD_LIST}[key]] = value
+        answers[{"rs": RS_PATH, "deploy": DEPLOY_PATH, "rss": RS_LIST, "pods": POD_LIST}[key]] = (
+            value
+        )
     return answers
 
 
@@ -272,7 +274,7 @@ def test_an_error_is_narrow(key: str, error: Exception) -> None:
         ("deploy", {"metadata": {"name": DEPLOY.name, "uid": DEPLOY.uid}, "spec": "x"}),
         ("deploy", _deployment(spec__replicas="1")),
         ("rss", {"items": "x"}),
-        ("pods", {"metadata": {}, "items": [{"metadata": {"name": "x"}}]}),
+        ("pods", {"metadata": {}, "items": [{"metadata": {"name": "x", "ownerReferences": "x"}}]}),
         ("pods", {"metadata": {}, "items": ["x"]}),
     ],
 )
