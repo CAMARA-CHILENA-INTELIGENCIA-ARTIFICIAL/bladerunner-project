@@ -1495,8 +1495,8 @@ Written red first:
 
 - **Date:** 2026-12-15
 - **Status:** accepted (2026-12-15, by delegation of the lead maintainer);
-  item 8 closed on 2026-12-16, after its measurement; items 1 and 3
-  amended on 2026-12-18 (see the amendment at the end)
+  item 8 closed on 2026-12-16, after its measurement; items 1, 3, 5, 6
+  and 7 amended on 2026-12-18 (see the two amendments at the end)
 - **Tasks:** TASK-016 (actuators of rungs 1 and 2), TASK-027 (minimal arena).
   Amends ADR-010 items 3 and 5, ADR-013 items 1, 2, 4, 5 and 6, ADR-014's
   grant table and item 3 (the UID bound through the label) and ADR-015 items 5
@@ -1761,6 +1761,75 @@ now reads:
 
 The stored spec of a Calico policy carries `tier: default`, added by the CRD.
 Comparing a policy with the one the actuator would write ignores that default.
+
+### Amendment (2026-12-18, second): a suspension the suspect can undo by itself
+
+- **Status:** accepted (2026-12-18, by delegation of the lead maintainer)
+- **Task:** TASK-016
+
+**What was found.** Tried in disposable containers against the suspend
+program: before it is stopped, a process can arrange for the kernel to send it
+`SIGCONT` later, with no running process of its own. A POSIX timer, a signal on
+an `O_ASYNC` descriptor fired by outside input (shown with a FIFO written by
+another UID; an established connection, see item 7, was not tried), a
+parent-death signal, and an orphaned stopped process group all worked. A process that wakes, works for 2 ms and stops itself again
+was in state `T` in 198 of 200 samples. Item 7 counted processes that are not
+stopped at the instant of a scan, so it would have reported the suspension as
+held while the agent kept working. A process of the same UID could also stop
+the suspend program itself before its first signal, which then never ends, and
+where `kernel.yama.ptrace_scope` is 0 the suspect can trace the pause process or
+the suspend program (not tried: the test host has scope 1).
+
+**Item 7 now reads, for a suspension:** held needs, in a scan that began after
+the suspend container ended, no process of the pod that is not stopped, and,
+against a baseline the sensor takes in its first such scan, no increase of any
+thread's CPU time (`utime` + `stime`) and none of its voluntary or involuntary
+context switches. Both counters are read and both must stay flat: CPU time
+moves in ticks of about 10 ms, so work shorter than a tick can leave it flat,
+while the context switches cannot. Any of these is `containment_lost`, while
+the session lives:
+- an increase of either counter;
+- a thread or process that appears after the baseline, whoever started it
+  (an `exec` by a person or a debug container included: a person is notified,
+  which is the right answer while the agent is meant to be stopped);
+- a baselined thread that vanishes, turns zombie or changes its start time,
+  since its counters go with it;
+- a process traced by anyone (`TracerPid` not 0), PID 1 included.
+
+PID 1, the pause process, is checked for tracing and for its state, not for its
+counters: it wakes to reap any child that exits, and such an exit is already
+counted above. A pod with an exec probe (liveness, readiness or startup) starts
+a process at every period, so
+its suspension is `not_achievable`, with that reason. A wake that works and
+stops itself again between the end of the suspend container and the sensor's
+first scan is not seen: that gap, at most one sensor interval after the
+container ends, is residual and declared. The rest of item 7 stands.
+
+**Items 5 and 6 gain:**
+- The suspend program makes itself not dumpable before anything else, so a
+  process of the same UID can neither trace it nor read its `/proc` entry.
+- It refuses to vouch for the suspension (exit code of its own, never 0) when it
+  sees a wake-up armed that it can detect: a POSIX timer whose signal is
+  `SIGCONT` or `SIGKILL`, a descriptor with `O_ASYNC`, or any process of its UID,
+  PID 1 included, that is traced. When `/proc/<pid>/timers` or `fdinfo` is
+  missing or cannot be read, it also refuses: absence of data is not "nothing
+  armed", and so is a scan of descriptors that exceeds its bound. On a kernel
+  without the timers file the suspension is therefore never vouched for. This is best effort: a parent-death signal is not visible from
+  `/proc`.
+- The actuator bounds the wait for each suspend or resume container on its own
+  clock (item 11). A container that has not ended by then, or ended killed, is
+  `unverified`, and counts as a spent attempt; it never blocks the resume
+  container.
+- A pod whose node does not declare `ptrace_scope` of at least 1 gives
+  `not_achievable` for the suspension, with that reason. In M1 the declaration
+  is a setting of the deployment, not something the actuator can read.
+
+**Consequences.** A suspension by `SIGSTOP` is not durable against the suspect
+itself: the suspect can prevent it (exit codes that refuse) or undo it later.
+It holds only while something watches, and after close, abort or TTL nothing
+does (item 9). The boundary is the isolation, which comes first and stays. The
+suspect can always force rung 2 instead of rung 1; this is declared in
+`SECURITY.md`, not prevented.
 
 ## How to add an ADR
 
