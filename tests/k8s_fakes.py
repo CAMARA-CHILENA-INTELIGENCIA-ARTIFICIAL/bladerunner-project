@@ -196,7 +196,7 @@ class SpyClient:
 
     A path not in ``answers`` gets ``{}`` (a GET of a role list, an empty list), except a GET of
     one named object, which raises ``NotFound`` as the API's 404 does; an answer that is an
-    exception is raised.
+    exception is raised. A key ``"<METHOD> <path>"`` answers that method only, before ``<path>``.
     """
 
     def __init__(self, answers: Mapping[str, object] | None = None) -> None:
@@ -208,9 +208,10 @@ class SpyClient:
         # A role list nobody set up is empty: the granter and the reaper read the session Roles
         # (E5) wherever they read the session bindings.
         empty = {"items": []} if method == "GET" and path.endswith("/roles") else {}
-        if path not in self.answers and method == "GET" and _NAMED.search(path):
+        key = f"{method} {path}" if f"{method} {path}" in self.answers else path
+        if key not in self.answers and method == "GET" and _NAMED.search(path):
             raise NotFound(404, method)  # the real client: an object that is not there
-        answer = self.answers.get(path, empty)
+        answer = self.answers.get(key, empty)
         if isinstance(answer, BaseException):
             raise answer
         assert isinstance(answer, dict)

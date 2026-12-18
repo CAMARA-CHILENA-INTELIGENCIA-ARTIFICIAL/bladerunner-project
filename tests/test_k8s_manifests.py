@@ -355,7 +355,8 @@ def test_the_granter_binds_no_cluster_role() -> None:
     minimum: holding the Roles' rights would give the granter the logs of, and patch on, every pod),
     and binding it ``bind`` on roles; both are pinned by the ``bladerunner-session-role`` and
     ``-rolebinding`` admission policies. It binds no cluster role, and reads what a contain grant
-    names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs, never more."""
+    names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs, and, to decide the form
+    of the isolation (ADR-016 items 1 and 2), ``list`` pods and ReplicaSets, never more."""
     pairs = _bound_roles(SA_PREFIX + "bladerunner-granter")
     assert {binding["metadata"]["namespace"] for binding, _ in pairs} == set(_huntable())
     for binding, role in pairs:
@@ -371,8 +372,8 @@ def test_the_granter_binds_no_cluster_role() -> None:
         assert verbs_by_resource == {
             "rolebindings": {"create", "delete", "get", "list", "watch"},
             "roles": {"create", "delete", "get", "list", "escalate", "bind"},
-            "pods": {"get"},
-            "replicasets": {"get"},
+            "pods": {"get", "list"},
+            "replicasets": {"get", "list"},
             "deployments": {"get"},
             "horizontalpodautoscalers": {"list"},
         }

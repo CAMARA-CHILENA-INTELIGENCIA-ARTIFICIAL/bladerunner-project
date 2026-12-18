@@ -31,8 +31,46 @@ def test_a_grant_answer_with_a_scope_is_read() -> None:
         True,
         "granted",
         SCOPE,
+        None,
     )
-    assert read_grant_answer({"ok": True, "detail": "revoked"}) == (True, "revoked", None)
+    assert read_grant_answer({"ok": True, "detail": "revoked"}) == (True, "revoked", None, None)
+
+
+WIDE = {"form": "wide", "hash": "5f8c9d7b4", "reason": None}
+NARROW = {"form": "narrow", "hash": None, "reason": "replicas_not_one"}
+
+
+@pytest.mark.parametrize("isolation", [WIDE, NARROW])
+def test_a_grant_answer_with_the_isolation_form_is_read(isolation: dict[str, Any]) -> None:
+    """ADR-016 item 2: the granter's answer carries the form and, for the narrow one, the reason;
+    ``check_isolation`` answers the form alone."""
+    answer = {"ok": True, "detail": "granted", "scope": SCOPE, "isolation": isolation}
+    assert read_grant_answer(answer) == (True, "granted", SCOPE, isolation)
+    checked = {"ok": True, "detail": "checked", "isolation": isolation}
+    assert read_grant_answer(checked) == (True, "checked", None, isolation)
+
+
+@pytest.mark.parametrize(
+    "isolation",
+    [
+        "wide",
+        {"form": "wide", "hash": "5f8c9d7b4"},
+        {"form": "wide", "hash": None, "reason": None},
+        {"form": "wide", "hash": "5f8c9d7b4", "reason": "x"},
+        {"form": "narrow", "hash": "5f8c9d7b4", "reason": "x"},
+        {"form": "narrow", "hash": None, "reason": None},
+        {"form": "narrow", "hash": None, "reason": "Not A Code"},
+        {"form": "both", "hash": None, "reason": "x"},
+    ],
+)
+def test_anything_else_is_not_an_isolation_form(isolation: object) -> None:
+    with pytest.raises(ValueError):
+        read_grant_answer({"ok": True, "detail": "checked", "isolation": isolation})
+
+
+def test_an_isolation_form_comes_with_an_ok_only() -> None:
+    with pytest.raises(ValueError):
+        read_grant_answer({"ok": False, "detail": "no_contain_role", "isolation": NARROW})
 
 
 def _with(**changes: object) -> dict[str, Any]:
