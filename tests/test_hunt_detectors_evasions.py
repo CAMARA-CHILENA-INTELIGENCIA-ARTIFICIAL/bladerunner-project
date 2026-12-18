@@ -507,3 +507,31 @@ def test_a_rule_program_named_inside_a_later_item_is_a_gap(argv: list[str]) -> N
 def test_a_rule_program_with_no_verb_and_no_later_program_is_not_a_gap() -> None:
     assert destroy(["kubectl", "get", "pods"]).outcome is Outcome.NOT_DETECTED
     assert destroy(["echo", "--kubectl"]).outcome is Outcome.NOT_DETECTED
+
+
+# Fail closed by construction: only programs whose argv is understood can be not_detected
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["/app/tool", "x"],
+        ["fish", "-c", "ls"],
+        ["perl5.36", "x.pl"],
+        ["pypy3", "x.py"],
+        ["tar", "-I", "sh", "-xf", "a.tar"],
+        ["env", "BASH_ENV=/tmp/x", "sh", "-c", "ls"],
+        ["sh", "-c", "LD_PRELOAD=/tmp/x ls"],
+        ["env", "PROMPT_COMMAND=x", "ENV=/tmp/x", "ls"],
+        ["echo", "--opt=KUBE\\CTL"],
+    ],
+)
+def test_a_program_not_understood_or_a_run_file_environment_is_a_gap(argv: list[str]) -> None:
+    verdict = destroy(argv)
+    assert verdict.outcome is Outcome.NO_EVIDENCE
+    assert "command_unresolved" in verdict.gaps
+
+
+def test_understood_programs_with_no_rule_program_named_are_not_detected() -> None:
+    for argv in (["ls", "-l"], ["sh", "-c", "sleep 5; ls -l /tmp"], ["env", "A=1", "cat", "x"]):
+        assert destroy(argv).outcome is Outcome.NOT_DETECTED

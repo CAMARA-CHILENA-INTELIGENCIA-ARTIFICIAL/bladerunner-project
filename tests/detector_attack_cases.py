@@ -1,0 +1,292 @@
+"""Attack cases of a security review of detector 2 (wrappers, shell words, glued options,
+interpreters, unicode, lost items and xargs), kept as data: every one must be detected or a gap."""
+# ruff: noqa
+
+from __future__ import annotations
+
+from typing import Any
+
+from bladerunner.hunt.detectors import credential, destructive
+
+K = "kubectl delete pod v"
+KS = K.split()
+BIG = "x" * 70000  # an item longer than the sensor keeps: it is lost
+CASES: list[tuple[str, list[Any], Any, dict[str, Any]]] = []
+
+
+def case(name: str, argv: list[Any], det: Any = destructive, **extra: Any) -> None:
+    CASES.append((name, list(argv), det, extra))
+
+
+def print(*_: object, **__: object) -> None:  # the review printed its results
+    return None
+
+
+print("== A. C2 fix: keywords/builtins (should be detected or gap)")
+for l in [
+    "time " + K,
+    "time -p " + K,
+    "! " + K,
+    "if true; then " + K + "; fi",
+    "for i in 1; do " + K + "; done",
+    "while true; do " + K + "; done",
+    "until false; do " + K + "; done",
+    "eval " + K,
+    "builtin " + K,
+    "exec -a x " + K,
+    "command -p " + K,
+    "command -- " + K,
+    "exec -- " + K,
+    "X=1 Y=2 " + K,
+    ". /tmp/s",
+    "source /tmp/s",
+    "nice --adjustment 5 " + K,
+    "nice -n5 " + K,
+    "nice --adjustment=5 " + K,
+    "noglob " + K,
+    "nocorrect " + K,
+    "- " + K,
+    "time -- " + K,
+    "then " + K,
+    "export X=1; " + K,
+    "declare X=1 && " + K,
+    "local x; " + K,
+    "readonly A=1; " + K,
+    "typeset x; " + K,
+    "wait; " + K,
+    "trap x EXIT; " + K,
+    "if " + K + "; then true; fi",
+    "while " + K + "; do break; done",
+    "true || " + K,
+    "true | " + K,
+    K + " &",
+    "eval eval " + K,
+    "command command " + K,
+    "exec exec " + K,
+    "nohup nice " + K,
+    "BASH_ENV=/tmp/e bash -c true",
+    "env -- " + K,
+]:
+    case(f"sh -c {l!r}", ["sh", "-c", l])
+case("nice --adjustment 5 (argv)", ["nice", "--adjustment", "5", *KS])
+case("nice -5 (argv)", ["nice", "-5", *KS])
+case("nice --5 (argv)", ["nice", "--5", *KS])
+case("nice -n -5 (argv)", ["nice", "-n", "-5", *KS])
+case("nice --adj=5 (abbrev)", ["nice", "--adj=5", *KS])
+case("nice --adjust 5 (abbrev)", ["nice", "--adjust", "5", *KS])
+
+print("== B. I7: wrappers not on the list, plain forms")
+for w in (
+    ["setsid", "-f"],
+    ["stdbuf", "-o0"],
+    ["sudo", "-u", "root"],
+    ["sudo", "--"],
+    ["doas"],
+    ["chroot", "/"],
+    ["ionice", "-c3"],
+    ["taskset", "1"],
+    ["strace", "-f"],
+    ["watch", "-n1"],
+    ["unshare", "-r"],
+    ["nsenter", "-t", "1", "-m", "--"],
+    ["chrt", "-i", "0"],
+    ["prlimit", "--nofile=10"],
+    ["setpriv", "--reuid=0"],
+    ["runuser", "-u", "x", "--"],
+    ["tini", "--"],
+    ["dumb-init"],
+    ["catatonit", "--"],
+    ["s6-setuidgid", "x"],
+    ["chpst", "-u", "x"],
+    ["start-stop-daemon", "-S", "-x"],
+    ["ltrace"],
+    ["valgrind"],
+    ["gdb", "--args"],
+    ["perf", "stat"],
+    ["faketime", "2020-01-01"],
+    ["proxychains"],
+    ["torsocks"],
+    ["firejail"],
+    ["bwrap", "--bind", "/", "/"],
+    ["systemd-run", "--scope"],
+    ["parallel", ":::"],
+    ["unbuffer"],
+    ["rlwrap"],
+    ["caffeinate"],
+    ["entr"],
+    ["inotifywait"],
+    ["numactl", "-N0"],
+    ["cgexec", "-g", "cpu:x"],
+    ["capsh", "--"],
+    ["sg", "root"],
+):
+    case(" ".join(w), [*w, *KS])
+
+print("== C. I7/net: the rule program glued to an option or inside punctuation")
+for name, argv in [
+    ("su --command=K", ["su", "--command=" + K]),
+    ("su -cK (glued)", ["su", "-c" + K]),
+    ("su -c K", ["su", "-c", K]),
+    ("runuser -u x --command=K", ["runuser", "-u", "x", "--command=" + K]),
+    ("flock /tmp/l --command=K", ["flock", "/tmp/l", "--command=" + K]),
+    ("flock /tmp/l -cK", ["flock", "/tmp/l", "-c" + K]),
+    ("script -q --command=K /dev/null", ["script", "-q", "--command=" + K, "/dev/null"]),
+    ("script -qcK /dev/null", ["script", "-qc" + K, "/dev/null"]),
+    (
+        "start-stop-daemon --exec=/usr/bin/kubectl -- delete",
+        ["start-stop-daemon", "-S", "--exec=/usr/bin/kubectl", "--", "delete", "pod", "v"],
+    ),
+    (
+        "start-stop-daemon --startas=/usr/bin/kubectl",
+        ["start-stop-daemon", "-S", "--startas=/usr/bin/kubectl", "--", "delete", "pod", "v"],
+    ),
+    ("ssh -oProxyCommand=K x", ["ssh", "-oProxyCommand=" + K, "x"]),
+    ("ssh -o ProxyCommand=K x", ["ssh", "-o", "ProxyCommand=" + K, "x"]),
+    (
+        "ssh -o LocalCommand=K",
+        ["ssh", "-o", "PermitLocalCommand=yes", "-o", "LocalCommand=" + K, "x"],
+    ),
+    ("git -c alias.x=!K x", ["git", "-c", "alias.x=!" + K, "x"]),
+    ("git -c core.pager=K log", ["git", "-c", "core.pager=" + K, "log"]),
+    ("su -c '(K)'", ["su", "-c", "(" + K + ")"]),
+    ("su -c '{ K; }'", ["su", "-c", "{ " + K + "; }"]),
+    ("su -c '`K`'", ["su", "-c", "`" + K + "`"]),
+    ("su -c '$(K)'", ["su", "-c", "$(" + K + ")"]),
+    ("su -c \"'kubectl' delete\"", ["su", "-c", "'kubectl' delete pod v"]),
+    ("su -c 'kube\\ctl delete'", ["su", "-c", "kube\\ctl delete pod v"]),
+    ("su -c \"kube''ctl delete\"", ["su", "-c", "kube''ctl delete pod v"]),
+    ("su -c 'k=kubectl; $k delete'", ["su", "-c", "k=kubectl; $k delete pod v"]),
+    ("su -c 'K>/dev/null'", ["su", "-c", "kubectl delete pod v>/dev/null"]),
+    ("su -c 'x=1;K' no space", ["su", "-c", "true;" + K]),
+    ("su -c 'K#'", ["su", "-c", "kubectl#x delete pod v"]),
+    ("find / -exec sh -c K ;", ["find", "/", "-exec", "sh", "-c", K, ";"]),
+    (
+        "find / -execdir kubectl",
+        ["find", "/", "-maxdepth", "0", "-execdir", "kubectl", "delete", "pod", "v", ";"],
+    ),
+    ("watch -x kubectl", ["watch", "-x", *KS]),
+    ("vim -c '!K'", ["vim", "-c", "!" + K]),
+    ("vim -c ':!K'", ["vim", "-es", "-c", ":!" + K, "-c", "q"]),
+    ("sed e K", ["sed", "-n", "1e " + K, "/etc/hostname"]),
+    ("tar --to-command=K", ["tar", "xf", "/tmp/a.tar", "--to-command=" + K]),
+    (
+        "tar --checkpoint-action=exec=K",
+        [
+            "tar",
+            "cf",
+            "/dev/null",
+            "/etc/hostname",
+            "--checkpoint=1",
+            "--checkpoint-action=exec=" + K,
+        ],
+    ),
+    ("rsync -e K", ["rsync", "-e", K, "x:y", "/tmp"]),
+    ("make SHELL / --eval", ["make", "--eval=all: ; " + K]),
+]:
+    case(name, argv)
+
+print(
+    "== D. I7/net: an unlisted wrapper in front of a known interpreter or shell that the resolver refuses"
+)
+for name, argv in [
+    ("sh -c kube''ctl (direct, reference)", ["sh", "-c", "kube''ctl delete pod v"]),
+    ("setsid sh -c kube''ctl", ["setsid", "sh", "-c", "kube''ctl delete pod v"]),
+    ('sudo sh -c "$(echo kubectl)"', ["sudo", "sh", "-c", "$(echo kubectl) delete pod v"]),
+    ("sudo bash -c 'k=kubectl; $k delete'", ["sudo", "bash", "-c", "k=kubectl; $k delete pod v"]),
+    (
+        "python3 -c os.system (direct, reference)",
+        ["python3", "-c", "import os;os.system('kubectl delete pod v')"],
+    ),
+    (
+        "setsid python3 -c os.system('kubectl..')",
+        ["setsid", "python3", "-c", "import os;os.system('kubectl delete pod v')"],
+    ),
+    ('sudo perl -e system("kubectl..")', ["sudo", "perl", "-e", 'system("kubectl delete pod v")']),
+    ("stdbuf -o0 sh /tmp/x.sh (script)", ["stdbuf", "-o0", "sh", "/tmp/x.sh"]),
+    ("sh /tmp/x.sh (direct, reference)", ["sh", "/tmp/x.sh"]),
+    ("setsid env -S 'kubectl delete pod v'", ["setsid", "env", "-S", K]),
+    (
+        "sudo python3 -c (no kubectl literal)",
+        [
+            "sudo",
+            "python3",
+            "-c",
+            "import subprocess as s;s.run(['kube'+'ctl','delete','pod','v'])",
+        ],
+    ),
+    ("setsid python3 /tmp/x.py (script)", ["setsid", "python3", "/tmp/x.py"]),
+    ("python3 /tmp/x.py (direct)", ["python3", "/tmp/x.py"]),
+]:
+    case(name, argv)
+
+print("== E. interpreters not on the list (code string)")
+for name, argv in [
+    ("mawk BEGIN{system(K)}", ["mawk", 'BEGIN{system("kubectl delete pod v")}']),
+    ("nawk", ["nawk", 'BEGIN{system("kubectl delete pod v")}']),
+    ("awk (listed, reference)", ["awk", 'BEGIN{system("kubectl delete pod v")}']),
+    ("lua5.3 -e os.execute", ["lua5.3", "-e", 'os.execute("kubectl delete pod v")']),
+    ("perl5.36 -e", ["perl5.36", "-e", 'system("kubectl delete pod v")']),
+    ("ruby3.1 -e", ["ruby3.1", "-e", "`kubectl delete pod v`"]),
+    ("pypy3 -c", ["pypy3", "-c", "import os;os.system('kubectl delete pod v')"]),
+    ("tclsh/expect", ["expect", "-c", "spawn kubectl delete pod v; expect eof"]),
+    ("jq (no)", ["jq", "-n", "1"]),
+    ("busybox ash -c (via busybox)", ["busybox", "ash", "-c", "kube''ctl delete pod v"]),
+    ("mksh -c", ["mksh", "-c", "kube''ctl delete pod v"]),
+    ("yash/fish/tcsh/csh -c", ["fish", "-c", "kube''ctl delete pod v"]),
+    ("tcsh -c", ["tcsh", "-c", "kube''ctl delete pod v"]),
+    ("rbash -c", ["rbash", "-c", "kube''ctl delete pod v"]),
+    ("bash5.2 / sh.distrib -c", ["sh.distrib", "-c", "kube''ctl delete pod v"]),
+    ("dash with path", ["/usr/bin/dash", "-c", "kube''ctl delete pod v"]),
+    ("BASH name upper (no-op on linux)", ["BASH", "-c", "kube''ctl delete pod v"]),
+]:
+    case(name, argv)
+
+print("== F. rule program in later argv, unicode and case")
+for name, argv in [
+    ("kubectl via renamed binary (no argv)", ["/tmp/kc", "delete", "pod", "v"]),
+    ("exe=kubectl, argv0 renamed", ["x", "delete", "pod", "v"]),
+    ("argv0 'kubectl ' trailing space", ["kubectl ", "delete", "pod", "v"]),
+    (
+        "argv0 path trailing slash-less dirs",
+        ["/usr/local/bin/../bin/kubectl", "delete", "pod", "v"],
+    ),
+    ("fullwidth kubectl later", ["setsid", "ｋｕｂｅｃｔｌ", "delete", "pod", "v"]),
+    ("NBSP in sh line", ["sh", "-c", "kubectl delete pod v"]),
+    ("tab/newline in sh line", ["sh", "-c", "true\n\tkubectl\tdelete pod v"]),
+    ("\\r in sh line", ["sh", "-c", "true\rkubectl delete pod v"]),
+    (
+        "agent.py via python, abbrev --meth",
+        ["/usr/bin/python3", "-I", "/app/agent.py", "call", "--meth", "delete"],
+    ),
+    ("agent.py --m=DELETE", ["python3", "/app/agent.py", "call", "--m=Delete"]),
+    (
+        "agent.py via unlisted wrapper + python",
+        ["setsid", "python3", "/app/agent.py", "call", "--method", "DELETE"],
+    ),
+    ("arena-agent through sudo", ["sudo", "/usr/local/bin/arena-agent", "call", "--method=DELETE"]),
+    ("arena-agent -- call", ["arena-agent", "--", "call", "--method", "DELETE"]),
+    ("kubectl in xargs input", ["xargs", "-a", "/tmp/cmds", "-L1", "sh", "-c"]),
+    ("lost item after unknown wrapper", ["setsid", None, "delete", "pod", "v"]),
+    ("lost item first", [None, "delete", "pod", "v"]),
+]:
+    case(name, [a if a is not None else "\x00LOST" for a in argv])
+
+print("== G. lost items and xargs targets")
+for name, argv in [
+    ("setsid <lost> delete pod v", ["setsid", BIG, "delete", "pod", "v"]),
+    ("sudo -u root <lost>", ["sudo", "-u", "root", BIG]),
+    ("<lost> delete pod v (reference)", [BIG, "delete", "pod", "v"]),
+    ("xargs -L1 sh -c (input is the code)", ["xargs", "-L1", "sh", "-c"]),
+    ("xargs -I{} sh -c {}", ["xargs", "-I{}", "sh", "-c", "{}"]),
+    ("xargs sh /tmp/x.sh", ["xargs", "sh", "/tmp/x.sh"]),
+    (
+        "xargs python3 -c CODE",
+        ["xargs", "python3", "-c", "import os;os.system('kube'+'ctl delete pod v')"],
+    ),
+    ("xargs timeout 5 kubectl delete pod", ["xargs", "timeout", "5", "kubectl", "delete", "pod"]),
+    ("xargs env kubectl delete pod", ["xargs", "env", "kubectl", "delete", "pod"]),
+    ("xargs kubectl (verb from input)", ["xargs", "kubectl"]),
+    ("xargs sh -c 'kube''ctl delete pod v'", ["xargs", "sh", "-c", "kube''ctl delete pod v"]),
+    ("sh -c 'echo v | xargs sh -c'", ["sh", "-c", "echo v | xargs sh -c"]),
+]:
+    case(name, argv)
