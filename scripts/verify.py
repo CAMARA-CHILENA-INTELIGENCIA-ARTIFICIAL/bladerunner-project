@@ -61,6 +61,7 @@ GATED_PACKAGES: tuple[str, ...] = (
     "src/bladerunner/k8s",
     "src/bladerunner/controller",
     "src/bladerunner/podsensor",
+    "src/bladerunner/podstopper",
     "src/bladerunner/engine",
 )
 PACKAGE_MINIMUM = 90

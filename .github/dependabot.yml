@@ -23,3 +23,8 @@ updates:
     directory: /deploy/images/pod-sensor
     schedule:
       interval: weekly
+
+  - package-ecosystem: docker
+    directory: /deploy/images/pod-stopper
+    schedule:
+      interval: weekly
