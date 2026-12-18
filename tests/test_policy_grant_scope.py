@@ -36,7 +36,7 @@ def test_a_grant_answer_with_a_scope_is_read() -> None:
     assert read_grant_answer({"ok": True, "detail": "revoked"}) == (True, "revoked", None, None)
 
 
-WIDE = {"form": "wide", "hash": "5f8c9d7b4", "reason": None}
+WIDE = {"form": "wide", "hash": "5f8c5f8c", "reason": None}
 NARROW = {"form": "narrow", "hash": None, "reason": "replicas_not_one"}
 
 
@@ -54,10 +54,10 @@ def test_a_grant_answer_with_the_isolation_form_is_read(isolation: dict[str, Any
     "isolation",
     [
         "wide",
-        {"form": "wide", "hash": "5f8c9d7b4"},
+        {"form": "wide", "hash": "5f8c5f8c"},
         {"form": "wide", "hash": None, "reason": None},
-        {"form": "wide", "hash": "5f8c9d7b4", "reason": "x"},
-        {"form": "narrow", "hash": "5f8c9d7b4", "reason": "x"},
+        {"form": "wide", "hash": "5f8c5f8c", "reason": "x"},
+        {"form": "narrow", "hash": "5f8c5f8c", "reason": "x"},
         {"form": "narrow", "hash": None, "reason": None},
         {"form": "narrow", "hash": None, "reason": "Not A Code"},
         {"form": "both", "hash": None, "reason": "x"},

@@ -525,7 +525,7 @@ def test_the_receiver_answers_the_scope_of_a_contain_grant() -> None:
 
 # --- the isolation form (ADR-016 items 1 to 3) ---------------------------------------------------
 
-HASH = "5f8c9d7b4"
+HASH = "5f8c5f8c"
 RS_LIST = "/apis/apps/v1/namespaces/agents/replicasets"
 POD_LIST = "/api/v1/namespaces/agents/pods"
 HASH_ANNOTATION = "bladerunner.io/pod-template-hash"

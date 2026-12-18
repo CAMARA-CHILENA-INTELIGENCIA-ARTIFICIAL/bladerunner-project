@@ -39,7 +39,7 @@ from tests.test_policy_grants import with_scope
 K_ACT = OrderKey(b"a" * 32)
 K_GRANT = OrderKey(b"g" * 32)
 POD = OrderTarget(kind="Pod", namespace="agents", name="suspect-0", uid=UID)
-HASH = "5f8c9d7b4"
+HASH = "5f8c5f8c"
 WIDE = {"form": "wide", "hash": HASH, "reason": None}
 OWNERS: dict[str, object] = {
     "replicaset": {"name": "suspect-7d9f", "uid": "1111-aaaa"},

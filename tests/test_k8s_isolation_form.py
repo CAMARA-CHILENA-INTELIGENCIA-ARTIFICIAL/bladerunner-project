@@ -43,7 +43,7 @@ POD = Owner("agent-7d9f-abcde", "0b5e7f9a-1111-4222-8333-944455556666")
 RS = Owner("agent-7d9f", "1b5e7f9a-1111-4222-8333-944455556666")
 DEPLOY = Owner("agent", "2b5e7f9a-1111-4222-8333-944455556666")
 SCOPE = ContainScope(pod=POD, replicaset=RS, deployment=DEPLOY)
-HASH = "5f8c9d7b4"
+HASH = "5f8c5f8c"
 RS_PATH = f"/apis/apps/v1/namespaces/{NS}/replicasets/{RS.name}"
 DEPLOY_PATH = f"/apis/apps/v1/namespaces/{NS}/deployments/{DEPLOY.name}"
 RS_LIST = f"/apis/apps/v1/namespaces/{NS}/replicasets"
