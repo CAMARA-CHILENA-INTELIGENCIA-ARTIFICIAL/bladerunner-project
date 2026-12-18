@@ -59,6 +59,12 @@ from bladerunner.k8s.ephemeral import REFUSED_UNCONFIRMED, AttachRefused, sensor
 logger = logging.getLogger(__name__)
 
 SIGNED_DEADLINE_S: Final = 25.0
+# The relays that wait for a CCHIA pass in the engine (ADR-017 item 5): an open, its 5 s and the
+# before-pass (``settings.MAX_BEFORE_DEADLINE_S``); a close, the after-pass
+# (``settings.MAX_AFTER_DEADLINE_S``), the seal and the revoke. tests/test_controller_ctl.py ties
+# them to those limits.
+OPEN_DEADLINE_S: Final = 25.0
+CLOSE_DEADLINE_S: Final = 135.0
 CONTROLLER_ACTOR: Final = "controller"
 SENSOR_LEFT: Final = "sensor_left_attached"  # a rolled-back start whose sensor runs on
 SENSOR_UNCONFIRMED: Final = "sensor_unconfirmed"  # an attach whose answer was lost
@@ -142,12 +148,22 @@ def operator_handlers(
 
 
 def operator_service(
-    send: Send, signed: Send, ingest: SensorIngest, *, sensors: Sensors | None = None
+    send: Send,
+    signed: Send,
+    ingest: SensorIngest,
+    *,
+    sensors: Sensors | None = None,
+    open_send: Send | None = None,
+    close_send: Send | None = None,
 ) -> tuple[dict[str, Handler], Callable[[], None]]:
     """The operator's commands and ``forget_lost``, the controller's start check: an open
     session nobody reads is declared ``reader_lost`` and aborted (``RequestRefused`` when the
-    engine cannot be asked)."""
+    engine cannot be asked). ``open_send`` and ``close_send`` relay ``session.open`` and
+    ``session.close`` (``OPEN_DEADLINE_S`` and ``CLOSE_DEADLINE_S``: the CCHIA passes); ``send``
+    by default."""
     pods: Sensors = sensors if sensors is not None else _NoSensors()
+    to_open = open_send or send
+    to_close = close_send or send
     opening = threading.Lock()  # an open and the reader check, one at a time
 
     def forget_closed(limit: int | None = MAX_LOST_PER_OPEN) -> None:
@@ -198,7 +214,7 @@ def operator_service(
 
     def _open(args: Mapping[str, object]) -> object:
         forget_closed()
-        opened = _relay(send, "session.open", args)
+        opened = _relay(to_open, "session.open", args)
         if not isinstance(opened, dict):
             raise RequestRefused("engine_unreachable")
         session_id = opened.get("session_id")
@@ -277,10 +293,12 @@ def operator_service(
             pass  # the engine's sweep and the granter's reaper still close it
 
     def closing(kind: str) -> Handler:
+        sender = to_close if kind == "session.close" else send
+
         def handle(args: Mapping[str, object]) -> object:
             session_id = args.get("session_id")
             try:
-                answer = _relay(send, kind, args)
+                answer = _relay(sender, kind, args)
             except RequestRefused as refused:
                 if refused.code == "no_session" and type(session_id) is str:
                     pods.stop(session_id)  # the engine forgot it: so do the sensor

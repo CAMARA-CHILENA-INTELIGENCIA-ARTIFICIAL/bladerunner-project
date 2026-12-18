@@ -131,3 +131,31 @@ def test_the_controller_process_builds_the_long_relays(
     )
     assert operator.CLOSE_DEADLINE_S in deadlines
     assert operator.OPEN_DEADLINE_S in deadlines
+
+
+def test_a_socket_server_bounds_the_request_and_not_its_handler() -> None:
+    """``ControlServer``'s timeout covers reading a request; a close that runs an after-pass
+    longer than it is still answered (ADR-017 item 5: no change to the servers)."""
+    import threading
+    import time
+
+    from bladerunner.controller.server import ControlServer
+    from bladerunner.controller.wire import call
+
+    def slow(args: Mapping[str, object]) -> object:
+        time.sleep(0.6)
+        return {"state": "closed"}
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    server = ControlServer(
+        listener, {"session.close": slow}, authorize=lambda conn: True, timeout_s=0.2
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = listener.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            assert call(conn, "session.close", {}, deadline_s=5) == {"state": "closed"}
+    finally:
+        server.close()
+        thread.join(5)

@@ -23,6 +23,10 @@ MAX_CONFIG_BYTES: Final = 64 * 1024
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _HOST: Final = re.compile(r"^[A-Za-z0-9.:-]{1,253}$")
 _SENSOR_IMAGE: Final = re.compile(r"^bladerunner-pod-sensor@sha256:[0-9a-f]{64}$")
+# The longest CCHIA passes the engine's configuration admits (ADR-017 items 4 and 5): the channel's
+# deadlines (``controller.operator``, ``controller.ctl``) are sized from them.
+MAX_BEFORE_DEADLINE_S: Final = 20.0
+MAX_AFTER_DEADLINE_S: Final = 120.0
 
 T = TypeVar("T", bound="_Settings")
 

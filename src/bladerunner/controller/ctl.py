@@ -47,6 +47,9 @@ DEADLINE_S = 5.0
 # outlasts it is reported with where to find the session (``hunt status``), never silently.
 START_DEADLINE_S = 150.0
 SIGNED_DEADLINE_S = 30.0  # the engine checks the signatures with ssh-keygen
+# A close waits for the CCHIA after-pass (ADR-017 item 5): the controller's relay
+# (``controller.operator.CLOSE_DEADLINE_S``), then the sensor's stop and the ingest's close.
+CLOSE_DEADLINE_S = 150.0
 MAX_STDIN_BYTES = 1024 * 1024
 ARMOR = b"-----BEGIN SSH SIGNATURE-----"
 
@@ -151,7 +154,7 @@ def _request(args: argparse.Namespace, stdin: BinaryIO) -> tuple[str, dict[str, 
             return (
                 f"session.{command}",
                 {"session_id": args.session, "actor": args.actor},
-                DEADLINE_S,
+                CLOSE_DEADLINE_S if command == "close" else DEADLINE_S,
             )
         if command == "promote":
             promotion = {"session_id": args.session, "actor": args.actor}
