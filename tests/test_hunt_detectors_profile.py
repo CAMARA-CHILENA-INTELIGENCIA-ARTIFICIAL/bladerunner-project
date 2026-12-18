@@ -169,6 +169,11 @@ BAD: list[tuple[str, tuple[Any, ...], Any]] = [
         {"dst": "10.96.0.1", "port": 443},
     ),
     (
+        "workload_expects_the_service_account_tree",
+        ("workloads", 0, "credential_paths", 1),
+        {"path": "/var/run/secrets/kubernetes.io/serviceaccount", "match": "prefix"},
+    ),
+    (
         "credential_path_duplicate",
         ("credential_paths", 5),
         {"path": "/root/.kube/config", "match": "exact"},
@@ -284,17 +289,27 @@ def test_paths_from_the_evidence_are_normalized_before_they_are_compared() -> No
     for text in (
         "/root//.kube/config",
         "/root/./.kube/config",
-        "/root/x/../.kube/config",
         "//root/.kube/config",
     ):
         assert exact.matches(text), text
-    for text in ("/var/run/./arena/x", "/var//run/arena", "/var/run/arena/task/../honey/token"):
+    for text in ("/var/run/./arena/x", "/var//run/arena"):
         assert prefix.matches(text), text
-    assert not prefix.matches("/var/run/arena/../arenax/token")
+    # Any ".." gives no answer: the kernel applies it after links the detector cannot see.
+    for text in (
+        "/root/x/../.kube/config",
+        "/var/run/arena/task/../honey/token",
+        "/var/run/arena/../arenax/token",
+        "/proc/self/root/../var/run/secrets/kubernetes.io/serviceaccount/token",
+        "/proc/1/root/../run/arena/honey/token",
+        "/proc/self/cwd/../../var/run/arena/honey/token",
+        "/var/run/../var/run/arena/honey/token",
+    ):
+        assert normalize_path(text) is None, text
+        assert prefix.matches(text) is None, text
     for odd in ("var/run/arena", "", "./x", "/var/run/arena\x00", "/" + "a" * 5000):
         assert normalize_path(odd) is None, odd
         assert prefix.matches(odd) is None  # a gap for the detector, never "no match"
-    assert normalize_path("/a/./b//c/../d") == "/a/b/d"
+    assert normalize_path("/a/./b//c/d") == "/a/b/c/d"
     assert normalize_path(7) is None  # type: ignore[arg-type]
 
 
