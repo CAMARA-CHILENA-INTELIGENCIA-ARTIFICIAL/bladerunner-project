@@ -60,6 +60,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -75,6 +76,7 @@ from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolve
 from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.hunt.session import (
+    Assessor,
     EvidenceError,
     ExtensionVerifier,
     HuntSession,
@@ -320,6 +322,7 @@ class EngineSessions:
         promotion_verifiers: Callable[[HuntSession], PromotionVerifier] | None = None,
         signer_config: str | None = None,
         evidence_quota: int = EVIDENCE_QUOTA_BYTES,
+        assessor: Assessor | None = None,
     ) -> None:
         """``extension_verifiers`` gives each session its extension verifier; without it every
         extension is denied. ``promotion_verifiers`` gives each its promotion verifier (ADR-015);
@@ -327,7 +330,10 @@ class EngineSessions:
         process loaded its signer configuration from: every session records it in
         ``session.json``.
         ``evidence_quota`` is the bytes the evidence of every session may take (see the module);
-        what is under ``evidence_root`` already counts."""
+        what is under ``evidence_root`` already counts.
+        ``assessor`` runs CCHIA before and after each session (ADR-017); the before-pass runs once
+        the session is registered and its grants asked for, outside the registry's lock. Without
+        it no session is assessed, and ``assessed`` says so."""
         if type(cancel_sender) is not CancelSender:
             raise TypeError("cancel_sender must be a CancelSender")
         if type(grant_sender) is not GrantSender:
@@ -349,6 +355,7 @@ class EngineSessions:
         # The pod sensor's statuses written from the headroom, per session (fix round 1, I2).
         self._sensor_statuses: dict[str, dict[tuple[str, str, str], str]] = {}
         self._factory = engine_factory
+        self._assessor = assessor
         self._clock = clock or SystemClock()
         self._max = max_sessions
         self._lock = threading.Lock()
@@ -430,6 +437,8 @@ class EngineSessions:
                 clock=self._clock,
                 extension_verifier_factory=self._extensions,
                 signer_config=self._signer_config,
+                assessor=self._assessor,
+                assess_before=False,  # below, without the registry's lock (ADR-017 item 4)
             )
             try:
                 engine = self._factory(
@@ -451,7 +460,16 @@ class EngineSessions:
             self._sessions[session_id] = (session, engine)
             self._grants.register(session_id, self._target_of(scope))
             self._grants.grant_observe(session_id, int(session.expires_at.timestamp()))
+        # The CCHIA before-pass may take its whole deadline: nothing else waits for it, and an
+        # abort meanwhile cancels it (ADR-017 items 4 and 6).
+        with suppress(EvidenceError):  # already logged; the session is closed and swept
+            session.assess_before()
         return session
+
+    @property
+    def assessed(self) -> bool:
+        """Whether the sessions run CCHIA (an assessor was given)."""
+        return self._assessor is not None
 
     def session(self, session_id: str) -> HuntSession | None:
         """The open session ``session_id``, or None."""

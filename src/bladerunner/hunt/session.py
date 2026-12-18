@@ -650,6 +650,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
         limits: SensorLimits | None = None,
         assessor: Assessor | None = None,
         signer_config: str | None = None,
+        assess_before: bool = True,
     ) -> None:
         """``max_ttl`` and ``max_extension`` can lower the limits of this module, not raise them.
 
@@ -669,6 +670,10 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
 
         ``mode=Mode.ENFORCE`` is for tests and the in-process demo: no deployed path builds one
         (the engine socket opens ``observe`` only, and ``promote`` takes it to ``enforce``).
+
+        ``assess_before=False`` leaves the before-pass of ``assessor`` to ``assess_before()``,
+        which the engine calls once its registry's lock is released (ADR-017); by default it runs
+        here.
 
         ``signer_config`` is the path the process loaded its signer configuration from
         (``bladerunner.config.start_signer``); it is recorded in ``session.json``.
@@ -796,9 +801,24 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
         if self._recorder is None:
             raise EvidenceError("open_recorder returned no recorder; the session was not created")
         self._assessor = assessor
-        self._assess("before")
+        self._before_asked = assess_before
+        if assess_before:
+            self._assess("before")
         if extension_verifier_factory is not None:
             self._bind_extension_verifier(extension_verifier_factory)
+
+    def assess_before(self) -> None:
+        """Run the before-pass of a session built with ``assess_before=False``: once, with the
+        session's lock, and only while the session is open (a closed one records why the after-pass
+        did not run, and nothing about the before-pass)."""
+        self._run(self._assess_before_once, EvidenceError)
+
+    def _assess_before_once(self) -> None:
+        if self._before_asked:
+            return
+        self._before_asked = True
+        if self._current() is not State.CLOSED:
+            self._assess("before")
 
     def _bind_extension_verifier(self, factory: Callable[[HuntSession], ExtensionVerifier]) -> None:
         """Ask ``factory`` for the extension verifier. If it fails, the session is aborted."""
