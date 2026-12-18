@@ -489,27 +489,36 @@ def test_a_promotion_is_refused_while_another_session_holds_contain_in_the_names
     assert session_events(rig, second, "contain_grant") == []
 
 
-def test_a_contain_regrant_waits_for_the_action_in_force() -> None:
+def test_a_contain_regrant_held_by_an_action_answers_queued_and_reports_later() -> None:
+    """The wait is bounded by ``wait_s``: the extension's caller has a deadline. The regrant stays
+    queued, leaves once the turn is free, and its answer goes to ``on_late``."""
     rig, sender, granter = _rig(WIDE)
     session_id = rig.session.info.session_id
     until = int(rig.session.expires_at.timestamp())
+    late: list[tuple[str, str]] = []
+    arrived = threading.Event()
+
+    def on_late(answer: str, outcome: str) -> None:
+        late.append((answer, outcome))
+        arrived.set()
+
     sender.start()
     try:
         _promoted(rig, sender)
         assert sender.begin_action(session_id, wait_s=1)
-        answer: list[tuple[str, str]] = []
-        asked = threading.Thread(
-            target=lambda: answer.append(sender.ask_regrant(session_id, until + 60, wait_s=0.2))
-        )
-        asked.start()
-        time.sleep(0.5)  # longer than the wait: the regrant is held, not given up
+        started = time.monotonic()
+        answer = sender.ask_regrant(session_id, until + 60, wait_s=0.2, on_late=on_late)
+        assert time.monotonic() - started < 2
+        assert answer == ("queued", "regrant_queued")
         assert "regrant" not in granter.actions()
+        assert late == []
         sender.end_action(session_id)
-        asked.join(5)
+        assert arrived.wait(5)
     finally:
         sender.close()
-    assert answer == [("granted", "granted")]
+    assert late == [("granted", "granted")]
     assert granter.actions()[-1] == "regrant"
+    assert sender.contain_granted(session_id)
 
 
 def test_after_an_unanswered_action_a_regrant_waits_for_its_order_to_expire() -> None:
@@ -520,22 +529,200 @@ def test_after_an_unanswered_action_a_regrant_waits_for_its_order_to_expire() ->
     assert sender.begin_action(session_id, wait_s=1)
     sender.end_action(session_id, until=now + 30)
     assert sender.action_in_force(session_id)
-    answer: list[tuple[str, str]] = []
-    asked = threading.Thread(
-        target=lambda: answer.append(sender.ask_regrant(session_id, int(now) + 3600, wait_s=2))
+    late: list[tuple[str, str]] = []
+    answer = sender.ask_regrant(
+        session_id, int(now) + 3600, wait_s=0.1, on_late=lambda *a: late.append(a)
     )
-    asked.start()
-    deadline = time.monotonic() + 5
-    while not sender._pending and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert answer == ("queued", "regrant_queued")
     sender.send_pending()
     assert "regrant" not in granter.actions()  # held while the order may still be acted on
     rig.clock.advance(timedelta(seconds=30))
     assert not sender.action_in_force(session_id)
     sender.send_pending()
-    asked.join(10)
     assert granter.actions()[-1] == "regrant"
-    assert answer == [("granted", "granted")]
+    assert late == [("granted", "granted")]
+
+
+def test_an_unanswered_action_holds_the_turn_until_its_order_expires() -> None:
+    """``execute`` itself keeps the turn for an action whose answer never came: the actuator
+    process may still act on its order until it expires."""
+    actuators = [
+        Failing("partial_remote_unanswered"),
+        *[s for a, s in make_spies().items() if a != ActionName.SUSPEND],
+    ]
+    rig, sender, granter = _rig(WIDE, WIDE, actuators=actuators)
+    rig.spies = {ActionName.SUSPEND: actuators[0], **{a.action: a for a in actuators[1:]}}  # type: ignore[dict-item]
+    session_id = rig.session.info.session_id
+    _promoted_sync(rig, sender)
+    decision = _decided(rig)
+    checking = threading.Thread(target=sender.send_pending, daemon=True)
+    done: list[ActionResult] = []
+    run = threading.Thread(target=lambda: done.append(rig.engine.execute(decision)))
+    run.start()
+    deadline = time.monotonic() + 5
+    while not done and time.monotonic() < deadline:
+        sender.send_pending()  # the check before the action
+        time.sleep(0.01)
+    run.join(5)
+    del checking
+    assert done and done[0].detail == "partial_remote_unanswered"
+    assert sender.action_in_force(session_id)
+    late: list[tuple[str, str]] = []
+    until = int(rig.clock.now().timestamp()) + 3600
+    assert (
+        sender.ask_regrant(session_id, until, wait_s=0.1, on_late=lambda *a: late.append(a))[0]
+        == "queued"
+    )
+    sender.send_pending()
+    assert "regrant" not in granter.actions()
+    rig.clock.advance(timedelta(seconds=61))
+    assert not sender.action_in_force(session_id)
+    sender.send_pending()
+    assert late == [("granted", "granted")]
+
+
+@pytest.mark.parametrize("error", ["evidence", "transition"])
+def test_an_isolation_form_that_cannot_be_written_calls_no_actuator(
+    error: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``replacement_not_covered`` is written before the action or there is no action."""
+    from bladerunner.hunt.session import EvidenceError, TransitionRejected
+
+    rig, sender, _ = _rig(_narrow("replicas_not_one"))
+    sender.start()
+    try:
+        _promoted(rig, sender)
+
+        def refused(*args: Any, **kwargs: Any) -> None:
+            raise EvidenceError("x") if error == "evidence" else TransitionRejected("x")
+
+        monkeypatch.setattr(rig.session, "engine_isolation", refused)
+        result = rig.engine.execute(_decided(rig))
+    finally:
+        sender.close()
+    assert (result.ok, result.detail) == (False, "isolation_not_recorded")
+    assert _actuator_calls(rig) == 0
+    assert _finished(rig)["result"] == "isolation_not_recorded"
+
+
+def test_without_a_grant_sender_the_narrow_form_is_still_declared() -> None:
+    """Nothing decided a form: the order is narrow, and the evidence says so before the action."""
+    rig = Rig(order_key=K_ACT)
+    assert rig.engine.execute(_decided(rig)).ok
+    (form,) = _events(rig, "isolation_form")
+    assert form == {
+        "decision_id": "dc-1",
+        "form": "narrow",
+        "hash": None,
+        "reason": "no_granter",
+        "source": "engine",
+    }
+    (uncovered,) = _events(rig, "replacement_not_covered")
+    assert uncovered == {"decision_id": "dc-1", "reason": "no_granter"}
+    assert _finished(rig)["notes"] == ["replacement_not_covered"]
+    assert _order(rig)["isolation"] == {"form": "narrow", "hash": None}
+
+
+class Raising(Failing):
+    """An actuator that may have created the policy before it raised, or answered nonsense."""
+
+    def _apply(self, order: ActionOrder) -> ActionResult:
+        self.calls.append(("apply", order))
+        if self.detail == "raise":
+            raise RuntimeError("after a call")
+        return "nonsense"  # type: ignore[return-value]
+
+
+@pytest.mark.parametrize("detail", ["raise", "bad"])
+def test_an_actuator_that_failed_unexpectedly_fixes_the_form(detail: str) -> None:
+    """``actuator_error`` and ``actuator_bad_result`` say nothing of what was applied: the
+    policy may exist, so its form is fixed as for any action that may have applied."""
+    actuators = [Raising(detail), *[s for a, s in make_spies().items() if a != ActionName.SUSPEND]]
+    rig, sender, granter = _rig(WIDE, WIDE, actuators=actuators)
+    rig.spies = {ActionName.SUSPEND: actuators[0], **{a.action: a for a in actuators[1:]}}  # type: ignore[dict-item]
+    sender.start()
+    try:
+        _promoted(rig, sender)
+        first = _decided(rig)
+        assert not rig.engine.execute(first).ok
+        granter.check = _narrow("two_live_pods")
+        rig.engine.verify(first)
+        rig.engine.continue_hunt(first)
+        rig.engine.execute(_decided(rig, rung=2))
+    finally:
+        sender.close()
+    assert granter.actions().count("check_isolation") == 1
+    assert [e["source"] for e in _events(rig, "isolation_form")] == ["checked", "fixed"]
+
+
+def test_a_form_fixed_by_another_action_during_the_check_refuses_this_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two actions of the session at once: if the other fixed another form while this one asked
+    the granter, this one is refused before anything is spent, and may be run again."""
+    rig, sender, _ = _rig(WIDE, WIDE)
+    sender.start()
+    try:
+        _promoted(rig, sender)
+        decision = _decided(rig)
+
+        def meanwhile(session_id: str, *, wait_s: float) -> IsolationChoice:
+            rig.engine._fixed = IsolationChoice.narrow("two_live_pods")
+            return IsolationChoice.wide(HASH)
+
+        monkeypatch.setattr(sender, "check_isolation", meanwhile)
+        with pytest.raises(DecisionRefused, match="isolation_changed"):
+            rig.engine.execute(decision)
+        assert _actuator_calls(rig) == 0
+        assert _events(rig, "isolation_form") == []
+        assert rig.engine.execute(decision).ok  # not spent: now with the fixed form
+    finally:
+        sender.close()
+    assert _order(rig)["isolation"] == {"form": "narrow", "hash": None}
+    assert [e["source"] for e in _events(rig, "isolation_form")] == ["fixed"]
+
+
+def test_extend_answers_within_the_relay_deadline_while_an_action_holds_the_turn(
+    tmp_path: Path,
+) -> None:
+    """The controller gives a signed extension 25 s. A contain regrant held by an action of the
+    session does not make the extension wait for it: the reply says it is queued, and its answer
+    is recorded once the granter gives it."""
+    from bladerunner.controller.operator import SIGNED_DEADLINE_S
+    from bladerunner.engine.sessions import GRANT_WAIT_S
+    from bladerunner.hunt.proposals import ApprovalRequest
+    from tests.hunt_fakes import accept_promotion
+    from tests.test_engine_session_grants import Rig as SessionsRig
+    from tests.test_engine_session_grants import _events as session_events
+    from tests.test_engine_session_grants import _observing, accept_extension
+
+    rig = SessionsRig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+    )
+    rig.grants.start()
+    try:
+        session_id = _observing(rig)
+        assert _promote(rig, session_id)[0] == "granted"
+        assert rig.grants.begin_action(session_id, wait_s=1)
+        started = time.monotonic()
+        answer = rig.sessions.extend(
+            session_id, timedelta(minutes=10), actor="carol", approval=ApprovalRequest(b"{}", ())
+        )
+        took = time.monotonic() - started
+        assert took < GRANT_WAIT_S + 2 < SIGNED_DEADLINE_S
+        assert answer == ("queued", "regrant_queued")
+        assert session_events(rig, session_id, "contain_regrant") == []
+        rig.grants.end_action(session_id)
+        deadline = time.monotonic() + 5
+        while not session_events(rig, session_id, "contain_regrant"):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+    finally:
+        rig.grants.close()
+    (event,) = session_events(rig, session_id, "contain_regrant")
+    assert (event["answer"], event["outcome"]) == ("granted", "granted")
 
 
 def test_an_observe_regrant_is_not_held_by_an_action() -> None:

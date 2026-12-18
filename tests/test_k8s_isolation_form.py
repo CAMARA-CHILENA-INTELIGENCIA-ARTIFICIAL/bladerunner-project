@@ -7,9 +7,11 @@ The wide form (``quarantine == <session> || pod-template-hash == <hash>``) needs
 Deployment owns the target through its ReplicaSet; ``spec.replicas`` is 1; no rollout is in
 progress and no other ReplicaSet of the Deployment has replicas; the ReplicaSet carries the
 ``pod-template-hash`` label (never the suffix of its name); every pod of the namespace with that
-label value is owned by that ReplicaSet, by UID, whatever its phase; and at most one of those is
-live. Anything else, an error, a list that does not fit or any doubt is the narrow form, with
-its reason."""
+label value is owned by that ReplicaSet, by UID; and at most one of those is live. Only live pods
+are listed: an ended pod cannot be isolated, and a suspect that piles up its own evicted pods must
+not be able to force the narrow form. The hash is read from the ReplicaSet's label and must be the
+one its immutable selector holds. Anything else, an error, a list that does not fit or any doubt
+is the narrow form, with its reason."""
 
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ from bladerunner.policy.isolation import (
     READ_FAILED,
     REPLICAS_NOT_ONE,
     ROLLOUT_IN_PROGRESS,
+    TEMPLATE_HASH_MISMATCH,
     TWO_LIVE_PODS,
     WIDE,
     IsolationChoice,
@@ -49,6 +52,30 @@ DEPLOY_PATH = f"/apis/apps/v1/namespaces/{NS}/deployments/{DEPLOY.name}"
 RS_LIST = f"/apis/apps/v1/namespaces/{NS}/replicasets"
 POD_LIST = f"/api/v1/namespaces/{NS}/pods"
 OTHER_UID = "9b5e7f9a-1111-4222-8333-944455556666"
+LIVE_ONLY = "status.phase!=Failed,status.phase!=Succeeded"
+_ENDED = ("Failed", "Succeeded")
+
+
+class LiveSpy(SpyClient):
+    """``SpyClient`` that applies the pods list's field selector as the API does."""
+
+    def get(self, path: str, query: Any = None) -> dict[str, Any]:
+        found = super().get(path, query)
+        if path != POD_LIST or not query or query.get("fieldSelector") != LIVE_ONLY:
+            return found
+        items = found.get("items")
+        if type(items) is not list:
+            return found
+        live = [
+            item
+            for item in items
+            if not (
+                type(item) is dict
+                and type(item.get("status")) is dict
+                and item["status"].get("phase") in _ENDED
+            )
+        ]
+        return {**found, "items": live}
 
 
 def _ref(kind: str, owner: Owner) -> dict[str, Any]:
@@ -66,10 +93,19 @@ def _rs(
     name: str = RS.name,
     uid: str = RS.uid,
     labels: dict[str, str] | None = None,
-    replicas: int = 1,
+    replicas: int | None = 1,
     status: int = 1,
     owner: Owner = DEPLOY,
+    selector_hash: str | None = HASH,
 ) -> dict[str, Any]:
+    match = (
+        {"app": "agent"}
+        if selector_hash is None
+        else {"app": "agent", "pod-template-hash": selector_hash}
+    )
+    spec: dict[str, Any] = {"selector": {"matchLabels": match}}
+    if replicas is not None:
+        spec["replicas"] = replicas
     return {
         "metadata": {
             "name": name,
@@ -77,7 +113,7 @@ def _rs(
             "labels": {"app": "agent", "pod-template-hash": HASH} if labels is None else labels,
             "ownerReferences": [_ref("Deployment", owner)],
         },
-        "spec": {"replicas": replicas},
+        "spec": spec,
         "status": {"replicas": status},
     }
 
@@ -121,7 +157,7 @@ def _answers(**changes: object) -> dict[str, object]:
 
 
 def _decide(answers: dict[str, object], scope: ContainScope = SCOPE) -> IsolationChoice:
-    return decide_form(SpyClient(answers), NS, scope)
+    return decide_form(LiveSpy(answers), NS, scope)
 
 
 def _narrow(reason: str) -> IsolationChoice:
@@ -140,6 +176,7 @@ def test_the_lists_are_filtered_by_label_and_bounded() -> None:
     assert queries[RS_LIST] == {"labelSelector": "app=agent", "limit": str(LIST_LIMIT)}
     assert queries[POD_LIST] == {
         "labelSelector": f"pod-template-hash={HASH}",
+        "fieldSelector": LIVE_ONLY,
         "limit": str(LIST_LIMIT),
     }
 
@@ -173,6 +210,41 @@ def test_replicas_other_than_one_is_narrow(replicas: int) -> None:
     )
 
 
+def test_a_deployment_whose_replicas_are_not_said_is_narrow() -> None:
+    deployment = _deployment()
+    del deployment["spec"]["replicas"]
+    assert _decide(_answers(deploy=deployment)) == _narrow(REPLICAS_NOT_ONE)
+
+
+@pytest.mark.parametrize(
+    "rs",
+    [_rs(replicas=3), _rs(replicas=0), _rs(replicas=None), _rs(status=2)],
+)
+def test_the_replicaset_of_the_scope_with_other_than_one_replica_is_narrow(
+    rs: dict[str, Any],
+) -> None:
+    """Scaled directly, or not yet followed by its pods: its next pods would be siblings of the
+    target, not its replacements."""
+    assert _decide(_answers(rs=rs)) == _narrow(REPLICAS_NOT_ONE)
+
+
+def test_the_hash_label_must_be_the_one_of_the_immutable_selector() -> None:
+    """The label can be patched; the selector cannot. A label that is not the selector's hash
+    names pods that no replacement will be."""
+    rs = _rs(selector_hash="abc123")
+    assert _decide(_answers(rs=rs)) == _narrow(TEMPLATE_HASH_MISMATCH)
+
+
+def test_a_replicaset_whose_selector_has_no_hash_is_narrow() -> None:
+    assert _decide(_answers(rs=_rs(selector_hash=None))) == _narrow(NO_TEMPLATE_HASH)
+
+
+def test_a_replicaset_without_a_selector_is_malformed() -> None:
+    rs = _rs()
+    del rs["spec"]["selector"]
+    assert _decide(_answers(rs=rs)) == _narrow(MALFORMED)
+
+
 @pytest.mark.parametrize(
     "deployment",
     [
@@ -195,6 +267,13 @@ def test_another_replicaset_of_the_deployment_with_replicas_is_narrow(
     assert _decide(_answers(rss=rss)) == _narrow(OTHER_REPLICASET_ACTIVE)
 
 
+def test_another_replicaset_whose_replicas_are_not_said_counts_as_active() -> None:
+    """The API defaults a ReplicaSet's ``spec.replicas`` to 1: left out, it is read as 1."""
+    old = _rs(name="agent-6c8e", uid=OTHER_UID, replicas=None, status=0)
+    rss = {"metadata": {}, "items": [_rs(), old]}
+    assert _decide(_answers(rss=rss)) == _narrow(OTHER_REPLICASET_ACTIVE)
+
+
 def test_an_old_replicaset_scaled_to_zero_does_not_count() -> None:
     old = _rs(name="agent-6c8e", uid=OTHER_UID, replicas=0, status=0)
     stranger = _rs(name="other-1", uid="8b5e7f9a-1111", owner=Owner("other", "7b5e7f9a-1111"))
@@ -208,9 +287,31 @@ def test_a_pod_of_another_owner_with_the_same_hash_is_narrow() -> None:
     assert _decide(_answers(pods=pods)) == _narrow(HASH_SHARED)
 
 
-def test_an_ended_pod_of_another_owner_with_the_same_hash_is_still_narrow() -> None:
+def test_an_ended_pod_of_another_owner_is_not_listed_and_cannot_be_isolated() -> None:
+    """Only live pods are listed: an ended pod is not isolated by any form, so it changes nothing
+    of what the wide policy covers."""
     stranger = _pod("copy-1", OTHER_UID, "Succeeded", owner=Owner("copy", "8b5e7f9a-1111"))
     pods = {"metadata": {}, "items": [_pod(POD.name, POD.uid), stranger]}
+    assert _decide(_answers(pods=pods)) == IsolationChoice(WIDE, HASH, None)
+
+
+def test_the_suspect_cannot_force_narrow_by_piling_up_its_evicted_pods() -> None:
+    """A suspect that evicts itself again and again leaves Failed pods of its ReplicaSet; past
+    ``LIST_LIMIT`` of them the form must still be wide, since they are not listed."""
+    ended = [
+        _pod(f"agent-7d9f-{n:04d}", f"{n:04d}b5e7f9a-2222", "Failed") for n in range(LIST_LIMIT + 1)
+    ]
+    pods = {"metadata": {}, "items": [*ended, _pod(POD.name, POD.uid)]}
+    assert _decide(_answers(pods=pods)) == IsolationChoice(WIDE, HASH, None)
+
+
+@pytest.mark.parametrize("target_phase", ["Running", "Failed"])
+def test_a_live_pod_with_the_hash_and_no_controller_is_hash_shared(target_phase: str) -> None:
+    """A pod with the hash that no controller owns is another workload's (or nobody's): the wide
+    form would isolate it. Narrow, even when the target itself has ended."""
+    unowned = _pod("loose-1", OTHER_UID)
+    del unowned["metadata"]["ownerReferences"]
+    pods = {"metadata": {}, "items": [_pod(POD.name, POD.uid, target_phase), unowned]}
     assert _decide(_answers(pods=pods)) == _narrow(HASH_SHARED)
 
 
@@ -337,3 +438,25 @@ def test_a_choice_reads_back_from_its_answer() -> None:
 def test_an_answer_of_another_shape_is_not_read(answer: object) -> None:
     with pytest.raises(ValueError):
         IsolationChoice.read(answer)
+
+
+# --- settle: the engine's rule for the check before the action ----------------------------------
+
+
+def test_settle_without_a_granted_form_is_narrow_whatever_the_check_says() -> None:
+    from bladerunner.policy.isolation import ISOLATION_UNKNOWN, settle
+
+    wide = IsolationChoice(WIDE, HASH, None)
+    assert settle(None, wide) == _narrow(ISOLATION_UNKNOWN)
+    assert settle(None, None) == _narrow(ISOLATION_UNKNOWN)
+
+
+def test_settle_never_turns_narrow_into_wide() -> None:
+    from bladerunner.policy.isolation import HASH_CHANGED, NO_ANSWER, settle
+
+    wide = IsolationChoice(WIDE, HASH, None)
+    assert settle(_narrow(REPLICAS_NOT_ONE), wide) == _narrow(REPLICAS_NOT_ONE)
+    assert settle(wide, None) == _narrow(NO_ANSWER)
+    assert settle(wide, IsolationChoice(WIDE, "abc123", None)) == _narrow(HASH_CHANGED)
+    assert settle(wide, _narrow(TWO_LIVE_PODS)) == _narrow(TWO_LIVE_PODS)
+    assert settle(wide, wide) == wide

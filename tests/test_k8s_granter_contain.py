@@ -541,7 +541,8 @@ def _wide_chain(**changes: object) -> dict[str, object]:
     target the only pod with that hash."""
     rs = _object("agent-7d9f", RS_UID, _ref("Deployment", "agent", DEPLOY_UID))
     rs["metadata"]["labels"] = {"app": "agent", "pod-template-hash": HASH}
-    rs.update({"spec": {"replicas": 1}, "status": {"replicas": 1}})
+    selector = {"matchLabels": {"app": "agent", "pod-template-hash": HASH}}
+    rs.update({"spec": {"replicas": 1, "selector": selector}, "status": {"replicas": 1}})
     deployment = _object("agent", DEPLOY_UID)
     deployment["metadata"]["generation"] = 2
     deployment["spec"] = {"replicas": 1, "selector": {"matchLabels": {"app": "agent"}}}
@@ -601,7 +602,11 @@ def test_the_granter_reads_the_pods_and_replicasets_filtered_by_label() -> None:
     lists = {p: q for m, p, q in spy.calls if m == "GET" and p in (RS_LIST, POD_LIST)}
     assert lists == {
         RS_LIST: {"labelSelector": "app=agent", "limit": "500"},
-        POD_LIST: {"labelSelector": f"pod-template-hash={HASH}", "limit": "500"},
+        POD_LIST: {
+            "labelSelector": f"pod-template-hash={HASH}",
+            "fieldSelector": "status.phase!=Failed,status.phase!=Succeeded",
+            "limit": "500",
+        },
     }
 
 
@@ -614,7 +619,26 @@ def test_a_contain_grant_is_refused_while_another_session_holds_one_in_the_names
     assert outcome == GrantOutcome(False, "contain_grant_in_namespace")
     assert _writes(spy) == []
     query = next(q for m, p, q in spy.calls if m == "GET" and p == ROLES)
-    assert query == {"labelSelector": "bladerunner.io/mode=contain"}
+    assert query == {"labelSelector": "bladerunner.io/mode=contain", "limit": "500"}
+
+
+@pytest.mark.parametrize(
+    "roles",
+    [
+        {"metadata": {"continue": "token"}, "items": []},
+        {"metadata": {"remainingItemCount": 2}, "items": []},
+        {"metadata": {}, "items": [_listed(f"r-{n}", f"3333-{n:04d}") for n in range(501)]},
+    ],
+)
+def test_a_contain_role_list_that_does_not_fit_refuses_the_grant(roles: dict[str, Any]) -> None:
+    """A first page that ends with more to read cannot say there is no other contain Role: the
+    grant is refused, as for one found, with nothing written."""
+    for item in roles["items"]:
+        item["metadata"]["labels"] = {"bladerunner.io/session": SESSION}
+    spy = SpyClient(_wide_chain(**{ROLES: roles}))
+    outcome = _granter(spy).perform(_envelope("grant_contain"))
+    assert outcome == GrantOutcome(False, "contain_grant_in_namespace")
+    assert _writes(spy) == []
 
 
 def test_the_session_own_contain_role_does_not_block_its_retried_grant() -> None:
@@ -679,6 +703,20 @@ def test_regrant_keeps_the_hash_of_the_contain_role_without_deciding_again() -> 
     made = [b for m, p, b in spy.calls if m == "POST" and p == ROLES]
     assert made[-1] == _wide_role()
     assert not [p for _, p, _ in spy.calls if p in (RS_LIST, POD_LIST)]
+
+
+def test_regrant_of_a_role_with_a_hash_and_no_deployment_leaves_contain_to_expire() -> None:
+    """The wide form needs a Deployment: a Role that holds a hash without one is not in the shape
+    the granter makes, and is never regranted as it is."""
+    scope = ContainScope(pod=FULL.pod, replicaset=FULL.replicaset)
+    answers = _both()
+    answers[RS_PATH] = _object("agent-7d9f", RS_UID)  # the ReplicaSet has no Deployment now
+    role = _role(scope)  # contain_role itself refuses a hash without a Deployment
+    role["metadata"]["annotations"][HASH_ANNOTATION] = HASH
+    answers[f"{ROLES}/{CONTAIN_NAME}"] = role
+    spy = SpyClient(answers)
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _writes(spy) == OBSERVE_ONLY
 
 
 @pytest.mark.parametrize("bad", ["", "UPPER", "a/b", "x" * 64])
