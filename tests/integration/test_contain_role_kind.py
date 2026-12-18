@@ -44,6 +44,7 @@ from tests.integration.test_actuator_writes_kind import _deployment, _hpa
 pytestmark = pytest.mark.integration
 
 ISOLATION_VAP = "bladerunner-isolation-policy"
+SHAPE_VAP = "bladerunner-isolation-shape"
 PODS = f"/api/v1/namespaces/{AGENTS}/pods"
 DEPLOYMENTS = f"/apis/apps/v1/namespaces/{AGENTS}/deployments"
 HPAS = f"/apis/autoscaling/v2/namespaces/{AGENTS}/horizontalpodautoscalers"
@@ -220,7 +221,7 @@ def test_the_actuator_cannot_create_an_isolation_policy_of_another_shape(
     ):
         admitted, error = create_as_actuator(cluster, shape, dry_run=True)
         assert not admitted, json.dumps(shape)
-        assert ISOLATION_VAP in error, error
+        assert ISOLATION_VAP in error or SHAPE_VAP in error, error
     admitted, error = create_as_actuator(cluster, isolation_policy(session_id), dry_run=True)
     assert admitted, error
 

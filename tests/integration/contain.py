@@ -59,8 +59,8 @@ def grant_contain(
 
 
 def isolation_policy(session_id: str, **spec: Any) -> dict[str, Any]:
-    """The rung 2 isolation of ``session_id`` in the shape the admission policy admits, with
-    ``spec`` changed."""
+    """The narrow isolation of ``session_id`` in the shape the actuator writes and the admission
+    policies admit (labelled with its session), with ``spec`` changed."""
     found: dict[str, Any] = {
         "selector": f"bladerunner.io/quarantine == '{session_id}'",
         "types": ["Ingress", "Egress"],
@@ -72,7 +72,11 @@ def isolation_policy(session_id: str, **spec: Any) -> dict[str, Any]:
     return {
         "apiVersion": f"{CALICO_GROUP}/v1",
         "kind": "NetworkPolicy",
-        "metadata": {"name": isolation_name(session_id), "namespace": AGENTS},
+        "metadata": {
+            "name": isolation_name(session_id),
+            "namespace": AGENTS,
+            "labels": {SESSION_LABEL: session_id},
+        },
         "spec": found,
     }
 

@@ -945,21 +945,64 @@ def test_the_session_role_policy_matches_contain_roles() -> None:
         assert resource not in text, resource
 
 
-def test_the_isolation_policy_vap_admits_only_the_session_deny() -> None:
-    """ADR-015 item 6: every create and delete of a Calico network policy by the actuator is
-    ``br-<session>-isolate``, selects exactly the session's quarantine label, has types Ingress
-    and Egress, one ``Deny`` rule each way with no source or destination, and the fixed order."""
+def test_the_isolation_policy_vap_checks_the_selector_against_the_contain_role() -> None:
+    """ADR-016 item 3 as amended: ``bladerunner-isolation-policy`` takes the namespace's contain
+    Role as its parameter and matches only the CREATE of a Calico policy labelled with a session,
+    by anyone. The label names the Role's session and the selector is exactly the narrow form or
+    the wide one with the Role's hash. With no contain Role (or one of another session) it
+    refuses; a policy with no session label is not its business, so no Role never blocks it."""
     policy, binding = _policy_and_binding("bladerunner-isolation-policy")
-    (rule,) = policy["spec"]["matchConstraints"]["resourceRules"]
+    spec = policy["spec"]
+    assert spec["paramKind"] == {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role"}
+    (rule,) = spec["matchConstraints"]["resourceRules"]
     assert rule["apiGroups"] == ["crd.projectcalico.org"]
     assert rule["resources"] == ["networkpolicies"]
-    assert set(rule["operations"]) == {"CREATE", "DELETE"}
-    conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
+    assert rule["operations"] == ["CREATE"]
+    assert spec["matchConstraints"]["objectSelector"] == {
+        "matchExpressions": [{"key": "bladerunner.io/session", "operator": "Exists"}]
+    }
+    assert "matchConditions" not in spec  # the params are resolved before them anyway
+    text = _expressions(policy)
+    for needle in [
+        "params.metadata.labels['bladerunner.io/session']",
+        "object.metadata.labels['bladerunner.io/session']",
+        "params.metadata.name == 'br-' + variables.session + '-contain'",
+        "bladerunner.io/pod-template-hash",
+        '"bladerunner.io/quarantine == \'" + variables.session + "\'"',
+        '" || pod-template-hash == \'" + variables.hash + "\'"',
+        "variables.hash != ''",
+    ]:
+        assert needle in text, needle
+    assert binding["spec"]["paramRef"] == {
+        "selector": {"matchLabels": {"bladerunner.io/mode": "contain"}},
+        "parameterNotFoundAction": "Deny",
+    }
+    assert "matchResources" not in binding["spec"]
+    assert _kustomized("vap-isolation-policy.yaml")
+
+
+def test_the_isolation_shape_vap_pins_the_actuators_policies() -> None:
+    """ADR-016 item 3 as amended: the companion ``bladerunner-isolation-shape`` has no parameter
+    and matches only the actuator. On CREATE: the session label, the name ``br-<session>-isolate``
+    of that same session, the types, one Deny rule each way with no match, the order 10, the
+    default tier. Every UPDATE is refused, and a DELETE only of a labelled policy of that name."""
+    policy, binding = _policy_and_binding("bladerunner-isolation-shape")
+    spec = policy["spec"]
+    assert "paramKind" not in spec
+    (rule,) = spec["matchConstraints"]["resourceRules"]
+    assert rule["apiGroups"] == ["crd.projectcalico.org"]
+    assert rule["resources"] == ["networkpolicies"]
+    assert set(rule["operations"]) == {"CREATE", "UPDATE", "DELETE"}
+    assert "objectSelector" not in spec["matchConstraints"]
+    conditions = " ".join(c["expression"] for c in spec["matchConditions"])
     assert ACTUATOR in conditions
     text = _expressions(policy)
     for needle in [
         "^br-hs-[0-9a-f]{16}-isolate$",
-        "bladerunner.io/quarantine == '",
+        "request.operation != 'UPDATE'",
+        "request.operation == 'DELETE' ? oldObject : object",
+        "'bladerunner.io/session'",
+        "'br-' + variables.session + '-isolate'",
         "'Ingress'",
         "'Egress'",
         "'Deny'",
@@ -970,11 +1013,25 @@ def test_the_isolation_policy_vap_admits_only_the_session_deny() -> None:
         "!has(object.spec.serviceAccountSelector)",
         "size(object.spec.ingress) == 1",
         "size(object.spec.egress) == 1",
+        "object.spec.tier == 'default'",
     ]:
         assert needle in text, needle
     assert "'Allow'" not in text and "'Pass'" not in text
-    assert binding["spec"]["policyName"] == "bladerunner-isolation-policy"
-    assert _kustomized("vap-isolation-policy.yaml")
+    assert "paramRef" not in binding["spec"] and "matchResources" not in binding["spec"]
+    assert _kustomized("vap-isolation-shape.yaml")
+
+
+def test_the_session_role_policy_matches_a_role_with_only_the_mode_label() -> None:
+    """ADR-016 item 3: a Role that carries only ``bladerunner.io/mode`` is a session Role too, so
+    only the granter can make one (otherwise anyone who can create Roles in the namespace could
+    block every contain grant there). The hash annotation of a contain Role has the hash's shape,
+    and an observe Role carries none."""
+    policy, _ = _policy_and_binding("bladerunner-session-role")
+    conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
+    assert "'bladerunner.io/mode' in object.metadata.labels" in conditions
+    text = _expressions(policy)
+    assert "bladerunner.io/pod-template-hash" in text
+    assert "^[a-z0-9]{1,63}$" in text
 
 
 def test_the_actuator_writes_policy_is_bound_fail_closed() -> None:

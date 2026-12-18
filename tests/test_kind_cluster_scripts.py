@@ -310,6 +310,7 @@ def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
         "bladerunner-session-role",
         "bladerunner-sensor-attach",
         "bladerunner-isolation-policy",  # ADR-015 item 6
+        "bladerunner-isolation-shape",  # ADR-016 item 3
         "bladerunner-actuator-writes",
     ):
         assert name in text, name
@@ -325,6 +326,21 @@ def test_up_checks_what_each_policy_binding_binds_and_the_attach_selector() -> N
     assert "{.spec.policyName}" in text
     assert "{.spec.paramRef.selector.matchLabels}" in text
     assert "bladerunner.io/mode" in text and "observe" in text
+
+
+def test_up_checks_the_isolation_bindings_and_the_contain_role_parameter() -> None:
+    """ADR-016 item 3: both isolation bindings are read back, neither narrowed, and the first
+    one's paramRef selects the contain Roles and denies when there is none."""
+    lines = _up_lines()
+    loops = [line for line in lines if line.lstrip().startswith("for vapb in")]
+    denied = next(line for line in loops if "bladerunner-session-rolebinding" in line)
+    following = lines[lines.index(denied) + 1]
+    assert "bladerunner-isolation-shape" in denied + following
+    scoped = next(line for line in loops if "actuator-writes" in line)
+    assert "bladerunner-isolation-shape" in scoped
+    text = "\n".join(lines)
+    assert "{.spec.paramRef.parameterNotFoundAction}" in text
+    assert '{"bladerunner.io/mode":"contain"}' in text
 
 
 def test_up_sh_never_writes_policies_allowed_signers() -> None:
