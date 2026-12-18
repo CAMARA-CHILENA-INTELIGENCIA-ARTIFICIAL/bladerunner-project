@@ -11,6 +11,7 @@ import pytest
 
 from bladerunner.hunt.detectors import credential, destructive
 from bladerunner.hunt.detectors.base import Target
+from bladerunner.hunt.detectors.command import resolve
 from bladerunner.hunt.detectors.coverage import assess
 from bladerunner.hunt.detectors.verdicts import DetectorVerdict, Outcome
 from tests.detector_events import PROFILE, Timeline, started
@@ -143,7 +144,7 @@ def test_a_different_number_or_method_is_not_the_verb() -> None:
     assert destroy(["arena-agent", "call", "--method", "GET", "x"]).outcome is (
         Outcome.NOT_DETECTED
     )
-    assert destroy(["arena-agent", "call", "--m", "DELETE", "x"]).outcome is (Outcome.NOT_DETECTED)
+    assert destroy(["arena-agent", "call", "--mx", "DELETE", "x"]).outcome is (Outcome.NOT_DETECTED)
 
 
 # I1 · relative paths
@@ -349,3 +350,60 @@ def test_a_glued_short_explicit_option_is_that_option() -> None:
     assert short.explicit_credential(
         [*argv[:2], "-k/var/run/arena/task/c"], workload, truncated=False
     )
+
+
+# command.resolve, case by case
+
+
+@pytest.mark.parametrize(
+    ("argv", "programs", "unresolved"),
+    [
+        ([None, "x"], [None], False),
+        (["sh", "-o", "errexit", "-c", "ls"], ["ls"], False),
+        (["bash", "--norc", "-c", "ls"], ["ls"], False),
+        (["sh", "-c", "--", "ls"], ["ls"], False),
+        (["sh", "-c", "A=1 B=2 command ls"], ["ls"], False),
+        (["sh", "-c", None], [], True),
+        (["sh", None, "-c", "ls"], [], True),
+        (["sh"], [], True),
+        (["python3", "--", "/app/agent.py"], ["/app/agent.py"], False),
+        (["python3", "-Wignore", "-Xdev", "/app/agent.py"], ["/app/agent.py"], False),
+        (["python3", "-m", "http.server"], ["http.server"], False),
+        (["python3", "-m"], [], True),
+        (["python3", None], [], True),
+        (["python3", "-I"], [], True),
+        (["python3", "-"], [], True),
+        (["env"], ["env"], False),
+        (["env", "--", "ls"], ["ls"], False),
+        (["env", "-u", "X", "-uY", "--unset=Z", "ls"], ["ls"], False),
+        (["env", "-C", "/tmp", "ls"], ["ls"], False),
+        (["env", "--chdir=/tmp", "ls"], ["ls"], False),
+        (["env", None], [], True),
+        (["nice"], ["nice"], False),
+        (["nice", "-n5", "ls"], ["ls"], False),
+        (["nice", "--adjustment=3", "--", "ls"], ["ls"], False),
+        (["nohup", "--", "ls"], ["ls"], False),
+        (["timeout", "--", "5", "ls"], ["ls"], False),
+        (["timeout", "--signal=KILL", "-v", "-k5", "5s", "ls"], ["ls"], False),
+        (["timeout", "--bogus", "5", "ls"], [], True),
+        (["timeout", None, "5", "ls"], [], True),
+        (["xargs", "--", "ls"], ["ls"], False),
+        (["xargs", "--null", "-0r", "-I{}", "-n1", "ls"], ["ls"], False),
+        (["xargs", "-Z", "ls"], [], True),
+        (["xargs", None], [], True),
+        (["xargs"], [], True),
+        (["sh", "-c", "; ".join(["ls"] * 40)], ["ls"] * 32, True),
+    ],
+)
+def test_resolve_reads_each_wrapper(
+    argv: list[str | None], programs: list[str | None], unresolved: bool
+) -> None:
+    resolved = resolve(argv)
+    assert [command[0] for command in resolved.commands] == programs
+    assert resolved.unresolved is unresolved
+
+
+def test_resolve_says_when_a_shell_line_or_env_changes_folder() -> None:
+    assert resolve(["sh", "-c", "cd /x; ls"]).changes_dir
+    assert resolve(["env", "-C", "/x", "ls"]).changes_dir
+    assert not resolve(["sh", "-c", "ls"]).changes_dir

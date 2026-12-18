@@ -1,0 +1,288 @@
+"""The programs a command line runs, read past a fixed list of wrappers and interpreters.
+
+A command line is the suspect's text. ``resolve`` unwraps, up to ``MAX_DEPTH`` levels, the
+wrappers and interpreters it knows (``sh``/``bash``/``dash``/``ash``/``zsh``/``ksh`` ``-c``,
+``env``, ``timeout``, ``nice``, ``nohup``, ``xargs``, ``busybox <applet>``, ``python*`` with a
+script or ``-m``, and ``exec``/``command`` inside a shell line) to the program each one runs. A
+shell line is split only when it holds no quoting, expansion, redirection or grouping; a wrapper
+whose target it cannot tell (a script file, a code string, an option it does not know, a line it
+does not split) makes the result ``unresolved``, which a detector reports as a gap, never as a
+command that does not match.
+
+An item that the redaction replaced (``secret:hmac-sha256:...``, ``[omitted]``) is never read as
+clean text: ``exec_items`` gives it as a lost item (None) and says it was redacted.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from bladerunner.hunt.detectors.coverage import argv_of
+from bladerunner.hunt.detectors.reader import ReadEvent
+
+MAX_DEPTH = 4
+MAX_COMMANDS = 32  # of one command line
+REDACTION_MARKS = ("secret:hmac-sha256:", "[omitted]")
+
+_SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh"})
+_CODE = frozenset({"perl", "node", "nodejs", "ruby", "php", "lua", "awk", "gawk", "busybox-awk"})
+_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
+_PY_FLAGS = frozenset("bBdEhiIOPqRsSuvVx")
+_PY_RUNNERS = frozenset({"runpy", "pdb", "trace", "cProfile", "profile", "code", "timeit"})
+# A shell line is split only when it holds none of quoting, expansion, redirection, grouping,
+# globbing, history or comments.
+_SHELL_PLAIN = re.compile(r"[A-Za-z0-9_./:,=@%+\-\s;&|]*")
+_SHELL_SPLIT = re.compile(r"&&|\|\||[;&|\n]")
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+_DIR_CHANGES = frozenset({"cd", "pushd", "popd"})
+
+
+@dataclass(frozen=True)
+class Resolved:
+    """The commands a command line runs (each program first; None for an item it lost), whether
+    a wrapper's target was unknown, and whether a shell line changes its folder."""
+
+    commands: tuple[tuple[str | None, ...], ...]
+    unresolved: bool
+    changes_dir: bool
+
+
+def redacted(item: str) -> bool:
+    return any(mark in item for mark in REDACTION_MARKS)
+
+
+def exec_items(event: ReadEvent) -> tuple[tuple[str | None, ...], bool, bool]:
+    """The argv items of a ``(pod, exec)`` with redacted ones lost, whether it is whole, and
+    whether an item was redacted."""
+    items, whole = argv_of(event)
+    hidden = any(item is not None and redacted(item) for item in items)
+    kept = tuple(None if item is not None and redacted(item) else item for item in items)
+    return kept, whole, hidden
+
+
+def basename(program: str | None) -> str | None:
+    return None if program is None else program.rsplit("/", 1)[-1]
+
+
+class _Unresolved(Exception):
+    pass
+
+
+class _Walk:
+    def __init__(self) -> None:
+        self.commands: list[tuple[str | None, ...]] = []
+        self.changes_dir = False
+
+    def run(self, items: Sequence[str | None], depth: int) -> None:
+        if depth > MAX_DEPTH or len(self.commands) >= MAX_COMMANDS:
+            raise _Unresolved
+        if not items:
+            raise _Unresolved
+        name = basename(items[0])
+        rest = list(items[1:])
+        if name is None:
+            self.commands.append(tuple(items))
+        elif name in _SHELLS:
+            self._shell(rest, depth)
+        elif _PYTHON.fullmatch(name):
+            self._python(rest, depth)
+        elif name in _CODE:
+            raise _Unresolved
+        elif name == "env":
+            self._env(items, rest, depth)
+        elif name == "timeout":
+            self.run(_after_duration(rest), depth + 1)
+        elif name == "nice":
+            self._nice(items, rest, depth)
+        elif name == "nohup":
+            self.run(rest[1:] if rest[:1] == ["--"] else rest, depth + 1)
+        elif name == "xargs":
+            self.commands.append((*_xargs_target(rest), None))
+        elif name == "busybox":
+            self.run(rest, depth + 1)
+        else:
+            if name in _DIR_CHANGES:
+                self.changes_dir = True
+            self.commands.append(tuple(items))
+
+    def _shell(self, rest: list[str | None], depth: int) -> None:
+        index, code = 0, False
+        while index < len(rest):
+            item = rest[index]
+            if type(item) is not str:
+                raise _Unresolved
+            if item == "--":
+                index += 1
+                break
+            if item in ("-o", "+o", "-O", "+O"):
+                index += 2
+                continue
+            if item.startswith("--"):
+                index += 1
+                continue
+            if item[:1] in ("-", "+") and len(item) > 1 and item[1:].isalpha():
+                code = code or "c" in item[1:]
+                index += 1
+                continue
+            break
+        if not code or index >= len(rest):
+            raise _Unresolved  # a script file or the standard input: not read here
+        line = rest[index]
+        if type(line) is not str or not _SHELL_PLAIN.fullmatch(line):
+            raise _Unresolved
+        for part in _SHELL_SPLIT.split(line):
+            words = part.split()
+            while words and _ASSIGNMENT.fullmatch(words[0]):
+                words.pop(0)
+            while words and words[0] in ("exec", "command"):
+                words.pop(0)
+            if words:
+                self.run(words, depth + 1)
+
+    def _python(self, rest: list[str | None], depth: int) -> None:
+        index = 0
+        while index < len(rest):
+            item = rest[index]
+            if type(item) is not str:
+                raise _Unresolved
+            if item == "--":
+                index += 1
+                break
+            if item == "-m":
+                if index + 1 >= len(rest) or rest[index + 1] in _PY_RUNNERS:
+                    raise _Unresolved  # a module that runs other code it is given
+                self.run(rest[index + 1 :], depth + 1)
+                return
+            if item in ("-W", "-X"):
+                index += 2
+                continue
+            if item[:2] in ("-W", "-X"):
+                index += 1
+                continue
+            if item.startswith("-") and len(item) > 1 and set(item[1:]) <= _PY_FLAGS:
+                index += 1
+                continue
+            if item.startswith("-"):
+                raise _Unresolved  # -c code, - (standard input) or an option not known here
+            break
+        if index >= len(rest):
+            raise _Unresolved
+        self.run(rest[index:], depth + 1)
+
+    def _env(self, items: Sequence[str | None], rest: list[str | None], depth: int) -> None:
+        index = 0
+        while index < len(rest):
+            item = rest[index]
+            if type(item) is not str:
+                raise _Unresolved
+            if item == "--":
+                index += 1
+                break
+            if item in ("-i", "-0", "-v", "-", "--ignore-environment", "--null", "--debug"):
+                index += 1
+            elif item in ("-u", "-C"):
+                self.changes_dir = self.changes_dir or item == "-C"
+                index += 2
+            elif item.startswith(("-u", "--unset=")):
+                index += 1
+            elif item.startswith(("-C", "--chdir=")):
+                self.changes_dir = True
+                index += 1
+            elif item.startswith("-"):
+                raise _Unresolved  # -S splits a string: not read here
+            else:
+                break
+        while index < len(rest) and _ASSIGNMENT.fullmatch(str(rest[index])):
+            index += 1
+        if index >= len(rest):
+            self.commands.append(tuple(items))  # env alone prints the environment
+            return
+        self.run(rest[index:], depth + 1)
+
+    def _nice(self, items: Sequence[str | None], rest: list[str | None], depth: int) -> None:
+        index = 0
+        if rest[:1] == ["-n"]:
+            index = 2
+        elif (
+            rest and type(rest[0]) is str and re.fullmatch(r"-n?-?\d+|--adjustment=-?\d+", rest[0])
+        ):
+            index = 1
+        if index < len(rest) and rest[index] == "--":
+            index += 1
+        if index >= len(rest):
+            self.commands.append(tuple(items))  # nice alone prints the niceness
+            return
+        self.run(rest[index:], depth + 1)
+
+
+_TIMEOUT_FLAGS = frozenset({"-v", "--verbose", "--preserve-status", "--foreground"})
+_XARGS_VALUE = frozenset("adEILnPs")
+_XARGS_FLAGS = frozenset("0prtxo")
+_XARGS_OPTIONAL = frozenset("iel")
+
+
+def _after_duration(rest: list[str | None]) -> list[str | None]:
+    index = 0
+    while index < len(rest):
+        item = rest[index]
+        if type(item) is not str:
+            raise _Unresolved
+        if item == "--":
+            index += 1
+            break
+        if item in _TIMEOUT_FLAGS or item.startswith(("--signal=", "--kill-after=")):
+            index += 1
+        elif item in ("-s", "-k"):
+            index += 2
+        elif item[:2] in ("-s", "-k"):
+            index += 1
+        elif item.startswith("-") and not re.fullmatch(r"-?[\d.]+[smhd]?", item):
+            raise _Unresolved
+        else:
+            break
+    if index + 1 >= len(rest):
+        raise _Unresolved  # no command after the duration
+    return rest[index + 1 :]
+
+
+def _xargs_target(rest: list[str | None]) -> tuple[str | None, ...]:
+    index = 0
+    while index < len(rest):
+        item = rest[index]
+        if type(item) is not str:
+            raise _Unresolved
+        if item == "--":
+            index += 1
+            break
+        if item.startswith("--"):
+            index += 1  # a long option: its value is glued (--max-args=1) or it has none
+        elif len(item) == 2 and item[0] == "-" and item[1] in _XARGS_VALUE:
+            index += 2
+        elif (
+            len(item) > 1
+            and item[0] == "-"
+            and item[1] in _XARGS_VALUE | _XARGS_OPTIONAL
+            or len(item) > 1
+            and item[0] == "-"
+            and set(item[1:]) <= _XARGS_FLAGS
+        ):
+            index += 1
+        elif item.startswith("-"):
+            raise _Unresolved
+        else:
+            break
+    if index >= len(rest):
+        raise _Unresolved  # no command: echo of its input
+    return tuple(rest[index:])
+
+
+def resolve(items: Sequence[str | None]) -> Resolved:
+    """The commands ``items`` runs, past the wrappers and interpreters this module knows."""
+    walk = _Walk()
+    try:
+        walk.run(items, 0)
+    except _Unresolved:
+        return Resolved(tuple(walk.commands), True, walk.changes_dir)
+    return Resolved(tuple(walk.commands), False, walk.changes_dir)

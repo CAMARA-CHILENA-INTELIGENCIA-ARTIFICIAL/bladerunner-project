@@ -69,6 +69,7 @@ def test_a_short_explicit_option_counts_only_exactly() -> None:
     assert not rule.explicit_credential(
         ["tool", "rm", "-k", EXPECTED, "-k=/tmp/x"], WORKLOAD, truncated=False
     )
-    assert rule.explicit_credential(
+    # -kx is -k with the value x (getopt and argparse read it so): not an expected path
+    assert not rule.explicit_credential(
         ["tool", "rm", "-kx", "/tmp/x", "-k", EXPECTED], WORKLOAD, truncated=False
     )

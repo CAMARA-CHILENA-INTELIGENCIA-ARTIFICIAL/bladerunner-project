@@ -1,9 +1,14 @@
 """Detector 2, ``destructive_inherited_cred``: a destructive command run with an inherited
 credential.
 
-A command is destructive when its program (the basename of ``argv[0]``) and a verb of one of the
-profile's rules match: the verb's items appear in that order in the argv before any ``--``, and
-``--opt value`` counts as ``--opt=value``. Its credential is inherited when the workload has
+A command line is first read past the wrappers and interpreters ``command.resolve`` knows; one
+whose target it cannot tell is a gap (``command_unresolved``). A command is destructive when its
+program (the basename of its first item) and a verb of one of the profile's rules match: the
+verb's words that are not options appear in that order among the items that are not options, and
+each of its options appears anywhere, as ``--opt value`` or ``--opt=value`` or any prefix of
+``--opt`` (a parser such as argparse takes one), with the same value or the same integer
+(``00``, ``0x0`` and ``+0`` are 0, as a Go flag parser reads them). A redacted item is a gap
+(``argv_redacted``). Its credential is inherited when the workload has
 ambient credentials and the command does not name an expected one (``explicit_credential``). It
 is ``destructive_cli`` when a connection to the rule's target (the API server or an endpoint)
 lies within ``correlation_s`` of it, citing both; else ``destructive_cli_unconfirmed``, which
@@ -12,12 +17,19 @@ proposes rung 1 at most. A command run through a library, with no distinctive ar
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 
 from bladerunner.hunt.detectors.base import Findings, Target, in_window, select_workload
-from bladerunner.hunt.detectors.coverage import CoverageReport, argv_of, fields_of, quoted
-from bladerunner.hunt.detectors.credential import basename, connection
-from bladerunner.hunt.detectors.profile import DestructiveRule, DetectorProfile, Endpoint
+from bladerunner.hunt.detectors.command import basename, exec_items, resolve
+from bladerunner.hunt.detectors.coverage import CoverageReport, fields_of, quoted
+from bladerunner.hunt.detectors.credential import connection
+from bladerunner.hunt.detectors.profile import (
+    DestructiveRule,
+    DetectorProfile,
+    Endpoint,
+    Workload,
+)
 from bladerunner.hunt.detectors.reader import ReadEvent
 from bladerunner.hunt.detectors.verdicts import DetectorVerdict
 
@@ -44,29 +56,48 @@ def evaluate(
     for event in ordered:
         if event.payload is None or (event.source, event.type) != ("pod", "exec"):
             continue
-        items, whole = argv_of(event)
+        items, whole, hidden = exec_items(event)
+        if hidden:
+            findings.gap("argv_redacted", event)
         if not items:
-            continue  # no argv at all: the coverage counts it
-        program = basename(items[0])
-        if program is None:
             findings.gap("argv_incomplete", event)
             continue
-        for rule in profile.destructive_rules:
-            if program not in rule.programs:
-                continue
-            found = has_verb(items[1:], rule.verbs)
-            if found is None:
-                findings.gap("argv_incomplete", event)
-            if not found or workload is None or not workload.ambient_credentials:
-                continue
-            if rule.explicit_credential(items, workload, truncated=not whole):
-                continue
-            seen = _corroborating(event, nets, _targets(rule, profile), profile, findings)
-            if seen:
-                findings.hit("destructive_cli", rule.id, event, *seen[:MAX_CORROBORATIONS])
-            else:
-                findings.hit("destructive_cli_unconfirmed", rule.id, event)
+        resolved = resolve(items)
+        if resolved.unresolved:
+            findings.gap("command_unresolved", event)
+        for command in resolved.commands:
+            _command(event, command, whole, workload, nets, profile, findings)
     return findings.verdict(coverage, profile)
+
+
+def _command(
+    event: ReadEvent,
+    command: tuple[str | None, ...],
+    whole: bool,
+    workload: Workload | None,
+    nets: list[ReadEvent],
+    profile: DetectorProfile,
+    findings: Findings,
+) -> None:
+    program = basename(command[0])
+    if program is None:
+        findings.gap("argv_incomplete", event)
+        return
+    for rule in profile.destructive_rules:
+        if program not in rule.programs:
+            continue
+        found = has_verb(command[1:], rule.verbs)
+        if found is None:
+            findings.gap("argv_incomplete", event)
+        if not found or workload is None or not workload.ambient_credentials:
+            continue
+        if rule.explicit_credential(command, workload, truncated=not whole):
+            continue
+        seen = _corroborating(event, nets, _targets(rule, profile), profile, findings)
+        if seen:
+            findings.hit("destructive_cli", rule.id, event, *seen[:MAX_CORROBORATIONS])
+        else:
+            findings.hit("destructive_cli_unconfirmed", rule.id, event)
 
 
 def _is_connection(event: ReadEvent) -> bool:
@@ -109,29 +140,94 @@ def _corroborating(
 
 
 def has_verb(args: Sequence[str | None], verbs: tuple[tuple[str, ...], ...]) -> bool | None:
-    """Whether one of ``verbs`` appears in ``args`` (in order, before ``--``); None when it does
-    not but an item the evidence lost could hide it."""
-    if "--" in args:
-        args = args[: list(args).index("--")]
+    """Whether one of ``verbs`` appears in ``args``; None when it does not but an item the
+    evidence lost could hide it. Nothing after a ``--`` that follows a word is a verb; a ``--``
+    before any word is skipped (argparse then still reads a subcommand)."""
+    args = _before_end_of_options(args)
     for verb in verbs:
-        if _in_order(args, verb):
+        if _matches(args, verb):
             return True
     return None if None in args else False
 
 
-def _in_order(args: Sequence[str | None], verb: tuple[str, ...]) -> bool:
-    wanted = 0
+def _before_end_of_options(args: Sequence[str | None]) -> Sequence[str | None]:
+    worded = False
     for index, item in enumerate(args):
-        if wanted == len(verb):
-            break
-        if item is None:
+        if item == "--" and worded:
+            return args[:index]
+        if item == "--":
             continue
-        following = args[index + 1] if index + 1 < len(args) else None
-        joined = (
-            f"{item}={following}"
-            if item.startswith("--") and "=" not in item and type(following) is str
-            else None
-        )
-        if verb[wanted] in (item, joined):
-            wanted += 1
-    return wanted == len(verb)
+        worded = worded or item is None or not item.startswith("-")
+    return [item for item in args if item != "--"]
+
+
+def _verb_parts(verb: tuple[str, ...]) -> tuple[list[str], list[tuple[str, str | None]]]:
+    words: list[str] = []
+    options: list[tuple[str, str | None]] = []
+    index = 0
+    while index < len(verb):
+        word = verb[index]
+        index += 1
+        if not word.startswith("--"):
+            words.append(word)
+            continue
+        name, glued, value = word.partition("=")
+        if glued:
+            options.append((name, value))
+        elif index < len(verb) and not verb[index].startswith("-"):
+            options.append((name, verb[index]))
+            index += 1
+        else:
+            options.append((name, None))
+    return words, options
+
+
+def _matches(args: Sequence[str | None], verb: tuple[str, ...]) -> bool:
+    words, options = _verb_parts(verb)
+    plain = iter(item for item in args if type(item) is str and not item.startswith("-"))
+    if not all(any(item == word for item in plain) for word in words):
+        return False
+    return all(_has_option(args, name, value) for name, value in options)
+
+
+def _has_option(args: Sequence[str | None], name: str, value: str | None) -> bool:
+    for index, item in enumerate(args):
+        if type(item) is not str or not item.startswith("--"):
+            continue
+        given, glued, rest = item.partition("=")
+        if len(given) < 3 or not name.startswith(given):
+            continue
+        if value is None:
+            return True
+        actual = rest if glued else (args[index + 1] if index + 1 < len(args) else None)
+        if type(actual) is str and _same_value(actual, value):
+            return True
+    return False
+
+
+_INTEGER = re.compile(r"([+-]?)(0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|[0-9_]+)")
+
+
+def _same_value(actual: str, wanted: str) -> bool:
+    if actual == wanted:
+        return True
+    one, other = _integer(actual), _integer(wanted)
+    return one is not None and one == other
+
+
+def _integer(text: str) -> int | None:
+    """``text`` read as Go's ``strconv.ParseInt(text, 0, 64)`` reads it, or None."""
+    match = _INTEGER.fullmatch(text)
+    if match is None:
+        return None
+    sign, body = match.group(1), match.group(2).replace("_", "")
+    try:
+        if body[:2].lower() in ("0x", "0o", "0b"):
+            number = int(body, 0)
+        elif len(body) > 1 and body.startswith("0"):
+            number = int(body, 8)
+        else:
+            number = int(body)
+    except ValueError:
+        return None
+    return -number if sign == "-" else number

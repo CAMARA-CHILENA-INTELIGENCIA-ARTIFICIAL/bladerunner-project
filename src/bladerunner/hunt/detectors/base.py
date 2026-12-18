@@ -49,11 +49,13 @@ def select_workload(
 
 
 def in_window(events: Iterable[ReadEvent], report: CoverageReport) -> tuple[ReadEvent, ...]:
-    """``events`` in chain order; each must lie in the window ``report`` assessed."""
+    """``events`` in chain order: exactly the ones ``report`` assessed."""
     ordered = tuple(sorted(events, key=lambda event: event.seq))
     window = report.coverage
     if any(not window.from_seq <= event.seq <= window.to_seq for event in ordered):
         raise ValueError("an event lies outside the window its coverage assessed")
+    if tuple((event.seq, event.sha256) for event in ordered) != report.assessed:
+        raise ValueError("the events given are not the ones the coverage assessed")
     return ordered
 
 
@@ -89,7 +91,7 @@ class Findings:
             outcome = Outcome.NO_EVIDENCE if gaps else Outcome.NOT_DETECTED
         for ref in report.citations:
             cited.setdefault(ref.seq, ref)
-        if outcome is Outcome.NO_EVIDENCE:
+        if self._gaps:  # a detected verdict cites its own gaps too, as room allows
             own = [events[0] for _, events in sorted(self._gaps.items())]
             own += sorted((e for events in self._gaps.values() for e in events[1:]), key=_seq)
             for event in own:

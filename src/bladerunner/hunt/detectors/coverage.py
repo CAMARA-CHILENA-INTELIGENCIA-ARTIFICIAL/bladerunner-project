@@ -4,7 +4,9 @@ A window is the events a detector is given, from the first to the last by number
 (no gap) only when every observation in it was made by an attached sensor generation that was
 never DEGRADED or UNAVAILABLE, nothing was lost, cut or over a limit, and a chain of proofs runs
 through it: the generation's start and then its heartbeats, each no further than
-``HEARTBEAT_TIMEOUT_S`` after the one before, the last one after the last observation. Anything
+``HEARTBEAT_TIMEOUT_S`` after the one before, the last one after the last observation and no
+further than that before the latest event of the window (a silent stretch at its end, closed by a
+session event, is not covered). Anything
 else is a gap with a fixed code, cited by the events that show it, and a detector then says
 ``no_evidence``: absence of data is never absence of activity.
 
@@ -47,6 +49,7 @@ class CoverageReport:
     coverage: Coverage
     gaps: tuple[str, ...]
     citations: tuple[EvidenceRef, ...]
+    assessed: tuple[tuple[int, str], ...] = ()  # (seq, sha256) of each event assessed
 
     @property
     def complete(self) -> bool:
@@ -120,7 +123,8 @@ def assess(
     for event in ordered:
         state.see(event)
     state.prove(ordered[0], heartbeat_timeout_s * 1_000_000)
-    return CoverageReport(coverage, tuple(sorted(state.gaps)), state.citations())
+    assessed = tuple((event.seq, event.sha256) for event in ordered)
+    return CoverageReport(coverage, tuple(sorted(state.gaps)), state.citations(), assessed)
 
 
 class _State:
@@ -131,11 +135,17 @@ class _State:
         self.proofs: list[ReadEvent] = []
         self.last_observed = 0
         self.proven: list[ReadEvent] = []
+        self.latest: int | None = None
+        self.undated = False
 
     def gap(self, code: str, event: ReadEvent) -> None:
         self.gaps.setdefault(code, []).append(event)
 
     def see(self, event: ReadEvent) -> None:
+        if event.accepted_at is None:
+            self.undated = True
+        else:
+            self.latest = max(self.latest or event.accepted_at, event.accepted_at)
         if event.gap is not None:
             self.last_observed = event.seq
             self.gap(event.gap, event)
@@ -196,7 +206,10 @@ class _State:
         if not self.generations:
             self.gap("no_sensor_attached", first)
         chain = self.proofs
-        broken = not chain or chain[-1].seq < self.last_observed
+        broken = not chain or chain[-1].seq < self.last_observed or self.undated
+        end = chain[-1].accepted_at if chain else None
+        if end is None or self.latest is None or self.latest - end > timeout_us:
+            broken = True  # a silent stretch at the end of the window
         for before, after in itertools.pairwise(chain):
             start, end = before.accepted_at, after.accepted_at
             if start is None or end is None or not 0 <= end - start <= timeout_us:

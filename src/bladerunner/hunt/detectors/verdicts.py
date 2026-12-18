@@ -64,6 +64,8 @@ GAPS = frozenset(
         "event_limits_hit",
         "argv_truncated",
         "argv_incomplete",
+        "argv_redacted",
+        "command_unresolved",
         "sensor_degraded",
         "sensor_unavailable",
         "sensor_name_invalid",

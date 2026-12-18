@@ -349,6 +349,9 @@ class DestructiveRule:
             if item == "--":
                 break
             name, glued, rest = item.partition("=")
+            short = not glued and len(item) > 2 and item[0] == "-" and item[1] != "-"
+            if short and item[:2] in self.explicit_credential_options:  # -kVALUE is -k VALUE
+                name, glued, rest = item[:2], "=", item[2:]
             if not self._is_explicit_option(name):
                 continue
             if glued:
