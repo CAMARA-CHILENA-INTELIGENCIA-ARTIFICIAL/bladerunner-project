@@ -1717,8 +1717,9 @@ sentence on ended pods, now read: when `spec.replicas` is 1, the pods owned by
 the same ReplicaSet, by UID, are the target and its replacements, not other
 pods, whatever their phase. The wide form still needs every other condition of
 item 1, and at most one of those pods may be live (neither `Failed` nor
-`Succeeded`). Two live pods of the same ReplicaSet give the narrow form, with
-that reason; this includes a pod under graceful deletion, still `Running`,
+`Succeeded`). Only live pods are listed for these conditions, so a suspect that
+piles up ended pods cannot fill the bounded list and force the narrow form.
+Two live pods of the same ReplicaSet give the narrow form, with that reason; this includes a pod under graceful deletion, still `Running`,
 next to its replacement, which errs toward narrow.
 
 An evicted target keeps its object and UID in phase `Failed`. The action then
@@ -1814,8 +1815,12 @@ container ends, is residual and declared. The rest of item 7 stands.
   PID 1 included, that is traced. When `/proc/<pid>/timers` or `fdinfo` is
   missing or cannot be read, it also refuses: absence of data is not "nothing
   armed", and so is a scan of descriptors that exceeds its bound. On a kernel
-  without the timers file the suspension is therefore never vouched for. This is best effort: a parent-death signal is not visible from
-  `/proc`.
+  without the timers file the suspension is therefore never vouched for.
+  Descriptors are read per thread, since a thread can have a table of its own.
+  This is best effort: a parent-death signal and a directory notification
+  (`dnotify`) are not visible from `/proc`. For the second, it also refuses
+  while any process of its UID holds a directory descriptor open; the sensor's
+  counters above are the backstop for both.
 - The actuator bounds the wait for each suspend or resume container on its own
   clock (item 11). A container that has not ended by then, or ended killed, is
   `unverified`, and counts as a spent attempt; it never blocks the resume
