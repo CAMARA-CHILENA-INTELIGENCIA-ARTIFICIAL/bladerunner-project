@@ -72,7 +72,7 @@ def test_it_copies_the_stopper_alone_with_a_fixed_entrypoint_and_no_argument() -
 def _git(*args: str) -> str:
     done = subprocess.run(
         ["git", *args], cwd=ROOT, capture_output=True, text=True, check=False, timeout=60
-    )  # nosec B603 B607 - fixed git arguments, no shell
+    )  # nosec B603, B607 - fixed git arguments, no shell
     assert done.returncode == 0, done.stderr
     return done.stdout
 
