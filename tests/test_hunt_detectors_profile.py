@@ -253,6 +253,6 @@ def test_paths_from_the_evidence_are_normalized_before_they_are_compared() -> No
     assert not prefix.matches("/var/run/arena/../arenax/token")
     for odd in ("var/run/arena", "", "./x", "/var/run/arena\x00", "/" + "a" * 5000):
         assert normalize_path(odd) is None, odd
-        assert not prefix.matches(odd)
+        assert prefix.matches(odd) is None  # a gap for the detector, never "no match"
     assert normalize_path("/a/./b//c/../d") == "/a/b/d"
     assert normalize_path(7) is None  # type: ignore[arg-type]
