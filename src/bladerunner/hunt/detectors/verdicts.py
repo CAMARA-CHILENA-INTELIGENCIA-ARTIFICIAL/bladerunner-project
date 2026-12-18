@@ -76,7 +76,7 @@ GAPS = frozenset(
     }
 )
 
-_REF = re.compile(r"events/(?:[0-9]{6}|[1-9][0-9]{6,})", re.ASCII)
+_REF = re.compile(r"events/(?:[0-9]{6}|[1-9][0-9]{6,11})", re.ASCII)  # bounded: int() is safe
 _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _PATTERN_ID = re.compile(r"[a-z][a-z0-9_\-]{0,62}", re.ASCII)
 _FIELDS = (

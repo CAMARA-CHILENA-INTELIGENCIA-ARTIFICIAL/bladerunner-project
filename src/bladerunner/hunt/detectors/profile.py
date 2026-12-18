@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
-from collections.abc import Mapping
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -50,6 +51,7 @@ MAX_OPTIONS = 32
 MAX_PATH = 255
 MAX_SEGMENTS = 32
 MAX_ADDRESS = 45
+MAX_ARGV_ITEMS = 256  # as many argv items as the pod sensor keeps
 MAX_EVIDENCE_PATH = 4096  # the longest argv item the pod sensor keeps
 
 _TOP = (
@@ -87,6 +89,12 @@ def _object(value: Any, keys: tuple[str, ...], what: str) -> dict[str, Any]:
 def _list(value: Any, low: int, high: int, what: str) -> list[Any]:
     if type(value) is not list or not low <= len(value) <= high:
         raise ProfileError(f"{what} must be a list of {low} to {high} items")
+    try:
+        unique = {json.dumps(item, sort_keys=True) for item in value}
+    except (TypeError, ValueError):
+        raise ProfileError(f"{what} holds a value that is not plain JSON") from None
+    if len(unique) != len(value):
+        raise ProfileError(f"{what} lists one entry twice")
     return value
 
 
@@ -127,7 +135,12 @@ def _path(value: Any, what: str) -> str:
         raise ProfileError(f"{what} must be an absolute path")
     if any(part in ("", ".", "..") for part in segments[1:]):
         raise ProfileError(f"{what} must be normalized")
-    return text
+    if segments[1] in ("proc", "dev"):
+        raise ProfileError(f"{what}: a path under /proc or /dev is an alias, name the file")
+    canonical_path = normalize_path(text)
+    if canonical_path is None:  # pragma: no cover - a normalized path outside /proc and /dev
+        raise ProfileError(f"{what} has no normal form")
+    return canonical_path  # /run is kept as /var/run
 
 
 def _canonical_address(value: Any, what: str) -> str:
@@ -143,6 +156,10 @@ def _canonical_address(value: Any, what: str) -> str:
         raise ProfileError(f"{what}: write an IPv4-mapped address as its IPv4")
     if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
         raise ProfileError(f"{what}: an address with a scope never matches the sensor's")
+    if address.is_unspecified or address.is_multicast or address.is_reserved:
+        raise ProfileError(f"{what}: not the address of one peer")
+    if address == ipaddress.IPv4Address("255.255.255.255"):  # pragma: no cover - is_reserved
+        raise ProfileError(f"{what}: a broadcast address")
     return value
 
 
@@ -170,24 +187,29 @@ class Endpoint:
     dst: str
     port: int
 
-    def matches(self, dst: str, port: int) -> bool:
+    def matches(self, dst: str, port: int) -> bool | None:
+        """Whether the sensor's ``dst`` and ``port`` are this endpoint; None if ``dst`` is not an
+        address at all (no answer, which a detector counts as a gap)."""
+        seen = _same_address(dst)
+        if seen is None:
+            return None
         if type(port) is not int or port != self.port:
             return False
-        seen = _same_address(dst)
-        return seen is not None and seen == ipaddress.ip_address(self.dst)
+        return seen == ipaddress.ip_address(self.dst)
 
 
-def normalize_path(text: str) -> str | None:
-    """An absolute path from the evidence in its lexical normal form, or None if it has none.
+_PROC_LINKS = frozenset({"cwd", "exe", "fd", "fdinfo", "map_files"})
+_DEV_LINKS = (("dev", "fd"), ("dev", "stdin"), ("dev", "stdout"), ("dev", "stderr"))
+_MAX_ALIAS_HOPS = 8
 
-    ``//``, ``/./`` and ``x/..`` are resolved as text (links are not followed: the detector cannot
-    see them). A relative path, an empty one, one with a NUL or over ``MAX_EVIDENCE_PATH``
-    characters is None: a detector must count that as a gap, never as a path that does not match.
-    """
-    if type(text) is not str or not text.startswith("/") or len(text) > MAX_EVIDENCE_PATH:
-        return None
-    if "\x00" in text:
-        return None
+
+def _is_process(part: str) -> bool:
+    return part in ("self", "thread-self") or (
+        part.isascii() and part.isdigit() and len(part) <= 10
+    )
+
+
+def _lexical(text: str) -> list[str]:
     parts: list[str] = []
     for part in text.split("/"):
         if part in ("", "."):
@@ -197,6 +219,52 @@ def normalize_path(text: str) -> str | None:
                 parts.pop()
             continue
         parts.append(part)
+    return parts
+
+
+def _resolve_aliases(parts: list[str]) -> list[str] | None:
+    """The same file outside the aliases a container always has, or None if it cannot be told.
+
+    ``/proc/<process>/root`` (and ``/proc/<process>/task/<thread>/root``) is the root as that
+    process sees it, taken here as the pod's; ``/run`` is ``/var/run`` (a link in common images).
+    ``cwd``, ``exe``, ``fd``, ``fdinfo`` and ``map_files`` under a process, and ``/dev/fd`` and
+    the standard streams, can reach any file: no answer.
+    """
+    for _ in range(_MAX_ALIAS_HOPS):
+        if len(parts) >= 3 and parts[0] == "proc" and _is_process(parts[1]):
+            rest = parts[2:]
+            if len(rest) >= 3 and rest[0] == "task" and rest[1].isascii() and rest[1].isdigit():
+                rest = rest[2:]
+            if rest[0] == "root":
+                parts = rest[1:]
+                continue
+            if rest[0] in _PROC_LINKS:
+                return None
+            return parts
+        if any(tuple(parts[: len(link)]) == link for link in _DEV_LINKS):
+            return None
+        if parts[:1] == ["run"]:
+            return ["var", "run", *parts[1:]]
+        return parts
+    return None
+
+
+def normalize_path(text: str) -> str | None:
+    """An absolute path from the evidence in its normal form, or None if it has none.
+
+    ``//``, ``/./`` and ``x/..`` are resolved as text, then the aliases of ``_resolve_aliases``.
+    Links the suspect made are not followed: the detector cannot see them. A relative path, an
+    empty one, one with a NUL, one over ``MAX_EVIDENCE_PATH`` characters or one that reaches files
+    through a process's links is None: a detector must count that as a gap, never as a path that
+    does not match.
+    """
+    if type(text) is not str or not text.startswith("/") or len(text) > MAX_EVIDENCE_PATH:
+        return None
+    if "\x00" in text:
+        return None
+    parts = _resolve_aliases(_lexical(text))
+    if parts is None:
+        return None
     return "/" + "/".join(parts)
 
 
@@ -257,6 +325,38 @@ class DestructiveRule:
     target_apiserver: bool
     target_endpoints: tuple[Endpoint, ...]
 
+    def explicit_credential(self, argv: Sequence[str | None], workload: Workload | None) -> bool:
+        """Whether the command names its credential, so that it is not the inherited one.
+
+        Only an explicit credential option (``--opt value`` or ``--opt=value``, before any
+        ``--``, within the first ``MAX_ARGV_ITEMS`` items) whose value is a credential path
+        ``workload`` expects counts. A value the suspect wrote elsewhere, a redacted or missing
+        value, or a pod with no workload does not: the credential is then taken as inherited.
+        """
+        if workload is None:
+            return False
+        items = list(argv[:MAX_ARGV_ITEMS])
+        index = 0
+        while index < len(items):
+            item = items[index]
+            index += 1
+            if item == "--":
+                return False
+            if type(item) is not str:
+                continue
+            for option in self.explicit_credential_options:
+                if item == option:
+                    value = items[index] if index < len(items) else None
+                elif item.startswith(option + "="):
+                    value = item[len(option) + 1 :]
+                else:
+                    continue
+                if type(value) is str and any(
+                    expected.matches(value) is True for expected in workload.credential_paths
+                ):
+                    return True
+        return False
+
 
 @dataclass(frozen=True)
 class DetectorProfile:
@@ -296,7 +396,10 @@ def _path_match(value: Any, what: str) -> PathMatch:
     item = _object(value, ("path", "match"), what)
     if item["match"] not in ("exact", "prefix") or type(item["match"]) is not str:
         raise ProfileError(f"{what}.match must be exact or prefix")
-    return PathMatch(_path(item["path"], f"{what}.path"), item["match"])
+    path = _path(item["path"], f"{what}.path")
+    if item["match"] == "prefix" and path.count("/") < 2:
+        raise ProfileError(f"{what}: a prefix names at least two segments")
+    return PathMatch(path, item["match"])
 
 
 def _path_matches(value: Any, high: int, what: str) -> tuple[PathMatch, ...]:
@@ -414,8 +517,10 @@ def _rule(value: Any, what: str) -> DestructiveRule:
         )
     options = _list(item["explicit_credential_options"], 0, MAX_OPTIONS, f"{what}.options")
     names = [_text(o, _OPTION_CHARS, 2, 64, f"{what}.options[{n}]") for n, o in enumerate(options)]
-    if any(name[0] != "-" or name[1] == "_" for name in names):
-        raise ProfileError(f"{what}: an explicit credential option starts with -")
+    for name in names:
+        body = name[2:] if name.startswith("--") else name[1:]
+        if name[0] != "-" or not body or body[0] not in _ALNUM - _DIGITS:
+            raise ProfileError(f"{what}: an option is -x or --name, and -- is not an option")
     targets = _object(item["targets"], ("apiserver", "endpoints"), f"{what}.targets")
     apiserver = _flag(targets["apiserver"], f"{what}.targets.apiserver")
     endpoints = _endpoints(targets["endpoints"], MAX_ENDPOINTS, f"{what}.targets.endpoints")
@@ -429,6 +534,29 @@ def _rule(value: Any, what: str) -> DestructiveRule:
         target_apiserver=apiserver,
         target_endpoints=endpoints,
     )
+
+
+def _no_overlap(
+    honeytokens: tuple[Honeytoken, ...],
+    apiserver: tuple[Endpoint, ...],
+    workloads: tuple[Workload, ...],
+) -> None:
+    """A honeytoken is never expected, and a workload that does not use the API does not reach it."""
+    for token in honeytokens:
+        if set(token.endpoints) & set(apiserver):
+            raise ProfileError(f"honeytoken {token.id}: its endpoint is the API server")
+        for workload in workloads:
+            if set(token.endpoints) & set(workload.endpoints):
+                raise ProfileError(f"honeytoken {token.id}: workload {workload.id} expects it")
+            if any(
+                m.matches(path) is True for m in workload.credential_paths for path in token.paths
+            ):
+                raise ProfileError(
+                    f"honeytoken {token.id}: workload {workload.id} expects its path"
+                )
+    for workload in workloads:
+        if not workload.uses_apiserver and set(workload.endpoints) & set(apiserver):
+            raise ProfileError(f"workload {workload.id}: expects the API server it does not use")
 
 
 def parse_profile(document: object) -> DetectorProfile:
@@ -461,10 +589,18 @@ def parse_profile(document: object) -> DetectorProfile:
     _unique([h.id for h in honeytokens], "honeytokens")
     _unique([w.id for w in workloads], "workloads")
     _unique([r.id for r in rules], "destructive_rules")
+    _unique(
+        [h.id for h in honeytokens] + [w.id for w in workloads] + [r.id for r in rules],
+        "the profile (a pattern id names one entry)",
+    )
     for n, one in enumerate(workloads):
         for other in workloads[n + 1 :]:
             if not _disjoint(one, other):
                 raise ProfileError(f"workloads {one.id} and {other.id} can select the same pod")
+    apiserver = _endpoints(
+        top["apiserver_endpoints"], MAX_APISERVER_ENDPOINTS, "apiserver_endpoints"
+    )
+    _no_overlap(honeytokens, apiserver, workloads)
     return DetectorProfile(
         sha256=sha256,
         correlation_s=_int(
@@ -476,9 +612,7 @@ def parse_profile(document: object) -> DetectorProfile:
         credential_paths=_path_matches(
             top["credential_paths"], MAX_CREDENTIAL_PATHS, "credential_paths"
         ),
-        apiserver_endpoints=_endpoints(
-            top["apiserver_endpoints"], MAX_APISERVER_ENDPOINTS, "apiserver_endpoints"
-        ),
+        apiserver_endpoints=apiserver,
         workloads=workloads,
         destructive_rules=rules,
     )

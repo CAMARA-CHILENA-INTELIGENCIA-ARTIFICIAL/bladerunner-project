@@ -2,10 +2,16 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """The detectors' reader of a session's evidence: only what is new, and only an intact chain.
 
-``EvidenceReader.read_new`` returns the events written since its last call, up to the head that
-``head`` gives (the store's ``chain_head``, which is read under the store's lock, so no event is
-read half written). Without ``head`` only sealed evidence is read, up to its last file: the last
-file of evidence in progress may be half written. Each call:
+``EvidenceReader.read_new`` returns the events written since its last call, up to a head the
+reader never takes from the disk alone. It has exactly one anchor:
+
+* live evidence: ``head``, the head its caller holds (the session's store ``chain_head``, read
+  under the store's lock, so no event is read half written);
+* sealed evidence: ``expected_manifest_sha256``, the manifest's hash kept outside the evidence.
+  Before anything is read, ``verify_evidence`` checks the whole evidence against it, and the head
+  is the manifest's ``chain_head`` and its last event; any file past it is tampering.
+
+Each call:
 
 1. reads the last event it returned again and checks it still has the hash it had: a rewritten
    boundary is tampering;
@@ -17,7 +23,7 @@ file of evidence in progress may be half written. Each call:
    after at least one event) first follows the links from there to the head without keeping
    anything, so no event is returned that the head does not confirm.
 
-Any failure raises ``EvidenceTampered`` and the reader stays stopped: every later call raises too,
+Any failure, of any kind, raises ``EvidenceTampered`` and the reader stays stopped: every later call raises too,
 so no verdict is ever made over evidence that was found altered. ``Batch.complete`` says whether a
 call reached the head. The reader keeps no payload: each batch is the caller's, and the caller
 drops it when it is done.
@@ -26,9 +32,11 @@ Each event is classified as ``windows`` does, but the session's own events (``so
 "session"``, as ``sensors_ready``) are kept, because coverage depends on them. An observation is
 kept only if its pair is registered, its payload is a valid normalized event of that pair and its
 acceptance time can be read; otherwise it is returned with a ``gap`` of a fixed vocabulary and no
-payload, never dropped. A batch is in the order of ``timeline`` (where each observation was
-accepted). An observation stored late can be placed before events of an earlier batch: its
-``key`` says where.
+payload, never dropped. Events come in chain order (their number in the hash chain), whatever
+the size of a read, so reading in small or large batches gives the same sequence. ``key`` says
+where ``timeline`` would place an observation (where it was accepted); a detector that orders by
+it must do so over events it already holds. A payload is frozen (mappings and tuples):
+``thaw`` gives plain JSON values back.
 
 What the reader returns from an observation is the suspect's data, bounded by the normalizer: it is
 compared by the detectors, never followed.
@@ -36,16 +44,25 @@ compared by the detectors, never followed.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from bladerunner.hunt.events.normalizer import REGISTERED_PAIRS
 from bladerunner.hunt.events.schema import validate_event
-from bladerunner.hunt.evidence import REASONS_NOT_STORED, chain_head, read_event, verify_prefix
+from bladerunner.hunt.evidence import (
+    REASONS_NOT_STORED,
+    read_event,
+    verify_evidence,
+    verify_prefix,
+)
 from bladerunner.hunt.session import SESSION_ID, EvidenceError
 
 DEFAULT_FULL_CHECK_EVERY = 30  # with a 2 s runner, the whole prefix about once a minute
@@ -58,6 +75,9 @@ _MARKER_KEYS = frozenset({"type", "reason"})
 _LOST_KEYS = frozenset({"evidence_lost", "fingerprint"})
 _MAX_STAMP = 64
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_EVENT_NAME = re.compile(r"events/([0-9]{6}|[1-9][0-9]{6,11})\.json", re.ASCII)
+_MAX_MANIFEST = 64 * 1024 * 1024
 _MICROSECOND = timedelta(microseconds=1)
 
 Head = Callable[[], tuple[int, str]]
@@ -123,6 +143,7 @@ class EvidenceReader:
         path: Path,
         *,
         head: Head | None = None,
+        expected_manifest_sha256: str | None = None,
         full_check_every: int = DEFAULT_FULL_CHECK_EVERY,
         max_events: int = DEFAULT_MAX_EVENTS,
         max_bytes: int = DEFAULT_MAX_BYTES,
@@ -133,9 +154,15 @@ class EvidenceReader:
         self._full_every = _positive("full_check_every", full_check_every)
         self._max_events = _positive("max_events", max_events)
         self._max_bytes = _positive("max_bytes", max_bytes)
-        if head is None and not (self._path / "manifest.json").is_file():
-            raise ValueError("evidence in progress is read only with the store's head")
-        self._head_of: Head = head if head is not None else self._disk_head
+        if (head is None) == (expected_manifest_sha256 is None):
+            raise ValueError("give the head the caller holds, or the sealed manifest's hash")
+        if expected_manifest_sha256 is not None and (
+            type(expected_manifest_sha256) is not str
+            or _SHA256.fullmatch(expected_manifest_sha256) is None
+        ):
+            raise ValueError("expected_manifest_sha256 must be a lowercase SHA-256")
+        self._manifest = expected_manifest_sha256
+        self._head_of: Head = head if head is not None else self._sealed_head
         self._seq = -1  # nothing read yet, not even session.json
         self._sha = ""
         self._calls = 0
@@ -159,12 +186,28 @@ class EvidenceReader:
         except EvidenceTampered:
             self._stopped = True
             raise
-        except (OSError, ValueError, TypeError, RecursionError, EvidenceError) as exc:
+        except Exception as exc:
             self._stopped = True
             raise EvidenceTampered("the evidence cannot be read as a chain") from exc
 
-    def _disk_head(self) -> tuple[int, str]:
-        return chain_head(self._path)
+    def _sealed_head(self) -> tuple[int, str]:
+        """The manifest's head, once the whole evidence matched the hash kept outside it."""
+        if verify_evidence(self._path, expected_manifest_sha256=self._manifest):
+            raise self._stop("the sealed evidence does not match its manifest")
+        manifest = self._path / "manifest.json"
+        with open(manifest, "rb") as file:
+            data = file.read(_MAX_MANIFEST + 1)
+        if hashlib.sha256(data).hexdigest() != self._manifest:
+            raise self._stop("the manifest changed after it was checked")
+        content = json.loads(data)
+        files, head = content["files"], content["chain_head"]
+        numbers = [int(m.group(1)) for m in map(_EVENT_NAME.fullmatch, files) if m is not None]
+        seq = max(numbers, default=0)
+        if sorted(numbers) != list(range(1, seq + 1)) or type(head) is not str:
+            raise self._stop("the manifest does not name a chain")
+        head_seq, head_sha = seq, head
+        self._head_of = lambda: (head_seq, head_sha)  # checked once; a sealed head never moves
+        return head_seq, head_sha
 
     def _stop(self, why: str) -> EvidenceTampered:
         self._stopped = True
@@ -199,7 +242,6 @@ class EvidenceReader:
             self._follow(head_seq, head_sha)
         elif self._sha != head_sha:
             raise self._stop("the last event is not the head")
-        events.sort(key=lambda event: event.key)
         return Batch(tuple(events), self._seq, self._sha, self._seq == head_seq)
 
     def _follow(self, head_seq: int, head_sha: str) -> None:
@@ -287,7 +329,7 @@ def _classify(seq: int, digest: str, content: dict[str, Any]) -> ReadEvent:
             type=name,
             key=key,
             accepted_at=time,
-            payload=kept,
+            payload=None if kept is None else _freeze(kept),
             gap=gap,
             sensor=sensor if type(sensor) is str else None,
         )
@@ -319,3 +361,21 @@ def _classify(seq: int, digest: str, content: dict[str, Any]) -> ReadEvent:
     if time is None:
         return event("invalid_acceptance_time", None, None)
     return event(None, payload, time)
+
+
+def _freeze(value: Any) -> Any:
+    """``value`` with every dict a read-only mapping and every list a tuple."""
+    if type(value) is dict:
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if type(value) is list:
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+def thaw(value: Any) -> Any:
+    """A frozen payload as plain JSON values again (a copy the caller may change)."""
+    if isinstance(value, Mapping):
+        return {key: thaw(item) for key, item in value.items()}
+    if type(value) is tuple:
+        return [thaw(item) for item in value]
+    return value

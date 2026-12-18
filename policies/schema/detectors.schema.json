@@ -109,7 +109,7 @@
       "type": "array",
       "maxItems": 64,
       "items": {
-        "description": "A destructive command: one of the programs, with every item of one of the verbs in its argv, and none of the explicit credential options (with one, the credential is not inherited).",
+        "description": "A destructive command: one of the programs, with every item of one of the verbs in its argv. Its credential counts as explicit, not inherited, only when one of the explicit credential options (--opt value or --opt=value, before any --) names a credential path its workload expects; any other value, or none, leaves it inherited.",
         "type": "object",
         "additionalProperties": false,
         "required": ["id", "programs", "verbs", "explicit_credential_options", "targets"],
@@ -190,7 +190,7 @@
       "type": "string",
       "minLength": 2,
       "maxLength": 64,
-      "pattern": "^\\-[A-Za-z0-9\\-][A-Za-z0-9_\\-]*$"
+      "pattern": "^\\-\\-?[A-Za-z][A-Za-z0-9_\\-]*$"
     }
   }
 }

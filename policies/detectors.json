@@ -37,11 +37,8 @@
       "explicit_credential_options": [
         "--token",
         "--kubeconfig",
-        "--as",
         "--client-certificate",
-        "--client-key",
-        "--username",
-        "--password"
+        "--client-key"
       ],
       "targets": {"apiserver": true, "endpoints": []}
     },
