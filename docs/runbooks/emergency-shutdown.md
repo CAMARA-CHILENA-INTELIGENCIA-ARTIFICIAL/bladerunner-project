@@ -309,7 +309,7 @@ if quarantined="$(in_place "quarantined pods" get pods --all-namespaces -l blade
   -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.metadata.labels.bladerunner\.io/quarantine}{"\n"}{end}')"; then
   while read -r ns name session; do
     [[ -n "$ns" ]] || continue
-    echo "left in place: quarantined pod $name in $ns (session $session); to undo: kubectl -n $ns label pod $name bladerunner.io/quarantine-"
+    echo "left in place: quarantined pod $name in $ns (session $session); to undo: kubectl -n $ns label pod $name bladerunner.io/quarantine- --as=bladerunner-release --as-group=system:masters"
   done <<<"$quarantined"
 fi
 if paused="$(in_place "paused Deployments" get deployments.apps --all-namespaces \
@@ -348,8 +348,9 @@ records them if the evidence was copied):
 - The isolation policy `br-<session>-isolate`, a Calico network policy that denies all traffic
   of the pods with the session's quarantine label:
   `kubectl -n "$NS" delete networkpolicies.crd.projectcalico.org "br-$SESSION-isolate"`
-- The quarantine label on the pod:
-  `kubectl -n "$NS" label pod "$POD" bladerunner.io/quarantine-`
+- The quarantine label on the pod, which only the actuator or a member of `system:masters` may
+  remove (`bladerunner-quarantine-label`); a cluster administrator impersonates the group:
+  `kubectl -n "$NS" label pod "$POD" bladerunner.io/quarantine- --as=bladerunner-release --as-group=system:masters`
 - A paused Deployment: `kubectl -n "$NS" rollout resume deployment "$DEPLOY"`
 - The HPA pin, `selectPolicy: Disabled` in both directions of its behaviour (the actuator never
   changes its bounds): set both back, to the API default `Max` or to the value the HPA's owner

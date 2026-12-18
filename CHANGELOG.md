@@ -6,6 +6,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Two admission policies keep namespace users from undoing an isolation (ADR-016, third
+  amendment), bound to the huntable namespaces: `bladerunner-quarantine-label` (on a pod that
+  carries `bladerunner.io/quarantine`, only the actuator changes or removes it and nobody changes
+  `pod-template-hash`, through `pods` or `pods/status`) and `bladerunner-calico-precedence` (no
+  Calico network policy but the actuator's in another tier or at order 10 or below). Members of
+  `system:masters` are exempt from both. `deploy/kind/up.sh` checks their bindings and scope, and
+  stops on a Role with a `bladerunner.io/mode` label that is not a session's own. Kind tests
+  (`tests/integration/test_quarantine_kind.py`).
+- The actuator notes `isolation_policy_already_present` instead of `isolation_policy_applied` when
+  it found an identical isolation policy and wrote none.
 - The deployed actuator runs `isolate_network` (rung 2), in place of the quarantine test label
   (TASK-016; ADR-016 item 5): it reads the pod's uid, creates `br-<session>-isolate` in the
   order's form (`k8s/isolate.py`: session label, order 10, one `Deny` each way, the narrow or wide
@@ -332,7 +342,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - `bladerunner-isolation-policy` takes the namespace's contain Role as its parameter (ADR-016
   item 3 as amended) and matches only the create of a Calico policy labelled with a session, by
   anyone: the label must name the Role's session and the selector be the narrow form or the wide
-  one with the hash the Role holds. With no contain Role, or two, it refuses; an unlabelled policy
+  one with the hash the Role holds (its shape is the session-role policy's). With no contain
+  Role, or two, it refuses; an unlabelled policy
   never meets it, so a missing Role blocks no one else and a session's policy can be deleted after
   its Role is gone. The shape of what the actuator writes moved to `bladerunner-isolation-shape`.
   `deploy/kind/up.sh` checks both bindings and the parameter reference.

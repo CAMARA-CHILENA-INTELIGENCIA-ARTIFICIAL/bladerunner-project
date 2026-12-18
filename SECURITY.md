@@ -245,8 +245,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   policies pin the Role's shape (`bladerunner-session-role`), its binding
   (`bladerunner-session-rolebinding`), the one Calico policy the actuator may create or delete
   (`bladerunner-isolation-shape`: its name, the session label of that same session, order 10, one
-  Deny rule each way, no update), the selector of every Calico policy labelled with a session,
-  checked against that session's contain Role, the parameter of `bladerunner-isolation-policy`
+  Deny rule each way, no update), the selector the actuator writes, checked against the session's
+  contain Role, the parameter of `bladerunner-isolation-policy` (for anyone else it checks only
+  that a session-labelled policy carries a narrow or wide selector: it bounds the actuator)
   (the narrow form, or the wide one only with the hash the Role holds; with no contain Role or
   two in the namespace it refuses), and the fields it may change (`bladerunner-actuator-writes`:
   never an image, a template, `spec.replicas`, an HPA's `minReplicas` or `maxReplicas`, or the
@@ -298,15 +299,36 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     unlabelled one escapes `bladerunner-isolation-policy`); without
     `bladerunner-isolation-policy`, it can write any selector into `br-<session>-isolate`.
     `deploy/kind/up.sh` checks both bindings and the parameter reference of the second, and both
-    fail closed;
+    fail closed. The companion's refusal of an update was not reached on kind: RBAC refuses the
+    actuator's update and patch first (measured), and the companion is a second check;
   - `bladerunner-isolation-policy` matches every user's create of a labelled Calico policy, an
     administrator's included: one labelled with a session is refused unless that session's
     contain Role is the only one in the namespace. Unlabelled policies never meet it, so a missing
     Role blocks no one else, and a session's policy can be deleted after its Role is gone;
-  - neither policy checks anyone but the actuator on the update or delete of a labelled policy,
-    and someone with rights on Calico policies can create `br-<session>-isolate` before the
-    actuator: the actuator then refuses it if it differs, and a later check of the isolation is
-    what would see a change made afterwards (not built yet);
+  - a namespace user can no longer undo an isolation (ADR-016, third amendment; measured on
+    kind with the stock `edit` role plus Calico rights): `bladerunner-quarantine-label` refuses,
+    through `pods` and `pods/status`, any change or removal of a quarantined pod's quarantine label
+    by anyone but the actuator and any change of its `pod-template-hash`, and
+    `bladerunner-calico-precedence` refuses a Calico network policy, created or updated by anyone
+    but the actuator, in another tier or at order 10 or below. Both are scoped to the huntable
+    namespaces, which `deploy/kind/up.sh` checks. Members of `system:masters` are exempt from both,
+    so a person can still release by hand; kind's own administrator (`kubeadm:cluster-admins`) is
+    not a member and impersonates the group (`--as=<name> --as-group=system:masters`). What they
+    write, global policies and cluster-wide tiers remain the administrator's: the isolation's
+    verification, not built yet, is what would list a policy evaluated before ours. A policy with
+    no order is evaluated last and admitted;
+  - those two policies do not cover a user with rights on Calico policies who deletes or edits
+    `br-<session>-isolate` at an order above 10, deletes the contain Role or binding (the actuator
+    is then refused, which fails closed), or, having read a session id from a Role's name, creates
+    the RoleBinding `br-<session>-contain` first (the granter answers `binding_mismatch`, and the
+    contain Role it made stays until the reaper, blocking other contain grants in the namespace).
+    Such a user can create `br-<session>-isolate` first only above order 10, which the actuator
+    then refuses as different. A session label proves nothing about who wrote a policy (one can be
+    created unlabelled and labelled later): the isolation's verification and its release must
+    identify the policy by its exact spec, and a release must fail visibly if the label is gone;
+  - `isolate_network` does not pin: a rollout gives pods of a new template hash that neither form
+    covers. The pins of `suspend` (ADR-016 item 5, rung 1) cover it, and the engine does not send
+    `isolate_network` on its own yet;
   - the actuator may remove the target's quarantine label, or change its value, while it holds
     the grant: that undoes the isolation. It is no more than the `delete` it already holds on
     `br-<session>-isolate`, and it ends at revoke or at the reaper;

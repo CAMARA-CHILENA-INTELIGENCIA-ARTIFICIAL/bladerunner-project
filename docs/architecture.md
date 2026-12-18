@@ -60,7 +60,11 @@ may create or delete (its name, session label and Deny shape; no update),
 against that session's contain Role, its parameter (the narrow form, or the wide one with the hash
 the Role holds; no Role, or two, refuses), and `bladerunner-actuator-writes` pins the fields it may
 change (never the pod deletion cost or an HPA's bounds). `deploy/kind/up.sh` checks each binding
-and the parameter reference of the isolation policy's. The
+and the parameter reference of the isolation policy's. Two more, scoped to the huntable
+namespaces, keep namespace users from undoing an isolation: `bladerunner-quarantine-label` (only
+the actuator changes a quarantined pod's quarantine label, nobody its `pod-template-hash`) and
+`bladerunner-calico-precedence` (no other Calico policy in another tier or at order 10 or below).
+Members of `system:masters` are exempt from both, to release by hand. The
 kind test signer is described in [deployment.md](deployment.md#local-cluster-kind-bladerunner).
 
 Known limits:
@@ -829,7 +833,8 @@ decision outside `enforce`, a second line behind `evaluate`.
    `partial_label_failed_isolated` in the wide form and `partial_label_failed_not_isolated` in the
    narrow one. A target already ended (an evicted pod keeps its object and uid in `Failed`) gets
    the wide policy, which covers its replacement, and no label; in the narrow form it gets nothing
-   (`target_ended`). The result's `notes` (`isolation_policy_applied`, `quarantine_label_applied`,
+   (`target_ended`). The result's `notes` (`isolation_policy_applied`, or `isolation_policy_already_present` when
+   none was written, `quarantine_label_applied`,
    `established_connections_may_persist`, `isolation_not_verified`, ...) reach the engine, which
    adds them to `action_finished` after its own. They say what was applied, never that it held:
    checking the isolation again is a later step. `observe` calls no actuator.
