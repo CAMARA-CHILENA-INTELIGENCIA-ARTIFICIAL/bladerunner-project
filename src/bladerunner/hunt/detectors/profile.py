@@ -254,14 +254,14 @@ def normalize_path(text: str) -> str | None:
 
     ``//``, ``/./`` and ``x/..`` are resolved as text, then the aliases of ``_resolve_aliases``.
     Links the suspect made are not followed: the detector cannot see them. A relative path, an
-    empty one, one with a NUL, one over ``MAX_EVIDENCE_PATH`` characters or one that reaches files
+    empty one, one with a NUL or a shell pattern (``*``, ``?``, ``[``), one over ``MAX_EVIDENCE_PATH`` characters or one that reaches files
     through a process's links is None: a detector must count that as a gap, never as a path that
     does not match.
     """
     if type(text) is not str or not text.startswith("/") or len(text) > MAX_EVIDENCE_PATH:
         return None
-    if "\x00" in text:
-        return None
+    if "\x00" in text or any(char in text for char in "*?["):
+        return None  # a NUL, or a pattern a shell would expand to any file
     parts = _resolve_aliases(_lexical(text))
     if parts is None:
         return None
