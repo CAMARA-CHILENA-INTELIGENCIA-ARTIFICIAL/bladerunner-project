@@ -1495,7 +1495,8 @@ Written red first:
 
 - **Date:** 2026-12-15
 - **Status:** accepted (2026-12-15, by delegation of the lead maintainer);
-  item 8 closed on 2026-12-16, after its measurement
+  item 8 closed on 2026-12-16, after its measurement; items 1 and 3
+  amended on 2026-12-18 (see the amendment at the end)
 - **Tasks:** TASK-016 (actuators of rungs 1 and 2), TASK-027 (minimal arena).
   Amends ADR-010 items 3 and 5, ADR-013 items 1, 2, 4, 5 and 6, ADR-014's
   grant table and item 3 (the UID bound through the label) and ADR-015 items 5
@@ -1700,6 +1701,66 @@ from a `kubectl exec`, not by the pod's own process. In 2 of 10 runs the policy
 took 178 and 400 ms to act after its creation, for a cause not investigated. The
 admission test took the hash from the ReplicaSet's name; taking it from the
 annotation, as decided here, is still to be tested.
+
+### Amendment (2026-12-18): a replacement before the action, and admission in two policies
+
+- **Status:** accepted (2026-12-18, by delegation of the lead maintainer)
+- **Task:** TASK-016
+
+**Item 1, a replacement is not another pod.** The wide form asked that no other
+pod of the namespace carry the hash. Read literally, a suspect that gets itself
+evicted between the promotion and the action leaves a live replacement with the
+same hash, and the check right before the action turns wide into narrow: the
+replacement, the pod that most needs the isolation, is not covered. Item 1's
+condition "no other pod of the namespace has that label value", and its last
+sentence on ended pods, now read: when `spec.replicas` is 1, the pods owned by
+the same ReplicaSet, by UID, are the target and its replacements, not other
+pods, whatever their phase. The wide form still needs every other condition of
+item 1, and at most one of those pods may be live (neither `Failed` nor
+`Succeeded`). Two live pods of the same ReplicaSet give the narrow form, with
+that reason; this includes a pod under graceful deletion, still `Running`,
+next to its replacement, which errs toward narrow.
+
+An evicted target keeps its object and UID in phase `Failed`. The action then
+still finds it and creates the wide policy, which covers the replacement; the
+label and the suspension are `not_applicable`. No rung is verified: item 7
+reports `pod_replaced_isolated`, never held, and a person is notified.
+
+**Item 3, admission in two policies.** Measured on kind: with the contain Role
+as parameter and `parameterNotFoundAction: Deny`, the API resolves the
+parameter before the match conditions, so while no contain Role exists the
+policy refused every Calico policy of the namespace, an administrator's
+included, seen on `CREATE`. `DELETE` was not measured; if it behaves the
+same, the runbook could not delete a session's policy after a revoke. Item 3
+now reads:
+- `bladerunner-isolation-policy` keeps the Role as parameter but matches only
+  `CREATE` of an object that carries the label `bladerunner.io/session`. It
+  checks that the label names the Role's session and admits exactly the two
+  forms, the wide one only with the Role's hash. With no contain Role, or two,
+  it refuses that object. Measured: 4 of 4 unlabelled policies admitted, 5 of 5
+  labelled ones refused with no Role. Not measured yet: the refusal with two
+  Roles.
+- A companion, `bladerunner-isolation-shape`, has no parameter and matches only
+  the actuator. On `CREATE` it requires the session label, the name
+  `br-<session>-isolate` with the same session as the label, the types, the
+  Deny rules and the order. So a compromised actuator can neither leave the
+  label off to escape the first policy nor take another session's name, which
+  that session's verification reads and its actuator could not delete. It
+  refuses every `UPDATE` by the actuator, and a `DELETE` of a policy without
+  the session label. The real bound on those two is RBAC: the actuator has no
+  `update` or `patch` on Calico policies, and the contain Role lets it delete
+  only `br-<session>-isolate` (ADR-015 item 5); the companion is a second
+  check. Not measured yet: the companion as a whole.
+- `deploy/kind/up.sh` checks both bindings and the parameter reference of the
+  first.
+- Neither policy checks anyone other than the actuator on `UPDATE` or `DELETE`
+  of a labelled policy, and someone with rights on Calico policies can create
+  `br-<session>-isolate` first. That was already so, and is detected by the
+  verification of item 7 (`containment_lost`, or a policy that is not the
+  one decided), not prevented.
+
+The stored spec of a Calico policy carries `tier: default`, added by the CRD.
+Comparing a policy with the one the actuator would write ignores that default.
 
 ## How to add an ADR
 
