@@ -84,9 +84,9 @@ def _net(
                 findings.gap("invalid_event", event)
             elif answer:
                 findings.hit("honeytoken_endpoint", honeytoken.id, event)
-    unexpected = workload is not None and not workload.uses_apiserver
-    if unexpected and any(e.matches(dst, port) for e in profile.apiserver_endpoints):
-        assert workload is not None
+    if workload is None or workload.uses_apiserver:
+        return
+    if any(endpoint.matches(dst, port) for endpoint in profile.apiserver_endpoints):
         findings.hit("apiserver_unexpected", workload.id, event)
 
 
