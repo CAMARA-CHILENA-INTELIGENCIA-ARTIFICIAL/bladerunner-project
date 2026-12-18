@@ -1880,6 +1880,32 @@ does (item 9). The boundary is the isolation, which comes first and stays. The
 suspect can always force rung 2 instead of rung 1; this is declared in
 `SECURITY.md`, not prevented.
 
+### Amendment (2026-12-18, third): what a namespace user could undo
+
+- **Status:** accepted (2026-12-18, by delegation of the lead maintainer)
+- **Task:** TASK-016
+
+Tried on kind: a user with the stock `edit` role in the namespace removed the
+quarantine label and reopened a narrow isolation; in the wide form, also
+removing `pod-template-hash` gave the original pod full network while its
+replacement stayed isolated. A Calico policy with `Allow` or `Pass` at an order
+below ours, or one written into another tier, which the CRD path allows without
+tier rights, reopened the pod too. Detection by item 7 would come after the
+fact. Two admission policies now prevent it in the huntable namespaces:
+- `bladerunner-quarantine-label`: on a pod that carries
+  `bladerunner.io/quarantine`, only the actuator may change or remove that
+  label, and nobody may change or remove `pod-template-hash`. Members of
+  `system:masters` are exempt, so the runbook can still release by hand.
+- `bladerunner-calico-precedence`: a Calico policy in a huntable namespace that
+  is not the session's own may not use a tier other than `default`, nor an order
+  at or below ours. Members of `system:masters` are exempt; what they write is
+  listed by the verification of item 7.
+
+Global policies and other tiers created cluster-wide remain the
+administrator's, and the verification still lists any policy evaluated before
+ours. An isolation without a pin does not cover pods of a new template: the pins
+of item 5 do, as part of `suspend`.
+
 ## How to add an ADR
 
 Number them sequentially, status `proposed` → PR → `accepted`.
