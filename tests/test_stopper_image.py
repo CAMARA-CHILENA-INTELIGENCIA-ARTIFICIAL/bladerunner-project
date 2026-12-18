@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The pod stopper image (TASK-016, ADR-016 6): distroless Python by digest, the same base as the
+pod sensor, the stopper file alone, a fixed entrypoint and no default argument. ``scripts/
+build_images.py --stopper`` builds it reproducibly and prints its digest; it writes nothing into
+the deployment and loads nothing into a cluster. A ``docker`` test builds it twice, looks inside
+the archive, and runs the built image against a forking workload in disposable containers."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import shutil
+import subprocess  # nosec B404 - runs the docker CLI with fixed arguments
+import sys
+import tarfile
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+DOCKERFILE = ROOT / "deploy" / "images" / "pod-stopper" / "Dockerfile"
+SENSOR = ROOT / "deploy" / "images" / "pod-sensor" / "Dockerfile"
+PINS = ROOT / "deploy" / "pins.json"
+BASE = re.compile(r"^gcr\.io/distroless/python3-debian1[23]:nonroot@sha256:[0-9a-f]{64}$")
+SHELLS = {"sh", "bash", "dash", "ash", "zsh", "busybox"}
+
+
+def _build_images() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "build_images", ROOT / "scripts" / "build_images.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["build_images"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _instructions(path: Path = DOCKERFILE) -> list[str]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+
+
+def test_the_base_is_the_sensors_distroless_python_by_digest_and_pinned() -> None:
+    froms = [line.split()[1] for line in _instructions() if line.startswith("FROM ")]
+    assert len(froms) == 1 and BASE.match(froms[0])
+    assert froms[0] in json.loads(PINS.read_text(encoding="utf-8"))["images"]
+    assert froms == [line.split()[1] for line in _instructions(SENSOR) if line.startswith("FROM ")]
+
+
+def test_it_copies_the_stopper_alone_with_a_fixed_entrypoint_and_no_argument() -> None:
+    lines = _instructions()
+    assert [line.split()[0] for line in lines] == ["FROM", "COPY", "USER", "ENTRYPOINT"]
+    assert (
+        lines[1]
+        == "COPY --chmod=0555 src/bladerunner/podstopper/stopper.py /opt/bladerunner/podstopper.py"
+    )
+    assert lines[2] == "USER 65532:65532"  # the base's nonroot user; the pod sets the target's
+    assert json.loads(lines[3].removeprefix("ENTRYPOINT ")) == [
+        "/usr/bin/python3.13",
+        "-I",
+        "-B",
+        "/opt/bladerunner/podstopper.py",
+    ]
+    assert not any(line.startswith("CMD") for line in lines)
+
+
+def test_dependabot_watches_the_stopper_base() -> None:
+    text = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    assert "directory: /deploy/images/pod-stopper" in text
+
+
+def test_the_stopper_package_is_gated() -> None:
+    spec = importlib.util.spec_from_file_location("verify", ROOT / "scripts" / "verify.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["verify"] = module
+    spec.loader.exec_module(module)
+    assert "src/bladerunner/podstopper" in module.GATED_PACKAGES
+
+
+def test_stopper_builds_its_own_image_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _build_images()
+    assert module.STOPPER_IMAGE == "bladerunner-pod-stopper"
+    assert module.STOPPER_TAG == "bladerunner-pod-stopper:build"
+    assert module.STOPPER_IMAGE != module.IMAGE
+    built: list[tuple[Path, Path, str]] = []
+
+    def fake_build(archive: Path, dockerfile: Path = module.DOCKERFILE, tag: str = "") -> str:
+        built.append((archive, dockerfile, tag))
+        return "sha256:" + "d" * 64
+
+    monkeypatch.setattr(module, "build", fake_build)
+    monkeypatch.setattr(module, "write_config_names", lambda *a: pytest.fail("wrote config"))
+    monkeypatch.setattr(module, "kind_load", lambda *a: pytest.fail("loaded into kind"))
+    assert module.main(["--stopper"]) == 0
+    assert capsys.readouterr().out.strip() == "bladerunner-pod-stopper@sha256:" + "d" * 64
+    assert [(d, t) for _, d, t in built] == [(module.STOPPER_DOCKERFILE, module.STOPPER_TAG)]
+    for other in (["--write-policy"], ["--kind-load", "x"], ["--write-config-names"]):
+        assert module.main(["--stopper", *other]) == 2
+    assert len(built) == 1
+
+
+def test_a_failed_stopper_build_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _build_images()
+
+    def broken(*args: Any, **kwargs: Any) -> str:
+        raise subprocess.CalledProcessError(1, ["docker"])
+
+    monkeypatch.setattr(module, "build", broken)
+    assert module.main(["--stopper"]) == 1
+    assert "bladerunner-pod-stopper@" not in capsys.readouterr().out
+
+
+def test_the_sensor_build_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _build_images()
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(module, "_tool", lambda name: name)
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(module, "digest_of", lambda archive: "sha256:" + "e" * 64)
+    module.build(Path("a.tar"))
+    module.build(Path("b.tar"), module.STOPPER_DOCKERFILE, module.STOPPER_TAG)
+    sensor, stopper = commands
+    assert sensor[sensor.index("-f") + 1] == str(module.DOCKERFILE)
+    assert sensor[sensor.index("-t") + 1] == module.TAG
+    assert stopper[stopper.index("-f") + 1] == str(module.STOPPER_DOCKERFILE)
+    assert stopper[stopper.index("-t") + 1] == module.STOPPER_TAG
+
+
+def _docker() -> str:
+    docker = shutil.which("docker")
+    if docker is None:
+        pytest.skip("docker is not available")
+    probe = subprocess.run([docker, "info"], capture_output=True, check=False)  # nosec B603 - fixed docker arguments, no shell
+    if probe.returncode != 0:
+        pytest.skip("the docker daemon is not running")
+    return docker
+
+
+def _blob(archive: tarfile.TarFile, digest: str) -> dict[str, Any]:
+    handle = archive.extractfile("blobs/sha256/" + digest.split(":")[1])
+    assert handle is not None
+    data: dict[str, Any] = json.load(handle)
+    return data
+
+
+@pytest.mark.docker
+def test_two_builds_give_one_digest_and_the_image_stops_a_real_workload(tmp_path: Path) -> None:
+    docker = _docker()
+    module = _build_images()
+    first = module.build(tmp_path / "one.tar", module.STOPPER_DOCKERFILE, module.STOPPER_TAG)
+    second = module.build(tmp_path / "two.tar", module.STOPPER_DOCKERFILE, module.STOPPER_TAG)
+    assert first == second
+    names: set[str] = set()
+    with tarfile.open(tmp_path / "one.tar") as archive:
+        index = json.load(archive.extractfile("index.json"))  # type: ignore[arg-type]
+        manifest = _blob(archive, index["manifests"][0]["digest"])
+        config = _blob(archive, manifest["config"]["digest"])
+        for layer in manifest["layers"]:
+            blob = archive.extractfile("blobs/sha256/" + layer["digest"].split(":")[1])
+            assert blob is not None
+            with tarfile.open(fileobj=blob) as inner:
+                names.update(name.lstrip("./") for name in inner.getnames())
+    assert "opt/bladerunner/podstopper.py" in names
+    assert "opt/bladerunner/podsensor.py" not in names
+    assert not [n for n in names if "bin/" in n and n.rsplit("/", 1)[-1] in SHELLS]
+    assert config["config"]["User"] == "65532:65532"
+    assert config["config"]["Entrypoint"][-1] == "/opt/bladerunner/podstopper.py"
+    assert not config["config"].get("Cmd")
+    _run_built_image(docker, tmp_path / "one.tar", first)
+
+
+def _run_built_image(docker: str, archive: Path, digest: str) -> None:
+    """Load the archive under its own build tag, run it as ``stop`` and ``cont`` against a forking
+    workload in a pod-like namespace, then remove the containers and that tag."""
+    from tests.test_podstopper import BASE, WORKLOAD, Pod
+
+    loaded = subprocess.run([docker, "load", "-i", str(archive)], capture_output=True, check=False)  # nosec B603 - fixed docker arguments, no shell
+    if loaded.returncode != 0:
+        pytest.skip(f"this docker cannot load an OCI archive: {loaded.stderr[-200:]!r}")
+    pod = Pod(docker)
+    try:
+        if subprocess.run(
+            [docker, "image", "inspect", BASE], capture_output=True, check=False
+        ).returncode:  # nosec B603 - fixed docker arguments, no shell
+            pytest.skip(f"{BASE} is not present locally")
+        pod.start("65535:65535", "import time; time.sleep(300)")
+        pod.start("10001:10001", WORKLOAD)
+        for action in ("stop", "cont"):
+            name = f"brstoptest-{uuid.uuid4().hex[:12]}"
+            command = [docker, "run", "--rm", "--name", name, "--network", "none",
+                       "--user", "10001:10001", "--cap-drop", "ALL", "--read-only",
+                       "--security-opt", "no-new-privileges",
+                       "--pid", f"container:{pod.names[0]}",
+                       "bladerunner-pod-stopper:build", action]  # fmt: skip
+            out = subprocess.run(command, capture_output=True, check=False, timeout=120)  # nosec B603 - fixed docker arguments, no shell
+            assert (out.returncode, out.stdout, out.stderr) == (0, b"", b""), action
+            running, stopped = pod.count(10001)
+            assert (running == 0) if action == "stop" else (stopped == 0)
+        inspect = [docker, "image", "inspect", "-f", "{{.Id}}", "bladerunner-pod-stopper:build"]
+        assert subprocess.run(inspect, capture_output=True, text=True, check=False).stdout.strip()  # nosec B603 - fixed docker arguments, no shell
+    finally:
+        pod.remove()
+        subprocess.run(
+            [docker, "rmi", "bladerunner-pod-stopper:build"], capture_output=True, check=False
+        )  # nosec B603 - fixed docker arguments, no shell
+    assert digest.startswith("sha256:")
