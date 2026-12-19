@@ -81,6 +81,8 @@ def test_the_contain_role_names_each_object() -> None:
     assert role["rules"] == [
         {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "patch"],
          "resourceNames": [POD.name]},
+        {"apiGroups": [""], "resources": ["pods/ephemeralcontainers"], "verbs": ["patch"],
+         "resourceNames": [POD.name]},
         {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get"],
          "resourceNames": [RS.name]},
         {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get", "patch"],
@@ -97,6 +99,7 @@ def test_without_owners_the_contain_role_names_the_pod_and_the_isolation_policy_
     role = _role(ContainScope(pod=POD))
     assert [(r["apiGroups"][0], r["resources"][0]) for r in role["rules"]] == [
         ("", "pods"),
+        ("", "pods/ephemeralcontainers"),
         ("crd.projectcalico.org", "networkpolicies"),
         ("crd.projectcalico.org", "networkpolicies"),
     ]
@@ -107,6 +110,7 @@ def test_without_owners_the_contain_role_names_the_pod_and_the_isolation_policy_
     bare = _role(ContainScope(pod=POD, replicaset=RS))
     assert [r["resources"][0] for r in bare["rules"]] == [
         "pods",
+        "pods/ephemeralcontainers",
         "replicasets",
         "networkpolicies",
         "networkpolicies",
@@ -130,10 +134,20 @@ def test_no_contain_rule_names_networking_k8s_io_or_projectcalico_org() -> None:
     assert "networking.k8s.io" not in groups and "projectcalico.org" not in groups
 
 
-def test_no_contain_rule_reaches_the_ephemeral_containers_or_the_log_yet() -> None:
-    """They come with TASK-016 and the admission policy that pins the suspend container."""
-    resources = {resource for rule in _role()["rules"] for resource in rule["resources"]}
-    assert not resources & {"pods/ephemeralcontainers", "pods/log", "pods/exec"}
+def test_the_contain_role_patches_the_target_pods_ephemeral_containers_and_reads_no_log() -> None:
+    """ADR-016 item 6: the suspend container (pinned by bladerunner-stopper-attach) is a patch of
+    the target pod's ephemeral containers; its result is the exit code in the pod's status, so the
+    Role gets no pods/log and no pods/exec."""
+    rules = _role()["rules"]
+    (ephemeral,) = [r for r in rules if r["resources"] == ["pods/ephemeralcontainers"]]
+    assert ephemeral == {
+        "apiGroups": [""],
+        "resources": ["pods/ephemeralcontainers"],
+        "verbs": ["patch"],
+        "resourceNames": [POD.name],
+    }
+    resources = {resource for rule in rules for resource in rule["resources"]}
+    assert not resources & {"pods/log", "pods/exec", "pods/attach"}
 
 
 def test_a_scope_with_an_owner_but_not_its_parent_is_refused() -> None:

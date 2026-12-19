@@ -944,6 +944,7 @@ def test_the_session_role_policy_matches_contain_roles() -> None:
     text = _expressions(policy)
     for needle in [
         "'|pods|get,patch|' + variables.pod",
+        "'|pods/ephemeralcontainers|patch|' + variables.pod",
         "'apps|replicasets|get|'",
         "'apps|deployments|get,patch|'",
         "'autoscaling|horizontalpodautoscalers|get,patch|'",
@@ -962,8 +963,9 @@ def test_the_session_role_policy_matches_contain_roles() -> None:
         assert needle in text, needle
     for group in ("networking.k8s.io", "'projectcalico.org"):
         assert group not in text, group
-    for resource in ("pods/ephemeralcontainers|", "pods/log|"):  # TASK-016, with its policy
-        assert resource not in text, resource
+    # TASK-016 (ADR-016 item 6): the suspend container, with bladerunner-stopper-attach; never
+    # the log on a contain Role.
+    assert "'|pods/log|" not in text and "pods/exec" not in text
 
 
 def test_the_isolation_policy_vap_checks_the_selector_against_the_contain_role() -> None:

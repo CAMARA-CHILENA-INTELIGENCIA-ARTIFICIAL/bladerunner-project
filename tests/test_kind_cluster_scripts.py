@@ -326,6 +326,7 @@ def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
         "bladerunner-isolation-policy",  # ADR-015 item 6
         "bladerunner-isolation-shape",  # ADR-016 item 3
         "bladerunner-actuator-writes",
+        "bladerunner-stopper-attach",  # ADR-016 item 6
     ):
         assert name in text, name
     assert "validationActions" in text and "Deny" in text
@@ -547,6 +548,7 @@ def test_the_admission_check_refuses_any_change_to_a_binding(name: str, change: 
         "bladerunner-actuator-writes",
         "bladerunner-quarantine-label",
         "bladerunner-calico-precedence",
+        "bladerunner-stopper-attach",
     ],
 )
 @pytest.mark.parametrize(

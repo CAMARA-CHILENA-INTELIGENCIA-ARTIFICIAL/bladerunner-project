@@ -121,13 +121,75 @@ def test_stopper_builds_its_own_image_and_writes_nothing(
 
     monkeypatch.setattr(module, "build", fake_build)
     monkeypatch.setattr(module, "write_config_names", lambda *a: pytest.fail("wrote config"))
-    monkeypatch.setattr(module, "kind_load", lambda *a: pytest.fail("loaded into kind"))
+    monkeypatch.setattr(module, "kind_load", lambda *a, **k: pytest.fail("loaded into kind"))
     assert module.main(["--stopper"]) == 0
     assert capsys.readouterr().out.strip() == "bladerunner-pod-stopper@sha256:" + "d" * 64
     assert [(d, t) for _, d, t in built] == [(module.STOPPER_DOCKERFILE, module.STOPPER_TAG)]
-    for other in (["--write-policy"], ["--kind-load", "x"], ["--write-config-names"]):
-        assert module.main(["--stopper", *other]) == 2
+    assert module.main(["--stopper", "--write-config-names"]) == 2
     assert len(built) == 1
+
+
+STOPPER_VAP = ROOT / "deploy" / "k8s" / "bladerunner-system" / "vap-stopper-attach.yaml"
+
+
+def test_stopper_write_policy_writes_its_digest_into_the_stopper_attach_policy_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--stopper --write-policy``: the ``stopperImage`` of ``bladerunner-stopper-attach``, the
+    only image the policy lets a suspend container run (ADR-016 item 6); the sensor's policy and
+    the ConfigMaps are left as they are."""
+    module = _build_images()
+    assert module.STOPPER_VAP == STOPPER_VAP
+    copy = tmp_path / STOPPER_VAP.name
+    copy.write_bytes(STOPPER_VAP.read_bytes())
+    monkeypatch.setattr(module, "STOPPER_VAP", copy)
+    monkeypatch.setattr(module, "build", lambda *a, **k: "sha256:" + "e" * 64)
+    monkeypatch.setattr(module, "write_config_names", lambda *a: pytest.fail("wrote config"))
+    monkeypatch.setattr(module, "kind_load", lambda *a, **k: pytest.fail("loaded into kind"))
+    assert module.main(["--stopper", "--write-policy"]) == 0
+    text = copy.read_text(encoding="utf-8")
+    assert module.policy_image(text, module.STOPPER_IMAGE) == (
+        "bladerunner-pod-stopper@sha256:" + "e" * 64
+    )
+    before = STOPPER_VAP.read_text(encoding="utf-8").splitlines()
+    after = text.splitlines()
+    assert len(before) == len(after)
+    assert [i for i, (a, b) in enumerate(zip(before, after, strict=True)) if a != b] == [
+        i for i, line in enumerate(before) if "bladerunner-pod-stopper@sha256:" in line
+    ]
+
+
+def test_stopper_kind_load_loads_only_the_pinned_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _build_images()
+    loaded: list[tuple[Any, ...]] = []
+    pinned = module.policy_image(STOPPER_VAP.read_text(encoding="utf-8"), module.STOPPER_IMAGE)
+    digest = pinned.split("@")[1]
+
+    def load(*args: Any, **kwargs: Any) -> None:
+        loaded.append((*args[1:], kwargs))
+
+    monkeypatch.setattr(module, "kind_load", load)
+    monkeypatch.setattr(module, "build", lambda *a, **k: "sha256:" + "f" * 64)
+    assert module.main(["--stopper", "--kind-load", "bladerunner"]) == 1
+    assert loaded == []
+    monkeypatch.setattr(module, "build", lambda *a, **k: digest)
+    assert module.main(["--stopper", "--kind-load", "bladerunner"]) == 0
+    assert loaded == [
+        ("bladerunner", digest, {"image": module.STOPPER_IMAGE, "tag": module.STOPPER_TAG})
+    ]
+
+
+@pytest.mark.docker
+def test_two_stopper_builds_give_the_policy_digest(tmp_path: Path) -> None:
+    _docker()
+    module = _build_images()
+    first = module.build(tmp_path / "one.tar", module.STOPPER_DOCKERFILE, module.STOPPER_TAG)
+    second = module.build(tmp_path / "two.tar", module.STOPPER_DOCKERFILE, module.STOPPER_TAG)
+    assert first == second
+    text = STOPPER_VAP.read_text(encoding="utf-8")
+    assert module.policy_image(text, module.STOPPER_IMAGE) == f"{module.STOPPER_IMAGE}@{first}"
 
 
 def test_a_failed_stopper_build_fails_closed(
