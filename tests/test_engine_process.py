@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -15,12 +16,21 @@ from typing import Any
 import pytest
 
 from bladerunner import cchia
+from bladerunner.approval import sshsig
 from bladerunner.controller.settings import ConfigError, EngineSettings
 from bladerunner.engine.engine_process import build_engine
 from bladerunner.hunt.evidence import timeline
 from tests.cchia_fakes import fake_entry
 from tests.test_controller_processes import _engine_settings, _fields, _keys, _write
 from tests.test_events_schema_cchia import CCHIA_SCHEMAS
+
+
+@pytest.fixture(autouse=True)
+def _forget_the_signer() -> Iterator[None]:
+    """``build_engine`` configures the process's ssh-keygen (a path under tmp_path): later tests
+    must find the real one."""
+    yield
+    sshsig._forget_binary()
 
 
 def _skill(tmp_path: Path) -> Path:

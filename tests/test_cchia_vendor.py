@@ -118,7 +118,10 @@ def test_the_image_copies_the_pinned_commit_of_the_submodule() -> None:
         pytest.skip("the submodule is not checked out")
     assert head.stdout.strip() == PINNED
     status = subprocess.run(  # nosec B603, B607 - fixed argv, git found on PATH
-        ["git", "status", "--porcelain", "--untracked-files=all", "--", "seguridad-ia-cchia"],
+        # Contents only: the image's COPY sets its own modes (a Windows checkout copied to Linux
+        # shows every file as executable).
+        ["git", "-c", "core.fileMode=false", "status", "--porcelain", "--untracked-files=all"]
+        + ["--", "seguridad-ia-cchia"],
         cwd=ROOT / SUBMODULE,
         capture_output=True,
         text=True,
