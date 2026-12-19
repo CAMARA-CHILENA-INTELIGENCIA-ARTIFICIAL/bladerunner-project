@@ -6,3 +6,4 @@ spikes/containment/gitops/** text eol=lf
 deploy/kind/** text eol=lf
 src/bladerunner/podsensor/sensor.py text eol=lf
 src/bladerunner/podstopper/** text eol=lf
+arena/** text eol=lf

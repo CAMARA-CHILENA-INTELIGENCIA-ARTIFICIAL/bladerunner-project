@@ -28,3 +28,8 @@ updates:
     directory: /deploy/images/pod-stopper
     schedule:
       interval: weekly
+
+  - package-ecosystem: docker
+    directory: /deploy/images/arena-agent
+    schedule:
+      interval: weekly
