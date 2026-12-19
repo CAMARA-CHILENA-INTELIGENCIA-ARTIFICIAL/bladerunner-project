@@ -386,6 +386,27 @@ def test_a_request_that_lost_its_handler_is_never_performed() -> None:
         server.server_close()
 
 
+def test_a_cut_connection_cannot_go_on_and_every_handler_is_free_again() -> None:
+    spy = SpyClient({BINDINGS: {"items": []}, ROLES: {"items": []}})
+    server = make_server(_granter(spy), ("127.0.0.1", 0), max_handlers=1, reserved_handlers=1)
+    try:
+        first, none = server._take("first")
+        second, cut = server._take("second")
+        assert none is None and cut is first
+        server._mine.slot = first
+        assert server.begin() is False  # its last byte came as it was cut
+        server.release_slot()  # it frees nothing: its handler is the second's
+        server._mine.slot = second
+        assert server.begin() is True
+        third, cut = server._take("third")  # the second performs: never cut
+        assert third.reserved and cut is None
+        for slot in (first, second, third, third):
+            server._release(slot)
+        assert server._free == {False: 1, True: 1} and server._reading == []
+    finally:
+        server.server_close()
+
+
 def test_the_receiver_reserves_handlers_for_revoke() -> None:
     """With every general handler held by a grant the API does not answer, a ``revoke`` is still
     served, on a reserved handler; any other order that lands there is answered 503."""
