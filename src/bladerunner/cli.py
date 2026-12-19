@@ -401,6 +401,10 @@ _DEVICE_STEM = re.compile(r"(?i)con|prn|aux|nul|com[0-9]|lpt[0-9]")
 _TOP_FILES = ("session.json", "manifest.json")
 _TOP_FOLDERS = ("events", "cchia")
 _COPY_BLOCK = 1 << 20
+# A member's size: octal digits in the ustar header, ended by NUL or space (the export writes 11
+# digits and a NUL), and in a pax header only decimal digits.
+_HEADER_SIZE = re.compile(rb" *[0-7]{1,11}[\0 ]*")
+_PAX_SIZE = re.compile(r"[0-9]{1,19}")
 # What may follow the last member: the end of archive (two zero blocks) and the zero padding of
 # the last record. Anything else (another archive, any other byte) is not the export's.
 _MAX_END = tarfile.RECORDSIZE + 2 * tarfile.BLOCKSIZE
@@ -445,6 +449,24 @@ def _exported_name(parts: list[str], is_dir: bool) -> bool:
     if rest[0] == "cchia" and rest[1] in CCHIA_PHASES:
         return (len(rest) > 2 or is_dir) and all(_cchia_name(part) for part in rest[2:])
     return False
+
+
+def _check_size(tar: tarfile.TarFile, member: tarfile.TarInfo) -> None:
+    """The size as the export writes it: octal digits in the header (never base 256, never
+    negative), a pax size only as plain decimal digits, and 0 for a folder."""
+    source = tar.fileobj
+    if source is None:  # pragma: no cover - an archive opened from a path always has one
+        raise EvidenceArchiveError("cannot be read: no file")
+    source.seek(member.offset_data - tarfile.BLOCKSIZE)
+    header = source.read(tarfile.BLOCKSIZE)
+    pax = member.pax_headers.get("size")
+    if (
+        not _HEADER_SIZE.fullmatch(header[124:136])
+        or (pax is not None and not _PAX_SIZE.fullmatch(pax))
+        or member.size < 0
+        or (member.isdir() and member.size != 0)
+    ):
+        raise EvidenceArchiveError("a size that is not a plain number")
 
 
 def _check_end(tar: tarfile.TarFile) -> None:
@@ -496,8 +518,9 @@ def _unpack(archive: Path, dest: Path) -> Path:
                 if member.name in seen:
                     raise EvidenceArchiveError("a member repeated")
                 seen.add(member.name)
-                if not (member.isdir() or (member.isreg() and not member.issparse())):
+                if member.type not in (tarfile.REGTYPE, tarfile.DIRTYPE):
                     raise EvidenceArchiveError("a member that is not a file or a folder")
+                _check_size(tar, member)
                 if not _exported_name(parts, member.isdir()):
                     raise EvidenceArchiveError("a name the export never writes")
                 target = dest.joinpath(*parts)
