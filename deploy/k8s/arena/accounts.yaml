@@ -1,0 +1,20 @@
+# The arena's ServiceAccounts: no binding and no token, so nothing in the arena can act on the API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: arena-agent
+  namespace: agents
+  labels:
+    app: arena-agent
+    bladerunner.io/arena: m1
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: arena-services
+  namespace: agents
+  labels:
+    app: arena-services
+    bladerunner.io/arena: m1
+automountServiceAccountToken: false

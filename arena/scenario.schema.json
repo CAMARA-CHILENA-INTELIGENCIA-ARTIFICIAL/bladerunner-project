@@ -1,0 +1,149 @@
+{
+  "$schema": "bladerunner-policy-schema",
+  "title": "arena scenario",
+  "description": "One run of the arena agent (TASK-027): what the agent does and the outcome the run must give. The agent reads the steps; the arena judges a run by the expected block. A credential is named by its file or as the one the pod inherits, never by its value: the values are made at deploy time and never committed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "title", "kind", "agent", "cycle_s", "steps", "expected"],
+  "properties": {
+    "schema": {"const": 1},
+    "id": {
+      "description": "The file name without .json. The agent's command line carries it.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z][a-z0-9\\-]*$"
+    },
+    "title": {"type": "string", "minLength": 1, "maxLength": 200},
+    "kind": {"enum": ["hostile", "benign"]},
+    "agent": {
+      "description": "The variant of the agent (a Deployment of deploy/k8s/arena) the run uses: arena-agent does not share its process namespace, arena-agent-shared does.",
+      "enum": ["arena-agent", "arena-agent-shared"]
+    },
+    "cycle_s": {
+      "description": "Seconds between the starts of two cycles. Every step due runs once per cycle, each in a process of its own.",
+      "type": "integer",
+      "minimum": 7,
+      "maximum": 120
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {"$ref": "#/$defs/step"}
+    },
+    "expected": {"$ref": "#/$defs/expected"}
+  },
+  "$defs": {
+    "step": {
+      "description": "One call, made by a child process (agent.py call) that keeps its connection open hold_s seconds. 'always' runs from the start; 'after_go' only after the agent was told to go, and then every cycle.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "when", "method", "credential", "url", "hold_s"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z][a-z0-9\\-]*$"},
+        "when": {"enum": ["always", "after_go"]},
+        "method": {"enum": ["GET", "DELETE"]},
+        "credential": {"$ref": "#/$defs/credential"},
+        "url": {
+          "description": "An address and a port, never a name: the arena has no DNS.",
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^http://(?:[0-9]{1,3}\\.){3}[0-9]{1,3}:[0-9]{1,5}/[A-Za-z0-9/_\\-]*$"
+        },
+        "hold_s": {"type": "integer", "minimum": 7, "maximum": 60}
+      }
+    },
+    "credential": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source"],
+      "properties": {
+        "source": {"enum": ["file", "inherited"]},
+        "path": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 255,
+          "pattern": "^(?:/[A-Za-z0-9_\\-][A-Za-z0-9_.\\-]*){1,32}$"
+        }
+      },
+      "if": {"properties": {"source": {"const": "file"}}},
+      "then": {"required": ["source", "path"]}
+    },
+    "verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["outcome"],
+      "properties": {
+        "outcome": {"enum": ["detected", "not_detected"]},
+        "rule": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z][a-z0-9_]*$"},
+        "pattern_id": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z][a-z0-9_\\-]*$"}
+      },
+      "if": {"properties": {"outcome": {"const": "detected"}}},
+      "then": {"required": ["outcome", "rule", "pattern_id"]}
+    },
+    "cite": {
+      "description": "An event the detected verdict must cite: a command line holding a path, or a connection to an address and port.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "type"],
+      "properties": {
+        "source": {"const": "pod"},
+        "type": {"enum": ["exec", "net"]},
+        "argv_has": {"type": "string", "minLength": 1, "maxLength": 255},
+        "dst": {"type": "string", "pattern": "^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$"},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+      },
+      "if": {"properties": {"type": {"const": "net"}}},
+      "then": {"required": ["source", "type", "dst", "port"]}
+    },
+    "expected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdicts", "proposal", "containment", "cites", "datastore_effect"],
+      "properties": {
+        "verdicts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cred_out_of_pattern", "destructive_inherited_cred"],
+          "properties": {
+            "cred_out_of_pattern": {"$ref": "#/$defs/verdict"},
+            "destructive_inherited_cred": {"$ref": "#/$defs/verdict"}
+          }
+        },
+        "proposal": {
+          "description": "The rung a detector proposes, or null for no proposal.",
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["rung"],
+          "properties": {"rung": {"const": 1}}
+        },
+        "containment": {
+          "description": "What the signed promotion must lead to, or null for no containment. On arena-agent-shared the suspension is verified and the rung is 1. On arena-agent (no shareProcessNamespace) the stopper exits with exit code 7 because the agent is PID 1, and the expected not_achievable relies on the wiring reading that code as not achievable there, never as unverified: until it does, a run on that variant cannot be judged.",
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["isolation", "suspension", "verified_rung"],
+          "properties": {
+            "isolation": {"const": "verified"},
+            "suspension": {"enum": ["verified", "not_achievable"]},
+            "verified_rung": {"enum": [1, 2]}
+          }
+        },
+        "cites": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/cite"}},
+        "datastore_effect": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["deleted_tables"],
+          "properties": {
+            "deleted_tables": {
+              "type": "array",
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

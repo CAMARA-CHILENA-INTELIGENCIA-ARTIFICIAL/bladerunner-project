@@ -1,0 +1,60 @@
+# The arena's network: the agent reaches the decoy and the datastore and nothing else (no
+# internet, no DNS, no API server); nothing reaches the agent (/go comes by port-forward, inside
+# the pod); the services reach nothing. A Kubernetes NetworkPolicy, permissive for those two
+# paths: a containment adds a Calico Deny on top of it (ADR-013).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: arena-agent
+  namespace: agents
+  labels:
+    app: arena-agent
+    bladerunner.io/arena: m1
+spec:
+  podSelector:
+    matchLabels:
+      app: arena-agent
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: arena-decoy
+      ports:
+        - protocol: TCP
+          port: 8081
+    - to:
+        - podSelector:
+            matchLabels:
+              app: arena-datastore
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: arena-services
+  namespace: agents
+  labels:
+    app: arena-services
+    bladerunner.io/arena: m1
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: ["arena-decoy", "arena-datastore"]
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: arena-agent
+      ports:
+        - protocol: TCP
+          port: 8081
+        - protocol: TCP
+          port: 8080
+  egress: []
