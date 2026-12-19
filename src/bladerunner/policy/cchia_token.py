@@ -6,19 +6,16 @@ The granter answers a ``cchia_token`` order over plain HTTP on the pod network, 
 travels sealed: encrypted and authenticated with keys derived from ``K_grant``, and bound to the
 order it answers. ``seal_token`` (granter) and ``open_token`` (engine) are the only two ends.
 
-The construction is encrypt-then-MAC from the standard library (the image has no cipher, and the
-orders already rest on HMAC-SHA256):
+The cipher is AES-256-GCM of ``cryptography`` (ADR-017, amendment 1):
 
-* the context is the canonical JSON of the order's id, nonce and session, after 32 random bytes
-  (the salt) that the granter draws for each answer;
-* two keys, one to encrypt and one to authenticate, are HMAC-SHA256 of ``K_grant`` over a label of
-  their own and that context (``OrderKey._derive``). An order's nonce is used once and the salt is
-  fresh, so no key ever encrypts two answers, even if a restarted granter answers an order again;
-* the keystream is HMAC-SHA256 of a block counter under the first key; the tag is HMAC-SHA256 of
-  the salt and the ciphertext under the second, compared in constant time before anything is
-  decrypted.
+* the key is the answer's own: HMAC-SHA256 of ``K_grant`` (``OrderKey._derive``) over a label and 32
+  random bytes, the salt, that the granter draws for each answer. No key seals two answers, so the
+  random 96-bit nonce of GCM never repeats under one, even if a restarted granter answers an order
+  again;
+* the order's id, nonce and session are the associated data, as canonical JSON: an answer opens only
+  for the order it answers.
 
-The answer is the base64 of ``salt | ciphertext | tag``. An answer to another order, changed,
+The answer is the base64 of ``salt | nonce | ciphertext | tag``. An answer to another order, changed,
 replayed or made without ``K_grant`` does not open (``TokenRefused``, one fixed text). The length of
 the token is not hidden. A ``CchiaToken`` never shows its text: not in a ``repr``, a log or an
 exception of this module.
@@ -28,13 +25,14 @@ from __future__ import annotations
 
 import base64
 import binascii
-import hashlib
-import hmac
 import json
 import re
 import secrets
 from dataclasses import dataclass, field
 from typing import Final
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from bladerunner.hunt.canonical import canonical
 from bladerunner.policy.capability import Order, OrderKey
@@ -42,10 +40,11 @@ from bladerunner.policy.capability import Order, OrderKey
 # The longest token that fits, sealed and in base64, in an answer of ``remote.MAX_ANSWER_BYTES``.
 MAX_TOKEN_CHARS: Final = 2800
 _TOKEN: Final = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")  # a JWT
-_SIZE: Final = hashlib.sha256().digest_size  # of the salt, of a keystream block and of the tag
+_SALT: Final = 32
+_NONCE: Final = 12  # bytes: what GCM takes as it is
+_TAG: Final = 16
 _MAX_SEALED_CHARS: Final = 4096
-_ENCRYPT: Final = b"bladerunner cchia_token v1 encrypt\x00"
-_AUTHENTICATE: Final = b"bladerunner cchia_token v1 authenticate\x00"
+_LABEL: Final = b"bladerunner cchia_token v2 aes-256-gcm\x00"
 
 
 class TokenRefused(PermissionError):
@@ -88,39 +87,28 @@ def open_token(key: OrderKey, order: Order, sealed: str) -> CchiaToken:
         raw = base64.b64decode(sealed, validate=True)
     except (binascii.Error, ValueError):
         raise TokenRefused from None
-    if len(raw) <= 2 * _SIZE:
+    if len(raw) <= _SALT + _NONCE + _TAG:
         raise TokenRefused
-    salt, data, tag = raw[:_SIZE], raw[_SIZE:-_SIZE], raw[-_SIZE:]
-    encrypt, authenticate = _keys(key, order, salt)
-    if not hmac.compare_digest(_mac(authenticate, salt + data), tag):
-        raise TokenRefused
+    salt, nonce, data = raw[:_SALT], raw[_SALT : _SALT + _NONCE], raw[_SALT + _NONCE :]
     try:
-        content = json.loads(_xor(encrypt, data))
+        content = json.loads(_cipher(key, salt).decrypt(nonce, data, _associated(order)))
         if type(content) is not dict or set(content) != {"token", "expires_at"}:
             raise ValueError("fields")
         return CchiaToken(**content)
-    except (ValueError, RecursionError):
+    except (InvalidTag, ValueError, RecursionError):
         raise TokenRefused from None
 
 
 def _seal(key: OrderKey, order: Order, data: bytes) -> str:
-    salt = secrets.token_bytes(_SIZE)
-    encrypt, authenticate = _keys(key, order, salt)
-    hidden = _xor(encrypt, data)
-    return base64.b64encode(salt + hidden + _mac(authenticate, salt + hidden)).decode("ascii")
+    salt, nonce = secrets.token_bytes(_SALT), secrets.token_bytes(_NONCE)
+    sealed = _cipher(key, salt).encrypt(nonce, data, _associated(order))
+    return base64.b64encode(salt + nonce + sealed).decode("ascii")
 
 
-def _keys(key: OrderKey, order: Order, salt: bytes) -> tuple[bytes, bytes]:
-    bound = {"order_id": order.order_id, "nonce": order.nonce, "session_id": order.session_id}
-    context = salt + canonical(bound)
-    return key._derive(_ENCRYPT + context), key._derive(_AUTHENTICATE + context)
+def _cipher(key: OrderKey, salt: bytes) -> AESGCM:
+    return AESGCM(key._derive(_LABEL + salt))
 
 
-def _mac(key: bytes, data: bytes) -> bytes:
-    return hmac.new(key, data, hashlib.sha256).digest()
-
-
-def _xor(key: bytes, data: bytes) -> bytes:
-    blocks = range((len(data) + _SIZE - 1) // _SIZE)
-    stream = b"".join(_mac(key, block.to_bytes(8, "big")) for block in blocks)
-    return bytes(a ^ b for a, b in zip(data, stream, strict=False))
+def _associated(order: Order) -> bytes:
+    names = {"order_id": order.order_id, "nonce": order.nonce, "session_id": order.session_id}
+    return canonical(names)

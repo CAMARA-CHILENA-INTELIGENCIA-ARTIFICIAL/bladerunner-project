@@ -62,13 +62,11 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
 * ``cchia_token`` (ADR-017 item 1): one token of ``bladerunner-cchia`` for one run of CCHIA. Only
   with the session's cchia Role and binding there in the shape it makes, not expired and not being
   deleted (``no_cchia_binding``). It asks for ``TOKEN_SECONDS`` (600, the API's minimum) and binds
-  the token to the controller's pod, which it reads from the API, never from the order: exactly one
-  running pod of the controller's Deployment and account (``no_controller_pod``). A token whose
-  ``expirationTimestamp`` is past what it asked for plus ``TOKEN_MARGIN_S`` is refused
-  (``token_expiry``). The answer carries it sealed for that order (``policy.cchia_token``); it is
-  never logged nor kept. **Not usable yet:** the API server refuses (400) to bind a token of one
-  account to a pod that runs as another, and the controller's pod runs as
-  ``bladerunner-controller``: the binding needs a decision that amends ADR-017 (Le-B report);
+  the token to no object (ADR-017, amendment 1: the API binds one only to a pod of its own account,
+  and no pod runs as this one), so the token is worth what the session's cchia binding is: nothing
+  once the binding is gone. A token whose ``expirationTimestamp`` is past what it asked for plus
+  ``TOKEN_MARGIN_S`` is refused (``token_expiry``). The answer carries it sealed for that order
+  (``policy.cchia_token``); it is never logged nor kept;
 * ``revoke``: lists the rolebindings of the namespace with the session's label and deletes each
   one whose ``roleRef`` is a session role, then the session's Roles (observe, contain and cchia), each
   with its uid as a precondition. It never touches a containment object: the isolation policy,
@@ -174,13 +172,10 @@ NO_CONTAIN_ROLE: Final = "no_contain_role"
 CHECKED: Final = "checked"
 ISSUED: Final = "issued"
 NO_CCHIA_BINDING: Final = "no_cchia_binding"
-NO_CONTROLLER_POD: Final = "no_controller_pod"
 TOKEN_EXPIRY: Final = "token_expiry"  # nosec B105 - a refusal's code, not a credential
 TOKEN_SECONDS: Final = 600  # the API's minimum: one token per run (ADR-017 item 1)
 TOKEN_MARGIN_S: Final = 30  # how far the API's clock may be ahead of this one
 TOKEN_PATH: Final = f"/api/v1/namespaces/{SYSTEM_NAMESPACE}/serviceaccounts/{SUBJECTS[CCHIA]}/token"
-CONTROLLER: Final = SUBJECTS[OBSERVE]  # the controller's account and the name label of its pods
-POD_LIST_LIMIT: Final = 20
 # Orders that grant nothing and carry no binding expiry.
 _NO_EXPIRY: Final = frozenset({REVOKE, CHECK_ISOLATION, CCHIA_TOKEN})
 DONE: Final = frozenset({"granted", ALREADY_GRANTED, "regranted", "revoked"})
@@ -407,24 +402,13 @@ class Granter:
         """One token of ``bladerunner-cchia``, sealed for ``order``. See the module."""
         if not self._cchia_bound(order):
             return GrantOutcome(False, NO_CCHIA_BINDING)
-        pod = self._controller_pod()
-        if pod is None:
-            return GrantOutcome(False, NO_CONTROLLER_POD)
         asked_at = self._clock()
         answer = self._client.create(
             TOKEN_PATH,
             {
                 "apiVersion": "authentication.k8s.io/v1",
                 "kind": "TokenRequest",
-                "spec": {
-                    "expirationSeconds": TOKEN_SECONDS,
-                    "boundObjectRef": {
-                        "apiVersion": "v1",
-                        "kind": "Pod",
-                        "name": pod.name,
-                        "uid": pod.uid,
-                    },
-                },
+                "spec": {"expirationSeconds": TOKEN_SECONDS},
             },
         )
         status = answer.get("status")
@@ -463,40 +447,6 @@ class Granter:
             and _matches(role, self._role(order, CCHIA, expires_at))
             and not any("deletionTimestamp" in found["metadata"] for found in (binding, role))
         )
-
-    def _controller_pod(self) -> Owner | None:
-        """The controller's one running pod, from the API; None if there is none, or more."""
-        found = self._client.get(
-            f"/api/v1/namespaces/{SYSTEM_NAMESPACE}/pods",
-            {
-                "labelSelector": f"app.kubernetes.io/name={CONTROLLER}",
-                "limit": str(POD_LIST_LIMIT),
-            },
-        )
-        items, page = found.get("items"), found.get("metadata", {})
-        if type(items) is not list or type(page) is not dict:
-            raise _Malformed
-        if page.get("continue"):
-            return None
-        live: list[dict[str, Any]] = []
-        for item in items:
-            if type(item) is not dict:
-                raise _Malformed
-            metadata, spec, status = (item.get(key) for key in ("metadata", "spec", "status"))
-            if type(metadata) is not dict or type(spec) is not dict or type(status) is not dict:
-                raise _Malformed
-            if (
-                "deletionTimestamp" not in metadata
-                and spec.get("serviceAccountName") == CONTROLLER
-                and status.get("phase") == "Running"
-            ):
-                live.append(metadata)
-        if len(live) != 1:
-            return None
-        try:
-            return Owner(live[0].get("name", ""), live[0].get("uid", ""))
-        except ValueError:
-            raise _Malformed from None
 
     def _regrant(self, order: Order, expires_at: int) -> GrantOutcome:
         """Each Role and binding of the session made fresh in its own shape. See the module."""
