@@ -9,6 +9,7 @@ CLI::
 
     python3 guard.py kubeconfig br-spike   # prints the path of the isolated kubeconfig
     python3 guard.py check <kubeconfig>    # exit 1 unless the context is allowed
+    python3 guard.py cluster <checkout>    # the checkout's kind cluster (.tools/kind-cluster)
 """
 
 from __future__ import annotations
@@ -20,8 +21,13 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-ALLOWED_CLUSTERS = ("br-spike", "bladerunner")
+ALLOWED_CLUSTERS = ("br-spike", "bladerunner", "bladerunner-c")
 ALLOWED_CONTEXTS = tuple(f"kind-{name}" for name in ALLOWED_CLUSTERS)
+# The kind cluster a checkout of the repository brings up and tests against. A second local
+# checkout writes "bladerunner-c" in its .tools/kind-cluster (excluded from git), so it runs its
+# own cluster and cannot reach the first checkout's one by forgetting an environment variable.
+CHECKOUT_CLUSTERS = ("bladerunner", "bladerunner-c")
+CLUSTER_FILE = Path(".tools") / "kind-cluster"
 
 
 class GuardError(RuntimeError):
@@ -77,10 +83,30 @@ def isolated_kubeconfig(
     return path
 
 
+def kind_cluster(checkout: Path) -> str:
+    """The checkout's kind cluster: bladerunner, or the one its .tools/kind-cluster names."""
+    path = Path(checkout) / CLUSTER_FILE
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "bladerunner"
+    except OSError as exc:
+        raise GuardError(f"cannot read {path}: {exc}") from exc
+    name = text.strip()
+    if name not in CHECKOUT_CLUSTERS:
+        raise GuardError(
+            f"refusing cluster {name!r} in {path}: only {CHECKOUT_CLUSTERS} are allowed"
+        )
+    return name
+
+
 def main(argv: list[str]) -> int:
     try:
         if len(argv) == 3 and argv[1] == "kubeconfig":
             print(isolated_kubeconfig(argv[2], kind=os.environ.get("KIND", "kind")))
+            return 0
+        if len(argv) == 3 and argv[1] == "cluster":
+            print(kind_cluster(Path(argv[2])))
             return 0
         if len(argv) == 3 and argv[1] == "check":
             print(check_kubeconfig(Path(argv[2])))

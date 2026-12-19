@@ -30,8 +30,6 @@ from bladerunner.approval import sshsig
 from bladerunner.k8s.client import ApiConfig, KubeClient
 
 ROOT = Path(__file__).resolve().parents[2]
-CLUSTER = "bladerunner"
-CONTEXT = f"kind-{CLUSTER}"
 KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
 SYSTEM = "bladerunner-system"
 AGENTS = "agents"
@@ -51,6 +49,11 @@ def _guard() -> ModuleType:
     sys.modules["br_context_guard"] = module
     spec.loader.exec_module(module)
     return module
+
+
+# The checkout's cluster: bladerunner, or the one its .tools/kind-cluster names (the guard's list).
+CLUSTER = _guard().kind_cluster(ROOT)
+CONTEXT = f"kind-{CLUSTER}"
 
 
 def tool(name: str) -> str | None:

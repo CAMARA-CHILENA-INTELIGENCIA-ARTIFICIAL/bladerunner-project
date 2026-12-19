@@ -4,8 +4,6 @@ set -euo pipefail
 
 KIND_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$KIND_DIR/../.." && pwd)"
-CLUSTER=bladerunner
-CONTEXT="kind-$CLUSTER"
 # The third-party pins are the spike's: kind, kubectl, the node and Calico (scripts/k8s_pins.py).
 PINS="$REPO_DIR/spikes/containment/pins.json"
 GUARD="$REPO_DIR/spikes/containment/guard.py"
@@ -44,6 +42,11 @@ KUBECTL_KEY="kubectl-$TOOL_OS-amd64"
 native() {
   if [ "$TOOL_OS" = windows ]; then cygpath -m "$1"; else echo "$1"; fi
 }
+
+# The checkout's cluster, from the guard: bladerunner, or bladerunner-c in a second local checkout
+# whose .tools/kind-cluster names it (anything else fails closed, and pipefail stops the script).
+CLUSTER="$("$PYTHON" -I "$GUARD" cluster "$(native "$REPO_DIR")" | tr -d '\r')"
+CONTEXT="kind-$CLUSTER"
 
 # pinned <name> <downloads key> <candidate>: a binary whose sha256 is the pinned one. The
 # candidate (a variable, the copy under .tools/ or the one on PATH) is used only if it matches;

@@ -71,13 +71,23 @@ def test_no_script_calls_kind_kubectl_or_docker_tools_bare() -> None:
 
 def test_the_cluster_is_kind_bladerunner_and_nothing_else() -> None:
     lib = (KIND_DIR / "lib.sh").read_text(encoding="utf-8")
-    assert re.search(r"^CLUSTER=bladerunner$", lib, re.MULTILINE)
+    # The checkout's cluster, from the guard (.tools/kind-cluster, or bladerunner): a second local
+    # checkout runs its own kind cluster and can never reach the first one's by forgetting a variable.
+    assert (
+        'CLUSTER="$("$PYTHON" -I "$GUARD" cluster "$(native "$REPO_DIR")" | tr -d \'\\r\')"'
+        in lib.splitlines()
+    ), lib
     assert re.search(r'^CONTEXT="kind-\$CLUSTER"$', lib, re.MULTILINE)
+    creates = [code for _, code in _code_lines(KIND_DIR / "up.sh") if "create cluster" in code]
+    assert len(creates) == 1
+    assert '--name "$CLUSTER"' in creates[0]
     down = (KIND_DIR / "down.sh").read_text(encoding="utf-8")
     deletes = [code for _, code in _code_lines(KIND_DIR / "down.sh") if " delete " in code]
     assert len(deletes) == 1
     assert 'delete cluster --name "$CLUSTER"' in deletes[0]
     assert "CLUSTER=" not in down  # the name comes from lib.sh only
+    cluster_py = (ROOT / "tests" / "integration" / "cluster.py").read_text(encoding="utf-8")
+    assert "CLUSTER = _guard().kind_cluster(ROOT)" in cluster_py.splitlines()
 
 
 def test_the_kubeconfig_comes_from_the_guard() -> None:
@@ -134,9 +144,10 @@ def test_lib_sh_picks_the_windows_venv_only_on_windows(
     Windows, and on Linux ``.venv/bin/python``. Run on a copy of the scripts that holds both
     venvs, so the answer does not depend on the venv of the machine that runs the test."""
     monkeypatch.delenv("PYTHON", raising=False)
-    for script in (KIND_DIR / "lib.sh", SPIKE_PINS.with_name("tools.sh")):
+    guard = SPIKE_PINS.with_name("guard.py")  # lib.sh asks it for the checkout's cluster
+    for script in (KIND_DIR / "lib.sh", SPIKE_PINS.with_name("tools.sh"), guard):
         copy = tmp_path / script.relative_to(ROOT)
-        copy.parent.mkdir(parents=True)
+        copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_bytes(script.read_bytes())
     for python in ("Scripts/python.exe", "bin/python"):
         fake = tmp_path / ".venv" / python
@@ -162,9 +173,10 @@ def test_lib_sh_falls_back_to_python3_without_a_venv(
     """With no venv in the repository, on either OS, the scripts use the ``python3`` on PATH. Run
     on a copy of the scripts that holds no venv."""
     monkeypatch.delenv("PYTHON", raising=False)
-    for script in (KIND_DIR / "lib.sh", SPIKE_PINS.with_name("tools.sh")):
+    guard = SPIKE_PINS.with_name("guard.py")  # lib.sh asks it for the checkout's cluster
+    for script in (KIND_DIR / "lib.sh", SPIKE_PINS.with_name("tools.sh"), guard):
         copy = tmp_path / script.relative_to(ROOT)
-        copy.parent.mkdir(parents=True)
+        copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_bytes(script.read_bytes())
     for uname in ("MINGW64_NT-10.0-19045", "Linux"):
         command = (

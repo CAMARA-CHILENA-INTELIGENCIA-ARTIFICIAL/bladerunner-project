@@ -13,7 +13,7 @@ trap 'rm -rf "$work"' EXIT
 # 1. The cluster and Calico.
 if ! cluster_exists; then
   # kind writes its kubeconfig here, never to the user's own.
-  "$KIND" create cluster --kubeconfig "$(native "$work")/bootstrap-kubeconfig" \
+  "$KIND" create cluster --name "$CLUSTER" --kubeconfig "$(native "$work")/bootstrap-kubeconfig" \
     --config "$(native "$KIND_DIR/kind.yaml")" --wait 0s
 fi
 use_cluster

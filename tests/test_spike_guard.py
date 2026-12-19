@@ -43,6 +43,10 @@ def test_allowed_contexts_pass() -> None:
     assert g.require_context("kind-bladerunner") == "kind-bladerunner"
 
 
+def test_the_second_local_cluster_is_allowed() -> None:
+    assert g.require_context("kind-bladerunner-c") == "kind-bladerunner-c"
+
+
 @pytest.mark.parametrize("ctx", ["", "kind-other", "prod", "kind-br-spike ", "KIND-BR-SPIKE"])
 def test_any_other_context_fails_closed(ctx: str) -> None:
     with pytest.raises(g.GuardError):
@@ -105,3 +109,37 @@ def test_missing_kind_binary_fails_closed(tmp_path: Path) -> None:
 
     with pytest.raises(g.GuardError):
         g.isolated_kubeconfig("br-spike", kind="no-such-kind", run=run, tmpdir=tmp_path)
+
+
+def test_a_checkout_without_a_cluster_file_uses_kind_bladerunner(tmp_path: Path) -> None:
+    assert g.kind_cluster(tmp_path) == "bladerunner"
+
+
+@pytest.mark.parametrize(
+    "text", ["bladerunner-c", "bladerunner-c\n", "bladerunner-c\r\n", "bladerunner\n"]
+)
+def test_a_checkout_names_its_cluster_in_a_local_file(tmp_path: Path, text: str) -> None:
+    (tmp_path / ".tools").mkdir()
+    (tmp_path / ".tools" / "kind-cluster").write_text(text, encoding="utf-8")
+    assert g.kind_cluster(tmp_path) == text.strip()
+
+
+@pytest.mark.parametrize(
+    "text", ["", "br-spike", "other", "bladerunner-c x", "BLADERUNNER-C", "kind-bladerunner-c"]
+)
+def test_a_cluster_file_naming_anything_else_fails_closed(tmp_path: Path, text: str) -> None:
+    (tmp_path / ".tools").mkdir()
+    (tmp_path / ".tools" / "kind-cluster").write_text(text, encoding="utf-8")
+    with pytest.raises(g.GuardError):
+        g.kind_cluster(tmp_path)
+
+
+def test_the_cli_prints_the_checkouts_cluster(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".tools").mkdir()
+    (tmp_path / ".tools" / "kind-cluster").write_text("bladerunner-c\n", encoding="utf-8")
+    assert g.main(["guard.py", "cluster", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.strip() == "bladerunner-c"
+    (tmp_path / ".tools" / "kind-cluster").write_text("prod", encoding="utf-8")
+    assert g.main(["guard.py", "cluster", str(tmp_path)]) == 1
