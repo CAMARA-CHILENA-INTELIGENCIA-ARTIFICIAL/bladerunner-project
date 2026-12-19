@@ -571,6 +571,27 @@ def test_every_policy_file_is_mounted_as_a_regular_file() -> None:
             assert mount["readOnly"] is True
 
 
+def test_every_file_the_policy_loader_reads_is_shipped() -> None:
+    """Every file ``load_policy`` reads (``detectors.json`` and its schema since TASK-026) is in
+    the policy ConfigMap that ``deploy/kind/up.sh`` and ``docs/deployment.md`` create, and in the
+    volume's items: a missing one stops the controller and the engine at start."""
+    from bladerunner.policy.loader import JSON_FILES, SIGNERS_FILE
+
+    wanted = sorted([*JSON_FILES, *JSON_FILES.values(), SIGNERS_FILE])
+    assert {"detectors.json", "schema/detectors.schema.json"} <= set(wanted)
+    spec = _pod("bladerunner-controller")
+    (volume,) = [v for v in spec["volumes"] if v["name"] == "policy"]
+    items = volume["configMap"]["items"]
+    assert sorted(item["path"] for item in items) == wanted
+    assert all(item["key"] == item["path"].rsplit("/", 1)[-1] for item in items)
+    up = (ROOT / "deploy" / "kind" / "up.sh").read_text(encoding="utf-8")
+    guide = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
+    for name in wanted:
+        if name != SIGNERS_FILE:
+            assert f'--from-file="$(native "$policies/{name}")"' in up, name
+        assert f"--from-file=policies/{name}" in guide, name
+
+
 def test_the_controller_mounts_the_engine_socket_folder_read_only() -> None:
     """Final review SR M8: the controller only connects to engine.sock; read-only, it cannot
     unlink it or plant a file next to it. The engine, which serves it, mounts it writable."""

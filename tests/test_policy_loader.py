@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from bladerunner.approval.verifier import MAX_VALIDITY
+from bladerunner.hunt.detectors.profile import parse_profile
 from bladerunner.hunt.proposals import PolicyRef
 from bladerunner.hunt.session import MAX_EXTENSIONS
 from bladerunner.policy import loader as loader_module
@@ -30,11 +31,14 @@ FILES = (
     "policy.json",
     "namespaces.json",
     "thresholds.json",
+    "detectors.json",
     "allowed_signers",
     "schema/policy.schema.json",
     "schema/namespaces.schema.json",
     "schema/thresholds.schema.json",
+    "schema/detectors.schema.json",
 )
+JSON_NAMES = ["policy.json", "namespaces.json", "thresholds.json", "detectors.json"]
 
 
 def ed_key(seed: int) -> str:
@@ -196,6 +200,32 @@ def test_policy_ref_carries_what_the_session_records(policy_dir: Path) -> None:
     assert ref.huntable == frozenset({"agents"})
     assert dict(ref.deadlines) == {"containing_s": 600, "verifying_s": 600}
     assert ref.max_extensions == 4
+
+
+# ---- the detector profile (TASK-026, ADR-012 amendment item 1) ------------------------------
+
+
+def test_the_loader_accepts_the_detector_profile_and_hashes_it(policy_dir: Path) -> None:
+    policy = load_policy(policy_dir)
+    document = json.loads((policy_dir / "detectors.json").read_text(encoding="utf-8"))
+    assert policy.detectors.sha256 == parse_profile(document).sha256
+    assert policy.detectors.interpreted_paths == ("/app/agent.py", "/usr/local/bin/arena-agent")
+    edit(policy_dir, "detectors.json", lambda d: d.update(correlation_s=11))
+    changed = load_policy(policy_dir)
+    assert changed.sha256 != policy.sha256
+    assert changed.detectors.sha256 != policy.detectors.sha256
+
+
+def test_a_detector_profile_the_schema_refuses_is_refused(policy_dir: Path) -> None:
+    edit(policy_dir, "detectors.json", lambda d: d.update(correlation_s=61))
+    refused(policy_dir, "detectors.json")
+
+
+def test_a_detector_profile_only_the_code_refuses_is_a_policy_error(policy_dir: Path) -> None:
+    """An interpreted path must name a rule's program (Lc-B M16): a check across fields that the
+    schema does not make, so only ``parse_profile`` refuses it, and the loader says which file."""
+    edit(policy_dir, "detectors.json", lambda d: d.update(interpreted_paths=["/tmp/ls"]))
+    assert refused(policy_dir, "detectors.json").startswith("detectors.json: ")
 
 
 # ---- the hash -------------------------------------------------------------------------------
@@ -617,13 +647,13 @@ def test_a_bom_is_refused(policy_dir: Path, name: str) -> None:
     assert "BOM" in refused(policy_dir, name)
 
 
-@pytest.mark.parametrize("name", ["policy.json", "namespaces.json", "thresholds.json"])
+@pytest.mark.parametrize("name", JSON_NAMES)
 def test_invalid_utf8_is_refused(policy_dir: Path, name: str) -> None:
     (policy_dir / name).write_bytes(b'{"a": "\xff"}')
     assert "UTF-8" in refused(policy_dir, name)
 
 
-@pytest.mark.parametrize("name", ["policy.json", "namespaces.json", "thresholds.json"])
+@pytest.mark.parametrize("name", JSON_NAMES)
 @pytest.mark.parametrize(
     "text", ["", "{", "nope", "{'a': 1}", '{"a": NaN}', '{"a": Infinity}', "[1] x"]
 )
@@ -634,7 +664,7 @@ def test_malformed_json_is_refused_without_a_raw_traceback(
     refused(policy_dir, name)
 
 
-@pytest.mark.parametrize("name", ["policy.json", "namespaces.json", "thresholds.json"])
+@pytest.mark.parametrize("name", JSON_NAMES)
 def test_duplicate_keys_are_refused(policy_dir: Path, name: str) -> None:
     (policy_dir / name).write_text('{"schema": 1, "schema": 1}', encoding="utf-8")
     assert "duplicate" in refused(policy_dir, name)
@@ -650,7 +680,7 @@ def test_a_huge_integer_is_refused(policy_dir: Path) -> None:
     refused(policy_dir, "policy.json")
 
 
-@pytest.mark.parametrize("name", FILES[4:])
+@pytest.mark.parametrize("name", FILES[5:])
 def test_a_schema_the_validator_does_not_accept_is_refused(policy_dir: Path, name: str) -> None:
     (policy_dir / name).write_text('{"oneOf": []}', encoding="utf-8")
     refused(policy_dir, name)
