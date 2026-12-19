@@ -502,6 +502,22 @@ def test_a_before_pass_asked_for_after_an_abort_does_not_run() -> None:
     hunt.apply(Event.ABORT)
     hunt.session.assess_before()
     assert spy.phases == []
+    # The before-pass that never ran is declared too, next to the after-pass.
+    declared = [(p["phase"], p["reason"]) for p in hunt.recorder.of_type("cchia_unavailable")]
+    assert declared == [("before", "aborted"), ("after", "aborted")]
+
+
+def test_the_before_pass_is_bounded_by_the_remaining_ttl_too() -> None:
+    from bladerunner.hunt.assessment import AFTER_PASS_MARGIN_S, AFTER_PASS_MIN_S
+    from tests.test_hunt_session import TTL, Hunt, Mode, State
+
+    spy = SpyAssessor()
+    hunt = Hunt(State.TRIGGERED, assessor=spy, mode=Mode.OBSERVE, assess_before=False)
+    hunt.clock.advance(TTL - timedelta(seconds=AFTER_PASS_MARGIN_S + AFTER_PASS_MIN_S - 1))
+    hunt.session.assess_before()
+    assert spy.phases == []
+    declared = [(p["phase"], p["reason"]) for p in hunt.recorder.of_type("cchia_unavailable")]
+    assert declared == [("before", "ttl_short")]
 
 
 def test_the_after_pass_is_bounded_by_the_remaining_ttl() -> None:
@@ -514,7 +530,7 @@ def test_the_after_pass_is_bounded_by_the_remaining_ttl() -> None:
     hunt.session.close(actor="alice")
     assert spy.phases == ["before", "after"]
     before, after = spy.limits
-    assert before["deadline_s"] is None  # the assessor's own deadline for the before-pass
+    assert before["deadline_s"] == pytest.approx(TTL.total_seconds() - AFTER_PASS_MARGIN_S)
     assert after["deadline_s"] == pytest.approx(100 - AFTER_PASS_MARGIN_S)
     assert all(limits["cancel"] is before["cancel"] for limits in spy.limits)
 
@@ -684,8 +700,8 @@ def _entry_points(hunt: Any) -> dict[str, Any]:
         "record": lambda: session.record("process", "log", {"n": 1}),
         "record_unavailable": lambda: session.record_unavailable("br-sensor-x", "gone"),
         "record_sensor_attached": lambda: session.record_sensor_attached("br-sensor-x", "agent"),
-        "record_contain_grant": lambda: session.record_contain_grant("granted", "ok", 0),
-        "record_contain_regrant": lambda: session.record_contain_regrant("granted", "ok", 0),
+        "record_contain_grant": lambda: session.record_contain_grant("granted", "ok", 1),
+        "record_contain_regrant": lambda: session.record_contain_regrant("granted", "ok", 1),
         "inspect_approval": lambda: session.inspect_approval(lambda context: None),
         "settle_approval": lambda: session.settle_approval(
             lambda context: None, nonce="n", nonces=lambda nonce: True, summary={}
@@ -756,23 +772,34 @@ def test_a_call_waiting_for_the_lock_is_refused_once_an_assessment_starts() -> N
 
     assessor = BlockingAssessor()
     hunt = Hunt(State.OBSERVING, assessor=assessor, mode=Mode.OBSERVE)
+    holding = threading.Event()
+    waiting = threading.Event()
+
+    def close_holding_the_lock() -> None:
+        with hunt.session._lock:  # the close's thread has the lock before its pass begins
+            holding.set()
+            waiting.wait(5)
+            time.sleep(0.2)  # the waiter is blocked on the lock by now
+            hunt.session.close(actor="alice")
+
+    closing = threading.Thread(target=close_holding_the_lock, daemon=True)
+    closing.start()
     outcome: list[object] = []
-    hunt.session._lock.acquire()  # the close's thread holds the lock before the pass begins
     try:
+        assert holding.wait(5)
         waiter = threading.Thread(
             target=lambda: outcome.append(_raised(lambda: hunt.session.checkpoint(actor="bob"))),
             daemon=True,
         )
         waiter.start()
-        time.sleep(0.2)  # the waiter is blocked on the lock
-        closing = _closing_in_a_thread(hunt)  # reentrant: this thread holds the lock
-        hunt.session._lock.release()
+        waiting.set()
         assert assessor.started.wait(5)
         waiter.join(1)
         assert not waiter.is_alive() and outcome and isinstance(outcome[0], SessionBusy)
     finally:
         hunt.session.apply(Event.ABORT, actor="bob")
         closing.join(5)
+    assert not closing.is_alive()
 
 
 def _raised(call: Any) -> object:

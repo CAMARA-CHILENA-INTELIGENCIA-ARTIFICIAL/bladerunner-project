@@ -80,7 +80,6 @@ import json
 import logging
 import re
 import secrets
-import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
@@ -90,7 +89,7 @@ from typing import TYPE_CHECKING, Annotated, Any, NoReturn, Protocol, TypeVar, c
 from pydantic import BaseModel, StringConstraints
 
 from bladerunner.hunt.approval_gate import _ApprovalGate
-from bladerunner.hunt.assessment import Assessor, _Assessment
+from bladerunner.hunt.assessment import Assessor, SessionLock, _Assessment
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.corroborations import DECLARED_BY, PROPOSER, corroborations_sha256
@@ -99,7 +98,7 @@ from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.gate import CancelToken, EngineBinding
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
-from bladerunner.hunt.promotion import PROMOTION_TYPES, _Promotion
+from bladerunner.hunt.promotion import PROMOTION_TYPES, PromotionRejected, _Promotion
 from bladerunner.hunt.redaction import Redacted, redact
 from bladerunner.hunt.sensor_records import _SensorRecords
 
@@ -136,10 +135,9 @@ _SESSION_TYPES = (
     "containment_active",
     "cchia_assessment",
     "cchia_unavailable",
+    "observation_gap",
     *PROMOTION_TYPES,
 )
-# An abort or an expiry waits for nobody: it never runs the assessment, it records why not.
-_NO_AFTER_PASS = {Event.ABORT: "aborted", Event.TTL_EXPIRED: "expired"}
 
 # Source of the events that the session writes about its sensors: that one gave no data
 # (``record_unavailable``) or went over a limit.
@@ -454,6 +452,11 @@ class EvidenceError(Exception):
     """Evidence could not be written. The session, if there is one, is closed."""
 
 
+class SessionBusy(TransitionRejected, EvidenceError, ExtensionRejected, PromotionRejected):
+    """Refused at once, without the lock, while another thread runs the session's CCHIA pass.
+    Nothing was done or written, and the session is as it was; ``session_busy`` on the socket."""
+
+
 class LimitExceeded(Exception):
     """The observation went over a limit of its sensor or of the session and was not stored.
 
@@ -703,10 +706,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
         )
         self._on_normalized = on_normalized
         self._max_extension = min(max_extension, MAX_EXTENSION)
-        self._lock = threading.RLock()
-        # Set by an abort, without the lock: a CCHIA run in progress stops (ADR-017 item 6).
-        self._assess_cancel = threading.Event()
-        self._assessing: int | None = None  # the thread running the assessor, while it runs
+        self._init_assessment()  # the lock, which refuses at once during a CCHIA pass
         self._busy = False
         # The session is closed if either of these says so, and neither can be undone:
         # the table has no way out of CLOSED, and a request is never withdrawn.
@@ -1074,7 +1074,8 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
         lock."""
         ticket = object()
         try:
-            self._run(lambda: self._accept(ticket, source, sensor), EvidenceError)
+            kind = f"{source}/{type}"
+            self._run(lambda: self._accept(ticket, source, sensor), EvidenceError, kind=kind)
             event = self._normalize(source, type, payload)
             if source != _SENSORS:  # what the session writes about its sensors has no limits
                 event = self._run(lambda: self._charge(ticket, source, event), EvidenceError)
@@ -1126,14 +1127,13 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
 
     # --- One operation at a time ---
 
-    def _run(self, operation: Callable[[], T], rejection: type[Exception]) -> T:
-        """Run one operation. A call that arrives in the middle of another is rejected; so is one
-        from another thread while the assessor runs, at once and without waiting for the lock."""
-        assessing = self._assessing
-        if assessing is not None and assessing != threading.get_ident():
-            logger.warning("%s: rejected a call during the CCHIA pass", self._info.session_id)
-            raise rejection("another operation is in progress")
-        with self._lock:
+    def _run(
+        self, operation: Callable[[], T], rejection: type[Exception], *, kind: str | None = None
+    ) -> T:
+        """Run one operation. A call that arrives in the middle of another is rejected; one from
+        another thread while the assessor runs is ``SessionBusy``, at once (``SessionLock``).
+        ``kind``: the observation it accepts, counted if it is refused so."""
+        with cast(SessionLock, self._lock).entered(kind):
             if self._busy:
                 logger.warning("%s: rejected a nested operation", self._info.session_id)
                 raise rejection("another operation is in progress")
@@ -1589,10 +1589,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
                 # it got, whichever way the session closes.
                 rungs = [dict(entry) for entry in self._containment]
                 self._write(_SESSION, "containment_active", {"rungs": rungs})
-            if event in _NO_AFTER_PASS:
-                self._skip_assess(_NO_AFTER_PASS[event])
-            else:
-                self._assess("after")
+            self._close_passes(event)
         others = [other for other in self._closing if other is not request]
         if target is State.CLOSED and others:
             payload["also_requested"] = [

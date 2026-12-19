@@ -228,13 +228,18 @@ class HuntMachine(RuleBasedStateMachine):
 
     @invariant()
     def only_a_normal_close_runs_the_after_pass(self) -> None:
-        """``close`` and ``containment_held`` run it; an abort or an expiry never does."""
+        """``close`` and ``containment_held`` run it, unless too little TTL is left for it
+        (``ttl_short``); an abort or an expiry never does."""
         moves = self.recorder.of_type("transition")
         if not self.recorder.sealed:
             assert self.phases == ["before"]
             return
         normal = moves[-1]["event"] in (Event.CLOSE.value, Event.CONTAINMENT_HELD.value)
-        assert self.phases == (["before", "after"] if normal else ["before"])
+        skipped = {str(p["phase"]): p["reason"] for p in self.recorder.of_type("cchia_unavailable")}
+        short = normal and skipped.get("after") == "ttl_short"
+        assert self.phases == (["before", "after"] if normal and not short else ["before"])
+        if not normal:
+            assert skipped.get("after") in ("aborted", "expired")
         assert all(p["from"] == State.OBSERVING.value for p in moves if p["event"] == "close")
 
     @invariant()

@@ -30,7 +30,10 @@ engine verified.
   takes the lifecycle's ``close`` (ADR-017), which runs the after-pass before the seal; in the
   other states with no action in progress it closes the session with an ``abort`` event, detail
   ``operator_close``; with an action in progress or a containment not verified it is refused
-  (``not_closable``): ``abort`` stops anything.
+  (``not_closable``): ``abort`` stops anything. A session that leaves ``observing`` between the
+  read of its state and its ``close`` (a proposal) is closed with the ``abort`` all the same.
+* While a session runs its CCHIA pass, every command on it but ``session.abort`` is answered
+  ``session_busy`` at once (ADR-017 item 4): nothing was done, and it can be tried again.
 * ``session.extension_request`` writes a checkpoint and returns the bytes to sign for an
   extension; ``session.extend`` takes those bytes and their signatures. The checkpoints these
   unsigned commands write (this one, ``session.promotion_request`` and ``proposals.show``) are
@@ -61,6 +64,7 @@ from bladerunner.engine.sessions import (
     EngineSessions,
     EvidenceQuotaExceeded,
     TooManySessions,
+    busy_as_a_code,
 )
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.promotion import PromotionRejected
@@ -73,6 +77,7 @@ from bladerunner.hunt.session import (
     HuntSession,
     Mode,
     ScopeNotHuntable,
+    SessionBusy,
     TransitionRejected,
 )
 from bladerunner.policy.engine import (
@@ -282,22 +287,29 @@ class Operations:
             raise RequestRefused("not_closable")
         if state is State.OBSERVING:
             return self._close_observing(session, actor)
-        try:
-            closed = self._sessions.abort(session_id, actor, detail=CLOSE_DETAIL)
-        except KeyError:
-            raise RequestRefused("no_session") from None
-        return {"state": closed.value, "closed_by": "close"}
+        return self._abort(session_id, actor)
 
     def _close_observing(self, session: HuntSession, actor: str) -> object:
         """The lifecycle's ``close`` (ADR-017): the after-pass runs, then the seal and the revoke.
         A session that left observing meanwhile (an abort, its TTL) is closed all the same."""
         try:
             closed = session.close(actor=actor, detail=CLOSE_DETAIL)
+        except SessionBusy:
+            raise  # session_busy: its CCHIA pass runs, and a second close waits for nothing
         except TransitionRejected:
             if session.state is not State.CLOSED:
-                raise RequestRefused("not_closable") from None
+                # It left observing between the read and the close (a proposal): the close is
+                # then the abort it was before ADR-017.
+                return self._abort(session.info.session_id, actor)
             closed = State.CLOSED
         self._sessions.sweep()  # forgets it and asks for its revoke now
+        return {"state": closed.value, "closed_by": "close"}
+
+    def _abort(self, session_id: str, actor: str) -> dict[str, object]:
+        try:
+            closed = self._sessions.abort(session_id, actor, detail=CLOSE_DETAIL)
+        except KeyError:
+            raise RequestRefused("no_session") from None
         return {"state": closed.value, "closed_by": "close"}
 
     def extension_request(self, args: Mapping[str, object]) -> object:
@@ -486,16 +498,18 @@ class Operations:
 
 def operator_handlers(operations: Operations) -> dict[str, Handler]:
     """The operator's commands, as the engine socket answers them."""
-    return {
-        "session.open": operations.open,
-        "session.sensors_ready": operations.sensors_ready,
-        "session.status": operations.status,
-        "session.close": operations.close,
-        "session.extension_request": operations.extension_request,
-        "session.extend": operations.extend,
-        "session.promotion_request": operations.promotion_request,
-        "session.promote": operations.promote,
-        "proposals.list": operations.proposals,
-        "proposals.show": operations.show,
-        "proposals.submit_approval": operations.submit_approval,
-    }
+    return busy_as_a_code(
+        {
+            "session.open": operations.open,
+            "session.sensors_ready": operations.sensors_ready,
+            "session.status": operations.status,
+            "session.close": operations.close,
+            "session.extension_request": operations.extension_request,
+            "session.extend": operations.extend,
+            "session.promotion_request": operations.promotion_request,
+            "session.promote": operations.promote,
+            "proposals.list": operations.proposals,
+            "proposals.show": operations.show,
+            "proposals.submit_approval": operations.submit_approval,
+        }
+    )

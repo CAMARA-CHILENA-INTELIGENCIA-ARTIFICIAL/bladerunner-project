@@ -1,26 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""How a hunt session runs its CCHIA passes (TASK-013, ADR-017): ``Assessor``, ``assess_before``
-and the before- and after-pass.
+"""How a hunt session runs its CCHIA passes (TASK-013, ADR-017): ``Assessor``, ``assess_before``,
+the before- and after-pass, and the session's lock, which refuses at once while a pass runs.
 
 ``HuntSession`` inherits ``_Assessment``; the module docstring of ``hunt.session`` describes the
-session. The after-pass gets what is left of the TTL, on whichever clock is shorter, minus
+session. Each pass gets what is left of the TTL, on whichever clock is shorter, minus
 ``AFTER_PASS_MARGIN_S``, so the seal and the revoke still fall within the session's rights; with
-less than ``AFTER_PASS_MIN_S`` left it does not run and records ``ttl_short``. While the assessor
-runs, any other call on the session is refused at once (``HuntSession._run``), and an abort sets
-the pass's ``cancel`` without the lock. The methods read the names of the session module (its
-logger and the session's source) from that module when they run.
+less than ``AFTER_PASS_MIN_S`` left it does not run and records ``ttl_short``.
+
+While the assessor runs, every call that would take the session's lock from another thread is
+refused at once with ``SessionBusy`` (``session_busy`` on the engine's socket): ``SessionLock``
+checks before taking the lock and again while it waits for it, so a call that arrives just before
+a pass begins does not wait for the pass either. An abort takes no lock: it sets the pass's
+``cancel``. The observations refused meanwhile are counted without the session's lock, and once
+the pass ends, before anything else, the session declares them: an ``observation_gap`` event with
+reason ``cchia_assessment``, the counts by kind and the window (rule 5: no data is never "nothing
+happened"). The methods read the names of the session module (its logger, its source and
+``SessionBusy``) from that module when they run.
 """
 
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime
-from typing import TYPE_CHECKING, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 from bladerunner.hunt.clock import Clock
-from bladerunner.hunt.lifecycle import State
+from bladerunner.hunt.lifecycle import Event, State
 
 if TYPE_CHECKING:
     from bladerunner.hunt.session import Recorder, SessionInfo
@@ -28,6 +36,12 @@ if TYPE_CHECKING:
 AFTER_PASS_MARGIN_S = 5.0
 AFTER_PASS_MIN_S = 10.0
 CCHIA_TYPES = ("cchia_assessment", "cchia_unavailable")
+OBSERVATION_GAP = "observation_gap"
+GAP_REASON = "cchia_assessment"
+MAX_GAP_KINDS = 32  # kinds counted one by one; the rest are counted as ``other``
+# An abort or an expiry waits for nobody: it never runs the assessment, it records why not.
+NO_AFTER_PASS = {Event.ABORT: "aborted", Event.TTL_EXPIRED: "expired"}
+_POLL_S = 0.01  # how often a call waiting for the lock checks whether a pass has begun
 
 T = TypeVar("T")
 
@@ -56,6 +70,47 @@ class Assessor(Protocol):
     ) -> tuple[str, Mapping[str, object]]: ...
 
 
+class SessionLock:
+    """The session's reentrant lock, which never waits for a CCHIA pass of another thread.
+
+    ``with lock`` (or ``lock.entered(kind)``, for an observation of ``kind``) refuses at once with
+    ``SessionBusy`` while another thread runs the assessor, and checks again every ``_POLL_S``
+    while it waits for the lock. ``acquire`` and ``release`` are the plain lock's.
+    """
+
+    def __init__(self, session: _Assessment) -> None:
+        self._lock = threading.RLock()
+        self._session = session
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> None:
+        self._enter(None)
+
+    def __exit__(self, *_: object) -> None:
+        self._lock.release()
+
+    @contextmanager
+    def entered(self, kind: str | None) -> Iterator[None]:
+        self._enter(kind)
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def _enter(self, kind: str | None) -> None:
+        me = threading.get_ident()
+        while True:
+            if self._session._assessing not in (None, me):
+                self._session._refuse_busy(kind)  # raises, unless the pass has just ended
+            if self._lock.acquire(timeout=_POLL_S):
+                return
+
+
 class _Assessment:
     """The session's CCHIA passes. Mixed into ``HuntSession``."""
 
@@ -64,17 +119,78 @@ class _Assessment:
         _assess_cancel: threading.Event
         _assessing: int | None
         _before_asked: bool
+        _before_ran: bool
+        _gap_lock: threading.Lock
+        _gap: dict[str, Any] | None
         _info: SessionInfo
         _recorder: Recorder
         _clock: Clock
         _expires_at: datetime
         _deadline: float
 
-        def _run(self, operation: Callable[[], T], rejection: type[Exception]) -> T: ...
+        def _run(
+            self, operation: Callable[[], T], rejection: type[Exception], *, kind: str | None = None
+        ) -> T: ...
 
         def _current(self) -> State: ...
 
         def _write(self, source: str, type: str, payload: object) -> str: ...
+
+    def _init_assessment(self) -> None:
+        """The lock and what the passes keep. Called first by the session's constructor."""
+        self._lock = cast("threading.RLock", SessionLock(self))
+        # Set by an abort, without the lock: a CCHIA run in progress stops (ADR-017 item 6).
+        self._assess_cancel = threading.Event()
+        self._assessing: int | None = None  # the thread running the assessor, while it runs
+        self._before_ran = False  # the before-pass ran or recorded why not
+        self._gap_lock = threading.Lock()  # never held while anything else is waited for
+        self._gap: dict[str, Any] | None = None  # what was refused during the pass in progress
+
+    def _refuse_busy(self, kind: str | None) -> None:
+        """Refuse a call during a pass of another thread, counting it if it is an observation.
+        Returns, refusing nothing, if the pass has just ended."""
+        with self._gap_lock:
+            if self._assessing in (None, threading.get_ident()):
+                return
+            gap = self._gap
+            if kind is not None and gap is not None:
+                at = self._clock.now().isoformat()
+                gap["refused"] += 1
+                gap.setdefault("first_at", at)
+                gap["last_at"] = at
+                kinds = gap["kinds"]
+                if kind not in kinds and len(kinds) >= MAX_GAP_KINDS:
+                    kind = "other"
+                kinds[kind] = kinds.get(kind, 0) + 1
+        _session.logger.warning("%s: rejected a call during the CCHIA pass", self._info.session_id)
+        raise _session.SessionBusy("another operation is in progress (the CCHIA assessment)")
+
+    def _begin_pass(self, phase: str) -> None:
+        with self._gap_lock:
+            self._gap = {"phase": phase, "refused": 0, "kinds": {}, "from": self._clock.now()}
+            self._assessing = threading.get_ident()
+
+    def _end_pass(self) -> dict[str, object] | None:
+        """End the pass; the ``observation_gap`` payload, if anything was refused during it."""
+        with self._gap_lock:
+            self._assessing = None
+            gap, self._gap = self._gap, None
+        if gap is None or not gap["refused"]:
+            return None
+        window = {"from": gap.pop("from").isoformat(), "to": self._clock.now().isoformat()}
+        return {"reason": GAP_REASON, **gap, "window": window}
+
+    def _close_passes(self, event: Event) -> None:
+        """At the close: the after-pass, or why it did not run; and why the before-pass did not,
+        if the session closed before it (a deferred before-pass and an abort, say)."""
+        reason = NO_AFTER_PASS.get(event)
+        if not self._before_ran:
+            self._before_ran = True
+            self._skip_assess(reason or "closed", phase="before")
+        if reason is not None:
+            self._skip_assess(reason)
+        else:
+            self._assess("after")
 
     def assess_before(self) -> None:
         """Run the before-pass of a session built with ``assess_before=False``: once, with the
@@ -91,20 +207,21 @@ class _Assessment:
 
     def _assess(self, phase: str) -> None:
         """Run the assessor, if there is one, and record what it found or that it gave nothing."""
+        if phase == "before":
+            self._before_ran = True
         if self._assessor is None:
             return
-        deadline_s = None
-        if phase == "after":
-            left = min(
-                (self._expires_at - self._clock.now()).total_seconds(),
-                self._deadline - self._clock.monotonic(),
-            )
-            deadline_s = left - AFTER_PASS_MARGIN_S
-            if deadline_s < AFTER_PASS_MIN_S:
-                self._skip_assess("ttl_short")
-                return
+        left = min(
+            (self._expires_at - self._clock.now()).total_seconds(),
+            self._deadline - self._clock.monotonic(),
+        )
+        deadline_s = left - AFTER_PASS_MARGIN_S
+        if deadline_s < AFTER_PASS_MIN_S:
+            self._skip_assess("ttl_short", phase=phase)
+            return
+        gap: dict[str, object] | None = None
         try:
-            self._assessing = threading.get_ident()
+            self._begin_pass(phase)
             try:
                 kind, found = self._assessor(
                     phase,
@@ -114,7 +231,7 @@ class _Assessment:
                     cancel=self._assess_cancel,
                 )
             finally:
-                self._assessing = None
+                gap = self._end_pass()
             if kind not in CCHIA_TYPES:
                 raise ValueError("the assessor returned another event type")
             payload: dict[str, object] = {**dict(found), "phase": phase}
@@ -127,12 +244,14 @@ class _Assessment:
             )
             kind = "cchia_unavailable"
             payload = {"phase": phase, "status": "no_evidence", "reason": "assessor_failed"}
+        if gap is not None:  # first: what the pass kept out of the evidence
+            self._write(_session._SESSION, OBSERVATION_GAP, gap)
         self._write(_session._SESSION, kind, payload)
 
-    def _skip_assess(self, reason: str) -> None:
-        """Record that the after-pass did not run, if there is an assessor."""
+    def _skip_assess(self, reason: str, *, phase: str = "after") -> None:
+        """Record that a pass did not run, if there is an assessor."""
         if self._assessor is not None:
-            payload = {"phase": "after", "status": "no_evidence", "reason": reason}
+            payload = {"phase": phase, "status": "no_evidence", "reason": reason}
             self._write(_session._SESSION, "cchia_unavailable", payload)
 
 

@@ -83,6 +83,7 @@ from bladerunner.hunt.session import (
     LimitExceeded,
     Mode,
     Scope,
+    SessionBusy,
     SessionInfo,
 )
 from bladerunner.policy.capability import OrderTarget
@@ -820,10 +821,42 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
             raise RequestRefused("evidence_quota") from None
         return {"citation": citation}
 
-    return {
-        "session.record": record,
-        "session.sensor_status": sensor_status,
-        "session.sensor_attached": sensor_attached,
-        "session.abort": abort,
-        "status": status,
-    }
+    return busy_as_a_code(
+        {
+            "session.record": record,
+            "session.sensor_status": sensor_status,
+            "session.sensor_attached": sensor_attached,
+            "session.abort": abort,
+            "status": status,
+        }
+    )
+
+
+SESSION_BUSY = "session_busy"
+
+
+def _from_busy(error: BaseException | None) -> bool:
+    seen = 0
+    while error is not None and seen < 16:  # the chain is short; never loop on a cycle
+        if isinstance(error, SessionBusy):
+            return True
+        error, seen = error.__cause__ or error.__context__, seen + 1
+    return False
+
+
+def busy_as_a_code(handlers: Mapping[str, Handler]) -> dict[str, Handler]:
+    """``handlers``, answering ``session_busy`` for a call refused because the session runs its
+    CCHIA pass (``SessionBusy``, ADR-017 item 4), whatever code the handler made of it."""
+
+    def wrap(handler: Handler) -> Handler:
+        def answered(args: Mapping[str, object]) -> object:
+            try:
+                return handler(args)
+            except Exception as exc:
+                if _from_busy(exc):
+                    raise RequestRefused(SESSION_BUSY) from None
+                raise
+
+        return answered
+
+    return {kind: wrap(handler) for kind, handler in handlers.items()}

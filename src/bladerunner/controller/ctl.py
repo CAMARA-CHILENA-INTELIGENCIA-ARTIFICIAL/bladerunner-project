@@ -191,6 +191,12 @@ def main(
             result = call(conn, kind, request, deadline_s=deadline)
     except RequestRefused as exc:
         print(f"bladerunner-ctl: refused: {exc.code}", file=sys.stderr)
+        if exc.code == "session_busy":
+            print(
+                "bladerunner-ctl: the session is running its CCHIA assessment; try again in a "
+                "moment (`hunt abort` is never refused)",
+                file=sys.stderr,
+            )
         return 1
     except (WireError, OSError) as exc:
         if kind == "session.open" and isinstance(exc, (DeadlineExceeded, TimeoutError)):
