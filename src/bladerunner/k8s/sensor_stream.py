@@ -20,7 +20,9 @@ A line of the pod sensor (``podsensor.sensor``) is one ASCII JSON object with ex
   ``SCAN_SLOW_S`` processes may have come and gone unseen for that long, DEGRADED ``scan_slow``
   (V1, security I1: large-argv sleepers stretched the 2 s poll to about 70 s, under the heartbeat
   timeout). It must have exactly the fields the sensor writes and not contradict itself
-  (``beat_problem``), and it is recorded as ``(pod, heartbeat)``: its count of processes not
+  (``beat_problem``); one the engine does not store (its limits) is declared DEGRADED
+  ``heartbeat_dropped``, once, and an inventory ``inventory_dropped``: it came, so the sensor is
+  not silent. It is recorded as ``(pod, heartbeat)``: its count of processes not
   stopped, for the scan that began at ``scan_start``, is the second source of a suspension
   (ADR-016 item 7). ``(sensors, sensor_status)`` is recorded
   as the hostile ``(pod, sensor_report)`` text, and a DEGRADED or UNAVAILABLE one is also
@@ -127,6 +129,8 @@ DECLARED: Final = frozenset(
         (DEGRADED, "event_too_large"),
         (DEGRADED, "record_failed"),
         (DEGRADED, "scan_slow"),
+        (DEGRADED, "heartbeat_dropped"),
+        (DEGRADED, "inventory_dropped"),
     }
 )
 
@@ -268,6 +272,7 @@ class SensorStream:
             raise ValueError("after_seq must be a seq")
         self.session_id = self._session_id = session_id
         self.generation = generation
+        self.pod_uid: str | None = None  # of the pod the sensor was attached to, by the attach
         self._retrying = False
         self._record = record
         self._status = status
@@ -417,7 +422,8 @@ class SensorStream:
                 if done in (RETRY, "closed"):
                     return done
                 self._last_seq = seq
-                return "heartbeat"
+                self._say_dropped("heartbeat", done)
+                return "heartbeat" if done == "recorded" else done
             if source == SENSORS:  # the sensor's own status: hostile text, plus our code
                 state = data["status"]
                 if state in (DEGRADED, UNAVAILABLE):
@@ -425,6 +431,12 @@ class SensorStream:
                 done = self._send(
                     POD, "sensor_report", {"status": state, "reason": data["reason"]}, stamp
                 )
+            elif kind == "inventory":  # it names its pod by the controller's word, never its own
+                named = {key: value for key, value in data.items() if key != "pod_uid"}
+                if self.pod_uid is not None:
+                    named["pod_uid"] = self.pod_uid
+                done = self._send(source, kind, named, stamp)
+                self._say_dropped(kind, done)
             else:
                 done = self._send(source, kind, data, stamp)
             if done != RETRY:  # a line the engine socket lost is not taken: read again (W6)
@@ -485,6 +497,12 @@ class SensorStream:
             return RETRY
         self.counts["recorded"] += 1
         return "recorded"
+
+    def _say_dropped(self, kind: str, done: str) -> None:
+        """Declare that a heartbeat or an inventory came and was not stored, which is not that
+        none came. A spent quota is already declared, and drops everything from then on."""
+        if done.startswith("dropped_") and done != "dropped_evidence_quota":
+            self._declare(DEGRADED, f"{kind}_dropped")
 
     def _refused(self, code: str) -> str:
         if code == "no_session":

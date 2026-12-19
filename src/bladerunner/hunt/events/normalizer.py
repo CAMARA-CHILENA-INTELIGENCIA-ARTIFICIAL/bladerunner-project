@@ -252,6 +252,7 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
         ),
         "connections_total": _COUNT,
         "truncated": _BOOL,
+        "pod_uid": _TEXT,  # the controller's, never the sensor's
     },
     ("pod", "text"): {"text": _TEXT, "stream": _choice("stdout", "stderr")},
     ("sensors", "limit_exceeded"): {

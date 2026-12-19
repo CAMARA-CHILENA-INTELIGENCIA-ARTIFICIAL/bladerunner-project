@@ -909,23 +909,39 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   shares its process namespace; in any other it is the agent's own first process, and a count of
   zero there says nothing: whoever reads it must check the pod's spec. (2) `still_since` is the
   start of the first scan with everything stopped, whose CPU times and context switches are the
-  baseline; an increase, a thread that appears or goes away, a traced process or PID 1 in an
-  unexpected state ends it and is counted (`still_breaks`, with the last code and time).
-  `still_problem` says why a whole scan did not find the pod still, from the first one on (a traced
-  process is told at once, whether or not there was a stillness to end). To take the baseline the
+  baseline; an increase, a thread that appears or goes away, a process not stopped, a traced one or
+  PID 1 in an unexpected state ends it and is counted (`still_breaks`, with the last code and time).
+  `still_problem` says why a whole scan did not find the pod still, from the first one on, and a
+  change of it is told at once. A process of the agent that someone traces shows as
+  `not_stopped`, not as `traced`: the kernel gives it the state `t` when it stops, which does not
+  count as stopped (the inventory shows that `t`). In practice `traced` is seen for PID 1. So a
+  count over zero after a stopper that succeeded is never "only" a process at work. To take the baseline the
   scan reads every thread twice and both readings must be equal. A process that woke, worked and
   stopped again between the end of the suspend container and the first reading of its threads in
   that scan (one sensor interval and the scan's own time, 10 s at most) is not seen. Nor is, once
   there is a baseline, a process that starts and ends between two scans (a short `kubectl exec`):
   it leaves no thread to compare. (3) Nothing decides on these fields yet: `verify` still has no
   checker. The heartbeats are recorded as `(pod, heartbeat)`, and the controller refuses
-  one that lacks a field or contradicts itself (`line_rejected`). The inventory (`(pod,
+  one that lacks a field or contradicts itself (`line_rejected`).
+  **A heartbeat that came and was not stored** (the source's rate, which a burst of `exec` events
+  spends, or its size) is declared DEGRADED `heartbeat_dropped`, and an inventory
+  `inventory_dropped`; `heartbeat_missing` only says that none came. Each is declared once per
+  sensor, so whoever decides on a count must ask how old the last **stored** `(pod, heartbeat)`
+  is, never rely on no `heartbeat_missing`. The inventory (`(pod,
   inventory)`, every 60 s) lists at most 256 live processes (no argv) and 128 TCP connections,
   with totals and `truncated`; connections that cannot be read are null.
+- **What the sensor costs the pod.** Its CPU and memory count in the observed pod. Measured on kind:
+  25.2 MB and 0.22 s of CPU in 64 s beside an idle agent; with 8300 threads of the agent, 26.6 MB
+  and 11.2 s of CPU in 67 s (17 % of a core, a third of that pod's 500m limit). The agent can force
+  that, up to the threads a scan reads (8192), at the cost of its own pod. An agent within 8 MB of
+  its memory limit is OOM-killed when the sensor is attached (it was so before the count, too).
 - **Evidence before the action.** The engine writes `pre_action_evidence` right before
   `authorize`: the last inventory, its age and totals, or `no_evidence` with the reason when there
   is none, it is older than 120 s (two intervals), its time cannot be read or its content was
-  lost. The action goes on in every case (ADR-016 item 10), so an agent that floods or ends the
+  lost. The inventory names its pod by uid, the one the controller attached the sensor to: with
+  another uid than the target's (a pod made again under the same name) or none, the event says
+  `no_evidence` (`inventory_other_pod`, `inventory_pod_unknown`) and cites nothing. One that came
+  and was dropped by the session's limits is `inventory_dropped`, not `no_inventory`. The action goes on in every case (ADR-016 item 10), so an agent that floods or ends the
   sensor can make the event say `no_evidence`, declared; it cannot stop the containment with it.
   The inventory comes through the controller (`origin: controller`): a compromised one can forge
   it, as it can the heartbeats.

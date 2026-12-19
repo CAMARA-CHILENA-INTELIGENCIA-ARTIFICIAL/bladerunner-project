@@ -76,6 +76,7 @@ class _EngineGate:
 
     # The pod sensor's last inventory, which ``authorize`` cites (``hunt.pre_action``).
     _inventory: Inventory | None = None
+    _inventory_dropped = False  # one came after it and was not stored
 
     if TYPE_CHECKING:  # what the session defines
         _lock: threading.RLock
@@ -111,6 +112,14 @@ class _EngineGate:
         def _claim_close(self) -> tuple[Event, str, str] | None: ...
         def _carry_out_close(self) -> None: ...
         def _current(self) -> State: ...
+        def _observe(
+            self,
+            source: str,
+            type: str,
+            payload: Mapping[str, object],
+            *,
+            sensor: str | None = None,
+        ) -> str: ...
         def _apply_ttl(self) -> None: ...
         def _advance(
             self,
@@ -513,6 +522,17 @@ class _EngineGate:
         if pair == INVENTORY:
             now = self._clock.monotonic()
             self._inventory = read_inventory(citation, stored, accepted, now)
+            self._inventory_dropped = False
+
+    def _observe_noting_drops(
+        self, source: str, type: str, payload: Mapping[str, object], sensor: str | None
+    ) -> str:
+        """Store an observation; an inventory that is refused is remembered as dropped."""
+        try:
+            return self._observe(source, type, payload, sensor=sensor)
+        except Exception:
+            self._inventory_dropped = self._inventory_dropped or (source, type) == INVENTORY
+            raise
 
     def _engine_authorize(
         self,
@@ -555,7 +575,12 @@ class _EngineGate:
             "approval_seqs": accepted,
         }
         held = pre_action_payload(
-            decision_id, self._inventory, self._clock.now(), self._clock.monotonic()
+            decision_id,
+            proposal.target.uid,
+            self._inventory,
+            self._clock.now(),
+            self._clock.monotonic(),
+            dropped=self._inventory_dropped,
         )
         self._write(_session._SESSION, PRE_ACTION_EVIDENCE, held)
         self._advance(Event.AUTHORIZE, actor, decision_id, extra=extra)

@@ -132,6 +132,7 @@ class _Sensor:
     generation: int = 0  # the last sensor tried: 0 at the open, n for the n-th that followed
     streams: list[SensorStream] = field(default_factory=list)  # every one still to close
     extended: bool = False  # a signed extension was accepted
+    pod_uid: str | None = None  # of the pod the first sensor was attached to
     ended: bool = False  # the current sensor ended and was followed (or that was tried)
     extending: threading.Lock = field(default_factory=threading.Lock)  # one attach at a time
 
@@ -203,7 +204,7 @@ class PodSensors:
                 raise AttachRefused(ephemeral.REFUSED_ALREADY_ATTACHED)
             if len(self._sensors) >= self._max:
                 raise AttachRefused(TOO_MANY)
-            self._sensors[session_id] = _Sensor(namespace, pod, expires_at)
+            sensor = self._sensors[session_id] = _Sensor(namespace, pod, expires_at)
         try:
             return ephemeral.attach(
                 self._client,
@@ -212,6 +213,7 @@ class PodSensors:
                 session_id=session_id,
                 image=self._image,
                 wait_s=self._wait_s,
+                attaching_to=functools.partial(setattr, sensor, "pod_uid"),
             )
         except BaseException:
             with self._lock:
@@ -223,6 +225,7 @@ class PodSensors:
         with self._lock:
             sensor = self._sensors[session_id]
             stream = self._stream(session_id, sensor, 0)
+            stream.pod_uid = sensor.pod_uid
             sensor.stream = stream
             sensor.streams.append(stream)
         self._read(session_id, sensor, stream)
@@ -296,6 +299,7 @@ class PodSensors:
             if current.closed and not current.retrying and not sensor.ended:
                 # the reading stopped at the old expiry: the same sensor runs on, read it again
                 again = self._stream(session_id, sensor, current.generation, current.last_seq)
+                again.pod_uid = current.pod_uid
                 sensor.stream = again
                 sensor.streams.append(again)
             still_read = [s for s in sensor.streams if not s.closed and not s.retrying]
@@ -357,6 +361,7 @@ class PodSensors:
                 image=self._image,
                 wait_s=self._wait_s,
                 generation=generation,
+                attaching_to=functools.partial(setattr, stream, "pod_uid"),
             )
         except Exception as exc:  # noqa: BLE001 - a signed extension is never rolled back
             code = exc.code if isinstance(exc, AttachRefused) else type(exc).__name__

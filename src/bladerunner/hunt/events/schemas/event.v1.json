@@ -380,7 +380,7 @@
       }
     },
     "fields_inventory": {
-      "description": "Fields of (pod, inventory): the live processes of the pod but the sensor, and its current TCP connections (ADR-016 item 10). The totals count what the lists may have cut (connections_total counts every socket, the list each distinct entry once); connections is null when they could not be read; truncated is true when a list was cut or the scan was partial.",
+      "description": "Fields of (pod, inventory): the live processes of the pod but the sensor, and its current TCP connections (ADR-016 item 10). The totals count what the lists may have cut (connections_total counts every socket, the list each distinct entry once); connections is null when they could not be read; truncated is true when a list was cut or the scan was partial; pod_uid is the uid of the pod the controller attached the sensor to.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -388,7 +388,8 @@
         "processes_total": {"$ref": "#/$defs/count"},
         "connections": {"type": ["array", "null"], "maxItems": 128, "items": {"$ref": "#/$defs/inventory_connection"}},
         "connections_total": {"$ref": "#/$defs/count"},
-        "truncated": {"type": ["boolean", "null"]}
+        "truncated": {"type": ["boolean", "null"]},
+        "pod_uid": {"$ref": "#/$defs/text_slot"}
       }
     }
   }

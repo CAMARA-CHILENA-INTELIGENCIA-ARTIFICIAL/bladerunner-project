@@ -307,9 +307,11 @@ def attach(
     pause: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     generation: int = 0,
+    attaching_to: Callable[[str], None] = lambda uid: None,
 ) -> str:
     """Attach the session's sensor to ``pod`` and return the target container's name, or
-    ``AttachRefused`` with a fixed code. See the module."""
+    ``AttachRefused`` with a fixed code. ``attaching_to`` gets the uid the patch tests: the API
+    attaches to that pod or to none. See the module."""
     if not wait_s > 0:
         raise ValueError("wait_s must be positive")
     try:
@@ -328,6 +330,7 @@ def attach(
         target_container=target,
         generation=generation,
     )
+    attaching_to(str(ops[0]["value"]))
     _restricted(client, namespace)
     deadline = clock() + wait_s
     while True:

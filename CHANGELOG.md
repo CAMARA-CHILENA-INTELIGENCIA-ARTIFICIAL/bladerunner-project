@@ -22,7 +22,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `(pod, inventory)`, new registered pairs of `event.v1`); the controller now rejects a heartbeat
   without exactly these fields, so the sensor image and the controller go together. The engine
   writes `pre_action_evidence` before `authorize` (`bladerunner.hunt.pre_action`): the last
-  inventory and its age, or `no_evidence`, and the action goes on. The verification that reads the
+  inventory of the target's own pod (by uid) and its age, or `no_evidence` with the reason, and the
+  action goes on. A heartbeat or an inventory that came and was not stored is declared
+  (`heartbeat_dropped`, `inventory_dropped`). The verification that reads the
   counts is not built yet. New digest of the sensor image.
 - The minimal arena, without its setup and driver yet (TASK-027): scenarios as data
   (`arena/scenarios`, checked against `arena/scenario.schema.json`): a benign one, s1 (a

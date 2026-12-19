@@ -1013,7 +1013,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
             raise ValueError(f"type must match {_NAME.pattern} and not be one of the session's")
         if sensor is not None and not _is_name(sensor):
             raise ValueError(f"sensor must match {_NAME.pattern}")
-        return self._observe(source, type, payload, sensor=sensor)
+        return self._observe_noting_drops(source, type, payload, sensor)
 
     def limit_counts(self, source: str) -> dict[str, int]:
         """Observations of ``source`` dropped by each limit, and the signals left out of its events."""
