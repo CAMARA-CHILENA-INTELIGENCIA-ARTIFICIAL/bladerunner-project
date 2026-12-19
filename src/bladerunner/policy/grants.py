@@ -30,6 +30,14 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
   came in time. The granter's answer to the contain grant carries the form too, which
   ``contain_isolation`` keeps until the revoke.
 
+``ask_cchia_token`` (TASK-034, ADR-017 item 1) asks for CCHIA's token for one run and waits for it. It
+leaves in its turn, after the session's own grant, and is asked again (a new order) until ``wait_s``
+while the granter says the session's cchia binding is not there yet or no answer comes. The answer
+is opened with the key and the order it answers (``policy.cchia_token``): one for another order, or
+an expired token, is no answer. The token is handed to the caller and kept nowhere, nor logged; the
+outcome is its code. No token is ``None``: the run has no credential, which is never "no findings".
+An abort (``cancel``) ends the wait at once.
+
 One contain grant lives per namespace (ADR-016 item 3): ``contain_live_in`` says whether a session
 other than the one asking holds one, from the moment its contain order leaves until its revoke is
 acknowledged or its binding expires. A contain regrant of a session never runs while an action of
@@ -87,9 +95,15 @@ from bladerunner.policy.capability import (
     new_order,
     sign_order,
 )
+from bladerunner.policy.cchia_token import CchiaToken, open_token
 from bladerunner.policy.contain_turn import ContainTurn
 from bladerunner.policy.isolation import IsolationChoice
-from bladerunner.policy.remote import NotSent, parse_url, post_grant_envelope
+from bladerunner.policy.remote import (
+    NotSent,
+    parse_url,
+    post_grant_envelope,
+    post_token_envelope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +116,7 @@ GRANT_CONTAIN: Final = "grant_contain"
 REGRANT: Final = "regrant"
 REVOKE: Final = "revoke"
 CHECK_ISOLATION: Final = "check_isolation"
+CCHIA_TOKEN: Final = "cchia_token"
 MAX_PENDING: Final = 1024
 MAX_GRANT_OUTCOMES: Final = 256
 MAX_REVOKED: Final = 4096  # sessions remembered as revoked
@@ -124,6 +139,11 @@ NOT_QUEUED: Final = "not_queued"  # too many orders waited: never sent
 QUEUED: Final = "queued"
 REGRANT_QUEUED: Final = "regrant_queued"
 SCOPE_MISSING: Final = "scope_missing"  # an ok to a contain order that names no scope
+CANCELLED: Final = "cancelled"  # the waiter of a token was cancelled (an abort)
+# What a token is asked for again: the session's grant may still be on its way.
+_ASK_AGAIN: Final = frozenset({"no_cchia_binding", "api_unreachable", SEND_FAILED, NOT_SENT})
+ASK_AGAIN_S: Final = 0.25
+_WAIT_SLICE_S: Final = 0.05  # how often a token's waiter looks at its ``cancel``
 GRANTED: Final = "granted"
 REFUSED: Final = "refused"
 UNKNOWN: Final = "unknown"
@@ -164,6 +184,7 @@ class _Pending:
     queued: bool = False  # its waiter was answered ``queued``: settled from the sender's thread
     late: LateAnswer | None = None
     closed: Callable[[], bool] | None = None  # whether its session is over, for a queued one
+    token: list[CchiaToken] = field(default_factory=list, repr=False)
 
     @property
     def contain_regrant(self) -> bool:
@@ -197,6 +218,7 @@ class GrantSender:
         poll_s: float = 0.05,
         clock: Callable[[], float] = time.time,
         post: GrantPost | None = None,
+        post_token: GrantPost | None = None,
         max_pending: int = MAX_PENDING,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -211,6 +233,9 @@ class GrantSender:
         def post_http(url: str, envelope: bytes, timeout_s: float) -> Sequence[object]:
             return post_grant_envelope(host, port, envelope, timeout_s)
 
+        def post_token_http(url: str, envelope: bytes, timeout_s: float) -> Sequence[object]:
+            return post_token_envelope(host, port, envelope, timeout_s)
+
         self._key = key
         self._url = url
         self._timeout_s = timeout_s
@@ -218,6 +243,7 @@ class GrantSender:
         self._clock = clock
         self._monotonic = monotonic
         self._post = post if post is not None else post_http
+        self._post_token = post_token if post_token is not None else post_token_http
         self._max_pending = max_pending
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()  # one order at a time, in order
@@ -399,6 +425,44 @@ class GrantSender:
             except ValueError:
                 return None
         return None
+
+    def ask_cchia_token(
+        self, session_id: str, *, wait_s: float, cancel: threading.Event | None = None
+    ) -> tuple[CchiaToken | None, str]:
+        """A token of ``bladerunner-cchia`` for one run of the session's CCHIA, waited for at most
+        ``wait_s``, and the outcome; ``(None, why)`` without one. See the module."""
+        deadline = time.monotonic() + wait_s
+        while True:
+            pending = _Pending(session_id, CCHIA_TOKEN, 0, threading.Event())
+            if not self._enqueue(pending):
+                return None, NOT_QUEUED
+            outcome = self._wait_token(pending, deadline, cancel)
+            if pending.token and outcome == pending.outcome[0]:
+                return pending.token[0], outcome
+            if outcome not in _ASK_AGAIN or time.monotonic() + ASK_AGAIN_S >= deadline:
+                return None, outcome
+            if cancel is None:
+                time.sleep(ASK_AGAIN_S)
+            elif cancel.wait(ASK_AGAIN_S):
+                return None, CANCELLED
+
+    def _wait_token(
+        self, pending: _Pending, deadline: float, cancel: threading.Event | None
+    ) -> str:
+        """The outcome of a token's order, or why its waiter left; an order that had not left by
+        then never does, and the answer of one that had is dropped."""
+        assert pending.done is not None  # nosec B101 - made by ``ask_cchia_token``
+        why = None
+        while why is None and not pending.done.wait(_WAIT_SLICE_S):
+            if cancel is not None and cancel.is_set():
+                why = CANCELLED
+            elif time.monotonic() >= deadline:
+                why = WAITER_GONE
+        if why is None:
+            return pending.outcome[0]
+        with self._lock:
+            pending.abandoned = not pending.started
+        return why if pending.abandoned or why == CANCELLED else SEND_FAILED
 
     def contain_live_in(self, namespace: str, *, besides: str) -> bool:
         """Whether a session other than ``besides`` may hold a contain binding in ``namespace``:
@@ -659,6 +723,8 @@ class GrantSender:
                 before = self._contain_unknown.get(session_id)
                 pending.unknown_before = before
                 self._contain_unknown[session_id] = max(before or 0, pending.expires_at)
+        if pending.action == CCHIA_TOKEN:
+            return self._post_token_order(session_id, target, pending.token)
         expires_at = None if pending.action == CHECK_ISOLATION else pending.expires_at
         return self._post_order(
             session_id, pending.action, target, expires_at, pending.promoted, pending.isolation
@@ -718,6 +784,37 @@ class GrantSender:
             logger.error("%s: %s was not sent: %s", session_id, action, type(exc).__name__)
             return False, SEND_FAILED
         logger.info("%s: %s sent, the granter answered %s", session_id, action, outcome)
+        return ok, outcome
+
+    def _post_token_order(
+        self, session_id: str, target: OrderTarget, token: list[CchiaToken]
+    ) -> tuple[bool, str]:
+        """Send one ``cchia_token`` order and open its answer into ``token``."""
+        try:
+            order = new_order(
+                kind=KIND_GRANT,
+                session_id=session_id,
+                decision_id=None,
+                action=CCHIA_TOKEN,
+                target=target,
+                now=self._clock(),
+            )
+            answer = self._post_token(self._url, sign_order(self._key, order), self._timeout_s)
+            ok, outcome, sealed = answer
+            if type(ok) is not bool or type(outcome) is not str:
+                raise ValueError("the granter's answer is malformed")
+            if ok:
+                found = open_token(self._key, order, sealed)  # type: ignore[arg-type]
+                if not self._clock() < found.expires_at:
+                    raise ValueError("the token has expired")
+                token.append(found)
+        except NotSent:
+            logger.error("%s: %s was not sent: no connection", session_id, CCHIA_TOKEN)
+            return False, NOT_SENT
+        except Exception as exc:  # noqa: BLE001 - no usable answer is no token, never raised
+            logger.error("%s: %s gave no token: %s", session_id, CCHIA_TOKEN, type(exc).__name__)
+            return False, SEND_FAILED
+        logger.info("%s: %s sent, the granter answered %s", session_id, CCHIA_TOKEN, outcome)
         return ok, outcome
 
     def _keep_scope(

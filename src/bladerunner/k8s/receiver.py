@@ -3,7 +3,8 @@
 """The HTTP receiver of the granter's and the actuator's orders: ``POST /v1/orders``.
 
 Plain HTTP from the standard library, inside the cluster behind a ``NetworkPolicy`` that admits
-the controller pod only. The MAC of each order gives the integrity; the orders are not secret.
+the controller pod only. The MAC of each order gives the integrity; the orders are not secret, and
+the one answer that is (the granter's ``cchia_token``) is sealed before it gets here.
 Every peer is hostile (the controller container is assumed compromisable), so the receiver
 bounds what one can hold:
 
@@ -209,6 +210,9 @@ def make_order_server(
             isolation = getattr(outcome, "isolation", None)  # its form (ADR-016 item 2)
             if isolation is not None:
                 answer["isolation"] = dict(isolation)
+            sealed = getattr(outcome, "sealed", None)  # CCHIA's token, encrypted (ADR-017 item 1)
+            if sealed is not None:
+                answer["sealed"] = sealed
             notes = getattr(outcome, "notes", ())  # an action's (k8s.actuator.Outcome)
             if notes:
                 answer["notes"] = list(notes)

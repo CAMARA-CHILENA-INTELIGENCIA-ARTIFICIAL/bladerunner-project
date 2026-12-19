@@ -14,7 +14,6 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from bladerunner.policy.cchia_token import CchiaToken, TokenRefused, open_token
 
 from bladerunner.k8s.client import Conflict, Forbidden, NotFound, TransportError
 from bladerunner.k8s.granter import (
@@ -40,6 +39,7 @@ from bladerunner.policy.capability import (
     new_order,
     sign_order,
 )
+from bladerunner.policy.cchia_token import CchiaToken, TokenRefused, open_token
 from tests.k8s_fakes import SpyClient, act_parts
 
 K_ACT = OrderKey(b"a" * 32)

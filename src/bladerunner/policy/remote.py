@@ -133,6 +133,29 @@ def post_grant_envelope(
     return read_grant_answer(_post(host, port, envelope, timeout_s))
 
 
+def post_token_envelope(
+    host: str, port: int, envelope: bytes, timeout_s: float
+) -> tuple[bool, str, str | None]:
+    """``post_envelope`` for a ``cchia_token`` order: its answer also carries the sealed token
+    (``read_token_answer``)."""
+    return read_token_answer(_post(host, port, envelope, timeout_s))
+
+
+def read_token_answer(answer: object) -> tuple[bool, str, str | None]:
+    """``(ok, detail, sealed)`` of the granter's answer to a ``cchia_token`` order, or
+    ``ValueError``. An ok, and only an ok, carries the sealed token (``policy.cchia_token``)."""
+    if (
+        type(answer) is not dict
+        or type(answer.get("ok")) is not bool
+        or set(answer) != {"ok", "detail"} | ({"sealed"} if answer["ok"] else set())
+        or type(answer["detail"]) is not str
+        or not _DETAIL.fullmatch(answer["detail"])
+        or type(answer.get("sealed", "")) is not str
+    ):
+        raise ValueError("the receiver's answer is malformed")
+    return answer["ok"], answer["detail"], answer.get("sealed")
+
+
 _SCOPE_KEYS: Final = frozenset({"pod", "replicaset", "deployment", "hpa", "isolation_policy"})
 _OBJECT_NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _OBJECT_UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")

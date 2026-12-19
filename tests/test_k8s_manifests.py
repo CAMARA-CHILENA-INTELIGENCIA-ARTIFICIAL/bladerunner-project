@@ -406,7 +406,7 @@ def test_the_granter_may_only_create_the_cchia_token() -> None:
         {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
     ]
     for other in _of("Role") + _of("ClusterRole"):  # nobody else makes a token
-        if other is not role:
+        if other["metadata"] != role["metadata"]:
             assert "serviceaccounts/token" not in json.dumps(other), other["metadata"]["name"]
 
 

@@ -13,13 +13,6 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from bladerunner.policy.cchia_token import (
-    MAX_TOKEN_CHARS,
-    CchiaToken,
-    TokenRefused,
-    open_token,
-    seal_token,
-)
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -31,6 +24,13 @@ from bladerunner.policy.capability import (
     OrderTarget,
     OrderVerifier,
     new_order,
+)
+from bladerunner.policy.cchia_token import (
+    MAX_TOKEN_CHARS,
+    CchiaToken,
+    TokenRefused,
+    open_token,
+    seal_token,
 )
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.remote import (

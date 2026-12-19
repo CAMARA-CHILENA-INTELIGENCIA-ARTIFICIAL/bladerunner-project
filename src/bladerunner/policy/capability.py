@@ -146,6 +146,12 @@ class OrderKey:
     def _mac(self, data: bytes) -> str:
         return hmac.new(self._material, data, hashlib.sha256).hexdigest()
 
+    def _derive(self, info: bytes) -> bytes:
+        """A key of its own for ``info`` (``policy.cchia_token``). The prefix keeps it apart from
+        every MAC of an order, whose canonical JSON starts with a brace."""
+        data = b"bladerunner derived key\x00" + info
+        return hmac.new(self._material, data, hashlib.sha256).digest()
+
     def __repr__(self) -> str:
         return "OrderKey(<opaque>)"
 
