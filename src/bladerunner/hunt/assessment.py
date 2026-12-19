@@ -31,6 +31,7 @@ its source and ``SessionBusy``) from that module when they run.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -47,6 +48,10 @@ if TYPE_CHECKING:
 AFTER_PASS_MARGIN_S = 5.0
 AFTER_PASS_MIN_S = 10.0
 CCHIA_TYPES = ("cchia_assessment", "cchia_unavailable")
+# How CCHIA's own rights went with a grant order, as the granter answered (ADR-017 item 2).
+CCHIA_RIGHTS = "cchia_rights"
+_RIGHTS_ORDERS = ("grant_observe", "regrant")
+_RIGHTS_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 OBSERVATION_GAP = "observation_gap"
 GAP_REASON = "cchia_assessment"
 MAX_GAP_KINDS = 32  # kinds counted one by one; the rest are counted as ``other``
@@ -332,6 +337,24 @@ class _Assessment:
             self._skip_assess(reason)
         else:
             self._assess("after")
+
+    def record_cchia_rights(self, order: str, outcome: str, expires_at: int) -> str:
+        """Write how CCHIA's own rights went with ``order`` (``grant_observe`` or ``regrant``, until
+        ``expires_at``), as the granter's code (``cchia_rights``). Not an assessment: without those
+        rights a pass has no credential, and says so itself. A step of an order already accepted:
+        it is handed to a pass in progress. ``EvidenceError`` once the session is closed."""
+        if order not in _RIGHTS_ORDERS or type(expires_at) is not int or expires_at <= 0:
+            raise ValueError("not a grant order with its expiry")
+        if type(outcome) is not str or not _RIGHTS_CODE.fullmatch(outcome):
+            raise ValueError("outcome must be a code")
+        payload = {"order": order, "outcome": outcome, "expires_at": expires_at}
+
+        def write() -> str:
+            if self._position is State.CLOSED:
+                raise _session.EvidenceError("the session is closed")
+            return self._write(_session._SESSION, CCHIA_RIGHTS, payload)
+
+        return self._run(write, _session.EvidenceError, wait=True)
 
     def assess_before(self) -> None:
         """Run the before-pass of a session built with ``assess_before=False``: once, with the

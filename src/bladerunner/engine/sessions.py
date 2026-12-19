@@ -479,7 +479,9 @@ class EngineSessions:
                 raise
             session_id = session.info.session_id
             self._sessions[session_id] = (session, engine)
-            self._grants.register(session_id, self._target_of(scope))
+            self._grants.register(
+                session_id, self._target_of(scope), on_cchia=self._cchia_recorder(session)
+            )
             self._grants.grant_observe(session_id, int(session.expires_at.timestamp()))
         # The CCHIA before-pass may take its whole deadline: nothing else waits for it, and an
         # abort meanwhile cancels it (ADR-017 items 4 and 6).
@@ -667,6 +669,30 @@ class EngineSessions:
             self._queue_late(session_id, (answer, outcome, until))
             self._record_late(session_id, session)
         return answer, outcome
+
+    def _cchia_recorder(self, session: HuntSession) -> Callable[[str, str, int], None]:
+        """Records how CCHIA's rights went with each grant order of ``session`` (``cchia_rights``),
+        in a thread of its own: the sender's, which calls it, never waits for a CCHIA pass. Each
+        event names its order and expiry, so two that cross are still told apart."""
+        session_id = session.info.session_id
+
+        def record(order: str, outcome: str, expires_at: int) -> None:
+            try:
+                session.record_cchia_rights(order, outcome, expires_at)
+            except Exception as exc:  # noqa: BLE001 - a thread of its own: nothing above it logs
+                logger.error(
+                    "%s: the state of cchia's rights was not recorded: %s",
+                    session_id,
+                    type(exc).__name__,
+                )
+
+        def hand(order: str, outcome: str, expires_at: int) -> None:
+            name = f"cchia-rights-{session_id}"
+            threading.Thread(
+                target=record, args=(order, outcome, expires_at), name=name, daemon=True
+            ).start()
+
+        return hand
 
     def _hand_late(self, session_id: str, session: HuntSession, late: tuple[str, str, int]) -> None:
         """Queue a late regrant answer of the session, in the sender's order, and start a thread

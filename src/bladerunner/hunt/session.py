@@ -135,6 +135,7 @@ _SESSION_TYPES = (
     "containment_active",
     "cchia_assessment",
     "cchia_unavailable",
+    "cchia_rights",
     "observation_gap",
     *PROMOTION_TYPES,
 )

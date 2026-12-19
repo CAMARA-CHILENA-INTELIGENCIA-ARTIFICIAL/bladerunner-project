@@ -330,7 +330,7 @@ def test_revoke_deletes_the_contain_role() -> None:
 def test_regrant_recreates_the_contain_role_in_its_contain_shape() -> None:
     spy = SpyClient(_both())
     assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(
-        True, "regranted", FULL.answer(SESSION)
+        True, "regranted", FULL.answer(SESSION), cchia="no_cchia_binding"
     )
     writes = [(m, p, b) for m, p, b in spy.calls if m != "GET"]
     observe_role = session_role(
@@ -361,7 +361,7 @@ def test_regrant_on_a_recreated_pod_leaves_contain_to_expire_and_regrants_observ
     answers[POD_PATH] = _object(POD_NAME, "9b5e7f9a-1111")
     spy = SpyClient(answers)
     outcome = _granter(spy).perform(_envelope("regrant"))
-    assert outcome == GrantOutcome(False, "scope_changed")
+    assert outcome == GrantOutcome(False, "scope_changed", cchia="no_cchia_binding")
     assert [(m, p) for m, p in _writes(spy)] == [
         ("DELETE", f"{ROLES}/{OBSERVE_NAME}"),
         ("POST", ROLES),
@@ -374,7 +374,9 @@ def test_regrant_with_two_hpas_now_leaves_contain_to_expire() -> None:
     answers = _both()
     answers[HPAS] = {"items": [_hpa("agent-hpa", HPA_UID), _hpa("agent-hpa-2", "6b5e7f9a-1111")]}
     spy = SpyClient(answers)
-    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(
+        False, "scope_changed", cchia="no_cchia_binding"
+    )
     assert ("DELETE", f"{ROLES}/{CONTAIN_NAME}") not in _writes(spy)
     assert ("DELETE", f"{BINDINGS}/{CONTAIN_NAME}") not in _writes(spy)
 
@@ -428,7 +430,9 @@ def test_regrant_refuses_a_changed_contain_scope(
     answers[f"{ROLES}/{CONTAIN_NAME}"] = _role(granted)
     answers.update(now)
     spy = SpyClient(answers)
-    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(
+        False, "scope_changed", cchia="no_cchia_binding"
+    )
     assert _writes(spy) == OBSERVE_ONLY
 
 
@@ -440,7 +444,7 @@ def test_regrant_never_moves_the_contain_role_to_another_pod() -> None:
     answers["/api/v1/namespaces/agents/pods/other-pod"] = _object("other-pod", OTHER_UID)
     spy = SpyClient(answers)
     outcome = _granter(spy).perform(_envelope("regrant", target=other))
-    assert outcome == GrantOutcome(False, "scope_changed")
+    assert outcome == GrantOutcome(False, "scope_changed", cchia="no_cchia_binding")
     assert "/api/v1/namespaces/agents/pods/other-pod" not in [p for _, p, _ in spy.calls]
     assert ("DELETE", f"{ROLES}/{CONTAIN_NAME}") not in _writes(spy)
     assert ("DELETE", f"{BINDINGS}/{CONTAIN_NAME}") not in _writes(spy)
@@ -449,7 +453,7 @@ def test_regrant_never_moves_the_contain_role_to_another_pod() -> None:
 def test_regrant_of_contain_requires_an_order_marked_promoted() -> None:
     spy = SpyClient(_both())
     outcome = _granter(spy).perform(_envelope("regrant", promoted=None))
-    assert outcome == GrantOutcome(False, "not_promoted")
+    assert outcome == GrantOutcome(False, "not_promoted", cchia="no_cchia_binding")
     assert POD_PATH not in [p for _, p, _ in spy.calls]
     assert _writes(spy) == OBSERVE_ONLY
 
@@ -459,7 +463,9 @@ def test_regrant_with_no_contain_role_to_read_leaves_contain_to_expire() -> None
     del answers[f"{ROLES}/{CONTAIN_NAME}"]
     answers[ROLES] = {"items": [_listed(OBSERVE_NAME, "2222-0001")]}
     spy = SpyClient(answers)
-    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(
+        False, "scope_changed", cchia="no_cchia_binding"
+    )
     assert _writes(spy) == OBSERVE_ONLY
 
 
@@ -469,7 +475,9 @@ def test_regrant_with_the_target_pod_deleted_leaves_contain_to_expire() -> None:
     answers = _both()
     del answers[POD_PATH]
     spy = SpyClient(answers)
-    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(
+        False, "scope_changed", cchia="no_cchia_binding"
+    )
     assert _writes(spy) == OBSERVE_ONLY
 
 
@@ -481,7 +489,9 @@ def test_a_promoted_regrant_with_no_contain_binding_left_is_not_a_contain_regran
     answers = _both()
     answers[BINDINGS] = {"items": [_listed(OBSERVE_NAME, "1111-0001", OBSERVE_NAME)]}
     spy = SpyClient(answers)
-    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(
+        False, "scope_changed", cchia="no_cchia_binding"
+    )
     assert _writes(spy) == OBSERVE_ONLY
     assert POD_PATH not in [p for _, p, _ in spy.calls]
 
@@ -492,7 +502,7 @@ def test_regrant_of_observe_only_reads_no_owner() -> None:
     answers[ROLES] = {"items": [_listed(OBSERVE_NAME, "2222-0001")]}
     spy = SpyClient(answers)
     outcome = _granter(spy).perform(_envelope("regrant", promoted=None))
-    assert outcome == GrantOutcome(True, "regranted")
+    assert outcome == GrantOutcome(True, "regranted", cchia="no_cchia_binding")
     assert POD_PATH not in [p for _, p, _ in spy.calls]
 
 
@@ -698,7 +708,7 @@ def test_regrant_keeps_the_hash_of_the_contain_role_without_deciding_again() -> 
     answers[f"{ROLES}/{CONTAIN_NAME}"] = _wide_role()
     spy = SpyClient(answers)
     assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(
-        True, "regranted", FULL.answer(SESSION)
+        True, "regranted", FULL.answer(SESSION), cchia="no_cchia_binding"
     )
     made = [b for m, p, b in spy.calls if m == "POST" and p == ROLES]
     assert made[-1] == _wide_role()
@@ -715,7 +725,9 @@ def test_regrant_of_a_role_with_a_hash_and_no_deployment_leaves_contain_to_expir
     role["metadata"]["annotations"][HASH_ANNOTATION] = HASH
     answers[f"{ROLES}/{CONTAIN_NAME}"] = role
     spy = SpyClient(answers)
-    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(
+        False, "scope_changed", cchia="no_cchia_binding"
+    )
     assert _writes(spy) == OBSERVE_ONLY
 
 
@@ -724,7 +736,9 @@ def test_regrant_of_a_role_with_a_hash_of_another_shape_leaves_contain_to_expire
     answers = _both()
     answers[f"{ROLES}/{CONTAIN_NAME}"] = _wide_role(template_hash=bad)
     spy = SpyClient(answers)
-    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(False, "scope_changed")
+    assert _granter(spy).perform(_envelope("regrant")) == GrantOutcome(
+        False, "scope_changed", cchia="no_cchia_binding"
+    )
     assert _writes(spy) == OBSERVE_ONLY
 
 

@@ -127,7 +127,7 @@ UNTIL = int(NOW) + 1800
 def test_a_grant_creates_the_session_binding_of_its_mode(mode: str) -> None:
     spy = SpyClient()
     outcome = _granter(spy).perform(_envelope(f"grant_{mode}", expires_at=UNTIL))
-    assert outcome == GrantOutcome(True, "granted")
+    assert outcome == GrantOutcome(True, "granted", cchia="granted" if mode == "observe" else None)
     assert [c for c in spy.calls if c[1] != ROLES] == [
         (
             "POST",
@@ -166,7 +166,7 @@ def test_a_grant_needs_an_expiry_within_eight_hours(
 def test_a_grant_up_to_eight_hours_ahead_is_created() -> None:
     spy = SpyClient()
     envelope = _envelope("grant_observe", expires_at=int(NOW) + 8 * 3600)
-    assert _granter(spy).perform(envelope) == GrantOutcome(True, "granted")
+    assert _granter(spy).perform(envelope) == GrantOutcome(True, "granted", cchia="granted")
 
 
 def test_a_grant_the_api_refuses_is_coded() -> None:
@@ -188,10 +188,11 @@ def test_regrant_deletes_and_creates_each_session_binding_with_the_new_expiry() 
         }
     )
     outcome = _granter(spy).perform(_envelope("regrant", expires_at=UNTIL))
-    assert outcome == GrantOutcome(True, "regranted")
+    assert outcome == GrantOutcome(True, "regranted", cchia="no_cchia_binding")
     assert spy.calls[0] == ("GET", BINDINGS, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
     assert spy.calls[1] == ("GET", ROLES, {"labelSelector": f"{SESSION_LABEL}={SESSION}"})
-    spy.calls = [spy.calls[0], *spy.calls[2:]]  # no session Role: test_k8s_session_role has them
+    assert spy.calls[-1] == spy.calls[0]  # CCHIA's part lists its own, and has no binding
+    spy.calls = [spy.calls[0], *spy.calls[2:-1]]  # no session Role: test_k8s_session_role
 
     def created(mode: str) -> tuple[str, str, object]:
         body = session_binding(
@@ -530,7 +531,7 @@ def test_a_retried_observe_grant_whose_role_was_made_creates_its_binding() -> No
     """The first grant made the Role, then its answer (or the binding's create) was lost."""
     spy = SpyClient({ROLES: Conflict(409, "POST"), ROLE: _role(), CCHIA_ROLE: _cchia("role")})
     outcome = _granter(spy).perform(_envelope("grant_observe", expires_at=UNTIL))
-    assert outcome == GrantOutcome(True, "granted")
+    assert outcome == GrantOutcome(True, "granted", cchia="granted")
     assert [call[:2] for call in spy.calls] == [
         ("POST", ROLES),
         ("GET", ROLE),
@@ -553,7 +554,7 @@ def test_a_retried_observe_grant_that_was_made_whole_is_already_granted() -> Non
         }
     )
     outcome = _granter(spy).perform(_envelope("grant_observe", expires_at=UNTIL))
-    assert outcome == GrantOutcome(True, "already_granted")
+    assert outcome == GrantOutcome(True, "already_granted", cchia="already_granted")
     assert [call[0] for call in spy.calls] == ["POST", "GET"] * 4  # nothing changed
 
 
@@ -684,7 +685,7 @@ def test_the_cchia_role_is_regranted_with_the_session() -> None:
     granter = _granter(cluster)  # type: ignore[arg-type]
     granter.perform(_envelope("grant_observe", expires_at=UNTIL))
     outcome = granter.perform(_envelope("regrant", expires_at=UNTIL + 600))
-    assert outcome == GrantOutcome(True, "regranted")
+    assert outcome == GrantOutcome(True, "regranted", cchia="regranted")
     assert cluster.names() == OF_THE_SESSION
     for made in cluster.objects.values():
         assert made["metadata"]["annotations"]["bladerunner.io/expires-at"] == stamp(UNTIL + 600)
@@ -716,7 +717,9 @@ def test_an_existing_cchia_role_of_another_shape_is_refused(path: str, value: An
     """A Role planted under the session's cchia name is never bound to CCHIA's account."""
     cluster = Cluster((ROLES, _cchia("role", path, value)))
     outcome = _granter(cluster).perform(_envelope("grant_observe", expires_at=UNTIL))  # type: ignore[arg-type]
-    assert outcome == GrantOutcome(False, "role_mismatch")
+    assert outcome == GrantOutcome(
+        True, "granted", cchia="role_mismatch"
+    )  # the session has its own
     assert CCHIA_BINDING not in cluster.names()
 
 
@@ -731,7 +734,7 @@ def test_an_existing_cchia_role_of_another_shape_is_refused(path: str, value: An
 def test_an_existing_cchia_binding_of_another_shape_is_refused(path: str, value: Any) -> None:
     cluster = Cluster((BINDINGS, _cchia("binding", path, value)))
     outcome = _granter(cluster).perform(_envelope("grant_observe", expires_at=UNTIL))  # type: ignore[arg-type]
-    assert outcome == GrantOutcome(False, "binding_mismatch")
+    assert outcome == GrantOutcome(True, "granted", cchia="binding_mismatch")
 
 
 def test_the_contain_role_is_never_made_by_an_observe_grant() -> None:

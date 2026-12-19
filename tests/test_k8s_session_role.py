@@ -180,7 +180,9 @@ def test_a_listed_role_is_read_or_refused() -> None:
 def test_grant_observe_creates_the_role_then_the_binding() -> None:
     """Each Role before its binding: observe's, then CCHIA's (ADR-017 item 2)."""
     spy = SpyClient()
-    assert _granter(spy).perform(_envelope("grant_observe", UNTIL)) == GrantOutcome(True, "granted")
+    assert _granter(spy).perform(_envelope("grant_observe", UNTIL)) == GrantOutcome(
+        True, "granted", cchia="granted"
+    )
     parts: dict[str, Any] = {
         "session_id": SESSION,
         "namespace": "agents",
@@ -338,7 +340,7 @@ def test_regrant_creates_the_session_role_again_with_the_new_expiry() -> None:
         expires_at=UNTIL,
     )
     outcome = _granter(spy).perform(sign_order(K_GRANT, observe_only))
-    assert outcome == GrantOutcome(True, "regranted")
+    assert outcome == GrantOutcome(True, "regranted", cchia="no_cchia_binding")
     writes = [(m, p, b) for m, p, b in spy.calls if m != "GET"]
     assert writes == [
         ("DELETE", f"{ROLES}/{role_name(SESSION)}", {"uid": "2222-0001", "propagation": None}),

@@ -210,6 +210,9 @@ def make_order_server(
             isolation = getattr(outcome, "isolation", None)  # its form (ADR-016 item 2)
             if isolation is not None:
                 answer["isolation"] = dict(isolation)
+            cchia = getattr(outcome, "cchia", None)  # how CCHIA's own rights went (ADR-017 item 2)
+            if cchia is not None:
+                answer["cchia"] = cchia
             sealed = getattr(outcome, "sealed", None)  # CCHIA's token, encrypted (ADR-017 item 1)
             if sealed is not None:
                 answer["sealed"] = sealed

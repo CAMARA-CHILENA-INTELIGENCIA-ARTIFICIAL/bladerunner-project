@@ -30,6 +30,12 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
   came in time. The granter's answer to the contain grant carries the form too, which
   ``contain_isolation`` keeps until the revoke.
 
+The answer to a ``grant_observe`` or a ``regrant`` may also say how CCHIA's own rights went
+(``k8s.granter``, ADR-017 item 2), as a code. It changes nothing of the order's outcome: a grant
+whose CCHIA part failed is acknowledged and never sent again for it. The code goes to the listener
+given to ``register`` (``engine.sessions`` records it in the evidence), from the sender's thread.
+Without CCHIA's binding there is no token (``no_cchia_binding``), and its pass has no credential.
+
 ``ask_cchia_token`` (TASK-034, ADR-017 item 1) asks for CCHIA's token for one run and waits for it. It
 leaves in its turn, after the session's own grant, and is asked again (a new order) until ``wait_s``
 while the granter says the session's cchia binding is not there yet or no answer comes. The answer
@@ -72,9 +78,11 @@ sessions whose revoke is not yet acknowledged; ``close`` tries them again for at
 A ``grant_observe`` that is not acknowledged (no answer, or any answer but a grant) is sent again
 with the same backoff (W5): right after a control-plane scale-up the first one can be lost, and
 the controller's attach waits for it. It is given up once the session is revoked (no grant is
-ever sent after its revoke) or ``GRANT_RETRY_S`` after the first attempt (``retry_given_up``);
-the session's open is then refused and rolled back (``attach_forbidden``). The granter answers a
-grant that was already made ``already_granted`` (``k8s.granter``).
+ever sent after its revoke) or ``GRANT_RETRY_S`` after the first attempt (``retry_given_up``).
+Giving up only ends the asking, and refuses nothing by itself: if the observe binding is not there,
+the sensor's attach is refused and the open is rolled back (``attach_forbidden``); if only the
+answers were lost, the session goes on with its rights. The granter answers a grant that was
+already made ``already_granted`` (``k8s.granter``).
 """
 
 from __future__ import annotations
@@ -108,8 +116,11 @@ from bladerunner.policy.remote import (
 logger = logging.getLogger(__name__)
 
 # The granter's own failures that may come after it changed the binding (it may have deleted and
-# made it again before the API failed): its answer is unknown, never refused.
-_MAYBE_CHANGED: Final = re.compile(r"^(api_unreachable|malformed_answer|api_error_5[0-9]{2})$")
+# made it again before the API failed, or not have undone a grant revoked meanwhile): its answer is
+# unknown, never refused.
+_MAYBE_CHANGED: Final = re.compile(
+    r"^(api_unreachable|malformed_answer|api_error_5[0-9]{2}|undo_failed)$"
+)
 
 GRANT_OBSERVE: Final = "grant_observe"
 GRANT_CONTAIN: Final = "grant_contain"
@@ -164,6 +175,8 @@ _FIRST: Final = frozenset({GRANT_CONTAIN, CHECK_ISOLATION})  # ahead of the queu
 TargetSource = Callable[[], "OrderTarget | None"]
 # What a queued contain regrant answers, once it does: ``(answer, outcome)``.
 LateAnswer = Callable[[str, str], None]
+# How CCHIA's rights went with an order: ``(action, outcome, expires_at)``. It must not wait.
+CchiaListener = Callable[[str, str, int], None]
 # What a post answers: ``(ok, detail)``, or ``(ok, detail, scope)`` from the granter.
 GrantPost = Callable[[str, bytes, float], Sequence[object]]
 
@@ -250,6 +263,7 @@ class GrantSender:
         self._pending: deque[_Pending] = deque()
         self._contain: deque[_Pending] = deque()  # grant_contain: before ``_pending``
         self._sources: dict[str, TargetSource] = {}
+        self._cchia_listeners: dict[str, CchiaListener] = {}
         self._targets: dict[str, OrderTarget] = {}
         self._revoked: OrderedDict[str, None] = OrderedDict()
         self._revokes: dict[str, _Revoke] = {}  # not yet acknowledged, one per session
@@ -270,10 +284,15 @@ class GrantSender:
 
     # --- what the engine asks for ---
 
-    def register(self, session_id: str, target: TargetSource) -> None:
-        """Where the target of ``session_id`` comes from: called in the sender's thread."""
+    def register(
+        self, session_id: str, target: TargetSource, *, on_cchia: CchiaListener | None = None
+    ) -> None:
+        """Where the target of ``session_id`` comes from, and who is told how CCHIA's rights went:
+        both called in the sender's thread."""
         with self._lock:
             self._sources[session_id] = target
+            if on_cchia is not None:
+                self._cchia_listeners[session_id] = on_cchia
 
     def grant_observe(self, session_id: str, expires_at: int) -> None:
         self._enqueue(_Pending(session_id, GRANT_OBSERVE, expires_at))
@@ -645,6 +664,7 @@ class GrantSender:
                 self._had_contain.discard(session_id)
                 self._targets.pop(session_id, None)
                 self._sources.pop(session_id, None)
+                self._cchia_listeners.pop(session_id, None)
                 self._expiry.pop(session_id, None)
                 return
             revoke = self._revokes[session_id]
@@ -764,6 +784,9 @@ class GrantSender:
                 raise ValueError("the granter's answer is malformed")
             scope = answer[2] if len(answer) > 2 else None
             form = answer[3] if len(answer) > 3 else None
+            cchia = answer[4] if len(answer) > 4 else None
+            if cchia is not None and type(cchia) is not str:
+                raise ValueError("the granter's answer is malformed")
             choice = None if form is None or ok is not True else IsolationChoice.read(form)
             if choice is not None and action == CHECK_ISOLATION and isolation is not None:
                 isolation.append(choice)
@@ -784,7 +807,21 @@ class GrantSender:
             logger.error("%s: %s was not sent: %s", session_id, action, type(exc).__name__)
             return False, SEND_FAILED
         logger.info("%s: %s sent, the granter answered %s", session_id, action, outcome)
+        if cchia is not None and expires_at is not None:
+            self._tell_cchia(session_id, action, cchia, expires_at)
         return ok, outcome
+
+    def _tell_cchia(self, session_id: str, action: str, cchia: str, expires_at: int) -> None:
+        with self._lock:
+            listener = self._cchia_listeners.get(session_id)
+        if listener is None:
+            return
+        try:
+            listener(action, cchia, expires_at)
+        except Exception as exc:  # noqa: BLE001 - CCHIA's state never loses a grant
+            logger.error(
+                "%s: the state of cchia's rights was not taken: %s", session_id, type(exc).__name__
+            )
 
     def _post_token_order(
         self, session_id: str, target: OrderTarget, token: list[CchiaToken]

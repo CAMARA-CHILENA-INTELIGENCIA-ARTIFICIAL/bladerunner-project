@@ -21,9 +21,7 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
 * ``grant_observe`` and ``grant_contain``: create the session's Role of that mode, then its
   binding, in the order's namespace, annotated with the order's target pod and with the order's
   ``expires_at``, which must be in the future and at most ``MAX_LIFETIME`` (8 h) ahead. The
-  observe Role's rules name the order's target pod only. ``grant_observe`` then creates CCHIA's
-  read-only Role and its binding the same way (ADR-017 item 2), and is not ``granted`` until both
-  are there. ``grant_contain`` is carried out only
+  observe Role's rules name the order's target pod only. ``grant_contain`` is carried out only
   for an order marked ``promoted`` (``not_promoted`` otherwise, ADR-015 item 4); its Role names
   the scope the granter resolves with its own reads (``k8s.contain_scope``: ``target_recreated``,
   ``owner_recreated``, ``ambiguous_hpa``), and its answer carries that scope. It also decides the
@@ -37,9 +35,16 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
   mode labels and target-pod annotation is ``already_granted`` and left as it is (its
   ``expires-at`` is extended only by ``regrant``); any other shape is refused
   (``binding_mismatch``);
+* CCHIA's rights (ADR-017 item 2), after a ``grant_observe`` that was carried out: its read-only
+  Role, then its binding, the same way; and after a ``regrant``, its Role and binding made fresh.
+  They are evidence's, never the session's: the answer is the one of the session's own rights, and
+  ``cchia`` says apart, as a code, how CCHIA's went (``no_cchia_binding``: there was none to
+  regrant). They are done in a thread of their own and waited for until ``CCHIA_ANSWER_S`` after
+  the order came (``unanswered`` past it), so a slow or failing CCHIA part neither takes nor
+  delays the session's; at most ``MAX_CCHIA_PARTS`` at once (``busy``);
 * ``regrant`` (a signed TTL extension): for each Role and then each binding of the session,
   delete it with its uid as a precondition and create it again, in its own shape, with the
-  order's ``expires_at``. A Role is made fresh only while the binding of its mode is there; with
+  order's ``expires_at``, observe's before contain's. A Role is made fresh only while the binding of its mode is there; with
   no session binding at all, or with only the cchia one (its rights never outlive the session's
   own), nothing is touched (``nothing_to_regrant``). A regrant never widens
   or moves the contain scope: contain is regranted only for an order marked ``promoted``
@@ -72,6 +77,23 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
   with its uid as a precondition. It never touches a containment object: the isolation policy,
   a label or a pinned owner stay (ADR-015 item 7).
 
+**A revoke during a grant.** Orders are served at once, and the engine stops waiting for one after
+2 s while it may still be creating. So a ``revoke`` first marks its session, in memory, and waits for
+nothing. A grant or regrant (and each CCHIA part) is refused if its session is marked when it begins
+(``session_revoked``), and looks again after its last creation, whatever its outcome: if the mark
+came, it deletes everything of the session that is there, each object with its uid as a
+precondition, and answers ``session_revoked``. Either the revoke's list sees what was created, or
+the grant sees the mark. If that undo fails it is logged and answered (``undo_failed``), and the
+reaper deletes what is left at its expiry.
+
+A mark is kept for ``MAX_ORDER_TTL_S`` (60 s, the longest an order lives) and while a grant of its
+session is in progress. An order signed before the revoke has expired by then, and one that expires
+between its check and its start is refused (``expired``): no order can need a mark that is gone.
+At most ``MAX_MARKS`` are kept, and none is dropped for another: past it a revoke deletes all the
+same, but is not acknowledged (``busy``), and the engine sends it again. The engine sends one order
+at a time, each revoke at least two calls to the API, so it does not reach it. The marks die with
+the process, as the orders in progress do (one replica, ``Recreate``).
+
 The reaper (``k8s.reaper``) runs in the same process and deletes what is due even if no
 ``revoke`` ever arrives.
 
@@ -85,9 +107,11 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol
 
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, NotFound
@@ -134,6 +158,7 @@ from bladerunner.k8s.session_rbac import (
 )
 from bladerunner.policy.capability import (
     KIND_GRANT,
+    MAX_ORDER_TTL_S,
     Order,
     OrderKey,
     OrderRefused,
@@ -176,9 +201,16 @@ TOKEN_EXPIRY: Final = "token_expiry"  # nosec B105 - a refusal's code, not a cre
 TOKEN_SECONDS: Final = 600  # the API's minimum: one token per run (ADR-017 item 1)
 TOKEN_MARGIN_S: Final = 30  # how far the API's clock may be ahead of this one
 TOKEN_PATH: Final = f"/api/v1/namespaces/{SYSTEM_NAMESPACE}/serviceaccounts/{SUBJECTS[CCHIA]}/token"
+SESSION_REVOKED: Final = "session_revoked"
+UNDO_FAILED: Final = "undo_failed"
+BUSY: Final = "busy"
+MAX_MARKS: Final = 4096  # revoked sessions remembered at once
+# When the answer leaves, CCHIA's part done or not: the engine waits 2 s (``GrantSender``).
+CCHIA_ANSWER_S: Final = 1.5
+UNANSWERED: Final = "unanswered"  # CCHIA's part had not ended by then; it goes on
+MAX_CCHIA_PARTS: Final = 16
 # Orders that grant nothing and carry no binding expiry.
 _NO_EXPIRY: Final = frozenset({REVOKE, CHECK_ISOLATION, CCHIA_TOKEN})
-DONE: Final = frozenset({"granted", ALREADY_GRANTED, "regranted", "revoked"})
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
@@ -189,17 +221,20 @@ class GrantOutcome:
     """What the granter answers: ``detail`` is an identifier code, never free text. A contain
     grant also answers its ``scope`` (``ContainScope.answer``), which the engine records, and the
     form of the isolation (``IsolationChoice.answer``), which ``check_isolation`` answers alone.
-    ``sealed`` is CCHIA's token, encrypted for the order that asked for it."""
+    ``sealed`` is CCHIA's token, encrypted for the order that asked for it. ``cchia`` is how CCHIA's
+    own rights went, a code too, whatever the session's: never a reason for ``ok`` to be False."""
 
     ok: bool
     detail: str
     scope: Mapping[str, object] | None = None
     isolation: Mapping[str, object] | None = None
     sealed: str | None = None
+    cchia: str | None = None
 
     def __post_init__(self) -> None:
-        if type(self.detail) is not str or not _DETAIL.fullmatch(self.detail):
-            raise ValueError("detail must be an identifier code")
+        for code in (self.detail, "none" if self.cchia is None else self.cchia):
+            if type(code) is not str or not _DETAIL.fullmatch(code):
+                raise ValueError("detail and cchia must be identifier codes")
 
 
 class BindingClient(Protocol):
@@ -228,6 +263,9 @@ class Granter:
         *,
         namespaces: frozenset[str],
         clock: Callable[[], float] = time.time,
+        cchia_wait_s: float = CCHIA_ANSWER_S,
+        max_marks: int = MAX_MARKS,
+        max_cchia_parts: int = MAX_CCHIA_PARTS,
     ) -> None:
         if type(namespaces) is not frozenset or not namespaces:
             raise ValueError("namespaces must be a non-empty frozenset")
@@ -238,9 +276,18 @@ class Granter:
         self._namespaces = namespaces
         self._clock = clock
         self._verifier = OrderVerifier(key, kind=KIND_GRANT, actions=GRANT_ACTIONS, clock=clock)
+        self._cchia_wait_s = cchia_wait_s
+        self._max_marks = max_marks
+        self._cchia_parts = threading.BoundedSemaphore(max_cchia_parts)
+        # The marks of the revokes and the grants in progress. The lock is held for these two
+        # dictionaries only, never during a call to the API: a revoke waits for no grant.
+        self._marks = threading.Lock()
+        self._revoked: dict[str, float] = {}  # session -> until when its mark is kept
+        self._making: dict[str, int] = {}  # session -> its grants in progress
 
     def perform(self, envelope: bytes) -> GrantOutcome:
         """Verify ``envelope`` and carry out its order. Never raises for what it is sent."""
+        began = time.monotonic()
         try:
             order = self._verifier.verify(envelope)
         except OrderRefused as exc:
@@ -257,25 +304,152 @@ class Granter:
             if refusal is not None:
                 return GrantOutcome(False, refusal)
             expires_at = order.expires_at or 0
+        if order.action == REVOKE:
+            return self._revoke(order)
+        if order.action == CHECK_ISOLATION:
+            return _outcome(lambda: self._check_isolation(order))
+        if order.action == CCHIA_TOKEN:
+            return _outcome(lambda: self._cchia_token(order))
+        return self._grant(order, expires_at, began)
+
+    def _grant(self, order: Order, expires_at: int, began: float) -> GrantOutcome:
+        """A grant or regrant: the session's own rights, then CCHIA's, which change nothing of
+        the answer but ``cchia``."""
+        if order.action == GRANT_CONTAIN:
+            return self._made(order, lambda: self._grant_contain(order, expires_at))
+        cchia: Callable[[], GrantOutcome]
+        if order.action == GRANT_OBSERVE:
+            outcome = self._made(order, lambda: self._grant_mode(order, OBSERVE, expires_at))
+            if not outcome.ok:
+                return outcome
+
+            def cchia() -> GrantOutcome:
+                return self._grant_mode(order, CCHIA, expires_at)
+
+        else:
+            extended: list[str] = []
+            outcome = self._made(order, lambda: self._regrant(order, expires_at, extended))
+            # A contain regrant may be refused with observe's made: CCHIA's go with the session's.
+            if not extended or outcome.detail in (SESSION_REVOKED, UNDO_FAILED):
+                return outcome
+
+            def cchia() -> GrantOutcome:
+                return self._regrant_cchia(order, expires_at)
+
+        code = self._beside(order, cchia, began)
+        if code == UNDO_FAILED:
+            return GrantOutcome(False, UNDO_FAILED)
+        if code == SESSION_REVOKED or self._is_revoked(order):
+            return GrantOutcome(False, SESSION_REVOKED)  # it came meanwhile and deleted the rest
+        return replace(outcome, cchia=code)
+
+    def _made(self, order: Order, make: Callable[[], GrantOutcome]) -> GrantOutcome:
+        """``make``'s outcome, unless the session is revoked before it or during it."""
+        refusal = self._begin(order)
+        if refusal is not None:
+            return GrantOutcome(False, refusal)
+        return self._make(order, make)
+
+    def _begin(self, order: Order) -> str | None:
+        """Count a grant of the order's session in progress, or say why it must not begin."""
+        with self._marks:
+            self._forget_marks()
+            if order.session_id in self._revoked:
+                return SESSION_REVOKED
+            if not self._clock() < order.exp:
+                return "expired"  # since its check: a mark of its session may be gone
+            self._making[order.session_id] = self._making.get(order.session_id, 0) + 1
+            return None
+
+    def _make(self, order: Order, make: Callable[[], GrantOutcome]) -> GrantOutcome:
+        """Run ``make``, counted by ``_begin``, and undo it if a revoke came. See the module."""
         try:
-            if order.action == GRANT_CONTAIN:
-                return self._grant_contain(order, expires_at)
-            if order.action == REGRANT:
-                return self._regrant(order, expires_at)
-            if order.action == CHECK_ISOLATION:
-                return self._check_isolation(order)
-            if order.action == CCHIA_TOKEN:
-                return self._cchia_token(order)
-            detail = self._carry_out(order, expires_at)
-        except _Malformed:
-            return GrantOutcome(False, "malformed_answer")
-        except ScopeRefused as exc:
-            return GrantOutcome(False, exc.reason)
-        except ApiError as exc:
-            return GrantOutcome(False, f"api_error_{exc.status}")
-        except KubeError:
-            return GrantOutcome(False, "api_unreachable")
-        return GrantOutcome(detail in DONE, detail)
+            outcome = _outcome(make)
+            if not self._is_revoked(order):
+                return outcome
+            undone = _outcome(lambda: self._delete_all(order))
+            if undone.ok:
+                return GrantOutcome(False, SESSION_REVOKED)
+            logger.error(
+                "%s: a grant revoked while it was made was not undone (%s): the reaper deletes"
+                " what is left when it expires",
+                order.session_id,
+                undone.detail,
+            )
+            return GrantOutcome(False, UNDO_FAILED)
+        finally:
+            self._end(order)
+
+    def _end(self, order: Order) -> None:
+        with self._marks:
+            left = self._making[order.session_id] - 1
+            if left:
+                self._making[order.session_id] = left
+            else:
+                del self._making[order.session_id]
+
+    def _beside(self, order: Order, make: Callable[[], GrantOutcome], began: float) -> str:
+        """CCHIA's part in a thread of its own, waited for until ``cchia_wait_s`` after ``began``:
+        how it went, as a code. It goes on past that, and is undone by a revoke all the same."""
+        if not self._cchia_parts.acquire(blocking=False):
+            return BUSY
+        refusal = self._begin(order)
+        if refusal is not None:
+            self._cchia_parts.release()
+            return refusal
+        details: list[str] = []
+
+        def part() -> None:
+            try:
+                details.append(self._make(order, make).detail)
+            finally:
+                self._cchia_parts.release()
+
+        thread = threading.Thread(target=part, name="cchia-rights", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # no thread left: the session's rights are made all the same
+            self._end(order)
+            self._cchia_parts.release()
+            return BUSY
+        thread.join(max(0.0, began + self._cchia_wait_s - time.monotonic()))
+        return details[0] if details else UNANSWERED
+
+    def _is_revoked(self, order: Order) -> bool:
+        with self._marks:
+            return order.session_id in self._revoked
+
+    def _forget_marks(self) -> None:
+        """Under ``_marks``: drop each mark that no order can need any more. See the module."""
+        now = self._clock()
+        for session_id in [s for s, until in self._revoked.items() if not now < until]:
+            if session_id not in self._making:
+                del self._revoked[session_id]
+
+    def _revoke(self, order: Order) -> GrantOutcome:
+        with self._marks:  # first: from here on a grant of the session undoes what it makes
+            self._forget_marks()
+            marked = order.session_id in self._revoked or len(self._revoked) < self._max_marks
+            if marked:
+                self._revoked[order.session_id] = self._clock() + MAX_ORDER_TTL_S
+        outcome = _outcome(lambda: self._delete_all(order))
+        if outcome.ok and not marked:
+            logger.error("%s: a revoke was not marked: too many are remembered", order.session_id)
+            return GrantOutcome(False, BUSY)
+        return outcome
+
+    def _delete_all(self, order: Order) -> GrantOutcome:
+        """Delete the session's bindings, then its Roles; one already gone is deleted."""
+        namespace = order.target.namespace
+        for binding in self._session_bindings(order):
+            self._delete(f"{bindings_path(namespace)}/{binding.name}", binding.uid)
+        for role in self._session_roles(order):
+            self._delete(f"{roles_path(namespace)}/{role.name}", role.uid)
+        return GrantOutcome(True, "revoked")
+
+    def _delete(self, path: str, uid: str) -> None:
+        with suppress(NotFound):  # a revoke and an undo of the same session may meet
+            self._client.delete(path, uid=uid)
 
     def _expiry_refusal(self, expires_at: int | None) -> str | None:
         if expires_at is None:
@@ -287,23 +461,7 @@ class Granter:
             return "expiry_too_long"
         return None
 
-    def _carry_out(self, order: Order, expires_at: int) -> str:
-        collection = bindings_path(order.target.namespace)
-        roles = roles_path(order.target.namespace)
-        if order.action == REVOKE:
-            for binding in self._session_bindings(order):
-                self._client.delete(f"{collection}/{binding.name}", uid=binding.uid)
-            for role in self._session_roles(order):
-                self._client.delete(f"{roles}/{role.name}", uid=role.uid)
-            return "revoked"
-        details = []
-        for mode in (OBSERVE, CCHIA):  # the session's own rights first, then CCHIA's
-            details.append(self._grant_mode(order, mode, expires_at))
-            if details[-1] not in DONE:
-                return details[-1]
-        return "granted" if "granted" in details else ALREADY_GRANTED
-
-    def _grant_mode(self, order: Order, mode: str, expires_at: int) -> str:
+    def _grant_mode(self, order: Order, mode: str, expires_at: int) -> GrantOutcome:
         """Create the session's Role of ``mode`` (observe or cchia), then its binding."""
         namespace = order.target.namespace
         try:
@@ -311,14 +469,14 @@ class Granter:
         except Conflict:
             # A retried grant (W5): the Role is the session's exactly, or nothing is bound.
             if not self._same(roles_path(namespace), self._role(order, mode, expires_at)):
-                return ROLE_MISMATCH
+                return GrantOutcome(False, ROLE_MISMATCH)
         try:
             self._create(order, mode, expires_at)
         except Conflict:
             expected = self._binding(order, mode, expires_at)
             same = self._same(bindings_path(namespace), expected)
-            return ALREADY_GRANTED if same else BINDING_MISMATCH
-        return "granted"
+            return GrantOutcome(same, ALREADY_GRANTED if same else BINDING_MISMATCH)
+        return GrantOutcome(True, "granted")
 
     def _grant_contain(self, order: Order, expires_at: int) -> GrantOutcome:
         """The contain Role of the scope the granter resolves itself, then its binding."""
@@ -448,13 +606,15 @@ class Granter:
             and not any("deletionTimestamp" in found["metadata"] for found in (binding, role))
         )
 
-    def _regrant(self, order: Order, expires_at: int) -> GrantOutcome:
-        """Each Role and binding of the session made fresh in its own shape. See the module."""
+    def _regrant(self, order: Order, expires_at: int, extended: list[str]) -> GrantOutcome:
+        """Each observe and contain Role and binding of the session made fresh in its own shape;
+        the modes made so go into ``extended``. See the module."""
         collection = bindings_path(order.target.namespace)
         roles = roles_path(order.target.namespace)
-        bindings = self._session_bindings(order)
-        modes = {mode_of(binding.role) for binding in bindings} - {None}
-        if not modes - {CCHIA}:
+        # Observe's first: the API lists by name, and a failure ends the order where it happens.
+        bindings = sorted(self._session_bindings(order), key=lambda b: mode_of(b.role) != OBSERVE)
+        modes = {mode_of(binding.role) for binding in bindings} - {None, CCHIA}
+        if not modes:
             # No Role without a binding to use it, nor CCHIA's rights without the session's own.
             return GrantOutcome(False, NOTHING_TO_REGRANT)
         scope: ContainScope | None = None
@@ -469,7 +629,8 @@ class Granter:
         elif order.promoted is True:
             # Asked for contain, but its binding is gone: never an ok without the scope.
             refusal = SCOPE_CHANGED
-        for role in self._session_roles(order):
+        listed = sorted(self._session_roles(order), key=lambda r: role_mode(r.name) != OBSERVE)
+        for role in listed:
             mode = role_mode(role.name)
             if mode is None or mode not in modes:
                 continue  # a Role is made fresh only for the binding of its mode
@@ -478,20 +639,34 @@ class Granter:
                 self._client.create(roles, self._contain_role(order, scope, expires_at, held))
             else:
                 self._create_role(order, mode, expires_at)
-        regranted = False
         for binding in bindings:
             mode = mode_of(binding.role)
             if mode is None or mode not in modes:
                 continue
             self._client.delete(f"{collection}/{binding.name}", uid=binding.uid)
             self._create(order, mode, expires_at)
-            regranted = True
+            extended.append(mode)
         if refusal is not None:
             return GrantOutcome(False, refusal)
-        if not regranted:
+        if not extended:
             return GrantOutcome(False, NOTHING_TO_REGRANT)
         answer = None if scope is None else scope.answer(order.session_id)
         return GrantOutcome(True, "regranted", answer)
+
+    def _regrant_cchia(self, order: Order, expires_at: int) -> GrantOutcome:
+        """CCHIA's Role and binding made fresh, if its binding is there."""
+        namespace = order.target.namespace
+        bindings = [b for b in self._session_bindings(order) if mode_of(b.role) == CCHIA]
+        if not bindings:
+            return GrantOutcome(False, NO_CCHIA_BINDING)
+        for role in self._session_roles(order):
+            if role_mode(role.name) == CCHIA:
+                self._client.delete(f"{roles_path(namespace)}/{role.name}", uid=role.uid)
+                self._create_role(order, CCHIA, expires_at)
+        for binding in bindings:
+            self._client.delete(f"{bindings_path(namespace)}/{binding.name}", uid=binding.uid)
+            self._create(order, CCHIA, expires_at)
+        return GrantOutcome(True, "regranted")
 
     def _granted_scope(self, order: Order) -> tuple[ContainScope, str | None]:
         """The scope the contain Role was granted on, and the hash it holds, if the order is
@@ -637,6 +812,20 @@ class Granter:
                 continue
             session.append(binding)
         return session
+
+
+def _outcome(carry: Callable[[], GrantOutcome]) -> GrantOutcome:
+    """What ``carry`` answers, or the code of what the API or a scope refused."""
+    try:
+        return carry()
+    except _Malformed:
+        return GrantOutcome(False, "malformed_answer")
+    except ScopeRefused as exc:
+        return GrantOutcome(False, exc.reason)
+    except ApiError as exc:
+        return GrantOutcome(False, f"api_error_{exc.status}")
+    except KubeError:
+        return GrantOutcome(False, "api_unreachable")
 
 
 def _matches(found: object, expected: dict[str, Any], *, ignore: str | None = None) -> bool:
