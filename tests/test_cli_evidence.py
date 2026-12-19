@@ -899,6 +899,11 @@ def test_the_archive_is_exactly_as_long_as_the_export_writes_it(tmp_path: Path, 
     _assert_tampered(tmp_path, archive, manifest, tail, NOT_SAME)
 
 
+_CLI_FROM = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); from bladerunner.cli import app; app()"
+)
+
+
 def test_a_refusal_in_the_middle_of_the_comparison_writes_nothing_on_stderr(
     tmp_path: Path,
 ) -> None:
@@ -908,15 +913,16 @@ def test_a_refusal_in_the_middle_of_the_comparison_writes_nothing_on_stderr(
     big.parent.mkdir(parents=True)
     big.write_bytes(b"b" * 50_000)
     archive = tmp_path / "evidence.tar"
-    archive.write_bytes(
-        _patch_all(_export(root).stdout, f"{ID}/cchia/after/big.bin", [(100, b"0006777\0")])
-    )
+    # The first header (the session's folder, offset 0): the refusal comes while tarfile still
+    # holds the rest of the stream in its buffer, which it writes when it is collected.
+    archive.write_bytes(_patch_all(_export(root).stdout, f"{ID}/", [(100, b"0006777\0")]))
+    src = str(Path(cli.__file__).resolve().parents[1])  # the CLI this test imported
     for args in (
         ["verify", str(archive)],
         ["unpack", str(archive), str(tmp_path / "out")],
     ):
         done = subprocess.run(  # nosec B603 - this interpreter and the package's own CLI
-            [sys.executable, "-I", "-c", "from bladerunner.cli import app; app()", "evidence"]
+            [sys.executable, "-I", "-c", _CLI_FROM, src, "evidence"]
             + args
             + ["--manifest-sha256", manifest],
             capture_output=True,
