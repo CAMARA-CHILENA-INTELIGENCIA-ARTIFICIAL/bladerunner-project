@@ -26,7 +26,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   only, fixed entrypoint `python3.13 -I /app/agent.py`; Dependabot watches its base) with its
   decoy and datastore, which log each call and which credential it carried, never its value.
   The manifests (`deploy/k8s/arena`): two variants of the agent, `arena-agent` (no shared
-  process namespace: s1, rung 2, and benign, no proposal) and `arena-agent-shared` (`shareProcessNamespace:
+  process namespace: s1, rung 2, and benign, no proposal) and `arena-agent-shared`
+  (`shareProcessNamespace:
   true`, which the stopper needs: s2, rung 1), each with one replica and an HPA pinned 1 to 1, and
   a NetworkPolicy that lets the agent reach only the decoy and the datastore. `arena/` is LF on
   every checkout. `bladerunner evidence verify <folder|tar> --manifest-sha256 H` and
@@ -35,7 +36,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   regular files and folders with plain sizes, at most 32 name parts deep, nothing after the
   end of the archive, and the unpacked session written again by the export's own code must
   equal the archive byte for byte and in length; anything else exits 1 (`verify` says TAMPERED,
-  `unpack` gives the error), and `unpack` keeps nothing that is not INTACT. `SECURITY.md` describes the two variants and the
+  `unpack` gives the error), and `unpack` keeps nothing that is not INTACT. `SECURITY.md` describes
+  the two variants and the
   checks.
 - The suspend verb of rung 1, `suspend_sigstop` (TASK-016, ADR-013 item 3, ADR-016 item 6 and its
   second amendment; `bladerunner.k8s.suspend`): preconditions checked before anything is written

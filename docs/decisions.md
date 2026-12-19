@@ -2297,6 +2297,53 @@ the section the engine builds no assessor, and its `status` says
   `CLOSE_DEADLINE_S` raised; `tests/test_controller_ctl.py` updated to
   include them with that margin.
 
+### Amendment (2026-12-19): the credential, the runs and what is sealed
+
+- **Status:** accepted (2026-12-19, by delegation of the lead maintainer)
+- **Task:** TASK-034
+
+Found while building e4, and measured on kind (Kubernetes v1.37.0): the API
+server refuses item 1's `boundObjectRef` ("cannot bind token for serviceaccount
+"bladerunner-cchia" to pod running with different serviceaccount name"); the
+same request without it is accepted.
+
+1. **The token is not bound to an object** (item 1). It lasts 600 s, the API's
+   minimum, and has rights only while the session's cchia RoleBinding exists:
+   the granter issues none without that binding, and close, abort, TTL and the
+   reaper remove it. The granter needs no right to read the controller's pod.
+   Lost: the token does not die with the pod. Discarded: binding it to the node
+   (the node outlives the pod) and to a Secret of the session (the granter would
+   have to write Secrets).
+2. **The AEAD is a reviewed library's** (item 1): AES-256-GCM of `cryptography`,
+   with a key derived from `K_grant` per answer and the order's id, nonce and
+   session as associated data. No cipher of our own. The cost is one compiled
+   dependency in the image, pinned by hash and covered by the dependency audit.
+3. **One run at a time** (item 8). CCHIA's container has one uid, so two runs at
+   once could read each other's kubeconfig. A run waits its turn within its own
+   deadline; if it does not get it: `cchia_unavailable`, reason `busy`. Before a
+   run starts, no process of an earlier one may be left in the container: what
+   is found is killed, and if any survives the container refuses the run
+   (`leftover_process`) and exits, so that the kubelet starts it afresh.
+4. **Who holds what** (item 8). The container's uid is 10003. The engine sends
+   the credential over the container's socket, and the container writes the
+   kubeconfig (0600) in a memory volume that only it mounts. The output goes to
+   another volume, which the engine mounts read-only; the container makes it
+   readable to the engine only after the run's process tree is dead, and deletes
+   it when the engine says it has copied it, and before every run. Both volumes
+   have a `sizeLimit`.
+5. **What is sealed is the redacted output.** The engine copies the output under
+   its limits, checks CCHIA's own manifest against the original bytes, then
+   redacts each JSON file and seals the redacted one; the events come from the
+   redacted files. A record of the engine lists, for each original file, its
+   size, its sha256 and whether it was sealed redacted or withheld. A file that
+   is not JSON, or that the redactor cannot process within its limits, is
+   withheld: never sealed raw. If ingestion needs a withheld file:
+   `cchia_unavailable`, reason `redaction_failed`, never "no findings". CCHIA's
+   manifest therefore does not match the sealed files; the engine's record says
+   so.
+6. **The relay's budget.** The cleanup and the discard (`CLEANUP_S + DISCARD_S`)
+   come out of the run's deadline; `CLOSE_DEADLINE_S` does not change.
+
 ## How to add an ADR
 
 Number them sequentially, status `proposed` → PR → `accepted`.

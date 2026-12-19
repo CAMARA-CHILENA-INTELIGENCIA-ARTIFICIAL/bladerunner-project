@@ -392,9 +392,13 @@ records them if the evidence was copied):
   nothing it did not have, but its output is hostile, its error stream included: never show it raw
   in a terminal (end the command with `>/dev/null 2>&1`, or with `2>&1 | cat -v`), and its success
   proves nothing. Read the processes' state from outside the container before counting the agent as
-  resumed: in a shell on the pod's node, `ps -U "$AGENT_UID" -o pid=,stat=` with the agent's uid
-  prints only numbers and states (other pods of that uid on the node are listed too), and a state
-  that starts with `T` is still stopped. Without access to the node there is no reading to trust:
+  resumed: in a shell on the pod's node (`kubectl -n "$NS" get pod "$POD" -o wide` names
+  it), `ps -L -U "$AGENT_UID" -o pid=,lwp=,stat=`, where `AGENT_UID` is the `runAsUser` of the pod's
+  first container, or the pod's when the container sets none. It prints one line per thread, only
+  numbers and states (other pods of that uid on the node are listed too), and a state that starts
+  with `T` or `t` is still stopped. No line at all is no reading, not a resumed agent: the uid or the
+  node is wrong, or the pod has its own user namespace (`hostUsers: false`).
+  Without access to the node there is no reading to trust:
   delete the pod instead. When the image is not
   trusted, delete the pod instead (above). A `br-stop-*` that never started (for example still
   waiting for its image) may start later and stop the agent again: check that every `br-stop-*` of
