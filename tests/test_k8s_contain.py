@@ -10,11 +10,13 @@ from typing import Any
 
 import pytest
 
+from bladerunner.k8s import contain
 from bladerunner.k8s.actuator import CANCEL_ACTION, KubernetesActuator, Outcome
 from bladerunner.k8s.client import (
     ApiError,
     Conflict,
     Forbidden,
+    NotFound,
     TransportError,
     Unprocessable,
 )
@@ -676,4 +678,81 @@ def test_a_swallowed_recreation_seen_by_a_later_read_is_the_outcome() -> None:
     hook = _careless(lambda cluster: cluster.read_pod())
     outcome = _actuator(spy, recreated, hook).perform(_envelope())
     assert outcome == Outcome(False, "target_recreated")
+    assert spy.calls == []
+
+
+# --- an object of the scope that is gone (security re-review N1, ADR-016 item 9) -------------
+
+
+def _scoped(spy: ContainSpy, isolation: OrderIsolation | None = None) -> ScopedCluster:
+    order = new_order(
+        kind=KIND_ACT,
+        session_id=SESSION,
+        decision_id="dc-1",
+        action="steps_test",
+        target=POD,
+        now=NOW,
+        ttl_s=DEFAULT_ORDER_TTL_S,
+        scope=FULL,
+        isolation=isolation or OrderIsolation(NARROW),
+    )
+    return ScopedCluster(spy, order, lambda _write: None, lambda: None, lambda _exc: None)
+
+
+@pytest.mark.parametrize(("gone", "part"), [(POD_PATH, "PART_POD"), (HPA_PATH, "PART_HPA")])
+def test_a_pod_or_an_hpa_that_is_gone_leaves_the_rest_of_the_scope_in_reach(
+    gone: str, part: str
+) -> None:
+    """ADR-016 item 9: a release names what was applied, so it also works after the pod was
+    replaced. The check reads every object of the scope the API still has, by its name and uid,
+    and the links between them; a pod or an HPA it no longer has (404) cannot be written either,
+    and the read of that object says it is gone, and which one it is."""
+    objects = _objects()
+    del objects[gone]
+    spy = ContainSpy(objects=objects)
+    cluster = _scoped(spy)
+    assert cluster.read_deployment() == _objects()[DEPLOY_PATH]
+    cluster.patch_deployment(list(OPS))
+    read = cluster.read_pod if gone == POD_PATH else cluster.read_hpa
+    with pytest.raises(contain.ObjectGone) as raised:
+        read()
+    assert raised.value.part == getattr(contain, part)
+    assert isinstance(raised.value, NotFound) and raised.value.status == 404
+    assert [(method, path) for method, path, _ in spy.calls] == [("PATCH", DEPLOY_PATH)]
+
+
+@pytest.mark.parametrize(
+    ("gone", "part"), [(RS_PATH, "PART_REPLICASET"), (DEPLOY_PATH, "PART_DEPLOYMENT")]
+)
+def test_a_replicaset_or_a_deployment_that_is_gone_fails_the_check_and_says_which(
+    gone: str, part: str
+) -> None:
+    """Without them the links of the scope cannot be checked: the check fails, finally, and the
+    404 names the object that answered it, not the one the hook asked for."""
+    objects = _objects()
+    del objects[gone]
+    spy = ContainSpy(objects=objects)
+    cluster = _scoped(spy)
+    for read in (cluster.read_hpa, cluster.read_deployment, cluster.read_pod):
+        with pytest.raises(contain.ObjectGone) as raised:
+            read()
+        assert raised.value.part == getattr(contain, part)
+    assert spy.calls == []
+
+
+def test_a_write_to_an_object_that_is_gone_says_which() -> None:
+    spy = ContainSpy({DEPLOY_PATH: NotFound(404, "PATCH")}, objects=_objects())
+    with pytest.raises(contain.ObjectGone) as raised:
+        _scoped(spy).patch_deployment(list(OPS))
+    assert raised.value.part == contain.PART_DEPLOYMENT
+
+
+def test_a_target_pod_that_is_gone_is_never_isolated() -> None:
+    """The wide form acts on creation: with no pod to read the uid of, nothing is created."""
+    objects = _objects()
+    del objects[POD_PATH]
+    spy = ContainSpy(objects=objects)
+    with pytest.raises(contain.ObjectGone) as raised:
+        _scoped(spy, OrderIsolation(WIDE, HASH)).isolate()
+    assert raised.value.part == contain.PART_POD
     assert spy.calls == []

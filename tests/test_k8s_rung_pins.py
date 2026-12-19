@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -38,6 +39,7 @@ from tests.test_k8s_contain import (
     NOW,
     POD,
     POD_PATH,
+    RS_PATH,
     SESSION,
     _objects,
 )
@@ -45,6 +47,8 @@ from tests.test_k8s_contain import (
 KEY = f"bladerunner.io/pin-{SESSION}"
 KEY_PATH = f"/metadata/annotations/bladerunner.io~1pin-{SESSION}"
 MAX = {"scaleDown": "Max", "scaleUp": "Max"}
+BOTH_DISABLED = {"scaleDown": "Disabled", "scaleUp": "Disabled"}
+DEEP = "[" * 5000 + "]" * 5000  # json.loads recurses once per level
 
 
 # --- a spy that applies JSON patches as the API server does (evanphx/json-patch) --------------
@@ -249,16 +253,35 @@ def test_an_already_paused_deployment_stays_paused() -> None:
 
 def test_a_pin_the_session_already_made_is_not_written_again() -> None:
     """A second pin would record the pinned value as the prior one: while the object is still
-    pinned it writes nothing and says present, with the prior value of the record."""
+    pinned it writes nothing and says present, with no prior value: the record is not the
+    session's evidence (the first ``*_pinned`` is)."""
     spy = _spy(deployment={"paused": True}, hpa={"behavior": _behaviour()})
     _pinned_hpa(spy)
     _annotated(spy, DEPLOY_PATH, '{"paused":false}')
     _annotated(spy, HPA_PATH, '{"scaleDown":"Max","scaleUp":"Max"}')
     cluster = _cluster(spy)
     assert pins.pin_deployment(cluster, SESSION) == pins.PinResult(
-        pins.DEPLOYMENT_PIN_PRESENT, False
+        pins.DEPLOYMENT_PIN_PRESENT, None
     )
-    assert pins.pin_hpa(cluster, SESSION) == pins.PinResult(pins.HPA_PIN_PRESENT, MAX)
+    assert pins.pin_hpa(cluster, SESSION) == pins.PinResult(pins.HPA_PIN_PRESENT, None)
+    assert spy.calls == []
+
+
+def test_a_pin_present_never_answers_a_prior_value_read_from_the_record() -> None:
+    """Security re-review N3 (scenario D): the owner paused the Deployment and disabled both
+    directions of the HPA before the session, and someone wrote the session's record first. The
+    objects are pinned, so the pins say present; the record's value is not the prior one the
+    session read, and a release given it would resume what the owner paused."""
+    disabled = _behaviour("Disabled", "Disabled")
+    spy = _spy(deployment={"paused": True}, hpa={"behavior": disabled})
+    _annotated(spy, DEPLOY_PATH, '{"paused":false}')
+    _annotated(spy, HPA_PATH, '{"behavior":null}')
+    cluster = _cluster(spy)
+    deployment = pins.pin_deployment(cluster, SESSION)
+    hpa = pins.pin_hpa(cluster, SESSION)
+    assert deployment == pins.PinResult(pins.DEPLOYMENT_PIN_PRESENT, None)
+    assert hpa == pins.PinResult(pins.HPA_PIN_PRESENT, None)
+    assert deployment.pinned and hpa.pinned
     assert spy.calls == []
 
 
@@ -351,22 +374,87 @@ def test_a_pin_refused_twice_is_a_failure_code_not_an_exception() -> None:
     assert len(_patches(spy, DEPLOY_PATH)) == 1  # only a failed test is retried
 
 
-def test_a_verb_on_an_object_that_is_gone_is_not_applicable() -> None:
+def _gone(spy: ContainSpy, *paths: str) -> None:
+    for path in paths:
+        spy.objects[path] = NotFound(404, "GET")
+
+
+def test_a_verb_whose_own_object_is_gone_is_not_applicable() -> None:
+    """A 404 of the Deployment or the HPA the verb pins or releases, and of the pod for the
+    ReplicaSet's declaration."""
     spy = _spy()
-    spy.objects[DEPLOY_PATH] = NotFound(404, "GET")
-    spy.objects[HPA_PATH] = NotFound(404, "GET")
+    _gone(spy, DEPLOY_PATH)
     cluster = _cluster(spy)
     assert pins.pin_deployment(cluster, SESSION).code == pins.DEPLOYMENT_PIN_NOT_APPLICABLE
-    assert pins.pin_hpa(cluster, SESSION).code == pins.HPA_PIN_NOT_APPLICABLE
     assert (
         pins.release_deployment(cluster, SESSION, False) == pins.DEPLOYMENT_RELEASE_NOT_APPLICABLE
     )
+    spy = _spy()
+    _gone(spy, HPA_PATH)
+    cluster = _cluster(spy)
+    assert pins.pin_hpa(cluster, SESSION).code == pins.HPA_PIN_NOT_APPLICABLE
     assert pins.release_hpa(cluster, SESSION, MAX) == pins.HPA_RELEASE_NOT_APPLICABLE
     spy = _spy()
-    spy.objects[POD_PATH] = NotFound(404, "GET")
+    _gone(spy, POD_PATH)
     assert pins.pin_replicaset(_cluster(spy), SESSION) == pins.PinResult(
         pins.PIN_REPLICASET_NOT_APPLICABLE, None
     )
+    assert spy.calls == []
+
+
+def test_the_deployment_pin_and_its_release_do_not_depend_on_the_hpa() -> None:
+    """Security re-review N1 (scenario F): the HPA deleted before the pin, or between the pin and
+    the release (a release is another order, so another ``ScopedCluster``)."""
+    spy = _spy()
+    _gone(spy, HPA_PATH)
+    assert pins.pin_deployment(_cluster(spy), SESSION) == pins.PinResult(
+        pins.DEPLOYMENT_PINNED, False
+    )
+    spy = _spy()
+    assert pins.pin_deployment(_cluster(spy), SESSION).code == pins.DEPLOYMENT_PINNED
+    _gone(spy, HPA_PATH)
+    assert pins.release_deployment(_cluster(spy), SESSION, False) == pins.DEPLOYMENT_RELEASED
+    assert _obj(spy, DEPLOY_PATH)["spec"]["paused"] is False
+
+
+def test_a_release_after_the_target_pod_was_replaced_is_anchored_on_each_owner_s_uid() -> None:
+    """ADR-016 item 9: the release works after the pod was replaced; the steps that need the
+    pod are then not applicable. Each write still starts with a test of its owner's uid."""
+    spy = _spy(hpa={"behavior": _behaviour()})
+    _gone(spy, POD_PATH)
+    cluster = _cluster(spy)
+    deployment = pins.pin_deployment(cluster, SESSION)
+    hpa = pins.pin_hpa(cluster, SESSION)
+    assert (deployment.code, hpa.code) == (pins.DEPLOYMENT_PINNED, pins.HPA_PINNED)
+    release = _cluster(spy)
+    assert pins.release_deployment(release, SESSION, False) == pins.DEPLOYMENT_RELEASED
+    assert pins.release_hpa(release, SESSION, MAX) == pins.HPA_RELEASED
+    assert pins.pin_replicaset(release, SESSION) == pins.PinResult(
+        pins.PIN_REPLICASET_NOT_APPLICABLE, None
+    )
+    for path, uid in ((DEPLOY_PATH, DEPLOY.uid), (HPA_PATH, HPA.uid)):
+        assert [ops[0] for ops in _patches(spy, path)] == [_uid_test(uid)] * 2
+
+
+def test_a_404_of_another_object_of_the_scope_is_a_failure_code() -> None:
+    """A ReplicaSet that is gone fails the check of the scope, and so does the Deployment for
+    the HPA's verbs: the verb's own object may be there, so it is a failure, never
+    ``not_applicable``."""
+    spy = _spy(hpa={"behavior": _behaviour()})
+    _gone(spy, RS_PATH)
+    cluster = _cluster(spy)
+    assert pins.pin_deployment(cluster, SESSION).code == pins.DEPLOYMENT_PIN_FAILED
+    assert pins.release_deployment(cluster, SESSION, False) == pins.DEPLOYMENT_RELEASE_FAILED
+    assert pins.pin_hpa(cluster, SESSION).code == pins.HPA_PIN_FAILED
+    assert pins.release_hpa(cluster, SESSION, MAX) == pins.HPA_RELEASE_FAILED
+    assert pins.pin_replicaset(cluster, SESSION).code == pins.PIN_REPLICASET_NOT_READ
+    spy = _spy(hpa={"behavior": _behaviour()})
+    _gone(spy, DEPLOY_PATH)
+    cluster = _cluster(spy)
+    assert pins.pin_hpa(cluster, SESSION).code == pins.HPA_PIN_FAILED
+    assert pins.release_hpa(cluster, SESSION, MAX) == pins.HPA_RELEASE_FAILED
+    assert pins.pin_replicaset(cluster, SESSION).code == pins.PIN_REPLICASET_NOT_READ
+    assert spy.calls == []
 
 
 def test_pin_replicaset_whose_pod_cannot_be_read_says_so() -> None:
@@ -462,6 +550,18 @@ def test_release_is_idempotent() -> None:
     for _ in range(2):
         assert pins.release_deployment(cluster, SESSION, False) == pins.DEPLOYMENT_PIN_ABSENT
         assert pins.release_hpa(cluster, SESSION, MAX) == pins.HPA_PIN_ABSENT
+    assert spy.calls == []
+
+
+def test_a_release_of_an_object_pinned_before_the_session_without_a_record_writes_nothing() -> None:
+    """The prior value was the pinned one (a Deployment paused by its owner, an HPA already
+    Disabled both ways): with no record, the object still pinned is the prior value, not a pin
+    left in place, so the release is absent (released already), never a mismatch."""
+    spy = _spy(deployment={"paused": True}, hpa={"behavior": _behaviour("Disabled", "Disabled")})
+    cluster = _cluster(spy)
+    for _ in range(2):
+        assert pins.release_deployment(cluster, SESSION, True) == pins.DEPLOYMENT_PIN_ABSENT
+        assert pins.release_hpa(cluster, SESSION, dict(BOTH_DISABLED)) == pins.HPA_PIN_ABSENT
     assert spy.calls == []
 
 
@@ -571,9 +671,21 @@ def test_a_release_refused_by_the_api_is_a_failure_code() -> None:
 
 @pytest.mark.parametrize(
     "record",
-    ["", "x", "[]", '{"paused":"no"}', '{"paused":false,"x":1}', json.dumps({"paused": None})],
+    [
+        "",
+        "x",
+        "[]",
+        '{"paused":"no"}',
+        '{"paused":false,"x":1}',
+        json.dumps({"paused": None}),
+        '{"paused":[false]}',
+        DEEP,  # security re-review N2: RecursionError
+        '{"paused":' + DEEP + "}",
+        '{"paused":false}' + " " * 300_000,  # larger than any record the pin writes
+    ],
 )
 def test_a_deployment_record_of_another_shape_is_not_acted_on(record: str) -> None:
+    """A record anyone with rights on the object may have written: a code, never an exception."""
     spy = _spy(deployment={"paused": True})
     _annotated(spy, DEPLOY_PATH, record)
     cluster = _cluster(spy)
@@ -592,6 +704,11 @@ def test_a_deployment_record_of_another_shape_is_not_acted_on(record: str) -> No
         '{"scaleUp":"Max"}',
         '{"scaleUp":"Max","scaleDown":"Sideways"}',
         '{"scaleUp":"Max","scaleDown":"Max","behavior":null}',
+        '{"scaleDown":["Max"],"scaleUp":"Max"}',  # security re-review N2: unhashable
+        '{"scaleDown":{"Max":1},"scaleUp":"Max"}',
+        DEEP,
+        '{"scaleDown":"Max","scaleUp":' + DEEP + "}",
+        '{"scaleDown":"Max","scaleUp":"Max"}' + " " * 300_000,
     ],
 )
 def test_an_hpa_record_of_another_shape_is_not_acted_on(record: str) -> None:
@@ -610,33 +727,76 @@ def test_a_deployment_release_needs_a_boolean_prior_value(prior: object) -> None
         pins.release_deployment(_cluster(_spy()), SESSION, prior)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("prior", [None, {"scaleUp": "Max"}, {"scaleUp": "Max", "scaleDown": "x"}])
+@pytest.mark.parametrize(
+    "prior",
+    [
+        None,
+        {"scaleUp": "Max"},
+        {"scaleUp": "Max", "scaleDown": "x"},
+        {"scaleUp": ["Max"], "scaleDown": "Max"},
+    ],
+)
 def test_an_hpa_release_needs_a_prior_value_of_the_pin_s_shape(prior: object) -> None:
     with pytest.raises(ValueError, match="prior"):
         pins.release_hpa(_cluster(_spy()), SESSION, prior)  # type: ignore[arg-type]
 
 
-def test_an_hpa_with_one_direction_only_is_not_pinned() -> None:
-    """The API fills in both directions of a behaviour: one missing is not an HPA as served."""
-    spy = _spy(hpa={"behavior": {"scaleDown": {"selectPolicy": "Max"}}})
-    assert pins.pin_hpa(_cluster(spy), SESSION).code == pins.HPA_PIN_NOT_APPLICABLE
+@pytest.mark.parametrize(
+    "behaviour",
+    [
+        {"scaleDown": {"selectPolicy": "Max"}},  # the API fills in both directions
+        _behaviour(up="Sideways"),  # a policy of another version
+        _behaviour(up=["Max"]),  # type: ignore[arg-type]
+        {"scaleUp": "Max", "scaleDown": {"selectPolicy": "Max"}},
+    ],
+)
+def test_an_hpa_whose_behaviour_cannot_be_read_is_a_failed_pin(behaviour: dict[str, Any]) -> None:
+    """Review N2: as for a Deployment whose ``paused`` is not a boolean, the pin fails (it is
+    counted with the failed pins); ``not_applicable`` is for an HPA that is gone."""
+    spy = _spy(hpa={"behavior": behaviour})
+    result = pins.pin_hpa(_cluster(spy), SESSION)
+    assert result == pins.PinResult(pins.HPA_PIN_FAILED, None)
+    assert result.code in pins.PIN_FAILURES
     assert spy.calls == []
 
 
 def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
+    """Review N3: every code names its object and fits an outcome, and each falls in exactly
+    one of the four classes or among those the module declares as neither."""
     from bladerunner.k8s.actuator import Outcome
 
     codes = {v for k, v in vars(pins).items() if k.isupper() and type(v) is str and k != "DISABLED"}
     codes -= {pins.PIN_ANNOTATION_PREFIX}
-    assert len(codes) >= 25
+    assert len(codes) == 32
     for code in codes:
-        Outcome(True, code)
-    assert pins.PINNED == {
-        pins.DEPLOYMENT_PINNED,
-        pins.DEPLOYMENT_PIN_PRESENT,
-        pins.HPA_PINNED,
-        pins.HPA_PIN_PRESENT,
+        assert re.fullmatch(r"(deployment|hpa|pin_replicaset)_[a-z]+(_[a-z]+)*", code), code
+        assert Outcome(True, code).detail == code
+    neither = {
+        pins.DEPLOYMENT_PIN_NOT_APPLICABLE,
+        pins.DEPLOYMENT_RELEASE_NOT_APPLICABLE,
+        pins.DEPLOYMENT_PIN_ABSENT,
+        pins.DEPLOYMENT_PIN_CHANGED,
+        pins.HPA_PIN_NOT_APPLICABLE,
+        pins.HPA_RELEASE_NOT_APPLICABLE,
+        pins.HPA_PIN_ABSENT,
+        pins.HPA_PIN_CHANGED,
+        pins.PIN_REPLICASET_NOT_ADMITTED,
+        pins.PIN_REPLICASET_INEFFECTIVE_NOTREADY,
+        pins.PIN_REPLICASET_NOT_APPLICABLE,
+        pins.PIN_REPLICASET_NOT_READ,
     }
-    assert not pins.PINNED & pins.PIN_FAILURES
-    assert pins.RELEASED == {pins.DEPLOYMENT_RELEASED, pins.HPA_RELEASED}
-    assert not pins.RELEASED & pins.RELEASE_FAILURES
+    classes = (pins.PINNED, pins.PIN_FAILURES, pins.RELEASED, pins.RELEASE_FAILURES, neither)
+    assert sum(len(c) for c in classes) == len(codes) == len(set().union(*classes))
+    assert set().union(*classes) == codes
+    assert pins.PINNED == {c for c in codes if c.endswith(("_pinned", "_pin_present"))}
+    assert pins.PIN_FAILURES == {
+        c
+        for c in codes
+        if re.fullmatch(r"(deployment|hpa)_pin_(reverted|unreadable|unverified|failed)", c)
+    }
+    assert pins.RELEASED == {c for c in codes if c.endswith("_released")}
+    assert pins.RELEASE_FAILURES == {
+        c
+        for c in codes
+        if re.fullmatch(r"(deployment|hpa)_release_(record_mismatch|unverified|failed)", c)
+    }
