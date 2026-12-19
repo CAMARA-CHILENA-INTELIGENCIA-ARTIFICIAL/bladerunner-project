@@ -486,3 +486,79 @@ def test_the_engine_records_the_regrant_answer(
     assert event == expected
     rig.clock.advance(timedelta(seconds=old - START.timestamp() + 1))
     assert rig.grants.contain_granted(session_id) is held
+
+
+# --- Fix round 3 (Le-A security re-review 3: N-4) ---
+
+
+def test_a_late_regrant_answer_never_holds_the_sender_during_a_cchia_pass(
+    tmp_path: Path,
+) -> None:
+    """N-4: the answer of a queued regrant that comes back while its session runs the after-pass
+    is handed on without waiting in the sender's one thread: the revoke of another session
+    leaves at once, and the answer is still recorded before the seal."""
+    in_pass, release = threading.Event(), threading.Event()
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        if phase == "after":
+            in_pass.set()
+            release.wait(10)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    rig = Rig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+        assessor=assessor,
+    )
+    rig.resolver._uids[("local", "agents", "Pod", "other-0")] = (
+        "0b9c1f3e-2a4d-4c6e-8f10-123456789abc"
+    )
+    answered = rig.granter.__call__
+
+    def slow_regrant(url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
+        if json.loads(envelope)["order"]["action"] == "regrant":
+            in_pass.wait(5)  # its answer comes back once the after-pass has begun
+        return answered(url, envelope, timeout_s)
+
+    rig.grants._post = slow_regrant
+    rig.grants.start()
+    closer = None
+    try:
+        session_id = _observing(rig)
+        session = rig.sessions.session(session_id)
+        assert session is not None
+        assert rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)[0] == (
+            "granted"
+        )
+        other = rig.open(name="other-0").info.session_id
+        assert rig.grants.begin_action(session_id, wait_s=1)
+        answer = rig.sessions.extend(
+            session_id, timedelta(minutes=10), actor="carol", approval=ApprovalRequest(b"{}", ())
+        )
+        assert answer == ("queued", "regrant_queued")
+        rig.grants.end_action(session_id)  # the regrant leaves; its answer is slow
+        deadline = time.monotonic() + 5
+        while not any(o["action"] == "regrant" for o in rig.granter.orders) and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        closer = threading.Thread(target=lambda: session.close(actor="alice"), daemon=True)
+        closer.start()
+        assert in_pass.wait(5)
+        time.sleep(0.3)  # the late answer has reached the session by now
+        asked = time.monotonic()
+        rig.sessions.abort(other, "alice")
+        while not any(
+            (o["session_id"], o["action"]) == (other, "revoke") for o in rig.granter.orders
+        ):
+            assert time.monotonic() - asked < 1, "the sender waits for another session's pass"
+            time.sleep(0.01)
+    finally:
+        release.set()
+        if closer is not None:
+            closer.join(5)
+        rig.grants.close()
+    assert session.manifest_sha256 is not None
+    (event,) = _events(rig, session_id, "contain_regrant")
+    assert (event["answer"], event["outcome"]) == ("granted", "granted")

@@ -82,6 +82,27 @@ while time.monotonic() < end:
     n += 1
     time.sleep(0.005)
 """,
+    # Keeps writing 64 KiB files in its working directory, by relative paths, until it is killed.
+    "cwd_flood": _PROLOGUE
+    + """
+end = time.monotonic() + 120
+n = 0
+while time.monotonic() < end:
+    Path(f"c{n}.bin").write_bytes(b"x" * 65536)
+    n += 1
+    time.sleep(0.005)
+""",
+    # Keeps writing 64 KiB files in its --target until it is killed.
+    "target_flood": _PROLOGUE
+    + """
+target = Path(args[args.index("--target") + 1])
+end = time.monotonic() + 120
+n = 0
+while time.monotonic() < end:
+    (target / f"g{n}.bin").write_bytes(b"x" * 65536)
+    n += 1
+    time.sleep(0.005)
+""",
     # Writes a 256 KiB file and the assessment of the FAKE_ASSESSMENT file, then exits 0.
     "big_assessment": _PROLOGUE
     + """

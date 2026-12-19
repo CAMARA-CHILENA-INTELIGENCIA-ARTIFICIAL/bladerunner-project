@@ -918,3 +918,88 @@ def test_a_close_past_its_wait_answers_close_deadline(
 
     monkeypatch.setattr(session, "close", late)
     assert refused(rig, "session.close", session_id=session_id, actor="alice") == "close_deadline"
+
+
+# --- Fix round 3 (Le-A re-review 3: R3-m1, R3-m4) ---
+
+
+def test_a_conclude_past_its_wait_answers_close_deadline(
+    tmp_path: Path, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-m4: the conclude branch of ``hunt close`` maps ``CloseDeadline`` too."""
+    from bladerunner.hunt.session import CloseDeadline
+
+    rig = OperatorRig(tmp_path, approval_keys, checker=FakeContainmentChecker())
+    try:
+        session_id = rig.start()
+        proposal_id = rig.propose(session_id)
+        request = rig.call(
+            "proposals.show", session_id=session_id, proposal_id=proposal_id, actor="carol"
+        )["request"]
+        rig.call(
+            "proposals.submit_approval",
+            session_id=session_id,
+            proposal_id=proposal_id,
+            request=request,
+            signatures=rig.sign(request, "carol@security", "dave@security"),
+        )
+        engine = rig.sessions.engine(session_id)
+        monkeypatch.setattr(engine, "conclude", _boom(CloseDeadline("observations in progress")))
+        assert refused(rig, "session.close", session_id=session_id, actor="alice") == (
+            "close_deadline"
+        )
+    finally:
+        rig.close()
+
+
+def test_a_second_close_while_the_first_waits_is_busy_and_never_cancels_its_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-m1: a close queued behind an observation keeps its after-pass; a second ``hunt close``
+    meanwhile answers ``session_busy``, as it does during a direct close's pass, and is never
+    turned into an abort that cancels that pass."""
+    import threading
+    import time
+
+    from tests.test_cchia_session import SpyAssessor
+
+    assessor = SpyAssessor()
+    rig = OperatorRig(tmp_path, assessor=assessor)
+    try:
+        session_id = rig.start("observe")
+        session = rig.sessions.session(session_id)
+        assert session is not None
+        gate, reached = threading.Event(), threading.Event()
+        real = session._recorder.redact_observation
+
+        def held(payload: object, stop: Any = None) -> object:
+            reached.set()
+            gate.wait(10)
+            return real(payload, stop=stop)
+
+        monkeypatch.setattr(session._recorder, "redact_observation", held)
+        observer = threading.Thread(
+            target=lambda: session.record("process", "log", {}), daemon=True
+        )
+        observer.start()
+        assert reached.wait(5)
+        first: list[object] = []
+        closing = threading.Thread(
+            target=lambda: first.append(
+                rig.call("session.close", session_id=session_id, actor="alice")
+            ),
+            daemon=True,
+        )
+        closing.start()
+        time.sleep(0.2)
+        assert session.after_pass_pending
+        assert refused(rig, "session.close", session_id=session_id, actor="bob") == "session_busy"
+        assert not session._assess_cancel.is_set()
+        gate.set()
+        closing.join(10)
+        observer.join(5)
+        assert first == [{"state": "closed", "closed_by": "close"}]
+        assert assessor.phases == ["before", "after"]
+        assert assessor.limits[-1]["cancel"].is_set() is False
+    finally:
+        rig.close()

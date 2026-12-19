@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import threading
 import time
 from collections.abc import Mapping
@@ -292,9 +293,9 @@ def test_a_refused_output_that_cannot_be_removed_is_reported_and_not_intact(
     monkeypatch.setattr(evidence, "_MAX_CCHIA_FILES", 0)
 
     def stuck(path: object, *args: object, **kwargs: object) -> None:
-        raise PermissionError("in use")
+        """Removes nothing, as ``shutil.rmtree(ignore_errors=True)`` over files in use."""
 
-    monkeypatch.setattr(cchia, "_remove_tree", stuck)
+    monkeypatch.setattr(shutil, "rmtree", stuck)
     data = assessment(result("CCHIA-K8S-001", "PASS"))
     config = fake_config(tmp_path / "fake", "assessment", assessment=data)
     session = open_enforcing(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
@@ -1138,7 +1139,14 @@ def test_a_refused_output_is_removed_within_a_deadline_and_what_is_left_is_decla
 ) -> None:
     """N-2: the removal of a refused output has a deadline; past it, what is left is declared
     (``output_removed: false``), never hidden."""
-    monkeypatch.setattr(cchia, "DISCARD_S", 0.0)
+    real_rmtree, release = shutil.rmtree, threading.Event()
+
+    def slow(path: Any, *args: Any, **kwargs: Any) -> None:
+        release.wait(10)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", slow)  # N-5: the removal is shutil.rmtree, in a thread
+    monkeypatch.setattr(cchia, "DISCARD_S", 0.2)
     store = _store(tmp_path / "ev")
     output = store.cchia_output("before")
     output.mkdir()
@@ -1150,6 +1158,159 @@ def test_a_refused_output_is_removed_within_a_deadline_and_what_is_left_is_decla
     assert refusal is not None
     assert refusal[1]["reason"] == "output_too_large"
     assert refusal[1]["output_removed"] is False
+    release.set()
     monkeypatch.setattr(cchia, "DISCARD_S", 5.0)
     assert cchia._discard(output) is True
     assert not output.exists()
+
+
+@pytest.mark.skipif(
+    not shutil.rmtree.avoids_symlink_attacks,
+    reason="only a removal by descriptors (Linux) resists a folder swapped for a link",
+)
+def test_a_link_made_during_the_removal_is_never_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N-5: a folder of the output swapped for a link to another session's evidence, between the
+    look at it and its removal, never takes that evidence with it."""
+    victim = tmp_path / "hs-other" / "events"
+    victim.mkdir(parents=True)
+    for n in range(5):
+        (victim / f"{n:06d}").write_text("another session's evidence", encoding="utf-8")
+    output = tmp_path / "hs-me" / "cchia" / "after"
+    (output / "d").mkdir(parents=True)
+    (output / "d" / "f").write_text("x", encoding="utf-8")
+    swapped: list[bool] = []
+    real_open, real_scandir = os.open, os.scandir
+
+    def swap(path: Any) -> None:
+        name = os.fspath(path) if isinstance(path, (str, os.PathLike)) else ""
+        if not swapped and (name == "d" or name.endswith(os.sep + "d")):
+            swapped.append(True)
+            os.rename(output / "d", output / "d_moved")
+            os.symlink(victim, output / "d", target_is_directory=True)
+
+    def hooked_open(path: Any, *args: Any, **kwargs: Any) -> int:
+        swap(path)
+        return real_open(path, *args, **kwargs)
+
+    def hooked_scandir(path: Any = ".") -> Any:
+        swap(path)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "open", hooked_open)
+    monkeypatch.setattr(os, "scandir", hooked_scandir)
+    try:
+        cchia._discard(output)
+    finally:
+        monkeypatch.undo()
+    assert swapped
+    assert len(list(victim.iterdir())) == 5
+
+
+# --- Fix round 3 (Le-A re-reviews 3: R3-I1, N-4, the abort during a close's wait) ---
+
+
+@pytest.mark.parametrize("step", ["record_contain_grant", "record_contain_regrant"])
+def test_the_granters_answer_during_the_after_pass_of_a_queued_close_is_recorded(
+    tmp_path: Path, step: str
+) -> None:
+    """R3-I1: a close queued behind an observation keeps the session open until its after-pass
+    and seal; the granter's answer that arrives during that pass is recorded before the seal."""
+    gate, reached = threading.Event(), threading.Event()
+    started, release = threading.Event(), threading.Event()
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        if phase == "after":
+            started.set()
+            release.wait(10)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    session = _observing_session(tmp_path, assessor, _held(tmp_path, gate, reached))
+    session._promoted = True  # type: ignore[attr-defined] # promote() succeeded; the granter answers late
+    recorded: dict[str, object] = {}
+    observer = _in_thread("sensor-record", lambda: session.record("process", "log", {}), recorded)
+    assert reached.wait(5)
+    closed: dict[str, object] = {}
+    closer = _in_thread("closer", lambda: session.close(actor="ana"), closed)
+    time.sleep(0.2)
+    gate.set()
+    assert started.wait(5)
+    answer: dict[str, object] = {}
+    writer = _in_thread(
+        "granter-answer",
+        lambda: getattr(session, step)("granted", "ok", 2_000_000_000),
+        answer,
+    )
+    time.sleep(0.3)
+    assert writer.is_alive()  # it waits for the pass
+    release.set()
+    for thread in (writer, closer, observer):
+        thread.join(5)
+    assert isinstance(answer["result"], str), answer
+    folder = tmp_path / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+    types = [e["type"] for e in timeline(folder, source="session")]
+    written = step.removeprefix("record_")
+    after = len(types) - 1 - types[::-1].index("cchia_unavailable")
+    assert types.index(written) < after < len(types) - 1 - types[::-1].index("transition")
+
+
+def test_the_engine_counts_a_session_stopped_from_its_close_through_its_after_pass(
+    tmp_path: Path,
+) -> None:
+    """N-4: once a close begins its after-pass, no regrant may leave for the session: the
+    sender's ``closed`` look (``engine_stopped``) says it is stopped."""
+    seen: list[bool] = []
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        if phase == "after":
+            seen.append(session.engine_stopped())
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    session = _observing_session(tmp_path, assessor)
+    assert session.engine_stopped() is False
+    session.close(actor="ana")
+    assert seen == [True]
+    assert session.engine_stopped() is True
+
+
+def test_an_abort_during_the_wait_of_a_close_answers_the_close_at_once(tmp_path: Path) -> None:
+    """A close that waits for an observation answers as soon as an abort comes, without waiting
+    out ``CLOSE_WAIT_S``; the session seals once the observation ends, with both on the record."""
+    gate, reached = threading.Event(), threading.Event()
+
+    def assessor(phase: str, info: Any, recorder: Any, **limits: Any) -> tuple[str, dict[str, Any]]:
+        cancelled = phase == "after" and limits["cancel"].is_set()
+        return "cchia_unavailable", {
+            "status": "no_evidence",
+            "reason": "cancelled" if cancelled else "spy",
+        }
+
+    session = _observing_session(tmp_path, assessor, _held(tmp_path, gate, reached))
+    recorded: dict[str, object] = {}
+    observer = _in_thread("sensor-record", lambda: session.record("process", "log", {}), recorded)
+    assert reached.wait(5)
+    closed: dict[str, object] = {}
+    closer = _in_thread("closer", lambda: session.close(actor="ana"), closed)
+    time.sleep(0.2)
+    assert closer.is_alive()
+    session.apply(Event.ABORT, actor="bob")
+    aborted = time.monotonic()
+    closer.join(3)
+    assert not closer.is_alive()
+    assert closed["ended"] - aborted < 1  # type: ignore[operator]
+    from tests.test_hunt_session import State
+
+    assert closed["result"] is State.CLOSED
+    gate.set()
+    observer.join(5)
+    assert session.manifest_sha256 is not None
+    folder = tmp_path / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+    events = timeline(folder, source="session")
+    closing = [e["payload"] for e in events if e["type"] == "transition"][-1]
+    assert closing["event"] == "close"
+    assert closing["also_requested"] == [{"event": "abort", "actor": "bob", "detail": ""}]
+    after = [e["payload"] for e in events if e["type"] == "cchia_unavailable"][-1]
+    assert (after["phase"], after["reason"]) == ("after", "cancelled")

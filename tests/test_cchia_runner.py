@@ -715,3 +715,47 @@ def test_a_cancel_is_honoured_while_the_output_is_measured(
     result = runner.run(config, output, "agents", cancel=cancel)
     assert result.outcome == "cancelled"
     assert time.monotonic() - cancelled_at[0] < 1.0
+
+
+# --- Fix round 3 (Le-A security re-review 3: N-6) ---
+
+
+@pytest.mark.parametrize("kind", ["cwd_flood", "target_flood"])
+def test_the_working_folder_and_the_target_count_toward_the_limit(
+    tmp_path: Path, kind: str
+) -> None:
+    """N-6: what CCHIA writes by relative paths (its working directory) or in ``--target`` is
+    measured as its output and temp folder are."""
+    config = fake_config(tmp_path / "fake", kind, max_output_bytes=1 << 20)
+    began = time.monotonic()
+    assert runner.run(config, tmp_path / "out", "agents").outcome == "output_too_large"
+    assert time.monotonic() - began < 10
+
+
+def test_the_removal_of_the_working_folder_has_a_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N-6: the run's folders are removed as a refused output is, within a deadline; what is
+    left past it stays, logged, and the run still answers."""
+    import shutil
+
+    real_rmtree, release = shutil.rmtree, threading.Event()
+
+    def slow(path: Any, *args: Any, **kwargs: Any) -> None:
+        release.wait(10)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", slow)
+    monkeypatch.setattr(runner, "CLEANUP_S", 0.3, raising=False)
+    output = tmp_path / "out"
+    began = time.monotonic()
+    result = runner.run(fake_config(tmp_path / "fake", "env"), output, "agents")
+    took = time.monotonic() - began
+    release.set()
+    assert result.outcome == "completed"
+    assert took < 5
+    work = Path(json.loads((output / "seen.json").read_text(encoding="utf-8"))["cwd"]).parent
+    until = time.monotonic() + 5
+    while work.exists() and time.monotonic() < until:  # the removal goes on after its deadline
+        time.sleep(0.05)
+    assert not work.exists()
