@@ -59,6 +59,8 @@ K_ACT = OrderKey(b"a" * 32)
 K_GRANT = OrderKey(b"g" * 32)
 UID = "0b5e7f9a-1111-4222-8333-944455556666"
 POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
+# What the actuator process needs for ``suspend``: the stopper by digest and the nodes' ptrace_scope.
+SUSPEND = {"stopper_image": "bladerunner-pod-stopper@sha256:" + "a" * 64, "ptrace_scope": 1}
 
 
 @pytest.fixture(autouse=True)
@@ -222,7 +224,12 @@ def test_the_actuator_process_serves_orders_signed_with_k_act(tmp_path: Path) ->
         _write(
             tmp_path,
             "actuator.json",
-            {"k_act_file": "/keys/k_act", "listen_host": "127.0.0.1", "listen_port": port},
+            {
+                "k_act_file": "/keys/k_act",
+                "listen_host": "127.0.0.1",
+                "listen_port": port,
+                **SUSPEND,
+            },
         )
     )
     spy = ContainSpy(pod=(POD.namespace, POD.name, POD.uid))
@@ -258,9 +265,21 @@ def test_the_actuator_process_serves_orders_signed_with_k_act(tmp_path: Path) ->
             **act_parts(POD),
         )  # the test label is no action of the deployed actuator
         assert _post(port, sign_order(K_ACT, legacy)) == {"ok": False, "detail": "unknown_action"}
+        suspend = new_order(
+            kind=KIND_ACT,
+            session_id="hs-0123456789abcdef",
+            decision_id="dc-3",
+            action="suspend",
+            target=POD,
+            now=__import__("time").time() + 1,
+            ttl_s=50,
+            **act_parts(POD),
+        )  # rung 1 is served too: here the label never shows on the read back
+        answer = _post(port, sign_order(K_ACT, suspend))
+        assert (answer["ok"], answer["detail"]) == (False, "partial_isolation_not_in_place")
     finally:
         runtime.stop()
-    assert [call[0] for call in spy.calls] == ["POST", "PATCH"]
+    assert [call[0] for call in spy.calls] == ["POST", "PATCH", "POST", "PATCH"]
 
 
 def test_the_granter_process_serves_orders_signed_with_k_grant(tmp_path: Path) -> None:
@@ -514,7 +533,12 @@ def test_a_main_that_starts_runs_until_its_signal(
     config = _write(
         tmp_path,
         "actuator.json",
-        {"k_act_file": "/keys/k_act", "listen_host": "127.0.0.1", "listen_port": _free_port()},
+        {
+            "k_act_file": "/keys/k_act",
+            "listen_host": "127.0.0.1",
+            "listen_port": _free_port(),
+            **SUSPEND,
+        },
     )
     assert actuator_main(["--config", str(config)]) == 0
 
@@ -609,7 +633,7 @@ def test_only_the_actuators_client_has_the_short_timeout(
     monkeypatch.setattr(processes, "KubeClient", client)
     env = {"KUBERNETES_SERVICE_HOST": "10.0.0.1", "KUBERNETES_SERVICE_PORT": "443"}
     listen = {"listen_host": "127.0.0.1", "listen_port": _free_port()}
-    actuator = {"k_act_file": "/keys/k_act", **listen}
+    actuator = {"k_act_file": "/keys/k_act", **listen, **SUSPEND}
     granter = {"k_grant_file": "/keys/k_grant", "namespaces": ["agents"], **listen}
     runtimes: list[Callable[[], Any]] = [
         lambda: build_actuator(

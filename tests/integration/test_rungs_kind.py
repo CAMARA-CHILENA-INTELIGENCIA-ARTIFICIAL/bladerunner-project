@@ -229,8 +229,13 @@ def _env(peer_ip: str, evict: bool) -> list[dict[str, Any]]:
     ]
 
 
-def _deployment(name: str, image: str, peer_ip: str, *, replicas: int, evict: bool) -> Any:
+def _deployment(
+    name: str, image: str, peer_ip: str, *, replicas: int, evict: bool, share: bool = False
+) -> Any:
     labels = {"app": name, "it-rungs": "1"}
+    spec = _pod_spec(_restricted("probe", image, PROBE, _env(peer_ip, evict)))
+    if share:
+        spec["shareProcessNamespace"] = True
     return {
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -240,7 +245,7 @@ def _deployment(name: str, image: str, peer_ip: str, *, replicas: int, evict: bo
             "selector": {"matchLabels": {"app": name}},
             "template": {
                 "metadata": {"labels": labels},
-                "spec": _pod_spec(_restricted("probe", image, PROBE, _env(peer_ip, evict))),
+                "spec": spec,
             },
         },
     }
@@ -341,7 +346,10 @@ class Hunt:
         k_act: OrderKey,
         granter_url: str,
         actuator_url: str,
+        *,
+        suspend: bool = False,
     ) -> None:
+        remote = {ActionName.ISOLATE_NETWORK} | ({ActionName.SUSPEND} if suspend else set())
         self.grants = GrantSender(
             OrderKey(cluster.secret("bladerunner-k-grant", "k_grant").rstrip(b"\r\n")),
             granter_url,
@@ -358,11 +366,11 @@ class Hunt:
 
         def factory(parts: EngineParts) -> PolicyEngine:
             actuators: list[Any] = [
-                SpyActuator(action, rung)
+                RemoteActuator(action, rung, actuator_url)
+                if action in remote
+                else SpyActuator(action, rung)
                 for action, rung in ACTION_RUNGS.items()
-                if action is not ActionName.ISOLATE_NETWORK
             ]
-            actuators.append(RemoteActuator(ActionName.ISOLATE_NETWORK, Rung.ISOLATE, actuator_url))
             return PolicyEngine(
                 parts.policy,
                 actuators,
@@ -424,6 +432,27 @@ class Hunt:
         second = engine.decide(engine.propose(proposal("isolate_network", 2)).proposal_id)
         return engine.execute(second)
 
+    def suspend(self, session: HuntSession, pod: str, uid: str) -> tuple[Any, Any]:
+        """Rung 1, the real ``suspend`` (D10), and its verification: (result, verification)."""
+        session_id = session.info.session_id
+        seen = self.sessions.record(session_id, "netflow", "observation", controller_event())
+        engine = self.sessions.engine(session_id)
+        assert engine is not None
+        target = TargetRef(cluster=CLUSTER_NAME, namespace=AGENTS, kind="Pod", name=pod, uid=uid)
+        proposal = Proposal(
+            action="suspend",
+            rung=1,
+            target=target,
+            evidence_refs=(seen,),
+            skip_from_rung=None,
+            justification_sha256=None,
+            corroborations=(),
+            skip_justification=None,
+        )
+        decision = engine.decide(engine.propose(proposal).proposal_id)
+        result = engine.execute(decision)
+        return result, engine.verify(decision)
+
     def events(self, session_id: str) -> list[dict[str, Any]]:
         (folder,) = [p for p in self.evidence.rglob(session_id) if (p / "events").is_dir()]
         return timeline(folder)
@@ -450,12 +479,12 @@ def urls(cluster: Cluster) -> Iterator[tuple[str, str]]:
 @pytest.fixture
 def hunt(
     cluster: Cluster, policy: Policy, urls: tuple[str, str], tmp_path: Path
-) -> Iterator[Callable[[], Hunt]]:
+) -> Iterator[Callable[..., Hunt]]:
     made: list[Hunt] = []
     k_act = OrderKey(cluster.secret("bladerunner-k-act", "k_act").rstrip(b"\r\n"))
 
-    def make() -> Hunt:
-        found = Hunt(cluster, policy, tmp_path / f"e{len(made)}", k_act, *urls)
+    def make(*, suspend: bool = False) -> Hunt:
+        found = Hunt(cluster, policy, tmp_path / f"e{len(made)}", k_act, *urls, suspend=suspend)
         made.append(found)
         return found
 
@@ -517,11 +546,15 @@ def scene(cluster: Cluster) -> Iterator[Scene]:
         )  # fmt: skip
 
 
-def _workload(cluster: Cluster, scene: Scene, *, replicas: int = 1, evict: bool = False) -> str:
+def _workload(
+    cluster: Cluster, scene: Scene, *, replicas: int = 1, evict: bool = False, share: bool = False
+) -> str:
     name = f"it-rk-{secrets.token_hex(3)}"
     scene.names.append(name)
     done = cluster.create(
-        _deployment(name, cluster.image(), scene.peer_ip, replicas=replicas, evict=evict)
+        _deployment(
+            name, cluster.image(), scene.peer_ip, replicas=replicas, evict=evict, share=share
+        )
     )
     assert done.returncode == 0, done.stderr
     return name
@@ -611,7 +644,7 @@ def _form(hunt: Hunt, session_id: str) -> list[dict[str, Any]]:
 
 
 def test_isolate_denies_new_connections_under_a_permissive_policy(
-    cluster: Cluster, hunt: Callable[[], Hunt], scene: Scene
+    cluster: Cluster, hunt: Callable[..., Hunt], scene: Scene
 ) -> None:
     """K1: with a Kubernetes NetworkPolicy that allows everything for the pod, the actuator's
     Calico Deny (order 10, evaluated first) stops new connections within 1 s of its creation,
@@ -664,7 +697,7 @@ def test_isolate_denies_new_connections_under_a_permissive_policy(
 
 
 def test_isolate_does_not_cut_established_connections_and_says_so(
-    cluster: Cluster, hunt: Callable[[], Hunt], scene: Scene
+    cluster: Cluster, hunt: Callable[..., Hunt], scene: Scene
 ) -> None:
     """K2: a connection established before the isolation goes on, and the result says it may."""
     found = hunt()
@@ -683,7 +716,7 @@ def test_isolate_does_not_cut_established_connections_and_says_so(
 
 
 def test_isolate_denies_egress_outside_the_cluster(
-    cluster: Cluster, hunt: Callable[[], Hunt], scene: Scene
+    cluster: Cluster, hunt: Callable[..., Hunt], scene: Scene
 ) -> None:
     """K3: the node's address (outside the pod network) is reached before and not after: a
     connection to its closed port gets a reset before the isolation and no answer after it.
@@ -714,7 +747,7 @@ def test_isolate_denies_egress_outside_the_cluster(
 
 
 def test_the_actuator_cannot_create_an_allow_policy_or_another_stopper(
-    cluster: Cluster, hunt: Callable[[], Hunt], scene: Scene
+    cluster: Cluster, hunt: Callable[..., Hunt], scene: Scene
 ) -> None:
     """K13 (the policy half): with a live session's contain binding from the real granter, the
     actuator's service account cannot create a Calico Allow, another name or an open selector.
@@ -761,7 +794,7 @@ def _evicted(cluster: Cluster, pod: str) -> bool:
 
 
 def test_a_pod_that_evicts_itself_stays_isolated_in_its_replacement(
-    cluster: Cluster, hunt: Callable[[], Hunt], scene: Scene
+    cluster: Cluster, hunt: Callable[..., Hunt], scene: Scene
 ) -> None:
     """One replica: the granter decides the wide form, the actuator creates it, and the pod,
     finding its connections cut, fills its emptyDir from its own process and is evicted. Its
@@ -807,7 +840,7 @@ def test_a_pod_that_evicts_itself_stays_isolated_in_its_replacement(
 
 
 def test_with_two_replicas_the_form_is_narrow_and_the_replacement_is_declared_not_covered(
-    cluster: Cluster, hunt: Callable[[], Hunt], scene: Scene
+    cluster: Cluster, hunt: Callable[..., Hunt], scene: Scene
 ) -> None:
     """Two replicas: the granter decides narrow, the evidence says ``replacement_not_covered``
     before the action, and the action's ``action_finished`` repeats it. The policy selects the
@@ -946,3 +979,76 @@ def test_the_sensor_keeps_reporting_while_the_pod_is_isolated(cluster: Cluster, 
             "--ignore-not-found",
         )  # fmt: skip
     until(lambda: _sessions_gone(cluster), 60, "the session's binding to go")
+
+
+# --- rung 1, the whole sequence (D10; TASK-016 b9) ----------------------------------------------
+
+
+def _states(cluster: Cluster, pod: str) -> list[str]:
+    """The state of every process of the probe's uid but PID 1, read by a new ``exec``."""
+    from tests.integration.test_suspend_kind import STATES
+
+    done = cluster.kubectl(
+        "exec", "-n", AGENTS, pod, "-c", "probe", "--", "python", "-c", STATES, timeout=60
+    )
+    return [word.split(":")[1] for word in done.stdout.split()]
+
+
+def test_rung_1_is_verified_at_1_with_a_shared_namespace_and_at_2_isolated_without(
+    cluster: Cluster, hunt: Callable[..., Hunt], scene: Scene
+) -> None:
+    """D10 end to end with the deployed actuator: pins, isolation, its read back, then the stopper.
+    A pod that shares its process namespace is suspended and verified at rung 1, with the
+    idempotent rung 2 named next; one that does not is isolated and verified at rung 2, with the
+    reason, and nothing is attached to it."""
+    found = hunt(suspend=True)
+    for share in (True, False):
+        app = _workload(cluster, scene, share=share)
+        (target,) = _running(cluster, app, 1)
+        pod, uid = str(target["metadata"]["name"]), str(target["metadata"]["uid"])
+        until(
+            _working(cluster, pod), 60, "the probe to reach the peer, the node and its connection"
+        )
+        session = found.promoted(pod)
+        session_id = session.info.session_id
+        scene.sessions.append(session_id)
+        result, verified = found.suspend(session, pod, uid)
+        finished = _finished(found, session_id)
+        stored = cluster.get(CALICO_POLICIES, isolation_name(session_id), "-n", AGENTS)
+        assert stored["spec"]["types"] == ["Ingress", "Egress"]
+        live = cluster.get("pod", pod, "-n", AGENTS)
+        assert live["metadata"]["labels"][QUARANTINE] == session_id
+        deployment = cluster.get("deployment", app, "-n", AGENTS)
+        assert deployment["spec"].get("paused") is True
+        assert "deployment_pinned" in result.notes and "isolation_in_place" in result.notes
+        stoppers = [c["name"] for c in live["spec"].get("ephemeralContainers", [])]
+        if share:
+            assert (result.ok, result.detail) == (True, "suspended_and_isolated"), result
+            assert "signal_sent" in result.notes and finished["signal_sent"] is True
+            assert (verified.rung, verified.held) == (Rung.SUSPEND, True)
+            assert verified.next_step == (Rung.ISOLATE, ActionName.ISOLATE_NETWORK)
+            assert stoppers == [f"br-stop-{session_id}-1"]
+            states = _states(cluster, pod)
+            assert states and set(states) == {"T"}, states
+        else:
+            assert (result.ok, result.detail) == (True, "isolated_not_suspended"), result
+            assert "suspend_not_achievable_pid1" in result.notes
+            assert finished["signal_sent"] is False
+            assert (verified.rung, verified.held, verified.next_step) == (Rung.ISOLATE, True, None)
+            assert stoppers == []
+            created = _stamp(stored["metadata"]["creationTimestamp"])
+            until(
+                lambda pod=pod, created=created: (
+                    sum(1 for p in _probes(cluster, pod) if p.time > created + 2) >= 5
+                ),
+                60,
+                "five probes after the isolation",
+            )
+            assert not any(p.tcp for p in _probes(cluster, pod) if p.time > created + 2)
+        (record,) = [
+            e["payload"]
+            for e in found.events(session_id)
+            if e.get("type") == "containment_verified"
+        ]
+        assert record["rung"] == int(verified.rung)
+        print(f"rung 1 on kind, shared={share}: {result.detail}, verified at {record['rung']}")

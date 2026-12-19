@@ -132,31 +132,55 @@ def test_stopper_builds_its_own_image_and_writes_nothing(
 STOPPER_VAP = ROOT / "deploy" / "k8s" / "bladerunner-system" / "vap-stopper-attach.yaml"
 
 
-def test_stopper_write_policy_writes_its_digest_into_the_stopper_attach_policy_only(
+def test_stopper_write_policy_writes_its_digest_into_the_policy_and_the_actuator_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``--stopper --write-policy``: the ``stopperImage`` of ``bladerunner-stopper-attach``, the
-    only image the policy lets a suspend container run (ADR-016 item 6); the sensor's policy and
-    the ConfigMaps are left as they are."""
+    only image the policy lets a suspend container run (ADR-016 item 6), and the actuator's
+    ``stopper_image``, the one it attaches (b9), with the actuator's ConfigMap renamed for its new
+    content; the sensor's policy and the other ConfigMaps are left as they are."""
     module = _build_images()
     assert module.STOPPER_VAP == STOPPER_VAP
-    copy = tmp_path / STOPPER_VAP.name
-    copy.write_bytes(STOPPER_VAP.read_bytes())
-    monkeypatch.setattr(module, "STOPPER_VAP", copy)
+    system = tmp_path / "bladerunner-system"
+    shutil.copytree(module.SYSTEM, system)
+    before = {p.name: p.read_text(encoding="utf-8") for p in system.iterdir() if p.is_file()}
+    monkeypatch.setattr(module, "SYSTEM", system)
+    monkeypatch.setattr(module, "STOPPER_VAP", system / STOPPER_VAP.name)
+    monkeypatch.setattr(module, "CONFIG", system / module.CONFIG.name)
     monkeypatch.setattr(module, "build", lambda *a, **k: "sha256:" + "e" * 64)
-    monkeypatch.setattr(module, "write_config_names", lambda *a: pytest.fail("wrote config"))
     monkeypatch.setattr(module, "kind_load", lambda *a, **k: pytest.fail("loaded into kind"))
     assert module.main(["--stopper", "--write-policy"]) == 0
-    text = copy.read_text(encoding="utf-8")
-    assert module.policy_image(text, module.STOPPER_IMAGE) == (
-        "bladerunner-pod-stopper@sha256:" + "e" * 64
-    )
-    before = STOPPER_VAP.read_text(encoding="utf-8").splitlines()
-    after = text.splitlines()
-    assert len(before) == len(after)
-    assert [i for i, (a, b) in enumerate(zip(before, after, strict=True)) if a != b] == [
-        i for i, line in enumerate(before) if "bladerunner-pod-stopper@sha256:" in line
+    text = (system / STOPPER_VAP.name).read_text(encoding="utf-8")
+    image = "bladerunner-pod-stopper@sha256:" + "e" * 64
+    assert module.policy_image(text, module.STOPPER_IMAGE) == image
+    old_vap, new_vap = before[STOPPER_VAP.name].splitlines(), text.splitlines()
+    assert len(old_vap) == len(new_vap)
+    assert [i for i, (a, b) in enumerate(zip(old_vap, new_vap, strict=True)) if a != b] == [
+        i for i, line in enumerate(old_vap) if "bladerunner-pod-stopper@sha256:" in line
     ]
+    configmaps = (system / "configmaps.yaml").read_text(encoding="utf-8")
+    assert f'"stopper_image": "{image}"' in configmaps
+    name = module.config_name(configmaps, "bladerunner-actuator-config")
+    assert name not in before["configmaps.yaml"]
+    assert name in (system / "actuator.yaml").read_text(encoding="utf-8")
+    after = {p.name: p.read_text(encoding="utf-8") for p in system.iterdir() if p.is_file()}
+    changed = sorted(n for n in before if before[n] != after[n])
+    assert changed == ["actuator.yaml", "configmaps.yaml", STOPPER_VAP.name]
+    for prefix in module.CONFIGS:
+        if prefix != "bladerunner-actuator-config":
+            assert module.config_name(configmaps, prefix) in before["configmaps.yaml"]
+
+
+def test_the_actuator_config_takes_only_a_stopper_digest() -> None:
+    module = _build_images()
+    text = module.CONFIG.read_text(encoding="utf-8")
+    new = module.with_actuator_stopper_image(text, "sha256:" + "f" * 64)
+    assert f'"stopper_image": "bladerunner-pod-stopper@sha256:{"f" * 64}"' in new
+    assert len(new.splitlines()) == len(text.splitlines())
+    with pytest.raises(ValueError):
+        module.with_actuator_stopper_image(text, "sha256:ABC")
+    with pytest.raises(ValueError):
+        module.with_actuator_stopper_image("no image here", "sha256:" + "f" * 64)
 
 
 def test_stopper_kind_load_loads_only_the_pinned_digest(

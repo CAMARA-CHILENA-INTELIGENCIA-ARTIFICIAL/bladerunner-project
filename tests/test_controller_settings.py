@@ -145,6 +145,8 @@ ACTUATOR = {
     "k_act_file": "/etc/bladerunner/keys/act/k_act",
     "listen_host": "0.0.0.0",  # nosec B104 - a test value
     "listen_port": 8080,
+    "stopper_image": "bladerunner-pod-stopper@sha256:" + "a" * 64,
+    "ptrace_scope": 1,
 }
 
 
@@ -156,7 +158,9 @@ def test_each_process_reads_its_own_fields(tmp_path: Path) -> None:
     assert (engine.signer_config, engine.controller_uid) == (ENGINE["signer_config"], 10001)
     granter = GranterSettings.load(_write(tmp_path, GRANTER))
     assert granter.namespaces == frozenset({"agents"})
-    assert ActuatorSettings.load(_write(tmp_path, ACTUATOR)).listen_port == 8080
+    actuator = ActuatorSettings.load(_write(tmp_path, ACTUATOR))
+    assert actuator.listen_port == 8080
+    assert (actuator.stopper_image, actuator.ptrace_scope) == (ACTUATOR["stopper_image"], 1)
 
 
 @pytest.mark.parametrize(
@@ -194,6 +198,12 @@ def test_a_missing_or_unknown_field_fails_closed(tmp_path: Path, kind: Any, base
         (GranterSettings, GRANTER, "listen_port", 70000),
         (ActuatorSettings, ACTUATOR, "listen_host", ""),
         (ActuatorSettings, ACTUATOR, "k_act_file", "k_act"),
+        (ActuatorSettings, ACTUATOR, "stopper_image", "bladerunner-pod-stopper:latest"),
+        (ActuatorSettings, ACTUATOR, "stopper_image", "bladerunner-pod-sensor@sha256:" + "a" * 64),
+        (ActuatorSettings, ACTUATOR, "ptrace_scope", True),
+        (ActuatorSettings, ACTUATOR, "ptrace_scope", -1),
+        (ActuatorSettings, ACTUATOR, "ptrace_scope", 4),
+        (ActuatorSettings, ACTUATOR, "ptrace_scope", "1"),
     ],
 )
 def test_a_malformed_field_fails_closed(

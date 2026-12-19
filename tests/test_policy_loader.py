@@ -875,3 +875,51 @@ def test_promote_enforce_is_a_signer_right(policy_dir: Path) -> None:
     policy = load_policy(policy_dir)
     assert "promote_enforce" not in policy.signer_roles["operator"]
     assert "promote_enforce" in policy.signer_roles["security"]
+
+
+# ---- rungs 1 and 2 (ADR-016 item 5) and the time an action may take --------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "rungs"),
+    [
+        ("signature_required_rungs", [1, 3, 4]),
+        ("signature_required_rungs", [2, 3, 4]),
+        ("two_person_rungs", [1, 4]),
+        ("two_person_rungs", [2, 4]),
+    ],
+)
+def test_rungs_1_and_2_need_the_same_authority(
+    policy_dir: Path, key: str, rungs: list[int]
+) -> None:
+    """The action ``suspend`` isolates too: a policy that signs one of rungs 1 and 2 and not the
+    other would let the unsigned one do what the signed one guards."""
+    edit(policy_dir, "policy.json", lambda d: d.update({key: rungs}))
+    assert "rungs 1 and 2" in refused(policy_dir, "policy.json")
+
+
+def test_rungs_1_and_2_may_both_be_signed(policy_dir: Path) -> None:
+    edit(policy_dir, "policy.json", lambda d: d.update(signature_required_rungs=[1, 2, 3, 4]))
+    assert load_policy(policy_dir).signature_required_rungs == frozenset({1, 2, 3, 4})
+
+
+def test_a_session_can_wait_for_its_longest_action(policy_dir: Path) -> None:
+    """``containing_s`` below the engine's wait for ``suspend`` would abort a session while its
+    actuator still works (Lb8 review R1): refused."""
+    from bladerunner.policy.loader import MIN_CONTAINING_S
+    from bladerunner.policy.remote import SUSPEND_WAIT_S
+
+    assert MIN_CONTAINING_S > SUSPEND_WAIT_S
+    assert MIN_CONTAINING_S == 42
+    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=41))
+    assert "containing_s" in refused(policy_dir, "policy.json")
+    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=42))
+    assert load_policy(policy_dir).deadlines["containing_s"] == timedelta(seconds=42)
+
+
+def test_the_schema_says_the_same_floor(policy_dir: Path) -> None:
+    from bladerunner.policy.loader import MIN_CONTAINING_S
+
+    schema = json.loads((policy_dir / "schema" / "policy.schema.json").read_text(encoding="utf-8"))
+    floor = schema["properties"]["deadlines"]["properties"]["containing_s"]["minimum"]
+    assert floor == MIN_CONTAINING_S

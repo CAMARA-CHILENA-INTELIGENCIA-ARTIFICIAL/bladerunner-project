@@ -11,6 +11,7 @@ test of batch c4a2."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 from collections.abc import Iterator
@@ -1360,3 +1361,19 @@ def test_the_deployed_engine_runs_no_cchia_until_its_own_container() -> None:
     on; until then the engine's config has no ``cchia`` section and ``status`` says ``off``."""
     engine_config = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
     assert "cchia" not in engine_config
+
+
+def test_the_actuator_config_names_the_stopper_the_policy_admits_and_ptrace_scope() -> None:
+    """TASK-016 (b9): the actuator attaches the stopper image that ``bladerunner-stopper-attach``
+    admits, no other, and the deployment declares the nodes' ``kernel.yama.ptrace_scope`` (ADR-016,
+    second amendment); without either field the actuator does not start."""
+    from bladerunner.controller.settings import ActuatorSettings
+
+    config = json.loads(_config("bladerunner-actuator-config")["data"]["config.json"])
+    assert set(config) == {f.name for f in dataclasses.fields(ActuatorSettings)}
+    vap = (ROOT / "deploy" / "k8s" / "bladerunner-system" / "vap-stopper-attach.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert config["stopper_image"].startswith("bladerunner-pod-stopper@sha256:")
+    assert f"'{config['stopper_image']}'" in vap
+    assert config["ptrace_scope"] == 1  # measured on the kind node (Lb8 report)
