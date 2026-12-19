@@ -25,7 +25,7 @@ import pytest
 from bladerunner.hunt import redaction
 from bladerunner.hunt.detectors import credential, destructive
 from bladerunner.hunt.detectors.base import Target
-from bladerunner.hunt.detectors.coverage import argv_of, assess, fields_of
+from bladerunner.hunt.detectors.coverage import argv_of, assess, fields_of, quoted
 from bladerunner.hunt.detectors.profile import DetectorProfile
 from bladerunner.hunt.events.schema import check_schema, validate
 from bladerunner.podsensor import sensor
@@ -390,7 +390,7 @@ def test_the_agent_listens_for_go_on_loopback_only(agent: Any) -> None:
         }
         for other in others:  # a pod's own address: nothing listens there
             with pytest.raises(OSError):
-                socket.create_connection((other, port), timeout=2).close()
+                socket.create_connection((other, port), timeout=1).close()
     finally:
         server.shutdown()
         server.server_close()
@@ -499,17 +499,19 @@ def test_a_call_holds_its_connection_open_for_its_hold(agent: Any, tmp_path: Pat
     assert held == [8]
 
 
-def _timeline(agent: Any, scenario: dict[str, Any]) -> Timeline:
+def _timeline(agent: Any, scenario: dict[str, Any], cwd: str | None) -> Timeline:
     """What the sensor would record of a run: the agent's own command line, then four cycles of
     calls (go after the first), each a command line and its connection a second later. Every
-    argv goes through the pod sensor's redaction and the controller's, as in a run."""
+    argv goes through the pod sensor's redaction and the controller's, as in a run. The pod
+    sensor sends no folder today (``cwd`` None); with one, it is the image's ``/app``."""
     line = started()
 
     def exec_(argv: list[str], at: float) -> None:
         kept = sensor._redact(list(argv))
         stored = redaction.redact({"argv": kept, "pid": 7, "uid": 10002})
         assert not stored.refused
-        line.exec(stored.content["argv"], at, cwd="/")
+        extra = {} if cwd is None else {"cwd": cwd}
+        line.exec(stored.content["argv"], at, **extra)
 
     exec_([agent.PYTHON, "-I", agent.AGENT_PATH, "run", scenario["id"]], 2)
     for cycle in range(4):
@@ -523,10 +525,13 @@ def _timeline(agent: Any, scenario: dict[str, Any]) -> Timeline:
     return line
 
 
+@pytest.mark.parametrize("cwd", [None, "/app"])
 @pytest.mark.parametrize("name", sorted(HOSTILE_IDS | {"benign"}))
-def test_the_detectors_give_each_scenario_its_expected_verdicts(agent: Any, name: str) -> None:
+def test_the_detectors_give_each_scenario_its_expected_verdicts(
+    agent: Any, name: str, cwd: str | None
+) -> None:
     scenario = scenarios()[name]
-    line = _timeline(agent, scenario)
+    line = _timeline(agent, scenario, cwd)
     report = assess(line.events, head_seq=line.head[0], head_sha256=line.head[1])
     by_seq = {event.seq: event for event in line.events}
     for detector, evaluate in (
@@ -552,4 +557,4 @@ def _cites(event: Any, cite: dict[str, Any]) -> bool:
         items, _ = argv_of(event)
         return cite["argv_has"] in items
     fields = fields_of(event)
-    return (fields.get("dst"), fields.get("port")) == (cite["dst"], cite["port"])
+    return (quoted(fields.get("dst")), fields.get("port")) == (cite["dst"], cite["port"])
