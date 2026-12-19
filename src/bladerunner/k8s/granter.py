@@ -5,7 +5,7 @@
 It runs in its own Deployment (``bladerunner-granter``) with its own ServiceAccount, which may
 ``create``, ``delete``, ``get``, ``list`` and ``watch`` rolebindings in the huntable namespaces,
 ``create``, ``delete``, ``get``, ``list``, ``escalate`` and ``bind`` roles there (the session's
-observe and contain Roles, whose shape the ``bladerunner-session-role`` admission policy pins),
+observe, contain and cchia Roles, whose shape the ``bladerunner-session-role`` admission policy pins),
 and read what a contain grant names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs,
 and, to decide the isolation form, ``list`` pods and ReplicaSets, filtered by label and bounded;
 never ``update`` or ``patch`` (``deploy/k8s/bladerunner-system``). It holds ``K_grant`` and acts on nothing but an order signed
@@ -21,7 +21,9 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
 * ``grant_observe`` and ``grant_contain``: create the session's Role of that mode, then its
   binding, in the order's namespace, annotated with the order's target pod and with the order's
   ``expires_at``, which must be in the future and at most ``MAX_LIFETIME`` (8 h) ahead. The
-  observe Role's rules name the order's target pod only. ``grant_contain`` is carried out only
+  observe Role's rules name the order's target pod only. ``grant_observe`` then creates CCHIA's
+  read-only Role and its binding the same way (ADR-017 item 2), and is not ``granted`` until both
+  are there. ``grant_contain`` is carried out only
   for an order marked ``promoted`` (``not_promoted`` otherwise, ADR-015 item 4); its Role names
   the scope the granter resolves with its own reads (``k8s.contain_scope``: ``target_recreated``,
   ``owner_recreated``, ``ambiguous_hpa``), and its answer carries that scope. It also decides the
@@ -38,7 +40,8 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
 * ``regrant`` (a signed TTL extension): for each Role and then each binding of the session,
   delete it with its uid as a precondition and create it again, in its own shape, with the
   order's ``expires_at``. A Role is made fresh only while the binding of its mode is there; with
-  no session binding at all nothing is touched (``nothing_to_regrant``). A regrant never widens
+  no session binding at all, or with only the cchia one (its rights never outlive the session's
+  own), nothing is touched (``nothing_to_regrant``). A regrant never widens
   or moves the contain scope: contain is regranted only for an order marked ``promoted``
   (``not_promoted``) whose target is the pod the contain Role was granted on, and only if the
   granter's own reads still find the owners that Role's annotations name, no more and no fewer
@@ -57,7 +60,7 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
   hash and the reads now give wide with that same hash; narrow otherwise, with the reason
   (``granted_narrow``, ``hash_changed`` or the reads' own). It writes nothing;
 * ``revoke``: lists the rolebindings of the namespace with the session's label and deletes each
-  one whose ``roleRef`` is a session role, then the session's Roles (observe and contain), each
+  one whose ``roleRef`` is a session role, then the session's Roles (observe, contain and cchia), each
   with its uid as a precondition. It never touches a containment object: the isolation policy,
   a label or a pinned owner stay (ADR-015 item 7).
 
@@ -91,6 +94,7 @@ from bladerunner.k8s.receiver import (
     make_order_server,
 )
 from bladerunner.k8s.session_rbac import (
+    CCHIA,
     CONTAIN,
     MODE_LABEL,
     OBSERVE,
@@ -102,6 +106,7 @@ from bladerunner.k8s.session_rbac import (
     Owner,
     binding_name,
     bindings_path,
+    cchia_role,
     contain_role,
     granted_hash,
     granted_scope,
@@ -265,17 +270,28 @@ class Granter:
             for role in self._session_roles(order):
                 self._client.delete(f"{roles}/{role.name}", uid=role.uid)
             return "revoked"
+        details = []
+        for mode in (OBSERVE, CCHIA):  # the session's own rights first, then CCHIA's
+            details.append(self._grant_mode(order, mode, expires_at))
+            if details[-1] not in DONE:
+                return details[-1]
+        return "granted" if "granted" in details else ALREADY_GRANTED
+
+    def _grant_mode(self, order: Order, mode: str, expires_at: int) -> str:
+        """Create the session's Role of ``mode`` (observe or cchia), then its binding."""
+        namespace = order.target.namespace
         try:
-            self._create_role(order, expires_at)
+            self._create_role(order, mode, expires_at)
         except Conflict:
             # A retried grant (W5): the Role is the session's exactly, or nothing is bound.
-            if not self._same(roles, self._role(order, expires_at)):
+            if not self._same(roles_path(namespace), self._role(order, mode, expires_at)):
                 return ROLE_MISMATCH
         try:
-            self._create(order, OBSERVE, expires_at)
+            self._create(order, mode, expires_at)
         except Conflict:
-            expected = self._binding(order, OBSERVE, expires_at)
-            return ALREADY_GRANTED if self._same(collection, expected) else BINDING_MISMATCH
+            expected = self._binding(order, mode, expires_at)
+            same = self._same(bindings_path(namespace), expected)
+            return ALREADY_GRANTED if same else BINDING_MISMATCH
         return "granted"
 
     def _grant_contain(self, order: Order, expires_at: int) -> GrantOutcome:
@@ -362,8 +378,9 @@ class Granter:
         roles = roles_path(order.target.namespace)
         bindings = self._session_bindings(order)
         modes = {mode_of(binding.role) for binding in bindings} - {None}
-        if not modes:
-            return GrantOutcome(False, NOTHING_TO_REGRANT)  # no Role without a binding to use it
+        if not modes - {CCHIA}:
+            # No Role without a binding to use it, nor CCHIA's rights without the session's own.
+            return GrantOutcome(False, NOTHING_TO_REGRANT)
         scope: ContainScope | None = None
         held: str | None = None
         refusal: str | None = None
@@ -378,13 +395,13 @@ class Granter:
             refusal = SCOPE_CHANGED
         for role in self._session_roles(order):
             mode = role_mode(role.name)
-            if mode not in modes:
+            if mode is None or mode not in modes:
                 continue  # a Role is made fresh only for the binding of its mode
             self._client.delete(f"{roles}/{role.name}", uid=role.uid)
             if mode == CONTAIN and scope is not None:
                 self._client.create(roles, self._contain_role(order, scope, expires_at, held))
             else:
-                self._create_role(order, expires_at)
+                self._create_role(order, mode, expires_at)
         regranted = False
         for binding in bindings:
             mode = mode_of(binding.role)
@@ -481,16 +498,18 @@ class Granter:
         )
         return ALREADY_GRANTED if same else BINDING_MISMATCH
 
-    def _role(self, order: Order, expires_at: int) -> dict[str, Any]:
-        return session_role(
+    def _role(self, order: Order, mode: str, expires_at: int) -> dict[str, Any]:
+        """The session's Role of ``mode``, observe or cchia (contain's: ``_contain_role``)."""
+        return (cchia_role if mode == CCHIA else session_role)(
             session_id=order.session_id,
             namespace=order.target.namespace,
             target_pod=order.target.name,
             expires_at=expires_at,
         )
 
-    def _create_role(self, order: Order, expires_at: int) -> None:
-        self._client.create(roles_path(order.target.namespace), self._role(order, expires_at))
+    def _create_role(self, order: Order, mode: str, expires_at: int) -> None:
+        role = self._role(order, mode, expires_at)
+        self._client.create(roles_path(order.target.namespace), role)
 
     def _session_roles(self, order: Order) -> list[ListedBinding]:
         """The session's Roles: labelled with its session and named as one of its Roles."""

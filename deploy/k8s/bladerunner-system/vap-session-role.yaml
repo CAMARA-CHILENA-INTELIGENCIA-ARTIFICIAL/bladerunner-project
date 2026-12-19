@@ -1,6 +1,6 @@
-# The shape of a session's Roles: br-<session>-observe (TASK-014, E5; diseño D6) and
-# br-<session>-contain (ADR-015 items 5 and 6). It applies to every role named
-# br-hs-<16 hex>-(observe|contain), labelled with a session or with a mode (a Role with only
+# The shape of a session's Roles: br-<session>-observe (TASK-014, E5; diseño D6),
+# br-<session>-contain (ADR-015 items 5 and 6) and br-<session>-cchia (ADR-017 item 2). It applies to every role named
+# br-hs-<16 hex>-(observe|contain|cchia), labelled with a session or with a mode (a Role with only
 # bladerunner.io/mode=contain is a parameter of bladerunner-isolation-policy and would block every
 # contain grant in its namespace, ADR-016 item 3), and to every role the granter creates, whatever
 # its name (the granter holds escalate on roles, which this policy bounds).
@@ -21,7 +21,12 @@
 #   isolation form, ADR-016 item 2), if present, is on a contain Role with a Deployment and has the
 #   shape of a hash. An owner whose
 #   annotation is absent has no rule (a Deployment needs its ReplicaSet, an HPA its Deployment).
-#   Each rule is read as "group|resource|verbs|names" and the list must equal the expected one.
+#   Each rule is read as "group|resource|verbs|names" and the list must equal the expected one;
+# - cchia: hold exactly, in this order, four rules of get and list (no watch, no write) on what
+#   CCHIA's collectors read in the namespace: pods; deployments, statefulsets, daemonsets and
+#   replicasets; cronjobs and jobs; roles and rolebindings. Never secrets, configmaps, logs or
+#   exec. No resourceNames: a list names no object. src/bladerunner/k8s/session_rbac.py
+#   (CCHIA_RULES) makes them, and tests/test_k8s_manifests.py checks that both agree.
 # The RoleBinding that refers to it is checked by bladerunner-session-rolebinding. An evaluation
 # error denies (failurePolicy Fail).
 apiVersion: admissionregistration.k8s.io/v1
@@ -41,7 +46,7 @@ spec:
   matchConditions:
     - name: session-role-or-granter
       expression: >-
-        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-(observe|contain)$') ||
+        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$') ||
         (has(object.metadata.labels) && 'bladerunner.io/session' in object.metadata.labels) ||
         (has(object.metadata.labels) && 'bladerunner.io/mode' in object.metadata.labels) ||
         request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
@@ -55,7 +60,8 @@ spec:
         'bladerunner.io/session' in variables.labels ? variables.labels['bladerunner.io/session'] : ''
     - name: mode
       expression: >-
-        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-contain$') ? 'contain' : 'observe'
+        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-contain$') ? 'contain' :
+        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-cchia$') ? 'cchia' : 'observe'
     - name: pod
       expression: >-
         'bladerunner.io/target-pod' in variables.annotations ?
@@ -96,12 +102,12 @@ spec:
     - expression: >-
         variables.session.matches('^hs-[0-9a-f]{16}$') &&
         object.metadata.name == 'br-' + variables.session + '-' + variables.mode &&
-        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-(observe|contain)$') &&
+        object.metadata.name.matches('^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$') &&
         'bladerunner.io/mode' in variables.labels &&
         variables.labels['bladerunner.io/mode'] == variables.mode
       message: >-
-        a session role is named br-<session>-observe or br-<session>-contain and carries its
-        session and mode labels
+        a session role is named br-<session>-observe, br-<session>-contain or br-<session>-cchia
+        and carries its session and mode labels
     - expression: >-
         variables.pod.matches('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
       message: a session role names its target pod
@@ -143,6 +149,24 @@ spec:
       message: >-
         a contain role holds exactly the rules of its target pod, owners and isolation policy,
         each with one group, one resource and one resourceName (none for create)
+    - expression: >-
+        variables.mode != 'cchia' || (
+        size(variables.rules) == 4 &&
+        variables.rules.all(r,
+          has(r.apiGroups) && has(r.resources) &&
+          has(r.verbs) && r.verbs == ['get', 'list'] &&
+          !has(r.resourceNames) && !has(r.nonResourceURLs)) &&
+        variables.rules[0].apiGroups == [''] &&
+        variables.rules[0].resources == ['pods'] &&
+        variables.rules[1].apiGroups == ['apps'] &&
+        variables.rules[1].resources == ['deployments', 'statefulsets', 'daemonsets', 'replicasets'] &&
+        variables.rules[2].apiGroups == ['batch'] &&
+        variables.rules[2].resources == ['cronjobs', 'jobs'] &&
+        variables.rules[3].apiGroups == ['rbac.authorization.k8s.io'] &&
+        variables.rules[3].resources == ['roles', 'rolebindings'])
+      message: >-
+        a cchia role holds exactly get and list on pods, workloads, jobs, roles and rolebindings,
+        with no resourceName
     - expression: >-
         !('bladerunner.io/pod-template-hash' in variables.annotations) || (
         variables.mode == 'contain' && variables.deployment != '' &&

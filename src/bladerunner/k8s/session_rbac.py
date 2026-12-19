@@ -7,7 +7,8 @@ The granter creates one RoleBinding per session and mode in the target's namespa
 
 * ``observe`` binds the session's own Role ``br-<session>-observe`` (``session_role``, E5) to
   the controller's ServiceAccount, ``contain`` binds the session's own Role
-  ``br-<session>-contain`` (``contain_role``, ADR-015 item 5) to the actuator's;
+  ``br-<session>-contain`` (``contain_role``, ADR-015 item 5) to the actuator's, ``cchia`` binds
+  ``br-<session>-cchia`` (``cchia_role``, ADR-017 item 2) to ``bladerunner-cchia``'s;
 * the labels ``bladerunner.io/session`` and ``bladerunner.io/mode``;
 * the annotations ``bladerunner.io/target-pod`` (the session's pod) and
   ``bladerunner.io/expires-at`` (RFC 3339, UTC, to the second), which the granter copies from
@@ -33,6 +34,11 @@ does not exist has no rule. The names and uids are annotations of the Role, and 
 (``bladerunner.io/pod-template-hash``, ADR-016 item 2): with it admission accepts the wide
 selector for that session, without it only the narrow one.
 
+The cchia Role (ADR-017 item 2) is created with the observe one at each open and has its expiry:
+``get`` and ``list``, in the target's namespace, on what CCHIA's collectors read (``CCHIA_RULES``).
+``list`` takes no ``resourceNames``, so it names no object; never ``secrets``, ``configmaps``, logs,
+exec, ``watch`` or a verb that writes. Its account has no right outside a session.
+
 The admission policies ``bladerunner-session-rolebinding`` and ``bladerunner-session-role``
 refuse any other shape, and any ``expires-at`` more than 8 hours after the object's
 ``creationTimestamp``. This module only builds and reads the objects; it does no I/O.
@@ -47,7 +53,9 @@ from typing import Any, Final
 
 OBSERVE: Final = "observe"
 CONTAIN: Final = "contain"
-MODES: Final = (OBSERVE, CONTAIN)
+CCHIA: Final = "cchia"
+MODES: Final = (OBSERVE, CONTAIN, CCHIA)
+_CLUSTER_ROLE_MODES: Final = (OBSERVE, CONTAIN)  # the modes that once had a cluster role
 SESSION_LABEL: Final = "bladerunner.io/session"
 MODE_LABEL: Final = "bladerunner.io/mode"
 TARGET_POD_ANNOTATION: Final = "bladerunner.io/target-pod"
@@ -61,7 +69,19 @@ TEMPLATE_HASH_ANNOTATION: Final = "bladerunner.io/pod-template-hash"
 CALICO_GROUP: Final = "crd.projectcalico.org"
 SESSION_ROLE_PREFIX: Final = "bladerunner-session-"
 SYSTEM_NAMESPACE: Final = "bladerunner-system"
-SUBJECTS: Final = {OBSERVE: "bladerunner-controller", CONTAIN: "bladerunner-actuator"}
+SUBJECTS: Final = {
+    OBSERVE: "bladerunner-controller",
+    CONTAIN: "bladerunner-actuator",
+    CCHIA: "bladerunner-cchia",
+}
+# What the collectors kubectl-workloads and kubectl-rbac (its namespaced part) read: each rule's API
+# group and its resources, in the order the ``bladerunner-session-role`` policy compares them.
+CCHIA_RULES: Final = (
+    ("", ("pods",)),
+    ("apps", ("deployments", "statefulsets", "daemonsets", "replicasets")),
+    ("batch", ("cronjobs", "jobs")),
+    ("rbac.authorization.k8s.io", ("roles", "rolebindings")),
+)
 RBAC_GROUP: Final = "rbac.authorization.k8s.io"
 RBAC_BASE: Final = f"/apis/{RBAC_GROUP}/v1"
 
@@ -71,7 +91,7 @@ _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
-_SESSION_ROLE: Final = re.compile(r"^br-hs-[0-9a-f]{16}-(observe|contain)$")
+_SESSION_ROLE: Final = re.compile(r"^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$")
 _TEMPLATE_HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")
 
 
@@ -86,7 +106,7 @@ def isolation_name(session_id: str) -> str:
 
 
 def is_session_role(name: object) -> bool:
-    """Whether ``name`` is the name of a session's Role: ``br-<session>-(observe|contain)``."""
+    """Whether ``name`` is the name of a session's Role: ``br-<session>-(observe|contain|cchia)``."""
     return type(name) is str and _SESSION_ROLE.fullmatch(name) is not None
 
 
@@ -112,7 +132,7 @@ def mode_of(role: str) -> str | None:
     found = role_mode(role)
     if found is not None:
         return found
-    for mode in MODES:
+    for mode in _CLUSTER_ROLE_MODES:
         if role == role_of(mode):
             return mode
     return None
@@ -198,6 +218,24 @@ def session_role(
                 "resourceNames": [target_pod],
             }
             for resource, verb in (("pods/ephemeralcontainers", "patch"), ("pods/log", "get"))
+        ],
+    }
+
+
+def cchia_role(
+    *, session_id: str, namespace: str, target_pod: str, expires_at: int
+) -> dict[str, Any]:
+    """The cchia Role of ``session_id`` (ADR-017 item 2): ``get`` and ``list`` on ``CCHIA_RULES``."""
+    _check_parts(session_id, namespace, target_pod, expires_at)
+    return {
+        "apiVersion": f"{RBAC_GROUP}/v1",
+        "kind": "Role",
+        "metadata": _metadata(
+            role_name(session_id, CCHIA), session_id, CCHIA, namespace, target_pod, expires_at
+        ),
+        "rules": [
+            {"apiGroups": [group], "resources": list(resources), "verbs": ["get", "list"]}
+            for group, resources in CCHIA_RULES
         ],
     }
 

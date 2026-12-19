@@ -1,7 +1,8 @@
 # The granter (ADR-014, D5; ADR-015 item 5): in each huntable namespace it creates and deletes
 # the session RoleBindings and the session's Roles: br-<session>-observe (TASK-014, E5: two rules
-# that name the target pod only) and br-<session>-contain (ADR-015: rules that name the target pod,
-# its owners and the session's isolation policy). Never update or patch: a TTL extension deletes
+# that name the target pod only), br-<session>-contain (ADR-015: rules that name the target pod,
+# its owners and the session's isolation policy) and br-<session>-cchia (ADR-017: get and list for
+# CCHIA's collectors). Never update or patch: a TTL extension deletes
 # and creates again (regrant).
 # - roles: escalate is the API's minimum to create a Role with rights the granter does not hold;
 #   holding them instead would let the granter read the log of, attach to and patch every pod of
