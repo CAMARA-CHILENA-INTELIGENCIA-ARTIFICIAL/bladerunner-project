@@ -6,6 +6,20 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `policies/detectors.json` and its schema (TASK-026, ADR-012 amendment): the pattern the
+  deterministic detectors compare evidence with (honeytokens by file path and canary endpoint,
+  credential paths, expected behavior per workload, destructive commands, the exact paths of
+  interpreted rule programs). The policy loader reads it into `Policy.detectors` with
+  `parse_profile`, which refuses what the schema cannot say (`detectors.json: ...`), so it is part
+  of the policy hash; `deploy/kind/up.sh`, the controller and engine mounts and
+  `docs/deployment.md` ship it with the rest of the policy.
+- Deterministic detector base (`bladerunner.hunt.detectors`, TASK-026): verdicts that are
+  detected, no evidence or not detected (never clean), always cite stored events by hash and have
+  one canonical form; an incremental evidence reader anchored to a head or a sealed manifest that
+  verifies the chain and stops on tampering; coverage per sensor generation with a heartbeat
+  proof; detector 1 (credential and honeytoken access) and detector 2 (destructive commands,
+  fail closed). Their runner and the binding of verdicts to proposals are not wired yet.
+  `SECURITY.md` lists what they cover and their remaining risks.
 - The pins of rung 1 (TASK-016, `k8s/pins.py`; ADR-013 items 1 and 5, ADR-016 items 5 and 9):
   `pin_deployment` (`spec.paused: true`) and `pin_hpa` (`selectPolicy: Disabled` in both
   directions) record the prior value in the annotation `bladerunner.io/pin-<session>`, in the

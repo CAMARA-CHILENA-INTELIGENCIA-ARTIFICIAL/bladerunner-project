@@ -449,6 +449,86 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   (`replacement_not_covered`, also in `action_finished`; measured on kind: the replacement reached
   the peer), not prevented. The suspect needs no API right for this.
 
+## Deterministic detectors (TASK-026)
+
+The detectors of `bladerunner.hunt.detectors` compare a session's stored evidence with the
+profile in `policies/detectors.json`, which the policy loader reads and hashes with the rest of
+the policy (ADR-012 amendment). Their verdicts are `detected`, `no_evidence` or `not_detected`;
+there is no `clean`. The runner that writes their verdicts into a session, and the binding of a
+proposal's verdicts to them, are not wired yet; until they are, every corroboration is still the
+proposer's claim.
+
+- **Coverage in M1.** The detectors read process command lines sampled every 2 s and TCP sockets
+  only. File access, UDP, environment variables and API calls are not observed and are reported
+  as no evidence, and so are short-lived commands. The evidence reader always checks the hash
+  chain against a head its caller holds or a manifest hash kept outside the evidence.
+- **Honeytokens and paths.** Honeytokens are recognized by file path and canary endpoint, never
+  by value. A path is compared after removing `//` and `/./` and resolving `/run` as `/var/run`
+  and `/proc/<pid>/root`; a path with `..`, a shell pattern, or one that goes through
+  `/proc/<pid>/cwd`, `fd` or `map_files` or `/dev/fd` is no evidence. Symbolic links the suspect
+  creates are not followed. A relative path is resolved against the process's working folder
+  unless the command line changes it; one that cannot be resolved and could name a credential is
+  no evidence. Running the command inside a folder under a credential path makes its plain words
+  count as paths in that folder. A folder above a credential or a honeytoken counts as access to
+  it, except `/` and `/var`, which are no evidence. An argv item the redaction replaced is no
+  evidence.
+- **Explicit and inherited credentials.** A destructive command counts its credential as
+  explicit, not inherited, only when every explicit credential option it gives (an abbreviation
+  of one counts as that option) names a credential path the workload's profile expects. A
+  profile must never list an ambient credential (such as the service-account token) as expected,
+  and a workload's expected credential paths must be read-only mounts: a workload able to write
+  under them can name a file there that points to an inherited credential.
+- **The workload.** It is chosen by namespace and pod labels: a suspect that can relabel its pod
+  (API rights to patch pods) can move to another workload's pattern, so labels must be taken when
+  the session opens.
+- **Vocabulary.** A destructive HTTP call made with curl or wget is not in the default
+  vocabulary; a token read by path is covered by the credential-path rule.
+- **Detector 2 fails closed.** It says not detected only when every command a command line runs
+  ends in a program whose arguments it understands: a program of one of its rules, or one of a
+  short, fixed list of programs that run no other program, named bare or by a path in a system
+  folder (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, `/usr/local/bin`, `/usr/local/sbin`) or by an
+  exact path the profile lists. Shells are read only with `-c` and flags that load no startup
+  file: `sh`, `dash` and `ash` as they are, `bash` only with `--norc`; `zsh` is always no evidence
+  (it always reads `/etc/zshenv`), and so are `ksh` and other shells. An interpreter is read only
+  when `python` runs, with `-I` or `-s`, a rule program's script at an exact path the profile
+  lists (`interpreted_paths`; the profile is refused if such a path's file name is not one of a
+  rule's programs); never a module, another script, or a flag that reads code from standard input
+  or a session. A rule script run directly or by its bare name must carry `-I` in its `#!` line;
+  otherwise the interpreter its kernel starts may load the user site, which only the sensor's
+  poll of the child process can show. Any other program, wrapper option it does not parse, or
+  variable set on the command line other than a few harmless ones (`LANG`, `LANGUAGE`, `LC_*`,
+  `TZ`, `TERM`, `COLUMNS`, `LINES`, `NO_COLOR`) is no evidence. A command line that names a rule's
+  program anywhere, even inside an argument and after removing quotes, backslashes and Unicode
+  look-alikes, and is not detected, is no evidence too, unless the name is only the program of the
+  one command the line runs, parsed whole. For kubectl that holds only in the exact shape
+  `kubectl [global option with a value]* <read-only command>` (`get`, `describe`, `logs`,
+  `explain`, `api-resources`, `api-versions`, `version`, `top`, `cluster-info`, `auth can-i`,
+  `config view`), or a rule's verb with every option the rule names.
+- **Remaining risks.** (1) The process can rewrite its own command line or run a renamed binary,
+  and the executable path is not compared with it. (2) The process environment is not read:
+  `PATH`, `HOME`, `BASH_ENV`, `ENV`, `PS4`, `SHLVL`, `KUBECONFIG`, `KUBERC`, `PYTHON*` or `LD_*`
+  inherited rather than set on the line are not seen. (3) With a writable root, or a writable
+  folder of a rule script (with `-s` it stays on the import path), the suspect can rewrite the
+  programs and modules the detector treats as understood (`/usr/bin/*`, the rule scripts and
+  their folders, `site-packages`). (4) A kubectl configuration in the suspect's home (kuberc
+  aliases and defaults, a kubeconfig with an `exec` credential plugin, its own server or proxy)
+  cannot be seen: only the exact read-only shape keeps it from turning a destructive action into
+  not detected, and the plugin is seen only as a process of its own. (5) Detector 2 does not
+  cover kubectl sending the inherited credential to another server (`--server`, `--token`, a
+  kubeconfig) inside the read-only shape: credential exfiltration is outside the
+  destructive-action rules. (6) An action taken through a library or a raw socket by a process
+  the detector already understands, with no distinctive command, is not seen. (7) Processes
+  shorter than the sensor's 2 s poll may not be seen at all, including a kubeconfig `exec` plugin
+  and the interpreter started by a rule script's `#!` line. (8) Observations are not tied to the
+  sensor that made them, and sensor names are not checked against the session. (9) Coverage is
+  assessed per window, so a window must start at the session's first event for a DEGRADED sensor
+  to stay degraded. (10) Endpoints are compared only with the addresses the profile lists: the
+  API server's endpoint addresses and the canary's pod address must be listed too. Benign
+  workloads therefore produce more no-evidence answers; that is preferred to a false not
+  detected.
+- **Rungs 3 and 4** still count verdicts declared by the proposer and signed by a person;
+  counting only detector-bound verdicts there comes with M2.
+
 ## Control-plane deployment
 
 The controller, engine, granter and actuator processes and their two sockets are described in
