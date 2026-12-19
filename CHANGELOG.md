@@ -9,13 +9,19 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - The pins of rung 1 (TASK-016, `k8s/pins.py`; ADR-013 items 1 and 5, ADR-016 items 5 and 9):
   `pin_deployment` (`spec.paused: true`) and `pin_hpa` (`selectPolicy: Disabled` in both
   directions) record the prior value in the annotation `bladerunner.io/pin-<session>`, in the
-  same JSON patch, which tests that value (or the resource version when the field is omitted);
-  a pin already made is not written again. `pin_replicaset` writes nothing and declares why
+  same JSON patch, which tests that value (against `null` when the field is omitted, never the
+  resource version), and answer a `PinResult` with the prior value for the session's evidence. A
+  record already there is `*_pin_present` only while the object holds the pinned value, else
+  `*_pin_reverted`, and nothing is written. `pin_replicaset` writes nothing and declares why
   (`pin_replicaset_not_admitted`, `pin_replicaset_ineffective_notready`). `release_deployment`
-  and `release_hpa` restore the prior value once and never overwrite one changed since
-  (`*_pin_changed`); the HPA's is not admitted yet. Kind test K9
-  (`tests/integration/test_pins_kind.py`): the pins hold a template change and an HPA
-  scale-down. `deploy/kind/up.sh` installs metrics-server v0.9.1, pinned by digest.
+  and `release_hpa` take the prior value from their caller, stop on a record that disagrees with
+  it (`*_release_record_mismatch`), restore it once, never overwrite a value changed since
+  (`*_pin_changed`) and are done only once the API's answer holds it; the HPA's release is not
+  admitted yet (`hpa_release_failed`). No verb raises for what the API answers: a 404 is
+  `*_not_applicable`, a 409 or 422 gets one retry after a new read, then a failure code. Kind test
+  K9 (`tests/integration/test_pins_kind.py`): the pins hold a template change and an HPA
+  scale-down, an HPA with no behaviour is pinned, and a pin undone by the namespace's owner is read
+  back as reverted. `deploy/kind/up.sh` installs metrics-server v0.9.1, pinned by digest.
 - `deploy/kind/up.sh` compares the whole spec of every admission policy and binding of the
   product with the rendered manifest, the API server's defaults aside (`scripts/k8s_admission.py`):
   a `matchCondition` or validation another field manager added survives a server-side apply, and

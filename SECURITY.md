@@ -319,8 +319,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     namespaces, which `deploy/kind/up.sh` checks. Members of `system:masters` are exempt from both,
     so a person can still release by hand; kind's own administrator (`kubeadm:cluster-admins`) is
     not a member and impersonates the group (`--as=<name> --as-group=system:masters`). The
-    exemption therefore reaches anyone who may impersonate groups (`impersonate` on `groups`, today
-    only `cluster-admin`): any future role with that right is exempt too, and the audit log records
+    exemption therefore reaches anyone who may impersonate groups (`impersonate` on `groups`; on
+    kind with its default roles, only `cluster-admin`, and other clusters may grant it to other
+    roles): any future role with that right is exempt too, and the audit log records
     the real user next to the impersonated one. Before M2 the target cluster must be checked to
     allow `--as-group=system:masters` (some managed providers restrict it); if it does not, a
     configurable break-glass group needs an ADR, not a name fixed in the YAML. What they
@@ -341,17 +342,27 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     `isolate_network` on its own yet;
   - the pins (`k8s/pins.py`, measured on kind, K9): a paused Deployment held a template change
     and a pinned HPA a scale-down made by the administrator, while the control Deployment lost its
-    pods to each. They do not hold a change of `spec.replicas` by hand or another autoscaler, nor a
-    resume. The ReplicaSet is never pinned: the pod deletion cost is not admitted, and on a pod
-    that is not Ready it would not protect it anyway (`pin_replicaset_not_admitted`,
-    `pin_replicaset_ineffective_notready`). Each pin records the prior value in the annotation
-    `bladerunner.io/pin-<session>` of the object, which anyone with rights on that object can
-    edit: a release restores only a value of the recorded shape and never one changed since the
-    pin, but a forged record can make it leave a Deployment paused or set the HPA's policies to
-    other valid values. The release of the HPA pin is refused today by
-    `bladerunner-actuator-writes`, which admits only the pin, until the admission of ADR-016
-    item 9 (the prior behaviour kept by the granter in the contain Role) exists; a person
-    releases it with the runbook;
+    pods to each. They do not hold a change of `spec.replicas` by hand or another autoscaler;
+  - the pins can be undone during the session by anyone with rights on the objects (measured on
+    kind): a resume of the Deployment and an edit of the HPA's `behavior` are admitted, as for the
+    isolation: declared and detectable, not prevented. A pin retried after that answers
+    `*_pin_reverted`, never `*_pin_present` (a pin is said in place only while the object holds the
+    pinned value, read back from the API's answer), and the session's repeated verification
+    (ADR-016 item 7, not built yet) will report `pin_reverted`. The ReplicaSet is never pinned: the
+    pod deletion cost is not admitted, and on a pod that is not Ready it would not protect it
+    anyway (`pin_replicaset_not_admitted`, `pin_replicaset_ineffective_notready`);
+  - each pin records the prior value in the annotation `bladerunner.io/pin-<session>` of the
+    object, which anyone with rights on that object can write, before the pin too (the session id
+    is in the sensor's name). The record is never trusted: the pin answers the prior value it read,
+    for the session's evidence (the engine's wiring to the evidence comes with `suspend`); a release takes that value from its caller,
+    and a record that disagrees with it, or none while the object is still pinned, stops the
+    release with `*_release_record_mismatch` and nothing written. A record written before the pin
+    is answered `*_pin_reverted`, never as a pin in place. The release of the HPA pin is refused
+    today by `bladerunner-actuator-writes`, which admits only the pin, until the admission of
+    ADR-016 item 9 (the prior behaviour kept by the granter in the contain Role) exists: the verb
+    answers `hpa_release_failed` (no exception, so the rest of a release goes on), and a person
+    releases it with the runbook. `pin_hpa` is not wired to `suspend` until that admission
+    exists;
   - the actuator may remove the target's quarantine label, or change its value, while it holds
     the grant: that undoes the isolation. It is no more than the `delete` it already holds on
     `br-<session>-isolate`, and it ends at revoke or at the reaper;
