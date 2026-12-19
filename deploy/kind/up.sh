@@ -25,6 +25,13 @@ k apply --server-side --force-conflicts -f "$(native "$work/calico.yaml")" >/dev
 k -n kube-system rollout status ds/calico-node --timeout=300s
 k -n kube-system rollout status deploy/calico-kube-controllers --timeout=300s
 k wait --for=condition=Ready nodes --all --timeout=300s
+# 1b. metrics-server, so an HPA acts (K9, TASK-016): the spike's vendored manifest, its image by
+# the pinned digest, checked the same way.
+"$KUBECTL" kustomize --load-restrictor LoadRestrictionsNone "$(native "$KIND_DIR/metrics-server")" \
+  > "$work/metrics-server.yaml"
+"$PYTHON" -I "$REPO_DIR/scripts/k8s_pins.py" "$(native "$PINS")" --rendered "$(native "$work/metrics-server.yaml")"
+k apply --server-side --force-conflicts -f "$(native "$work/metrics-server.yaml")" >/dev/null
+k -n kube-system rollout status deploy/metrics-server --timeout=300s
 
 # 2. The bladerunner image, built here and loaded into the node. kind imports it with ctr, which
 # names its digest ref import-<date>@..., so the CRI could not resolve bladerunner@<digest>: the
