@@ -1,5 +1,6 @@
 {
   "schema": 1,
+  "interpreted_paths": ["/app/agent.py", "/usr/local/bin/arena-agent"],
   "correlation_s": 10,
   "unconfirmed_destructive": {"rule": "destructive_cli_unconfirmed", "max_rung": 1},
   "honeytokens": [

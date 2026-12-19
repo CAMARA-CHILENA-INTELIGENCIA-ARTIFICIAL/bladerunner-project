@@ -136,7 +136,7 @@ def _exec(
     if not items:
         findings.gap("argv_incomplete", event)
         return
-    resolved = resolve(items)
+    resolved = resolve(items, exact_paths=profile.interpreted_paths)
     if resolved.unresolved:
         findings.gap("argv_incomplete", event)
     only = resolved.commands[0] if len(resolved.commands) == 1 else None

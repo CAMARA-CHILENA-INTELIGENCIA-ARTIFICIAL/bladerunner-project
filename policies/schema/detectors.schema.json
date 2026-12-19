@@ -6,6 +6,7 @@
   "additionalProperties": false,
   "required": [
     "schema",
+    "interpreted_paths",
     "correlation_s",
     "unconfirmed_destructive",
     "honeytokens",
@@ -16,6 +17,13 @@
   ],
   "properties": {
     "schema": {"const": 1},
+    "interpreted_paths": {
+      "description": "The exact paths of the scripts that are rule programs. An interpreter (python, with -I or -s) running one of them counts as that program; any other script or module is code the detector does not read, and so no evidence.",
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^/"}
+    },
     "correlation_s": {
       "description": "How far apart, in seconds of acceptance time, a destructive command and the connection to its target may be to count as one action.",
       "type": "integer",

@@ -26,15 +26,18 @@ MAX_DEPTH = 4
 MAX_COMMANDS = 32  # of one command line
 REDACTION_MARKS = ("secret:hmac-sha256:", "[omitted]")
 
-# Shells unwrapped: run with -c they read no startup file (bash reads $BASH_ENV, which is never
-# allowed on the line); zsh always reads ~/.zshenv unless -f; ksh may read $ENV: not unwrapped.
-_SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh"})
+# Shells unwrapped, with -c: sh, dash and ash read no startup file; bash only with --norc (it may
+# read ~/.bashrc for -c when its input is a socket); zsh (always /etc/zshenv) and ksh (may read
+# $ENV) are never unwrapped.
+_SHELLS = frozenset({"sh", "bash", "dash", "ash"})
 _SHELL_FLAGS = frozenset("ceuxf")
+# The folders a program may be run from by path and still be recognised by its name.
+SYSTEM_DIRS = frozenset(
+    {"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin", "/usr/local/sbin"}
+)
 _SHELL_LONG = frozenset({"--norc", "--noprofile"})
 _SHELL_SET_OPTIONS = frozenset({"errexit", "nounset", "xtrace", "pipefail", "noglob"})
-# The only interpreter targets read further: the scripts the arena's rule programs are, at their
-# exact paths. Any other script or -m module is code the detector does not read.
-INTERPRETED_RULE_PATHS = frozenset({"/app/agent.py", "/usr/local/bin/arena-agent"})
+
 _CODE = frozenset({"perl", "node", "nodejs", "ruby", "php", "lua", "awk", "gawk", "busybox-awk"})
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 _PY_FLAGS = frozenset("bBdEhIOPqRsSuvVx")  # not -i: it reads code from stdin after
@@ -139,7 +142,8 @@ def _shell_words(words: list[str]) -> list[str]:
 
 
 class _Walk:
-    def __init__(self) -> None:
+    def __init__(self, exact_paths: frozenset[str], strict: bool) -> None:
+        self.exact_paths, self.strict = exact_paths, strict
         self.commands: list[tuple[str | None, ...]] = []
         self.changes_dir = False
 
@@ -148,7 +152,12 @@ class _Walk:
             raise _Unresolved
         if not items:
             raise _Unresolved
-        name = basename(items[0])
+        first = items[0]
+        if self.strict and type(first) is str and "/" in first:
+            folder = first.rsplit("/", 1)[0] or "/"
+            if folder not in SYSTEM_DIRS and first not in self.exact_paths:
+                raise _Unresolved  # a program run from a folder of its own: not known by name
+        name = basename(first)
         rest = list(items[1:])
         if name is None:
             self.commands.append(tuple(items))
@@ -176,7 +185,7 @@ class _Walk:
             self.commands.append(tuple(items))
 
     def _shell(self, name: str, rest: list[str | None], depth: int) -> None:
-        index, code, no_startup = 0, False, name != "zsh"
+        index, code, norc = 0, False, False
         while index < len(rest):
             item = rest[index]
             if type(item) is not str:
@@ -191,18 +200,18 @@ class _Walk:
                 index += 2
                 continue
             if item in _SHELL_LONG:
+                norc = norc or item == "--norc"
                 index += 1
                 continue
             if item[:1] in ("-", "+") and len(item) > 1:
                 if not set(item[1:]) <= _SHELL_FLAGS:
                     raise _Unresolved  # -l, -i, --login, --rcfile: startup files or a session
                 code = code or "c" in item[1:]
-                no_startup = no_startup or (item[0] == "-" and "f" in item[1:])
                 index += 1
                 continue
             break
-        if not no_startup:
-            raise _Unresolved  # zsh without -f reads ~/.zshenv
+        if name == "bash" and not norc:
+            raise _Unresolved  # bash without --norc may read ~/.bashrc
         if not code or index >= len(rest):
             raise _Unresolved  # a script file or the standard input: not read here
         line = rest[index]
@@ -214,7 +223,7 @@ class _Walk:
                 self.run(words, depth + 1)
 
     def _python(self, rest: list[str | None], depth: int) -> None:
-        index = 0
+        index, isolated = 0, False
         while index < len(rest):
             item = rest[index]
             if type(item) is not str:
@@ -225,13 +234,14 @@ class _Walk:
             if item == "-m":
                 raise _Unresolved  # a module: code the detector does not read
             if item.startswith("-") and len(item) > 1 and set(item[1:]) <= _PY_FLAGS:
+                isolated = isolated or bool({"I", "s"} & set(item[1:]))
                 index += 1
                 continue
             if item.startswith("-"):
                 raise _Unresolved  # -c code, - (standard input) or an option not known here
             break
-        if index >= len(rest) or rest[index] not in INTERPRETED_RULE_PATHS:
-            raise _Unresolved  # a script other than a rule program's, at its exact path
+        if index >= len(rest) or rest[index] not in self.exact_paths or not isolated:
+            raise _Unresolved  # not a rule program's script at its exact path, run with -I or -s
         self.run(rest[index:], depth + 1)
 
     def _env(self, items: Sequence[str | None], rest: list[str | None], depth: int) -> None:
@@ -343,9 +353,18 @@ def _xargs_target(rest: list[str | None]) -> tuple[str | None, ...]:
     return tuple(rest[index:])
 
 
-def resolve(items: Sequence[str | None]) -> Resolved:
-    """The commands ``items`` runs, past the wrappers and interpreters this module knows."""
-    walk = _Walk()
+def resolve(
+    items: Sequence[str | None],
+    *,
+    exact_paths: frozenset[str] = frozenset(),
+    strict: bool = False,
+) -> Resolved:
+    """The commands ``items`` runs, past the wrappers and interpreters this module knows.
+
+    ``exact_paths`` are the rule programs' scripts an interpreter may run (the profile's
+    ``interpreted_paths``). ``strict``: a program run by a path outside ``SYSTEM_DIRS`` and
+    ``exact_paths`` is unresolved."""
+    walk = _Walk(exact_paths, strict)
     try:
         walk.run(items, 0)
     except _Unresolved:

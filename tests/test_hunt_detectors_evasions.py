@@ -366,14 +366,14 @@ def test_a_glued_short_explicit_option_is_that_option() -> None:
         (["sh", "-c", None], [], True),
         (["sh", None, "-c", "ls"], [], True),
         (["sh"], [], True),
-        (["python3", "--", "/app/agent.py"], ["/app/agent.py"], False),
+        (["python3", "--", "/app/agent.py"], [], True),  # no exact paths given, no -I
         (["python3", "-Wignore", "-Xdev", "/app/agent.py"], [], True),
         (["python3", "-i", "/app/agent.py"], [], True),
         (["python3", "-m", "http.server"], [], True),
         (["python3", "/tmp/w/ls"], [], True),
         (["bash", "-lc", "ls"], [], True),
-        (["zsh", "-c", "ls"], [], True),
-        (["zsh", "-f", "-c", "ls"], ["ls"], False),
+        (["zsh", "-c", "ls"], ["zsh"], False),  # never unwrapped: not understood
+        (["zsh", "-f", "-c", "ls"], ["zsh"], False),
         (["bash", "--norc", "--noprofile", "-eux", "-o", "pipefail", "-c", "ls"], ["ls"], False),
         (["python3", "-m"], [], True),
         (["python3", None], [], True),

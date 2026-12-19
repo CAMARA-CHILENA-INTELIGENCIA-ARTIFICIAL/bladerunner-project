@@ -40,7 +40,7 @@ MAX_CREDENTIAL_PATHS = 128
 MAX_APISERVER_ENDPOINTS = 16
 MAX_WORKLOADS = 256
 MAX_DESTRUCTIVE_RULES = 64
-MAX_PATHS = 16  # of a honeytoken
+MAX_PATHS = 16  # of a honeytoken, and interpreted rule paths
 MAX_ENDPOINTS = 16  # of a honeytoken, a workload or a rule's targets
 MAX_WORKLOAD_PATHS = 32
 MAX_PROGRAMS = 32
@@ -56,6 +56,7 @@ MAX_EVIDENCE_PATH = 4096  # the longest argv item the pod sensor keeps
 
 _TOP = (
     "schema",
+    "interpreted_paths",
     "correlation_s",
     "unconfirmed_destructive",
     "honeytokens",
@@ -392,6 +393,7 @@ class DetectorProfile:
     apiserver_endpoints: tuple[Endpoint, ...]
     workloads: tuple[Workload, ...]
     destructive_rules: tuple[DestructiveRule, ...]
+    interpreted_paths: frozenset[str] = frozenset()  # rule programs' scripts, at exact paths
 
     def workload_for(self, namespace: str, labels: Mapping[str, str]) -> Workload | None:
         """The one workload that selects the pod, or None: then it has no pattern."""
@@ -638,7 +640,13 @@ def parse_profile(document: object) -> DetectorProfile:
     )
     sensitive = _path_matches(top["credential_paths"], MAX_CREDENTIAL_PATHS, "credential_paths")
     _no_overlap(honeytokens, apiserver, workloads, sensitive)
+    interpreted = tuple(
+        _path(value, "interpreted_paths")
+        for value in _list(top["interpreted_paths"], 0, MAX_PATHS, "interpreted_paths")
+    )
+    _distinct(interpreted, "interpreted_paths")
     return DetectorProfile(
+        interpreted_paths=frozenset(interpreted),
         sha256=sha256,
         correlation_s=_int(
             top["correlation_s"], MIN_CORRELATION_S, MAX_CORRELATION_S, "correlation_s"

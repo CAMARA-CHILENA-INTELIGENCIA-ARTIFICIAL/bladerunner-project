@@ -74,7 +74,7 @@ def evaluate(
         if not items:
             findings.gap("argv_incomplete", event)
             continue
-        resolved = resolve(items)
+        resolved = resolve(items, exact_paths=profile.interpreted_paths, strict=True)
         if resolved.unresolved:
             findings.gap("command_unresolved", event)
         hit = False
