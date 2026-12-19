@@ -41,9 +41,10 @@ DEFAULT_SOCKET = "/run/bladerunner/control/control.sock"
 DEADLINE_S = 5.0
 # The controller's worst case for a start, part by part (tests/test_controller_operator.py sums
 # them): the wait behind another open (10 s), the engine's status (5 s), two lost sessions
-# declared and aborted (20 s), the open, the sensors' ready and a roll back's abort (15 s), the
+# declared and aborted (20 s), the open with its before-pass (25 s; the pass waits for its token and
+# its turn within its own deadline), the sensors' ready and a roll back's abort (10 s), the
 # attach's reads of the pod and its namespace (20 s), its 30 s wait for a retried grant, its last
-# patch and the read that confirms a lost answer (20 s): 120 s, and a margin. A start that still
+# patch and the read that confirms a lost answer (20 s): 140 s, and a margin. A start that still
 # outlasts it is reported with where to find the session (``hunt status``), never silently.
 START_DEADLINE_S = 150.0
 SIGNED_DEADLINE_S = 30.0  # the engine checks the signatures with ssh-keygen
