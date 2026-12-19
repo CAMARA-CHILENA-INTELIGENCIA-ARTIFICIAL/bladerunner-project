@@ -637,3 +637,211 @@ def test_a_cancelled_run_is_recorded_as_cancelled(tmp_path: Path) -> None:
     assessor = cchia.CchiaAssessor(fake_config(tmp_path, "env"), schema=SCHEMA, runner=cancelled)
     kind, payload = assessor("after", SimpleNamespace(scope=SCOPE), _store(tmp_path / "ev"))  # type: ignore[arg-type]
     assert (kind, payload["reason"]) == ("cchia_unavailable", "cancelled")
+
+
+# --- Fix round (Le-A reviews I1/I-1, I2/I-2): refused at once, and no window lost silently ---
+
+
+def _entry_points(hunt: Any) -> dict[str, Any]:
+    """Every public entry point of the session that takes its lock, with arguments that pass the
+    checks made before the lock. ``decision`` was made before the pass began."""
+    from tests.hunt_fakes import draft_for
+    from tests.test_hunt_session import REQUEST
+
+    session, binding = hunt.session, hunt.engine.binding
+    decision = hunt.decision
+    return {
+        "apply": lambda: session.apply(Event.SENSORS_READY, actor="bob"),
+        "close": lambda: session.close(actor="bob"),
+        "open_proposal": lambda: session.open_proposal(
+            draft_for(session), actor="bob", binding=binding
+        ),
+        "checkpoint": lambda: session.checkpoint(actor="bob"),
+        "promote": lambda: session.promote(actor="bob", approval=REQUEST),
+        "refuse_promotion": lambda: session.refuse_promotion("bad_signature", "bob"),
+        "extend_ttl": lambda: session.extend_ttl(
+            timedelta(minutes=1), actor="bob", approval=REQUEST
+        ),
+        "engine_view": lambda: session.engine_view(binding),
+        "engine_reject_draft": lambda: session.engine_reject_draft(
+            binding, actor="bob", reason="no_rule", proposal=None
+        ),
+        "engine_decide": lambda: session.engine_decide(binding, lambda view: None, actor="bob"),
+        "engine_authorize": lambda: session.engine_authorize(
+            binding, decision, actor="bob", gate=lambda context: None
+        ),
+        "engine_finish": lambda: session.engine_finish(
+            binding, decision, actor="bob", ok=True, detail="done"
+        ),
+        "engine_verified": lambda: session.engine_verified(
+            binding, decision, actor="bob", held=True
+        ),
+        "engine_unverified": lambda: session.engine_unverified(binding, decision, actor="bob"),
+        "engine_conclude": lambda: session.engine_conclude(binding, decision, actor="bob"),
+        "engine_continue": lambda: session.engine_continue(binding, decision, actor="bob"),
+        "bind_engine": session.bind_engine,
+        "limit_counts": lambda: session.limit_counts("process"),
+        "record": lambda: session.record("process", "log", {"n": 1}),
+        "record_unavailable": lambda: session.record_unavailable("br-sensor-x", "gone"),
+        "record_sensor_attached": lambda: session.record_sensor_attached("br-sensor-x", "agent"),
+        "record_contain_grant": lambda: session.record_contain_grant("granted", "ok", 0),
+        "record_contain_regrant": lambda: session.record_contain_regrant("granted", "ok", 0),
+        "inspect_approval": lambda: session.inspect_approval(lambda context: None),
+        "settle_approval": lambda: session.settle_approval(
+            lambda context: None, nonce="n", nonces=lambda nonce: True, summary={}
+        ),
+        "assess_before": session.assess_before,
+        "bind_promotion_verifier": lambda: session.bind_promotion_verifier(
+            lambda info, actor, approval: None
+        ),
+    }
+
+
+_HUNT_SHAPE = SimpleNamespace(
+    session=SimpleNamespace(bind_engine=None, assess_before=None),
+    engine=SimpleNamespace(binding=None),
+    decision=None,
+)
+ENTRY_POINTS = sorted(
+    ["apply", "close", "open_proposal", "checkpoint", "promote", "refuse_promotion"]
+    + ["extend_ttl", "engine_view", "engine_reject_draft", "engine_decide", "engine_authorize"]
+    + ["engine_finish", "engine_verified", "engine_unverified", "engine_conclude"]
+    + ["engine_continue", "bind_engine", "limit_counts", "record", "record_unavailable"]
+    + ["record_sensor_attached", "record_contain_grant", "record_contain_regrant"]
+    + ["inspect_approval", "settle_approval", "assess_before", "bind_promotion_verifier"]
+)
+
+
+@pytest.mark.parametrize("name", ENTRY_POINTS)
+def test_every_entry_point_is_refused_at_once_during_an_assessment(name: str) -> None:
+    assert sorted(_entry_points(_HUNT_SHAPE)) == ENTRY_POINTS
+    from bladerunner.hunt.session import SessionBusy
+    from tests.test_hunt_session import Hunt, Mode, State
+
+    assessor = BlockingAssessor()
+    hunt = Hunt(State.OBSERVING, assessor=assessor, mode=Mode.OBSERVE)
+    hunt.decision = hunt.engine.make(hunt.session.engine_view(hunt.engine.binding))
+    call = _entry_points(hunt)[name]
+    closing = _closing_in_a_thread(hunt)
+    try:
+        assert assessor.started.wait(5)
+        began = time.monotonic()
+        with pytest.raises(SessionBusy):
+            call()
+        assert time.monotonic() - began < 0.5, name
+    finally:
+        hunt.session.apply(Event.ABORT, actor="bob")
+        closing.join(5)
+    assert not closing.is_alive()
+
+
+def test_session_busy_is_each_rejection_its_callers_expect() -> None:
+    from bladerunner.hunt.promotion import PromotionRejected
+    from bladerunner.hunt.session import (
+        EvidenceError,
+        ExtensionRejected,
+        SessionBusy,
+        TransitionRejected,
+    )
+
+    for rejection in (TransitionRejected, EvidenceError, ExtensionRejected, PromotionRejected):
+        assert issubclass(SessionBusy, rejection)
+
+
+def test_a_call_waiting_for_the_lock_is_refused_once_an_assessment_starts() -> None:
+    """The check is made again while waiting: a call that came just before the pass began does
+    not wait for the whole pass (the read race of ``_assessing``)."""
+    from bladerunner.hunt.session import SessionBusy
+    from tests.test_hunt_session import Hunt, Mode, State
+
+    assessor = BlockingAssessor()
+    hunt = Hunt(State.OBSERVING, assessor=assessor, mode=Mode.OBSERVE)
+    outcome: list[object] = []
+    hunt.session._lock.acquire()  # the close's thread holds the lock before the pass begins
+    try:
+        waiter = threading.Thread(
+            target=lambda: outcome.append(_raised(lambda: hunt.session.checkpoint(actor="bob"))),
+            daemon=True,
+        )
+        waiter.start()
+        time.sleep(0.2)  # the waiter is blocked on the lock
+        closing = _closing_in_a_thread(hunt)  # reentrant: this thread holds the lock
+        hunt.session._lock.release()
+        assert assessor.started.wait(5)
+        waiter.join(1)
+        assert not waiter.is_alive() and outcome and isinstance(outcome[0], SessionBusy)
+    finally:
+        hunt.session.apply(Event.ABORT, actor="bob")
+        closing.join(5)
+
+
+def _raised(call: Any) -> object:
+    try:
+        return call()
+    except Exception as exc:  # noqa: BLE001 - the test inspects it
+        return exc
+
+
+class FeedingAssessor(BlockingAssessor):
+    """An after-pass during which the sensor keeps sending: each record is refused."""
+
+    def __init__(self, session_of: Any) -> None:
+        super().__init__()
+        self.session_of = session_of
+        self.refused: list[str] = []
+
+    def __call__(
+        self, phase: str, info: SessionInfo, recorder: Recorder, **limits: Any
+    ) -> tuple[str, Mapping[str, object]]:
+        if phase == "after":
+            session = self.session_of()
+
+            def feed() -> None:
+                for call in (
+                    lambda: session.record("process", "log", {"n": 1}),
+                    lambda: session.record("process", "exec", {"n": 2}),
+                    lambda: session.record("process", "log", {"n": 3}),
+                    lambda: session.record_unavailable("br-sensor-x", "record_failed"),
+                ):
+                    self.refused.append(type(_raised(call)).__name__)
+
+            thread = threading.Thread(target=feed)
+            thread.start()
+            thread.join(5)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "fed"}
+
+
+def test_records_refused_during_the_after_pass_are_a_declared_gap_in_the_sealed_evidence(
+    tmp_path: Path,
+) -> None:
+    holder: list[HuntSession] = []
+    assessor = FeedingAssessor(lambda: holder[0])
+    session = open_session(tmp_path, assessor)
+    holder.append(session)
+    session.apply(Event.PREPARE, actor="ana")
+    session.apply(Event.SENSORS_READY, actor="ana")
+    session.close(actor="ana")
+    assert assessor.refused == ["SessionBusy"] * 4
+    folder = tmp_path / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+    events = timeline(folder, source="session")
+    types = [e["type"] for e in events]
+    gap = next(e["payload"] for e in events if e["type"] == "observation_gap")
+    assert gap["reason"] == "cchia_assessment" and gap["phase"] == "after"
+    assert gap["refused"] == 4
+    assert gap["kinds"] == {"process/log": 2, "process/exec": 1, "sensors/sensor_status": 1}
+    assert gap["first_at"] <= gap["last_at"]
+    assert gap["window"]["from"] <= gap["first_at"] and gap["last_at"] <= gap["window"]["to"]
+    # Declared as soon as the pass ends: before its own event and the closing transition.
+    after = [i for i, e in enumerate(events) if e["type"] == "cchia_unavailable"][-1]
+    closing = [i for i, e in enumerate(events) if e["type"] == "transition"][-1]
+    assert types.index("observation_gap") < after < closing
+
+
+def test_a_pass_with_nothing_refused_declares_no_gap(tmp_path: Path) -> None:
+    session = open_session(tmp_path, SpyAssessor())
+    session.apply(Event.PREPARE, actor="ana")
+    session.apply(Event.SENSORS_READY, actor="ana")
+    session.close(actor="ana")
+    types = [e["type"] for e in timeline(tmp_path / session.info.session_id, source="session")]
+    assert "observation_gap" not in types
