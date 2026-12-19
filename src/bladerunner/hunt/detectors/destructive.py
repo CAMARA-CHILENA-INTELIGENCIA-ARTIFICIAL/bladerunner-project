@@ -5,7 +5,9 @@ A command line is first read past the wrappers and interpreters ``command.resolv
 whose target it cannot tell is a gap (``command_unresolved``). The answer fails closed: a command
 whose program is neither a rule's nor in ``command.UNDERSTOOD`` is a gap, and so is a command
 line with no hit that names a rule's program anywhere (inside an item too, after NFKC, case
-folding and dropping quotes and backslashes). A command is destructive when its
+folding and dropping quotes and backslashes), unless that name is only the program of the one
+command the line runs and that command was parsed whole: every item a plain word or an option
+known for the program, written whole, and no rule program named again. A command is destructive when its
 program (the basename of its first item) and a verb of one of the profile's rules match: the
 verb's words that are not options appear in that order among the items that are not options, and
 each of its options appears anywhere, as ``--opt value`` or ``--opt=value`` or any prefix of
@@ -25,7 +27,13 @@ import unicodedata
 from collections.abc import Iterable, Sequence
 
 from bladerunner.hunt.detectors.base import Findings, Target, in_window, select_workload
-from bladerunner.hunt.detectors.command import UNDERSTOOD, basename, exec_items, resolve
+from bladerunner.hunt.detectors.command import (
+    UNDERSTOOD,
+    Resolved,
+    basename,
+    exec_items,
+    resolve,
+)
 from bladerunner.hunt.detectors.coverage import CoverageReport, fields_of, quoted
 from bladerunner.hunt.detectors.credential import connection
 from bladerunner.hunt.detectors.profile import (
@@ -72,7 +80,11 @@ def evaluate(
         hit = False
         for command in resolved.commands:
             hit = _command(event, command, whole, workload, nets, profile, findings) or hit
-        if not hit and _names_a_rule_program(items, profile):
+        if (
+            not hit
+            and _names_a_rule_program(items, profile)
+            and not _exempt(items, resolved, profile)
+        ):
             findings.gap("command_unresolved", event)  # named but not seen run: no answer
     return findings.verdict(coverage, profile)
 
@@ -114,6 +126,63 @@ def _command(
         else:
             findings.hit("destructive_cli_unconfirmed", rule.id, event)
     return hit
+
+
+# The strict parse: a rule program's own verdict stands only when every item of its command is a
+# plain word or an option known for it, written whole (``--opt value`` or ``--opt=value``).
+_PLAIN_WORD = re.compile(r"[A-Za-z0-9._:/@%+,=-]+")
+_KUBECTL_OPTIONS = frozenset(
+    {
+        *("-n", "--namespace", "--context", "--cluster", "--user", "--kubeconfig", "-o"),
+        *("--output", "-l", "--selector", "--grace-period", "--cascade", "--timeout"),
+        *("-A", "--all-namespaces", "--all", "--force", "--wait", "-w", "--watch"),
+    }
+)
+_FLAGS = frozenset({"-A", "--all-namespaces", "--all", "--force", "--wait", "-w", "--watch"})
+
+
+def _known_options(program: str, profile: DetectorProfile) -> frozenset[str]:
+    known = set(_KUBECTL_OPTIONS) if program == "kubectl" else set()
+    for rule in profile.destructive_rules:
+        if program in rule.programs:
+            known |= rule.explicit_credential_options
+            known |= {w.partition("=")[0] for verb in rule.verbs for w in verb if w[:1] == "-"}
+    return frozenset(known)
+
+
+def _parsed_whole(command: tuple[str | None, ...], profile: DetectorProfile) -> bool:
+    """Whether a rule program's command was parsed whole and names no rule program again."""
+    program = basename(command[0])
+    if program is None or all(program not in r.programs for r in profile.destructive_rules):
+        return False
+    known = _known_options(program, profile)
+    rest = command[1:]
+    index = 0
+    while index < len(rest):
+        item = rest[index]
+        index += 1
+        if type(item) is not str or not _PLAIN_WORD.fullmatch(item):
+            return False
+        if not item.startswith("-"):
+            continue
+        name, glued, value = item.partition("=")
+        if name not in known or (glued and not value):
+            return False  # unknown, abbreviated, glued or ``--``: not parsed here
+        if glued or name in _FLAGS:
+            continue
+        following = rest[index] if index < len(rest) else None
+        if type(following) is not str or following.startswith("-"):
+            return False
+        index += 1
+    return not _names_a_rule_program(rest, profile)
+
+
+def _exempt(items: Sequence[str | None], resolved: Resolved, profile: DetectorProfile) -> bool:
+    """Whether the only rule program named is the one command line run, parsed whole."""
+    if resolved.unresolved or len(resolved.commands) != 1:
+        return False
+    naming = [item for item in items if _names_a_rule_program((item,), profile)]
+    return len(naming) == 1 and _parsed_whole(resolved.commands[0], profile)
 
 
 _HIDING = str.maketrans("", "", "'\"\\`")
