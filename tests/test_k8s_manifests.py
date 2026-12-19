@@ -858,9 +858,6 @@ def test_the_role_policy_admits_the_cchia_role_shape_only() -> None:
         "object.metadata.name.matches('^br-hs-[0-9a-f]{16}-contain$') ? 'contain' : "
         "object.metadata.name.matches('^br-hs-[0-9a-f]{16}-cchia$') ? 'cchia' : 'observe'"
     ) in cel["variables"]
-    # No validation that bounds a session role is skipped for cchia: only the two rule shapes are.
-    skipped = [v for v in cel["validations"] if v.startswith("variables.mode != ")]
-    assert len(skipped) == 4  # observe's rules, contain's annotations and rules, cchia's rules
 
 
 def test_the_rolebinding_policy_binds_the_cchia_role_to_the_cchia_account_only() -> None:
@@ -874,6 +871,54 @@ def test_the_rolebinding_policy_binds_the_cchia_role_to_the_cchia_account_only()
     assert "object.subjects[0].name == variables.subject" in text
     assert text.count("variables.mode in ['observe', 'contain', 'cchia']") == 2
     assert "['observe', 'contain']" not in text
+
+
+_AUTHOR = (
+    "request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'"
+)
+_DNS_NAME = "'^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$'"
+_EXPIRES = (
+    "'bladerunner.io/expires-at' in variables.annotations && "
+    "variables.annotations['bladerunner.io/expires-at'].matches("
+    "'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') && "
+    "timestamp(variables.annotations['bladerunner.io/expires-at']) <= "
+    "timestamp(object.metadata.creationTimestamp) + duration('8h')"
+)
+
+
+@pytest.mark.parametrize(
+    ("policy", "whole"),
+    [
+        pytest.param("bladerunner-session-role", _AUTHOR, id="role-author"),
+        pytest.param("bladerunner-session-role", _EXPIRES, id="role-expiry"),
+        pytest.param(
+            "bladerunner-session-role",
+            f"variables.pod.matches({_DNS_NAME})",
+            id="role-target-pod",
+        ),
+        pytest.param("bladerunner-session-rolebinding", _AUTHOR, id="rolebinding-author"),
+        pytest.param("bladerunner-session-rolebinding", _EXPIRES, id="rolebinding-expiry"),
+        pytest.param(
+            "bladerunner-session-rolebinding",
+            "'bladerunner.io/target-pod' in variables.annotations && "
+            f"variables.annotations['bladerunner.io/target-pod'].matches({_DNS_NAME})",
+            id="rolebinding-target-pod",
+        ),
+        pytest.param(
+            "bladerunner-session-rolebinding",
+            "has(object.subjects) && size(object.subjects) == 1 && "
+            "object.subjects[0].kind == 'ServiceAccount' && "
+            "object.subjects[0].namespace == 'bladerunner-system' && "
+            "object.subjects[0].name == variables.subject",
+            id="rolebinding-subject-namespace",
+        ),
+    ],
+)
+def test_no_mode_is_exempt_from_a_bound_of_a_session_role_or_binding(
+    policy: str, whole: str
+) -> None:
+    """Each bound is compared whole: ``variables.mode == 'cchia' || <bound>`` is another text."""
+    assert _cel(_policy_and_binding(policy)[0])["validations"].count(whole) == 1
 
 
 # --- a fresh sensor per signed extension ------------------------------------------
