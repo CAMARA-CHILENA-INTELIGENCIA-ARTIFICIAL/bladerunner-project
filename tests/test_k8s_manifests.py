@@ -632,6 +632,8 @@ def test_every_policy_file_is_mounted_as_a_regular_file() -> None:
     (volume,) = [v for v in spec["volumes"] if v["name"] == "policy"]
     paths = sorted(item["path"] for item in volume["configMap"]["items"])
     for container in spec["containers"]:
+        if container["name"] == "cchia":
+            continue  # it reads no policy: CCHIA_MOUNTS
         mounts = [m for m in container["volumeMounts"] if m["name"] == "policy"]
         assert sorted(m.get("subPath", "") for m in mounts) == paths, container["name"]
         for mount in mounts:
@@ -983,6 +985,7 @@ IMMUTABLE_CONFIGS = {
     "bladerunner-signer": ["bladerunner-controller"],
     "bladerunner-controller-config": ["bladerunner-controller"],
     "bladerunner-engine-config": ["bladerunner-controller"],
+    "bladerunner-cchia-config": ["bladerunner-controller"],
     "bladerunner-granter-config": ["bladerunner-granter"],
     "bladerunner-actuator-config": ["bladerunner-actuator"],
 }
@@ -1456,12 +1459,112 @@ def test_the_image_ships_the_pinned_cchia_and_kubectl() -> None:
     assert cchia_lines and max(cchia_lines) < users[-1]
 
 
-def test_the_deployed_engine_runs_no_cchia_until_its_own_container() -> None:
-    """ADR-017 (Le-A security I-3): CCHIA reads hostile input once it has collectors, so it runs
-    in a container of its own (own uid, no keys, read-only root) before any deployment turns it
-    on; until then the engine's config has no ``cchia`` section and ``status`` says ``off``."""
-    engine_config = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
-    assert "cchia" not in engine_config
+# --- TASK-034 e4 (ADR-017 item 8 and amendment 1): CCHIA's own container ----------------------
+
+CCHIA_MOUNTS = {
+    "cchia-config": True,  # read-only
+    "cchia-api-ca": True,
+    "cchia-socket": False,
+    "cchia-work": False,
+    "cchia-output": False,
+}
+
+
+def test_the_cchia_container_holds_no_token_no_key_no_signer_and_no_evidence() -> None:
+    """The exact list of what it mounts: anything else, whatever its name, fails here."""
+    spec = _pod("bladerunner-controller")
+    volumes = {v["name"]: v for v in spec["volumes"]}
+    cchia = _container(spec, "cchia")
+    mounts = {name: m.get("readOnly", False) for name, m in _volume_mounts(cchia).items()}
+    assert mounts == CCHIA_MOUNTS
+    assert len(cchia["volumeMounts"]) == len(mounts)
+    assert "env" not in cchia and "envFrom" not in cchia
+    for name in mounts:  # none of them is a Secret, a token or a host path, under any name
+        assert set(volumes[name]) - {"name"} <= {"emptyDir", "configMap"}, name
+    assert volumes["cchia-api-ca"]["configMap"] == {
+        "name": "kube-root-ca.crt",
+        "items": [{"key": "ca.crt", "path": "ca.crt"}],
+    }
+    others = {c["name"]: _volume_mounts(c) for c in _containers(spec) if c["name"] != "cchia"}
+    for name, mounted in others.items():
+        assert "cchia-work" not in mounted, name  # the kubeconfig is its own
+    assert others["engine"]["cchia-output"]["readOnly"] is True
+    assert others["engine"]["cchia-socket"]["readOnly"] is True
+    assert not set(others["controller"]) & set(CCHIA_MOUNTS)
+
+
+def test_the_cchia_container_is_restricted_and_bounded() -> None:
+    spec = _pod("bladerunner-controller")
+    cchia = _container(spec, "cchia")
+    assert cchia["securityContext"] == {
+        "runAsUser": 10003,
+        "runAsGroup": 10003,
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        "capabilities": {"drop": ["ALL"]},
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+    uids = [c["securityContext"]["runAsUser"] for c in spec["containers"]]
+    assert len(set(uids)) == len(uids) == 3
+    assert spec["shareProcessNamespace"] is False
+    # PID 1 is the process itself, with no shell in between: its sweep counts on it.
+    assert cchia["command"] == [
+        "bladerunner-cchia",
+        "--config",
+        "/etc/bladerunner/cchia/config.json",
+    ]
+    assert cchia["image"] == _container(spec, "engine")["image"]
+    volumes = {v["name"]: v for v in spec["volumes"]}
+    from bladerunner.cchia.runner import MAX_OUTPUT_BYTES
+
+    for name in ("cchia-socket", "cchia-work"):
+        assert volumes[name]["emptyDir"]["medium"] == "Memory", name
+    sizes = {
+        n: _quantity(volumes[n]["emptyDir"]["sizeLimit"])
+        for n in CCHIA_MOUNTS
+        if "emptyDir" in volumes[n]
+    }
+    assert sizes["cchia-socket"] <= 2**20
+    assert MAX_OUTPUT_BYTES <= sizes["cchia-output"] <= 2 * MAX_OUTPUT_BYTES
+    # The run's folder and the copy of kubectl (59.5 MB) it stages.
+    assert MAX_OUTPUT_BYTES + 60 * 2**20 <= sizes["cchia-work"] <= 256 * 2**20
+    # What is in a memory volume counts against the container's memory.
+    assert _quantity(cchia["resources"]["limits"]["memory"]) >= sizes["cchia-work"] + 512 * 2**20
+
+
+def test_the_engines_cchia_section_names_its_container() -> None:
+    from bladerunner.controller.settings import CCHIA_INSTALLED
+
+    engine = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
+    config = json.loads(_config("bladerunner-cchia-config")["data"]["config.json"])
+    spec = _pod("bladerunner-controller")
+    cchia, section = _container(spec, "cchia"), engine["cchia"]
+    assert section["container_uid"] == cchia["securityContext"]["runAsUser"]
+    assert config["engine_uid"] == _container(spec, "engine")["securityContext"]["runAsUser"]
+    for field in ("socket", "output_dir", "entry"):
+        assert section[field] == config[field], field
+    assert (config["python"], config["kubectl"]) == (
+        CCHIA_INSTALLED["python"],
+        CCHIA_INSTALLED["kubectl"],
+    )
+    assert config["collectors"] == ["kubectl-rbac", "kubectl-workloads"]
+    for container in (cchia, _container(spec, "engine")):
+        paths = {n: m["mountPath"] for n, m in _volume_mounts(container).items()}
+        assert section["socket"].startswith(paths["cchia-socket"] + "/")
+        assert section["output_dir"] == paths["cchia-output"]
+    paths = {n: m["mountPath"] for n, m in _volume_mounts(cchia).items()}
+    assert config["work_dir"] == paths["cchia-work"]
+    assert config["ca_file"] == paths["cchia-api-ca"] + "/ca.crt"
+
+
+def test_the_image_has_the_cchia_containers_user_and_script() -> None:
+    import tomllib
+
+    assert any("--uid 10003 " in line for line in _dockerfile_instructions())
+    scripts = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+        "scripts"
+    ]
+    assert scripts["bladerunner-cchia"] == "bladerunner.cchia.container:main"
 
 
 def test_the_actuator_config_names_the_stopper_the_policy_admits_and_ptrace_scope() -> None:

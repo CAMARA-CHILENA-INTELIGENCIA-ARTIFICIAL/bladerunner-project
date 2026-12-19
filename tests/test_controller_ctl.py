@@ -45,6 +45,7 @@ def test_hunt_close_waits_for_the_after_pass_deadline(monkeypatch: pytest.Monkey
     from bladerunner.hunt.assessment import CLOSE_WAIT_S
 
     assert operator.CLOSE_DEADLINE_S >= CLOSE_WAIT_S + MAX_AFTER_DEADLINE_S + 10
+    assert operator.CLOSE_DEADLINE_S == 135.0  # ADR-017, amendment 1, point 6: unchanged
     # The controller's relay, then the sensor's stop and the ingest's close.
     assert ctl.CLOSE_DEADLINE_S >= operator.CLOSE_DEADLINE_S + 2 * DEFAULT_DEADLINE_S
     # An abort still waits for nobody's after-pass.
@@ -54,6 +55,20 @@ def test_hunt_close_waits_for_the_after_pass_deadline(monkeypatch: pytest.Monkey
 
 def test_the_after_pass_margin_leaves_room_for_the_seal() -> None:
     assert 0 < AFTER_PASS_MARGIN_S < MAX_AFTER_DEADLINE_S
+
+
+def test_a_pass_holds_its_cleanups_within_its_own_deadline() -> None:
+    """ADR-017, amendment 1, point 6: the container's cleanup and the engine's discard come out of
+    the run's deadline, so a pass never takes more than what the relays above count for it."""
+    from bladerunner.cchia.remote import MIN_RUN_S, run_budget
+
+    from bladerunner.cchia import DISCARD_S
+    from bladerunner.cchia.runner import CLEANUP_S
+    from bladerunner.controller.settings import MIN_PASS_DEADLINE_S
+
+    for deadline in (MIN_PASS_DEADLINE_S, MAX_BEFORE_DEADLINE_S, MAX_AFTER_DEADLINE_S):
+        assert run_budget(deadline) >= MIN_RUN_S
+        assert run_budget(deadline) + CLEANUP_S + DISCARD_S <= deadline
 
 
 def test_hunt_start_still_covers_the_before_pass() -> None:
@@ -72,7 +87,10 @@ def test_hunt_start_still_covers_the_before_pass() -> None:
         + ATTACH_WAIT_S
         + 2 * DEFAULT_TIMEOUT_S
     )
-    assert ctl.START_DEADLINE_S >= worst
+    # The before-pass waits for its token and its turn within its own deadline, which the open's
+    # relay already counts (test_the_worst_before_pass_ends_within_its_deadline).
+    assert worst == 125.0
+    assert ctl.START_DEADLINE_S >= worst + 2 * DEFAULT_DEADLINE_S
 
 
 class _Engine:
