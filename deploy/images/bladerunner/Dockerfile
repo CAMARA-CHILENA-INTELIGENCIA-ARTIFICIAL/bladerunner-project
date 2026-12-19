@@ -25,6 +25,8 @@ RUN pip install --require-hashes --only-binary=:all: -r /tmp/requirements.txt
 # venv from requirements-cchia.txt (wheels only, by hash, no pip left in it), and the kubectl of
 # the tool lock (spikes/containment/pins.json, the pin of bladerunner/cchia/k8s_pins.json).
 COPY vendor/cchia-security-skills/seguridad-ia-cchia /opt/cchia
+# Line endings as the commit stores them (LF), whatever the build host's checkout has.
+RUN find /opt/cchia -type f -exec sed -i 's/\r$//' {} +
 COPY requirements-cchia.txt /tmp/requirements-cchia.txt
 RUN python -m venv --without-pip /opt/cchia-venv \
     && pip --python /opt/cchia-venv/bin/python install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements-cchia.txt \

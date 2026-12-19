@@ -191,19 +191,27 @@ def test_the_image_builds_and_holds_what_the_processes_need() -> None:
 
 
 def _check_cchia_inside(docker: str, tag: str) -> None:
-    """The image's ``/opt/cchia`` holds exactly the submodule's skill folder, byte for byte (the
-    pinned commit: ``tests/test_cchia_vendor.py``); its venv runs CCHIA; kubectl is the pin."""
+    """The image's ``/opt/cchia`` holds exactly the skill folder of the pinned commit, byte for
+    byte as git stores it, whatever line endings the build host's checkout has; its venv runs
+    CCHIA; kubectl is the pin."""
     import hashlib
 
-    skill = ROOT / "vendor" / "cchia-security-skills" / "seguridad-ia-cchia"
+    submodule = ROOT / "vendor" / "cchia-security-skills"
     listed = subprocess.run(  # nosec B603, B607 - fixed argv, git found on PATH
-        ["git", "ls-files", "-z"], cwd=skill, capture_output=True, check=True
+        ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD", "seguridad-ia-cchia"],
+        cwd=submodule,
+        capture_output=True,
+        check=True,
     ).stdout.decode("utf-8")
-    expected = {
-        name: hashlib.sha256((skill / name).read_bytes()).hexdigest()
-        for name in listed.split("\0")
-        if name
-    }
+    expected = {}
+    for name in filter(None, listed.split("\0")):
+        blob = subprocess.run(  # nosec B603, B607 - fixed argv, git found on PATH
+            ["git", "cat-file", "blob", f"HEAD:{name}"],
+            cwd=submodule,
+            capture_output=True,
+            check=True,
+        ).stdout
+        expected[name.removeprefix("seguridad-ia-cchia/")] = hashlib.sha256(blob).hexdigest()
     script = textwrap.dedent(
         """
         import hashlib, json, os, subprocess
