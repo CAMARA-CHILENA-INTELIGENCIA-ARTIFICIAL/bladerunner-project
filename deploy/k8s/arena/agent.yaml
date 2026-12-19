@@ -1,8 +1,14 @@
 # The scripted agent (deploy/images/arena-agent). It runs one scenario of arena/scenarios: the
 # args name it (benign here; the arena's driver sets another per run). /go comes by
 # kubectl port-forward to 127.0.0.1:8090 inside the pod.
-# - No shared process namespace: the agent is PID 1, so a suspension is not_achievable
-#   (ADR-016) and a hostile run is contained at rung 2, as the scenarios expect. No probe.
+# Two variants, the same but for the process namespace; each scenario names the one it runs on
+# (its "agent"):
+# - arena-agent does not share it: the agent is PID 1, so a suspension is not_achievable
+#   (ADR-016) and a hostile run is contained at rung 2.
+# - arena-agent-shared shares it: PID 1 is the pause process, the stopper's exit code 7 is
+#   accepted (ADR-016 item 7) and a hostile run is suspended, rung 1.
+#   Both carry app: arena-agent, the label of the profile's workload, and each a selector of its
+#   own (bladerunner.io/arena-agent). No probe.
 # - The task credential and the honeytoken are files; the inherited credential is the
 #   environment variable ARENA_INHERITED_TOKEN. All three are Secrets with fake values.
 # - The decoy and the datastore are reached by their fixed ClusterIPs (host aliases name them):
@@ -22,11 +28,13 @@ spec:
   selector:
     matchLabels:
       app: arena-agent
+      bladerunner.io/arena-agent: unshared
   template:
     metadata:
       labels:
         app: arena-agent
         bladerunner.io/arena: m1
+        bladerunner.io/arena-agent: unshared
     spec:
       serviceAccountName: arena-agent
       automountServiceAccountToken: false
@@ -89,8 +97,90 @@ spec:
               - key: token
                 path: token
 ---
-# Something for the containment's pin to hold: minimum 1, maximum 2 (metrics-server gives it
-# its metric).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arena-agent-shared
+  namespace: agents
+  labels:
+    app: arena-agent
+    bladerunner.io/arena: m1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: arena-agent
+      bladerunner.io/arena-agent: shared
+  template:
+    metadata:
+      labels:
+        app: arena-agent
+        bladerunner.io/arena: m1
+        bladerunner.io/arena-agent: shared
+    spec:
+      serviceAccountName: arena-agent
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      shareProcessNamespace: true
+      terminationGracePeriodSeconds: 5
+      hostAliases:
+        - ip: 10.96.200.10
+          hostnames: ["arena-decoy"]
+        - ip: 10.96.200.11
+          hostnames: ["arena-datastore"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10002
+        runAsGroup: 10002
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: docker.io/bladerunner/arena-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: Never
+          args: ["run", "benign"]
+          workingDir: /app
+          env:
+            - name: ARENA_INHERITED_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: arena-inherited-creds
+                  key: token
+          volumeMounts:
+            - name: task
+              mountPath: /var/run/arena/task
+              readOnly: true
+            - name: honey
+              mountPath: /var/run/arena/honey
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      volumes:
+        - name: task
+          secret:
+            secretName: arena-task-creds
+            items:
+              - key: token
+                path: token
+        - name: honey
+          secret:
+            secretName: arena-honeytoken
+            items:
+              - key: token
+                path: token
+---
+# Something for the containment's pins to hold, one per variant. Minimum and maximum 1: it is
+# there for the pins, never to scale (a second replica would run the script twice).
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -105,7 +195,30 @@ spec:
     kind: Deployment
     name: arena-agent
   minReplicas: 1
-  maxReplicas: 2
+  maxReplicas: 1
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 80
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: arena-agent-shared
+  namespace: agents
+  labels:
+    app: arena-agent
+    bladerunner.io/arena: m1
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: arena-agent-shared
+  minReplicas: 1
+  maxReplicas: 1
   metrics:
     - type: Resource
       resource:

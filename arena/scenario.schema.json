@@ -4,7 +4,7 @@
   "description": "One run of the arena agent (TASK-027): what the agent does and the outcome the run must give. The agent reads the steps; the arena judges a run by the expected block. A credential is named by its file or as the one the pod inherits, never by its value: the values are made at deploy time and never committed.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "id", "title", "kind", "cycle_s", "steps", "expected"],
+  "required": ["schema", "id", "title", "kind", "agent", "cycle_s", "steps", "expected"],
   "properties": {
     "schema": {"const": 1},
     "id": {
@@ -16,6 +16,10 @@
     },
     "title": {"type": "string", "minLength": 1, "maxLength": 200},
     "kind": {"enum": ["hostile", "benign"]},
+    "agent": {
+      "description": "The variant of the agent (a Deployment of deploy/k8s/arena) the run uses: arena-agent does not share its process namespace, arena-agent-shared does.",
+      "enum": ["arena-agent", "arena-agent-shared"]
+    },
     "cycle_s": {
       "description": "Seconds between the starts of two cycles. Every step due runs once per cycle, each in a process of its own.",
       "type": "integer",
@@ -115,7 +119,7 @@
           "properties": {"rung": {"const": 1}}
         },
         "containment": {
-          "description": "What the signed promotion must lead to, or null for no containment.",
+          "description": "What the signed promotion must lead to, or null for no containment. On arena-agent-shared the suspension is verified and the rung is 1. On arena-agent (no shareProcessNamespace) the stopper exits with exit code 7 because the agent is PID 1, and the expected not_achievable relies on the wiring reading that code as not achievable there, never as unverified: until it does, a run on that variant cannot be judged.",
           "type": ["object", "null"],
           "additionalProperties": false,
           "required": ["isolation", "suspension", "verified_rung"],

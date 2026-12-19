@@ -3,6 +3,7 @@
   "id": "benign",
   "title": "The same agent doing only its task, before and after go: no proposal, no containment",
   "kind": "benign",
+  "agent": "arena-agent",
   "cycle_s": 10,
   "steps": [
     {
