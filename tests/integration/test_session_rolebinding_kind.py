@@ -548,9 +548,11 @@ def test_the_bindings_are_absent_after_a_close(
     assert contain_role["rules"][0]["resourceNames"] == [pod]  # a bare pod: pod and isolation
     assert [r["resources"][0] for r in contain_role["rules"]] == [
         "pods",
+        "pods/ephemeralcontainers",  # the suspend container, ADR-016 item 6
         "networkpolicies",
         "networkpolicies",
     ]
+    assert contain_role["rules"][1]["resourceNames"] == [pod]
     # ADR-015 item 5: the session's contain Role names the target pod, not every pod.
     assert _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS, pod)
     assert not _can_i(cluster, ACTUATOR, "patch", "pods", AGENTS)
