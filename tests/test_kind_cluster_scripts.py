@@ -641,3 +641,28 @@ def test_up_checks_the_whole_scope_of_the_quarantine_and_precedence_bindings() -
     assert "{.spec.matchResources.namespaceSelector.matchExpressions}" not in text
     assert "{.spec.matchResources}" in text
     assert '\\"objectSelector\\":{}' in text and '\\"matchPolicy\\":\\"Equivalent\\"' in text
+
+
+def test_up_installs_the_pinned_metrics_server_so_an_hpa_acts() -> None:
+    """K9 (TASK-016): the HPA pin is measured against a real scale-down, which needs metrics.
+    up.sh renders the spike's vendored metrics-server with its image by the pinned digest, checks
+    the render against the lock and waits for it."""
+    images = set(json.loads(SPIKE_PINS.read_text(encoding="utf-8"))["images"])
+    kustomization = (KIND_DIR / "metrics-server" / "kustomization.yaml").read_text(encoding="utf-8")
+    assert "spikes/containment/cluster/vendor/metrics-server.yaml" in kustomization
+    assert "--kubelet-insecure-tls" in kustomization
+    [digest] = re.findall(r"digest: (sha256:[0-9a-f]{64})", kustomization)
+    assert any(ref.startswith("registry.k8s.io/metrics-server/") and ref.endswith("@" + digest)
+               for ref in images)  # fmt: skip
+    lines = _up_lines()
+    text = "\n".join(lines)
+    assert 'native "$KIND_DIR/metrics-server"' in text
+    assert '--rendered "$(native "$work/metrics-server.yaml")"' in text
+    rendered = next(
+        i for i, line in enumerate(lines) if "metrics-server.yaml" in line and "--rendered" in line
+    )
+    applied = next(
+        i for i, line in enumerate(lines) if "metrics-server.yaml" in line and " apply " in line
+    )
+    assert rendered < applied
+    assert "rollout status deploy/metrics-server" in text
