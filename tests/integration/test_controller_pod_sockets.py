@@ -110,4 +110,5 @@ def test_another_uid_is_not_answered_on_either_socket(cluster: Cluster) -> None:
     assert _ask(cluster, "controller", ENGINE_SOCKET, "status", {})["result"] == {
         "sessions": [],
         "pending_revokes": [],
+        "cchia": "off",  # the deployment ships no cchia section (ADR-017 item 8)
     }
