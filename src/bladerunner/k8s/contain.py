@@ -33,8 +33,8 @@ ephemeral containers (``attach_stopper``, ``k8s.suspend``), with the same test o
    the uid of the object it writes, so an object recreated under the same name is never changed
    (409 or 422).
 4. **Right before every call**, the ones above included, ``proceed`` is asked: the base actuator
-   refuses there a canceled decision, an action past ``ACTION_DEADLINE_S`` and an order past its
-   expiry (``k8s.actuator``). ``proceed`` is told whether the call is a write.
+   refuses there a canceled decision, an action past its deadline (``ACTION_DEADLINE_S``, or
+   ``SUSPEND_DEADLINE_S`` for ``suspend``) and an order past its expiry (``k8s.actuator``). ``proceed`` is told whether the call is a write.
 5. A write that returned, or that may have applied, is told to ``landed``. Only a 4xx of the API
    server says that it did not apply; a lost answer, a 5xx, a 408 (which a proxy can answer) or any
    other status may hide one that did. It is told also if the hook swallows the failure: from then on no outcome of the action can say
@@ -323,7 +323,9 @@ class ScopedCluster:
                 raise ObjectGone(part, "PATCH") from None
             return result
 
-        stopper = re.compile(r"^br-(stop|cont)-" + re.escape(order.session_id) + r"-[1-9][0-9]*$")
+        # Attempts 1 to 3: suspend.MAX_ATTEMPTS, and the policy's bound (which this module, imported
+        # by suspend, cannot import).
+        stopper = re.compile(r"^br-(stop|cont)-" + re.escape(order.session_id) + r"-[1-3]$")
 
         def attach_stopper(container: dict[str, Any]) -> dict[str, Any]:
             name = container.get("name") if type(container) is dict else None

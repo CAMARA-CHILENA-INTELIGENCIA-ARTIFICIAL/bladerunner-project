@@ -134,6 +134,7 @@ from bladerunner.policy.capability import (
     OrderScope,
     OrderTarget,
     new_order,
+    order_ttl_s,
     read_scope,
     sign_order,
 )
@@ -1390,7 +1391,8 @@ class PolicyEngine:
         its expiry.
 
         Made before ``authorize``: an order that cannot be signed refuses the decision with
-        nothing authorized (``order_unsignable``). It expires ``DEFAULT_ORDER_TTL_S`` later.
+        nothing authorized (``order_unsignable``). It expires ``order_ttl_s(action)`` later
+        (``DEFAULT_ORDER_TTL_S``, or ``SUSPEND_ORDER_TTL_S`` for ``suspend``).
 
         It carries the scope the granter answered to the session's contain grant (ADR-015 item
         5), and no order is made while there is none: ``execute`` then calls no actuator. Without
@@ -1421,6 +1423,7 @@ class PolicyEngine:
                     uid=target.uid,
                 ),
                 now=self._clock.now().timestamp(),
+                ttl_s=order_ttl_s(action.value),
                 scope=scope,
                 isolation=OrderIsolation(NARROW) if choice is None else choice.order(),
             )

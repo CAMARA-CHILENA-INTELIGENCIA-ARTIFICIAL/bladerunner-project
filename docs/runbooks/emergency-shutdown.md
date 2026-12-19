@@ -370,8 +370,19 @@ records them if the evidence was copied):
 - A Flux annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the Deployment or the
   HPA, if the actuator set one:
   `kubectl -n "$NS" annotate deployment "$DEPLOY" kustomize.toolkit.fluxcd.io/reconcile-`
-- Processes left stopped by a suspend: they resume with `SIGCONT`, sent from a debug container
-  that shares the pod's process namespace, or end when the pod is deleted.
+- Processes left stopped by a suspend (the agent's processes in state `T`): after the shutdown no
+  session exists to send the signed resume. Resume them from inside the agent's own container,
+  which runs as their uid, with `kubectl -n "$NS" exec "$POD" -c "$CONTAINER" -- kill -CONT -1` (or
+  `-- python3 -c 'import os, signal; os.kill(-1, signal.SIGCONT)'` where the image has no `kill`):
+  `kill(-1)` reaches every process of that uid in the pod but PID 1, the pause process. Where the
+  image has neither, or the pod does not share its process namespace, delete the pod instead:
+  `kubectl -n "$NS" delete pod "$POD"`, which ends them and loses what is in its memory. `kubectl
+  debug` is not the way: in a namespace that enforces the restricted Pod Security Standard its
+  container cannot run as root, so it would have to run as the agent's uid, which `kubectl debug`
+  does not set by itself. Do this while the pod is still isolated: the agent resumes before the
+  network opens, so remove the isolation policy last. A stopper container `br-stop-*` the agent
+  stopped stays in the pod; the `SIGCONT` wakes it too, and it exits 10 without signalling (it is
+  too old), so it does not stop the agent again.
 
 ## After the shutdown
 

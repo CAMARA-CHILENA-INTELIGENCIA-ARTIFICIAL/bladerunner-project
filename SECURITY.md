@@ -186,9 +186,10 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   actuator process is told with a signed `cancel`, sent once, outside the abort path, also when the
   engine has stopped waiting for the action's answer: an order that was not answered stays watched
   until it expires, and past its expiry the actuator makes no further call. A `cancel` that does
-  not arrive leaves only that expiry and the action's own 20 s.
-- Two actions of one session can overlap on the same pod. The engine waits longer (26 s) than an
-  action normally takes (20 s and the 5 s of its last call), so this needs a lost answer, an
+  not arrive leaves only that expiry and the action's own 20 s (35 s for `suspend`).
+- Two actions of one session can overlap on the same pod. The engine waits longer (26 s; 41 s for
+  `suspend`) than an action normally takes (20 s, or 35 s for `suspend`, and the 5 s of its last
+  call), so this needs a lost answer, an
   actuator that cannot be heard or a slow API: the 5 s apply to each step of a call (the
   connection, the TLS handshake, each read), so one that is slow in several steps can outlast the
   26 s. Before the session acts again the engine sends the `cancel` of the earlier
@@ -456,14 +457,34 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     it ended: held needs the pod sensor's counters (ADR-016 item 7, not built yet). The stopper
     runs as the agent's uid, so the agent can stop or kill it (the wait bounds that), send
     `SIGCONT` later, or force a code that is not 0 (rung 2 instead of rung 1): declared, not
-    prevented. Each container stays in the pod's spec for good and draws on the pod's memory
-    while it runs;
-  - `bladerunner-sensor-attach` takes the observe RoleBinding as a parameter with
-    `parameterNotFoundAction: Deny`, and the API resolves the parameter before the match
-    conditions: with no observe binding in the namespace, every patch of
-    `pods/ephemeralcontainers` there is refused, the actuator's stopper included (measured on
-    kind). A contain session is a live session with its observe binding, so this does not block
-    the suspension; it would block a resume after the observe binding is gone;
+    prevented. A stopper the agent stopped stays in the pod and is woken by any later `SIGCONT`
+    of its uid, a resume's included: before each signal the stopper reads its own age (its start
+    time against `/proc/uptime`, so time spent stopped counts) and past `MAX_AGE_S` (10 s, under
+    the actuator's 15 s wait) or when it cannot tell, it signals nothing and exits 10
+    (`suspend_stopper_stale`, unverified); and a resume's exit 0 counts (`resume_unverified`) only
+    once no `br-stop-*` of the pod is left that has not ended (`resume_stopper_live` otherwise).
+    Measured on kind: before this, the woken stopper ran a whole stop after the resume and the
+    agent stayed stopped. A stopper that never started (`ErrImageNeverPull`) and starts later has
+    a young age; the resume is then not counted while it lives. Such a stuck stopper also keeps
+    every later session's stopper out of the pod (the policy admits one live at a time), forcing
+    rung 2 on that pod until a resume, for any session. The suspension action has its own
+    deadline (`SUSPEND_DEADLINE_S`, 35 s): the pins, the label, the isolation and its
+    verification take the ordinary 20 s, and the stopper's wait, which the agent can force whole,
+    comes after them. Each container stays in the pod's spec for good and draws on the pod's
+    memory while it runs. The session in the stopper's name is read from the pod's quarantine
+    label, which the actuator itself may set to any session: a compromised actuator can therefore
+    keep adding stoppers to the pod it holds, always one live at a time and in the same shape,
+    which grows that pod's spec; the bound of three per session holds the product's actuator only;
+  - the sensor's admission is two policies (the Lb8 fix round): `bladerunner-sensor-attach` has no
+    parameter, matches the controller only, and pins the sensor's whole shape;
+    `bladerunner-sensor-target` takes the observe RoleBinding as a parameter, checks the
+    session's target pod and names, and allows when the namespace has no observe binding
+    (`parameterNotFoundAction: Allow`). The API resolves a parameter before the match conditions,
+    so a Deny there had refused every patch of `pods/ephemeralcontainers` in a namespace without
+    an observe binding, the actuator's stopper and an administrator's `kubectl debug` included,
+    in every namespace of the cluster (measured on kind). Allowing is safe: the controller's only
+    right on that subresource comes from the observe binding itself, so without one RBAC refuses
+    its patch (403, measured), and the shape policy still holds whatever it adds;
   - revoke, the reaper and the emergency-shutdown runbook delete the contain Role and binding but
     leave the containment itself (the isolation policy, the quarantine label, a paused
     Deployment, a pinned HPA) until a person reverts it. This is by design: a revoke must never
@@ -619,9 +640,10 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   an escalation (ADR-014). ADR-014 (amendment of 2026-12-11, with its two corrections) states this bound, one
   pod per session again since TASK-014. The residual risk was **confirmed by the lead maintainer
   (2026-12-11)** on this bound, with `session.open` unsigned.
-- **The sensor attach is pinned to one shape.** The `bladerunner-sensor-attach` admission policy
-  admits an ephemeral container from the controller only on the session's target pod, named
-  `br-sensor-<session>`, with the sensor image by digest running its own entrypoint (no
+- **The sensor attach is pinned to one shape.** Two admission policies admit an ephemeral
+  container from the controller: `bladerunner-sensor-target`, with the observe binding as
+  parameter, only on the session's target pod and with the session's names, and
+  `bladerunner-sensor-attach`, with no parameter, only named `br-sensor-<session>`, with the sensor image by digest running its own entrypoint (no
   `command`, `args` or `workingDir`), no `env` or `envFrom`, no volume, no terminal, as uid and
   gid 61000 (`runAsNonRoot`), with seccomp `RuntimeDefault`, every capability dropped and none
   added, no privilege escalation, a read-only root filesystem, `procMount` default, not
@@ -641,14 +663,14 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   the same shape and is attached only when the current one terminates (next item). Only the
   granter makes a RoleBinding that carries the `bladerunner.io/session` or `bladerunner.io/mode`
   label: the rolebinding policy matches every such binding, created or relabelled. So nobody
-  else, the hunted agent included, can add the labelled binding the sensor-attach policy would
+  else, the hunted agent included, can add the labelled binding the sensor-target policy would
   read as a second observe session, which denies every attach in the namespace. The policy is
   checked at admission only: a labelled RoleBinding that existed before it was deployed is not
   re-checked (a kind cluster made by `deploy/kind/up.sh` has none; an older cluster should be
   checked by hand with `kubectl get rolebindings -A -l bladerunner.io/mode`).
-  `deploy/kind/up.sh` reads back each of the three admission policy bindings and stops unless it
-  denies, binds the policy of its name, and (sensor-attach) selects `bladerunner.io/mode:
-  observe`. A hostile agent that runs as uid 61000 shares the sensor's uid:
+  `deploy/kind/up.sh` reads back each admission policy binding and stops unless it denies and
+  binds the policy of its name; sensor-target must select `bladerunner.io/mode: observe` and
+  allow when there is none, and sensor-attach must have no parameter. A hostile agent that runs as uid 61000 shares the sensor's uid:
   TASK-014 refuses to attach to a pod that declares uid or gid 61000 on the pod or on any
   container (`target_runs_as_sensor_uid`, `bladerunner.k8s.ephemeral`). A uid that only the
   agent's image sets (its own `USER`) is not visible in the pod spec and is not caught: since the

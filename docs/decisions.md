@@ -1907,6 +1907,46 @@ administrator's, and the verification still lists any policy evaluated before
 ours. An isolation without a pin does not cover pods of a new template: the pins
 of item 5 do, as part of `suspend`.
 
+### Amendment (2026-12-19): the sensor's admission in two policies, a stale stopper, and the deadline of `suspend`
+
+- **Status:** accepted (2026-12-19, by delegation of the lead maintainer)
+- **Task:** TASK-016
+
+**The sensor's admission, as with item 3.** Measured on kind: with the observe
+binding as its parameter and `parameterNotFoundAction: Deny`,
+`bladerunner-sensor-attach` refused every patch of `pods/ephemeralcontainers`
+in a namespace with no observe binding, whoever sent it: the actuator's stopper
+and resume (item 6, item 9), and an administrator's `kubectl debug` in every
+namespace of the cluster. The API resolves the parameter before the match
+conditions. It is now two policies:
+- `bladerunner-sensor-attach` has no parameter, matches the controller only and
+  pins the sensor's whole shape, its name `br-sensor-<session>[-<n>]` with a
+  session id of the product's shape, one sensor per pod and the restricted
+  namespace, as before;
+- `bladerunner-sensor-target` keeps the observe binding as parameter, matches
+  the controller only, checks the session's target pod and its own names, and
+  allows when the namespace has none (`parameterNotFoundAction: Allow`). The
+  controller's only right on that subresource comes from that same binding, so
+  without one RBAC refuses its patch before admission (403, measured).
+
+**Items 6 and 9 gain: a stopper that got old does not signal.** Measured on
+kind: a stopper the suspect stopped stays in the pod, and the `SIGCONT` of a
+later resume woke it; it then ran a whole stop, and the agent stayed stopped
+after the release, whose exit 0 said otherwise. Before each signal the stopper
+now reads its own age (its start time against `/proc/uptime`, so time stopped
+counts) and, past 10 s or when it cannot tell, signals nothing and exits 10. Ten
+seconds is twice its passes' bound and under the actuator's 15 s wait, so no
+stopper the actuator has given up on can signal. A resume's exit 0 counts as
+`resume_unverified` only once no `br-stop-*` of the pod is left that has not
+ended; until then it is `resume_stopper_live`, a step not done.
+
+**Item 11: the deadline of `suspend`.** Item 11 fixes no number. The action
+`suspend` runs the pins, the label, the isolation and its verification and then
+the stopper's whole wait, which the suspect can force by stopping the stopper:
+it gets 35 s, the ordinary 20 s and the 15 s wait, with an engine wait of 41 s
+and an order life of 50 s, in the same relation as every other action's 20 s,
+26 s and 30 s. The other actions keep theirs.
+
 ## ADR-017: CCHIA inside deployed sessions
 
 - **Date:** 2026-12-19

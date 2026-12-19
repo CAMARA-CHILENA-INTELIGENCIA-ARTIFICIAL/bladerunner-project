@@ -73,6 +73,13 @@ DEFAULT_ORDER_TTL_S: Final = 30
 # (``policy.remote.ACTION_WAIT_S``): the engine imports nothing of the actuator process.
 ACTION_DEADLINE_S: Final = 20.0
 ACTUATOR_CLIENT_TIMEOUT_S: Final = 5.0
+# The action ``suspend`` runs the pins, the label, the isolation and its verification (the
+# ordinary 20 s) and then the stopper's whole wait (``k8s.suspend.STOPPER_WAIT_S``, 15 s, which
+# the suspect can force by stopping the stopper): it has a deadline of its own, and its order a
+# longer life, in the same relation to the engine's wait as every other action's (Lb8 review I2).
+SUSPEND_ACTION: Final = "suspend"
+SUSPEND_DEADLINE_S: Final = 35.0
+SUSPEND_ORDER_TTL_S: Final = 50
 MAX_ENVELOPE_BYTES: Final = 16 * 1024
 MIN_KEY_BYTES: Final = 32
 MAX_KEY_BYTES: Final = 4096
@@ -373,6 +380,16 @@ class Order:
         if self.promoted is not None:
             fields["promoted"] = self.promoted
         return fields
+
+
+def action_deadline_s(action: str) -> float:
+    """How long the actuator process may keep making calls for ``action`` (ADR-016 item 11)."""
+    return SUSPEND_DEADLINE_S if action == SUSPEND_ACTION else ACTION_DEADLINE_S
+
+
+def order_ttl_s(action: str) -> int:
+    """How long an order for ``action`` lives: longer than the engine waits for its answer."""
+    return SUSPEND_ORDER_TTL_S if action == SUSPEND_ACTION else DEFAULT_ORDER_TTL_S
 
 
 def new_order(

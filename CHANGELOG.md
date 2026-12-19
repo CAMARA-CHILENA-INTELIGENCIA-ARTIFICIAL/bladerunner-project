@@ -20,6 +20,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`--write-policy`) and loads it into kind (`--kind-load`). On kind: K6, K7 and K19
   (`tests/integration/test_suspend_kind.py`). Not wired into the engine yet: the action `suspend`
   (pins, isolation, then this verb) comes next.
+- The suspend fix round (Lb8 reviews): the stopper refuses to signal once it is older than
+  `MAX_AGE_S` (10 s, by its start time against `/proc/uptime`) or cannot tell its age, with the new
+  exit code 10 (`suspend_stopper_stale`), so a stopper the suspect stopped and a resume woke no
+  longer runs a stop after the release (measured on kind); new stopper image digest.
+  `resume_outcome` counts a resume's exit 0 (`resume_unverified`) only once no `br-stop-*` of the
+  pod is left that has not ended (`resume_stopper_live`). The action `suspend` has a deadline of
+  its own (`SUSPEND_DEADLINE_S`, 35 s), a longer engine wait (`SUSPEND_WAIT_S`, 41 s) and order
+  life (`SUSPEND_ORDER_TTL_S`, 50 s); the other actions keep 20 s, 26 s and 30 s.
+  `ScopedCluster.attach_stopper` takes attempts 1 to 3 only, and precondition 7 leaves out a
+  `br-sensor-*` container only when it runs as the sensor's uid and gid.
 - CCHIA inside deployed sessions (TASK-034, ADR-017): the lifecycle event `close` from
   `observing`, which runs the CCHIA after-pass; the engine's before-pass outside the registry's
   lock, bounded by the TTL; an after-pass bounded by the remaining TTL (`ttl_short`) and killed by
@@ -405,6 +415,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
+- The sensor's admission is split in two (Lb8 review I1, security I2): `bladerunner-sensor-attach`
+  keeps the sensor's whole shape with no parameter, and the new `bladerunner-sensor-target` checks
+  the session's pod and names with the observe binding as parameter and
+  `parameterNotFoundAction: Allow`. With Deny, a parameter resolved before the match conditions
+  refused every ephemeral container in a namespace without an observe binding: the actuator's
+  stopper and an administrator's `kubectl debug`, cluster-wide. `deploy/kind/up.sh` checks both
+  bindings. The emergency-shutdown runbook resumes stopped processes with an `exec` in the agent's
+  own container (`kill -CONT -1`) or by deleting the pod, not from a debug container.
 - `session.close` of an observing session takes the `close` event instead of an abort with
   `operator_close` (TASK-034); `bladerunner-ctl hunt close` waits up to 150 s, and the controller
   relays `session.open` with 25 s and `session.close` with 135 s. `scripts/cchia_env.py` installs

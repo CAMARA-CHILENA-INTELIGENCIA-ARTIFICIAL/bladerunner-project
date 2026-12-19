@@ -19,7 +19,8 @@ which a subclass cannot redefine, runs these steps for every envelope:
    only path it has to the cluster: the objects of the order's scope, once the actuator's own
    rights and the scope were checked, each write with a test of the uid of the object it writes;
 5. right before each call, a read included, the cancel table, the action's deadline
-   (``ACTION_DEADLINE_S`` from here, on the monotonic clock) and the order's expiry are read.
+   (``ACTION_DEADLINE_S`` from here, ``SUSPEND_DEADLINE_S`` for ``suspend``, on the monotonic
+   clock) and the order's expiry are read.
    Past any of them no further call is made.
 
 An order issued before this actuator was built is refused (``issued_before_start``): the nonces
@@ -90,7 +91,6 @@ from bladerunner.k8s.receiver import (
     make_order_server,
 )
 from bladerunner.policy.capability import (
-    ACTION_DEADLINE_S,
     CANCEL_ACTION,
     KIND_ACT,
     WIDE,
@@ -99,6 +99,7 @@ from bladerunner.policy.capability import (
     OrderRefused,
     OrderTarget,
     OrderVerifier,
+    action_deadline_s,
 )
 
 logger = logging.getLogger(__name__)
@@ -206,7 +207,7 @@ class KubernetesActuator:
         return self._perform(order)
 
     def _perform(self, order: Order) -> Outcome:
-        deadline = self.__monotonic() + ACTION_DEADLINE_S
+        deadline = self.__monotonic() + action_deadline_s(order.action)
         # An act order always names its decision (Order checks it), numbered within its session.
         decision = (order.session_id, str(order.decision_id))
         with self.__lock:

@@ -77,9 +77,14 @@ Exit   Meaning
        out. They were not signalled: the kernel refuses that across UIDs.
 9      ``stop``: every process of its UID is stopped, but a wake armed or a tracer was seen, or the
        data to rule them out was missing: it refuses to vouch. The processes stay stopped.
+10     Too old to signal: before each signal it reads its own age (its start time in
+       ``/proc/<pid>/stat`` against ``/proc/uptime``, so time spent stopped counts), and past
+       ``MAX_AGE_S``, or when it cannot tell, it sends nothing more. A signal of an earlier pass
+       may have been sent. This is the stopper the suspect stopped, woken later by a resume's
+       ``SIGCONT``: it must not run a stop after the release.
 =====  =========================================================================================
 
-Precedence: 4 over 6 over 9 over 8 over 7. 1 is an uncaught failure of the interpreter itself and
+Precedence: 10 before anything is signalled in its pass; then 4 over 6 over 9 over 8 over 7. 1 is an uncaught failure of the interpreter itself and
 137 a kill from outside (the memory limit of the pod, for instance). The caller must treat 4 and 6
 alike: a process that ends during a read can turn one into the other, so the suspect chooses which
 one it causes. Every code but 0 (and 7 under the rule below) means the suspension is not verified.
@@ -107,7 +112,9 @@ Limits:
 - A process of the same UID can send ``SIGCONT``, stop, kill or trace other processes of that UID.
   It can also stop the stopper before its first signal (the stopper then never ends) or kill it:
   the caller bounds the wait on its own clock and reads a container that did not end, 137 or 1 as
-  unverified. Not dumpable, the stopper cannot be traced by it; the pause process can be where
+  unverified. A stopper stopped that way stays in the pod, and any later ``SIGCONT`` of its UID
+  (a resume) wakes it: its age is then past ``MAX_AGE_S``, which is under the caller's wait, and
+  it exits 10 with no further signal. Not dumpable, the stopper cannot be traced by it; the pause process can be where
   ``kernel.yama.ptrace_scope`` is 0, so the deployment must declare a scope of at least 1.
 - The suspect can force 6 or 9 at will (trace its own child, ``vfork``, arm a timer): it can always
   turn rung 1 into rung 2. This is declared, not prevented.
@@ -138,6 +145,7 @@ PROC = "/proc"
 ACTIONS = ("stop", "cont")
 MAX_PASSES = 100
 DEADLINE_S = 5.0
+MAX_AGE_S = 10.0  # past it, counted from its own start, it sends no signal (exit 10)
 SETTLE_S = 0.02  # between a signal and the scan that checks it
 MAX_PROCS = 4096
 MAX_TASKS = 16384  # threads in one scan, all processes together
@@ -158,6 +166,7 @@ EXIT_NOT_ALL = 6
 EXIT_PID1 = 7
 EXIT_OTHER_UID = 8
 EXIT_ARMED = 9
+EXIT_STALE = 10
 
 
 class _Vanished(Exception):
@@ -371,6 +380,37 @@ def armed(proc: str, found: Scan, *, clock: Callable[[], float], deadline: float
     return False
 
 
+def _age(proc: str, pid: int, *, tick: int) -> float | None:
+    """Seconds since the process ``pid`` (the caller) started, by the boot clock, which keeps
+    counting while it is stopped: ``/proc/uptime`` less its start time (``stat`` field 22, in
+    ``tick`` clock ticks a second). None when it cannot tell."""
+    try:
+        fields = _read(os.path.join(proc, "uptime")).split()
+        uptime = float(fields[0])
+        start = _stat(_read(os.path.join(proc, str(pid), "stat")))[1]
+    except (OSError, ValueError, IndexError):
+        return None
+    if tick <= 0 or not 0 <= uptime < float("inf"):
+        return None
+    age = uptime - start / tick
+    return age if age >= 0 else None
+
+
+def _tick() -> int:
+    """The kernel's clock ticks a second (``SC_CLK_TCK``), or 0 where there is none."""
+    if sys.platform == "win32":  # no sysconf there: an age it cannot tell, so no signal
+        return 0
+    try:
+        return int(os.sysconf("SC_CLK_TCK"))
+    except (ValueError, OSError):
+        return 0
+
+
+def _young(age: Callable[[], float | None]) -> bool:
+    found = age()
+    return found is not None and 0 <= found <= MAX_AGE_S
+
+
 def _signal(kill: Callable[[int, int], None], sig: int) -> None:
     try:
         kill(-1, sig)
@@ -407,9 +447,11 @@ def run(
     pid: int,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
+    age: Callable[[], float | None],
 ) -> int:
     """Stop or resume the processes of ``uid`` and return the exit code. ``kill`` is the only
-    way to signal, and it is always called with -1."""
+    way to signal, and it is always called with -1, never once ``age`` is past ``MAX_AGE_S`` or
+    unknown."""
     if action not in ACTIONS:
         return EXIT_USAGE
     if uid in (0, SENSOR_UID) or pid == 1:
@@ -417,6 +459,8 @@ def run(
     deadline = clock() + DEADLINE_S
     previous: frozenset[tuple[int, int]] | None = None
     for _ in range(MAX_PASSES):
+        if not _young(age):
+            return EXIT_STALE
         _signal(kill, SIGSTOP if action == "stop" else SIGCONT)
         sleep(SETTLE_S)
         found = scan(proc, uid, pid)
@@ -466,6 +510,7 @@ def main(argv: list[str]) -> int:
         if not _linux() or not _undumpable():
             return EXIT_REFUSED
         uid, pid = _ids()
+        tick = _tick()
         return run(
             argv[0],
             proc=PROC,
@@ -474,6 +519,7 @@ def main(argv: list[str]) -> int:
             pid=pid,
             clock=time.monotonic,
             sleep=time.sleep,
+            age=lambda: _age(PROC, pid, tick=tick),
         )
     except Exception:  # noqa: BLE001 - the exit code is the only output, and it says internal
         return EXIT_INTERNAL

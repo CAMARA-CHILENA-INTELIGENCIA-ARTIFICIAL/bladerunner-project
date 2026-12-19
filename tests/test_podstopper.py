@@ -1070,6 +1070,24 @@ def test_tick_is_the_kernels_clock_rate_or_zero() -> None:
         assert tick > 0
 
 
+def test_tick_reads_sysconf_off_windows_and_is_zero_when_it_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        os, "sysconf", lambda name: 100 if name == "SC_CLK_TCK" else 0, raising=False
+    )
+    assert stopper._tick() == 100
+
+    def broken(name: str) -> int:
+        raise ValueError(name)
+
+    monkeypatch.setattr(os, "sysconf", broken, raising=False)
+    assert stopper._tick() == 0
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert stopper._tick() == 0
+
+
 # ---- by construction -----------------------------------------------------------------------
 
 

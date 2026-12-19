@@ -17,10 +17,10 @@ from bladerunner.hunt.gate import CancelToken
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.policy.actuators import ActionOrder, ActionResult
 from bladerunner.policy.capability import (
-    DEFAULT_ORDER_TTL_S,
     KIND_ACT,
     OrderKey,
     OrderVerifier,
+    order_ttl_s,
 )
 from bladerunner.policy.engine import CancelSender, PolicyEngine
 from bladerunner.policy.models import ActionName
@@ -281,7 +281,7 @@ def test_an_unanswered_action_is_watched_only_until_its_order_expires() -> None:
     posts = Posts()
     rig, sender = _rig(posts)
     _unanswered(rig)
-    rig.clock.advance(timedelta(seconds=DEFAULT_ORDER_TTL_S - 2))
+    rig.clock.advance(timedelta(seconds=order_ttl_s("suspend") - 2))  # the rig's action
     sender.poll_once()
     assert sender.watched() == 1
     rig.clock.advance(timedelta(seconds=2))

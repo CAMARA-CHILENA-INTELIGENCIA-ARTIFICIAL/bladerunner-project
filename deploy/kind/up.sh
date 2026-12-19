@@ -146,25 +146,32 @@ k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.y
 # Without any of its admission policy bindings the granter can bind itself anything, the
 # controller can attach anything and the actuator can create any Calico policy or change any field
 # of what its contain Role names (SECURITY.md, ADR-015 item 6): each is read back, must bind the
-# policy of its name and must deny (security M5, review M-6); the sensor-attach one must select the
-# observe RoleBindings, the only ones its policy lets the controller attach through, and the others
-# select nothing narrower than every request.
+# policy of its name and must deny (security M5, review M-6); the sensor-target one must select the
+# observe RoleBindings, the only ones its policy lets the controller attach through, and allow when
+# there is none (Lb8 fix round 1: Deny there refused every ephemeral container of a namespace
+# without an observe session); the sensor-attach one has no parameter; and the others select
+# nothing narrower than every request.
 for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach \
-  bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes \
+  bladerunner-sensor-target bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes \
   bladerunner-quarantine-label bladerunner-calico-precedence bladerunner-stopper-attach; do
   actions="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.validationActions}' | tr -d '\r')"
   [[ "$actions" == *Deny* ]] || die "the admission policy binding $vapb is missing or does not deny"
   bound="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.policyName}' | tr -d '\r')"
   [[ "$bound" == "$vapb" ]] || die "the admission policy binding $vapb binds '$bound', not $vapb"
 done
-for vapb in bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes bladerunner-stopper-attach; do
+for vapb in bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes bladerunner-stopper-attach bladerunner-sensor-attach bladerunner-sensor-target; do
   scoped="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.matchResources}' | tr -d '\r')"
   [[ -z "$scoped" || "$scoped" == "{}" ]] || die "the admission policy binding $vapb is narrowed: $scoped"
 done
-selector="$(k get validatingadmissionpolicybinding bladerunner-sensor-attach \
+selector="$(k get validatingadmissionpolicybinding bladerunner-sensor-target \
   -o jsonpath='{.spec.paramRef.selector.matchLabels}' | tr -d '\r ')"
 [[ "$selector" == '{"bladerunner.io/mode":"observe"}' ]] ||
-  die "the sensor-attach binding selects '$selector', not bladerunner.io/mode=observe"
+  die "the sensor-target binding selects '$selector', not bladerunner.io/mode=observe"
+missing="$(k get validatingadmissionpolicybinding bladerunner-sensor-target \
+  -o jsonpath='{.spec.paramRef.parameterNotFoundAction}' | tr -d '\r ')"
+[[ "$missing" == Allow ]] || die "the sensor-target binding does not allow a namespace without an observe binding"
+param="$(k get validatingadmissionpolicybinding bladerunner-sensor-attach -o jsonpath='{.spec.paramRef}' | tr -d '\r ')"
+[[ -z "$param" ]] || die "the sensor-attach binding has a parameter: $param"
 # ADR-016 item 3: the isolation policy's parameter is the namespace's contain Role, and no Role
 # denies; a binding that selected other Roles, or allowed a missing one, would admit any selector.
 selector="$(k get validatingadmissionpolicybinding bladerunner-isolation-policy \

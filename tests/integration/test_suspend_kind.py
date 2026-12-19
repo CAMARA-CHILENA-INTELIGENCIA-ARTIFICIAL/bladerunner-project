@@ -563,7 +563,7 @@ if os.fork() == 0:
                 continue
             try:
                 if os.stat("/proc/" + name).st_uid != uid:
-                    continue
+                    continue  # not yet: a container's first process changes uid as it starts
                 with open(f"/proc/{name}/cmdline", "rb") as handle:
                     command = handle.read()
             except OSError:
@@ -571,7 +571,8 @@ if os.fork() == 0:
             if b"podstopper" in command:
                 os.kill(int(name), signal.SIGSTOP)
                 os._exit(0)
-            seen.add(name)
+            if b"python" in command:
+                seen.add(name)  # another of the agent's: the stopper's own is read again
 while True:
     time.sleep(0.05)
 """

@@ -49,7 +49,7 @@ spec:
     # scripts/build_images.py --stopper --write-policy from a reproducible build;
     # tests/test_stopper_image.py rebuilds and compares.
     - name: stopperImage
-      expression: "'bladerunner-pod-stopper@sha256:2a6df7d7c34d6017c136f7cba2580be65bd03af36895d7e7d4bab46eceba2d83'"
+      expression: "'bladerunner-pod-stopper@sha256:3f5a255e91c60e637552ba29495f1c25440c1f4b790ef33245f9a2d50d52b6cc'"
     - name: sensorUid
       expression: "61000"
     - name: sensorGid

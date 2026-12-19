@@ -70,10 +70,13 @@ for contain (only after a signed promotion, ADR-015), to the session's own Role
 `br-<session>-contain`, whose rules name the target pod, the ReplicaSet, Deployment and HPA that
 own and scale it (read by the granter itself, never taken from the order) and the session's
 isolation policy `br-<session>-isolate`, plus `create` on `crd.projectcalico.org` network
-policies. Five `ValidatingAdmissionPolicy` objects, all `failurePolicy: Fail` and each binding
+policies. `ValidatingAdmissionPolicy` objects, all `failurePolicy: Fail` and each binding
 checked by `deploy/kind/up.sh`, limit the shape of those Roles and bindings
 (`bladerunner-session-role`, `bladerunner-session-rolebinding`), what the sensor attach may add
-to a pod (`bladerunner-sensor-attach`), the only Calico policy the actuator may create or delete
+to a pod (`bladerunner-sensor-attach`, the sensor's shape, with no parameter, and
+`bladerunner-sensor-target`, the session's pod and names, with the observe binding as parameter
+and allowing a namespace that has none, so neither blocks the actuator's stopper or an
+administrator's `kubectl debug` there), the only Calico policy the actuator may create or delete
 (`bladerunner-isolation-policy`: the session's deny-all on its quarantine label) and the fields
 the actuator may change on the pod, the Deployment and the HPA (`bladerunner-actuator-writes`; the actuator may not write the pod deletion cost or an HPA's
 `minReplicas` and `maxReplicas`, and an HPA is pinned through its `behavior` only). The contain

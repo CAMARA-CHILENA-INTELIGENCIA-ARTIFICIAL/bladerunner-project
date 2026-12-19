@@ -30,11 +30,18 @@ nothing written):
    integers (``uid_unknown``) that are neither 0 nor 61000, the pod sensor's (``uid_protected``);
 7. no other container of another uid that has not ended: containers, restartable init
    containers and ephemeral containers (a ``kubectl debug``) alike; the pod sensor's own
-   ``br-sensor-*`` is left out, as the stopper leaves its uid out (``other_uid``);
-8. no stopper or resume container of the session that has not ended (one live at a time:
-   ``suspend_stopper_live``, which is not stopped), and fewer than ``MAX_ATTEMPTS`` earlier
-   stoppers of the session (``attempts_spent``): an ephemeral container stays in the pod's spec
-   for good, and each draws on the pod's memory while it runs.
+   ``br-sensor-*`` is left out only when it runs as the sensor's uid and gid, 61000, which the
+   stopper leaves out too: its name alone can be copied by anyone who may add a debug container
+   (``other_uid``);
+8. fewer than ``MAX_ATTEMPTS`` earlier stoppers of the session (``attempts_spent``): an
+   ephemeral container stays in the pod's spec for good, and each draws on the pod's memory
+   while it runs.
+
+One more check comes before the attach and is **not** a ``not_achievable``: a stopper or resume
+container of the session that has not ended (running, waiting, or no status yet) answers
+``suspend_stopper_live``, which is ``UNVERIFIED``. One live at a time; and that earlier stopper
+may be one the suspect stopped, whose processes may or may not be stopped: nothing can be said
+of them, so the answer is unverified, never "not achievable" (which says nothing was signalled).
 
 **The result** is the stopper's exit code in the pod's status, never its log (the contain Role
 has no ``pods/log``). The verb reads the pod every ``STOPPER_POLL_S`` for at most
@@ -45,7 +52,8 @@ namespace, where PID 1 is the pause process (measured with the pod's ``runAsUser
 cannot vouch for it, the kernel never delivers ``kill(-1)`` to it), and otherwise not achievable,
 never unverified; 8 (live processes of another uid) is not achievable; 4, 6 and 9 are not held
 (the suspect chooses between 4 and 6, so they are treated alike); 2, 3 and 5 are the stopper's
-own refusals; 137 is a kill from outside (the pod's memory limit); any other code, a container
+own refusals; 10 is a stopper that got too old to signal (``suspend_stopper_stale``); 137 is a
+kill from outside (the pod's memory limit); any other code, a container
 that has not ended within the wait, one that never started, a pod gone or unreadable during the
 wait: each its own code, none of them stopped. The codes fall in ``STOPPED``, ``NOT_ACHIEVABLE``,
 ``UNVERIFIED``, ``FAILED`` (the attach was refused, or the pod could not be read first: nothing
@@ -61,7 +69,11 @@ applied, so the pod's status is read for that container anyway.
 pod of another uid, a scope that does not match) and the action's deadline still raise. The
 resume ``br-cont-<session>-<n>`` is built here (``stopper_container``) and admitted by the policy;
 the verb that sends it is the release's (``release_containment``, ADR-016 item 9), which reuses
-``run_stopper`` and maps the codes of ``cont``.
+``run_stopper`` and reads its result with ``resume_outcome``: an exit 0 counts
+(``resume_unverified``) only when no ``br-stop-*`` of the pod is left that has not ended. A
+stopper the suspect stopped stays in the pod and the resume's ``SIGCONT`` wakes it too; it then
+refuses to signal (exit 10), but until it has ended the resume is ``resume_stopper_live``, which
+the release records as not done.
 """
 
 from __future__ import annotations
@@ -84,6 +96,7 @@ STOPPER_POLL_S: Final = 0.25
 SENSOR_ID: Final = 61000
 PROTECTED_IDS: Final = frozenset({0, SENSOR_ID})
 SENSOR_PREFIX: Final = "br-sensor-"
+STOP_PREFIX: Final = "br-stop-"
 ENDED_PHASES: Final = frozenset({"Failed", "Succeeded"})
 
 # The stopper's exit codes (podstopper.stopper, which this package does not import: the image
@@ -97,6 +110,7 @@ EXIT_NOT_ALL: Final = 6
 EXIT_PID1: Final = 7
 EXIT_OTHER_UID: Final = 8
 EXIT_ARMED: Final = 9
+EXIT_STALE: Final = 10
 EXIT_KILLED: Final = 137
 
 SUSPEND_STOPPED: Final = "suspend_stopped"
@@ -124,6 +138,7 @@ SUSPEND_STOPPER_NOT_STARTED: Final = "suspend_stopper_not_started"
 SUSPEND_STOPPER_TARGET_GONE: Final = "suspend_stopper_target_gone"
 SUSPEND_STOPPER_UNCONFIRMED: Final = "suspend_stopper_unconfirmed"
 SUSPEND_STOPPER_LIVE: Final = "suspend_stopper_live"
+SUSPEND_STOPPER_STALE: Final = "suspend_stopper_stale"
 SUSPEND_ATTACH_REFUSED: Final = "suspend_attach_refused"
 SUSPEND_FAILED: Final = "suspend_failed"  # the pod could not be read: nothing was attached
 SUSPEND_NOT_APPLICABLE: Final = "suspend_not_applicable"
@@ -158,6 +173,7 @@ UNVERIFIED: Final = frozenset(
         SUSPEND_STOPPER_TARGET_GONE,
         SUSPEND_STOPPER_UNCONFIRMED,
         SUSPEND_STOPPER_LIVE,
+        SUSPEND_STOPPER_STALE,
     }
 )
 FAILED: Final = frozenset({SUSPEND_ATTACH_REFUSED, SUSPEND_FAILED})
@@ -172,8 +188,13 @@ _STOP_CODES: Final = {
     EXIT_NOT_ALL: SUSPEND_NOT_HELD_FORK_RACE,
     EXIT_OTHER_UID: SUSPEND_NOT_ACHIEVABLE_OTHER_UID,
     EXIT_ARMED: SUSPEND_NOT_HELD_WAKE_ARMED,
+    EXIT_STALE: SUSPEND_STOPPER_STALE,
     EXIT_KILLED: SUSPEND_STOPPER_KILLED,
 }
+
+RESUME_UNVERIFIED: Final = "resume_unverified"  # exit 0, every stopper ended (ADR-016 item 9)
+RESUME_STOPPER_LIVE: Final = "resume_stopper_live"  # exit 0, but a stopper has not ended
+RESUME_NOT_DONE: Final = "resume_not_done"  # any other result
 
 _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
@@ -254,6 +275,23 @@ def stop_outcome(exit_code: int, *, shared: bool) -> str:
     return _STOP_CODES.get(exit_code, SUSPEND_STOPPER_EXIT_UNKNOWN)
 
 
+def resume_outcome(result: int | str, pod: Mapping[str, Any]) -> str:
+    """What a resume container's ``result`` (``run_stopper``) counts for, with ``pod`` as read
+    after it: ``resume_unverified`` for an exit 0 when no ``br-stop-*`` of the pod is left that has
+    not ended (running, waiting, or no status yet), ``resume_stopper_live`` for an exit 0 while
+    one is, and ``resume_not_done`` for anything else."""
+    if type(result) is not int or result != EXIT_OK:
+        return RESUME_NOT_DONE
+    states = _states(pod)
+    names = [c.get("name") for c in _list(_dict(pod.get("spec")).get("ephemeralContainers"))]
+    if any(
+        type(n) is str and n.startswith(STOP_PREFIX) and not _ended(states.get(n, {}))
+        for n in names
+    ):
+        return RESUME_STOPPER_LIVE
+    return RESUME_UNVERIFIED
+
+
 # --- reading the pod -------------------------------------------------------------------------
 
 
@@ -286,6 +324,13 @@ def _identity(container: Mapping[str, Any], pod_context: Mapping[str, Any]) -> t
         return own[key] if key in own else pod_context.get(key)
 
     return value("runAsUser"), value("runAsGroup")
+
+
+def _sensor(container: Mapping[str, Any], pod_context: Mapping[str, Any]) -> bool:
+    """The pod sensor: its name, and the sensor's uid and gid, which the stopper leaves out."""
+    name = container.get("name")
+    identity = _identity(container, pod_context)
+    return type(name) is str and name.startswith(SENSOR_PREFIX) and identity == (SENSOR_ID,) * 2
 
 
 @dataclass(frozen=True)
@@ -330,8 +375,7 @@ def _check(pod: Mapping[str, Any], session_id: str) -> _Target:
     live += [
         c
         for c in ephemeral
-        if not _ended(states.get(str(c.get("name")), {}))
-        and not str(c.get("name")).startswith(SENSOR_PREFIX)
+        if not _ended(states.get(str(c.get("name")), {})) and not _sensor(c, pod_context)
     ]
     if any(_identity(c, pod_context)[0] != uid for c in live):
         raise NotAchievable(SUSPEND_NOT_ACHIEVABLE_OTHER_UID)

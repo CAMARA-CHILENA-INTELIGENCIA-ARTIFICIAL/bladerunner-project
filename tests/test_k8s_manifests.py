@@ -464,9 +464,7 @@ def test_only_the_granter_sets_the_label_the_sensor_attach_policy_selects() -> N
     }
 
 
-def test_the_sensor_attach_policy_checks_image_mounts_context_and_name_without_a_parameter() -> (
-    None
-):
+def test_the_sensor_attach_policy_checks_image_mounts_context_and_target() -> None:
     """Lb8 fix round 1: the shape of the sensor has no parameter. A parameter is resolved before
     the match conditions, so with ``parameterNotFoundAction: Deny`` it refused every ephemeral
     container (the actuator's stopper, an administrator's ``kubectl debug``) in a namespace with
@@ -490,6 +488,8 @@ def test_the_sensor_attach_policy_checks_image_mounts_context_and_name_without_a
     assert "paramKind" not in policy["spec"]
     assert "paramRef" not in binding["spec"]
     assert "matchResources" not in binding["spec"]
+    target, _ = _policy_and_binding("bladerunner-sensor-target")  # the target: the other half
+    assert "bladerunner.io/target-pod" in _expressions(target)
 
 
 def test_the_sensor_target_policy_checks_the_session_pod_and_name_and_allows_no_binding() -> None:
@@ -829,10 +829,19 @@ def test_the_sensor_attach_policy_admits_one_numbered_sensor_per_extension() -> 
     from bladerunner.hunt.session import MAX_EXTENSIONS
 
     rules = _sensor_rules()
-    named = rules["a sensor is named br-sensor-<session> or br-sensor-<session>-<n>"]
+    shape = rules["a sensor is named br-sensor-<session> or br-sensor-<session>-<n>"]
+    assert f"'^br-sensor-hs-[0-9a-f]{{16}}(-[1-{MAX_EXTENSIONS}])?$'" in shape
+    policy, _ = _policy_and_binding("bladerunner-sensor-target")
+    target = {
+        v["message"]: " ".join(v["expression"].split()) for v in policy["spec"]["validations"]
+    }
+    named = target[
+        "a sensor is named br-sensor-<session> or br-sensor-<session>-<n> of its own session"
+    ]
     session = "params.metadata.labels['bladerunner.io/session']"
     assert f"c.name == 'br-sensor-' + {session}" in named
     assert f"c.name.matches('^br-sensor-' + {session} + '-[1-{MAX_EXTENSIONS}]$')" in named
+    assert "variables.session.matches('^hs-[0-9a-f]{16}$')" in named
     assert MAX_EXTENSIONS < 10  # one digit: the character class is the whole bound
     assert rules["a patch adds one sensor"] == "size(variables.added) == 1"
 

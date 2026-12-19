@@ -21,7 +21,9 @@ authorized (possibly applied), never ``apply_failed``.
 
 The wait for an action is ``ACTION_WAIT_S``: longer than the actuator's deadline plus the timeout of
 the last call it may have started, so an action that ends is heard of, and shorter than the life
-of its order (``DEFAULT_ORDER_TTL_S``, less the second its expiry is rounded down by). It is the wait
+of its order (``DEFAULT_ORDER_TTL_S``, less the second its expiry is rounded down by). ``suspend``
+has a deadline, a wait (``SUSPEND_WAIT_S``) and an order life of its own, in the same relation
+(``policy.capability.SUSPEND_DEADLINE_S``). It is the wait
 for the answer; a connection is given ``CONNECT_TIMEOUT_S`` at most. The actuator client's timeout
 runs for each wait on its socket, so an API server that trickles an answer can still outlast it.
 """
@@ -42,7 +44,12 @@ from bladerunner.policy.actuators import (
     GuardedActuator,
     valid_notes,
 )
-from bladerunner.policy.capability import ACTION_DEADLINE_S, ACTUATOR_CLIENT_TIMEOUT_S
+from bladerunner.policy.capability import (
+    ACTION_DEADLINE_S,
+    ACTUATOR_CLIENT_TIMEOUT_S,
+    SUSPEND_ACTION,
+    SUSPEND_DEADLINE_S,
+)
 from bladerunner.policy.isolation import IsolationChoice
 from bladerunner.policy.models import ActionName, Rung
 
@@ -51,10 +58,16 @@ logger = logging.getLogger(__name__)
 ORDERS_PATH: Final = "/v1/orders"
 MAX_ANSWER_BYTES: Final = 4096
 ACTION_WAIT_S: Final = ACTION_DEADLINE_S + ACTUATOR_CLIENT_TIMEOUT_S + 1.0
+SUSPEND_WAIT_S: Final = SUSPEND_DEADLINE_S + ACTUATOR_CLIENT_TIMEOUT_S + 1.0
 CONNECT_TIMEOUT_S: Final = 5.0
 # The order was sent, or may have been, and no usable answer came: it may have been applied.
 REMOTE_UNANSWERED: Final = "partial_remote_unanswered"
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def action_wait_s(action: str) -> float:
+    """How long the engine waits for the answer to ``action``."""
+    return SUSPEND_WAIT_S if action == SUSPEND_ACTION else ACTION_WAIT_S
 
 
 class NotSent(ConnectionError):
@@ -198,10 +211,12 @@ class RemoteActuator(GuardedActuator):
     """Carries the engine's signed orders of one action to the actuator process at ``url``."""
 
     def __init__(
-        self, action: ActionName, rung: Rung, url: str, *, timeout_s: float = ACTION_WAIT_S
+        self, action: ActionName, rung: Rung, url: str, *, timeout_s: float | None = None
     ) -> None:
         super().__init__(action, rung)
         self._host, self._port = parse_url(url)
+        if timeout_s is None:
+            timeout_s = action_wait_s(ActionName(action).value)
         if not timeout_s > 0:
             raise ValueError("timeout_s must be positive")
         self._timeout_s = timeout_s

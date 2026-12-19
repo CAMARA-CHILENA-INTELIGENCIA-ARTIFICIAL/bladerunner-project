@@ -838,7 +838,9 @@ decision outside `enforce`, a second line behind `evaluate`.
    expired (`order_expired`). After a write, a failure carries the prefix `partial_`. The engine
    waits 26 s for the answer (`ACTION_WAIT_S`): those 20 s, the 5 s timeout of the actuator's
    Kubernetes client (the other processes' is 10 s) and one more, which is less than the 29 to 30 s
-   an order lives. The client's timeout applies to each step of a call (the connection, the TLS
+   an order lives. The action `suspend` has its own: 35 s (`SUSPEND_DEADLINE_S`: the ordinary 20 s
+   for the pins, the label, the isolation and its verification, and the stopper's 15 s wait,
+   which the suspect can force), a 41 s wait (`SUSPEND_WAIT_S`) and an order that lives 50 s. The client's timeout applies to each step of a call (the connection, the TLS
    handshake, each read), so an API that is slow in several steps can outlast the 26 s; the action
    is then recorded as possibly applied. A connection that cannot be made is given up after 5 s, with nothing sent. With
    no usable answer the action is recorded as possibly applied (`partial_remote_unanswered`): the
