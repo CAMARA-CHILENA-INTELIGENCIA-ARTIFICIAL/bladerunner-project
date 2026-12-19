@@ -487,3 +487,116 @@ def test_a_problem_from_the_evidence_is_shown_escaped(tmp_path: Path) -> None:
     code, output = _verify(root / ID, manifest)
     assert code == 1 and output.splitlines()[0] == "TAMPERED"
     assert "\u202e" not in output and "hostile" in output
+
+
+def _patched(data: bytes, name: str, start: int, value: bytes) -> bytes:
+    """The archive with ``value`` written at ``start`` of the ustar header of ``name``, and the
+    header's checksum made right again, as a hostile copy would do."""
+    out = bytearray(data)
+    for offset in range(0, len(out), tarfile.BLOCKSIZE):
+        header = out[offset : offset + tarfile.BLOCKSIZE]
+        if header[257:262] == b"ustar" and header[:100].rstrip(b"\0") in (
+            name.encode(),
+            name.encode() + b"/",
+        ):
+            break
+    else:
+        raise AssertionError(f"no header for {name}")
+    out[offset + start : offset + start + len(value)] = value
+    out[offset + 148 : offset + 156] = b" " * 8
+    checksum = sum(out[offset : offset + tarfile.BLOCKSIZE])
+    out[offset + 148 : offset + 156] = b"%06o\0 " % checksum
+    return bytes(out)
+
+
+def _base256(value: int) -> bytes:
+    """A size field in base 256 (GNU), the form tar uses past the octal digits; negative too."""
+    return bytes([0xFF if value < 0 else 0x80]) + (value % (1 << 88)).to_bytes(11, "big")
+
+
+TYPE, SIZE = 156, 124
+# The reviewer's cases (ld-a-attack: tar_attack.py and neg.py) on an exported session: each one
+# keeps the content and the names the export writes, and changes only the member's type or size.
+NOT_PLAIN_MEMBERS = {
+    "contiguous": ("session.json", TYPE, tarfile.CONTTYPE),
+    "old_regular": ("session.json", TYPE, tarfile.AREGTYPE),
+    "negative_512": ("manifest.json", SIZE, _base256(-512)),
+    "negative_1024": ("manifest.json", SIZE, _base256(-1024)),
+    "negative_1536": ("manifest.json", SIZE, _base256(-1536)),
+    "negative_4096": ("manifest.json", SIZE, _base256(-4096)),
+    "negative_folder": ("", SIZE, _base256(-1024)),
+    "base256_size": ("session.json", SIZE, None),  # its own size, in base 256
+    "folder_with_size": ("events", SIZE, b"00000001000\0"),
+    "garbage_size": ("events/000002.json", SIZE, b"zz0000000zz\0"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_PLAIN_MEMBERS))
+def test_only_plain_files_and_folders_with_a_plain_size_are_intact(
+    tmp_path: Path, case: str
+) -> None:
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    exported = _export(root).stdout
+    name, start, value = NOT_PLAIN_MEMBERS[case]
+    member = f"{ID}/{name}" if name else ID
+    if value is None:
+        value = _base256((root / ID / name).stat().st_size)
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(_patched(exported, member, start, value))
+    result = runner.invoke(
+        cli.app, ["evidence", "verify", str(archive), "--manifest-sha256", manifest]
+    )
+    assert result.exit_code == 1, (case, result.output, result.exception)
+    assert isinstance(result.exception, SystemExit)  # a verdict, never a trace
+    assert result.output.splitlines()[0] == "TAMPERED", (case, result.output)
+    assert "archive: " in result.output
+    with pytest.raises(cli.EvidenceArchiveError):
+        cli.unpack_evidence(archive, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+    unpacked = runner.invoke(
+        cli.app,
+        ["evidence", "unpack", str(archive), str(tmp_path / "out"), "--manifest-sha256", manifest],
+    )
+    assert unpacked.exit_code == 1 and not (tmp_path / "out").exists()
+    assert isinstance(unpacked.exception, SystemExit)
+
+
+def test_the_patched_export_is_intact_when_nothing_changes(tmp_path: Path) -> None:
+    # The helper itself: writing a header's own type and size back keeps the archive intact.
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    exported = _export(root).stdout
+    size = b"%011o\0" % (root / ID / "session.json").stat().st_size
+    same = _patched(
+        _patched(exported, f"{ID}/session.json", TYPE, tarfile.REGTYPE),
+        f"{ID}/session.json",
+        SIZE,
+        size,
+    )
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(same)
+    assert _verify(archive, manifest)[0] == 0
+
+
+@pytest.mark.parametrize("size", ["-5", "abc", "0x10", " 7"])
+def test_a_pax_size_that_is_not_a_plain_number_is_tampered(tmp_path: Path, size: str) -> None:
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    buffer = io.BytesIO()
+    with (
+        tarfile.open(fileobj=io.BytesIO(_export(root).stdout), mode="r:") as source,
+        tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar,
+    ):
+        for member in source.getmembers():
+            if member.name.endswith("session.json"):
+                member.pax_headers = {"size": size}
+            tar.addfile(member, source.extractfile(member) if member.isreg() else None)
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(buffer.getvalue())
+    result = runner.invoke(
+        cli.app, ["evidence", "verify", str(archive), "--manifest-sha256", manifest]
+    )
+    assert result.exit_code == 1, (size, result.output, result.exception)
+    assert isinstance(result.exception, SystemExit)
+    assert result.output.splitlines()[0] == "TAMPERED" and "archive: " in result.output
