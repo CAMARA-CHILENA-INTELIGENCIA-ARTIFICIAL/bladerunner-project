@@ -30,6 +30,10 @@ The engine container holds ``K_grant``; the granter creates and deletes the sess
   came in time. The granter's answer to the contain grant carries the form too, which
   ``contain_isolation`` keeps until the revoke.
 
+``read_containment`` (ADR-016 item 7) asks the granter to read a containment again and answers
+what it read, from the caller's own thread: a reading changes nothing, so it needs no place among
+the orders below, and neither a revoke nor a promotion ever waits for one.
+
 One contain grant lives per namespace (ADR-016 item 3): ``contain_live_in`` says whether a session
 other than the one asking holds one, from the moment its contain order leaves until its revoke is
 acknowledged or its binding expires. A contain regrant of a session never runs while an action of
@@ -81,15 +85,23 @@ from dataclasses import dataclass, field
 from typing import Final
 
 from bladerunner.policy.capability import (
+    CHECK_CONTAINMENT,
     KIND_GRANT,
+    OrderIsolation,
     OrderKey,
     OrderTarget,
     new_order,
     sign_order,
 )
 from bladerunner.policy.contain_turn import ContainTurn
+from bladerunner.policy.containment import Reading
 from bladerunner.policy.isolation import IsolationChoice
-from bladerunner.policy.remote import NotSent, parse_url, post_grant_envelope
+from bladerunner.policy.remote import (
+    NotSent,
+    parse_url,
+    post_containment_envelope,
+    post_grant_envelope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +118,7 @@ MAX_PENDING: Final = 1024
 MAX_GRANT_OUTCOMES: Final = 256
 MAX_REVOKED: Final = 4096  # sessions remembered as revoked
 SEND_FAILED: Final = "send_failed"  # it left, or may have, and no usable answer came
+NO_ANSWER: Final = "no_answer"  # no usable answer to a reading
 NOT_SENT: Final = "not_sent"  # no connection to the granter: the order did not leave
 REVOKED: Final = "revoked"
 BINDING_EXPIRED: Final = "binding_expired"
@@ -197,6 +210,7 @@ class GrantSender:
         poll_s: float = 0.05,
         clock: Callable[[], float] = time.time,
         post: GrantPost | None = None,
+        read: GrantPost | None = None,
         max_pending: int = MAX_PENDING,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -211,6 +225,10 @@ class GrantSender:
         def post_http(url: str, envelope: bytes, timeout_s: float) -> Sequence[object]:
             return post_grant_envelope(host, port, envelope, timeout_s)
 
+        def post_read(url: str, envelope: bytes, timeout_s: float) -> Sequence[object]:
+            return post_containment_envelope(host, port, envelope, timeout_s)
+
+        self._read = read if read is not None else post_read
         self._key = key
         self._url = url
         self._timeout_s = timeout_s
@@ -399,6 +417,38 @@ class GrantSender:
             except ValueError:
                 return None
         return None
+
+    def read_containment(
+        self, session_id: str, target: OrderTarget, isolation: OrderIsolation, *, wait_s: float
+    ) -> tuple[Reading | None, str]:
+        """The granter's reading of the session's containment of ``target`` in the form
+        ``isolation`` (``k8s.containment_read``), and its code. Without a whole reading, None and
+        why: the granter's code, ``no_answer`` or ``session_revoked``. Posted from the caller's
+        own thread, each wait of the post ``wait_s`` at most. Never raises."""
+        with self._lock:
+            if session_id in self._revoked:
+                return None, SESSION_REVOKED
+        try:
+            order = new_order(
+                kind=KIND_GRANT,
+                session_id=session_id,
+                decision_id=None,
+                action=CHECK_CONTAINMENT,
+                target=target,
+                now=self._clock(),
+                isolation=isolation,
+            )
+            ok, code, reading = self._read(self._url, sign_order(self._key, order), wait_s)
+            if type(ok) is not bool or type(code) is not str:
+                raise ValueError("the granter's answer is malformed")
+            if not ok:
+                return None, code
+            if type(reading) is not Reading:
+                raise ValueError("an ok without a reading")
+        except Exception as exc:  # noqa: BLE001 - no reading, whatever went wrong
+            logger.warning("%s: the containment was not read: %s", session_id, type(exc).__name__)
+            return None, NO_ANSWER
+        return reading, code
 
     def contain_live_in(self, namespace: str, *, besides: str) -> bool:
         """Whether a session other than ``besides`` may hold a contain binding in ``namespace``:

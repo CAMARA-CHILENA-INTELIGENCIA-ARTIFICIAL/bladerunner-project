@@ -47,6 +47,11 @@ rules:
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]
     verbs: ["list"]
+  # To read a containment again, after an action and while its session lives (ADR-016 item 7): the
+  # session's own policy and those of the namespace evaluated before it. It never writes one.
+  - apiGroups: ["crd.projectcalico.org"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

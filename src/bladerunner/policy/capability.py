@@ -105,6 +105,9 @@ _GRANT_FIELDS: Final = _ORDER_FIELDS | {"expires_at"}
 _ACT_FIELDS: Final = _ORDER_FIELDS | {"scope", "isolation", "issued_at"}
 # A ``grant_contain`` order, and the ``regrant`` of a session that holds contain, also carry
 # ``promoted``: the session was promoted to enforce (ADR-015).
+# The granter's reading of a containment is the only grant order that carries the isolation's form:
+# the one decided, which the policy is compared with (ADR-016 items 2 and 7).
+CHECK_CONTAINMENT: Final = "check_containment"
 _PROMOTED_ACTIONS: Final = frozenset({"grant_contain", "regrant"})
 _TARGET_FIELDS: Final = frozenset({"kind", "namespace", "name", "uid"})
 _SCOPE_FIELDS: Final = frozenset({"pod", "replicaset", "deployment", "hpa"})
@@ -324,7 +327,9 @@ class Order:
             )
         else:
             ok = ok and self.decision_id is None
-            ok = ok and self.issued_at is None and self.scope is None and self.isolation is None
+            ok = ok and self.issued_at is None and self.scope is None
+            form = OrderIsolation if self.action == CHECK_CONTAINMENT else type(None)
+            ok = ok and type(self.isolation) is form
         if self.expires_at is not None:
             ok = ok and (
                 self.kind == KIND_GRANT
@@ -373,6 +378,8 @@ class Order:
         }
         if self.kind == KIND_GRANT:
             fields["expires_at"] = self.expires_at
+            if self.isolation is not None:
+                fields["isolation"] = self.isolation.fields()
         else:
             fields["issued_at"] = self.issued_at
             fields["scope"] = None if self.scope is None else self.scope.fields()
@@ -439,7 +446,9 @@ def sign_order(key: OrderKey, order: Order) -> bytes:
 
 def _parse(fields: Mapping[str, object]) -> Order:
     grant = fields.get("kind") == KIND_GRANT
-    allowed = (_GRANT_FIELDS, _GRANT_FIELDS | {"promoted"}) if grant else (_ACT_FIELDS,)
+    allowed: tuple[frozenset[str], ...] = (_ACT_FIELDS,)
+    if grant:
+        allowed = (_GRANT_FIELDS, _GRANT_FIELDS | {"promoted"}, _GRANT_FIELDS | {"isolation"})
     if frozenset(fields) not in allowed:
         raise ValueError("order fields")
     target = fields["target"]

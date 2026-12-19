@@ -209,6 +209,9 @@ def make_order_server(
             isolation = getattr(outcome, "isolation", None)  # its form (ADR-016 item 2)
             if isolation is not None:
                 answer["isolation"] = dict(isolation)
+            containment = getattr(outcome, "containment", None)  # a reading (ADR-016 item 7)
+            if containment is not None:
+                answer["containment"] = dict(containment)
             notes = getattr(outcome, "notes", ())  # an action's (k8s.actuator.Outcome)
             if notes:
                 answer["notes"] = list(notes)

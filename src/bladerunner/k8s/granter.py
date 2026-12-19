@@ -7,8 +7,9 @@ It runs in its own Deployment (``bladerunner-granter``) with its own ServiceAcco
 ``create``, ``delete``, ``get``, ``list``, ``escalate`` and ``bind`` roles there (the session's
 observe and contain Roles, whose shape the ``bladerunner-session-role`` admission policy pins),
 and read what a contain grant names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs,
-and, to decide the isolation form, ``list`` pods and ReplicaSets, filtered by label and bounded;
-never ``update`` or ``patch`` (``deploy/k8s/bladerunner-system``). It holds ``K_grant`` and acts on nothing but an order signed
+to decide the isolation form, ``list`` pods and ReplicaSets, filtered by label and bounded, and,
+to read a containment again, ``get`` and ``list`` Calico network policies; never ``update`` or
+``patch`` (``deploy/k8s/bladerunner-system``). It holds ``K_grant`` and acts on nothing but an order signed
 with it. ``Granter.perform`` checks, for every envelope:
 
 1. the MAC, the shape, the kind (``grant``), the action (``GRANT_ACTIONS``), the expiry and the
@@ -56,6 +57,10 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
   decides the form again. It answers ``checked`` with the form: ``wide`` only if the Role holds a
   hash and the reads now give wide with that same hash; narrow otherwise, with the reason
   (``granted_narrow``, ``hash_changed`` or the reads' own). It writes nothing;
+* ``check_containment`` (read-only, after an action and while the session lives, ADR-016 item 7):
+  the granter's second reading of the containment in the form the order carries
+  (``k8s.containment_read``), for the contain Role's scope and pod. It answers ``read`` with the
+  facts, or a code and no facts for anything it cannot read whole;
 * ``revoke``: lists the rolebindings of the namespace with the session's label and deletes each
   one whose ``roleRef`` is a session role, then the session's Roles (observe and contain), each
   with its uid as a precondition. It never touches a containment object: the isolation policy,
@@ -81,6 +86,7 @@ from typing import Any, Final, Protocol
 
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, NotFound
 from bladerunner.k8s.contain_scope import ScopeRefused, resolve_scope
+from bladerunner.k8s.containment_read import ListTooLong, read_containment
 from bladerunner.k8s.isolation_form import decide_form
 from bladerunner.k8s.reaper import MAX_LIFETIME
 from bladerunner.k8s.receiver import (
@@ -117,6 +123,7 @@ from bladerunner.k8s.session_rbac import (
     session_role,
 )
 from bladerunner.policy.capability import (
+    CHECK_CONTAINMENT,
     KIND_GRANT,
     Order,
     OrderKey,
@@ -138,7 +145,9 @@ GRANT_CONTAIN: Final = "grant_contain"
 REVOKE: Final = "revoke"
 REGRANT: Final = "regrant"
 CHECK_ISOLATION: Final = "check_isolation"
-GRANT_ACTIONS: Final = frozenset({GRANT_OBSERVE, GRANT_CONTAIN, REVOKE, REGRANT, CHECK_ISOLATION})
+GRANT_ACTIONS: Final = frozenset(
+    {GRANT_OBSERVE, GRANT_CONTAIN, REVOKE, REGRANT, CHECK_ISOLATION, CHECK_CONTAINMENT}
+)
 GRANT_MODES: Final = {GRANT_OBSERVE: OBSERVE, GRANT_CONTAIN: CONTAIN}
 NOTHING_TO_REGRANT: Final = "nothing_to_regrant"
 ALREADY_GRANTED: Final = "already_granted"
@@ -150,8 +159,9 @@ SCOPE_CHANGED: Final = "scope_changed"
 ROLE_LIST_LIMIT: Final = 500
 NO_CONTAIN_ROLE: Final = "no_contain_role"
 CHECKED: Final = "checked"
+READ: Final = "read"
 # Orders that grant nothing and carry no binding expiry.
-_NO_EXPIRY: Final = frozenset({REVOKE, CHECK_ISOLATION})
+_NO_EXPIRY: Final = frozenset({REVOKE, CHECK_ISOLATION, CHECK_CONTAINMENT})
 DONE: Final = frozenset({"granted", ALREADY_GRANTED, "regranted", "revoked"})
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -168,6 +178,7 @@ class GrantOutcome:
     detail: str
     scope: Mapping[str, object] | None = None
     isolation: Mapping[str, object] | None = None
+    containment: Mapping[str, object] | None = None  # a check_containment's reading
 
     def __post_init__(self) -> None:
         if type(self.detail) is not str or not _DETAIL.fullmatch(self.detail):
@@ -235,10 +246,12 @@ class Granter:
                 return self._regrant(order, expires_at)
             if order.action == CHECK_ISOLATION:
                 return self._check_isolation(order)
+            if order.action == CHECK_CONTAINMENT:
+                return self._check_containment(order)
             detail = self._carry_out(order, expires_at)
         except _Malformed:
             return GrantOutcome(False, "malformed_answer")
-        except ScopeRefused as exc:
+        except (ScopeRefused, ListTooLong) as exc:
             return GrantOutcome(False, exc.reason)
         except ApiError as exc:
             return GrantOutcome(False, f"api_error_{exc.status}")
@@ -355,6 +368,29 @@ class Granter:
         else:
             choice = _allowed(held, decide_form(self._client, namespace, granted))
         return GrantOutcome(True, CHECKED, None, choice.answer())
+
+    def _check_containment(self, order: Order) -> GrantOutcome:
+        """The session's containment read again, in the order's form. See the module. Writes
+        nothing."""
+        namespace, isolation = order.target.namespace, order.isolation
+        if isolation is None:  # the order's own shape refuses it
+            raise _Malformed
+        path = f"{roles_path(namespace)}/{role_name(order.session_id, CONTAIN)}"
+        try:
+            granted = granted_scope(self._client.get(path))
+        except NotFound:
+            return GrantOutcome(False, NO_CONTAIN_ROLE)
+        except ValueError:
+            return GrantOutcome(False, SCOPE_CHANGED)
+        if granted.pod != Owner(order.target.name, order.target.uid):
+            return GrantOutcome(False, SCOPE_CHANGED)
+        try:
+            reading = read_containment(
+                self._client, namespace, order.session_id, granted, isolation
+            )
+        except (ValueError, TypeError, AttributeError):  # an answer of another shape
+            raise _Malformed from None
+        return GrantOutcome(True, READ, containment=reading.answer())
 
     def _regrant(self, order: Order, expires_at: int) -> GrantOutcome:
         """Each Role and binding of the session made fresh in its own shape. See the module."""

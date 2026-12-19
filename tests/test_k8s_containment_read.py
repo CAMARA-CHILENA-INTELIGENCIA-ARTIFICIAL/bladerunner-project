@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 from typing import Any
 
 import pytest
@@ -17,6 +18,7 @@ import pytest
 from bladerunner.k8s.client import ApiError, TransportError
 from bladerunner.k8s.granter import GRANT_ACTIONS, Granter
 from bladerunner.k8s.isolate import isolation_policy
+from bladerunner.k8s.receiver import make_order_server
 from bladerunner.k8s.session_rbac import ContainScope, Owner, contain_role
 from bladerunner.policy.capability import (
     KIND_GRANT,
@@ -27,6 +29,7 @@ from bladerunner.policy.capability import (
     sign_order,
 )
 from bladerunner.policy.containment import MAX_NAMES, Reading
+from bladerunner.policy.grants import GrantSender
 from tests.k8s_fakes import SpyClient
 
 K_GRANT = OrderKey(b"g" * 32)
@@ -596,3 +599,27 @@ def test_the_order_must_carry_the_form_and_no_other_grant_order_may() -> None:
     ):
         with pytest.raises(ValueError, match="malformed order"):
             order(action, isolation)
+
+
+def test_the_reading_crosses_the_wire_whole_even_at_its_largest() -> None:
+    """Granter, order server and the engine's client, with every name as long as the API allows."""
+    long = [f"{i:08x}" + "x" * 240 for i in range(8)]
+    objects = world()
+    objects[PODS] = {
+        "items": [pod(n, f"{i:08x}-1111-4222-8333-944455556666") for i, n in enumerate(long)]
+    }
+    objects[CALICO]["items"] += [{"metadata": {"name": n}, "spec": {"order": 1}} for n in long]
+    granter = Granter(SpyClient(objects), K_GRANT, namespaces=frozenset({NS}), clock=lambda: NOW)
+    server = make_order_server(granter, ("127.0.0.1", 0))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        sender = GrantSender(K_GRANT, url, clock=lambda: NOW)
+        found, code = sender.read_containment(SESSION, TARGET, WIDE, wait_s=5.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+    assert code == "read" and found is not None
+    assert (found.others, len(found.other_pods), found.earlier) == (8, MAX_NAMES, 8)
