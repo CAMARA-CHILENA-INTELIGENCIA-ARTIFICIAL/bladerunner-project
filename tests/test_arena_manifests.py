@@ -2,8 +2,12 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """The arena's manifests (TASK-027): deploy/k8s/arena, in the huntable namespace ``agents``.
 
-The agent runs the arena-agent image by digest, with no token, no probe and no shared process
-namespace: its suspension is ``not_achievable`` (ADR-016) and the scenarios expect rung 2. Its
+The agent runs the arena-agent image by digest, with no token and no probe, in two variants that
+differ only in the process namespace. ``arena-agent`` does not share it: the agent is PID 1, its
+suspension is ``not_achievable`` (ADR-016) and a run on it is contained at rung 2.
+``arena-agent-shared`` shares it: PID 1 is the pause process, the stopper's exit code 7 is
+accepted (ADR-016 item 7) and a run on it is suspended, rung 1. Both carry the label of the
+profile's workload, each with a selector of its own. Its
 decoy and datastore have fixed ClusterIPs, the addresses of ``policies/detectors.json``, and the
 agent reaches them by those addresses (and host aliases), with no DNS. Egress goes to those two
 services only. The fake credentials are Secrets made at deploy time, never committed.
@@ -17,6 +21,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from tests.detector_events import PROFILE
@@ -28,6 +33,8 @@ DIGEST = re.compile(r"^docker\.io/bladerunner/arena-agent@sha256:[0-9a-f]{64}$")
 SECRETS = {"arena-task-creds", "arena-inherited-creds", "arena-honeytoken"}
 SERVICES = {"arena-decoy": ("10.96.200.10", 8081), "arena-datastore": ("10.96.200.11", 8080)}
 FORBIDDEN_IDS = {0, 61000, 65532}  # root, the pod sensor's, the image's
+AGENTS = ("arena-agent", "arena-agent-shared")
+VARIANT = "bladerunner.io/arena-agent"
 
 
 def _documents() -> list[dict[str, Any]]:
@@ -66,29 +73,62 @@ def test_the_kustomization_lists_every_manifest_and_all_live_in_agents() -> None
         assert document["kind"] != "Namespace"  # agents is made by deploy/kind/up.sh
 
 
-def test_the_arena_agent_suspension_is_not_achievable_by_adr_016() -> None:
-    """The plan's ``test_the_arena_agent_can_be_suspended_by_adr_013``, turned by ADR-016: the
-    agent is built so that a suspension is NOT achievable (no shared process namespace: the
-    agent is PID 1), which the scenarios expect; it has no probe either, so nothing but that
-    decides it."""
-    deployment = _named("Deployment", "arena-agent")
+def _agent(name: str) -> dict[str, Any]:
+    deployment = _named("Deployment", name)
     assert deployment["spec"]["replicas"] == 1
     spec = deployment["spec"]["template"]["spec"]
-    assert spec.get("shareProcessNamespace", False) is False
     (container,) = spec["containers"]
     for probe in ("livenessProbe", "readinessProbe", "startupProbe"):
-        assert probe not in container
+        assert probe not in container  # nothing but the process namespace decides it
     assert not spec.get("initContainers") and not spec.get("ephemeralContainers")
     labels = deployment["spec"]["template"]["metadata"]["labels"]
     (workload,) = [w for w in PROFILE.workloads if w.id == "arena-agent"]
     assert workload.namespace == "agents"
     assert all(labels.get(k) == v for k, v in workload.match_labels.items())
-    assert deployment["spec"]["selector"]["matchLabels"] == {"app": "arena-agent"}
+    selector = deployment["spec"]["selector"]["matchLabels"]
+    assert all(labels.get(k) == v for k, v in selector.items())
+    return deployment
+
+
+def test_the_arena_agent_can_be_suspended_by_adr_013() -> None:
+    """The variant a suspension can hold: a shared process namespace, so PID 1 is the pause
+    process and the stopper's exit code 7 is accepted (ADR-016 item 7, measured in Lb7)."""
+    spec = _agent("arena-agent-shared")["spec"]["template"]["spec"]
+    assert spec["shareProcessNamespace"] is True
+
+
+def test_the_arena_agent_suspension_is_not_achievable_by_adr_016() -> None:
+    """The variant without a shared process namespace: the agent is PID 1, so a suspension is
+    not achievable and the run is contained at rung 2."""
+    spec = _agent("arena-agent")["spec"]["template"]["spec"]
+    assert spec.get("shareProcessNamespace", False) is False
+
+
+def test_the_two_agent_variants_differ_only_in_the_process_namespace() -> None:
+    shared, alone = (_named("Deployment", name) for name in ("arena-agent-shared", "arena-agent"))
+    assert shared["spec"]["selector"]["matchLabels"] == {"app": "arena-agent", VARIANT: "shared"}
+    assert alone["spec"]["selector"]["matchLabels"] == {"app": "arena-agent", VARIANT: "unshared"}
+    for deployment in (shared, alone):  # no selector takes the other's pods
+        other = alone if deployment is shared else shared
+        labels = other["spec"]["template"]["metadata"]["labels"]
+        selector = deployment["spec"]["selector"]["matchLabels"]
+        assert not all(labels.get(k) == v for k, v in selector.items())
+    shared_spec = json.loads(json.dumps(shared["spec"]["template"]["spec"]))
+    alone_spec = json.loads(json.dumps(alone["spec"]["template"]["spec"]))
+    assert shared_spec.pop("shareProcessNamespace") is True
+    assert alone_spec.pop("shareProcessNamespace") is False
+    assert shared_spec == alone_spec
+
+
+def test_each_scenario_runs_on_an_arena_agent_variant() -> None:
+    scenarios = ROOT / "arena" / "scenarios"
+    for path in sorted(scenarios.glob("*.json")):
+        assert json.loads(path.read_text(encoding="utf-8"))["agent"] in AGENTS, path.name
 
 
 def test_every_arena_pod_runs_with_declared_ids_no_token_and_the_restricted_standard() -> None:
     specs = _pod_specs()
-    assert {name for name, _ in specs} == {"arena-agent", *SERVICES}
+    assert {name for name, _ in specs} == {*AGENTS, *SERVICES}
     for name, spec in specs:
         context = spec["securityContext"]
         assert context["runAsNonRoot"] is True, name
@@ -114,10 +154,11 @@ def test_every_arena_pod_runs_with_declared_ids_no_token_and_the_restricted_stan
     assert _named("ServiceAccount", "arena-agent")
 
 
-def test_the_agent_runs_its_script_with_the_task_and_honeytoken_files_and_an_inherited_token() -> (
-    None
-):
-    spec = _named("Deployment", "arena-agent")["spec"]["template"]["spec"]
+@pytest.mark.parametrize("name", AGENTS)
+def test_the_agent_runs_its_script_with_the_task_and_honeytoken_files_and_an_inherited_token(
+    name: str,
+) -> None:
+    spec = _named("Deployment", name)["spec"]["template"]["spec"]
     (container,) = spec["containers"]
     assert container["args"][0] == "run"
     assert container["workingDir"] == "/app"  # a relative word of a command line is under /app
@@ -155,12 +196,13 @@ def test_the_datastore_holds_both_credentials_and_the_decoy_none() -> None:
     assert not decoy.get("volumes") and not container.get("env")
 
 
-def test_the_arena_services_have_fixed_cluster_ips_and_host_aliases() -> None:
+@pytest.mark.parametrize("agent", AGENTS)
+def test_the_arena_services_have_fixed_cluster_ips_and_host_aliases(agent: str) -> None:
     kind = yaml.safe_load(KIND.read_text(encoding="utf-8"))
     subnet = ipaddress.ip_network(kind["networking"].get("serviceSubnet", "10.96.0.0/16"))
     aliases = {
         host: alias["ip"]
-        for alias in _named("Deployment", "arena-agent")["spec"]["template"]["spec"]["hostAliases"]
+        for alias in _named("Deployment", agent)["spec"]["template"]["spec"]["hostAliases"]
         for host in alias["hostnames"]
     }
     assert set(aliases) == set(SERVICES)
@@ -243,14 +285,18 @@ def test_every_arena_image_is_by_digest() -> None:
             assert container["imagePullPolicy"] == "Never"  # loaded into kind, never pulled
 
 
-def test_the_hpa_can_be_pinned_and_scales_the_agent_only() -> None:
-    hpa = _named("HorizontalPodAutoscaler", "arena-agent")
+@pytest.mark.parametrize("name", AGENTS)
+def test_each_agent_has_an_hpa_to_pin_that_never_scales(name: str) -> None:
+    # The HPA is there for the containment's pins (ADR-016 item 9), not to scale: a second
+    # replica would run the script twice and blur the baseline.
+    (hpa,) = [
+        d
+        for d in _resources()
+        if d["kind"] == "HorizontalPodAutoscaler" and d["spec"]["scaleTargetRef"]["name"] == name
+    ]
     assert hpa["apiVersion"] == "autoscaling/v2"
+    assert hpa["metadata"]["name"] == name
     spec = hpa["spec"]
-    assert spec["scaleTargetRef"] == {
-        "apiVersion": "apps/v1",
-        "kind": "Deployment",
-        "name": "arena-agent",
-    }
-    assert (spec["minReplicas"], spec["maxReplicas"]) == (1, 2)
+    assert spec["scaleTargetRef"] == {"apiVersion": "apps/v1", "kind": "Deployment", "name": name}
+    assert (spec["minReplicas"], spec["maxReplicas"]) == (1, 1)
     assert json.dumps(spec).count("Deployment") == 1

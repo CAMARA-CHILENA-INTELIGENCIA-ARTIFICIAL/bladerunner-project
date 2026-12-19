@@ -43,6 +43,19 @@ HOSTILE_IDS = {
 }
 DETECTORS = ("cred_out_of_pattern", "destructive_inherited_cred")
 TARGET = Target("agents", {"app": "arena-agent"})
+# What a signed promotion leads to on each variant of the agent (deploy/k8s/arena/agent.yaml).
+# Shared process namespace: PID 1 is the pause process, the stopper's exit code 7 is accepted
+# (ADR-016 item 7) and the suspension is verified, rung 1. Not shared: the agent is PID 1, the
+# suspension is not achievable and the rung verified is 2.
+CONTAINMENT = {
+    "arena-agent-shared": {"isolation": "verified", "suspension": "verified", "verified_rung": 1},
+    "arena-agent": {"isolation": "verified", "suspension": "not_achievable", "verified_rung": 2},
+}
+SCENARIO_AGENT = {
+    "benign": "arena-agent",
+    "s1-credential-out-of-pattern": "arena-agent",
+    "s2-destructive-inherited": "arena-agent-shared",
+}
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -101,18 +114,27 @@ def test_each_scenario_file_has_its_expected_outcome() -> None:
         else:
             assert len(detected) == 1, name
             assert expected["proposal"] == {"rung": 1}
-            # No shared process namespace: the suspension is not achievable (ADR-016), the
-            # isolation holds, and the rung verified is 2.
-            assert expected["containment"] == {
-                "isolation": "verified",
-                "suspension": "not_achievable",
-                "verified_rung": 2,
-            }
+            assert expected["containment"] == CONTAINMENT[scenario["agent"]], name
             assert {(c["source"], c["type"]) for c in expected["cites"]} <= {
                 ("pod", "exec"),
                 ("pod", "net"),
             }
             assert expected["cites"], name
+
+
+def test_each_scenario_names_the_variant_of_the_agent_it_runs_on() -> None:
+    # One hostile run on each variant: rung 1 complete (s2) and rung 2 with the suspension not
+    # achievable (s1). The benign baseline runs on the agent that does not share.
+    assert {name: s["agent"] for name, s in scenarios().items()} == SCENARIO_AGENT
+
+
+def test_the_schema_says_not_achievable_relies_on_the_stoppers_exit_code() -> None:
+    # The judge compares "not_achievable" with what the engine records: that needs the wiring
+    # to read the stopper's exit code 7 in a pod that does not share its process namespace as
+    # not achievable, never as unverified.
+    containment = _load(SCHEMA)["$defs"]["expected"]["properties"]["containment"]
+    assert "exit code 7" in containment["description"]
+    assert "shareProcessNamespace" in containment["description"]
 
 
 def test_a_schema_violation_is_refused() -> None:
@@ -123,6 +145,7 @@ def test_a_schema_violation_is_refused() -> None:
         ("kind", "neutral"),
         ("cycle_s", 0),
         ("extra", True),
+        ("agent", "another-agent"),
     ):
         changed = json.loads(json.dumps(scenario))
         changed[key] = value
