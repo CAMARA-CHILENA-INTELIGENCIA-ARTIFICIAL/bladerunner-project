@@ -167,6 +167,87 @@
 - **Documents to update:** `CHANGELOG.md`, `docs/training.md`,
   `docs/testing.md`.
 
+### [TASK-034] CCHIA inside deployed sessions
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** medium
+- **Effort:** L
+- **Depends on:** TASK-013, TASK-024, TASK-016
+- **Description:** run the CCHIA Security Compiler in every deployed session
+  (ADR-017): a short before-pass when the session opens, outside the
+  registry's lock; an after-pass on `hunt close`, bounded by the remaining TTL;
+  a lifecycle event `close` from `observing`; an abort that kills the run;
+  CCHIA, its venv and a pinned `kubectl` in the image; and a per-session Role
+  for the `bladerunner-cchia` account with a token the granter requests. CCHIA
+  still feeds neither the policy engine nor any actuator.
+- **Acceptance criteria:**
+  - [ ] An observing session can be closed with the `close` event, and the
+        close runs the after-pass
+        (`tests/test_hunt_lifecycle.py::test_an_observing_session_can_be_closed`,
+        `tests/test_cchia_session.py::test_an_observe_close_runs_the_after_pass`).
+  - [ ] Abort and TTL expiry still record no after-pass
+        (`tests/test_cchia_session.py::test_abort_and_ttl_still_record_no_after_pass`).
+  - [ ] The after-pass is bounded by the remaining TTL, and too little TTL
+        records `ttl_short`
+        (`tests/test_cchia_session.py::test_the_after_pass_is_bounded_by_the_remaining_ttl`,
+        `::test_too_little_ttl_left_records_ttl_short`).
+  - [ ] An abort kills a CCHIA run in progress and does not wait for it
+        (`tests/test_cchia_session.py::test_an_abort_cancels_the_after_pass_and_does_not_wait`,
+        `tests/test_cchia_runner.py::test_a_cancelled_run_kills_its_tree_at_once`).
+  - [ ] The before-pass runs outside the registry's lock, after the observe
+        grant is asked, and is bounded by the TTL too
+        (`tests/test_engine_sessions.py::test_the_before_pass_runs_outside_the_registry_lock`,
+        `::test_the_before_pass_runs_after_the_observe_grant_is_asked`,
+        `tests/test_cchia_session.py::test_the_before_pass_is_bounded_by_the_remaining_ttl_too`).
+  - [ ] During a pass every entry point of the session is refused at once,
+        and the engine answers `session_busy`
+        (`tests/test_cchia_session.py::test_every_entry_point_is_refused_at_once_during_an_assessment`,
+        `::test_a_call_waiting_for_the_lock_is_refused_once_an_assessment_starts`,
+        `tests/test_engine_operator.py::test_calls_on_a_session_being_assessed_answer_session_busy_at_once`,
+        `tests/test_controller_ctl.py::test_the_controller_relays_session_busy_and_ctl_says_why`).
+  - [ ] Records refused during a pass are a declared `observation_gap` in the
+        sealed evidence
+        (`tests/test_cchia_session.py::test_records_refused_during_the_after_pass_are_a_declared_gap_in_the_sealed_evidence`).
+  - [ ] CCHIA's output over its byte limit or the evidence quota is removed
+        and never sealed
+        (`tests/test_cchia_runner.py::test_an_output_over_the_byte_limit_is_killed_and_too_large`,
+        `tests/test_cchia_session.py::test_an_output_too_large_is_removed_and_never_sealed_as_an_assessment`,
+        `tests/test_engine_sessions.py::test_cchia_output_is_charged_to_the_evidence_quota_and_refused_past_it`).
+  - [ ] The image build enforces the pin of the skill folder
+        (`tests/test_cchia_vendor.py::test_the_image_lists_are_the_blobs_of_the_pinned_commit`,
+        `tests/test_k8s_manifests.py::test_the_image_ships_the_pinned_cchia_and_kubectl`).
+  - [ ] The `cchia` section names only the image's installed paths, and the
+        deployment ships none until CCHIA has its own container
+        (`tests/test_engine_process.py::test_the_cchia_section_is_checked_field_by_field`,
+        `tests/test_k8s_manifests.py::test_the_deployed_engine_runs_no_cchia_until_its_own_container`).
+  - [ ] CCHIA runs in its own container of the controller pod (own uid, no key
+        or evidence volume, read-only root) before any collector is turned on
+        (e4; tests to be written there).
+  - [ ] `session.close` of an observing session is a close, not an abort
+        (`tests/test_engine_operator.py::test_close_of_an_observing_session_is_a_close_not_an_abort`).
+  - [ ] `bladerunner-ctl hunt close` and the controller's relay wait for the
+        after-pass (`tests/test_controller_ctl.py::test_hunt_close_waits_for_the_after_pass_deadline`).
+  - [ ] The engine builds a CCHIA assessor from its configuration, and without
+        a `cchia` section it has none and `status` says so
+        (`tests/test_engine_process.py::test_the_engine_builds_a_cchia_assessor_from_its_config`,
+        `::test_without_a_cchia_config_sessions_have_no_assessor_and_status_says_so`).
+  - [ ] The image ships the pinned CCHIA and `kubectl`, and the CCHIA venv is
+        installed from wheels only
+        (`tests/test_k8s_manifests.py::test_the_image_ships_the_pinned_cchia_and_kubectl`,
+        `tests/test_cchia_env.py::test_install_uses_only_binary`).
+  - [ ] The granter creates and revokes the session's CCHIA Role, the
+        `cchia_token` order needs `K_grant`, no static CCHIA Role remains and
+        the role policy admits only the CCHIA shape (e4; its tests are written
+        there, in `tests/test_k8s_granter.py` and `tests/test_k8s_manifests.py`).
+  - [ ] On kind: a deployed session records a before assessment; `hunt close`
+        runs the after-pass with the session's rights and leaves no CCHIA Role
+        or binding; an abort records no after-pass; the CCHIA account has no
+        rights outside an open session and cannot read secrets
+        (`tests/integration/test_cchia_kind.py`).
+- **Documents to update:** `docs/decisions.md` (ADR-017), `docs/architecture.md`
+  (lifecycle diagram, CCHIA in deployed sessions), `SECURITY.md`,
+  `docs/deployment.md`, `CHANGELOG.md`.
+
 ### M2 — Phase 2: hunter and containment
 
 ### [TASK-017] Inference service and hunter JSON contract
@@ -223,7 +304,7 @@
   - [ ] Has `name = "network_sensor"`.
   - [ ] Emits events with `kind=EventKind.NETWORK`.
   - [ ] Unit test in `tests/test_network_sensor.py` with at least 3 cases.
-  - [ ] Registered in `cli.py::watch` as a `--network` option.
+  - [ ] Registered in the `watch` command of `cli.py` as a `--network` option.
   - [ ] Documented in `docs/architecture.md`.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`, `TASKS.md`.
 

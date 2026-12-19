@@ -22,6 +22,7 @@ stateDiagram-v2
     preparing --> observing: sensors_ready
     observing --> proposal: propose
     proposal --> observing: reject
+    observing --> closed: close
     observing --> observing: promote
     proposal --> proposal: promote
     proposal --> containing: authorize (enforce only)
@@ -504,23 +505,34 @@ and it never makes a session "clean".
   off unless asked, and refused before CCHIA starts unless its `kubectl` matches the sha256 pin
   packaged with Bladerunner (`bladerunner/cchia/k8s_pins.json`). Since E7b they read through the
   read-only `bladerunner-cchia` service account, and `tests/integration/test_cchia_kind.py` runs
-  both on kind. No deployed session runs CCHIA yet: the engine builds its sessions without an
-  assessor, so CCHIA runs as a library from the workstation and in CI (in the deployed image:
-  M1-D).
+  both on kind. In a deployed session (TASK-034, ADR-017) the image carries the pinned skill
+  folder at `/opt/cchia`, its venv (wheels only) at `/opt/cchia-venv` and a pinned `kubectl` at
+  `/opt/cchia-bin/kubectl`, and an optional `cchia` section of the engine's configuration names
+  only those paths. CCHIA stays off in the deployment until it runs in a container of its own,
+  without the engine's keys (ADR-017 item 8, TASK-034 e4): the shipped ConfigMap has no `cchia`
+  section, the engine refuses to load one until then, and its `status` says `cchia: "off"`.
 - **When.** `HuntSession(assessor=CchiaAssessor(config))` records a `cchia_assessment` or
   `cchia_unavailable` session event for `before` (after `session.json`) and for `after` (just
-  before the closing transition and the seal). The after-pass runs only on a normal close: an
-  abort or a TTL expiry waits for nobody, so it records `cchia_unavailable` with reason `aborted`
-  or `expired` and seals at once. An `observe` session (the default) can only end by abort or
-  TTL, so it gets the `before` assessment only; an explicit observe close with an after-pass is
-  an open question. CCHIA's `assessment.schema.json` is loaded and checked once,
+  before the closing transition and the seal). The after-pass runs only on a normal close (the
+  `close` event from `observing`, which `hunt close` of an observe session takes, or
+  `containment_held`), bounded by the remaining TTL minus 5 s and skipped as `ttl_short` under
+  10 s: an abort or a TTL expiry waits for nobody, so it records `cchia_unavailable` with reason
+  `aborted` or `expired` and seals at once, and an abort kills a run in progress (`cancelled`).
+  The engine builds its sessions with the before-pass deferred and runs it (at most 20 s, bounded
+  by the TTL too) outside the registry's lock, after it has asked for the session's grants.
+  While a pass runs, a call on that session from another thread is refused at once
+  (`session_busy`) and the observations refused meanwhile are declared in an `observation_gap`
+  event when the pass ends; steps of an operation already accepted are handed to the pass. A
+  close that finds observations in progress waits for them at most 5 s, then answers only after
+  its after-pass and seal, or `close_deadline`. CCHIA's `assessment.schema.json` is loaded and checked once,
   when the assessor is built, before any run. Any failure (no start, deadline, exit code, an
   output the evidence refuses, an invalid assessment, an assessor that raises) is
   `cchia_unavailable` with a reason, and the session goes on. Whatever CCHIA left is hashed into
   the manifest or, if the evidence refuses it (a link, a special file, past the limits), removed
   without following links and recorded as `output_refused` with `output_removed`; only a removal
-  that fails leaves the seal not intact, and the event says so. The assessor runs with the session's
-  lock held; the deadline bounds it.
+  that fails leaves the seal not intact, and the event says so. A run's output and working folder
+  hold at most 64 MiB and 10 000 entries, measured while it runs; past that the run is killed and
+  its output removed (`output_too_large`), and the output is charged to the evidence quota.
 - **What counts.** `bladerunner.cchia.ingest` validates `assessment.json` against CCHIA's own
   `assessment.schema.json` with the validator above (CCHIA is not trusted to validate itself).
   Only `PASS`, `FAIL` and `PARTIAL` are evidence, and only if every collector whose request
@@ -536,7 +548,9 @@ and it never makes a session "clean".
   separate row scans the submodule's files with `gitleaks dir`; its only accepted finding is a
   reviewed false positive pinned by line hash. `pip-audit (cchia)` audits `requirements-cchia.txt`.
   `src/bladerunner/cchia` is gated at 90 %.
-- **Not yet.** CCHIA inside the deployed image (M1-D).
+- **Not yet.** CCHIA's own container, the per-session `bladerunner-cchia` Role and the token the
+  granter requests for each run, before any collector runs in a deployment (TASK-034 e4,
+  ADR-017).
 
 ## Signed approval
 

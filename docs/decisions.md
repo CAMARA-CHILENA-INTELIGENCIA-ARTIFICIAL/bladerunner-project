@@ -363,7 +363,8 @@ Nothing in `EvidenceStore` exposes the chain head at event N, and
 - An output the evidence refuses is removed without following links and
   recorded as `cchia_unavailable` with reason `output_refused`; only a removal
   that fails leaves the seal not intact.
-- The after-pass runs only on a normal close. An abort or a TTL expiry records
+- The after-pass runs only on a normal close (`close` from observing, or
+  `containment_held`), bounded by the TTL (ADR-017). An abort or a TTL expiry records
   `cchia_unavailable` with reason `aborted` or `expired` and seals at once.
 - Evidence without `cchia/` has exactly the manifest it had before, so
   M1-A and M1-B evidence still verifies intact. The manifest version stays 1.
@@ -1905,6 +1906,296 @@ Global policies and other tiers created cluster-wide remain the
 administrator's, and the verification still lists any policy evaluated before
 ours. An isolation without a pin does not cover pods of a new template: the pins
 of item 5 do, as part of `suspend`.
+
+## ADR-017: CCHIA inside deployed sessions
+
+- **Date:** 2026-12-19
+- **Status:** accepted (2026-12-19, by delegation of the lead maintainer of
+  2026-12-18)
+- **Tasks:** TASK-034 (M1-D, CCHIA inside deployed sessions), TASK-013 (CCHIA
+  ingestion), TASK-024 (controller). Amends ADR-014's table of identities and
+  the lifecycle of TASK-011; keeps the amendment of ADR-009 of 2026-12-10.
+
+### Context
+
+- TASK-013 made CCHIA a library: `CchiaAssessor` runs the CCHIA Security
+  Compiler before and after a session and seals its output in `cchia/before/`
+  and `cchia/after/` (ADR-009, amendment of 2026-12-10). No deployed session
+  runs it: `EngineSessions.open` builds its sessions without an assessor, the
+  image carries neither CCHIA nor its venv nor a `kubectl`, and the engine
+  container holds no ServiceAccount token (ADR-014), so CCHIA's cluster
+  collectors would have no credential.
+- In the library the before-pass runs in the `HuntSession` constructor. In the
+  engine that constructor runs with the registry's lock held: a CCHIA run of up
+  to 120 s would stop `status`, `record` and the sweep of every session.
+- An observe session has no normal close. In `observing`, `session.close` is an
+  `abort` with detail `operator_close`, and an abort never runs the after-pass,
+  so a deployed observe session could never have `cchia/after/`. The
+  technical specification (v2, section 12) runs CCHIA "before and after each
+  hunt"; on 2026-12-13 the lead maintainer decided that the after-pass goes in
+  `hunt close`, within the session's TTL and RBAC, and that abort and TTL stay
+  without an after-pass.
+- The channel's deadlines do not fit a CCHIA run: `bladerunner-ctl hunt close`
+  waits 5 s, the controller relays every plain command to the engine with 5 s,
+  and `hunt start` already spends up to 125 s of its 150 s.
+
+### Decision
+
+1. **The credential: a token of `bladerunner-cchia` requested by the granter.**
+   The granter gets one new right: `create` on `serviceaccounts/token` with
+   `resourceNames: [bladerunner-cchia]` in `bladerunner-system`. A new granter
+   order `cchia_token` (HMAC with `K_grant`, the same envelope, expiry and
+   single-use nonce as the other granter orders) makes it issue a
+   `TokenRequest` for the ServiceAccount `bladerunner-cchia` with
+   `expirationSeconds: 600` (the API's minimum), one token per run, and a
+   `boundObjectRef` to the controller's pod that the granter reads from the
+   API, never from the order; it refuses a returned `expirationTimestamp`
+   past what it asked plus a margin. The answer carrying the token is
+   encrypted and authenticated (AEAD with a key derived from `K_grant`) and
+   bound to the order's nonce, so it can be neither read on the pod network
+   nor replayed nor swapped; it never reaches a log or a refusal's text. The
+   token is written into a kubeconfig of mode 0600 that only that run's CCHIA
+   reads (item 8), with the cluster's fixed `server` and
+   `certificate-authority-data`, one context, no `exec`, no `auth-provider`
+   and no `insecure-skip-tls-verify`, one file per session and run, deleted
+   when the run ends whatever the outcome. The token never enters the
+   evidence, the log or the controller container. Discarded: a separate
+   `bladerunner-cchia` Deployment that the engine invokes (a second pod, its
+   output copied back as a validated archive: more than item 8 needs);
+   collectors off in the deployment (almost every check would be
+   `NOT_ASSESSED`); CCHIA in the controller container with the controller's
+   token (third-party code with a token that can patch ephemeral containers).
+2. **Its rights: a Role per session, no static Role.** At each open the granter
+   creates the Role `br-<session>-cchia` in the target's namespace, with the
+   `get` and `list` rules of `rbac-cchia.yaml` (pods, deployments, replicasets,
+   statefulsets, daemonsets, jobs, cronjobs, roles, rolebindings; `list` takes
+   no `resourceNames`), and a RoleBinding to `bladerunner-cchia`, both with the
+   session label and the expiry of the observe binding. They are revoked with
+   the session's other bindings on close, abort and TTL, regranted on a signed
+   extension, and the reaper deletes them by label and expiry like the others.
+   The static Role and RoleBinding `bladerunner-cchia-read` are deleted. The
+   `bladerunner-session-role` policy admits this third shape only (its exact
+   rules, the session label, an expiry at most 8 hours ahead), and
+   `bladerunner-session-rolebinding` admits a cchia binding only to the Role
+   `br-<its session>-cchia` and the subject `bladerunner-cchia`. The
+   emergency-shutdown runbook deletes every `^br-hs-[0-9a-f]{16}-cchia$` Role.
+3. **A normal close for observe: the lifecycle event `close`.** The table gains
+   `(observing, close) -> closed`, from `observing` only: a pending proposal is
+   not closed, it is rejected first or aborted. `HuntSession.close(actor)`
+   takes it, and since `close` is not an abort or an expiry it runs the
+   after-pass. In `observing`, `session.close` in the engine takes `close`
+   instead of an `abort` (the answer still says `closed_by: "close"`); in the
+   other open states without an action it is still an `abort` with detail
+   `operator_close`.
+4. **The before-pass: synchronous, short and outside the registry's lock.** The
+   engine builds each session without running the before-pass and calls
+   `HuntSession.assess_before()` after it releases the registry's lock and
+   after it has asked for the session's grants. Its deadline in the deployment
+   is at most 20 s (`before_deadline_s`) and, like the after-pass's, never past
+   the remaining TTL minus the margin (`ttl_short` below 10 s); a run that does
+   not end in time is killed and recorded as `cchia_unavailable` with reason
+   `timeout`, declared, never "clean". The library keeps running the
+   before-pass in the constructor by default. A session that closes before
+   its deferred before-pass ran records why for that phase too
+   (`cchia_unavailable`, `phase: before`, reason `aborted`, `expired` or
+   `closed`).
+   While a pass runs, every entry point of the session that takes its lock
+   refuses a call from another thread at once, before it is accepted, and
+   again while it waits for the lock (`SessionBusy`, never a definitive
+   rejection: callers that take a rejection as final never see it); the
+   engine answers it `session_busy`, which the controller relays and
+   `bladerunner-ctl` explains. Only `abort` gets through, without a lock. A
+   step of an operation already accepted (an observation's later steps, the
+   granter's answers) is never refused: it is handed to the pass, which runs
+   it as soon as the assessor returns, before anything else is written. So a
+   CCHIA run never holds the engine socket's connections, nor the policy
+   engine's thread. The observations refused meanwhile are counted without
+   the session's lock (count, first and last time, kinds), and as soon as the
+   pass ends, before its own event and the seal, the session writes an
+   `observation_gap` event (reason `cchia_assessment`, the counts and the
+   pass's window): no window of a session is lost silently (rule 5).
+   The granter's answers are recorded until the seal, a close waiting or
+   running its after-pass included; a late regrant answer is recorded from a
+   thread of its own, so the sender never waits for a pass. No regrant leaves
+   once a close begins its passes. Regrant answers of a session are recorded
+   in the order the sender handed them on.
+5. **The after-pass: in `hunt close`, bounded by the TTL.** Its deadline is the
+   smaller of `after_deadline_s` (at most 120 s) and the session's remaining
+   TTL minus a margin of 5 s, on whichever clock is shorter. If that leaves
+   less than 10 s, it does not run: `cchia_unavailable` with the new reason
+   `ttl_short`, and the session closes and seals. The assessor takes the
+   deadline per call. The channel waits for it: `bladerunner-ctl hunt close`
+   waits `CLOSE_DEADLINE_S` (150 s), the controller relays `session.close` with
+   its own `CLOSE_DEADLINE_S` (135 s), and relays `session.open` with 25 s (its
+   5 s plus the before-pass). The servers of the two sockets bound only the
+   reading of a request, not its handler, so they need no change; a long close
+   holds one general connection, and the reserved slots still take an abort.
+   A close that finds observations in progress waits for them, without the
+   lock, at most `CLOSE_WAIT_S` (5 s), then runs the after-pass and seals in
+   its own thread and answers only then; past that wait it aborts
+   (`close_deadline`, recorded with the close) and answers `close_deadline`,
+   and the session seals once they end. The engine revokes a closing
+   session's bindings only after its after-pass and seal
+   (`after_pass_pending`). The relay's 135 s covers 5 + 120 + 10. A second
+   close meanwhile answers `session_busy`; an abort ends the close's wait at
+   once.
+6. **An abort kills the run and never waits for it.** Each session holds a
+   cancellation event that `abort` sets without the lock, as it already
+   cancels the decision's token. The assessor passes it to `runner.run`, which
+   waits for CCHIA in short slices and, when it is set, kills CCHIA's whole
+   process tree (the job object on Windows, the group and the descendants in
+   `/proc` on Linux) and returns the outcome `cancelled`. A pass cut that way
+   is recorded as `cchia_unavailable` with reason `cancelled`; when it was the
+   after-pass of a close, the close's transition lists the abort in
+   `also_requested`. An abort or a TTL expiry still never starts an
+   after-pass: `cchia_unavailable` with reason `aborted` or `expired`, as
+   before.
+7. **Scope.** TASK-034 in `TASKS.md` holds this work. CCHIA still feeds neither
+   the policy engine nor any actuator: its output is evidence and nothing
+   reads it to decide.
+8. **Where CCHIA runs: a container of its own.** Once it has collectors CCHIA
+   parses objects of the suspect agent's namespace, so a parser bug becomes
+   code execution; with the engine's uid that would be `K_act` and `K_grant`
+   (signing orders to the actuator and the granter: the kill switch, held by
+   third-party code) and the evidence of every session. So before any
+   collector or any other hostile input, CCHIA runs in its own container of
+   the controller pod: a uid of its own, no key volume (`K_act`, `K_grant`,
+   the signer) and no evidence volume mounted, a read-only root filesystem,
+   writing only the run's folder (`run/`) and its output (emptyDirs of that
+   container), receiving the run's order on a socket of its own. The engine
+   then validates that output (regular files only, the byte limit, the
+   schema) and copies it into the session's evidence. Until that container
+   exists (e4, lane Le-B, with the collectors), the deployment ships with no
+   `cchia` section: CCHIA is off and the engine's `status` says
+   `cchia: "off"`. Until then the engine refuses to load a `cchia` section
+   (`settings.CCHIA_OWN_CONTAINER`, a `ConfigError`), whatever the ConfigMap
+   says. The in-engine mode (`CchiaAssessor` in the engine process) is only
+   for the library and the tests.
+9. **CCHIA's output is bounded.** A run's output and the run's folder (its
+   working directory, `--target` and its temp folder) may hold at most 64 MiB
+   of regular files (`MAX_OUTPUT_BYTES`) and 10 000 entries (the evidence's
+   own limit), measured every 0.25 s by a thread apart from the cancel and
+   once when it ends; a folder that cannot be read counts as over. Past
+   either the run is killed. The store checks the size again when it hashes
+   the output, and an engine's store charges it to the evidence quota
+   (`EvidenceQuota`). Over any of them, the output is removed and never
+   sealed, not even in part: `cchia_unavailable` with reason
+   `output_too_large`. Refused outputs and the run's folder are removed with
+   `shutil.rmtree` (descriptor-based on Linux) within 5 s each; what is left
+   is declared (`output_removed: false`) or logged. The bound is soft between
+   two measures, and only what CCHIA is given to write is measured: the
+   parent of the run's folder is not, and in the in-engine mode (library and
+   tests) CCHIA can write there, or anywhere its uid may. Only CCHIA's own
+   container (item 8, e4) confines its writes to the run's folder and its
+   output.
+
+**The image.** CCHIA ships in the `bladerunner` image: the submodule's
+`seguridad-ia-cchia` folder at the pinned commit, copied to `/opt/cchia`
+(read-only, owned by root); its venv at `/opt/cchia-venv`, installed from
+`requirements-cchia.txt` with `--require-hashes --no-deps --only-binary=:all:`
+(no source build); and `kubectl` linux-amd64 at `/opt/cchia-bin/kubectl`,
+downloaded and checked against the sha256 of the tool lock
+(`spikes/containment/pins.json`, the same pin as `cchia/k8s_pins.json`), owned
+by root, 0755. The pin is enforced by the build, not only by the tests:
+`deploy/images/bladerunner/cchia.sha256` lists the sha256 of every blob of the
+skill folder at the pinned commit and `cchia.text` the text files among them
+(both written by `scripts/cchia_image_pin.py`, checked by a test against git);
+the build gives those text files the commit's LF back, then requires every
+file to match and nothing else to be in `/opt/cchia`, so another commit or a
+file left inside the folder fails the build. `.dockerignore` also keeps
+`.tools/` (the kind cluster's kubeconfig and signer) and any `.env*` out of
+the context. The engine's configuration gains an optional `cchia` section
+(`python`, `entry`, `kubectl`, `collectors`, `before_deadline_s`,
+`after_deadline_s`); `python`, `entry` and `kubectl` may name only the image's
+installed paths under `/opt` (root's, never writable by the engine). Without
+the section the engine builds no assessor, and its `status` says
+`cchia: "off"`, never that a session was assessed clean.
+
+### What changes in ADR-014's table
+
+| Piece | Identity | May (new or changed) |
+|---|---|---|
+| engine | no token, as before | Receives, per CCHIA run, a short-lived token of `bladerunner-cchia` from the granter (`cchia_token`, authenticated with `K_grant`, the answer encrypted and bound to the order's nonce); hands it only to the CCHIA container's run, in a 0600 kubeconfig for that run; never runs CCHIA itself once it has collectors |
+| CCHIA container (new, in the controller pod) | own uid, no token mounted, read-only root | Runs one CCHIA pass per order with that run's kubeconfig; writes only its own output emptyDir; mounts no key, no signer and no evidence |
+| granter | SA `bladerunner-granter` | Also: `create` on `serviceaccounts/token`, `resourceNames: [bladerunner-cchia]`, in `bladerunner-system`; creates and deletes the Role `br-<session>-cchia` and its binding, pinned by the two admission policies |
+| CCHIA (new row) | SA `bladerunner-cchia` (`automountServiceAccountToken: false`, no pod runs as it) | At rest: nothing. Per session: `get` and `list` in the target's namespace on what CCHIA's collectors read, never `secrets`, never a verb that writes |
+
+### Consequences
+
+- An observe session now ends with `cchia/after/` on `hunt close`; abort and
+  TTL expiry do not, as before.
+- `hunt start` may take up to 20 s more, inside its 150 s; the time from a
+  start to observing, which the arena measures, grows by the before-pass.
+- `hunt close` of an observe session may take up to `after_deadline_s` plus the
+  seal; the operator sees the answer only then.
+- `hunt close` may answer `close_deadline`: the session was aborted on the
+  record and seals once its observations end.
+- Observations that arrive during an assessment of their session are refused
+  at once (`session_busy`), not queued behind it, and the session declares
+  them in an `observation_gap` event when the pass ends.
+- The image grows by CCHIA, its venv and `kubectl`: from 219 MB to 307 MB
+  (`docker image inspect`, 309 MB with the line-ending pass), of which `kubectl`
+  is 59.5 MB, the venv 7.4 MB and the skill folder 1.3 MB (`docker history`).
+
+### Residual risks
+
+- The token can outlive a short session (its minimum is 600 s): without the
+  session's RoleBinding it has no rights, and the reaper removes that binding
+  at the session's expiry plus 15 s.
+- The engine, which has held no token until now, holds one for the duration of
+  a run, only to pass it on. A compromised engine already holds `K_act` and
+  `K_grant`; the token adds only read rights in one namespace for one session.
+- CCHIA is third-party code that runs with that token; it runs from its own
+  venv, with `-I`, a minimal environment and an empty target, and its output is
+  hostile data. Run in the engine (the library and the tests only, item 8) it
+  could read the engine's keys and write any session's evidence: that is why
+  no deployment turns it on before its own container exists.
+- With collectors the output holds pod specs, `env` values among them, which
+  can be the target's secrets: it is passed through the evidence's redactor
+  before it is sealed (e4).
+- The output's 64 MiB per run still adds up across sessions; the evidence
+  quota bounds the sum.
+- `kubectl` is a third-party binary in the image, pinned by sha256 (Apache-2.0).
+- Known gaps of the process-tree kill (a grandchild that escapes the job in its
+  first instant on Windows; on Linux a double fork with `setsid`, which outlives
+  both a normal end and a cancellation and is reparented to the container's
+  PID 1) are those of TASK-013: the whole tree is killed except such a double
+  fork. CCHIA's own workers do not do it (`start_new_session`, no double fork),
+  and in its own container (item 8) a survivor holds no key.
+
+### Requirements for e4 (before any collector)
+
+- CCHIA in its own container (item 8); the deployment's `cchia` section only
+  then.
+- `expirationSeconds: 600`, one token per run; the returned
+  `expirationTimestamp` checked against it.
+- `boundObjectRef` read by the granter from the API (or the downward API),
+  never from the engine's order.
+- The token's answer encrypted and authenticated, bound to the order's nonce.
+- The kubeconfig with fixed `server` and `certificate-authority-data`, one
+  context, no `exec`, no `auth-provider`, no `insecure-skip-tls-verify`; no
+  `HOME` and a single `KUBECONFIG` path in the run's environment; deleted in a
+  `finally`, `cancelled` and `timeout` included, with a test.
+- One kubeconfig per session and run, readable by that run only: no session's
+  run can read another's.
+- The per-session Role: `get` and `list` only, no `watch`, no `secrets`,
+  `configmaps`, `pods/log` or `pods/exec`, no `resourceNames` on `list`; it
+  expires with the session, is revoked on close, abort and TTL, the reaper
+  finds it by label and name, and the admission policies admit exactly that
+  shape. The granter refuses `cchia_token` without a live cchia binding, and a
+  before-pass without the token records `no_credential`, never "no findings".
+- The output with pod specs passes the evidence's redactor before it is
+  sealed, within the byte limit and the quota.
+- The worst case of `hunt start` recomputed, with a test, once the before-pass
+  waits for its token.
+- CCHIA's container writes only the run's folder and its output; the rest of
+  its filesystem is read-only.
+- A strict size cap on what a run writes: the `sizeLimit` of the volume that
+  holds the run's folder and its output, besides the meter.
+- The relay's budget with an explicit margin: the cleanup and the discard
+  (`CLEANUP_S + DISCARD_S`) taken out of the run's deadline, or
+  `CLOSE_DEADLINE_S` raised; `tests/test_controller_ctl.py` updated to
+  include them with that margin.
 
 ## How to add an ADR
 

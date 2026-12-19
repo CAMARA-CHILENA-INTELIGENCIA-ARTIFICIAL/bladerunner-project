@@ -210,6 +210,14 @@ kubectl -n bladerunner-system create secret generic bladerunner-k-grant --from-f
 
 The manifests reference the image by the digest of a local build; every build has a new digest,
 which the cluster script of the integration tests writes into the manifests.
+The image (about 309 MB) also carries CCHIA for TASK-034 (ADR-017): the submodule's skill folder at
+the pinned commit in `/opt/cchia`, its venv from wheels only in `/opt/cchia-venv` and a `kubectl`
+pinned by sha256 in `/opt/cchia-bin/kubectl`. The build checks every file of `/opt/cchia` against
+`deploy/images/bladerunner/cchia.sha256`; after moving the submodule's pin, rerun
+`python scripts/cchia_image_pin.py` to rewrite that list and `cchia.text`. The engine's
+configuration accepts an optional `cchia` section that may name only those installed paths, but
+the shipped ConfigMap has none and the engine refuses one until CCHIA runs in a container of its
+own (TASK-034 e4): CCHIA is off in the deployment, and the engine's `status` says `cchia: "off"`.
 The policy files are mounted one by one with `subPath`: a ConfigMap volume serves each key as a
 symlink, and the policy loader refuses symlinks. A `subPath` mount never sees an update of the
 ConfigMap, so a policy change takes effect only after

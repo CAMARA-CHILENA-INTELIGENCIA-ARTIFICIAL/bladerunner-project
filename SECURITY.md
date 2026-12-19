@@ -529,6 +529,25 @@ proposer's claim.
 - **Rungs 3 and 4** still count verdicts declared by the proposer and signed by a person;
   counting only detector-bound verdicts there comes with M2.
 
+## CCHIA in deployed sessions (TASK-034)
+
+- CCHIA runs inside deployed sessions when configured (ADR-017): the before-pass when a session
+  opens, outside the registry's lock, and the after-pass on `hunt close` of an observing session,
+  bounded by the remaining TTL. Its output is hostile data and never reaches the policy engine or
+  an actuator. An abort kills a run in progress; abort and TTL expiry record no after-pass.
+- No deployment turns CCHIA on until it runs in a container of its own, without the engine's keys
+  (ADR-017 item 8): run in the engine it could read `K_act` and `K_grant`. The shipped ConfigMap
+  has no `cchia` section and the engine refuses to load one until then (`status` says
+  `cchia: "off"`).
+- Until TASK-034 e4 the collectors are off, so a deployed assessment covers no cluster check
+  (`NOT_ASSESSED`), and says so.
+- A run's output and working folder are bounded (64 MiB and 10 000 entries, measured while it
+  runs, soft between two measures) and charged to the evidence quota; past that the output is
+  removed, never sealed. Calls on a session during its pass answer `session_busy`, and the
+  observations refused meanwhile are declared in an `observation_gap` event.
+- The image carries a third-party `kubectl`, pinned by sha256, and CCHIA's skill folder, checked
+  file by file against the pinned commit when the image is built.
+
 ## Control-plane deployment
 
 The controller, engine, granter and actuator processes and their two sockets are described in

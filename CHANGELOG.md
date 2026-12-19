@@ -6,6 +6,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- CCHIA inside deployed sessions (TASK-034, ADR-017): the lifecycle event `close` from
+  `observing`, which runs the CCHIA after-pass; the engine's before-pass outside the registry's
+  lock, bounded by the TTL; an after-pass bounded by the remaining TTL (`ttl_short`) and killed by
+  an abort (`cancelled`); `session_busy` for calls during a pass and the `observation_gap` event
+  for the observations refused meanwhile; a 64 MiB and 10 000-entry limit on CCHIA's output,
+  charged to the evidence quota (`output_too_large`); an optional `cchia` section of the engine
+  config, refused until CCHIA has its own container, and `cchia` in the engine's `status`; CCHIA's
+  skill folder, its venv (wheels only) and a pinned `kubectl` in the `bladerunner` image (+90 MB),
+  with the build's check of the skill folder against the pinned blobs
+  (`scripts/cchia_image_pin.py`). ADR-017 accepted.
 - `policies/detectors.json` and its schema (TASK-026, ADR-012 amendment): the pattern the
   deterministic detectors compare evidence with (honeytokens by file path and canary endpoint,
   credential paths, expected behavior per workload, destructive commands, the exact paths of
@@ -381,6 +391,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
+- `session.close` of an observing session takes the `close` event instead of an abort with
+  `operator_close` (TASK-034); `bladerunner-ctl hunt close` waits up to 150 s, and the controller
+  relays `session.open` with 25 s and `session.close` with 135 s. `scripts/cchia_env.py` installs
+  wheels only (`--only-binary=:all:`), and the `cchia` section accepts only the image's installed
+  paths. The CCHIA after-pass of ADR-009's amendment runs on `close` too.
 - `bladerunner-isolation-policy` takes the namespace's contain Role as its parameter (ADR-016
   item 3 as amended) and matches only the create of a Calico policy labelled with a session, by
   anyone: the label must name the Role's session and the selector be the narrow form or the wide
