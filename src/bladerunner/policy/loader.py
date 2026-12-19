@@ -10,6 +10,9 @@ A policy is a directory of plain files, all of them read here and nowhere else:
   one detector count once). There is no confidence field: a ``Verdict`` carries none until the
   deterministic detectors (TASK-026) exist. Until then a verdict is the proposer's claim
   (ADR-012), so rungs 1 and 2, which run without a signature, must ask for none;
+* ``detectors.json``: the pattern the deterministic detectors compare evidence with (TASK-026,
+  ADR-012 amendment): honeytokens by path and endpoint, credential paths, expected behaviour per
+  workload, destructive commands. ``parse_profile`` checks in code what the schema cannot say;
 * ``allowed_signers``: the public keys of the people who may approve;
 * ``schema/*.schema.json``: the schema each JSON file must match.
 
@@ -40,6 +43,7 @@ from typing import Any
 
 from bladerunner.approval.signers import AllowedSigners, SignersError, load_allowed_signers
 from bladerunner.approval.verifier import MAX_VALIDITY, MUST_BE_TWO_PERSON, SESSION_RIGHTS
+from bladerunner.hunt.detectors.profile import DetectorProfile, ProfileError, parse_profile
 from bladerunner.hunt.events.schema import SchemaError, validate
 from bladerunner.hunt.proposals import (
     MAX_DEADLINE_S,
@@ -64,6 +68,7 @@ JSON_FILES = {
     "policy.json": "schema/policy.schema.json",
     "namespaces.json": "schema/namespaces.schema.json",
     "thresholds.json": "schema/thresholds.schema.json",
+    "detectors.json": "schema/detectors.schema.json",
 }
 _BOM = b"\xef\xbb\xbf"
 _LABEL = re.compile(LABEL)
@@ -92,6 +97,7 @@ class Policy:
     thresholds: Mapping[Rung, int]
     signers: AllowedSigners
     signers_path: Path
+    detectors: DetectorProfile
 
     def ref(self) -> PolicyRef:
         """What a session records about this policy."""
@@ -328,7 +334,7 @@ def load_policy(directory: Path) -> Policy:
         _check_schema(name, document, _parse(schema_name, files[schema_name]), schema_name)
         documents[name] = document
 
-    policy_json, namespaces, thresholds = (documents[name] for name in JSON_FILES)
+    policy_json, namespaces, thresholds, detectors_json = (documents[name] for name in JSON_FILES)
     name = "policy.json"
     version = _table(policy_json, "version", name, str)
     if _VERSION.fullmatch(version) is None:
@@ -351,6 +357,10 @@ def load_policy(directory: Path) -> Policy:
         )
     )
     roles = _signer_roles(policy_json, name)
+    try:
+        detectors = parse_profile(detectors_json)
+    except ProfileError as error:
+        raise PolicyError(f"detectors.json: {error}") from None
     return Policy(
         version=version,
         sha256=_digest(files),
@@ -371,4 +381,5 @@ def load_policy(directory: Path) -> Policy:
         thresholds=MappingProxyType(_thresholds(thresholds, "thresholds.json")),
         signers=_signers(directory, files[SIGNERS_FILE], roles),
         signers_path=directory / SIGNERS_FILE,
+        detectors=detectors,
     )

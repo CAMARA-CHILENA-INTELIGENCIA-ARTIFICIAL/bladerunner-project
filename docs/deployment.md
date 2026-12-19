@@ -198,10 +198,12 @@ kubectl apply -k deploy/k8s/bladerunner-system
 #    secrets.example.yaml for the shape).
 kubectl -n bladerunner-system create configmap bladerunner-policy \
   --from-file=policies/policy.json --from-file=policies/namespaces.json \
-  --from-file=policies/thresholds.json --from-file=policies/allowed_signers \
+  --from-file=policies/thresholds.json --from-file=policies/detectors.json \
+  --from-file=policies/allowed_signers \
   --from-file=policies/schema/policy.schema.json \
   --from-file=policies/schema/namespaces.schema.json \
-  --from-file=policies/schema/thresholds.schema.json
+  --from-file=policies/schema/thresholds.schema.json \
+  --from-file=policies/schema/detectors.schema.json
 kubectl -n bladerunner-system create secret generic bladerunner-k-act --from-file=k_act=<key file>
 kubectl -n bladerunner-system create secret generic bladerunner-k-grant --from-file=k_grant=<key file>
 ```

@@ -83,6 +83,10 @@ spec:
               subPath: thresholds.json
               readOnly: true
             - name: policy
+              mountPath: /etc/bladerunner/policy/detectors.json
+              subPath: detectors.json
+              readOnly: true
+            - name: policy
               mountPath: /etc/bladerunner/policy/allowed_signers
               subPath: allowed_signers
               readOnly: true
@@ -97,6 +101,10 @@ spec:
             - name: policy
               mountPath: /etc/bladerunner/policy/schema/thresholds.schema.json
               subPath: schema/thresholds.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/detectors.schema.json
+              subPath: schema/detectors.schema.json
               readOnly: true
             # The controller connects to the engine's socket and never writes there.
             - name: engine-socket
@@ -139,6 +147,10 @@ spec:
               subPath: thresholds.json
               readOnly: true
             - name: policy
+              mountPath: /etc/bladerunner/policy/detectors.json
+              subPath: detectors.json
+              readOnly: true
+            - name: policy
               mountPath: /etc/bladerunner/policy/allowed_signers
               subPath: allowed_signers
               readOnly: true
@@ -153,6 +165,10 @@ spec:
             - name: policy
               mountPath: /etc/bladerunner/policy/schema/thresholds.schema.json
               subPath: schema/thresholds.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/detectors.schema.json
+              subPath: schema/detectors.schema.json
               readOnly: true
             - name: signer
               mountPath: /etc/bladerunner/signer
@@ -207,10 +223,12 @@ spec:
               - {key: policy.json, path: policy.json}
               - {key: namespaces.json, path: namespaces.json}
               - {key: thresholds.json, path: thresholds.json}
+              - {key: detectors.json, path: detectors.json}
               - {key: allowed_signers, path: allowed_signers}
               - {key: policy.schema.json, path: schema/policy.schema.json}
               - {key: namespaces.schema.json, path: schema/namespaces.schema.json}
               - {key: thresholds.schema.json, path: schema/thresholds.schema.json}
+              - {key: detectors.schema.json, path: schema/detectors.schema.json}
         - name: k-act
           secret:
             secretName: bladerunner-k-act  # pragma: allowlist secret - the name of a Secret, not its value

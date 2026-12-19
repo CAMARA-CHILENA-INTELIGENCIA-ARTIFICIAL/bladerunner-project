@@ -678,6 +678,7 @@ A policy is a directory under version control, `policies/` in this repository:
 | `policy.json` | the version, which actions belong to each rung, which role may sign which rung, the rungs that need a signature or two people, the validity of an approval, the deadlines of `containing` and `verifying`, and the limit on TTL extensions |
 | `namespaces.json` | `huntable`: the namespaces where a hunt may be opened |
 | `thresholds.json` | how many distinct detectors must corroborate each rung (`min_corroborations`); verdicts of the same detector count once |
+| `detectors.json` | the pattern the deterministic detectors (TASK-026) compare evidence with: honeytokens by file path and canary endpoint (never by value), credential paths, the expected behaviour of each workload, the destructive commands and the exact paths of interpreted rule programs; `load_policy` reads it into `Policy.detectors` with `parse_profile`, which also checks what the schema cannot say, so the profile is part of the policy hash (ADR-012 amendment) |
 | `allowed_signers` | the public keys of the people who may approve (see [`allowed_signers`](#allowed_signers)); the shipped file lists none, so no approval can be accepted until an adopter adds their own |
 | `schema/*.schema.json` | the schema each JSON file must match |
 

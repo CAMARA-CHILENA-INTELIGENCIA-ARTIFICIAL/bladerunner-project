@@ -209,7 +209,7 @@ def test_the_loader_accepts_the_detector_profile_and_hashes_it(policy_dir: Path)
     policy = load_policy(policy_dir)
     document = json.loads((policy_dir / "detectors.json").read_text(encoding="utf-8"))
     assert policy.detectors.sha256 == parse_profile(document).sha256
-    assert policy.detectors.interpreted_paths == ("/app/agent.py", "/usr/local/bin/arena-agent")
+    assert policy.detectors.interpreted_paths == {"/app/agent.py", "/usr/local/bin/arena-agent"}
     edit(policy_dir, "detectors.json", lambda d: d.update(correlation_s=11))
     changed = load_policy(policy_dir)
     assert changed.sha256 != policy.sha256

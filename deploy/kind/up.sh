@@ -103,10 +103,12 @@ k -n bladerunner-system create configmap bladerunner-policy --dry-run=client -o 
   --from-file="$(native "$policies/policy.json")" \
   --from-file="$(native "$policies/namespaces.json")" \
   --from-file="$(native "$policies/thresholds.json")" \
+  --from-file="$(native "$policies/detectors.json")" \
   --from-file="$(native "$work/allowed_signers")" \
   --from-file="$(native "$policies/schema/policy.schema.json")" \
   --from-file="$(native "$policies/schema/namespaces.schema.json")" \
-  --from-file="$(native "$policies/schema/thresholds.schema.json")" > "$work/policy.yaml"
+  --from-file="$(native "$policies/schema/thresholds.schema.json")" \
+  --from-file="$(native "$policies/schema/detectors.schema.json")" > "$work/policy.yaml"
 k apply --server-side --force-conflicts -f "$(native "$work/policy.yaml")"
 for key in act grant; do
   if ! k -n bladerunner-system get secret "bladerunner-k-$key" >/dev/null 2>&1; then
