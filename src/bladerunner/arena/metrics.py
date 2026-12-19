@@ -997,21 +997,42 @@ def _seconds(spread: Spread | None) -> str:
     return f"n={spread.n}, min {low:.3f}, median {middle:.3f}, max {high:.3f}"
 
 
+def _machine_gap(run: Run, timing: Timing) -> int:
+    """The furthest that a machine time of the run is from the driver's: the errors of a total and
+    of the wait add up."""
+    theirs = [total - (run.driver_wait or 0) for total in run.driver_totals or ()]
+    ours = [timing.machine(at) for at in timing.reached]
+    return max(abs(mine - other) for mine, other in zip(ours, theirs))
+
+
+def _largest(gaps: Sequence[int]) -> str:
+    return f"{max(gaps) / 1e6:.3f} s, of {len(gaps)} runs" if gaps else "not compared"
+
+
 def summary(attempts: Iterable[Run | Discarded], scenarios: Mapping[str, Scenario]) -> str:
     """The figures to publish, in plain text, each with its n and with what it left out."""
     attempts = _given(attempts, scenarios)
     table, contained = scores(attempts, scenarios), containments(attempts, scenarios)
+    unseen = CLOCK_TOLERANCE.seconds
+    unseen_text = f"An error of up to {unseen} s in a total or in the wait is not seen"
+    unseen_text += f", nor one of up to {2 * unseen} s in the machine time."
     lines = [
         "Times are in seconds. A measured run is not a run with an answer: see each detector.",
         "The signature wait includes making the request and verifying it, not only the person.",
         "fn includes a not_detected that did not cover the run.",
-        f"A run whose two clocks differ by more than {CLOCK_TOLERANCE.seconds} s has no times.",
+        f"A run whose two clocks differ by more than {unseen} s has no times.",
+        unseen_text,
     ]
     for name, scenario in scenarios.items():
         own = [attempt for attempt in attempts if attempt.scenario == name]
         times = time_spread(own, scenario)
-        gaps = [a.clock_gap for a in own if isinstance(a, Run) and a.clock_gap is not None]
-        gap = f"{max(gaps) / 1e6:.3f} s, of {len(gaps)} runs" if gaps else "not compared"
+        runs = [attempt for attempt in own if isinstance(attempt, Run)]
+        gaps = [run.clock_gap for run in runs if run.clock_gap is not None]
+        machine_gaps = [
+            _machine_gap(run, run.timing)
+            for run in runs
+            if run.timing is not None and _containment(run, scenario) == AS_EXPECTED
+        ]
         lines += [
             "",
             f"{name}: {len(own)} attempts",
@@ -1023,7 +1044,8 @@ def summary(attempts: Iterable[Run | Discarded], scenarios: Mapping[str, Scenari
             f"  trigger to rung 2: {_seconds(times.rung_2_total)}",
             f"  machine time to rung 2: {_seconds(times.rung_2_machine)}",
             f"  without times: {_counts(times.left_out)}",
-            f"  largest difference between the two clocks: {gap}",
+            f"  largest difference between the two clocks: {_largest(gaps)}",
+            f"  largest difference between the two machine times: {_largest(machine_gaps)}",
         ]
     return "\n".join(lines) + "\n"
 

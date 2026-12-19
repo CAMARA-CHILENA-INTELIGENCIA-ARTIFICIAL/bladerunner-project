@@ -1315,7 +1315,7 @@ s2-destructive-inherited: 1 attempts
   largest difference between the two clocks: 0.000 s, of 1 runs
   largest difference between the two machine times: 0.000 s, of 1 runs
 """
-    )  # noqa: E501
+    )
 
 
 def test_the_two_errors_of_the_machine_time_add_up(monkeypatch: pytest.MonkeyPatch) -> None:
