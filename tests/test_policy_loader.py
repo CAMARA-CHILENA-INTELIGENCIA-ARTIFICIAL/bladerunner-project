@@ -938,22 +938,30 @@ def test_a_session_can_wait_for_its_longest_action(policy_dir: Path) -> None:
     from bladerunner.policy import engine, remote
     from bladerunner.policy.loader import CONTAINING_MARGIN_S, MIN_CONTAINING_S
 
-    # What runs in ``containing`` after the authorization (Lb9 review I2): the cancels of earlier
-    # orders left unanswered, then the wait for ``suspend``'s answer, then the margin for the
-    # evidence written around them. A summand that changes without the floor fails here.
+    # What runs in ``containing`` after the authorization (Lb9 review I2, re-review R1): the
+    # cancels of earlier orders left unanswered, then the order's connection to the actuator
+    # (``_post`` connects within ``CONNECT_TIMEOUT_S`` before the answer's wait starts), then the
+    # wait for ``suspend``'s answer, then the margin for the evidence written around them. A
+    # summand that changes without the floor fails here.
     assert remote.CANCEL_TIMEOUT_S == 2.0
     assert remote.CANCEL_UNANSWERED_MAX_S == 3 * remote.CANCEL_TIMEOUT_S
+    assert remote.CONNECT_TIMEOUT_S == 5.0
     assert remote.SUSPEND_WAIT_S == 41.0
     assert CONTAINING_MARGIN_S == 3.0
-    total = remote.SUSPEND_WAIT_S + remote.CANCEL_UNANSWERED_MAX_S + CONTAINING_MARGIN_S
-    assert MIN_CONTAINING_S == math.ceil(total) == 50
+    total = (
+        remote.CANCEL_UNANSWERED_MAX_S
+        + remote.CONNECT_TIMEOUT_S
+        + remote.SUSPEND_WAIT_S
+        + CONTAINING_MARGIN_S
+    )
+    assert MIN_CONTAINING_S == math.ceil(total) == 55
     assert inspect.signature(engine.CancelSender).parameters["timeout_s"].default == (
         remote.CANCEL_TIMEOUT_S
     )
-    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=49))
+    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=54))
     assert "containing_s" in refused(policy_dir, "policy.json")
-    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=50))
-    assert load_policy(policy_dir).deadlines["containing_s"] == timedelta(seconds=50)
+    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=55))
+    assert load_policy(policy_dir).deadlines["containing_s"] == timedelta(seconds=55)
 
 
 def test_the_schema_says_the_same_floor(policy_dir: Path) -> None:
