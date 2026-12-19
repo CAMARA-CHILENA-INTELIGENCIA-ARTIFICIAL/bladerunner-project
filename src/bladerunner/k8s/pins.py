@@ -23,8 +23,8 @@ it read. A field the object omits is tested against ``null``: RFC 6902 makes a t
 member an error, but the API server's JSON patch (``evanphx/json-patch``) passes a test of
 ``null`` while the member is absent, and fails it once the member is there. The resource version
 is never tested: the HPA controller writes the status at every sync, and that would refuse a pin
-for nothing. Each pin answers a ``PinResult``: its code and the prior value, which the engine keeps
-in the session's evidence for the release.
+for nothing. Each pin answers a ``PinResult``: its code and the prior value, for the session's
+evidence (the engine's wiring comes with ``suspend``), from which the release takes it.
 
 A pin is said to be in place (``PINNED``) only while the object holds the pinned value: after a
 patch, the answer is read (``*_pin_unverified`` otherwise); with the session's record already
@@ -62,7 +62,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Final, TypeVar
+from typing import Any, Final, TypeGuard, TypeVar
 
 from bladerunner.k8s.client import ApiError, Conflict, NotFound, Unprocessable
 from bladerunner.k8s.contain import Ops, ScopedCluster
@@ -313,11 +313,10 @@ def _hpa_prior(text: str) -> dict[str, str] | None:
         return {}
     if not _is_policies(value):
         return None
-    assert value is not None
     return {d: str(value[d]) for d in _DIRECTIONS}
 
 
-def _is_policies(value: object) -> bool:
+def _is_policies(value: object) -> TypeGuard[dict[str, Any]]:
     return (
         type(value) is dict
         and set(value) == set(_DIRECTIONS)
@@ -383,7 +382,6 @@ def pin_hpa(cluster: ScopedCluster, session_id: str) -> PinResult:
             policies = _policies(_dict(spec["behavior"]))
             if not _is_policies(policies):
                 return PinResult(HPA_PIN_NOT_APPLICABLE, None)
-            assert policies is not None
             recorded = {d: str(policies[d]) for d in _DIRECTIONS}
             value = _canonical(dict(recorded))
             tests: Ops = [
