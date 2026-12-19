@@ -706,3 +706,34 @@ def test_suspend_never_reads_more_than_its_pod() -> None:
     _suspend(spy)
     paths = {path for method, path, _ in spy.trace if method == "GET"}
     assert paths == {POD_PATH}
+
+
+def test_a_pod_answer_without_metadata_at_the_attach_is_malformed_and_nothing_written() -> None:
+    """The scope's check passed on the first read; the read right before the patch answers an
+    object that is not shaped as a pod."""
+
+    class Malformed(StopperSpy):
+        reads = 0
+
+        def get(self, path: str, query: Mapping[str, str] | None = None) -> dict[str, Any]:
+            self.reads += 1
+            if self.reads > 2:
+                return {"kind": "Pod"}
+            return super().get(path, query)
+
+    spy = Malformed(_pod())
+    with pytest.raises(ActionRefused) as raised:
+        _suspend(spy)
+    assert raised.value.detail == "malformed_answer"
+    _not_written(spy)
+
+
+@pytest.mark.parametrize("error", [ApiError(500, "GET"), KubeError("lost")])
+def test_a_pod_unreadable_before_the_attach_is_a_failure_with_nothing_written(
+    error: Exception,
+) -> None:
+    spy = StopperSpy(_pod())
+    spy.objects[POD_PATH] = error
+    assert _suspend(spy) == suspend.SUSPEND_FAILED
+    assert suspend.SUSPEND_FAILED in suspend.FAILED
+    _not_written(spy)

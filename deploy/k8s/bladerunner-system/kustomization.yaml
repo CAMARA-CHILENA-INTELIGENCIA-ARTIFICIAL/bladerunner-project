@@ -12,6 +12,7 @@ resources:
   - vap-session-rolebinding.yaml
   - vap-session-role.yaml
   - vap-sensor-attach.yaml
+  - vap-stopper-attach.yaml
   - vap-isolation-policy.yaml
   - vap-isolation-shape.yaml
   - vap-actuator-writes.yaml

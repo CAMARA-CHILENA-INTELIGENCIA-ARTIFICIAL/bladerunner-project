@@ -5,7 +5,8 @@
 ``ScopedCluster`` reads and writes the pod, the ReplicaSet (read only), the Deployment and the HPA
 that the signed order names (ADR-015 item 5), each by its name and its uid, and creates the
 session's isolation policy, which it builds itself from the order (``isolate``, ``k8s.isolate``):
-the uid of the pod is read right before. It offers no list, no other path and no client. What it enforces, whatever the hook does:
+the uid of the pod is read right before. It adds a stopper of the order's session to the pod's
+ephemeral containers (``attach_stopper``, ``k8s.suspend``), with the same test of the pod's uid. It offers no list, no other path and no client. What it enforces, whatever the hook does:
 
 1. **Before its first call for the hook**, once, it checks
 
@@ -51,6 +52,8 @@ handshake, each read) may wait for the client's own timeout (``ACTUATOR_CLIENT_T
 
 from __future__ import annotations
 
+import copy
+import re
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Protocol
 
@@ -122,6 +125,10 @@ class ContainClient(Protocol):
     def create(self, path: str, obj: Mapping[str, object]) -> dict[str, Any]: ...
 
     def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]: ...
+
+
+def _dict(value: object) -> dict[str, Any]:
+    return value if type(value) is dict else {}
 
 
 def _check_ops(ops: object) -> None:
@@ -211,7 +218,7 @@ class ScopedCluster:
 
     Its two attributes are the checked calls themselves: there is no unchecked one to reach."""
 
-    __slots__ = ("_isolate", "_read", "_write")
+    __slots__ = ("_attach_stopper", "_isolate", "_read", "_write")
 
     def __init__(
         self,
@@ -316,6 +323,43 @@ class ScopedCluster:
                 raise ObjectGone(part, "PATCH") from None
             return result
 
+        stopper = re.compile(r"^br-(stop|cont)-" + re.escape(order.session_id) + r"-[1-9][0-9]*$")
+
+        def attach_stopper(container: dict[str, Any]) -> dict[str, Any]:
+            name = container.get("name") if type(container) is dict else None
+            try:
+                if type(name) is not str or not stopper.fullmatch(name):
+                    raise ActionRefused(NOT_IN_SCOPE)
+                check(PART_POD)
+                found = fetch(PART_POD)  # its uid, right before the patch
+            except ScopeRefused:
+                malformed = ActionRefused(MALFORMED)
+                refused(malformed)
+                raise malformed from None
+            except ActionRefused as exc:
+                refused(exc)
+                raise
+            existing = _dict(found.get("spec")).get("ephemeralContainers")
+            if type(existing) is list:
+                add: dict[str, object] = {
+                    "op": "add",
+                    "path": "/spec/ephemeralContainers/-",
+                    "value": copy.deepcopy(container),
+                }
+            else:
+                add = {
+                    "op": "add",
+                    "path": "/spec/ephemeralContainers",
+                    "value": [copy.deepcopy(container)],
+                }
+            body: Ops = [{"op": "test", "path": "/metadata/uid", "value": scope.pod.uid}, add]
+            path = objects[PART_POD][0] + "/ephemeralcontainers"
+            try:
+                result: dict[str, Any] = sent(lambda: client.patch(path, body))
+            except NotFound:
+                raise ObjectGone(PART_POD, "PATCH") from None
+            return result
+
         def isolate() -> str:
             wanted = isolation_policy(order.session_id, namespace, isolation)
             try:
@@ -342,6 +386,7 @@ class ScopedCluster:
             return "created"
 
         self._isolate = isolate
+        self._attach_stopper = attach_stopper
         self._read = read
         self._write = write
 
@@ -368,6 +413,14 @@ class ScopedCluster:
     def patch_hpa(self, ops: Ops) -> dict[str, Any]:
         """A JSON patch of the HPA the order names, after a test of its uid."""
         return self._write(PART_HPA, ops)
+
+    def attach_stopper(self, container: dict[str, Any]) -> dict[str, Any]:
+        """Add ``container`` to the target pod's ephemeral containers (``k8s.suspend``): one JSON
+        patch of ``pods/ephemeralcontainers`` after a read and a test of the pod's uid. Only a
+        stopper of the order's session, ``br-stop-<session>-<n>`` or ``br-cont-<session>-<n>``,
+        else ``not_in_scope`` with nothing written; ``bladerunner-stopper-attach`` admits only the
+        rest of its shape."""
+        return self._attach_stopper(container)
 
     def isolate(self) -> str:
         """Create the session's isolation policy in the order's form (``k8s.isolate``), after a

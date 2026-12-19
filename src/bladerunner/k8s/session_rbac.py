@@ -22,7 +22,9 @@ it the same way.
 The contain Role (ADR-015 items 5 and 8) is created by the granter for a promoted session, from the
 owners it resolved with its own reads (``ContainScope``). Each rule has one API group, one
 resource, fixed verbs, no wildcard and, but for ``create``, one ``resourceName``: ``get`` and
-``patch`` on the target pod, ``get`` on its ReplicaSet, ``get`` and ``patch`` on its Deployment and
+``patch`` on the target pod, ``patch`` on its ``pods/ephemeralcontainers`` (the suspend container,
+ADR-016 item 6, whose shape the ``bladerunner-stopper-attach`` admission policy pins; no
+``pods/log``: its result is the exit code in the pod's status), ``get`` on its ReplicaSet, ``get`` and ``patch`` on its Deployment and
 on the HPA that scales it, ``get`` and ``delete`` on the session's isolation policy
 ``br-<session>-isolate`` and ``create`` on ``crd.projectcalico.org`` network policies (RBAC cannot
 name a ``create``; the ``bladerunner-isolation-policy`` admission policy pins it). An owner that
@@ -311,7 +313,10 @@ def contain_role(
             found["resourceNames"] = [name]
         return found
 
-    rules = [rule("", "pods", ["get", "patch"], scope.pod.name)]
+    rules = [
+        rule("", "pods", ["get", "patch"], scope.pod.name),
+        rule("", "pods/ephemeralcontainers", ["patch"], scope.pod.name),
+    ]
     for owner, key, group, resource, verbs in (
         (scope.replicaset, OWNER_REPLICASET_ANNOTATION, "apps", "replicasets", ["get"]),
         (scope.deployment, OWNER_DEPLOYMENT_ANNOTATION, "apps", "deployments", ["get", "patch"]),

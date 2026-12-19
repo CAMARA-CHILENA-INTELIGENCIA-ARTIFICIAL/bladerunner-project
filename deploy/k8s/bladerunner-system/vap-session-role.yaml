@@ -13,7 +13,8 @@
 #   sensor, checked again by bladerunner-sensor-attach) and get on pods/log (its stream);
 # - contain: hold exactly, in this order, the rules of ADR-015 item 5, each with one API group,
 #   one resource, fixed verbs and, but for create, one resourceName equal to its annotation:
-#   get, patch on the target pod; get on its ReplicaSet; get, patch on its Deployment; get, patch
+#   get, patch on the target pod; patch on its pods/ephemeralcontainers (the suspend container,
+#   ADR-016 item 6, pinned by bladerunner-stopper-attach; never pods/log); get on its ReplicaSet; get, patch on its Deployment; get, patch
 #   on its HPA; get, delete on the isolation policy br-<session>-isolate; create on
 #   crd.projectcalico.org networkpolicies (pinned by bladerunner-isolation-shape and
 #   bladerunner-isolation-policy). The annotation bladerunner.io/pod-template-hash (the wide
@@ -82,7 +83,7 @@ spec:
           (has(r.resourceNames) ? r.resourceNames.join(',') : ''))
     - name: expected
       expression: >-
-        ['|pods|get,patch|' + variables.pod] +
+        ['|pods|get,patch|' + variables.pod, '|pods/ephemeralcontainers|patch|' + variables.pod] +
         (variables.replicaset != '' ? ['apps|replicasets|get|' + variables.replicaset] : []) +
         (variables.deployment != '' ? ['apps|deployments|get,patch|' + variables.deployment] : []) +
         (variables.hpa != '' ? ['autoscaling|horizontalpodautoscalers|get,patch|' + variables.hpa] : []) +

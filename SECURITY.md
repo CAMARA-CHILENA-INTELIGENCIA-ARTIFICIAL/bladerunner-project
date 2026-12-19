@@ -430,9 +430,40 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   - `resourceNames` on `patch pods` names the pod but does not limit which fields change: the
     fields are bounded by `bladerunner-actuator-writes`, and the same holds for the Deployment
     and the HPA;
-  - the admission policies do not see `pods/ephemeralcontainers`, a subresource: the suspend
-    container's shape is pinned by its own policy in TASK-016, and the contain Role carries no
-    rule for it until then;
+  - the suspend container (TASK-016, ADR-016 item 6, `k8s/suspend.py`): the contain Role gains
+    `patch` on the target pod's `pods/ephemeralcontainers`, and nothing else on that subresource
+    (no `pods/log`: the result is the container's exit code in the pod's status, never text the
+    suspect can write). That patch could add any container as any uid; the
+    `bladerunner-stopper-attach` admission policy, which has no parameter and matches the
+    actuator only, pins it to one shape: one per patch, named `br-stop-<session>-<n>` or
+    `br-cont-<session>-<n>` for the session whose quarantine label the pod already carries, `n`
+    from 1 to 3, the stopper image by digest, its own entrypoint with exactly `["stop"]` or
+    `["cont"]`, no environment, mount or terminal, the default termination message, the uid and
+    gid of the container it targets (never 0 or 61000), restricted, in a pod with
+    `shareProcessNamespace: true` in a namespace that enforces the restricted Pod Security
+    Standard, and one at a time (a resume is never blocked by a stop container that did not end).
+    Measured on kind: each deviant field is refused, by the policy or, for a mount, a missing
+    target, root, privilege escalation, an added capability or another seccomp profile, earlier by
+    the API's validation or the Pod Security Standard. The actuator refuses before writing
+    anything (`suspend_not_achievable_<reason>`) a pod that does not share its process namespace
+    (the agent would be PID 1, which ignores `SIGSTOP` from inside), has a liveness probe or any
+    exec probe, does not declare its uid and gid, runs as 0 or 61000, has a live container of
+    another uid, or when the deployment does not declare `kernel.yama.ptrace_scope >= 1` (in M1
+    a setting the actuator is given, not something it reads). It waits for the container on its
+    own clock (`STOPPER_WAIT_S`, 15 s) and reads its exit code: only 0, and 7 in a pod that shares
+    its namespace (PID 1 is then the pause process), are `suspend_stopped*`; a container that did
+    not end or start in time, or any other code, never is. "Stopped" is what the stopper saw when
+    it ended: held needs the pod sensor's counters (ADR-016 item 7, not built yet). The stopper
+    runs as the agent's uid, so the agent can stop or kill it (the wait bounds that), send
+    `SIGCONT` later, or force a code that is not 0 (rung 2 instead of rung 1): declared, not
+    prevented. Each container stays in the pod's spec for good and draws on the pod's memory
+    while it runs;
+  - `bladerunner-sensor-attach` takes the observe RoleBinding as a parameter with
+    `parameterNotFoundAction: Deny`, and the API resolves the parameter before the match
+    conditions: with no observe binding in the namespace, every patch of
+    `pods/ephemeralcontainers` there is refused, the actuator's stopper included (measured on
+    kind). A contain session is a live session with its observe binding, so this does not block
+    the suspension; it would block a resume after the observe binding is gone;
   - revoke, the reaper and the emergency-shutdown runbook delete the contain Role and binding but
     leave the containment itself (the isolation policy, the quarantine label, a paused
     Deployment, a pinned HPA) until a person reverts it. This is by design: a revoke must never

@@ -178,6 +178,7 @@ def test_contain_scope_offers_no_raw_client() -> None:
         "patch_pod",
         "patch_deployment",
         "patch_hpa",
+        "attach_stopper",
         "isolate",  # builds the session's isolation policy itself (k8s.isolate)
     }
 

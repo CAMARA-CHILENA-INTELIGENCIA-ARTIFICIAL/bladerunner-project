@@ -6,6 +6,20 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The suspend verb of rung 1, `suspend_sigstop` (TASK-016, ADR-013 item 3, ADR-016 item 6 and its
+  second amendment; `bladerunner.k8s.suspend`): preconditions checked before anything is written
+  (`shareProcessNamespace`, no liveness or exec probe, a declared uid and gid that are neither 0
+  nor 61000, no live container of another uid, `ptrace_scope` declared, one stopper at a time and
+  at most three per session), the stopper container `br-stop-<session>-<n>` added through
+  `ScopedCluster.attach_stopper` with a test of the pod's uid, a bounded wait on the actuator's
+  clock (`STOPPER_WAIT_S`) and a total map of the stopper's exit codes to fixed codes (7 is stopped
+  only in a pod that shares its process namespace, never unverified). The contain Role gains
+  `patch` on the target's `pods/ephemeralcontainers` (no `pods/log`), with the new admission policy
+  `bladerunner-stopper-attach`, which `deploy/kind/up.sh` applies and checks;
+  `scripts/build_images.py --stopper` now also writes the stopper digest into that policy
+  (`--write-policy`) and loads it into kind (`--kind-load`). On kind: K6, K7 and K19
+  (`tests/integration/test_suspend_kind.py`). Not wired into the engine yet: the action `suspend`
+  (pins, isolation, then this verb) comes next.
 - CCHIA inside deployed sessions (TASK-034, ADR-017): the lifecycle event `close` from
   `observing`, which runs the CCHIA after-pass; the engine's before-pass outside the registry's
   lock, bounded by the TTL; an after-pass bounded by the remaining TTL (`ttl_short`) and killed by

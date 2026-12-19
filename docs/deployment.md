@@ -76,7 +76,12 @@ checked by `deploy/kind/up.sh`, limit the shape of those Roles and bindings
 to a pod (`bladerunner-sensor-attach`), the only Calico policy the actuator may create or delete
 (`bladerunner-isolation-policy`: the session's deny-all on its quarantine label) and the fields
 the actuator may change on the pod, the Deployment and the HPA (`bladerunner-actuator-writes`; the actuator may not write the pod deletion cost or an HPA's
-`minReplicas` and `maxReplicas`, and an HPA is pinned through its `behavior` only). `deploy/kind/up.sh`
+`minReplicas` and `maxReplicas`, and an HPA is pinned through its `behavior` only). The contain
+Role also grants `patch` on the target's `pods/ephemeralcontainers`, for the suspend container
+of rung 1 only: `bladerunner-stopper-attach` pins it to `br-stop-<session>-<n>` or
+`br-cont-<session>-<n>` running the stopper image by digest (`scripts/build_images.py --stopper
+--write-policy` writes it; `up.sh` builds it and loads it into kind with `--stopper --kind-load`)
+as the target container's uid, in a pod with `shareProcessNamespace: true`. `deploy/kind/up.sh`
 stops unless each of the five bindings exists with `Deny` and its policy name, and unless the two
 new ones (isolation policy and actuator writes) carry no `matchResources` of their own; it deletes the retired cluster
 role `bladerunner-session-contain` from an earlier deployment. Every session opens in `observe`

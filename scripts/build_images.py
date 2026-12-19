@@ -4,7 +4,7 @@ Usage::
 
     python scripts/build_images.py [--archive FILE] [--write-policy] [--kind-load CLUSTER]
     python scripts/build_images.py --write-config-names
-    python scripts/build_images.py --stopper [--archive FILE]
+    python scripts/build_images.py --stopper [--archive FILE] [--write-policy] [--kind-load CLUSTER]
 
 It runs ``docker buildx build`` on ``deploy/images/pod-sensor/Dockerfile`` with a fixed
 ``SOURCE_DATE_EPOCH`` and ``rewrite-timestamp=true`` into an OCI archive, and prints the
@@ -19,8 +19,11 @@ so ``--write-policy`` renames them, in ``configmaps.yaml`` and in the Deployment
 (``with_config_names``). ``--write-config-names`` does only that, without building an image, after
 a change to a config. ``--kind-load`` loads the archive into a kind
 cluster (``kind load image-archive``), which keeps the manifest digest. ``--stopper`` builds the
-pod stopper image (``deploy/images/pod-stopper``, TASK-016) the same way and prints its digest; it
-writes nothing into the deployment and loads nothing into a cluster. Standard library only;
+pod stopper image (``deploy/images/pod-stopper``, TASK-016) the same way and prints its digest;
+with ``--write-policy`` it writes ``bladerunner-pod-stopper@<digest>`` into the ``stopperImage``
+variable of ``vap-stopper-attach.yaml`` (the only image a suspend container may run, ADR-016 item
+6) and nothing else, and with ``--kind-load`` it loads it only if that is the pinned digest.
+Standard library only;
 anything unexpected fails closed with a non-zero exit.
 """
 
@@ -59,13 +62,17 @@ TAG = f"{IMAGE}:build"
 STOPPER_DOCKERFILE = ROOT / "deploy" / "images" / "pod-stopper" / "Dockerfile"
 STOPPER_IMAGE = "bladerunner-pod-stopper"
 STOPPER_TAG = f"{STOPPER_IMAGE}:build"
+STOPPER_VAP = SYSTEM / "vap-stopper-attach.yaml"
 SOURCE_DATE_EPOCH = "1765411200"  # 2025-12-11T00:00:00Z, fixed so that builds are reproducible
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
-_POLICY_LINE = re.compile(
-    r"^(?P<head>\s*expression: \"')"
-    + re.escape(IMAGE)
-    + r"@(?P<digest>sha256:[0-9a-f]{64})(?P<tail>'\"\s*)$"
-)
+
+
+def _policy_line(image: str) -> re.Pattern[str]:
+    return re.compile(
+        r"^(?P<head>\s*expression: \"')"
+        + re.escape(image)
+        + r"@(?P<digest>sha256:[0-9a-f]{64})(?P<tail>'\"\s*)$"
+    )
 
 
 def _tool(name: str) -> str:
@@ -103,26 +110,28 @@ def build(archive: Path, dockerfile: Path = DOCKERFILE, tag: str = TAG) -> str:
     return digest_of(archive)
 
 
-def policy_image(text: str) -> str:
-    """The sensor image named by the admission policy text."""
+def policy_image(text: str, image: str = IMAGE) -> str:
+    """The ``image`` (the sensor's by default) named by the admission policy text."""
+    pattern = _policy_line(image)
     for line in text.splitlines():
-        match = _POLICY_LINE.match(line)
+        match = pattern.match(line)
         if match:
-            return f"{IMAGE}@{match['digest']}"
-    raise ValueError("the policy names no sensor image")
+            return f"{image}@{match['digest']}"
+    raise ValueError(f"the policy names no {image} image")
 
 
-def with_policy_image(text: str, digest: str) -> str:
-    """``text`` with the policy's sensor image set to ``IMAGE@digest``."""
+def with_policy_image(text: str, digest: str, image: str = IMAGE) -> str:
+    """``text`` with the policy's ``image`` (the sensor's by default) set to ``image@digest``."""
     if not _DIGEST.match(digest):
         raise ValueError(f"bad digest: {digest!r}")
-    policy_image(text)
+    policy_image(text, image)
+    pattern = _policy_line(image)
     out = []
     for line in text.splitlines(keepends=True):
-        match = _POLICY_LINE.match(line.rstrip("\r\n"))
+        match = pattern.match(line.rstrip("\r\n"))
         if match:
             ending = line[len(line.rstrip("\r\n")) :]
-            line = f"{match['head']}{IMAGE}@{digest}{match['tail']}{ending}"
+            line = f"{match['head']}{image}@{digest}{match['tail']}{ending}"
         out.append(line)
     return "".join(out)
 
@@ -226,11 +235,11 @@ def write_config_names(system: Path, changed: dict[str, str] | None = None) -> N
             (system / name).write_text(text, encoding="utf-8", newline="")
 
 
-def require_pinned(digest: str, policy_text: str) -> None:
-    """``ValueError`` unless ``digest`` is the sensor digest the admission policy pins."""
-    pinned = policy_image(policy_text)
-    if pinned != f"{IMAGE}@{digest}":
-        raise ValueError(f"built {IMAGE}@{digest} is not the pinned {pinned}")
+def require_pinned(digest: str, policy_text: str, image: str = IMAGE) -> None:
+    """``ValueError`` unless ``digest`` is the ``image`` digest the admission policy pins."""
+    pinned = policy_image(policy_text, image)
+    if pinned != f"{image}@{digest}":
+        raise ValueError(f"built {image}@{digest} is not the pinned {pinned}")
 
 
 def _image_id(node: str, ref: str) -> str:
@@ -242,7 +251,9 @@ def _image_id(node: str, ref: str) -> str:
     return image_id
 
 
-def kind_load(archive: Path, cluster: str, digest: str) -> None:
+def kind_load(
+    archive: Path, cluster: str, digest: str, *, image: str = IMAGE, tag: str = TAG
+) -> None:
     """Load the archive into each node of a kind cluster and name it by digest there.
 
     ``kind load image-archive`` keeps the manifest but records it under an ``import-<date>``
@@ -259,25 +270,32 @@ def kind_load(archive: Path, cluster: str, digest: str) -> None:
     if not nodes:
         raise RuntimeError(f"kind cluster {cluster} has no nodes")
     for node in nodes:
-        named = f"docker.io/library/{IMAGE}@{digest}"
+        named = f"docker.io/library/{image}@{digest}"
         listing = [_tool("docker"), "exec", node, "ctr", "-n", "k8s.io", "images", "ls", "-q"]
         held = subprocess.run(listing, check=True, capture_output=True, text=True).stdout  # nosec B603 - fixed docker or kind arguments, no shell
         if named not in held.split():  # never --force: a name already there stays as it is
-            tag = [
+            retag = [
                 _tool("docker"), "exec", node, "ctr", "-n", "k8s.io", "images", "tag",
-                f"docker.io/library/{TAG}", named,
+                f"docker.io/library/{tag}", named,
             ]  # fmt: skip
-            subprocess.run(tag, check=True, capture_output=True)  # nosec B603 - fixed docker arguments, no shell
-        if _image_id(node, named) != _image_id(node, f"docker.io/library/{TAG}"):
-            raise RuntimeError(f"{named} on {node} is not the same image as {TAG}")
+            subprocess.run(retag, check=True, capture_output=True)  # nosec B603 - fixed docker arguments, no shell
+        if _image_id(node, named) != _image_id(node, f"docker.io/library/{tag}"):
+            raise RuntimeError(f"{named} on {node} is not the same image as {tag}")
 
 
-def _build_stopper(archive: Path | None) -> int:
+def _build_stopper(archive: Path | None, write_policy: bool, cluster: str | None) -> int:
     with tempfile.TemporaryDirectory() as tmp:
+        target = archive or Path(tmp) / "pod-stopper.tar"
         try:
-            digest = build(
-                archive or Path(tmp) / "pod-stopper.tar", STOPPER_DOCKERFILE, STOPPER_TAG
-            )
+            digest = build(target, STOPPER_DOCKERFILE, STOPPER_TAG)
+            if write_policy:
+                text = STOPPER_VAP.read_bytes().decode("utf-8")
+                written = with_policy_image(text, digest, STOPPER_IMAGE)
+                STOPPER_VAP.write_text(written, encoding="utf-8", newline="")
+            if cluster:
+                text = STOPPER_VAP.read_bytes().decode("utf-8")
+                require_pinned(digest, text, STOPPER_IMAGE)
+                kind_load(target, cluster, digest, image=STOPPER_IMAGE, tag=STOPPER_TAG)
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as exc:
             print(f"build_images: {exc}", file=sys.stderr)
             return 1
@@ -294,10 +312,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stopper", action="store_true")
     args = parser.parse_args(argv)
     if args.stopper:
-        if args.write_policy or args.kind_load or args.write_config_names:
-            print("build_images: --stopper builds and prints only; use it alone", file=sys.stderr)
+        if args.write_config_names:
+            print("build_images: --stopper writes no config names", file=sys.stderr)
             return 2
-        return _build_stopper(args.archive)
+        return _build_stopper(args.archive, args.write_policy, args.kind_load)
     if args.write_config_names:
         if args.write_policy or args.kind_load or args.archive:
             print(

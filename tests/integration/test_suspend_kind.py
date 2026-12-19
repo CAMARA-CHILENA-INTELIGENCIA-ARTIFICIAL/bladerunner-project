@@ -23,20 +23,29 @@ container ``br-stop-<session>-<n>`` (the image ``deploy/kind/up.sh`` loads by th
 from __future__ import annotations
 
 import copy
+import http.client
 import json
 import secrets
+import ssl
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
 from bladerunner.k8s import suspend
 from bladerunner.k8s.contain import ScopedCluster
 from bladerunner.k8s.contain_scope import resolve_scope
-from bladerunner.k8s.session_rbac import CONTAIN, contain_role, session_binding
+from bladerunner.k8s.session_rbac import (
+    CONTAIN,
+    OBSERVE,
+    contain_role,
+    session_binding,
+    session_role,
+)
 from bladerunner.policy.capability import (
     DEFAULT_ORDER_TTL_S,
     KIND_ACT,
@@ -177,7 +186,23 @@ def _target(cluster: Cluster, **pod: Any) -> Iterator[Target]:
             target_pod=name,
             expires_at=expires,
         )
-        for obj in (role, binding):
+        # A contain session is a live session: its observe grant is there too. Without any observe
+        # binding in the namespace, bladerunner-sensor-attach (parameter resolved before its match
+        # conditions, parameterNotFoundAction Deny) refuses every ephemeral container patch, the
+        # actuator's included (measured: "no params found for policy binding").
+        observe = [
+            session_role(
+                session_id=session_id, namespace=AGENTS, target_pod=name, expires_at=expires
+            ),
+            session_binding(
+                session_id=session_id,
+                mode=OBSERVE,
+                namespace=AGENTS,
+                target_pod=name,
+                expires_at=expires,
+            ),
+        ]
+        for obj in (*observe, role, binding):
             made = cluster.create(obj, as_user=GRANTER)
             assert made.returncode == 0, made.stderr
         order = new_order(
@@ -197,8 +222,9 @@ def _target(cluster: Cluster, **pod: Any) -> Iterator[Target]:
     finally:
         for kind in ("rolebinding", "role"):
             cluster.kubectl(
-                "delete", kind, f"br-{session_id}-contain", "-n", AGENTS, "--ignore-not-found"
-            )
+                "delete", kind, "-n", AGENTS, "-l", f"bladerunner.io/session={session_id}",
+                "--ignore-not-found",
+            )  # fmt: skip
         cluster.kubectl(
             "delete", "pod", name, "-n", AGENTS, "--grace-period=0", "--force",
             "--wait=true", "--ignore-not-found",
@@ -305,19 +331,37 @@ def _shape(target: Target, attempt: int = 1) -> dict[str, Any]:
 def _patch(
     cluster: Cluster, target: Target, container: dict[str, Any], *, dry_run: bool = True
 ) -> tuple[bool, str]:
-    """The stopper patch as the actuator: (admitted, stderr)."""
+    """The stopper patch on ``pods/ephemeralcontainers`` as the actuator: (admitted, the API's
+    message). ``kubectl patch`` would first need a ``get`` the actuator does not hold, and
+    ``KubeClient`` never shows the message."""
     if _ephemeral(cluster, target.name):
         add = {"op": "add", "path": "/spec/ephemeralContainers/-", "value": container}
     else:
         add = {"op": "add", "path": "/spec/ephemeralContainers", "value": [container]}
     ops = [{"op": "test", "path": "/metadata/uid", "value": target.uid}, add]
-    extra = ["--dry-run=server"] if dry_run else []
-    done = cluster.kubectl(
-        "patch", "pod", target.name, "-n", AGENTS, f"--as={ACTUATOR}",
-        "--subresource=ephemeralcontainers", "--type=json", "-p", json.dumps(ops), *extra,
-        check=False,
-    )  # fmt: skip
-    return done.returncode == 0, done.stderr
+    token = cluster.kubectl(
+        "create", "token", "bladerunner-actuator", "-n", SYSTEM, "--duration=10m"
+    ).stdout.strip()
+    server = urlsplit(cluster.server)
+    context = ssl.create_default_context(cafile=str(cluster.ca_file))
+    conn = http.client.HTTPSConnection(server.hostname or "", server.port, context=context)
+    path = f"/api/v1/namespaces/{AGENTS}/pods/{target.name}/ephemeralcontainers"
+    try:
+        conn.request(
+            "PATCH",
+            path + ("?dryRun=All" if dry_run else ""),
+            body=json.dumps(ops),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json-patch+json",
+            },
+        )
+        answer = conn.getresponse()
+        body = answer.read().decode("utf-8", "replace")
+    finally:
+        conn.close()
+    message = json.loads(body).get("message", "") if body.startswith("{") else body
+    return answer.status == 200, str(message)
 
 
 def _deviants(target: Target) -> dict[str, dict[str, Any]]:
@@ -367,17 +411,30 @@ def _deviants(target: Target) -> dict[str, dict[str, Any]]:
     }
 
 
+# Refused before the policy is evaluated: the API's own validation (a volume or a target that is
+# not there) or the namespace's restricted Pod Security Standard. The policy pins them too.
+EARLIER = {
+    "a mount": "is invalid",
+    "another target": "is invalid",
+    "uid 0": "violates PodSecurity",
+    "escalation": "violates PodSecurity",
+    "a capability": "violates PodSecurity",
+    "no seccomp": "violates PodSecurity",
+}
+
+
 def test_the_stopper_attach_policy_refuses_each_deviant_field(
     cluster: Cluster, shared: Target
 ) -> None:
     admitted, message = _patch(cluster, shared, _shape(shared))
     assert admitted, message
-    refused = {}
+    wrong = {}
     for what, container in _deviants(shared).items():
         admitted, message = _patch(cluster, shared, container)
-        if admitted or (VAP not in message and "Forbidden" not in message):
-            refused[what] = message or "admitted"
-    assert not refused, refused
+        by = EARLIER.get(what, VAP)
+        if admitted or by not in message:
+            wrong[what] = message or "admitted"
+    assert not wrong, wrong
     assert _ephemeral(cluster, shared.name) == []  # dry runs only
 
 

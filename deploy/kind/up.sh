@@ -77,6 +77,9 @@ echo "test agent image: $AGENT_NAME@$agent_digest"
 # pins; scripts/build_images.py fails unless the build is that pinned digest, then loads it, names it
 # by digest on each node and checks that the name is the same image as the loaded tag.
 KIND="$KIND" "$PYTHON" -I "$(native "$REPO_DIR/scripts/build_images.py")" --kind-load "$CLUSTER" >/dev/null
+# 2d. The pod stopper image (TASK-016, ADR-016 item 6), the same way: the digest the
+# stopper-attach policy pins, or nothing is loaded.
+KIND="$KIND" "$PYTHON" -I "$(native "$REPO_DIR/scripts/build_images.py")" --stopper --kind-load "$CLUSTER" >/dev/null
 
 # 3. What the kustomization does not apply (docs/deployment.md): the huntable namespace, the
 # policy ConfigMap from policies/, and the two capability keys, generated here into the
@@ -148,13 +151,13 @@ k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.y
 # select nothing narrower than every request.
 for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach \
   bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes \
-  bladerunner-quarantine-label bladerunner-calico-precedence; do
+  bladerunner-quarantine-label bladerunner-calico-precedence bladerunner-stopper-attach; do
   actions="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.validationActions}' | tr -d '\r')"
   [[ "$actions" == *Deny* ]] || die "the admission policy binding $vapb is missing or does not deny"
   bound="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.policyName}' | tr -d '\r')"
   [[ "$bound" == "$vapb" ]] || die "the admission policy binding $vapb binds '$bound', not $vapb"
 done
-for vapb in bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes; do
+for vapb in bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes bladerunner-stopper-attach; do
   scoped="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.matchResources}' | tr -d '\r')"
   [[ -z "$scoped" || "$scoped" == "{}" ]] || die "the admission policy binding $vapb is narrowed: $scoped"
 done

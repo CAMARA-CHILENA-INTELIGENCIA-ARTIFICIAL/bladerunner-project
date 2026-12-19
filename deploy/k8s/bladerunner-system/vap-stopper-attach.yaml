@@ -1,0 +1,174 @@
+# What the actuator's patch on pods/ephemeralcontainers may add (TASK-016, ADR-016 item 6): the
+# suspend container of rung 1 and its resume. The contain Role grants that patch on the session's
+# target pod only (resourceNames), and only together with this policy; without it the patch would
+# be an arbitrary exec as any uid. It applies to the actuator's requests. Each ephemeral container
+# added must:
+# - be one per patch, to a pod that carries the quarantine label of a session (the label is set
+#   before the suspension, ADR-016 item 5), named br-stop-<session>-<n> (argument stop) or
+#   br-cont-<session>-<n> (argument cont) with that session, n from 1 to 3
+#   (k8s.suspend.MAX_ATTEMPTS: each stays in the pod's spec for good);
+# - run the stopper image by digest (pull policy Never), with its own entrypoint and exactly the
+#   argument its name says: no command, no working folder;
+# - take no environment, mount nothing, have no terminal, keep the default termination message
+#   (FallbackToLogsOnError would copy the log, which a process of the same uid can write to, into
+#   the pod's status);
+# - target a container of the pod (targetContainerName) and run as that container's uid and gid,
+#   its own or the pod's (kill(-1) reaches only processes of the caller's uid), never 0 and never
+#   61000 (the pod sensor's), non-root and restricted: no privilege escalation, read-only root,
+#   every capability dropped and none added, seccomp RuntimeDefault, procMount Default or unset,
+#   not privileged, no seLinuxOptions or windowsOptions, AppArmor RuntimeDefault or unset;
+# - go to a pod with shareProcessNamespace: true (otherwise the agent is PID 1 of the stopper's
+#   namespace and ignores SIGSTOP from inside, ADR-013 item 3), in a namespace that enforces the
+#   restricted Pod Security Standard;
+# - one at a time: a stop container only while no stop or resume container of the pod has not
+#   ended; a resume only while no other resume has not ended, so a stop container the suspect
+#   stopped (it never ends) never blocks the resume (ADR-016, second amendment).
+# No parameter: the API resolves a parameter before the match conditions, so a policy with the
+# contain Role as parameter would refuse the controller's sensor while no contain grant exists
+# (ADR-016, first amendment, item 3). The contain Role's resourceNames bounds the pod.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-stopper-attach
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/ephemeralcontainers"]
+  matchConditions:
+    - name: by-the-actuator
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-actuator'
+  variables:
+    # The digest of the bladerunner-pod-stopper image (TASK-016), written by
+    # scripts/build_images.py --stopper --write-policy from a reproducible build;
+    # tests/test_stopper_image.py rebuilds and compares.
+    - name: stopperImage
+      expression: "'bladerunner-pod-stopper@sha256:2a6df7d7c34d6017c136f7cba2580be65bd03af36895d7e7d4bab46eceba2d83'"
+    - name: sensorUid
+      expression: "61000"
+    - name: sensorGid
+      expression: "61000"
+    - name: before
+      expression: >-
+        has(oldObject.spec.ephemeralContainers) ? oldObject.spec.ephemeralContainers.map(c, c.name) : []
+    - name: added
+      expression: >-
+        has(object.spec.ephemeralContainers) ?
+        object.spec.ephemeralContainers.filter(c, !(c.name in variables.before)) : []
+    - name: session
+      expression: >-
+        has(oldObject.metadata.labels) && 'bladerunner.io/quarantine' in oldObject.metadata.labels ?
+        oldObject.metadata.labels['bladerunner.io/quarantine'] : ''
+    # The pod's ephemeral containers whose status says they terminated.
+    - name: ended
+      expression: >-
+        has(oldObject.status) && has(oldObject.status.ephemeralContainerStatuses) ?
+        oldObject.status.ephemeralContainerStatuses.filter(s, has(s.state) &&
+        has(s.state.terminated)).map(s, s.name) : []
+    - name: liveStop
+      expression: >-
+        variables.before.filter(n, n.startsWith('br-stop-') && !(n in variables.ended))
+    - name: liveCont
+      expression: >-
+        variables.before.filter(n, n.startsWith('br-cont-') && !(n in variables.ended))
+    - name: target
+      expression: >-
+        object.spec.containers.filter(t, size(variables.added) == 1 &&
+        has(variables.added[0].targetContainerName) &&
+        t.name == variables.added[0].targetContainerName)
+    - name: uid
+      expression: >-
+        size(variables.target) != 1 ? -1 :
+        has(variables.target[0].securityContext) && has(variables.target[0].securityContext.runAsUser) ?
+        variables.target[0].securityContext.runAsUser :
+        has(object.spec.securityContext) && has(object.spec.securityContext.runAsUser) ?
+        object.spec.securityContext.runAsUser : -1
+    - name: gid
+      expression: >-
+        size(variables.target) != 1 ? -1 :
+        has(variables.target[0].securityContext) && has(variables.target[0].securityContext.runAsGroup) ?
+        variables.target[0].securityContext.runAsGroup :
+        has(object.spec.securityContext) && has(object.spec.securityContext.runAsGroup) ?
+        object.spec.securityContext.runAsGroup : -1
+  validations:
+    - expression: "size(variables.added) == 1"
+      message: a patch adds one stopper
+    - expression: "variables.session.matches('^hs-[0-9a-f]{16}$')"
+      message: a stopper goes to a pod in quarantine of a session
+    - expression: >-
+        variables.added.all(c, c.name.matches('^br-(stop|cont)-' + variables.session + '-[1-3]$'))
+      message: a stopper is named br-stop-<session>-<n> or br-cont-<session>-<n>
+    - expression: "variables.added.all(c, c.image == variables.stopperImage)"
+      message: a stopper runs the stopper image by digest
+    - expression: >-
+        variables.added.all(c, !has(c.command) && has(c.args) &&
+        (c.name.startsWith('br-stop-') ? c.args == ['stop'] : c.args == ['cont']))
+      message: a stopper runs the image's own entrypoint with stop or cont
+    - expression: "variables.added.all(c, !has(c.workingDir))"
+      message: a stopper runs in the image's own folder
+    - expression: "variables.added.all(c, !has(c.env) && !has(c.envFrom))"
+      message: a stopper takes no environment
+    - expression: "variables.added.all(c, !has(c.volumeMounts) && !has(c.volumeDevices))"
+      message: a stopper mounts no volume
+    - expression: >-
+        variables.added.all(c, (!has(c.stdin) || c.stdin == false) &&
+        (!has(c.stdinOnce) || c.stdinOnce == false) && (!has(c.tty) || c.tty == false))
+      message: a stopper has no terminal
+    - expression: >-
+        variables.added.all(c,
+        (!has(c.terminationMessagePolicy) || c.terminationMessagePolicy == 'File') &&
+        (!has(c.terminationMessagePath) || c.terminationMessagePath == '/dev/termination-log') &&
+        has(c.imagePullPolicy) && c.imagePullPolicy == 'Never')
+      message: a stopper keeps the default termination message and the deployed pull policy
+    - expression: >-
+        variables.added.all(c, has(c.targetContainerName) && size(variables.target) == 1)
+      message: a stopper targets a container of the pod
+    - expression: >-
+        variables.added.all(c, variables.uid > 0 && variables.uid != variables.sensorUid &&
+        variables.gid > 0 && variables.gid != variables.sensorGid &&
+        has(c.securityContext) &&
+        has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot == true &&
+        has(c.securityContext.runAsUser) && c.securityContext.runAsUser == variables.uid &&
+        has(c.securityContext.runAsGroup) && c.securityContext.runAsGroup == variables.gid)
+      message: a stopper runs as the target container's uid and gid, never 0 or 61000
+    - expression: >-
+        variables.added.all(c, has(c.securityContext) &&
+        has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false &&
+        has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true &&
+        (!has(c.securityContext.privileged) || c.securityContext.privileged == false) &&
+        has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) &&
+        c.securityContext.capabilities.drop == ['ALL'] && !has(c.securityContext.capabilities.add) &&
+        has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+        (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default') &&
+        !has(c.securityContext.seLinuxOptions) && !has(c.securityContext.windowsOptions) &&
+        (!has(c.securityContext.appArmorProfile) || c.securityContext.appArmorProfile.type == 'RuntimeDefault'))
+      message: a stopper runs restricted
+    - expression: >-
+        has(object.spec.shareProcessNamespace) && object.spec.shareProcessNamespace == true
+      message: a stopper goes to a pod that shares its process namespace
+    - expression: >-
+        has(namespaceObject.metadata.labels) &&
+        'pod-security.kubernetes.io/enforce' in namespaceObject.metadata.labels &&
+        namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted'
+      message: a stopper goes to a namespace that enforces the restricted Pod Security Standard
+    - expression: >-
+        variables.added.all(c, c.name.startsWith('br-stop-') ?
+        size(variables.liveStop) == 0 && size(variables.liveCont) == 0 :
+        size(variables.liveCont) == 0)
+      message: "one stopper at a time: an earlier one has not ended"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-stopper-attach
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-stopper-attach
+  validationActions: ["Deny"]
