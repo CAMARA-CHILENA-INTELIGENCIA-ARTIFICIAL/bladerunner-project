@@ -270,9 +270,23 @@ def _running(cluster: Cluster, app: str, count: int) -> list[dict[str, Any]]:
     return sorted(found, key=lambda p: str(p["metadata"]["name"]))
 
 
-def _logs(cluster: Cluster, pod: str) -> list[str]:
-    done = cluster.kubectl("logs", "-n", AGENTS, pod, check=False)
-    return done.stdout.splitlines() if done.returncode == 0 else []
+def _logs(cluster: Cluster, pod: str, *, starting: bool = False) -> list[str]:
+    """The pod's log, read once more if ``kubectl logs`` fails. A second failure fails the test
+    with kubectl's error, never an empty log that reads as "no probes" (K3 failed once so). Only a
+    wait for a container that may not have started yet (``starting``) takes it as no lines."""
+    for _ in range(2):
+        done = cluster.kubectl("logs", "-n", AGENTS, pod, check=False)
+        if done.returncode == 0:
+            return done.stdout.splitlines()
+    if starting:
+        return []
+    raise AssertionError(f"kubectl logs {pod} failed twice (rc {done.returncode}): {done.stderr}")
+
+
+def _restarts(cluster: Cluster, pod: str) -> int:
+    """How many times the pod's container restarted: ``kubectl logs`` shows the last run only."""
+    statuses = cluster.get("pod", pod, "-n", AGENTS)["status"]["containerStatuses"]
+    return sum(int(status["restartCount"]) for status in statuses)
 
 
 @dataclass(frozen=True)
@@ -475,7 +489,7 @@ def scene(cluster: Cluster) -> Iterator[Scene]:
         done = cluster.create(pod)
         assert done.returncode == 0, done.stderr
         until(
-            lambda: any(line == "peer up" for line in _logs(cluster, peer)),
+            lambda: any(line == "peer up" for line in _logs(cluster, peer, starting=True)),
             120,
             "the peer to listen",
         )
@@ -672,7 +686,12 @@ def test_isolate_denies_egress_outside_the_cluster(
         "ten probes after the isolation",
     )
     probes = _probes(cluster, pod)
-    assert any(p.node == "refused" for p in probes if p.time < created)
+    # The log of one run of the probe holds the probes from before the isolation (_working saw
+    # them): a restart would leave only the last run's.
+    assert _restarts(cluster, pod) == 0, "the probe container restarted"
+    before = [p for p in probes if p.time < created]
+    seen = (created, len(probes), min((p.time for p in probes), default=None))
+    assert any(p.node == "refused" for p in before), ({p.node for p in before}, seen)
     assert {p.node for p in probes if p.time > created + 2} == {"timeout"}
 
 
