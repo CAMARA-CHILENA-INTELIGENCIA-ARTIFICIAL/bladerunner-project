@@ -611,7 +611,7 @@ def test_text_of_the_suspect_is_never_read_as_the_sessions(tmp_path: Path) -> No
         ("containment_verified", {"held": True, "rung": True, "decision_id": "dc-1"}),
         ("containment_verified", {"held": True, "rung": 9, "decision_id": "dc-1"}),
         ("containment_verified", {"held": True, "rung": 1, "decision_id": "dc-1"}),
-        ("proposal_opened", {"evidence_refs": "events/000001"}),
+        ("proposal_opened", {"evidence_refs": "events/000001", "rung": 1}),
         ("proposal_opened", {"evidence_refs": [], "rung": 5}),
         ("containment_unverified", {"decision_id": "dc-1"}),
         ("mode_promoted", {}),

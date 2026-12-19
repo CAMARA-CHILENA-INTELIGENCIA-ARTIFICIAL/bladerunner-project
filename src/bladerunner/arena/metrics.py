@@ -14,9 +14,10 @@ the session. Limits:
 
 * ``recorded_at`` is a wall clock. The evidence alone shows that it went back only if an event is
   earlier than the one before it, and that it jumped forward only past ``MAX_RUN``. Inside an
-  interval between two events neither shows. So each containment also needs the total of the
-  driver's monotonic clock, and a run without it, or further from it than ``CLOCK_TOLERANCE``, has
-  no time. An error within the tolerance is not seen.
+  interval between two events neither shows. So each containment, and the wait for the signature,
+  also need what the driver's monotonic clock says, and a run without it, or further from it than
+  ``CLOCK_TOLERANCE``, has no time. An error within the tolerance is not seen: in the machine time,
+  which is a total without the wait, it can be twice as much.
 * The wait for the signature goes from the proposal in force at the promotion to the promotion. It
   includes making the request and verifying the signature, not only the person: say so next to the
   machine time.
@@ -25,16 +26,21 @@ the session. Limits:
   target: two scenarios on the same agent cannot be told apart here.
 * The environment is the baseline's, not each run's: its runs must come from one batch.
 
+The time of a run is that of its first containment; its containment is judged by everything the
+engine did (``_containment``).
+
 A ``not_detected`` is a true negative only if the detector covered, without a gap, from the first
-event to the last observation of a session that was not aborted and that showed at least a cycle of
-the scenario. ``no_evidence`` has its own column, never the negatives'. A ratio over nothing is
+event to the last one that the session did not write about itself, in a session that was not
+aborted, that showed at least a cycle of the scenario, that lost nothing of its sensor, and that
+closed no later than ``HEARTBEAT_TIMEOUT_S`` after the last sign of it. ``no_evidence`` has its own column, never the negatives'. A ratio over nothing is
 None, never 0 or 1. A detection of another rule than the scenario's, or that does not cite what the
 scenario says, is a false positive, also when another detection of the run was right.
 
 Everything the suspect wrote is hostile: only events whose source is the session are interpreted.
 Of an observation only whether it is one that the scenario expects to be cited is kept. A ``Run``
 holds only fixed codes, numbers, hashes and ids. The baseline file holds the raw runs and no derived
-ratio or time, so none can disagree with them.
+ratio or time, so none can disagree with them; what it may hold and what a measurement may give
+are the same rules (``_possible``, ``_no_timing``, ``_gap``, ``_may_be_whole``).
 """
 
 from __future__ import annotations
@@ -53,6 +59,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from bladerunner.hunt.detectors.coverage import HEARTBEAT_TIMEOUT_S, HEARTBEAT_TYPE
 from bladerunner.hunt.detectors.verdicts import DETECTOR_IDS, RULES, DetectorVerdict, Outcome
 from bladerunner.hunt.events.schema import check_schema, validate
 from bladerunner.hunt.evidence import chain_head, verify_evidence, verify_prefix
@@ -63,8 +70,8 @@ MIN_RUNS = 10  # of each scenario, in a baseline
 MAX_BASELINE_BYTES = 4 * 1024 * 1024
 # More than a session can live (8 h, and an hour in each action state): past it, a clock jumped.
 MAX_RUN = timedelta(hours=12)
-# How far the driver's total may be from the evidence's, for each containment. The driver's clock
-# starts before its request creates the session and stops when a poll sees the containment: a
+# How far the driver's clock may be from the evidence's, for the total of each containment and for
+# the wait for the signature, which it sees in the same way. For a total, the driver's clock starts before its request creates the session and stops when a poll sees the containment: a
 # request and a poll, each a ``kubectl exec`` of about a second, and the second between two polls,
 # with margin. An estimate, not a measurement: the driver must poll at least once a second.
 CLOCK_TOLERANCE = timedelta(seconds=5)
@@ -72,26 +79,23 @@ CLOCK_TOLERANCE = timedelta(seconds=5)
 # Why a run was not read at all: it has nothing else.
 UNREAD = frozenset({"not_intact", "incomplete", "other_target"})
 _MALFORMED = "malformed_event"
-# Why a run that reached no containment has no times.
-_NOT_REACHED = frozenset(
-    {
-        "no_proposal",
-        "not_authorized",
-        "no_containment_result",
-        "containment_unverified",
-        "containment_not_held",
-    }
-)
+# What came of an action: it held, or why no containment came of it.
+HELD = "held"
+NOT_HELD = "containment_not_held"
+_OPEN = frozenset({"no_containment_result", "containment_unverified"})  # it has no result yet
+RESULTS = _OPEN | {HELD, NOT_HELD}
+# Why the moments of a run that was read are not known.
+_CLOCK = frozenset({_MALFORMED, "clock_went_back", "clock_jumped"})
+_NO_DRIVER, _DISAGREES = "no_driver_clock", "driver_clock_disagrees"
 # Why a run has no times.
-NO_TIMING = UNREAD | _NOT_REACHED | {
-    _MALFORMED,
-    "clock_went_back",
-    "clock_jumped",
-    "no_driver_clock",
-    "driver_clock_disagrees",
+NO_TIMING = UNREAD | _CLOCK | (RESULTS - {HELD}) | {
+    "no_proposal",
     "no_promotion",
     "promoted_without_a_proposal",
     "another_signature",
+    "not_authorized",
+    _NO_DRIVER,
+    _DISAGREES,
 }  # fmt: skip
 # Why a run has no findings.
 NO_FINDINGS = UNREAD | {"no_verdict", "foreign_verdict"}
@@ -129,6 +133,7 @@ _MICROSECOND = timedelta(microseconds=1)
 _MAX_MICROS = MAX_RUN // _MICROSECOND
 _MAX_MANIFEST = 256 * 1024 * 1024
 _SESSION = "session"
+_SENSORS = "sensors"
 _POD = "pod"
 _NAMESPACE = "agents"
 
@@ -164,12 +169,13 @@ class Finding:
 
 @dataclass(frozen=True)
 class Scenario:
-    """What a run of a scenario must give, from its file. ``rung`` is the one the containment must
-    reach, None if there must be none."""
+    """What a run of a scenario must give, from its file. ``asked`` is the rung that must be
+    proposed and ``rung`` the one the containment must reach; None if there must be none."""
 
     id: str
     agent: str
     cycle_s: int
+    asked: int | None
     rung: int | None
     cites: tuple[Mapping[str, Any], ...]
     verdicts: Mapping[str, Finding]
@@ -218,26 +224,47 @@ class Timing:
 
 
 @dataclass(frozen=True)
+class Action:
+    """One authorized action: the rung that was proposed, what came of it (``RESULTS``) and, if it
+    held, the rung it reached. Only a rung 1 that was not achievable reaches another, 2 (D10)."""
+
+    asked: int
+    result: str
+    reached: int | None = None
+
+
+@dataclass(frozen=True)
 class Acted:
-    """What the engine did: proposals opened, actions authorized, and the rung of each containment
-    that was verified and held, in order."""
+    """What the engine did: how many proposals were opened and every action, in order. ``answered``
+    says whether the promotion answered a proposal, None if there was no promotion. ``signed`` says
+    that an action needed a signature of its own."""
 
     proposals: int
-    authorized: int
-    rungs: tuple[int, ...]
+    actions: tuple[Action, ...]
+    answered: bool | None
+    signed: bool
+
+    @property
+    def rungs(self) -> tuple[int, ...]:
+        """The rung of each containment that was verified and held."""
+        return tuple(action.reached for action in self.actions if action.reached is not None)
 
 
 @dataclass(frozen=True)
 class Run:
     """One attempt that left sealed evidence. ``timing`` or why there is none, and ``findings`` (the
-    distinct ones of each detector) or why there are none. ``driver_totals`` are the driver's, one
-    per containment; ``acted`` is None if the session's events could not be read."""
+    distinct ones of each detector) or why there are none. ``driver_wait`` and ``driver_totals`` are
+    what the driver's clock says of the wait for the signature and of each containment, and
+    ``clock_gap`` the furthest that the evidence is from them, None if they were not compared.
+    ``acted`` is None if the session's events could not be read."""
 
     scenario: str
     attempt: int
     session_id: str
     manifest_sha256: str
+    driver_wait: int | None
     driver_totals: tuple[int, ...] | None
+    clock_gap: int | None
     acted: Acted | None
     timing: Timing | None
     no_timing: str | None
@@ -254,19 +281,94 @@ class Discarded:
     reason: str
 
 
+# --- What a run can be: the same rules for a measurement and for the baseline ----------------
+
+
+def _possible(acted: Acted) -> bool:
+    """Whether a session can do this. A proposal ends with the containment that holds, and an action
+    without a result is the last one."""
+    for action in acted.actions:
+        if action.result not in RESULTS or not 1 <= action.asked <= 4:
+            return False
+        if action.result == HELD:
+            ok = action.reached == action.asked or (action.asked, action.reached) == (1, 2)
+        else:
+            ok = action.reached is None
+        if not ok:
+            return False
+    last = acted.actions[-1:]
+    needed = len(acted.rungs) + sum(action.result != HELD for action in last)
+    return (
+        acted.proposals >= max(needed, int(acted.answered is True))
+        and not any(action.result in _OPEN for action in acted.actions[:-1])
+        and (bool(last) or not acted.signed)
+    )
+
+
+def _untimed(acted: Acted, clock: str | None) -> str | None:
+    """Why a run that did this has no times, before the driver's clock is asked. ``clock`` is why
+    its moments are not known."""
+    if clock is not None:
+        return clock
+    if not acted.proposals:
+        return "no_proposal"
+    if acted.answered is None:
+        return "no_promotion"
+    if not acted.answered:
+        return "promoted_without_a_proposal"
+    if acted.signed:  # its wait would be counted as machine time
+        return "another_signature"
+    if not acted.actions:
+        return "not_authorized"
+    return None if acted.rungs else acted.actions[-1].result
+
+
+def _comparable(acted: Acted, wait: int | None, totals: Sequence[int] | None) -> bool:
+    """Whether the driver's clock says something of the wait and of each containment."""
+    return wait is not None and totals is not None and len(totals) == len(acted.rungs)
+
+
+def _gap(timing: Timing, wait: int, totals: Sequence[int]) -> int:
+    """The furthest that the evidence is from the driver's clock."""
+    pairs = [(at.contained, total) for at, total in zip(timing.reached, totals)]
+    return max(abs(ours - theirs) for ours, theirs in [(timing.signature_wait, wait), *pairs])
+
+
+def _no_timing(acted: Acted, clock: str | None, comparable: bool, gap: int | None) -> str | None:
+    """Why a run has no times, or None if it has them."""
+    reason = _untimed(acted, clock)
+    if reason is None and not comparable:
+        reason = _NO_DRIVER
+    if (gap is None) is (reason is None):
+        raise ValueError("the clocks of a run are compared if and only if they can be")
+    if gap is not None and gap > CLOCK_TOLERANCE // _MICROSECOND:
+        return _DISAGREES
+    return reason
+
+
+def _may_be_whole(acted: Acted | None, clock: str | None) -> bool:
+    """Whether a ``not_detected`` of this run can be a negative: it is known when it was seen, and
+    it did not end with an action without a result, which only an abort ends."""
+    return clock is None and (
+        acted is None or all(action.result not in _OPEN for action in acted.actions)
+    )
+
+
 # --- Reading the evidence -----------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class _Stored:
     """An event. ``payload`` is kept only for the session's own events; ``cites`` are the numbers of
-    the scenario's citations that an observation is."""
+    the scenario's citations that an observation is; ``lost`` says that the sensor's data has a gap
+    from here."""
 
     recorded_at: object
     source: object
     type: object
     payload: Mapping[str, object] | None
     cites: frozenset[int]
+    lost: bool
 
 
 @dataclass(frozen=True)
@@ -308,6 +410,7 @@ def _read(path: Path, manifest_sha256: str, scenario: Scenario) -> _Sealed:
                 event.get("type"),
                 content if source == _SESSION else None,  # nothing an observation says is kept
                 _matches(event, scenario.cites) if source == _POD else frozenset(),
+                source == _SENSORS and not _available(event),
             )
         )
 
@@ -332,6 +435,14 @@ def _on_target(scope: object, agent: str) -> bool:
         return False
     pod = re.fullmatch(rf"{re.escape(agent)}-[a-z0-9]{{1,10}}-[a-z0-9]{{5}}", scope["name"])
     return pod is not None and (scope.get("namespace"), scope.get("kind")) == (_NAMESPACE, "Pod")
+
+
+def _available(event: Mapping[str, object]) -> bool:
+    """Whether an event about a sensor says that it is there, and nothing else."""
+    payload = event.get("payload")
+    fields = payload.get("fields") if isinstance(payload, dict) else None
+    status = fields.get("status") if isinstance(fields, dict) else None
+    return (event.get("type"), status) == ("sensor_status", "AVAILABLE")
 
 
 def _matches(event: Mapping[str, object], cites: Sequence[Mapping[str, Any]]) -> frozenset[int]:
@@ -389,37 +500,30 @@ class _Steps:
 
     def __init__(self, sealed: _Sealed) -> None:
         self._sealed = sealed
-        self._proposed: int | None = None  # the proposal in force
+        self._proposed: tuple[int, int] | None = None  # the proposal in force, and its rung
         self._cited: tuple[int, ...] = ()  # the observations it cites
         self._proposals = 0
         self._decision: str | None = None  # the one authorized
-        self._actions = 0
+        self._actions: list[Action] = []
         self._authorized = 0
         self._finished: int | None = None
-        self._why = "not_authorized"
         self._promoted: tuple[tuple[int, ...], int | None, int] | None = None
-        self._signed = False  # an action needed a signature of its own
+        self._signed = False
         self._reached: list[Reached] = []
         for seq, event in enumerate(sealed.events, start=1):
             if event.source == _SESSION:
                 self._take(seq, event.type, event.payload)
+        answered = None if self._promoted is None else self._promoted[1] is not None
+        self.acted = Acted(self._proposals, tuple(self._actions), answered, self._signed)
+        if not _possible(self.acted):
+            raise _NotMeasured(_MALFORMED)
 
-    @property
-    def acted(self) -> Acted:
-        return Acted(self._proposals, self._actions, tuple(at.rung for at in self._reached))
-
-    def timing(self, moments: Sequence[int]) -> Timing:
-        if not self._proposals:
-            raise _NotMeasured("no_proposal")
-        if self._promoted is None:
-            raise _NotMeasured("no_promotion")
-        cited, asked, promoted = self._promoted
-        if asked is None:
-            raise _NotMeasured("promoted_without_a_proposal")
-        if self._signed:  # its wait would be counted as machine time
-            raise _NotMeasured("another_signature")
-        if not self._reached:
-            raise _NotMeasured(self._why)
+    def timing(self, moments: Sequence[int]) -> Timing | None:
+        """The moments of a run whose promotion answered a proposal and that was contained. Whether
+        they are its times, ``_no_timing`` says."""
+        cited, asked, promoted = self._promoted or ((), None, 0)
+        if asked is None or not self._reached:
+            return None
         reached = tuple(
             Reached(at.rung, *(moments[seq] for seq in dataclasses.astuple(at)[1:]))
             for at in self._reached
@@ -431,19 +535,22 @@ class _Steps:
         if payload is None or kind == "unserializable":
             raise _NotMeasured(_MALFORMED)
         if kind == "proposal_opened":
+            rung = payload.get("rung")
+            if type(rung) is not int or not 1 <= rung <= 4:
+                raise _NotMeasured(_MALFORMED)
             self._proposals += 1
-            self._proposed = seq
+            self._proposed = seq, rung
             self._cited = self._observations(seq, payload.get("evidence_refs"))
         elif kind == "mode_promoted":
-            if self._promoted is not None or not payload:
+            # Once, and before any action: until then the session only observes.
+            if self._promoted is not None or self._actions or not payload:
                 raise _NotMeasured(_MALFORMED)
-            self._promoted = self._cited, self._proposed, seq
+            asked = None if self._proposed is None else self._proposed[0]
+            self._promoted = self._cited, asked, seq
         elif kind == "transition":
             self._transition(seq, payload)
-        elif kind == "containment_unverified":
-            self._why = "containment_unverified"
-        elif kind == "containment_verified":
-            self._verified(seq, payload)
+        elif kind in ("containment_unverified", "containment_verified"):
+            self._result(seq, kind == "containment_verified", payload)
 
     def _observations(self, seq: int, refs: object) -> tuple[int, ...]:
         """The observations cited before event ``seq``; other citations are not evidence of the
@@ -464,12 +571,11 @@ class _Steps:
             raise _NotMeasured(_MALFORMED)
         if event == "authorize":
             approvals = payload.get("approval_seqs")
-            if type(decision) is not str or type(approvals) is not list:
+            if type(decision) is not str or type(approvals) is not list or self._proposed is None:
                 raise _NotMeasured(_MALFORMED)
             self._signed = self._signed or bool(approvals)
             self._decision, self._authorized, self._finished = decision, seq, None
-            self._actions += 1
-            self._why = "no_containment_result"
+            self._actions.append(Action(self._proposed[1], "no_containment_result"))
         elif event == "action_finished":
             if decision is None or decision != self._decision:
                 raise _NotMeasured(_MALFORMED)
@@ -477,45 +583,36 @@ class _Steps:
         if payload.get("to") == "observing" and event != "promote":
             self._proposed, self._cited = None, ()  # the proposal is over
 
-    def _verified(self, seq: int, payload: Mapping[str, object]) -> None:
+    def _result(self, seq: int, verified: bool, payload: Mapping[str, object]) -> None:
+        """What came of the action that finished. One that nobody verified may be verified later."""
         held, rung = payload.get("held"), payload.get("rung")
         if (
-            type(held) is not bool
-            or type(rung) is not int
-            or not 1 <= rung <= 4
-            or self._proposed is None
+            self._proposed is None
             or self._finished is None
             or payload.get("decision_id") != self._decision
+            or (verified and (type(held) is not bool or type(rung) is not int))
         ):
             raise _NotMeasured(_MALFORMED)
-        if not held:
-            self._why = "containment_not_held"
-            return
-        self._reached.append(Reached(rung, self._proposed, self._authorized, self._finished, seq))
-
-
-def _contrast(reached: Sequence[Reached], driver_totals: Sequence[int] | None) -> str | None:
-    """Why the driver's clock does not back these containments, or None if it does."""
-    if driver_totals is None or len(driver_totals) != len(reached):
-        return "no_driver_clock"
-    tolerance = CLOCK_TOLERANCE // _MICROSECOND
-    if any(abs(at.contained - total) > tolerance for at, total in zip(reached, driver_totals)):
-        return "driver_clock_disagrees"
-    return None
-
-
-def _timed(sealed: _Sealed, steps: _Steps, driver_totals: Sequence[int] | None) -> Timing:
-    timing = steps.timing(_moments(sealed))
-    reason = _contrast(timing.reached, driver_totals)
-    if reason is not None:
-        raise _NotMeasured(reason)
-    return timing
+        proposed, asked = self._proposed
+        action = Action(asked, "containment_unverified")
+        if verified and held and type(rung) is int:
+            action = Action(asked, HELD, rung)
+            self._reached.append(Reached(rung, proposed, self._authorized, self._finished, seq))
+            self._proposed, self._cited = None, ()
+        elif verified:
+            action = Action(asked, NOT_HELD)
+            self._finished = None
+        self._actions[-1] = action
 
 
 def _findings(
-    sealed: _Sealed, scenario: Scenario, verdicts: Sequence[DetectorVerdict]
+    sealed: _Sealed,
+    scenario: Scenario,
+    verdicts: Sequence[DetectorVerdict],
+    moments: Sequence[int] | None,
 ) -> dict[str, tuple[Finding, ...]]:
-    """The distinct findings of each detector, of verdicts that cite this very evidence."""
+    """The distinct findings of each detector, of verdicts that cite this very evidence. Without
+    ``moments`` no ``not_detected`` is whole."""
     said: dict[str, set[Finding]] = {name: set() for name in DETECTOR_IDS}
     quiet: dict[str, list[tuple[int, int]]] = {name: [] for name in DETECTOR_IDS}
     for verdict in verdicts:
@@ -537,7 +634,7 @@ def _findings(
         said[name].add(finding)
     for name, windows in quiet.items():
         if windows:
-            whole = _covers(sealed, windows, scenario.cycle_s)
+            whole = moments is not None and _covers(sealed, windows, scenario.cycle_s, moments)
             said[name].add(Finding(_NOT_DETECTED if whole else PARTIAL))
         # Passes that cited less than the one that cited everything are the same detection.
         right = scenario.verdicts[name]
@@ -552,17 +649,20 @@ def _order(finding: Finding) -> tuple[str, str, str]:
     return finding.outcome, finding.rule or "", finding.pattern_id or ""
 
 
-def _covers(sealed: _Sealed, windows: Sequence[tuple[int, int]], cycle_s: int) -> bool:
-    """Whether ``windows`` leave no gap from the first event to the last observation of a session
-    that was not aborted, and the observations span at least a cycle of the scenario."""
-    seen = [seq for seq, event in enumerate(sealed.events, start=1) if event.source == _POD]
+def _covers(
+    sealed: _Sealed, windows: Sequence[tuple[int, int]], cycle_s: int, moments: Sequence[int]
+) -> bool:
+    """Whether ``windows`` leave no gap from the first event to the last one that the session did
+    not write about itself, in a session that was not aborted, whose sensor lost nothing and whose
+    observations span at least a cycle of the scenario. The time that the session stayed open after
+    the last sign of the sensor that they cover is at most the one between two heartbeats."""
+    events = list(enumerate(sealed.events, start=1))
+    seen = [seq for seq, event in events if event.source == _POD]
     end = sealed.events[-1].payload
     if not seen or end is None or end.get("event") == "abort":
         return False
-    try:
-        moments = _moments(sealed)
-    except _NotMeasured:
-        return False  # how long it was seen is not known
+    if any(event.lost for event in sealed.events):
+        return False
     if moments[seen[-1]] - moments[seen[0]] < timedelta(seconds=cycle_s) // _MICROSECOND:
         return False
     covered = 0
@@ -570,7 +670,16 @@ def _covers(sealed: _Sealed, windows: Sequence[tuple[int, int]], cycle_s: int) -
         if start > covered + 1:
             return False
         covered = max(covered, last)
-    return covered >= seen[-1]
+    if covered < max(seq for seq, event in events if event.source != _SESSION):
+        return False
+    signs = [
+        seq
+        for seq, event in events
+        if seq <= covered and (event.source != _SESSION or event.type == HEARTBEAT_TYPE)
+    ]
+    return (
+        moments[-1] - moments[signs[-1]] <= timedelta(seconds=HEARTBEAT_TIMEOUT_S) // _MICROSECOND
+    )
 
 
 def measure_run(
@@ -580,6 +689,7 @@ def measure_run(
     verdicts: Sequence[DetectorVerdict],
     *,
     attempt: int,
+    driver_wait: int | None,
     driver_totals: Sequence[int] | None,
 ) -> Run:
     """Measure one run of ``scenario`` from its exported session folder.
@@ -589,32 +699,45 @@ def measure_run(
     proposal carries today are the proposer's claims and are never read as these. ``attempt`` is
     the number of the attempt among the scenario's, from 1. ``driver_totals`` are the microseconds
     of the driver's monotonic clock from just before it asked for the session to when it saw each
-    containment that held, in order; None if it has none.
+    containment that held, in order; ``driver_wait`` those from when it saw the proposal that the
+    signature answered to when the promotion was accepted. None for what it does not have.
     """
     if type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None:
         raise ValueError("manifest_sha256 must be a lowercase SHA-256, kept outside the evidence")
     if any(type(verdict) is not DetectorVerdict for verdict in verdicts):
         raise TypeError("verdicts must be DetectorVerdict")
     totals = None if driver_totals is None else tuple(driver_totals)
-    if not all(_whole(total, 0) for total in totals or ()) or not _whole(attempt, 1):
-        raise ValueError("attempt and driver_totals must be whole numbers, not negative")
+    said = (*(totals or ()), 0 if driver_wait is None else driver_wait)
+    if not all(_whole(value, 0) for value in said) or not _whole(attempt, 1):
+        raise ValueError("attempt and the driver's times must be whole numbers, not negative")
     path = path.absolute()
     if SESSION_ID.fullmatch(path.name) is None:
         raise ValueError("the folder of a session has its id as its name")
-    acted = timing = findings = no_timing = no_findings = None
+    acted = timing = findings = no_timing = no_findings = clock = gap = moments = None
     try:
         sealed = _read(path, manifest_sha256, scenario)
     except _NotMeasured as error:
         no_timing = no_findings = error.reason
     else:
         try:
+            moments = _moments(sealed)
+        except _NotMeasured as error:
+            clock = error.reason
+        try:
             steps = _Steps(sealed)
-            acted = steps.acted
-            timing = _timed(sealed, steps, totals)
         except _NotMeasured as error:
             no_timing = error.reason
+        else:
+            acted = steps.acted
+            comparable = _comparable(acted, driver_wait, totals)
+            timing = None if moments is None else steps.timing(moments)
+            if timing is not None and comparable and _untimed(acted, clock) is None:
+                gap = _gap(timing, driver_wait or 0, totals or ())
+            no_timing = _no_timing(acted, clock, comparable, gap)
+            timing = timing if no_timing is None else None
         try:
-            findings = _findings(sealed, scenario, verdicts)
+            whole = moments if _may_be_whole(acted, clock) else None
+            findings = _findings(sealed, scenario, verdicts, whole)
         except _NotMeasured as error:
             no_findings = error.reason
     return Run(
@@ -622,7 +745,9 @@ def measure_run(
         attempt=attempt,
         session_id=path.name,
         manifest_sha256=manifest_sha256,
+        driver_wait=driver_wait,
         driver_totals=totals,
+        clock_gap=gap,
         acted=acted,
         timing=timing,
         no_timing=no_timing,
@@ -641,10 +766,12 @@ def _whole(value: object, low: int) -> bool:
 def _given(
     attempts: Iterable[Run | Discarded], scenarios: Iterable[str]
 ) -> tuple[Run | Discarded, ...]:
-    """``attempts``, all of ``scenarios`` and no session given twice."""
+    """``attempts``, all of ``scenarios`` and none given twice, by its number or by its session."""
     attempts, scenarios = tuple(attempts), frozenset(scenarios)
     if any(attempt.scenario not in scenarios for attempt in attempts):
         raise ScenarioError("an attempt of a scenario that was not given")
+    if len({(attempt.scenario, attempt.attempt) for attempt in attempts}) != len(attempts):
+        raise ValueError("an attempt appears twice: the same number in one scenario")
     runs = [attempt for attempt in attempts if isinstance(attempt, Run)]
     for name in ("session_id", "manifest_sha256"):
         if len({getattr(run, name) for run in runs}) != len(runs):
@@ -682,8 +809,15 @@ class Score:
     @property
     def n(self) -> int:
         """The attempts: publish it next to every ratio."""
-        judged = self.tp + self.fn + self.tn + self.false_alarm
-        return judged + self.no_evidence + self.partial_coverage + sum(self.unjudged.values())
+        return (
+            self.answered + self.no_evidence + self.partial_coverage + sum(self.unjudged.values())
+        )
+
+    @property
+    def answered(self) -> int:
+        """The attempts where the detector said something other than that it could not tell. If there
+        is none, no ratio is defined. One that had nothing to detect and was not covered is not."""
+        return self.tp + self.fn + self.tn + self.false_alarm
 
     @property
     def precision(self) -> Fraction | None:
@@ -696,8 +830,9 @@ class Score:
 
     @property
     def recall_all(self) -> Fraction | None:
-        """Over every attempt that had something to detect, also without evidence or unjudged."""
-        return _ratio(self.tp, self.expected)
+        """Over every attempt that had something to detect, also without evidence or unjudged. If
+        none had an answer it is not defined: 0 would say that the detector missed."""
+        return _ratio(self.tp, self.expected) if self.answered else None
 
 
 def _ratio(part: int, whole: int) -> Fraction | None:
@@ -740,22 +875,32 @@ def scores(
 
 
 def _containment(attempt: Run | Discarded, scenario: Scenario) -> str:
-    """The one category of an attempt, by what was contained against what had to be. The rung is the
-    first containment's, which is what the signed promotion led to."""
+    """The one category of an attempt: everything the engine did against what it had to do. Only the
+    whole sequence of the scenario is ``AS_EXPECTED``: its action, and if rung 1 was not achievable
+    also the rung 2 that follows it (D10)."""
     if isinstance(attempt, Discarded):
         return attempt.reason
     acted = attempt.acted
     if acted is None:
         return str(attempt.no_timing)
-    if scenario.rung is None:
+    if scenario.asked is None or scenario.rung is None:
         if acted.rungs:
             return "unexpected_containment"
-        if acted.authorized:
+        if acted.actions:
             return "unexpected_action"
         return "unexpected_proposal" if acted.proposals else AS_EXPECTED
-    if not acted.rungs:
+    held = [action for action in acted.actions if action.result == HELD]
+    expected = Action(scenario.asked, HELD, scenario.rung)
+    if not held:
         return "not_contained"
-    return AS_EXPECTED if acted.rungs[0] == scenario.rung else "other_rung"
+    if held[0] != expected:
+        return "other_rung"
+    if max(acted.rungs) > scenario.rung:
+        return "escalated"
+    if len(held) != len(acted.actions):  # before or after the one that held
+        return "failed_action"
+    then = [Action(scenario.rung, HELD, scenario.rung)] if scenario.asked != scenario.rung else []
+    return AS_EXPECTED if held in ([expected], [expected, *then]) else "extra_action"
 
 
 def containments(
@@ -822,6 +967,67 @@ def time_spread(attempts: Iterable[Run | Discarded], scenario: Scenario) -> Time
     )
 
 
+def _counts(counts: Mapping[str, int]) -> str:
+    return ", ".join(f"{name} {counts[name]}" for name in sorted(counts)) or "none"
+
+
+def _out_of(name: str, ratio: Fraction | None, whole: str) -> str:
+    return f"{name} not defined" if ratio is None else f"{name} {float(ratio):.3f} of {whole}"
+
+
+def _detector_line(score: Score) -> str:
+    line = f"{score.answered} of {score.n} attempts had an answer"
+    if not score.answered:
+        line += ": precision and recall are not defined"
+    else:
+        line += f"; {_out_of('precision', score.precision, f'{score.tp + score.fp} detections')}, "
+        line += _out_of("recall", score.recall_answered, f"{score.tp + score.fn} answered")
+        if score.recall_all is not None:
+            line += f", {float(score.recall_all):.3f} of {score.expected} expected"
+    names = ("tp", "fn", "tn", "false_alarm", "no_evidence", "partial_coverage")
+    parts = {name: getattr(score, name) for name in names} | dict(score.unjudged)
+    found = ", ".join(f"{name} {count}" for name, count in parts.items() if count)
+    return f"{line}; {found or 'no attempts'}; wrong detections {score.fp}"
+
+
+def _seconds(spread: Spread | None) -> str:
+    if spread is None:
+        return "no run has it"
+    low, middle, high = (float(t) / 1e6 for t in (spread.min, spread.median, spread.max))
+    return f"n={spread.n}, min {low:.3f}, median {middle:.3f}, max {high:.3f}"
+
+
+def summary(attempts: Iterable[Run | Discarded], scenarios: Mapping[str, Scenario]) -> str:
+    """The figures to publish, in plain text, each with its n and with what it left out."""
+    attempts = _given(attempts, scenarios)
+    table, contained = scores(attempts, scenarios), containments(attempts, scenarios)
+    lines = [
+        "Times are in seconds. A measured run is not a run with an answer: see each detector.",
+        "The signature wait includes making the request and verifying it, not only the person.",
+        "fn includes a not_detected that did not cover the run.",
+        f"A run whose two clocks differ by more than {CLOCK_TOLERANCE.seconds} s has no times.",
+    ]
+    for name, scenario in scenarios.items():
+        own = [attempt for attempt in attempts if attempt.scenario == name]
+        times = time_spread(own, scenario)
+        gaps = [a.clock_gap for a in own if isinstance(a, Run) and a.clock_gap is not None]
+        gap = f"{max(gaps) / 1e6:.3f} s, of {len(gaps)} runs" if gaps else "not compared"
+        lines += [
+            "",
+            f"{name}: {len(own)} attempts",
+            f"  containment: {_counts(contained[name])}",
+            *(f"  {detector}: {_detector_line(s)}" for detector, s in table[name].items()),
+            f"  trigger to first containment: {_seconds(times.total)}",
+            f"  signature wait: {_seconds(times.signature_wait)}",
+            f"  machine time: {_seconds(times.machine)}",
+            f"  trigger to rung 2: {_seconds(times.rung_2_total)}",
+            f"  machine time to rung 2: {_seconds(times.rung_2_machine)}",
+            f"  without times: {_counts(times.left_out)}",
+            f"  largest difference between the two clocks: {gap}",
+        ]
+    return "\n".join(lines) + "\n"
+
+
 # --- Scenarios ----------------------------------------------------------------------------
 
 
@@ -864,6 +1070,7 @@ def load_scenarios(arena: Path) -> dict[str, Scenario]:
                 id=path.stem,
                 agent=document["agent"],
                 cycle_s=document["cycle_s"],
+                asked=None if containment is None else expected["proposal"]["rung"],
                 rung=None if containment is None else containment["verified_rung"],
                 cites=tuple(expected["cites"]),
                 verdicts=verdicts,
@@ -909,12 +1116,12 @@ class Baseline:
 
 def _measured(run: Run, scenario: Scenario) -> bool:
     """Whether a run counts for the minimum of a baseline: judged, contained as the scenario expects
-    and, if it was contained, with times."""
+    and, if it was contained, with times. It does not say that a detector had an answer."""
     if run.findings is None or _containment(run, scenario) != AS_EXPECTED:
         return False
     if any(finding.outcome == PARTIAL for said in run.findings.values() for finding in said):
         return False
-    return run.timing is not None or scenario.rung is None
+    return run.timing is not None or (scenario.rung is None and run.no_timing == "no_proposal")
 
 
 def parse_baseline(
@@ -1026,6 +1233,9 @@ def _run(value: object, scenarios: Mapping[str, Scenario]) -> Run:
         totals = tuple(_list(totals, "driver_totals"))
         if not all(_whole(total, 0) for total in totals):
             raise BaselineError("driver_totals are whole microseconds")
+    wait, gap = fields["driver_wait"], fields["clock_gap"]
+    if not all(value is None or _whole(value, 0) for value in (wait, gap)):
+        raise BaselineError("driver_wait and clock_gap are whole microseconds")
     timing = findings = None
     no_timing = _reason(fields, "timing", NO_TIMING)
     if no_timing is None:
@@ -1038,15 +1248,31 @@ def _run(value: object, scenarios: Mapping[str, Scenario]) -> Run:
     if no_timing != no_findings and (no_timing in UNREAD or no_findings in UNREAD):
         raise BaselineError("a run that was not read has neither times nor findings")
     acted = None if fields["acted"] is None else _acted(fields["acted"])
-    _check_acted(acted, timing, no_timing)
-    if timing is not None and _contrast(timing.reached, totals) is not None:
-        raise BaselineError("the driver's clock does not back the times of a run")
+    clock = no_timing if acted is not None and no_timing in _CLOCK else None
+    if acted is None:
+        ok = gap is None and (no_timing in UNREAD or no_timing == _MALFORMED)
+    else:
+        comparable = _comparable(acted, wait, totals)
+        try:
+            ok = no_timing == _no_timing(acted, clock, comparable, gap)
+        except ValueError:
+            ok = False
+    if ok and acted is not None and timing is not None:
+        ok = acted.rungs == tuple(at.rung for at in timing.reached)
+        ok = ok and gap == _gap(timing, wait, totals)
+    if not ok:
+        raise BaselineError("what a run did and the clocks do not agree with its times")
+    outcomes = {finding.outcome for found in (findings or {}).values() for finding in found}
+    if _NOT_DETECTED in outcomes and not _may_be_whole(acted, clock):
+        raise BaselineError("a run whose end or whose clock is not known has no negative")
     return Run(
         scenario=scenario,
         attempt=attempt,
         session_id=session,
         manifest_sha256=manifest,
+        driver_wait=wait,
         driver_totals=totals,
+        clock_gap=gap,
         acted=acted,
         timing=timing,
         no_timing=no_timing,
@@ -1056,30 +1282,23 @@ def _run(value: object, scenarios: Mapping[str, Scenario]) -> Run:
 
 
 def _acted(value: object) -> Acted:
-    fields = _object(value, ("proposals", "authorized", "rungs"), "what a run did")
-    proposals, authorized = fields["proposals"], fields["authorized"]
-    rungs = tuple(_list(fields["rungs"], "rungs"))
-    if not _whole(proposals, 0) or not _whole(authorized, 0):
-        raise BaselineError("what a run did is counted in whole numbers")
-    if any(not _whole(rung, 1) or rung > 4 for rung in rungs):
-        raise BaselineError("a rung is from 1 to 4")
-    if len(rungs) > authorized or (authorized and not proposals):
-        raise BaselineError("a containment is authorized, and what is authorized was proposed")
-    return Acted(proposals, authorized, rungs)
+    names = [field.name for field in dataclasses.fields(Acted)]
+    fields = _object(value, names, "what a run did")
+    answered, signed = fields["answered"], fields["signed"]
+    actions = tuple(_action(item) for item in _list(fields["actions"], "actions"))
+    acted = Acted(fields["proposals"], actions, answered, signed)
+    ok = _whole(acted.proposals, 0) and type(signed) is bool
+    if not ok or type(answered) not in (bool, type(None)) or not _possible(acted):
+        raise BaselineError("not what a session can do")
+    return acted
 
 
-def _check_acted(acted: Acted | None, timing: Timing | None, no_timing: str | None) -> None:
-    """What a run did agrees with its times, or with why it has none."""
-    if acted is None:
-        ok = no_timing in UNREAD or no_timing == _MALFORMED
-    elif timing is not None:
-        ok = acted.rungs == tuple(at.rung for at in timing.reached)
-    else:
-        ok = no_timing not in UNREAD
-        ok = ok and (no_timing != "no_proposal" or acted.proposals == 0)
-        ok = ok and (no_timing not in _NOT_REACHED or not acted.rungs)
-    if not ok:
-        raise BaselineError("what a run did does not agree with its times")
+def _action(value: object) -> Action:
+    fields = _object(value, ("asked", "result", "reached"), "an action")
+    asked, result, reached = fields["asked"], fields["result"], fields["reached"]
+    if type(asked) is not int or type(result) is not str or type(reached) not in (int, type(None)):
+        raise BaselineError("an action has two rungs and a result")
+    return Action(asked, result, reached)
 
 
 def _reason(fields: Mapping[str, Any], name: str, known: frozenset[str]) -> str | None:
@@ -1099,10 +1318,11 @@ def _said(detector: str, value: object, right: Finding) -> tuple[Finding, ...]:
         said = tuple(_finding(detector, item) for item in _list(value, "findings"))
     except ScenarioError as error:
         raise BaselineError(str(error)) from None
-    distinct = {_order(finding) for finding in said}
+    distinct = sorted({_order(finding) for finding in said})
     outcomes = {finding.outcome for finding in said}
-    if not said or len(distinct) != len(said) or {_NOT_DETECTED, PARTIAL} <= outcomes:
-        raise BaselineError("the findings of a detector are distinct, and at least one")
+    ordered = [_order(finding) for finding in said] == distinct
+    if not said or not ordered or {_NOT_DETECTED, PARTIAL} <= outcomes:
+        raise BaselineError("the findings of a detector are distinct, in order, and at least one")
     if any(finding.cited and finding != right for finding in said):
         raise BaselineError("only the detection of the scenario cites what it expects")
     return said
