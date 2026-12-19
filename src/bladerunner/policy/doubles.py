@@ -5,8 +5,22 @@
 from __future__ import annotations
 
 import threading
+from typing import Any
 
 from bladerunner.policy.actuators import ActionOrder, ActionResult, GuardedActuator
+from bladerunner.policy.checker import (
+    HELD,
+    ISOLATION_POLICY_IN_PLACE,
+    NOT_CHECKED,
+    NOT_HELD,
+    NOTHING_RAN,
+    POLICY_MISSING,
+    UNVERIFIED,
+    Answer,
+    Baseline,
+    ContainmentCheck,
+    ContainmentQuestion,
+)
 from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
 from bladerunner.policy.suspension import (
     ISOLATION_OBJECTS_IN_PLACE,
@@ -50,16 +64,43 @@ def make_spies() -> dict[ActionName, SpyActuator]:
 
 
 class FakeContainmentChecker:
-    """Says whether a containment held: ``held`` for every order, unless ``answers`` names the
-    decision. Records each order it was shown. Not wired to any cluster."""
+    """Says whether a containment held: ``held`` for every action, unless ``answers`` names the
+    decision, with a bool for both answers or a whole ``ContainmentCheck``. Records each question,
+    and its decision and target as an order. ``now`` is what a later ``look`` finds; without it,
+    nothing changed. Not wired to any cluster."""
 
     def __init__(self, held: bool = True) -> None:
         self.held = held
-        self.answers: dict[str, bool] = {}
+        self.answers: dict[str, Any] = {}
+        self.now: ContainmentCheck | None = None
         self.orders: list[ActionOrder] = []
+        self.questions: list[ContainmentQuestion] = []
+        self.looks: list[tuple[ContainmentQuestion, Baseline | None]] = []
         self._orders_lock = threading.Lock()
 
-    def check(self, order: ActionOrder) -> bool:
+    def check(self, question: ContainmentQuestion) -> ContainmentCheck:
         with self._orders_lock:
-            self.orders.append(order)
-        return self.answers.get(order.decision_id, self.held)
+            self.orders.append(ActionOrder(question.decision_id, question.target, None))
+            self.questions.append(question)
+        return self._answer(question)
+
+    def look(
+        self, question: ContainmentQuestion, baseline: Baseline | None = None
+    ) -> ContainmentCheck:
+        with self._orders_lock:
+            self.looks.append((question, baseline))
+        return self._answer(question) if self.now is None else self.now
+
+    def _answer(self, question: ContainmentQuestion) -> ContainmentCheck:
+        answer = self.answers.get(question.decision_id, self.held)
+        if type(answer) is ContainmentCheck:
+            return answer
+        if answer is not True:
+            suspension = Answer(UNVERIFIED, NOT_CHECKED) if question.suspension else None
+            return ContainmentCheck(Answer(NOT_HELD, POLICY_MISSING), suspension)
+        isolation = Answer(HELD, ISOLATION_POLICY_IN_PLACE)
+        if not question.suspension:
+            return ContainmentCheck(isolation)
+        return ContainmentCheck(
+            isolation, Answer(HELD, NOTHING_RAN), baseline=Baseline("br-sensor", 0.0, 0)
+        )

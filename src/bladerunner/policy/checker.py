@@ -44,7 +44,7 @@ from typing import Final, Protocol
 
 from bladerunner.hunt.clock import Clock
 from bladerunner.hunt.heartbeats import Beat
-from bladerunner.policy.actuators import ActionOrder
+from bladerunner.hunt.proposals import TargetRef
 from bladerunner.policy.capability import OrderIsolation, OrderTarget
 from bladerunner.policy.containment import (
     IN_PLACE,
@@ -169,11 +169,12 @@ def _never() -> bool:
 
 @dataclass(frozen=True)
 class ContainmentQuestion:
-    """What the engine asks about one action: its order, the form its policy was decided in
+    """What the engine asks about one action: its target, the form its policy was decided in
     (None: the action does not isolate), and whether its suspension is in question too."""
 
     session_id: str
-    order: ActionOrder
+    decision_id: str
+    target: TargetRef
     isolation: OrderIsolation | None
     suspension: bool
     beats: Callable[[], Sequence[Beat]]
@@ -370,7 +371,7 @@ class GranterChecker:
         """One reading, judged now, with no wait for another."""
         if question.isolation is None:
             return ContainmentCheck(Answer(UNVERIFIED, NO_CHECK))
-        ref = question.order.target
+        ref = question.target
         target = OrderTarget(kind=ref.kind, namespace=ref.namespace, name=ref.name, uid=ref.uid)
         reading, code = self._reader.read_containment(
             question.session_id, target, question.isolation, wait_s=READ_TIMEOUT_S

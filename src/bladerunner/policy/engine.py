@@ -56,7 +56,13 @@ goes through the session's gated methods, which check its MAC'd decisions:
   time as an action of the session: ``execute`` takes the session's turn first, and is refused
   (``regrant_in_progress``) with nothing authorized if a regrant does not end within
   ``TURN_WAIT_S``;
-* ``verify`` asks the ``ContainmentChecker`` whether the containment held and records it;
+* ``verify`` asks the ``ContainmentChecker`` whether the containment held, with two answers
+  (``policy.checker``: the isolation and, for ``suspend``, the suspension), and records it; the
+  isolation alone is rung 2 at most, and an isolation nobody could read is
+  ``containment_unverified``;
+* ``recheck``, again and again while the session lives, writes what was lost since
+  (``containment_lost``, once per cause) and what can no longer, or can again, be said
+  (``containment_rechecked``): ``policy.watch``;
 * ``conclude`` closes with the containment in place, ``continue_hunt`` keeps hunting.
 
 Nothing calls an actuator's ``revert``: a containment stays in place until a person undoes it.
@@ -74,9 +80,9 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, NoReturn, Protocol
+from typing import Any, NoReturn, cast
 
 from bladerunner.approval.payload import ApprovalPayload
 from bladerunner.approval.verifier import (
@@ -139,6 +145,19 @@ from bladerunner.policy.capability import (
     read_scope,
     sign_order,
 )
+from bladerunner.policy.checker import (
+    APPLIED_NOTHING,
+    CHECKER_ERROR,
+    ESTABLISHED,
+    NOT_CHECKED,
+    Answer,
+    ContainmentCheck,
+    ContainmentChecker,
+    ContainmentQuestion,
+)
+from bladerunner.policy.checker import HELD as ANSWER_HELD
+from bladerunner.policy.checker import NOT_HELD as ANSWER_NOT_HELD
+from bladerunner.policy.checker import UNVERIFIED as ANSWER_UNVERIFIED
 from bladerunner.policy.grants import GRANTED, REFUSED, UNKNOWN, GrantSender
 from bladerunner.policy.isolation import NO_GRANTER, WIDE, IsolationChoice, settle
 from bladerunner.policy.loader import (
@@ -174,6 +193,7 @@ from bladerunner.policy.suspension import (
     signal_may_have_been_sent,
     suspension_code,
 )
+from bladerunner.policy.watch import SUSPENSION, Cited, Loss, Watch
 
 logger = logging.getLogger(__name__)
 
@@ -590,24 +610,19 @@ class EngineError(RuntimeError):
     """The engine is not bound, or is bound already."""
 
 
-class ContainmentChecker(Protocol):
-    """Says whether the containment of ``order`` holds. Its answer is the only one that counts."""
-
-    def check(self, order: ActionOrder) -> bool: ...
-
-
 class NoContainmentChecker:
-    """There is no containment checker (until TASK-016 brings it). ``verify`` never calls it: it
+    """There is no containment checker. ``verify`` never calls it: it
     records the containment as unverified, never as held or failed (c4a3 review M2, rule 5)."""
 
-    def check(self, order: ActionOrder) -> bool:
+    def check(self, question: ContainmentQuestion) -> ContainmentCheck:
         raise NotImplementedError("there is no containment checker")
 
 
 @dataclass(frozen=True)
 class VerificationResult:
     """What ``verify`` found and recorded (``containment_verified``, or
-    ``containment_unverified`` when there is no checker: ``checked`` is then False).
+    ``containment_unverified`` when nobody could say whether it holds: ``checked`` is then
+    False). ``code`` is the isolation's (``policy.checker``).
 
     ``rung`` is the rung reached, or the one that failed: for ``suspend``, rung 1 only when its
     suspension held, rung 2 when only its isolation did (ADR-016 item 5). ``suspension`` is what
@@ -625,6 +640,7 @@ class VerificationResult:
     checked: bool = True
     suspension: str | None = None
     next_step: tuple[Rung, ActionName] | None = None
+    code: str | None = None
 
 
 # What identifies an approval between ``decide`` and ``execute``.
@@ -646,6 +662,7 @@ class _Entry:
     result: ActionResult | None = None  # what the actuator answered, once recorded
     verifying: bool = False  # a verify is in progress
     verified: bool = False  # set once ``containment_verified`` is recorded
+    isolation: OrderIsolation | None = None  # the form its order carried
 
 
 def _scope_failure(proposal: Proposal, view: EngineView, policy: Policy) -> str | None:
@@ -908,6 +925,7 @@ class PolicyEngine:
         order_key: OrderKey | None = None,
         cancel_sender: CancelSender | None = None,
         grant_sender: GrantSender | None = None,
+        on_lost: Callable[[Loss], None] | None = None,
     ) -> None:
         if not isinstance(policy, Policy):
             raise TypeError("policy must be a loaded Policy")
@@ -959,6 +977,11 @@ class PolicyEngine:
         self._entries: dict[str, _Entry] = {}
         # The form of the isolation once an action may have created the policy: fixed from then.
         self._fixed: IsolationChoice | None = None
+        self._on_lost = on_lost  # told of each loss once it is in the evidence
+        self._watch: Watch | None = None  # what held, watched while the session lives
+        self._watched: tuple[TargetRef, OrderIsolation]  # set with it: what to ask about
+        self._acting = 0  # actuator calls running
+        self._recheck_lock = threading.Lock()
 
     @property
     def policy(self) -> Policy:
@@ -1221,6 +1244,7 @@ class PolicyEngine:
         """``execute`` from the signing of the order on, with the session's turn taken."""
         isolation = self._isolation(binding.session_id, action)
         choice = None if isolation is None else isolation[0]
+        entry.isolation = None if choice is None else choice.order()
         made = self._signed(binding, decision.decision_id, action, entry.proposal.target, choice)
         signed, expires = made if made is not None else (None, 0)
         with self._lock:  # the look that counts, taken with the mark
@@ -1267,10 +1291,14 @@ class PolicyEngine:
                 sender.cancel_unanswered(binding.session_id)  # an earlier action may still run
                 sender.watch(token, binding.session_id, decision.decision_id, target)
             unanswered = False
+            with self._lock:
+                self._acting += 1
             try:
                 result = self._apply(actuator, order)
                 unanswered = result.detail == REMOTE_UNANSWERED
             finally:
+                with self._lock:
+                    self._acting -= 1
                 if unanswered and signed is not None:
                     held.append(float(expires))
                 if sender is not None and signed is not None:
@@ -1505,14 +1533,19 @@ class PolicyEngine:
 
         Only once ``action_finished`` is recorded, and once: a verify while the actuator runs, or
         while another verify is in progress, is refused and spends nothing; a verify the session
-        refused can be asked again. The checker runs outside the session's lock; its bool decides,
-        and one that raises is a failure. ``containment_verified`` is written; a failure takes ``containment_failed`` back
-        to ``proposal``, a containment that held stays in ``verifying`` for ``conclude`` or
-        ``continue_hunt``.
+        refused can be asked again. The checker runs outside the session's lock, and may take its
+        time (``policy.checker``). Its isolation decides whether the containment held:
+        ``containment_verified`` is written, and one that does not hold takes ``containment_failed``
+        back to ``proposal``, while one that held stays in ``verifying`` for ``conclude`` or
+        ``continue_hunt`` and is watched from then on (``recheck``). Its suspension decides whether a
+        ``suspend`` that held is rung 1; with any other answer it is rung 2, with the code, and one
+        that says something ran is also written as ``containment_lost``.
 
-        With a ``NoContainmentChecker`` nothing is asked: ``containment_unverified`` is written,
-        the session stays in ``verifying`` (no rung is reached or failed, and it cannot be
-        concluded), and its verifying deadline closes it with ``unverified_action``.
+        An isolation nobody could say anything of, a checker that raised or answered something else
+        and a ``NoContainmentChecker``, which is not asked, are ``containment_unverified``: the
+        session stays in ``verifying`` (no rung is reached or failed, and it cannot be
+        concluded), and its verifying deadline closes it with ``unverified_action``. An action that
+        applied nothing did not contain anything: it is not held, with no question.
         """
         session, binding = self._bound()
         entry = self._checked(decision)
@@ -1522,18 +1555,18 @@ class PolicyEngine:
                 raise DecisionRefused("not_verifiable")
             entry.verifying = True
         if type(self._checker) is NoContainmentChecker:
-            return self._unverified(session, binding, entry, decision)
+            return self._unverified(session, binding, entry, decision, None)
         try:
-            try:
-                held = self._checker.check(order) is True
-            except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing held
-                logger.error("%s: the checker failed: %s", decision.decision_id, type(exc).__name__)
-                held = False
+            question = self._question(session, binding, entry, decision.decision_id)
+            check = self._ask(question, entry)
+            if check.isolation.state == ANSWER_UNVERIFIED:
+                return self._unverified(session, binding, entry, decision, check)
+            held = check.isolation.state == ANSWER_HELD
             proposal = entry.proposal
-            rung, suspension, reason = _reached(proposal, entry.result, held)
-            fields: dict[str, Any] = {}
+            rung, suspension, reason = _reached(proposal, entry.result, held, check.suspension)
+            fields: dict[str, Any] = {"found": _found(check)}
             if suspension is not None:
-                fields = {"rung": int(rung), "suspension": suspension, "reason": reason}
+                fields |= {"rung": int(rung), "suspension": suspension, "reason": reason}
             try:
                 state = session.engine_verified(
                     binding, decision, actor=ENGINE_ACTOR, held=held, **fields
@@ -1543,6 +1576,8 @@ class PolicyEngine:
             except EvidenceError as exc:  # the session closed before the result was recorded
                 raise DecisionRefused(SESSION_CLOSED) from exc
             entry.verified = True  # recorded: this decision is verified once
+            if held and question.isolation is not None:
+                self._start_watch(session, binding, entry, check, rung, decision.decision_id)
         finally:
             with self._lock:
                 entry.verifying = False
@@ -1556,14 +1591,185 @@ class PolicyEngine:
             state,
             suspension=suspension,
             next_step=None if after is None else (Rung(after[0]), ActionName(after[1])),
+            code=check.isolation.code,
         )
 
+    def _question(
+        self, session: HuntSession, binding: EngineBinding, entry: _Entry, decision_id: str
+    ) -> ContainmentQuestion:
+        """What to ask of an action: its suspension too, only if its answer may be a rung 1."""
+        result = entry.result
+        suspended = (
+            ActionName(entry.proposal.action) is ActionName.SUSPEND
+            and result is not None
+            and reached_rung_1(result.ok, result.detail, result.notes)
+        )
+        return ContainmentQuestion(
+            session_id=binding.session_id,
+            decision_id=decision_id,
+            target=entry.proposal.target,
+            isolation=entry.isolation,
+            suspension=suspended,
+            beats=lambda: session.engine_beats(binding),
+            stopped=session.engine_stopped,
+        )
+
+    def _ask(self, question: ContainmentQuestion, entry: _Entry) -> ContainmentCheck:
+        result = entry.result
+        if result is None or not (_may_have_applied(result) or result.notes):
+            return ContainmentCheck(Answer(ANSWER_NOT_HELD, APPLIED_NOTHING))
+        try:
+            found = self._checker.check(question)
+        except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing
+            logger.error("%s: the checker failed: %s", question.decision_id, type(exc).__name__)
+            return ContainmentCheck(Answer(ANSWER_UNVERIFIED, CHECKER_ERROR))
+        return _checked_answer(found)
+
+    # --- recheck ---
+
+    def _start_watch(
+        self,
+        session: HuntSession,
+        binding: EngineBinding,
+        entry: _Entry,
+        check: ContainmentCheck,
+        rung: Rung,
+        decision_id: str,
+    ) -> None:
+        """Watch from now on what ``verify`` found held; what its suspension lost meanwhile is
+        written at once."""
+        proposal, result = entry.proposal, entry.result
+        cited = Cited(
+            decision_id, int(rung), ActionName(proposal.action).value, proposal.target.uid
+        )
+        notes = () if result is None else result.notes
+        watch = Watch(cited, check, notes, suspended=rung is Rung.SUSPEND)
+        with self._lock:
+            if self._watch is not None:
+                watch.follow(self._watch)
+            self._watch = watch
+            self._watched = (proposal.target, cast(OrderIsolation, entry.isolation))
+        suspension = check.suspension
+        if suspension is not None and suspension.state == ANSWER_NOT_HELD:
+            loss = Loss(SUSPENSION, suspension.code, cited)
+            try:
+                self._tell(session, binding, watch, loss, check)
+            except (TransitionRejected, EvidenceError) as exc:  # the session closed meanwhile
+                logger.error("%s: a loss was not written: %s", decision_id, type(exc).__name__)
+
+    @property
+    def watching(self) -> bool:
+        """Whether a containment of the session held, so that ``recheck`` has something to ask."""
+        return self._watch is not None
+
+    def recheck(self) -> None:
+        """Look again at what held, once, and write what changed (``policy.watch``). Nothing while
+        an action or a ``verify`` runs, once the session is closing, or while another ``recheck``
+        runs. The reading has no lock: an abort, the TTL and any other step go on meanwhile, and a
+        look that another action overtook is dropped. Never raises."""
+        if not self._recheck_lock.acquire(blocking=False):
+            return
+        try:
+            self._recheck()
+        except (TransitionRejected, EvidenceError) as exc:  # closed meanwhile, or on the record
+            logger.warning("a containment was not looked at again: %s", type(exc).__name__)
+        except Exception as exc:  # noqa: BLE001 - the watch must go on
+            logger.error("the containment could not be looked at: %s", type(exc).__name__)
+        finally:
+            self._recheck_lock.release()
+
+    def _undisturbed(self, watch: Watch) -> bool:
+        with self._lock:
+            verifying = any(entry.verifying for entry in self._entries.values())
+            return self._watch is watch and not self._acting and not verifying
+
+    def _recheck(self) -> None:
+        session, binding = self._bound()
+        watch = self._watch
+        look = getattr(self._checker, "look", None)
+        if watch is None or look is None or session.engine_stopped():
+            return
+        if not self._undisturbed(watch):
+            return
+        target, isolation = self._watched
+        question = ContainmentQuestion(
+            session_id=binding.session_id,
+            decision_id=watch.isolation.decision_id,
+            target=target,
+            isolation=isolation,
+            suspension=watch.suspension is not None,
+            beats=lambda: session.engine_beats(binding),
+            stopped=session.engine_stopped,
+        )
+        try:
+            check = _checked_answer(look(question, watch.baseline))
+        except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing
+            logger.error("%s: the checker failed: %s", binding.session_id, type(exc).__name__)
+            check = ContainmentCheck(Answer(ANSWER_UNVERIFIED, CHECKER_ERROR))
+        if question.suspension and check.suspension is None:
+            check = replace(check, suspension=Answer(ANSWER_UNVERIFIED, NOT_CHECKED))
+        if session.engine_stopped() or not self._undisturbed(watch):
+            return
+        losses = watch.losses(check)
+        for loss in losses:
+            self._tell(session, binding, watch, loss, check)
+        if losses:
+            watch.said(check, counted=False)
+        elif watch.changed(check):
+            suspension = check.suspension
+            says = {
+                "isolation": check.isolation.state,
+                "suspension": None if suspension is None else suspension.state,
+                "suspension_reason": None if suspension is None else suspension.code,
+                "lost": watch.lost,
+                **_found(check),
+            }
+            session.engine_rechecked(
+                binding, watch.isolation.decision_id, actor=ENGINE_ACTOR, says=says
+            )
+            watch.said(check, counted=True)
+
+    def _tell(
+        self,
+        session: HuntSession,
+        binding: EngineBinding,
+        watch: Watch,
+        loss: Loss,
+        check: ContainmentCheck,
+    ) -> None:
+        """Write ``loss``, and only then tell whoever is to be told. One that could not be written
+        is found again by the next look."""
+        session.engine_lost(
+            binding,
+            loss.cited.decision_id,
+            actor=ENGINE_ACTOR,
+            part=loss.part,
+            code=loss.code,
+            object=loss.object,
+            found=_found(check),
+        )
+        watch.wrote(loss)
+        if self._on_lost is None:
+            return
+        try:
+            self._on_lost(loss)
+        except Exception as exc:  # noqa: BLE001 - the loss is in the evidence already
+            logger.error("nobody was told of a lost containment: %s", type(exc).__name__)
+
     def _unverified(
-        self, session: HuntSession, binding: EngineBinding, entry: _Entry, decision: Decision
+        self,
+        session: HuntSession,
+        binding: EngineBinding,
+        entry: _Entry,
+        decision: Decision,
+        check: ContainmentCheck | None,
     ) -> VerificationResult:
+        said: dict[str, Any] = {}
+        if check is not None:
+            said = {"reason": check.isolation.code, "found": _found(check)}
         try:
             try:
-                state = session.engine_unverified(binding, decision, actor=ENGINE_ACTOR)
+                state = session.engine_unverified(binding, decision, actor=ENGINE_ACTOR, **said)
             except TransitionRejected as exc:
                 raise DecisionRefused("not_verifiable") from exc
             except EvidenceError as exc:
@@ -1581,6 +1787,7 @@ class PolicyEngine:
             False,
             state,
             checked=False,
+            code=None if check is None else check.isolation.code,
         )
 
     def conclude(self, decision: Decision) -> State:
@@ -1623,13 +1830,44 @@ def _requests(approvals: Sequence[ApprovalRequest]) -> tuple[ApprovalRequest, ..
     return requests
 
 
+def _checked_answer(found: object) -> ContainmentCheck:
+    """What a checker answered, if it is an answer: anything else says nothing."""
+    if (
+        type(found) is ContainmentCheck
+        and type(found.isolation) is Answer
+        and (found.suspension is None or type(found.suspension) is Answer)
+    ):
+        return found
+    return ContainmentCheck(Answer(ANSWER_UNVERIFIED, NOT_CHECKED))
+
+
+def _found(check: ContainmentCheck) -> dict[str, object]:
+    """What a check found, as the evidence holds it (``hunt.engine_gate.FOUND``)."""
+    held = check.isolation.state == ANSWER_HELD
+    found: dict[str, object] = {
+        "isolation_code": check.isolation.code,
+        "notes": [ESTABLISHED] if held else [],
+    }
+    reading = check.reading
+    if reading is not None:
+        found |= {
+            "others": reading.others,
+            "others_open": reading.others_open,
+            "other_pods": list(reading.other_pods),
+            "earlier": reading.earlier,
+            "earlier_policies": list(reading.earlier_policies),
+        }
+    return found
+
+
 def _reached(
-    proposal: Proposal, result: ActionResult | None, held: bool
+    proposal: Proposal, result: ActionResult | None, held: bool, stopped: Answer | None
 ) -> tuple[Rung, str | None, str | None]:
     """The rung a verified action reached, what its suspension counted for and its code. Any
     action but ``suspend`` reaches its own rung and has no suspension. ``suspend`` isolates
-    before it suspends (ADR-016 item 5, D10): it reaches rung 1 only when it held and its answer
-    was a stop (``suspended_and_isolated``) with its HPA pinned; when it held otherwise it reached
+    before it suspends (ADR-016 item 5, D10): it reaches rung 1 only when it held, its answer
+    was a stop (``suspended_and_isolated``) with its HPA pinned, and the checker's second answer
+    (``stopped``) is that the suspension holds too; when it held otherwise it reached
     rung 2, the isolation, with the reason (``scale_not_pinned`` for a stop whose HPA was not
     pinned); when it failed it is rung 1 that failed. An unverified, refused or unknown
     suspension is never rung 1 (rule 5)."""
@@ -1642,9 +1880,12 @@ def _reached(
     code = suspension_code(notes)
     kind = classify(code)
     if kind == STOPPED:
-        kind = VERIFIED if held and reached_rung_1(ok, detail, notes) else UNVERIFIED
+        still = stopped is not None and stopped.state == ANSWER_HELD
+        kind = VERIFIED if held and still and reached_rung_1(ok, detail, notes) else UNVERIFIED
         if SCALE_NOT_PINNED in notes:  # a stop whose HPA could scale the workload: the reason
             code = SCALE_NOT_PINNED
+        elif stopped is not None and not still:
+            code = stopped.code
     if held and kind != VERIFIED:
         rung = Rung(int(rung) + 1)
     return rung, kind, code

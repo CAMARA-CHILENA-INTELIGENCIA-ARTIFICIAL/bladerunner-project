@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""What the engine watches of a containment that held, while its session lives (ADR-016 item 7).
+
+``verify`` answers once for each decision. From then on ``PolicyEngine.recheck`` asks the checker
+again (``look``: one reading, judged now) and this module says what has to be written:
+
+* a ``Loss``, once per cause (its part, code and object): the isolation, the suspension, or a pin of
+  the action that someone undid (``pin_reverted``) or whose object is gone
+  (``pinned_object_gone``). A part that is seen to hold again may be lost again, which is another
+  cause;
+* a change of what can be said, when nothing new is lost: a source that went silent
+  (``unverified``) or came back, or another list of the policies evaluated before ours. At most
+  ``MAX_CHANGES`` of them, so that nothing that flaps fills the evidence; losses do not count.
+
+A suspension that was lost is never held again by a later look: its baseline is gone. Only another
+action that is verified is. The parts are cited by the decision that verified each."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Final
+
+from bladerunner.policy.checker import HELD, NOT_HELD, Answer, Baseline, ContainmentCheck
+from bladerunner.policy.containment import GONE, OPEN
+
+ISOLATION: Final = "isolation"
+SUSPENSION: Final = "suspension"
+PIN: Final = "pin"
+PIN_REVERTED: Final = "pin_reverted"
+PINNED_OBJECT_GONE: Final = "pinned_object_gone"
+MAX_CHANGES: Final = 200
+# k8s.pins.PINNED, the notes of a pin in place; a test keeps both equal.
+_PIN_NOTE: Final = re.compile(r"^(deployment|hpa)_(pinned|pin_present)\Z")
+
+
+@dataclass(frozen=True)
+class Cited:
+    """The decision whose action a part of the containment comes from."""
+
+    decision_id: str
+    rung: int
+    action: str
+    target_uid: str
+
+
+@dataclass(frozen=True)
+class Loss:
+    """Something that held and does not any more."""
+
+    part: str
+    code: str
+    cited: Cited
+    object: str | None = None  # the pinned object
+
+
+def pins_of(notes: Sequence[str]) -> frozenset[str]:
+    """The objects the actuator said it left pinned."""
+    found = (_PIN_NOTE.match(note) for note in notes if type(note) is str)
+    return frozenset(match.group(1) for match in found if match is not None)
+
+
+_Said = tuple[Answer, "Answer | None", int, tuple[str, ...]]
+
+
+def _said(check: ContainmentCheck) -> _Said:
+    earlier, names = 0, ()  # type: int, tuple[str, ...]
+    if check.reading is not None:
+        earlier, names = check.reading.earlier, check.reading.earlier_policies
+    return check.isolation, check.suspension, earlier, names
+
+
+class Watch:
+    """What is watched, and what was already written. One thread at a time uses it."""
+
+    def __init__(
+        self, cited: Cited, check: ContainmentCheck, notes: Sequence[str], suspended: bool
+    ) -> None:
+        self.isolation = cited
+        self.suspension: Cited | None = cited if suspended else None
+        self.baseline: Baseline | None = check.baseline if suspended else None
+        self.pins: dict[str, Cited] = dict.fromkeys(pins_of(notes), cited)
+        self._written: set[tuple[str, str, str | None]] = set()
+        self._said = _said(check)
+        self._changes = 0
+
+    def follow(self, earlier: Watch) -> None:
+        """Go on from the watch of an earlier action of the session: what this one did not
+        verify anew (the suspension under a rung 2, the pins) is still watched."""
+        if self.suspension is None and earlier.suspension is not None:
+            self.suspension, self.baseline = earlier.suspension, earlier.baseline
+            self._written |= {cause for cause in earlier._written if cause[0] == SUSPENSION}
+        self._written |= {
+            cause for cause in earlier._written if cause[0] == PIN and cause[2] not in self.pins
+        }
+        self.pins = {**earlier.pins, **self.pins}
+        self._changes = earlier._changes
+
+    def losses(self, check: ContainmentCheck) -> list[Loss]:
+        """What ``check`` shows lost that was not written yet."""
+        found = []
+        if check.isolation.state == NOT_HELD:
+            found.append(Loss(ISOLATION, check.isolation.code, self.isolation))
+        suspension = check.suspension
+        if self.suspension is not None and suspension is not None and suspension.state == NOT_HELD:
+            found.append(Loss(SUSPENSION, suspension.code, self.suspension))
+        if check.reading is not None:
+            states = {"deployment": check.reading.deployment_pin, "hpa": check.reading.hpa_pin}
+            for name, cited in sorted(self.pins.items()):
+                if states[name] == OPEN:
+                    found.append(Loss(PIN, PIN_REVERTED, cited, name))
+                elif states[name] == GONE:
+                    found.append(Loss(PIN, PINNED_OBJECT_GONE, cited, name))
+        return [loss for loss in found if _cause(loss) not in self._written]
+
+    def wrote(self, loss: Loss) -> None:
+        """``loss`` is in the evidence: it is not written again."""
+        self._written.add(_cause(loss))
+
+    @property
+    def lost(self) -> list[str]:
+        """The parts with a loss written that were not seen to hold since."""
+        return sorted({part for part, _, _ in self._written})
+
+    def changed(self, check: ContainmentCheck) -> bool:
+        """Whether ``check`` says something else than what was last written, with room to write
+        it. An isolation that holds again may be lost again."""
+        if check.isolation.state == HELD and self._changes < MAX_CHANGES:
+            self._written = {cause for cause in self._written if cause[0] != ISOLATION}
+        return _said(check) != self._said and self._changes < MAX_CHANGES
+
+    def said(self, check: ContainmentCheck, *, counted: bool) -> None:
+        """What ``check`` says is in the evidence: as a change (``counted``) or as a loss."""
+        self._said = _said(check)
+        self._changes += counted
+
+
+def _cause(loss: Loss) -> tuple[str, str, str | None]:
+    return loss.part, loss.code, loss.object
