@@ -255,7 +255,12 @@ def test_the_timer_period_is_the_readers() -> None:
 
 LATER = datetime(2099, 1, 1, 11, 0, tzinfo=UTC).isoformat()  # far ahead: no expiry in a test
 PAST = datetime(2000, 1, 1, tzinfo=UTC).isoformat()
-HEARTBEAT = b'{"seq":1,"ts":1.0,"source":"sensors","kind":"heartbeat","data":{}}'
+HEARTBEAT = (
+    b'{"seq":1,"ts":1.0,"source":"sensors","kind":"heartbeat","data":{"sensor":"pod",'
+    b'"poll_s":2.0,"scan_start":1.0,"complete":true,"partial":null,"not_stopped":1,"stopped":0,'
+    b'"pid1_start":10,"sensor_pid":50,"sensor_start":900,"still_since":null,"still_breaks":0,'
+    b'"still_break":null,"still_break_at":null}}'
+)
 
 
 def _run(spawned: Spawned, name: str) -> None:
