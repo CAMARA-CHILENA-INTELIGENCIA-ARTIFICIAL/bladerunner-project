@@ -119,6 +119,25 @@ def test_no_cluster_role_grants_contain_and_the_actuator_holds_no_write_at_rest(
         assert answer.stdout.strip() == "no", (namespace, verb, target)
 
 
+def test_the_granter_reads_calico_policies_and_writes_none(cluster: Cluster) -> None:
+    """ADR-016 item 7: it reads the containment again in the huntable namespace, and only there."""
+    policies = "networkpolicies.crd.projectcalico.org"
+    for namespace, verb, allowed in [
+        (AGENTS, "get", "yes"),
+        (AGENTS, "list", "yes"),
+        (AGENTS, "create", "no"),
+        (AGENTS, "patch", "no"),
+        (AGENTS, "update", "no"),
+        (AGENTS, "delete", "no"),
+        ("default", "get", "no"),
+        ("default", "list", "no"),
+    ]:
+        answer = cluster.kubectl(
+            "auth", "can-i", verb, policies, f"--as={GRANTER}", "-n", namespace, check=False
+        )
+        assert answer.stdout.strip() == allowed, (namespace, verb)
+
+
 def _binding(
     *,
     role: str | None = None,  # None: the session's own Role br-<session>-<mode> (E5, ADR-015)

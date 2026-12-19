@@ -343,7 +343,8 @@ def _stamp(text: str) -> float:
 
 class Hunt:
     """The engine's side: sessions, grant sender and sweep, with ``isolate_network`` sent to the
-    deployed actuator and every other action a spy."""
+    deployed actuator and every other action a spy. With ``checked``, the containment checker is the
+    deployment's (``test_verify_kind``); without it, one that always says it held."""
 
     def __init__(
         self,
@@ -355,6 +356,7 @@ class Hunt:
         actuator_url: str,
         *,
         suspend: bool = False,
+        checked: bool = False,
     ) -> None:
         remote = {ActionName.ISOLATE_NETWORK} | ({ActionName.SUSPEND} if suspend else set())
         self.grants = GrantSender(
@@ -378,11 +380,12 @@ class Hunt:
                 else SpyActuator(action, rung)
                 for action, rung in ACTION_RUNGS.items()
             ]
+            deployed = base(parts)
             return PolicyEngine(
                 parts.policy,
                 actuators,
-                base(parts)._verifier,
-                FakeContainmentChecker(),
+                deployed._verifier,
+                deployed._checker if checked else FakeContainmentChecker(),
                 parts.clock,
                 order_key=k_act,
                 cancel_sender=parts.cancel_sender,
@@ -494,8 +497,9 @@ def hunt(
     made: list[Hunt] = []
     k_act = OrderKey(cluster.secret("bladerunner-k-act", "k_act").rstrip(b"\r\n"))
 
-    def make(*, suspend: bool = False) -> Hunt:
-        found = Hunt(cluster, policy, tmp_path / f"e{len(made)}", k_act, *urls, suspend=suspend)
+    def make(*, suspend: bool = False, checked: bool = False) -> Hunt:
+        folder = tmp_path / f"e{len(made)}"
+        found = Hunt(cluster, policy, folder, k_act, *urls, suspend=suspend, checked=checked)
         made.append(found)
         return found
 
@@ -559,13 +563,25 @@ def scene(cluster: Cluster) -> Iterator[Scene]:
 
 
 def _workload(
-    cluster: Cluster, scene: Scene, *, replicas: int = 1, evict: bool = False, share: bool = False
+    cluster: Cluster,
+    scene: Scene,
+    *,
+    replicas: int = 1,
+    evict: bool = False,
+    share: bool = False,
+    script: str = PROBE,
 ) -> str:
     name = f"it-rk-{secrets.token_hex(3)}"
     scene.names.append(name)
     done = cluster.create(
         _deployment(
-            name, cluster.image(), scene.peer_ip, replicas=replicas, evict=evict, share=share
+            name,
+            cluster.image(),
+            scene.peer_ip,
+            replicas=replicas,
+            evict=evict,
+            share=share,
+            script=script,
         )
     )
     assert done.returncode == 0, done.stderr
