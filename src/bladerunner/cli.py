@@ -31,7 +31,7 @@ from bladerunner.detectors.anomaly import AnomalyDetector
 from bladerunner.detectors.rule_based import RuleBasedDetector
 from bladerunner.hunt.canonical import CanonicalError, canonical
 from bladerunner.hunt.corroborations import corroborations_sha256, signed_verdicts
-from bladerunner.hunt.evidence import verify_evidence, verify_prefix
+from bladerunner.hunt.evidence import CCHIA_PHASES, verify_evidence, verify_prefix
 from bladerunner.hunt.session import SESSION_ID
 from bladerunner.sensors.process_sensor import ProcessSensor
 
@@ -295,28 +295,70 @@ def approve(
 # workstation (TASK-027). The evidence lives in the engine's container; ``EXPORT_SCRIPT`` runs
 # there, ``kubectl exec <engine pod> -c engine -- python -I -c "$EXPORT_SCRIPT" <root> <session>``,
 # and writes the session's folder to standard output as a plain tar: files and folders only, in
-# a fixed order, with no owner, time or mode of the engine's. It reads the whole folder before it
-# writes a byte, so a refusal (a name that is not a session's, a link, a special file) leaves the
-# output empty. Standard library only: the engine's interpreter runs it isolated (-I).
+# a fixed order, with no owner, time or mode of the engine's. Standard library only: the engine's
+# interpreter runs it isolated (-I).
+#
+# Two passes. The first looks at the whole folder and opens every file, without following a link
+# and without blocking (a FIFO swapped in opens and is refused), and keeps what fstat says of it:
+# a refusal there (a name that is not a session's, a link, a special file) leaves the output
+# empty. The second streams each file, opened again the same way, so the session is never held
+# in the engine's memory; a file that is no longer the one of the first pass (another inode,
+# another size, not a regular file) stops the export with an error and a truncated output, which
+# ``evidence verify`` reports as TAMPERED. On Linux every folder on the way is opened relative
+# to its parent with O_DIRECTORY and O_NOFOLLOW, so a folder swapped for a link is never entered.
 EXPORT_SCRIPT = """\
-import io, os, re, stat, sys, tarfile
+import os, re, stat, sys, tarfile
 root, sid = sys.argv[1], sys.argv[2]
 if not re.fullmatch(r"hs-[0-9a-f]{16}", sid):
     sys.exit("not a session id")
+AT = os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY")
+DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+FILE |= getattr(os, "O_BINARY", 0)
+def open_at(rel, flags):
+    parts = rel.split("/")
+    if not AT:
+        return os.open(os.path.join(root, *parts), flags)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            inner = os.open(part, DIR, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        return os.open(parts[-1], flags, dir_fd=fd)
+    finally:
+        os.close(fd)
+def regular(fd, rel):
+    found = os.fstat(fd)
+    if not stat.S_ISREG(found.st_mode):
+        sys.exit("not a file or a folder: " + ascii(rel))
+    return found.st_dev, found.st_ino, found.st_size
+def names_in(rel):
+    if not AT:
+        return sorted(os.listdir(os.path.join(root, rel)))
+    fd = open_at(rel, DIR)
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            sys.exit("not a folder: " + ascii(rel))
+        return sorted(os.listdir(fd))
+    finally:
+        os.close(fd)
 entries = []
 def walk(rel):
-    full = os.path.join(root, rel)
-    mode = os.lstat(full).st_mode
-    if stat.S_ISDIR(mode):
-        entries.append((rel, None))
-        for name in sorted(os.listdir(full)):
-            walk(rel + "/" + name)
-    elif stat.S_ISREG(mode):
-        fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(fd, "rb") as handle:
-            entries.append((rel, handle.read()))
-    else:
-        sys.exit("not a file or a folder: " + ascii(rel))
+    entries.append((rel, None))
+    for name in names_in(rel):
+        child = rel + "/" + name
+        mode = os.lstat(os.path.join(root, child)).st_mode
+        if stat.S_ISDIR(mode):
+            walk(child)
+        elif stat.S_ISREG(mode):
+            fd = open_at(child, FILE)
+            try:
+                entries.append((child, regular(fd, child)))
+            finally:
+                os.close(fd)
+        else:
+            sys.exit("not a file or a folder: " + ascii(child))
 try:
     if not stat.S_ISDIR(os.lstat(os.path.join(root, sid)).st_mode):
         sys.exit("not a folder: " + sid)
@@ -324,15 +366,21 @@ try:
 except OSError as error:
     sys.exit("cannot read the evidence: " + type(error).__name__)
 out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
-for rel, data in entries:
-    info = tarfile.TarInfo(rel)
-    info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
-    if data is None:
-        info.type, info.mode = tarfile.DIRTYPE, 0o755
-        out.addfile(info)
-    else:
-        info.size, info.mode = len(data), 0o644
-        out.addfile(info, io.BytesIO(data))
+try:
+    for rel, seen in entries:
+        info = tarfile.TarInfo(rel)
+        info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
+        if seen is None:
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            out.addfile(info)
+            continue
+        with os.fdopen(open_at(rel, FILE), "rb") as handle:
+            if regular(handle.fileno(), rel) != seen:
+                sys.exit("changed while exported: " + ascii(rel))
+            info.size, info.mode = seen[2], 0o644
+            out.addfile(info, handle)
+except OSError as error:
+    sys.exit("cannot read the evidence: " + type(error).__name__)
 out.close()
 sys.stdout.buffer.flush()
 """
@@ -340,8 +388,22 @@ MAX_ARCHIVE_MEMBERS = 200_000
 MAX_ARCHIVE_BYTES = 1 << 30  # of file content: more than the engine's evidence quota holds
 MAX_PROBLEMS_SHOWN = 100
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-_WINDOWS_DEVICES = re.compile(r"(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?")
+_DRIVE = re.compile(r"[A-Za-z]:")
+# The names the export writes, by form: the session's folder, session.json, manifest.json,
+# events/ with its numbered events, and cchia/before and cchia/after with CCHIA's files under
+# them. CCHIA's names are plain ASCII words that no file system reads as a device or another
+# place. Any other name is not the export's, so the archive is refused before anything is
+# written under it: on Windows "nul .txt" is the device NUL (its content would vanish and the
+# copy look intact) and CONIN$ is the console.
+_EVENT_NAME = re.compile(r"(?:[0-9]{6}|[1-9][0-9]{6,})\.json")
+_CCHIA_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,254}")
+_DEVICE_STEM = re.compile(r"(?i)con|prn|aux|nul|com[0-9]|lpt[0-9]")
+_TOP_FILES = ("session.json", "manifest.json")
+_TOP_FOLDERS = ("events", "cchia")
 _COPY_BLOCK = 1 << 20
+# What may follow the last member: the end of archive (two zero blocks) and the zero padding of
+# the last record. Anything else (another archive, any other byte) is not the export's.
+_MAX_END = tarfile.RECORDSIZE + 2 * tarfile.BLOCKSIZE
 
 evidence_app = typer.Typer(help="A session's evidence, exported from the engine: check it.")
 app.add_typer(evidence_app, name="evidence")
@@ -352,22 +414,53 @@ class EvidenceArchiveError(Exception):
 
 
 def _archive_parts(name: str) -> list[str]:
-    """The parts of a member's name, or a refusal: relative, under the session, no ``..``, no
-    drive, no backslash, nothing a file system could read as another place or a device."""
-    if not name or "\\" in name or name.startswith("/"):
+    """The parts of a member's name, or a refusal: relative (no root, no drive, no backslash)
+    and plain (no empty part, no ``.`` or ``..``, nothing unprintable)."""
+    if not name or "\\" in name or name.startswith("/") or _DRIVE.match(name):
         raise EvidenceArchiveError("a name that is not a relative path")
     parts = name.split("/")
     for part in parts:
-        if (
-            part in ("", ".", "..")
-            or len(part) > 255
-            or ":" in part
-            or not part.isprintable()
-            or part.endswith((".", " "))
-            or _WINDOWS_DEVICES.fullmatch(part)
-        ):
+        if part in ("", ".", "..") or len(part) > 255 or not part.isprintable():
             raise EvidenceArchiveError("a name that is not a plain path")
     return parts
+
+
+def _cchia_name(part: str) -> bool:
+    return (
+        _CCHIA_NAME.fullmatch(part) is not None
+        and not part.endswith(".")
+        and not _DEVICE_STEM.fullmatch(part.split(".", 1)[0])
+    )
+
+
+def _exported_name(parts: list[str], is_dir: bool) -> bool:
+    """Whether the export writes a member of this name and kind (``parts[0]`` is the session)."""
+    rest = parts[1:]
+    if not rest:
+        return is_dir
+    if len(rest) == 1:
+        return rest[0] in (_TOP_FOLDERS if is_dir else _TOP_FILES)
+    if rest[0] == "events":
+        return len(rest) == 2 and not is_dir and _EVENT_NAME.fullmatch(rest[1]) is not None
+    if rest[0] == "cchia" and rest[1] in CCHIA_PHASES:
+        return (len(rest) > 2 or is_dir) and all(_cchia_name(part) for part in rest[2:])
+    return False
+
+
+def _check_end(tar: tarfile.TarFile) -> None:
+    """After the last member, only the end of archive and zero padding, never more bytes."""
+    source = tar.fileobj
+    if source is None:  # pragma: no cover - an archive opened from a path always has one
+        raise EvidenceArchiveError("cannot be read: no file")
+    source.seek(tar.offset)
+    rest = source.read(_MAX_END + 1)
+    if (
+        len(rest) > _MAX_END
+        or rest.count(0) != len(rest)
+        or len(rest) < 2 * tarfile.BLOCKSIZE
+        or len(rest) % tarfile.BLOCKSIZE
+    ):
+        raise EvidenceArchiveError("bytes after the end of the archive")
 
 
 def unpack_evidence(archive: Path, dest: Path) -> Path:
@@ -403,17 +496,20 @@ def _unpack(archive: Path, dest: Path) -> Path:
                 if member.name in seen:
                     raise EvidenceArchiveError("a member repeated")
                 seen.add(member.name)
+                if not (member.isdir() or (member.isreg() and not member.issparse())):
+                    raise EvidenceArchiveError("a member that is not a file or a folder")
+                if not _exported_name(parts, member.isdir()):
+                    raise EvidenceArchiveError("a name the export never writes")
                 target = dest.joinpath(*parts)
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
-                elif member.isreg() and not member.issparse():
+                else:
                     total += member.size
                     if total > MAX_ARCHIVE_BYTES:
                         raise EvidenceArchiveError("too large")
                     _write_member(tar, member, target)
-                else:
-                    raise EvidenceArchiveError("a member that is not a file or a folder")
-    except (tarfile.TarError, OSError) as error:
+            _check_end(tar)
+    except (tarfile.TarError, OSError, ValueError) as error:
         raise EvidenceArchiveError(f"cannot be read: {type(error).__name__}") from None
     if session is None:
         raise EvidenceArchiveError("empty")
@@ -440,34 +536,8 @@ def _escaped(text: str) -> str:
     return json.dumps(text[:300], ensure_ascii=True)[1:-1]
 
 
-@evidence_app.command("verify")
-def evidence_verify(
-    path: Annotated[
-        Path, typer.Argument(help="The session's folder, or the tar the export script wrote")
-    ],
-    manifest_sha256: Annotated[
-        str,
-        typer.Option(
-            "--manifest-sha256",
-            help="The SHA-256 of the manifest the seal gave, kept outside the evidence",
-        ),
-    ],
-) -> None:
-    """Print INTACT if the evidence is whole, chained and sealed with that manifest, else
-    TAMPERED and each problem (exit 1). An archive that is not one session's plain files and
-    folders is TAMPERED too: it is never unpacked outside a temporary folder."""
-    if not _SHA256.fullmatch(manifest_sha256):
-        raise _fail("--manifest-sha256 must be 64 lowercase hexadecimal digits")
-    if path.is_dir():
-        problems, session = verify_evidence(path, expected_manifest_sha256=manifest_sha256), path
-    else:
-        with tempfile.TemporaryDirectory(prefix="br-evidence-") as work:
-            try:
-                session = unpack_evidence(path, Path(work) / "unpacked")
-            except EvidenceArchiveError as error:
-                problems = [f"archive: {error}"]
-            else:
-                problems = verify_evidence(session, expected_manifest_sha256=manifest_sha256)
+def _report(problems: list[str], session: Path, manifest_sha256: str) -> None:
+    """Print INTACT, or TAMPERED and each problem escaped and exit 1."""
     if problems:
         typer.echo("TAMPERED")
         for problem in problems[:MAX_PROBLEMS_SHOWN]:
@@ -480,17 +550,62 @@ def evidence_verify(
     typer.echo(f"manifest_sha256: {manifest_sha256}")
 
 
+_MANIFEST_OPTION = typer.Option(
+    "--manifest-sha256",
+    help="The SHA-256 of the manifest the seal gave, kept outside the evidence",
+)
+
+
+@evidence_app.command("verify")
+def evidence_verify(
+    path: Annotated[
+        Path,
+        typer.Argument(
+            exists=True, help="The session's folder, or the tar the export script wrote"
+        ),
+    ],
+    manifest_sha256: Annotated[str, _MANIFEST_OPTION],
+) -> None:
+    """Print INTACT if the evidence is whole, chained and sealed with that manifest, else
+    TAMPERED and each problem (exit 1). An archive that is not one session's plain files and
+    folders, under the names the export writes and with nothing after its end, is TAMPERED too:
+    it is never unpacked outside a temporary folder. A path that does not exist is a usage error
+    (exit 2), not a verdict."""
+    if not _SHA256.fullmatch(manifest_sha256):
+        raise _fail("--manifest-sha256 must be 64 lowercase hexadecimal digits")
+    if path.is_dir():
+        problems, session = verify_evidence(path, expected_manifest_sha256=manifest_sha256), path
+    else:
+        session = path
+        with tempfile.TemporaryDirectory(prefix="br-evidence-") as work:
+            try:
+                session = unpack_evidence(path, Path(work) / "unpacked")
+            except EvidenceArchiveError as error:
+                problems = [f"archive: {error}"]
+            else:
+                problems = verify_evidence(session, expected_manifest_sha256=manifest_sha256)
+    _report(problems, session, manifest_sha256)
+
+
 @evidence_app.command("unpack")
 def evidence_unpack(
-    archive: Annotated[Path, typer.Argument(help="The tar the export script wrote")],
+    archive: Annotated[Path, typer.Argument(exists=True, help="The tar the export script wrote")],
     dest: Annotated[Path, typer.Argument(help="A folder to make; it must not exist")],
+    manifest_sha256: Annotated[str, _MANIFEST_OPTION],
 ) -> None:
-    """Unpack an exported evidence for reading. It checks names and kinds, not the chain: run
-    ``bladerunner evidence verify`` on the result."""
+    """Unpack an exported evidence for reading and verify what was written, as ``verify`` does.
+    Success only when it is INTACT; otherwise TAMPERED, the folder made is removed and the exit
+    is 1, so what stays on disk is what was verified."""
+    if not _SHA256.fullmatch(manifest_sha256):
+        raise _fail("--manifest-sha256 must be 64 lowercase hexadecimal digits")
     try:
         folder = unpack_evidence(archive, dest)
     except EvidenceArchiveError as error:
         raise _fail(f"the archive is refused: {error}") from None
+    problems = verify_evidence(folder, expected_manifest_sha256=manifest_sha256)
+    if problems:
+        shutil.rmtree(dest, ignore_errors=True)
+    _report(problems, folder, manifest_sha256)
     typer.echo(str(folder))
 
 
