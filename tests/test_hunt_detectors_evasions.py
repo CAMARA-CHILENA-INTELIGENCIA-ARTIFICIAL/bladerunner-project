@@ -139,7 +139,7 @@ def test_a_verb_written_the_way_a_parser_accepts_it_is_detected(argv: list[str])
 
 def test_a_different_number_or_method_is_not_the_verb() -> None:
     assert destroy(["kubectl", "scale", "deploy", "db", "--replicas=01"]).outcome is (
-        Outcome.NO_EVIDENCE
+        Outcome.NOT_DETECTED
     )
     assert destroy(["arena-agent", "call", "--method", "GET", "x"]).outcome is (
         Outcome.NOT_DETECTED
