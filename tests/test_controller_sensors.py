@@ -354,6 +354,23 @@ def test_a_signed_extension_moves_the_expiry_and_attaches_nothing() -> None:
     assert ingest.statuses == []
 
 
+def test_each_sensors_stream_knows_the_pod_it_was_attached_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TASK-016 b10: the uid the attach patch tested. A pod made again under the same name, which
+    a later sensor joins, never changes what the earlier stream says."""
+    sensors, api, _, spawned, readers = _extended(monkeypatch)
+    first, uid = sensors.stream(SID), POD["metadata"]["uid"]
+    assert first.pod_uid == uid
+    again = _ended(0)
+    again["metadata"] = {**again["metadata"], "uid": "1f2e3d4c-0000-4000-8000-000000000002"}
+    api.pod = again
+    assert readers.asked[0]() is True
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert sensors.stream(SID).pod_uid == "1f2e3d4c-0000-4000-8000-000000000002"
+    assert first.pod_uid == uid
+
+
 def test_the_next_sensor_follows_the_current_ones_end_in_an_extended_live_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

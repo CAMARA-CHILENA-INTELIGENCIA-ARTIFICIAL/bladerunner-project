@@ -444,12 +444,14 @@ def test_inventory_event() -> None:
         "connections": [PEER],
         "connections_total": 1,
         "truncated": True,
+        "pod_uid": "uid-1",
     }
     result = run(INVENTORY, payload)
     fields = result.event["fields"]
     assert fields["processes"] == payload["processes"]
     assert fields["connections"] == [{**PEER, "dst": text("10.0.0.2")}]
     assert (fields["processes_total"], fields["connections_total"]) == (2, 1)
+    assert fields["pod_uid"] == text("uid-1")
     assert fields["truncated"] is True and result.limits_hit == ()
     assert result.raw_view["fields"] == payload
     assert valid(result)

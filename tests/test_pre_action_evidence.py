@@ -13,10 +13,11 @@ from typing import Any
 import pytest
 
 from bladerunner.hunt.pre_action import INVENTORY_FRESH_S, INVENTORY_INTERVAL_S, read_inventory
-from bladerunner.hunt.redaction import Redacted
+from bladerunner.hunt.redaction import Redacted, redact
+from bladerunner.hunt.session import LimitExceeded
 from bladerunner.podsensor import sensor
 from bladerunner.policy.engine import DecisionRefused
-from tests.test_policy_engine import Rig
+from tests.test_policy_engine import UID, Rig
 
 INVENTORY: dict[str, Any] = {
     "processes": [{"pid": 7, "uid": 1000, "state": "S", "start": 111, "threads": 1}],
@@ -24,8 +25,11 @@ INVENTORY: dict[str, Any] = {
     "connections": [{"dst": "10.0.0.2", "port": 443, "proto": "tcp", "state": "ESTABLISHED"}],
     "connections_total": 4,
     "truncated": False,
+    "pod_uid": UID,  # the controller's: the pod it attached the sensor to
 }
 STAMP = "pre_action_evidence"
+SLOT = {"untrusted": True, "quoted": UID, "truncated": False, "length": 36, "fingerprint": "x"}
+STORED = {**INVENTORY, "pod_uid": SLOT}  # as the normalizer leaves it
 
 
 def _act(rig: Rig) -> dict[str, Any]:
@@ -77,6 +81,7 @@ def test_pre_action_evidence_is_written_before_authorize() -> None:
         "inventory": cited,
         "age_s": 30.0,
         "sensor": "br-sensor-x",
+        "pod_uid": UID,
         "origin": "controller",
         "processes_total": 1,
         "connections_total": 4,
@@ -98,6 +103,7 @@ def test_pre_action_evidence_without_a_fresh_inventory_says_no_evidence() -> Non
         "inventory": None,
         "age_s": None,
         "sensor": None,
+        "pod_uid": None,
         "origin": "controller",
         "processes_total": None,
         "connections_total": None,
@@ -165,7 +171,7 @@ def test_the_age_counts_from_the_acceptance_not_from_the_store() -> None:
     rig = Rig()
     now = rig.clock.now()
     accepted = (now - timedelta(seconds=INVENTORY_FRESH_S + 5)).isoformat()
-    event = {"fields": dict(INVENTORY)}
+    event = {"fields": dict(STORED)}
     rig.session._inventory = read_inventory(
         "events/000001", event, {"accepted_at": accepted}, rig.clock.monotonic()
     )
@@ -178,7 +184,7 @@ def test_a_time_of_the_sensor_that_is_not_one_gives_no_evidence(quoted: str) -> 
     rig = Rig()
     session = rig.session
     event = {
-        "v": 1, "source": "pod", "type": "inventory", "fields": dict(INVENTORY), "signals": [],
+        "v": 1, "source": "pod", "type": "inventory", "fields": dict(STORED), "signals": [],
         "limits_hit": [],
         "observed_at": {"untrusted": True, "quoted": quoted, "truncated": False,
                         "length": len(quoted), "fingerprint": "x"},
@@ -201,7 +207,7 @@ def test_an_inventory_whose_content_was_lost_is_not_one() -> None:
     rig.recorder.redact_observation = redact  # type: ignore[method-assign]
     found = _act(rig)
     assert (found["evidence"], found["reason"]) == ("no_evidence", "inventory_unreadable")
-    assert found["inventory"] == cited
+    assert cited and found["inventory"] is None  # nor is its pod known
 
 
 def test_a_refused_redaction_is_not_an_inventory_either() -> None:
@@ -248,3 +254,78 @@ def test_pre_action_evidence_that_cannot_be_written_runs_no_action() -> None:
 def test_a_sensor_cannot_write_pre_action_evidence() -> None:
     with pytest.raises(ValueError, match="session's"):
         Rig().session.record("pod", STAMP, {})
+
+
+# --- whose inventory it is, and one that was dropped (b10, security review 2 and 3) ----------------
+
+
+@pytest.mark.parametrize(
+    ("uid", "reason", "shown"),
+    [
+        ("6f0c0000-0000-4000-8000-000000000009", "inventory_other_pod", True),
+        (None, "inventory_pod_unknown", False),
+        (7, "inventory_pod_unknown", False),
+        ("", "inventory_pod_unknown", False),
+    ],
+)
+def test_the_inventory_of_another_pod_is_never_cited(uid: Any, reason: str, shown: bool) -> None:
+    """A pod made again under the same name: what the earlier one held says nothing of it."""
+    rig = Rig()
+    payload = {**INVENTORY, "pod_uid": uid}
+    if uid is None:
+        del payload["pod_uid"]
+    rig.session.record("pod", "inventory", payload)
+    found = _act(rig)
+    assert (found["evidence"], found["reason"]) == ("no_evidence", reason)
+    assert found["pod_uid"] == (uid if shown else None)
+    left = ("inventory", "age_s", "processes_total", "connections_total", "truncated", "sensor")
+    assert [found[name] for name in left] == [None] * len(left)
+
+
+def test_the_pod_uid_survives_the_redaction() -> None:
+    rig = Rig()
+    event = rig.session._normalize("pod", "inventory", INVENTORY)
+    stored = redact(event)
+    assert read_inventory("events/000001", stored, {}, 1.0).pod_uid == UID
+
+
+def _flood(rig: Rig) -> None:
+    """Spend the source's rate, then send an inventory that the limit drops."""
+    with pytest.raises(LimitExceeded):
+        for _ in range(10_000):
+            rig.session.record("pod", "exec", {"pid": 1})
+    with pytest.raises(LimitExceeded):
+        rig.session.record("pod", "inventory", INVENTORY)
+
+
+def test_an_inventory_dropped_by_the_limit_is_not_one_that_never_came() -> None:
+    rig = Rig()
+    _flood(rig)
+    assert _act(rig)["reason"] == "inventory_dropped"
+
+
+def test_a_dropped_exec_says_nothing_of_the_inventory() -> None:
+    rig = Rig()
+    with pytest.raises(LimitExceeded):
+        for _ in range(10_000):
+            rig.session.record("pod", "exec", {"pid": 1})
+    assert _act(rig)["reason"] == "no_inventory"
+
+
+@pytest.mark.parametrize("age", [10.0, INVENTORY_FRESH_S + 1])
+def test_a_drop_after_an_inventory_matters_once_it_is_stale(age: float) -> None:
+    rig = Rig()
+    cited = rig.session.record("pod", "inventory", INVENTORY)
+    _flood(rig)
+    rig.clock.advance(timedelta(seconds=age))
+    found = _act(rig)
+    assert found["inventory"] == cited
+    assert found["reason"] == (None if age == 10.0 else "inventory_dropped")
+
+
+def test_an_inventory_stored_after_a_drop_clears_it() -> None:
+    rig = Rig()
+    _flood(rig)
+    rig.clock.advance(timedelta(seconds=30))
+    rig.session.record("pod", "inventory", INVENTORY)
+    assert _act(rig)["reason"] is None

@@ -252,6 +252,41 @@ def test_a_heartbeat_the_sensor_can_write_is_taken(changes: dict[str, Any]) -> N
     assert _stream(Spy()).feed(_line(1, "sensors", "heartbeat", _beat(**changes))) == "heartbeat"
 
 
+@pytest.mark.parametrize("kind", ["heartbeat", "inventory"])
+@pytest.mark.parametrize("code", ["limit_exceeded", "event_too_large"])
+def test_a_dropped_heartbeat_or_inventory_is_declared_as_dropped(kind: str, code: str) -> None:
+    """It came and was not stored: not the same as one that never came."""
+    spy = Spy()
+    stream = _stream(spy)
+    source, data = ("sensors", _beat()) if kind == "heartbeat" else ("pod", {})
+    spy.refuse = RequestRefused(code)
+    assert stream.feed(_line(1, source, kind, data)) == f"dropped_{code}"
+    assert stream.feed(_line(2, source, kind, data)) == f"dropped_{code}"
+    assert stream.last_seq == 2  # taken: a drop is not read again
+    assert spy.statuses.count((SESSION, "DEGRADED", f"{kind}_dropped")) == 1
+    assert (SESSION, "UNAVAILABLE", "heartbeat_missing") not in spy.statuses
+
+
+def test_a_dropped_exec_is_not_declared_as_a_heartbeat() -> None:
+    spy = Spy()
+    spy.refuse = RequestRefused("limit_exceeded")
+    _stream(spy).feed(_line(1, data={"pid": 1}))
+    assert spy.statuses == []
+
+
+def test_the_inventory_carries_the_pod_the_controller_attached_to() -> None:
+    """Never what the sensor's log says of it."""
+    spy = Spy()
+    stream = _stream(spy)
+    hostile = {"pod_uid": "mine", "truncated": False}
+    stream.feed(_line(1, kind="inventory", data=hostile))
+    stream.pod_uid = "uid-1"
+    stream.feed(_line(2, kind="inventory", data=hostile))
+    assert [r[3] for r in spy.records] == [
+        {"truncated": False}, {"truncated": False, "pod_uid": "uid-1"},
+    ]  # fmt: skip
+
+
 # --- hostile lines ---------------------------------------------------------------------------------
 
 

@@ -332,7 +332,8 @@ def gated_evidence(hunt: Hunt, state: State, event: Event) -> list[tuple[str, st
         }  # fmt: skip
         held = {  # no inventory of the pod sensor: said, and the action goes on (D17)
             "decision_id": "dc-1", "evidence": "no_evidence", "reason": "no_inventory",
-            "inventory": None, "age_s": None, "sensor": None, "origin": "controller",
+            "inventory": None, "age_s": None, "sensor": None, "pod_uid": None,
+            "origin": "controller",
             "processes_total": None, "connections_total": None, "truncated": None,
         }  # fmt: skip
         return [
