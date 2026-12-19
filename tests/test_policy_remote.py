@@ -506,7 +506,48 @@ def test_remote_actuator_timeout_exceeds_the_action_deadline(
     actuator = RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, "http://127.0.0.1:1")
     rig = Rig(actuators=[actuator], order_key=K_ACT)
     assert rig.engine.execute(_decided(rig)).ok
-    assert waits == [remote.ACTION_WAIT_S]
+    assert waits == [remote.SUSPEND_WAIT_S]
+    other = RemoteActuator(ActionName.ISOLATE_NETWORK, Rung.ISOLATE, "http://127.0.0.1:1")
+    assert other._timeout_s == remote.ACTION_WAIT_S
+
+
+def test_suspend_has_its_own_deadline_wait_and_order_life() -> None:
+    """Lb8 review I2: the action ``suspend`` runs the pins, the label, the isolation and its
+    verification within the ordinary deadline and then the stopper's whole wait, which the suspect
+    can force. It has a deadline of its own, the engine waits for it longer and its order lives
+    longer, in the same relation as every other action's; the other actions keep theirs."""
+    from bladerunner.k8s import suspend
+    from bladerunner.policy import capability, remote
+
+    assert capability.SUSPEND_DEADLINE_S == 35.0
+    assert capability.SUSPEND_ORDER_TTL_S == 50
+    assert suspend.STOPPER_WAIT_S + capability.ACTION_DEADLINE_S <= capability.SUSPEND_DEADLINE_S
+    longest = capability.SUSPEND_DEADLINE_S + capability.ACTUATOR_CLIENT_TIMEOUT_S
+    life = capability.SUSPEND_ORDER_TTL_S - 1
+    assert longest < remote.SUSPEND_WAIT_S < life <= capability.MAX_ORDER_TTL_S
+    assert capability.action_deadline_s("suspend") == capability.SUSPEND_DEADLINE_S
+    assert capability.order_ttl_s("suspend") == capability.SUSPEND_ORDER_TTL_S
+    assert remote.action_wait_s("suspend") == remote.SUSPEND_WAIT_S
+    for action in ("isolate_network", "quarantine_label", "cancel", "revoke_access"):
+        assert capability.action_deadline_s(action) == capability.ACTION_DEADLINE_S
+        assert capability.order_ttl_s(action) == capability.DEFAULT_ORDER_TTL_S
+        assert remote.action_wait_s(action) == remote.ACTION_WAIT_S
+
+
+def test_the_engine_gives_a_suspend_order_its_longer_life() -> None:
+    rig = Rig(order_key=K_ACT)
+    seen = _signed_orders(rig)
+    assert rig.engine.execute(_decided(rig)).ok
+    (envelope,) = seen
+    assert envelope is not None
+    verifier = OrderVerifier(
+        K_ACT, kind=KIND_ACT, actions=frozenset({"suspend"}), clock=lambda: _wall(rig)
+    )
+    order = verifier.verify(envelope)
+    assert order.action == "suspend"
+    from bladerunner.policy.capability import SUSPEND_ORDER_TTL_S
+
+    assert SUSPEND_ORDER_TTL_S - 1 <= order.exp - _wall(rig) <= SUSPEND_ORDER_TTL_S
 
 
 def test_the_long_wait_is_for_the_answer_not_for_the_connection(

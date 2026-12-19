@@ -381,6 +381,20 @@ def test_the_runbook_lists_what_stays_in_place_with_its_manual_command() -> None
     assert "pod-deletion-cost" not in section and "minReplicas" not in section
 
 
+def test_the_runbook_resumes_stopped_processes_without_a_debug_container() -> None:
+    """Lb8 security I2: after the shutdown no session exists, and a debug container in a
+    restricted namespace cannot run as root to signal another uid; the runbook resumes with an
+    ``exec`` in the agent's own container (its uid), or deletes the pod, and warns."""
+    text = RUNBOOK.read_text(encoding="utf-8")
+    section = text[text.index("## What stays in place") : text.index("## After the shutdown")]
+    line = section[section.index("Processes left stopped") :]
+    line = line[: line.index("\n- ")] if "\n- " in line else line
+    assert "debug container" not in line
+    assert "exec" in line and "kill -CONT -1" in line
+    assert "delete pod" in line
+    assert "isolat" in line  # resumed while still isolated: the network is undone last
+
+
 def test_the_runbook_prints_what_each_contain_grant_named_before_deleting_it(
     tmp_path: Path,
 ) -> None:

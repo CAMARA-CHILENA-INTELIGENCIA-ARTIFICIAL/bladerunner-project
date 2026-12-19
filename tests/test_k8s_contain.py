@@ -26,6 +26,8 @@ from bladerunner.policy.capability import (
     DEFAULT_ORDER_TTL_S,
     KIND_ACT,
     NARROW,
+    SUSPEND_DEADLINE_S,
+    SUSPEND_ORDER_TTL_S,
     WIDE,
     Order,
     OrderIsolation,
@@ -392,6 +394,33 @@ def test_an_action_past_its_deadline_makes_no_further_call() -> None:
     outcome = _actuator(spy, _patch_pod, _patch_deployment, clocks=clocks).perform(_envelope())
     assert outcome == Outcome(False, "partial_deadline_exceeded")
     assert [path for _, path, _ in spy.calls] == [POD_PATH]
+
+
+def _suspend_actuator(spy: ContainSpy, *steps: Step, clocks: _Clocks) -> KubernetesActuator:
+    class Suspend(KubernetesActuator):
+        actions = frozenset({"suspend"})
+
+        def _run(self, order: Order, cluster: ScopedCluster) -> str:
+            for step in steps:
+                step(cluster)
+            return "done"
+
+    return Suspend(spy, K_ACT, clock=lambda: clocks.wall, monotonic=lambda: clocks.mono)
+
+
+def test_a_suspend_action_has_its_own_longer_deadline() -> None:
+    """Lb8 review I2: past the ordinary 20 s a suspend action may still call (its stopper's wait
+    comes after the isolation), until ``SUSPEND_DEADLINE_S``."""
+    clocks, spy = _Clocks(), _spy()
+    _during(spy, "PATCH", lambda: clocks.advance(ACTION_DEADLINE_S + 1))
+    envelope = _envelope(action="suspend", ttl_s=SUSPEND_ORDER_TTL_S)
+    outcome = _suspend_actuator(spy, _patch_pod, _patch_pod, clocks=clocks).perform(envelope)
+    assert outcome == Outcome(True, "done")
+    clocks, spy = _Clocks(), _spy()
+    _during(spy, "PATCH", lambda: clocks.advance(SUSPEND_DEADLINE_S))
+    envelope = _envelope(action="suspend", ttl_s=SUSPEND_ORDER_TTL_S)
+    outcome = _suspend_actuator(spy, _patch_pod, _patch_pod, clocks=clocks).perform(envelope)
+    assert outcome == Outcome(False, "partial_deadline_exceeded")
 
 
 def test_an_action_past_its_deadline_before_any_write_applied_nothing() -> None:

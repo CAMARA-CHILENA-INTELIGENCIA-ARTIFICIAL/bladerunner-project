@@ -458,13 +458,19 @@ def test_only_the_granter_sets_the_label_the_sensor_attach_policy_selects() -> N
     assert first["expression"].strip() == (
         "request.userInfo.username == '" + SA_PREFIX + "bladerunner-granter'"
     )
-    _, attach = _policy_and_binding("bladerunner-sensor-attach")
+    _, attach = _policy_and_binding("bladerunner-sensor-target")
     assert attach["spec"]["paramRef"]["selector"] == {
         "matchLabels": {"bladerunner.io/mode": "observe"}
     }
 
 
-def test_the_sensor_attach_policy_checks_image_mounts_context_and_target() -> None:
+def test_the_sensor_attach_policy_checks_image_mounts_context_and_name_without_a_parameter() -> (
+    None
+):
+    """Lb8 fix round 1: the shape of the sensor has no parameter. A parameter is resolved before
+    the match conditions, so with ``parameterNotFoundAction: Deny`` it refused every ephemeral
+    container (the actuator's stopper, an administrator's ``kubectl debug``) in a namespace with
+    no observe binding. The shape holds the controller only and every field but the session."""
     policy, binding = _policy_and_binding("bladerunner-sensor-attach")
     rules = policy["spec"]["matchConstraints"]["resourceRules"]
     assert any("pods/ephemeralcontainers" in r["resources"] for r in rules)
@@ -476,8 +482,36 @@ def test_the_sensor_attach_policy_checks_image_mounts_context_and_target() -> No
         "runAsNonRoot",
         "allowPrivilegeEscalation",
         "'ALL'",
-        "br-sensor-",
+        "^br-sensor-hs-[0-9a-f]{16}(-[1-4])?$",
+        SA_PREFIX + "bladerunner-controller",
+    ]:
+        assert needle in text, needle
+    assert "params" not in text
+    assert "paramKind" not in policy["spec"]
+    assert "paramRef" not in binding["spec"]
+    assert "matchResources" not in binding["spec"]
+
+
+def test_the_sensor_target_policy_checks_the_session_pod_and_name_and_allows_no_binding() -> None:
+    """The half with the observe binding as parameter: the target pod and the session's name. With
+    no observe binding it allows (``parameterNotFoundAction: Allow``): the controller then holds
+    no right on ``pods/ephemeralcontainers`` anyway (its only one comes from that binding), and the
+    shape is still held by ``bladerunner-sensor-attach``."""
+    assert _kustomized("vap-sensor-target.yaml")
+    policy, binding = _policy_and_binding("bladerunner-sensor-target")
+    rules = policy["spec"]["matchConstraints"]["resourceRules"]
+    assert rules == [
+        {
+            "apiGroups": [""],
+            "apiVersions": ["v1"],
+            "operations": ["UPDATE"],
+            "resources": ["pods/ephemeralcontainers"],
+        }
+    ]
+    text = _expressions(policy)
+    for needle in [
         "bladerunner.io/target-pod",
+        "params.metadata.labels['bladerunner.io/session']",
         SA_PREFIX + "bladerunner-controller",
     ]:
         assert needle in text, needle
@@ -485,7 +519,11 @@ def test_the_sensor_attach_policy_checks_image_mounts_context_and_target() -> No
         "apiVersion": "rbac.authorization.k8s.io/v1",
         "kind": "RoleBinding",
     }
-    assert binding["spec"]["paramRef"]["parameterNotFoundAction"] == "Deny"
+    assert binding["spec"]["paramRef"] == {
+        "selector": {"matchLabels": {"bladerunner.io/mode": "observe"}},
+        "parameterNotFoundAction": "Allow",
+    }
+    assert "matchResources" not in binding["spec"]
 
 
 # --- the network --------------------------------------------------------------------------------

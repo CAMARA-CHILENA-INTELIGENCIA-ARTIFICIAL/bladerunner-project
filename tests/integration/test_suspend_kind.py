@@ -166,8 +166,9 @@ def _running(cluster: Cluster, name: str) -> dict[str, Any]:
     raise AssertionError(f"pod {name} is not running")
 
 
-def _target(cluster: Cluster, **pod: Any) -> Iterator[Target]:
-    """A labelled pod, its contain grant from the granter's reads, the actuator's scope."""
+def _target(cluster: Cluster, *, observe: bool = True, **pod: Any) -> Iterator[Target]:
+    """A labelled pod, its contain grant from the granter's reads, the actuator's scope; with
+    ``observe``, the session's observe grant too."""
     name = f"it-stop-{secrets.token_hex(3)}"
     session_id = f"hs-{secrets.token_hex(8)}"
     try:
@@ -186,11 +187,9 @@ def _target(cluster: Cluster, **pod: Any) -> Iterator[Target]:
             target_pod=name,
             expires_at=expires,
         )
-        # A contain session is a live session: its observe grant is there too. Without any observe
-        # binding in the namespace, bladerunner-sensor-attach (parameter resolved before its match
-        # conditions, parameterNotFoundAction Deny) refuses every ephemeral container patch, the
-        # actuator's included (measured: "no params found for policy binding").
-        observe = [
+        # A contain session is a live session: its observe grant is there too, unless the test
+        # asks for a namespace without one (the window of a regrant, or a release after it).
+        grants = [
             session_role(
                 session_id=session_id, namespace=AGENTS, target_pod=name, expires_at=expires
             ),
@@ -202,7 +201,7 @@ def _target(cluster: Cluster, **pod: Any) -> Iterator[Target]:
                 expires_at=expires,
             ),
         ]
-        for obj in (*observe, role, binding):
+        for obj in (*(grants if observe else []), role, binding):
             made = cluster.create(obj, as_user=GRANTER)
             assert made.returncode == 0, made.stderr
         order = new_order(
@@ -305,8 +304,11 @@ def test_sigstop_under_a_fork_flood_is_held_or_reported_not_held(cluster: Cluste
     """K19 (design C5): stopped only if every process of the uid is then in ``T``."""
     for target in _target(cluster, script=FLOOD):
         outcome = _suspend(target)
+        code = _exit_code(cluster, target.name, f"br-stop-{target.session_id}-1")
+        print(f"K19: outcome {outcome}, stopper exit {code}")  # the branch taken, in the evidence
         if outcome in suspend.STOPPED:
             states = _states(cluster, target.name)
+            print(f"K19: states {states}")
             assert states and set(states) == {"T"}, states
         else:
             assert outcome in suspend.UNVERIFIED | suspend.NOT_ACHIEVABLE, outcome
@@ -458,3 +460,145 @@ def test_a_second_stopper_and_a_resume_are_admitted_once_the_first_ended(
     assert admitted, message
     # The same attempt number again is refused by the API (names are unique).
     assert not _patch(cluster, shared, _shape(shared))[0]
+
+
+# --- Lb8 fix round 1: the stopper without an observe binding, an administrator's debug ----------
+
+
+def _resume(target: Target, attempt: int = 1) -> tuple[int | str, str]:
+    """The release's step: a ``br-cont`` container, then the pod read once it ended."""
+    container = suspend.stopper_container(
+        session_id=target.session_id, action=suspend.CONT, attempt=attempt,
+        image=_stopper_image(), target_container="agent", uid=UID, gid=UID,
+    )  # fmt: skip
+    result = suspend.run_stopper(target.scoped, container)
+    return result, suspend.resume_outcome(result, target.scoped.read_pod())
+
+
+def test_the_stopper_and_its_resume_need_no_observe_binding(cluster: Cluster) -> None:
+    """Lb8 code I1 and security I2: the sensor's parameter (the observe binding) is resolved
+    before any match condition, so with ``parameterNotFoundAction: Deny`` it refused the actuator's
+    stopper in a namespace with no observe binding (a regrant's window, a release after close).
+    Split, the stopper and the resume are admitted and work without one."""
+    observes = cluster.kubectl(
+        "get", "rolebindings", "-n", AGENTS, "-l", "bladerunner.io/mode=observe", "-o", "name"
+    ).stdout.strip()
+    assert observes == "", observes
+    for target in _target(cluster, observe=False):
+        assert _suspend(target) == suspend.SUSPEND_STOPPED_PID1_PAUSE
+        assert _states(cluster, target.name) == ["T", "T", "T"]
+        result, outcome = _resume(target)
+        assert (result, outcome) == (0, suspend.RESUME_UNVERIFIED), (result, outcome)
+        assert "T" not in _states(cluster, target.name)
+
+
+def _debug_container(cluster: Cluster) -> dict[str, Any]:
+    return {
+        "name": f"debugger-{secrets.token_hex(2)}",
+        "image": cluster.image(),
+        "imagePullPolicy": "Never",
+        "command": ["python", "-c", "pass"],
+        "targetContainerName": "agent",
+        "securityContext": {
+            "runAsNonRoot": True,
+            "runAsUser": UID,
+            "runAsGroup": UID,
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
+        },
+    }
+
+
+def test_an_administrators_debug_container_is_admitted_without_an_observe_binding(
+    cluster: Cluster,
+) -> None:
+    """Security I2: an administrator's ``kubectl debug`` was refused in every namespace without an
+    observe session ("no params found for policy binding"). The sensor's policies hold the
+    controller only, and neither blocks anyone else for want of a parameter."""
+    for target in _target(cluster, observe=False):
+        ops = [{"op": "add", "path": "/spec/ephemeralContainers", "value": [
+            _debug_container(cluster)
+        ]}]  # fmt: skip
+        done = cluster.kubectl(
+            "patch", "pod", target.name, "-n", AGENTS, "--subresource=ephemeralcontainers",
+            "--type=json", "-p", json.dumps(ops), "--dry-run=server", check=False,
+        )  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        assert _ephemeral(cluster, target.name) == []  # a dry run
+
+
+def test_without_an_observe_binding_the_controller_still_adds_nothing(cluster: Cluster) -> None:
+    """The target half allows when no observe binding exists: the controller then has no right on
+    ``pods/ephemeralcontainers`` at all (RBAC, 403), so the pinned sensor is refused too."""
+    from tests.integration.test_session_rolebinding_kind import _attach_answer, _sensor
+
+    for target in _target(cluster, observe=False):
+        controller = cluster.client("bladerunner-controller", SYSTEM)
+        sensor = _sensor(target.session_id, _sensor_image())
+        status, message = _attach_answer(controller, target.name, sensor)
+        assert status == 403, (status, message)
+        assert _ephemeral(cluster, target.name) == []
+
+
+def _sensor_image() -> str:
+    text = (ROOT / "deploy" / "k8s" / "bladerunner-system" / "vap-sensor-attach.yaml").read_text(
+        encoding="utf-8"
+    )
+    (line,) = [line for line in text.splitlines() if "bladerunner-pod-sensor@sha256:" in line]
+    return line.split("'")[1]
+
+
+# --- Lb8 security I1: a stopper the suspect stopped, woken by the resume -------------------
+
+# The agent: a child watches /proc for the first process of its uid whose command line holds
+# "podstopper", sends it SIGSTOP and exits; the parent sleeps in a loop.
+STOPS_THE_STOPPER = r"""
+import os, signal, time
+if os.fork() == 0:
+    uid, seen = os.getuid(), set(os.listdir("/proc"))
+    while True:
+        for name in os.listdir("/proc"):
+            if name in seen or not name.isdigit():
+                continue
+            try:
+                if os.stat("/proc/" + name).st_uid != uid:
+                    continue
+                with open(f"/proc/{name}/cmdline", "rb") as handle:
+                    command = handle.read()
+            except OSError:
+                continue
+            if b"podstopper" in command:
+                os.kill(int(name), signal.SIGSTOP)
+                os._exit(0)
+            seen.add(name)
+while True:
+    time.sleep(0.05)
+"""
+
+
+def test_a_stopper_the_suspect_stopped_does_not_stop_the_agent_after_the_resume(
+    cluster: Cluster,
+) -> None:
+    """Measured before the fix: the resume's SIGCONT woke the stale stopper, which then ran a
+    whole stop, and the agent stayed stopped after the release. Now the stale stopper refuses to
+    signal (exit 10), and the resume is not counted while it lives."""
+    for target in _target(cluster, script=STOPS_THE_STOPPER):
+        time.sleep(2)
+        assert _suspend(target) == suspend.SUSPEND_STOPPER_TIMEOUT
+        stale = f"br-stop-{target.session_id}-1"
+        assert _exit_code(cluster, target.name, stale) is None  # still there, stopped
+        result, outcome = _resume(target)
+        assert result == 0, result
+        assert outcome in (suspend.RESUME_STOPPER_LIVE, suspend.RESUME_UNVERIFIED), outcome
+        deadline = time.monotonic() + 30
+        while _exit_code(cluster, target.name, stale) is None:
+            assert time.monotonic() < deadline, "the stale stopper did not end"
+            time.sleep(0.5)
+        assert _exit_code(cluster, target.name, stale) == 10
+        for _ in range(3):
+            time.sleep(5)
+            states = _states(cluster, target.name)
+            assert states and "T" not in states, states
+        pod = target.scoped.read_pod()
+        assert suspend.resume_outcome(0, pod) == suspend.RESUME_UNVERIFIED

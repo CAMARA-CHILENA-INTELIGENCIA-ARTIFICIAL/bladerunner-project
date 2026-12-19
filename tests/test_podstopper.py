@@ -191,7 +191,14 @@ def _run(
         now[0] += seconds
 
     return stopper.run(
-        action, proc=str(proc), kill=kill, uid=uid, pid=pid, clock=lambda: now[0], sleep=sleep
+        action,
+        proc=str(proc),
+        kill=kill,
+        uid=uid,
+        pid=pid,
+        clock=lambda: now[0],
+        sleep=sleep,
+        age=lambda: 0.5,
     )
 
 
@@ -308,7 +315,7 @@ def test_the_passes_are_bounded_in_number_and_in_time(tmp_path: Path) -> None:
 
     code = stopper.run(
         "stop", proc=str(proc), kill=kernel, uid=OURS, pid=OWN_PID, clock=lambda: now[0],
-        sleep=slow_sleep,
+        sleep=slow_sleep, age=lambda: 0.5,
     )  # fmt: skip
     assert code == stopper.EXIT_NOT_ALL
     assert len(kernel.calls) <= stopper.DEADLINE_S + 1
@@ -355,8 +362,9 @@ def test_the_exit_codes_are_distinct_and_6_wins_over_8_over_7(tmp_path: Path) ->
         stopper.EXIT_PID1,
         stopper.EXIT_OTHER_UID,
         stopper.EXIT_ARMED,
+        stopper.EXIT_STALE,
     ]
-    assert codes == [0, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert codes == [0, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     proc = _proc(tmp_path)
     _process(proc, 1, uid=OURS)  # 7
     _own(proc)
@@ -918,6 +926,7 @@ def test_an_internal_failure_is_5_with_no_output(
     assert capsys.readouterr() == ("", "")
     assert seen["action"] == "stop" and seen["proc"] == "/proc"
     assert seen["uid"] == OURS and seen["pid"] == OWN_PID
+    assert callable(seen["age"])
 
 
 def test_a_kill_that_fails_otherwise_is_internal(tmp_path: Path) -> None:
@@ -931,6 +940,134 @@ def test_a_kill_that_fails_otherwise_is_internal(tmp_path: Path) -> None:
 
     with pytest.raises(PermissionError):
         _run(proc, "stop", refused)
+
+
+# ---- a stopper that got old (Lb8 security I1) ----------------------------------------------
+#
+# A stopper the suspect stopped before it ended stays in the pod; the SIGCONT of a later resume
+# wakes it too, and it then ran a whole stop after the release. Before each signal it compares its
+# own age (its start time against /proc/uptime: time stopped counts) with MAX_AGE_S, and past it,
+# or when it cannot tell, it signals nothing more and exits 10.
+
+
+def _aging(proc: Path, ages: list[float], action: str, kernel: Kernel) -> int:
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def age() -> float | None:
+        return ages.pop(0) if len(ages) > 1 else ages[0]
+
+    return stopper.run(
+        action, proc=str(proc), kill=kernel, uid=OURS, pid=OWN_PID, clock=lambda: now[0],
+        sleep=sleep, age=age,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("action", ["stop", "cont"])
+def test_a_stopper_older_than_its_bound_signals_nothing_and_exits_10(
+    tmp_path: Path, action: str
+) -> None:
+    proc = _proc(tmp_path)
+    _pause(proc)
+    _own(proc)
+    _process(proc, 7, threads={7: "T"} if action == "cont" else None)
+    kernel = Kernel(proc)
+    assert _aging(proc, [stopper.MAX_AGE_S + 0.01], action, kernel) == stopper.EXIT_STALE
+    assert kernel.calls == []
+
+
+@pytest.mark.parametrize("age", [None, float("nan"), -1.0])
+def test_an_age_it_cannot_tell_signals_nothing(tmp_path: Path, age: float | None) -> None:
+    proc = _proc(tmp_path)
+    _pause(proc)
+    _own(proc)
+    _process(proc, 7)
+    kernel = Kernel(proc)
+    assert _aging(proc, [age], "stop", kernel) == stopper.EXIT_STALE  # type: ignore[list-item]
+    assert kernel.calls == []
+
+
+def test_a_stopper_that_gets_old_between_passes_sends_no_further_signal(tmp_path: Path) -> None:
+    """Stopped by the suspect after its first signal and woken later: its next pass is refused."""
+    proc = _proc(tmp_path)
+    _pause(proc)
+    _own(proc)
+    _process(proc, 7, threads={7: "D"})
+    kernel = Kernel(proc)
+    kernel.deaf.add(7)  # never in T: it keeps passing
+    code = _aging(proc, [1.0, 2.0, stopper.MAX_AGE_S + 1], "stop", kernel)
+    assert code == stopper.EXIT_STALE
+    assert len(kernel.calls) == 2
+
+
+def test_the_age_bound_is_over_a_whole_run_and_under_the_actuators_wait() -> None:
+    """A stopper that runs as meant sends its last signal within DEADLINE_S of its start; the
+    actuator stops waiting for it at STOPPER_WAIT_S, after which none may signal any more."""
+    from bladerunner.k8s import suspend
+
+    assert stopper.MAX_AGE_S == 10.0
+    assert stopper.DEADLINE_S * 2 <= stopper.MAX_AGE_S < suspend.STOPPER_WAIT_S
+
+
+def _uptime(proc: Path, text: str) -> None:
+    (proc / "uptime").write_text(text, encoding="ascii")
+
+
+def test_age_is_the_uptime_less_the_start_time_of_its_own_process(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, OWN_PID, start=1234)  # 12.34 s after boot at 100 ticks a second
+    _uptime(proc, "20.34 50.00\n")
+    assert stopper._age(str(proc), OWN_PID, tick=100) == pytest.approx(8.0)
+
+
+@pytest.mark.parametrize("uptime", ["", "x 1\n", "-1 2\n", "nan 1\n", "inf 1\n", None])
+def test_age_is_none_when_it_cannot_be_read(tmp_path: Path, uptime: str | None) -> None:
+    proc = _proc(tmp_path)
+    _process(proc, OWN_PID, start=1234)
+    if uptime is not None:
+        _uptime(proc, uptime)
+    assert stopper._age(str(proc), OWN_PID, tick=100) is None
+
+
+def test_age_is_none_without_its_own_stat_or_a_tick(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    _uptime(proc, "20.00 1.00\n")
+    assert stopper._age(str(proc), OWN_PID, tick=100) is None
+    _process(proc, OWN_PID, start=1234)
+    assert stopper._age(str(proc), OWN_PID, tick=0) is None
+    _uptime(proc, "1.00 1.00\n")  # started after the uptime it reads: not an age
+    assert stopper._age(str(proc), OWN_PID, tick=100) is None
+
+
+def test_main_binds_the_age_of_its_own_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(stopper, "_linux", lambda: True)
+    monkeypatch.setattr(stopper, "_undumpable", lambda: True)
+    monkeypatch.setattr(stopper, "_ids", lambda: (OURS, OWN_PID))
+    monkeypatch.setattr(stopper, "_tick", lambda: 100)
+    asked: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(
+        stopper, "_age", lambda proc, pid, *, tick: asked.append((proc, pid, tick)) or 3.0
+    )
+
+    def run(action: str, **kwargs: object) -> int:
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(stopper, "run", run)
+    assert stopper.main(["stop"]) == 0
+    age = seen["age"]
+    assert callable(age) and age() == 3.0
+    assert asked == [("/proc", OWN_PID, 100)]
+
+
+def test_tick_is_the_kernels_clock_rate_or_zero() -> None:
+    tick = stopper._tick()
+    assert type(tick) is int and tick >= 0
+    if sys.platform.startswith("linux"):
+        assert tick > 0
 
 
 # ---- by construction -----------------------------------------------------------------------

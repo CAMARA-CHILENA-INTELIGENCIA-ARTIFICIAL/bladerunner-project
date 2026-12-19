@@ -323,6 +323,7 @@ def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
         "bladerunner-session-rolebinding",
         "bladerunner-session-role",
         "bladerunner-sensor-attach",
+        "bladerunner-sensor-target",  # Lb8 fix round 1
         "bladerunner-isolation-policy",  # ADR-015 item 6
         "bladerunner-isolation-shape",  # ADR-016 item 3
         "bladerunner-actuator-writes",
@@ -341,6 +342,21 @@ def test_up_checks_what_each_policy_binding_binds_and_the_attach_selector() -> N
     assert "{.spec.policyName}" in text
     assert "{.spec.paramRef.selector.matchLabels}" in text
     assert "bladerunner.io/mode" in text and "observe" in text
+
+
+def test_up_checks_the_two_sensor_bindings() -> None:
+    """Lb8 fix round 1: the sensor's shape binding has no parameter and is not narrowed; the
+    target binding selects the observe RoleBindings and allows when there is none (a Deny there
+    refused every ephemeral container of a namespace without an observe session)."""
+    lines = _up_lines()
+    loops = [line for line in lines if line.lstrip().startswith("for vapb in")]
+    scoped = next(line for line in loops if "actuator-writes" in line)
+    assert "bladerunner-sensor-attach" in scoped
+    assert "bladerunner-sensor-target" in scoped
+    text = "\n".join(lines)
+    assert "validatingadmissionpolicybinding bladerunner-sensor-target" in text
+    assert '[[ "$missing" == Allow ]]' in text
+    assert "{.spec.paramRef}" in text  # the shape binding must have none
 
 
 def test_up_checks_the_isolation_bindings_and_the_contain_role_parameter() -> None:
@@ -543,6 +559,7 @@ def test_the_admission_check_refuses_any_change_to_a_binding(name: str, change: 
         "bladerunner-session-rolebinding",
         "bladerunner-session-role",
         "bladerunner-sensor-attach",
+        "bladerunner-sensor-target",
         "bladerunner-isolation-policy",
         "bladerunner-isolation-shape",
         "bladerunner-actuator-writes",

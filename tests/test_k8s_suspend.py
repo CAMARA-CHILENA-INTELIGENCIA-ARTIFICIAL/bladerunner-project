@@ -31,6 +31,7 @@ from bladerunner.policy.capability import (
     DEFAULT_ORDER_TTL_S,
     KIND_ACT,
     NARROW,
+    SUSPEND_DEADLINE_S,
     OrderIsolation,
     OrderObject,
     OrderScope,
@@ -422,6 +423,40 @@ def test_the_sensor_and_ended_containers_do_not_count_as_another_uid() -> None:
     assert add["value"]["name"] == NAME
 
 
+@pytest.mark.parametrize(
+    "context",
+    [
+        {"runAsUser": 10099},  # a debug container that took the sensor's name
+        {"runAsUser": 61000, "runAsGroup": 10099},
+        {},  # no uid of its own: the pod's, the agent's... or not; it is not the sensor's
+    ],
+)
+def test_a_container_named_like_the_sensor_with_another_identity_counts(
+    context: dict[str, int],
+) -> None:
+    """Lb8 security m3: the name ``br-sensor-*`` can be copied by anyone who may add a debug
+    container; only the sensor's identity, uid and gid 61000 (which the stopper leaves out too),
+    leaves a container out of precondition 7."""
+    pod = _pod()
+    pod["spec"]["securityContext"] = {"runAsUser": 10010, "runAsGroup": 10010}
+    impostor = {
+        "name": f"br-sensor-{SESSION}",
+        "image": "bladerunner-pod-sensor@sha256:" + "c" * 64,
+        "securityContext": context,
+    }
+    if not context:
+        impostor["securityContext"] = {}
+        pod["spec"]["securityContext"] = {"runAsUser": 10010, "runAsGroup": 10010}
+        pod["spec"]["containers"][0]["securityContext"] = {"runAsUser": 10011, "runAsGroup": 10011}
+    pod["spec"]["ephemeralContainers"] = [impostor]
+    pod["status"]["ephemeralContainerStatuses"] = [
+        {"name": impostor["name"], "state": {"running": {}}}
+    ]
+    spy = StopperSpy(pod)
+    assert _suspend(spy) == suspend.SUSPEND_NOT_ACHIEVABLE_OTHER_UID
+    _not_written(spy)
+
+
 @pytest.mark.parametrize("phase", ["Failed", "Succeeded"])
 def test_an_ended_target_is_not_applicable(phase: str) -> None:
     """ADR-016, first amendment: an evicted target keeps its object and uid in ``Failed``; its
@@ -513,11 +548,11 @@ def test_one_stopper_at_a_time(state: dict[str, Any], kind: str) -> None:
 
 # --- the result ------------------------------------------------------------------------------
 
-EXITS = [*range(10), 1, 137, 143, 255, -1]
+EXITS = [*range(11), 1, 137, 143, 255, -1]
 
 
 def test_every_exit_code_of_the_stopper_maps_to_one_fixed_class() -> None:
-    """The total map of the stopper's codes 0-9 (``podstopper.stopper``) and of anything else."""
+    """The total map of the stopper's codes 0-10 (``podstopper.stopper``) and of anything else."""
     classes = (
         suspend.STOPPED,
         suspend.NOT_ACHIEVABLE,
@@ -544,6 +579,7 @@ def test_every_exit_code_of_the_stopper_maps_to_one_fixed_class() -> None:
         stopper.EXIT_PID1: suspend.SUSPEND_STOPPED_PID1_PAUSE,
         stopper.EXIT_OTHER_UID: suspend.SUSPEND_NOT_ACHIEVABLE_OTHER_UID,
         stopper.EXIT_ARMED: suspend.SUSPEND_NOT_HELD_WAKE_ARMED,
+        stopper.EXIT_STALE: suspend.SUSPEND_STOPPER_STALE,
         1: suspend.SUSPEND_STOPPER_EXIT_UNKNOWN,
         137: suspend.SUSPEND_STOPPER_KILLED,
         143: suspend.SUSPEND_STOPPER_EXIT_UNKNOWN,
@@ -599,8 +635,16 @@ def test_the_wait_is_bounded_by_a_named_constant_inside_the_action_deadline() ->
     """The stopper's own bound is two windows of ``DEADLINE_S`` (the passes, then the check of
     armed wakes) plus the start of its interpreter; the actuator's wait covers that, and stays
     inside the action's deadline (ADR-016 item 11)."""
-    assert 2 * stopper.DEADLINE_S < suspend.STOPPER_WAIT_S < ACTION_DEADLINE_S
+    assert 2 * stopper.DEADLINE_S < suspend.STOPPER_WAIT_S
+    assert stopper.MAX_AGE_S < suspend.STOPPER_WAIT_S  # no stopper signals once it is given up
     assert 0 < suspend.STOPPER_POLL_S <= 1
+
+
+def test_the_suspend_action_has_its_own_deadline_over_the_stoppers_wait() -> None:
+    """Lb8 review I2: the action runs the pins, the label, the isolation and its verification
+    (each within the ordinary ``ACTION_DEADLINE_S``) and then the stopper's whole wait, which the
+    suspect can force by stopping the stopper."""
+    assert suspend.STOPPER_WAIT_S + ACTION_DEADLINE_S <= SUSPEND_DEADLINE_S
 
 
 # --- what the API answers --------------------------------------------------------------------
@@ -648,6 +692,7 @@ def test_the_classes_of_the_verbs_own_codes() -> None:
         suspend.SUSPEND_STOPPER_TARGET_GONE,
         suspend.SUSPEND_STOPPER_UNCONFIRMED,
         suspend.SUSPEND_STOPPER_LIVE,
+        suspend.SUSPEND_STOPPER_STALE,
     ):
         assert code in suspend.UNVERIFIED, code
     for code in (
@@ -683,6 +728,9 @@ def _container(name: str) -> dict[str, Any]:
         f"br-stop-{SESSION}",
         "debug",
         f"br-stop-{SESSION}-1-x",
+        f"br-stop-{SESSION}-0",
+        f"br-stop-{SESSION}-4",
+        f"br-cont-{SESSION}-10",
     ],
 )
 def test_scoped_cluster_attaches_only_a_stopper_of_its_own_session(name: str) -> None:
@@ -737,3 +785,48 @@ def test_a_pod_unreadable_before_the_attach_is_a_failure_with_nothing_written(
     assert _suspend(spy) == suspend.SUSPEND_FAILED
     assert suspend.SUSPEND_FAILED in suspend.FAILED
     _not_written(spy)
+
+
+# --- what a resume can count (Lb8 security I1) ------------------------------------------------
+
+
+def _with_stoppers(*names_states: tuple[str, dict[str, Any]]) -> dict[str, Any]:
+    return _earlier(*names_states)
+
+
+@pytest.mark.parametrize(
+    "state", [{"running": {}}, {"waiting": {"reason": "ErrImageNeverPull"}}, None]
+)
+@pytest.mark.parametrize("session", [SESSION, "hs-fedcba9876543210"])
+def test_a_resume_with_a_stopper_still_live_is_not_counted_by_its_exit_0(
+    state: dict[str, Any] | None, session: str
+) -> None:
+    """A stopper the suspect stopped stays in the pod; the resume's ``SIGCONT`` wakes it too. Its
+    exit 0 alone is not a resume while any ``br-stop-*`` of the pod has not ended."""
+    pod = _with_stoppers((f"br-stop-{session}-1", state or {}))
+    if state is None:  # no status yet
+        pod["status"]["ephemeralContainerStatuses"] = []
+    assert suspend.resume_outcome(0, pod) == suspend.RESUME_STOPPER_LIVE
+
+
+def test_a_resume_that_exits_0_with_every_stopper_ended_is_resume_unverified() -> None:
+    """ADR-016 item 9: with no sensor to see it, ``SIGCONT`` counts by its exit code 0."""
+    pod = _with_stoppers(
+        (f"br-stop-{SESSION}-1", _terminated(7)), (f"br-cont-{SESSION}-1", _terminated(0))
+    )
+    assert suspend.resume_outcome(0, pod) == suspend.RESUME_UNVERIFIED
+    assert suspend.resume_outcome(0, _pod()) == suspend.RESUME_UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "result", [*range(1, 11), 137, -1, suspend.SUSPEND_STOPPER_TIMEOUT, suspend.SUSPEND_FAILED]
+)
+def test_a_resume_that_did_not_exit_0_is_not_done(result: int | str) -> None:
+    assert suspend.resume_outcome(result, _pod()) == suspend.RESUME_NOT_DONE
+
+
+def test_the_resume_codes_are_distinct_and_never_a_suspend_code() -> None:
+    codes = {suspend.RESUME_UNVERIFIED, suspend.RESUME_STOPPER_LIVE, suspend.RESUME_NOT_DONE}
+    assert len(codes) == 3
+    assert all(code.startswith("resume_") for code in codes)
+    assert suspend.RESUME_UNVERIFIED == "resume_unverified"
