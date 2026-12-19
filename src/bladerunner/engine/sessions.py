@@ -403,6 +403,8 @@ class EngineSessions:
             self._checkpoints.pop(session_id, None)
             self._extended.pop(session_id, None)
             self._sensor_statuses.pop(session_id, None)
+            with self._late_lock:  # answers a failed step left queued go with the session
+                self._late.pop(session_id, None)
             with self._revoke_lock:
                 asked = session_id in self._revoke_asked
                 self._revoke_asked.discard(session_id)
@@ -646,15 +648,6 @@ class EngineSessions:
             self._grants.regrant(session_id, until)
             return None
 
-        def record(answer: str, outcome: str) -> None:
-            scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
-            try:
-                session.record_contain_regrant(answer, outcome, until, scope)
-            except (PromotionRejected, EvidenceError) as exc:
-                logger.error(
-                    "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
-                )
-
         def over() -> bool:  # no lock and no write: the sender's thread asks it
             return session.engine_stopped() or self._clock.now() >= session.expires_at
 
@@ -668,18 +661,26 @@ class EngineSessions:
             session_id, until, wait_s=GRANT_WAIT_S, on_late=late, closed=over
         )
         if answer != QUEUED:
-            record(answer, outcome)
+            # Through the same queue as a late answer, recorded from the operator's thread: an
+            # earlier regrant's late answer is already queued, so the two keep the sender's order
+            # (R5-m1).
+            self._queue_late(session_id, (answer, outcome, until))
+            self._record_late(session_id, session)
         return answer, outcome
 
     def _hand_late(self, session_id: str, session: HuntSession, late: tuple[str, str, int]) -> None:
         """Queue a late regrant answer of the session, in the sender's order, and start a thread
         that records what is queued; it never waits for the recording (the sender calls it)."""
-        with self._late_lock:
-            self._late.setdefault(session_id, deque()).append(late)
+        self._queue_late(session_id, late)
         name = f"regrant-answer-{session_id}"
         threading.Thread(
             target=self._record_late, args=(session_id, session), name=name, daemon=True
         ).start()
+
+    def _queue_late(self, session_id: str, answer: tuple[str, str, int]) -> None:
+        """Queue a regrant answer of the session, late or direct, in the order it arrives."""
+        with self._late_lock:
+            self._late.setdefault(session_id, deque()).append(answer)
 
     def _take_late(self, session_id: str) -> list[tuple[str, str, int, dict[str, object] | None]]:
         """Every late regrant answer of the session queued so far, oldest first, with the scope
@@ -693,15 +694,34 @@ class EngineSessions:
         return taken
 
     def _record_late(self, session_id: str, session: HuntSession) -> None:
-        """Record the session's late regrant answers queued so far, in the order they were
-        queued, whichever answer's thread enters the session first (N-8). Whatever goes wrong is
-        logged with its type only and never reaches ``threading.excepthook`` (R4-m1), as when the
-        sender recorded them itself."""
+        """Record the session's regrant answers queued so far, in the order they were queued,
+        whichever thread enters the session first (N-8, R5-m1). Whatever goes wrong is logged
+        with its type and how many answers it took, never its message, and never reaches
+        ``threading.excepthook`` (R4-m1)."""
+        taken: list[int] = []
+
+        def take() -> list[tuple[str, str, int, dict[str, object] | None]]:
+            answers = self._take_late(session_id)
+            taken.append(len(answers))
+            return answers
+
         try:
-            session.record_contain_regrants(lambda: self._take_late(session_id))
+            session.record_contain_regrants(take)
         except Exception as exc:  # noqa: BLE001 - a thread of its own: nothing above it logs
+            if not taken:  # the step failed before it took them: they stay queued
+                logger.error(
+                    "%s: the contain regrant answers were left queued: %s",
+                    session_id,
+                    type(exc).__name__,
+                )
+                return
+            lost = sum(taken)
             logger.error(
-                "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
+                "%s: %d contain regrant %s not recorded: %s",
+                session_id,
+                lost,
+                "answer was" if lost == 1 else "answers were",
+                type(exc).__name__,
             )
 
     def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> tuple[str, str]:

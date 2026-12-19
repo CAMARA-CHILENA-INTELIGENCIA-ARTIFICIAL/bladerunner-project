@@ -213,7 +213,9 @@ class _Promotion:
         inside the step, so the answers several threads queued are written in the order they were
         queued, whichever thread's step runs first (N-8); a step that finds none writes nothing.
         Returns how many it wrote. ``PromotionRejected`` if the session no longer takes them, and
-        ``ValueError`` for a malformed one: what ``take`` gave is then not written."""
+        ``ValueError`` for a malformed one: what ``take`` gave is then not written. An
+        ``EvidenceError`` while writing one leaves the answers written before it written, and
+        the rest not."""
 
         def step() -> int:
             payloads = [self._contain_payload(*answer) for answer in take()]
