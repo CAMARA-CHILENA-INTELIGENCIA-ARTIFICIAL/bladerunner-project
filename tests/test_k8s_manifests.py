@@ -1282,3 +1282,11 @@ def test_the_image_ships_the_pinned_cchia_and_kubectl() -> None:
     users = [i for i, line in enumerate(lines) if line.startswith("USER ")]
     cchia_lines = [i for i, line in enumerate(lines) if "cchia" in line]
     assert cchia_lines and max(cchia_lines) < users[-1]
+
+
+def test_the_deployed_engine_runs_no_cchia_until_its_own_container() -> None:
+    """ADR-017 (Le-A security I-3): CCHIA reads hostile input once it has collectors, so it runs
+    in a container of its own (own uid, no keys, read-only root) before any deployment turns it
+    on; until then the engine's config has no ``cchia`` section and ``status`` says ``off``."""
+    engine_config = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
+    assert "cchia" not in engine_config
