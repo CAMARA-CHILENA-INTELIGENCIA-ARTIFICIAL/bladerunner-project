@@ -1250,3 +1250,64 @@ def test_the_new_isolation_policies_are_applied() -> None:
     text = (SYSTEM / "kustomization.yaml").read_text(encoding="utf-8")
     assert "- vap-quarantine-label.yaml" in text
     assert "- vap-calico-precedence.yaml" in text
+
+
+# --- TASK-034 (ADR-017): CCHIA, its venv and a pinned kubectl in the bladerunner image -------
+
+
+def _dockerfile_instructions() -> list[str]:
+    text = (ROOT / "deploy" / "images" / "bladerunner" / "Dockerfile").read_text(encoding="utf-8")
+    joined = re.sub(r"\\\r?\n", " ", text)
+    return [
+        line.strip()
+        for line in joined.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
+def test_the_image_ships_the_pinned_cchia_and_kubectl() -> None:
+    lines = _dockerfile_instructions()
+    copies = [line for line in lines if line.startswith("COPY ")]
+    vendor = [line for line in copies if "vendor" in line]
+    assert vendor == ["COPY vendor/cchia-security-skills/seguridad-ia-cchia /opt/cchia"]
+    assert "COPY requirements-cchia.txt /tmp/requirements-cchia.txt" in copies
+    lists = "COPY deploy/images/bladerunner/cchia.sha256 deploy/images/bladerunner/cchia.text"
+    assert f"{lists} /tmp/cchia-pin/" in copies
+    runs = " ".join(line for line in lines if line.startswith("RUN "))
+    # The pin is enforced by the build: the text files get the commit's LF back (only they), then
+    # every file must have the pinned blob's sha256, and nothing else may be there.
+    assert "find /opt/cchia -type f -exec" not in runs  # no blanket rewrite
+    assert "tr '\\n' '\\0' < /tmp/cchia-pin/cchia.text | xargs -0 -r sed -i 's/\\r$//'" in runs
+    assert "sha256sum --check --strict --quiet /tmp/cchia-pin/cchia.sha256" in runs
+    assert 'test "$(find . -type f | wc -l)" -eq "$(wc -l < /tmp/cchia-pin/cchia.sha256)"' in runs
+    assert 'test -z "$(find . ! -type f ! -type d)"' in runs
+    # Its own venv, without pip, from wheels only and by hash.
+    assert "python -m venv --without-pip /opt/cchia-venv" in runs
+    install = (
+        "pip --python /opt/cchia-venv/bin/python install --require-hashes --no-deps"
+        " --only-binary=:all: -r /tmp/requirements-cchia.txt"
+    )
+    assert install in runs
+    # kubectl linux-amd64: the tool lock's download, checked by its sha256, owned by root, 0755.
+    lock = json.loads((ROOT / "spikes" / "containment" / "pins.json").read_text(encoding="utf-8"))
+    pin = lock["downloads"]["kubectl-linux-amd64"]
+    digest = pin["sha256"].removeprefix("sha256:")
+    packaged = json.loads(
+        (ROOT / "src" / "bladerunner" / "cchia" / "k8s_pins.json").read_text(encoding="utf-8")
+    )
+    assert packaged["kubectl"]["linux-amd64"] == pin["sha256"]
+    assert f"urlretrieve('{pin['url']}', '/opt/cchia-bin/kubectl')" in runs
+    assert f'echo "{digest}  /opt/cchia-bin/kubectl" | sha256sum --check --strict -' in runs
+    assert "chmod 0755 /opt/cchia-bin/kubectl" in runs
+    # All of it before the last USER: root owns it, the processes cannot change it.
+    users = [i for i, line in enumerate(lines) if line.startswith("USER ")]
+    cchia_lines = [i for i, line in enumerate(lines) if "cchia" in line]
+    assert cchia_lines and max(cchia_lines) < users[-1]
+
+
+def test_the_deployed_engine_runs_no_cchia_until_its_own_container() -> None:
+    """ADR-017 (Le-A security I-3): CCHIA reads hostile input once it has collectors, so it runs
+    in a container of its own (own uid, no keys, read-only root) before any deployment turns it
+    on; until then the engine's config has no ``cchia`` section and ``status`` says ``off``."""
+    engine_config = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
+    assert "cchia" not in engine_config

@@ -31,7 +31,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bladerunner.controller.ingest import Send, SensorIngest, engine_caller
-from bladerunner.controller.operator import SIGNED_DEADLINE_S, operator_service
+from bladerunner.controller.operator import (
+    CLOSE_DEADLINE_S,
+    OPEN_DEADLINE_S,
+    SIGNED_DEADLINE_S,
+    operator_service,
+)
 from bladerunner.controller.processes import (
     CONTROL_SOCKET_MODE,
     RESOLVER_SOCKET_MODE,
@@ -128,7 +133,12 @@ def build_controller(
     ingest = SensorIngest(to_engine)
     sensors = PodSensors(client, ingest, settings.sensor_image)
     commands, forget_lost = operator_service(
-        to_engine, engine_caller(connect, SIGNED_DEADLINE_S), ingest, sensors=sensors
+        to_engine,
+        engine_caller(connect, SIGNED_DEADLINE_S),
+        ingest,
+        sensors=sensors,
+        open_send=engine_caller(connect, OPEN_DEADLINE_S),
+        close_send=engine_caller(connect, CLOSE_DEADLINE_S),
     )
     return ControllerRuntime(
         settings,

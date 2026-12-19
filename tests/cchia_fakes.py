@@ -49,6 +49,68 @@ grandchild = subprocess.Popen([sys.executable, "-c", code])
 (output / "pids.json").write_text(json.dumps([os.getpid(), grandchild.pid]))
 time.sleep(120)
 """,
+    # Keeps writing 64 KiB files until it is killed (or 120 s pass).
+    "flood": _PROLOGUE
+    + """
+end = time.monotonic() + 120
+n = 0
+while time.monotonic() < end:
+    (output / f"f{n}.bin").write_bytes(b"x" * 65536)
+    n += 1
+    time.sleep(0.005)
+""",
+    # Keeps creating empty files until it is killed (or 120 s pass): no bytes, many files.
+    "many_files": _PROLOGUE
+    + """
+end = time.monotonic() + 120
+n = 0
+while time.monotonic() < end:
+    (output / f"e{n}").touch()
+    n += 1
+    if n % 50 == 0:
+        time.sleep(0.005)
+""",
+    # Keeps writing 64 KiB files in its temp folder (TMPDIR) until it is killed.
+    "tmp_flood": _PROLOGUE
+    + """
+import tempfile
+folder = Path(tempfile.gettempdir())
+end = time.monotonic() + 120
+n = 0
+while time.monotonic() < end:
+    (folder / f"t{n}.bin").write_bytes(b"x" * 65536)
+    n += 1
+    time.sleep(0.005)
+""",
+    # Keeps writing 64 KiB files in its working directory, by relative paths, until it is killed.
+    "cwd_flood": _PROLOGUE
+    + """
+end = time.monotonic() + 120
+n = 0
+while time.monotonic() < end:
+    Path(f"c{n}.bin").write_bytes(b"x" * 65536)
+    n += 1
+    time.sleep(0.005)
+""",
+    # Keeps writing 64 KiB files in its --target until it is killed.
+    "target_flood": _PROLOGUE
+    + """
+target = Path(args[args.index("--target") + 1])
+end = time.monotonic() + 120
+n = 0
+while time.monotonic() < end:
+    (target / f"g{n}.bin").write_bytes(b"x" * 65536)
+    n += 1
+    time.sleep(0.005)
+""",
+    # Writes a 256 KiB file and the assessment of the FAKE_ASSESSMENT file, then exits 0.
+    "big_assessment": _PROLOGUE
+    + """
+source = Path(__file__).with_suffix(".json")
+(output / "assessment.json").write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+(output / "manifest.json").write_text(json.dumps({"artifacts": []}), encoding="utf-8")
+(output / "big.bin").write_bytes(b"x" * 262144)
+""",
     # Fails without writing anything.
     "fail": _PROLOGUE + "sys.exit(3)\n",
     # Writes the assessment and manifest given in the FAKE_ASSESSMENT file next to it.

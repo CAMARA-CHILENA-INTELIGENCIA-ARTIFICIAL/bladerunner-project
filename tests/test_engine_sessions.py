@@ -111,7 +111,9 @@ def _granting_sender() -> GrantSender:
     return sender
 
 
-def _sessions(tmp_path: Path, url: str, **options: Any) -> tuple[EngineSessions, CancelSender]:
+def _sessions(
+    tmp_path: Path, url: str, *, assessor: Any = None, **options: Any
+) -> tuple[EngineSessions, CancelSender]:
     sender = CancelSender(K_ACT, url, timeout_s=0.3, poll_s=0.01)
     resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
     sessions = EngineSessions(
@@ -123,6 +125,7 @@ def _sessions(tmp_path: Path, url: str, **options: Any) -> tuple[EngineSessions,
         grant_sender=_granting_sender(),
         engine_factory=make_factory(url, **options),
         promotion_verifiers=lambda session: accept_promotion,
+        assessor=assessor,
     )
     return sessions, sender
 
@@ -386,6 +389,7 @@ def test_unknown_sessions_and_status(tmp_path: Path, silent_actuator: str) -> No
     assert handlers["status"]({}) == {
         "sessions": [{"session_id": session_id, "state": "observing"}],
         "pending_revokes": [],
+        "cchia": "off",
     }
     for bad in [{"session_id": "nope", "actor": "bob"}, {"session_id": session_id}]:
         with pytest.raises(RequestRefused):
@@ -443,3 +447,173 @@ def test_the_engine_refuses_a_resolver_server_of_another_uid(
     with pytest.raises(ConnectionRefusedError):
         engine_process.controller_connector(Path("/r.sock"), 10003)()
     assert closed == [True]
+
+
+# --- TASK-034 (ADR-017 item 4): the before-pass, outside the registry's lock -----------------
+
+
+def test_the_before_pass_runs_outside_the_registry_lock(
+    tmp_path: Path, silent_actuator: str
+) -> None:
+    armed, started, release = threading.Event(), threading.Event(), threading.Event()
+    phases: list[tuple[str, str]] = []
+
+    def slow(phase: str, info: Any, recorder: Any, **limits: Any) -> tuple[str, dict[str, Any]]:
+        phases.append((phase, info.session_id))
+        if phase == "before" and armed.is_set():
+            started.set()
+            release.wait(10)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "slow"}
+
+    sessions, _ = _sessions(tmp_path, silent_actuator, assessor=slow)
+    first = _open(sessions, Mode.OBSERVE)
+    armed.set()
+    opened: list[str] = []
+    opener = threading.Thread(target=lambda: opened.append(_open(sessions, Mode.OBSERVE)))
+    opener.start()
+    try:
+        assert started.wait(5)
+        # While the second session's before-pass runs, the others are answered at once.
+        began = time.monotonic()
+        sessions.record(first, "netflow", "observation", controller_event())
+        listed = sessions.summary()
+        assert time.monotonic() - began < 2
+        assert opener.is_alive() and not opened
+        assert first in [item["session_id"] for item in listed]
+    finally:
+        release.set()
+        opener.join(10)
+    assert opened and [phase for phase, _ in phases] == ["before", "before"]
+    second = sessions.session(opened[0])
+    assert second is not None and second.state is State.OBSERVING
+
+
+def test_the_before_pass_runs_after_the_observe_grant_is_asked(
+    tmp_path: Path, silent_actuator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order: list[str] = []
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        order.append(phase)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    sessions, _ = _sessions(tmp_path, silent_actuator, assessor=assessor)
+    grant = sessions._grants.grant_observe
+    monkeypatch.setattr(
+        sessions._grants,
+        "grant_observe",
+        lambda *args, **kwargs: (order.append("grant_observe"), grant(*args, **kwargs))[1],
+    )
+    _open(sessions, Mode.OBSERVE)
+    assert order == ["grant_observe", "before"]
+
+
+def test_cchia_output_is_charged_to_the_evidence_quota_and_refused_past_it(
+    tmp_path: Path,
+) -> None:
+    from bladerunner.engine.sessions import EvidenceQuota, _ControllerRedacted
+    from bladerunner.hunt.evidence import CchiaOutputTooLarge
+    from tests.test_hunt_evidence import make_info
+
+    quota = EvidenceQuota(1 << 20)
+    store = _ControllerRedacted(tmp_path, make_info(), quota=quota)
+    output = store.cchia_output("before")
+    output.mkdir()
+    (output / "a.bin").write_bytes(b"x" * 100_000)
+    used = quota.used
+    store.add_cchia("before")
+    assert quota.used >= used + 100_000
+    output = store.cchia_output("after")
+    output.mkdir()
+    (output / "b.bin").write_bytes(b"x" * (1 << 20))
+    with pytest.raises(CchiaOutputTooLarge):
+        store.add_cchia("after")
+
+
+# --- Fix round 2 (Le-A re-reviews R-I1, R-m1): the sweep waits for the seal; abort is never busy ---
+
+
+def test_the_sweep_revokes_a_closing_session_only_after_its_after_pass_and_seal(
+    tmp_path: Path, silent_actuator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        if phase == "after":
+            started.set()
+            release.wait(10)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    sessions, _ = _sessions(tmp_path, silent_actuator, assessor=assessor)
+    revoked: list[str] = []
+    monkeypatch.setattr(sessions._grants, "revoke", revoked.append)
+    session_id = _open(sessions, Mode.OBSERVE)
+    session = sessions.session(session_id)
+    assert session is not None
+    gate, reached = threading.Event(), threading.Event()
+    redact = session._recorder.redact_observation
+
+    def held(payload: object, stop: Any = None) -> object:
+        reached.set()
+        gate.wait(10)
+        return redact(payload, stop=stop)
+
+    monkeypatch.setattr(session._recorder, "redact_observation", held)
+    observer = threading.Thread(
+        target=lambda: sessions.record(session_id, "netflow", "observation", controller_event()),
+        daemon=True,
+    )
+    observer.start()
+    assert reached.wait(5)
+    closer = threading.Thread(target=lambda: session.close(actor="alice"), daemon=True)
+    closer.start()
+    try:
+        time.sleep(0.2)
+        sessions.sweep()  # closed for its callers, its pass still to come
+        assert revoked == []
+        gate.set()
+        assert started.wait(5)
+        sessions.sweep()  # its pass runs
+        assert revoked == []
+    finally:
+        gate.set()
+        release.set()
+        observer.join(5)
+        closer.join(5)
+    assert session.manifest_sha256 is not None
+    sessions.sweep()
+    assert revoked == [session_id]
+
+
+def test_an_abort_of_another_session_is_never_busy(tmp_path: Path, silent_actuator: str) -> None:
+    """R-m1: a session whose pass begins while the registry reads its state stays listed open."""
+    sessions, _ = _sessions(
+        tmp_path,
+        silent_actuator,
+        assessor=lambda *a, **k: ("cchia_unavailable", {"status": "no_evidence", "reason": "x"}),
+    )
+    first = _open(sessions, Mode.OBSERVE)
+    second = _open(sessions, Mode.OBSERVE)
+    session = sessions.session(first)
+    assert session is not None
+    session._lock.acquire()  # a close's thread, between its operation and its pass
+    session._closing.append((Event.CLOSE, "alice", ""))
+    aborted: list[object] = []
+
+    def abort() -> None:
+        try:
+            aborted.append(sessions.abort(second, "bob"))
+        except Exception as exc:  # noqa: BLE001 - the test inspects it
+            aborted.append(exc)
+
+    aborter = threading.Thread(target=abort, daemon=True)
+    try:
+        aborter.start()
+        time.sleep(0.05)
+        session._begin_pass("after")
+        aborter.join(2)
+    finally:
+        session._end_pass()
+        session._closing.clear()
+        session._lock.release()
+    assert aborted == [State.CLOSED]

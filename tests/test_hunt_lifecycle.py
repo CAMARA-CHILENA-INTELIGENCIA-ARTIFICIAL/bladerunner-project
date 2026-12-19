@@ -18,6 +18,7 @@ EXPECTED: dict[tuple[State, Event], Transition] = {
     (S.PREPARING, E.SENSORS_READY): Transition(S.OBSERVING),
     (S.OBSERVING, E.PROPOSE): Transition(S.PROPOSAL),
     (S.PROPOSAL, E.REJECT): Transition(S.OBSERVING),
+    (S.OBSERVING, E.CLOSE): Transition(S.CLOSED),
     (S.OBSERVING, E.PROMOTE): Transition(S.OBSERVING),
     (S.PROPOSAL, E.PROMOTE): Transition(S.PROPOSAL),
     (S.PROPOSAL, E.AUTHORIZE): Transition(S.CONTAINING, enforce_only=True),
@@ -39,7 +40,7 @@ EXPECTED: dict[tuple[State, Event], Transition] = {
 
 
 def test_table_matches_the_design() -> None:
-    assert len(EXPECTED) == 21
+    assert len(EXPECTED) == 22
     assert dict(TRANSITIONS) == EXPECTED
 
 
@@ -86,6 +87,59 @@ def test_promote_is_gated() -> None:
     assert session.state is State.OBSERVING
     assert [p["reason"] for p in recorder.of_type("transition_rejected")] == [
         "promote only goes through a signed promotion"
+    ]
+
+
+def _observing(recorder: object) -> object:
+    from datetime import timedelta
+
+    from bladerunner.hunt.session import HuntSession, Scope
+    from tests.hunt_fakes import TEST_POLICY
+
+    session = HuntSession(
+        Scope(namespace="agents", kind="Pod", name="suspect-0"),
+        timedelta(minutes=30),
+        opened_by="alice",
+        open_recorder=lambda info: recorder,
+        policy=TEST_POLICY,
+    )
+    session.apply(Event.PREPARE, actor="alice")
+    session.apply(Event.SENSORS_READY, actor="alice")
+    return session
+
+
+def test_an_observing_session_can_be_closed() -> None:
+    # ADR-017 item 3: a normal close for observe, from observing only.
+    from tests.hunt_fakes import FakeRecorder
+
+    found = {key[0]: t.target for key, t in TRANSITIONS.items() if key[1] is Event.CLOSE}
+    assert found == {State.OBSERVING: State.CLOSED}
+    recorder = FakeRecorder()
+    session = _observing(recorder)
+    assert session.close(actor="alice") is State.CLOSED  # type: ignore[attr-defined]
+    assert session.state is State.CLOSED  # type: ignore[attr-defined]
+    (last,) = recorder.of_type("transition")[-1:]
+    assert (last["from"], last["event"], last["to"], last["actor"]) == (
+        "observing",
+        "close",
+        "closed",
+        "alice",
+    )
+    assert session.manifest_sha256 is not None  # type: ignore[attr-defined]
+
+
+def test_a_close_is_refused_outside_observing() -> None:
+    from bladerunner.hunt.session import TransitionRejected
+    from tests.hunt_fakes import EngineDriver, FakeRecorder
+
+    recorder = FakeRecorder()
+    session = _observing(recorder)
+    EngineDriver(session, actor="alice").apply(Event.PROPOSE, actor="alice")  # type: ignore[arg-type]
+    with pytest.raises(TransitionRejected):
+        session.close(actor="alice")  # type: ignore[attr-defined]
+    assert session.state is State.PROPOSAL  # type: ignore[attr-defined]
+    assert [p["reason"] for p in recorder.of_type("transition_rejected")] == [
+        "close is not allowed in proposal"
     ]
 
 

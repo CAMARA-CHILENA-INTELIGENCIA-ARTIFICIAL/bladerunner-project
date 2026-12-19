@@ -50,6 +50,11 @@ from bladerunner.hunt.redaction import Redacted, Redactor
 from bladerunner.hunt.redaction_worker import RedactionLost, RedactionWorker
 from bladerunner.hunt.session import SESSION_ID, EvidenceError, SessionInfo
 
+
+class CchiaOutputTooLarge(EvidenceError):
+    """A CCHIA output over its byte limit or the evidence quota: it is not hashed, never sealed."""
+
+
 _VERSION = 1
 _SESSION = "session.json"
 _MANIFEST = "manifest.json"
@@ -259,11 +264,12 @@ class EvidenceStore:
                 raise EvidenceError(f"cannot create {_CCHIA}/") from exc
             return self._path / _CCHIA / phase
 
-    def add_cchia(self, phase: str) -> dict[str, str]:
+    def add_cchia(self, phase: str, *, max_bytes: int | None = None) -> dict[str, str]:
         """Hash every file CCHIA left in ``cchia/<phase>`` into the manifest, and return them.
 
         A link, a special file or an output over the limits raises ``EvidenceError``: such an
-        output can never verify, and the caller records that CCHIA gave no evidence.
+        output can never verify, and the caller records that CCHIA gave no evidence. Files over
+        ``max_bytes`` in all, or that ``_take_cchia`` refuses, raise ``CchiaOutputTooLarge``.
         """
         _check_phase(phase)
         with self._lock:
@@ -276,8 +282,19 @@ class EvidenceStore:
                 raise EvidenceError(f"cannot read {_CCHIA}/{phase}") from exc
             if problems:
                 raise EvidenceError(f"{_CCHIA}/{phase}: not only regular files, or too many")
+            try:
+                size = sum(os.lstat(self._path / name).st_size for name in found)
+            except OSError as exc:
+                raise EvidenceError(f"cannot read {_CCHIA}/{phase}") from exc
+            if max_bytes is not None and size > max_bytes:
+                raise CchiaOutputTooLarge(f"{_CCHIA}/{phase}: over {max_bytes} bytes")
+            self._take_cchia(size)
             self._cchia.update(found)
             return dict(found)
+
+    def _take_cchia(self, size: int) -> None:
+        """Count ``size`` bytes of CCHIA output in the evidence; ``CchiaOutputTooLarge`` if they do
+        not fit. Here, nothing: a store with a quota counts them."""
 
     def chain_head(self) -> tuple[int, str]:
         """The number and SHA-256 of the last event written. Event 0 is ``session.json``."""

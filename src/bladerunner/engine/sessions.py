@@ -59,7 +59,9 @@ import logging
 import os
 import re
 import threading
+from collections import deque
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -68,19 +70,21 @@ from typing import Final
 from bladerunner.controller.wire import Handler, RequestRefused
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.events.normalizer import Limits
-from bladerunner.hunt.evidence import EvidenceStore
+from bladerunner.hunt.evidence import CchiaOutputTooLarge, EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.promotion import PromotionRejected, PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
 from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.hunt.session import (
+    Assessor,
     EvidenceError,
     ExtensionVerifier,
     HuntSession,
     LimitExceeded,
     Mode,
     Scope,
+    SessionBusy,
     SessionInfo,
 )
 from bladerunner.policy.capability import OrderTarget
@@ -291,6 +295,15 @@ class _ControllerRedacted(EvidenceStore):
         self._quota.charge(len(data))
         return digest
 
+    def _take_cchia(self, size: int) -> None:
+        try:
+            self._quota.require(size)
+        except EvidenceQuotaExceeded:
+            raise CchiaOutputTooLarge(
+                "the CCHIA output does not fit in the evidence quota"
+            ) from None
+        self._quota.charge(size)
+
     def redact_observation(
         self, payload: object, stop: Callable[[], bool] | None = None
     ) -> Redacted:
@@ -320,6 +333,7 @@ class EngineSessions:
         promotion_verifiers: Callable[[HuntSession], PromotionVerifier] | None = None,
         signer_config: str | None = None,
         evidence_quota: int = EVIDENCE_QUOTA_BYTES,
+        assessor: Assessor | None = None,
     ) -> None:
         """``extension_verifiers`` gives each session its extension verifier; without it every
         extension is denied. ``promotion_verifiers`` gives each its promotion verifier (ADR-015);
@@ -327,7 +341,10 @@ class EngineSessions:
         process loaded its signer configuration from: every session records it in
         ``session.json``.
         ``evidence_quota`` is the bytes the evidence of every session may take (see the module);
-        what is under ``evidence_root`` already counts."""
+        what is under ``evidence_root`` already counts.
+        ``assessor`` runs CCHIA before and after each session (ADR-017); the before-pass runs once
+        the session is registered and its grants asked for, outside the registry's lock. Without
+        it no session is assessed, and ``assessed`` says so."""
         if type(cancel_sender) is not CancelSender:
             raise TypeError("cancel_sender must be a CancelSender")
         if type(grant_sender) is not GrantSender:
@@ -349,12 +366,16 @@ class EngineSessions:
         # The pod sensor's statuses written from the headroom, per session (fix round 1, I2).
         self._sensor_statuses: dict[str, dict[tuple[str, str, str], str]] = {}
         self._factory = engine_factory
+        self._assessor = assessor
         self._clock = clock or SystemClock()
         self._max = max_sessions
         self._lock = threading.Lock()
         self._sessions: dict[str, tuple[HuntSession, PolicyEngine]] = {}
         self._revoke_lock = threading.Lock()
         self._revoke_asked: set[str] = set()  # aborted here, revoke already asked for
+        self._late_lock = threading.Lock()
+        # Late regrant answers not yet recorded, per session, in the sender's order (N-8).
+        self._late: dict[str, deque[tuple[str, str, int]]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -371,12 +392,19 @@ class EngineSessions:
         return _ControllerRedacted(self._root, info, quota=self._quota, clock=self._clock)
 
     def _open_ones(self) -> dict[str, tuple[HuntSession, PolicyEngine]]:
-        """The open sessions. Each one found closed is forgotten and its bindings revoked."""
-        for session_id in [i for i, (s, _) in self._sessions.items() if s.state is State.CLOSED]:
+        """The open sessions. Each one found closed is forgotten and its bindings revoked, but
+        not before its after-pass and seal: CCHIA runs within the session's rights (R-I1)."""
+        for session_id in [
+            i
+            for i, (s, _) in self._sessions.items()
+            if s.state is State.CLOSED and not s.after_pass_pending
+        ]:
             del self._sessions[session_id]
             self._checkpoints.pop(session_id, None)
             self._extended.pop(session_id, None)
             self._sensor_statuses.pop(session_id, None)
+            with self._late_lock:  # answers a failed step left queued go with the session
+                self._late.pop(session_id, None)
             with self._revoke_lock:
                 asked = session_id in self._revoke_asked
                 self._revoke_asked.discard(session_id)
@@ -430,6 +458,8 @@ class EngineSessions:
                 clock=self._clock,
                 extension_verifier_factory=self._extensions,
                 signer_config=self._signer_config,
+                assessor=self._assessor,
+                assess_before=False,  # below, without the registry's lock (ADR-017 item 4)
             )
             try:
                 engine = self._factory(
@@ -451,7 +481,18 @@ class EngineSessions:
             self._sessions[session_id] = (session, engine)
             self._grants.register(session_id, self._target_of(scope))
             self._grants.grant_observe(session_id, int(session.expires_at.timestamp()))
+        # The CCHIA before-pass may take its whole deadline: nothing else waits for it, and an
+        # abort meanwhile cancels it (ADR-017 items 4 and 6).
+        # Already logged, and the session is closed and swept; or a close's pass runs, and the
+        # close declares this one (``closed``).
+        with suppress(EvidenceError, SessionBusy):
+            session.assess_before()
         return session
+
+    @property
+    def assessed(self) -> bool:
+        """Whether the sessions run CCHIA (an assessor was given)."""
+        return self._assessor is not None
 
     def session(self, session_id: str) -> HuntSession | None:
         """The open session ``session_id``, or None."""
@@ -607,24 +648,81 @@ class EngineSessions:
             self._grants.regrant(session_id, until)
             return None
 
-        def record(answer: str, outcome: str) -> None:
-            scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
-            try:
-                session.record_contain_regrant(answer, outcome, until, scope)
-            except (PromotionRejected, EvidenceError) as exc:
-                logger.error(
-                    "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
-                )
-
         def over() -> bool:  # no lock and no write: the sender's thread asks it
             return session.engine_stopped() or self._clock.now() >= session.expires_at
 
+        def late(answer: str, outcome: str) -> None:
+            # From the sender's one thread, which never waits for a CCHIA pass of the session
+            # (N-4): the answer is queued in the sender's order and recorded from a thread of its
+            # own, handed to a pass if one runs (N-8).
+            self._hand_late(session_id, session, (answer, outcome, until))
+
         answer, outcome = self._grants.ask_regrant(
-            session_id, until, wait_s=GRANT_WAIT_S, on_late=record, closed=over
+            session_id, until, wait_s=GRANT_WAIT_S, on_late=late, closed=over
         )
         if answer != QUEUED:
-            record(answer, outcome)
+            # Through the same queue as a late answer, recorded from the operator's thread: an
+            # earlier regrant's late answer is already queued, so the two keep the sender's order
+            # (R5-m1).
+            self._queue_late(session_id, (answer, outcome, until))
+            self._record_late(session_id, session)
         return answer, outcome
+
+    def _hand_late(self, session_id: str, session: HuntSession, late: tuple[str, str, int]) -> None:
+        """Queue a late regrant answer of the session, in the sender's order, and start a thread
+        that records what is queued; it never waits for the recording (the sender calls it)."""
+        self._queue_late(session_id, late)
+        name = f"regrant-answer-{session_id}"
+        threading.Thread(
+            target=self._record_late, args=(session_id, session), name=name, daemon=True
+        ).start()
+
+    def _queue_late(self, session_id: str, answer: tuple[str, str, int]) -> None:
+        """Queue a regrant answer of the session, late or direct, in the order it arrives."""
+        with self._late_lock:
+            self._late.setdefault(session_id, deque()).append(answer)
+
+    def _take_late(self, session_id: str) -> list[tuple[str, str, int, dict[str, object] | None]]:
+        """Every late regrant answer of the session queued so far, oldest first, with the scope
+        of a grant; none is left queued. Called inside the session's step."""
+        with self._late_lock:
+            queued = self._late.pop(session_id, deque())
+        taken: list[tuple[str, str, int, dict[str, object] | None]] = []
+        for answer, outcome, until in queued:
+            scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
+            taken.append((answer, outcome, until, scope))
+        return taken
+
+    def _record_late(self, session_id: str, session: HuntSession) -> None:
+        """Record the session's regrant answers queued so far, in the order they were queued,
+        whichever thread enters the session first (N-8, R5-m1). Whatever goes wrong is logged
+        with its type and how many answers it took, never its message, and never reaches
+        ``threading.excepthook`` (R4-m1)."""
+        taken: list[int] = []
+
+        def take() -> list[tuple[str, str, int, dict[str, object] | None]]:
+            answers = self._take_late(session_id)
+            taken.append(len(answers))
+            return answers
+
+        try:
+            session.record_contain_regrants(take)
+        except Exception as exc:  # noqa: BLE001 - a thread of its own: nothing above it logs
+            if not taken:  # the step failed before it took them: they stay queued
+                logger.error(
+                    "%s: the contain regrant answers were left queued: %s",
+                    session_id,
+                    type(exc).__name__,
+                )
+                return
+            lost = sum(taken)
+            logger.error(
+                "%s: %d contain regrant %s not recorded: %s",
+                session_id,
+                lost,
+                "answer was" if lost == 1 else "answers were",
+                type(exc).__name__,
+            )
 
     def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> tuple[str, str]:
         """Promote the session to ``enforce`` with a signed ``promote_enforce`` approval
@@ -760,7 +858,11 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
         return {"state": state.value}
 
     def status(args: Mapping[str, object]) -> object:
-        return {"sessions": sessions.summary(), "pending_revokes": sessions.pending_revokes()}
+        return {
+            "sessions": sessions.summary(),
+            "pending_revokes": sessions.pending_revokes(),
+            "cchia": "on" if sessions.assessed else "off",  # off: no session is assessed (ADR-017)
+        }
 
     def sensor_status(args: Mapping[str, object]) -> object:
         if set(args) != {"session_id", "sensor", "status", "reason"}:
@@ -798,10 +900,45 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
             raise RequestRefused("evidence_quota") from None
         return {"citation": citation}
 
-    return {
-        "session.record": record,
-        "session.sensor_status": sensor_status,
-        "session.sensor_attached": sensor_attached,
-        "session.abort": abort,
-        "status": status,
-    }
+    return busy_as_a_code(
+        {
+            "session.record": record,
+            "session.sensor_status": sensor_status,
+            "session.sensor_attached": sensor_attached,
+            "session.abort": abort,
+            "status": status,
+        }
+    )
+
+
+SESSION_BUSY = "session_busy"
+
+
+def _from_busy(error: BaseException | None) -> bool:
+    """Whether ``error`` is a ``SessionBusy``, or was raised from one or while one was handled
+    (``__cause__`` and ``__context__``, ``from None`` included): any error raised while handling
+    a refusal of a pass is answered ``session_busy`` too, which a caller may always retry."""
+    seen = 0
+    while error is not None and seen < 16:  # the chain is short; never loop on a cycle
+        if isinstance(error, SessionBusy):
+            return True
+        error, seen = error.__cause__ or error.__context__, seen + 1
+    return False
+
+
+def busy_as_a_code(handlers: Mapping[str, Handler]) -> dict[str, Handler]:
+    """``handlers``, answering ``session_busy`` for a call refused because the session runs its
+    CCHIA pass (``SessionBusy``, ADR-017 item 4), whatever code the handler made of it."""
+
+    def wrap(handler: Handler) -> Handler:
+        def answered(args: Mapping[str, object]) -> object:
+            try:
+                return handler(args)
+            except Exception as exc:
+                if _from_busy(exc):
+                    raise RequestRefused(SESSION_BUSY) from None
+                raise
+
+        return answered
+
+    return {kind: wrap(handler) for kind, handler in handlers.items()}

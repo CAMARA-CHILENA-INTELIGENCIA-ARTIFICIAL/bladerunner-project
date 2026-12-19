@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -70,7 +70,7 @@ def test_an_enforce_open_is_refused_with_a_fixed_code(
     named = rig.policy.version if policy == "loaded" else policy
     args = {**OPEN, **changes, "mode": "enforce", "policy": named}
     assert refused(rig, "session.open", **args) == "open_is_observe_only"
-    assert rig.call("status") == {"sessions": [], "pending_revokes": []}
+    assert rig.call("status") == {"sessions": [], "pending_revokes": [], "cchia": "off"}
     assert not rig.root.exists() or not list(rig.root.iterdir())
     assert rig.grants.outcomes() == []  # no grant_observe either
 
@@ -143,6 +143,21 @@ def test_opening_grants_observe_on_the_target(rig: OperatorRig) -> None:
 # --- hunt status, abort and close ---------------------------------------------------------
 
 
+def test_close_before_observing_is_still_an_abort(rig: OperatorRig) -> None:
+    opened = rig.call("session.open", **OPEN, mode="observe", policy=None)
+    session_id = opened["session_id"]
+    assert rig.call("session.close", session_id=session_id, actor="alice") == {
+        "state": "closed",
+        "closed_by": "close",
+    }
+    (closed,) = [t for t in rig.events(session_id, "transition") if t["event"] == "abort"]
+    assert (closed["from"], closed["actor"], closed["detail"]) == (
+        "preparing",
+        "alice",
+        CLOSE_DETAIL,
+    )
+
+
 @pytest.mark.parametrize("kind", ["session.status", "proposals.list", "session.sensors_ready"])
 def test_an_unknown_or_malformed_session_is_refused(rig: OperatorRig, kind: str) -> None:
     assert refused(rig, kind, session_id="hs-0000000000000000") == "no_session"
@@ -150,15 +165,18 @@ def test_an_unknown_or_malformed_session_is_refused(rig: OperatorRig, kind: str)
     assert refused(rig, kind, session_id=1) == "bad_request"
 
 
-def test_close_closes_an_idle_session_and_revokes(rig: OperatorRig) -> None:
+def test_close_of_an_observing_session_is_a_close_not_an_abort(rig: OperatorRig) -> None:
+    # ADR-017 item 3: the lifecycle's close, so the after-pass runs; the answer is unchanged.
     session_id = rig.start("observe")
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
     }
     assert rig.sessions.session(session_id) is None
-    (closed,) = [t for t in rig.events(session_id, "transition") if t["event"] == "abort"]
-    assert (closed["actor"], closed["detail"]) == ("alice", CLOSE_DETAIL)
+    transitions = rig.events(session_id, "transition")
+    assert not [t for t in transitions if t["event"] == "abort"]
+    closed = transitions[-1]
+    assert (closed["from"], closed["event"], closed["actor"]) == ("observing", "close", "alice")
     assert session_id in rig.grants.pending_revokes() or rig.grants.pending_revokes() == []
     assert refused(rig, "session.close", session_id=session_id, actor="alice") == "no_session"
 
@@ -523,9 +541,11 @@ def test_a_session_that_vanishes_mid_command_is_no_session(
     rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session_id = rig.start("observe")
+    # A close in preparing is still an abort (ADR-017 item 3), the call that can find it gone.
+    preparing = rig.call("session.open", **OPEN, mode="observe", policy=None)["session_id"]
     monkeypatch.setattr(rig.sessions, "abort", _boom(KeyError(session_id)))
     monkeypatch.setattr(rig.sessions, "extend", _boom(KeyError(session_id)))
-    assert refused(rig, "session.close", session_id=session_id, actor="alice") == "no_session"
+    assert refused(rig, "session.close", session_id=preparing, actor="alice") == "no_session"
     assert (
         refused(
             rig,
@@ -698,7 +718,7 @@ def test_what_the_controller_relays_unsigned_only_ever_grants_observe(signed: Op
 def test_an_open_on_anything_but_a_pod_is_refused(rig: OperatorRig, kind: str) -> None:
     args = {**OPEN, "kind": kind, "mode": "observe", "policy": None}
     assert refused(rig, "session.open", **args) == "not_a_pod"
-    assert rig.call("status") == {"sessions": [], "pending_revokes": []}
+    assert rig.call("status") == {"sessions": [], "pending_revokes": [], "cchia": "off"}
     assert _grant_actions(rig) == set()
 
 
@@ -811,3 +831,175 @@ def test_the_extend_reply_says_what_the_contain_regrant_answered(
         signatures=["-----BEGIN SSH SIGNATURE-----\nx\n-----END SSH SIGNATURE-----\n"],
     )
     assert {k: v for k, v in answer.items() if k != "expires_at"} == reply
+
+
+# --- Fix round (Le-A reviews I1/I-1, M8): session_busy, and the read-state/close race ---
+
+
+def test_calls_on_a_session_being_assessed_answer_session_busy_at_once(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from tests.test_cchia_session import BlockingAssessor
+
+    assessor = BlockingAssessor()
+    rig = OperatorRig(tmp_path, assessor=assessor)
+    try:
+        session_id = rig.start("observe")
+        closing = threading.Thread(
+            target=lambda: rig.call("session.close", session_id=session_id, actor="alice"),
+            daemon=True,
+        )
+        closing.start()
+        assert assessor.started.wait(5)
+        calls: dict[str, dict[str, object]] = {
+            "session.record": {
+                "session_id": session_id,
+                "source": "process",
+                "type": "log",
+                "event": {"n": 1},
+            },
+            "session.sensor_status": {
+                "session_id": session_id,
+                "sensor": f"br-sensor-{session_id}",
+                "status": "DEGRADED",
+                "reason": "sequence_gap",
+            },
+            "session.close": {"session_id": session_id, "actor": "bob"},
+            "session.extension_request": {"session_id": session_id, "actor": "bob", "extra_s": 60},
+            "session.promotion_request": {"session_id": session_id, "actor": "bob"},
+        }
+        for op, args in calls.items():
+            began = time.monotonic()
+            assert refused(rig, op, **args) == "session_busy", op
+            assert time.monotonic() - began < 0.5, op
+        rig.call("session.abort", session_id=session_id, actor="bob")
+        closing.join(5)
+        assert not closing.is_alive()
+    finally:
+        rig.close()
+
+
+def test_a_close_that_loses_the_race_with_a_proposal_falls_back_to_the_abort(
+    rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.hunt.session import TransitionRejected
+
+    session_id = rig.start("observe")
+    session = rig.sessions.session(session_id)
+    assert session is not None
+
+    def moved_on(**_: object) -> NoReturn:
+        raise TransitionRejected("close is not allowed in proposal")
+
+    monkeypatch.setattr(session, "close", moved_on)
+    assert rig.call("session.close", session_id=session_id, actor="alice") == {
+        "state": "closed",
+        "closed_by": "close",
+    }
+    last = rig.events(session_id, "transition")[-1]
+    assert (last["event"], last["actor"]) == ("abort", "alice")
+
+
+# --- Fix round 2 (Le-A re-review R-I1): a close past its wait answers close_deadline ---
+
+
+def test_a_close_past_its_wait_answers_close_deadline(
+    rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.hunt.session import CloseDeadline
+
+    session_id = rig.start("observe")
+    session = rig.sessions.session(session_id)
+    assert session is not None
+
+    def late(**_: object) -> NoReturn:
+        raise CloseDeadline("the observations in progress did not end in time")
+
+    monkeypatch.setattr(session, "close", late)
+    assert refused(rig, "session.close", session_id=session_id, actor="alice") == "close_deadline"
+
+
+# --- Fix round 3 (Le-A re-review 3: R3-m1, R3-m4) ---
+
+
+def test_a_conclude_past_its_wait_answers_close_deadline(
+    tmp_path: Path, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-m4: the conclude branch of ``hunt close`` maps ``CloseDeadline`` too."""
+    from bladerunner.hunt.session import CloseDeadline
+
+    rig = OperatorRig(tmp_path, approval_keys, checker=FakeContainmentChecker())
+    try:
+        session_id = rig.start()
+        proposal_id = rig.propose(session_id)
+        request = rig.call(
+            "proposals.show", session_id=session_id, proposal_id=proposal_id, actor="carol"
+        )["request"]
+        rig.call(
+            "proposals.submit_approval",
+            session_id=session_id,
+            proposal_id=proposal_id,
+            request=request,
+            signatures=rig.sign(request, "carol@security", "dave@security"),
+        )
+        engine = rig.sessions.engine(session_id)
+        monkeypatch.setattr(engine, "conclude", _boom(CloseDeadline("observations in progress")))
+        assert refused(rig, "session.close", session_id=session_id, actor="alice") == (
+            "close_deadline"
+        )
+    finally:
+        rig.close()
+
+
+def test_a_second_close_while_the_first_waits_is_busy_and_never_cancels_its_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-m1: a close queued behind an observation keeps its after-pass; a second ``hunt close``
+    meanwhile answers ``session_busy``, as it does during a direct close's pass, and is never
+    turned into an abort that cancels that pass."""
+    import threading
+    import time
+
+    from tests.test_cchia_session import SpyAssessor
+
+    assessor = SpyAssessor()
+    rig = OperatorRig(tmp_path, assessor=assessor)
+    try:
+        session_id = rig.start("observe")
+        session = rig.sessions.session(session_id)
+        assert session is not None
+        gate, reached = threading.Event(), threading.Event()
+        real = session._recorder.redact_observation
+
+        def held(payload: object, stop: Any = None) -> object:
+            reached.set()
+            gate.wait(10)
+            return real(payload, stop=stop)
+
+        monkeypatch.setattr(session._recorder, "redact_observation", held)
+        observer = threading.Thread(
+            target=lambda: session.record("process", "log", {}), daemon=True
+        )
+        observer.start()
+        assert reached.wait(5)
+        first: list[object] = []
+        closing = threading.Thread(
+            target=lambda: first.append(
+                rig.call("session.close", session_id=session_id, actor="alice")
+            ),
+            daemon=True,
+        )
+        closing.start()
+        time.sleep(0.2)
+        assert session.after_pass_pending
+        assert refused(rig, "session.close", session_id=session_id, actor="bob") == "session_busy"
+        assert not session._assess_cancel.is_set()
+        gate.set()
+        closing.join(10)
+        observer.join(5)
+        assert first == [{"state": "closed", "closed_by": "close"}]
+        assert assessor.phases == ["before", "after"]
+        assert assessor.limits[-1]["cancel"].is_set() is False
+    finally:
+        rig.close()

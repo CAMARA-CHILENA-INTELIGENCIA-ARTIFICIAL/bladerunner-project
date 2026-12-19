@@ -28,4 +28,10 @@ dist/
 build/
 **/*.egg-info
 .cchia-venv/
+.tools/
 vendor/
+# CCHIA's skill folder ships in the bladerunner image (ADR-017); nothing generated inside it.
+!vendor/cchia-security-skills/seguridad-ia-cchia/
+vendor/**/__pycache__
+vendor/**/*.pyc
+vendor/**/.env*
