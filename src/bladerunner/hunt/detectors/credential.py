@@ -8,12 +8,16 @@ credential path in an argv of a program the workload is not expected to read it 
 
 Honeytokens are named by path and endpoint, never by value: values are redacted before they are
 stored. The argv is the suspect's text: it is only compared with the profile. Each item is split
-at shell and list separators; a piece that is an absolute path is compared, a relative piece
-with a ``/`` (``./token``, ``secrets/x``) is resolved against the process's folder (``cwd``) when
-the command line does not change it. A word without ``/`` is never joined with the folder: it may
-be a subcommand (``kubectl run`` from ``/`` is not ``/run``). It is a gap when it could end in a
-known path, so ``cat token`` inside the service account folder is no answer, not a hit. The
-parts of a URL (``http://host:8080/v1/x``) are not resolved against the folder either. A path
+at shell and list separators (a relative path right after ``@`` is a piece too); a piece that is
+an absolute path is compared. When the command line does not change the process's folder
+(``cwd``), a relative piece with a ``/`` (``./token``, ``secrets/x``), ``.`` and ``..`` are
+resolved against it and compared. A word without ``/`` may be a subcommand (``kubectl run`` from
+``/`` is not ``/run``): joined with the folder, it is a gap when it is a known path or inside one
+(``cat token`` or ``kubectl run`` inside the service account folder is no answer), or when it is a
+shell pattern that could match one, and says nothing when it is only above one. The cost: a
+folder name only above a known path (``cp -r kubernetes.io`` from ``/var/run/secrets``) is not
+read as an access. The text of a URL (``http://host:8080/v1/x``) is never joined with the folder;
+the rest of its item is. A path
 names a credential or a honeytoken when it is that path, under it, or a folder above it (copying
 or searching a folder reads what is in it), except ``/`` and ``/var``, which are a gap. A path without a normal form, a relative piece that
 cannot be resolved and could end in a known path, a known path inside an item it cannot split,
@@ -23,8 +27,10 @@ a redacted item (``argv_redacted``) and a wrapper or interpreter whose command i
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections.abc import Iterable
+from fnmatch import fnmatchcase
 
 from bladerunner.hunt.detectors.base import Findings, Target, in_window, select_workload
 from bladerunner.hunt.detectors.command import basename, exec_items, redacted, resolve
@@ -44,7 +50,7 @@ RULES = (
 _RUN = "/var/run/"
 _TOO_WIDE = frozenset({"/", "/var"})  # normal forms: a parent folder this wide is a gap
 _SEPARATORS = re.compile(r"[\s;&|:,='\"()<>`]+")
-_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")  # a URL's parts are not relative to the folder
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s;&|'\"()<>`,]*")  # not relative to the folder
 
 
 def evaluate(
@@ -103,13 +109,20 @@ def _net(
 
 def _pieces(item: str) -> list[str]:
     """The pieces of an item that may name a path: the item itself and its parts between shell
-    and list separators, ``@`` dropped before a ``/``."""
+    and list separators, a leading ``@`` dropped, and the text after an ``@`` inside a part
+    (``-d@token``)."""
     pieces = [item, *_SEPARATORS.split(item)]
     seen: list[str] = []
     for piece in pieces:
-        piece = piece[1:] if piece.startswith("@/") else piece
-        if piece and piece not in seen:
-            seen.append(piece)
+        if piece.startswith("@"):
+            candidates = [piece[1:]]
+        elif "@" in piece:
+            candidates = [piece, piece.split("@", 1)[1]]
+        else:
+            candidates = [piece]
+        for candidate in candidates:
+            if candidate.strip() and candidate not in seen:
+                seen.append(candidate)
     return seen
 
 
@@ -125,11 +138,40 @@ def _known_paths(profile: DetectorProfile) -> list[str]:
 
 
 def _could_end_in_known(piece: str, profile: DetectorProfile) -> bool:
+    """Whether a relative ``piece`` that cannot be resolved could be a known path or, for a
+    ``prefix`` credential path, could be under one (``kubernetes.io/serviceaccount/token``)."""
     parts = [part for part in piece.split("/") if part not in ("", ".", "..")]
     if not parts:
         return False
     tail = "/" + "/".join(parts)
-    return any(path.endswith(tail) for path in _known_paths(profile))
+    if any(path.endswith(tail) for path in _known_paths(profile)):
+        return True
+    for known in profile.credential_paths:
+        if known.match != "prefix":
+            continue
+        segments = known.path.strip("/").split("/")
+        for count in range(1, min(len(segments), len(parts)) + 1):
+            if parts[:count] == segments[-count:]:
+                return True
+    return False
+
+
+def _word_names_known(word: str, folder: str, profile: DetectorProfile) -> bool:
+    """Whether ``word`` (no ``/``) in the normal ``folder`` is a known path or inside one, or is a
+    shell pattern that could match one."""
+    joined = folder.rstrip("/") + "/" + word
+    normal = normalize_path(joined)
+    if normal is not None:
+        honey = any(normal == path for h in profile.honeytokens for path in h.paths)
+        return honey or any(known.matches(normal) for known in profile.credential_paths)
+    if any(known.matches(folder) for known in profile.credential_paths):
+        return True  # a pattern inside a credential folder
+    for path in _known_paths(profile):
+        if _above_or_at(folder, path) and path != folder:
+            entry = path[len(folder.rstrip("/")) + 1 :].split("/")[0]
+            if fnmatchcase(entry, word):
+                return True
+    return False
 
 
 def _exec(
@@ -151,8 +193,11 @@ def _exec(
         if item is None or redacted(item):
             continue
         spoke = False
-        folder = None if _URL.search(item) else cwd
-        for piece in _pieces(item):
+        urls = _URL.findall(item)
+        rest = _URL.sub(" ", item) if urls else item
+        work = [(piece, cwd) for piece in _pieces(rest)]
+        work += [(piece, None) for url in urls for piece in _pieces(url)]
+        for piece, folder in work:
             if index == 0 and not piece.startswith("/"):
                 continue  # the program is found on the PATH, not in the folder
             spoke = _piece(event, piece, folder, program, profile, workload, findings) or spoke
@@ -179,10 +224,17 @@ def _piece(
         return _path(event, piece, program, profile, workload, findings)
     if piece.startswith("-"):
         return False
-    if "/" in piece and cwd is not None and cwd.startswith("/"):
-        joined = cwd.rstrip("/") + "/" + piece
+    folder = None if cwd is None else normalize_path(cwd)
+    if folder is not None and piece in (".", ".."):
+        here = folder if piece == "." else posixpath.dirname(folder)
+        return _path(event, here, program, profile, workload, findings)
+    if folder is not None and "/" in piece:
+        joined = folder.rstrip("/") + "/" + piece
         if normalize_path(joined) is not None:
             return _path(event, joined, program, profile, workload, findings)
+    elif folder is not None and _word_names_known(piece, folder, profile):
+        findings.gap("argv_incomplete", event)  # a word may be a subcommand: no answer
+        return True
     if _could_end_in_known(piece, profile):
         findings.gap("argv_incomplete", event)
         return True

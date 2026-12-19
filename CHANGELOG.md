@@ -428,12 +428,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `deploy/kind/up.sh` deletes the earlier names of each one once the pods run on the new ones.
 
 ### Security
-- `cred_out_of_pattern` no longer joins a word without `/` with the process's folder (`cwd`): a
-  subcommand such as `kubectl run` or `docker run` run from `/` or `/var` was read as `/run`, that
-  is `/var/run`, a folder above the honeytoken, and gave `honeytoken_path`. Such a word is a gap
-  only when it could end in a known path (`cat token` in the service account folder is now no
-  answer, not a hit), and the parts of a URL are not resolved against the folder. Latent: the pod
-  sensor sends no `cwd` yet (TASK-026).
+- `cred_out_of_pattern` no longer reads a word without `/` as a path in the process's folder
+  (`cwd`): a subcommand such as `kubectl run` or `docker run` run from `/` or `/var` was read as
+  `/run`, that is `/var/run`, a folder above the honeytoken, and gave `honeytoken_path`. Joined with
+  the folder, such a word is now a gap when it is a known path or inside one, or a shell pattern
+  that could match one, and says nothing when it is only above one. `.`, `..` and pieces with `/`
+  are still resolved against the folder; only a URL's own text is not, and a relative path right
+  after `@` (`-d@token`, `-F f=@dir/token`) is read like any other piece. Latent: the pod sensor
+  sends no `cwd` yet (TASK-026).
 - A Role with only the contain mode label, made by anyone who may create Roles in a huntable
   namespace, could block every contain grant there; admission now refuses it unless the granter
   makes it (measured on kind).
