@@ -93,7 +93,7 @@ from bladerunner.hunt.assessment import Assessor, SessionLock, _Assessment
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.corroborations import DECLARED_BY, PROPOSER, corroborations_sha256
-from bladerunner.hunt.engine_gate import _EngineGate
+from bladerunner.hunt.engine_gate import ENGINE_TYPES, _EngineGate
 from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.gate import CancelToken, EngineBinding
@@ -129,13 +129,10 @@ _SESSION_TYPES = (
     "approval_accepted",
     "approval_rejected",
     "approval_rejections_suppressed",
-    "policy_decision",
-    "containment_verified",
-    "containment_unverified",
-    "containment_active",
     "cchia_assessment",
     "cchia_unavailable",
     "observation_gap",
+    *ENGINE_TYPES,
     *PROMOTION_TYPES,
 )
 
@@ -1367,6 +1364,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
         }
         citation = self._write(source, type, redacted, observed=observed)
         self._citations.add(citation)
+        self._note_inventory((source, type), citation, redacted, accepted)
         self._observing.pop(ticket)  # after it, so that an interruption leaves a trace
         return citation
 

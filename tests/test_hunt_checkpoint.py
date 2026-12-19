@@ -537,6 +537,7 @@ RESERVED = [
     "approval_rejected",
     "approval_rejections_suppressed",
     "policy_decision",
+    "pre_action_evidence",
     "containment_verified",
     "containment_active",
     "limit_exceeded",

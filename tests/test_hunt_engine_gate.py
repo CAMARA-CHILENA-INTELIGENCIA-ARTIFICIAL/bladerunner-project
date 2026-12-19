@@ -528,7 +528,9 @@ def test_a_signed_decision_settles_its_approvals_in_the_same_step() -> None:
     assert gate.recorder.of_type("transition")[-1]["approval_seqs"] == accepted
     assert len(accepted) == 2
     assert nonces.spent == {"n1", "n2"}
-    assert gate.types()[-3:] == ["approval_accepted", "approval_accepted", "transition"]
+    assert gate.types()[-4:] == [
+        "approval_accepted", "approval_accepted", "pre_action_evidence", "transition",
+    ]  # fmt: skip
 
 
 def test_a_signed_decision_without_approvals_is_refused_and_so_is_the_reverse() -> None:

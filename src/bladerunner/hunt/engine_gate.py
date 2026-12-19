@@ -26,6 +26,13 @@ from bladerunner.hunt.gate import (
     possibly_applied,
 )
 from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.pre_action import (
+    INVENTORY,
+    PRE_ACTION_EVIDENCE,
+    Inventory,
+    pre_action_payload,
+    read_inventory,
+)
 
 if TYPE_CHECKING:
     import threading
@@ -54,10 +61,21 @@ SUSPENSIONS: Final = frozenset(
     {"verified", "not_achievable", "not_applicable", "failed", "not_attempted", "unverified"}
 )
 _AFTER_RUNG_1: Final = {"rung": 2, "action": "isolate_network"}
+# The events these steps write: the session reserves them, so no sensor can.
+ENGINE_TYPES: Final = (
+    "policy_decision",
+    PRE_ACTION_EVIDENCE,
+    "containment_verified",
+    "containment_unverified",
+    "containment_active",
+)
 
 
 class _EngineGate:
     """The steps of the bound policy engine. Mixed into ``HuntSession``, which holds the state."""
+
+    # The pod sensor's last inventory, which ``authorize`` cites (``hunt.pre_action``).
+    _inventory: Inventory | None = None
 
     if TYPE_CHECKING:  # what the session defines
         _lock: threading.RLock
@@ -216,7 +234,9 @@ class _EngineGate:
         that it is for the current proposal and policy, and that it has approvals exactly when
         it needs a signature. Then ``gate`` (the engine's checks of time) runs with the session
         as it is, each approval is settled as ``settle_approval`` does (nonce spent,
-        ``approval_accepted`` written), and ``authorize`` is taken with the decision id, the seq
+        ``approval_accepted`` written), ``pre_action_evidence`` says what the pod held by the pod
+        sensor's last inventory, or ``no_evidence`` (ADR-016 item 10; ``hunt.pre_action``), and
+        ``authorize`` is taken with the decision id, the seq
         of each ``approval_accepted`` and the transition count. Any failure raises
         ``TransitionRejected`` with nothing authorized, and the decision is spent once its MAC
         checks out.
@@ -482,6 +502,18 @@ class _EngineGate:
             self._apply_ttl()
         return decision
 
+    def _note_inventory(
+        self,
+        pair: tuple[str, str],
+        citation: str,
+        stored: object,
+        accepted: Mapping[str, object],
+    ) -> None:
+        """Keep what an observation just stored says, if it is an inventory of the pod sensor."""
+        if pair == INVENTORY:
+            now = self._clock.monotonic()
+            self._inventory = read_inventory(citation, stored, accepted, now)
+
     def _engine_authorize(
         self,
         binding: object,
@@ -522,6 +554,10 @@ class _EngineGate:
             "decision_transitions": fields["transitions"],
             "approval_seqs": accepted,
         }
+        held = pre_action_payload(
+            decision_id, self._inventory, self._clock.now(), self._clock.monotonic()
+        )
+        self._write(_session._SESSION, PRE_ACTION_EVIDENCE, held)
         self._advance(Event.AUTHORIZE, actor, decision_id, extra=extra)
         self._apply_ttl()
         reached = self._reached(Event.AUTHORIZE)

@@ -36,8 +36,9 @@ goes through the session's gated methods, which check its MAC'd decisions:
   ``policy_decision`` with outcome ``reject`` and raises ``ProposalRejected``;
 * ``decide`` checks each approval without spending it, runs ``evaluate`` on what the session
   recorded and records the decision (a ``reject`` also closes the proposal);
-* ``execute`` checks the decision again, settles its approvals and authorizes in one step under
-  the session's lock, then calls the one actuator of the action, outside the lock, with a one-use
+* ``execute`` checks the decision again, settles its approvals, writes ``pre_action_evidence``
+  (the pod sensor's last inventory, or ``no_evidence``: ADR-016 item 10) and authorizes in one step
+  under the session's lock, then calls the one actuator of the action, outside the lock, with a one-use
   capability (and, when the engine holds ``K_act``, the order signed for the actuator process,
   ADR-014), and records ``action_finished`` whatever the actuator did;
 * before an action that isolates (``ISOLATING_ACTIONS``), ``execute`` settles the form of the
@@ -1144,8 +1145,8 @@ class PolicyEngine:
         checks the decision again, the TTL, the deadlines, that no transition happened since,
         and that the approval is still valid on both clocks (until ``expires_at`` and
         ``issued_mono`` + the policy's validity for a signed decision; 60 s from both issue
-        times for an unsigned one); it settles each approval (nonce spent, ``approval_accepted``)
-        and takes ``authorize``. Any failure raises ``DecisionRefused`` with nothing executed; an
+        times for an unsigned one); it settles each approval (nonce spent, ``approval_accepted``),
+        writes ``pre_action_evidence`` (``hunt.pre_action``) and takes ``authorize``. Any failure raises ``DecisionRefused`` with nothing executed; an
         evidence failure, which closes the session, is ``session_closed``.
 
         Then the actuator of the action gets an order with a one-use capability, outside the

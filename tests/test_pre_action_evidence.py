@@ -200,7 +200,7 @@ def test_a_refused_decision_writes_no_pre_action_evidence() -> None:
     rig = Rig()
     record = rig.engine.propose(rig.proposal())
     decision = rig.engine.decide(record.proposal_id)
-    rig.clock.advance(seconds=61)  # past an unsigned decision's validity
+    rig.clock.advance(timedelta(seconds=61))  # past an unsigned decision's validity
     with pytest.raises(DecisionRefused):
         rig.engine.execute(decision)
     assert rig.recorder.of_type(STAMP) == []
