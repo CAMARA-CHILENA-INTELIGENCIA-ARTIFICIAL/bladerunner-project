@@ -60,9 +60,8 @@ def test_the_after_pass_margin_leaves_room_for_the_seal() -> None:
 def test_a_pass_holds_its_cleanups_within_its_own_deadline() -> None:
     """ADR-017, amendment 1, point 6: the container's cleanup and the engine's discard come out of
     the run's deadline, so a pass never takes more than what the relays above count for it."""
-    from bladerunner.cchia.remote import MIN_RUN_S, run_budget
-
     from bladerunner.cchia import DISCARD_S
+    from bladerunner.cchia.remote import MIN_RUN_S, run_budget
     from bladerunner.cchia.runner import CLEANUP_S
     from bladerunner.controller.settings import MIN_PASS_DEADLINE_S
 
@@ -89,7 +88,7 @@ def test_hunt_start_still_covers_the_before_pass() -> None:
     )
     # The before-pass waits for its token and its turn within its own deadline, which the open's
     # relay already counts (test_the_worst_before_pass_ends_within_its_deadline).
-    assert worst == 125.0
+    assert worst == 140.0
     assert ctl.START_DEADLINE_S >= worst + 2 * DEFAULT_DEADLINE_S
 
 

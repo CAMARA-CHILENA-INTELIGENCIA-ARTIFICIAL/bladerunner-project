@@ -41,8 +41,8 @@ cancel, so an abort never waits for a walk; each walk stops as soon as it is ove
 reads more than ``max_output_files`` entries. A folder it cannot read counts as over the limit:
 what was not read is never "empty". Past either limit the run is killed (``output_too_large``).
 The limit is still soft between two measures, and a process that escaped the tree could write
-after the last one: the store measures the output again when it hashes it, and e4's own container
-adds a volume limit. The folder of the run is removed within ``CLEANUP_S`` (``remove_tree``); what is
+after the last one: the store measures the output again when it hashes it, and CCHIA's own container
+(``cchia.container``) adds a limit to each volume. The folder of the run is removed within ``CLEANUP_S`` (``remove_tree``); what is
 left past it is logged.
 """
 
@@ -111,6 +111,7 @@ class CchiaConfig:
     collector_timeout_s: int = 30
     collectors: tuple[str, ...] = ()
     kubeconfig: Path | None = None
+    work_root: Path | None = None  # where the run's folder is made; the system's temp without it
     kubectl: Path | None = None  # required with collectors; its sha256 must be the repository's pin
     max_output_bytes: int = MAX_OUTPUT_BYTES  # past it the run is killed: ``output_too_large``
     max_output_files: int = MAX_OUTPUT_FILES  # entries (files, folders, links), the same
@@ -369,7 +370,7 @@ def run(
         return RunResult("cancelled", None, output)
     work: Path | None = None
     try:
-        work = Path(tempfile.mkdtemp(prefix="cchia-"))
+        work = Path(tempfile.mkdtemp(prefix="cchia-", dir=config.work_root))
         # What CCHIA is given to write lies under ``run`` (its working directory, ``--target``
         # and its temp folder), measured with its output (N-6); ``bin`` is the runner's. The
         # parent of ``run`` is not measured, and in this mode CCHIA can write there (``..``) or

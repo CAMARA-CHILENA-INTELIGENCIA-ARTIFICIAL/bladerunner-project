@@ -46,13 +46,14 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-engine-config-c49cf6ed25
+  name: bladerunner-engine-config-ffc280349d
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
 immutable: true
 data:
   # controller_uid: the runAsUser of the controller container, the only peer of the engine socket.
+  # cchia: CCHIA's own container (ADR-017); without the section no session is assessed.
   config.json: |
     {
       "cluster": "kind-bladerunner",
@@ -65,7 +66,38 @@ data:
       "actuator_url": "http://bladerunner-actuator.bladerunner-system.svc:8080",
       "granter_url": "http://bladerunner-granter.bladerunner-system.svc:8080",
       "engine_socket": "/run/bladerunner/engine/engine.sock",
-      "controller_uid": 10001
+      "controller_uid": 10001,
+      "cchia": {
+        "socket": "/run/bladerunner/cchia/cchia.sock",
+        "container_uid": 10003,
+        "output_dir": "/run/bladerunner/cchia-output",
+        "entry": "/opt/cchia/scripts/cchia.py",
+        "before_deadline_s": 20,
+        "after_deadline_s": 120
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bladerunner-cchia-config-208b363732
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+immutable: true
+data:
+  # CCHIA's own container (ADR-017 item 8). engine_uid: the only peer of its socket.
+  config.json: |
+    {
+      "socket": "/run/bladerunner/cchia/cchia.sock",
+      "engine_uid": 10002,
+      "work_dir": "/run/bladerunner/cchia-work",
+      "output_dir": "/run/bladerunner/cchia-output",
+      "ca_file": "/etc/bladerunner/api/ca.crt",
+      "python": "/opt/cchia-venv/bin/python",
+      "entry": "/opt/cchia/scripts/cchia.py",
+      "kubectl": "/opt/cchia-bin/kubectl",
+      "collectors": ["kubectl-rbac", "kubectl-workloads"]
     }
 ---
 apiVersion: v1

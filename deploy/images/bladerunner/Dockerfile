@@ -57,6 +57,8 @@ RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin 
 # The engine runs as 10002 (configmaps.yaml engine_uid): ssh-keygen refuses to run as a uid with no
 # passwd entry, and the engine verifies every signature with it.
 RUN useradd --uid 10002 --user-group --no-create-home --shell /usr/sbin/nologin bladerunner-engine
+# CCHIA's own container (ADR-017 item 8) runs as 10003 (configmaps.yaml container_uid).
+RUN useradd --uid 10003 --user-group --no-create-home --shell /usr/sbin/nologin bladerunner-cchia
 USER 10001:10001
 
 ENTRYPOINT ["bladerunner-controller"]

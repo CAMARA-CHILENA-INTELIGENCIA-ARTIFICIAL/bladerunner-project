@@ -1,0 +1,375 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""``bladerunner-cchia``: container ``cchia`` of the ``bladerunner-controller`` pod (ADR-017 item 8
+and amendment 1, points 3 to 6). It runs the CCHIA Security Compiler, third-party code that reads
+the suspect's namespace, away from everything else: a uid of its own, no ServiceAccount token, no
+key, no signer and no evidence mounted.
+
+It answers the engine's uid only, on a Unix socket (``controller.wire``), one run at a time:
+
+* ``cchia.run`` ``{run_id, namespace, deadline_s, token}`` -> ``{outcome, returncode, reason}``.
+  ``busy`` while another one runs.
+* ``cchia.cancel`` ``{run_id}``: kills that run, now or as it begins.
+* ``cchia.done`` ``{run_id}``: the engine has copied that run's output, which is deleted.
+
+A run: no process of an earlier one may be left (``sweep``: what is found is killed, and if any
+survives the run is refused, ``leftover_process``), and both its volumes are emptied. The token goes
+into a kubeconfig, 0600, in ``work_dir``, a memory volume that only this container mounts; it is
+deleted as the run ends, however it ends. The output goes to ``output_dir``, which the engine mounts
+read-only: the run's folder there is 0700 until every process of the run is dead, and only then, if
+the run completed, readable to the engine.
+
+CCHIA runs with this process's uid, so a run could try to outlive itself here. Three things keep it
+from that: the sweep is ``kill(-1)`` by the namespace's first process, which no fork escapes; this
+process is not dumpable (``protect_memory``), so a run can neither trace it nor read its memory,
+where the next token will be; and a run that replaced the socket ends the container. A container that
+may not be clean ends (``leave``), and the kubelet starts it afresh: so does one whose run outlasts
+its deadline by ``WATCHDOG_S``.
+"""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import json
+import os
+import re
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Final
+
+from bladerunner.cchia.runner import CLEANUP_S, CchiaConfig, RunResult, remove_tree, run
+from bladerunner.controller.processes import ENGINE_SOCKET_MODE, SocketService, _main
+from bladerunner.controller.settings import MAX_AFTER_DEADLINE_S, CchiaContainerSettings
+from bladerunner.controller.wire import Handler, RequestRefused
+from bladerunner.k8s.client import ApiConfig
+from bladerunner.policy.cchia_token import CchiaToken
+
+LEFTOVER_PROCESS: Final = "leftover_process"
+LEFTOVER_FILES: Final = "leftover_files"
+SOCKET_REPLACED: Final = "socket_replaced"
+OUTPUT: Final = "out"  # of a run's folder in ``output_dir``
+SWEEP_S: Final = 2.0
+WATCHDOG_S = 15.0  # past a run's deadline: its cleanup (``CLEANUP_S``), two sweeps and a margin
+_LEAVE_S: Final = 0.5  # for the answer that says why to reach the engine
+_MAX_CANCELLED: Final = 64
+_RUN_ID: Final = re.compile(r"run-[0-9a-f]{32}", re.ASCII)
+_NAMESPACE: Final = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?", re.ASCII)
+_SIGKILL: Final = 9
+_PR_SET_DUMPABLE: Final = 4
+
+
+def _reap() -> None:
+    """Take the exit of every dead child: the orphans of a run are this process's."""
+    with suppress(ChildProcessError):
+        while os.waitpid(-1, getattr(os, "WNOHANG"))[0]:  # noqa: B009 - POSIX only
+            pass
+
+
+def sweep(
+    root: Path = Path("/proc"),
+    *,
+    me: int | None = None,
+    kill: Callable[[int, int], None] = os.kill,
+    reap: Callable[[], None] = _reap,
+    seconds: float = SWEEP_S,
+) -> bool:
+    """Kill every process of this container but this one, and whether none is left. A list that
+    cannot be read, or without this process in it, is never "none". It kills only as the first
+    process of its own namespace, where ``kill(-1)`` reaches the container's processes alone, all
+    at once: a process that forks while it dies leaves no child behind."""
+    me = os.getpid() if me is None else me
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            found = {int(name) for name in os.listdir(root) if name.isdigit()}
+        except OSError:
+            return False
+        if me not in found:
+            return False
+        if found == {me}:
+            return True
+        if me != 1 or time.monotonic() >= end:
+            return False
+        with suppress(ProcessLookupError, PermissionError):
+            kill(-1, _SIGKILL)
+        reap()
+        time.sleep(0.02)
+
+
+def protect_memory() -> None:
+    """Make this process not dumpable: another process of its uid cannot trace it, nor read
+    ``/proc/1/mem``, whatever the node's ``ptrace_scope``. ``OSError`` if it cannot."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_DUMPABLE) failed")
+
+
+def kubeconfig(server: str, ca: bytes, token: CchiaToken, namespace: str) -> str:
+    """One cluster, one user, one context: a fixed server and its CA, and the run's token. In JSON,
+    which is YAML."""
+    cluster = {"server": server, "certificate-authority-data": base64.b64encode(ca).decode()}
+    context = {"cluster": "session", "user": "session", "namespace": namespace}
+    return json.dumps(
+        {
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [{"name": "session", "cluster": cluster}],
+            "users": [{"name": "session", "user": {"token": token.token}}],
+            "contexts": [{"name": "session", "context": context}],
+            "current-context": "session",
+        }
+    )
+
+
+@dataclass(frozen=True)
+class _Request:
+    run_id: str
+    namespace: str
+    deadline_s: float
+    token: CchiaToken = field(repr=False)
+
+
+def _run_id(args: Mapping[str, object]) -> str:
+    value = args.get("run_id")
+    if type(value) is not str or not _RUN_ID.fullmatch(value):
+        raise RequestRefused("bad_request")
+    return value
+
+
+def _only_run_id(args: Mapping[str, object]) -> str:
+    if set(args) != {"run_id"}:
+        raise RequestRefused("bad_request")
+    return _run_id(args)
+
+
+def _request(args: Mapping[str, object]) -> _Request:
+    if set(args) != {"run_id", "namespace", "deadline_s", "token"}:
+        raise RequestRefused("bad_request")
+    namespace, deadline = args["namespace"], args["deadline_s"]
+    if type(namespace) is not str or not _NAMESPACE.fullmatch(namespace):
+        raise RequestRefused("bad_request")
+    if type(deadline) not in (int, float) or not 0 < deadline <= MAX_AFTER_DEADLINE_S:  # type: ignore[operator]
+        raise RequestRefused("bad_request")
+    try:
+        token = CchiaToken(args["token"], 1)  # type: ignore[arg-type]
+    except ValueError:
+        raise RequestRefused("bad_request") from None
+    return _Request(_run_id(args), namespace, float(deadline), token)  # type: ignore[arg-type]
+
+
+class Runs:
+    """The runs of the container, one at a time. See the module."""
+
+    def __init__(
+        self,
+        settings: CchiaContainerSettings,
+        server: str,
+        ca: bytes,
+        *,
+        sweep: Callable[[], bool],
+        leave: Callable[[int], None],
+        same_socket: Callable[[], bool],
+        runner: Callable[..., RunResult] = run,
+    ) -> None:
+        self.server = server
+        self._settings = settings
+        self._ca = ca
+        self._sweep = sweep
+        self._leave = leave
+        self._same_socket = same_socket
+        self._runner = runner
+        self._work, self._output = Path(settings.work_dir), Path(settings.output_dir)
+        self._one = threading.Lock()  # held by the run in progress
+        self._leaving: str | None = None
+        self._lock = threading.Lock()  # of the two below
+        self._current: tuple[str, threading.Event] | None = None
+        self._cancelled: deque[str] = deque(maxlen=_MAX_CANCELLED)
+
+    def handlers(self) -> dict[str, Handler]:
+        return {
+            "cchia.run": self._handle_run,
+            "cchia.cancel": self._cancel,
+            "cchia.done": self._done,
+        }
+
+    def _cancel(self, args: Mapping[str, object]) -> object:
+        run_id = _only_run_id(args)
+        with self._lock:
+            self._cancelled.append(run_id)
+            if self._current is not None and self._current[0] == run_id:
+                self._current[1].set()
+        return {}
+
+    def _done(self, args: Mapping[str, object]) -> object:
+        run_id = _only_run_id(args)
+        if not self._one.acquire(blocking=False):
+            raise RequestRefused("busy")
+        try:
+            folder = self._output / run_id
+            return {"deleted": os.path.lexists(folder) and remove_tree(folder, CLEANUP_S)}
+        finally:
+            self._one.release()
+
+    def _handle_run(self, args: Mapping[str, object]) -> object:
+        request = _request(args)
+        if not self._one.acquire(blocking=False):
+            raise RequestRefused("busy")
+        watchdog = threading.Timer(request.deadline_s + WATCHDOG_S, self._leave, [1])
+        watchdog.daemon = True
+        try:
+            watchdog.start()
+            done = self._run(request)
+        finally:
+            watchdog.cancel()
+            self._one.release()
+        return {"outcome": done[0], "returncode": done[1], "reason": done[2]}
+
+    def _unclean(self, why: str) -> tuple[str, None, str]:
+        """Nothing more runs here: the container ends, once this answer has left."""
+        self._leaving = why
+        self._leave(1)
+        return why, None, ""
+
+    def _run(self, request: _Request) -> tuple[str, int | None, str]:
+        end = time.monotonic() + request.deadline_s
+        if self._leaving is not None:
+            return self._leaving, None, ""
+        if not self._sweep():
+            return self._unclean(LEFTOVER_PROCESS)
+        if not self._empty():
+            return LEFTOVER_FILES, None, ""
+        cancel = threading.Event()
+        with self._lock:
+            self._current = (request.run_id, cancel)
+            if request.run_id in self._cancelled:
+                cancel.set()
+        top, folder = self._output / request.run_id, self._work / request.run_id
+        try:
+            done = self._start(request, top, folder, end, cancel)
+        finally:
+            with self._lock:
+                self._current = None
+        clean = self._sweep()  # every process of the run is dead before anything is readable
+        removed = remove_tree(folder, CLEANUP_S)
+        problem = None
+        if not clean:
+            problem = LEFTOVER_PROCESS
+        elif not self._same_socket():
+            problem = SOCKET_REPLACED
+        if problem is not None or done.outcome != "completed" or not removed:
+            remove_tree(top, CLEANUP_S)
+            if problem is not None:
+                return self._unclean(problem)
+            return (
+                (done.outcome, done.returncode, done.reason)
+                if removed
+                else (LEFTOVER_FILES, None, "")
+            )
+        for path in (top / OUTPUT, top):  # its folder last: nothing is seen half open
+            os.chmod(path, 0o755)  # nosec B103 - read-only for the engine, its one other reader
+        return done.outcome, done.returncode, done.reason
+
+    def _start(
+        self, request: _Request, top: Path, folder: Path, end: float, cancel: threading.Event
+    ) -> RunResult:
+        output = top / OUTPUT
+        path = folder / "kubeconfig"
+        try:
+            top.mkdir(0o700)
+            folder.mkdir(0o700)
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+                file.write(kubeconfig(self.server, self._ca, request.token, request.namespace))
+            left = end - time.monotonic()
+            if left <= 0:
+                return RunResult("timeout", None, output)
+            config = CchiaConfig(
+                python=Path(self._settings.python),
+                entry=Path(self._settings.entry),
+                kubectl=Path(self._settings.kubectl),
+                collectors=self._settings.collectors,
+                kubeconfig=path,
+                work_root=folder,
+                deadline_s=left,
+            )
+            return self._runner(config, output, request.namespace, cancel=cancel)
+        except Exception:  # noqa: BLE001 - no run ends without its sweep, nor with its text told
+            return RunResult("error", None, output)
+        finally:
+            with suppress(OSError):
+                path.unlink()
+
+    def _empty(self) -> bool:
+        """Remove what an earlier run, or an earlier life of this container, left."""
+        end = time.monotonic() + CLEANUP_S
+        try:
+            for root in (self._work, self._output):
+                for entry in list(root.iterdir()):
+                    if entry.is_dir() and not entry.is_symlink():
+                        if not remove_tree(entry, end - time.monotonic()):
+                            return False
+                    else:
+                        entry.unlink()
+        except OSError:
+            return False
+        return True
+
+
+def _leave_soon(code: int) -> None:
+    timer = threading.Timer(_LEAVE_S, os._exit, [code])
+    timer.daemon = True
+    timer.start()
+
+
+@dataclass
+class CchiaRuntime:
+    runs: Runs
+    service: SocketService
+    _identity: tuple[int, int] | None = field(default=None, init=False)
+
+    def same_socket(self) -> bool:
+        try:
+            info = os.lstat(self.service.path)
+        except OSError:
+            return False
+        return (info.st_dev, info.st_ino) == self._identity
+
+    def start(self) -> None:
+        os.umask(0o022)  # what a run writes is readable once its folder is
+        self.service.start()
+        info = os.lstat(self.service.path)
+        self._identity = (info.st_dev, info.st_ino)
+
+    def stop(self) -> None:
+        self.service.stop()
+
+
+def build_container(settings: CchiaContainerSettings) -> CchiaRuntime:
+    if os.getpid() != 1:  # its sweep would kill processes that are not its own
+        raise RuntimeError("bladerunner-cchia runs only as the first process of its container")
+    protect_memory()
+    server = ApiConfig.in_cluster(os.environ).server
+    ca = Path(settings.ca_file).read_bytes()
+    runtime: CchiaRuntime
+    runs = Runs(
+        settings,
+        server,
+        ca,
+        sweep=sweep,
+        leave=_leave_soon,
+        same_socket=lambda: runtime.same_socket(),
+    )
+    uids = frozenset({settings.engine_uid})
+    service = SocketService(settings.socket, ENGINE_SOCKET_MODE, runs.handlers(), uids)
+    runtime = CchiaRuntime(runs, service)
+    return runtime
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return _main(argv, "bladerunner-cchia", CchiaContainerSettings.load, build_container)

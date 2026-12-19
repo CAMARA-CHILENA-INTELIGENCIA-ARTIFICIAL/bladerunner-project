@@ -308,7 +308,7 @@ def test_the_granter_process_serves_orders_signed_with_k_grant(tmp_path: Path) -
             decision_id=None,
             action="revoke",
             target=POD,
-            now=__import__("time").time(),
+            now=__import__("time").time() + 1,  # never before the granter started
         )
         assert _post(port, sign_order(K_GRANT, order)) == {"ok": True, "detail": "revoked"}
         assert _post(port, sign_order(K_ACT, order)) == {"ok": False, "detail": "bad_mac"}

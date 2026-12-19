@@ -676,7 +676,7 @@ def test_an_assessment_that_cannot_be_redacted_is_redaction_failed(
     assert box.ask()[1]["reason"] == "redaction_failed"
     assert not (box.folder / "assessment.json").exists()  # withheld, never sealed raw
     record = json.loads((box.folder / remote.RECORD).read_text("utf-8"))
-    assert {f["path"]: f["reason"] for f in record["files"]}["assessment.json"] == how
+    assert {f["path"]: f.get("reason") for f in record["files"]}["assessment.json"] == how
     assert (
         verify_evidence(
             tmp_path / "ev" / box.info.session_id, expected_manifest_sha256=box.store.seal()

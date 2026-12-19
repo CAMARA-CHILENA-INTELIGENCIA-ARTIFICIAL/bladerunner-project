@@ -55,6 +55,7 @@ bladerunner-controller = "bladerunner.controller.controller_process:main"
 bladerunner-engine = "bladerunner.engine.engine_process:main"
 bladerunner-granter = "bladerunner.controller.granter_process:main"
 bladerunner-actuator = "bladerunner.controller.actuator_process:main"
+bladerunner-cchia = "bladerunner.cchia.container:main"
 bladerunner-ctl = "bladerunner.controller.ctl:main"
 
 [tool.setuptools.packages.find]

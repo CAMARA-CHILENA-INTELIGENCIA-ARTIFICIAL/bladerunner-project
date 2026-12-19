@@ -29,6 +29,9 @@ _STOPPER_IMAGE: Final = re.compile(r"^bladerunner-pod-stopper@sha256:[0-9a-f]{64
 # deadlines (``controller.operator``, ``controller.ctl``) are sized from them.
 MAX_BEFORE_DEADLINE_S: Final = 20.0
 MAX_AFTER_DEADLINE_S: Final = 120.0
+# The shortest: the container's cleanup and the discard of a refused copy (5 s each) come out of it
+# (``cchia.remote.run_budget``, amendment 1 point 6), and what is left must be worth a run.
+MIN_PASS_DEADLINE_S: Final = 12.0
 
 T = TypeVar("T", bound="_Settings")
 
@@ -139,40 +142,36 @@ def _namespaces(value: object, name: str) -> frozenset[str]:
 
 
 _CCHIA_KEYS: Final = frozenset(
-    {"python", "entry", "kubectl", "collectors", "before_deadline_s", "after_deadline_s"}
+    {
+        *("socket", "container_uid", "output_dir", "entry"),
+        *("before_deadline_s", "after_deadline_s"),
+    }
 )
 _CCHIA_COLLECTORS: Final = frozenset({"kubectl-rbac", "kubectl-workloads"})
 
 
 @dataclass(frozen=True)
 class CchiaSettings:
-    """The engine's ``cchia`` section (ADR-017): where CCHIA is installed in the image, its
-    collectors and the deadline of each pass (the before-pass at most ``MAX_BEFORE_DEADLINE_S``,
-    the after-pass at most ``MAX_AFTER_DEADLINE_S``). ``collectors`` must stay empty until the
-    granter hands the session's CCHIA token (TASK-034, e4): without it they could not read."""
+    """The engine's ``cchia`` section (ADR-017): CCHIA's own container, by its ``socket``, the uid it
+    must run as and the volume of its output (read-only here), and the deadline of each pass (the
+    before-pass at most ``MAX_BEFORE_DEADLINE_S``, the after-pass at most
+    ``MAX_AFTER_DEADLINE_S``). The engine never runs CCHIA: ``entry`` is where its schemas are."""
 
-    python: str
+    socket: str
+    container_uid: int
+    output_dir: str
     entry: str
-    kubectl: str | None
-    collectors: tuple[str, ...]
     before_deadline_s: float
     after_deadline_s: float
 
 
 # Where the image installs CCHIA (``deploy/images/bladerunner/Dockerfile``, ``cchia.IMAGE_*``):
-# root's and never writable by the engine. The section may name only these (ADR-017).
+# root's, writable by no container. The configurations may name only these (ADR-017).
 CCHIA_INSTALLED: Mapping[str, str] = {
     "python": "/opt/cchia-venv/bin/python",
     "entry": "/opt/cchia/scripts/cchia.py",
     "kubectl": "/opt/cchia-bin/kubectl",
 }
-
-
-# Whether CCHIA has its own container in the controller pod (ADR-017 item 8, TASK-034 e4): its own
-# uid, no key and no evidence mounted. Until then the engine refuses a ``cchia`` section: CCHIA
-# never runs in the engine's process, which holds ``K_act``, ``K_grant`` and every session's
-# evidence. e4 turns it on with the container; the tests of the in-engine mode set it.
-CCHIA_OWN_CONTAINER = False
 
 
 def _installed(value: object, name: str, key: str) -> str:
@@ -182,9 +181,9 @@ def _installed(value: object, name: str, key: str) -> str:
     return path
 
 
-def _seconds(value: object, name: str, limit: float) -> float:
-    if type(value) not in (int, float) or not 0 < value <= limit:  # type: ignore[operator]
-        raise ConfigError(f"{name} must be a number of seconds above 0 and at most {limit:g}")
+def _seconds(value: object, name: str, least: float, most: float) -> float:
+    if type(value) not in (int, float) or not least <= value <= most:  # type: ignore[operator]
+        raise ConfigError(f"{name} must be a number of seconds from {least:g} to {most:g}")
     return float(value)  # type: ignore[arg-type]
 
 
@@ -193,29 +192,29 @@ def _cchia(value: object, name: str) -> CchiaSettings | None:
         return None
     if type(value) is not dict or set(value) != _CCHIA_KEYS:
         raise ConfigError(f"{name} must be null or an object with {sorted(_CCHIA_KEYS)}")
-    collectors = value["collectors"]
-    if type(collectors) is not list or any(
-        type(item) is not str or item not in _CCHIA_COLLECTORS for item in collectors
-    ):
-        raise ConfigError(f"{name}.collectors must be a list of {sorted(_CCHIA_COLLECTORS)}")
-    if collectors:
-        raise ConfigError(f"{name}.collectors need the session's CCHIA token (TASK-034 e4)")
-    kubectl = value["kubectl"]
-    section = CchiaSettings(
-        python=_installed(value["python"], name, "python"),
+    least = MIN_PASS_DEADLINE_S
+    return CchiaSettings(
+        socket=_absolute(value["socket"], f"{name}.socket"),
+        container_uid=_uid(value["container_uid"], f"{name}.container_uid"),
+        output_dir=_absolute(value["output_dir"], f"{name}.output_dir"),
         entry=_installed(value["entry"], name, "entry"),
-        kubectl=None if kubectl is None else _installed(kubectl, name, "kubectl"),
-        collectors=tuple(collectors),
         before_deadline_s=_seconds(
-            value["before_deadline_s"], f"{name}.before_deadline_s", MAX_BEFORE_DEADLINE_S
+            value["before_deadline_s"], f"{name}.before_deadline_s", least, MAX_BEFORE_DEADLINE_S
         ),
         after_deadline_s=_seconds(
-            value["after_deadline_s"], f"{name}.after_deadline_s", MAX_AFTER_DEADLINE_S
+            value["after_deadline_s"], f"{name}.after_deadline_s", least, MAX_AFTER_DEADLINE_S
         ),
     )
-    if not CCHIA_OWN_CONTAINER:
-        raise ConfigError(f"{name}: CCHIA runs only in its own container (ADR-017 item 8, e4)")
-    return section
+
+
+def _collectors(value: object, name: str) -> tuple[str, ...]:
+    if (
+        type(value) is not list
+        or not value
+        or any(type(item) is not str or item not in _CCHIA_COLLECTORS for item in value)
+    ):
+        raise ConfigError(f"{name} must be a non-empty list of {sorted(_CCHIA_COLLECTORS)}")
+    return tuple(value)
 
 
 @dataclass(frozen=True)
@@ -270,8 +269,8 @@ class EngineSettings(_Settings):
     ``controller_uid`` the only peer the engine socket answers, and the only server the engine
     accepts on ``resolver_socket``. The sessions and their evidence (``evidence_dir``) live in
     the engine container (ADR-014 as amended on 2026-12-10). ``cchia``, optional, runs CCHIA in
-    every session (ADR-017); without it, or null, no session is assessed. It is refused until
-    CCHIA has its own container (``CCHIA_OWN_CONTAINER``, ADR-017 item 8)."""
+    every session, in its own container (ADR-017 item 8): without one to name there is no section
+    to write. Without it, or null, no session is assessed."""
 
     cluster: str
     evidence_dir: str
@@ -285,6 +284,9 @@ class EngineSettings(_Settings):
     engine_socket: str
     controller_uid: int
     cchia: CchiaSettings | None = None
+
+    def __post_init__(self) -> None:
+        _section_uids(self)
 
     _OPTIONAL: ClassVar[frozenset[str]] = frozenset({"cchia"})
     _CHECKS: ClassVar[dict[str, Any]] = {
@@ -300,6 +302,40 @@ class EngineSettings(_Settings):
         "granter_url": _http_url,
         "engine_socket": _absolute,
         "controller_uid": _uid,
+    }
+
+
+def _section_uids(settings: EngineSettings) -> None:
+    if settings.cchia is not None and settings.cchia.container_uid == settings.controller_uid:
+        raise ConfigError("cchia.container_uid must be CCHIA's own, not the controller's")
+
+
+@dataclass(frozen=True)
+class CchiaContainerSettings(_Settings):
+    """CCHIA's own container (``cchia.container``). It names no key, token or evidence: the
+    run's token comes with the run. ``work_dir`` (its own) and ``output_dir`` (which the engine
+    reads) are two volumes; ``ca_file`` is the API server's CA, for the run's kubeconfig."""
+
+    socket: str
+    engine_uid: int
+    work_dir: str
+    output_dir: str
+    ca_file: str
+    python: str
+    entry: str
+    kubectl: str
+    collectors: tuple[str, ...]
+
+    _CHECKS: ClassVar[dict[str, Any]] = {
+        "socket": _absolute,
+        "engine_uid": _uid,
+        "work_dir": _absolute,
+        "output_dir": _absolute,
+        "ca_file": _absolute,
+        "python": lambda value, name: _installed(value, "config", name),
+        "entry": lambda value, name: _installed(value, "config", name),
+        "kubectl": lambda value, name: _installed(value, "config", name),
+        "collectors": _collectors,
     }
 
 

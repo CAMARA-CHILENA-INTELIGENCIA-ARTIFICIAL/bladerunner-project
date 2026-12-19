@@ -12,9 +12,9 @@ action of the policy, ``K_act`` for the orders, the process's ``CancelSender`` a
 resolver, which asks the controller on ``resolver_socket`` and accepts only a server whose uid
 is ``controller_uid`` (the engine mounts that folder read-only). It answers the operator's
 commands the controller relays (``engine.operator``). With a ``cchia`` section in its config it
-runs the CCHIA Security Compiler installed in the image in every session (``cchia_assessor``,
-ADR-017); without one no session is assessed, and ``status`` says ``cchia: "off"``; the section
-is refused until CCHIA has its own container (``settings.CCHIA_OWN_CONTAINER``, ADR-017 item 8).
+has the CCHIA Security Compiler run in every session, in CCHIA's own container and never here
+(``cchia_assessor``, ADR-017 item 8); without one no session is assessed, and ``status``
+says ``cchia: "off"``.
 Until TASK-016 brings the containment checker there is none (``NoContainmentChecker``): a
 containment is recorded as unverified, never as held or failed. It serves the engine socket, answered only to ``controller_uid``.
 """
@@ -28,6 +28,8 @@ from pathlib import Path
 
 from bladerunner.approval.nonces import NonceStore
 from bladerunner.approval.verifier import ApprovalVerifier
+from bladerunner.cchia.ingest import assessment_schema
+from bladerunner.cchia.remote import ContainerAssessor, TokenSource
 from bladerunner.config import SignerConfig, start_signer
 from bladerunner.controller.files import load_order_key
 from bladerunner.controller.processes import ENGINE_SOCKET_MODE, SocketService, _main
@@ -49,25 +51,23 @@ from bladerunner.policy.remote import RemoteActuator
 KeyLoader = Callable[[Path], OrderKey]
 
 
-def cchia_assessor(section: CchiaSettings | None) -> Assessor | None:
-    """The sessions' CCHIA assessor from the config's ``cchia`` section; None without one. An
-    unusable schema raises ``ValueError``: the engine does not start (fail closed)."""
+CONNECT_TIMEOUT_S = 2.0
+
+
+def cchia_assessor(section: CchiaSettings | None, token: TokenSource) -> Assessor | None:
+    """The sessions' CCHIA assessor from the config's ``cchia`` section, which runs CCHIA in its own
+    container with the ``token`` of each run; None without one. An unusable schema raises
+    ``ValueError``: the engine does not start (fail closed)."""
     if section is None:
         return None
-    from bladerunner.cchia import CchiaAssessor, CchiaConfig  # only when CCHIA is configured
-
-    config = CchiaConfig(
-        python=Path(section.python),
-        entry=Path(section.entry),
-        deadline_s=max(section.before_deadline_s, section.after_deadline_s),
-        collectors=section.collectors,
-        kubectl=None if section.kubectl is None else Path(section.kubectl),
+    path, uid = Path(section.socket), section.container_uid
+    return ContainerAssessor(
+        connect=lambda: checked_unix_client(path, uid, CONNECT_TIMEOUT_S),
+        token=token,
+        output_dir=Path(section.output_dir),
+        schema=assessment_schema(Path(section.entry).parent.parent),
+        deadlines={"before": section.before_deadline_s, "after": section.after_deadline_s},
     )
-    deadlines = {"before": section.before_deadline_s, "after": section.after_deadline_s}
-    return CchiaAssessor(config, deadlines=deadlines)
-
-
-CONNECT_TIMEOUT_S = 2.0
 
 
 def controller_connector(path: Path, controller_uid: int) -> Callable[[], socket.socket]:
@@ -207,7 +207,7 @@ def build_engine(
         extension_verifiers=production_extensions(policy, nonces, resolver),
         promotion_verifiers=production_promotions(policy, nonces, resolver),
         signer_config=str(signer.config_path),
-        assessor=cchia_assessor(settings.cchia),
+        assessor=cchia_assessor(settings.cchia, grants.ask_cchia_token),
     )
 
     def ping(args: object) -> object:
