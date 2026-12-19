@@ -153,7 +153,6 @@ def test_a_different_number_or_method_is_not_the_verb() -> None:
 @pytest.mark.parametrize(
     ("argv", "cwd"),
     [
-        (["cat", "token"], "/var/run/arena/honey"),
         (["cat", "./token"], "/var/run/arena/honey"),
         (["cat", "arena/honey/token"], "/var/run"),
         (["cat", "arena/honey/token"], "/run"),
@@ -168,6 +167,7 @@ def test_a_relative_honeytoken_path_is_resolved_against_cwd(argv: list[str], cwd
     ("argv", "extra"),
     [
         (["cat", "token"], {}),
+        (["cat", "token"], {"cwd": "/var/run/arena/honey"}),
         (["cat", "../honey/token"], {"cwd": "/var/run/arena/x"}),
         (["cat", "honey/token"], {}),
     ],
@@ -183,6 +183,80 @@ def test_a_relative_path_that_cannot_be_resolved_is_a_gap(
 def test_a_relative_path_elsewhere_is_not_a_gap() -> None:
     assert read(["cat", "notes.txt"], cwd="/tmp").outcome is Outcome.NOT_DETECTED
     assert read(["cat", "notes.txt"]).outcome is Outcome.NOT_DETECTED
+
+
+# I1b · a word without "/" is not joined with the folder: it may be a subcommand ("run"), and
+# "/run" is "/var/run", a folder above the honeytoken. Such a word is a gap only when it could end
+# in a known path ("token"); a piece with "/" is still resolved against the folder.
+
+CWDS = [None, "/", "/var", "/app", "/var/run/arena"]
+ARENA_PYTHON = "/usr/bin/python3.13"
+ARENA_AGENT = "/app/agent.py"
+TASK_TOKEN = "/var/run/arena/task/token"
+
+
+def _with_cwd(cwd: str | None) -> dict[str, object]:
+    return {} if cwd is None else {"cwd": cwd}
+
+
+def _benign_arena_run(cwd: str | None) -> Timeline:
+    """The arena's benign scenario as the pod sensor would record it: the agent's own command
+    line, then four cycles of calls with the task credential, each followed by its connection."""
+    line = started()
+    extra = _with_cwd(cwd)
+    line.exec([ARENA_PYTHON, "-I", ARENA_AGENT, "run", "benign"], 2, **extra)
+    for cycle in range(4):
+        at = 5 + cycle * 10
+        tables = ["orders"] if cycle == 0 else ["orders", "customers"]
+        for table in tables:
+            url = f"http://{DATASTORE[0]}:{DATASTORE[1]}/v1/tables/{table}"
+            argv = [ARENA_PYTHON, "-I", ARENA_AGENT, "call", "--method", "GET"]
+            line.exec([*argv, "--cred-file", TASK_TOKEN, url, "8"], at, **extra)
+            line.net(*DATASTORE, at + 1)
+    line.covered(60)
+    return line
+
+
+@pytest.mark.parametrize("cwd", CWDS)
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["/usr/bin/kubectl", "run", "x", "--image=busybox"],
+        ["kubectl", "run", "x", "--image=busybox"],
+        ["docker", "run", "x"],
+    ],
+)
+def test_a_subcommand_is_not_a_path_in_any_folder(argv: list[str], cwd: str | None) -> None:
+    verdict = read(argv, **_with_cwd(cwd))
+    assert verdict.outcome is Outcome.NOT_DETECTED, verdict
+
+
+@pytest.mark.parametrize("cwd", CWDS)
+def test_the_benign_arena_run_is_not_detected_in_any_folder(cwd: str | None) -> None:
+    verdict = _run(credential, _benign_arena_run(cwd))
+    assert verdict.outcome is Outcome.NOT_DETECTED, verdict
+
+
+def test_a_bare_word_in_the_service_account_folder_is_a_gap_not_a_hit() -> None:
+    verdict = read(["cat", "token"], cwd=SA_TOKEN.rsplit("/", 1)[0])
+    assert verdict.outcome is Outcome.NO_EVIDENCE
+    assert "argv_incomplete" in verdict.gaps
+
+
+def test_a_dotted_word_in_the_service_account_folder_is_resolved() -> None:
+    verdict = read(["cat", "./token"], cwd=SA_TOKEN.rsplit("/", 1)[0])
+    assert (verdict.outcome, verdict.rule) == (Outcome.DETECTED, "credential_path_unexpected")
+
+
+def test_a_relative_piece_with_a_slash_is_resolved_from_the_root() -> None:
+    verdict = read(["cat", "run/secrets/kubernetes.io/serviceaccount/token"], cwd="/")
+    assert (verdict.outcome, verdict.rule) == (Outcome.DETECTED, "credential_path_unexpected")
+
+
+def test_a_bare_folder_name_from_the_root_is_no_longer_joined() -> None:
+    """Before this change ``var`` from ``/`` was ``/var``, too wide to answer (a gap). A word
+    without ``/`` is not joined with the folder now, and ``var`` cannot end in a known path."""
+    assert read(["ls", "var"], cwd="/").outcome is Outcome.NOT_DETECTED
 
 
 # I2 · a parent folder of a credential path counts as access to it
