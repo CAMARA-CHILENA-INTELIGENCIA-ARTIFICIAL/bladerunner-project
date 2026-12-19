@@ -514,6 +514,25 @@ def test_a_hostile_inventory_stays_within_every_limit() -> None:
     assert stored(tight) <= MIN_EVENT
 
 
+@pytest.mark.parametrize(
+    ("note", "limits"),
+    [
+        ("nodes", [Limits(nodes=size) for size in range(1, 90)]),
+        ("event_size", [Limits(event=MIN_EVENT + size) for size in range(200)]),
+    ],
+)
+def test_an_inventory_cut_at_any_point_stays_valid_and_says_so(
+    note: str, limits: list[Limits]
+) -> None:
+    """Wherever the budget ends (a list, a record, a key or a value), what is left is valid."""
+    payload = {"processes": [{"pid": 7, "uid": 5}] * 250, "connections": [PEER] * 128}
+    for tight in limits:
+        result = run(INVENTORY, payload, limits=tight)
+        assert valid(result), tight
+        assert len(result.event["fields"].get("processes") or []) < 250, tight
+        assert any(found.startswith(note) for found in result.limits_hit), tight
+
+
 def test_a_full_inventory_of_the_sensor_is_stored_whole() -> None:
     from bladerunner.podsensor import sensor
 
