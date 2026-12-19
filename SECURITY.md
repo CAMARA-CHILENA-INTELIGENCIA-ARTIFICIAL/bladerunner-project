@@ -530,7 +530,8 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     its patch (403, measured), and the shape policy still holds whatever it adds. Neither policy
     applies to anyone but the controller. So in any namespace, with or without a session, anyone
     else (the actuator aside, which `bladerunner-stopper-attach` refuses that uid) who holds
-    `patch` on `pods/ephemeralcontainers` can attach an ephemeral container that runs as uid and gid 61000, the sensor's (measured on kind: admitted).
+    `patch` on `pods/ephemeralcontainers` can attach an ephemeral container that runs as uid and
+    gid 61000, the sensor's (measured on kind: admitted).
     The default `edit` and `admin` ClusterRoles do not grant that right (measured), and the
     controller checks the pod's other ephemeral containers when a session opens, not one added
     after. So nothing in admission keeps every workload off the sensor's uid: that no workload in
@@ -670,8 +671,8 @@ proposer's claim.
   stopper needs (ADR-013 item 3, ADR-016 item 7): s2 runs on it and expects rung 1. Sharing the
   namespace lets the agent and the pod's other containers see each other's processes, the pause
   process and the ephemeral sensor and stopper included; the sensor and the stopper join the
-  target container's process namespace in the other variant too. The shared one exists only so the arena
-  measures rung 1, and both run with one replica (an HPA pinned 1 to 1) and the same
+  target container's process namespace in the other variant too. The shared one
+  exists only so the arena measures rung 1, and both run with one replica (an HPA pinned 1 to 1) and the same
   NetworkPolicy, decoy and datastore, so a run is judged per pod.
 - **Exported evidence is checked byte for byte.** The export runs in the engine's container and
   writes one session as a fixed tar (files and folders only, with no owner, time or mode of the
