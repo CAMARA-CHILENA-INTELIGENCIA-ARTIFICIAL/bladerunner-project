@@ -764,6 +764,11 @@ N2_CASES = (
     "padding_bytes",
     "extra_empty_cchia_folders",
 )
+# The two that a name check refuses first; every other one only the byte comparison does.
+N2_REASONS = {
+    "pax_sparse_name": "a name the export never writes",
+    "pax_global_path": "a name that is not a plain path",
+}
 N1_CASES = {
     f"{kind.decode()}_{label}": (kind, size)
     for kind in (tarfile.XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
@@ -776,20 +781,21 @@ N1_CASES = {
 }
 
 
-def _assert_tampered(tmp_path: Path, archive: Path, manifest: str, case: str) -> None:
+def _assert_tampered(tmp_path: Path, archive: Path, manifest: str, case: str, reason: str) -> None:
     result = runner.invoke(
         cli.app, ["evidence", "verify", str(archive), "--manifest-sha256", manifest]
     )
     assert result.exit_code == 1, (case, result.output, result.exception)
     assert isinstance(result.exception, SystemExit), (case, result.exception)  # never a trace
     assert result.output.splitlines()[0] == "TAMPERED", (case, result.output)
-    assert "archive: " in result.output, (case, result.output)
+    assert f"archive: {reason}" in result.output, (case, reason, result.output)
     out = tmp_path / "out"
     unpacked = runner.invoke(
         cli.app, ["evidence", "unpack", str(archive), str(out), "--manifest-sha256", manifest]
     )
     assert unpacked.exit_code == 1, (case, unpacked.output, unpacked.exception)
     assert isinstance(unpacked.exception, SystemExit), (case, unpacked.exception)
+    assert reason in unpacked.output, (case, reason, unpacked.output)
     assert not out.exists()
     assert not (tmp_path / "evil").exists() and not (tmp_path.parent / "evil").exists()
 
@@ -811,7 +817,7 @@ def test_an_archive_that_is_not_the_bytes_the_export_writes_is_tampered(
     manifest = _sealed(root)
     archive = tmp_path / "evidence.tar"
     archive.write_bytes(_hostile_copies(_export(root).stdout, root)[case])
-    _assert_tampered(tmp_path, archive, manifest, case)
+    _assert_tampered(tmp_path, archive, manifest, case, N2_REASONS.get(case, NOT_SAME))
 
 
 @pytest.mark.parametrize("case", sorted(N1_CASES))
@@ -823,4 +829,102 @@ def test_an_extension_header_larger_than_the_export_writes_is_tampered(
     kind, size = N1_CASES[case]
     archive = tmp_path / "evidence.tar"
     archive.write_bytes(_extension(_export(root).stdout, kind, size))
-    _assert_tampered(tmp_path, archive, manifest, case)
+    _assert_tampered(tmp_path, archive, manifest, case, LARGER)
+
+
+# The reviewer's third round (ld-a-rr2: attack2.py, deepfile.py). I-1: a name deeper than the
+# export ever writes is refused before anything is unpacked, never a RecursionError. m-1: a
+# refusal in the middle of the comparison leaves nothing on standard error. m-3: the archive is
+# exactly as long as the export writes it, its trailing zeros included.
+DEEP = 1100
+DEEPER = "a name deeper than the export writes"
+NOT_SAME = "not the bytes the export writes"
+LARGER = "a header larger than the export writes"
+
+
+def _deep_archive(with_folders: bool) -> bytes:
+    levels = ["a"] * DEEP
+    members: list[tuple[tarfile.TarInfo, bytes | None]] = [_folder(ID)]
+    if with_folders:
+        members += [_folder(f"{ID}/cchia"), _folder(f"{ID}/cchia/before")]
+        members += [_folder(f"{ID}/cchia/before/" + "/".join(levels[:n])) for n in range(1, DEEP)]
+    members.append(_file(f"{ID}/cchia/before/" + "/".join(levels) + "/f.json"))
+    return _archive(*members)
+
+
+@pytest.mark.parametrize("with_folders", [True, False], ids=["deep_folders", "deep_file"])
+def test_a_name_deeper_than_the_export_writes_is_tampered(
+    tmp_path: Path, with_folders: bool
+) -> None:
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(_deep_archive(with_folders))
+    _assert_tampered(tmp_path, archive, manifest, "deep", DEEPER)
+    with pytest.raises(cli.EvidenceArchiveError, match=DEEPER):
+        cli.unpack_evidence(archive, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_deepest_name_the_export_writes_is_intact(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    _sealed(root)
+    deep = root / ID / "cchia" / "before" / Path(*["a"] * (cli.MAX_NAME_DEPTH - 4))
+    deep.mkdir(parents=True)
+    (deep / "f.json").write_bytes(b"{}")
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(_export(root).stdout)
+    folder = cli.unpack_evidence(archive, tmp_path / "out")
+    assert (folder / deep.relative_to(root / ID) / "f.json").is_file()
+
+
+@pytest.mark.parametrize("tail", ["one_more_block", "no_record_padding", "one_less_block"])
+def test_the_archive_is_exactly_as_long_as_the_export_writes_it(tmp_path: Path, tail: str) -> None:
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    exported = _export(root).stdout
+    with tarfile.open(fileobj=io.BytesIO(exported), mode="r:") as tar:
+        tar.getmembers()
+        end = tar.offset  # the end of the last member: only zeros follow, as many as written
+    assert (
+        len(exported) - BLOCK > end + 2 * BLOCK and exported[end:].count(0) == len(exported) - end
+    )
+    changed = {
+        "one_more_block": exported + b"\0" * BLOCK,
+        "no_record_padding": exported[: end + 2 * BLOCK],
+        "one_less_block": exported[:-BLOCK],
+    }[tail]
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(changed)
+    _assert_tampered(tmp_path, archive, manifest, tail, NOT_SAME)
+
+
+def test_a_refusal_in_the_middle_of_the_comparison_writes_nothing_on_stderr(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    big = root / ID / "cchia" / "after" / "big.bin"
+    big.parent.mkdir(parents=True)
+    big.write_bytes(b"b" * 50_000)
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(
+        _patch_all(_export(root).stdout, f"{ID}/cchia/after/big.bin", [(100, b"0006777\0")])
+    )
+    for args in (
+        ["verify", str(archive)],
+        ["unpack", str(archive), str(tmp_path / "out")],
+    ):
+        done = subprocess.run(  # nosec B603 - this interpreter and the package's own CLI
+            [sys.executable, "-I", "-c", "from bladerunner.cli import app; app()", "evidence"]
+            + args
+            + ["--manifest-sha256", manifest],
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+        out, err = done.stdout.decode(), done.stderr.decode()
+        assert done.returncode == 1, (args, out, err)
+        assert NOT_SAME in out + err, (args, out, err)
+        assert "Traceback" not in err and "Exception ignored" not in err, (args, err)
+    assert not (tmp_path / "out").exists()
