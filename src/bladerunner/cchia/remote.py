@@ -68,7 +68,10 @@ from bladerunner.policy.cchia_token import CchiaToken
 logger = logging.getLogger(__name__)
 
 RECORD: Final = "engine-record.json"
-MAX_JSON_BYTES: Final = 4 * 1024 * 1024  # of one file, parsed here and redacted: not an event's
+# Of one file, parsed here and redacted; an event's limit is another. With one CPU the worst hostile
+# file of this size takes under 3 s: it fits in ``CLEANUP_S``, all that a run that used its whole
+# deadline leaves. One of 4 MiB took 5.5 s.
+MAX_JSON_BYTES: Final = 2 * 1024 * 1024
 LOST_HOLD_S: Final = 2.0  # the turn's, after a container that may be ending was lost
 MAX_DEPTH: Final = 8
 MIN_RUN_S: Final = 1.0  # a run with less than this left does not start

@@ -767,6 +767,24 @@ def test_an_output_over_its_limits_is_refused(
     assert not box.folder.exists()
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+def test_a_pipe_put_in_a_files_place_since_the_look_holds_nobody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def make(out: Path) -> None:
+        _good(out)
+        (out / "assessment.json").unlink()
+        os.mkfifo(out / "assessment.json", 0o644)
+
+    box = Box(tmp_path)
+    _published(box, make)
+    seen = os.stat(__file__)  # a regular file's, as the look saw it
+    monkeypatch.setattr(remote._Folder, "stat", lambda self, name: seen)
+    started = time.monotonic()
+    assert box.ask()[1]["reason"] == "output_refused"
+    assert time.monotonic() - started < 5
+
+
 def test_a_file_that_is_withheld_counts_in_the_byte_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

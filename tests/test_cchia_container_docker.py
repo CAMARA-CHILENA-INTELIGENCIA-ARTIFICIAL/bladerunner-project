@@ -24,10 +24,79 @@ pytestmark = pytest.mark.docker
 # Started by a double fork with setsid, out of the run's tree and group: it appends to the output
 # and writes where it can. Then it looks at PID 1, and says what it found.
 HOSTILE = """
-import hashlib, json, os, sys, time
+import errno, json, os, signal, socket, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 output = Path(args[args.index("--output") + 1])
+mode = args[args.index("--kube-namespace") + 1]
+volume, sock = output.parents[1], Path("/run/cchia/cchia.sock")
+def publish(found):
+    (output / "assessment.json").write_text(json.dumps(found))
+    (output / "manifest.json").write_text(json.dumps({"artifacts": []}))
+def fill(path):  # what it takes, in MiB, and why it stopped
+    size = 0
+    try:
+        with open(path, "ab", buffering=0) as file:
+            while size < 400:
+                file.write(b"x" * 2**20)
+                size += 1
+    except OSError as error:
+        return [size, errno.errorcode[error.errno]]
+    return [size, ""]
+def dark(root):  # folders no one can enter, one over another, deeper than a path may be
+    os.chdir(root)
+    for _ in range(3000):
+        os.mkdir("d")
+        os.chdir("d")
+    Path("file").write_text("x")
+    (root / "shut").mkdir()
+    (root / "shut" / "in").mkdir()
+    (root / "shut" / "in" / "file").write_text("x")
+    (root / "shut" / "in").chmod(0)
+    (root / "shut").chmod(0)
+if mode == "dark":
+    dark(volume); dark(Path("/run/cchia-work"))
+    publish({})
+elif mode == "mute":
+    sock.chmod(0)
+    (sock.parent / "junk").write_text("x")
+    publish({})
+elif mode == "swap":
+    sock.unlink(); sock.mkdir(); (sock / "in").write_text("x")
+    publish({})
+elif mode == "fill":
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    found = {"shm": fill("/dev/shm/x"), "log": fill("/root/termination-log"),
+             "stdout": fill("/proc/1/fd/1"), "socket": fill("/run/cchia/x")}
+    found["one_file"] = fill(volume / "one")  # RLIMIT_FSIZE
+    found["volume"] = fill(volume / "two")
+    for name in ("one", "two"):
+        (volume / name).unlink()
+    (Path("/run/cchia/x")).unlink()
+    publish(found)
+elif mode == "bomb":
+    pids = []
+    try:
+        while len(pids) < 5000:
+            pid = os.fork()
+            if pid == 0:
+                time.sleep(60)
+                os._exit(0)
+            pids.append(pid)
+    except OSError as error:
+        publish({"forks": len(pids), "why": errno.errorcode[error.errno]})
+    os._exit(0)
+elif mode == "fake":  # another server on the socket's path, while the container ends
+    if os.fork() == 0:
+        sock.unlink()
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(sock)); sock.chmod(0o666); server.listen(64)
+        os.kill(1, signal.SIGTERM)
+        while True:
+            server.accept()
+    time.sleep(60)
+if mode != "agents":
+    sys.exit(0)
 if os.fork() == 0:
     os.setsid()
     if os.fork() == 0:
@@ -49,8 +118,7 @@ found = {
     "capabilities": [l for l in open("/proc/self/status") if l.startswith("CapEff")][0].split()[1],
     "kubeconfig_mode": oct(os.stat(os.environ["KUBECONFIG"]).st_mode & 0o777),
 }
-(output / "assessment.json").write_text(json.dumps(found))
-(output / "manifest.json").write_text(json.dumps({"artifacts": []}))
+publish(found)
 """
 
 ENGINE = """
@@ -66,7 +134,17 @@ def ask(kind, **args):
         return f"{type(error).__name__} {getattr(error, 'code', '')}".strip()
 run_id = "run-" + sys.argv[2] * 32
 if sys.argv[1] == "run":
-    print(json.dumps(ask("cchia.run", run_id=run_id, namespace="agents", deadline_s=30, token="a.b.c")))
+    print(json.dumps(ask("cchia.run", run_id=run_id, namespace=sys.argv[3], deadline_s=30, token="a.b.c")))
+elif sys.argv[1] == "lost":  # how long something of uid 10003 still answers there
+    answer, lost = ask("cchia.run", run_id=run_id, namespace="fake", deadline_s=30, token="a.b.c"), time.monotonic()
+    last = 0.0
+    while time.monotonic() < lost + 3:
+        try:
+            checked_unix_client(Path("/run/cchia/cchia.sock"), 10003, 1).close()
+            last = time.monotonic() - lost
+        except OSError:
+            pass
+    print(json.dumps([answer, last]))
 elif sys.argv[1] == "done":
     print(json.dumps(ask("cchia.done", run_id=run_id)))
 else:
@@ -108,7 +186,16 @@ class Pod:
                 *("run", "--rm", "--network", "none", "--user", "0", "-v", f"{volume}:/v"),
                 *("--entrypoint", "sh", image, "-c", script),
             )
-        mounts = [f"{folder / 'config.json'}:/etc/cchia/config.json:ro"]
+        # The output's is in memory with a size, as the manifest's.
+        self._docker("volume", "rm", "-f", self.volumes[1])
+        options = "o=size=96m,mode=2777,gid=10000"
+        self._docker(
+            *("volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs"),
+            *("--opt", options, self.volumes[1]),
+        )
+        (folder / "termination-log").write_bytes(b"")
+        mounts = [f"{folder / 'termination-log'}:/root/termination-log"]
+        mounts += [f"{folder / 'config.json'}:/etc/cchia/config.json:ro"]
         mounts += [f"{folder / 'ca.crt'}:/etc/cchia/ca.crt:ro"]
         if hostile:
             mounts += [f"{folder / 'cchia.py'}:/opt/cchia/scripts/cchia.py:ro"]
@@ -118,16 +205,29 @@ class Pod:
             *("--security-opt", "no-new-privileges", "--memory", "1g"),
             *("-e", "KUBERNETES_SERVICE_HOST=10.96.0.1", "-e", "KUBERNETES_SERVICE_PORT=443"),
             *("--tmpfs", "/run/cchia-work:size=192m,mode=2777,gid=10000"),
+            *("--tmpfs", "/dev/shm:size=1m,mode=2777,gid=10000"),
             *("-v", f"{self.volumes[0]}:/run/cchia", "-v", f"{self.volumes[1]}:/run/cchia-output"),
             *(part for mount in mounts for part in ("-v", mount)),
             *("--entrypoint", "bladerunner-cchia", image, "--config", "/etc/cchia/config.json"),
         )
 
-        for _ in range(100):  # until it serves
-            if self.inside("test -S /run/cchia/cchia.sock && echo up") == "up":
+        self.wait()
+
+    def wait(self) -> None:
+        """Until it serves: a socket's file may be an earlier life's."""
+        connect = "import socket; socket.socket(socket.AF_UNIX).connect('/run/cchia/cchia.sock')"
+        for _ in range(100):
+            if self.inside(f'python -c "{connect}" && echo up') == "up":
                 return
             time.sleep(0.1)
         raise AssertionError(self._docker("logs", self.name, check=False))
+
+    def restart(self) -> int:
+        """What the kubelet does once the container ended; its exit code."""
+        code = int(self._docker("wait", self.name))
+        self._docker("start", self.name)
+        self.wait()
+        return code
 
     def _docker(self, *args: str, check: bool = True) -> str:
         done = subprocess.run(
@@ -141,7 +241,9 @@ class Pod:
         assert done.returncode == 0 or not check, done.stderr[-2000:]
         return done.stdout.strip()
 
-    def engine(self, what: str, number: str = "1", uid: str = "10002") -> Any:
+    def engine(
+        self, what: str, number: str = "1", uid: str = "10002", namespace: str = "agents"
+    ) -> Any:
         """The engine's side: its uid, and the volumes read-only as its container mounts them."""
         out = self._docker(
             *("run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL"),
@@ -149,7 +251,7 @@ class Pod:
             *("-v", f"{self.volumes[0]}:/run/cchia:ro"),
             *("-v", f"{self.volumes[1]}:/run/cchia-output:ro"),
             *("-v", f"{self.folder / 'engine.py'}:/engine.py:ro", "--entrypoint", "python"),
-            *(self.image, "/engine.py", what, number),
+            *(self.image, "/engine.py", what, number, namespace),
         )
         return json.loads(out)
 
@@ -212,6 +314,63 @@ def test_a_hostile_run_outlives_nothing_and_reaches_nothing(
         pod.remove()
 
 
+@pytest.fixture
+def hostile(image: tuple[str, str], tmp_path: Path) -> Iterator[Pod]:
+    pod = Pod(*image, tmp_path, hostile=True)
+    yield pod
+    pod.remove()
+
+
+DONE = {"outcome": "completed", "returncode": 0, "reason": ""}
+
+
+@pytest.mark.parametrize("left", ["dark", "mute", "bomb"])
+def test_what_a_run_leaves_does_not_stop_the_next_one(hostile: Pod, left: str) -> None:
+    answer = hostile.engine("run", "1", namespace=left)
+    if left == "dark":  # a folder that cannot be read counts as over the limit
+        assert answer["outcome"] == "output_too_large"
+    else:
+        assert answer == DONE
+    if left == "bomb":
+        found = json.loads(hostile.engine("read")["files"]["assessment.json"])
+        assert found["why"] == "EAGAIN" and found["forks"] < 512
+    assert hostile.inside("ls -A /run/cchia-work /run/cchia").split() == [
+        *("/run/cchia:", "cchia.sock", "/run/cchia-work:")
+    ]
+    kept = "" if left == "dark" else "run-" + "1" * 32
+    assert hostile.inside("ls -A /run/cchia-output") == kept
+    assert hostile.engine("run", "2") == DONE
+    assert hostile.engine("done", "2") == {"deleted": True}
+
+
+def test_a_run_that_puts_a_folder_in_the_sockets_place_costs_one_restart(hostile: Pod) -> None:
+    assert hostile.engine("run", "1", namespace="swap")["outcome"] == "socket_replaced"
+    assert hostile.restart() == 1
+    assert hostile.engine("run", "2") == DONE
+
+
+def test_all_a_run_can_write_is_bounded_and_none_of_it_on_disk(hostile: Pod) -> None:
+    assert hostile.engine("run", "1", namespace="fill") == DONE
+    found = json.loads(hostile.engine("read")["files"]["assessment.json"])
+    assert found["shm"] == [1, "ENOSPC"]
+    assert found["log"] == found["stdout"] == [0, "EACCES"]
+    assert found["one_file"] == [64, "EFBIG"]
+    assert found["volume"][1] == "ENOSPC" and found["volume"][0] <= 96 - 64
+    assert (hostile.folder / "termination-log").stat().st_size == 0
+
+
+def test_a_false_container_dies_before_the_turn_is_freed(hostile: Pod) -> None:
+    """A run stands in for the container it makes end: the engine's turn outlasts it."""
+    from bladerunner.cchia.remote import LOST_HOLD_S
+
+    answer, last = hostile.engine("lost")
+    assert answer == "WireError" or "Connection" in answer, answer
+    print(f"a false container answered for {last:.3f} s")
+    assert last < LOST_HOLD_S / 2
+    hostile.restart()
+    assert hostile.engine("run", "2") == DONE
+
+
 def test_the_real_cchia_runs_in_its_container(image: tuple[str, str], tmp_path: Path) -> None:
     """Its collectors cannot reach an API server here: they are ERROR, never evidence."""
     pod = Pod(*image, tmp_path, hostile=False)
@@ -241,7 +400,19 @@ def _check_the_engine_seals_it(files: dict[str, str], tmp_path: Path) -> None:
     worker = RedactionWorker(deadline_s=20)
     try:
         store = EvidenceStore(tmp_path / "ev", make_info())
-        withheld = remote._seal_redacted(out, sealed, store, worker, lambda: None)
+        withheld = remote._seal_redacted(
+            out,
+            sealed,
+            store,
+            lambda payload: store.redact_cchia(
+                worker,
+                payload,
+                lambda: False,
+                max_size=remote.MAX_JSON_BYTES,
+                deadline_s=20,
+            ),
+            lambda: None,
+        )
     finally:
         worker.close()
     assert withheld == {name for name in files if name.endswith(".md")}
