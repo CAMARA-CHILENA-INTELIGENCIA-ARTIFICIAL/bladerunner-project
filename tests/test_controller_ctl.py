@@ -159,3 +159,40 @@ def test_a_socket_server_bounds_the_request_and_not_its_handler() -> None:
     finally:
         server.close()
         thread.join(5)
+
+
+def test_the_controller_relays_session_busy_and_ctl_says_why(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bladerunner.controller.ingest import SensorIngest
+    from bladerunner.controller.wire import RequestRefused
+    from tests.test_controller_ingest import FakeWorker
+
+    def busy(kind: str, args: Mapping[str, object]) -> object:
+        raise RequestRefused("session_busy")
+
+    ingest = SensorIngest(
+        lambda kind, args: None,
+        worker_factory=lambda: FakeWorker("refused"),  # type: ignore[arg-type,return-value]
+    )
+    handlers, _ = operator.operator_service(busy, busy, ingest, open_send=busy, close_send=busy)
+    for kind, args in (
+        ("session.close", {"session_id": SID, "actor": "alice"}),
+        ("session.extension_request", {"session_id": SID, "actor": "alice", "extra_s": 60}),
+    ):
+        with pytest.raises(RequestRefused) as refused:
+            handlers[kind](args)
+        assert refused.value.code == "session_busy", kind
+
+    def refusing_call(conn: object, kind: str, args: object, *, deadline_s: float) -> object:
+        raise RequestRefused("session_busy")
+
+    monkeypatch.setattr(ctl, "call", refusing_call)
+    ends = socket.socketpair()
+    try:
+        assert ctl.main(["hunt", "close", SID, "--actor", "alice"], connect=lambda: ends[0]) == 1
+    finally:
+        ends[1].close()
+    err = capsys.readouterr().err
+    assert "refused: session_busy" in err
+    assert "CCHIA" in err and "abort" in err  # what it means, and what still works
