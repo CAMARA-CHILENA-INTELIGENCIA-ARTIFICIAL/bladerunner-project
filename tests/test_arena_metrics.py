@@ -298,6 +298,17 @@ def test_a_clock_that_went_back_gives_no_time(tmp_path: Path) -> None:
     assert (run.timing, run.no_timing) == (None, "clock_went_back")
 
 
+def test_a_run_longer_than_a_session_can_be_gives_no_time(tmp_path: Path) -> None:
+    hunt = contained(tmp_path)
+    hunt.clock.wall += timedelta(hours=12)
+    assert hunt.run().no_timing == "clock_jumped"
+
+
+def test_a_folder_that_does_not_name_a_session_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        measure_run(tmp_path, SHA, SCENARIOS[S1], ())
+
+
 def test_evidence_that_is_not_intact_gives_no_number(tmp_path: Path) -> None:
     hunt = contained(tmp_path)
     manifest = hunt.seal()
@@ -317,7 +328,7 @@ def test_evidence_changed_after_its_verification_is_not_read(
 ) -> None:
     hunt = contained(tmp_path)
     manifest = hunt.seal()
-    last = sorted((hunt.folder / "events").iterdir())[-1]
+    last = max((hunt.folder / "events").iterdir())
     monkeypatch.setattr(metrics, "verify_evidence", lambda path, **options: [])
     assert hunt.run(manifest=manifest).timing is not None
     last.write_bytes(last.read_bytes() + b" ")
