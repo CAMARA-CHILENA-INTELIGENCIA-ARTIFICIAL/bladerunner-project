@@ -621,6 +621,15 @@ def test_an_output_over_its_limits_is_refused(
     assert not box.folder.exists()
 
 
+def test_a_file_that_is_withheld_counts_in_the_byte_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(remote, "MAX_OUTPUT_BYTES", 20_000)
+    box = Box(tmp_path)
+    _published(box, lambda out: _good(out, report__md="x" * 30_000))
+    assert box.ask()[1]["reason"] == "output_too_large"
+
+
 @pytest.mark.parametrize("how", ["changed", "missing", "extra", "no_manifest", "not_a_manifest"])
 def test_an_output_that_is_not_what_cchias_manifest_says_is_no_evidence(
     tmp_path: Path, how: str
