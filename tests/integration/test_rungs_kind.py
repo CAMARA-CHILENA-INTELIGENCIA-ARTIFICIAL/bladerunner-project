@@ -1001,8 +1001,8 @@ def test_rung_1_is_verified_at_1_with_a_shared_namespace_and_at_2_isolated_witho
     A pod that shares its process namespace is suspended and verified at rung 1, with the
     idempotent rung 2 named next; one that does not is isolated and verified at rung 2, with the
     reason, and nothing is attached to it."""
-    found = hunt(suspend=True)
     for share in (True, False):
+        found = hunt(suspend=True)  # its own engine: one contain session per namespace
         app = _workload(cluster, scene, share=share)
         (target,) = _running(cluster, app, 1)
         pod, uid = str(target["metadata"]["name"]), str(target["metadata"]["uid"])
@@ -1052,3 +1052,4 @@ def test_rung_1_is_verified_at_1_with_a_shared_namespace_and_at_2_isolated_witho
         ]
         assert record["rung"] == int(verified.rung)
         print(f"rung 1 on kind, shared={share}: {result.detail}, verified at {record['rung']}")
+        remove_session(cluster, session_id)  # one contain grant per namespace at a time
