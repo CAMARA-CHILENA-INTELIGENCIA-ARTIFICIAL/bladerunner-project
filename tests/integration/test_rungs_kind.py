@@ -553,22 +553,34 @@ def _reaching(cluster: Cluster, scene: Scene, pod: str, after: float) -> Callabl
     return check
 
 
-def _working(cluster: Cluster, pod: str) -> Callable[[], bool]:
+def _working(cluster: Cluster, pod: str, seen: list[Probe] | None = None) -> Callable[[], bool]:
+    """The probe reaches the peer, the node and its connection; ``seen`` keeps the last read."""
+
     def check() -> bool:
         found = _probes(cluster, pod)
+        if seen is not None:
+            seen[:] = found
         return len(found) >= 5 and all(p.tcp and p.est and p.node == "refused" for p in found[-3:])
 
     return check
 
 
 def _isolated(
-    cluster: Cluster, hunt: Hunt, scene: Scene, *, evict: bool = False, replicas: int = 1
+    cluster: Cluster,
+    hunt: Hunt,
+    scene: Scene,
+    *,
+    evict: bool = False,
+    replicas: int = 1,
+    before: list[Probe] | None = None,
 ) -> tuple[HuntSession, str, str, Any]:
-    """A workload whose pods reach the peer, contained: (session, app, pod, result)."""
+    """A workload whose pods reach the peer, contained: (session, app, pod, result). ``before``
+    gets the probes read last before the isolation was asked for."""
     app = _workload(cluster, scene, replicas=replicas, evict=evict)
     target, *_ = _running(cluster, app, replicas)
     pod, uid = str(target["metadata"]["name"]), str(target["metadata"]["uid"])
-    until(_working(cluster, pod), 60, "the probe to reach the peer, the node and its connection")
+    working = _working(cluster, pod, before)
+    until(working, 60, "the probe to reach the peer, the node and its connection")
     session = hunt.promoted(pod)
     scene.sessions.append(session.info.session_id)
     result = hunt.isolate(session, pod, uid)
@@ -674,9 +686,15 @@ def test_isolate_denies_egress_outside_the_cluster(
     cluster: Cluster, hunt: Callable[[], Hunt], scene: Scene
 ) -> None:
     """K3: the node's address (outside the pod network) is reached before and not after: a
-    connection to its closed port gets a reset before the isolation and no answer after it."""
+    connection to its closed port gets a reset before the isolation and no answer after it.
+
+    "Before" is the log read before the isolation was asked for, not a comparison with the
+    policy's ``creationTimestamp``: that has whole seconds, and the probe can start, be seen
+    working and be isolated within one second, so every probe is later than the second it
+    names (seen twice in twelve runs, 2026-12-19)."""
     found = hunt()
-    session, _, pod, result = _isolated(cluster, found, scene)
+    before: list[Probe] = []
+    session, _, pod, result = _isolated(cluster, found, scene, before=before)
     assert result.ok, result
     stored = cluster.get(CALICO_POLICIES, isolation_name(session.info.session_id), "-n", AGENTS)
     created = _stamp(stored["metadata"]["creationTimestamp"])
@@ -686,12 +704,9 @@ def test_isolate_denies_egress_outside_the_cluster(
         "ten probes after the isolation",
     )
     probes = _probes(cluster, pod)
-    # The log of one run of the probe holds the probes from before the isolation (_working saw
-    # them): a restart would leave only the last run's.
     assert _restarts(cluster, pod) == 0, "the probe container restarted"
-    before = [p for p in probes if p.time < created]
-    seen = (created, len(probes), min((p.time for p in probes), default=None))
-    assert any(p.node == "refused" for p in before), ({p.node for p in before}, seen)
+    assert any(p.node == "refused" for p in before), [p.node for p in before]
+    assert probes[: len(before)] == before  # one run of the probe: the same log, continued
     assert {p.node for p in probes if p.time > created + 2} == {"timeout"}
 
 
