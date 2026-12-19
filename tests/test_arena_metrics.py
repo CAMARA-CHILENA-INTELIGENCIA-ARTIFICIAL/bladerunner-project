@@ -1537,6 +1537,7 @@ def _set(document: Any, path: str, value: object) -> None:
         ("runs/1/timing/reached", None),
         ("runs/1/timing/reached/0", None),
         ("runs/1/timing/reached/0/rung", 0),
+        ("runs/1/timing/reached/0/rung", 1),
         ("runs/1/timing/reached/0/authorized", 14),
         ("runs/1/timing/reached/0/finished", 41),
         ("runs/1/timing/reached/0/proposed", 16),
