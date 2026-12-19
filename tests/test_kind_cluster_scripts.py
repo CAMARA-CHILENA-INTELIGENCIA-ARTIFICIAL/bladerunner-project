@@ -5,11 +5,13 @@ selection, run in bash: pinned tools of this OS, isolated kubeconfig, one cluste
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import subprocess  # nosec B404 - runs bash on the repo's own helper with fixed arguments
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -370,7 +372,7 @@ def test_up_checks_the_quarantine_and_precedence_bindings_cover_the_huntable_nam
     assert "bladerunner-calico-precedence" in scoped
     text = "\n".join(lines)
     assert "namespaces.json" in text and '["huntable"]' in text
-    assert "{.spec.matchResources.namespaceSelector.matchExpressions}" in text
+    assert "{.spec.matchResources}" in text
 
 
 def test_up_refuses_a_mode_labelled_role_that_is_not_a_sessions() -> None:
@@ -404,3 +406,238 @@ def test_up_deletes_the_retired_contain_cluster_role() -> None:
     of earlier deployments is deleted by name, as the observe one was."""
     text = "\n".join(_up_lines())
     assert "delete clusterrole bladerunner-session-contain --ignore-not-found" in text
+
+
+# Lb3b review m1 and security M6: up.sh compares the whole spec of every admission policy and
+# binding of the product with the rendered manifest (scripts/k8s_admission.py), so a binding
+# narrowed by another field manager, or a matchCondition or validation added to a policy, which a
+# server-side apply keeps, stops the deployment.
+
+
+def _admission() -> Any:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import k8s_admission
+    finally:
+        sys.path.pop(0)
+    return k8s_admission
+
+
+def _rendered_admission() -> list[dict[str, Any]]:
+    import yaml
+
+    docs: list[dict[str, Any]] = []
+    for path in sorted((ROOT / "deploy" / "k8s" / "bladerunner-system").glob("vap-*.yaml")):
+        docs.extend(d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d)
+    return docs
+
+
+def _as_served(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What the API server holds after applying ``docs``: the same spec with its defaults."""
+    served = copy.deepcopy(docs)
+    for doc in served:
+        spec = doc["spec"]
+        if doc["kind"] == "ValidatingAdmissionPolicy":
+            spec.setdefault("failurePolicy", "Fail")
+            match = spec["matchConstraints"]
+        else:
+            match = spec.get("matchResources")
+        if match is not None:
+            match.setdefault("matchPolicy", "Equivalent")
+            match.setdefault("namespaceSelector", {})
+            match.setdefault("objectSelector", {})
+            for key in ("resourceRules", "excludeResourceRules"):
+                for rule in match.get(key, []):
+                    rule.setdefault("scope", "*")
+        doc["metadata"] = {**doc["metadata"], "uid": "u", "resourceVersion": "1"}
+    return served
+
+
+def _find(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]:
+    return next(d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name)
+
+
+def test_the_admission_check_accepts_what_the_api_server_holds_after_the_apply() -> None:
+    docs = _rendered_admission()
+    assert len(docs) == 16  # eight policies, eight bindings
+    assert _admission().spec_errors(docs, _as_served(docs)) == []
+
+
+_BINDING = "ValidatingAdmissionPolicyBinding"
+_POLICY = "ValidatingAdmissionPolicy"
+
+
+def _narrow_object_selector(spec: dict[str, Any]) -> None:
+    spec["matchResources"]["objectSelector"] = {"matchLabels": {"never": "x"}}
+
+
+def _narrow_namespace_labels(spec: dict[str, Any]) -> None:
+    spec["matchResources"]["namespaceSelector"]["matchLabels"] = {"never": "x"}
+
+
+def _exclude_pods(spec: dict[str, Any]) -> None:
+    spec["matchResources"]["excludeResourceRules"] = [
+        {
+            "apiGroups": [""],
+            "apiVersions": ["v1"],
+            "operations": ["UPDATE"],
+            "resources": ["pods"],
+            "scope": "*",
+        }
+    ]
+
+
+def _resource_rules(spec: dict[str, Any]) -> None:
+    spec["matchResources"]["resourceRules"] = [
+        {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["x"]}
+    ]
+
+
+def _match_policy(spec: dict[str, Any]) -> None:
+    spec["matchResources"]["matchPolicy"] = "Exact"
+
+
+def _warn_only(spec: dict[str, Any]) -> None:
+    spec["validationActions"] = ["Warn"]
+
+
+def _deny_and_audit(spec: dict[str, Any]) -> None:
+    spec["validationActions"] = ["Deny", "Audit"]
+
+
+def _other_policy(spec: dict[str, Any]) -> None:
+    spec["policyName"] = "something-else"
+
+
+def _param_ref(spec: dict[str, Any]) -> None:
+    spec["paramRef"] = {"name": "x", "parameterNotFoundAction": "Allow"}
+
+
+@pytest.mark.parametrize("name", ["bladerunner-quarantine-label", "bladerunner-calico-precedence"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        _narrow_object_selector,
+        _narrow_namespace_labels,
+        _exclude_pods,
+        _resource_rules,
+        _match_policy,
+        _warn_only,
+        _deny_and_audit,
+        _other_policy,
+        _param_ref,
+    ],
+)
+def test_the_admission_check_refuses_any_change_to_a_binding(name: str, change: Any) -> None:
+    docs = _rendered_admission()
+    served = _as_served(docs)
+    change(_find(served, _BINDING, name)["spec"])
+    errors = _admission().spec_errors(docs, served)
+    assert errors and all(name in e for e in errors), errors
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "bladerunner-session-rolebinding",
+        "bladerunner-session-role",
+        "bladerunner-sensor-attach",
+        "bladerunner-isolation-policy",
+        "bladerunner-isolation-shape",
+        "bladerunner-actuator-writes",
+        "bladerunner-quarantine-label",
+        "bladerunner-calico-precedence",
+    ],
+)
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda s: s.setdefault("matchConditions", []).append(
+            {"name": "zz-off", "expression": "false"}
+        ),
+        lambda s: s["validations"].append({"expression": "true"}),
+        lambda s: s["validations"].pop(),
+        lambda s: s["validations"][0].update(expression="true"),
+        lambda s: s.update(failurePolicy="Ignore"),
+        lambda s: s["matchConstraints"].update(objectSelector={"matchLabels": {"never": "x"}}),
+        lambda s: s["matchConstraints"]["resourceRules"][0].update(operations=["DELETE"]),
+        lambda s: s.setdefault("variables", []).append({"name": "x", "expression": "1"}),
+        lambda s: s.update(auditAnnotations=[{"key": "k", "valueExpression": "'v'"}]),
+    ],
+    ids=[
+        "matchCondition",
+        "validation-added",
+        "validation-removed",
+        "validation-changed",
+        "failurePolicy",
+        "objectSelector",
+        "resourceRules",
+        "variable",
+        "auditAnnotations",
+    ],
+)
+def test_the_admission_check_refuses_any_change_to_a_policy(name: str, change: Any) -> None:
+    docs = _rendered_admission()
+    served = _as_served(docs)
+    change(_find(served, _POLICY, name)["spec"])
+    errors = _admission().spec_errors(docs, served)
+    assert errors and all(name in e for e in errors), errors
+
+
+@pytest.mark.parametrize("kind", [_POLICY, _BINDING])
+def test_the_admission_check_refuses_a_missing_object(kind: str) -> None:
+    docs = _rendered_admission()
+    served = [
+        d
+        for d in _as_served(docs)
+        if not (d["kind"] == kind and d["metadata"]["name"] == "bladerunner-calico-precedence")
+    ]
+    errors = _admission().spec_errors(docs, served)
+    assert errors and "bladerunner-calico-precedence" in errors[0]
+
+
+def test_the_admission_check_refuses_a_rendered_manifest_without_admission_objects() -> None:
+    assert _admission().spec_errors([], []) != []
+
+
+def test_the_admission_check_main_fails_closed(tmp_path: Path) -> None:
+    """The CLI reads the client dry run (a stream of JSON objects) and the live List; anything
+    unreadable is a failure, never a pass."""
+    admission = _admission()
+    docs = _rendered_admission()
+    rendered = tmp_path / "rendered.json"
+    rendered.write_text("\n".join(json.dumps(d, indent=2) for d in docs), encoding="utf-8")
+    live = tmp_path / "live.json"
+    live.write_text(json.dumps({"kind": "List", "items": _as_served(docs)}), encoding="utf-8")
+    assert admission.main([str(rendered), str(live)]) == 0
+    served = _as_served(docs)
+    served[0]["spec"]["validations"] = []
+    live.write_text(json.dumps({"kind": "List", "items": served}), encoding="utf-8")
+    assert admission.main([str(rendered), str(live)]) == 1
+    live.write_text("not json", encoding="utf-8")
+    assert admission.main([str(rendered), str(live)]) == 1
+    assert admission.main([str(rendered), str(tmp_path / "absent.json")]) == 1
+    live.write_text(json.dumps({"kind": "List"}), encoding="utf-8")
+    assert admission.main([str(rendered), str(live)]) == 1
+
+
+def test_up_compares_every_admission_policy_and_binding_with_the_rendered_manifest() -> None:
+    lines = _up_lines()
+    text = "\n".join(lines)
+    applied = next(
+        i for i, line in enumerate(lines) if "bladerunner-system.yaml" in line and " apply " in line
+    )
+    check = next(i for i, line in enumerate(lines) if "k8s_admission.py" in line)
+    restart = next(i for i, line in enumerate(lines) if "rollout restart" in line)
+    assert applied < check < restart
+    assert "create --dry-run=client -o json" in text
+    assert "get validatingadmissionpolicies,validatingadmissionpolicybindings -o json" in text
+
+
+def test_up_checks_the_whole_scope_of_the_quarantine_and_precedence_bindings() -> None:
+    """Not only the namespace selector's expressions: the whole matchResources, so an object
+    selector, namespace labels or excluded rules added to either binding stop up.sh."""
+    text = "\n".join(_up_lines())
+    assert "{.spec.matchResources.namespaceSelector.matchExpressions}" not in text
+    assert "{.spec.matchResources}" in text
+    assert '\\"objectSelector\\":{}' in text and '\\"matchPolicy\\":\\"Equivalent\\"' in text
