@@ -8,6 +8,7 @@ thread, every ``SWEEP_PERIOD_S``."""
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,7 @@ from bladerunner.approval.doubles import StaticTargetResolver
 from bladerunner.engine.sessions import SWEEP_PERIOD_S, EngineParts, EngineSessions
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.promotion import PromotionRejected
 from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.session import ExtensionRejected, HuntSession, SessionInfo
 from bladerunner.policy.capability import OrderKey
@@ -721,3 +723,130 @@ def test_a_late_regrant_answer_that_fails_is_logged_with_its_type_only(
     assert hooked == []
     logged = [r.getMessage() for r in caplog.records if "RuntimeError" in r.getMessage()]
     assert all(session_id in m and "secret detail" not in m for m in logged)
+
+
+# --- Fix round 5 (Le-A re-review 5: R5-m1, the late queue's cleanup, the lost answers' count) ---
+
+
+def test_a_late_and_a_direct_regrant_answer_keep_the_senders_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-m1: a regrant answered late and the next one answered within ``GRANT_WAIT_S`` are
+    recorded in the order the sender handed them on, even when the late one's recording is held
+    up (a scheduler's preemption)."""
+    _hold_the_first_late_answer(monkeypatch)
+    rig = Rig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+    )
+    rig.grants.start()
+    second: dict[str, Any] = {}
+    try:
+        session_id = _observing(rig)
+        assert rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)[0] == (
+            "granted"
+        )
+        assert rig.grants.begin_action(session_id, wait_s=1)
+        first = rig.sessions.extend(
+            session_id, timedelta(minutes=10), actor="carol", approval=ApprovalRequest(b"{}", ())
+        )
+        assert first == ("queued", "regrant_queued")
+
+        def extend_again() -> None:
+            second["answer"] = rig.sessions.extend(
+                session_id,
+                timedelta(minutes=10),
+                actor="carol",
+                approval=ApprovalRequest(b"{}", ()),
+            )
+
+        operator = threading.Thread(target=extend_again, daemon=True)
+        operator.start()
+        time.sleep(0.2)  # the second regrant waits, within GRANT_WAIT_S, behind the first
+        rig.grants.end_action(session_id)
+        operator.join(10)
+        deadline = time.monotonic() + 5
+        while len(_events(rig, session_id, "contain_regrant")) < 2:
+            assert time.monotonic() < deadline, "the answers were not recorded"
+            time.sleep(0.01)
+    finally:
+        rig.grants.close()
+    assert second["answer"] == ("granted", "granted")
+    sent = [o["expires_at"] for o in rig.granter.orders if o["action"] == "regrant"]
+    recorded = [e["expires_at"] for e in _events(rig, session_id, "contain_regrant")]
+    assert sent == sorted(sent)
+    assert recorded == sent
+
+
+def test_late_regrant_answers_left_queued_are_dropped_with_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A late regrant answer whose step failed before it took the queue is not kept once the
+    session leaves the registry."""
+
+    def broken(self: HuntSession, take: Any) -> int:
+        raise RuntimeError("before take")
+
+    monkeypatch.setattr(HuntSession, "record_contain_regrants", broken)
+    rig = Rig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+    )
+    try:
+        session_id, session = _two_queued_regrants(rig)
+        _until_regrants(rig, 2)
+        deadline = time.monotonic() + 5
+        while any(t.name.startswith("regrant-answer-") for t in threading.enumerate()):
+            assert time.monotonic() < deadline, "the answers' threads did not end"
+            time.sleep(0.01)
+        assert session_id in rig.sessions._late
+        session.close(actor="alice")
+        rig.sessions.sweep()
+    finally:
+        rig.grants.close()
+    assert rig.sessions.session(session_id) is None
+    assert session_id not in rig.sessions._late
+
+
+def test_a_refused_batch_of_regrant_answers_logs_how_many_were_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A batch of late regrant answers the session refuses leaves, in the log, how many answers
+    were not recorded, with the refusal's type and never its message."""
+
+    def refused(self: HuntSession, payload: Any) -> str:
+        raise PromotionRejected("secret detail")
+
+    monkeypatch.setattr(HuntSession, "_contain_regrant", refused)
+    rig = Rig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+    )
+    pattern = re.compile(r"(\d+) contain regrant answers? (?:was|were) not recorded")
+
+    def lost() -> int:
+        return sum(
+            int(m.group(1))
+            for r in caplog.records
+            if (m := pattern.search(r.getMessage())) is not None
+        )
+
+    try:
+        with caplog.at_level("ERROR", logger="bladerunner.engine.sessions"):
+            session_id, _ = _two_queued_regrants(rig)
+            _until_regrants(rig, 2)
+            deadline = time.monotonic() + 5
+            while lost() < 2:
+                assert time.monotonic() < deadline, "the lost answers were not counted"
+                time.sleep(0.01)
+            time.sleep(0.1)
+    finally:
+        rig.grants.close()
+    assert lost() == 2
+    logged = [r.getMessage() for r in caplog.records if pattern.search(r.getMessage())]
+    assert all(
+        session_id in m and "PromotionRejected" in m and "secret detail" not in m for m in logged
+    )
