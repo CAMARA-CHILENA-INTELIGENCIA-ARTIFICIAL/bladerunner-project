@@ -390,6 +390,7 @@ WHOLE_BEAT: dict[str, object] = {
     "still_breaks": 1,
     "still_break": "cpu_time",
     "still_break_at": 1765411180.5,
+    "still_problem": None,
 }
 
 
@@ -427,8 +428,8 @@ def test_a_wrong_heartbeat_field_is_null_never_a_zero(field: str, value: object,
 
 
 def test_an_unknown_code_of_a_heartbeat_stays_untrusted_text() -> None:
-    result = run(BEAT, {"partial": "because", "still_break": "x"})
-    assert result.event["fields"] == {"partial": text("because"), "still_break": text("x")}
+    result = run(BEAT, {"partial": "because", "still_problem": "x"})
+    assert result.event["fields"] == {"partial": text("because"), "still_problem": text("x")}
     assert valid(result)
 
 

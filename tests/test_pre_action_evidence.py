@@ -151,6 +151,28 @@ def test_a_time_of_the_sensor_in_the_future_does_not_make_it_newer() -> None:
     assert _act(rig)["reason"] == "inventory_stale"
 
 
+def test_a_wall_clock_set_back_does_not_make_it_newer() -> None:
+    """The session's monotonic clock keeps counting."""
+    rig = Rig()
+    rig.session.record("pod", "inventory", INVENTORY)
+    rig.clock.mono += INVENTORY_FRESH_S + 5
+    found = _act(rig)
+    assert (found["reason"], found["age_s"]) == ("inventory_stale", INVENTORY_FRESH_S + 5)
+
+
+def test_the_age_counts_from_the_acceptance_not_from_the_store() -> None:
+    """A redaction that took long: the event is stored late, and says what was then."""
+    rig = Rig()
+    now = rig.clock.now()
+    accepted = (now - timedelta(seconds=INVENTORY_FRESH_S + 5)).isoformat()
+    event = {"fields": dict(INVENTORY)}
+    rig.session._inventory = read_inventory(
+        "events/000001", event, {"accepted_at": accepted}, rig.clock.monotonic()
+    )
+    found = _act(rig)
+    assert (found["reason"], found["age_s"]) == ("inventory_stale", INVENTORY_FRESH_S + 5)
+
+
 @pytest.mark.parametrize("quoted", ["nan", "inf", "-inf", "soon", "1" * 5000])
 def test_a_time_of_the_sensor_that_is_not_one_gives_no_evidence(quoted: str) -> None:
     rig = Rig()

@@ -30,8 +30,11 @@ START = 1000.0
 class Proc:
     """A fake ``/proc`` with the pause process (PID 1) and the sensor itself."""
 
+    patch: pytest.MonkeyPatch
+
     def __init__(self, root: Path, *, pause: bool = True) -> None:
         self.root = root / "proc"
+        self.now = [START]  # the fake monotonic clock, which a slow read moves
         (self.root / "net").mkdir(parents=True)
         self.sockets([])
         if pause:
@@ -72,15 +75,23 @@ class Proc:
 
 
 @pytest.fixture
-def proc(tmp_path: Path) -> Proc:
-    return Proc(tmp_path)
+def proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Proc:
+    found = Proc(tmp_path)
+    found.patch = monkeypatch
+    return found
 
 
 def _run(
-    proc: Proc, scans: int = 1, steps: dict[int, Callable[[], object]] | None = None
+    proc: Proc,
+    scans: int = 1,
+    steps: dict[int, Callable[[], object]] | None = None,
+    wall: Callable[[float], float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run the sensor for ``scans`` scans; ``steps[n]`` runs between scan ``n`` and the next."""
-    now, out, done = [START], io.StringIO(), [0]
+    """Run the sensor for ``scans`` scans; ``steps[n]`` runs between scan ``n`` and the next.
+    ``proc.now`` is the monotonic clock; ``wall`` gives the wall clock from it (default: same)."""
+    now, out, done = proc.now, io.StringIO(), [0]
+    now[0] = START
+    wall = wall or (lambda mono: mono)
 
     def sleep(seconds: float) -> None:
         done[0] += 1
@@ -93,7 +104,8 @@ def _run(
         sensor.run(
             proc=proc.root,
             out=out,
-            clock=lambda: now[0],
+            clock=lambda: wall(now[0]),
+            mono=lambda: now[0],
             sleep=sleep,
             until=START + scans * sensor.INTERVAL_S,
             sa_dir=proc.root / "no-sa",
@@ -103,11 +115,11 @@ def _run(
     return [json.loads(line) for line in lines]
 
 
-def _beats(proc: Proc, scans: int, steps: Any = None) -> list[dict[str, Any]]:
+def _beats(proc: Proc, scans: int, steps: Any = None, wall: Any = None) -> list[dict[str, Any]]:
     """The heartbeats' data; with ``HEARTBEAT_S`` at 0 there is one per scan but the last."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(sensor, "HEARTBEAT_S", 0.0)
-        events = _run(proc, scans, steps)
+        events = _run(proc, scans, steps, wall)
     beats = [e["data"] for e in events if e["kind"] == "heartbeat"]
     for beat in beats:  # the controller takes every one the sensor can write
         assert sensor_stream.beat_problem(beat) is None, (sensor_stream.beat_problem(beat), beat)
@@ -258,10 +270,22 @@ def test_a_pid_left_out_with_another_start_time_is_counted(proc: Proc) -> None:
 def test_without_its_own_pid_the_sensor_counts_itself(proc: Proc) -> None:
     """Who it is cannot be read: nothing is left out for it, so no zero can be wrong."""
     proc.add(7, state="T")
-    shutil.copytree(proc.root / str(OWN), proc.root / "51")
-    proc.remove(OWN)
-    beat = _beat(proc)
-    assert beat["sensor_start"] is None and beat["not_stopped"] == 1
+    stat = proc.root / str(OWN) / "task" / str(OWN) / "stat"
+    whole = stat.read_bytes()
+    stat.write_bytes(b"")  # unreadable when the sensor begins, readable from the first scan on
+    real = sensor._start_time
+
+    def unreadable_at_first(root: Path, pid: int | None) -> int | None:
+        found = real(root, pid)
+        if pid == OWN:
+            stat.write_bytes(whole)
+        return found
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sensor, "_start_time", unreadable_at_first)
+        beat = _beat(proc)
+    assert beat["sensor_start"] is None and beat["pid1_start"] == 10
+    assert (beat["complete"], beat["not_stopped"], beat["stopped"]) == (True, 1, 1)
 
 
 def test_a_pid_of_its_own_that_cannot_be_read_is_none(
@@ -333,9 +357,67 @@ def test_counters_that_cannot_be_read_give_no_count(proc: Proc, status: str) -> 
 
 def test_a_slow_scan_gives_no_count(proc: Proc) -> None:
     proc.add(7, state="T")
-    ticks = iter(range(0, 10_000, 6))
-    census = sensor._census(proc.root, frozenset(), lambda: float(next(ticks)))
-    assert census.partial == "slow"
+    _slow(proc, 1, sensor.SCAN_SLOW_S + 1, nth=2)  # the first read is the start, before any scan
+    assert _partial(_beat(proc)) == "slow"
+
+
+def _slow(proc: Proc, pid: int, seconds: float, name: str = "stat", nth: int = 1) -> None:
+    """The ``nth`` read of a file of ``pid``'s first thread from the first scan on takes so."""
+    real, seen, path = sensor._read_head, [0], ("task", str(pid), name)
+
+    def slow(where: Path, limit: int) -> bytes:
+        if where.parts[-3:] == path:
+            seen[0] += 1
+            if seen[0] == nth:
+                proc.now[0] += seconds
+        return real(where, limit)
+
+    proc.patch.setattr(sensor, "_read_head", slow)
+
+
+@pytest.mark.parametrize("name", ["stat", "status"])
+@pytest.mark.parametrize("nth", [1, 2])
+def test_a_scan_whose_last_read_is_slow_gives_no_count_and_no_baseline(
+    proc: Proc, name: str, nth: int
+) -> None:
+    """I-1: the time is checked to the end of the scan, in the count and in the second reading."""
+    proc.add(7, state="T")
+    proc.add(70, state="T")
+    _slow(proc, 70, 60.0, name, nth)
+    first, second = _beats(proc, 2)
+    assert _partial(first) == "slow"
+    assert first["still_problem"] is None and first["still_breaks"] == 0
+    assert second["still_since"] == START + 60.0 + sensor.INTERVAL_S  # a later, whole scan
+
+
+def test_the_threads_of_one_process_are_not_read_past_the_time(proc: Proc) -> None:
+    proc.add(7, state="T")
+    for tid in range(70, 90):
+        proc.thread(7, tid, state="T")
+    reads, real = [0], sensor._read_head
+
+    def slow(where: Path, limit: int) -> bytes:
+        if where.parts[-4] == "7":
+            reads[0] += 1
+            proc.now[0] += 4.0
+        return real(where, limit)
+
+    proc.patch.setattr(sensor, "_read_head", slow)
+    assert _partial(_beat(proc)) == "slow"
+    assert reads[0] < 10
+
+
+def test_a_slow_scan_never_changes_the_baseline(proc: Proc) -> None:
+    proc.add(7, state="T")
+
+    def wake() -> None:
+        proc.thread(7, 7, state="T", cpu=6)
+        _slow(proc, 7, 60.0)
+
+    before, slow, after = _beats(proc, 3, {1: wake})
+    assert before["still_since"] == START
+    assert _partial(slow) == "slow"
+    assert (after["still_break"], after["still_breaks"]) == ("cpu_time", 1)
 
 
 # --- what changes during the scan ------------------------------------------------------------------
@@ -454,15 +536,116 @@ def test_a_thread_that_ends_while_the_counters_are_read_is_no_stillness(
     proc: Proc, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     proc.add(7, state="T")
-    real = sensor._counters
+    _between(proc, monkeypatch, lambda: proc.remove(7))
+    beat = _beat(proc)
+    assert _still(beat) == (None, 0, None, None) and beat["still_problem"] == "thread_gone"
 
-    def gone(folder: Path) -> Any:
-        if folder.name == "7":
-            raise ProcessLookupError(3, "gone")
-        return real(folder)
 
-    monkeypatch.setattr(sensor, "_counters", gone)
-    assert _still(_beat(proc)) == (None, 0, None, None)
+def _between(proc: Proc, monkeypatch: pytest.MonkeyPatch, change: Callable[[], object]) -> None:
+    """Run ``change`` once between the two readings of the first scan."""
+    real, left = sensor._read_again, [change]
+
+    def again(*args: Any) -> Any:
+        if left:
+            left.pop()()
+        return real(*args)
+
+    monkeypatch.setattr(sensor, "_read_again", again)
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        (lambda p: p.thread(7, 7, state="T", cpu=6), "cpu_time"),
+        (lambda p: p.thread(7, 7, state="T", voluntary=8), "context_switches"),
+        (lambda p: p.thread(7, 7, state="S"), "not_stopped"),
+        (lambda p: p.thread(7, 7, state="T", start=101), "thread_gone"),
+        (lambda p: p.thread(7, 7, state="Z"), "thread_gone"),
+        (lambda p: p.thread(7, 7, state="T", tracer=9), "traced"),
+    ],
+)
+def test_what_moves_while_the_baseline_is_taken_is_no_stillness(
+    proc: Proc, monkeypatch: pytest.MonkeyPatch, change: Callable[[Proc], object], code: str
+) -> None:
+    """M-2: the first whole scan reads every thread twice, and both must say the same."""
+    proc.add(7, state="T")
+    _between(proc, monkeypatch, lambda: change(proc))
+    first, second = _beats(proc, 2)
+    assert _still(first) == (None, 0, None, None)
+    assert first["still_problem"] == code
+    still = code in ("cpu_time", "context_switches")  # stopped again: the next scan starts it
+    assert not still or second["still_since"] == START + sensor.INTERVAL_S
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        (lambda p: p.thread(7, 7, state="T", tracer=9), "traced"),
+        (lambda p: p.thread(1, 1, start=10, tracer=9), "traced"),
+        (lambda p: p.thread(1, 1, start=10, state="T"), "pid1_state"),
+        (lambda p: p.remove(7), "no_process"),
+        (lambda p: p.add(8, state="S"), "not_stopped"),
+    ],
+)
+def test_the_heartbeat_names_why_the_pod_is_not_still_from_the_first_scan(
+    proc: Proc, change: Callable[[Proc], object], code: str
+) -> None:
+    """I-2: with no stillness to break, the reason of the scan itself."""
+    proc.add(7, state="T")
+    change(proc)
+    for beat in _beats(proc, 2):
+        assert _still(beat) == (None, 0, None, None)
+        assert beat["still_problem"] == code
+
+
+def test_a_traced_process_is_told_at_once(proc: Proc) -> None:
+    proc.add(7, state="T", start=100)
+    proc.thread(7, 7, state="T", tracer=9)
+    events = _run(proc, 3)
+    beats = [e for e in events if e["kind"] == "heartbeat"]
+    assert [(e["ts"], e["data"]["still_problem"]) for e in beats] == [(START, "traced")]
+
+
+def test_an_ordinary_pod_sends_no_heartbeat_before_its_interval(proc: Proc) -> None:
+    proc.add(7, state="S")
+    assert [e for e in _run(proc, 3) if e["kind"] == "heartbeat"] == []
+
+
+# --- the clocks (M-1) ------------------------------------------------------------------------------
+
+
+def test_a_wall_clock_that_jumps_changes_no_duration(proc: Proc) -> None:
+    """Only the stamps are the wall clock's: no scan_slow, no early end, no early inventory."""
+    proc.add(7, state="T")
+    jumps = {START + sensor.INTERVAL_S: 100.0}
+
+    def wall(mono: float) -> float:
+        return mono + sum(by for at, by in jumps.items() if mono >= at)
+
+    events = _run(proc, 10, wall=wall)
+    beats = [e["data"] for e in events if e["kind"] == "heartbeat"]
+    assert all(beat["poll_s"] <= sensor.INTERVAL_S for beat in beats)
+    assert len(_inventories(events)) == 1
+    assert events[-1]["ts"] == START + 10 * sensor.INTERVAL_S + 100.0  # the whole lifetime
+
+
+def test_a_wall_clock_set_back_never_leaves_stillness_after_the_scan(proc: Proc) -> None:
+    """``still_since`` follows it back: it may say later than it was, in the new clock, and the
+    reader (which refuses one after the scan: ``_beats``) keeps the heartbeat."""
+    proc.add(7, state="T")
+    beats = _beats(proc, 3, wall=lambda mono: mono - (500.0 if mono > START else 0.0))
+    assert [b["still_since"] - b["scan_start"] for b in beats] == [0.0, 0.0, -sensor.INTERVAL_S]
+    assert beats[-1]["still_breaks"] == 0
+
+
+# --- M-4: what no test told apart ------------------------------------------------------------------
+
+
+def test_the_inventory_of_a_partial_scan_says_it_is_cut(proc: Proc) -> None:
+    proc.add(7)
+    (proc.root / "7" / "task" / "7" / "stat").write_bytes(b"")
+    (found,) = _inventories(_run(proc))
+    assert found["truncated"] is True
 
 
 def test_the_heartbeat_comes_at_once_when_the_stillness_starts_or_breaks(proc: Proc) -> None:

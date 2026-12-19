@@ -92,8 +92,12 @@ def _beat(**changes: Any) -> dict[str, Any]:
         "still_breaks": 0,
         "still_break": None,
         "still_break_at": None,
+        "still_problem": "not_stopped",
     }
     return {**beat, **changes}
+
+
+NO_COUNT = {"not_stopped": None, "stopped": None, "still_problem": None}
 
 
 def _status(seq: int, status: str, reason: str = "why") -> bytes:
@@ -143,7 +147,7 @@ def test_a_heartbeat_is_recorded_as_a_pod_event_and_an_inventory_too() -> None:
     """Both reach the evidence under ``pod``: the reserved source ``sensors`` is the session's."""
     spy = Spy()
     stream = _stream(spy)
-    beat = _beat(not_stopped=0, stopped=2, still_since=1765411190.0)
+    beat = _beat(not_stopped=0, stopped=2, still_since=1765411190.0, still_problem=None)
     assert stream.feed(_line(1, "sensors", "heartbeat", beat)) == "heartbeat"
     inventory = {"processes": [], "processes_total": 0, "truncated": False}
     assert stream.feed(_line(2, kind="inventory", data=inventory)) == "recorded"
@@ -198,16 +202,25 @@ def test_a_heartbeat_with_a_field_missing_is_rejected(field: str) -> None:
         {"stopped": None},
         {"partial": "unreadable"},  # and no reason to be partial
         {"complete": False},  # a partial one says why
-        {"complete": False, "partial": "unreadable"},  # and gives no count
-        {"complete": False, "partial": "because", "not_stopped": None, "stopped": None},
-        {"complete": False, "partial": ["slow"], "not_stopped": None, "stopped": None},
-        {"complete": False, "partial": "slow", "not_stopped": None, "stopped": None,
-         "still_since": 1.0},
+        {"complete": False, "partial": "unreadable", "still_problem": None},  # and no count
+        {"complete": False, "partial": "because", **NO_COUNT},
+        {"complete": False, "partial": ["slow"], **NO_COUNT},
+        {"complete": False, "partial": "slow", **NO_COUNT, "still_since": 1.0},
+        {"complete": False, "partial": "slow", **NO_COUNT, "still_problem": "traced"},
+        {"still_problem": None},  # neither still nor a reason
+        {"still_problem": "because"},
+        {"still_problem": ["traced"]},
+        {"still_problem": "traced"},  # three not stopped come first
+        {"not_stopped": 0},  # none of them, and it says there are
+        {"not_stopped": 0, "stopped": 1, "still_problem": "no_process"},
+        {"not_stopped": 0, "still_problem": "traced"},  # nothing is stopped: no_process
+        {"not_stopped": 0, "stopped": 1, "still_since": 1.0, "still_problem": "traced"},
         {"pid1_start": "10"},
         {"sensor_pid": 2**53},
-        {"still_since": 1.0},  # still with three processes not stopped
-        {"still_since": 1.0, "not_stopped": 0},  # still with nothing stopped
-        {"still_since": 1765411201.0, "not_stopped": 0, "stopped": 1},  # later than the scan
+        {"still_since": 1.0, "stopped": 2, "still_problem": None},  # still, and three are not
+        {"still_since": 1.0, "not_stopped": 0, "still_problem": None},  # with nothing stopped
+        {"still_since": 1765411201.0, "not_stopped": 0, "stopped": 1,
+         "still_problem": None},  # later than the scan
         {"still_breaks": 1},  # a break has its code and its time
         {"still_breaks": 1, "still_break": "cpu_time"},
         {"still_break": "cpu_time", "still_break_at": 1.0},
@@ -226,8 +239,11 @@ def test_a_heartbeat_that_contradicts_itself_is_rejected(changes: dict[str, Any]
 @pytest.mark.parametrize(
     "changes",
     [
-        {"complete": False, "partial": "slow", "not_stopped": None, "stopped": None},
-        {"not_stopped": 0, "stopped": 1, "still_since": 1765411200.0},
+        {"complete": False, "partial": "slow", **NO_COUNT},
+        {"not_stopped": 0, "stopped": 1, "still_since": 1765411200.0, "still_problem": None},
+        {"not_stopped": 0, "stopped": 1, "still_problem": "traced"},
+        {"not_stopped": 0, "stopped": 1, "still_problem": "not_stopped"},  # between its readings
+        {"not_stopped": 0, "still_problem": "no_process"},
         {"still_breaks": 2, "still_break": "cpu_time", "still_break_at": 5},
         {"pid1_start": None, "sensor_pid": None, "sensor_start": None},
     ],
