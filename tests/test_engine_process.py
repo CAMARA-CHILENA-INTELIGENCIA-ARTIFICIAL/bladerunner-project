@@ -33,6 +33,25 @@ def _forget_the_signer() -> Iterator[None]:
     sshsig._forget_binary()
 
 
+@pytest.fixture(autouse=True)
+def _fakes_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests run a fake CCHIA: the closed list of installed paths names it, in place of the
+    image's (``test_only_the_installed_paths_are_accepted`` checks the real list)."""
+    import sys
+
+    from bladerunner.controller import settings
+
+    monkeypatch.setattr(
+        settings,
+        "CCHIA_INSTALLED",
+        {
+            "python": sys.executable,
+            "entry": str(tmp_path / "skill" / "scripts" / "fake_cchia_fail.py"),
+            "kubectl": "/opt/cchia-bin/kubectl",
+        },
+    )
+
+
 def _skill(tmp_path: Path) -> Path:
     """A CCHIA skill folder: the fake that fails, and the real schemas next to it."""
     skill = tmp_path / "skill"
@@ -105,6 +124,10 @@ def test_without_a_cchia_config_sessions_have_no_assessor_and_status_says_so(
         {"python": "relative/python"},
         {"entry": 3},
         {"kubectl": "relative"},
+        # Only the installed paths (root's, under /opt): never one the engine can write.
+        {"python": "/usr/local/bin/python3"},
+        {"entry": "/tmp/x.py"},
+        {"kubectl": "/tmp/kubectl"},
         {"collectors": ["kubectl-shell"]},
         # Collectors need the session's CCHIA token from the granter (TASK-034 e4): not yet.
         {"collectors": ["kubectl-rbac"], "kubectl": "/opt/cchia-bin/kubectl"},
@@ -137,9 +160,29 @@ def test_a_cchia_section_whose_schema_is_unusable_stops_the_engine(tmp_path: Pat
         build_engine(_with_cchia(tmp_path, section), load_key=_keys)
 
 
+def test_only_the_installed_paths_are_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bladerunner.controller import settings
+
+    monkeypatch.undo()  # the real closed list
+    assert settings.CCHIA_INSTALLED == {
+        "python": str(cchia.IMAGE_PYTHON),
+        "entry": str(cchia.IMAGE_ENTRY),
+        "kubectl": str(cchia.IMAGE_KUBECTL),
+    }
+    assert all(path.startswith("/opt/") for path in settings.CCHIA_INSTALLED.values())
+
+
+def test_the_engine_module_docstring_is_whole() -> None:
+    from bladerunner.engine import engine_process
+
+    lines = (engine_process.__doc__ or "").splitlines()
+    assert all(len(line.split()) > 2 for line in lines if line.strip())  # no stray fragment
+
+
 def test_the_default_config_names_the_image_paths() -> None:
     config = cchia.default_config(Path("/"), installed=True)
     assert (config.python, config.entry) == (cchia.IMAGE_PYTHON, cchia.IMAGE_ENTRY)
+    assert config.kubectl == cchia.IMAGE_KUBECTL  # the pinned copy, for the collectors of e4
     assert cchia.IMAGE_KUBECTL == Path("/opt/cchia-bin/kubectl")
     local: Any = cchia.default_config(Path("/repo"))
     assert local.entry == Path("/repo") / cchia.SUBMODULE / "scripts" / "cchia.py"
