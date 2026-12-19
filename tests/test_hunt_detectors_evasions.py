@@ -369,6 +369,21 @@ def test_a_relative_path_after_an_at_sign_is_resolved(argv: list[str], cwd: str,
     assert "argv_incomplete" in unresolved.gaps
 
 
+@pytest.mark.parametrize(
+    ("argv", "cwd", "outcome"),
+    [
+        (["tar", "czf", "/tmp/a", "*"], "/", Outcome.NO_EVIDENCE),  # "*" is also "var"
+        (["tar", "czf", "/tmp/a", "a*"], "/var/run", Outcome.NO_EVIDENCE),  # "arena"
+        (["find", "-name", "*.py"], "/", Outcome.NOT_DETECTED),
+        (["ls", "x*"], "/var/run", Outcome.NOT_DETECTED),
+    ],
+)
+def test_a_pattern_above_a_known_path_is_a_gap_only_when_it_could_match_it(
+    argv: list[str], cwd: str, outcome: Outcome
+) -> None:
+    assert read(argv, cwd=cwd).outcome is outcome
+
+
 def test_a_bare_folder_name_only_above_a_known_path_says_nothing() -> None:
     """Before the change ``var`` from ``/`` was ``/var``, too wide to answer (a gap). A word that,
     joined with the folder, is only above a known path says nothing: the price of not reading
