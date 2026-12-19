@@ -1463,6 +1463,7 @@ def test_the_image_ships_the_pinned_cchia_and_kubectl() -> None:
 
 CCHIA_MOUNTS = {
     "cchia-config": True,  # read-only
+    "cchia-shm": False,
     "cchia-api-ca": True,
     "cchia-socket": False,
     "cchia-work": False,
@@ -1517,8 +1518,21 @@ def test_the_cchia_container_is_restricted_and_bounded() -> None:
     volumes = {v["name"]: v for v in spec["volumes"]}
     from bladerunner.cchia.runner import MAX_OUTPUT_BYTES
 
-    for name in ("cchia-socket", "cchia-work"):
-        assert volumes[name]["emptyDir"]["medium"] == "Memory", name
+    # A disk emptyDir does not stop a write at its sizeLimit: the kubelet evicts the whole pod, with
+    # the engine and its evidence. One in memory is full: the write fails, and only there.
+    for mount in cchia["volumeMounts"]:
+        if not mount.get("readOnly", False):
+            volume = volumes[mount["name"]]["emptyDir"]
+            assert volume["medium"] == "Memory" and volume["sizeLimit"], mount["name"]
+    # /dev/shm is the pod's, shared by its containers, unless the container mounts its own.
+    assert {m["name"]: m["mountPath"] for m in cchia["volumeMounts"]}["cchia-shm"] == "/dev/shm"
+    for other in spec["containers"]:
+        mounted = {m["name"] for m in other["volumeMounts"]}
+        assert other is cchia or not mounted & {"cchia-shm", "cchia-work"}, other["name"]
+    # The kubelet's file for a last message is on the node's disk, with no limit, and writable by
+    # any uid: it goes where this uid cannot reach it (/root is 0700).
+    assert cchia["terminationMessagePath"] == "/root/termination-log"
+    assert cchia["terminationMessagePolicy"] == "File"
     sizes = {
         n: _quantity(volumes[n]["emptyDir"]["sizeLimit"])
         for n in CCHIA_MOUNTS
@@ -1529,7 +1543,7 @@ def test_the_cchia_container_is_restricted_and_bounded() -> None:
     # The run's folder and the copy of kubectl (59.5 MB) it stages.
     assert MAX_OUTPUT_BYTES + 60 * 2**20 <= sizes["cchia-work"] <= 256 * 2**20
     # What is in a memory volume counts against the container's memory.
-    assert _quantity(cchia["resources"]["limits"]["memory"]) >= sizes["cchia-work"] + 512 * 2**20
+    assert _quantity(cchia["resources"]["limits"]["memory"]) >= sum(sizes.values()) + 512 * 2**20
 
 
 def test_the_engines_cchia_section_names_its_container() -> None:

@@ -510,7 +510,7 @@ def _closed_within(peer: Any, seconds: float) -> bool:
 def test_the_receiver_defaults_bound_each_request_and_its_threads() -> None:
     from bladerunner.k8s import actuator, granter
 
-    assert actuator.READ_DEADLINE_S == granter.READ_DEADLINE_S == 10
+    assert actuator.READ_DEADLINE_S == granter.READ_DEADLINE_S == 2
     assert 0 < actuator.RESERVED_HANDLERS < actuator.MAX_HANDLERS <= 32
 
 

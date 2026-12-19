@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import threading
 from collections.abc import Iterator
 from typing import Any
@@ -327,9 +328,62 @@ def test_the_receiver_refuses_other_paths_large_bodies_and_no_length(
 ) -> None:
     spy, port = served
     assert _post(port, "/v1/other", b"{}")[0] == 404
-    assert _post(port, "/v1/orders", b"x" * (17 * 1024))[0] == 413
+    try:
+        assert _post(port, "/v1/orders", b"x" * (17 * 1024))[0] == 413
+    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+        pass  # refused and closed with its body unread: the peer may lose the answer
     assert _post(port, "/v1/orders", None, length=False)[0] == 411
     assert spy.calls == []
+
+
+@pytest.mark.parametrize("held", ["nothing", "headers", "body"])
+def test_peers_that_hold_connections_do_not_hold_back_an_order(held: str) -> None:
+    """CCHIA's container has the engine's address (ADR-017 item 8): it can connect, without a key.
+    Whoever has not sent its whole request gives its handler to the next peer, the oldest first."""
+    spy = SpyClient({BINDINGS: {"items": []}, ROLES: {"items": []}})
+    server = make_server(_granter(spy), ("127.0.0.1", 0), read_deadline_s=30)
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
+    port = server.server_address[1]
+    sent = {"nothing": b"", "headers": b"POST /v1/orders HTTP/1.1\r\nContent-Le"}.get(
+        held, b"POST /v1/orders HTTP/1.1\r\nContent-Length: 900\r\n\r\n{"
+    )
+    peers = []
+    try:
+        for _ in range(40):
+            peer = socket.create_connection(("127.0.0.1", port), 5)
+            peer.sendall(sent)
+            peers.append(peer)
+        for order in (_envelope(), _envelope("grant_observe", expires_at=int(NOW) + 1800)):
+            assert _post(port, "/v1/orders", order)[0] == 200
+        peers[0].settimeout(5)
+        try:
+            assert peers[0].recv(1) == b""  # the oldest was cut, long before its deadline
+        except ConnectionError:
+            pass
+    finally:
+        for peer in peers:
+            peer.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_request_that_lost_its_handler_is_never_performed() -> None:
+    """Cut to make room just as its last byte arrived: not done, so never done unanswered."""
+    spy = SpyClient({BINDINGS: {"items": []}, ROLES: {"items": []}})
+    server = make_server(_granter(spy), ("127.0.0.1", 0), max_handlers=1, reserved_handlers=0)
+    server.begin = lambda: False
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
+    try:
+        with pytest.raises((OSError, http.client.HTTPException)):
+            _post(server.server_address[1], "/v1/orders", _envelope())
+        assert spy.calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_the_receiver_reserves_handlers_for_revoke() -> None:

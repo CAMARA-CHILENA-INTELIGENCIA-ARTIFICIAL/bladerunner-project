@@ -100,7 +100,7 @@ class Box:
         body: str = GOOD,
         *,
         sweep: Callable[[], bool] | None = None,
-        same_socket: Callable[[], bool] = lambda: True,
+        own_socket: Callable[[], bool] = lambda: True,
         run: Callable[..., RunResult] = _run,
         answer: Callable[[Any], Any] | None = None,
         deadlines: dict[str, float] | None = None,
@@ -133,7 +133,7 @@ class Box:
             b"CA TEXT",
             sweep=sweep or self._sweep,
             leave=self.left.append,
-            same_socket=same_socket,
+            own_socket=own_socket,
             runner=run,
         )
         self.handlers = dict(self.runs.handlers())
@@ -289,8 +289,15 @@ def test_the_kubeconfig_goes_even_if_the_runs_folder_stays(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     box = Box(tmp_path)
-    monkeypatch.setattr(container, "remove_tree", lambda path, seconds: False)
+    real, calls = container.wipe, []
+
+    def stuck(root: Path, seconds: float, keep: str | None = None) -> bool:
+        calls.append(root)
+        return real(root, seconds, keep) if len(calls) <= 2 else False  # the two before the run
+
+    monkeypatch.setattr(container, "wipe", stuck)
     assert box.run()["outcome"] == "leftover_files"  # and its output is not published
+    assert box.left == [1]  # the container ends, and empties them as it is asked for a run again
     assert (tmp_path / "work" / RUN).is_dir()
     assert not (tmp_path / "work" / RUN / "kubeconfig").exists()
 
@@ -326,7 +333,7 @@ def test_a_process_left_over_refuses_the_run_and_ends_the_container(
 
 
 def test_a_run_that_replaced_the_socket_ends_the_container(tmp_path: Path) -> None:
-    box = Box(tmp_path, same_socket=lambda: False)
+    box = Box(tmp_path, own_socket=lambda: False)
     assert box.run()["outcome"] == "socket_replaced"
     assert box.left == [1] and box.outputs() == []
 
@@ -344,9 +351,116 @@ def test_every_run_starts_from_empty_folders(
     assert box.handlers["cchia.done"]({"run_id": OTHER}) == {"deleted": False}
     assert box.handlers["cchia.done"]({"run_id": RUN}) == {"deleted": True}
     assert box.outputs() == []
-    (tmp_path / "output" / "old").mkdir()
-    monkeypatch.setattr(container, "remove_tree", lambda path, seconds: False)
+    monkeypatch.setattr(container, "wipe", lambda root, seconds, keep=None: False)
     assert box.run()["outcome"] == "leftover_files"
+    assert box.left == [1]
+
+
+def test_a_run_leaves_nothing_but_its_output_in_the_volumes(tmp_path: Path) -> None:
+    junk = """
+volume = output.parent.parent
+(volume / "junk").mkdir()
+(volume / "junk" / "big").write_bytes(b"x" * 100000)
+(volume / "loose").write_text("x")
+(output.parent / "beside").write_text("x")
+"""
+    box = Box(tmp_path, GOOD + junk)
+    assert box.run()["outcome"] == "completed"
+    assert box.outputs() == [RUN]
+    assert [p.name for p in (tmp_path / "output" / RUN).iterdir()] == ["out"]
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+@pytest.mark.parametrize("volume", ["output", "work"])
+def test_what_a_run_writes_anywhere_in_its_volumes_counts_in_its_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, volume: str
+) -> None:
+    monkeypatch.setattr(container, "MAX_OUTPUT_BYTES", 50_000)
+    body = f"""
+(output.parent.parent.parent / "{volume}" / "junk").write_bytes(b"x" * 200000)
+"""
+    box = Box(tmp_path, GOOD + body)
+    assert box.run()["outcome"] == "output_too_large"
+    assert box.outputs() == []
+
+
+def test_wipe_empties_folders_without_permissions_and_of_any_depth(tmp_path: Path) -> None:
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    (outside / "in").mkdir(parents=True)
+    (outside / "kept").write_text("x", encoding="utf-8")
+    (root / "dark" / "in").mkdir(parents=True)
+    (root / "dark" / "in" / "file").write_text("x", encoding="utf-8")
+    (root / "keep").mkdir()
+    try:
+        (root / "link").symlink_to(outside / "kept")
+    except OSError:  # this account cannot create links
+        pass
+    (root / "dark" / "in").chmod(0)
+    (root / "dark").chmod(0)
+    here = os.getcwd()
+    try:  # deeper than rmtree recurses, and than a path may be
+        os.chdir(root)
+        for _ in range(1500 if os.name == "posix" else 30):
+            os.mkdir("d")
+            os.chdir("d")
+    finally:
+        os.chdir(here)
+    assert container.wipe(root, 0, keep="keep") is False  # no time: it says so
+    assert container.wipe(root, 10, keep="keep") is True
+    assert [p.name for p in root.iterdir()] == ["keep"]
+    assert (outside / "kept").exists()
+    assert container.wipe(root, 10) is True and list(root.iterdir()) == []
+    assert container.wipe(tmp_path / "missing", 1) is False
+
+
+def test_a_socket_whose_mode_changed_is_restored_and_a_replaced_one_is_not(tmp_path: Path) -> None:
+    """``own_socket``: the same file with another mode is given its own back, and what else is in
+    the socket's folder goes; another file, or none, says the container must end."""
+    path = tmp_path / "run" / "cchia.sock"
+    path.parent.mkdir()
+
+    class Service:
+        def __init__(self) -> None:
+            self.path = path
+
+        def start(self) -> None:
+            assert list(path.parent.iterdir()) == []  # an earlier life's leftovers are gone
+            path.write_text("", encoding="utf-8")
+            path.chmod(container.ENGINE_SOCKET_MODE)
+
+    path.mkdir()  # a run put a folder in the socket's place, and the container ended
+    (path / "in").write_text("x", encoding="utf-8")
+    runtime = container.CchiaRuntime(runs=None, service=Service())  # type: ignore[arg-type]
+    before = os.umask(0o022)
+    try:
+        runtime.start()
+    finally:
+        os.umask(before)
+    mode = path.stat().st_mode
+    path.chmod(0o400)
+    (path.parent / "junk").write_text("x", encoding="utf-8")
+    assert runtime.own_socket() is True
+    assert path.stat().st_mode == mode and [p.name for p in path.parent.iterdir()] == [path.name]
+    path.rename(tmp_path / "away")
+    assert runtime.own_socket() is False
+    path.write_text("", encoding="utf-8")
+    assert runtime.own_socket() is False
+
+
+def test_the_limits_of_a_run_are_set_before_cchia_starts(tmp_path: Path) -> None:
+    seen: list[Any] = []
+
+    def run(config: Any, output: Path, namespace: str, **kwargs: Any) -> RunResult:
+        seen.append(runner.build_argv(config, output, tmp_path, namespace))
+        return _run(dataclasses.replace(config, launcher=()), output, namespace, **kwargs)
+
+    box = Box(tmp_path, run=run)
+    box.runs._launcher = container.LAUNCHER
+    assert box.run()["outcome"] == "completed"
+    assert tuple(seen[0][: len(container.LAUNCHER)]) == container.LAUNCHER
+    assert seen[0][len(container.LAUNCHER)] == sys.executable
+    for limit in ("RLIMIT_NPROC", "RLIMIT_FSIZE", "RLIMIT_CORE"):
+        assert limit in container.LAUNCHER[-1]
 
 
 def test_the_sweep_kills_only_as_the_first_process_of_its_own_namespace(tmp_path: Path) -> None:
@@ -567,6 +681,21 @@ def test_a_container_that_breaks_the_exchange_is_no_evidence(tmp_path: Path, how
     listener.close()
 
 
+def test_the_turn_is_held_until_a_lost_container_is_surely_dead(tmp_path: Path) -> None:
+    """A container that cut the exchange may be ending, with processes of the run still alive for
+    an instant: one could answer in its place. No other token leaves before ``LOST_HOLD_S``."""
+
+    def lost(args: Any) -> Any:
+        raise SystemExit
+
+    box = Box(tmp_path, answer=lost)
+    assert box.ask()[1]["reason"] == "container_lost"
+    lost_at = time.monotonic()
+    assert box.assessor._turn.locked()
+    assert box.assessor._turn.acquire(timeout=remote.LOST_HOLD_S + 2)
+    assert time.monotonic() - lost_at >= remote.LOST_HOLD_S - 0.3
+
+
 def _published(box: Box, make: Callable[[Path], object]) -> None:
     """The container answers ``completed`` over what ``make`` wrote: a hostile container."""
 
@@ -678,14 +807,30 @@ def test_a_file_that_changes_while_it_is_copied_is_read_once(
     _published(box, _good)
     real = box.store.redact_cchia
 
-    def change_first(worker: Any, payload: object, stop: Any) -> Any:
+    def change_first(worker: Any, payload: object, stop: Any, **limits: Any) -> Any:
         for path in (tmp_path / "output").rglob("*.json"):
             path.write_text(SECRET, encoding="utf-8")
-        return real(worker, payload, stop)
+        return real(worker, payload, stop, **limits)
 
     monkeypatch.setattr(box.store, "redact_cchia", change_first)
     assert box.ask()[0] == "cchia_assessment"
     assert SECRET not in (box.folder / "assessment.json").read_text("utf-8")
+
+
+def test_an_assessment_past_the_limit_of_an_event_is_still_redacted_and_sealed(
+    tmp_path: Path,
+) -> None:
+    """A namespace with many pods: past the 256 KiB of an event, within CCHIA's own limit."""
+
+    def make(out: Path) -> None:
+        pods = [{"env": [{"name": "DB_PASSWORD", "value": SECRET}]}] * 8000
+        _good(out, pods__json=json.dumps(pods))
+
+    box = Box(tmp_path)
+    _published(box, make)
+    assert box.ask()[0] == "cchia_assessment"
+    sealed = (box.folder / "pods.json").read_text("utf-8")
+    assert len(sealed) > 256 * 1024 and SECRET not in sealed
 
 
 @pytest.mark.parametrize("how", ["too_large", "not_json", "redaction_refused", "redaction_lost"])
@@ -694,11 +839,11 @@ def test_an_assessment_that_cannot_be_redacted_is_redaction_failed(
 ) -> None:
     text = {
         "too_large": json.dumps(["x" * (remote.MAX_JSON_BYTES + 1)]),
-        "redaction_refused": json.dumps(["x" * (300 * 1024)]),
+        "redaction_refused": json.dumps([2**80]),
         "redaction_lost": json.dumps([SECRET]),
     }.get(how, f"password={SECRET}")
 
-    def lost(worker: Any, payload: object, stop: Any) -> Any:
+    def lost(worker: Any, payload: object, stop: Any, **limits: Any) -> Any:
         raise RedactionLost(LOST_TIMEOUT)
 
     def make(out: Path) -> None:
