@@ -15,7 +15,7 @@ import pytest
 from bladerunner.controller import ctl, operator
 from bladerunner.controller.settings import MAX_AFTER_DEADLINE_S, MAX_BEFORE_DEADLINE_S
 from bladerunner.controller.wire import DEFAULT_DEADLINE_S
-from bladerunner.hunt.session import AFTER_PASS_MARGIN_S
+from bladerunner.hunt.assessment import AFTER_PASS_MARGIN_S
 
 SID = "hs-0123456789abcdef"
 

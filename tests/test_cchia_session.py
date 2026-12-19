@@ -505,7 +505,7 @@ def test_a_before_pass_asked_for_after_an_abort_does_not_run() -> None:
 
 
 def test_the_after_pass_is_bounded_by_the_remaining_ttl() -> None:
-    from bladerunner.hunt.session import AFTER_PASS_MARGIN_S
+    from bladerunner.hunt.assessment import AFTER_PASS_MARGIN_S
     from tests.test_hunt_session import TTL, Hunt, Mode, State
 
     spy = SpyAssessor()
@@ -520,7 +520,7 @@ def test_the_after_pass_is_bounded_by_the_remaining_ttl() -> None:
 
 
 def test_the_monotonic_clock_bounds_the_after_pass_too() -> None:
-    from bladerunner.hunt.session import AFTER_PASS_MARGIN_S
+    from bladerunner.hunt.assessment import AFTER_PASS_MARGIN_S
     from tests.test_hunt_session import TTL, Hunt, Mode, State
 
     spy = SpyAssessor()
@@ -531,7 +531,7 @@ def test_the_monotonic_clock_bounds_the_after_pass_too() -> None:
 
 
 def test_too_little_ttl_left_records_ttl_short() -> None:
-    from bladerunner.hunt.session import AFTER_PASS_MARGIN_S, AFTER_PASS_MIN_S
+    from bladerunner.hunt.assessment import AFTER_PASS_MARGIN_S, AFTER_PASS_MIN_S
     from tests.test_hunt_session import TTL, Hunt, Mode, State
 
     spy = SpyAssessor()

@@ -90,6 +90,7 @@ from typing import TYPE_CHECKING, Annotated, Any, NoReturn, Protocol, TypeVar, c
 from pydantic import BaseModel, StringConstraints
 
 from bladerunner.hunt.approval_gate import _ApprovalGate
+from bladerunner.hunt.assessment import Assessor, _Assessment
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.corroborations import DECLARED_BY, PROPOSER, corroborations_sha256
@@ -137,14 +138,8 @@ _SESSION_TYPES = (
     "cchia_unavailable",
     *PROMOTION_TYPES,
 )
-_CCHIA_TYPES = ("cchia_assessment", "cchia_unavailable")
 # An abort or an expiry waits for nobody: it never runs the assessment, it records why not.
 _NO_AFTER_PASS = {Event.ABORT: "aborted", Event.TTL_EXPIRED: "expired"}
-# The after-pass ends this long before the TTL, on whichever clock is shorter, so the seal and the
-# revoke still fall within the session's rights; with less than the minimum left it does not run
-# (``ttl_short``, ADR-017 item 5).
-AFTER_PASS_MARGIN_S = 5.0
-AFTER_PASS_MIN_S = 10.0
 
 # Source of the events that the session writes about its sensors: that one gave no data
 # (``record_unavailable``) or went over a limit.
@@ -381,30 +376,6 @@ class Recorder(Protocol):
         """The SHA-256 of event ``seq`` and its content, read from the same bytes on disk.
 
         It checks nothing else. It raises ``OSError`` if the event cannot be read."""
-
-
-class Assessor(Protocol):
-    """Runs the CCHIA assessment of ``phase`` (``before`` or ``after``) and says what to record.
-
-    It returns the type, ``cchia_assessment`` or ``cchia_unavailable``, and the payload of the
-    session event. Whatever it raises or returns otherwise is recorded as ``cchia_unavailable``.
-    It runs with the session's lock held, so it must end: it bounds its own time, and never past
-    ``deadline_s`` when that is not None (the after-pass's share of the TTL, ADR-017). Any other
-    call on the session meanwhile is refused at once. ``cancel`` is set by an abort: the run must
-    stop at once. ``before`` runs when the session opens and ``after`` on a normal close only: an
-    abort or an expiry never waits for it, and records ``cchia_unavailable`` with ``reason``
-    ``aborted`` or ``expired``.
-    """
-
-    def __call__(
-        self,
-        phase: str,
-        info: SessionInfo,
-        recorder: Recorder,
-        *,
-        deadline_s: float | None = None,
-        cancel: threading.Event | None = None,
-    ) -> tuple[str, Mapping[str, object]]: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -644,7 +615,7 @@ def _with_signals(normalized: Normalized) -> Normalized:
     return dataclasses.replace(normalized, event=event, limits_hit=hit)
 
 
-class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
+class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Assessment):
     def __init__(
         self,
         scope: Scope,
@@ -823,19 +794,6 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
             self._assess("before")
         if extension_verifier_factory is not None:
             self._bind_extension_verifier(extension_verifier_factory)
-
-    def assess_before(self) -> None:
-        """Run the before-pass of a session built with ``assess_before=False``: once, with the
-        session's lock, and only while the session is open (a closed one records why the after-pass
-        did not run, and nothing about the before-pass)."""
-        self._run(self._assess_before_once, EvidenceError)
-
-    def _assess_before_once(self) -> None:
-        if self._before_asked:
-            return
-        self._before_asked = True
-        if self._current() is not State.CLOSED:
-            self._assess("before")
 
     def _bind_extension_verifier(self, factory: Callable[[HuntSession], ExtensionVerifier]) -> None:
         """Ask ``factory`` for the extension verifier. If it fails, the session is aborted."""
@@ -1653,55 +1611,6 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion):
         if target in (State.OBSERVING, State.CLOSED):
             self._proposal = None  # a proposal is over whichever way the session leaves it
             self._failed_rung = None  # a failed rung is retried on its own proposal only
-
-    def _assess(self, phase: str) -> None:
-        """Run the assessor, if there is one, and record what it found or that it gave nothing.
-
-        The after-pass gets what is left of the TTL minus ``AFTER_PASS_MARGIN_S``; with less than
-        ``AFTER_PASS_MIN_S`` it does not run and records ``ttl_short``."""
-        if self._assessor is None:
-            return
-        deadline_s = None
-        if phase == "after":
-            left = min(
-                (self._expires_at - self._clock.now()).total_seconds(),
-                self._deadline - self._clock.monotonic(),
-            )
-            deadline_s = left - AFTER_PASS_MARGIN_S
-            if deadline_s < AFTER_PASS_MIN_S:
-                self._skip_assess("ttl_short")
-                return
-        try:
-            self._assessing = threading.get_ident()
-            try:
-                kind, found = self._assessor(
-                    phase,
-                    self._info,
-                    self._recorder,
-                    deadline_s=deadline_s,
-                    cancel=self._assess_cancel,
-                )
-            finally:
-                self._assessing = None
-            if kind not in _CCHIA_TYPES:
-                raise ValueError("the assessor returned another event type")
-            payload: dict[str, object] = {**dict(found), "phase": phase}
-        except Exception as exc:  # noqa: BLE001 - CCHIA never stops a session: it is no evidence
-            logger.warning(
-                "%s: CCHIA %s gave no evidence (%s)",
-                self._info.session_id,
-                phase,
-                exc.__class__.__name__,
-            )
-            kind = "cchia_unavailable"
-            payload = {"phase": phase, "status": "no_evidence", "reason": "assessor_failed"}
-        self._write(_SESSION, kind, payload)
-
-    def _skip_assess(self, reason: str) -> None:
-        """Record that the after-pass did not run, if there is an assessor."""
-        if self._assessor is not None:
-            payload = {"phase": "after", "status": "no_evidence", "reason": reason}
-            self._write(_SESSION, "cchia_unavailable", payload)
 
     def _write(
         self,
