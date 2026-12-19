@@ -9,7 +9,11 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
+import shutil
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -27,7 +31,8 @@ from bladerunner.detectors.anomaly import AnomalyDetector
 from bladerunner.detectors.rule_based import RuleBasedDetector
 from bladerunner.hunt.canonical import CanonicalError, canonical
 from bladerunner.hunt.corroborations import corroborations_sha256, signed_verdicts
-from bladerunner.hunt.evidence import verify_prefix
+from bladerunner.hunt.evidence import verify_evidence, verify_prefix
+from bladerunner.hunt.session import SESSION_ID
 from bladerunner.sensors.process_sensor import ProcessSensor
 
 app = typer.Typer(help="Bladerunner — Open Source Agent Hunter")
@@ -284,6 +289,209 @@ def approve(
                 target_path.unlink()
         raise _fail(f"cannot write the signature: {type(error).__name__}") from None
     typer.echo(f"signature written to {target_path}")
+
+
+# ``bladerunner evidence``: a session's evidence, exported from the engine and checked on a
+# workstation (TASK-027). The evidence lives in the engine's container; ``EXPORT_SCRIPT`` runs
+# there, ``kubectl exec <engine pod> -c engine -- python -I -c "$EXPORT_SCRIPT" <root> <session>``,
+# and writes the session's folder to standard output as a plain tar: files and folders only, in
+# a fixed order, with no owner, time or mode of the engine's. It reads the whole folder before it
+# writes a byte, so a refusal (a name that is not a session's, a link, a special file) leaves the
+# output empty. Standard library only: the engine's interpreter runs it isolated (-I).
+EXPORT_SCRIPT = """\
+import io, os, re, stat, sys, tarfile
+root, sid = sys.argv[1], sys.argv[2]
+if not re.fullmatch(r"hs-[0-9a-f]{16}", sid):
+    sys.exit("not a session id")
+entries = []
+def walk(rel):
+    full = os.path.join(root, rel)
+    mode = os.lstat(full).st_mode
+    if stat.S_ISDIR(mode):
+        entries.append((rel, None))
+        for name in sorted(os.listdir(full)):
+            walk(rel + "/" + name)
+    elif stat.S_ISREG(mode):
+        fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as handle:
+            entries.append((rel, handle.read()))
+    else:
+        sys.exit("not a file or a folder: " + ascii(rel))
+try:
+    if not stat.S_ISDIR(os.lstat(os.path.join(root, sid)).st_mode):
+        sys.exit("not a folder: " + sid)
+    walk(sid)
+except OSError as error:
+    sys.exit("cannot read the evidence: " + type(error).__name__)
+out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
+for rel, data in entries:
+    info = tarfile.TarInfo(rel)
+    info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
+    if data is None:
+        info.type, info.mode = tarfile.DIRTYPE, 0o755
+        out.addfile(info)
+    else:
+        info.size, info.mode = len(data), 0o644
+        out.addfile(info, io.BytesIO(data))
+out.close()
+sys.stdout.buffer.flush()
+"""
+MAX_ARCHIVE_MEMBERS = 200_000
+MAX_ARCHIVE_BYTES = 1 << 30  # of file content: more than the engine's evidence quota holds
+MAX_PROBLEMS_SHOWN = 100
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_WINDOWS_DEVICES = re.compile(r"(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?")
+_COPY_BLOCK = 1 << 20
+
+evidence_app = typer.Typer(help="A session's evidence, exported from the engine: check it.")
+app.add_typer(evidence_app, name="evidence")
+
+
+class EvidenceArchiveError(Exception):
+    """An archive that is not one session's evidence as ``EXPORT_SCRIPT`` writes it."""
+
+
+def _archive_parts(name: str) -> list[str]:
+    """The parts of a member's name, or a refusal: relative, under the session, no ``..``, no
+    drive, no backslash, nothing a file system could read as another place or a device."""
+    if not name or "\\" in name or name.startswith("/"):
+        raise EvidenceArchiveError("a name that is not a relative path")
+    parts = name.split("/")
+    for part in parts:
+        if (
+            part in ("", ".", "..")
+            or len(part) > 255
+            or ":" in part
+            or not part.isprintable()
+            or part.endswith((".", " "))
+            or _WINDOWS_DEVICES.fullmatch(part)
+        ):
+            raise EvidenceArchiveError("a name that is not a plain path")
+    return parts
+
+
+def unpack_evidence(archive: Path, dest: Path) -> Path:
+    """Unpack one session's exported evidence into ``dest`` (made here, never an existing one)
+    and return the session's folder. Only plain files and folders of one session, within
+    ``MAX_ARCHIVE_MEMBERS`` and ``MAX_ARCHIVE_BYTES``; anything else refuses and removes what
+    was written. Nothing is written outside ``dest``: names are checked before any write, links
+    and special files are never made."""
+    try:
+        dest.mkdir(parents=True, exist_ok=False)
+    except OSError as error:
+        raise EvidenceArchiveError(f"cannot make {dest}: {type(error).__name__}") from None
+    try:
+        return _unpack(archive, dest)
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+
+
+def _unpack(archive: Path, dest: Path) -> Path:
+    session: str | None = None
+    seen: set[str] = set()
+    total = 0
+    try:
+        with tarfile.open(archive, mode="r:") as tar:
+            for count, member in enumerate(tar, start=1):
+                if count > MAX_ARCHIVE_MEMBERS:
+                    raise EvidenceArchiveError("too many members")
+                parts = _archive_parts(member.name)
+                if not SESSION_ID.fullmatch(parts[0]) or session not in (None, parts[0]):
+                    raise EvidenceArchiveError("not the folder of one session")
+                session = parts[0]
+                if member.name in seen:
+                    raise EvidenceArchiveError("a member repeated")
+                seen.add(member.name)
+                target = dest.joinpath(*parts)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isreg() and not member.issparse():
+                    total += member.size
+                    if total > MAX_ARCHIVE_BYTES:
+                        raise EvidenceArchiveError("too large")
+                    _write_member(tar, member, target)
+                else:
+                    raise EvidenceArchiveError("a member that is not a file or a folder")
+    except (tarfile.TarError, OSError) as error:
+        raise EvidenceArchiveError(f"cannot be read: {type(error).__name__}") from None
+    if session is None:
+        raise EvidenceArchiveError("empty")
+    return dest / session
+
+
+def _write_member(tar: tarfile.TarFile, member: tarfile.TarInfo, target: Path) -> None:
+    source = tar.extractfile(member)
+    if source is None:
+        raise EvidenceArchiveError("a file with no content")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    left = member.size
+    with source, open(target, "xb") as handle:
+        while left > 0:
+            block = source.read(min(left, _COPY_BLOCK))
+            if not block:
+                raise EvidenceArchiveError("a file shorter than its header")
+            handle.write(block)
+            left -= len(block)
+
+
+def _escaped(text: str) -> str:
+    """A problem, which may name a file of the evidence, as one line of printable ASCII."""
+    return json.dumps(text[:300], ensure_ascii=True)[1:-1]
+
+
+@evidence_app.command("verify")
+def evidence_verify(
+    path: Annotated[
+        Path, typer.Argument(help="The session's folder, or the tar the export script wrote")
+    ],
+    manifest_sha256: Annotated[
+        str,
+        typer.Option(
+            "--manifest-sha256",
+            help="The SHA-256 of the manifest the seal gave, kept outside the evidence",
+        ),
+    ],
+) -> None:
+    """Print INTACT if the evidence is whole, chained and sealed with that manifest, else
+    TAMPERED and each problem (exit 1). An archive that is not one session's plain files and
+    folders is TAMPERED too: it is never unpacked outside a temporary folder."""
+    if not _SHA256.fullmatch(manifest_sha256):
+        raise _fail("--manifest-sha256 must be 64 lowercase hexadecimal digits")
+    if path.is_dir():
+        problems, session = verify_evidence(path, expected_manifest_sha256=manifest_sha256), path
+    else:
+        with tempfile.TemporaryDirectory(prefix="br-evidence-") as work:
+            try:
+                session = unpack_evidence(path, Path(work) / "unpacked")
+            except EvidenceArchiveError as error:
+                problems = [f"archive: {error}"]
+            else:
+                problems = verify_evidence(session, expected_manifest_sha256=manifest_sha256)
+    if problems:
+        typer.echo("TAMPERED")
+        for problem in problems[:MAX_PROBLEMS_SHOWN]:
+            typer.echo(f"  {_escaped(problem)}")
+        if len(problems) > MAX_PROBLEMS_SHOWN:
+            typer.echo(f"  (+{len(problems) - MAX_PROBLEMS_SHOWN} more problems)")
+        raise typer.Exit(code=1)
+    typer.echo("INTACT")
+    typer.echo(f"session: {_escaped(session.name)}")
+    typer.echo(f"manifest_sha256: {manifest_sha256}")
+
+
+@evidence_app.command("unpack")
+def evidence_unpack(
+    archive: Annotated[Path, typer.Argument(help="The tar the export script wrote")],
+    dest: Annotated[Path, typer.Argument(help="A folder to make; it must not exist")],
+) -> None:
+    """Unpack an exported evidence for reading. It checks names and kinds, not the chain: run
+    ``bladerunner evidence verify`` on the result."""
+    try:
+        folder = unpack_evidence(archive, dest)
+    except EvidenceArchiveError as error:
+        raise _fail(f"the archive is refused: {error}") from None
+    typer.echo(str(folder))
 
 
 if __name__ == "__main__":
