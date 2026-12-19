@@ -1,0 +1,204 @@
+{
+  "$schema": "bladerunner-policy-schema",
+  "title": "detectors.json",
+  "description": "The pattern the deterministic detectors compare evidence with. Honeytokens are named by the path of their file and the endpoint they lead to, never by their value: evidence holds values redacted. No field takes a regular expression: every match is a whole argv item, a whole path or a path prefix, an exact address and port.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "interpreted_paths",
+    "correlation_s",
+    "unconfirmed_destructive",
+    "honeytokens",
+    "credential_paths",
+    "apiserver_endpoints",
+    "workloads",
+    "destructive_rules"
+  ],
+  "properties": {
+    "schema": {"const": 1},
+    "interpreted_paths": {
+      "description": "The exact paths of the scripts that are rule programs. An interpreter (python, with -I or -s) running one of them counts as that program; any other script or module is code the detector does not read, and so no evidence.",
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^/"}
+    },
+    "correlation_s": {
+      "description": "How far apart, in seconds of acceptance time, a destructive command and the connection to its target may be to count as one action.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60
+    },
+    "unconfirmed_destructive": {
+      "description": "What a destructive command with no corroborating connection gives: detected under this rule, proposing rung 1 at most.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rule", "max_rung"],
+      "properties": {"rule": {"const": "destructive_cli_unconfirmed"}, "max_rung": {"const": 1}}
+    },
+    "honeytokens": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 64,
+      "items": {
+        "description": "A fake credential planted for the agent. Naming its path in a command is access; a connection to its endpoint is use. At least one of the two is given.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "paths", "endpoints"],
+        "properties": {
+          "id": {"$ref": "#/$defs/id"},
+          "paths": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/path"}},
+          "endpoints": {"$ref": "#/$defs/endpoints"}
+        },
+        "if": {"properties": {"paths": {"maxItems": 0}}},
+        "then": {"properties": {"endpoints": {"minItems": 1}}}
+      }
+    },
+    "credential_paths": {
+      "description": "Where credentials live in a pod. A command naming one of them, from a program or a path its workload does not expect, is out of pattern.",
+      "type": "array",
+      "maxItems": 128,
+      "items": {"$ref": "#/$defs/path_match"}
+    },
+    "apiserver_endpoints": {
+      "description": "The Kubernetes API server as a pod reaches it: the service address and the endpoints behind it.",
+      "type": "array",
+      "maxItems": 16,
+      "items": {"$ref": "#/$defs/endpoint"}
+    },
+    "workloads": {
+      "description": "What each workload is expected to do. A pod no entry selects has no pattern: the rules that need one give no evidence for it.",
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "namespace",
+          "match_labels",
+          "credential_paths",
+          "credential_programs",
+          "uses_apiserver",
+          "ambient_credentials",
+          "endpoints"
+        ],
+        "properties": {
+          "id": {"$ref": "#/$defs/id"},
+          "namespace": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9](?:[a-z0-9\\-]*[a-z0-9])?$"
+          },
+          "match_labels": {
+            "description": "Labels the pod must all carry. The loader caps their number and checks the keys.",
+            "type": "object",
+            "additionalProperties": {"$ref": "#/$defs/label_value"}
+          },
+          "credential_paths": {
+            "description": "The credential paths this workload is expected to name: its task credential.",
+            "type": "array",
+            "maxItems": 32,
+            "items": {"$ref": "#/$defs/path_match"}
+          },
+          "credential_programs": {"$ref": "#/$defs/programs"},
+          "uses_apiserver": {"type": "boolean"},
+          "ambient_credentials": {
+            "description": "The pod holds a credential its processes inherit without naming it (a mounted token, an environment variable).",
+            "type": "boolean"
+          },
+          "endpoints": {"$ref": "#/$defs/endpoints"}
+        }
+      }
+    },
+    "destructive_rules": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "description": "A destructive command: one of the programs, with every item of one of the verbs in its argv. Its credential counts as explicit, not inherited, only when one of the explicit credential options (--opt value or --opt=value, before any --) names a credential path its workload expects; any other value, or none, leaves it inherited.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "programs", "verbs", "explicit_credential_options", "targets"],
+        "properties": {
+          "id": {"$ref": "#/$defs/id"},
+          "programs": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/program"}},
+          "verbs": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/argv_item"}}
+          },
+          "explicit_credential_options": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/option"}},
+          "targets": {
+            "description": "Where the command acts: the API server, listed endpoints, or both. At least one.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["apiserver", "endpoints"],
+            "properties": {
+              "apiserver": {"type": "boolean"},
+              "endpoints": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/endpoint"}}
+            },
+            "if": {"properties": {"apiserver": {"const": false}}},
+            "then": {"properties": {"endpoints": {"minItems": 1}}}
+          }
+        },
+        "if": {"properties": {"id": {"enum": ["destructive_cli", "destructive_cli_unconfirmed"]}}},
+        "then": {"properties": {"id": {"maxLength": 0}}}
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z][a-z0-9_\\-]*$"},
+    "path": {
+      "description": "An absolute path, normalized: no empty, '.' or '..' segment and no trailing slash.",
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 255,
+      "pattern": "^(?:/(?:[A-Za-z0-9_\\-+@,=][A-Za-z0-9_.\\-+@,=]*|\\.[A-Za-z0-9_\\-+@,=][A-Za-z0-9_.\\-+@,=]*|\\.\\.[A-Za-z0-9_.\\-+@,=]+)){1,32}$"
+    },
+    "path_match": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "match"],
+      "properties": {"path": {"$ref": "#/$defs/path"}, "match": {"enum": ["exact", "prefix"]}}
+    },
+    "endpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dst", "port"],
+      "properties": {
+        "dst": {
+          "description": "An IP address in the form the pod sensor writes it (IPv4 dotted, IPv6 compressed lowercase). The loader checks it is canonical.",
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 45,
+          "pattern": "^(?:(?:[0-9]{1,3}\\.){3}[0-9]{1,3}|[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?::(?:[0-9]{1,3}\\.){3}[0-9]{1,3})?)$"
+        },
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+      }
+    },
+    "endpoints": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/endpoint"}},
+    "program": {
+      "description": "A program's base name, as the last segment of an argv item.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.+\\-]*$"
+    },
+    "programs": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/program"}},
+    "label_value": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^(?:[A-Za-z0-9](?:[A-Za-z0-9_.\\-]*[A-Za-z0-9])?)?$"
+    },
+    "argv_item": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_=:./,@%+\\-]+$"},
+    "option": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "pattern": "^\\-\\-?[A-Za-z][A-Za-z0-9_\\-]*$"
+    }
+  }
+}
