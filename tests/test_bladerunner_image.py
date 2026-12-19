@@ -182,6 +182,7 @@ def test_the_image_builds_and_holds_what_the_processes_need() -> None:
     assert scripts == str(
         [
             "bladerunner-actuator",
+            "bladerunner-cchia",
             "bladerunner-controller",
             "bladerunner-ctl",
             "bladerunner-engine",

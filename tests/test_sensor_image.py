@@ -243,7 +243,7 @@ def test_write_config_names_renames_every_config_without_building(
     monkeypatch.setattr(module, "SYSTEM", system)
     assert module.main(["--write-config-names"]) == 0
     written = (system / "configmaps.yaml").read_text(encoding="utf-8")
-    assert len(module.CONFIGS) == 5
+    assert len(module.CONFIGS) == 6
     for prefix, mounts in module.CONFIGS.items():
         name = module.config_name(written, prefix)
         assert re.fullmatch(re.escape(prefix) + "-[0-9a-f]{10}", name)
