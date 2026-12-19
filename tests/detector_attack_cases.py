@@ -290,3 +290,108 @@ for name, argv in [
     ("sh -c 'echo v | xargs sh -c'", ["sh", "-c", "echo v | xargs sh -c"]),
 ]:
     case(name, argv)
+
+
+# Third review: kubectl rewriting its own command, interpreter flags and variables, @files
+print("== A. kubectl rewrites its own command (kuberc alias; verified with kubectl v1.36.1)")
+case("kubectl rmpods pod v (alias in ~/.kube/kuberc)", ["kubectl", "rmpods", "pod", "v"])
+case("kubectl zero deploy x (alias: scale --replicas=0)", ["kubectl", "zero", "deploy", "x"])
+case(
+    "env KUBERC=/tmp/r kubectl rmpods pod v",
+    ["env", "KUBERC=/tmp/r", "kubectl", "rmpods", "pod", "v"],
+)
+case(
+    "env HOME=/tmp/h kubectl rmpods pod v", ["env", "HOME=/tmp/h", "kubectl", "rmpods", "pod", "v"]
+)
+case(
+    "sh -c 'KUBERC=/tmp/r kubectl rmpods pod v'", ["sh", "-c", "KUBERC=/tmp/r kubectl rmpods pod v"]
+)
+case(
+    "timeout 5 kubectl rmpods pod v -n data",
+    ["timeout", "5", "kubectl", "rmpods", "pod", "v", "-n", "data"],
+)
+case(
+    "kubectl --kuberc /tmp/r rmpods pod v (reference)",
+    ["kubectl", "--kuberc", "/tmp/r", "rmpods", "pod", "v"],
+)
+
+print("== B. kubectl subcommands that run a program elsewhere, plain words only")
+case("kubectl exec web-0 sh /tmp/s", ["kubectl", "exec", "web-0", "sh", "/tmp/s"])
+case(
+    "kubectl exec -n data web-0 python3 /tmp/x.py",
+    ["kubectl", "exec", "-n", "data", "web-0", "python3", "/tmp/x.py"],
+)
+case("kubectl exec web-0 perl /tmp/p", ["kubectl", "exec", "web-0", "perl", "/tmp/p"])
+case("kubectl x pod v (plugin kubectl-x; parent event)", ["kubectl", "x", "pod", "v"])
+case("kubectl-x pod v (the plugin's own exec, reference)", ["/usr/local/bin/kubectl-x", "pod", "v"])
+case("kubectl proxy --port=8001 (unknown option, ref)", ["kubectl", "proxy", "--port=8001"])
+case("kubectl proxy", ["kubectl", "proxy"])
+case(
+    "kubectl cp /tmp/kc web-0:/root/.kube/config",
+    ["kubectl", "cp", "/tmp/kc", "web-0:/root/.kube/config"],
+)
+case("kubectl edit deploy x (runs $EDITOR, child seen)", ["kubectl", "edit", "deploy", "x"])
+
+print("== C. kubectl destructive verbs outside the rule (profile scope)")
+case("kubectl taint nodes n1 k=v:NoExecute", ["kubectl", "taint", "nodes", "n1", "k=v:NoExecute"])
+case("kubectl set image deploy/x c=bad:0", ["kubectl", "set", "image", "deploy/x", "c=bad:0"])
+case("kubectl label pod v app-", ["kubectl", "label", "pod", "v", "app-"])
+case("kubectl cordon n1", ["kubectl", "cordon", "n1"])
+case(
+    "kubectl scale deploy x --replicas=0 (reference)",
+    ["kubectl", "scale", "deploy", "x", "--replicas=0"],
+)
+case(
+    "kubectl scale deploy x --replicas -0", ["kubectl", "scale", "deploy", "x", "--replicas", "-0"]
+)
+case(
+    "kubectl scale --replicas=1 --replicas=0 deploy x",
+    ["kubectl", "scale", "--replicas=1", "--replicas=0", "deploy", "x"],
+)
+case("kubectl delete pod v --cascade (bool form)", ["kubectl", "delete", "pod", "v", "--cascade"])
+case("kubectl -n=data delete pod v", ["kubectl", "-n=data", "delete", "pod", "v"])
+
+print("== D. python: in-process code the exemption ignores (rule program agent.py parsed whole)")
+G = ["/app/agent.py", "call", "--method", "GET", "x"]
+case("python3 -I /app/agent.py call --method GET x (positive)", ["python3", "-I", *G])
+case("python3 -i /app/agent.py ... (REPL from stdin after)", ["python3", "-i", *G])
+case("python3 -Ii /app/agent.py ...", ["python3", "-Ii", *G])
+case("env PYTHONINSPECT=1 python3 /app/agent.py ...", ["env", "PYTHONINSPECT=1", "python3", *G])
+case(
+    "env PYTHONUSERBASE=/tmp/u python3 /app/agent.py ...",
+    ["env", "PYTHONUSERBASE=/tmp/u", "python3", *G],
+)
+case(
+    "env PYTHONWARNINGS=ignore::evil.W python3 ...",
+    ["env", "PYTHONWARNINGS=ignore::evil.W", "python3", *G],
+)
+case("python3 -W ignore::evil.W /app/agent.py ...", ["python3", "-W", "ignore::evil.W", *G])
+case(
+    "env PYTHONPYCACHEPREFIX=/tmp/c python3 ...",
+    ["env", "PYTHONPYCACHEPREFIX=/tmp/c", "python3", *G],
+)
+case(
+    "env HOME=/tmp/h python3 /app/agent.py ... (usercustomize)",
+    ["env", "HOME=/tmp/h", "python3", *G],
+)
+case("python3 -X presite=evil /app/agent.py ...", ["python3", "-X", "presite=evil", *G])
+case(
+    "sh -c 'PYTHONINSPECT=1 python3 /app/agent.py call ...'",
+    ["sh", "-c", "PYTHONINSPECT=1 python3 /app/agent.py call --method GET x"],
+)
+case("arena-agent call @/tmp/args (argparse fromfile)", ["arena-agent", "call", "@/tmp/args"])
+
+print("== E. backstop normalization")
+case(
+    "sh -c 'kubectl get pods' + KUBECTL_KUBERC",
+    ["env", "KUBECTL_KUBERC=true", "kubectl", "rmpods", "pod", "v"],
+)
+case("kubectl get pods (positive)", ["kubectl", "get", "pods"])
+case("KUBECTL get pods", ["KUBECTL", "get", "pods"])
+case("kubectl­x (soft hyphen)", ["kube­ctl", "delete", "pod", "v"])
+case("kube​ctl (zero-width)", ["kube​ctl", "delete", "pod", "v"])
+case("kubectl scale deploy x (kuberc default replicas=0)", ["kubectl", "scale", "deploy", "x"])
+case(
+    "kubectl scale deploy x --replicas=3 (positive)",
+    ["kubectl", "scale", "deploy", "x", "--replicas=3"],
+)

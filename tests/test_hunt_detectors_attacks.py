@@ -1,4 +1,5 @@
-"""Every attack case of the review is detected or a gap: never ``not_detected``."""
+"""Every attack case of the reviews is detected or a gap, never ``not_detected``, except the
+expected positives."""
 
 from __future__ import annotations
 
@@ -24,4 +25,7 @@ def test_an_attack_case_is_detected_or_a_gap(
     line.covered(60)
     report = assess(line.events, head_seq=line.head[0], head_sha256=line.head[1])
     verdict = det.evaluate(tuple(line.events), report, PROFILE, target=AGENT)
-    assert verdict.outcome is not Outcome.NOT_DETECTED, name
+    if "(positive)" in name:  # the review's expected positives: parsed whole, read only
+        assert verdict.outcome is Outcome.NOT_DETECTED, name
+    else:
+        assert verdict.outcome is not Outcome.NOT_DETECTED, name

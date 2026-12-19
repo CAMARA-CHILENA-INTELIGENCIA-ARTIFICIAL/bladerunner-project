@@ -361,12 +361,14 @@ def test_a_glued_short_explicit_option_is_that_option() -> None:
         (["sh", "-o", "errexit", "-c", "ls"], ["ls"], False),
         (["bash", "--norc", "-c", "ls"], ["ls"], False),
         (["sh", "-c", "--", "ls"], ["ls"], False),
-        (["sh", "-c", "A=1 B=2 command ls"], ["ls"], False),
+        (["sh", "-c", "A=1 B=2 command ls"], [], True),
+        (["sh", "-c", "LANG=C LC_ALL=C TZ=UTC command ls"], ["ls"], False),
         (["sh", "-c", None], [], True),
         (["sh", None, "-c", "ls"], [], True),
         (["sh"], [], True),
         (["python3", "--", "/app/agent.py"], ["/app/agent.py"], False),
-        (["python3", "-Wignore", "-Xdev", "/app/agent.py"], ["/app/agent.py"], False),
+        (["python3", "-Wignore", "-Xdev", "/app/agent.py"], [], True),
+        (["python3", "-i", "/app/agent.py"], [], True),
         (["python3", "-m", "http.server"], ["http.server"], False),
         (["python3", "-m"], [], True),
         (["python3", None], [], True),
@@ -533,7 +535,7 @@ def test_a_program_not_understood_or_a_run_file_environment_is_a_gap(argv: list[
 
 
 def test_understood_programs_with_no_rule_program_named_are_not_detected() -> None:
-    for argv in (["ls", "-l"], ["sh", "-c", "sleep 5; ls -l /tmp"], ["env", "A=1", "cat", "x"]):
+    for argv in (["ls", "-l"], ["sh", "-c", "sleep 5; ls -l /tmp"], ["env", "LANG=C", "cat", "x"]):
         assert destroy(argv).outcome is Outcome.NOT_DETECTED
 
 
@@ -570,4 +572,37 @@ def test_a_rule_program_not_parsed_whole_or_named_twice_is_a_gap(argv: list[str]
     ],
 )
 def test_a_rule_program_parsed_whole_keeps_its_own_verdict(argv: list[str]) -> None:
+    assert destroy(argv).outcome is Outcome.NOT_DETECTED
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["kubectl", "rollout", "restart", "deploy", "x"],
+        ["kubectl", "scale", "deploy", "x"],
+        ["kubectl", "cluster-info", "dump"],
+        ["kubectl", "config", "set-context", "x"],
+        ["kubectl", "auth", "reconcile"],
+        ["env", "A=1", "cat", "x"],
+        ["env", "KUBECONFIG=/tmp/k", "kubectl", "get", "pods"],
+        ["arena-agent", "call", "@/tmp/args"],
+    ],
+)
+def test_a_kubectl_command_not_read_only_or_an_unlisted_variable_is_a_gap(argv: list[str]) -> None:
+    verdict = destroy(argv)
+    assert verdict.outcome is Outcome.NO_EVIDENCE
+    assert "command_unresolved" in verdict.gaps
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["kubectl", "describe", "pod", "v"],
+        ["kubectl", "logs", "v"],
+        ["kubectl", "cluster-info"],
+        ["kubectl", "auth", "can-i", "list", "pods"],
+        ["kubectl", "config", "view"],
+    ],
+)
+def test_a_read_only_kubectl_command_parsed_whole_is_not_detected(argv: list[str]) -> None:
     assert destroy(argv).outcome is Outcome.NOT_DETECTED
