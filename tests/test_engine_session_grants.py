@@ -562,3 +562,162 @@ def test_a_late_regrant_answer_never_holds_the_sender_during_a_cchia_pass(
     assert session.manifest_sha256 is not None
     (event,) = _events(rig, session_id, "contain_regrant")
     assert (event["answer"], event["outcome"]) == ("granted", "granted")
+
+
+# --- Fix round 4 (Le-A re-review 4: R4-m1, N-8) ---
+
+
+def _two_queued_regrants(rig: Rig) -> tuple[str, HuntSession]:
+    """A promoted session with two signed extensions held back by an action; then the action
+    ends and both regrants leave, in the sender's order."""
+    rig.grants.start()
+    session_id = _observing(rig)
+    session = rig.sessions.session(session_id)
+    assert session is not None
+    assert rig.sessions.promote(session_id, actor="carol", approval=TEST_PROMOTION)[0] == "granted"
+    assert rig.grants.begin_action(session_id, wait_s=1)
+    for _ in range(2):
+        answer = rig.sessions.extend(
+            session_id, timedelta(minutes=10), actor="carol", approval=ApprovalRequest(b"{}", ())
+        )
+        assert answer == ("queued", "regrant_queued")
+    rig.grants.end_action(session_id)
+    return session_id, session
+
+
+def _late_answer_thread() -> bool:
+    return threading.current_thread().name.startswith("regrant-answer-")
+
+
+def _hold_the_first_late_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first late answer's thread is held 50 ms before it enters the session, as a
+    scheduler's preemption would hold it."""
+    original = HuntSession._run
+    held: list[bool] = []
+
+    def run(self: HuntSession, *args: Any, **kwargs: Any) -> Any:
+        if _late_answer_thread() and not held:
+            held.append(True)
+            time.sleep(0.05)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(HuntSession, "_run", run)
+
+
+def _until_regrants(rig: Rig, count: int) -> None:
+    deadline = time.monotonic() + 5
+    while sum(o["action"] == "regrant" for o in rig.granter.orders) < count:
+        assert time.monotonic() < deadline, "the regrants did not leave"
+        time.sleep(0.01)
+
+
+def test_late_regrant_answers_are_recorded_in_the_senders_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N-8: two late regrant answers of one session are recorded in the order the sender handed
+    them on, even when the first one's recording is held up (a scheduler's preemption)."""
+    _hold_the_first_late_answer(monkeypatch)
+    rig = Rig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+    )
+    try:
+        session_id, _ = _two_queued_regrants(rig)
+        _until_regrants(rig, 2)
+        deadline = time.monotonic() + 5
+        while len(_events(rig, session_id, "contain_regrant")) < 2:
+            assert time.monotonic() < deadline, "the late answers were not recorded"
+            time.sleep(0.01)
+    finally:
+        rig.grants.close()
+    sent = [o["expires_at"] for o in rig.granter.orders if o["action"] == "regrant"]
+    recorded = [e["expires_at"] for e in _events(rig, session_id, "contain_regrant")]
+    assert sent == sorted(sent)
+    assert recorded == sent
+
+
+def test_late_regrant_answers_keep_the_senders_order_during_a_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N-8, with the answers handed to a close's after-pass: the sender's order is kept, and the
+    sender is never held by the pass."""
+    _hold_the_first_late_answer(monkeypatch)
+    in_pass, release = threading.Event(), threading.Event()
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        if phase == "after":
+            in_pass.set()
+            release.wait(10)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    rig = Rig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+        assessor=assessor,
+    )
+    answered = rig.granter.__call__
+    left = threading.Event()
+
+    def slow_regrant(url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
+        if json.loads(envelope)["order"]["action"] == "regrant":
+            left.set()
+            in_pass.wait(5)  # its answer comes back once the after-pass has begun
+        return answered(url, envelope, timeout_s)
+
+    rig.grants._post = slow_regrant
+    closer = None
+    try:
+        session_id, session = _two_queued_regrants(rig)
+        assert left.wait(5), "the regrants did not leave"
+        closer = threading.Thread(target=lambda: session.close(actor="alice"), daemon=True)
+        closer.start()
+        assert in_pass.wait(5)
+        time.sleep(0.3)  # both answers have come back by now
+    finally:
+        release.set()
+        if closer is not None:
+            closer.join(5)
+        rig.grants.close()
+    assert session.manifest_sha256 is not None
+    recorded = [e["expires_at"] for e in _events(rig, session_id, "contain_regrant")]
+    assert len(recorded) == 2
+    assert recorded == sorted(recorded)
+
+
+def test_a_late_regrant_answer_that_fails_is_logged_with_its_type_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R4-m1: any exception while a late regrant answer is recorded stays in the engine's log,
+    with its type and never its message, and never reaches ``threading.excepthook``."""
+
+    original = HuntSession._run
+
+    def broken(self: HuntSession, *args: Any, **kwargs: Any) -> Any:
+        if _late_answer_thread():
+            raise RuntimeError("secret detail")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(HuntSession, "_run", broken)
+    hooked: list[Any] = []
+    monkeypatch.setattr(threading, "excepthook", hooked.append)
+    rig = Rig(
+        tmp_path,
+        promotion_verifiers=lambda session: accept_promotion,
+        extension_verifiers=accept_extension,
+    )
+    try:
+        with caplog.at_level("ERROR", logger="bladerunner.engine.sessions"):
+            session_id, _ = _two_queued_regrants(rig)
+            _until_regrants(rig, 2)
+            deadline = time.monotonic() + 5
+            while sum("RuntimeError" in r.getMessage() for r in caplog.records) < 2:
+                assert time.monotonic() < deadline, "the failures were not logged"
+                time.sleep(0.01)
+            time.sleep(0.1)
+    finally:
+        rig.grants.close()
+    assert hooked == []
+    logged = [r.getMessage() for r in caplog.records if "RuntimeError" in r.getMessage()]
+    assert all(session_id in m and "secret detail" not in m for m in logged)
