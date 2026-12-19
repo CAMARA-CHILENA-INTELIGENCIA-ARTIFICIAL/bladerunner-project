@@ -134,6 +134,7 @@ _PLAIN_WORD = re.compile(r"[A-Za-z0-9._:/@%+,=-]+")
 _KUBECTL_OPTIONS = frozenset(
     {
         *("-n", "--namespace", "--context", "--cluster", "--user", "--kubeconfig", "-o"),
+        *("-s", "--server", "--token", "--as", "--as-group", "--request-timeout"),
         *("--output", "-l", "--selector", "--grace-period", "--cascade", "--timeout"),
         *("-A", "--all-namespaces", "--all", "--force", "--wait", "-w", "--watch"),
     }
@@ -176,7 +177,7 @@ def _parsed_whole(command: tuple[str | None, ...], profile: DetectorProfile) -> 
         if type(following) is not str or following.startswith("-"):
             return False
         index += 1
-    if program == "kubectl" and not _kubectl_read_only_or_verb(words, rest, profile):
+    if program == "kubectl" and not _kubectl_read_only_or_verb(words, rest, known, profile):
         return False
     return not _names_a_rule_program(rest, profile)
 
@@ -192,18 +193,46 @@ _KUBECTL_READ_ONLY_PAIRS = {
 }
 
 
+_KUBECTL_GLOBAL_VALUES = frozenset(
+    {
+        *("-n", "--namespace", "--context", "--cluster", "--user", "--kubeconfig", "-s"),
+        *("--server", "--token", "--as", "--as-group", "--request-timeout"),
+    }
+)
+
+
 def _kubectl_read_only_or_verb(
-    words: list[str], rest: tuple[str | None, ...], profile: DetectorProfile
+    words: list[str],
+    rest: tuple[str | None, ...],
+    known: frozenset[str],
+    profile: DetectorProfile,
 ) -> bool:
-    if not words:
+    """Whether ``kubectl`` has the exact shape ``[global value option]* <read-only command>``
+    or a rule verb with its options: any other option before the command is a gap."""
+    explicit = {
+        o
+        for r in profile.destructive_rules
+        if "kubectl" in r.programs
+        for o in r.explicit_credential_options
+    }
+    index = 0
+    while index < len(rest) and str(rest[index]).startswith("-"):
+        name, glued, _ = str(rest[index]).partition("=")
+        if name not in _KUBECTL_GLOBAL_VALUES | explicit or name not in known:
+            return False  # a flag before the command: kuberc or a plugin may read it
+        index += 1 if glued else 2
+    if index >= len(rest) or not words or rest[index] != words[0]:
         return False
-    head, second = words[0], (words[1] if len(words) > 1 else None)
+    head, after = words[0], words[1:]
+    following = rest[index + 1] if index + 1 < len(rest) else None
     if head in _KUBECTL_READ_ONLY:
         return True
     if head == "cluster-info":
-        return second != "dump"
-    if head in _KUBECTL_READ_ONLY_PAIRS:
-        return second in _KUBECTL_READ_ONLY_PAIRS[head]
+        return not after
+    if head == "auth":
+        return following == "can-i"
+    if head == "config":
+        return following in _KUBECTL_READ_ONLY_PAIRS["config"] and len(after) == 1
     given = {item.partition("=")[0] for item in rest if type(item) is str and item[:1] == "-"}
     for rule in profile.destructive_rules:
         if "kubectl" not in rule.programs:

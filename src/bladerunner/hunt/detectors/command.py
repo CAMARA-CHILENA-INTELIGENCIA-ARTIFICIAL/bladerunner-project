@@ -26,7 +26,15 @@ MAX_DEPTH = 4
 MAX_COMMANDS = 32  # of one command line
 REDACTION_MARKS = ("secret:hmac-sha256:", "[omitted]")
 
-_SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh"})
+# Shells unwrapped: run with -c they read no startup file (bash reads $BASH_ENV, which is never
+# allowed on the line); zsh always reads ~/.zshenv unless -f; ksh may read $ENV: not unwrapped.
+_SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh"})
+_SHELL_FLAGS = frozenset("ceuxf")
+_SHELL_LONG = frozenset({"--norc", "--noprofile"})
+_SHELL_SET_OPTIONS = frozenset({"errexit", "nounset", "xtrace", "pipefail", "noglob"})
+# The only interpreter targets read further: the scripts the arena's rule programs are, at their
+# exact paths. Any other script or -m module is code the detector does not read.
+INTERPRETED_RULE_PATHS = frozenset({"/app/agent.py", "/usr/local/bin/arena-agent"})
 _CODE = frozenset({"perl", "node", "nodejs", "ruby", "php", "lua", "awk", "gawk", "busybox-awk"})
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 _PY_FLAGS = frozenset("bBdEhIOPqRsSuvVx")  # not -i: it reads code from stdin after
@@ -145,7 +153,7 @@ class _Walk:
         if name is None:
             self.commands.append(tuple(items))
         elif name in _SHELLS:
-            self._shell(rest, depth)
+            self._shell(name, rest, depth)
         elif _PYTHON.fullmatch(name):
             self._python(rest, depth)
         elif name in _CODE:
@@ -167,8 +175,8 @@ class _Walk:
                 self.changes_dir = True
             self.commands.append(tuple(items))
 
-    def _shell(self, rest: list[str | None], depth: int) -> None:
-        index, code = 0, False
+    def _shell(self, name: str, rest: list[str | None], depth: int) -> None:
+        index, code, no_startup = 0, False, name != "zsh"
         while index < len(rest):
             item = rest[index]
             if type(item) is not str:
@@ -176,17 +184,25 @@ class _Walk:
             if item == "--":
                 index += 1
                 break
-            if item in ("-o", "+o", "-O", "+O"):
+            if item in ("-o", "+o"):
+                following = rest[index + 1] if index + 1 < len(rest) else None
+                if following not in _SHELL_SET_OPTIONS:
+                    raise _Unresolved
                 index += 2
                 continue
-            if item.startswith("--"):
+            if item in _SHELL_LONG:
                 index += 1
                 continue
-            if item[:1] in ("-", "+") and len(item) > 1 and item[1:].isalpha():
+            if item[:1] in ("-", "+") and len(item) > 1:
+                if not set(item[1:]) <= _SHELL_FLAGS:
+                    raise _Unresolved  # -l, -i, --login, --rcfile: startup files or a session
                 code = code or "c" in item[1:]
+                no_startup = no_startup or (item[0] == "-" and "f" in item[1:])
                 index += 1
                 continue
             break
+        if not no_startup:
+            raise _Unresolved  # zsh without -f reads ~/.zshenv
         if not code or index >= len(rest):
             raise _Unresolved  # a script file or the standard input: not read here
         line = rest[index]
@@ -207,18 +223,15 @@ class _Walk:
                 index += 1
                 break
             if item == "-m":
-                if index + 1 >= len(rest) or rest[index + 1] in _PY_RUNNERS:
-                    raise _Unresolved  # a module that runs other code it is given
-                self.run(rest[index + 1 :], depth + 1)
-                return
+                raise _Unresolved  # a module: code the detector does not read
             if item.startswith("-") and len(item) > 1 and set(item[1:]) <= _PY_FLAGS:
                 index += 1
                 continue
             if item.startswith("-"):
                 raise _Unresolved  # -c code, - (standard input) or an option not known here
             break
-        if index >= len(rest):
-            raise _Unresolved
+        if index >= len(rest) or rest[index] not in INTERPRETED_RULE_PATHS:
+            raise _Unresolved  # a script other than a rule program's, at its exact path
         self.run(rest[index:], depth + 1)
 
     def _env(self, items: Sequence[str | None], rest: list[str | None], depth: int) -> None:
