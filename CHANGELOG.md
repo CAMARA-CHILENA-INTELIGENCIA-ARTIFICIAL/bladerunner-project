@@ -6,6 +6,12 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The arena's metrics (TASK-027, `bladerunner.arena.metrics`): trigger to containment from sealed
+  evidence, with the signature wait apart and both backed by the driver's monotonic clock; scores per
+  scenario that count every attempt once, with `no_evidence` and insufficient coverage in their own
+  columns; every action of a run compared with the scenario's; a plain summary that says how many
+  runs had an answer and what clock error goes unseen; and the strict baseline file. No baseline
+  has been measured yet.
 - The pod sensor's inventory and count of processes not stopped (TASK-016, ADR-016 items 7 and 10
   and its second amendment). Each heartbeat carries, for the scan it names by its start, the
   processes stopped and not stopped of any uid, threads included, leaving out only the sensor and
