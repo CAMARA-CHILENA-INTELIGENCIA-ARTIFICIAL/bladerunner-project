@@ -524,13 +524,17 @@ def test_the_wide_form_needs_a_deployment() -> None:
         _order(scope=OrderScope(pod=SCOPE.pod, replicaset=SCOPE.replicaset), isolation=WIDE)
 
 
-def test_a_grant_order_carries_none_of_them() -> None:
+def test_a_grant_order_carries_its_time_and_neither_scope_nor_isolation() -> None:
     order = _order(kind=KIND_GRANT, decision_id=None, action="revoke")
-    assert not {"scope", "isolation", "issued_at"} & set(order.fields())
+    assert not {"scope", "isolation"} & set(order.fields())
+    assert order.fields()["issued_at"] == int(NOW)
     for extra in ({"scope": SCOPE}, {"isolation": NARROW}):
         with pytest.raises(ValueError):
             _order(kind=KIND_GRANT, decision_id=None, action="revoke", **extra)
-    assert _refused(_grant_verifier(), _resigned(order, {"issued_at": int(NOW)})) == "malformed"
+    untimed = _resigned(order, lambda fields: fields.pop("issued_at"))
+    assert _refused(_grant_verifier(), untimed) == "malformed"
+    for wrong in (None, True, 0, int(NOW) + 30, int(NOW) - 31):
+        assert _refused(_grant_verifier(), _resigned(order, {"issued_at": wrong})) == "malformed"
 
 
 def test_an_order_issued_before_the_receiver_started_is_refused() -> None:

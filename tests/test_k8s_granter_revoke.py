@@ -286,7 +286,7 @@ def test_a_full_memory_forgets_no_mark_and_acknowledges_no_revoke() -> None:
 def test_an_order_that_expired_before_it_began_makes_nothing() -> None:
     """Between its check and its start: from then on the mark may be gone."""
     api = Api()
-    times = iter([NOW, NOW])
+    times = iter([NOW, NOW, NOW])  # its start, the check and its time
     granter = _granter(api, lambda: next(times, NOW + 60))
     assert granter.perform(_envelope("grant_observe")) == GrantOutcome(False, "expired")
     assert api.writes == []
