@@ -915,8 +915,10 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   process is told at once, whether or not there was a stillness to end). To take the baseline the
   scan reads every thread twice and both readings must be equal. A process that woke, worked and
   stopped again between the end of the suspend container and the first reading of its threads in
-  that scan (one sensor interval and the scan's own time, 10 s at most) is not seen. (3) Nothing decides on these fields yet: `verify` still
-  has no checker. The heartbeats are recorded as `(pod, heartbeat)`, and the controller refuses
+  that scan (one sensor interval and the scan's own time, 10 s at most) is not seen. Nor is, once
+  there is a baseline, a process that starts and ends between two scans (a short `kubectl exec`):
+  it leaves no thread to compare. (3) Nothing decides on these fields yet: `verify` still has no
+  checker. The heartbeats are recorded as `(pod, heartbeat)`, and the controller refuses
   one that lacks a field or contradicts itself (`line_rejected`). The inventory (`(pod,
   inventory)`, every 60 s) lists at most 256 live processes (no argv) and 128 TCP connections,
   with totals and `truncated`; connections that cannot be read are null.
