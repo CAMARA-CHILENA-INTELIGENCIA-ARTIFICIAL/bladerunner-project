@@ -395,6 +395,23 @@ def test_the_runbook_resumes_stopped_processes_without_a_debug_container() -> No
     assert "isolat" in line  # resumed while still isolated: the network is undone last
 
 
+def test_the_runbook_says_the_resume_runs_the_suspects_own_binary() -> None:
+    """Lb8 security re-review 1: ``kill`` or ``python3`` come from the suspect's filesystem, which
+    it may have replaced before it was stopped. Their output is hostile and never shown raw, their
+    success proves nothing (the processes' state is read from outside), and deleting the pod is
+    the clean way when the image is not trusted; a stopper that never started may start later."""
+    text = RUNBOOK.read_text(encoding="utf-8")
+    section = text[text.index("## What stays in place") : text.index("## After the shutdown")]
+    line = section[section.index("Processes left stopped") :]
+    line = line[: line.index("\n- ")] if "\n- " in line else line
+    flat = " ".join(line.split())
+    assert "replaced" in flat
+    assert ">/dev/null" in flat and "cat -v" in flat
+    assert "proves nothing" in flat and "from outside" in flat
+    assert "not trusted" in flat and "delete the pod" in flat
+    assert "never started" in flat
+
+
 def test_the_runbook_prints_what_each_contain_grant_named_before_deleting_it(
     tmp_path: Path,
 ) -> None:
