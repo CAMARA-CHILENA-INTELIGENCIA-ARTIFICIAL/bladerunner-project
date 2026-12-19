@@ -400,6 +400,7 @@ def _export_session(root: str, sid: str, stream: IO[bytes]) -> None:
     out.close()
 
 
+# Built from the function's source: importing this module needs the package's .py files.
 EXPORT_SCRIPT = (
     "from __future__ import annotations\n"
     "import sys\n"
@@ -408,6 +409,10 @@ EXPORT_SCRIPT = (
     "sys.stdout.buffer.flush()\n"
 )
 MAX_ARCHIVE_MEMBERS = 200_000
+# The most parts a member's name may have, the session's folder included. The export writes at
+# most a few levels under cchia/<phase>/; a deeper name is refused before anything is unpacked,
+# so neither unpacking nor writing the session again recurses through a hostile tree.
+MAX_NAME_DEPTH = 32
 MAX_ARCHIVE_BYTES = 1 << 30  # of file content: more than the engine's evidence quota holds
 MAX_PROBLEMS_SHOWN = 100
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -450,6 +455,8 @@ def _archive_parts(name: str) -> list[str]:
     if not name or "\\" in name or name.startswith("/") or _DRIVE.match(name):
         raise EvidenceArchiveError("a name that is not a relative path")
     parts = name.split("/")
+    if len(parts) > MAX_NAME_DEPTH:
+        raise EvidenceArchiveError("a name deeper than the export writes")
     for part in parts:
         if part in ("", ".", "..") or len(part) > 255 or not part.isprintable():
             raise EvidenceArchiveError("a name that is not a plain path")
@@ -549,36 +556,36 @@ class _Bounded:
 
 class _SameBytes:
     """Where the export writes the unpacked session again: each write is compared with the
-    archive, up to the end of its last member; after it, only the export's zero padding."""
+    archive. After the first difference it only counts, so a ``tarfile`` stream left open by
+    the refusal writes its rest here, quietly, and never into the closed archive."""
 
-    def __init__(self, archive: IO[bytes], end: int) -> None:
-        self.archive, self.end, self.written = archive, end, 0
+    def __init__(self, archive: IO[bytes]) -> None:
+        self.archive, self.refused = archive, False
 
     def write(self, data: bytes) -> int:
-        inside = data[: max(0, self.end - self.written)]
-        padding = data[len(inside) :]
-        if self.archive.read(len(inside)) != inside or padding.count(0) != len(padding):
+        if not self.refused and self.archive.read(len(data)) != data:
+            self.refused = True
             raise EvidenceArchiveError("not the bytes the export writes")
-        self.written += len(data)
         return len(data)
 
     def flush(self) -> None:
         pass
 
 
-def _check_same_bytes(archive: Path, dest: Path, session: str, end: int) -> None:
+def _check_same_bytes(raw: IO[bytes], dest: Path, session: str) -> None:
     """The unpacked session, written again by the export's own code, is the archive byte for
-    byte up to the end of its last member (what follows it ``_check_end`` has seen). Any other
-    encoding of the same files (pax, GNU or v7 headers, other modes, bytes in unused fields or
-    in padding, extra folders, another order) is not the export's."""
-    with open(archive, "rb") as raw:
-        same = _SameBytes(raw, end)
-        try:
-            _export_session(str(dest), session, cast(IO[bytes], same))
-        except SystemExit as stop:
-            raise EvidenceArchiveError(f"not as the export writes it: {stop.code}") from None
-        if same.written < end:
-            raise EvidenceArchiveError("not the bytes the export writes")
+    byte and as long, its trailing zeros included. Any other encoding of the same files (pax,
+    GNU or v7 headers, other modes, bytes in unused fields or in padding, extra folders,
+    another order, more or fewer zero blocks) is not the export's. ``raw`` is the archive
+    already open for the unpack, read again from its start, never opened again by its path."""
+    raw.seek(0)
+    same = _SameBytes(raw)
+    try:
+        _export_session(str(dest), session, cast(IO[bytes], same))
+    except SystemExit as stop:
+        raise EvidenceArchiveError(f"not as the export writes it: {stop.code}") from None
+    if raw.read(1):
+        raise EvidenceArchiveError("not the bytes the export writes")
 
 
 def _unpack(archive: Path, dest: Path) -> Path:
@@ -614,10 +621,16 @@ def _unpack(archive: Path, dest: Path) -> Path:
                         raise EvidenceArchiveError("too large")
                     _write_member(tar, member, target)
             _check_end(tar)
-            end = tar.offset
-        if session is not None:
-            _check_same_bytes(archive, dest, session, end)
-    except (tarfile.TarError, OSError, ValueError, MemoryError, OverflowError) as error:
+            if session is not None:
+                _check_same_bytes(raw, dest, session)
+    except (
+        tarfile.TarError,
+        OSError,
+        ValueError,
+        MemoryError,
+        OverflowError,
+        RecursionError,
+    ) as error:
         raise EvidenceArchiveError(f"cannot be read: {type(error).__name__}") from None
     if session is None:
         raise EvidenceArchiveError("empty")
