@@ -353,11 +353,18 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     anyway (`pin_replicaset_not_admitted`, `pin_replicaset_ineffective_notready`);
   - each pin records the prior value in the annotation `bladerunner.io/pin-<session>` of the
     object, which anyone with rights on that object can write, before the pin too (the session id
-    is in the sensor's name). The record is never trusted: the pin answers the prior value it read,
-    for the session's evidence (the engine's wiring to the evidence comes with `suspend`); a release takes that value from its caller,
-    and a record that disagrees with it, or none while the object is still pinned, stops the
-    release with `*_release_record_mismatch` and nothing written. A record written before the pin
-    is answered `*_pin_reverted`, never as a pin in place. The release of the HPA pin is refused
+    is in the sensor's name). The record is never trusted: a pin that writes answers the prior
+    value it read (`*_pinned`), for the session's evidence (the engine's wiring to the evidence
+    comes with `suspend`, and must keep the prior value of the first `*_pinned`); a pin that finds
+    the record and the object pinned answers `*_pin_present` with no prior value, since the record
+    may not be the session's. A release takes the prior value from its caller, and a record that
+    disagrees with it, or none while the object is still pinned, stops the release with
+    `*_release_record_mismatch` and nothing written. A record written before the pin, with the
+    object not pinned, is answered `*_pin_reverted`, never as a pin in place; one of another
+    shape, longer than any pin writes or nested deep, is a code (`*_pin_unreadable`,
+    `*_release_record_mismatch`), never an exception. A 404 is `*_not_applicable` only for the
+    verb's own object, and a pod or an HPA that is gone does not stop the Deployment's pin or its
+    release, which is anchored on the Deployment's uid (ADR-016 item 9). The release of the HPA pin is refused
     today by `bladerunner-actuator-writes`, which admits only the pin, until the admission of
     ADR-016 item 9 (the prior behaviour kept by the granter in the contain Role) exists: the verb
     answers `hpa_release_failed` (no exception, so the rest of a release goes on), and a person

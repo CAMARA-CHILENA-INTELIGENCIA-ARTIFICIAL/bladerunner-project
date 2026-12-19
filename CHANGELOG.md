@@ -12,16 +12,23 @@ Versioning: [Semantic Versioning](https://semver.org/).
   same JSON patch, which tests that value (against `null` when the field is omitted, never the
   resource version), and answer a `PinResult` with the prior value for the session's evidence. A
   record already there is `*_pin_present` only while the object holds the pinned value, else
-  `*_pin_reverted`, and nothing is written. `pin_replicaset` writes nothing and declares why
+  `*_pin_reverted`, and nothing is written; `*_pin_present` answers no prior value (the evidence
+  keeps the first `*_pinned`'s, never one read from the record). `pin_replicaset` writes nothing and declares why
   (`pin_replicaset_not_admitted`, `pin_replicaset_ineffective_notready`). `release_deployment`
   and `release_hpa` take the prior value from their caller, stop on a record that disagrees with
   it (`*_release_record_mismatch`), restore it once, never overwrite a value changed since
   (`*_pin_changed`) and are done only once the API's answer holds it; the HPA's release is not
-  admitted yet (`hpa_release_failed`). No verb raises for what the API answers: a 404 is
-  `*_not_applicable`, a 409 or 422 gets one retry after a new read, then a failure code. Kind test
+  admitted yet (`hpa_release_failed`). No verb raises for what the API answers: a 404 of the
+  verb's own object is `*_not_applicable` and one of another object of the scope `*_failed`
+  (`ScopedCluster` names the object of a 404, `ObjectGone`, and does not fail its check for a pod
+  or an HPA that is gone, so the Deployment is pinned without its HPA and released after its pod
+  was replaced, ADR-016 item 9); a 409 or 422 gets one retry after a new read, then a failure
+  code. A record of another shape, longer than any pin writes or nested deep, is a code, never an
+  exception, and an HPA whose behaviour cannot be read is `hpa_pin_failed`. Kind test
   K9 (`tests/integration/test_pins_kind.py`): the pins hold a template change and an HPA
-  scale-down, an HPA with no behaviour is pinned, and a pin undone by the namespace's owner is read
-  back as reverted. `deploy/kind/up.sh` installs metrics-server v0.9.1, pinned by digest.
+  scale-down, an HPA with no behaviour is pinned, a pin undone by the namespace's owner is read
+  back as reverted, and the Deployment is pinned with its HPA deleted and released after its target
+  pod was deleted; each test makes its own workloads. `deploy/kind/up.sh` installs metrics-server v0.9.1, pinned by digest.
 - `deploy/kind/up.sh` compares the whole spec of every admission policy and binding of the
   product with the rendered manifest, the API server's defaults aside (`scripts/k8s_admission.py`):
   a `matchCondition` or validation another field manager added survives a server-side apply, and

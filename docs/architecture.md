@@ -65,7 +65,9 @@ admission policy and binding with the rendered manifest (`scripts/k8s_admission.
 rung 1 (`k8s/pins.py`) pause the Deployment and set the HPA's `selectPolicy` to `Disabled`, each
 with its prior value recorded on the object in the same patch and answered for the session's
 evidence; a pin is reported in place only while the object holds it, a release takes the prior
-value from its caller, and every answer of the API is a code; the ReplicaSet is not pinned. Two more, scoped to the huntable
+value from its caller, and every answer of the API is a code (`not_applicable` only for a 404 of
+the verb's own object: the Deployment's release works after its pod was replaced, ADR-016 item
+9); the ReplicaSet is not pinned. Two more, scoped to the huntable
 namespaces, keep namespace users from undoing an isolation: `bladerunner-quarantine-label` (only
 the actuator changes a quarantined pod's quarantine label, nobody its `pod-template-hash`) and
 `bladerunner-calico-precedence` (no other Calico policy in another tier or at order 10 or below).
