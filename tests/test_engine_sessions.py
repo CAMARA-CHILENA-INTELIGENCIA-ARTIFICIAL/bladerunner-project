@@ -506,3 +506,25 @@ def test_the_before_pass_runs_after_the_observe_grant_is_asked(
     )
     _open(sessions, Mode.OBSERVE)
     assert order == ["grant_observe", "before"]
+
+
+def test_cchia_output_is_charged_to_the_evidence_quota_and_refused_past_it(
+    tmp_path: Path,
+) -> None:
+    from bladerunner.engine.sessions import EvidenceQuota, _ControllerRedacted
+    from bladerunner.hunt.evidence import CchiaOutputTooLarge
+    from tests.test_hunt_evidence import make_info
+
+    quota = EvidenceQuota(1 << 20)
+    store = _ControllerRedacted(tmp_path, make_info(), quota=quota)
+    output = store.cchia_output("before")
+    output.mkdir()
+    (output / "a.bin").write_bytes(b"x" * 100_000)
+    used = quota.used
+    store.add_cchia("before")
+    assert quota.used >= used + 100_000
+    output = store.cchia_output("after")
+    output.mkdir()
+    (output / "b.bin").write_bytes(b"x" * (1 << 20))
+    with pytest.raises(CchiaOutputTooLarge):
+        store.add_cchia("after")

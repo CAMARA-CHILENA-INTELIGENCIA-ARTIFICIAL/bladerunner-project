@@ -872,3 +872,39 @@ def test_a_pass_with_nothing_refused_declares_no_gap(tmp_path: Path) -> None:
     session.close(actor="ana")
     types = [e["type"] for e in timeline(tmp_path / session.info.session_id, source="session")]
     assert "observation_gap" not in types
+
+
+# --- Fix round (Le-A security m-2): over the byte limit or the quota, nothing is sealed ---
+
+
+def test_an_output_too_large_is_removed_and_never_sealed_as_an_assessment(
+    tmp_path: Path,
+) -> None:
+    data = assessment(result("CCHIA-K8S-001", "FAIL"))
+    config = fake_config(
+        tmp_path / "fake", "big_assessment", assessment=data, max_output_bytes=100_000
+    )
+    session = open_session(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))
+    kind, payload = cchia_events(tmp_path / "ev", session)[0]
+    assert (kind, payload["reason"], payload["output_removed"]) == (
+        "cchia_unavailable",
+        "output_too_large",
+        True,
+    )
+    folder = tmp_path / "ev" / session.info.session_id
+    assert not (folder / "cchia" / "before").exists()
+    close_and_verify(tmp_path / "ev", session)
+
+
+def test_an_output_past_the_store_limit_is_too_large_too(tmp_path: Path) -> None:
+    """The store checks the size again when it hashes the output: what the runner saw last is
+    not trusted."""
+    store = _store(tmp_path / "ev")
+    output = store.cchia_output("before")
+    output.mkdir()
+    (output / "a.bin").write_bytes(b"x" * 2048)
+    with pytest.raises(evidence.CchiaOutputTooLarge):
+        store.add_cchia("before", max_bytes=1024)
+    assert store.add_cchia("before", max_bytes=4096) == {
+        "cchia/before/a.bin": __import__("hashlib").sha256(b"x" * 2048).hexdigest()
+    }

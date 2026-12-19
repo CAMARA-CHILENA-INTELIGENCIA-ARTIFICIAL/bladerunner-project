@@ -600,3 +600,27 @@ def test_a_run_cancelled_before_it_starts_starts_nothing(tmp_path: Path) -> None
     result = runner.run(config, tmp_path / "out", "agents", cancel=cancel)
     assert result.outcome == "cancelled"
     assert not (tmp_path / "out" / "seen.json").exists()
+
+
+# --- Fix round (Le-A security m-2): the output has a byte limit, enforced while it runs ---
+
+
+def test_an_output_over_the_byte_limit_is_killed_and_too_large(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "flood", max_output_bytes=1 << 20)
+    began = time.monotonic()
+    done = runner.run(config, tmp_path / "out", "agents")
+    assert done.outcome == "output_too_large"
+    assert time.monotonic() - began < 10  # killed well before its 120 s
+
+
+def test_a_completed_run_over_the_byte_limit_is_too_large(tmp_path: Path) -> None:
+    config = fake_config(
+        tmp_path / "fake", "big_assessment", assessment={}, max_output_bytes=100_000
+    )
+    assert runner.run(config, tmp_path / "out", "agents").outcome == "output_too_large"
+
+
+def test_the_byte_limit_must_be_a_positive_integer(tmp_path: Path) -> None:
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError):
+            fake_config(tmp_path / "fake", "env", max_output_bytes=bad)
