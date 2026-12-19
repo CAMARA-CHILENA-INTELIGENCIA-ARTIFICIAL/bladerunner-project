@@ -16,7 +16,6 @@ from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.heartbeats import MAX_BEATS, Beat, add_beat, read_beat
 from bladerunner.k8s import sensor_stream
 from bladerunner.policy import checker
-from bladerunner.policy.actuators import ActionOrder
 from bladerunner.policy.capability import OrderIsolation
 from bladerunner.policy.checker import (
     HELD,
@@ -375,7 +374,8 @@ class CheckRig:
         self.checker = GranterChecker(self.reader, self.clock, sleep=self._sleep)
         fields: dict[str, Any] = {
             "session_id": "hs-0123456789abcdef",
-            "order": ActionOrder("dc-1", TARGET, None),
+            "decision_id": "dc-1",
+            "target": TARGET,
             "isolation": OrderIsolation("narrow"),
             "suspension": True,
             "beats": self.arrived,
