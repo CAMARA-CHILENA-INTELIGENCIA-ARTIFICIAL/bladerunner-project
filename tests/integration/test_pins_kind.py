@@ -2,7 +2,9 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """K9 (TASK-016) on kind-bladerunner: the pins of rung 1, written by the actuator's own
 credentials through ``ScopedCluster`` (``k8s.pins``), hold a rollout restart and an HPA
-scale-down, and the Deployment's release restores it.
+scale-down, and the Deployment's release restores it. A pin undone by the namespace's owner is
+read back as reverted, never as present (security review I1), and an HPA with no behaviour gets
+both directions Disabled with the API's defaults (review m3).
 
 Two Deployments of two replicas, each with an HPA (CPU, ``minReplicas: 2``), in ``agents``: one
 pinned by the actuator under a contain Role made from the granter's reads, the other the control.
@@ -10,7 +12,7 @@ Then, as the cluster's administrator, a template change (what ``kubectl rollout 
 and ``minReplicas: 1``, which makes each HPA scale down once metrics-server reports (up.sh
 installs it). The control loses its pods; the pinned one keeps both, by uid. The HPA pin's
 release is refused by ``bladerunner-actuator-writes``, which admits only the pin until the
-admission of ADR-016 item 9 exists: measured and declared here."""
+admission of ADR-016 item 9 exists: measured, and answered as a failure code."""
 
 from __future__ import annotations
 
@@ -25,7 +27,6 @@ from typing import Any
 import pytest
 
 from bladerunner.k8s import pins
-from bladerunner.k8s.client import ApiError
 from bladerunner.k8s.contain import ScopedCluster
 from bladerunner.k8s.contain_scope import resolve_scope
 from bladerunner.k8s.session_rbac import CONTAIN, contain_role, session_binding
@@ -45,6 +46,7 @@ pytestmark = pytest.mark.integration
 
 GRANTER = f"system:serviceaccount:{SYSTEM}:bladerunner-granter"
 ACTUATOR = f"system:serviceaccount:{SYSTEM}:bladerunner-actuator"
+MAX = {"scaleDown": "Max", "scaleUp": "Max"}
 WINDOW_S = 60  # four HPA sync periods of 15 s
 METRICS_S = 180  # metrics-server reports a new pod within about a minute
 
@@ -70,8 +72,8 @@ def _deployment(name: str, image: str) -> dict[str, Any]:
     }
 
 
-def _hpa(name: str) -> dict[str, Any]:
-    return {
+def _hpa(name: str, *, behaviour: bool = True) -> dict[str, Any]:
+    hpa: dict[str, Any] = {
         "apiVersion": "autoscaling/v2",
         "kind": "HorizontalPodAutoscaler",
         "metadata": {"name": name, "namespace": AGENTS},
@@ -92,6 +94,9 @@ def _hpa(name: str) -> dict[str, Any]:
             "behavior": {"scaleDown": {"stabilizationWindowSeconds": 0}},
         },
     }
+    if not behaviour:
+        del hpa["spec"]["behavior"]
+    return hpa
 
 
 def _pods(cluster: Cluster, app: str) -> dict[str, str]:
@@ -122,10 +127,10 @@ def _wait_ready(cluster: Cluster, app: str, count: int) -> dict[str, str]:
     raise AssertionError(f"{app} has not {count} ready pods")
 
 
-def _make(cluster: Cluster, name: str) -> Workload:
+def _make(cluster: Cluster, name: str, *, behaviour: bool = True) -> Workload:
     assert cluster.create(_deployment(name, cluster.image())).returncode == 0
     pods = _wait_ready(cluster, name, 2)
-    assert cluster.create(_hpa(name)).returncode == 0
+    assert cluster.create(_hpa(name, behaviour=behaviour)).returncode == 0
     return Workload(name, pods)
 
 
@@ -140,7 +145,7 @@ class Pinned:
     workload: Workload
     control: Workload
     scoped: ScopedCluster
-    codes: dict[str, str]
+    codes: dict[str, pins.PinResult]
 
 
 def _scoped(cluster: Cluster, session_id: str, pod: str, uid: str) -> ScopedCluster:
@@ -220,9 +225,9 @@ def test_the_pins_record_their_prior_values_on_the_cluster(
     cluster: Cluster, pinned: Pinned
 ) -> None:
     assert pinned.codes == {
-        "deployment": pins.DEPLOYMENT_PINNED,
-        "hpa": pins.HPA_PINNED,
-        "replicaset": pins.PIN_REPLICASET_NOT_ADMITTED,  # a Ready pod: never written
+        "deployment": pins.PinResult(pins.DEPLOYMENT_PINNED, False),
+        "hpa": pins.PinResult(pins.HPA_PINNED, MAX),
+        "replicaset": pins.PinResult(pins.PIN_REPLICASET_NOT_ADMITTED, None),  # never written
     }
     key = pins.pin_key(pinned.session_id)
     deployment = cluster.get("deployment", pinned.workload.name, "-n", AGENTS)
@@ -236,8 +241,12 @@ def test_the_pins_record_their_prior_values_on_the_cluster(
     assert behavior["scaleDown"]["stabilizationWindowSeconds"] == 0  # the owner's, kept
     assert hpa["metadata"]["annotations"][key] == '{"scaleDown":"Max","scaleUp":"Max"}'
     assert (hpa["spec"]["minReplicas"], hpa["spec"]["maxReplicas"]) == (2, 3)
-    assert pins.pin_deployment(pinned.scoped, pinned.session_id) == pins.DEPLOYMENT_PIN_PRESENT
-    assert pins.pin_hpa(pinned.scoped, pinned.session_id) == pins.HPA_PIN_PRESENT
+    assert pins.pin_deployment(pinned.scoped, pinned.session_id) == pins.PinResult(
+        pins.DEPLOYMENT_PIN_PRESENT, False
+    )
+    assert pins.pin_hpa(pinned.scoped, pinned.session_id) == pins.PinResult(
+        pins.HPA_PIN_PRESENT, MAX
+    )
     for pod in pinned.workload.pods:
         annotations = cluster.get("pod", pod, "-n", AGENTS)["metadata"].get("annotations", {})
         assert "controller.kubernetes.io/pod-deletion-cost" not in annotations
@@ -290,21 +299,22 @@ def test_a_rollout_restart_and_an_hpa_scale_down_do_not_remove_the_contained_pod
 def test_the_deployment_release_restores_it_once(cluster: Cluster, pinned: Pinned) -> None:
     """The release resumes the Deployment (which then rolls out the pending template, ADR-013
     item 1), removes its record and is a no-op the second time."""
-    assert pins.release_deployment(pinned.scoped, pinned.session_id) == pins.DEPLOYMENT_RELEASED
+    released = pins.release_deployment(pinned.scoped, pinned.session_id, False)
+    assert released == pins.DEPLOYMENT_RELEASED
     deployment = cluster.get("deployment", pinned.workload.name, "-n", AGENTS)
     assert deployment["spec"].get("paused", False) is False
     key = pins.pin_key(pinned.session_id)
     assert key not in deployment["metadata"].get("annotations", {})
-    assert pins.release_deployment(pinned.scoped, pinned.session_id) == pins.DEPLOYMENT_PIN_ABSENT
+    again = pins.release_deployment(pinned.scoped, pinned.session_id, False)
+    assert again == pins.DEPLOYMENT_PIN_ABSENT
 
 
 def test_the_release_of_the_hpa_pin_is_not_admitted_yet(cluster: Cluster, pinned: Pinned) -> None:
     """``bladerunner-actuator-writes`` admits the HPA pin and nothing else that moves its
     behaviour: the release waits for the admission of ADR-016 item 9 (the prior behaviour kept
-    by the granter in the contain Role). Until then a person releases it (runbook)."""
-    with pytest.raises(ApiError) as refused:
-        pins.release_hpa(pinned.scoped, pinned.session_id)
-    assert refused.value.status == 422, refused.value
+    by the granter in the contain Role). Until then a person releases it (runbook). The verb
+    answers a code, so the rest of a release goes on (security review M1)."""
+    assert pins.release_hpa(pinned.scoped, pinned.session_id, MAX) == pins.HPA_RELEASE_FAILED
     hpa = cluster.get("hpa", pinned.workload.name, "-n", AGENTS)
     assert hpa["spec"]["behavior"]["scaleDown"]["selectPolicy"] == "Disabled"
     assert pins.pin_key(pinned.session_id) in hpa["metadata"]["annotations"]
@@ -316,3 +326,71 @@ def test_the_release_of_the_hpa_pin_is_not_admitted_yet(cluster: Cluster, pinned
         "-p", json.dumps(restore), f"--as={ACTUATOR}", "--dry-run=server", check=False,
     )  # fmt: skip
     assert done.returncode != 0 and "bladerunner-actuator-writes" in done.stderr, done.stderr
+
+
+@dataclass
+class Bare:
+    session_id: str
+    workload: Workload
+    scoped: ScopedCluster
+
+
+@pytest.fixture(scope="module")
+def bare(cluster: Cluster) -> Iterator[Bare]:
+    """A Deployment whose HPA has no behaviour, for the actuator's own pins."""
+    name = f"it-pin-b-{secrets.token_hex(3)}"
+    session_id = f"hs-{secrets.token_hex(8)}"
+    try:
+        workload = _make(cluster, name, behaviour=False)
+        pod, uid = min(workload.pods.items())
+        yield Bare(session_id, workload, _scoped(cluster, session_id, pod, uid))
+    finally:
+        for kind in ("rolebinding", "role"):
+            cluster.kubectl(
+                "delete", kind, f"br-{session_id}-contain", "-n", AGENTS, "--ignore-not-found"
+            )
+        _delete(cluster, name)
+
+
+def test_an_hpa_with_no_behaviour_is_pinned_with_both_directions_disabled(
+    cluster: Cluster, bare: Bare
+) -> None:
+    """Review m3: the JSON patch tests ``/spec/behavior`` against null (the API server's JSON
+    patch passes it while the member is absent), adds both directions Disabled, and the API fills
+    in the rest; ``bladerunner-actuator-writes`` admits it."""
+    hpa = cluster.get("hpa", bare.workload.name, "-n", AGENTS)
+    assert "behavior" not in hpa["spec"]
+    assert pins.pin_hpa(bare.scoped, bare.session_id) == pins.PinResult(pins.HPA_PINNED, {})
+    hpa = cluster.get("hpa", bare.workload.name, "-n", AGENTS)
+    behavior = hpa["spec"]["behavior"]
+    assert (
+        behavior["scaleUp"]["selectPolicy"] == behavior["scaleDown"]["selectPolicy"] == ("Disabled")
+    )
+    assert behavior["scaleUp"].get("policies") and behavior["scaleDown"].get("policies")
+    assert hpa["metadata"]["annotations"][pins.pin_key(bare.session_id)] == '{"behavior":null}'
+    assert pins.release_hpa(bare.scoped, bare.session_id, {}) == pins.HPA_RELEASE_FAILED
+
+
+def test_a_pin_undone_by_the_owner_is_read_back_as_reverted(cluster: Cluster, bare: Bare) -> None:
+    """Security review I1: the namespace's owner resumes the Deployment and moves the HPA's
+    policy back (both admitted); a retried pin says reverted, writes nothing, and the release
+    leaves the value the owner set."""
+    pinned = pins.pin_deployment(bare.scoped, bare.session_id)
+    assert pinned == pins.PinResult(pins.DEPLOYMENT_PINNED, False)
+    name = bare.workload.name
+    cluster.kubectl("rollout", "resume", f"deployment/{name}", "-n", AGENTS)
+    moved = {"spec": {"behavior": {"scaleUp": {"selectPolicy": "Max"}}}}
+    cluster.kubectl("patch", "hpa", name, "-n", AGENTS, "--type=merge", "-p", json.dumps(moved))
+    version = cluster.get("deployment", name, "-n", AGENTS)["metadata"]["resourceVersion"]
+    deployment = pins.pin_deployment(bare.scoped, bare.session_id)
+    hpa = pins.pin_hpa(bare.scoped, bare.session_id)
+    assert deployment == pins.PinResult(pins.DEPLOYMENT_PIN_REVERTED, None)
+    assert hpa == pins.PinResult(pins.HPA_PIN_REVERTED, None)
+    assert not deployment.pinned and not hpa.pinned
+    found = cluster.get("deployment", name, "-n", AGENTS)
+    assert found["metadata"]["resourceVersion"] == version  # nothing written
+    changed = pins.release_deployment(bare.scoped, bare.session_id, False)
+    assert changed == pins.DEPLOYMENT_PIN_CHANGED
+    found = cluster.get("deployment", name, "-n", AGENTS)
+    assert found["spec"].get("paused", False) is False
+    assert pins.pin_key(bare.session_id) not in found["metadata"].get("annotations", {})
