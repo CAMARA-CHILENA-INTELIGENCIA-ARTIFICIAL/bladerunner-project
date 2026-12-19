@@ -1564,7 +1564,7 @@ def test_the_pod_sensor_caps_net_events_per_scan_and_declares_it(
     _process(proc, 6, [b"agent"])
     _, events = _run(proc, tmp_path, ticks=3)
     first = [e for e in events if e["ts"] == 1000.0 and e["source"] == "pod"]
-    assert [e["kind"] for e in first] == ["exec", "net", "net", "net"]
+    assert [e["kind"] for e in first] == ["exec", "net", "net", "net", "inventory"]
     nets = [e["data"]["dst"] for e in events if e["kind"] == "net"]
     assert sorted(nets) == sorted(f"10.0.0.{i + 1}" for i in range(5))
     reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]

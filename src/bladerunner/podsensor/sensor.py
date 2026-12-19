@@ -49,6 +49,31 @@ between the starts of two scans since the last one: the window in which a proces
 go unseen. A poll longer than ``SCAN_SLOW_S`` sends the heartbeat at once, and the reader declares
 it (DEGRADED ``scan_slow``).
 
+Every ``INVENTORY_S``, from the first scan on, it writes an ``inventory``: the live processes but
+itself (pid, uid, state, start time, threads; no argv, which the ``exec`` events carry) and the
+current TCP connections, the ones that are not listeners first, at most ``MAX_INVENTORY_PROCS`` and
+``MAX_INVENTORY_NETS`` with the totals and ``truncated``. Connections that cannot be read are null,
+never an empty list.
+
+Each heartbeat also says what its scan (``scan_start``) counted (ADR-016 item 7): ``stopped`` and
+``not_stopped`` processes of any uid. A process is stopped only if each of its live threads is in
+state ``T``; one that went away or appeared while the scan ran was not. The count leaves out only
+this sensor and PID 1, each by its pid and the start time it had when the sensor began
+(``sensor_pid``, ``sensor_start``, ``pid1_start``), and zombies with no live thread. PID 1 is the
+pause process only in a pod that shares its process namespace: in any other it is the agent, and
+the reader must know which from the pod's spec; this file cannot tell them apart and says so here.
+A scan that met a cap (``MAX_PROCS_PER_SCAN``, ``MAX_THREADS_PER_SCAN``), took over
+``SCAN_SLOW_S`` or could not read something has ``complete`` false, the reason in ``partial`` and
+null counts: never a zero that is not one.
+
+While nothing but the two left out runs, it keeps a baseline (ADR-016, second amendment): each
+thread's CPU time and context switches at the first such scan, whose start is ``still_since``. A
+change of either, a thread that appears or goes away, a process traced by anyone, or PID 1 in a
+state other than sleeping or running ends it: ``still_breaks`` counts the ends, ``still_break``
+and ``still_break_at`` name the last one, and where everything is stopped again a new baseline
+starts. PID 1's own counters are not compared. A heartbeat is sent at once when the stillness
+starts or ends. What ran and stopped again before the baseline is not seen.
+
 It takes no argument and no environment (the admission policy forbids both): it stops by itself
 ``LIFETIME_S`` after it starts, the longest a hunt session can last. The controller knows the
 session from the container's name. With a service account token mounted it stops at once with a
@@ -66,7 +91,7 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, NamedTuple, TextIO
 
 INTERVAL_S = 2.0
 HEARTBEAT_S = 30.0
@@ -84,6 +109,12 @@ MIN_ARGV_BYTES = 1024  # of a new process's cmdline once the scan's budget is sp
 RECHECK_SHARE = 0.5  # of the read budget kept for the processes already checked
 MAX_NETS_PER_SCAN = 64  # new connections reported in one scan; the rest wait, oldest first
 MAX_SEEN = 65536
+INVENTORY_S = 60.0
+MAX_INVENTORY_PROCS = 256
+MAX_INVENTORY_NETS = 128
+MAX_THREADS_PER_SCAN = 8192  # whose state is read in one scan
+MAX_STAT_BYTES = 4096  # of /proc/<pid>/task/<tid>/stat: about 50 numbers and a 15-byte name
+MAX_STATUS_BYTES = 64 * 1024  # of its status, whose context switches come last
 OMITTED = "[omitted]"
 TRUNCATED = "[truncated]"
 SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
@@ -147,6 +178,21 @@ _PREFIXED = re.compile(
 # the next item is always the value, also when it starts with ``-``.
 _GLUED_FLAG = {"mysql": "-p", "mariadb": "-p", "sshpass": "-p", "redis-cli": "-a"}
 _APART_FLAG = {"sshpass": "-p", "redis-cli": "-a"}
+# Why a scan gave no count, and what ended the stillness. The controller takes these only.
+PARTIAL_CODES = ("process_cap", "slow", "thread_cap", "unreadable")
+BREAK_CODES = (
+    "context_switches",
+    "cpu_time",
+    "no_process",
+    "not_stopped",
+    "pid1_state",
+    "thread_appeared",
+    "thread_gone",
+    "traced",
+)
+_ENDED = "ZXx"  # states of a thread that runs no more
+_GONE = (FileNotFoundError, ProcessLookupError)  # ended between the listing and the read
+_UNREADABLE = (OSError, ValueError, IndexError)
 _TCP_STATES = {
     "01": "ESTABLISHED",
     "02": "SYN_SENT",
@@ -495,12 +541,16 @@ def _address(hex_addr: str) -> str:
     return str(ipaddress.IPv6Address(words))
 
 
-def _connections(proc: Path) -> list[dict[str, Any]]:
+def _connections(proc: Path) -> tuple[list[dict[str, Any]], bool]:
+    """The TCP sockets, and whether all of them could be read (a kernel without IPv6 has no
+    ``tcp6``: that is all there is)."""
     found: list[dict[str, Any]] = []
+    whole = True
     for name in ("tcp", "tcp6"):
         try:
             lines = (proc / "net" / name).read_text(encoding="ascii", errors="replace").splitlines()
-        except OSError:
+        except OSError as exc:
+            whole = whole and name == "tcp6" and isinstance(exc, FileNotFoundError)
             continue
         for line in lines[1:]:
             fields = line.split()
@@ -512,7 +562,213 @@ def _connections(proc: Path) -> list[dict[str, Any]]:
                 )
             except (IndexError, ValueError):
                 continue
-    return found
+    return found, whole
+
+
+class _Process(NamedTuple):
+    """A live process of a scan: ``state`` is ``T`` only if every live thread is stopped."""
+
+    pid: int
+    start: int
+    state: str
+    threads: tuple[tuple[int, int, int], ...]  # (tid, start time, CPU ticks) of each live one
+
+
+class _Census(NamedTuple):
+    """One scan's live processes, the count, and why it is not one (``partial``)."""
+
+    processes: list[_Process]
+    left_out: list[_Process]
+    stopped: int
+    not_stopped: int
+    partial: str | None
+
+
+def _pids(proc: Path) -> list[int]:
+    return sorted(int(p.name) for p in proc.iterdir() if p.name.isascii() and p.name.isdigit())
+
+
+def _thread(folder: Path) -> tuple[str, int, int]:
+    """State, start time and CPU ticks of a thread: fields 3, 22 and 14 + 15 of its ``stat``,
+    counted after the ``comm`` in parentheses (which may hold any character)."""
+    fields = _read_head(folder / "stat", MAX_STAT_BYTES).rpartition(b")")[2].split()
+    state = fields[0].decode("ascii")
+    return state, int(fields[19]), int(fields[11]) + int(fields[12])
+
+
+def _process(folder: Path, room: int) -> tuple[_Process | None, int]:
+    """The process of ``folder`` (None: no live thread) and how many threads were read; more than
+    ``room`` is ``OverflowError``. A thread that ends while it is read raises one of ``_GONE``."""
+    live: list[tuple[int, int, int]] = []
+    state, read, start = "T", 0, None
+    for task in (folder / "task").iterdir():
+        read += 1
+        if read > room:
+            raise OverflowError
+        tid = int(task.name)
+        one, began, ticks = _thread(task)
+        if tid == int(folder.name):
+            start = began
+        if one in _ENDED:
+            continue
+        live.append((tid, began, ticks))
+        if state == "T":
+            state = one
+    if start is None:
+        raise ProcessLookupError  # its first thread is there for as long as the process is
+    process = _Process(int(folder.name), start, state, tuple(sorted(live)))
+    return (process if live else None), read
+
+
+def _census(
+    proc: Path, left_out: frozenset[tuple[int, int]], clock: Callable[[], float]
+) -> _Census:
+    """Read the state of every thread. ``left_out`` holds the (pid, start time) not counted."""
+    began = clock()
+    pids = _pids(proc)
+    partial = "process_cap" if len(pids) > MAX_PROCS_PER_SCAN else None
+    processes: list[_Process] = []
+    out: list[_Process] = []
+    changed, room = 0, MAX_THREADS_PER_SCAN
+    for pid in pids[-MAX_PROCS_PER_SCAN:]:
+        if clock() - began > SCAN_SLOW_S:
+            partial = partial or "slow"
+            break
+        try:
+            process, read = _process(proc / str(pid), room)
+        except _GONE:
+            changed += 1  # it ended, or one of its threads did: it was not stopped
+            continue
+        except OverflowError:
+            partial = partial or "thread_cap"
+            break
+        except _UNREADABLE:
+            partial = partial or "unreadable"
+            continue
+        room -= read
+        if process is not None:
+            (out if (pid, process.start) in left_out else processes).append(process)
+    # One that appeared since the listing was started by something that ran, which may have
+    # stopped before it was read.
+    changed += len(set(_pids(proc)) - set(pids))
+    stopped = sum(1 for process in processes if process.state == "T")
+    return _Census(processes, out, stopped, len(processes) - stopped + changed, partial)
+
+
+def _counters(folder: Path) -> tuple[int, int]:
+    """Context switches of a thread and the pid that traces it (0: none), from its ``status``."""
+    switches, tracer, seen = 0, 0, 0
+    for line in _read_head(folder / "status", MAX_STATUS_BYTES).splitlines():
+        name, _, value = line.partition(b":")
+        if name == b"TracerPid":
+            tracer, seen = int(value), seen + 1
+        elif name in (b"voluntary_ctxt_switches", b"nonvoluntary_ctxt_switches"):
+            switches, seen = switches + int(value), seen + 1
+    if seen != 3:
+        raise ValueError("no tracer or context switches")
+    return switches, tracer
+
+
+# (pid, tid, start time) of each thread, and its (CPU ticks, context switches).
+_Baseline = dict[tuple[int, int, int], tuple[int, int]]
+
+
+def _moved(before: _Baseline, now: _Baseline) -> str | None:
+    """What changed between two readings of a pod where everything is stopped, if anything."""
+    if before.keys() - now.keys():
+        return "thread_gone"
+    if now.keys() - before.keys():
+        return "thread_appeared"
+    if any(now[key][0] != ticks for key, (ticks, _) in before.items()):
+        return "cpu_time"
+    if any(now[key][1] != switches for key, (_, switches) in before.items()):
+        return "context_switches"
+    return None
+
+
+class _Stillness:
+    """Since when nothing of the pod has run, against a baseline of every thread's counters."""
+
+    def __init__(self) -> None:
+        self.since: float | None = None
+        self.breaks = 0
+        self.last: str | None = None
+        self.last_at: float | None = None
+        self._baseline: _Baseline = {}
+
+    def see(self, proc: Path, census: _Census, start: float) -> tuple[str | None, bool]:
+        """Take the scan that began at ``start``; why it is partial after all (the counters
+        could not be read), and whether the stillness started or ended. A partial scan says
+        nothing: the baseline waits for the next whole one, as the counters only grow."""
+        if census.partial is not None:
+            return census.partial, False
+        now: _Baseline = {}
+        try:
+            problem = self._problem(proc, census, now)
+        except _GONE:
+            problem = "thread_gone"
+        except _UNREADABLE:
+            return "unreadable", False
+        before = self.since
+        moved = None
+        if self.since is not None:
+            moved = problem or _moved(self._baseline, now)
+            if moved is not None:
+                self.breaks += 1
+                self.last, self.last_at, self.since = moved, start, None
+        if self.since is None and problem is None:
+            self.since, self._baseline = start, now
+        return None, self.since != before or moved is not None
+
+    @staticmethod
+    def _problem(proc: Path, census: _Census, now: _Baseline) -> str | None:
+        """Why the pod is not still in this scan alone; fills ``now`` when it is."""
+        if census.not_stopped:
+            return "not_stopped"
+        if not census.stopped:
+            return "no_process"
+        for process in census.processes + census.left_out:
+            for tid, began, ticks in process.threads:
+                switches, tracer = _counters(proc / str(process.pid) / "task" / str(tid))
+                if tracer:
+                    return "traced"
+                if process.state == "T" and process not in census.left_out:
+                    now[(process.pid, tid, began)] = (ticks, switches)
+        if any(p.pid == 1 and p.state not in "SRDI" for p in census.left_out):
+            return "pid1_state"
+        return None
+
+
+def _inventory(
+    proc: Path, census: _Census, sensor: int | None, nets: list[dict[str, Any]], whole: bool
+) -> dict[str, Any]:
+    """The live processes but the sensor and the current connections, bounded."""
+    live = sorted(p for p in census.processes + census.left_out if p.pid != sensor)
+    processes = []
+    for process in live[:MAX_INVENTORY_PROCS]:
+        try:
+            uid: int | None = _read_status_uid(proc / str(process.pid))
+        except _UNREADABLE:
+            uid = None
+        processes.append(
+            {
+                "pid": process.pid,
+                "uid": uid,
+                "state": process.state,
+                "start": process.start,
+                "threads": len(process.threads),
+            }
+        )
+    distinct = {tuple(net.items()): net for net in nets}.values()
+    connections = sorted(distinct, key=lambda net: net["state"] == "LISTEN")
+    cut = len(live) > MAX_INVENTORY_PROCS or len(connections) > MAX_INVENTORY_NETS
+    return {
+        "processes": processes,
+        "processes_total": len(live),
+        "connections": connections[:MAX_INVENTORY_NETS] if whole else None,
+        "connections_total": len(nets) if whole else None,
+        "truncated": cut or census.partial is not None,
+    }
 
 
 class _Seen:
@@ -533,6 +789,22 @@ class _Seen:
             self.forgot = True
         self._keys[key] = None
         return True
+
+
+def _own_pid(proc: Path) -> str:
+    """This process's pid in ``proc``, or "" if it cannot be told."""
+    try:
+        return (proc / "self").resolve().name
+    except OSError:
+        return ""
+
+
+def _start_time(proc: Path, pid: int | None) -> int | None:
+    """The start time of ``pid``'s first thread, or None if it cannot be read."""
+    try:
+        return None if pid is None else _thread(proc / str(pid) / "task" / str(pid))[1]
+    except _UNREADABLE:
+        return None
 
 
 def run(
@@ -563,10 +835,7 @@ def run(
         "declared, a shorter one is not) and tcp sockets from /proc; "
         "shorter-lived processes: no evidence; file events: no evidence",
     )
-    try:
-        own = (proc / "self").resolve().name
-    except OSError:
-        own = ""
+    own = _own_pid(proc)
     try:
         return _loop(proc, own, emitter, clock, sleep, until)
     except OSError as exc:
@@ -590,6 +859,15 @@ def _loop(
     pending: dict[Any, dict[str, Any]] = {}  # new connections the cap left, oldest first
     checked: dict[int, int] = {}
     scan = 0
+    own_pid = int(own) if own.isascii() and own.isdigit() else None
+    own_start, pid1_start = _start_time(proc, own_pid), _start_time(proc, 1)
+    left_out = frozenset(
+        (pid, began)
+        for pid, began in ((own_pid, own_start), (1, pid1_start))
+        if pid is not None and began is not None
+    )
+    still = _Stillness()
+    last_inventory: float | None = None
     last_beat = clock()
     last_start: float | None = None
     longest = 0.0  # the longest poll since the last heartbeat
@@ -599,6 +877,8 @@ def _loop(
             longest = max(longest, start - last_start)
         last_start = start
         scan += 1
+        census = _census(proc, left_out, clock)
+        partial, turned = still.see(proc, census, start)
         found, listed, deferred = _processes(proc, own, procs, checked, scan)
         if deferred and not deferring:
             emitter.status(
@@ -615,7 +895,8 @@ def _loop(
         # The connections the cap left wait ahead of newer ones, oldest first, while they stay
         # open: one that closes before its turn is not reported (the cap was declared).
         now_open: dict[Any, dict[str, Any]] = {}
-        for data in _connections(proc):
+        sockets, whole = _connections(proc)
+        for data in sockets:
             key = tuple(sorted(data.items()))
             if key not in nets:
                 now_open.setdefault(key, data)
@@ -637,12 +918,32 @@ def _loop(
                 "DEGRADED", "dedupe cap reached: oldest entries forgotten, repeats possible"
             )
             declared_forgetting = True
+        if last_inventory is None or start - last_inventory >= INVENTORY_S:
+            emitter.emit("pod", "inventory", _inventory(proc, census, own_pid, sockets, whole))
+            last_inventory = start
         now = clock()
         if now >= until:
             emitter.status("UNAVAILABLE", "until reached")
             return EXIT_OK
-        if now - last_beat >= HEARTBEAT_S or longest > SCAN_SLOW_S:
-            emitter.emit("sensors", "heartbeat", {"sensor": "pod", "poll_s": round(longest, 3)})
+        if now - last_beat >= HEARTBEAT_S or longest > SCAN_SLOW_S or turned:
+            complete = partial is None
+            beat = {
+                "sensor": "pod",
+                "poll_s": round(longest, 3),
+                "scan_start": start,
+                "complete": complete,
+                "partial": partial,
+                "not_stopped": census.not_stopped if complete else None,
+                "stopped": census.stopped if complete else None,
+                "pid1_start": pid1_start,
+                "sensor_pid": own_pid,
+                "sensor_start": own_start,
+                "still_since": still.since if complete else None,
+                "still_breaks": still.breaks,
+                "still_break": still.last,
+                "still_break_at": still.last_at,
+            }
+            emitter.emit("sensors", "heartbeat", beat)
             last_beat, longest = now, 0.0
         sleep(INTERVAL_S)
 

@@ -264,6 +264,16 @@ def test_without_its_own_pid_the_sensor_counts_itself(proc: Proc) -> None:
     assert beat["sensor_start"] is None and beat["not_stopped"] == 1
 
 
+def test_a_pid_of_its_own_that_cannot_be_read_is_none(
+    proc: Proc, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(path: Path, strict: bool = False) -> Path:
+        raise PermissionError(13, "no")
+
+    monkeypatch.setattr(Path, "resolve", refused)
+    assert sensor._own_pid(proc.root) == ""
+
+
 # --- a partial scan --------------------------------------------------------------------------------
 
 
