@@ -231,14 +231,6 @@ def test_an_undo_that_fails_is_a_failure_and_is_logged(caplog: pytest.LogCapture
     assert api.names() == {f"rolebindings/br-{SESSION}-observe"}  # the reaper's, at its expiry
 
 
-def test_a_revoke_takes_what_is_already_gone_as_deleted() -> None:
-    api = Api()
-    granter = _granter(api)
-    assert granter.perform(_envelope("grant_observe")).ok
-    api.delete_error = NotFound(404, "DELETE")
-    assert granter.perform(_envelope("revoke")) == GrantOutcome(True, "revoked")
-
-
 def test_a_mark_outlives_every_order_signed_before_it() -> None:
     """Orders live 60 s at most: until then the mark stays; after it, nothing is remembered."""
     api, clock = Api(), Clock()
@@ -426,3 +418,162 @@ def test_the_receiver_answers_cchias_state_apart() -> None:
 def test_cchias_state_is_a_code() -> None:
     with pytest.raises(ValueError):
         GrantOutcome(True, "granted", cchia="Free text")
+
+
+# --- re-review 1: the undo, two orders that cross, and the order of the mark --------------------------
+
+
+class Flaky(Api):
+    """``faults`` are raised, one per call, by the first lists of bindings once ``armed``."""
+
+    def __init__(self, *faults: Exception) -> None:
+        super().__init__()
+        self.faults = list(faults)
+        self.armed = False
+        self.lists = 0
+
+    def get(self, path: str, query: Any = None) -> dict[str, Any]:
+        if self.armed and path.endswith("/rolebindings") and query is not None:
+            self.lists += 1
+            if self.faults:
+                raise self.faults.pop(0)
+        return super().get(path, query)
+
+
+def _revoked_meanwhile(api: Flaky, granter: Granter) -> GrantOutcome:
+    """The answer of a grant whose second creation a revoke met; the faults hit its undo only."""
+    api.arm(2)
+    grant, answers = _in_thread(granter, _envelope("grant_observe"))
+    assert api.held.wait(10)
+    assert granter.perform(_envelope("revoke")).ok
+    api.armed = True
+    api.gate.set()
+    grant.join(20)
+    return answers[0]
+
+
+def test_an_undo_survives_two_failures_of_the_api() -> None:
+    api = Flaky(TransportError("x"), Forbidden(403, "GET"))
+    assert _revoked_meanwhile(api, _granter(api)).detail == "session_revoked"
+    assert api.names() == set()
+    assert api.lists == 3
+
+
+def test_an_undo_is_tried_three_times_and_no_more() -> None:
+    api = Flaky(*[TransportError("x")] * 10)
+    assert _revoked_meanwhile(api, _granter(api)).detail == "undo_failed"
+    assert api.lists == module.UNDO_TRIES == 3
+    assert module.UNDO_TRIES * module.UNDO_PAUSE_S <= 1
+
+
+@pytest.mark.parametrize("error", [Conflict(409, "DELETE"), NotFound(404, "DELETE")])
+def test_a_deletion_refused_with_the_object_still_there_is_a_failure(error: Exception) -> None:
+    api = Api()
+    granter = _granter(api)
+    assert granter.perform(_envelope("grant_observe")).ok
+    api.delete_error = error
+    assert not granter.perform(_envelope("revoke")).ok
+    assert api.names() == _of("observe", "cchia")
+
+
+@pytest.mark.parametrize("left", [None, "another-uid"])
+def test_a_deletion_that_lost_its_object_to_another_order_is_done(left: str | None) -> None:
+    """Between the list and the deletion the object went, or is another one by now."""
+
+    class Crossed(Api):
+        def delete(self, path: str, *, uid: Any = None, propagation: Any = None) -> dict[str, Any]:
+            with self.lock:
+                if left is None:
+                    self.objects.pop(path, None)
+                elif path in self.objects:
+                    self.objects[path]["metadata"]["uid"] = left
+            if left is None:
+                raise NotFound(404, "DELETE")
+            raise Conflict(409, "DELETE")
+
+    api = Crossed()
+    granter = _granter(api)
+    assert granter.perform(_envelope("grant_observe")).ok
+    assert granter.perform(_envelope("revoke")) == GrantOutcome(True, "revoked")
+
+
+@pytest.mark.parametrize(
+    "held", range(1, 5)
+)  # observe's Role and binding, cchia's Role and binding
+def test_two_extensions_that_cross_leave_one_expiry(held: int) -> None:
+    """The engine stopped waiting for the first and sent the second while the first still ran."""
+    api = Api()
+    granter = _granter(api, cchia_wait_s=0.0)
+    assert granter.perform(_envelope("grant_observe")).ok
+    _idle(granter)
+    api.arm(held)
+    plain = [
+        sign_order(
+            KEY,
+            new_order(
+                kind=KIND_GRANT,
+                session_id=SESSION,
+                decision_id=None,
+                action="regrant",
+                target=POD,
+                now=NOW,
+                expires_at=UNTIL + more,
+            ),
+        )
+        for more in (600, 1200)
+    ]
+    first, _ = _in_thread(granter, plain[0])
+    assert api.held.wait(10)
+    second, answers = _in_thread(granter, plain[1])
+    time.sleep(0.2)  # it would cross the first here
+    api.gate.set()
+    first.join(10)
+    second.join(10)
+    _idle(granter)
+    assert answers[0].ok
+    assert set(api.expiries().values()) == {stamp(UNTIL + 1200)}
+    assert api.names() == _of("observe", "cchia")
+    assert granter.perform(_envelope("revoke")).ok and granter._turns == {}
+
+
+def test_a_revoke_waits_for_no_turn() -> None:
+    api = Api()
+    granter = _granter(api)
+    api.arm(1)
+    grant, _ = _in_thread(granter, _envelope("grant_observe"))
+    assert api.held.wait(10)
+    other, answers = _in_thread(granter, _envelope("grant_observe"))
+    assert granter.perform(_envelope("revoke")) == GrantOutcome(True, "revoked")
+    api.gate.set()
+    grant.join(10)
+    other.join(10)
+    assert api.names() == set() and answers[0].detail == "session_revoked"
+
+
+def test_a_whole_grant_while_the_revoke_lists_is_undone() -> None:
+    """The mark goes before the deletions: a grant between the revoke's lists sees it."""
+
+    class Slow(Api):
+        def get(self, path: str, query: Any = None) -> dict[str, Any]:
+            found = super().get(path, query)
+            if path.endswith("/roles") and query is not None and not listed.is_set():
+                listed.set()
+                assert go.wait(10)
+            return found
+
+    listed, go = threading.Event(), threading.Event()
+    api = Slow()
+    granter = _granter(api)
+    revoke, _ = _in_thread(granter, _envelope("revoke"))
+    assert listed.wait(10)
+    assert granter.perform(_envelope("grant_observe")).detail == "session_revoked"
+    go.set()
+    revoke.join(10)
+    assert api.names() == set()
+
+
+def _idle(granter: Granter) -> None:
+    deadline = time.monotonic() + 10
+    while granter._making and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert not granter._making

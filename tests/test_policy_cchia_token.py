@@ -433,3 +433,51 @@ def test_an_abort_between_two_orders_asks_no_more() -> None:
 def test_a_malformed_answer_gives_no_token() -> None:
     _, token, outcome = _asked(Granter(("yes", "issued", "QUJD")), wait_s=0.3)
     assert (token, outcome) == (None, "send_failed")
+
+
+@pytest.mark.parametrize("end", ["deadline", "cancel"])
+def test_a_wait_that_ends_as_the_token_arrives_gives_no_token_and_never_raises(end: str) -> None:
+    """The token is opened already and its outcome not kept yet when the deadline or the abort
+    comes: the run has no credential (re-review 1, R1-5)."""
+    granter = Granter()
+    opened, go = threading.Event(), threading.Event()
+    sender = GrantSender(
+        K_GRANT, URL, post=granter.post, post_token=granter.post_token, clock=lambda: NOW
+    )
+    sender.register(SESSION, lambda: POD)
+    settle = sender._settle
+
+    def late(pending: Any, ok: bool, outcome: str) -> None:
+        assert pending.token
+        opened.set()
+        assert go.wait(10)
+        settle(pending, ok, outcome)
+
+    sender._settle = late  # type: ignore[method-assign]
+    cancel = threading.Event()
+    wait_s = 0.5 if end == "deadline" else 30.0
+    answers: list[Any] = []
+
+    def ask() -> None:
+        try:
+            answers.append(sender.ask_cchia_token(SESSION, wait_s=wait_s, cancel=cancel))
+        except Exception as exc:  # noqa: BLE001 - what the test looks for
+            answers.append(exc)
+
+    asking = threading.Thread(target=ask)
+    asking.start()
+    sending = threading.Thread(target=lambda: _until_sent(sender, opened))
+    sending.start()
+    assert opened.wait(10)
+    if end == "cancel":
+        cancel.set()
+    asking.join(10)
+    go.set()
+    sending.join(10)
+    assert answers == [(None, "send_failed" if end == "deadline" else "cancelled")]
+
+
+def _until_sent(sender: GrantSender, sent: threading.Event) -> None:
+    deadline = time.monotonic() + 10
+    while not sent.is_set() and time.monotonic() < deadline:
+        sender.send_pending()

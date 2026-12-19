@@ -162,3 +162,9 @@ def test_cchias_state_is_read_from_the_answer() -> None:
     for cchia in (None, 3, "Free text", ""):
         with pytest.raises(ValueError):
             read_grant_answer({"ok": True, "detail": "granted", "cchia": cchia})
+
+
+def test_no_observation_passes_for_the_state_of_cchias_rights(tmp_path: Path) -> None:
+    session = Rig(tmp_path).open()
+    with pytest.raises(ValueError):
+        session.record("kube-logs", "cchia_rights", {"order": "regrant", "outcome": "granted"})

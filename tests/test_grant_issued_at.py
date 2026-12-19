@@ -379,3 +379,12 @@ def test_a_refused_token_order_is_asked_again() -> None:
     thread, answers = _asked(lambda: sender.ask_cchia_token(SESSION, wait_s=10))
     _send_until(sender, lambda: not thread.is_alive())
     assert answers == [(None, "api_error_403")]
+
+
+def test_an_observe_grant_refused_past_its_time_is_given_up_not_asked_another_minute() -> None:
+    world = World()
+    world.granter._verifier._not_before = NOW + 3600
+    sender = world.sender()
+    sender.grant_observe(SESSION, UNTIL)
+    world.run(sender, 65)
+    assert sender.outcomes()[-1] == (SESSION, "grant_observe", "retry_given_up")
