@@ -554,36 +554,29 @@ def test_the_receiver_bounds_the_whole_request_not_each_read() -> None:
         server.server_close()
 
 
-def test_a_cancel_is_served_while_every_general_handler_is_held() -> None:
-    """The peers that hold the general handlers cannot starve a cancel: it takes a reserved one,
-    which answers only cancel orders. Past every slot a connection is closed at once."""
+def test_every_order_is_served_while_peers_hold_the_handlers() -> None:
+    """Peers that never send their request hold back neither a cancel nor a containment: each new
+    connection takes the handler of the one that has been sending for longest."""
     spy = ContainSpy()
-    actuator = _quarantine(spy)
     server = _serve(
         make_server(
-            actuator,
+            _quarantine(spy),
             ("127.0.0.1", 0),
-            read_deadline_s=5.0,
+            read_deadline_s=30.0,
             max_handlers=2,
             reserved_handlers=1,
         )
     )
     port = server.server_address[1]
-    held = [_stalled(port), _stalled(port)]
+    held = [_stalled(port) for _ in range(6)]
     try:
-        import time
-
-        time.sleep(0.2)  # both general handlers are taken
         assert _post(port, "/v1/orders", _envelope(action=CANCEL_ACTION, decision_id="dc-9")) == (
             200,
             {"ok": True, "detail": "canceled_clean"},
         )
+        held += [_stalled(port) for _ in range(6)]
         status, _ = _post(port, "/v1/orders", _envelope(decision_id="dc-8"))
-        assert status == 503  # the reserved handler answers only a cancel
-        assert spy.calls == []
-        held.append(_stalled(port))  # the reserved handler, held
-        time.sleep(0.2)
-        assert _closed_within(_stalled(port), 2.0)  # past every slot: closed, not queued
+        assert status == 200 and spy.calls
     finally:
         for peer in held:
             peer.close()

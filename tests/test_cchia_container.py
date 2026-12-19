@@ -889,7 +889,7 @@ def test_the_copy_stops_at_an_abort_and_at_its_deadline(
     _published(box, _good)
     cancel = threading.Event()
 
-    def until_stopped(worker: Any, payload: object, stop: Any) -> Any:
+    def until_stopped(worker: Any, payload: object, stop: Any, **limits: Any) -> Any:
         if why == "cancelled":
             cancel.set()
         while not stop():

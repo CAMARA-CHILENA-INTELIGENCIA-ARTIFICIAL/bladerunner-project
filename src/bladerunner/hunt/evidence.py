@@ -172,11 +172,19 @@ class EvidenceStore:
             return self._lost(payload, lost.marker)
 
     def redact_cchia(
-        self, worker: RedactionWorker, payload: object, stop: Callable[[], bool]
+        self,
+        worker: RedactionWorker,
+        payload: object,
+        stop: Callable[[], bool],
+        *,
+        max_size: int,
+        deadline_s: float,
     ) -> Redacted:
         """Redact a file of CCHIA's output with this session's key, in ``worker``, the pass's own
         (ADR-017, amendment 1, point 5); ``RedactionLost`` if it fails or ``stop`` says so."""
-        return worker.redact(self._key, payload, stop=stop)
+        return worker.redact(
+            self._key, payload, stop=stop, max_size=max_size, deadline_s=deadline_s
+        )
 
     def stop_redaction(self) -> None:
         """Kill this session's redaction worker, without waiting: it is sealed, aborted or past

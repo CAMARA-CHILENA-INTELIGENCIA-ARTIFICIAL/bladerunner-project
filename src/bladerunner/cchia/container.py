@@ -25,6 +25,13 @@ process is not dumpable (``protect_memory``), so a run can neither trace it nor 
 where the next token will be; and a run that replaced the socket ends the container. A container that
 may not be clean ends (``leave``), and the kubelet starts it afresh: so does one whose run outlasts
 its deadline by ``WATCHDOG_S``.
+
+Nothing a run leaves stops the next one: ``wipe`` empties both volumes before and after each run,
+folders without permissions and of any depth included; the socket gets its mode back; a socket that
+was replaced ends the container, which empties the socket's folder as it starts. All this container
+can write is in memory volumes with a size, so a run that fills one gets an error: no write of it
+can have the kubelet evict the pod, where the engine and its evidence are. A run starts under limits
+of its own (``LAUNCHER``: processes, size of a file, no core).
 """
 
 from __future__ import annotations
@@ -34,6 +41,9 @@ import ctypes
 import json
 import os
 import re
+import secrets
+import stat
+import sys
 import threading
 import time
 from collections import deque
@@ -43,7 +53,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
-from bladerunner.cchia.runner import CLEANUP_S, CchiaConfig, RunResult, remove_tree, run
+from bladerunner.cchia.runner import (
+    CLEANUP_S,
+    MAX_OUTPUT_BYTES,
+    CchiaConfig,
+    RunResult,
+    run,
+)
 from bladerunner.controller.processes import ENGINE_SOCKET_MODE, SocketService, _main
 from bladerunner.controller.settings import MAX_AFTER_DEADLINE_S, CchiaContainerSettings
 from bladerunner.controller.wire import Handler, RequestRefused
@@ -61,6 +77,18 @@ _MAX_CANCELLED: Final = 64
 _RUN_ID: Final = re.compile(r"run-[0-9a-f]{32}", re.ASCII)
 _NAMESPACE: Final = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?", re.ASCII)
 _SIGKILL: Final = 9
+# Before CCHIA's argv. The limits are hard, so nothing of the run can raise them. RLIMIT_NPROC counts
+# every thread of this uid, which no other container uses; this process itself has no such limit, so
+# it still starts the threads that cancel a run and sweeps.
+LAUNCHER: Final = (
+    sys.executable,
+    "-I",
+    "-c",
+    "import os, resource as r, sys\n"  # noqa: ISC004 - one argument in three lines
+    "for what, limit in ((r.RLIMIT_NPROC, 512), (r.RLIMIT_FSIZE, 1 << 26), (r.RLIMIT_CORE, 0)):\n"
+    "    r.setrlimit(what, (limit, limit))\n"
+    "os.execv(sys.argv[1], sys.argv[1:])",
+)
 _PR_SET_DUMPABLE: Final = 4
 
 
@@ -108,6 +136,36 @@ def protect_memory() -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_DUMPABLE) failed")
+
+
+def wipe(root: Path, seconds: float, keep: str | None = None) -> bool:
+    """Empty ``root``, but for ``keep``, following no link; False if something is left. For after a
+    ``sweep``, when nothing else writes there. A folder gets its permissions back before it is read,
+    and its own folders are moved up into ``root`` rather than entered: no depth is too much."""
+    end = time.monotonic() + seconds
+    try:
+        while True:
+            entries = [entry for entry in os.scandir(root) if entry.name != keep]
+            if not entries:
+                return True
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    os.chmod(entry.path, stat.S_IRWXU)
+                    for inner in list(os.scandir(entry.path)):
+                        if time.monotonic() >= end:
+                            return False
+                        if inner.is_dir(follow_symlinks=False):
+                            os.chmod(inner.path, stat.S_IRWXU)  # a folder moves only if writable
+                            os.rename(inner.path, root / f"wipe-{secrets.token_hex(8)}")
+                        else:
+                            os.unlink(inner.path)
+                    os.rmdir(entry.path)
+                else:
+                    os.unlink(entry.path)
+                if time.monotonic() >= end:
+                    return not [e for e in os.scandir(root) if e.name != keep]
+    except OSError:
+        return False
 
 
 def kubeconfig(server: str, ca: bytes, token: CchiaToken, namespace: str) -> str:
@@ -174,16 +232,18 @@ class Runs:
         *,
         sweep: Callable[[], bool],
         leave: Callable[[int], None],
-        same_socket: Callable[[], bool],
+        own_socket: Callable[[], bool],
         runner: Callable[..., RunResult] = run,
+        launcher: tuple[str, ...] = (),
     ) -> None:
         self.server = server
         self._settings = settings
         self._ca = ca
         self._sweep = sweep
         self._leave = leave
-        self._same_socket = same_socket
+        self._own_socket = own_socket
         self._runner = runner
+        self._launcher = launcher
         self._work, self._output = Path(settings.work_dir), Path(settings.output_dir)
         self._one = threading.Lock()  # held by the run in progress
         self._leaving: str | None = None
@@ -212,7 +272,10 @@ class Runs:
             raise RequestRefused("busy")
         try:
             folder = self._output / run_id
-            return {"deleted": os.path.lexists(folder) and remove_tree(folder, CLEANUP_S)}
+            if not folder.is_dir() or not wipe(folder, CLEANUP_S):
+                return {"deleted": False}
+            folder.rmdir()
+            return {"deleted": True}
         finally:
             self._one.release()
 
@@ -243,7 +306,7 @@ class Runs:
         if not self._sweep():
             return self._unclean(LEFTOVER_PROCESS)
         if not self._empty():
-            return LEFTOVER_FILES, None, ""
+            return self._unclean(LEFTOVER_FILES)
         cancel = threading.Event()
         with self._lock:
             self._current = (request.run_id, cancel)
@@ -255,24 +318,20 @@ class Runs:
         finally:
             with self._lock:
                 self._current = None
-        clean = self._sweep()  # every process of the run is dead before anything is readable
-        removed = remove_tree(folder, CLEANUP_S)
-        problem = None
-        if not clean:
-            problem = LEFTOVER_PROCESS
-        elif not self._same_socket():
-            problem = SOCKET_REPLACED
-        if problem is not None or done.outcome != "completed" or not removed:
-            remove_tree(top, CLEANUP_S)
-            if problem is not None:
-                return self._unclean(problem)
-            return (
-                (done.outcome, done.returncode, done.reason)
-                if removed
-                else (LEFTOVER_FILES, None, "")
-            )
-        for path in (top / OUTPUT, top):  # its folder last: nothing is seen half open
-            os.chmod(path, 0o755)  # nosec B103 - read-only for the engine, its one other reader
+        if not self._sweep():  # every process of the run is dead before anything is readable
+            self._empty()
+            return self._unclean(LEFTOVER_PROCESS)
+        if not self._own_socket():
+            self._empty()
+            return self._unclean(SOCKET_REPLACED)
+        output = top / OUTPUT
+        if done.outcome == "completed" and (output.is_symlink() or not output.is_dir()):
+            done = RunResult("error", None, output)  # the run put something else in its place
+        if not self._empty(top if done.outcome == "completed" else None):
+            return self._unclean(LEFTOVER_FILES)
+        if done.outcome == "completed":
+            for path in (output, top):  # its folder last: nothing is seen half open
+                os.chmod(path, 0o755)  # nosec B103 - read-only for the engine, its one other reader
         return done.outcome, done.returncode, done.reason
 
     def _start(
@@ -289,14 +348,19 @@ class Runs:
             left = end - time.monotonic()
             if left <= 0:
                 return RunResult("timeout", None, output)
+            kubectl = Path(self._settings.kubectl)
+            copied = kubectl.stat().st_size if kubectl.is_file() else 0  # by the runner, measured
             config = CchiaConfig(
                 python=Path(self._settings.python),
                 entry=Path(self._settings.entry),
-                kubectl=Path(self._settings.kubectl),
+                kubectl=kubectl,
                 collectors=self._settings.collectors,
                 kubeconfig=path,
                 work_root=folder,
                 deadline_s=left,
+                launcher=self._launcher,
+                measured=(self._output, self._work),
+                max_output_bytes=MAX_OUTPUT_BYTES + copied,
             )
             return self._runner(config, output, request.namespace, cancel=cancel)
         except Exception:  # noqa: BLE001 - no run ends without its sweep, nor with its text told
@@ -305,20 +369,14 @@ class Runs:
             with suppress(OSError):
                 path.unlink()
 
-    def _empty(self) -> bool:
-        """Remove what an earlier run, or an earlier life of this container, left."""
+    def _empty(self, top: Path | None = None) -> bool:
+        """Empty both volumes, but for the output of the run in ``top``: of what this run, an
+        earlier one or an earlier life of this container left. Within ``CLEANUP_S``."""
         end = time.monotonic() + CLEANUP_S
-        try:
-            for root in (self._work, self._output):
-                for entry in list(root.iterdir()):
-                    if entry.is_dir() and not entry.is_symlink():
-                        if not remove_tree(entry, end - time.monotonic()):
-                            return False
-                    else:
-                        entry.unlink()
-        except OSError:
-            return False
-        return True
+        roots = [(self._work, None), (self._output, None if top is None else top.name)]
+        if top is not None:
+            roots.append((top, OUTPUT))
+        return all(wipe(root, end - time.monotonic(), keep) for root, keep in roots)
 
 
 def _leave_soon(code: int) -> None:
@@ -331,20 +389,30 @@ def _leave_soon(code: int) -> None:
 class CchiaRuntime:
     runs: Runs
     service: SocketService
-    _identity: tuple[int, int] | None = field(default=None, init=False)
+    _made: os.stat_result | None = field(default=None, init=False)
 
-    def same_socket(self) -> bool:
+    def own_socket(self) -> bool:
+        """Whether the socket is the one this process made, after a ``sweep``: with its mode given
+        back if a run changed it, and alone in its folder. A run has this process's uid, so it can
+        change the folder; nothing but this process listens on the socket it made."""
+        path, made = Path(self.service.path), self._made
         try:
-            info = os.lstat(self.service.path)
+            info = os.lstat(path)
+            if made is None or not os.path.samestat(info, made):
+                return False
+            if info.st_mode != made.st_mode:
+                os.chmod(path, stat.S_IMODE(made.st_mode))
         except OSError:
             return False
-        return (info.st_dev, info.st_ino) == self._identity
+        return wipe(path.parent, CLEANUP_S, keep=path.name)
 
     def start(self) -> None:
         os.umask(0o022)  # what a run writes is readable once its folder is
+        folder = Path(self.service.path).parent  # a volume of this container's own
+        if not wipe(folder, CLEANUP_S):  # a run may have put anything in the socket's place
+            raise RuntimeError("the socket's folder cannot be emptied")
         self.service.start()
-        info = os.lstat(self.service.path)
-        self._identity = (info.st_dev, info.st_ino)
+        self._made = os.lstat(self.service.path)
 
     def stop(self) -> None:
         self.service.stop()
@@ -363,7 +431,8 @@ def build_container(settings: CchiaContainerSettings) -> CchiaRuntime:
         ca,
         sweep=sweep,
         leave=_leave_soon,
-        same_socket=lambda: runtime.same_socket(),
+        own_socket=lambda: runtime.own_socket(),
+        launcher=LAUNCHER,
     )
     uids = frozenset({settings.engine_uid})
     service = SocketService(settings.socket, ENGINE_SOCKET_MODE, runs.handlers(), uids)

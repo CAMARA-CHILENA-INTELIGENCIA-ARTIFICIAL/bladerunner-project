@@ -14,8 +14,8 @@
 #   namespace with each run's short-lived token, which the engine sends it. It mounts no token, no
 #   key, no signer and no evidence (tests/test_k8s_manifests.py lists all it may mount), only: its
 #   config, the API server's CA, the socket it answers the engine on, a memory volume of its own
-#   for the run's folder and kubeconfig, and the volume of its output, which the engine mounts
-#   read-only.
+#   for the run's folder and kubeconfig, its own /dev/shm, and the memory volume of its output,
+#   which the engine mounts read-only. Nothing it can write is on the node's disk.
 # The policy files are mounted one by one with subPath: a ConfigMap volume serves each key as a
 # symlink, which the policy loader refuses (not a regular file).
 # One replica, recreated rather than rolled, so two controllers never run at once.
@@ -231,6 +231,13 @@ spec:
               mountPath: /run/bladerunner/cchia-work
             - name: cchia-output
               mountPath: /run/bladerunner/cchia-output
+            # Its own: without it, /dev/shm is the pod's, shared by the three containers.
+            - name: cchia-shm
+              mountPath: /dev/shm
+          # The kubelet mounts a file of the node's disk here, with no limit and writable by any
+          # uid. /root is 0700 in the image, so nothing of this container reaches it.
+          terminationMessagePath: /root/termination-log
+          terminationMessagePolicy: File
       volumes:
         - name: kube-api-access
           projected:
@@ -316,9 +323,17 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 192Mi
+        # In memory, as all that cchia can write: a disk emptyDir does not stop a write at its
+        # sizeLimit, the kubelet evicts the whole pod, with the engine and its evidence. One in
+        # memory is full, and the write fails.
         - name: cchia-output
           emptyDir:
+            medium: Memory
             sizeLimit: 96Mi
+        - name: cchia-shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         - name: evidence
           emptyDir:
             sizeLimit: 1Gi

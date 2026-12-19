@@ -220,16 +220,17 @@ class Redactor:
     def __init__(self, key: bytes) -> None:
         self._key = key
 
-    def redact(self, payload: object) -> Redacted:
+    def redact(self, payload: object, *, max_size: int = _MAX_SIZE) -> Redacted:
         """A copy of ``payload`` without its secrets, or a refusal. Never raises for the data.
 
         ``payload`` must be what the normalizer gives (see the module); anything else is refused,
         and so is a valid normalized event that cannot stay valid: a source that looks like a
         secret, as its fingerprint is longer than the 32 characters of a source (a type has room for
         it). It must not change while it is redacted, the session redacts its own copy; if it does,
-        it is refused.
+        it is refused. ``max_size`` is of its JSON, without spaces: an event's, unless the caller
+        redacts something else (CCHIA's files).
         """
-        if not _is_plain(payload):
+        if not _is_plain(payload, max_size):
             return _REFUSED
         is_event = type(payload) is dict and "fields" in payload and not validate_event(payload)
         added: list[str] = []  # notes of what redaction itself did
@@ -437,7 +438,7 @@ def redact(payload: object) -> Redacted:
     return _FOR_LOGS.redact(payload)
 
 
-def _is_plain(payload: object) -> bool:
+def _is_plain(payload: object, max_size: int = _MAX_SIZE) -> bool:
     """Whether ``payload`` is what the normalizer gives: see the module.
 
     Only the exact type of each value is asked, and the walk stops at the first value over a
@@ -451,7 +452,7 @@ def _is_plain(payload: object) -> bool:
         if kind is str:
             text: str = value  # type: ignore[assignment]
             size += len(text) + 2
-            if size > _MAX_SIZE:
+            if size > max_size:
                 return False
             size += len(json.dumps(text)) - len(text) - 2  # its escapes
         elif kind is dict or kind is list:
@@ -461,7 +462,7 @@ def _is_plain(payload: object) -> bool:
             count = len(container)
             # Its brackets, its commas and, in a table, a colon for each key.
             size += 2 + max(count - 1, 0) + (count if kind is dict else 0)
-            if size > _MAX_SIZE:
+            if size > max_size:
                 return False
             if kind is list:
                 pending.extend((item, depth + 1) for item in container)
@@ -486,7 +487,7 @@ def _is_plain(payload: object) -> bool:
             return False
         else:
             size += 4
-        if size > _MAX_SIZE:
+        if size > max_size:
             return False
     return True
 

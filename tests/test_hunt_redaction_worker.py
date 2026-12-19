@@ -102,7 +102,7 @@ def test_a_request_may_carry_its_own_size_limit_and_deadline() -> None:
         assert not found.refused and "hunter2" not in str(found.content)
         assert worker.redact(b"k" * 32, payload).refused
         with pytest.raises(RedactionLost) as lost:
-            worker.redact(b"k" * 32, payload, max_size=2**20, deadline_s=0.0001)
+            worker.redact(b"k" * 32, payload * 20, max_size=2**24, deadline_s=0.01)
         assert lost.value.marker == LOST_TIMEOUT
     finally:
         worker.close()

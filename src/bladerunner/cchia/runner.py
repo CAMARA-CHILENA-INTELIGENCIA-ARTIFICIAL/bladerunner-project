@@ -112,6 +112,8 @@ class CchiaConfig:
     collectors: tuple[str, ...] = ()
     kubeconfig: Path | None = None
     work_root: Path | None = None  # where the run's folder is made; the system's temp without it
+    launcher: tuple[str, ...] = ()  # put before CCHIA's argv: it sets the run's own limits
+    measured: tuple[Path, ...] = ()  # what counts in the limits; its output and ``run`` without it
     kubectl: Path | None = None  # required with collectors; its sha256 must be the repository's pin
     max_output_bytes: int = MAX_OUTPUT_BYTES  # past it the run is killed: ``output_too_large``
     max_output_files: int = MAX_OUTPUT_FILES  # entries (files, folders, links), the same
@@ -144,7 +146,8 @@ class RunResult:
 def build_argv(config: CchiaConfig, output: Path, target: Path, namespace: str) -> list[str]:
     # -X utf8 is honoured under -I, which ignores every PYTHON* variable (PYTHONUTF8 included,
     # and PYTHONDONTWRITEBYTECODE: hence -B, so no __pycache__ lands in the pinned skill folder).
-    argv = [str(config.python), "-I", "-B", "-X", "utf8", str(config.entry), "compile"]
+    argv = [*config.launcher, str(config.python)]
+    argv += ["-I", "-B", "-X", "utf8", str(config.entry), "compile"]
     argv += ["--target", str(target), "--output", str(output)]
     for name in config.collectors:
         argv += ["--collector", name]
@@ -557,8 +560,10 @@ def _run_in(
         except OSError:
             return RunResult("not_started", None, output)
         # ``work`` (``run``) holds its target and temp folder: what the run is given to write
-        # (N-6). Writes outside it and the output are not measured here (N-7, e4).
-        limits = ([output, work], config.max_output_bytes, config.max_output_files)
+        # (N-6). Writes outside it and the output are measured only in CCHIA's own container,
+        # whose whole volumes are ``measured`` (N-7, e4).
+        paths = list(config.measured) or [output, work]
+        limits = (paths, config.max_output_bytes, config.max_output_files)
         meter = _Meter(*limits)
         try:
             tree.attach(process)

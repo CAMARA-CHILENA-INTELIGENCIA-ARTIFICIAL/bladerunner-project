@@ -7,8 +7,9 @@
 1. asks the granter for the run's token; without one it records ``no_credential``;
 2. waits its turn, one run at a time for the whole engine (``busy`` without it);
 3. hands the container the run and waits for its answer. An abort is told to the container and never
-   waits for it. The turn stays taken until the container has answered, or has ended: until then a
-   process of that run may live, and could stand in for the container before the next token;
+   waits for it. The turn stays taken until the container has answered, or, if it cut the exchange,
+   ``LOST_HOLD_S`` more: until then a process of that run may live, and could stand in for the
+   container before the next token;
 4. copies the output, checks it, redacts it and seals the redacted copy (below);
 5. reads the assessment from the redacted copy (``ingest``).
 
@@ -59,6 +60,7 @@ from bladerunner.cchia.container import (
 from bladerunner.cchia.runner import CLEANUP_S, MAX_OUTPUT_BYTES, MAX_OUTPUT_FILES
 from bladerunner.controller.wire import DeadlineExceeded, RequestRefused, WireError, call
 from bladerunner.hunt.evidence import EvidenceStore
+from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.redaction_worker import LOST_CLOSING, RedactionLost, RedactionWorker
 from bladerunner.hunt.session import EvidenceError, Recorder, SessionInfo
 from bladerunner.policy.cchia_token import CchiaToken
@@ -66,7 +68,8 @@ from bladerunner.policy.cchia_token import CchiaToken
 logger = logging.getLogger(__name__)
 
 RECORD: Final = "engine-record.json"
-MAX_JSON_BYTES: Final = 1024 * 1024  # what is parsed here: the redactor takes 256 KiB, unindented
+MAX_JSON_BYTES: Final = 4 * 1024 * 1024  # of one file, parsed here and redacted: not an event's
+LOST_HOLD_S: Final = 2.0  # the turn's, after a container that may be ending was lost
 MAX_DEPTH: Final = 8
 MIN_RUN_S: Final = 1.0  # a run with less than this left does not start
 COMPLETED: Final = "completed"
@@ -78,6 +81,7 @@ OUTCOMES: Final = frozenset(
 )
 _NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
 _REASON: Final = re.compile(r"[a-z0-9_]{0,64}", re.ASCII)
+_UNSURE: Final = frozenset({"container_lost", "timeout"})
 _POLL_S: Final = 0.02
 _BUSY_S: Final = 0.2
 _CALL_S: Final = 5.0
@@ -145,6 +149,10 @@ class _Relay:
                 self.problem = stop.reason
             finally:
                 self.answered.set()
+            if self.problem in _UNSURE:
+                # Its first process is ending, or ended: the kernel kills the others right after,
+                # and one of them could answer in its place for that instant.
+                time.sleep(LOST_HOLD_S)
             self.collected.wait(max(self._end - time.monotonic(), 0) + CLEANUP_S + DISCARD_S)
             if self.problem is None:
                 self._tell("cchia.done")
@@ -272,10 +280,19 @@ class ContainerAssessor:
                 return "cancelled"
             return "timeout" if time.monotonic() >= end else None
 
+        def redact(payload: object) -> Redacted:
+            return recorder.redact_cchia(
+                worker,
+                payload,
+                lambda: stopped() is not None,
+                max_size=MAX_JSON_BYTES,
+                deadline_s=max(end - time.monotonic(), _POLL_S),  # never past the pass's own
+            )
+
         worker = RedactionWorker()
         try:
             withheld = _seal_redacted(
-                self._output_dir / relay.run_id / OUTPUT, folder, recorder, worker, stopped
+                self._output_dir / relay.run_id / OUTPUT, folder, recorder, redact, stopped
             )
         except _Stop as stop:
             kind, payload = _unavailable(stop.reason)
@@ -317,7 +334,7 @@ def _seal_redacted(
     output: Path,
     folder: Path,
     recorder: EvidenceStore,
-    worker: RedactionWorker,
+    redact: Callable[[object], Redacted],
     stopped: Callable[[], str | None],
 ) -> set[str]:
     """Write into ``folder`` the redacted copy of ``output`` and its record; the files withheld."""
@@ -341,7 +358,7 @@ def _seal_redacted(
     for name, original in originals.items():
         check()
         entry: dict[str, object] = {"path": name, "size": original.size, "sha256": original.sha256}
-        data, reason = _redacted(original, recorder, worker, lambda: stopped() is not None)
+        data, reason = _redacted(original, redact)
         check()
         if data is None:
             files.append({**entry, "sealed": "withheld", "reason": reason})
@@ -362,10 +379,7 @@ def _seal_redacted(
 
 
 def _redacted(
-    original: _Original,
-    recorder: EvidenceStore,
-    worker: RedactionWorker,
-    stop: Callable[[], bool],
+    original: _Original, redact: Callable[[object], Redacted]
 ) -> tuple[bytes | None, str]:
     if original.data is None:
         return None, "too_large"
@@ -374,7 +388,7 @@ def _redacted(
     except (ValueError, RecursionError):
         return None, "not_json"
     try:
-        found = recorder.redact_cchia(worker, payload, stop)
+        found = redact(payload)
     except RedactionLost as lost:
         return None, "closing" if lost.marker == LOST_CLOSING else "redaction_lost"
     if found.refused:

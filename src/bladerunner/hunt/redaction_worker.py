@@ -9,7 +9,7 @@ fingerprint key of each session travels with each request over its stdin, never 
 environment or a file. It keeps no key between requests.
 
 The protocol is one JSON line per request, ``{"key": <hex>, "payload": <normalized event>}``,
-and one line per answer, ``{"content": ..., "refused": bool}`` (``Redactor.redact``), or
+(and ``"max_size"`` for a payload that is not an event, CCHIA's), and one line per answer, ``{"content": ..., "refused": bool}`` (``Redactor.redact``), or
 ``{"error": "bad_request"}``. A line over ``MAX_LINE_BYTES`` ends the worker.
 
 ``RedactionWorker`` is the controller's side, and each session owns its own (I2 of the c3
@@ -132,19 +132,28 @@ class RedactionWorker:
         self._claimed = True
 
     def redact(
-        self, key: bytes, payload: object, *, stop: Callable[[], bool] | None = None
+        self,
+        key: bytes,
+        payload: object,
+        *,
+        stop: Callable[[], bool] | None = None,
+        max_size: int | None = None,
+        deadline_s: float | None = None,
     ) -> Redacted:
         """``payload`` redacted with ``key`` in the worker, or ``RedactionLost``. Its deadline
         starts when the worker receives it; while it waits for the one before, only ``stop``
-        counts, and that one is killed by its own deadline."""
+        counts, and that one is killed by its own deadline. ``max_size`` and ``deadline_s`` are this
+        request's own, instead of an event's and the worker's."""
+        limit = self._deadline_s if deadline_s is None else deadline_s
+        more = {} if max_size is None else {"max_size": max_size}
         try:
-            request = json.dumps({"key": key.hex(), "payload": payload}).encode() + b"\n"
+            request = json.dumps({"key": key.hex(), "payload": payload, **more}).encode() + b"\n"
         except (TypeError, ValueError):
             raise RedactionLost(LOST_FAILED) from None
         while not self._lock.acquire(timeout=_POLL_S):
-            self._check(stop, None)
+            self._check(stop, None, limit)
         try:
-            self._check(stop, None)
+            self._check(stop, None, limit)
             process = self._started()
             process.received = None
             process.requests.put(request)
@@ -152,7 +161,7 @@ class RedactionWorker:
                 try:
                     answer = process.answers.get(timeout=_POLL_S)
                 except queue.Empty:
-                    self._check(stop, process)
+                    self._check(stop, process, limit)
                     continue
                 return self._read(answer, process)
         finally:
@@ -189,13 +198,18 @@ class RedactionWorker:
         with contextlib.suppress(RedactionLost):
             self._started()
 
-    def _check(self, stop: Callable[[], bool] | None, process: _Process | None) -> None:
+    def _check(
+        self,
+        stop: Callable[[], bool] | None,
+        process: _Process | None,
+        deadline_s: float = DEFAULT_DEADLINE_S,
+    ) -> None:
         marker = None
         if self._closed or (stop is not None and stop()):
             marker = LOST_CLOSING
         elif process is not None and process.received is not None:
             received = process.received
-            marker = None if time.monotonic() < received + self._deadline_s else LOST_TIMEOUT
+            marker = None if time.monotonic() < received + deadline_s else LOST_TIMEOUT
         if marker is None:
             return
         if process is not None:  # it is redacting what was given up: it is killed
@@ -242,13 +256,20 @@ def serve(stdin: BinaryIO, stdout: BinaryIO) -> int:
             return 1
         try:
             request = json.loads(line)
-            if type(request) is not dict or set(request) != {"key", "payload"}:
+            if type(request) is not dict or not {"key", "payload"} <= set(request) <= {
+                "key",
+                "payload",
+                "max_size",
+            }:
                 raise ValueError("malformed request")
+            limits = {"max_size": request["max_size"]} if "max_size" in request else {}
+            if any(type(limit) is not int for limit in limits.values()):
+                raise ValueError("malformed limit")
             key = bytes.fromhex(request["key"])
         except (ValueError, TypeError):
             _answer(stdout, {"error": "bad_request"})
             continue
-        redacted = Redactor(key).redact(request["payload"])
+        redacted = Redactor(key).redact(request["payload"], **limits)
         _answer(stdout, {"content": redacted.content, "refused": redacted.refused})
     return 0
 
