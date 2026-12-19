@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import shutil
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -159,8 +159,16 @@ def _account(
     return None
 
 
+# How long the removal of a refused output may take: it runs inside the pass, within its share of
+# the TTL. What is left past it stays, declared (``output_removed: false``), and the evidence's
+# check reports it.
+DISCARD_S = 5.0
+
+
 def _discard(output: Path) -> bool:
-    """Remove a refused output without following any link in it; False if anything is left."""
+    """Remove a refused output without following any link in it, within ``DISCARD_S``; False if
+    anything is left."""
+    end = time.monotonic() + DISCARD_S
     try:
         if _is_link(output) or not output.is_dir():
             try:
@@ -168,10 +176,34 @@ def _discard(output: Path) -> bool:
             except OSError:
                 os.rmdir(output)  # a Windows junction
         else:
-            shutil.rmtree(output)  # never follows links (or junctions) inside the tree
-    except OSError:
+            _remove_tree(output, end)
+    except (OSError, TimeoutError):
         return False
     return not os.path.lexists(output)
+
+
+def _remove_tree(root: Path, end: float) -> None:
+    """Remove ``root`` from the bottom up before ``end`` (``TimeoutError`` past it). A link, or a
+    Windows junction, is removed itself and never followed."""
+    folders = [root]
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as found:
+            for entry in found:
+                if time.monotonic() >= end:
+                    raise TimeoutError
+                if entry.is_dir(follow_symlinks=False) and not _is_link(Path(entry.path)):
+                    folders.append(Path(entry.path))
+                    pending.append(Path(entry.path))
+                else:
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        os.rmdir(entry.path)  # a Windows junction
+    for folder in reversed(folders):
+        if time.monotonic() >= end:
+            raise TimeoutError
+        os.rmdir(folder)
 
 
 def _is_link(path: Path) -> bool:

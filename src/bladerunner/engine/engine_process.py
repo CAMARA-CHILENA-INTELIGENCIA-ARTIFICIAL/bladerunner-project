@@ -13,9 +13,10 @@ resolver, which asks the controller on ``resolver_socket`` and accepts only a se
 is ``controller_uid`` (the engine mounts that folder read-only). It answers the operator's
 commands the controller relays (``engine.operator``). With a ``cchia`` section in its config it
 runs the CCHIA Security Compiler installed in the image in every session (``cchia_assessor``,
-ADR-017); without one no session is assessed, and ``status`` says ``cchia: "off"``. Until TASK-016
-brings the containment checker there is none (``NoContainmentChecker``): a containment is
-recorded as unverified, never as held or failed. It serves the engine socket, answered only to ``controller_uid``.
+ADR-017); without one no session is assessed, and ``status`` says ``cchia: "off"``; the section
+is refused until CCHIA has its own container (``settings.CCHIA_OWN_CONTAINER``, ADR-017 item 8).
+Until TASK-016 brings the containment checker there is none (``NoContainmentChecker``): a
+containment is recorded as unverified, never as held or failed. It serves the engine socket, answered only to ``controller_uid``.
 """
 
 from __future__ import annotations

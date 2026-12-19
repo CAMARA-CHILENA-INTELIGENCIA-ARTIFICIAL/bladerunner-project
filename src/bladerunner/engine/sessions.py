@@ -388,8 +388,13 @@ class EngineSessions:
         return _ControllerRedacted(self._root, info, quota=self._quota, clock=self._clock)
 
     def _open_ones(self) -> dict[str, tuple[HuntSession, PolicyEngine]]:
-        """The open sessions. Each one found closed is forgotten and its bindings revoked."""
-        for session_id in [i for i, (s, _) in self._sessions.items() if s.state is State.CLOSED]:
+        """The open sessions. Each one found closed is forgotten and its bindings revoked, but
+        not before its after-pass and seal: CCHIA runs within the session's rights (R-I1)."""
+        for session_id in [
+            i
+            for i, (s, _) in self._sessions.items()
+            if s.state is State.CLOSED and not s.after_pass_pending
+        ]:
             del self._sessions[session_id]
             self._checkpoints.pop(session_id, None)
             self._extended.pop(session_id, None)
@@ -472,7 +477,9 @@ class EngineSessions:
             self._grants.grant_observe(session_id, int(session.expires_at.timestamp()))
         # The CCHIA before-pass may take its whole deadline: nothing else waits for it, and an
         # abort meanwhile cancels it (ADR-017 items 4 and 6).
-        with suppress(EvidenceError):  # already logged; the session is closed and swept
+        # Already logged, and the session is closed and swept; or a close's pass runs, and the
+        # close declares this one (``closed``).
+        with suppress(EvidenceError, SessionBusy):
             session.assess_before()
         return session
 
@@ -845,6 +852,9 @@ SESSION_BUSY = "session_busy"
 
 
 def _from_busy(error: BaseException | None) -> bool:
+    """Whether ``error`` is a ``SessionBusy``, or was raised from one or while one was handled
+    (``__cause__`` and ``__context__``, ``from None`` included): any error raised while handling
+    a refusal of a pass is answered ``session_busy`` too, which a caller may always retry."""
     seen = 0
     while error is not None and seen < 16:  # the chain is short; never loop on a cycle
         if isinstance(error, SessionBusy):

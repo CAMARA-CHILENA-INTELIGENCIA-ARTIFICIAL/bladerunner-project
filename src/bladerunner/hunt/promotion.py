@@ -90,7 +90,9 @@ class _Promotion:
         _expires_at: datetime
         _transitions: int
 
-        def _run(self, operation: Callable[[], T], rejection: type[Exception]) -> T: ...
+        def _run(
+            self, operation: Callable[[], T], rejection: type[Exception], *, wait: bool = False
+        ) -> T: ...
         def _current(self) -> State: ...
         def _apply_ttl(self) -> None: ...
         def _advance(
@@ -187,7 +189,8 @@ class _Promotion:
             if answer != "granted" or not isinstance(isolation, Mapping):
                 raise ValueError("an isolation form comes with a grant only")
             payload["isolation"] = json.loads(json.dumps(dict(isolation)))
-        return self._run(lambda: self._contain_grant(payload), PromotionRejected)
+        # The answer to a promotion already accepted: it waits for a CCHIA pass (fix round 2).
+        return self._run(lambda: self._contain_grant(payload), PromotionRejected, wait=True)
 
     def record_contain_regrant(
         self,
@@ -199,7 +202,7 @@ class _Promotion:
         """Write the granter's answer to a regrant of the contain grant until ``expires_at``,
         as ``record_contain_grant`` does, for each signed extension of a promoted session."""
         payload = self._contain_payload(answer, outcome, expires_at, scope)
-        return self._run(lambda: self._contain_regrant(payload), PromotionRejected)
+        return self._run(lambda: self._contain_regrant(payload), PromotionRejected, wait=True)
 
     def _contain_payload(
         self, answer: str, outcome: str, expires_at: int, scope: Mapping[str, object] | None

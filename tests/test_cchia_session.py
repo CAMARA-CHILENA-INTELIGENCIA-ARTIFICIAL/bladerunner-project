@@ -294,7 +294,7 @@ def test_a_refused_output_that_cannot_be_removed_is_reported_and_not_intact(
     def stuck(path: object, *args: object, **kwargs: object) -> None:
         raise PermissionError("in use")
 
-    monkeypatch.setattr(cchia.shutil, "rmtree", stuck)
+    monkeypatch.setattr(cchia, "_remove_tree", stuck)
     data = assessment(result("CCHIA-K8S-001", "PASS"))
     config = fake_config(tmp_path / "fake", "assessment", assessment=data)
     session = open_enforcing(tmp_path / "ev", cchia.CchiaAssessor(config, schema=SCHEMA))

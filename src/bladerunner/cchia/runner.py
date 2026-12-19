@@ -31,6 +31,16 @@ sweep cannot see it, and after a normal exit of CCHIA its orphaned workers are o
 (``PR_SET_CHILD_SUBREAPER`` would catch them, but it is process-wide and would also re-parent
 other orphans to this process, so it is not set); on other POSIX systems (macOS) only the group
 is killed. Once the output directory exists the runner never raises: any failure is an outcome.
+
+What a run leaves is bounded while it runs (ADR-017 item 9): its output and its temp folder
+together hold at most ``max_output_files`` entries and ``max_output_bytes`` bytes of regular files.
+A thread of the run measures them every ``SIZE_POLL_S``, apart from the loop that watches the
+cancel, so an abort never waits for a walk; each walk stops as soon as it is over, so it never
+reads more than ``max_output_files`` entries. A folder it cannot read counts as over the limit:
+what was not read is never "empty". Past either limit the run is killed (``output_too_large``).
+The limit is still soft between two measures, and a process that escaped the tree could write
+after the last one: the store measures the output again when it hashes it, and e4's own container
+adds a volume limit.
 """
 
 from __future__ import annotations
@@ -49,7 +59,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Protocol
@@ -77,9 +87,11 @@ def pinned_kubectl_sha256(tool_os: str | None = None) -> str | None:
     return pin.removeprefix("sha256:")
 
 
-# What one run may leave in its output, in bytes, checked every ``SIZE_POLL_S`` while it runs and
-# once it ends: the output sits in the evidence, so it must never fill the volume (ADR-017).
+# What one run may leave in its output and temp folder, checked every ``SIZE_POLL_S`` while it
+# runs and once it ends: the output sits in the evidence, so it must never fill the volume
+# (ADR-017). The entries are the evidence's own limit on a CCHIA phase (``hunt.evidence``).
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+MAX_OUTPUT_FILES = 10_000
 SIZE_POLL_S = 0.25
 
 
@@ -95,10 +107,13 @@ class CchiaConfig:
     kubeconfig: Path | None = None
     kubectl: Path | None = None  # required with collectors; its sha256 must be the repository's pin
     max_output_bytes: int = MAX_OUTPUT_BYTES  # past it the run is killed: ``output_too_large``
+    max_output_files: int = MAX_OUTPUT_FILES  # entries (files, folders, links), the same
 
     def __post_init__(self) -> None:
-        if type(self.max_output_bytes) is not int or self.max_output_bytes <= 0:
-            raise ValueError("max_output_bytes must be a positive integer")
+        for name in ("max_output_bytes", "max_output_files"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
         unknown = [name for name in self.collectors if name not in COLLECTORS]
         if unknown:
             raise ValueError("collectors must be among " + ", ".join(sorted(COLLECTORS)))
@@ -331,7 +346,8 @@ def run(
     It never raises once ``output`` exists: every failure is an outcome, so the caller can always
     account for what is in it. When ``cancel`` is set (an abort, ADR-017 item 6) the run's whole
     tree is killed within ``CANCEL_POLL_S`` and the outcome is ``cancelled``; set before the start,
-    nothing starts. An output over ``config.max_output_bytes`` kills the run (``output_too_large``).
+    nothing starts. An output (with the temp folder) over ``config.max_output_bytes`` or
+    ``config.max_output_files`` kills the run (``output_too_large``).
     """
     pin = pinned_kubectl_sha256() if config.collectors else None
     if config.collectors and (config.kubectl is None or pin is None):
@@ -393,45 +409,82 @@ class _TooLarge(Exception):
     """The run's output went past its byte limit."""
 
 
-def output_bytes(path: Path) -> int:
-    """The bytes of the regular files under ``path``, without following any link."""
-    total = 0
-    for folder, _, files in os.walk(path):  # never follows links to folders
-        for name in files:
-            with contextlib.suppress(OSError):
-                total += os.lstat(os.path.join(folder, name)).st_size
-    return total
+def over_limits(paths: Sequence[Path], max_bytes: int, max_files: int) -> bool:
+    """Whether what lies under ``paths`` is over ``max_files`` entries or ``max_bytes`` bytes of
+    regular files, never following a link. It stops as soon as it is over, so it reads at most
+    ``max_files`` entries. A folder it cannot read is over: unread is never empty. Something
+    removed while it walks is simply gone."""
+    entries = size = 0
+    pending = list(paths)
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as found:
+                for entry in found:
+                    entries += 1
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        with contextlib.suppress(FileNotFoundError):
+                            size += entry.stat(follow_symlinks=False).st_size
+                    if entries > max_files or size > max_bytes:
+                        return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+class _Meter:
+    """Measures a run's folders every ``SIZE_POLL_S`` in a thread of its own, so that the loop
+    that watches the cancel never waits for a walk. ``over`` is set once they are over the limits
+    (or a measure fails: that is no measure)."""
+
+    def __init__(self, paths: Sequence[Path], max_bytes: int, max_files: int) -> None:
+        self.over = threading.Event()
+        self._stop = threading.Event()
+        self._limits = (list(paths), max_bytes, max_files)
+        self._thread = threading.Thread(target=self._loop, name="cchia-meter", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        """No wait: a walk in progress ends by itself, within its limit of entries."""
+        self._stop.set()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(SIZE_POLL_S):
+            try:
+                over = over_limits(*self._limits)
+            except Exception:  # noqa: BLE001 - a measure that fails counts as over
+                over = True
+            if over:
+                self.over.set()
+                return
 
 
 def _wait(
     process: subprocess.Popen[bytes],
     deadline_s: float,
     cancel: threading.Event | None,
-    output: Path,
-    max_bytes: int,
+    meter: _Meter,
 ) -> int:
     """The exit code within ``deadline_s``; ``_Cancelled`` as soon as ``cancel`` is set, and
-    ``_TooLarge`` once the output is over ``max_bytes`` (checked every ``SIZE_POLL_S``)."""
+    ``_TooLarge`` once ``meter`` finds the run over its limits."""
     end = time.monotonic() + deadline_s
-    measured = time.monotonic()
     while True:
         if cancel is not None and cancel.is_set():
             raise _Cancelled
-        now = time.monotonic()
-        if now - measured >= SIZE_POLL_S:
-            measured = now
-            if output_bytes(output) > max_bytes:
-                raise _TooLarge
-        left = end - now
+        if meter.over.is_set():
+            raise _TooLarge
+        left = end - time.monotonic()
         if left <= 0:
             raise subprocess.TimeoutExpired(process.args, deadline_s)
         try:
-            code = process.wait(timeout=min(CANCEL_POLL_S, left))
+            return process.wait(timeout=min(CANCEL_POLL_S, left))
         except subprocess.TimeoutExpired:
             continue
-        if output_bytes(output) > max_bytes:
-            raise _TooLarge
-        return code
 
 
 def _run_in(
@@ -463,9 +516,14 @@ def _run_in(
             )
         except OSError:
             return RunResult("not_started", None, output)
+        limits = ([output, temp_dir], config.max_output_bytes, config.max_output_files)
+        meter = _Meter(*limits)
         try:
             tree.attach(process)
-            code = _wait(process, config.deadline_s, cancel, output, config.max_output_bytes)
+            meter.start()
+            code = _wait(process, config.deadline_s, cancel, meter)
+            if over_limits(*limits):  # what it left once it ended
+                raise _TooLarge
         except _Cancelled:
             return RunResult("cancelled", None, output)
         except _TooLarge:
@@ -475,6 +533,7 @@ def _run_in(
         except OSError:
             return RunResult("not_started", None, output)
         finally:
+            meter.stop()
             try:
                 tree.kill(process)
             finally:

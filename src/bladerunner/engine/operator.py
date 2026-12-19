@@ -73,6 +73,7 @@ from bladerunner.hunt.session import (
     MAX_EXTENSION,
     MAX_TTL,
     SESSION_ID,
+    CloseDeadline,
     ExtensionRejected,
     HuntSession,
     Mode,
@@ -281,6 +282,8 @@ class Operations:
                 engine.conclude(held)
             except DecisionRefused:
                 raise RequestRefused("not_closable") from None
+            except CloseDeadline:  # aborted, on the record; it seals once its observations end
+                raise RequestRefused("close_deadline") from None
             self._sessions.sweep()  # forgets it and asks for its revoke now
             return {"state": State.CLOSED.value, "closed_by": "conclude"}
         if state is State.CONTAINING:
@@ -296,6 +299,10 @@ class Operations:
             closed = session.close(actor=actor, detail=CLOSE_DETAIL)
         except SessionBusy:
             raise  # session_busy: its CCHIA pass runs, and a second close waits for nothing
+        except CloseDeadline:
+            # Aborted (``close_deadline``, on the record); it seals once its observations end,
+            # and the sweep revokes it only then.
+            raise RequestRefused("close_deadline") from None
         except TransitionRejected:
             if session.state is not State.CLOSED:
                 # It left observing between the read and the close (a proposal): the close is

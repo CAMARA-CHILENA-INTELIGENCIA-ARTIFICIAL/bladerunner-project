@@ -80,6 +80,8 @@ class _EngineGate:
         _action_limits: dict[State, int]
 
         def _run(self, operation: Callable[[], T], rejection: type[Exception]) -> T: ...
+        def _claim_close(self) -> tuple[Event, str, str] | None: ...
+        def _carry_out_close(self) -> None: ...
         def _current(self) -> State: ...
         def _apply_ttl(self) -> None: ...
         def _advance(
@@ -325,7 +327,10 @@ class _EngineGate:
             reached = self._run(step, _session.TransitionRejected)
             if reached is not State.CLOSED and self._current() is State.CLOSED:
                 raise _session.TransitionRejected("the session was closed during the step")
-            return reached
+            claimed = self._claim_close()
+        if claimed is not None:  # a close behind observations: answered once sealed (ADR-017)
+            self._carry_out_close()
+        return reached
 
     # --- The policy engine's steps; inside _run ---
 

@@ -98,7 +98,7 @@ from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.gate import CancelToken, EngineBinding
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
-from bladerunner.hunt.promotion import PROMOTION_TYPES, PromotionRejected, _Promotion
+from bladerunner.hunt.promotion import PROMOTION_TYPES, _Promotion
 from bladerunner.hunt.redaction import Redacted, redact
 from bladerunner.hunt.sensor_records import _SensorRecords
 
@@ -452,9 +452,15 @@ class EvidenceError(Exception):
     """Evidence could not be written. The session, if there is one, is closed."""
 
 
-class SessionBusy(TransitionRejected, EvidenceError, ExtensionRejected, PromotionRejected):
+class SessionBusy(Exception):
     """Refused at once, without the lock, while another thread runs the session's CCHIA pass.
-    Nothing was done or written, and the session is as it was; ``session_busy`` on the socket."""
+    Nothing was done or written, and the session is as it was; ``session_busy`` on the socket.
+    Never a definitive rejection: the call may be made again once the pass ends."""
+
+
+class CloseDeadline(Exception):
+    """A close waited ``assessment.CLOSE_WAIT_S`` for the observations in progress: it was
+    aborted (``close_deadline``, on the record) and seals once they end; ``close_deadline``."""
 
 
 class LimitExceeded(Exception):
@@ -834,7 +840,8 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
         if self._position is not State.CLOSED and (
             self._closing or self._writing or self._is_due()
         ):
-            self._run(self._apply_ttl, EvidenceError)
+            with suppress(SessionBusy):  # a pass began: it will do it
+                self._run(self._apply_ttl, EvidenceError)
         return self._current()
 
     @property
@@ -876,11 +883,15 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
             reached = self._run(lambda: self._transition(event, actor, detail), TransitionRejected)
             if reached is not State.CLOSED and self._current() is State.CLOSED:
                 raise TransitionRejected("the session was closed during the transition")
-            return reached
+            claimed = self._claim_close()
+        if claimed is not None:  # answered once its after-pass ran and it sealed (ADR-017)
+            self._carry_out_close()
+        return reached
 
     def close(self, *, actor: str, detail: str = "") -> State:
         """Close an observing session normally (``close``, ADR-017): the after-pass runs, then the
-        evidence is sealed. Anywhere else it raises ``TransitionRejected`` and records why."""
+        evidence is sealed. Anywhere else it raises ``TransitionRejected`` and records why. Behind
+        observations in progress it waits for them, or raises ``CloseDeadline`` (``assessment``)."""
         return self.apply(Event.CLOSE, actor=actor, detail=detail)
 
     def open_proposal(
@@ -1076,16 +1087,20 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
         try:
             kind = f"{source}/{type}"
             self._run(lambda: self._accept(ticket, source, sensor), EvidenceError, kind=kind)
+            # Accepted: its later steps wait for a CCHIA pass, never refused (fix round 2).
             event = self._normalize(source, type, payload)
             if source != _SENSORS:  # what the session writes about its sensors has no limits
-                event = self._run(lambda: self._charge(ticket, source, event), EvidenceError)
+                event = self._step(lambda: self._charge(ticket, source, event))
             # No lock is held, and an abort or a due TTL gives the redaction up at once.
             redacted = self._recorder.redact_observation(event, stop=self._redaction_stop)
-            return self._run(lambda: self._store(ticket, source, type, redacted), EvidenceError)
+            return self._step(lambda: self._store(ticket, source, type, redacted))
         finally:
             if ticket in self._observing:
                 with suppress(EvidenceError):  # already logged; do not hide the first error
-                    self._run(lambda: self._abandon(ticket, source, type), EvidenceError)
+                    self._step(lambda: self._abandon(ticket, source, type))
+
+    def _step(self, operation: Callable[[], T]) -> T:
+        return self._run(operation, EvidenceError, wait=True)
 
     def _redaction_stop(self) -> bool:
         """Whether an observation being redacted should be given up: the session is closing."""
@@ -1128,12 +1143,20 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
     # --- One operation at a time ---
 
     def _run(
-        self, operation: Callable[[], T], rejection: type[Exception], *, kind: str | None = None
+        self,
+        operation: Callable[[], T],
+        rejection: type[Exception],
+        *,
+        kind: str | None = None,
+        wait: bool = False,
     ) -> T:
         """Run one operation. A call that arrives in the middle of another is rejected; one from
-        another thread while the assessor runs is ``SessionBusy``, at once (``SessionLock``).
-        ``kind``: the observation it accepts, counted if it is refused so."""
-        with cast(SessionLock, self._lock).entered(kind):
+        another thread while the assessor runs is ``SessionBusy``, at once (``SessionLock``), or,
+        with ``wait`` (a step of an accepted operation), run by that pass once the assessor
+        returns. ``kind``: the observation it accepts, counted if it is refused so."""
+        with cast(SessionLock, self._lock).entered(kind, operation if wait else None) as handed:
+            if handed is not None:
+                return cast(T, handed.outcome())
             if self._busy:
                 logger.warning("%s: rejected a nested operation", self._info.session_id)
                 raise rejection("another operation is in progress")
@@ -1156,7 +1179,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
         """End the operation and record a request to close, unless an observation is pending."""
         self._busy = False  # first, so that a later abort is recorded by its own call
         self._close_if_interrupted()
-        if self._closing and not self._observing:
+        if self._closing and not self._observing and self._close_waiter is None:
             self._busy = True
             if self._position is not State.CLOSED:
                 self._advance(*self._closing[0], request=self._closing[0])

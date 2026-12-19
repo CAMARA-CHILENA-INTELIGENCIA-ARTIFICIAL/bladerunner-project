@@ -155,6 +155,13 @@ CCHIA_INSTALLED: Mapping[str, str] = {
 }
 
 
+# Whether CCHIA has its own container in the controller pod (ADR-017 item 8, TASK-034 e4): its own
+# uid, no key and no evidence mounted. Until then the engine refuses a ``cchia`` section: CCHIA
+# never runs in the engine's process, which holds ``K_act``, ``K_grant`` and every session's
+# evidence. e4 turns it on with the container; the tests of the in-engine mode set it.
+CCHIA_OWN_CONTAINER = False
+
+
 def _installed(value: object, name: str, key: str) -> str:
     path = _absolute(value, f"{name}.{key}")
     if path != CCHIA_INSTALLED[key]:
@@ -181,7 +188,7 @@ def _cchia(value: object, name: str) -> CchiaSettings | None:
     if collectors:
         raise ConfigError(f"{name}.collectors need the session's CCHIA token (TASK-034 e4)")
     kubectl = value["kubectl"]
-    return CchiaSettings(
+    section = CchiaSettings(
         python=_installed(value["python"], name, "python"),
         entry=_installed(value["entry"], name, "entry"),
         kubectl=None if kubectl is None else _installed(kubectl, name, "kubectl"),
@@ -193,6 +200,9 @@ def _cchia(value: object, name: str) -> CchiaSettings | None:
             value["after_deadline_s"], f"{name}.after_deadline_s", MAX_AFTER_DEADLINE_S
         ),
     )
+    if not CCHIA_OWN_CONTAINER:
+        raise ConfigError(f"{name}: CCHIA runs only in its own container (ADR-017 item 8, e4)")
+    return section
 
 
 @dataclass(frozen=True)
@@ -247,7 +257,8 @@ class EngineSettings(_Settings):
     ``controller_uid`` the only peer the engine socket answers, and the only server the engine
     accepts on ``resolver_socket``. The sessions and their evidence (``evidence_dir``) live in
     the engine container (ADR-014 as amended on 2026-12-10). ``cchia``, optional, runs CCHIA in
-    every session (ADR-017); without it, or null, no session is assessed."""
+    every session (ADR-017); without it, or null, no session is assessed. It is refused until
+    CCHIA has its own container (``CCHIA_OWN_CONTAINER``, ADR-017 item 8)."""
 
     cluster: str
     evidence_dir: str
