@@ -214,7 +214,7 @@ def test_the_arena_has_no_egress_outside_its_services() -> None:
     assert {name for name, _ in allowed} == set(SERVICES)
     assert all(port != 53 for _, port in allowed)
     services = _policy_for("arena-decoy")
-    assert services is _policy_for("arena-datastore")
+    assert services == _policy_for("arena-datastore")
     assert set(services["policyTypes"]) == {"Ingress", "Egress"}
     assert services.get("egress", []) == []  # the services reach nothing
     for rule in services["ingress"]:

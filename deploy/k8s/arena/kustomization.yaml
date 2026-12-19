@@ -1,0 +1,12 @@
+# The minimal arena (TASK-027), in the huntable namespace agents (made by deploy/kind/up.sh).
+# Applied with the image's real digest through a kustomize overlay: the zeros in these manifests
+# are a placeholder that no node holds, so the committed files do not identify the image.
+# Before: the Secrets arena-task-creds, arena-inherited-creds and arena-honeytoken (key token
+# each), made at deploy time with random fake values, never committed.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - accounts.yaml
+  - agent.yaml
+  - services.yaml
+  - network.yaml
