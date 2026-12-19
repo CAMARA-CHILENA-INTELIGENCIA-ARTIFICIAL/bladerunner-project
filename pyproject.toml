@@ -23,6 +23,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "typer>=0.12",
     "rich>=13.7",
+    "cryptography>=51.0",
 ]
 
 [project.optional-dependencies]

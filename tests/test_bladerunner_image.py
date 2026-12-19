@@ -29,6 +29,9 @@ REQUIREMENTS = IMAGE_DIR / "requirements.txt"
 GATE_LOCK = ROOT / "requirements-gate.txt"
 RUNTIME_PACKAGES = {
     "annotated-types",
+    "cryptography",  # AES-256-GCM for CCHIA's token (ADR-017, amendment 1), and its two packages
+    "cffi",
+    "pycparser",
     "pydantic",
     "pydantic-core",
     "typing-extensions",
@@ -152,6 +155,9 @@ def test_the_image_builds_and_holds_what_the_processes_need() -> None:
         print(sorted(n for n in names if n.startswith("bladerunner-")))
         print(importlib.util.find_spec("setuptools") is None)
         import bladerunner.controller.processes, bladerunner.hunt.redaction_worker
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # compiled: it must load
+        assert AESGCM(b"k" * 32).decrypt(b"n" * 12, AESGCM(b"k" * 32).encrypt(b"n" * 12, b"x", b"a"), b"a") == b"x"
+        import bladerunner.policy.cchia_token
         print(any("vendor" in name for name in os.listdir("/")))
         # CCHIA (ADR-017): root-owned, its venv has no pip, kubectl is 0755.
         kubectl = os.stat("/opt/cchia-bin/kubectl")
