@@ -357,7 +357,8 @@ def test_the_granter_binds_no_cluster_role() -> None:
     and binding it ``bind`` on roles; both are pinned by the ``bladerunner-session-role`` and
     ``-rolebinding`` admission policies. It binds no cluster role, and reads what a contain grant
     names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs, and, to decide the form
-    of the isolation (ADR-016 items 1 and 2), ``list`` pods and ReplicaSets, never more."""
+    of the isolation (ADR-016 items 1 and 2), ``list`` pods and ReplicaSets, and, to verify a
+    containment (item 7), ``get`` and ``list`` Calico network policies, never more."""
     pairs = _bound_roles(SA_PREFIX + "bladerunner-granter")
     assert {binding["metadata"]["namespace"] for binding, _ in pairs} == set(_huntable())
     for binding, role in pairs:
@@ -377,6 +378,7 @@ def test_the_granter_binds_no_cluster_role() -> None:
             "replicasets": {"get", "list"},
             "deployments": {"get"},
             "horizontalpodautoscalers": {"list"},
+            "networkpolicies": {"get", "list"},
         }
 
 
