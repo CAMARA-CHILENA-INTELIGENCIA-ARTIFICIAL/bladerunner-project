@@ -123,7 +123,7 @@ def test_no_collector_runs_unless_asked(tmp_path: Path) -> None:
 def test_the_argv_starts_with_an_isolated_interpreter(tmp_path: Path) -> None:
     config = fake_config(tmp_path / "fake", "env")
     argv = runner.build_argv(config, tmp_path / "out", tmp_path / "target", "agents")
-    assert argv[:5] == [str(config.python), "-I", "-X", "utf8", str(config.entry)]
+    assert argv[:6] == [str(config.python), "-I", "-B", "-X", "utf8", str(config.entry)]
 
 
 @pytest.mark.parametrize("collector", ["gh-repo-security", "kubectl-rbac --all", ""])
@@ -498,7 +498,7 @@ def test_the_child_temp_dir_is_private_to_the_run(tmp_path: Path) -> None:
 def test_utf8_mode_comes_from_the_argv_not_the_environment(tmp_path: Path) -> None:
     config = fake_config(tmp_path / "fake", "env")
     argv = runner.build_argv(config, tmp_path / "out", tmp_path / "target", "agents")
-    assert argv[:5] == [str(config.python), "-I", "-X", "utf8", str(config.entry)]
+    assert argv[:6] == [str(config.python), "-I", "-B", "-X", "utf8", str(config.entry)]
 
 
 # --- TASK-014 E7b: the kubectl pin is the repository's, never the caller's ------------------------

@@ -178,6 +178,9 @@ def test_the_real_cchia_without_collectors_leaves_valid_before_and_after(tmp_pat
     folder = tmp_path / session.info.session_id / "cchia"
     for phase in ("before", "after"):
         assert (folder / phase / "assessment.json").is_file()
+    # CCHIA runs with -B: it never writes bytecode into the pinned skill folder, which the image
+    # build and tests/test_cchia_vendor.py refuse to find anything extra in.
+    assert not list(config.entry.parent.parent.rglob("*.pyc"))
 
 
 def _store(root: Path) -> EvidenceStore:
