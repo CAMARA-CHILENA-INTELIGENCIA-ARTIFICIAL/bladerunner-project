@@ -6,6 +6,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The pins of rung 1 (TASK-016, `k8s/pins.py`; ADR-013 items 1 and 5, ADR-016 items 5 and 9):
+  `pin_deployment` (`spec.paused: true`) and `pin_hpa` (`selectPolicy: Disabled` in both
+  directions) record the prior value in the annotation `bladerunner.io/pin-<session>`, in the
+  same JSON patch, which tests that value (or the resource version when the field is omitted);
+  a pin already made is not written again. `pin_replicaset` writes nothing and declares why
+  (`pin_replicaset_not_admitted`, `pin_replicaset_ineffective_notready`). `release_deployment`
+  and `release_hpa` restore the prior value once and never overwrite one changed since
+  (`*_pin_changed`); the HPA's is not admitted yet. Kind test K9
+  (`tests/integration/test_pins_kind.py`): the pins hold a template change and an HPA
+  scale-down. `deploy/kind/up.sh` installs metrics-server v0.9.1, pinned by digest.
 - `deploy/kind/up.sh` compares the whole spec of every admission policy and binding of the
   product with the rendered manifest, the API server's defaults aside (`scripts/k8s_admission.py`):
   a `matchCondition` or validation another field manager added survives a server-side apply, and

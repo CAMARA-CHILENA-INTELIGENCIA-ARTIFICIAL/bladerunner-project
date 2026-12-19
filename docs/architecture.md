@@ -60,7 +60,10 @@ may create or delete (its name, session label and Deny shape; no update),
 against that session's contain Role, its parameter (the narrow form, or the wide one with the hash
 the Role holds; no Role, or two, refuses), and `bladerunner-actuator-writes` pins the fields it may
 change (never the pod deletion cost or an HPA's bounds). `deploy/kind/up.sh` checks each binding
-and the parameter reference of the isolation policy's. Two more, scoped to the huntable
+and the parameter reference of the isolation policy's, and compares the whole spec of every
+admission policy and binding with the rendered manifest (`scripts/k8s_admission.py`). The pins of
+rung 1 (`k8s/pins.py`) pause the Deployment and set the HPA's `selectPolicy` to `Disabled`, each
+with its prior value recorded on the object in the same patch; the ReplicaSet is not pinned. Two more, scoped to the huntable
 namespaces, keep namespace users from undoing an isolation: `bladerunner-quarantine-label` (only
 the actuator changes a quarantined pod's quarantine label, nobody its `pod-template-hash`) and
 `bladerunner-calico-precedence` (no other Calico policy in another tier or at order 10 or below).

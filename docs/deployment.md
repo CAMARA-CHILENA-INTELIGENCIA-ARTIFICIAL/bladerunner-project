@@ -218,9 +218,11 @@ ConfigMap, so a policy change takes effect only after
 
 `bash deploy/kind/up.sh` (Git Bash on Windows, or Linux with Docker) does all of the above on a
 one-node kind cluster: kind and kubectl of this OS checked against `spikes/containment/pins.json`
-(and kept under `.tools/`), the node by digest, Calico from the spike's pinned manifest, the image
-built and loaded, the policy ConfigMap and two freshly generated keys, and the manifests applied
-through a temporary overlay with the real digest. Every call uses an isolated kubeconfig whose
+(and kept under `.tools/`), the node by digest, Calico and metrics-server (so an HPA acts) from
+the spike's pinned manifests, the image built and loaded, the policy ConfigMap and two freshly
+generated keys, and the manifests applied through a temporary overlay with the real digest. After
+the apply it reads every admission policy and binding back and stops unless each holds exactly
+its rendered spec (`scripts/k8s_admission.py`). Every call uses an isolated kubeconfig whose
 context must be `kind-bladerunner`. The script removes its temporary folder when it exits,
 whether it succeeds or fails, and keeps one file: that kubeconfig, at
 `.tools/kind-bladerunner/kubeconfig` (mode 0600, excluded from git), which can be given to the

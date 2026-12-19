@@ -356,6 +356,13 @@ records them if the evidence was copied):
   changes its bounds): set both back, to the API default `Max` or to the value the HPA's owner
   had set,
   `kubectl -n "$NS" patch horizontalpodautoscalers.autoscaling "$HPA" --type=merge -p '{"spec":{"behavior":{"scaleUp":{"selectPolicy":"Max"},"scaleDown":{"selectPolicy":"Max"}}}}'`
+- The record of each pin: the actuator writes the value it found into the annotation
+  `bladerunner.io/pin-<session>` of the Deployment (`{"paused":false}`, or `{"paused":true}` for
+  one that was paused before the session: leave that one paused) and of the HPA (the two
+  `selectPolicy` values it had, or `{"behavior":null}` for an HPA that had no behaviour: then
+  remove `spec.behavior` instead of setting `Max`). Restore those values, then remove the record:
+  `kubectl -n "$NS" annotate deployment "$DEPLOY" "bladerunner.io/pin-$SESSION"-` and the same
+  for `horizontalpodautoscalers.autoscaling "$HPA"`
 - A Flux annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the Deployment or the
   HPA, if the actuator set one:
   `kubectl -n "$NS" annotate deployment "$DEPLOY" kustomize.toolkit.fluxcd.io/reconcile-`

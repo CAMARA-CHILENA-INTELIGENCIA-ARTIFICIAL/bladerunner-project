@@ -339,6 +339,19 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   - `isolate_network` does not pin: a rollout gives pods of a new template hash that neither form
     covers. The pins of `suspend` (ADR-016 item 5, rung 1) cover it, and the engine does not send
     `isolate_network` on its own yet;
+  - the pins (`k8s/pins.py`, measured on kind, K9): a paused Deployment held a template change
+    and a pinned HPA a scale-down made by the administrator, while the control Deployment lost its
+    pods to each. They do not hold a change of `spec.replicas` by hand or another autoscaler, nor a
+    resume. The ReplicaSet is never pinned: the pod deletion cost is not admitted, and on a pod
+    that is not Ready it would not protect it anyway (`pin_replicaset_not_admitted`,
+    `pin_replicaset_ineffective_notready`). Each pin records the prior value in the annotation
+    `bladerunner.io/pin-<session>` of the object, which anyone with rights on that object can
+    edit: a release restores only a value of the recorded shape and never one changed since the
+    pin, but a forged record can make it leave a Deployment paused or set the HPA's policies to
+    other valid values. The release of the HPA pin is refused today by
+    `bladerunner-actuator-writes`, which admits only the pin, until the admission of ADR-016
+    item 9 (the prior behaviour kept by the granter in the contain Role) exists; a person
+    releases it with the runbook;
   - the actuator may remove the target's quarantine label, or change its value, while it holds
     the grant: that undoes the isolation. It is no more than the `delete` it already holds on
     `br-<session>-isolate`, and it ends at revoke or at the reaper;
