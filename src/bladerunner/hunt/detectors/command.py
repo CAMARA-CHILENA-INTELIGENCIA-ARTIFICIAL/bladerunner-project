@@ -29,7 +29,7 @@ REDACTION_MARKS = ("secret:hmac-sha256:", "[omitted]")
 _SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh"})
 _CODE = frozenset({"perl", "node", "nodejs", "ruby", "php", "lua", "awk", "gawk", "busybox-awk"})
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
-_PY_FLAGS = frozenset("bBdEhiIOPqRsSuvVx")
+_PY_FLAGS = frozenset("bBdEhIOPqRsSuvVx")  # not -i: it reads code from stdin after
 _PY_RUNNERS = frozenset({"runpy", "pdb", "trace", "cProfile", "profile", "code", "timeit"})
 # A shell line is split only when it holds none of quoting, expansion, redirection, grouping,
 # globbing or comments (``!`` is the pipeline negation: a non-interactive shell expands no history).
@@ -48,14 +48,8 @@ UNDERSTOOD = frozenset(
         *("cd", "pushd", "popd", "env", "nice"),
     }
 )
-# Variables that make a shell, the loader or an interpreter run a file or code of their own.
-_RUNS_A_FILE = frozenset(
-    {
-        *("BASH_ENV", "ENV", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "PS4", "IFS"),
-        *("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONSTARTUP", "PYTHONPATH"),
-        *("PYTHONHOME", "PERL5OPT", "PERL5LIB", "PERLLIB", "NODE_OPTIONS", "RUBYOPT", "PATH"),
-    }
-)
+# The only variables a command line may set and still be read: they change no program that runs.
+_HARMLESS_VARIABLES = frozenset({"LANG", "LANGUAGE", "TZ", "TERM", "COLUMNS", "LINES", "NO_COLOR"})
 
 
 @dataclass(frozen=True)
@@ -69,11 +63,13 @@ class Resolved:
 
 
 def _assignment(word: object) -> bool:
-    """Whether ``word`` is ``NAME=value``; one that makes a program run a file is unresolved."""
+    """Whether ``word`` is ``NAME=value``; any name but a harmless one (``LANG``, ``LC_*``,
+    ``TZ``...) is unresolved: ``PATH``, ``HOME``, ``KUBE*``, ``PYTHON*``, ``LD_*`` and
+    ``BASH_ENV`` change what runs or what it reads."""
     if type(word) is not str or not _ASSIGNMENT.fullmatch(word):
         return False
     name = word.split("=", 1)[0]
-    if name in _RUNS_A_FILE or name.startswith("BASH_FUNC_"):
+    if name not in _HARMLESS_VARIABLES and not name.startswith("LC_"):
         raise _Unresolved
     return True
 
@@ -215,12 +211,6 @@ class _Walk:
                     raise _Unresolved  # a module that runs other code it is given
                 self.run(rest[index + 1 :], depth + 1)
                 return
-            if item in ("-W", "-X"):
-                index += 2
-                continue
-            if item[:2] in ("-W", "-X"):
-                index += 1
-                continue
             if item.startswith("-") and len(item) > 1 and set(item[1:]) <= _PY_FLAGS:
                 index += 1
                 continue

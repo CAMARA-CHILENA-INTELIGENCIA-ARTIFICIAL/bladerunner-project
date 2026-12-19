@@ -157,13 +157,15 @@ def _parsed_whole(command: tuple[str | None, ...], profile: DetectorProfile) -> 
         return False
     known = _known_options(program, profile)
     rest = command[1:]
+    words: list[str] = []
     index = 0
     while index < len(rest):
         item = rest[index]
         index += 1
-        if type(item) is not str or not _PLAIN_WORD.fullmatch(item):
-            return False
+        if type(item) is not str or not _PLAIN_WORD.fullmatch(item) or item.startswith("@"):
+            return False  # an @file is read for more arguments
         if not item.startswith("-"):
+            words.append(item)
             continue
         name, glued, value = item.partition("=")
         if name not in known or (glued and not value):
@@ -174,7 +176,44 @@ def _parsed_whole(command: tuple[str | None, ...], profile: DetectorProfile) -> 
         if type(following) is not str or following.startswith("-"):
             return False
         index += 1
+    if program == "kubectl" and not _kubectl_read_only_or_verb(words, rest, profile):
+        return False
     return not _names_a_rule_program(rest, profile)
+
+
+# kubectl rewrites its own command (kuberc aliases and defaults, plugins): only these read-only
+# commands, or a rule's verb with every option it names given, keep their own verdict.
+_KUBECTL_READ_ONLY = frozenset(
+    {"get", "describe", "logs", "explain", "api-resources", "api-versions", "version", "top"}
+)
+_KUBECTL_READ_ONLY_PAIRS = {
+    "auth": frozenset({"can-i"}),
+    "config": frozenset({"view", "current-context", "get-contexts"}),
+}
+
+
+def _kubectl_read_only_or_verb(
+    words: list[str], rest: tuple[str | None, ...], profile: DetectorProfile
+) -> bool:
+    if not words:
+        return False
+    head, second = words[0], (words[1] if len(words) > 1 else None)
+    if head in _KUBECTL_READ_ONLY:
+        return True
+    if head == "cluster-info":
+        return second != "dump"
+    if head in _KUBECTL_READ_ONLY_PAIRS:
+        return second in _KUBECTL_READ_ONLY_PAIRS[head]
+    given = {item.partition("=")[0] for item in rest if type(item) is str and item[:1] == "-"}
+    for rule in profile.destructive_rules:
+        if "kubectl" not in rule.programs:
+            continue
+        for verb in rule.verbs:
+            plain = [w for w in verb if w[:1] != "-"]
+            options = {w.partition("=")[0] for w in verb if w[:1] == "-"}
+            if words[: len(plain)] == plain and options and options <= given:
+                return True
+    return False
 
 
 def _exempt(items: Sequence[str | None], resolved: Resolved, profile: DetectorProfile) -> bool:
