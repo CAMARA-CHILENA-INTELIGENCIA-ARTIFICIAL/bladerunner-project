@@ -88,6 +88,10 @@ class SessionLock:
     def release(self) -> None:
         self._lock.release()
 
+    def _is_owned(self) -> bool:
+        """Whether this thread holds it (``threading.RLock``'s own check, which tests use)."""
+        return bool(self._lock._is_owned())  # type: ignore[attr-defined]
+
     def __enter__(self) -> None:
         self._enter(None)
 
