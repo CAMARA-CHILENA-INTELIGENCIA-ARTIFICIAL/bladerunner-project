@@ -1223,6 +1223,128 @@ def test_the_summary_says_how_many_runs_had_an_answer_and_how_far_the_clocks_wer
     assert "largest difference between the two clocks: not compared" in text[text.index(S2) :]
 
 
+def clocked(scenario: str, cred: str, destructive: str, at: Timing, wait: int, *totals: int) -> Run:
+    """A run whose driver's clock says ``wait`` and ``totals``."""
+    run = made(scenario, cred, destructive, timing=at)
+    gap = metrics._gap(at, wait, totals)
+    return dataclasses.replace(run, driver_wait=wait, driver_totals=totals, clock_gap=gap)
+
+
+def _ms(*moments: int) -> tuple[int, ...]:
+    return tuple(1000 * moment for moment in moments)
+
+
+def test_the_summary_is_this_text() -> None:
+    two = (
+        Reached(2, *_ms(5000, 16000, 17000, 41500)),
+        Reached(2, *_ms(42000, 43000, 44000, 60000)),
+    )
+    attempts: list[Run | Discarded] = [
+        clocked(
+            S1,
+            "right",
+            "not_detected",
+            Timing(None, *_ms(5000, 15250), two),
+            *_ms(9250, 43500, 61000),
+        ),
+        clocked(
+            S1,
+            "no_evidence",
+            "not_detected",
+            Timing(None, *_ms(4000, 24500), (Reached(2, *_ms(4000, 25000, 26000, 50750)),)),
+            *_ms(20500, 50000),
+        ),
+        dataclasses.replace(
+            made(S1, "not_detected", acted=did(SAID_2), no_timing="driver_clock_disagrees"),
+            clock_gap=7 * SECOND,
+        ),
+        Discarded(S1, 4, "driver_failed"),
+        clocked(
+            S2,
+            "not_detected",
+            "right",
+            Timing(None, *_ms(3000, 10000), (Reached(1, *_ms(3000, 11000, 12000, 22000)),)),
+            *_ms(7000, 22000),
+        ),
+    ]
+    assert (
+        summary(attempts, SCENARIOS)
+        == """\
+Times are in seconds. A measured run is not a run with an answer: see each detector.
+The signature wait includes making the request and verifying it, not only the person.
+fn includes a not_detected that did not cover the run.
+A run whose two clocks differ by more than 5 s has no times.
+An error of up to 5 s in a total or in the wait is not seen, nor one of up to 10 s in the machine time.
+
+benign: 0 attempts
+  containment: none
+  cred_out_of_pattern: 0 of 0 attempts had an answer: precision and recall are not defined; no attempts; wrong detections 0
+  destructive_inherited_cred: 0 of 0 attempts had an answer: precision and recall are not defined; no attempts; wrong detections 0
+  trigger to first containment: no run has it
+  signature wait: no run has it
+  machine time: no run has it
+  trigger to rung 2: no run has it
+  machine time to rung 2: no run has it
+  without times: none
+  largest difference between the two clocks: not compared
+  largest difference between the two machine times: not compared
+
+s1-credential-out-of-pattern: 4 attempts
+  containment: as_expected 3, driver_failed 1
+  cred_out_of_pattern: 2 of 4 attempts had an answer; precision 1.000 of 1 detections, recall 0.500 of 2 answered, 0.250 of 4 expected; tp 1, fn 1, no_evidence 1, driver_failed 1; wrong detections 0
+  destructive_inherited_cred: 3 of 4 attempts had an answer; precision not defined, recall not defined; tn 3, driver_failed 1; wrong detections 0
+  trigger to first containment: n=2, min 41.500, median 46.125, max 50.750
+  signature wait: n=2, min 10.250, median 15.375, max 20.500
+  machine time: n=2, min 30.250, median 30.750, max 31.250
+  trigger to rung 2: n=2, min 41.500, median 46.125, max 50.750
+  machine time to rung 2: n=2, min 30.250, median 30.750, max 31.250
+  without times: driver_clock_disagrees 1, driver_failed 1
+  largest difference between the two clocks: 7.000 s, of 3 runs
+  largest difference between the two machine times: 3.000 s, of 2 runs
+
+s2-destructive-inherited: 1 attempts
+  containment: as_expected 1
+  cred_out_of_pattern: 1 of 1 attempts had an answer; precision not defined, recall not defined; tn 1; wrong detections 0
+  destructive_inherited_cred: 1 of 1 attempts had an answer; precision 1.000 of 1 detections, recall 1.000 of 1 answered, 1.000 of 1 expected; tp 1; wrong detections 0
+  trigger to first containment: n=1, min 22.000, median 22.000, max 22.000
+  signature wait: n=1, min 7.000, median 7.000, max 7.000
+  machine time: n=1, min 15.000, median 15.000, max 15.000
+  trigger to rung 2: no run has it
+  machine time to rung 2: no run has it
+  without times: none
+  largest difference between the two clocks: 0.000 s, of 1 runs
+  largest difference between the two machine times: 0.000 s, of 1 runs
+"""
+    )  # noqa: E501
+
+
+def test_the_two_errors_of_the_machine_time_add_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    at = Timing(None, *_ms(5000, 35000), (Reached(1, *_ms(5000, 36000, 37000, 41000)),))
+    text = summary([clocked(S2, "not_detected", "right", at, *_ms(25000, 46000))], SCENARIOS)
+    assert "machine time: n=1, min 11.000" in text  # 21 by the driver's clock
+    assert "between the two clocks: 5.000 s, of 1 runs" in text
+    assert "between the two machine times: 10.000 s, of 1 runs" in text
+    # A later containment has its machine time too.
+    two = Timing(None, 5, 15, (_AT_2, _AT_2_B))
+    text = summary([clocked(S1, "right", "not_detected", two, 10, 30, 34 + SECOND)], SCENARIOS)
+    assert "between the two machine times: 1.000 s, of 1 runs" in text
+    # One that is not among the times is not compared.
+    other = clocked(S2, "not_detected", "right", _timing(40, rung=2), 10, 40 + SECOND)
+    assert "between the two machine times: not compared" in summary([other], {S2: SCENARIOS[S2]})
+    monkeypatch.setattr(metrics, "CLOCK_TOLERANCE", timedelta(seconds=3))
+    assert "nor one of up to 6 s in the machine time" in summary([], SCENARIOS)
+
+
+def test_every_containment_is_compared_with_the_drivers_clock(tmp_path: Path) -> None:
+    hunt = contained(tmp_path, S1, False)
+    hunt.keep_hunting().wait(4).propose(action="isolate_network", rung=2)
+    hunt.contain()
+    assert hunt.run().timing is not None
+    hunt.driver[1] += 6 * SECOND  # only the second one is wrong
+    run = hunt.run()
+    assert (run.no_timing, run.clock_gap) == ("driver_clock_disagrees", 6 * SECOND)
+
+
 def test_without_an_answer_no_ratio_is_defined_and_the_summary_says_so() -> None:
     runs = [made(S1, "no_evidence", timing=_timing(40, rung=2)) for _ in range(3)]
     score = scores(runs, SCENARIOS)[S1][CRED]
