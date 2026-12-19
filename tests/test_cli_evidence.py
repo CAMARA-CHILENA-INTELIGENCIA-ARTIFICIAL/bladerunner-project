@@ -339,15 +339,11 @@ def test_a_cchia_file_the_session_holds_is_a_name_the_export_writes(tmp_path: Pa
     root = tmp_path / "root"
     _sealed(root)
     archive = tmp_path / "evidence.tar"
-    extra = [
-        _folder(f"{ID}/cchia"),
-        _folder(f"{ID}/cchia/before"),
-        _folder(f"{ID}/cchia/before/evidence"),
-        _folder(f"{ID}/cchia/before/evidence/CCHIA-K8S-001"),
-        _file(f"{ID}/cchia/before/evidence/CCHIA-K8S-001/e.json"),
-        _file(f"{ID}/cchia/before/assessment.json"),
-    ]
-    archive.write_bytes(_with_extra(_export(root).stdout, *extra))
+    before = root / ID / "cchia" / "before"
+    (before / "evidence" / "CCHIA-K8S-001").mkdir(parents=True)
+    (before / "evidence" / "CCHIA-K8S-001" / "e.json").write_bytes(b"{}")
+    (before / "assessment.json").write_bytes(b"{}")
+    archive.write_bytes(_export(root).stdout)  # as the export writes them, in its order
     folder = cli.unpack_evidence(archive, tmp_path / "out")
     assert (folder / "cchia" / "before" / "evidence" / "CCHIA-K8S-001" / "e.json").is_file()
 
@@ -600,3 +596,231 @@ def test_a_pax_size_that_is_not_a_plain_number_is_tampered(tmp_path: Path, size:
     assert result.exit_code == 1, (size, result.output, result.exception)
     assert isinstance(result.exception, SystemExit)
     assert result.output.splitlines()[0] == "TAMPERED" and "archive: " in result.output
+
+
+# The reviewer's second round (ld-a-r2: attack.py). N1: an extension header (pax ``x``, GNU ``L``
+# or ``K``) that asks for more bytes than the export ever writes in one header. N2: an archive
+# that reads as the same files but is not the bytes the export writes (another encoding of a
+# name or a size, a global or unknown pax header, another format, a mode, bytes in fields the
+# export leaves empty or in the padding of a file). Both are TAMPERED, never INTACT, never a trace.
+BLOCK = tarfile.BLOCKSIZE
+S = f"{ID}/session.json"
+
+
+def _members(data: bytes) -> list[tuple[tarfile.TarInfo, bytes | None]]:
+    found: list[tuple[tarfile.TarInfo, bytes | None]] = []
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+        for member in tar:
+            source = tar.extractfile(member) if member.isreg() else None
+            found.append((member, None if source is None else source.read()))
+    return found
+
+
+def _rebuilt(
+    exported: bytes,
+    pax: dict[str, str] | None = None,
+    fmt: int = tarfile.PAX_FORMAT,
+    global_pax: dict[str, str] | None = None,
+) -> bytes:
+    """The exported members written again by ``tarfile``, ``pax`` added to session.json."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=fmt, pax_headers=global_pax) as tar:
+        for member, data in _members(exported):
+            if pax and member.name == S:
+                member.pax_headers = dict(pax)
+            tar.addfile(member, None if data is None else io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def _header_at(data: bytes, name: str) -> int:
+    for offset in range(0, len(data), BLOCK):
+        header = data[offset : offset + BLOCK]
+        if header[257:262] == b"ustar" and header[:100].rstrip(b"\0") == name.encode():
+            return offset
+    raise AssertionError(f"no header for {name}")
+
+
+def _checksummed(out: bytearray, offset: int) -> None:
+    out[offset + 148 : offset + 156] = b" " * 8
+    out[offset + 148 : offset + 156] = b"%06o\0 " % sum(out[offset : offset + BLOCK])
+
+
+def _longlink(data: bytes, name: str, shown: str) -> bytes:
+    """A GNU ``L`` record with ``name`` before its header, whose own name becomes ``shown``."""
+    out = bytearray(data)
+    offset = _header_at(data, name)
+    out[offset : offset + 100] = shown.encode().ljust(100, b"\0")
+    _checksummed(out, offset)
+    value = name.encode() + b"\0"
+    record = bytearray(BLOCK)
+    record[:13] = b"././@LongLink"
+    record[100:148] = b"0000644\0" + b"0000000\0" * 2 + b"%011o\0" % len(value) + b"0" * 11 + b"\0"
+    record[156:157] = tarfile.GNUTYPE_LONGNAME
+    record[257:265] = b"ustar  \0"
+    _checksummed(record, 0)
+    return bytes(out[:offset] + record + value.ljust(BLOCK, b"\0") + out[offset:])
+
+
+def _in_padding(data: bytes, name: str) -> bytes:
+    """Bytes hidden in the zero padding after the content of ``name``."""
+    out = bytearray(data)
+    offset = _header_at(data, name)
+    size = int(out[offset + 124 : offset + 136].rstrip(b"\0 "), 8)
+    start, end = offset + BLOCK + size, offset + BLOCK + -(-size // BLOCK) * BLOCK
+    assert end > start
+    out[start:end] = (b"HIDDEN" * 100)[: end - start]
+    return bytes(out)
+
+
+def _extension(data: bytes, kind: bytes, size: bytes) -> bytes:
+    """An extension header of ``kind`` and size field ``size`` after the session's folder."""
+    header = bytearray(BLOCK)
+    header[:14] = b"././@PaxHeader" if kind == tarfile.XHDTYPE else b"././@LongLink\0"
+    header[100:124] = b"0000644\0" + b"0000000\0" * 2
+    header[124:136] = size
+    header[136:148] = b"0" * 11 + b"\0"
+    header[156:157] = kind
+    header[257:265] = b"ustar\x0000" if kind == tarfile.XHDTYPE else b"ustar  \0"
+    _checksummed(header, 0)
+    return data[:BLOCK] + bytes(header) + data[BLOCK:]
+
+
+def _hostile_copies(exported: bytes, root: Path) -> dict[str, bytes]:
+    size = len((root / S).read_bytes())
+    patched = {
+        "slack_header": [
+            (157, b"../../linkname".ljust(100, b"\0")),
+            (265, b"root"),
+            (500, b"SLACK"),
+        ],
+        "gnu_magic": [(257, b"ustar  \0")],
+        "v7_magic": [(257, b"\0" * 8)],
+        "setuid_mode": [(100, b"0006777\0")],
+    }
+    copies = {name: _patch_all(exported, S, changes) for name, changes in patched.items()}
+    pax_path = _rebuilt(exported, {"path": S})
+    pax_size = _rebuilt(exported, {"size": str(size)})
+    copies |= {
+        "pax_comment": _rebuilt(exported, {"comment": "hidden payload " * 20}),
+        "pax_extra_keys": _rebuilt(exported, {"mtime": "123.5", "uname": "root", "uid": "0"}),
+        "pax_linkpath": _rebuilt(exported, {"linkpath": "../../etc/passwd"}),
+        "pax_hdrcharset": _rebuilt(exported, {"hdrcharset": "BINARY", "comment": "x"}),
+        "pax_sparse_name": _rebuilt(exported, {"GNU.sparse.name": f"{ID}/evil"}),
+        "pax_sparse_map": _rebuilt(
+            exported,
+            {"GNU.sparse.map": f"0,{size}", "GNU.sparse.size": str(size), "GNU.sparse.name": S},
+        ),
+        "pax_path_over_parent": _patch_all(pax_path, S, [(0, b"../../evil".ljust(100, b"\0"))]),
+        "pax_path_over_other": _patch_all(
+            pax_path, S, [(0, f"{ID}/evil".encode().ljust(100, b"\0"))]
+        ),
+        "pax_size_header_zero": _patch_all(pax_size, S, [(124, b"%011o\0" % 0)]),
+        "pax_size_header_big": _patch_all(pax_size, S, [(124, b"%011o\0" % (size + 4096))]),
+        "pax_global_comment": _rebuilt(exported, global_pax={"comment": "global hidden"}),
+        "pax_global_path": _rebuilt(exported, global_pax={"path": "../../evil"}),
+        "gnu_format": _rebuilt(exported, fmt=tarfile.GNU_FORMAT),
+        "gnu_longname_over_parent": _longlink(
+            _rebuilt(exported, fmt=tarfile.GNU_FORMAT), S, "../../evil"
+        ),
+        "padding_bytes": _in_padding(exported, S),
+        "extra_empty_cchia_folders": _with_extra(
+            exported,
+            _folder(f"{ID}/cchia"),
+            _folder(f"{ID}/cchia/before"),
+            _folder(f"{ID}/cchia/before/sub"),
+        ),
+    }
+    return copies
+
+
+def _patch_all(data: bytes, name: str, changes: list[tuple[int, bytes]]) -> bytes:
+    out = bytearray(data)
+    offset = _header_at(data, name)
+    for start, value in changes:
+        out[offset + start : offset + start + len(value)] = value
+    _checksummed(out, offset)
+    return bytes(out)
+
+
+N2_CASES = (
+    "slack_header",
+    "gnu_magic",
+    "v7_magic",
+    "setuid_mode",
+    "pax_comment",
+    "pax_extra_keys",
+    "pax_linkpath",
+    "pax_hdrcharset",
+    "pax_sparse_name",
+    "pax_sparse_map",
+    "pax_path_over_parent",
+    "pax_path_over_other",
+    "pax_size_header_zero",
+    "pax_size_header_big",
+    "pax_global_comment",
+    "pax_global_path",
+    "gnu_format",
+    "gnu_longname_over_parent",
+    "padding_bytes",
+    "extra_empty_cchia_folders",
+)
+N1_CASES = {
+    f"{kind.decode()}_{label}": (kind, size)
+    for kind in (tarfile.XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+    for label, size in (
+        ("2_40", _base256(1 << 40)),
+        ("2_62", _base256(1 << 62)),
+        ("octal_max", b"77777777777\0"),
+        ("negative", _base256(-4096)),
+    )
+}
+
+
+def _assert_tampered(tmp_path: Path, archive: Path, manifest: str, case: str) -> None:
+    result = runner.invoke(
+        cli.app, ["evidence", "verify", str(archive), "--manifest-sha256", manifest]
+    )
+    assert result.exit_code == 1, (case, result.output, result.exception)
+    assert isinstance(result.exception, SystemExit), (case, result.exception)  # never a trace
+    assert result.output.splitlines()[0] == "TAMPERED", (case, result.output)
+    assert "archive: " in result.output, (case, result.output)
+    out = tmp_path / "out"
+    unpacked = runner.invoke(
+        cli.app, ["evidence", "unpack", str(archive), str(out), "--manifest-sha256", manifest]
+    )
+    assert unpacked.exit_code == 1, (case, unpacked.output, unpacked.exception)
+    assert isinstance(unpacked.exception, SystemExit), (case, unpacked.exception)
+    assert not out.exists()
+    assert not (tmp_path / "evil").exists() and not (tmp_path.parent / "evil").exists()
+
+
+def test_the_rebuilt_export_is_the_same_bytes(tmp_path: Path) -> None:
+    # The helpers: written again with nothing added, the export is byte for byte the same, so
+    # each hostile copy differs from it only by its own change.
+    root = tmp_path / "root"
+    _sealed(root)
+    exported = _export(root).stdout
+    assert _rebuilt(exported) == exported
+
+
+@pytest.mark.parametrize("case", N2_CASES)
+def test_an_archive_that_is_not_the_bytes_the_export_writes_is_tampered(
+    tmp_path: Path, case: str
+) -> None:
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(_hostile_copies(_export(root).stdout, root)[case])
+    _assert_tampered(tmp_path, archive, manifest, case)
+
+
+@pytest.mark.parametrize("case", sorted(N1_CASES))
+def test_an_extension_header_larger_than_the_export_writes_is_tampered(
+    tmp_path: Path, case: str
+) -> None:
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    kind, size = N1_CASES[case]
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(_extension(_export(root).stdout, kind, size))
+    _assert_tampered(tmp_path, archive, manifest, case)
