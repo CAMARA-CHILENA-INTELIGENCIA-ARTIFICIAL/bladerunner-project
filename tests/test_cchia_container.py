@@ -268,6 +268,16 @@ def test_the_kubeconfig_lives_only_during_the_run(tmp_path: Path, how: str) -> N
     assert box.outputs() == ([RUN] if how == "completed" else [])
 
 
+def test_the_kubeconfig_goes_even_if_the_runs_folder_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    box = Box(tmp_path)
+    monkeypatch.setattr(container, "remove_tree", lambda path, seconds: False)
+    assert box.run()["outcome"] == "leftover_files"  # and its output is not published
+    assert (tmp_path / "work" / RUN).is_dir()
+    assert not (tmp_path / "work" / RUN / "kubeconfig").exists()
+
+
 def test_a_cancel_that_arrives_before_its_run_still_stops_it(tmp_path: Path) -> None:
     box = Box(tmp_path, SLEEP)
     box.handlers["cchia.cancel"]({"run_id": RUN})
@@ -337,7 +347,9 @@ def test_the_sweep_kills_only_as_the_first_process_of_its_own_namespace(tmp_path
     (tmp_path / "1").mkdir()
     assert sweep(1) is True and killed == []
     (tmp_path / "77").mkdir()
+    (tmp_path / "500").mkdir()
     assert sweep(500) is False and killed == []  # never outside a namespace of its own
+    (tmp_path / "500").rmdir()
     assert sweep(1) is True and killed == [(-1, 9)]
     (tmp_path / "77").mkdir()
     assert sweep(1, lambda pid, number: None) is False  # it survives

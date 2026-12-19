@@ -129,7 +129,6 @@ def test_without_a_cchia_config_sessions_have_no_assessor_and_status_says_so(
         {"socket": "relative.sock"},
         {"output_dir": 3},
         {"container_uid": 0},
-        {"container_uid": 10001},  # the controller's: no other container may answer for CCHIA's
         {"entry": "/tmp/x.py"},
         {"unknown": 1},
         # How CCHIA ran in the engine's own process: no longer a section.
@@ -141,6 +140,12 @@ def test_the_cchia_section_is_checked_field_by_field(
 ) -> None:
     with pytest.raises(ConfigError):
         _with_cchia(tmp_path, {**_section(tmp_path), **change})
+
+
+def test_the_controller_cannot_answer_for_the_cchia_container(tmp_path: Path) -> None:
+    uid = _engine_settings(tmp_path).controller_uid
+    with pytest.raises(ConfigError, match="its own|CCHIA's own"):
+        _with_cchia(tmp_path, _section(tmp_path, container_uid=uid))
 
 
 @pytest.mark.parametrize("field", ["socket", "container_uid", "output_dir", "entry"])
