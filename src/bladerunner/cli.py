@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import re
@@ -15,7 +16,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
-from typing import Annotated, cast
+from typing import IO, Annotated, cast
 
 import typer
 from rich.console import Console
@@ -306,84 +307,106 @@ def approve(
 # another size, not a regular file) stops the export with an error and a truncated output, which
 # ``evidence verify`` reports as TAMPERED. On Linux every folder on the way is opened relative
 # to its parent with O_DIRECTORY and O_NOFOLLOW, so a folder swapped for a link is never entered.
-EXPORT_SCRIPT = """\
-import os, re, stat, sys, tarfile
-root, sid = sys.argv[1], sys.argv[2]
-if not re.fullmatch(r"hs-[0-9a-f]{16}", sid):
-    sys.exit("not a session id")
-AT = os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY")
-DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-FILE = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-FILE |= getattr(os, "O_BINARY", 0)
-def open_at(rel, flags):
-    parts = rel.split("/")
-    if not AT:
-        return os.open(os.path.join(root, *parts), flags)
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in parts[:-1]:
-            inner = os.open(part, DIR, dir_fd=fd)
-            os.close(fd)
-            fd = inner
-        return os.open(parts[-1], flags, dir_fd=fd)
-    finally:
-        os.close(fd)
-def regular(fd, rel):
-    found = os.fstat(fd)
-    if not stat.S_ISREG(found.st_mode):
-        sys.exit("not a file or a folder: " + ascii(rel))
-    return found.st_dev, found.st_ino, found.st_size
-def names_in(rel):
-    if not AT:
-        return sorted(os.listdir(os.path.join(root, rel)))
-    fd = open_at(rel, DIR)
-    try:
-        if not stat.S_ISDIR(os.fstat(fd).st_mode):
-            sys.exit("not a folder: " + ascii(rel))
-        return sorted(os.listdir(fd))
-    finally:
-        os.close(fd)
-entries = []
-def walk(rel):
-    entries.append((rel, None))
-    for name in names_in(rel):
-        child = rel + "/" + name
-        mode = os.lstat(os.path.join(root, child)).st_mode
-        if stat.S_ISDIR(mode):
-            walk(child)
-        elif stat.S_ISREG(mode):
-            fd = open_at(child, FILE)
-            try:
-                entries.append((child, regular(fd, child)))
-            finally:
+def _export_session(root: str, sid: str, stream: IO[bytes]) -> None:
+    """Write the session ``sid`` under ``root`` to ``stream`` as the export's tar, or exit with
+    the reason. The engine runs it as ``EXPORT_SCRIPT``; ``evidence verify`` and ``unpack`` run
+    it on what they unpacked and compare the bytes, so both are the same code."""
+    import os
+    import re
+    import stat
+    import sys
+    import tarfile
+
+    if not re.fullmatch(r"hs-[0-9a-f]{16}", sid):
+        sys.exit("not a session id")
+    at = os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY")
+    folder = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    file |= getattr(os, "O_BINARY", 0)
+
+    def open_at(rel: str, flags: int) -> int:
+        parts = rel.split("/")
+        if not at:
+            return os.open(os.path.join(root, *parts), flags)
+        fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            for part in parts[:-1]:
+                inner = os.open(part, folder, dir_fd=fd)
                 os.close(fd)
-        else:
-            sys.exit("not a file or a folder: " + ascii(child))
-try:
-    if not stat.S_ISDIR(os.lstat(os.path.join(root, sid)).st_mode):
-        sys.exit("not a folder: " + sid)
-    walk(sid)
-except OSError as error:
-    sys.exit("cannot read the evidence: " + type(error).__name__)
-out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
-try:
-    for rel, seen in entries:
-        info = tarfile.TarInfo(rel)
-        info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
-        if seen is None:
-            info.type, info.mode = tarfile.DIRTYPE, 0o755
-            out.addfile(info)
-            continue
-        with os.fdopen(open_at(rel, FILE), "rb") as handle:
-            if regular(handle.fileno(), rel) != seen:
-                sys.exit("changed while exported: " + ascii(rel))
-            info.size, info.mode = seen[2], 0o644
-            out.addfile(info, handle)
-except OSError as error:
-    sys.exit("cannot read the evidence: " + type(error).__name__)
-out.close()
-sys.stdout.buffer.flush()
-"""
+                fd = inner
+            return os.open(parts[-1], flags, dir_fd=fd)
+        finally:
+            os.close(fd)
+
+    def regular(fd: int, rel: str) -> tuple[int, int, int]:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode):
+            sys.exit("not a file or a folder: " + ascii(rel))
+        return found.st_dev, found.st_ino, found.st_size
+
+    def names_in(rel: str) -> list[str]:
+        if not at:
+            return sorted(os.listdir(os.path.join(root, rel)))
+        fd = open_at(rel, folder)
+        try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                sys.exit("not a folder: " + ascii(rel))
+            return sorted(os.listdir(fd))
+        finally:
+            os.close(fd)
+
+    entries: list[tuple[str, tuple[int, int, int] | None]] = []
+
+    def walk(rel: str) -> None:
+        entries.append((rel, None))
+        for name in names_in(rel):
+            child = rel + "/" + name
+            mode = os.lstat(os.path.join(root, child)).st_mode
+            if stat.S_ISDIR(mode):
+                walk(child)
+            elif stat.S_ISREG(mode):
+                fd = open_at(child, file)
+                try:
+                    entries.append((child, regular(fd, child)))
+                finally:
+                    os.close(fd)
+            else:
+                sys.exit("not a file or a folder: " + ascii(child))
+
+    try:
+        if not stat.S_ISDIR(os.lstat(os.path.join(root, sid)).st_mode):
+            sys.exit("not a folder: " + sid)
+        walk(sid)
+    except OSError as error:
+        sys.exit("cannot read the evidence: " + type(error).__name__)
+    # Not a context manager: on a refusal the archive must stay without its end, so a
+    # truncated export never reads as whole.
+    out = tarfile.open(fileobj=stream, mode="w|", format=tarfile.PAX_FORMAT)  # noqa: SIM115
+    try:
+        for rel, seen in entries:
+            info = tarfile.TarInfo(rel)
+            info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
+            if seen is None:
+                info.type, info.mode = tarfile.DIRTYPE, 0o755
+                out.addfile(info)
+                continue
+            with os.fdopen(open_at(rel, file), "rb") as handle:
+                if regular(handle.fileno(), rel) != seen:
+                    sys.exit("changed while exported: " + ascii(rel))
+                info.size, info.mode = seen[2], 0o644
+                out.addfile(info, handle)
+    except OSError as error:
+        sys.exit("cannot read the evidence: " + type(error).__name__)
+    out.close()
+
+
+EXPORT_SCRIPT = (
+    "from __future__ import annotations\n"
+    "import sys\n"
+    + inspect.getsource(_export_session)
+    + "_export_session(sys.argv[1], sys.argv[2], sys.stdout.buffer)\n"
+    "sys.stdout.buffer.flush()\n"
+)
 MAX_ARCHIVE_MEMBERS = 200_000
 MAX_ARCHIVE_BYTES = 1 << 30  # of file content: more than the engine's evidence quota holds
 MAX_PROBLEMS_SHOWN = 100
@@ -408,6 +431,10 @@ _PAX_SIZE = re.compile(r"[0-9]{1,19}")
 # What may follow the last member: the end of archive (two zero blocks) and the zero padding of
 # the last record. Anything else (another archive, any other byte) is not the export's.
 _MAX_END = tarfile.RECORDSIZE + 2 * tarfile.BLOCKSIZE
+# The most one read of the archive may ask for: a copy block and the end of the archive. The
+# export writes no header longer than a few blocks, so an extension header (pax ``x``, GNU ``L``
+# or ``K``) that asks for more is refused before ``tarfile`` reserves memory for it.
+_MAX_READ = _COPY_BLOCK + _MAX_END
 
 evidence_app = typer.Typer(help="A session's evidence, exported from the engine: check it.")
 app.add_typer(evidence_app, name="evidence")
@@ -502,12 +529,67 @@ def unpack_evidence(archive: Path, dest: Path) -> Path:
         raise
 
 
+class _Bounded:
+    """The archive as ``tarfile`` reads it: no single read larger than ``_MAX_READ``."""
+
+    def __init__(self, raw: IO[bytes], name: str) -> None:
+        self.raw, self.name = raw, name
+
+    def read(self, size: int | None = -1) -> bytes:
+        if size is None or size < 0 or size > _MAX_READ:
+            raise EvidenceArchiveError("a header larger than the export writes")
+        return self.raw.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self.raw.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self.raw.tell()
+
+
+class _SameBytes:
+    """Where the export writes the unpacked session again: each write is compared with the
+    archive, up to the end of its last member; after it, only the export's zero padding."""
+
+    def __init__(self, archive: IO[bytes], end: int) -> None:
+        self.archive, self.end, self.written = archive, end, 0
+
+    def write(self, data: bytes) -> int:
+        inside = data[: max(0, self.end - self.written)]
+        padding = data[len(inside) :]
+        if self.archive.read(len(inside)) != inside or padding.count(0) != len(padding):
+            raise EvidenceArchiveError("not the bytes the export writes")
+        self.written += len(data)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+
+def _check_same_bytes(archive: Path, dest: Path, session: str, end: int) -> None:
+    """The unpacked session, written again by the export's own code, is the archive byte for
+    byte up to the end of its last member (what follows it ``_check_end`` has seen). Any other
+    encoding of the same files (pax, GNU or v7 headers, other modes, bytes in unused fields or
+    in padding, extra folders, another order) is not the export's."""
+    with open(archive, "rb") as raw:
+        same = _SameBytes(raw, end)
+        try:
+            _export_session(str(dest), session, cast(IO[bytes], same))
+        except SystemExit as stop:
+            raise EvidenceArchiveError(f"not as the export writes it: {stop.code}") from None
+        if same.written < end:
+            raise EvidenceArchiveError("not the bytes the export writes")
+
+
 def _unpack(archive: Path, dest: Path) -> Path:
     session: str | None = None
     seen: set[str] = set()
     total = 0
     try:
-        with tarfile.open(archive, mode="r:") as tar:
+        with (
+            open(archive, "rb") as raw,
+            tarfile.open(fileobj=cast(IO[bytes], _Bounded(raw, str(archive))), mode="r:") as tar,
+        ):
             for count, member in enumerate(tar, start=1):
                 if count > MAX_ARCHIVE_MEMBERS:
                     raise EvidenceArchiveError("too many members")
@@ -532,7 +614,10 @@ def _unpack(archive: Path, dest: Path) -> Path:
                         raise EvidenceArchiveError("too large")
                     _write_member(tar, member, target)
             _check_end(tar)
-    except (tarfile.TarError, OSError, ValueError) as error:
+            end = tar.offset
+        if session is not None:
+            _check_same_bytes(archive, dest, session, end)
+    except (tarfile.TarError, OSError, ValueError, MemoryError, OverflowError) as error:
         raise EvidenceArchiveError(f"cannot be read: {type(error).__name__}") from None
     if session is None:
         raise EvidenceArchiveError("empty")
@@ -591,8 +676,9 @@ def evidence_verify(
 ) -> None:
     """Print INTACT if the evidence is whole, chained and sealed with that manifest, else
     TAMPERED and each problem (exit 1). An archive that is not one session's plain files and
-    folders, under the names the export writes and with nothing after its end, is TAMPERED too:
-    it is never unpacked outside a temporary folder. A path that does not exist is a usage error
+    folders, under the names the export writes and with nothing after its end, or that is not
+    byte for byte what the export writes for what it unpacks to, is TAMPERED too: it is never
+    unpacked outside a temporary folder. A path that does not exist is a usage error
     (exit 2), not a verdict."""
     if not _SHA256.fullmatch(manifest_sha256):
         raise _fail("--manifest-sha256 must be 64 lowercase hexadecimal digits")
