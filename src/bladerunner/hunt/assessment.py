@@ -53,6 +53,8 @@ CCHIA_RIGHTS = "cchia_rights"
 _RIGHTS_ORDERS = ("grant_observe", "regrant")
 _RIGHTS_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 OBSERVATION_GAP = "observation_gap"
+# The session's own event types that this module writes (``hunt.session`` reserves them).
+ASSESSMENT_TYPES = (*CCHIA_TYPES, CCHIA_RIGHTS, OBSERVATION_GAP)
 GAP_REASON = "cchia_assessment"
 MAX_GAP_KINDS = 32  # kinds counted one by one; the rest are counted as ``other``
 # An abort or an expiry waits for nobody: it never runs the assessment, it records why not.

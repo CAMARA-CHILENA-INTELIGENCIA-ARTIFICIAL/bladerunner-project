@@ -89,7 +89,7 @@ from typing import TYPE_CHECKING, Annotated, Any, NoReturn, Protocol, TypeVar, c
 from pydantic import BaseModel, StringConstraints
 
 from bladerunner.hunt.approval_gate import _ApprovalGate
-from bladerunner.hunt.assessment import Assessor, SessionLock, _Assessment
+from bladerunner.hunt.assessment import ASSESSMENT_TYPES, Assessor, SessionLock, _Assessment
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.corroborations import DECLARED_BY, PROPOSER, corroborations_sha256
@@ -133,10 +133,7 @@ _SESSION_TYPES = (
     "containment_verified",
     "containment_unverified",
     "containment_active",
-    "cchia_assessment",
-    "cchia_unavailable",
-    "cchia_rights",
-    "observation_gap",
+    *ASSESSMENT_TYPES,
     *PROMOTION_TYPES,
 )
 
