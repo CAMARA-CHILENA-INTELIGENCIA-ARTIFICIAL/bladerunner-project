@@ -1250,9 +1250,16 @@ def test_the_image_ships_the_pinned_cchia_and_kubectl() -> None:
     vendor = [line for line in copies if "vendor" in line]
     assert vendor == ["COPY vendor/cchia-security-skills/seguridad-ia-cchia /opt/cchia"]
     assert "COPY requirements-cchia.txt /tmp/requirements-cchia.txt" in copies
-    # The commit's LF, whatever the build host's checkout has (the docker test compares blobs).
-    assert "RUN find /opt/cchia -type f -exec sed -i 's/\\r$//' {} +" in lines
+    lists = "COPY deploy/images/bladerunner/cchia.sha256 deploy/images/bladerunner/cchia.text"
+    assert f"{lists} /tmp/cchia-pin/" in copies
     runs = " ".join(line for line in lines if line.startswith("RUN "))
+    # The pin is enforced by the build: the text files get the commit's LF back (only they), then
+    # every file must have the pinned blob's sha256, and nothing else may be there.
+    assert "find /opt/cchia -type f -exec" not in runs  # no blanket rewrite
+    assert "tr '\\n' '\\0' < /tmp/cchia-pin/cchia.text | xargs -0 -r sed -i 's/\\r$//'" in runs
+    assert "sha256sum --check --strict --quiet /tmp/cchia-pin/cchia.sha256" in runs
+    assert 'test "$(find . -type f | wc -l)" -eq "$(wc -l < /tmp/cchia-pin/cchia.sha256)"' in runs
+    assert 'test -z "$(find . ! -type f ! -type d)"' in runs
     # Its own venv, without pip, from wheels only and by hash.
     assert "python -m venv --without-pip /opt/cchia-venv" in runs
     install = (

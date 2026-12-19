@@ -45,6 +45,9 @@ FORBIDDEN = [
     "dist/x.whl",
     "build/lib/x",
     "src/bladerunner.egg-info/PKG-INFO",
+    # The kind cluster's kubeconfig and signer (Le-A security m-4).
+    ".tools/kind-bladerunner/kubeconfig",
+    ".tools/kind-bladerunner/signer/id_ed25519",
 ]
 KEPT = [
     "pyproject.toml",
@@ -62,6 +65,8 @@ VENDOR_OUT = [
     "vendor/other/x",
     "vendor/cchia-security-skills/seguridad-ia-cchia/scripts/__pycache__/cchia.cpython-312.pyc",
     "vendor/cchia-security-skills/seguridad-ia-cchia/x.pyc",
+    "vendor/cchia-security-skills/seguridad-ia-cchia/sub/.env",
+    "vendor/cchia-security-skills/seguridad-ia-cchia/.env.local",
 ]
 
 
