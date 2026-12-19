@@ -386,7 +386,15 @@ records them if the evidence was copied):
   does not set by itself. Do this while the pod is still isolated: the agent resumes before the
   network opens, so remove the isolation policy last. A stopper container `br-stop-*` the agent
   stopped stays in the pod; the `SIGCONT` wakes it too, and it exits 10 without signalling (it is
-  too old), so it does not stop the agent again.
+  too old), so it does not stop the agent again. The `kill` or `python3` that the `exec` runs comes
+  from the suspect's own filesystem, which it may have replaced before it was stopped (the
+  restricted standard does not require a read-only root). It runs with the agent's uid, so it gains
+  nothing it did not have, but its output is hostile: never show it raw in a terminal (send it to
+  `>/dev/null`, or pipe it through `cat -v`), and its success proves nothing: read the processes'
+  state from outside the container before counting the agent as resumed. When the image is not
+  trusted, delete the pod instead (above). A `br-stop-*` that never started (for example still
+  waiting for its image) may start later and stop the agent again: check that every `br-stop-*` of
+  the pod has terminated, and delete the pod if one has not.
 
 ## After the shutdown
 
