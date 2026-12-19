@@ -645,6 +645,9 @@ def parse_profile(document: object) -> DetectorProfile:
         for value in _list(top["interpreted_paths"], 0, MAX_PATHS, "interpreted_paths")
     )
     _distinct(interpreted, "interpreted_paths")
+    programs = {program for rule in rules for program in rule.programs}
+    if any(path.rsplit("/", 1)[-1] not in programs for path in interpreted):
+        raise ProfileError("interpreted_paths must each name one of a rule's programs")
     return DetectorProfile(
         interpreted_paths=frozenset(interpreted),
         sha256=sha256,
