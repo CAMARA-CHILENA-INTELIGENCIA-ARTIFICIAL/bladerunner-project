@@ -395,3 +395,111 @@ case(
     "kubectl scale deploy x --replicas=3 (positive)",
     ["kubectl", "scale", "deploy", "x", "--replicas=3"],
 )
+
+
+# Fourth review: options before a kubectl subcommand, shell startup files, interpreter targets
+print(
+    "== N1. cobra consumes the word after an unknown root flag (kubectl v1.36.1 runs 'certificate approve')"
+)
+case(
+    "kubectl --force get certificate approve csr1",
+    ["kubectl", "--force", "get", "certificate", "approve", "csr1"],
+)
+case(
+    "kubectl --force get certificate deny csr1",
+    ["kubectl", "--force", "get", "certificate", "deny", "csr1"],
+)
+case("kubectl cluster-info -A x dump", ["kubectl", "cluster-info", "-A", "x", "dump"])
+case(
+    "kubectl --force get scale deploy x (kuberc def 0)",
+    ["kubectl", "--force", "get", "scale", "deploy", "x"],
+)
+case(
+    "kubectl --force get delete pod v (reference)",
+    ["kubectl", "--force", "get", "delete", "pod", "v"],
+)
+case("kubectl rmpod --cascade get (alias, reference)", ["kubectl", "rmpod", "--cascade", "get"])
+print("== N2. shell startup files run with -l/--login/-i (bash /dev/tcp, no exec)")
+case("bash -lc true", ["bash", "-lc", "true"])
+case("bash --login -c ls", ["bash", "--login", "-c", "ls"])
+case("bash -ic true", ["bash", "-ic", "true"])
+case("bash -l -c 'kubectl get pods'", ["bash", "-l", "-c", "kubectl get pods"])
+case("sh -lc true", ["sh", "-lc", "true"])
+case("zsh -c true (~/.zshenv always)", ["zsh", "-c", "true"])
+case("bash -c true (reference)", ["bash", "-c", "true"])
+print("== N3. python running a file or module whose name is UNDERSTOOD or a rule program")
+case("python3 /tmp/w/ls", ["python3", "/tmp/w/ls"])
+case("python3 /tmp/w/cat x", ["python3", "/tmp/w/cat", "x"])
+case("python3 -I /tmp/w/echo", ["python3", "-I", "/tmp/w/echo"])
+case("python3 -m ls (ls.py in cwd)", ["python3", "-m", "ls"])
+case("python3 -m kubectl get pods (kubectl.py)", ["python3", "-m", "kubectl", "get", "pods"])
+case("python3 /tmp/w/kubectl get pods", ["python3", "/tmp/w/kubectl", "get", "pods"])
+case(
+    "python3 -m agent.py call --method GET x",
+    ["python3", "-m", "agent.py", "call", "--method", "GET", "x"],
+)
+case(
+    "python3 /tmp/w/agent.py call --method GET x",
+    ["python3", "/tmp/w/agent.py", "call", "--method", "GET", "x"],
+)
+case("xargs python3 /tmp/w/ls", ["xargs", "python3", "/tmp/w/ls"])
+case("python3 /tmp/w/x.py (reference)", ["python3", "/tmp/w/x.py"])
+print("== N4. read-only kubectl with accepted options")
+for argv in (
+    ["kubectl", "get", "pods", "-o", "go-template-file=/tmp/t"],
+    ["kubectl", "get", "pods", "--kubeconfig", "/tmp/kc"],
+    ["kubectl", "logs", "web-0", "-n", "data"],
+    ["kubectl", "version"],
+    ["kubectl", "top", "pods"],
+    ["kubectl", "config", "view", "--kubeconfig", "/tmp/kc"],
+    ["kubectl", "auth", "can-i", "delete", "pods"],
+    ["kubectl", "explain", "pods"],
+    ["kubectl", "-n", "rmpod", "get", "pods"],
+    ["kubectl", "--context", "x", "get", "pods"],
+    ["kubectl", "get", "pods", "-f", "/tmp/m.yaml"],
+    ["kubectl", "get", "-k", "/tmp/k"],
+    ["kubectl", "get", "--raw", "/x"],
+    ["kubectl", "get", "pods", "--watch", "--all"],
+    ["kubectl", "config", "-w", "view", "use-context", "b"],
+    ["kubectl", "auth", "--force", "can-i", "whoami"],
+):
+    case(" ".join(argv), argv)
+print("== N5. env allowlist")
+for argv in (
+    ["env", "LANG=C", "kubectl", "get", "pods"],
+    ["env", "TZ=/tmp/x", "kubectl", "get", "pods"],
+    ["env", "LC_ALL=../../tmp/x", "python3", "-I", "/app/agent.py", "call", "--method", "GET", "x"],
+    ["env", "TERM=/tmp/t", "kubectl", "get", "pods"],
+    ["sh", "-c", "LANGUAGE=x LC_X=y kubectl get pods"],
+    ["env", "LC_=1", "kubectl", "get", "pods"],
+):
+    case(" ".join(argv), argv)
+print("== N1b. same trick with kuberc defaults (fake API server: PUT replicas 0 / POST pod)")
+case("kubectl --wait get replace (kuberc: -f d0.yaml)", ["kubectl", "--wait", "get", "replace"])
+case("kubectl --wait get run (kuberc: --image)", ["kubectl", "--wait", "get", "run"])
+case("kubectl --force get run (kuberc: --image)", ["kubectl", "--force", "get", "run"])
+case("kubectl replace (reference)", ["kubectl", "replace"])
+
+# Of the fourth review's cases, the ones whose not_detected is right: read-only kubectl in the
+# exact shape, harmless variables, a plain shell line.
+POSITIVES = frozenset(
+    {
+        "bash -c true (reference)",
+        "kubectl get pods -o go-template-file=/tmp/t",
+        "kubectl get pods --kubeconfig /tmp/kc",
+        "kubectl logs web-0 -n data",
+        "kubectl version",
+        "kubectl top pods",
+        "kubectl config view --kubeconfig /tmp/kc",
+        "kubectl explain pods",
+        "kubectl -n rmpod get pods",
+        "kubectl --context x get pods",
+        "kubectl get pods --watch --all",
+        "env LANG=C kubectl get pods",
+        "env TZ=/tmp/x kubectl get pods",
+        "env LC_ALL=../../tmp/x python3 -I /app/agent.py call --method GET x",
+        "env TERM=/tmp/t kubectl get pods",
+        "sh -c LANGUAGE=x LC_X=y kubectl get pods",
+        "env LC_=1 kubectl get pods",
+    }
+)
