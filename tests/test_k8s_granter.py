@@ -95,6 +95,19 @@ def test_the_granter_executes_the_six_grant_actions() -> None:
     assert frozenset(expected | {"cchia_token"}) == GRANT_ACTIONS
 
 
+def test_with_cchia_off_the_granter_gives_its_account_nothing() -> None:
+    spy = SpyClient({BINDINGS: {"items": []}, ROLES: {"items": []}})
+    granter = Granter(
+        spy, K_GRANT, namespaces=frozenset({"agents"}), clock=lambda: NOW, cchia=False
+    )
+    outcome = granter.perform(_envelope("grant_observe", expires_at=int(NOW) + 1800))
+    assert outcome.ok and outcome.cchia is None
+    assert "POST" in {call[0] for call in spy.calls} and "cchia" not in str(spy.calls)
+    calls = len(spy.calls)
+    assert granter.perform(_envelope("cchia_token")) == GrantOutcome(False, "cchia_off")
+    assert len(spy.calls) == calls
+
+
 def test_revoke_deletes_the_session_bindings_with_their_uid() -> None:
     spy = SpyClient(
         {

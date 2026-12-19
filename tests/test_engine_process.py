@@ -18,9 +18,15 @@ import pytest
 from bladerunner import cchia
 from bladerunner.approval import sshsig
 from bladerunner.cchia import remote
-from bladerunner.controller.settings import CCHIA_INSTALLED, ConfigError, EngineSettings
+from bladerunner.controller.settings import (
+    CCHIA_INSTALLED,
+    ConfigError,
+    EngineSettings,
+    cchia_switch,
+)
 from bladerunner.engine.engine_process import build_engine
 from bladerunner.hunt.evidence import timeline
+from bladerunner.hunt.lifecycle import Event
 from tests.test_controller_processes import _engine_settings, _fields, _keys, _write
 from tests.test_events_schema_cchia import CCHIA_SCHEMAS
 
@@ -54,7 +60,6 @@ def _section(tmp_path: Path, **changes: object) -> dict[str, object]:
         "entry": str(skill / "scripts" / "cchia.py"),
         "before_deadline_s": 15,
         "after_deadline_s": 90,
-        "enabled": True,
         **changes,
     }
 
@@ -64,21 +69,43 @@ def _with_cchia(tmp_path: Path, section: object) -> EngineSettings:
     return EngineSettings.load(_write(tmp_path, "engine-cchia.json", {**base, "cchia": section}))
 
 
-def test_cchia_is_turned_off_by_one_value_of_its_section(tmp_path: Path) -> None:
-    runtime = build_engine(_with_cchia(tmp_path, _section(tmp_path, enabled=False)), load_key=_keys)
+ON = {"BLADERUNNER_CCHIA": "on"}
+
+
+@pytest.mark.parametrize("env", [{}, {"BLADERUNNER_CCHIA": "off"}])
+def test_a_session_with_cchia_off_says_so_in_its_evidence(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    """Off by configuration is its own event: neither a pass that failed (``cchia_unavailable``)
+    nor an assessment, and nothing in it can be read as "no findings"."""
+    runtime = build_engine(_with_cchia(tmp_path, _section(tmp_path)), load_key=_keys, env=env)
     assert not runtime.sessions.assessed
     assert runtime.handlers["status"]({})["cchia"] == "off"
-    for value in ("true", 1, None):  # nothing but a boolean, and the rest is checked all the same
-        with pytest.raises(ConfigError, match="cchia.enabled"):
-            _with_cchia(tmp_path, _section(tmp_path, enabled=value))
-    with pytest.raises(ConfigError):
-        _with_cchia(tmp_path, _section(tmp_path, enabled=False, before_deadline_s=0))
+    session = runtime.sessions.open(
+        namespace="agents", kind="Pod", name="agent-0", ttl=timedelta(minutes=5), opened_by="test"
+    )
+    session.apply(Event.ABORT, actor="test")
+    folder = Path(_engine_settings(tmp_path).evidence_dir) / session.info.session_id
+    found = [e for e in timeline(folder, source="session") if e["type"].startswith("cchia")]
+    assert [(e["type"], e["payload"]) for e in found] == [
+        ("cchia_off", {"status": "not_run", "reason": "disabled_by_configuration"})
+    ]
+
+
+def test_the_switch_takes_on_or_off_and_on_needs_the_section(tmp_path: Path) -> None:
+    for value in ("", "true", "ON", "1"):
+        with pytest.raises(ConfigError, match="BLADERUNNER_CCHIA"):
+            cchia_switch({"BLADERUNNER_CCHIA": value})
+    assert cchia_switch(ON) is True
+    assert cchia_switch({}) is cchia_switch({"BLADERUNNER_CCHIA": "off"}) is False
+    with pytest.raises(ConfigError, match="section"):
+        build_engine(_engine_settings(tmp_path), load_key=_keys, env=ON)
 
 
 def test_the_engine_hands_cchia_to_its_container_never_to_its_own_process(tmp_path: Path) -> None:
     """ADR-017 item 8: with a section the assessor is the container's. Without a granter no token
     comes, and the pass says so."""
-    runtime = build_engine(_with_cchia(tmp_path, _section(tmp_path)), load_key=_keys)
+    runtime = build_engine(_with_cchia(tmp_path, _section(tmp_path)), load_key=_keys, env=ON)
     assert runtime.sessions.assessed
     assert runtime.handlers["status"]({})["cchia"] == "on"
     assessor = runtime.sessions._assessor
@@ -176,7 +203,7 @@ def test_a_cchia_section_whose_schema_is_unusable_stops_the_engine(tmp_path: Pat
         json.dumps({"type": 3}), encoding="utf-8"
     )
     with pytest.raises(ValueError):
-        build_engine(_with_cchia(tmp_path, section), load_key=_keys)
+        build_engine(_with_cchia(tmp_path, section), load_key=_keys, env=ON)
 
 
 def _container_config(**changes: object) -> dict[str, object]:

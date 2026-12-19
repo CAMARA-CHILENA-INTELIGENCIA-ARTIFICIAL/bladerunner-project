@@ -228,7 +228,7 @@ def test_write_config_names_renames_every_config_without_building(
     configmaps = (system / "configmaps.yaml").read_text(encoding="utf-8")
     for prefix in module.CONFIGS:
         configmaps = module.config_name_pattern(prefix).sub(prefix, configmaps)
-    for name in ("controller.yaml", "granter.yaml", "actuator.yaml"):
+    for name in ("controller.yaml", "cchia/controller.yaml", "granter.yaml", "actuator.yaml"):
         path = system / name
         text = path.read_text(encoding="utf-8")
         for prefix in module.CONFIGS:
@@ -252,9 +252,9 @@ def test_write_config_names_renames_every_config_without_building(
             text = (system / mount).read_text(encoding="utf-8")
             assert name in text and prefix + "-0000000000" not in text
     # a second run changes nothing
-    before = {p.name: p.read_bytes() for p in system.iterdir()}
+    before = {p: p.read_bytes() for p in system.rglob("*.yaml")}
     assert module.main(["--write-config-names"]) == 0
-    assert {p.name: p.read_bytes() for p in system.iterdir()} == before
+    assert {p: p.read_bytes() for p in system.rglob("*.yaml")} == before
 
 
 def test_a_new_config_content_gets_a_new_name_in_both_manifests() -> None:

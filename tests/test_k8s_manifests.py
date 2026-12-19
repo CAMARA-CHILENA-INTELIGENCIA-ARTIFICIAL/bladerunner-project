@@ -11,9 +11,12 @@ test of batch c4a2."""
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import re
+import shutil
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -85,6 +88,28 @@ def _huntable() -> list[str]:
 
 def _pod(deployment: str) -> dict[str, Any]:
     return _named("Deployment", deployment)["spec"]["template"]["spec"]
+
+
+def _pod_with_cchia(deployment: str) -> dict[str, Any]:
+    """``_pod`` with the ``cchia`` component: kustomize's strategic merge, for what it uses."""
+    short = deployment.removeprefix("bladerunner-")
+    patch = yaml.safe_load((SYSTEM / "cchia" / f"{short}.yaml").read_text(encoding="utf-8"))
+    assert patch["metadata"]["name"] == deployment
+    changes = patch["spec"]["template"]["spec"]
+    assert set(changes) <= {"containers", "volumes"}
+    spec = copy.deepcopy(_pod(deployment))
+    by_name = {c["name"]: c for c in spec["containers"]}
+    for change in changes["containers"]:
+        if change["name"] not in by_name:
+            spec["containers"].append(change)
+            continue
+        assert set(change) <= {"name", "env", "volumeMounts"}
+        for field in ("env", "volumeMounts"):
+            if field in change:
+                container = by_name[change["name"]]
+                container[field] = [*container.get(field, []), *change[field]]
+    spec["volumes"] += changes.get("volumes", [])
+    return spec
 
 
 def _containers(spec: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -632,8 +657,6 @@ def test_every_policy_file_is_mounted_as_a_regular_file() -> None:
     (volume,) = [v for v in spec["volumes"] if v["name"] == "policy"]
     paths = sorted(item["path"] for item in volume["configMap"]["items"])
     for container in spec["containers"]:
-        if container["name"] == "cchia":
-            continue  # it reads no policy: CCHIA_MOUNTS
         mounts = [m for m in container["volumeMounts"] if m["name"] == "policy"]
         assert sorted(m.get("subPath", "") for m in mounts) == paths, container["name"]
         for mount in mounts:
@@ -1473,7 +1496,7 @@ CCHIA_MOUNTS = {
 
 def test_the_cchia_container_holds_no_token_no_key_no_signer_and_no_evidence() -> None:
     """The exact list of what it mounts: anything else, whatever its name, fails here."""
-    spec = _pod("bladerunner-controller")
+    spec = _pod_with_cchia("bladerunner-controller")
     volumes = {v["name"]: v for v in spec["volumes"]}
     cchia = _container(spec, "cchia")
     mounts = {name: m.get("readOnly", False) for name, m in _volume_mounts(cchia).items()}
@@ -1495,7 +1518,7 @@ def test_the_cchia_container_holds_no_token_no_key_no_signer_and_no_evidence() -
 
 
 def test_the_cchia_container_is_restricted_and_bounded() -> None:
-    spec = _pod("bladerunner-controller")
+    spec = _pod_with_cchia("bladerunner-controller")
     cchia = _container(spec, "cchia")
     assert cchia["securityContext"] == {
         "runAsUser": 10003,
@@ -1546,13 +1569,77 @@ def test_the_cchia_container_is_restricted_and_bounded() -> None:
     assert _quantity(cchia["resources"]["limits"]["memory"]) >= sum(sizes.values()) + 512 * 2**20
 
 
-def test_the_manifests_have_one_switch_for_cchia() -> None:
-    """``enabled`` of the engine's ``cchia`` section, whichever value the project ships."""
-    text = (SYSTEM / "configmaps.yaml").read_text(encoding="utf-8")
-    assert len(re.findall(r'"enabled": (?:true|false)\b', text)) == 1
-    engine = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
-    assert type(engine["cchia"]["enabled"]) is bool
-    assert "enabled" not in (SYSTEM / "controller.yaml").read_text(encoding="utf-8")
+def test_cchia_is_off_as_shipped_its_container_does_not_run_and_nothing_is_granted() -> None:
+    """The lead maintainer's decision of 2026-12-19 (ADR-017, amendment 2)."""
+    kustomization = yaml.safe_load((SYSTEM / "kustomization.yaml").read_text(encoding="utf-8"))
+    assert kustomization["components"] == []
+    spec = _pod("bladerunner-controller")
+    assert [c["name"] for c in spec["containers"]] == ["controller", "engine"]
+    assert not {v["name"] for v in spec["volumes"]} & set(CCHIA_MOUNTS)
+    for pod in (spec, _pod("bladerunner-granter")):
+        for container in _containers(pod):
+            assert "env" not in container, container["name"]  # the switch: absent is off
+
+
+def test_one_line_of_the_kustomization_turns_cchia_on() -> None:
+    """The component adds the container and tells the engine and the granter, all or nothing."""
+    component = yaml.safe_load((SYSTEM / "cchia/kustomization.yaml").read_text(encoding="utf-8"))
+    assert component["kind"] == "Component"
+    assert sorted(p["path"] for p in component["patches"]) == ["controller.yaml", "granter.yaml"]
+    on = [{"name": "BLADERUNNER_CCHIA", "value": "on"}]
+    spec = _pod_with_cchia("bladerunner-controller")
+    assert {c["name"]: c.get("env") for c in spec["containers"]} == {
+        **{"controller": None, "engine": on, "cchia": None}
+    }
+    (granter,) = _pod_with_cchia("bladerunner-granter")["containers"]
+    assert granter["env"] == on
+    # Nothing else changes: without what it adds, each pod is the shipped one.
+    for name in ("bladerunner-controller", "bladerunner-granter"):
+        shipped, patched = _pod(name), _pod_with_cchia(name)
+        for container in shipped["containers"]:
+            found = _container(patched, container["name"])
+            added = {m["name"] for m in found.get("volumeMounts", [])} & set(CCHIA_MOUNTS)
+            assert added == (
+                {"cchia-socket", "cchia-output"} if found["name"] == "engine" else set()
+            )
+            kept = [m for m in found["volumeMounts"] if m["name"] not in CCHIA_MOUNTS]
+            assert {**found, "env": None, "volumeMounts": kept} == {**container, "env": None}
+        kept = [v for v in patched["volumes"] if v["name"] not in CCHIA_MOUNTS]
+        assert kept == shipped["volumes"]
+
+
+def test_kustomize_renders_both_ways(tmp_path: Path) -> None:
+    kubectl = shutil.which("kubectl")
+    if kubectl is None:
+        pytest.skip("needs kubectl")
+    shutil.copytree(SYSTEM, tmp_path / "base")
+    for components in ([], ["../base/cchia"]):  # as deploy/kind/up.sh turns it on
+        overlay = tmp_path / f"overlay{len(components)}"
+        overlay.mkdir()
+        image = {"name": "bladerunner", "newName": "bladerunner", "digest": "sha256:" + "1" * 64}
+        text = yaml.safe_dump(
+            {"resources": ["../base"], "components": components, "images": [image]}
+        )
+        (overlay / "kustomization.yaml").write_text(text, encoding="utf-8")
+        done = subprocess.run(
+            [kubectl, "kustomize", str(overlay)], capture_output=True, text=True, encoding="utf-8"
+        )
+        assert done.returncode == 0, done.stderr
+        rendered = [d for d in yaml.safe_load_all(done.stdout) if d["kind"] == "Deployment"]
+        pods = {d["metadata"]["name"]: d["spec"]["template"]["spec"] for d in rendered}
+        for name, expected in (
+            (n, (_pod_with_cchia if components else _pod)(n))
+            for n in ("bladerunner-controller", "bladerunner-granter")
+        ):
+            for container in expected["containers"]:
+                found = dict(_container(pods[name], container["name"]))
+                assert found.pop("image") == "bladerunner@sha256:" + "1" * 64
+                expected_one = {k: v for k, v in container.items() if k != "image"}
+                key = {"volumeMounts": sorted(found.pop("volumeMounts"), key=str)}
+                wanted = {"volumeMounts": sorted(expected_one.pop("volumeMounts"), key=str)}
+                assert found == expected_one and key == wanted, container["name"]
+            assert len(pods[name]["containers"]) == len(expected["containers"])
+            assert sorted(pods[name]["volumes"], key=str) == sorted(expected["volumes"], key=str)
 
 
 def test_the_engines_cchia_section_names_its_container() -> None:
@@ -1560,7 +1647,7 @@ def test_the_engines_cchia_section_names_its_container() -> None:
 
     engine = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
     config = json.loads(_config("bladerunner-cchia-config")["data"]["config.json"])
-    spec = _pod("bladerunner-controller")
+    spec = _pod_with_cchia("bladerunner-controller")
     cchia, section = _container(spec, "cchia"), engine["cchia"]
     assert section["container_uid"] == cchia["securityContext"]["runAsUser"]
     assert config["engine_uid"] == _container(spec, "engine")["securityContext"]["runAsUser"]
