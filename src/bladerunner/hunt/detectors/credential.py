@@ -19,8 +19,9 @@ folder name only above a known path (``cp -r kubernetes.io`` from ``/var/run/sec
 read as an access. The text of a URL (``http://host:8080/v1/x``) is never joined with the folder;
 the rest of its item is. A path
 names a credential or a honeytoken when it is that path, under it, or a folder above it (copying
-or searching a folder reads what is in it), except ``/`` and ``/var``, which are a gap. A path without a normal form, a relative piece that
-cannot be resolved and could end in a known path, a known path inside an item it cannot split,
+or searching a folder reads what is in it), except ``/`` and ``/var``, which are a gap. A path
+without a normal form, a relative piece that cannot be resolved and could end in a known path, a
+known path inside an item it cannot split,
 a redacted item (``argv_redacted``) and a wrapper or interpreter whose command it cannot read
 (``command.resolve``) are no answer: gaps, never ``not_detected``. Without a ``cwd``, even
 ``kubectl get serviceaccount/default`` is a gap: it cannot be told from ``serviceaccount/token``

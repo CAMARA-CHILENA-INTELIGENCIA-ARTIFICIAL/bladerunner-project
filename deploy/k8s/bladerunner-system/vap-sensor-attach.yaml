@@ -33,8 +33,10 @@
 #   pod's memory; one per pod bounds that, also for a compromised controller's unsigned
 #   open/close loop (W1, ADR-014 amendment of 2026-12-13).
 # - go to a namespace that enforces the restricted Pod Security Standard, where no workload runs as
-#   root or adds a capability, so none can take the sensor's uid to silence and impersonate it
-#   (W2; the controller also refuses a pod whose containers do not declare a safe uid and gid).
+#   root or adds a capability, so none can change to the sensor's uid to silence and impersonate
+#   it (W2; the controller also refuses a pod whose containers do not declare a safe uid and gid).
+#   A container that declares uid 61000 itself is not stopped here: this policy matches only the
+#   controller, so keeping that uid free is a rule of the deployment (SECURITY.md).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

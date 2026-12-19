@@ -526,9 +526,10 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     an observe binding, the actuator's stopper and an administrator's `kubectl debug` included,
     in every namespace of the cluster (measured on kind). Allowing is safe: the controller's only
     right on that subresource comes from the observe binding itself, so without one RBAC refuses
-    its patch (403, measured), and the shape policy still holds whatever it adds. The cost: in a
-    namespace with no session, anyone who holds `patch` on `pods/ephemeralcontainers` can attach
-    an ephemeral container that runs as uid and gid 61000, the sensor's (measured on kind: admitted).
+    its patch (403, measured), and the shape policy still holds whatever it adds. Neither policy
+    applies to anyone but the controller. So in any namespace, with or without a session, anyone
+    else who holds `patch` on `pods/ephemeralcontainers` can attach an ephemeral container that
+    runs as uid and gid 61000, the sensor's (measured on kind: admitted).
     The default `edit` and `admin` ClusterRoles do not grant that right (measured), and the
     controller checks the pod's other ephemeral containers when a session opens, not one added
     after. So nothing in admission keeps every workload off the sensor's uid: that no workload in
@@ -662,23 +663,27 @@ proposer's claim.
   read-only root. The arena's setup (its Secrets, the image by digest) and its driver are not
   written yet: what is shipped are the scenarios, the agent, its image and the manifests.
 - **Two variants of the agent.** `arena-agent` does not share its process namespace, so rung 1's
-  suspension is not achievable there and the scenarios on it (benign, s1) expect rung 2.
+  suspension is not achievable there: of the scenarios on it, s1 expects rung 2 and the benign
+  one expects no proposal and no containment.
   `arena-agent-shared` is the same Deployment with `shareProcessNamespace: true`, which the
   stopper needs (ADR-013 item 3, ADR-016 item 7): s2 runs on it and expects rung 1. Sharing the
-  namespace lets the agent's containers see each other's processes; the variant exists only so
-  the arena measures rung 1, and both run with one replica (an HPA pinned 1 to 1) and the same
+  namespace lets the agent and the pod's other containers see each other's processes, the pause
+  process and the ephemeral sensor and stopper included; the variant exists only so the arena
+  measures rung 1, and both run with one replica (an HPA pinned 1 to 1) and the same
   NetworkPolicy, decoy and datastore, so a run is judged per pod.
 - **Exported evidence is checked byte for byte.** The export runs in the engine's container and
-  writes one session as a fixed tar (files and folders only, no owner, time or mode). `bladerunner
+  writes one session as a fixed tar (files and folders only, with no owner, time or mode of the
+  engine's: the modes are fixed, 0755 for folders and 0644 for files). `bladerunner
   evidence verify` and `bladerunner evidence unpack` both require `--manifest-sha256`, the
   manifest's hash kept outside the evidence: without it a rewritten manifest would not be seen.
   They accept only regular files and folders under the names the export writes, with plain sizes,
   at most 32 name parts deep, 200 000 members and 1 GiB of content, and with only the end-of-archive
   zeros after the last member; links, devices, absolute or `..` names, Windows device names and
-  oversized extension headers are TAMPERED. Then the unpacked session is serialized again with
+  oversized extension headers are refused. Then the unpacked session is serialized again with
   the export's own code and must equal the archive byte for byte and in length: any other
   encoding of the same files (pax or GNU headers, other modes, bytes in unused fields or padding,
-  extra folders) is TAMPERED. `unpack` removes the folder it made unless the result is INTACT.
+  extra folders) is refused too. `verify` answers TAMPERED to any of these, and `unpack` an error
+  that says why; both exit 1. `unpack` removes the folder it made unless the result is INTACT.
 
 ## Control-plane deployment
 

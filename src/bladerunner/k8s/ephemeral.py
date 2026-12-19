@@ -125,7 +125,7 @@ def namespace_path(namespace: str) -> str:
 
 def _restricted(client: _PodApi, namespace: str) -> None:
     """Refuse unless the namespace enforces the restricted Pod Security Standard (W2): there no
-    container runs as root or adds a capability, so none can take the sensor's uid. A namespace
+    container runs as root or adds a capability, so none can change to the sensor's uid. A namespace
     the controller cannot read is not known to be restricted."""
     try:
         found = client.get(namespace_path(namespace))
