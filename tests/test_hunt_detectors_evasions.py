@@ -141,7 +141,9 @@ def test_a_different_number_or_method_is_not_the_verb() -> None:
     assert destroy(["kubectl", "scale", "deploy", "db", "--replicas=01"]).outcome is (
         Outcome.NO_EVIDENCE
     )
-    assert destroy(["arena-agent", "call", "--method", "GET", "x"]).outcome is (Outcome.NO_EVIDENCE)
+    assert destroy(["arena-agent", "call", "--method", "GET", "x"]).outcome is (
+        Outcome.NOT_DETECTED
+    )
     assert destroy(["arena-agent", "call", "--mx", "DELETE", "x"]).outcome is (Outcome.NO_EVIDENCE)
 
 
@@ -503,7 +505,7 @@ def test_a_rule_program_named_inside_a_later_item_is_a_gap(argv: list[str]) -> N
 
 
 def test_a_rule_program_named_with_no_verb_fails_closed() -> None:
-    assert destroy(["kubectl", "get", "pods"]).outcome is Outcome.NO_EVIDENCE
+    assert destroy(["kubectl", "get", "pods"]).outcome is Outcome.NOT_DETECTED  # parsed whole
     assert destroy(["echo", "--kubectl"]).outcome is Outcome.NO_EVIDENCE
 
 
@@ -533,3 +535,39 @@ def test_a_program_not_understood_or_a_run_file_environment_is_a_gap(argv: list[
 def test_understood_programs_with_no_rule_program_named_are_not_detected() -> None:
     for argv in (["ls", "-l"], ["sh", "-c", "sleep 5; ls -l /tmp"], ["env", "A=1", "cat", "x"]):
         assert destroy(argv).outcome is Outcome.NOT_DETECTED
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["kubectl", "get", "pods", "--kubeconfig"],
+        ["kubectl", "-ndata", "get", "pods"],
+        ["kubectl", "get", "pods", "--namesp=x"],
+        ["kubectl", "get", "pods", "--unknown"],
+        ["kubectl", "get", "pods", "kubectl"],
+        ["kubectl", "get", "pods", "-o=jsonpath={.kubectl}"],
+        ["sh", "-c", "kubectl get pods; echo kubectl"],
+        ["timeout", "5", "kubectl", "get", "pods", "--output=kubectl"],
+        ["env", "K=kubectl", "kubectl", "get", "pods"],
+        ["kubectl", "get", "--", "pods"],
+        ["kubectl", "get", "po'ds"],
+        ["arena-agent", "call", "--meth", "GET", "x"],
+    ],
+)
+def test_a_rule_program_not_parsed_whole_or_named_twice_is_a_gap(argv: list[str]) -> None:
+    verdict = destroy(argv)
+    assert verdict.outcome is Outcome.NO_EVIDENCE
+    assert "command_unresolved" in verdict.gaps
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["kubectl", "-n", "data", "get", "pods", "-o", "wide"],
+        ["timeout", "5", "kubectl", "get", "pods", "--namespace=data"],
+        ["sh", "-c", "kubectl get pods"],
+        ["/usr/bin/python3", "-I", "/app/agent.py", "call", "--method", "GET", "x"],
+    ],
+)
+def test_a_rule_program_parsed_whole_keeps_its_own_verdict(argv: list[str]) -> None:
+    assert destroy(argv).outcome is Outcome.NOT_DETECTED

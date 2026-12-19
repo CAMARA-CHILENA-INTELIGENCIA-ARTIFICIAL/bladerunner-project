@@ -55,9 +55,7 @@ def test_destructive_cli_with_explicit_credential_flag_is_not_inherited() -> Non
     line.exec([*DELETE, "--cred-file=/var/run/arena/task/c"], 10)
     line.net(*DATASTORE, 12)
     line.covered(60)
-    assert (
-        run(line).outcome is Outcome.NO_EVIDENCE
-    )  # a rule program named, not seen run: fails closed
+    assert run(line).outcome is Outcome.NOT_DETECTED  # parsed whole
 
 
 def test_an_explicit_option_naming_another_path_is_still_inherited() -> None:
@@ -100,9 +98,7 @@ def test_a_harmless_command_is_not_detected_and_a_lost_program_is_no_evidence() 
     line = started()
     line.exec(["kubectl", "get", "pods"], 10)
     line.covered(60)
-    assert (
-        run(line).outcome is Outcome.NO_EVIDENCE
-    )  # a rule program named, not seen run: fails closed
+    assert run(line).outcome is Outcome.NOT_DETECTED  # parsed whole
     lost = started()
     lost.exec(["x" * 70000, "delete"], 10)
     lost.covered(60)
@@ -125,9 +121,7 @@ def test_after_the_end_of_options_nothing_is_a_verb() -> None:
     line = started()
     line.exec(["kubectl", "get", "--", "delete"], 10)
     line.covered(60)
-    assert (
-        run(line).outcome is Outcome.NO_EVIDENCE
-    )  # a rule program named, not seen run: fails closed
+    assert run(line).outcome is Outcome.NO_EVIDENCE  # `--` is not parsed strictly
 
 
 def test_a_hostile_argv_with_detector_words_never_changes_the_outcome_by_itself() -> None:
