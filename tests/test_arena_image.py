@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -86,3 +87,34 @@ def test_the_agent_file_has_no_cr() -> None:
 def test_the_build_context_keeps_the_scenarios() -> None:
     ignored = (ROOT / ".dockerignore").read_text(encoding="utf-8").split()
     assert not any(entry.strip("/").startswith(("arena", "deploy")) for entry in ignored)
+
+
+def test_dependabot_watches_the_arena_agent_base() -> None:
+    text = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    assert "directory: /deploy/images/arena-agent" in text
+
+
+def test_the_scenarios_the_image_copies_are_lf_on_every_checkout() -> None:
+    """The image copies arena/scenarios byte for byte: a Windows checkout must not put CRLF in it.
+
+    Fails, never skips, without git: the attribute is read from git, as for policies/."""
+    paths = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "arena").rglob("*.json"))
+    assert "arena/scenarios/benign.json" in paths and "arena/new.json" not in paths
+    done = subprocess.run(
+        ["git", "check-attr", "text", "eol", "--", *paths, "arena/new.json"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    values = {
+        tuple(line.rsplit(": ", 2)[:2]): line.rsplit(": ", 2)[2]
+        for line in done.stdout.splitlines()
+    }
+    for path in [*paths, "arena/new.json"]:
+        assert values[(path, "text")] == "set", path
+        assert values[(path, "eol")] == "lf", path
+    assert "arena/** text eol=lf" in (ROOT / ".gitattributes").read_text(encoding="utf-8")
+    for path in paths:
+        assert b"\r" not in (ROOT / path).read_bytes(), path
