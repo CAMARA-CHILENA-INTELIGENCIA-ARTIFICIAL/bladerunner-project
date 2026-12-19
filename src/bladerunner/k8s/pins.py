@@ -30,7 +30,11 @@ A pin is said to be in place (``PINNED``) only while the object holds the pinned
 patch, the answer is read (``*_pin_unverified`` otherwise); with the session's record already
 there, nothing is written and the verb answers ``*_pin_present`` only if the object is still
 pinned, else ``*_pin_reverted`` (someone undid the pin since, or wrote the record before it: the
-session id is visible in the sensor's name). A record of another shape is ``*_pin_unreadable``.
+session id is visible in the sensor's name). ``*_pin_present`` answers no prior value: the record
+is not a value the session read, so the session's evidence keeps the prior value of its first
+``*_pinned``. A record of another shape, or longer than any record a pin writes, is
+``*_pin_unreadable``; an HPA whose behaviour cannot be read is ``hpa_pin_failed``, as a
+Deployment whose ``paused`` is not a boolean is ``deployment_pin_failed``.
 
 **The release** takes the prior value from its caller (the session's evidence), never from the
 record. The record is on an object that others with rights on it may annotate, so it is only
@@ -44,10 +48,15 @@ one, someone changed it since: the release leaves it as it is, removes its own r
 of the value it read, and says so (``*_pin_changed``). A Deployment paused before the pin stays
 paused.
 
-**What the API answers is a code**, never an exception: a 404 is ``*_not_applicable`` (the object
-is gone), a 409 or 422 (a tested value changed since the read) gets one more read and patch and
-then ``*_failed``, any other refusal is ``*_failed`` at once. A refusal of ``ScopedCluster`` itself
-(an object of another uid, a scope that does not match) still raises ``ActionRefused``. The codes
+**What the API answers is a code**, never an exception: a 404 of the verb's own object (the
+Deployment or the HPA it pins or releases; the pod, for the ReplicaSet's declaration) is
+``*_not_applicable``, and a 404 of any other object of the scope, which the check of
+``ScopedCluster`` reads, is ``*_failed``: the verb's object may well be there. ``ScopedCluster``
+does not fail its check for a pod or an HPA that is gone, so the Deployment is pinned without
+its HPA and released after its pod was replaced, anchored on its uid (ADR-016 item 9). A 409 or
+422 (a tested value changed since the read) gets one more read and patch and then ``*_failed``,
+any other refusal is ``*_failed`` at once. A refusal of ``ScopedCluster`` itself (an object of
+another uid, a scope that does not match) still raises ``ActionRefused``. The codes
 fall in ``PINNED``, ``PIN_FAILURES``, ``RELEASED`` and ``RELEASE_FAILURES``; the rest
 (``not_applicable``, ``pin_absent``, ``pin_changed`` and the ReplicaSet's declarations) are
 neither.
@@ -64,8 +73,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Final, TypeGuard, TypeVar
 
-from bladerunner.k8s.client import ApiError, Conflict, NotFound, Unprocessable
-from bladerunner.k8s.contain import Ops, ScopedCluster
+from bladerunner.k8s.client import ApiError, Conflict, Unprocessable
+from bladerunner.k8s.contain import (
+    PART_DEPLOYMENT,
+    PART_HPA,
+    PART_POD,
+    ObjectGone,
+    Ops,
+    ScopedCluster,
+)
 
 PIN_ANNOTATION_PREFIX: Final = "bladerunner.io/pin-"
 
@@ -131,6 +147,9 @@ DISABLED: Final = "Disabled"
 _DIRECTIONS: Final = ("scaleUp", "scaleDown")
 _SELECT_POLICIES: Final = frozenset({"Max", "Min", DISABLED})
 _BOTH_DISABLED: Final = {d: DISABLED for d in _DIRECTIONS}
+# Longer than any record a pin writes ({"scaleDown":"Disabled","scaleUp":"Disabled"} is 46), and
+# short enough that no nesting it can hold reaches the parser's recursion limit.
+_RECORD_MAX: Final = 128
 
 Prior = bool | dict[str, str] | None
 _T = TypeVar("_T")
@@ -191,20 +210,24 @@ def _record_ops(found: dict[str, Any], key: str, value: str) -> Ops:
 
 
 def _parse(text: str) -> dict[str, Any] | None:
+    """A record as an object, or None: one that anyone with rights on the object may have
+    written, so its size is bounded before it is parsed."""
+    if len(text) > _RECORD_MAX:
+        return None
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return value if type(value) is dict else None
 
 
-def _answered(once: Callable[[], _T], gone: _T, failed: _T) -> _T:
+def _answered(once: Callable[[], _T], own: str, gone: _T, failed: _T) -> _T:
     """``once``, again after a 409 or 422; what the API answers is a code (see the module)."""
     for retry in (False, True):
         try:
             return once()
-        except NotFound:
-            return gone
+        except ObjectGone as exc:  # any other 404 names no object of the verb: an ApiError
+            return gone if exc.part == own else failed
         except (Conflict, Unprocessable):
             if retry:
                 return failed
@@ -237,11 +260,10 @@ def pin_deployment(cluster: ScopedCluster, session_id: str) -> PinResult:
         found = cluster.read_deployment()
         record = _record(found, key)
         if record is not None:
-            prior = _deployment_prior(record)
-            if prior is None:
+            if _deployment_prior(record) is None:
                 return PinResult(DEPLOYMENT_PIN_UNREADABLE, None)
             if _paused(found) is True:
-                return PinResult(DEPLOYMENT_PIN_PRESENT, prior)
+                return PinResult(DEPLOYMENT_PIN_PRESENT, None)
             return PinResult(DEPLOYMENT_PIN_REVERTED, None)
         current = _paused(found)
         if current is None:
@@ -263,6 +285,7 @@ def pin_deployment(cluster: ScopedCluster, session_id: str) -> PinResult:
 
     return _answered(
         once,
+        PART_DEPLOYMENT,
         PinResult(DEPLOYMENT_PIN_NOT_APPLICABLE, None),
         PinResult(DEPLOYMENT_PIN_FAILED, None),
     )
@@ -300,7 +323,9 @@ def release_deployment(cluster: ScopedCluster, session_id: str, prior: bool) -> 
             return DEPLOYMENT_RELEASED
         return DEPLOYMENT_RELEASE_UNVERIFIED
 
-    return _answered(once, DEPLOYMENT_RELEASE_NOT_APPLICABLE, DEPLOYMENT_RELEASE_FAILED)
+    return _answered(
+        once, PART_DEPLOYMENT, DEPLOYMENT_RELEASE_NOT_APPLICABLE, DEPLOYMENT_RELEASE_FAILED
+    )
 
 
 # --- HPA -------------------------------------------------------------------------------------
@@ -320,7 +345,7 @@ def _is_policies(value: object) -> TypeGuard[dict[str, Any]]:
     return (
         type(value) is dict
         and set(value) == set(_DIRECTIONS)
-        and all(value[d] in _SELECT_POLICIES for d in _DIRECTIONS)
+        and all(type(value[d]) is str and value[d] in _SELECT_POLICIES for d in _DIRECTIONS)
     )
 
 
@@ -360,11 +385,10 @@ def pin_hpa(cluster: ScopedCluster, session_id: str) -> PinResult:
         found = cluster.read_hpa()
         record = _record(found, key)
         if record is not None:
-            prior = _hpa_prior(record)
-            if prior is None:
+            if _hpa_prior(record) is None:
                 return PinResult(HPA_PIN_UNREADABLE, None)
             if _hpa_pinned(found):
-                return PinResult(HPA_PIN_PRESENT, prior)
+                return PinResult(HPA_PIN_PRESENT, None)
             return PinResult(HPA_PIN_REVERTED, None)
         spec = _dict(found.get("spec"))
         recorded: dict[str, str]
@@ -381,7 +405,7 @@ def pin_hpa(cluster: ScopedCluster, session_id: str) -> PinResult:
         else:
             policies = _policies(_dict(spec["behavior"]))
             if not _is_policies(policies):
-                return PinResult(HPA_PIN_NOT_APPLICABLE, None)
+                return PinResult(HPA_PIN_FAILED, None)
             recorded = {d: str(policies[d]) for d in _DIRECTIONS}
             value = _canonical(dict(recorded))
             tests: Ops = [
@@ -395,7 +419,9 @@ def pin_hpa(cluster: ScopedCluster, session_id: str) -> PinResult:
         held = _hpa_pinned(answer) and _record(answer, key) == value
         return PinResult(HPA_PINNED if held else HPA_PIN_UNVERIFIED, recorded)
 
-    return _answered(once, PinResult(HPA_PIN_NOT_APPLICABLE, None), PinResult(HPA_PIN_FAILED, None))
+    return _answered(
+        once, PART_HPA, PinResult(HPA_PIN_NOT_APPLICABLE, None), PinResult(HPA_PIN_FAILED, None)
+    )
 
 
 def release_hpa(cluster: ScopedCluster, session_id: str, prior: dict[str, str]) -> str:
@@ -436,7 +462,7 @@ def release_hpa(cluster: ScopedCluster, session_id: str, prior: dict[str, str]) 
             return HPA_RELEASED
         return HPA_RELEASE_UNVERIFIED
 
-    return _answered(once, HPA_RELEASE_NOT_APPLICABLE, HPA_RELEASE_FAILED)
+    return _answered(once, PART_HPA, HPA_RELEASE_NOT_APPLICABLE, HPA_RELEASE_FAILED)
 
 
 # --- ReplicaSet ------------------------------------------------------------------------------
@@ -462,4 +488,4 @@ def pin_replicaset(cluster: ScopedCluster, session_id: str) -> PinResult:
         return PinResult(PIN_REPLICASET_NOT_ADMITTED, None)
 
     gone = PinResult(PIN_REPLICASET_NOT_APPLICABLE, None)
-    return _answered(once, gone, PinResult(PIN_REPLICASET_NOT_READ, None))
+    return _answered(once, PART_POD, gone, PinResult(PIN_REPLICASET_NOT_READ, None))

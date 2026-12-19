@@ -765,8 +765,12 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
     one of the four classes or among those the module declares as neither."""
     from bladerunner.k8s.actuator import Outcome
 
-    codes = {v for k, v in vars(pins).items() if k.isupper() and type(v) is str and k != "DISABLED"}
-    codes -= {pins.PIN_ANNOTATION_PREFIX}
+    names = {"DISABLED", "PIN_ANNOTATION_PREFIX"}  # and the parts of the scope it imports
+    codes = {
+        v
+        for k, v in vars(pins).items()
+        if k.isupper() and type(v) is str and k not in names and not k.startswith("PART_")
+    }
     assert len(codes) == 32
     for code in codes:
         assert re.fullmatch(r"(deployment|hpa|pin_replicaset)_[a-z]+(_[a-z]+)*", code), code

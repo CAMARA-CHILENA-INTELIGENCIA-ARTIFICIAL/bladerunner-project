@@ -16,7 +16,12 @@ the uid of the pod is read right before. It offers no list, no other path and no
      names, that one's is the Deployment, and the HPA scales that Deployment; the order names no
      owner that is not there, nor leaves one out (``scope_mismatch``). A pod with another uid is
      ``target_recreated``. In the wide isolation form the order's hash is the ReplicaSet's
-     ``pod-template-hash`` label, never read from its name.
+     ``pod-template-hash`` label, never read from its name. A pod or an HPA the API no longer
+     has (404) is not a failure of the check: a release names what was applied, so it works
+     after the pod was replaced (ADR-016 item 9), and the Deployment's pin does not depend on its
+     HPA. What is gone cannot be written either (its read and its write answer 404), and every
+     object that is there is still checked, by its name and uid, with its links. A ReplicaSet
+     or a Deployment that is gone fails the check: without it the scope cannot be checked.
 
    Neither check changes anything, so a refusal here leaves nothing applied. It is final, as is a
    check that fails for any other reason: a hook that swallows it and tries again gets the same
@@ -36,6 +41,9 @@ the uid of the pod is read right before. It offers no list, no other path and no
 6. A failed check, any other refusal of its own (an owner the order does not name, an object
    with another uid) and a write the API server refused are told to ``refused``, so a hook that swallows it cannot report a success
    when nothing was written.
+7. A 404 is ``ObjectGone``, which names the object of the scope that answered it (``PART_POD``,
+   ``PART_REPLICASET``, ``PART_DEPLOYMENT`` or ``PART_HPA``): the one a hook asked for, or another
+   one that the check read.
 
 A call already sent when the deadline passes is not cut: each step of it (the connection, the TLS
 handshake, each read) may wait for the client's own timeout (``ACTUATOR_CLIENT_TIMEOUT_S``).
@@ -46,7 +54,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Protocol
 
-from bladerunner.k8s.client import ApiError, Conflict
+from bladerunner.k8s.client import ApiError, Conflict, NotFound
 from bladerunner.k8s.contain_scope import (
     MALFORMED,
     TARGET_RECREATED,
@@ -81,10 +89,10 @@ RIGHTS_UNKNOWN: Final = "rights_unknown"
 SCOPE_MISMATCH: Final = "scope_mismatch"
 NOT_IN_SCOPE: Final = "not_in_scope"  # the hook asked for an owner the order does not name
 
-_POD: Final = "pod"
-_REPLICASET: Final = "replicaset"
-_DEPLOYMENT: Final = "deployment"
-_HPA: Final = "hpa"
+PART_POD: Final = "pod"
+PART_REPLICASET: Final = "replicaset"
+PART_DEPLOYMENT: Final = "deployment"
+PART_HPA: Final = "hpa"
 _PATCH_OPS: Final = frozenset({"add", "remove", "replace", "test"})
 
 Ops = list[dict[str, object]]
@@ -96,6 +104,14 @@ class ActionRefused(Exception):
     def __init__(self, detail: str) -> None:
         super().__init__(detail)
         self.detail = detail
+
+
+class ObjectGone(NotFound):
+    """A 404 of the object of the scope that ``part`` names (see the module)."""
+
+    def __init__(self, part: str, method: str) -> None:
+        super().__init__(404, method)
+        self.part = part
 
 
 class ContainClient(Protocol):
@@ -158,14 +174,23 @@ def _check_controller(found: object, kind: str, named: OrderObject | None) -> No
         raise ActionRefused(SCOPE_MISMATCH)
 
 
+def _present(read: Callable[[str], dict[str, Any]], part: str) -> dict[str, Any] | None:
+    """``part`` as read, or None when the API no longer has it."""
+    try:
+        return read(part)
+    except ObjectGone:
+        return None
+
+
 def _check_scope(
     read: Callable[[str], dict[str, Any]], scope: OrderScope, isolation: OrderIsolation
 ) -> None:
-    pod = read(_POD)
-    _check_controller(pod, "ReplicaSet", scope.replicaset)
+    pod = _present(read, PART_POD)
+    if pod is not None:
+        _check_controller(pod, "ReplicaSet", scope.replicaset)
     if scope.replicaset is None:
         return
-    replicaset = read(_REPLICASET)
+    replicaset = read(PART_REPLICASET)
     _check_controller(replicaset, "Deployment", scope.deployment)
     if isolation.form == WIDE:
         labels = metadata_of(replicaset).get("labels")
@@ -173,8 +198,11 @@ def _check_scope(
             raise ActionRefused(SCOPE_MISMATCH)
     if scope.deployment is None:
         return
-    read(_DEPLOYMENT)
-    if scope.hpa is not None and not scales_deployment(read(_HPA), scope.deployment.name):
+    read(PART_DEPLOYMENT)
+    if scope.hpa is None:
+        return
+    hpa = _present(read, PART_HPA)
+    if hpa is not None and not scales_deployment(hpa, scope.deployment.name):
         raise ActionRefused(SCOPE_MISMATCH)
 
 
@@ -198,26 +226,29 @@ class ScopedCluster:
             raise ValueError("the order names no scope")
         namespace = order.target.namespace
         objects: dict[str, tuple[str, OrderObject]] = {
-            _POD: (pod_path(namespace, scope.pod.name), scope.pod)
+            PART_POD: (pod_path(namespace, scope.pod.name), scope.pod)
         }
         if scope.replicaset is not None:
             name = scope.replicaset.name
-            objects[_REPLICASET] = (apps_path(namespace, "replicasets", name), scope.replicaset)
+            objects[PART_REPLICASET] = (apps_path(namespace, "replicasets", name), scope.replicaset)
         if scope.deployment is not None:
             name = scope.deployment.name
-            objects[_DEPLOYMENT] = (apps_path(namespace, "deployments", name), scope.deployment)
+            objects[PART_DEPLOYMENT] = (apps_path(namespace, "deployments", name), scope.deployment)
         if scope.hpa is not None:
-            objects[_HPA] = (f"{hpas_path(namespace)}/{scope.hpa.name}", scope.hpa)
+            objects[PART_HPA] = (f"{hpas_path(namespace)}/{scope.hpa.name}", scope.hpa)
         checked = False
         failure: Exception | None = None  # of the checks: final
 
         def fetch(part: str) -> dict[str, Any]:
             path, named = objects[part]
             proceed(False)  # right before the call
-            found = client.get(path)
+            try:
+                found = client.get(path)
+            except NotFound:
+                raise ObjectGone(part, "GET") from None
             metadata = metadata_of(found)
             if (metadata.get("name"), metadata.get("uid")) != (named.name, named.uid):
-                raise ActionRefused(TARGET_RECREATED if part == _POD else SCOPE_MISMATCH)
+                raise ActionRefused(TARGET_RECREATED if part == PART_POD else SCOPE_MISMATCH)
             return found
 
         def check(part: str) -> None:
@@ -279,14 +310,17 @@ class ScopedCluster:
                 raise
             path, named = objects[part]
             body: Ops = [{"op": "test", "path": "/metadata/uid", "value": named.uid}, *ops]
-            result: dict[str, Any] = sent(lambda: client.patch(path, body))
+            try:
+                result: dict[str, Any] = sent(lambda: client.patch(path, body))
+            except NotFound:
+                raise ObjectGone(part, "PATCH") from None
             return result
 
         def isolate() -> str:
             wanted = isolation_policy(order.session_id, namespace, isolation)
             try:
-                check(_POD)
-                fetch(_POD)  # the wide form acts on creation: the pod's uid right before it
+                check(PART_POD)
+                fetch(PART_POD)  # the wide form acts on creation: the pod's uid right before it
             except ScopeRefused:
                 malformed = ActionRefused(MALFORMED)
                 refused(malformed)
@@ -312,28 +346,28 @@ class ScopedCluster:
         self._write = write
 
     def read_pod(self) -> dict[str, Any]:
-        return self._read(_POD)
+        return self._read(PART_POD)
 
     def read_replicaset(self) -> dict[str, Any]:
-        return self._read(_REPLICASET)
+        return self._read(PART_REPLICASET)
 
     def read_deployment(self) -> dict[str, Any]:
-        return self._read(_DEPLOYMENT)
+        return self._read(PART_DEPLOYMENT)
 
     def read_hpa(self) -> dict[str, Any]:
-        return self._read(_HPA)
+        return self._read(PART_HPA)
 
     def patch_pod(self, ops: Ops) -> dict[str, Any]:
         """A JSON patch of the target pod, after a test of its uid."""
-        return self._write(_POD, ops)
+        return self._write(PART_POD, ops)
 
     def patch_deployment(self, ops: Ops) -> dict[str, Any]:
         """A JSON patch of the Deployment the order names, after a test of its uid."""
-        return self._write(_DEPLOYMENT, ops)
+        return self._write(PART_DEPLOYMENT, ops)
 
     def patch_hpa(self, ops: Ops) -> dict[str, Any]:
         """A JSON patch of the HPA the order names, after a test of its uid."""
-        return self._write(_HPA, ops)
+        return self._write(PART_HPA, ops)
 
     def isolate(self) -> str:
         """Create the session's isolation policy in the order's form (``k8s.isolate``), after a

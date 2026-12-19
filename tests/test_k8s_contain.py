@@ -756,3 +756,22 @@ def test_a_target_pod_that_is_gone_is_never_isolated() -> None:
         _scoped(spy, OrderIsolation(WIDE, HASH)).isolate()
     assert raised.value.part == contain.PART_POD
     assert spy.calls == []
+
+
+def test_an_order_names_only_the_owners_there_are() -> None:
+    """A ReplicaSet with no Deployment, and a Deployment with no HPA: the check stops at the last
+    owner the order names."""
+    objects = _objects()
+    del objects[HPA_PATH]
+    assert (
+        _actuator(ContainSpy(objects=objects), _patch_deployment)
+        .perform(_envelope(scope=OrderScope(FULL.pod, RS, DEPLOY)))
+        .ok
+    )
+    objects = _objects()
+    objects[RS_PATH]["metadata"].pop("ownerReferences")
+    assert (
+        _actuator(ContainSpy(objects=objects), _patch_pod)
+        .perform(_envelope(scope=OrderScope(FULL.pod, RS)))
+        .ok
+    )
