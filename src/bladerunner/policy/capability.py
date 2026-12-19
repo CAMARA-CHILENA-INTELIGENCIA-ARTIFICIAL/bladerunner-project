@@ -16,18 +16,20 @@ ahead of the receiver's clock. A granter order also carries ``expires_at``: the 
 session binding it grants, in whole seconds since the epoch (C17), or null (``revoke``); an
 actuator order has no such field.
 
+Every order carries ``issued_at``: when it was signed, in whole seconds since the epoch, at most
+``MAX_ORDER_TTL_S`` before ``exp``. A receiver refuses one issued before it started
+(``not_before``, ``issued_before_start``), so an order captured or delayed before a restart, which
+empties the table of nonces (and the granter's marks of its revokes), is not carried out after it.
+The time is the engine's clock: an engine ahead of the receiver by some seconds leaves that
+window open for as long.
+
 An actuator order also carries (ADR-015 item 5, ADR-016 items 2 and 9):
 
 * ``scope``: the name and uid of the target pod, its ReplicaSet, its Deployment and its HPA, each
   owner null if the grant names none. The actuator touches nothing else and compares it with its
   own reads;
 * ``isolation``: ``{form, hash}``, the form of the isolation decided for it: ``narrow`` (hash null)
-  or ``wide`` with the pod template hash;
-* ``issued_at``: when it was signed, in whole seconds since the epoch, at most
-  ``MAX_ORDER_TTL_S`` before ``exp``. A receiver refuses one issued before it started
-  (``not_before``, ``issued_before_start``), so an order captured before a restart, which empties
-  the table of nonces, is not replayed after it. The time is the engine's clock: an engine ahead
-  of the receiver by some seconds leaves that window open for as long.
+  or ``wide`` with the pod template hash.
 
 ``scope`` and ``isolation`` are null in a ``cancel``, which touches nothing, and in no other actuator
 order. A field that is missing, or that is not one of these, is refused (``malformed``).
@@ -100,9 +102,10 @@ _MAC: Final = re.compile(r"^[0-9a-f]{64}$")
 _KINDS: Final = frozenset({KIND_ACT, KIND_GRANT})
 _ORDER_FIELDS: Final = frozenset(
     {"order_id", "kind", "session_id", "decision_id", "action", "target", "exp", "nonce"}
+    | {"issued_at"}
 )
 _GRANT_FIELDS: Final = _ORDER_FIELDS | {"expires_at"}
-_ACT_FIELDS: Final = _ORDER_FIELDS | {"scope", "isolation", "issued_at"}
+_ACT_FIELDS: Final = _ORDER_FIELDS | {"scope", "isolation"}
 # A ``grant_contain`` order, and the ``regrant`` of a session that holds contain, also carry
 # ``promoted``: the session was promoted to enforce (ADR-015).
 _PROMOTED_ACTIONS: Final = frozenset({"grant_contain", "regrant"})
@@ -284,8 +287,8 @@ def _read_isolation(value: object) -> OrderIsolation:
 @dataclass(frozen=True)
 class Order:
     """One order. Granter orders (``KIND_GRANT``) have no ``decision_id``; actuator orders must.
-    Only an actuator order carries ``issued_at`` (always), and ``scope`` and ``isolation`` (all but a
-    ``cancel``): its scope's pod is its target.
+    Only an actuator order carries ``scope`` and ``isolation`` (all but a ``cancel``): its scope's
+    pod is its target.
     Only a granter order may carry ``expires_at``, the expiry of the binding it grants, and only a
     ``grant_contain`` or a ``regrant`` carries ``promoted`` (always True): the engine asks for
     contain, and regrants it, only for a session promoted to ``enforce`` (ADR-015 item 4)."""
@@ -298,9 +301,9 @@ class Order:
     target: OrderTarget
     exp: int
     nonce: str
+    issued_at: int
     expires_at: int | None = None
     promoted: bool | None = None
-    issued_at: int | None = None
     scope: OrderScope | None = None
     isolation: OrderIsolation | None = None
 
@@ -318,19 +321,19 @@ class Order:
             and 0 < self.exp < 2**53
             and type(self.nonce) is str
             and _NONCE.fullmatch(self.nonce)
+            and type(self.issued_at) is int
+            and 0 < self.issued_at < self.exp <= self.issued_at + MAX_ORDER_TTL_S
         )
         if self.kind == KIND_ACT:
             ok = (
                 ok
                 and type(self.decision_id) is str
                 and bool(_DECISION_ID.fullmatch(self.decision_id))
-                and type(self.issued_at) is int
-                and 0 < self.issued_at < self.exp <= self.issued_at + MAX_ORDER_TTL_S
                 and self._scope_fits()
             )
         else:
             ok = ok and self.decision_id is None
-            ok = ok and self.issued_at is None and self.scope is None and self.isolation is None
+            ok = ok and self.scope is None and self.isolation is None
         if self.expires_at is not None:
             ok = ok and (
                 self.kind == KIND_GRANT
@@ -376,11 +379,11 @@ class Order:
             },
             "exp": self.exp,
             "nonce": self.nonce,
+            "issued_at": self.issued_at,
         }
         if self.kind == KIND_GRANT:
             fields["expires_at"] = self.expires_at
         else:
-            fields["issued_at"] = self.issued_at
             fields["scope"] = None if self.scope is None else self.scope.fields()
             fields["isolation"] = None if self.isolation is None else self.isolation.fields()
         if self.promoted is not None:
@@ -412,8 +415,8 @@ def new_order(
     scope: OrderScope | None = None,
     isolation: OrderIsolation | None = None,
 ) -> Order:
-    """A fresh order with a random id and nonce, valid ``ttl_s`` seconds from ``now``, which an
-    actuator order carries as ``issued_at``. ``expires_at`` is the expiry of the binding a granter
+    """A fresh order with a random id and nonce, valid ``ttl_s`` seconds from ``now``, which it
+    carries as ``issued_at``. ``expires_at`` is the expiry of the binding a granter
     order grants; ``scope`` and ``isolation`` are those of an actuator order."""
     if type(ttl_s) is not int or not 0 < ttl_s <= MAX_ORDER_TTL_S:
         raise ValueError(f"ttl_s must be in (0, {MAX_ORDER_TTL_S}]")
@@ -426,9 +429,9 @@ def new_order(
         target=target,
         exp=int(now) + ttl_s,
         nonce=secrets.token_hex(16),
+        issued_at=int(now),
         expires_at=expires_at,
         promoted=promoted,
-        issued_at=int(now) if kind == KIND_ACT else None,
         scope=scope,
         isolation=isolation,
     )
@@ -461,9 +464,9 @@ def _parse(fields: Mapping[str, object]) -> Order:
         target=OrderTarget(**target),
         exp=fields["exp"],  # type: ignore[arg-type]
         nonce=fields["nonce"],  # type: ignore[arg-type]
+        issued_at=fields["issued_at"],  # type: ignore[arg-type]
         expires_at=fields.get("expires_at"),  # type: ignore[arg-type]
         promoted=fields.get("promoted"),  # type: ignore[arg-type]
-        issued_at=fields.get("issued_at"),  # type: ignore[arg-type]
         scope=None if scope is None else read_scope(scope),
         isolation=None if isolation is None else _read_isolation(isolation),
     )
@@ -472,7 +475,7 @@ def _parse(fields: Mapping[str, object]) -> Order:
 class OrderVerifier:
     """The receiver's check of each order: one verifier per receiver, used from any thread.
 
-    ``not_before`` is when the receiver started, on ``clock``: an actuator order issued before it is
+    ``not_before`` is when the receiver started, on ``clock``: an order issued before it is
     refused. An order's time is in whole seconds, rounded down, so one issued within the second
     the receiver started in may be refused too."""
 
@@ -538,7 +541,7 @@ class OrderVerifier:
         if order.exp > now + MAX_ORDER_TTL_S:
             raise OrderRefused("too_long")
         started = self._not_before
-        if started is not None and order.issued_at is not None and order.issued_at < started:
+        if started is not None and order.issued_at < started:
             raise OrderRefused("issued_before_start")
         with self._lock:
             for nonce in [n for n, exp in self._nonces.items() if not now < exp]:

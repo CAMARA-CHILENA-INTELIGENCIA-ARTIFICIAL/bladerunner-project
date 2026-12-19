@@ -92,7 +92,10 @@ between its check and its start is refused (``expired``): no order can need a ma
 At most ``MAX_MARKS`` are kept, and none is dropped for another: past it a revoke deletes all the
 same, but is not acknowledged (``busy``), and the engine sends it again. The engine sends one order
 at a time, each revoke at least two calls to the API, so it does not reach it. The marks die with
-the process, as the orders in progress do (one replica, ``Recreate``).
+the process, as the orders in progress do (one replica, ``Recreate``). So does what the nonces
+remember: an order of any kind signed before this granter was built is refused
+(``issued_before_start``), whether a revoke came after it or not, and the engine signs again what
+it still wants (``policy.grants``).
 
 The reaper (``k8s.reaper``) runs in the same process and deletes what is due even if no
 ``revoke`` ever arrives.
@@ -275,7 +278,9 @@ class Granter:
         self._key = key
         self._namespaces = namespaces
         self._clock = clock
-        self._verifier = OrderVerifier(key, kind=KIND_GRANT, actions=GRANT_ACTIONS, clock=clock)
+        self._verifier = OrderVerifier(
+            key, kind=KIND_GRANT, actions=GRANT_ACTIONS, clock=clock, not_before=clock()
+        )
         self._cchia_wait_s = cchia_wait_s
         self._max_marks = max_marks
         self._cchia_parts = threading.BoundedSemaphore(max_cchia_parts)

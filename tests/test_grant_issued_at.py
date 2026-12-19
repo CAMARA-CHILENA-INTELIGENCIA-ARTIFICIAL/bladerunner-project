@@ -326,11 +326,19 @@ def test_a_contain_refused_after_its_wait_ended_on_its_way_never_leaves_again() 
         return contain(url, envelope, timeout_s)
 
     sender = world.sender(post=slow)
+    leaving: list[Any] = []
+    carry = sender._carry
+
+    def seen(pending: Any) -> tuple[bool, str]:
+        leaving.append(pending)
+        return carry(pending)
+
+    sender._carry = seen  # type: ignore[method-assign]
     asking, answers = _asked(lambda: sender.ask_contain(SESSION, UNTIL, wait_s=0.05))
     sending, _ = _asked(lambda: _send_until(sender, on_its_way.is_set))
     assert on_its_way.wait(10)
     deadline = time.monotonic() + 10
-    while not _last_chance(sender) and time.monotonic() < deadline:
+    while not leaving[0].settle and time.monotonic() < deadline:
         time.sleep(0.005)
     answer.set()
     asking.join(10)
@@ -338,11 +346,6 @@ def test_a_contain_refused_after_its_wait_ended_on_its_way_never_leaves_again() 
     assert answers == [(REFUSED, LATE)]
     world.run(sender, 3)
     assert contain.answers == [LATE]
-
-
-def _last_chance(sender: GrantSender) -> bool:
-    """Whether the waiter's time is over and it waits for the order on its way only."""
-    return any(pending.settle for pending in sender._on_its_way)
 
 
 def test_a_queued_contain_extension_refused_for_its_time_is_signed_again() -> None:

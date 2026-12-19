@@ -75,6 +75,18 @@ to the session has passed (``binding_expired``: the granter's reaper deletes it 
 sessions whose revoke is not yet acknowledged; ``close`` tries them again for at most
 ``drain_s``. Every attempt is kept in ``outcomes``.
 
+A granter that has just started refuses the orders signed before it did (``issued_before_start``;
+its time is in whole seconds, so one signed in its first second may be refused too). That refusal
+proves that nothing was done, and the order is signed again:
+
+* a grant, a regrant or a ``check_isolation`` goes back to the head of its queue and leaves again
+  ``AGAIN_S`` later, for at most ``GRANT_RETRY_S``, and while its waiter waits if it has one. The
+  other queued orders of its session wait behind it, so an extension never overtakes the grant it
+  extends. Past that it settles as any refused order (``issued_before_start``);
+* a ``revoke`` is sent again as after any failure, and the attempt does not count as the first one:
+  ``binding_expired`` never stands for a revoke that no granter has taken;
+* a token's order is asked for again by its waiter.
+
 A ``grant_observe`` that is not acknowledged (no answer, or any answer but a grant) is sent again
 with the same backoff (W5): right after a control-plane scale-up the first one can be lost, and
 the controller's attach waits for it. It is given up once the session is revoked (no grant is
@@ -133,6 +145,8 @@ MAX_GRANT_OUTCOMES: Final = 256
 MAX_REVOKED: Final = 4096  # sessions remembered as revoked
 SEND_FAILED: Final = "send_failed"  # it left, or may have, and no usable answer came
 NOT_SENT: Final = "not_sent"  # no connection to the granter: the order did not leave
+ISSUED_BEFORE_START: Final = "issued_before_start"  # the granter started after it was signed
+AGAIN_S: Final = 0.5  # how long such an order waits to be signed again
 REVOKED: Final = "revoked"
 BINDING_EXPIRED: Final = "binding_expired"
 FIRST_BACKOFF_S: Final = 0.5
@@ -152,7 +166,9 @@ REGRANT_QUEUED: Final = "regrant_queued"
 SCOPE_MISSING: Final = "scope_missing"  # an ok to a contain order that names no scope
 CANCELLED: Final = "cancelled"  # the waiter of a token was cancelled (an abort)
 # What a token is asked for again: the session's grant may still be on its way.
-_ASK_AGAIN: Final = frozenset({"no_cchia_binding", "api_unreachable", SEND_FAILED, NOT_SENT})
+_ASK_AGAIN: Final = frozenset(
+    {"no_cchia_binding", "api_unreachable", ISSUED_BEFORE_START, SEND_FAILED, NOT_SENT}
+)
 ASK_AGAIN_S: Final = 0.25
 _WAIT_SLICE_S: Final = 0.05  # how often a token's waiter looks at its ``cancel``
 GRANTED: Final = "granted"
@@ -198,6 +214,9 @@ class _Pending:
     late: LateAnswer | None = None
     closed: Callable[[], bool] | None = None  # whether its session is over, for a queued one
     token: list[CchiaToken] = field(default_factory=list, repr=False)
+    settle: bool = False  # its waiter's time is over: the answer on its way is the last one
+    refused_at: float | None = None  # when it was first refused as issued before the start
+    not_before: float = 0.0  # when it may leave again, both on the monotonic clock
 
     @property
     def contain_regrant(self) -> bool:
@@ -356,7 +375,7 @@ class GrantSender:
                 return QUEUED, REGRANT_QUEUED
         if not done.is_set():
             with self._lock:
-                pending.abandoned = not pending.started
+                pending.abandoned, pending.settle = not pending.started, pending.started
             if pending.abandoned:
                 return REFUSED, WAITER_GONE  # never sent: nothing was granted
             done.wait(self._timeout_s + 1.0)  # on its way: its answer, within the post's timeout
@@ -429,7 +448,7 @@ class GrantSender:
             return None
         if not done.wait(wait_s):
             with self._lock:
-                pending.abandoned = not pending.started
+                pending.abandoned, pending.settle = not pending.started, pending.started
             if pending.abandoned:
                 return None
             done.wait(self._timeout_s + 1.0)
@@ -571,13 +590,17 @@ class GrantSender:
 
     def _next_pending(self) -> _Pending | None:
         """The first queued order that may leave now: a contain regrant whose session's turn is
-        taken by an action waits, and so do the orders of that session after it."""
+        taken by an action waits, as one to be signed again does until its time, and so do the orders
+        of that session after it."""
+        now = self._monotonic()
         with self._lock:
             held: set[str] = set()
             for index, pending in enumerate(self._pending):
                 if pending.session_id in held:
                     continue
-                if pending.contain_regrant and self._turn.in_force(pending.session_id):
+                if pending.not_before > now or (
+                    pending.contain_regrant and self._turn.in_force(pending.session_id)
+                ):
                     held.add(pending.session_id)
                     continue
                 del self._pending[index]
@@ -609,10 +632,13 @@ class GrantSender:
         """Send the contain grants waiting, in order. Whether there was any."""
         sent = False
         while True:
+            now = self._monotonic()
             with self._lock:
-                if not self._contain:
+                due = [n for n, p in enumerate(self._contain) if p.not_before <= now]
+                if not due:
                     return sent
-                pending = self._contain.popleft()
+                pending = self._contain[due[0]]
+                del self._contain[due[0]]
             self._send(pending)
             sent = True
 
@@ -668,6 +694,8 @@ class GrantSender:
                 self._expiry.pop(session_id, None)
                 return
             revoke = self._revokes[session_id]
+            if outcome == ISSUED_BEFORE_START:
+                revoke.attempts -= 1  # no granter took it: the next one is still the first
             revoke.delay = min(revoke.delay * 2, MAX_BACKOFF_S) or FIRST_BACKOFF_S
             revoke.next_at = self._monotonic() + revoke.delay
         logger.warning("%s: the revoke was not acknowledged (%s); retrying", session_id, outcome)
@@ -691,23 +719,51 @@ class GrantSender:
         try:
             ok, outcome = self._carry(pending)
         finally:
-            with self._lock:  # with ``_ask``'s look at a held regrant
-                pending.ok.append(ok)
-                pending.outcome.append(outcome)
-                queued = pending.queued
-                self._outcomes.append((pending.session_id, pending.action, outcome))
-                retried = pending.action == GRANT_OBSERVE and outcome != SESSION_REVOKED
-                if retried and not ok and pending.session_id not in self._retries:
-                    now = self._monotonic()
-                    self._retries[pending.session_id] = _Retry(
-                        pending, now, now + FIRST_BACKOFF_S, FIRST_BACKOFF_S
-                    )
-            if pending.contain_regrant:
-                self._turn.regrant_done(pending.session_id)
-            if pending.done is not None:
-                pending.done.set()
-            if queued:
-                self._answer_late(pending)
+            if outcome != ISSUED_BEFORE_START or not self._sign_again(pending):
+                self._settle(pending, ok, outcome)
+
+    def _settle(self, pending: _Pending, ok: bool, outcome: str) -> None:
+        """Keep the outcome of an order and hand it to its waiter."""
+        with self._lock:  # with ``_ask``'s look at a held regrant
+            pending.ok.append(ok)
+            pending.outcome.append(outcome)
+            queued = pending.queued
+            self._outcomes.append((pending.session_id, pending.action, outcome))
+            retried = pending.action == GRANT_OBSERVE and outcome != SESSION_REVOKED
+            if retried and not ok and pending.session_id not in self._retries:
+                now = self._monotonic()
+                first = now if pending.refused_at is None else pending.refused_at
+                self._retries[pending.session_id] = _Retry(
+                    pending, first, now + FIRST_BACKOFF_S, FIRST_BACKOFF_S
+                )
+        if pending.contain_regrant:
+            self._turn.regrant_done(pending.session_id)
+        if pending.done is not None:
+            pending.done.set()
+        if queued:
+            self._answer_late(pending)
+
+    def _sign_again(self, pending: _Pending) -> bool:
+        """Put an order that the granter refused as issued before it started back at the head of
+        its queue, unsettled, unless its time is over. See the module."""
+        if pending.action == CCHIA_TOKEN:
+            return False  # its waiter asks again
+        now = self._monotonic()
+        with self._lock:
+            if pending.refused_at is None:
+                pending.refused_at = now
+            if pending.settle or now - pending.refused_at > GRANT_RETRY_S:
+                return False
+            pending.started = False  # nothing was done: its waiter may give it up meanwhile
+            pending.not_before = now + AGAIN_S
+            if pending.promoted is True:
+                if pending.unknown_before is None:
+                    self._contain_unknown.pop(pending.session_id, None)
+                elif pending.session_id not in self._revoked:
+                    self._contain_unknown[pending.session_id] = pending.unknown_before
+            queue = self._contain if pending.action in _FIRST else self._pending
+            queue.appendleft(pending)
+        return True
 
     def _answer_late(self, pending: _Pending) -> None:
         """Settle a regrant whose waiter was answered ``queued``, and hand its answer on."""
