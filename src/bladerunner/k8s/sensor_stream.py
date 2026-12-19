@@ -137,7 +137,7 @@ _RECORDED: Final = frozenset({(POD, "exec"), (POD, "net"), (POD, "inventory")})
 _BEAT_KEYS: Final = frozenset(
     {"sensor", "poll_s", "scan_start", "complete", "partial", "not_stopped", "stopped"}
     | {"pid1_start", "sensor_pid", "sensor_start"}
-    | {"still_since", "still_breaks", "still_break", "still_break_at"}
+    | {"still_since", "still_breaks", "still_break", "still_break_at", "still_problem"}
 )
 PARTIAL_CODES: Final = frozenset({"process_cap", "slow", "thread_cap", "unreadable"})
 BREAK_CODES: Final = frozenset(
@@ -189,6 +189,19 @@ def _whole(value: object) -> bool:
     return type(value) is int and 0 <= value <= _SEQ_MAX
 
 
+def _problem_fits(data: Mapping[str, object]) -> bool:
+    """Whether ``still_problem`` is what the rest of the heartbeat calls for: a known code if a
+    whole scan did not find the pod still, the one of the count where the count tells it."""
+    problem = data["still_problem"]
+    if data["complete"] is not True or data["still_since"] is not None:
+        return problem is None
+    if type(problem) is not str or problem not in BREAK_CODES:
+        return False
+    if data["not_stopped"] != 0:
+        return problem == "not_stopped"
+    return (problem == "no_process") == (data["stopped"] == 0)
+
+
 def beat_problem(data: Mapping[str, object]) -> str | None:
     """The first thing in a heartbeat's ``data`` the pod sensor does not write, or None: a field
     missing, added or of another shape, or fields that contradict each other."""
@@ -217,6 +230,8 @@ def beat_problem(data: Mapping[str, object]) -> str | None:
         or data["stopped"] == 0
     ):
         return "still_since"
+    if not _problem_fits(data):
+        return "still_problem"
     breaks, code, at = (data[k] for k in ("still_breaks", "still_break", "still_break_at"))
     if breaks == 0 and type(breaks) is int:
         return None if code is None and at is None else "still_break"

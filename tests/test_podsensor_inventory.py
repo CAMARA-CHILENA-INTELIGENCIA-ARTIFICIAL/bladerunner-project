@@ -31,6 +31,7 @@ class Proc:
     """A fake ``/proc`` with the pause process (PID 1) and the sensor itself."""
 
     patch: pytest.MonkeyPatch
+    slow_s = 0.0  # what its slow reads take, added to the sensor's lifetime
 
     def __init__(self, root: Path, *, pause: bool = True) -> None:
         self.root = root / "proc"
@@ -107,7 +108,7 @@ def _run(
             clock=lambda: wall(now[0]),
             mono=lambda: now[0],
             sleep=sleep,
-            until=START + scans * sensor.INTERVAL_S,
+            until=START + scans * sensor.INTERVAL_S + proc.slow_s,
             sa_dir=proc.root / "no-sa",
         )
     lines = out.getvalue().splitlines()
@@ -364,6 +365,7 @@ def test_a_slow_scan_gives_no_count(proc: Proc) -> None:
 def _slow(proc: Proc, pid: int, seconds: float, name: str = "stat", nth: int = 1) -> None:
     """The ``nth`` read of a file of ``pid``'s first thread from the first scan on takes so."""
     real, seen, path = sensor._read_head, [0], ("task", str(pid), name)
+    proc.slow_s = seconds
 
     def slow(where: Path, limit: int) -> bytes:
         if where.parts[-3:] == path:
@@ -390,11 +392,53 @@ def test_a_scan_whose_last_read_is_slow_gives_no_count_and_no_baseline(
     assert second["still_since"] == START + 60.0 + sensor.INTERVAL_S  # a later, whole scan
 
 
+def test_the_second_reading_stops_at_the_time_too(proc: Proc) -> None:
+    proc.add(7, state="T")
+    proc.add(70, state="T")
+    _slow(proc, 7, 60.0, nth=2)
+    first, second = _beats(proc, 2)
+    assert _partial(first) == "slow"
+    assert second["still_since"] is not None
+
+
+def test_a_second_reading_that_fails_gives_no_count(
+    proc: Proc, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc.add(7, state="T")
+    stat = proc.root / "7" / "task" / "7" / "stat"
+    _between(proc, monkeypatch, lambda: stat.write_bytes(b""))
+    assert _partial(_beat(proc)) == "unreadable"
+
+
+def test_a_break_found_by_a_scan_that_then_ran_slow_is_not_lost(proc: Proc) -> None:
+    """The count was whole: the break stands, and only the new baseline waits."""
+    proc.add(7, state="T")
+
+    def wake() -> None:
+        proc.thread(7, 7, state="T", cpu=6)
+        _slow(proc, 7, 60.0, nth=2)
+
+    proc.slow_s = 60.0
+    _, slow, after = _beats(proc, 3, {1: wake})
+    assert _partial(slow) == "slow"
+    assert (slow["still_breaks"], slow["still_break"]) == (1, "cpu_time")
+    assert after["still_since"] is not None and after["still_breaks"] == 1
+
+
+def test_a_process_without_its_first_thread_was_not_stopped(proc: Proc) -> None:
+    proc.add(7, state="T")
+    proc.add(8, state="T")
+    proc.thread(8, 80, state="T")
+    shutil.rmtree(proc.root / "8" / "task" / "8")
+    assert _beat(proc)["not_stopped"] == 1
+
+
 def test_the_threads_of_one_process_are_not_read_past_the_time(proc: Proc) -> None:
     proc.add(7, state="T")
     for tid in range(70, 90):
         proc.thread(7, tid, state="T")
     reads, real = [0], sensor._read_head
+    proc.slow_s = 20.0
 
     def slow(where: Path, limit: int) -> bytes:
         if where.parts[-4] == "7":
@@ -404,7 +448,7 @@ def test_the_threads_of_one_process_are_not_read_past_the_time(proc: Proc) -> No
 
     proc.patch.setattr(sensor, "_read_head", slow)
     assert _partial(_beat(proc)) == "slow"
-    assert reads[0] < 10
+    assert reads[0] < 21  # fewer than its threads: the rest of the process was left
 
 
 def test_a_slow_scan_never_changes_the_baseline(proc: Proc) -> None:
@@ -414,6 +458,7 @@ def test_a_slow_scan_never_changes_the_baseline(proc: Proc) -> None:
         proc.thread(7, 7, state="T", cpu=6)
         _slow(proc, 7, 60.0)
 
+    proc.slow_s = 60.0
     before, slow, after = _beats(proc, 3, {1: wake})
     assert before["still_since"] == START
     assert _partial(slow) == "slow"

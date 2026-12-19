@@ -901,16 +901,19 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   is not). A process that ended or appeared while the scan ran counts as not stopped. Left out are
   only the sensor and PID 1, by the pid and start time they had when the sensor began, never by
   name, and zombies with no live thread. A scan that met a cap (4096 processes, 8192 threads),
-  took over 10 s or could not read something says `complete: false` with the reason and null
+  took over 10 s (measured to the end of its last read) or could not read something says `complete: false` with the reason and null
   counts, never a zero: **the agent can force that** (many threads or processes), and it then
   blocks a "held", never earns one. Limits. (1) PID 1 is the pause process only in a pod that
   shares its process namespace; in any other it is the agent's own first process, and a count of
   zero there says nothing: whoever reads it must check the pod's spec. (2) `still_since` is the
   start of the first scan with everything stopped, whose CPU times and context switches are the
   baseline; an increase, a thread that appears or goes away, a traced process or PID 1 in an
-  unexpected state ends it and is counted (`still_breaks`, with the last code and time). A process
-  that woke, worked and stopped again between the end of the suspend container and that scan (one
-  sensor interval at most) is not seen. (3) Nothing decides on these fields yet: `verify` still
+  unexpected state ends it and is counted (`still_breaks`, with the last code and time).
+  `still_problem` says why a whole scan did not find the pod still, from the first one on (a traced
+  process is told at once, whether or not there was a stillness to end). To take the baseline the
+  scan reads every thread twice and both readings must be equal. A process that woke, worked and
+  stopped again between the end of the suspend container and the first reading of its threads in
+  that scan (one sensor interval and the scan's own time, 10 s at most) is not seen. (3) Nothing decides on these fields yet: `verify` still
   has no checker. The heartbeats are recorded as `(pod, heartbeat)`, and the controller refuses
   one that lacks a field or contradicts itself (`line_rejected`). The inventory (`(pod,
   inventory)`, every 60 s) lists at most 256 live processes (no argv) and 128 TCP connections,

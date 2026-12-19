@@ -10,7 +10,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   and its second amendment). Each heartbeat carries, for the scan it names by its start, the
   processes stopped and not stopped of any uid, threads included, leaving out only the sensor and
   PID 1 by pid and start time; null counts and the reason when the scan was partial; and since
-  when nothing ran, against a baseline of CPU time and context switches. Every 60 s an inventory
+  when nothing ran, against a baseline of CPU time and context switches read twice, or why not
+  (`still_problem`). The sensor measures durations with the monotonic clock. Every 60 s an inventory
   lists the live processes and TCP connections, bounded. Both are recorded (`(pod, heartbeat)`,
   `(pod, inventory)`, new registered pairs of `event.v1`); the controller now rejects a heartbeat
   without exactly these fields, so the sensor image and the controller go together. The engine

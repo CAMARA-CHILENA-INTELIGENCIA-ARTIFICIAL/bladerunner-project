@@ -161,6 +161,18 @@ _STATES = (
     "OTHER",
 )
 
+# What ended the stillness, or why there is none: the pod sensor's codes.
+_STILL = _choice(
+    "context_switches",
+    "cpu_time",
+    "no_process",
+    "not_stopped",
+    "pid1_state",
+    "thread_appeared",
+    "thread_gone",
+    "traced",
+)
+
 _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
     ("pod", "exec"): {
         "argv": _TEXTS,
@@ -209,17 +221,9 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
         "sensor_start": _COUNT,
         "still_since": _SECONDS,
         "still_breaks": _COUNT,
-        "still_break": _choice(
-            "context_switches",
-            "cpu_time",
-            "no_process",
-            "not_stopped",
-            "pid1_state",
-            "thread_appeared",
-            "thread_gone",
-            "traced",
-        ),
+        "still_break": _STILL,
         "still_break_at": _SECONDS,
+        "still_problem": _STILL,
     },
     # The live processes and current connections of the pod (ADR-016 item 10), with the sensor's
     # caps: 256 processes and 128 connections.

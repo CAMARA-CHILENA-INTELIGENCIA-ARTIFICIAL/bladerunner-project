@@ -255,7 +255,7 @@ A few pairs of source and type are registered, each with a closed `fields` schem
 | | `net` | `dst`, `port`, `proto`, `state`, `namespace` (a TCP socket the pod sensor read in `/proc/net/tcp*`: the peer, or the local address of a listening socket, and the kernel's state name) |
 | | `file` | `path`, `op`, `namespace` |
 | | `text` | `text`, `stream` |
-| | `heartbeat` | `poll_s`, `scan_start`, `complete`, `partial`, `not_stopped`, `stopped`, `pid1_start`, `sensor_pid`, `sensor_start`, `still_since`, `still_breaks`, `still_break`, `still_break_at` (what one scan of the pod sensor counted, ADR-016 item 7: the counts are null when the scan was partial) |
+| | `heartbeat` | `poll_s`, `scan_start`, `complete`, `partial`, `not_stopped`, `stopped`, `pid1_start`, `sensor_pid`, `sensor_start`, `still_since`, `still_breaks`, `still_break`, `still_break_at`, `still_problem` (what one scan of the pod sensor counted, ADR-016 item 7: the counts are null when the scan was partial) |
 | | `inventory` | `processes` (at most 256 of `pid`, `uid`, `state`, `start`, `threads`), `processes_total`, `connections` (at most 128 of `dst`, `port`, `proto`, `state`; null if unreadable), `connections_total`, `truncated` |
 | `node` (the node agent) | `net` | `dst`, `port`, `proto`, `namespace` |
 | `sensors` (the session, about its sensors) | `sensor_status` | `sensor`, `status`, `reason` |

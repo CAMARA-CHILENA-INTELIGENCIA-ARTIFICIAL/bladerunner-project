@@ -336,7 +336,7 @@
       }
     },
     "fields_heartbeat": {
-      "description": "Fields of (pod, heartbeat): what the scan of the pod sensor that began at scan_start counted (ADR-016 item 7). not_stopped and stopped are null when complete is false, with the reason in partial; the count leaves out only the sensor (sensor_pid, sensor_start) and PID 1 (pid1_start), which is the pause process only in a pod that shares its process namespace. still_since is the start of the scan whose counters are the baseline while nothing has run since; still_breaks, still_break and still_break_at count and name the times it ended.",
+      "description": "Fields of (pod, heartbeat): what the scan of the pod sensor that began at scan_start counted (ADR-016 item 7). not_stopped and stopped are null when complete is false, with the reason in partial; the count leaves out only the sensor (sensor_pid, sensor_start) and PID 1 (pid1_start), which is the pause process only in a pod that shares its process namespace. still_since is the start of the scan whose counters are the baseline while nothing has run since; still_breaks, still_break and still_break_at count and name the times it ended; still_problem is why a whole scan found the pod not still, null when it is still or the scan was partial.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -352,7 +352,8 @@
         "still_since": {"$ref": "#/$defs/seconds"},
         "still_breaks": {"$ref": "#/$defs/count"},
         "still_break": {"$ref": "#/$defs/scan_code"},
-        "still_break_at": {"$ref": "#/$defs/seconds"}
+        "still_break_at": {"$ref": "#/$defs/seconds"},
+        "still_problem": {"$ref": "#/$defs/scan_code"}
       }
     },
     "inventory_process": {
