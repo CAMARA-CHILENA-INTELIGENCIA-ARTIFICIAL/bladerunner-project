@@ -53,7 +53,11 @@ from bladerunner.hunt.proposals import (
 )
 from bladerunner.hunt.session import LABEL, MAX_EXTENSIONS
 from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
-from bladerunner.policy.remote import CANCEL_UNANSWERED_MAX_S, SUSPEND_WAIT_S
+from bladerunner.policy.remote import (
+    CANCEL_UNANSWERED_MAX_S,
+    CONNECT_TIMEOUT_S,
+    SUSPEND_WAIT_S,
+)
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_REPORTED_ERRORS = 3
@@ -69,12 +73,16 @@ MUST_BE_SIGNED = frozenset({int(Rung.REVOKE), int(Rung.TERMINATE)})
 SAME_AUTHORITY = frozenset({int(Rung.SUSPEND), int(Rung.ISOLATE)})
 # The containing deadline runs from the authorization and must outlast what the engine does in
 # ``containing`` before ``action_finished``: the cancels of earlier orders left unanswered
-# (``CANCEL_UNANSWERED_MAX_S``), the wait for the longest action, ``suspend``
-# (``SUSPEND_WAIT_S``), and a margin for the evidence written around them. A shorter one would
-# abort the session while its actuator still works, and lose ``signal_sent`` and the pins' prior
-# values (Lb8 review R1, Lb9 review I2). The policy schema says the same number (a test).
+# (``CANCEL_UNANSWERED_MAX_S``), the connection of the order to the actuator
+# (``CONNECT_TIMEOUT_S``, spent before the answer's wait starts), the wait for the answer of the
+# longest action, ``suspend`` (``SUSPEND_WAIT_S``), and a margin for the evidence written around
+# them. A shorter one would abort the session while its actuator still works, and lose
+# ``signal_sent`` and the pins' prior values (Lb8 review R1, Lb9 review I2 and re-review R1).
+# The policy schema says the same number (a test).
 CONTAINING_MARGIN_S = 3.0
-MIN_CONTAINING_S = math.ceil(SUSPEND_WAIT_S + CANCEL_UNANSWERED_MAX_S + CONTAINING_MARGIN_S)
+MIN_CONTAINING_S = math.ceil(
+    CANCEL_UNANSWERED_MAX_S + CONNECT_TIMEOUT_S + SUSPEND_WAIT_S + CONTAINING_MARGIN_S
+)
 ROLES = ("operator", "security")
 SIGNERS_FILE = "allowed_signers"
 JSON_FILES = {

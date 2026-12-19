@@ -45,8 +45,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `bladerunner-stopper-attach` pins) and `ptrace_scope` (0 to 3), both required;
   `scripts/build_images.py --stopper --write-policy` writes the digest into both. The loader
   refuses a policy that gives rungs 1 and 2 different authority (signer roles included) and a
-  `containing_s` under 50 s (the cancels of earlier orders, the 41 s wait for `suspend` and a
-  margin; the schema too). Notes per answer: up to 16. After the b9 reviews: an HPA of the scope
+  `containing_s` under 55 s (the cancels of earlier orders, the order's connection, the 41 s
+  wait for `suspend` and a margin; the schema too). Notes per answer: up to 16. After the b9 reviews: an HPA of the scope
   that was not pinned adds `scale_not_pinned` and the stop is never rung 1; an error after a pin
   keeps the pins' notes; a pin refused for its own object does not stop the isolation; the read
   back's note is `isolation_objects_in_place`; the stopper refuses a `stop` where the node's

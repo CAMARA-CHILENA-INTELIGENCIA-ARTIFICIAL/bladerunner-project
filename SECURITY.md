@@ -513,9 +513,10 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     policy that signs, or asks two persons for, one of them and not the other, and the rule that
     no rung is empty and no action moves down keeps `suspend` at rung 1 and `isolate_network` at
     rung 2; a signer role that lists one of rungs 1 and 2 and not the other is refused too. A
-    policy's `containing_s` must be at least 50 s (loader and schema): the cancels of earlier
-    orders (6 s at most), the engine's 41 s wait for `suspend` and 3 s of margin, or the session
-    would abort while its actuator still works and lose `signal_sent` and the pins' prior values;
+    policy's `containing_s` must be at least 55 s (loader and schema): the cancels of earlier
+    orders (6 s at most), the order's connection (5 s), the engine's 41 s wait for `suspend` and
+    3 s of margin, or the session would abort while its actuator still works and lose
+    `signal_sent` and the pins' prior values;
   - the sensor's admission is two policies (the Lb8 fix round): `bladerunner-sensor-attach` has no
     parameter, matches the controller only, and pins the sensor's whole shape;
     `bladerunner-sensor-target` takes the observe RoleBinding as a parameter, checks the

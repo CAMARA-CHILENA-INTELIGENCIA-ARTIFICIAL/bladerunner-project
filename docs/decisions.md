@@ -1955,7 +1955,7 @@ and an order life of 50 s, in the same relation as every other action's 20 s,
 26 s and 30 s. The other actions keep theirs. A policy's `containing_s` must
 outlast that wait, or the session would abort while its actuator still works:
 the loader and the policy schema refuse one under 42 s (TASK-016, b9). The
-fourth amendment below raises that floor to 50 s.
+fourth amendment below raises that floor to 55 s.
 
 ### Amendment (2026-12-19, fourth): the HPA pin, the values of `suspension`, and what `containing` waits for
 
@@ -1994,10 +1994,12 @@ rung 2, with the suspension's code as `suspension_reason`.
 **Item 11: what `containing` waits for.** The containing deadline runs from the
 authorization. Before `action_finished` the engine may send the cancels of
 earlier orders left unanswered (at most 6 s: 2 s to start them, each with 2 s
-to connect and 2 s to answer), waits up to 41 s for `suspend`, and writes
-evidence around them (3 s of margin). The floor of `containing_s` is the sum,
-50 s, a named constant of the loader that the policy schema repeats; a test
-fails if a summand changes without it.
+to connect and 2 s to answer), then connects to the actuator to send the order
+of `suspend` (at most 5 s, `CONNECT_TIMEOUT_S`), then waits up to 41 s for its
+answer (`SUSPEND_WAIT_S`), and writes evidence around them (3 s of margin). The
+floor of `containing_s` is the sum, 6 + 5 + 41 + 3 = 55 s, a named constant of
+the loader that the policy schema repeats; a test fails if a summand changes
+without it.
 
 **Item 6: the node's `ptrace_scope`.** The deployment's declaration is checked
 on the node: `kernel.yama.ptrace_scope` is not namespaced and a restricted pod
