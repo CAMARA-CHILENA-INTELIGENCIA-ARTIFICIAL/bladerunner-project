@@ -54,6 +54,7 @@ from bladerunner.policy.models import Proposal
 from tests.hunt_fakes import TEST_PROMOTION, accept_promotion
 from tests.integration.cluster import AGENTS, CONTEXT, ROOT, SYSTEM, Cluster
 from tests.integration.conftest import Pods
+from tests.integration.contain import remove_session
 from tests.test_engine_sessions import controller_event
 from tests.test_policy_engine import make_spies
 
@@ -179,6 +180,7 @@ class Engine:
         factory: Callable[[EngineParts], PolicyEngine] | None = None,
         accept_extensions: bool = False,
     ) -> None:
+        self.opened: list[str] = []  # every session opened, for the fixture's cleanup
         self.grants = GrantSender(k_grant, granter_url, timeout_s=5.0, poll_s=0.05)
         resolver = KubeTargetResolver(
             cluster.client("bladerunner-controller", SYSTEM),
@@ -205,8 +207,14 @@ class Engine:
         self.sessions.start(period_s=0.5)
 
     def open(self, pod: str, ttl: timedelta) -> HuntSession:
-        """Every open is observe (ADR-015)."""
-        return self.sessions.open(namespace=AGENTS, kind="Pod", name=pod, ttl=ttl, opened_by="it")
+        """Every open is observe (ADR-015). The id is registered for the cleanup as soon as the
+        session is open, before any step that can fail: an observe binding left behind would make
+        the sensor's attach policy refuse every later test in the namespace (Lb9 security)."""
+        session = self.sessions.open(
+            namespace=AGENTS, kind="Pod", name=pod, ttl=ttl, opened_by="it"
+        )
+        self.opened.append(session.info.session_id)
+        return session
 
     def promote(self, session: HuntSession) -> None:
         """Observe to enforce with the injected promotion verifier; the signed path itself is
@@ -234,7 +242,11 @@ def engine(
         yield make
     finally:
         for found in made:
-            found.stop()
+            try:
+                found.stop()
+            finally:
+                for session_id in found.opened:
+                    remove_session(cluster, session_id)
 
 
 def _granted(cluster: Cluster, found: Engine, session: HuntSession, pod: str) -> dict[str, Any]:
