@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -831,3 +831,71 @@ def test_the_extend_reply_says_what_the_contain_regrant_answered(
         signatures=["-----BEGIN SSH SIGNATURE-----\nx\n-----END SSH SIGNATURE-----\n"],
     )
     assert {k: v for k, v in answer.items() if k != "expires_at"} == reply
+
+
+# --- Fix round (Le-A reviews I1/I-1, M8): session_busy, and the read-state/close race ---
+
+
+def test_calls_on_a_session_being_assessed_answer_session_busy_at_once(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from tests.test_cchia_session import BlockingAssessor
+
+    assessor = BlockingAssessor()
+    rig = OperatorRig(tmp_path, assessor=assessor)
+    try:
+        session_id = rig.start("observe")
+        closing = threading.Thread(
+            target=lambda: rig.call("session.close", session_id=session_id, actor="alice"),
+            daemon=True,
+        )
+        closing.start()
+        assert assessor.started.wait(5)
+        calls: dict[str, dict[str, object]] = {
+            "session.record": {
+                "session_id": session_id,
+                "source": "process",
+                "type": "log",
+                "event": {"n": 1},
+            },
+            "session.sensor_status": {
+                "session_id": session_id,
+                "sensor": f"br-sensor-{session_id}",
+                "status": "DEGRADED",
+                "reason": "sequence_gap",
+            },
+            "session.close": {"session_id": session_id, "actor": "bob"},
+            "session.extension_request": {"session_id": session_id, "actor": "bob", "extra_s": 60},
+            "session.promotion_request": {"session_id": session_id, "actor": "bob"},
+        }
+        for op, args in calls.items():
+            began = time.monotonic()
+            assert refused(rig, op, **args) == "session_busy", op
+            assert time.monotonic() - began < 0.5, op
+        rig.call("session.abort", session_id=session_id, actor="bob")
+        closing.join(5)
+        assert not closing.is_alive()
+    finally:
+        rig.close()
+
+
+def test_a_close_that_loses_the_race_with_a_proposal_falls_back_to_the_abort(
+    rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.hunt.session import TransitionRejected
+
+    session_id = rig.start("observe")
+    session = rig.sessions.session(session_id)
+    assert session is not None
+
+    def moved_on(**_: object) -> NoReturn:
+        raise TransitionRejected("close is not allowed in proposal")
+
+    monkeypatch.setattr(session, "close", moved_on)
+    assert rig.call("session.close", session_id=session_id, actor="alice") == {
+        "state": "closed",
+        "closed_by": "close",
+    }
+    last = rig.events(session_id, "transition")[-1]
+    assert (last["event"], last["actor"]) == ("abort", "alice")

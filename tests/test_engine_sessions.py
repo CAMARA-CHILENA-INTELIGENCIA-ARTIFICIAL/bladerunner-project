@@ -486,3 +486,23 @@ def test_the_before_pass_runs_outside_the_registry_lock(
     assert opened and [phase for phase, _ in phases] == ["before", "before"]
     second = sessions.session(opened[0])
     assert second is not None and second.state is State.OBSERVING
+
+
+def test_the_before_pass_runs_after_the_observe_grant_is_asked(
+    tmp_path: Path, silent_actuator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order: list[str] = []
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        order.append(phase)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    sessions, _ = _sessions(tmp_path, silent_actuator, assessor=assessor)
+    grant = sessions._grants.grant_observe
+    monkeypatch.setattr(
+        sessions._grants,
+        "grant_observe",
+        lambda *args, **kwargs: (order.append("grant_observe"), grant(*args, **kwargs))[1],
+    )
+    _open(sessions, Mode.OBSERVE)
+    assert order == ["grant_observe", "before"]
