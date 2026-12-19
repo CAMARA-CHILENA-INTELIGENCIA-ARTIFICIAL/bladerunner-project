@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `deploy/kind/up.sh` compares the whole spec of every admission policy and binding of the
+  product with the rendered manifest, the API server's defaults aside (`scripts/k8s_admission.py`):
+  a `matchCondition` or validation another field manager added survives a server-side apply, and
+  now stops the deployment. The quarantine label and Calico precedence bindings are checked on
+  their whole `matchResources`, not only the namespace selector.
 - Two admission policies keep namespace users from undoing an isolation (ADR-016, third
   amendment), bound to the huntable namespaces: `bladerunner-quarantine-label` (on a pod that
   carries `bladerunner.io/quarantine`, only the actuator changes or removes it and nobody changes

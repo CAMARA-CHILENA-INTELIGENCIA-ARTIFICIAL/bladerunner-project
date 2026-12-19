@@ -163,14 +163,22 @@ missing="$(k get validatingadmissionpolicybinding bladerunner-isolation-policy \
   -o jsonpath='{.spec.paramRef.parameterNotFoundAction}' | tr -d '\r ')"
 [[ "$missing" == Deny ]] || die "the isolation-policy binding does not deny without a contain Role"
 # ADR-016, third amendment: the quarantine label and Calico precedence bindings select exactly the
-# huntable namespaces of policies/namespaces.json, no fewer.
+# huntable namespaces of policies/namespaces.json, no fewer: their whole matchResources is that
+# namespace selector, with no object selector and no excluded rules.
 huntable="$("$PYTHON" -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))["huntable"], separators=(",", ":")))' \
   "$(native "$policies/namespaces.json")" | tr -d '\r')"
 for vapb in bladerunner-quarantine-label bladerunner-calico-precedence; do
-  scope="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.matchResources.namespaceSelector.matchExpressions}' | tr -d '\r ')"
-  [[ "$scope" == "[{\"key\":\"kubernetes.io/metadata.name\",\"operator\":\"In\",\"values\":$huntable}]" ]] ||
+  scope="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.matchResources}' | tr -d '\r ')"
+  [[ "$scope" == "{\"matchPolicy\":\"Equivalent\",\"namespaceSelector\":{\"matchExpressions\":[{\"key\":\"kubernetes.io/metadata.name\",\"operator\":\"In\",\"values\":$huntable}]},\"objectSelector\":{}}" ]] ||
     die "the admission policy binding $vapb selects '$scope', not the huntable namespaces $huntable"
 done
+# Lb3b review: a server-side apply keeps what another field manager added to a policy or a binding
+# (a matchCondition, a validation, an object selector, excluded rules). Every admission policy and
+# binding of the product must hold exactly its rendered spec, the API server's defaults aside.
+k create --dry-run=client -o json -f "$(native "$work/bladerunner-system.yaml")" > "$work/rendered.json"
+k get validatingadmissionpolicies,validatingadmissionpolicybindings -o json > "$work/admission.json"
+"$PYTHON" -I "$(native "$REPO_DIR/scripts/k8s_admission.py")" "$(native "$work/rendered.json")" \
+  "$(native "$work/admission.json")" || die "an admission policy or binding is not the rendered one"
 # A Role with a bladerunner.io/mode label made before bladerunner-session-role matched such Roles
 # would block contain grants (or carry a hash of any shape into bladerunner-isolation-policy): every
 # one must be a session's own, br-<session>-<mode>, with a hash only on a contain Role.

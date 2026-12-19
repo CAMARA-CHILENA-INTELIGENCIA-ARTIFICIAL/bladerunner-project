@@ -305,15 +305,25 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     administrator's included: one labelled with a session is refused unless that session's
     contain Role is the only one in the namespace. Unlabelled policies never meet it, so a missing
     Role blocks no one else, and a session's policy can be deleted after its Role is gone;
-  - a namespace user can no longer undo an isolation (ADR-016, third amendment; measured on
-    kind with the stock `edit` role plus Calico rights): `bladerunner-quarantine-label` refuses,
+  - a namespace user can no longer undo an isolation through the quarantined pod's labels or
+    through a Calico policy evaluated before it (ADR-016, third amendment; measured on kind with
+    the stock `edit` role plus Calico rights). One with rights on Calico policies still can by
+    deleting `br-<session>-isolate` or raising its order above 10 (next item: declared and
+    detectable, not prevented). `bladerunner-quarantine-label` refuses,
     through `pods` and `pods/status`, any change or removal of a quarantined pod's quarantine label
-    by anyone but the actuator and any change of its `pod-template-hash`, and
+    by anyone but the actuator and any change of its `pod-template-hash` (adding one to a
+    quarantined pod that had none is refused too, the actuator's included, while the actuator's
+    change or removal of the quarantine label is admitted: both measured on kind), and
     `bladerunner-calico-precedence` refuses a Calico network policy, created or updated by anyone
     but the actuator, in another tier or at order 10 or below. Both are scoped to the huntable
     namespaces, which `deploy/kind/up.sh` checks. Members of `system:masters` are exempt from both,
     so a person can still release by hand; kind's own administrator (`kubeadm:cluster-admins`) is
-    not a member and impersonates the group (`--as=<name> --as-group=system:masters`). What they
+    not a member and impersonates the group (`--as=<name> --as-group=system:masters`). The
+    exemption therefore reaches anyone who may impersonate groups (`impersonate` on `groups`, today
+    only `cluster-admin`): any future role with that right is exempt too, and the audit log records
+    the real user next to the impersonated one. Before M2 the target cluster must be checked to
+    allow `--as-group=system:masters` (some managed providers restrict it); if it does not, a
+    configurable break-glass group needs an ADR, not a name fixed in the YAML. What they
     write, global policies and cluster-wide tiers remain the administrator's: the isolation's
     verification, not built yet, is what would list a policy evaluated before ours. A policy with
     no order is evaluated last and admitted;
