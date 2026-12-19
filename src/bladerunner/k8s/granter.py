@@ -83,8 +83,15 @@ nothing. A grant or regrant (and each CCHIA part) is refused if its session is m
 (``session_revoked``), and looks again after its last creation, whatever its outcome: if the mark
 came, it deletes everything of the session that is there, each object with its uid as a
 precondition, and answers ``session_revoked``. Either the revoke's list sees what was created, or
-the grant sees the mark. If that undo fails it is logged and answered (``undo_failed``), and the
-reaper deletes what is left at its expiry.
+the grant sees the mark. The undo lists and deletes again after a failure, ``UNDO_TRIES`` times in
+all. If it still fails it is logged and answered (``undo_failed``), and the reaper deletes what is
+left at its expiry. A deletion that the API answers 404 or 409 is done unless the object is still
+there with the uid that was listed: another order of the session deleted it, or made it again.
+
+**Two orders that cross.** For the same reason an order may begin while an earlier one of its
+session still runs. Each waits its turn, in order, for the session's own rights, and apart from
+them for CCHIA's: a Role and its binding never end with the expiries of two orders. A ``revoke``
+waits for no turn.
 
 A mark is kept for ``MAX_ORDER_TTL_S`` (60 s, the longest an order lives) and while a grant of its
 session is in progress. An order signed before the revoke has expired by then, and one that expires
@@ -112,8 +119,8 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol
 
@@ -207,6 +214,8 @@ TOKEN_PATH: Final = f"/api/v1/namespaces/{SYSTEM_NAMESPACE}/serviceaccounts/{SUB
 SESSION_REVOKED: Final = "session_revoked"
 UNDO_FAILED: Final = "undo_failed"
 BUSY: Final = "busy"
+UNDO_TRIES: Final = 3
+UNDO_PAUSE_S: Final = 0.2  # between two tries
 MAX_MARKS: Final = 4096  # revoked sessions remembered at once
 # When the answer leaves, CCHIA's part done or not: the engine waits 2 s (``GrantSender``).
 CCHIA_ANSWER_S: Final = 1.5
@@ -289,6 +298,9 @@ class Granter:
         self._marks = threading.Lock()
         self._revoked: dict[str, float] = {}  # session -> until when its mark is kept
         self._making: dict[str, int] = {}  # session -> its grants in progress
+        self._turn = threading.Condition()
+        # (session, "session" or "cchia") -> the orders that wait for their turn, the first has it
+        self._turns: dict[tuple[str, str], deque[object]] = {}
 
     def perform(self, envelope: bytes) -> GrantOutcome:
         """Verify ``envelope`` and carry out its order. Never raises for what it is sent."""
@@ -353,7 +365,22 @@ class Granter:
         refusal = self._begin(order)
         if refusal is not None:
             return GrantOutcome(False, refusal)
-        return self._make(order, make)
+        return self._make(order, make, "session", self._queue(order, "session"))
+
+    def _queue(self, order: Order, part: str) -> object:
+        """A place behind the orders of the session that already wait to make ``part``."""
+        ticket = object()
+        with self._turn:
+            self._turns.setdefault((order.session_id, part), deque()).append(ticket)
+        return ticket
+
+    def _leave(self, order: Order, part: str, ticket: object) -> None:
+        with self._turn:
+            waiting = self._turns[order.session_id, part]
+            waiting.remove(ticket)
+            if not waiting:
+                del self._turns[order.session_id, part]
+            self._turn.notify_all()
 
     def _begin(self, order: Order) -> str | None:
         """Count a grant of the order's session in progress, or say why it must not begin."""
@@ -366,13 +393,18 @@ class Granter:
             self._making[order.session_id] = self._making.get(order.session_id, 0) + 1
             return None
 
-    def _make(self, order: Order, make: Callable[[], GrantOutcome]) -> GrantOutcome:
-        """Run ``make``, counted by ``_begin``, and undo it if a revoke came. See the module."""
+    def _make(
+        self, order: Order, make: Callable[[], GrantOutcome], part: str, ticket: object
+    ) -> GrantOutcome:
+        """Run ``make`` in its turn, counted by ``_begin``, and undo it if a revoke came. See the
+        module."""
         try:
+            with self._turn:
+                self._turn.wait_for(lambda: self._turns[order.session_id, part][0] is ticket)
             outcome = _outcome(make)
             if not self._is_revoked(order):
                 return outcome
-            undone = _outcome(lambda: self._delete_all(order))
+            undone = self._undo(order)
             if undone.ok:
                 return GrantOutcome(False, SESSION_REVOKED)
             logger.error(
@@ -383,7 +415,17 @@ class Granter:
             )
             return GrantOutcome(False, UNDO_FAILED)
         finally:
+            self._leave(order, part, ticket)
             self._end(order)
+
+    def _undo(self, order: Order) -> GrantOutcome:
+        outcome = _outcome(lambda: self._delete_all(order))
+        for _ in range(UNDO_TRIES - 1):
+            if outcome.ok:
+                break
+            time.sleep(UNDO_PAUSE_S)
+            outcome = _outcome(lambda: self._delete_all(order))
+        return outcome
 
     def _end(self, order: Order) -> None:
         with self._marks:
@@ -403,10 +445,11 @@ class Granter:
             self._cchia_parts.release()
             return refusal
         details: list[str] = []
+        ticket = self._queue(order, CCHIA)
 
         def part() -> None:
             try:
-                details.append(self._make(order, make).detail)
+                details.append(self._make(order, make, CCHIA, ticket).detail)
             finally:
                 self._cchia_parts.release()
 
@@ -414,6 +457,7 @@ class Granter:
         try:
             thread.start()
         except RuntimeError:  # no thread left: the session's rights are made all the same
+            self._leave(order, CCHIA, ticket)
             self._end(order)
             self._cchia_parts.release()
             return BUSY
@@ -453,8 +497,21 @@ class Granter:
         return GrantOutcome(True, "revoked")
 
     def _delete(self, path: str, uid: str) -> None:
-        with suppress(NotFound):  # a revoke and an undo of the same session may meet
+        try:
             self._client.delete(path, uid=uid)
+        except (NotFound, Conflict):  # two orders of the session may delete or make it at once
+            if self._uid_at(path) == uid:
+                raise
+
+    def _uid_at(self, path: str) -> object:
+        """The uid of the object there now, or None if there is none."""
+        try:
+            metadata = self._client.get(path).get("metadata")
+        except NotFound:
+            return None
+        if type(metadata) is not dict:
+            raise _Malformed
+        return metadata.get("uid")
 
     def _expiry_refusal(self, expires_at: int | None) -> str | None:
         if expires_at is None:

@@ -62,10 +62,11 @@ def _envelope(
     key: OrderKey = K_GRANT,
     now: float = NOW,
     expires_at: int | None = None,
+    session_id: str = SESSION,
 ) -> bytes:
     order = new_order(
         kind=kind,
-        session_id=SESSION,
+        session_id=session_id,
         decision_id="dc-1" if kind == KIND_ACT else None,
         action=action,
         target=target,
@@ -353,10 +354,14 @@ def test_the_receiver_reserves_handlers_for_revoke() -> None:
     grants = [
         threading.Thread(
             target=_post,
-            args=(port, "/v1/orders", _envelope("grant_observe", expires_at=expires_at)),
+            args=(
+                port,
+                "/v1/orders",
+                _envelope("grant_observe", expires_at=expires_at, session_id=session_id),
+            ),
             daemon=True,
         )
-        for _ in range(2)
+        for session_id in (f"hs-{n:016x}" for n in range(2))  # one session's wait their turn
     ]
     try:
         for grant in grants:

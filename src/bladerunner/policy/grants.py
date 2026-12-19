@@ -474,9 +474,9 @@ class GrantSender:
             pending = _Pending(session_id, CCHIA_TOKEN, 0, threading.Event())
             if not self._enqueue(pending):
                 return None, NOT_QUEUED
-            outcome = self._wait_token(pending, deadline, cancel)
-            if pending.token and outcome == pending.outcome[0]:
-                return pending.token[0], outcome
+            token, outcome = self._wait_token(pending, deadline, cancel)
+            if token is not None:
+                return token, outcome
             if outcome not in _ASK_AGAIN or time.monotonic() + ASK_AGAIN_S >= deadline:
                 return None, outcome
             if cancel is None:
@@ -486,8 +486,8 @@ class GrantSender:
 
     def _wait_token(
         self, pending: _Pending, deadline: float, cancel: threading.Event | None
-    ) -> str:
-        """The outcome of a token's order, or why its waiter left; an order that had not left by
+    ) -> tuple[CchiaToken | None, str]:
+        """The token and the outcome of its order, or why its waiter left; an order that had not left by
         then never does, and the answer of one that had is dropped."""
         assert pending.done is not None  # nosec B101 - made by ``ask_cchia_token``
         why = None
@@ -497,10 +497,10 @@ class GrantSender:
             elif time.monotonic() >= deadline:
                 why = WAITER_GONE
         if why is None:
-            return pending.outcome[0]
+            return pending.token[0] if pending.token else None, pending.outcome[0]
         with self._lock:
             pending.abandoned = not pending.started
-        return why if pending.abandoned or why == CANCELLED else SEND_FAILED
+        return None, why if pending.abandoned or why == CANCELLED else SEND_FAILED
 
     def contain_live_in(self, namespace: str, *, besides: str) -> bool:
         """Whether a session other than ``besides`` may hold a contain binding in ``namespace``:
