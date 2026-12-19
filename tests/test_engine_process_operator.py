@@ -21,7 +21,7 @@ from bladerunner.controller.rpc import resolve_target_handler
 from bladerunner.controller.server import ControlServer
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.engine_process import build_engine
-from bladerunner.policy.engine import NoContainmentChecker
+from bladerunner.policy.checker import GranterChecker
 from tests.test_controller_processes import _engine_settings, _keys, _write
 from tests.test_policy_engine import signed_policy
 
@@ -81,7 +81,7 @@ def test_the_engine_process_answers_the_operator_and_verifies_an_extension(
     )
     session_id = opened["session_id"]
     engine = runtime.sessions.engine(session_id)
-    assert engine is not None and type(engine._checker) is NoContainmentChecker
+    assert engine is not None and type(engine._checker) is GranterChecker
     asked = call("session.extension_request", session_id=session_id, actor="carol", extra_s=300)
     data = asked["request"].encode("ascii")
     with pytest.raises(RequestRefused, match="extension_rejected"):
