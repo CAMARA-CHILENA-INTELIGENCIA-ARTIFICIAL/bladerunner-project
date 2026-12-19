@@ -8,8 +8,12 @@ credential path in an argv of a program the workload is not expected to read it 
 
 Honeytokens are named by path and endpoint, never by value: values are redacted before they are
 stored. The argv is the suspect's text: it is only compared with the profile. Each item is split
-at shell and list separators; a piece that is an absolute path is compared, a relative piece is
-resolved against the process's folder (``cwd``) when the command line does not change it. A path
+at shell and list separators; a piece that is an absolute path is compared, a relative piece
+with a ``/`` (``./token``, ``secrets/x``) is resolved against the process's folder (``cwd``) when
+the command line does not change it. A word without ``/`` is never joined with the folder: it may
+be a subcommand (``kubectl run`` from ``/`` is not ``/run``). It is a gap when it could end in a
+known path, so ``cat token`` inside the service account folder is no answer, not a hit. The
+parts of a URL (``http://host:8080/v1/x``) are not resolved against the folder either. A path
 names a credential or a honeytoken when it is that path, under it, or a folder above it (copying
 or searching a folder reads what is in it), except ``/`` and ``/var``, which are a gap. A path without a normal form, a relative piece that
 cannot be resolved and could end in a known path, a known path inside an item it cannot split,
@@ -40,6 +44,7 @@ RULES = (
 _RUN = "/var/run/"
 _TOO_WIDE = frozenset({"/", "/var"})  # normal forms: a parent folder this wide is a gap
 _SEPARATORS = re.compile(r"[\s;&|:,='\"()<>`]+")
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")  # a URL's parts are not relative to the folder
 
 
 def evaluate(
@@ -146,10 +151,11 @@ def _exec(
         if item is None or redacted(item):
             continue
         spoke = False
+        folder = None if _URL.search(item) else cwd
         for piece in _pieces(item):
             if index == 0 and not piece.startswith("/"):
                 continue  # the program is found on the PATH, not in the folder
-            spoke = _piece(event, piece, cwd, program, profile, workload, findings) or spoke
+            spoke = _piece(event, piece, folder, program, profile, workload, findings) or spoke
         if spoke:
             continue
         for honeytoken in profile.honeytokens:
@@ -173,7 +179,7 @@ def _piece(
         return _path(event, piece, program, profile, workload, findings)
     if piece.startswith("-"):
         return False
-    if cwd is not None and cwd.startswith("/"):
+    if "/" in piece and cwd is not None and cwd.startswith("/"):
         joined = cwd.rstrip("/") + "/" + piece
         if normalize_path(joined) is not None:
             return _path(event, joined, program, profile, workload, findings)

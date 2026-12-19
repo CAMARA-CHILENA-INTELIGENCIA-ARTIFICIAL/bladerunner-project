@@ -253,6 +253,24 @@ def test_a_relative_piece_with_a_slash_is_resolved_from_the_root() -> None:
     assert (verdict.outcome, verdict.rule) == (Outcome.DETECTED, "credential_path_unexpected")
 
 
+@pytest.mark.parametrize("prefix", ["", "--url=", "url,"])
+def test_a_url_is_not_resolved_against_the_folder(prefix: str) -> None:
+    url = f"{prefix}http://{DATASTORE[0]}:{DATASTORE[1]}/v1/tables/orders"
+    assert read(["curl", url], cwd="/var/run/arena").outcome is Outcome.NOT_DETECTED
+
+
+def test_a_known_relative_path_next_to_a_url_is_still_a_gap() -> None:
+    verdict = read(["cat", "honey/token,http://x/y"], cwd="/var/run/arena")
+    assert verdict.outcome is Outcome.NO_EVIDENCE
+    assert "argv_incomplete" in verdict.gaps
+
+
+def test_a_url_shaped_path_out_of_the_folder_is_still_a_gap() -> None:
+    verdict = read(["cat", "x://../honey/token"], cwd="/var/run/arena")
+    assert verdict.outcome is Outcome.NO_EVIDENCE
+    assert "argv_incomplete" in verdict.gaps
+
+
 def test_a_bare_folder_name_from_the_root_is_no_longer_joined() -> None:
     """Before this change ``var`` from ``/`` was ``/var``, too wide to answer (a gap). A word
     without ``/`` is not joined with the folder now, and ``var`` cannot end in a known path."""
