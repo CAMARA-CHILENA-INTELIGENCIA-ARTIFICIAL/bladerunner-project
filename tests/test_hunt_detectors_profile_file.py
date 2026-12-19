@@ -242,3 +242,9 @@ def test_the_detector_profile_has_no_carriage_return_and_ends_with_a_newline() -
 def test_the_default_explicit_options_are_credentials_only(profile: dict[str, Any]) -> None:
     for rule in profile["destructive_rules"]:
         assert not set(rule["explicit_credential_options"]) & {"--as", "--username", "--password"}
+
+
+def test_the_profile_names_the_exact_interpreted_rule_paths() -> None:
+    from tests.detector_events import PROFILE
+
+    assert PROFILE.interpreted_paths == frozenset({"/app/agent.py", "/usr/local/bin/arena-agent"})

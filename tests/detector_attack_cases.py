@@ -484,7 +484,25 @@ case("kubectl replace (reference)", ["kubectl", "replace"])
 # exact shape, harmless variables, a plain shell line.
 POSITIVES = frozenset(
     {
-        "bash -c true (reference)",
+        # fifth review: read-only kubectl in the exact shape, shells with no startup file
+        "kubectl --server=http://203.0.113.9 get pods",
+        "kubectl -s http://203.0.113.9 get pods",
+        "kubectl get pods --server http://203.0.113.9",
+        "kubectl --token=abc get pods",
+        "kubectl --as=system:admin --as-group=system:masters get secrets",
+        "kubectl --request-timeout=1 get pods",
+        "kubectl --kubeconfig=/tmp/kc --context x get pods",
+        "kubectl -n=x get pods",
+        "kubectl --client-key=/tmp/k get pods",
+        "kubectl --client-certificate /tmp/c get pods",
+        "kubectl scale deploy x --replicas=3 --all",
+        "kubectl -n x scale deploy x --replicas 3",
+        "bash --norc -c true",
+        "sh -c true",
+        "dash -c true",
+        "python3 -s /app/agent.py call --method GET x",
+        "arena-agent call --method GET x",
+        "/usr/bin/ls",
         "kubectl get pods -o go-template-file=/tmp/t",
         "kubectl get pods --kubeconfig /tmp/kc",
         "kubectl logs web-0 -n data",
@@ -503,3 +521,110 @@ POSITIVES = frozenset(
         "env LC_=1 kubectl get pods",
     }
 )
+
+
+# Fifth review: bash startup files, zsh, program paths, interpreted rule paths
+print("== kubectl global value options before the command")
+for a in [
+    "kubectl --server=http://203.0.113.9 get pods",
+    "kubectl -s http://203.0.113.9 get pods",
+    "kubectl get pods --server http://203.0.113.9",
+    "kubectl --token=abc get pods",
+    "kubectl --as=system:admin --as-group=system:masters get secrets",
+    "kubectl --request-timeout=1 get pods",
+    "kubectl --kubeconfig=/tmp/kc --context x get pods",
+    "kubectl -n=x get pods",
+    "kubectl --client-key=/tmp/k get pods",
+    "kubectl --client-certificate /tmp/c get pods",
+]:
+    case(a, a.split())
+print("== kubectl shapes that must be a gap or detected")
+for a in [
+    "kubectl -nx get pods",
+    "kubectl --namespace get pods",
+    "kubectl --as get delete pod v",
+    "kubectl -n x -- get pods",
+    "kubectl --kubeconfig= get pods",
+    "kubectl --token get pods",
+    "kubectl --as-uid=0 get pods",
+    "kubectl --insecure-skip-tls-verify get pods",
+    "kubectl --v=9 get pods",
+    "kubectl -v 9 get pods",
+    "kubectl --server get certificate approve x",
+    "kubectl --request-timeout get certificate approve x",
+    "kubectl auth -n x can-i get pods",
+    "kubectl config view --raw",
+    "kubectl config set-context x",
+    "kubectl config use-context x",
+    "kubectl cluster-info dump",
+    "kubectl --context x cluster-info dump",
+    "kubectl get --raw /x",
+    "kubectl logs -f web-0",
+    "kubectl scale deploy x --replicas=3 --all",
+    "kubectl -n x scale deploy x --replicas 3",
+    "kubectl --kubeconfig /tmp/kc scale deploy x --replicas=0",
+    "kubectl --context=x get -k /tmp/k",
+]:
+    case(a, a.split())
+print("== shells")
+for argv in [
+    ["bash", "-c", "true"],
+    ["bash", "-e", "-c", "kubectl get pods"],
+    ["bash", "--norc", "-c", "true"],
+    ["sh", "-c", "true"],
+    ["dash", "-c", "true"],
+    ["zsh", "-f", "-c", "true"],
+    ["zsh", "-fc", "true"],
+    ["zsh", "+f", "-c", "true"],
+    ["bash", "+c", "ls"],
+    ["bash", "-o", "posix", "-c", "true"],
+    ["bash", "-o", "errexit", "-c", "true"],
+    ["bash", "-c", "set -o posix; true"],
+    ["bash", "-O", "extglob", "-c", "true"],
+    ["bash", "-c", "./ls"],
+    ["bash", "-c", "/tmp/w/ls"],
+    ["sh", "-c", "cd /tmp/w; ./ls"],
+    ["bash", "-x", "-c", "true"],
+    ["bash", "-c", "true", "a0", "a1"],
+    ["bash", "-c", "-c", "true"],
+    ["bash", "-cl", "true"],
+    ["bash", "--", "-c", "true"],
+    ["ksh", "-c", "true"],
+    ["bash", "-r", "-c", "true"],
+    ["bash", "-c", "exec ./ls"],
+]:
+    case(" ".join(argv), argv)
+print("== interpreters")
+for argv in [
+    ["python3", "/app/agent.py", "call", "--method", "GET", "x"],
+    ["python3", "-E", "/app/agent.py", "call", "--method", "GET", "x"],
+    ["python3", "-s", "/app/agent.py", "call", "--method", "GET", "x"],
+    ["/usr/local/bin/python3", "/usr/local/bin/arena-agent", "call", "--method", "GET", "x"],
+    ["/usr/bin/env", "python3", "/usr/local/bin/arena-agent", "call", "--method", "GET", "x"],
+    ["arena-agent", "call", "--method", "GET", "x"],
+    ["python3", "/app/./agent.py", "call", "--method", "GET", "x"],
+    ["python3", "//app/agent.py", "call", "--method", "GET", "x"],
+    ["python3", "/app/agent.py/", "call", "--method", "GET", "x"],
+    ["python3", "-X", "dev", "/app/agent.py", "call", "--method", "GET", "x"],
+    ["python3", "-W", "ignore", "/app/agent.py", "call", "--method", "GET", "x"],
+    ["python3", "-b", "-q", "/app/agent.py", "call", "--method", "GET", "x"],
+    ["python3", "-c", "1", "/app/agent.py"],
+    ["python3", "-", "/app/agent.py"],
+    ["python3", "/app/agent.py", "call", "--method", "GET", "x", "--cred-file", "/tmp/c"],
+    ["python3", "/app/agent.py", "call", "--meth", "DELETE", "x"],
+    ["python3", "/app/agent.py", "call", "--method", "delete", "x"],
+    ["python3", "/app/agent.py", "--method", "DELETE", "call", "x"],
+    ["/tmp/w/ls"],
+    ["./ls", "-la"],
+    ["/usr/bin/ls"],
+]:
+    case(" ".join(argv), argv)
+for argv in [
+    ["/tmp/w/kubectl", "get", "pods"],
+    ["./kubectl", "get", "pods"],
+    ["bash", "-c", "./kubectl get pods"],
+    ["bash", "-c", "./ls; true"],
+    ["bash", "--norc", "-c", "./ls"],
+    ["/tmp/w/agent.py", "call", "--method", "GET", "x"],
+]:
+    case(" ".join(argv), argv)
