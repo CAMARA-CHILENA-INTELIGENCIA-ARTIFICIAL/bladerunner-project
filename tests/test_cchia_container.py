@@ -767,6 +767,46 @@ def test_an_output_over_its_limits_is_refused(
     assert not box.folder.exists()
 
 
+def test_a_link_in_the_place_of_the_runs_folder_is_never_followed(tmp_path: Path) -> None:
+    """``O_NOFOLLOW`` is of a path's last part alone: each folder above is opened from its own
+    parent's descriptor."""
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "out").mkdir(parents=True)
+    _good(elsewhere / "out")
+
+    def make(out: Path) -> None:
+        out.rmdir()
+        out.parent.rmdir()
+        try:
+            out.parent.symlink_to(elsewhere, target_is_directory=True)
+        except OSError:
+            pytest.skip("this account cannot create symbolic links")
+
+    box = Box(tmp_path)
+    _published(box, make)
+    assert box.ask()[1]["reason"] == "output_refused"
+    assert not box.folder.exists()
+
+
+def test_the_container_publishes_no_link_in_the_place_of_the_runs_folder(tmp_path: Path) -> None:
+    body = """
+import os
+elsewhere = output.parents[2] / "elsewhere"
+os.rename(output.parent, elsewhere)
+try:
+    os.symlink(elsewhere, output.parent, target_is_directory=True)
+except OSError:
+    os.rename(elsewhere, output.parent)
+    (output.parents[2] / "no links").write_text("")
+"""
+    box = Box(tmp_path, GOOD + body)
+    answer = box.run()
+    if (tmp_path / "no links").exists():
+        pytest.skip("this account cannot create symbolic links")
+    assert answer["outcome"] == "error" and box.outputs() == []
+    assert (tmp_path / "elsewhere" / "out" / "assessment.json").exists()  # nor emptied through it
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
 def test_a_pipe_put_in_a_files_place_since_the_look_holds_nobody(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

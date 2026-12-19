@@ -1546,6 +1546,15 @@ def test_the_cchia_container_is_restricted_and_bounded() -> None:
     assert _quantity(cchia["resources"]["limits"]["memory"]) >= sum(sizes.values()) + 512 * 2**20
 
 
+def test_the_manifests_have_one_switch_for_cchia() -> None:
+    """``enabled`` of the engine's ``cchia`` section, whichever value the project ships."""
+    text = (SYSTEM / "configmaps.yaml").read_text(encoding="utf-8")
+    assert len(re.findall(r'"enabled": (?:true|false)\b', text)) == 1
+    engine = json.loads(_config("bladerunner-engine-config")["data"]["config.json"])
+    assert type(engine["cchia"]["enabled"]) is bool
+    assert "enabled" not in (SYSTEM / "controller.yaml").read_text(encoding="utf-8")
+
+
 def test_the_engines_cchia_section_names_its_container() -> None:
     from bladerunner.controller.settings import CCHIA_INSTALLED
 

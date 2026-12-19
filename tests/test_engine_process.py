@@ -54,6 +54,7 @@ def _section(tmp_path: Path, **changes: object) -> dict[str, object]:
         "entry": str(skill / "scripts" / "cchia.py"),
         "before_deadline_s": 15,
         "after_deadline_s": 90,
+        "enabled": True,
         **changes,
     }
 
@@ -61,6 +62,17 @@ def _section(tmp_path: Path, **changes: object) -> dict[str, object]:
 def _with_cchia(tmp_path: Path, section: object) -> EngineSettings:
     base = _fields(_engine_settings(tmp_path))
     return EngineSettings.load(_write(tmp_path, "engine-cchia.json", {**base, "cchia": section}))
+
+
+def test_cchia_is_turned_off_by_one_value_of_its_section(tmp_path: Path) -> None:
+    runtime = build_engine(_with_cchia(tmp_path, _section(tmp_path, enabled=False)), load_key=_keys)
+    assert not runtime.sessions.assessed
+    assert runtime.handlers["status"]({})["cchia"] == "off"
+    for value in ("true", 1, None):  # nothing but a boolean, and the rest is checked all the same
+        with pytest.raises(ConfigError, match="cchia.enabled"):
+            _with_cchia(tmp_path, _section(tmp_path, enabled=value))
+    with pytest.raises(ConfigError):
+        _with_cchia(tmp_path, _section(tmp_path, enabled=False, before_deadline_s=0))
 
 
 def test_the_engine_hands_cchia_to_its_container_never_to_its_own_process(tmp_path: Path) -> None:
