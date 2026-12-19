@@ -369,6 +369,14 @@ def test_a_verb_on_an_object_that_is_gone_is_not_applicable() -> None:
     )
 
 
+def test_pin_replicaset_whose_pod_cannot_be_read_says_so() -> None:
+    spy = _spy()
+    spy.objects[POD_PATH] = Forbidden(403, "GET")
+    assert pins.pin_replicaset(_cluster(spy), SESSION) == pins.PinResult(
+        pins.PIN_REPLICASET_NOT_READ, None
+    )
+
+
 def test_a_pin_is_done_only_once_the_object_holds_the_pinned_value() -> None:
     """The answer to the patch is read: one that does not hold the pin is unverified."""
 
@@ -526,6 +534,28 @@ def test_a_release_is_done_only_once_the_object_holds_the_prior_value() -> None:
         pins.DEPLOYMENT_RELEASE_UNVERIFIED
     )
     assert pins.DEPLOYMENT_RELEASE_UNVERIFIED in pins.RELEASE_FAILURES
+
+
+def test_the_release_of_an_hpa_whose_behaviour_was_removed_tests_that_it_is_absent() -> None:
+    spy = _spy()
+    _annotated(spy, HPA_PATH, '{"scaleDown":"Max","scaleUp":"Max"}')
+    assert pins.release_hpa(_cluster(spy), SESSION, MAX) == pins.HPA_PIN_CHANGED
+    [hpa] = _patches(spy, HPA_PATH)
+    assert hpa[2] == {"op": "test", "path": "/spec/behavior", "value": None}
+    assert KEY not in _obj(spy, HPA_PATH)["metadata"]["annotations"]
+
+
+def test_an_hpa_release_is_done_only_once_the_object_holds_the_prior_value() -> None:
+    class Stale(PatchingSpy):
+        def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
+            super().patch(path, ops)
+            return copy.deepcopy(_objects()[path]) | {"spec": {"behavior": _behaviour("Min")}}
+
+    spy = _spy(hpa={"behavior": _behaviour()})
+    _pinned_hpa(spy)
+    _annotated(spy, HPA_PATH, '{"scaleDown":"Max","scaleUp":"Max"}')
+    stale = Stale(objects=spy.objects, errors={})
+    assert pins.release_hpa(_cluster(stale), SESSION, MAX) == pins.HPA_RELEASE_UNVERIFIED
 
 
 def test_a_release_refused_by_the_api_is_a_failure_code() -> None:
