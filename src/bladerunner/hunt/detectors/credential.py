@@ -22,7 +22,9 @@ names a credential or a honeytoken when it is that path, under it, or a folder a
 or searching a folder reads what is in it), except ``/`` and ``/var``, which are a gap. A path without a normal form, a relative piece that
 cannot be resolved and could end in a known path, a known path inside an item it cannot split,
 a redacted item (``argv_redacted``) and a wrapper or interpreter whose command it cannot read
-(``command.resolve``) are no answer: gaps, never ``not_detected``.
+(``command.resolve``) are no answer: gaps, never ``not_detected``. Without a ``cwd``, even
+``kubectl get serviceaccount/default`` is a gap: it cannot be told from ``serviceaccount/token``
+read inside ``/var/run/secrets/kubernetes.io``. Such a gap is noise, never a false negative.
 """
 
 from __future__ import annotations

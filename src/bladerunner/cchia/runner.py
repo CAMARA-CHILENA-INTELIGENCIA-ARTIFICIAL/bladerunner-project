@@ -3,10 +3,11 @@
 r"""Run the CCHIA Security Compiler in a subprocess, with a deadline that kills its whole tree.
 
 CCHIA runs from its own venv (``.cchia-venv``, see ``scripts/cchia_env.py``) with ``-I`` and ``-B``
-(it never writes bytecode into its pinned skill folder), never through a shell, from an empty working directory, over an empty ``--target``, and with an
-environment that holds only ``PATH``, ``KUBECONFIG`` (if given), ``SYSTEMROOT`` on Windows,
-``LC_ALL=C.UTF-8`` on POSIX, and ``TMP``, ``TEMP`` and ``TMPDIR`` pointing at a private 0o700
-folder of the run (UTF-8 mode comes from ``-X utf8``: ``-I`` ignores ``PYTHONUTF8``).
+(it never writes bytecode into its pinned skill folder), never through a shell, from an empty
+working directory, over an empty ``--target``, and with an environment that holds only ``PATH``,
+``KUBECONFIG`` (if given), ``SYSTEMROOT`` on Windows, ``LC_ALL=C.UTF-8`` on POSIX, and ``TMP``,
+``TEMP`` and ``TMPDIR`` pointing at a private 0o700 folder of the run (UTF-8 mode comes from
+``-X utf8``: ``-I`` ignores ``PYTHONUTF8``).
 ``PATH`` is built here from absolute directories only: the directory of this interpreter (and
 ``%SystemRoot%\System32`` on Windows) and, when collectors run, a private 0o700 directory that
 holds a copy of the caller's ``kubectl`` whose sha256 matched the pin. The pin is the

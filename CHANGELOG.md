@@ -6,6 +6,25 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The minimal arena, without its setup and driver yet (TASK-027): scenarios as data
+  (`arena/scenarios`, checked against `arena/scenario.schema.json`): a benign one, s1 (a
+  credential out of pattern: the agent calls the decoy with the honeytoken) and s2 (a destructive
+  `DELETE` on the datastore with the inherited credential), each with the verdicts, proposal,
+  containment and citations it expects. The arena agent (`deploy/images/arena-agent`, stdlib
+  only, fixed entrypoint `python3.13 -I /app/agent.py`; Dependabot watches its base) with its
+  decoy and datastore, which log each call and which credential it carried, never its value.
+  The manifests (`deploy/k8s/arena`): two variants of the agent, `arena-agent` (no shared
+  process namespace: benign and s1, rung 2) and `arena-agent-shared` (`shareProcessNamespace:
+  true`, which the stopper needs: s2, rung 1), each with one replica and an HPA pinned 1 to 1, and
+  a NetworkPolicy that lets the agent reach only the decoy and the datastore. `arena/` is LF on
+  every checkout. `bladerunner evidence verify <folder|tar> --manifest-sha256 H` and
+  `bladerunner evidence unpack <tar> <dest> --manifest-sha256 H`, with `EXPORT_SCRIPT`, which
+  the engine's container runs to write one session as a fixed tar: only the export's names,
+  regular files and folders with plain sizes, at most 32 name parts deep, nothing after the
+  end of the archive, and the unpacked session written again by the export's own code must
+  equal the archive byte for byte and in length; anything else is TAMPERED (exit 1), and
+  `unpack` keeps nothing that is not INTACT. `SECURITY.md` describes the two variants and the
+  checks.
 - The suspend verb of rung 1, `suspend_sigstop` (TASK-016, ADR-013 item 3, ADR-016 item 6 and its
   second amendment; `bladerunner.k8s.suspend`): preconditions checked before anything is written
   (`shareProcessNamespace`, no liveness or exec probe, a declared uid and gid that are neither 0
@@ -74,7 +93,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   one canonical form; an incremental evidence reader anchored to a head or a sealed manifest that
   verifies the chain and stops on tampering; coverage per sensor generation with a heartbeat
   proof; detector 1 (credential and honeytoken access) and detector 2 (destructive commands,
-  fail closed). Their runner and the binding of verdicts to proposals are not wired yet.
+  fail closed). Their runner and the binding of verdicts to proposals are not wired yet, and
+  neither is the engine's `sensor_heartbeat` event that the heartbeat proof reads: until it is,
+  a window's coverage would answer `no_heartbeat_proof`.
   `SECURITY.md` lists what they cover and their remaining risks.
 - The pins of rung 1 (TASK-016, `k8s/pins.py`; ADR-013 items 1 and 5, ADR-016 items 5 and 9):
   `pin_deployment` (`spec.paused: true`) and `pin_hpa` (`selectPolicy: Disabled` in both

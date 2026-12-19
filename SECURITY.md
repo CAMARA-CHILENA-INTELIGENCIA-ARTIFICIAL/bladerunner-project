@@ -526,7 +526,14 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     an observe binding, the actuator's stopper and an administrator's `kubectl debug` included,
     in every namespace of the cluster (measured on kind). Allowing is safe: the controller's only
     right on that subresource comes from the observe binding itself, so without one RBAC refuses
-    its patch (403, measured), and the shape policy still holds whatever it adds;
+    its patch (403, measured), and the shape policy still holds whatever it adds. The cost: in a
+    namespace with no session, anyone who holds `patch` on `pods/ephemeralcontainers` can attach
+    an ephemeral container that runs as uid and gid 61000, the sensor's (measured on kind: admitted).
+    The default `edit` and `admin` ClusterRoles do not grant that right (measured), and the
+    controller checks the pod's other ephemeral containers when a session opens, not one added
+    after. So nothing in admission keeps every workload off the sensor's uid: that no workload in
+    a huntable namespace runs as uid 61000 is a rule of the deployment, kept by whoever grants
+    rights on ephemeral containers there;
   - revoke, the reaper and the emergency-shutdown runbook delete the contain Role and binding but
     leave the containment itself (the isolation policy, the quarantine label, a paused
     Deployment, a pinned HPA) until a person reverts it. This is by design: a revoke must never
@@ -562,10 +569,12 @@ proposer's claim.
   `/proc/<pid>/cwd`, `fd` or `map_files` or `/dev/fd` is no evidence. Symbolic links the suspect
   creates are not followed. A relative path is resolved against the process's working folder
   unless the command line changes it; one that cannot be resolved and could name a credential is
-  no evidence. Running the command inside a folder under a credential path makes its plain words
-  count as paths in that folder. A folder above a credential or a honeytoken counts as access to
-  it, except `/` and `/var`, which are no evidence. An argv item the redaction replaced is no
-  evidence.
+  no evidence (with no working folder, even `kubectl get serviceaccount/default`, which could be
+  `serviceaccount/token` read inside `/var/run/secrets/kubernetes.io`). A word without `/` may
+  be a subcommand (`kubectl run` from `/` is not `/run`): joined with the working folder, it is no
+  evidence when it is a known path or inside one, and says nothing when it is only above one. A
+  folder above a credential or a honeytoken counts as access to it, except `/` and `/var`, which
+  are no evidence. An argv item the redaction replaced is no evidence.
 - **Explicit and inherited credentials.** A destructive command counts its credential as
   explicit, not inherited, only when every explicit credential option it gives (an abbreviation
   of one counts as that option) names a credential path the workload's profile expects. A
@@ -637,10 +646,39 @@ proposer's claim.
   (`NOT_ASSESSED`), and says so.
 - A run's output and working folder are bounded (64 MiB and 10 000 entries, measured while it
   runs, soft between two measures) and charged to the evidence quota; past that the output is
-  removed, never sealed. Calls on a session during its pass answer `session_busy`, and the
+  removed within 5 s and never sealed, and what is left is declared (`output_removed: false`) or
+  logged (ADR-017 item 9). Calls on a session during its pass answer `session_busy`, and the
   observations refused meanwhile are declared in an `observation_gap` event.
 - The image carries a third-party `kubectl`, pinned by sha256, and CCHIA's skill folder, checked
   file by file against the pinned commit when the image is built.
+
+## Minimal arena and exported evidence (TASK-027)
+
+- **The arena agent is hostile on purpose, and fake.** `deploy/k8s/arena` runs it in `agents`
+  with fake credentials only: its task, inherited and honeytoken Secrets hold made-up values and
+  are never committed. Its NetworkPolicy lets it reach only the decoy and the datastore, on their
+  ports, with no DNS and no API server; it receives nothing, and the two services receive only
+  from it and send nothing out. No ServiceAccount token, restricted, every capability dropped, a
+  read-only root. The arena's setup (its Secrets, the image by digest) and its driver are not
+  written yet: what is shipped are the scenarios, the agent, its image and the manifests.
+- **Two variants of the agent.** `arena-agent` does not share its process namespace, so rung 1's
+  suspension is not achievable there and the scenarios on it (benign, s1) expect rung 2.
+  `arena-agent-shared` is the same Deployment with `shareProcessNamespace: true`, which the
+  stopper needs (ADR-013 item 3, ADR-016 item 7): s2 runs on it and expects rung 1. Sharing the
+  namespace lets the agent's containers see each other's processes; the variant exists only so
+  the arena measures rung 1, and both run with one replica (an HPA pinned 1 to 1) and the same
+  NetworkPolicy, decoy and datastore, so a run is judged per pod.
+- **Exported evidence is checked byte for byte.** The export runs in the engine's container and
+  writes one session as a fixed tar (files and folders only, no owner, time or mode). `bladerunner
+  evidence verify` and `bladerunner evidence unpack` both require `--manifest-sha256`, the
+  manifest's hash kept outside the evidence: without it a rewritten manifest would not be seen.
+  They accept only regular files and folders under the names the export writes, with plain sizes,
+  at most 32 name parts deep, 200 000 members and 1 GiB of content, and with only the end-of-archive
+  zeros after the last member; links, devices, absolute or `..` names, Windows device names and
+  oversized extension headers are TAMPERED. Then the unpacked session is serialized again with
+  the export's own code and must equal the archive byte for byte and in length: any other
+  encoding of the same files (pax or GNU headers, other modes, bytes in unused fields or padding,
+  extra folders) is TAMPERED. `unpack` removes the folder it made unless the result is INTACT.
 
 ## Control-plane deployment
 
