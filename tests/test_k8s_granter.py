@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from bladerunner.policy.cchia_token import CchiaToken, TokenRefused, open_token
 
 from bladerunner.k8s.client import Conflict, Forbidden, NotFound, TransportError
 from bladerunner.k8s.granter import (
@@ -24,6 +25,7 @@ from bladerunner.k8s.granter import (
     make_server,
 )
 from bladerunner.k8s.session_rbac import (
+    EXPIRES_AT_ANNOTATION,
     cchia_role,
     session_binding,
     session_role,
@@ -32,6 +34,7 @@ from bladerunner.k8s.session_rbac import (
 from bladerunner.policy.capability import (
     KIND_ACT,
     KIND_GRANT,
+    Order,
     OrderKey,
     OrderTarget,
     new_order,
@@ -85,9 +88,9 @@ def _granter(spy: SpyClient, now: float = NOW) -> Granter:
     return Granter(spy, K_GRANT, namespaces=frozenset({"agents"}), clock=lambda: now)
 
 
-def test_the_granter_executes_the_five_grant_actions() -> None:
+def test_the_granter_executes_the_six_grant_actions() -> None:
     expected = {"grant_observe", "grant_contain", "revoke", "regrant", "check_isolation"}
-    assert frozenset(expected) == GRANT_ACTIONS
+    assert frozenset(expected | {"cchia_token"}) == GRANT_ACTIONS
 
 
 def test_revoke_deletes_the_session_bindings_with_their_uid() -> None:
@@ -735,3 +738,206 @@ def test_the_contain_role_is_never_made_by_an_observe_grant() -> None:
     cluster = Cluster()
     _granter(cluster).perform(_envelope("grant_observe", expires_at=UNTIL))  # type: ignore[arg-type]
     assert not [name for name in cluster.names() if name.endswith("-contain")]
+
+
+# --- TASK-034 (ADR-017 item 1): cchia_token ---------------------------------------------------------
+
+TOKENS = "/api/v1/namespaces/bladerunner-system/serviceaccounts/bladerunner-cchia/token"
+SYSTEM_PODS = "/api/v1/namespaces/bladerunner-system/pods"
+JWT = "eyJ" + "hbGciOiJSUzI1NiJ9.eyJzdWIiOiJjY2hpYSJ9.c2lnbmF0dXJl"
+
+
+def _controller_pod(name: str = "bladerunner-controller-7d9-x", **changes: Any) -> dict[str, Any]:
+    metadata = {"name": name, "uid": "aaaa-0001", **changes.pop("metadata", {})}
+    return {
+        "metadata": metadata,
+        "spec": {"serviceAccountName": "bladerunner-controller"},
+        "status": {"phase": "Running"},
+        **changes,
+    }
+
+
+def _issued(expires_at: float = NOW + 600, token: object = JWT) -> dict[str, Any]:
+    return {"status": {"token": token, "expirationTimestamp": stamp(int(expires_at))}}
+
+
+def _token_spy(**answers: Any) -> SpyClient:
+    return SpyClient(
+        {
+            CCHIA_BINDING: _cchia("binding"),
+            CCHIA_ROLE: _cchia("role"),
+            SYSTEM_PODS: {"items": [_controller_pod()]},
+            TOKENS: _issued(),
+            **answers,
+        }
+    )
+
+
+def _token_order() -> Order:
+    return new_order(
+        kind=KIND_GRANT,
+        session_id=SESSION,
+        decision_id=None,
+        action="cchia_token",
+        target=POD,
+        now=NOW,
+    )
+
+
+def _ask(spy: SpyClient, now: float = NOW) -> GrantOutcome:
+    return _granter(spy, now).perform(sign_order(K_GRANT, _token_order()))
+
+
+def _writes(spy: SpyClient) -> list[str]:
+    return [path for method, path, _ in spy.calls if method != "GET"]
+
+
+def test_a_cchia_token_is_issued_for_one_run_and_sealed_to_its_order() -> None:
+    spy, order = _token_spy(), _token_order()
+    outcome = _granter(spy).perform(sign_order(K_GRANT, order))
+    assert (outcome.ok, outcome.detail) == (True, "issued")
+    assert outcome.sealed is not None and JWT not in repr(outcome)
+    assert open_token(K_GRANT, order, outcome.sealed) == CchiaToken(JWT, int(NOW) + 600)
+    with pytest.raises(TokenRefused):  # another order's nonce does not open it
+        open_token(K_GRANT, _token_order(), outcome.sealed)
+    (request,) = [body for method, path, body in spy.calls if method == "POST"]
+    assert request == {
+        "apiVersion": "authentication.k8s.io/v1",
+        "kind": "TokenRequest",
+        "spec": {
+            "expirationSeconds": 600,
+            "boundObjectRef": {  # read from the API, never from the order
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "name": "bladerunner-controller-7d9-x",
+                "uid": "aaaa-0001",
+            },
+        },
+    }
+    assert _writes(spy) == [TOKENS]
+
+
+def test_cchia_token_order_needs_k_grant() -> None:
+    spy = _token_spy()
+    granter = _granter(spy)
+    order = _token_order()
+    assert granter.perform(sign_order(K_ACT, order)) == GrantOutcome(False, "bad_mac")
+    assert granter.perform(_envelope("cchia_token", now=NOW - 3600)).detail == "expired"
+    assert spy.calls == []
+    assert granter.perform(sign_order(K_GRANT, order)).ok
+    assert granter.perform(sign_order(K_GRANT, order)) == GrantOutcome(False, "replayed")
+    assert _writes(spy) == [TOKENS]  # one token for one order
+    other = OrderTarget(kind="Pod", namespace="kube-system", name="x", uid=UID)
+    refused = granter.perform(_envelope("cchia_token", target=other))
+    assert refused == GrantOutcome(False, "namespace_not_huntable")
+
+
+@pytest.mark.parametrize(
+    ("where", "path", "value"),
+    [
+        ("binding", None, None),  # not there
+        ("role", None, None),
+        ("binding", "roleRef.name", "admin"),
+        ("binding", "subjects.0.name", "bladerunner-controller"),
+        ("binding", "metadata.labels|bladerunner.io/session", "hs-ffffffffffffffff"),
+        ("binding", "metadata.annotations|bladerunner.io/target-pod", "agent-1"),
+        ("binding", f"metadata.annotations|{EXPIRES_AT_ANNOTATION}", stamp(int(NOW))),
+        ("binding", f"metadata.annotations|{EXPIRES_AT_ANNOTATION}", "soon"),
+        ("binding", "metadata.creationTimestamp", stamp(int(NOW) - 8 * 3600)),
+        ("binding", "metadata.creationTimestamp", None),
+        ("binding", "metadata.deletionTimestamp", stamp(int(NOW))),
+        ("binding", "metadata", "x"),
+        ("role", "rules", []),
+        ("role", "rules.0.verbs", ["get", "list", "watch"]),
+        ("role", "metadata.deletionTimestamp", stamp(int(NOW))),
+    ],
+)
+def test_a_cchia_token_is_refused_without_the_session_binding(
+    where: str, path: str | None, value: Any
+) -> None:
+    """Live: there, in the shape the granter makes, not expired, not being deleted."""
+    spy = _token_spy()
+    key = CCHIA_BINDING if where == "binding" else CCHIA_ROLE
+    if path is None:
+        del spy.answers[key]
+    else:
+        spy.answers[key] = _cchia(where, path, value)
+    assert _ask(spy) == GrantOutcome(False, "no_cchia_binding")
+    assert _writes(spy) == []
+
+
+@pytest.mark.parametrize(
+    "pods",
+    [
+        {"items": []},
+        {"items": [_controller_pod(), _controller_pod("bladerunner-controller-7d9-y")]},
+        {"items": [_controller_pod(metadata={"deletionTimestamp": stamp(int(NOW))})]},
+        {"items": [_controller_pod(spec={"serviceAccountName": "default"})]},
+        {"items": [_controller_pod(status={"phase": "Pending"})]},
+        {"items": [_controller_pod()], "metadata": {"continue": "more"}},
+    ],
+)
+def test_a_cchia_token_needs_exactly_one_live_controller_pod(pods: dict[str, Any]) -> None:
+    spy = _token_spy(**{SYSTEM_PODS: pods})
+    assert _ask(spy) == GrantOutcome(False, "no_controller_pod")
+    assert _writes(spy) == []
+
+
+def test_a_terminating_controller_pod_does_not_hide_the_new_one() -> None:
+    old = _controller_pod("bladerunner-controller-old", metadata={"deletionTimestamp": "x"})
+    spy = _token_spy(**{SYSTEM_PODS: {"items": [old, _controller_pod()]}})
+    assert _ask(spy).ok
+
+
+@pytest.mark.parametrize("pods", [{}, {"items": ["x"]}, {"items": [{"metadata": {"name": "x"}}]}])
+def test_a_malformed_pod_list_issues_no_token(pods: dict[str, Any]) -> None:
+    spy = _token_spy(**{SYSTEM_PODS: pods})
+    assert _ask(spy) == GrantOutcome(False, "malformed_answer")
+    assert _writes(spy) == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "detail"),
+    [
+        (_issued(NOW + 631), "token_expiry"),  # longer than asked plus the margin
+        (_issued(NOW + 3600), "token_expiry"),
+        (_issued(NOW), "token_expiry"),
+        ({"status": {"token": JWT}}, "malformed_answer"),
+        ({"status": {"token": JWT, "expirationTimestamp": "soon"}}, "malformed_answer"),
+        (_issued(token="a b"), "malformed_answer"),
+        (_issued(token=JWT + "\n"), "malformed_answer"),
+        (_issued(token="a.b." + "c" * 4096), "malformed_answer"),
+        (_issued(token=None), "malformed_answer"),
+        ({}, "malformed_answer"),
+        (Forbidden(403, "POST"), "api_error_403"),
+        (TransportError("x"), "api_unreachable"),
+    ],
+)
+def test_a_token_the_granter_did_not_ask_for_is_refused(answer: Any, detail: str) -> None:
+    outcome = _ask(_token_spy(**{TOKENS: answer}))
+    assert outcome == GrantOutcome(False, detail)
+    assert outcome.sealed is None
+
+
+def test_a_token_up_to_the_margin_is_taken() -> None:
+    assert _ask(_token_spy(**{TOKENS: _issued(NOW + 630)})).ok
+
+
+def test_the_receiver_answers_the_token_sealed_and_logs_nothing_of_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("DEBUG")
+    order = _token_order()
+    server = make_server(_granter(_token_spy()), ("127.0.0.1", 0))
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    ).start()
+    try:
+        status, answer = _post(server.server_address[1], "/v1/orders", sign_order(K_GRANT, order))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert status == 200 and set(answer) == {"ok", "detail", "sealed"}
+    assert JWT not in json.dumps(answer) and JWT.split(".")[1] not in json.dumps(answer)
+    assert open_token(K_GRANT, order, answer["sealed"]).token == JWT
+    assert JWT not in caplog.text

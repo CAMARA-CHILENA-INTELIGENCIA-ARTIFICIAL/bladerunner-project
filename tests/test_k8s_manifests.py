@@ -358,7 +358,11 @@ def test_the_granter_binds_no_cluster_role() -> None:
     ``-rolebinding`` admission policies. It binds no cluster role, and reads what a contain grant
     names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs, and, to decide the form
     of the isolation (ADR-016 items 1 and 2), ``list`` pods and ReplicaSets, never more."""
-    pairs = _bound_roles(SA_PREFIX + "bladerunner-granter")
+    pairs = [
+        (binding, role)
+        for binding, role in _bound_roles(SA_PREFIX + "bladerunner-granter")
+        if role["metadata"]["namespace"] != NAMESPACE  # the token: the test below
+    ]
     assert {binding["metadata"]["namespace"] for binding, _ in pairs} == set(_huntable())
     for binding, role in pairs:
         assert binding["kind"] == "RoleBinding" and role["kind"] == "Role"
@@ -378,6 +382,32 @@ def test_the_granter_binds_no_cluster_role() -> None:
             "deployments": {"get"},
             "horizontalpodautoscalers": {"list"},
         }
+
+
+def test_the_granter_may_only_create_the_cchia_token() -> None:
+    """ADR-017 item 1: in its own namespace the granter creates tokens of ``bladerunner-cchia``, no
+    other account's (its own, the controller's or the actuator's would be an escalation), and lists
+    pods to read the controller pod the token is bound to. Nothing else there."""
+    (pair,) = [
+        (binding, role)
+        for binding, role in _bound_roles(SA_PREFIX + "bladerunner-granter")
+        if role["metadata"]["namespace"] == NAMESPACE
+    ]
+    binding, role = pair
+    assert binding["kind"] == "RoleBinding" and binding["metadata"]["namespace"] == NAMESPACE
+    assert role["kind"] == "Role"
+    assert _rules_of(role) == [
+        {
+            "apiGroups": [""],
+            "resources": ["serviceaccounts/token"],
+            "verbs": ["create"],
+            "resourceNames": ["bladerunner-cchia"],
+        },
+        {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+    ]
+    for other in _of("Role") + _of("ClusterRole"):  # nobody else makes a token
+        if other is not role:
+            assert "serviceaccounts/token" not in json.dumps(other), other["metadata"]["name"]
 
 
 # --- the session roles ----------------------------------------------------------------------------
