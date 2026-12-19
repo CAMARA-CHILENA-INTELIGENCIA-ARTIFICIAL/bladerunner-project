@@ -528,3 +528,92 @@ def test_cchia_output_is_charged_to_the_evidence_quota_and_refused_past_it(
     (output / "b.bin").write_bytes(b"x" * (1 << 20))
     with pytest.raises(CchiaOutputTooLarge):
         store.add_cchia("after")
+
+
+# --- Fix round 2 (Le-A re-reviews R-I1, R-m1): the sweep waits for the seal; abort is never busy ---
+
+
+def test_the_sweep_revokes_a_closing_session_only_after_its_after_pass_and_seal(
+    tmp_path: Path, silent_actuator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        if phase == "after":
+            started.set()
+            release.wait(10)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    sessions, _ = _sessions(tmp_path, silent_actuator, assessor=assessor)
+    revoked: list[str] = []
+    monkeypatch.setattr(sessions._grants, "revoke", revoked.append)
+    session_id = _open(sessions, Mode.OBSERVE)
+    session = sessions.session(session_id)
+    assert session is not None
+    gate, reached = threading.Event(), threading.Event()
+    redact = session._recorder.redact_observation
+
+    def held(payload: object, stop: Any = None) -> object:
+        reached.set()
+        gate.wait(10)
+        return redact(payload, stop=stop)
+
+    monkeypatch.setattr(session._recorder, "redact_observation", held)
+    observer = threading.Thread(
+        target=lambda: sessions.record(session_id, "netflow", "observation", controller_event()),
+        daemon=True,
+    )
+    observer.start()
+    assert reached.wait(5)
+    closer = threading.Thread(target=lambda: session.close(actor="alice"), daemon=True)
+    closer.start()
+    try:
+        time.sleep(0.2)
+        sessions.sweep()  # closed for its callers, its pass still to come
+        assert revoked == []
+        gate.set()
+        assert started.wait(5)
+        sessions.sweep()  # its pass runs
+        assert revoked == []
+    finally:
+        gate.set()
+        release.set()
+        observer.join(5)
+        closer.join(5)
+    assert session.manifest_sha256 is not None
+    sessions.sweep()
+    assert revoked == [session_id]
+
+
+def test_an_abort_of_another_session_is_never_busy(tmp_path: Path, silent_actuator: str) -> None:
+    """R-m1: a session whose pass begins while the registry reads its state stays listed open."""
+    sessions, _ = _sessions(
+        tmp_path,
+        silent_actuator,
+        assessor=lambda *a, **k: ("cchia_unavailable", {"status": "no_evidence", "reason": "x"}),
+    )
+    first = _open(sessions, Mode.OBSERVE)
+    second = _open(sessions, Mode.OBSERVE)
+    session = sessions.session(first)
+    assert session is not None
+    session._lock.acquire()  # a close's thread, between its operation and its pass
+    session._closing.append((Event.CLOSE, "alice", ""))
+    aborted: list[object] = []
+
+    def abort() -> None:
+        try:
+            aborted.append(sessions.abort(second, "bob"))
+        except Exception as exc:  # noqa: BLE001 - the test inspects it
+            aborted.append(exc)
+
+    aborter = threading.Thread(target=abort, daemon=True)
+    try:
+        aborter.start()
+        time.sleep(0.05)
+        session._begin_pass("after")
+        aborter.join(2)
+    finally:
+        session._end_pass()
+        session._closing.clear()
+        session._lock.release()
+    assert aborted == [State.CLOSED]

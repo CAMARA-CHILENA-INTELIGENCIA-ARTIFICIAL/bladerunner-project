@@ -59,6 +59,29 @@ while time.monotonic() < end:
     n += 1
     time.sleep(0.005)
 """,
+    # Keeps creating empty files until it is killed (or 120 s pass): no bytes, many files.
+    "many_files": _PROLOGUE
+    + """
+end = time.monotonic() + 120
+n = 0
+while time.monotonic() < end:
+    (output / f"e{n}").touch()
+    n += 1
+    if n % 50 == 0:
+        time.sleep(0.005)
+""",
+    # Keeps writing 64 KiB files in its temp folder (TMPDIR) until it is killed.
+    "tmp_flood": _PROLOGUE
+    + """
+import tempfile
+folder = Path(tempfile.gettempdir())
+end = time.monotonic() + 120
+n = 0
+while time.monotonic() < end:
+    (folder / f"t{n}.bin").write_bytes(b"x" * 65536)
+    n += 1
+    time.sleep(0.005)
+""",
     # Writes a 256 KiB file and the assessment of the FAKE_ASSESSMENT file, then exits 0.
     "big_assessment": _PROLOGUE
     + """

@@ -40,8 +40,11 @@ def _deadline_of(monkeypatch: pytest.MonkeyPatch, *argv: str) -> float:
 def test_hunt_close_waits_for_the_after_pass_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     close = _deadline_of(monkeypatch, "hunt", "close", SID, "--actor", "alice")
     assert close == ctl.CLOSE_DEADLINE_S
-    # The engine's close: the after-pass, then the seal and the sweep's revoke.
-    assert operator.CLOSE_DEADLINE_S >= MAX_AFTER_DEADLINE_S + 10
+    # The engine's close: its wait for the observations in progress, the after-pass, then the
+    # seal and the sweep's revoke (fix round 2, R-I1).
+    from bladerunner.hunt.assessment import CLOSE_WAIT_S
+
+    assert operator.CLOSE_DEADLINE_S >= CLOSE_WAIT_S + MAX_AFTER_DEADLINE_S + 10
     # The controller's relay, then the sensor's stop and the ingest's close.
     assert ctl.CLOSE_DEADLINE_S >= operator.CLOSE_DEADLINE_S + 2 * DEFAULT_DEADLINE_S
     # An abort still waits for nobody's after-pass.

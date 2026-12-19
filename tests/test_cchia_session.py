@@ -607,7 +607,7 @@ def test_an_abort_cancels_the_after_pass_and_does_not_wait() -> None:
 
 
 def test_calls_on_a_session_being_assessed_are_refused_at_once() -> None:
-    from bladerunner.hunt.session import EvidenceError
+    from bladerunner.hunt.session import SessionBusy
     from tests.test_hunt_session import Hunt, Mode, State
 
     assessor = BlockingAssessor()
@@ -616,7 +616,7 @@ def test_calls_on_a_session_being_assessed_are_refused_at_once() -> None:
     try:
         assert assessor.started.wait(5)
         began = time.monotonic()
-        with pytest.raises(EvidenceError, match="another operation is in progress"):
+        with pytest.raises(SessionBusy, match="another operation is in progress"):
             hunt.session.record("process", "log", {"n": 1})
         assert hunt.session.state is State.OBSERVING  # read without waiting for the lock
         assert time.monotonic() - began < 1
@@ -660,7 +660,8 @@ def test_a_cancelled_run_is_recorded_as_cancelled(tmp_path: Path) -> None:
 
 def _entry_points(hunt: Any) -> dict[str, Any]:
     """Every public entry point of the session that takes its lock, with arguments that pass the
-    checks made before the lock. ``decision`` was made before the pass began."""
+    checks made before the lock. ``decision`` was made before the pass began. The granter's
+    answers are steps of an operation already accepted: they wait for the pass (fix round 2)."""
     from tests.hunt_fakes import draft_for
     from tests.test_hunt_session import REQUEST
 
@@ -700,8 +701,6 @@ def _entry_points(hunt: Any) -> dict[str, Any]:
         "record": lambda: session.record("process", "log", {"n": 1}),
         "record_unavailable": lambda: session.record_unavailable("br-sensor-x", "gone"),
         "record_sensor_attached": lambda: session.record_sensor_attached("br-sensor-x", "agent"),
-        "record_contain_grant": lambda: session.record_contain_grant("granted", "ok", 1),
-        "record_contain_regrant": lambda: session.record_contain_regrant("granted", "ok", 1),
         "inspect_approval": lambda: session.inspect_approval(lambda context: None),
         "settle_approval": lambda: session.settle_approval(
             lambda context: None, nonce="n", nonces=lambda nonce: True, summary={}
@@ -723,7 +722,7 @@ ENTRY_POINTS = sorted(
     + ["extend_ttl", "engine_view", "engine_reject_draft", "engine_decide", "engine_authorize"]
     + ["engine_finish", "engine_verified", "engine_unverified", "engine_conclude"]
     + ["engine_continue", "bind_engine", "limit_counts", "record", "record_unavailable"]
-    + ["record_sensor_attached", "record_contain_grant", "record_contain_regrant"]
+    + ["record_sensor_attached"]
     + ["inspect_approval", "settle_approval", "assess_before", "bind_promotion_verifier"]
 )
 
@@ -751,7 +750,8 @@ def test_every_entry_point_is_refused_at_once_during_an_assessment(name: str) ->
     assert not closing.is_alive()
 
 
-def test_session_busy_is_each_rejection_its_callers_expect() -> None:
+def test_session_busy_is_no_definitive_rejection() -> None:
+    """Fix round 2 (R-I2): a caller that takes a rejection as final never takes a busy one."""
     from bladerunner.hunt.promotion import PromotionRejected
     from bladerunner.hunt.session import (
         EvidenceError,
@@ -761,7 +761,7 @@ def test_session_busy_is_each_rejection_its_callers_expect() -> None:
     )
 
     for rejection in (TransitionRejected, EvidenceError, ExtensionRejected, PromotionRejected):
-        assert issubclass(SessionBusy, rejection)
+        assert not issubclass(SessionBusy, rejection)
 
 
 def test_a_call_waiting_for_the_lock_is_refused_once_an_assessment_starts() -> None:
@@ -908,3 +908,248 @@ def test_an_output_past_the_store_limit_is_too_large_too(tmp_path: Path) -> None
     assert store.add_cchia("before", max_bytes=4096) == {
         "cchia/before/a.bin": __import__("hashlib").sha256(b"x" * 2048).hexdigest()
     }
+
+
+# --- Fix round 2 (Le-A re-reviews R-I1, R-I2, N-1, R-m1): the pass, the close and the steps ---
+
+
+def _held(root: Path, gate: threading.Event, reached: threading.Event) -> Any:
+    """An evidence store that holds every observation in its redaction until ``gate`` is set."""
+
+    class Held(EvidenceStore):
+        def redact_observation(self, payload: object, stop: Any = None) -> object:
+            reached.set()
+            gate.wait(10)
+            return super().redact_observation(payload, stop=stop)
+
+    return lambda info: Held(root, info)
+
+
+def _observing_session(root: Path, assessor: Any, store: Any = None, **options: Any) -> HuntSession:
+    session = HuntSession(
+        SCOPE,
+        timedelta(hours=1),
+        opened_by="ana",
+        open_recorder=store or (lambda info: EvidenceStore(root, info)),
+        policy=TEST_POLICY,
+        assessor=assessor,
+        **options,
+    )
+    if options.get("assess_before", True):
+        session.apply(Event.PREPARE, actor="ana")
+        session.apply(Event.SENSORS_READY, actor="ana")
+    return session
+
+
+def _in_thread(name: str, call: Any, into: dict[str, object]) -> threading.Thread:
+    def run() -> None:
+        began = time.monotonic()
+        into["result"] = _raised(call)
+        into["ended"] = time.monotonic()
+        into["took"] = into["ended"] - began  # type: ignore[operator]
+
+    thread = threading.Thread(target=run, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_a_close_behind_an_observation_answers_after_its_after_pass_and_seal(
+    tmp_path: Path,
+) -> None:
+    """R-I1: the close waits, without the lock, for the observation in progress; then its own
+    thread runs the after-pass and seals, and only then answers. The record never runs it."""
+    gate, reached = threading.Event(), threading.Event()
+    ran_in: list[str] = []
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        if phase == "after":
+            ran_in.append(threading.current_thread().name)
+            time.sleep(0.6)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    session = _observing_session(tmp_path, assessor, _held(tmp_path, gate, reached))
+    recorded: dict[str, object] = {}
+    observer = _in_thread("sensor-record", lambda: session.record("process", "log", {}), recorded)
+    assert reached.wait(5)
+    answered: dict[str, object] = {}
+    closer = _in_thread(
+        "closer",
+        lambda: (session.close(actor="ana"), session.manifest_sha256 is not None),
+        answered,
+    )
+    time.sleep(0.3)
+    assert closer.is_alive()  # it waits for the observation, and answers nothing yet
+    released = time.monotonic()
+    gate.set()
+    observer.join(5)
+    closer.join(5)
+    assert not closer.is_alive()
+    from tests.test_hunt_session import State
+
+    assert answered["result"] == (State.CLOSED, True)  # answered once sealed
+    assert ran_in == ["closer"]
+    assert isinstance(recorded["result"], str)
+    assert recorded["ended"] - released < 0.5  # type: ignore[operator]
+    folder = tmp_path / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+
+
+def test_a_close_whose_observations_do_not_end_in_time_answers_close_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R-I1: past its wait the close aborts (``close_deadline``, on the record), the pass is
+    cancelled, and the session seals as soon as the observation ends."""
+    from bladerunner.hunt import assessment
+    from bladerunner.hunt.session import CloseDeadline
+
+    monkeypatch.setattr(assessment, "CLOSE_WAIT_S", 0.3)
+    gate, reached = threading.Event(), threading.Event()
+
+    def assessor(phase: str, info: Any, recorder: Any, **limits: Any) -> tuple[str, dict[str, Any]]:
+        cancelled = phase == "after" and limits["cancel"].is_set()
+        return "cchia_unavailable", {
+            "status": "no_evidence",
+            "reason": "cancelled" if cancelled else "spy",
+        }
+
+    session = _observing_session(tmp_path, assessor, _held(tmp_path, gate, reached))
+    recorded: dict[str, object] = {}
+    observer = _in_thread("sensor-record", lambda: session.record("process", "log", {}), recorded)
+    assert reached.wait(5)
+    began = time.monotonic()
+    with pytest.raises(CloseDeadline):
+        session.close(actor="ana")
+    assert time.monotonic() - began < 2
+    gate.set()
+    observer.join(5)
+    assert session.manifest_sha256 is not None
+    folder = tmp_path / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+    events = timeline(folder, source="session")
+    closing = [e["payload"] for e in events if e["type"] == "transition"][-1]
+    assert closing["event"] == "close"
+    assert closing["also_requested"] == [
+        {"event": "abort", "actor": "session", "detail": "close_deadline"}
+    ]
+    after = [e["payload"] for e in events if e["type"] == "cchia_unavailable"][-1]
+    assert (after["phase"], after["reason"]) == ("after", "cancelled")
+
+
+@pytest.mark.parametrize("step", ["record_contain_grant", "record_contain_regrant"])
+def test_the_granters_answer_during_a_pass_is_recorded_before_the_seal(
+    tmp_path: Path, step: str
+) -> None:
+    """R-I2: a step of an operation already accepted waits for the pass, never refused, and is
+    written before the pass's event and the closing transition."""
+    started, release = threading.Event(), threading.Event()
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        if phase == "after":
+            started.set()
+            release.wait(10)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    session = _observing_session(tmp_path, assessor)
+    session._promoted = True  # type: ignore[attr-defined] # promote() succeeded; the granter answers late
+    closed: dict[str, object] = {}
+    closer = _in_thread("closer", lambda: session.close(actor="ana"), closed)
+    assert started.wait(5)
+    answer: dict[str, object] = {}
+    writer = _in_thread(
+        "granter-answer",
+        lambda: getattr(session, step)("granted", "ok", 2_000_000_000),
+        answer,
+    )
+    time.sleep(0.3)
+    assert writer.is_alive()  # it waits for the pass: it is not refused
+    release.set()
+    writer.join(5)
+    closer.join(5)
+    assert isinstance(answer["result"], str), answer
+    folder = tmp_path / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+    types = [e["type"] for e in timeline(folder, source="session")]
+    written = step.removeprefix("record_")
+    after = len(types) - 1 - types[::-1].index("cchia_unavailable")
+    assert types.index(written) < after < len(types) - 1 - types[::-1].index("transition")
+
+
+def test_an_observation_accepted_before_the_before_pass_is_stored_during_it(
+    tmp_path: Path,
+) -> None:
+    """N-1: its later steps wait for the pass; the ticket never stays, and the session seals."""
+    gate, reached = threading.Event(), threading.Event()
+    started, release = threading.Event(), threading.Event()
+
+    def assessor(phase: str, info: Any, recorder: Any, **_: Any) -> tuple[str, dict[str, Any]]:
+        if phase == "before":
+            started.set()
+            release.wait(10)
+        return "cchia_unavailable", {"status": "no_evidence", "reason": "spy"}
+
+    session = _observing_session(
+        tmp_path, assessor, _held(tmp_path, gate, reached), assess_before=False
+    )
+    recorded: dict[str, object] = {}
+    observer = _in_thread("sensor-record", lambda: session.record("process", "log", {}), recorded)
+    assert reached.wait(5)
+    passed: dict[str, object] = {}
+    passing = _in_thread("before-pass", session.assess_before, passed)
+    assert started.wait(5)
+    gate.set()
+    time.sleep(0.3)
+    assert observer.is_alive()  # its store waits for the pass: it is not refused
+    release.set()
+    observer.join(5)
+    passing.join(5)
+    assert isinstance(recorded["result"], str), recorded
+    assert not session._observing
+    from tests.test_hunt_session import State
+
+    assert session.apply(Event.ABORT, actor="bob") is State.CLOSED
+    assert session.manifest_sha256 is not None
+    folder = tmp_path / session.info.session_id
+    assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
+    types = [e["type"] for e in timeline(folder)]
+    assert types.index("log") < types.index("cchia_unavailable")
+
+
+def test_reading_the_state_never_raises_session_busy() -> None:
+    """R-m1: a read that meets a pass beginning says what it knows."""
+    from tests.test_hunt_session import Hunt, Mode, State
+
+    hunt = Hunt(State.OBSERVING, assessor=SpyAssessor(), mode=Mode.OBSERVE)
+    session = hunt.session
+    session._lock.acquire()  # a close's thread, between its operation and its pass
+    session._closing.append((Event.CLOSE, "ana", ""))
+    read: dict[str, object] = {}
+    reader = _in_thread("registry", lambda: session.state, read)
+    time.sleep(0.05)
+    session._begin_pass("after")
+    reader.join(2)
+    session._end_pass()
+    session._closing.clear()
+    session._lock.release()
+    assert read["result"] is State.CLOSED
+
+
+def test_a_refused_output_is_removed_within_a_deadline_and_what_is_left_is_declared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N-2: the removal of a refused output has a deadline; past it, what is left is declared
+    (``output_removed: false``), never hidden."""
+    monkeypatch.setattr(cchia, "DISCARD_S", 0.0)
+    store = _store(tmp_path / "ev")
+    output = store.cchia_output("before")
+    output.mkdir()
+    for n in range(20):
+        (output / f"e{n}").touch()
+    began = time.monotonic()
+    refusal = cchia._account(store, "before", output, 1 << 20, too_large=True)
+    assert time.monotonic() - began < 1
+    assert refusal is not None
+    assert refusal[1]["reason"] == "output_too_large"
+    assert refusal[1]["output_removed"] is False
+    monkeypatch.setattr(cchia, "DISCARD_S", 5.0)
+    assert cchia._discard(output) is True
+    assert not output.exists()

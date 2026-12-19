@@ -899,3 +899,22 @@ def test_a_close_that_loses_the_race_with_a_proposal_falls_back_to_the_abort(
     }
     last = rig.events(session_id, "transition")[-1]
     assert (last["event"], last["actor"]) == ("abort", "alice")
+
+
+# --- Fix round 2 (Le-A re-review R-I1): a close past its wait answers close_deadline ---
+
+
+def test_a_close_past_its_wait_answers_close_deadline(
+    rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.hunt.session import CloseDeadline
+
+    session_id = rig.start("observe")
+    session = rig.sessions.session(session_id)
+    assert session is not None
+
+    def late(**_: object) -> NoReturn:
+        raise CloseDeadline("the observations in progress did not end in time")
+
+    monkeypatch.setattr(session, "close", late)
+    assert refused(rig, "session.close", session_id=session_id, actor="alice") == "close_deadline"

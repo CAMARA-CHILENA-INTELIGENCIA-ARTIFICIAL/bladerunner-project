@@ -624,3 +624,94 @@ def test_the_byte_limit_must_be_a_positive_integer(tmp_path: Path) -> None:
     for bad in (0, -1, 1.5, True):
         with pytest.raises(ValueError):
             fake_config(tmp_path / "fake", "env", max_output_bytes=bad)
+
+
+# --- Fix round 2 (Le-A security N-2, R-m2): files counted too, measured apart from the cancel ---
+
+
+def test_an_output_over_the_file_limit_is_killed_and_too_large(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "many_files", max_output_files=200)
+    began = time.monotonic()
+    done = runner.run(config, tmp_path / "out", "agents")
+    assert done.outcome == "output_too_large"
+    assert time.monotonic() - began < 10  # killed well before its 120 s
+
+
+def test_the_temp_folder_counts_toward_the_limit(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "tmp_flood", max_output_bytes=1 << 20)
+    began = time.monotonic()
+    assert runner.run(config, tmp_path / "out", "agents").outcome == "output_too_large"
+    assert time.monotonic() - began < 10
+
+
+def test_the_file_limit_must_be_a_positive_integer(tmp_path: Path) -> None:
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError):
+            fake_config(tmp_path / "fake", "env", max_output_files=bad)
+
+
+def test_the_file_limit_is_the_evidences(tmp_path: Path) -> None:
+    from bladerunner.hunt import evidence
+
+    assert runner.MAX_OUTPUT_FILES == evidence._MAX_CCHIA_FILES
+
+
+def test_an_unreadable_folder_is_over_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder the measure cannot read is never counted as empty: it is a gap, over the limit."""
+    (tmp_path / "out" / "hidden").mkdir(parents=True)
+    (tmp_path / "out" / "a.json").write_text("{}", encoding="utf-8")
+    assert not runner.over_limits([tmp_path / "out"], 1 << 20, 100)
+    real = os.scandir
+
+    def scandir(path: Any) -> Any:
+        if Path(path).name == "hidden":
+            raise PermissionError("chmod 000")
+        return real(path)
+
+    monkeypatch.setattr(runner.os, "scandir", scandir)
+    assert runner.over_limits([tmp_path / "out"], 1 << 20, 100)
+
+
+def test_the_measure_stops_at_the_file_limit(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    for n in range(30):
+        (out / f"e{n}").touch()
+    assert not runner.over_limits([out], 1 << 20, 30)
+    assert runner.over_limits([out], 1 << 20, 29)
+    assert runner.over_limits([out], 10, 100) is False
+    (out / "big").write_bytes(b"x" * 11)
+    assert runner.over_limits([out], 10, 100)
+
+
+def test_a_cancel_is_honoured_while_the_output_is_measured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The measure runs apart from the loop that watches the cancel: a slow walk never delays
+    the abort."""
+
+    def slow(paths: Any, max_bytes: int, max_files: int) -> bool:
+        time.sleep(3)
+        return False
+
+    monkeypatch.setattr(runner, "over_limits", slow)
+    config = fake_config(tmp_path / "fake", "sleeper", deadline_s=60.0)
+    output = tmp_path / "out"
+    cancel = threading.Event()
+    pids_file = output / "pids.json"
+    cancelled_at: list[float] = []
+
+    def cancel_once_started() -> None:
+        until = time.monotonic() + 30
+        while not pids_file.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        time.sleep(0.4)  # a measure is under way by now
+        cancelled_at.append(time.monotonic())
+        cancel.set()
+
+    threading.Thread(target=cancel_once_started, daemon=True).start()
+    result = runner.run(config, output, "agents", cancel=cancel)
+    assert result.outcome == "cancelled"
+    assert time.monotonic() - cancelled_at[0] < 1.0

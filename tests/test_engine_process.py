@@ -41,6 +41,8 @@ def _fakes_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     from bladerunner.controller import settings
 
+    # In-engine CCHIA, for these tests only: a deployment refuses the section (ADR-017 item 8).
+    monkeypatch.setattr(settings, "CCHIA_OWN_CONTAINER", True, raising=False)
     monkeypatch.setattr(
         settings,
         "CCHIA_INSTALLED",
@@ -186,3 +188,17 @@ def test_the_default_config_names_the_image_paths() -> None:
     assert cchia.IMAGE_KUBECTL == Path("/opt/cchia-bin/kubectl")
     local: Any = cchia.default_config(Path("/repo"))
     assert local.entry == Path("/repo") / cchia.SUBMODULE / "scripts" / "cchia.py"
+
+
+def test_a_cchia_section_is_refused_until_cchia_has_its_own_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix round 2 (N-3): CCHIA never runs in the engine's process, with its keys and every
+    session's evidence (ADR-017 item 8): until its container exists (TASK-034 e4), the engine
+    refuses to load a ``cchia`` section, however valid."""
+    from bladerunner.controller import settings
+
+    monkeypatch.setattr(settings, "CCHIA_OWN_CONTAINER", False)
+    with pytest.raises(ConfigError, match="own container"):
+        _with_cchia(tmp_path, _section(tmp_path))
+    assert _with_cchia(tmp_path, None).cchia is None  # no section: nothing to refuse
