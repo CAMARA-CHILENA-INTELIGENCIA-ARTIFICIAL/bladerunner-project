@@ -387,3 +387,23 @@ def test_the_default_post_reads_the_token_answer(monkeypatch: pytest.MonkeyPatch
     finally:
         sender.close(drain_s=0)
     assert seen == [("granter", 8080)]
+
+
+def test_an_abort_between_two_orders_asks_no_more() -> None:
+    cancel = threading.Event()
+
+    class Aborting(Granter):
+        def post_token(self, url: str, envelope: bytes, timeout_s: float) -> Any:
+            answer = super().post_token(url, envelope, timeout_s)
+            cancel.set()
+            return answer
+
+    granter = Aborting((False, "no_cchia_binding", None))
+    _, token, outcome = _asked(granter, cancel=cancel)
+    assert (token, outcome) == (None, "cancelled")
+    assert len(granter.orders) == 1
+
+
+def test_a_malformed_answer_gives_no_token() -> None:
+    _, token, outcome = _asked(Granter(("yes", "issued", "QUJD")), wait_s=0.3)
+    assert (token, outcome) == (None, "send_failed")

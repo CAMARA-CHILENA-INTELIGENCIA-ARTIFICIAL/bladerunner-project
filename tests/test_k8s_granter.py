@@ -941,3 +941,10 @@ def test_the_receiver_answers_the_token_sealed_and_logs_nothing_of_it(
     assert JWT not in json.dumps(answer) and JWT.split(".")[1] not in json.dumps(answer)
     assert open_token(K_GRANT, order, answer["sealed"]).token == JWT
     assert JWT not in caplog.text
+
+
+@pytest.mark.parametrize("change", [{"uid": ""}, {"name": "a/b"}])
+def test_a_controller_pod_that_cannot_be_named_issues_no_token(change: dict[str, str]) -> None:
+    spy = _token_spy(**{SYSTEM_PODS: {"items": [_controller_pod(metadata=change)]}})
+    assert _ask(spy) == GrantOutcome(False, "malformed_answer")
+    assert _writes(spy) == []
