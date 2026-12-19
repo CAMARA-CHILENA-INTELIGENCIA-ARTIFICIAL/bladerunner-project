@@ -108,20 +108,22 @@ def test_a_closed_session_is_not_looked_at_again(rig: Watched) -> None:
 
 
 def test_a_slow_granter_delays_no_abort_no_sweep_and_no_other_session(rig: Watched) -> None:
-    slow, other = rig.contained(), rig.contained()
-    answered = threading.Event()
+    slow, other = rig.contained(), rig.start("observe")
+    answered, looked = threading.Event(), threading.Event()
+    engine: Any = rig.sessions.engine(other)  # one namespace holds one contained session
+    engine._watch, engine.recheck = object(), looked.set
     asked: list[str] = []
 
     def look(question: Any, baseline: Any = None) -> Any:
         asked.append(question.session_id)
-        if question.session_id == slow:
-            assert answered.wait(10)
+        assert answered.wait(10)
         return LOST
 
     rig.checker.look = look
     try:
         rig.sessions.recheck()
-        _until(lambda: rig.lost(other))
+        assert looked.wait(5)
+        _until(lambda: asked)
         rig.sessions.recheck()  # the slow one is not asked twice at once
         assert asked.count(slow) == 1
         began = time.monotonic()

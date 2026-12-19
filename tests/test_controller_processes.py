@@ -49,6 +49,7 @@ from bladerunner.policy.capability import (
     new_order,
     sign_order,
 )
+from bladerunner.policy.checker import GranterChecker
 from bladerunner.policy.engine import CancelSender
 from tests.k8s_fakes import ContainSpy, SpyClient, act_parts
 

@@ -15,8 +15,10 @@ commands the controller relays (``engine.operator``). With a ``cchia`` section i
 runs the CCHIA Security Compiler installed in the image in every session (``cchia_assessor``,
 ADR-017); without one no session is assessed, and ``status`` says ``cchia: "off"``; the section
 is refused until CCHIA has its own container (``settings.CCHIA_OWN_CONTAINER``, ADR-017 item 8).
-Until TASK-016 brings the containment checker there is none (``NoContainmentChecker``): a
-containment is recorded as unverified, never as held or failed. It serves the engine socket, answered only to ``controller_uid``.
+A containment is checked by two sources that are not the actuator (``policy.checker``, ADR-016 item
+7): the granter's own reading, asked with ``K_grant``, and the pod sensor's heartbeats as the
+session stored them. Without either, it is unverified, never held. It is looked at again while the
+session lives (``EngineSessions.recheck``). It serves the engine socket, answered only to ``controller_uid``.
 """
 
 from __future__ import annotations
@@ -41,7 +43,8 @@ from bladerunner.hunt.promotion import PromotionVerifier
 from bladerunner.hunt.proposals import TargetResolver
 from bladerunner.hunt.session import Assessor, ExtensionVerifier, HuntSession
 from bladerunner.policy.capability import OrderKey
-from bladerunner.policy.engine import CancelSender, NoContainmentChecker, PolicyEngine
+from bladerunner.policy.checker import GranterChecker
+from bladerunner.policy.engine import CancelSender, PolicyEngine
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.remote import RemoteActuator
@@ -109,7 +112,7 @@ def production_engines(
             parts.policy,
             actuators,
             verifier,
-            NoContainmentChecker(),
+            GranterChecker(parts.grant_sender, parts.clock),
             parts.clock,
             order_key=k_act,
             cancel_sender=parts.cancel_sender,
