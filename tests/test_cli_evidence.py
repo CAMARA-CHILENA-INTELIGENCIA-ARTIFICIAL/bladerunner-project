@@ -15,9 +15,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import runpy
+import stat
 import subprocess  # nosec B404 - runs this interpreter with the export script, no shell
 import sys
 import tarfile
+import tracemalloc
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -163,20 +168,31 @@ def _special(name: str, kind: bytes, target: str = "") -> tuple[tarfile.TarInfo,
     return info, None
 
 
+RELATIVE = "a name that is not a relative path"
+PLAIN = "a name that is not a plain path"
+KIND = "a member that is not a file or a folder"
+ONE_SESSION = "not the folder of one session"
 HOSTILE = {
-    "parent": [_folder(ID), _file(f"{ID}/../escaped.json")],
-    "absolute": [_folder(ID), _file("/tmp/escaped.json")],
-    "drive": [_folder(ID), _file("C:/escaped.json")],
-    "backslash": [_folder(ID), _file(f"{ID}\\..\\escaped.json")],
-    "symlink": [_folder(ID), _special(f"{ID}/events", tarfile.SYMTYPE, "/etc")],
-    "hardlink": [_folder(ID), _special(f"{ID}/session.json", tarfile.LNKTYPE, "/etc/passwd")],
-    "device": [_folder(ID), _special(f"{ID}/dev", tarfile.CHRTYPE)],
-    "fifo": [_folder(ID), _special(f"{ID}/fifo", tarfile.FIFOTYPE)],
-    "two_sessions": [_folder(ID), _folder("hs-fedcba9876543210")],
-    "not_a_session": [_folder("evidence"), _file("evidence/session.json")],
-    "repeated": [_folder(ID), _file(f"{ID}/session.json"), _file(f"{ID}/session.json")],
-    "dot": [_folder(ID), _file(f"{ID}/./session.json")],
-    "empty": [],
+    "parent": ([_folder(ID), _file(f"{ID}/../escaped.json")], PLAIN),
+    "absolute": ([_folder(ID), _file("/tmp/escaped.json")], RELATIVE),
+    "drive": ([_folder(ID), _file("C:/escaped.json")], RELATIVE),
+    "drive_relative": ([_folder(ID), _file("C:escaped.json")], RELATIVE),
+    "backslash": ([_folder(ID), _file(f"{ID}\\..\\escaped.json")], RELATIVE),
+    "symlink": ([_folder(ID), _special(f"{ID}/events", tarfile.SYMTYPE, "/etc")], KIND),
+    "hardlink": (
+        [_folder(ID), _special(f"{ID}/session.json", tarfile.LNKTYPE, "/etc/passwd")],
+        KIND,
+    ),
+    "device": ([_folder(ID), _special(f"{ID}/dev", tarfile.CHRTYPE)], KIND),
+    "fifo": ([_folder(ID), _special(f"{ID}/fifo", tarfile.FIFOTYPE)], KIND),
+    "two_sessions": ([_folder(ID), _folder("hs-fedcba9876543210")], ONE_SESSION),
+    "not_a_session": ([_folder("evidence"), _file("evidence/session.json")], ONE_SESSION),
+    "repeated": (
+        [_folder(ID), _file(f"{ID}/session.json"), _file(f"{ID}/session.json")],
+        "a member repeated",
+    ),
+    "dot": ([_folder(ID), _file(f"{ID}/./session.json")], PLAIN),
+    "empty": ([], "empty"),
 }
 
 
@@ -184,10 +200,11 @@ HOSTILE = {
 def test_a_hostile_archive_is_refused_and_writes_nothing_outside(tmp_path: Path, case: str) -> None:
     archive = tmp_path / "in" / "evidence.tar"
     archive.parent.mkdir()
-    archive.write_bytes(_archive(*HOSTILE[case]))
+    members, reason = HOSTILE[case]
+    archive.write_bytes(_archive(*members))
     code, output = _verify(archive, "0" * 64)
     assert code == 1 and output.splitlines()[0] == "TAMPERED", (case, output)
-    assert "archive" in output
+    assert f"archive: {reason}" in output, (case, output)
     assert not (tmp_path / "escaped.json").exists()
     assert sorted(p.name for p in tmp_path.rglob("*")) == ["evidence.tar", "in"]
     with pytest.raises(cli.EvidenceArchiveError):
@@ -218,16 +235,241 @@ def test_unpack_writes_the_session_folder_and_refuses_an_existing_destination(
     manifest = _sealed(root)
     archive = tmp_path / "evidence.tar"
     archive.write_bytes(_export(root).stdout)
-    result = runner.invoke(cli.app, ["evidence", "unpack", str(archive), str(tmp_path / "out")])
+    result = runner.invoke(
+        cli.app,
+        ["evidence", "unpack", str(archive), str(tmp_path / "out"), "--manifest-sha256", manifest],
+    )
     assert result.exit_code == 0, result.output
     folder = tmp_path / "out" / ID
-    assert result.output.strip() == str(folder)
+    assert result.output.splitlines()[0] == "INTACT"
+    assert result.output.splitlines()[-1] == str(folder)
     for path in (root / ID).rglob("*"):
         copy = folder / path.relative_to(root / ID)
         assert copy.is_dir() if path.is_dir() else copy.read_bytes() == path.read_bytes()
     assert _verify(folder, manifest)[0] == 0
-    again = runner.invoke(cli.app, ["evidence", "unpack", str(archive), str(tmp_path / "out")])
+    again = runner.invoke(
+        cli.app,
+        ["evidence", "unpack", str(archive), str(tmp_path / "out"), "--manifest-sha256", manifest],
+    )
     assert again.exit_code != 0
+
+
+def test_unpack_needs_the_manifest_hash_and_removes_what_does_not_verify(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(_export(root).stdout)
+    out = tmp_path / "out"
+    without = runner.invoke(cli.app, ["evidence", "unpack", str(archive), str(out)])
+    assert without.exit_code == 2 and not out.exists()  # a usage error: the hash is required
+    other = runner.invoke(
+        cli.app, ["evidence", "unpack", str(archive), str(out), "--manifest-sha256", "0" * 64]
+    )
+    assert other.exit_code == 1, other.output
+    assert other.output.splitlines()[0] == "TAMPERED" and "expected hash" in other.output
+    assert not out.exists()  # what was unpacked and did not verify is removed
+    done = runner.invoke(
+        cli.app, ["evidence", "unpack", str(archive), str(out), "--manifest-sha256", manifest]
+    )
+    assert done.exit_code == 0 and (out / ID / "manifest.json").is_file()
+
+
+def test_verify_of_a_path_that_does_not_exist_is_a_usage_error(tmp_path: Path) -> None:
+    code, output = _verify(tmp_path / "no-such.tar", "0" * 64)
+    assert code == 2 and "TAMPERED" not in output and "INTACT" not in output
+    missing = runner.invoke(
+        cli.app,
+        ["evidence", "unpack", str(tmp_path / "no-such.tar"), str(tmp_path / "out")]
+        + ["--manifest-sha256", "0" * 64],
+    )
+    assert missing.exit_code == 2 and not (tmp_path / "out").exists()
+
+
+def _with_extra(exported: bytes, *extra: tuple[tarfile.TarInfo, bytes | None]) -> bytes:
+    """The exported archive with more members after its own, as a hostile copy would be."""
+    buffer = io.BytesIO()
+    with (
+        tarfile.open(fileobj=io.BytesIO(exported), mode="r:") as source,
+        tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar,
+    ):
+        for member in source.getmembers():
+            tar.addfile(member, source.extractfile(member) if member.isreg() else None)
+        for info, data in extra:
+            tar.addfile(info, None if data is None else io.BytesIO(data))
+    return buffer.getvalue()
+
+
+# Names the export never writes. On Windows the first four are devices (a stem with trailing
+# spaces is the device too; CONIN$ and CONOUT$ open the console): their content would vanish, or
+# the open would raise, instead of showing an unexpected file.
+UNKNOWN_NAMES = (
+    "nul .txt",
+    "con .txt",
+    "CONIN$",
+    "CONOUT$",
+    "evil",
+    "manifest.partial",
+    "events/evil.json",
+    "events/1.json",
+    "cchia/other/x.json",
+    "cchia/before/nul.json",
+    "cchia/before/a b.json",
+)
+
+
+@pytest.mark.parametrize("name", UNKNOWN_NAMES)
+def test_a_name_the_export_never_writes_is_tampered(tmp_path: Path, name: str) -> None:
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(_with_extra(_export(root).stdout, _file(f"{ID}/{name}", b"x")))
+    result = runner.invoke(
+        cli.app, ["evidence", "verify", str(archive), "--manifest-sha256", manifest]
+    )
+    assert result.exit_code == 1, (name, result.output, result.exception)
+    assert isinstance(result.exception, SystemExit)  # a verdict, never a trace
+    assert result.output.splitlines()[0] == "TAMPERED", (name, result.output)
+    assert "archive: a name the export never writes" in result.output
+    with pytest.raises(cli.EvidenceArchiveError):
+        cli.unpack_evidence(archive, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_cchia_file_the_session_holds_is_a_name_the_export_writes(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    _sealed(root)
+    archive = tmp_path / "evidence.tar"
+    extra = [
+        _folder(f"{ID}/cchia"),
+        _folder(f"{ID}/cchia/before"),
+        _folder(f"{ID}/cchia/before/evidence"),
+        _folder(f"{ID}/cchia/before/evidence/CCHIA-K8S-001"),
+        _file(f"{ID}/cchia/before/evidence/CCHIA-K8S-001/e.json"),
+        _file(f"{ID}/cchia/before/assessment.json"),
+    ]
+    archive.write_bytes(_with_extra(_export(root).stdout, *extra))
+    folder = cli.unpack_evidence(archive, tmp_path / "out")
+    assert (folder / "cchia" / "before" / "evidence" / "CCHIA-K8S-001" / "e.json").is_file()
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        b"x" * 4096,
+        b"\0" * 512 * 30 + b"x",
+        "second archive",
+    ],
+)
+def test_bytes_after_the_end_of_the_archive_are_tampered(tmp_path: Path, tail: object) -> None:
+    root = tmp_path / "root"
+    manifest = _sealed(root)
+    exported = _export(root).stdout
+    if tail == "second archive":
+        tail = _archive(_file(f"{ID}/evil", b"x"))
+    assert isinstance(tail, bytes)
+    archive = tmp_path / "evidence.tar"
+    archive.write_bytes(exported + tail)
+    code, output = _verify(archive, manifest)
+    assert code == 1 and output.splitlines()[0] == "TAMPERED", output
+    assert "archive: bytes after the end of the archive" in output
+
+
+class _Sink:
+    """Standard output for the export script run in this process: counts, or keeps, the bytes."""
+
+    def __init__(self, keep: bool) -> None:
+        self.size, self.kept = 0, bytearray() if keep else None
+
+    def write(self, data: bytes) -> int:
+        self.size += len(data)
+        if self.kept is not None:
+            self.kept += data
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+
+def _export_here(
+    monkeypatch: pytest.MonkeyPatch, root: Path, keep: bool = True
+) -> tuple[object, _Sink]:
+    sink = _Sink(keep)
+    script = root.parent / "export_script.py"
+    script.write_text(cli.EXPORT_SCRIPT, encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["-c", str(root), ID])
+    monkeypatch.setattr(sys, "stdout", types.SimpleNamespace(buffer=sink))
+    try:
+        runpy.run_path(str(script), run_name="__main__")
+    except SystemExit as stop:
+        return stop.code, sink
+    return 0, sink
+
+
+def test_the_export_streams_each_file_and_never_holds_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    _sealed(root)
+    big = root / ID / "cchia" / "after" / "big.bin"
+    big.parent.mkdir(parents=True)
+    size = 24 << 20
+    with open(big, "wb") as handle:
+        handle.truncate(size)
+    tracemalloc.start()
+    try:
+        code, sink = _export_here(monkeypatch, root, keep=False)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert code == 0 and sink.size > size
+    assert peak < 8 << 20, peak  # the export runs in the engine's container, by its memory
+
+
+def _looks_regular(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Make the first look at ``path`` see a regular file or a folder, as if it was swapped for
+    what it is after the look (a race the export must lose safely)."""
+    real = os.lstat
+
+    def lstat(target: object, *args: object, **kwargs: object) -> os.stat_result:
+        found = real(target, *args, **kwargs)  # type: ignore[arg-type]
+        if os.fspath(target) == str(path):  # type: ignore[arg-type]
+            kind = stat.S_IFDIR if path.is_dir() else stat.S_IFREG
+            values = list(found)
+            values[0] = kind | 0o644
+            return os.stat_result(values)
+        return found
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFO on this system")
+def test_the_export_refuses_a_fifo_swapped_in_after_its_look_and_never_hangs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    _sealed(root)
+    fifo = root / ID / "events" / "000009.json"
+    os.mkfifo(fifo)
+    _looks_regular(monkeypatch, fifo)
+    code, sink = _export_here(monkeypatch, root)  # a blocking open would hang here
+    assert code not in (0, None) and sink.size == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="no O_DIRECTORY on this system")
+def test_the_export_never_follows_a_folder_swapped_for_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    _sealed(root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.json").write_bytes(b"engine")
+    link = root / ID / "cchia"
+    link.symlink_to(outside, target_is_directory=True)
+    _looks_regular(monkeypatch, link)
+    code, sink = _export_here(monkeypatch, root)
+    assert code not in (0, None) and sink.size == 0
+    assert sink.kept is not None and b"engine" not in sink.kept
 
 
 def test_a_manifest_hash_that_is_not_one_is_refused(tmp_path: Path) -> None:
