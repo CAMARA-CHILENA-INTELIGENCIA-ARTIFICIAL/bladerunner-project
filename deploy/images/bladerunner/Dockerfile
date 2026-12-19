@@ -25,8 +25,17 @@ RUN pip install --require-hashes --only-binary=:all: -r /tmp/requirements.txt
 # venv from requirements-cchia.txt (wheels only, by hash, no pip left in it), and the kubectl of
 # the tool lock (spikes/containment/pins.json, the pin of bladerunner/cchia/k8s_pins.json).
 COPY vendor/cchia-security-skills/seguridad-ia-cchia /opt/cchia
-# Line endings as the commit stores them (LF), whatever the build host's checkout has.
-RUN find /opt/cchia -type f -exec sed -i 's/\r$//' {} +
+# The pin, enforced here (scripts/cchia_image_pin.py writes the lists from the pinned commit): the
+# text files get the commit's LF back, whatever the build host's checkout has (only they: a file
+# stored otherwise is copied as it is); then every file must have its blob's sha256, and nothing
+# else may be in the folder. Another commit, or a file left inside it, fails the build.
+COPY deploy/images/bladerunner/cchia.sha256 deploy/images/bladerunner/cchia.text /tmp/cchia-pin/
+RUN cd /opt/cchia \
+    && tr '\n' '\0' < /tmp/cchia-pin/cchia.text | xargs -0 -r sed -i 's/\r$//' \
+    && sha256sum --check --strict --quiet /tmp/cchia-pin/cchia.sha256 \
+    && test "$(find . -type f | wc -l)" -eq "$(wc -l < /tmp/cchia-pin/cchia.sha256)" \
+    && test -z "$(find . ! -type f ! -type d)" \
+    && rm -rf /tmp/cchia-pin
 COPY requirements-cchia.txt /tmp/requirements-cchia.txt
 RUN python -m venv --without-pip /opt/cchia-venv \
     && pip --python /opt/cchia-venv/bin/python install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements-cchia.txt \
