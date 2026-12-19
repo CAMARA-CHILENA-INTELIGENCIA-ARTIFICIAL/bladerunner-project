@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from bladerunner.k8s.client import Conflict, Forbidden, NotFound, TransportError
+from bladerunner.k8s.client import ApiError, Conflict, Forbidden, NotFound, TransportError
 from bladerunner.k8s.granter import (
     GRANT_ACTIONS,
     SESSION_LABEL,
@@ -743,34 +743,42 @@ def test_the_contain_role_is_never_made_by_an_observe_grant() -> None:
 # --- TASK-034 (ADR-017 item 1): cchia_token ---------------------------------------------------------
 
 TOKENS = "/api/v1/namespaces/bladerunner-system/serviceaccounts/bladerunner-cchia/token"
-SYSTEM_PODS = "/api/v1/namespaces/bladerunner-system/pods"
 JWT = "eyJ" + "hbGciOiJSUzI1NiJ9.eyJzdWIiOiJjY2hpYSJ9.c2lnbmF0dXJl"
-
-
-def _controller_pod(name: str = "bladerunner-controller-7d9-x", **changes: Any) -> dict[str, Any]:
-    metadata = {"name": name, "uid": "aaaa-0001", **changes.pop("metadata", {})}
-    return {
-        "metadata": metadata,
-        "spec": {"serviceAccountName": "bladerunner-controller"},
-        "status": {"phase": "Running"},
-        **changes,
-    }
 
 
 def _issued(expires_at: float = NOW + 600, token: object = JWT) -> dict[str, Any]:
     return {"status": {"token": token, "expirationTimestamp": stamp(int(expires_at))}}
 
 
+class TokenApi(SpyClient):
+    """Answers a TokenRequest as the API server does (measured on kind, v1.37.0): it refuses with
+    400 to bind a token of one account to a pod that runs as another. Here every pod runs as
+    ``bladerunner-controller``, as the controller's does."""
+
+    def create(self, path: str, obj: Any) -> dict[str, Any]:
+        answer = super().create(path, obj)
+        bound = obj["spec"].get("boundObjectRef") if path == TOKENS else None
+        if bound is not None and bound["kind"] == "Pod":
+            raise ApiError(400, "POST")
+        return answer
+
+
 def _token_spy(**answers: Any) -> SpyClient:
-    return SpyClient(
+    return TokenApi(
         {
             CCHIA_BINDING: _cchia("binding"),
             CCHIA_ROLE: _cchia("role"),
-            SYSTEM_PODS: {"items": [_controller_pod()]},
             TOKENS: _issued(),
             **answers,
         }
     )
+
+
+def test_the_simulated_api_refuses_a_token_bound_to_a_pod_of_another_account() -> None:
+    bound = {"apiVersion": "v1", "kind": "Pod", "name": "bladerunner-controller-x", "uid": "a"}
+    with pytest.raises(ApiError) as refused:
+        _token_spy().create(TOKENS, {"spec": {"boundObjectRef": bound}})
+    assert refused.value.status == 400
 
 
 def _token_order() -> Order:
@@ -804,16 +812,9 @@ def test_a_cchia_token_is_issued_for_one_run_and_sealed_to_its_order() -> None:
     assert request == {
         "apiVersion": "authentication.k8s.io/v1",
         "kind": "TokenRequest",
-        "spec": {
-            "expirationSeconds": 600,
-            "boundObjectRef": {  # read from the API, never from the order
-                "apiVersion": "v1",
-                "kind": "Pod",
-                "name": "bladerunner-controller-7d9-x",
-                "uid": "aaaa-0001",
-            },
-        },
+        "spec": {"expirationSeconds": 600},  # bound to no object (ADR-017, amendment 1)
     }
+    assert {path for _, path, _ in spy.calls} == {CCHIA_BINDING, CCHIA_ROLE, TOKENS}
     assert _writes(spy) == [TOKENS]
 
 
@@ -867,36 +868,6 @@ def test_a_cchia_token_is_refused_without_the_session_binding(
 
 
 @pytest.mark.parametrize(
-    "pods",
-    [
-        {"items": []},
-        {"items": [_controller_pod(), _controller_pod("bladerunner-controller-7d9-y")]},
-        {"items": [_controller_pod(metadata={"deletionTimestamp": stamp(int(NOW))})]},
-        {"items": [_controller_pod(spec={"serviceAccountName": "default"})]},
-        {"items": [_controller_pod(status={"phase": "Pending"})]},
-        {"items": [_controller_pod()], "metadata": {"continue": "more"}},
-    ],
-)
-def test_a_cchia_token_needs_exactly_one_live_controller_pod(pods: dict[str, Any]) -> None:
-    spy = _token_spy(**{SYSTEM_PODS: pods})
-    assert _ask(spy) == GrantOutcome(False, "no_controller_pod")
-    assert _writes(spy) == []
-
-
-def test_a_terminating_controller_pod_does_not_hide_the_new_one() -> None:
-    old = _controller_pod("bladerunner-controller-old", metadata={"deletionTimestamp": "x"})
-    spy = _token_spy(**{SYSTEM_PODS: {"items": [old, _controller_pod()]}})
-    assert _ask(spy).ok
-
-
-@pytest.mark.parametrize("pods", [{}, {"items": ["x"]}, {"items": [{"metadata": {"name": "x"}}]}])
-def test_a_malformed_pod_list_issues_no_token(pods: dict[str, Any]) -> None:
-    spy = _token_spy(**{SYSTEM_PODS: pods})
-    assert _ask(spy) == GrantOutcome(False, "malformed_answer")
-    assert _writes(spy) == []
-
-
-@pytest.mark.parametrize(
     ("answer", "detail"),
     [
         (_issued(NOW + 631), "token_expiry"),  # longer than asked plus the margin
@@ -941,10 +912,3 @@ def test_the_receiver_answers_the_token_sealed_and_logs_nothing_of_it(
     assert JWT not in json.dumps(answer) and JWT.split(".")[1] not in json.dumps(answer)
     assert open_token(K_GRANT, order, answer["sealed"]).token == JWT
     assert JWT not in caplog.text
-
-
-@pytest.mark.parametrize("change", [{"uid": ""}, {"name": "a/b"}])
-def test_a_controller_pod_that_cannot_be_named_issues_no_token(change: dict[str, str]) -> None:
-    spy = _token_spy(**{SYSTEM_PODS: {"items": [_controller_pod(metadata=change)]}})
-    assert _ask(spy) == GrantOutcome(False, "malformed_answer")
-    assert _writes(spy) == []

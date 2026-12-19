@@ -386,8 +386,8 @@ def test_the_granter_binds_no_cluster_role() -> None:
 
 def test_the_granter_may_only_create_the_cchia_token() -> None:
     """ADR-017 item 1: in its own namespace the granter creates tokens of ``bladerunner-cchia``, no
-    other account's (its own, the controller's or the actuator's would be an escalation), and lists
-    pods to read the controller pod the token is bound to. Nothing else there."""
+    other account's (its own, the controller's or the actuator's would be an escalation). Nothing
+    else there: the token is bound to no pod, so it reads none (amendment 1)."""
     (pair,) = [
         (binding, role)
         for binding, role in _bound_roles(SA_PREFIX + "bladerunner-granter")
@@ -402,8 +402,7 @@ def test_the_granter_may_only_create_the_cchia_token() -> None:
             "resources": ["serviceaccounts/token"],
             "verbs": ["create"],
             "resourceNames": ["bladerunner-cchia"],
-        },
-        {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+        }
     ]
     for other in _of("Role") + _of("ClusterRole"):  # nobody else makes a token
         if other["metadata"] != role["metadata"]:

@@ -6,13 +6,17 @@ answer, bound to its order, and the engine's side of ``cchia_token`` (``ask_cchi
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -77,9 +81,31 @@ def test_a_sealed_token_shows_nothing_and_never_repeats() -> None:
     one, two = seal_token(K_GRANT, order, TOKEN), seal_token(K_GRANT, order, TOKEN)
     assert one != two  # the same order answered twice (a granter restarted) reuses no keystream
     raw = [base64.b64decode(sealed) for sealed in (one, two)]
-    assert raw[0][32:-32] != raw[1][32:-32]
+    assert raw[0][:32] != raw[1][:32] and raw[0][44:] != raw[1][44:]  # the salt, the ciphertext
     for data in raw:
         assert JWT.encode() not in data and b"token" not in data
+
+
+@pytest.mark.parametrize("field", ["order_id", "nonce", "session_id"])
+def test_each_name_of_the_order_is_bound_to_its_answer(field: str) -> None:
+    """The three are the associated data: an answer opens for no order that differs in one."""
+    order = _order()
+    other = replace(order, **{field: getattr(_order("hs-ffffffffffffffff"), field)})
+    with pytest.raises(TokenRefused):
+        open_token(K_GRANT, other, seal_token(K_GRANT, order, TOKEN))
+
+
+def test_the_seal_is_the_librarys_aes_256_gcm() -> None:
+    """Opened with ``cryptography`` alone: salt | nonce | ciphertext and tag, the key derived from
+    ``K_grant`` and the salt, the order's names as associated data. No cipher of our own."""
+    order = _order()
+    raw = base64.b64decode(seal_token(K_GRANT, order, TOKEN))
+    info = b"bladerunner derived key\x00bladerunner cchia_token v2 aes-256-gcm\x00" + raw[:32]
+    key = hmac.new(b"g" * 32, info, hashlib.sha256).digest()
+    names = {"nonce": order.nonce, "order_id": order.order_id, "session_id": order.session_id}
+    associated = json.dumps(names, sort_keys=True, separators=(",", ":")).encode()
+    content = json.loads(AESGCM(key).decrypt(raw[32:44], raw[44:], associated))
+    assert content == {"token": JWT, "expires_at": TOKEN.expires_at}
 
 
 @given(position=st.integers(min_value=0), bit=st.integers(min_value=0, max_value=7))
