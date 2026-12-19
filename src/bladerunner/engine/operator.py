@@ -272,6 +272,10 @@ class Operations:
         _keys(args, "session_id", "actor")
         session_id, session, engine = self._open(args)
         actor = _text(args, "actor", ACTOR)
+        if session.after_pass_pending:
+            # A close waits for its observations or runs its after-pass (R3-m1): busy, as during
+            # a direct close's pass. Never the abort below, which would cancel that pass.
+            raise SessionBusy("the session's close runs its CCHIA pass")
         state = session.state
         if state is State.VERIFYING:
             with self._lock:

@@ -654,8 +654,14 @@ class EngineSessions:
         def over() -> bool:  # no lock and no write: the sender's thread asks it
             return session.engine_stopped() or self._clock.now() >= session.expires_at
 
+        def late(answer: str, outcome: str) -> None:
+            # From the sender's one thread, which never waits for a CCHIA pass of the session
+            # (N-4): the answer is recorded from a thread of its own, handed to a pass if one runs.
+            name = f"regrant-answer-{session_id}"
+            threading.Thread(target=record, args=(answer, outcome), name=name, daemon=True).start()
+
         answer, outcome = self._grants.ask_regrant(
-            session_id, until, wait_s=GRANT_WAIT_S, on_late=record, closed=over
+            session_id, until, wait_s=GRANT_WAIT_S, on_late=late, closed=over
         )
         if answer != QUEUED:
             record(answer, outcome)

@@ -15,13 +15,12 @@ import dataclasses
 import os
 import sys
 import threading
-import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from bladerunner.cchia import ingest as _ingest
-from bladerunner.cchia.runner import CchiaConfig, RunResult, run
+from bladerunner.cchia.runner import CchiaConfig, RunResult, remove_tree, run
 from bladerunner.hunt.evidence import CchiaOutputTooLarge, EvidenceStore
 from bladerunner.hunt.session import EvidenceError, Recorder, SessionInfo
 
@@ -167,43 +166,20 @@ DISCARD_S = 5.0
 
 def _discard(output: Path) -> bool:
     """Remove a refused output without following any link in it, within ``DISCARD_S``; False if
-    anything is left."""
-    end = time.monotonic() + DISCARD_S
-    try:
-        if _is_link(output) or not output.is_dir():
+    anything is left. ``shutil.rmtree`` in a thread (``runner.remove_tree``): on Linux it works
+    with descriptors, so a folder swapped for a link while it runs is never followed (N-5)."""
+    if not os.path.lexists(output):
+        return True
+    if _is_link(output) or not output.is_dir():
+        try:
+            os.unlink(output)
+        except OSError:
             try:
-                os.unlink(output)
-            except OSError:
                 os.rmdir(output)  # a Windows junction
-        else:
-            _remove_tree(output, end)
-    except (OSError, TimeoutError):
-        return False
-    return not os.path.lexists(output)
-
-
-def _remove_tree(root: Path, end: float) -> None:
-    """Remove ``root`` from the bottom up before ``end`` (``TimeoutError`` past it). A link, or a
-    Windows junction, is removed itself and never followed."""
-    folders = [root]
-    pending = [root]
-    while pending:
-        with os.scandir(pending.pop()) as found:
-            for entry in found:
-                if time.monotonic() >= end:
-                    raise TimeoutError
-                if entry.is_dir(follow_symlinks=False) and not _is_link(Path(entry.path)):
-                    folders.append(Path(entry.path))
-                    pending.append(Path(entry.path))
-                else:
-                    try:
-                        os.unlink(entry.path)
-                    except OSError:
-                        os.rmdir(entry.path)  # a Windows junction
-    for folder in reversed(folders):
-        if time.monotonic() >= end:
-            raise TimeoutError
-        os.rmdir(folder)
+            except OSError:
+                return False
+        return not os.path.lexists(output)
+    return remove_tree(output, DISCARD_S)
 
 
 def _is_link(path: Path) -> bool:

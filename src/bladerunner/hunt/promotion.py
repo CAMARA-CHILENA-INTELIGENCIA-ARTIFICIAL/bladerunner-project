@@ -89,6 +89,7 @@ class _Promotion:
         _info: SessionInfo
         _expires_at: datetime
         _transitions: int
+        _position: State
 
         def _run(
             self, operation: Callable[[], T], rejection: type[Exception], *, wait: bool = False
@@ -282,7 +283,9 @@ class _Promotion:
             raise PromotionRejected("contain is only granted to a promoted session")
         if self._contain_recorded:
             raise PromotionRejected("the contain grant was recorded already")
-        if self._current() is State.CLOSED:
+        # Where the session really is, not ``_current()``: a close waiting for its observations or
+        # running its after-pass has not sealed, and the binding exists until the revoke (R3-I1).
+        if self._position is State.CLOSED:
             raise PromotionRejected("the session is closed")
         citation = self._write(_session._SESSION, "contain_grant", dict(payload))
         self._contain_recorded = True
@@ -291,7 +294,7 @@ class _Promotion:
     def _contain_regrant(self, payload: Mapping[str, object]) -> str:
         if not self._promoted:
             raise PromotionRejected("contain is only regranted to a promoted session")
-        if self._current() is State.CLOSED:
+        if self._position is State.CLOSED:  # as ``_contain_grant``
             raise PromotionRejected("the session is closed")
         return self._write(_session._SESSION, "contain_regrant", dict(payload))
 

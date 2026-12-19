@@ -32,15 +32,17 @@ sweep cannot see it, and after a normal exit of CCHIA its orphaned workers are o
 other orphans to this process, so it is not set); on other POSIX systems (macOS) only the group
 is killed. Once the output directory exists the runner never raises: any failure is an outcome.
 
-What a run leaves is bounded while it runs (ADR-017 item 9): its output and its temp folder
-together hold at most ``max_output_files`` entries and ``max_output_bytes`` bytes of regular files.
+What a run leaves is bounded while it runs (ADR-017 item 9): its output and the folder of the run
+(its working directory, which holds ``--target`` and its temp folder) together hold at most
+``max_output_files`` entries and ``max_output_bytes`` bytes of regular files.
 A thread of the run measures them every ``SIZE_POLL_S``, apart from the loop that watches the
 cancel, so an abort never waits for a walk; each walk stops as soon as it is over, so it never
 reads more than ``max_output_files`` entries. A folder it cannot read counts as over the limit:
 what was not read is never "empty". Past either limit the run is killed (``output_too_large``).
 The limit is still soft between two measures, and a process that escaped the tree could write
 after the last one: the store measures the output again when it hashes it, and e4's own container
-adds a volume limit.
+adds a volume limit. The folder of the run is removed within ``CLEANUP_S`` (``remove_tree``); what is
+left past it is logged.
 """
 
 from __future__ import annotations
@@ -50,6 +52,7 @@ import ctypes
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -63,6 +66,8 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 COLLECTORS = frozenset({"kubectl-rbac", "kubectl-workloads"})
 _OUTPUT_MODE = 0o700
@@ -87,7 +92,7 @@ def pinned_kubectl_sha256(tool_os: str | None = None) -> str | None:
     return pin.removeprefix("sha256:")
 
 
-# What one run may leave in its output and temp folder, checked every ``SIZE_POLL_S`` while it
+# What one run may leave in its output and the folder of the run, checked every ``SIZE_POLL_S`` while it
 # runs and once it ends: the output sits in the evidence, so it must never fill the volume
 # (ADR-017). The entries are the evidence's own limit on a CCHIA phase (``hunt.evidence``).
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
@@ -360,30 +365,59 @@ def run(
         return RunResult("not_started", None, output)
     if cancel is not None and cancel.is_set():
         return RunResult("cancelled", None, output)
+    work: Path | None = None
     try:
-        with tempfile.TemporaryDirectory(prefix="cchia-", ignore_cleanup_errors=True) as work:
-            target = Path(work) / "target"
-            target.mkdir()
-            temp_dir = Path(work) / "tmp"
-            temp_dir.mkdir(0o700)
-            kubectl_dir = None
-            if config.collectors:
-                kubectl_dir = _stage_kubectl(config, Path(work) / "bin", str(pin))
-                if kubectl_dir is None:
-                    return RunResult("not_started", None, output, "kubectl_sha256_mismatch")
-            return _run_in(
-                config,
-                output,
-                namespace,
-                Path(work),
-                target,
-                kubectl_dir,
-                temp_dir,
-                tree_factory,
-                cancel,
-            )
+        work = Path(tempfile.mkdtemp(prefix="cchia-"))
+        # Everything CCHIA may write lies under ``run`` (its working directory, ``--target`` and
+        # its temp folder), which is measured with its output (N-6); ``bin`` is the runner's.
+        measured = work / "run"
+        measured.mkdir(0o700)
+        target = measured / "target"
+        target.mkdir()
+        temp_dir = measured / "tmp"
+        temp_dir.mkdir(0o700)
+        kubectl_dir = None
+        if config.collectors:
+            kubectl_dir = _stage_kubectl(config, work / "bin", str(pin))
+            if kubectl_dir is None:
+                return RunResult("not_started", None, output, "kubectl_sha256_mismatch")
+        return _run_in(
+            config,
+            output,
+            namespace,
+            measured,
+            target,
+            kubectl_dir,
+            temp_dir,
+            tree_factory,
+            cancel,
+        )
     except Exception:  # noqa: BLE001 - the output exists: the caller must get an outcome
         return RunResult("error", None, output)
+    finally:
+        if work is not None and not remove_tree(work, CLEANUP_S):
+            logger.warning("the run's folder was not removed within %s s", CLEANUP_S)
+
+
+# How long the removal of a run's folders may take (N-6), as a refused output's (``cchia``).
+CLEANUP_S = 5.0
+
+
+def remove_tree(path: Path, seconds: float) -> bool:
+    """Remove ``path`` with ``shutil.rmtree`` in a thread of its own, waiting at most ``seconds``;
+    whether nothing is left then. On Linux ``rmtree`` works with descriptors and never follows a
+    link, even one swapped in while it runs (``shutil.rmtree.avoids_symlink_attacks``); on Windows
+    it removes a junction without entering it. Past ``seconds`` the removal goes on in its thread,
+    and False says what is left."""
+
+    def remove() -> None:
+        with suppress(Exception):  # what is left is reported by the look below
+            shutil.rmtree(path, ignore_errors=True)
+
+    remover = threading.Thread(target=remove, name="cchia-remove", daemon=True)
+    remover.start()
+    remover.join(max(seconds, 0.0))
+    return not remover.is_alive() and not os.path.lexists(path)
 
 
 def _stage_kubectl(config: CchiaConfig, folder: Path, pin: str) -> Path | None:
@@ -516,7 +550,8 @@ def _run_in(
             )
         except OSError:
             return RunResult("not_started", None, output)
-        limits = ([output, temp_dir], config.max_output_bytes, config.max_output_files)
+        # ``work`` holds its target and temp folder: all of it is what the run may write (N-6).
+        limits = ([output, work], config.max_output_bytes, config.max_output_files)
         meter = _Meter(*limits)
         try:
             tree.attach(process)

@@ -223,6 +223,7 @@ class _Assessment:
         self._gap: dict[str, Any] | None = None  # what was refused during the pass in progress
         self._handed: list[_Handed] = []  # accepted steps that wait for the pass in progress
         self._close_waiter: Request | None = None  # the close its own thread carries out
+        self._close_begun = False  # a close is writing its passes: the engine is stopped (N-4)
 
     @property
     def after_pass_pending(self) -> bool:
@@ -247,11 +248,13 @@ class _Assessment:
     def _carry_out_close(self) -> None:
         """Without the lock: wait for the observations in progress, at most ``CLOSE_WAIT_S``,
         then take the close (its after-pass and seal) in this thread. Past the wait, abort
-        (``close_deadline``, recorded with the close) and raise ``CloseDeadline``."""
+        (``close_deadline``, recorded with the close) and raise ``CloseDeadline``. An abort that
+        comes meanwhile ends the wait at once: the close answers, and the session seals once the
+        observations end (the pass is cancelled)."""
         end = time.monotonic() + CLOSE_WAIT_S
         late = False
         try:
-            while self._observing and not late:
+            while self._observing and not late and not self._assess_cancel.is_set():
                 late = time.monotonic() >= end
                 if not late:
                     time.sleep(_POLL_S)
@@ -320,6 +323,7 @@ class _Assessment:
     def _close_passes(self, event: Event) -> None:
         """At the close: the after-pass, or why it did not run; and why the before-pass did not,
         if the session closed before it (a deferred before-pass and an abort, say)."""
+        self._close_begun = True  # from here on no regrant leaves for the session (N-4)
         reason = NO_AFTER_PASS.get(event)
         if not self._before_ran:
             self._before_ran = True
