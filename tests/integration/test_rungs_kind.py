@@ -230,10 +230,17 @@ def _env(peer_ip: str, evict: bool) -> list[dict[str, Any]]:
 
 
 def _deployment(
-    name: str, image: str, peer_ip: str, *, replicas: int, evict: bool, share: bool = False
+    name: str,
+    image: str,
+    peer_ip: str,
+    *,
+    replicas: int,
+    evict: bool,
+    share: bool = False,
+    script: str = PROBE,
 ) -> Any:
     labels = {"app": name, "it-rungs": "1"}
-    spec = _pod_spec(_restricted("probe", image, PROBE, _env(peer_ip, evict)))
+    spec = _pod_spec(_restricted("probe", image, script, _env(peer_ip, evict)))
     if share:
         spec["shareProcessNamespace"] = True
     return {
@@ -395,10 +402,14 @@ class Hunt:
         self.grants.start()
         self.sessions.start(period_s=0.5)
 
-    def promoted(self, pod: str) -> HuntSession:
+    def promoted(self, pod: str, sessions: list[str]) -> HuntSession:
+        """A session on ``pod``, promoted. Its id goes into ``sessions`` (the scene's cleanup) as
+        soon as it is open, before any step that can fail: an observe binding left behind would
+        make the sensor's attach policy refuse every later test in the namespace (Lb9 security)."""
         session = self.sessions.open(
             namespace=AGENTS, kind="Pod", name=pod, ttl=timedelta(minutes=20), opened_by="it"
         )
+        sessions.append(session.info.session_id)
         session.apply(Event.PREPARE, actor="it")
         session.apply(Event.SENSORS_READY, actor="it")
         answer = self.sessions.promote(session.info.session_id, actor="it", approval=TEST_PROMOTION)
@@ -528,6 +539,7 @@ def scene(cluster: Cluster) -> Iterator[Scene]:
         for session_id in made.sessions:
             remove_session(cluster, session_id)
         for name in made.names:
+            cluster.kubectl("delete", "hpa", name, "-n", AGENTS, "--ignore-not-found")
             cluster.kubectl("delete", "deployment", name, "-n", AGENTS, "--ignore-not-found")
             cluster.kubectl(
                 "delete",
@@ -614,8 +626,7 @@ def _isolated(
     pod, uid = str(target["metadata"]["name"]), str(target["metadata"]["uid"])
     working = _working(cluster, pod, before)
     until(working, 60, "the probe to reach the peer, the node and its connection")
-    session = hunt.promoted(pod)
-    scene.sessions.append(session.info.session_id)
+    session = hunt.promoted(pod, scene.sessions)
     result = hunt.isolate(session, pod, uid)
     return session, app, pod, result
 
@@ -755,9 +766,8 @@ def test_the_actuator_cannot_create_an_allow_policy_or_another_stopper(
     found = hunt()
     app = _workload(cluster, scene)
     (target,) = _running(cluster, app, 1)
-    session = found.promoted(str(target["metadata"]["name"]))
+    session = found.promoted(str(target["metadata"]["name"]), scene.sessions)
     session_id = session.info.session_id
-    scene.sessions.append(session_id)
     renamed = isolation_policy(session_id)
     renamed["metadata"]["name"] = f"it-rk-open-{secrets.token_hex(3)}"
     allow = [{"action": "Allow"}]
@@ -1009,9 +1019,8 @@ def test_rung_1_is_verified_at_1_with_a_shared_namespace_and_at_2_isolated_witho
         until(
             _working(cluster, pod), 60, "the probe to reach the peer, the node and its connection"
         )
-        session = found.promoted(pod)
+        session = found.promoted(pod, scene.sessions)
         session_id = session.info.session_id
-        scene.sessions.append(session_id)
         result, verified = found.suspend(session, pod, uid)
         finished = _finished(found, session_id)
         stored = cluster.get(CALICO_POLICIES, isolation_name(session_id), "-n", AGENTS)
@@ -1020,7 +1029,7 @@ def test_rung_1_is_verified_at_1_with_a_shared_namespace_and_at_2_isolated_witho
         assert live["metadata"]["labels"][QUARANTINE] == session_id
         deployment = cluster.get("deployment", app, "-n", AGENTS)
         assert deployment["spec"].get("paused") is True
-        assert "deployment_pinned" in result.notes and "isolation_in_place" in result.notes
+        assert "deployment_pinned" in result.notes and "isolation_objects_in_place" in result.notes
         stoppers = [c["name"] for c in live["spec"].get("ephemeralContainers", [])]
         if share:
             assert (result.ok, result.detail) == (True, "suspended_and_isolated"), result
@@ -1053,3 +1062,88 @@ def test_rung_1_is_verified_at_1_with_a_shared_namespace_and_at_2_isolated_witho
         assert record["rung"] == int(verified.rung)
         print(f"rung 1 on kind, shared={share}: {result.detail}, verified at {record['rung']}")
         remove_session(cluster, session_id)  # one contain grant per namespace at a time
+
+
+# A child that spins from the start: the HPA's CPU metric is high before the session acts.
+BURN = r"""
+import os
+if os.fork() == 0:
+    while True:
+        pass
+"""
+
+
+def _hpa(name: str, replicas: int) -> dict[str, Any]:
+    return {
+        "apiVersion": "autoscaling/v2",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": name, "namespace": AGENTS, "labels": {"it-rungs": "1"}},
+        "spec": {
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name},
+            "minReplicas": replicas,
+            "maxReplicas": replicas,
+            "metrics": [
+                {
+                    "type": "Resource",
+                    "resource": {
+                        "name": "cpu",
+                        "target": {"type": "Utilization", "averageUtilization": 50},
+                    },
+                }
+            ],
+        },
+    }
+
+
+def _scale_up_limited(cluster: Cluster, name: str) -> bool:
+    status = cluster.get("hpa", name, "-n", AGENTS).get("status", {})
+    return any(
+        c.get("type") == "ScalingLimited"
+        and c.get("status") == "True"
+        and c.get("reason") == "ScaleUpLimit"
+        for c in status.get("conditions", [])
+    )
+
+
+def test_rung_1_pins_the_hpa_so_it_does_not_scale_during_the_session(
+    cluster: Cluster, hunt: Callable[..., Hunt], scene: Scene
+) -> None:
+    """Lb9 security I1, measured: an HPA scales a paused Deployment (2 to 4 in 115 s). ``suspend``
+    now pins the HPA (ADR-013 item 1: both directions ``Disabled``) before it isolates. With the
+    CPU of the workload high, the HPA's ceiling is raised after the suspension: the HPA wants more
+    replicas and says it is limited by its scale-up rule, and the Deployment keeps its 2."""
+    replicas = 2
+    name = f"it-rk-hpa-{secrets.token_hex(3)}"
+    scene.names.append(name)
+    workload = _deployment(
+        name, cluster.image(), scene.peer_ip, replicas=replicas, evict=False, share=True,
+        script=BURN + PROBE,
+    )  # fmt: skip
+    done = cluster.create(workload)
+    assert done.returncode == 0, done.stderr
+    done = cluster.create(_hpa(name, replicas))
+    assert done.returncode == 0, done.stderr
+    target, *_ = _running(cluster, name, replicas)
+    pod, uid = str(target["metadata"]["name"]), str(target["metadata"]["uid"])
+    until(_working(cluster, pod), 60, "the probe to reach the peer, the node and its connection")
+    found = hunt(suspend=True)
+    session = found.promoted(pod, scene.sessions)
+    session_id = session.info.session_id
+    result, verified = found.suspend(session, pod, uid)
+    assert (result.ok, result.detail) == (True, "suspended_and_isolated"), result
+    assert "hpa_pinned" in result.notes and "scale_not_pinned" not in result.notes, result.notes
+    assert any(n.startswith("hpa_prior_") for n in result.notes), result.notes
+    assert (verified.rung, verified.held) == (Rung.SUSPEND, True)
+    hpa = cluster.get("hpa", name, "-n", AGENTS)
+    behavior = hpa["spec"]["behavior"]
+    assert (
+        behavior["scaleUp"]["selectPolicy"] == behavior["scaleDown"]["selectPolicy"] == "Disabled"
+    )
+    raised = json.dumps({"spec": {"maxReplicas": 4}})
+    cluster.kubectl("patch", "hpa", name, "-n", AGENTS, "--type=merge", "-p", raised)
+    until(lambda: _scale_up_limited(cluster, name), 300, "the HPA to be held by its scale-up rule")
+    deployment = cluster.get("deployment", name, "-n", AGENTS)
+    assert deployment["spec"]["replicas"] == replicas
+    assert len([p for p in _pods(cluster, name) if _live(p)]) == replicas
+    print(f"HPA pinned on kind: wanted more, held at {replicas} ({result.detail})")
+    remove_session(cluster, session_id)

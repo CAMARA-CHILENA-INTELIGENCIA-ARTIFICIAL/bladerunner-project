@@ -1816,8 +1816,8 @@ class Rung1(SpyActuator):
         return ActionResult(order.decision_id, ActionName.SUSPEND, ok, detail, notes)
 
 
-NOT_ACHIEVABLE = ("isolation_in_place", "suspend_not_achievable_pid1")
-STOPPED = ("isolation_in_place", "suspend_stopped_pid1_pause", "signal_sent")
+NOT_ACHIEVABLE = ("isolation_objects_in_place", "suspend_not_achievable_pid1")
+STOPPED = ("isolation_objects_in_place", "suspend_stopped_pid1_pause", "signal_sent")
 
 
 def rung1_rig(ok: bool, detail: str, notes: tuple[str, ...] = ()) -> Rig:
@@ -1860,6 +1860,23 @@ def test_a_verified_rung_can_be_2_after_a_rung_1_action() -> None:
     third = rig.engine.decide(rig.engine.propose(rig.proposal(3)).proposal_id)
     assert third.outcome is Outcome.PROPOSE_ONLY and "signature_missing" in third.reasons
     assert int(third.eligible) == 3  # no skip: one above the highest verified
+
+
+def test_a_stop_with_its_hpa_not_pinned_is_rung_2_with_the_reason() -> None:
+    """Lb9 security I1: the HPA could scale the Deployment during the session, so a stop with
+    ``scale_not_pinned`` that held is never rung 1: the isolation is what is verified."""
+    notes = ("hpa_pin_failed", "scale_not_pinned", *STOPPED)
+    rig = rung1_rig(True, "suspended_and_isolated", notes)
+    decision = executed(rig, 1)
+    result = rig.engine.verify(decision)
+    assert (result.rung, result.held, result.next_step) == (Rung.ISOLATE, True, None)
+    (verified,) = rig.recorder.of_type("containment_verified")
+    assert (verified["rung"], verified["suspension"], verified["suspension_reason"]) == (
+        2,
+        "unverified",
+        "scale_not_pinned",
+    )
+    assert finished(rig)["signal_sent"] is True
 
 
 def test_a_suspension_that_held_is_rung_1_and_the_next_is_the_idempotent_rung_2() -> None:

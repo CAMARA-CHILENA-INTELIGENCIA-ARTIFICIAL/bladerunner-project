@@ -300,3 +300,34 @@ def test_the_sensor_image_is_the_sensor_by_digest(tmp_path: Path, image: object)
     )
     with pytest.raises(ConfigError):
         ControllerSettings.load(_write(tmp_path, {**CONTROLLER, "sensor_image": image}))
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "bladerunner-pod-stopper@sha256:" + "a" * 64,
+        "bladerunner-pod-stopper:latest",
+        "bladerunner-pod-stopper@sha256:" + "A" * 64,
+        "evil/bladerunner-pod-stopper@sha256:" + "a" * 64,
+        "bladerunner-pod-stopper@sha256:" + "a" * 64 + "\n",
+        "bladerunner-pod-sensor@sha256:" + "a" * 64,
+    ],
+)
+def test_the_settings_and_the_verb_check_the_stopper_image_alike(image: str) -> None:
+    """Lb9 review m3: the actuator's config and ``SuspendSettings`` keep their own check (defense
+    in depth); they must accept and refuse the same images."""
+    from bladerunner.controller import settings as settings_module
+    from bladerunner.k8s import suspend
+
+    assert settings_module._STOPPER_IMAGE.pattern == suspend._STOPPER_IMAGE.pattern
+    try:
+        settings_module._stopper_image(image, "stopper_image")
+        by_settings = True
+    except settings_module.ConfigError:
+        by_settings = False
+    try:
+        suspend.SuspendSettings(stopper_image=image, ptrace_scope=1)
+        by_verb = True
+    except ValueError:
+        by_verb = False
+    assert by_settings == by_verb

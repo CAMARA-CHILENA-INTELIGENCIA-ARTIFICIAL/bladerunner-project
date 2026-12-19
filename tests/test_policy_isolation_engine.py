@@ -37,7 +37,7 @@ from tests.test_policy_engine import UID, Rig
 from tests.test_policy_grants import with_scope
 
 # What the suspend spy answers after the engine's notes (``policy.doubles``).
-SPY_SUSPENDED = ("isolation_in_place", "suspend_stopped", "signal_sent")
+SPY_SUSPENDED = ("isolation_objects_in_place", "suspend_stopped", "signal_sent")
 K_ACT = OrderKey(b"a" * 32)
 K_GRANT = OrderKey(b"g" * 32)
 POD = OrderTarget(kind="Pod", namespace="agents", name="suspect-0", uid=UID)

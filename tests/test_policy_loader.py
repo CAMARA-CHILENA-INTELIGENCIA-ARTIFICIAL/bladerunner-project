@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import inspect
 import json
+import math
 import re
 import shutil
 import struct
@@ -898,6 +900,33 @@ def test_rungs_1_and_2_need_the_same_authority(
     assert "rungs 1 and 2" in refused(policy_dir, "policy.json")
 
 
+@pytest.mark.parametrize(
+    "grants", [[1, 3], [2, 3], [1, "extend_ttl"], [2]], ids=["1", "2", "1-session", "2-alone"]
+)
+def test_a_signer_role_has_the_same_authority_on_rungs_1_and_2(
+    policy_dir: Path, grants: list[int | str]
+) -> None:
+    """Lb9 review I3: a role that may sign rung 1 and not rung 2 would sign a ``suspend`` that
+    isolates (and counts for rung 2) where it could not sign ``isolate_network``; and the reverse."""
+
+    def change(document: dict[str, Any]) -> None:
+        document.update(signature_required_rungs=[1, 2, 3, 4])
+        document["signer_roles"]["operator"] = grants
+
+    edit(policy_dir, "policy.json", change)
+    message = refused(policy_dir, "policy.json")
+    assert "signer_roles[operator]" in message and "rungs 1 and 2" in message
+
+
+def test_a_signer_role_may_sign_rungs_1_and_2_together(policy_dir: Path) -> None:
+    def change(document: dict[str, Any]) -> None:
+        document.update(signature_required_rungs=[1, 2, 3, 4])
+        document["signer_roles"]["operator"] = [1, 2, 3]
+
+    edit(policy_dir, "policy.json", change)
+    assert load_policy(policy_dir).signer_roles["operator"] == frozenset({1, 2, 3})
+
+
 def test_rungs_1_and_2_may_both_be_signed(policy_dir: Path) -> None:
     edit(policy_dir, "policy.json", lambda d: d.update(signature_required_rungs=[1, 2, 3, 4]))
     assert load_policy(policy_dir).signature_required_rungs == frozenset({1, 2, 3, 4})
@@ -906,15 +935,25 @@ def test_rungs_1_and_2_may_both_be_signed(policy_dir: Path) -> None:
 def test_a_session_can_wait_for_its_longest_action(policy_dir: Path) -> None:
     """``containing_s`` below the engine's wait for ``suspend`` would abort a session while its
     actuator still works (Lb8 review R1): refused."""
-    from bladerunner.policy.loader import MIN_CONTAINING_S
-    from bladerunner.policy.remote import SUSPEND_WAIT_S
+    from bladerunner.policy import engine, remote
+    from bladerunner.policy.loader import CONTAINING_MARGIN_S, MIN_CONTAINING_S
 
-    assert MIN_CONTAINING_S > SUSPEND_WAIT_S
-    assert MIN_CONTAINING_S == 42
-    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=41))
+    # What runs in ``containing`` after the authorization (Lb9 review I2): the cancels of earlier
+    # orders left unanswered, then the wait for ``suspend``'s answer, then the margin for the
+    # evidence written around them. A summand that changes without the floor fails here.
+    assert remote.CANCEL_TIMEOUT_S == 2.0
+    assert remote.CANCEL_UNANSWERED_MAX_S == 3 * remote.CANCEL_TIMEOUT_S
+    assert remote.SUSPEND_WAIT_S == 41.0
+    assert CONTAINING_MARGIN_S == 3.0
+    total = remote.SUSPEND_WAIT_S + remote.CANCEL_UNANSWERED_MAX_S + CONTAINING_MARGIN_S
+    assert MIN_CONTAINING_S == math.ceil(total) == 50
+    assert inspect.signature(engine.CancelSender).parameters["timeout_s"].default == (
+        remote.CANCEL_TIMEOUT_S
+    )
+    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=49))
     assert "containing_s" in refused(policy_dir, "policy.json")
-    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=42))
-    assert load_policy(policy_dir).deadlines["containing_s"] == timedelta(seconds=42)
+    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=50))
+    assert load_policy(policy_dir).deadlines["containing_s"] == timedelta(seconds=50)
 
 
 def test_the_schema_says_the_same_floor(policy_dir: Path) -> None:

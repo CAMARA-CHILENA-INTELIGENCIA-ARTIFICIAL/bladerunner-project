@@ -1724,6 +1724,24 @@ def test_integration_is_not_run_without_kind_or_kubectl(monkeypatch: pytest.Monk
 
 
 @pytest.mark.usefixtures("cluster_tools")
+def test_the_integration_row_may_take_an_hour(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lb9 review P6: the kind tests took 1712 s of the 1800 s limit, with steps still to come;
+    the row gets 3600 s, the CI job's (D30), and a test pins it."""
+    monkeypatch.setattr(v, "_run", _cluster_runner(seen=[]))
+    timeouts: list[float] = []
+
+    def fake_pytest(module: str, *args: str, timeout: float = 0, env: dict[str, str]) -> object:
+        timeouts.append(timeout)
+        report = next(a.split("=", 1)[1] for a in args if a.startswith("--junitxml="))
+        Path(report).write_text(junit(1), encoding="utf-8")
+        return proc(0)
+
+    monkeypatch.setattr(v, "run_module", fake_pytest)
+    assert v.integration_check().status is Status.PASS
+    assert timeouts == [v.INTEGRATION_TIMEOUT_S] == [3600]
+
+
+@pytest.mark.usefixtures("cluster_tools")
 def test_integration_runs_the_marked_tests_against_the_isolated_kubeconfig(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

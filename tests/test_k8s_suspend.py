@@ -548,11 +548,11 @@ def test_one_stopper_at_a_time(state: dict[str, Any], kind: str) -> None:
 
 # --- the result ------------------------------------------------------------------------------
 
-EXITS = [*range(11), 1, 137, 143, 255, -1]
+EXITS = [*range(12), 1, 137, 143, 255, -1]
 
 
 def test_every_exit_code_of_the_stopper_maps_to_one_fixed_class() -> None:
-    """The total map of the stopper's codes 0-10 (``podstopper.stopper``) and of anything else."""
+    """The total map of the stopper's codes 0-11 (``podstopper.stopper``) and of anything else."""
     classes = (
         suspend.STOPPED,
         suspend.NOT_ACHIEVABLE,
@@ -580,6 +580,7 @@ def test_every_exit_code_of_the_stopper_maps_to_one_fixed_class() -> None:
         stopper.EXIT_OTHER_UID: suspend.SUSPEND_NOT_ACHIEVABLE_OTHER_UID,
         stopper.EXIT_ARMED: suspend.SUSPEND_NOT_HELD_WAKE_ARMED,
         stopper.EXIT_STALE: suspend.SUSPEND_STOPPER_STALE,
+        stopper.EXIT_PTRACE_SCOPE: suspend.SUSPEND_NOT_ACHIEVABLE_PTRACE_SCOPE,
         1: suspend.SUSPEND_STOPPER_EXIT_UNKNOWN,
         137: suspend.SUSPEND_STOPPER_KILLED,
         143: suspend.SUSPEND_STOPPER_EXIT_UNKNOWN,

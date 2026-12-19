@@ -858,14 +858,54 @@ def test_main_makes_itself_not_dumpable_before_anything_else(
     order: list[str] = []
     monkeypatch.setattr(stopper, "_linux", lambda: order.append("linux") or True)
     monkeypatch.setattr(stopper, "_undumpable", lambda: order.append("undumpable") or True)
+    monkeypatch.setattr(stopper, "_ptrace_scope", lambda proc: order.append("scope") or 1)
     monkeypatch.setattr(stopper, "_ids", lambda: order.append("ids") or (OURS, OWN_PID))
     monkeypatch.setattr(stopper, "run", lambda *a, **k: order.append("run") or 0)
     assert stopper.main(["stop"]) == 0
-    assert order == ["linux", "undumpable", "ids", "run"]
+    assert order == ["linux", "undumpable", "scope", "ids", "run"]
     order.clear()
     monkeypatch.setattr(stopper, "_undumpable", lambda: order.append("undumpable") and False)
     assert stopper.main(["cont"]) == stopper.EXIT_REFUSED
     assert order == ["linux", "undumpable"]
+
+
+@pytest.mark.parametrize("scope", [0, None])
+def test_stop_refuses_where_the_nodes_ptrace_scope_is_under_1(
+    monkeypatch: pytest.MonkeyPatch, scope: int | None
+) -> None:
+    """Lb9 security m1: the deployment declares ``ptrace_scope >= 1``; the stopper reads the
+    node's own (``kernel.yama.ptrace_scope`` is not namespaced) and, under 1 or unreadable,
+    signals nothing (11): a suspect of the same uid could trace the pause process otherwise.
+    ``cont`` still runs: a resume must never be refused for it."""
+    asked: list[str] = []
+    monkeypatch.setattr(stopper, "_linux", lambda: True)
+    monkeypatch.setattr(stopper, "_undumpable", lambda: True)
+    monkeypatch.setattr(stopper, "_ptrace_scope", lambda proc: asked.append(proc) or scope)
+    monkeypatch.setattr(stopper, "_ids", lambda: (OURS, OWN_PID))
+    monkeypatch.setattr(stopper, "run", lambda *a, **k: 0)
+    assert stopper.main(["stop"]) == stopper.EXIT_PTRACE_SCOPE == 11
+    assert asked == ["/proc"]
+    assert stopper.main(["cont"]) == 0
+    assert asked == ["/proc"]
+
+
+@pytest.mark.parametrize(
+    ("text", "scope"),
+    [("1\n", 1), ("0\n", 0), ("2", 2), ("3\n", 3), ("", None), ("x\n", None), ("4\n", None),
+     ("-1\n", None), ("1" * 5000, None), (" 1\n", None), ("01\n", None)],
+)  # fmt: skip
+def test_ptrace_scope_reads_the_yama_file_and_fails_closed(
+    tmp_path: Path, text: str, scope: int | None
+) -> None:
+    proc = tmp_path / "proc"
+    yama = proc / "sys" / "kernel" / "yama"
+    yama.mkdir(parents=True)
+    (yama / "ptrace_scope").write_text(text, encoding="ascii")
+    assert stopper._ptrace_scope(str(proc)) == scope
+
+
+def test_ptrace_scope_without_yama_is_unknown(tmp_path: Path) -> None:
+    assert stopper._ptrace_scope(str(tmp_path / "proc")) is None
 
 
 def test_undumpable_fails_closed_without_prctl(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -922,6 +962,7 @@ def test_an_internal_failure_is_5_with_no_output(
     monkeypatch.setattr(stopper, "_undumpable", lambda: True)
     monkeypatch.setattr(stopper, "run", broken)
     monkeypatch.setattr(stopper, "_ids", lambda: (OURS, OWN_PID))
+    monkeypatch.setattr(stopper, "_ptrace_scope", lambda proc: 1)
     assert stopper.main(["stop"]) == stopper.EXIT_INTERNAL
     assert capsys.readouterr() == ("", "")
     assert seen["action"] == "stop" and seen["proc"] == "/proc"
@@ -1047,6 +1088,7 @@ def test_main_binds_the_age_of_its_own_process(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(stopper, "_undumpable", lambda: True)
     monkeypatch.setattr(stopper, "_ids", lambda: (OURS, OWN_PID))
     monkeypatch.setattr(stopper, "_tick", lambda: 100)
+    monkeypatch.setattr(stopper, "_ptrace_scope", lambda proc: 1)
     asked: list[tuple[str, int, int]] = []
     monkeypatch.setattr(
         stopper, "_age", lambda proc, pid, *, tick: asked.append((proc, pid, tick)) or 3.0

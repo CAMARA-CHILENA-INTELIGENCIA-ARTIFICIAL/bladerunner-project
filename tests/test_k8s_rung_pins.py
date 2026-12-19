@@ -775,7 +775,7 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
         and not k.startswith("PART_")
         and "PRIOR" not in k  # the prior values' notes (b9): test_k8s_rung1
     }
-    assert len(codes) == 33  # with hpa_pin_deferred (b9)
+    assert len(codes) == 32  # suspend pins the HPA (Lb9 fix round 1): nothing deferred
     for code in codes:
         assert re.fullmatch(r"(deployment|hpa|pin_replicaset)_[a-z]+(_[a-z]+)*", code), code
         assert Outcome(True, code).detail == code
@@ -788,7 +788,6 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
         pins.HPA_RELEASE_NOT_APPLICABLE,
         pins.HPA_PIN_ABSENT,
         pins.HPA_PIN_CHANGED,
-        pins.HPA_PIN_DEFERRED,
         pins.PIN_REPLICASET_NOT_ADMITTED,
         pins.PIN_REPLICASET_INEFFECTIVE_NOTREADY,
         pins.PIN_REPLICASET_NOT_APPLICABLE,
@@ -798,6 +797,7 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
     assert sum(len(c) for c in classes) == len(codes) == len(set().union(*classes))
     assert set().union(*classes) == codes
     assert pins.PINNED == {c for c in codes if c.endswith(("_pinned", "_pin_present"))}
+    assert not hasattr(pins, "HPA_PIN_DEFERRED")
     assert pins.PIN_FAILURES == {
         c
         for c in codes

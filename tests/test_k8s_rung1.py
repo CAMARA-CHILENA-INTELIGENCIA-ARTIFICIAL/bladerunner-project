@@ -173,6 +173,14 @@ def _suspend(
 
 
 ISOLATED = (ISOLATION_POLICY_APPLIED, QUARANTINE_LABEL_APPLIED, ESTABLISHED_CONNECTIONS_MAY_PERSIST)
+# The pins of a pod of a Deployment with an HPA that has no behaviour (ADR-013 item 1's order).
+PINS = (
+    pins.DEPLOYMENT_PINNED,
+    pins.DEPLOYMENT_PRIOR_UNPAUSED,
+    pins.HPA_PINNED,
+    pins.HPA_PRIOR_NO_BEHAVIOR,
+    pins.PIN_REPLICASET_NOT_ADMITTED,
+)
 
 
 # --- the order of the steps ------------------------------------------------------------------
@@ -188,17 +196,15 @@ def test_suspend_isolates_first_and_reports_isolated_when_not_achievable() -> No
         True,
         suspension.ISOLATED_NOT_SUSPENDED,
         (
-            pins.HPA_PIN_DEFERRED,
-            pins.DEPLOYMENT_PINNED,
-            "deployment_prior_unpaused",
-            pins.PIN_REPLICASET_NOT_ADMITTED,
+            *PINS,
             *ISOLATED,
-            suspension.ISOLATION_IN_PLACE,
+            suspension.ISOLATION_OBJECTS_IN_PLACE,
             suspend.SUSPEND_NOT_ACHIEVABLE_PID1,
         ),
     )
     assert spy.writes() == [
         ("PATCH", DEPLOY_PATH),
+        ("PATCH", HPA_PATH),
         ("POST", POLICIES),
         ("PATCH", POD_PATH),
     ]
@@ -210,39 +216,48 @@ def test_suspend_isolates_first_and_reports_isolated_when_not_achievable() -> No
 
 
 def test_suspend_pins_isolates_and_then_suspends() -> None:
-    """The whole sequence on a pod that shares its process namespace: the stopper comes last,
-    after the isolation was read back, and its stop (7 with the pause process) is rung 1's."""
+    """The whole sequence on a pod that shares its process namespace, in ADR-013 item 1's order:
+    the Deployment, the HPA (both directions ``Disabled``, its prior policies as a note), the
+    ReplicaSet's declaration; the isolation; the stopper last, after the isolation was read back.
+    Its stop (7 with the pause process) is rung 1's."""
     spy = Rung1Spy(exit_code=7)
     _hpa_behavior(spy)
-    hpa = copy.deepcopy(spy.objects[HPA_PATH])
     outcome = _suspend(spy)
     assert outcome == Outcome(
         True,
         suspension.SUSPENDED_AND_ISOLATED,
         (
-            pins.HPA_PIN_DEFERRED,
             pins.DEPLOYMENT_PINNED,
             "deployment_prior_unpaused",
+            pins.HPA_PINNED,
+            "hpa_prior_up_max_down_min",
             pins.PIN_REPLICASET_NOT_ADMITTED,
             *ISOLATED,
-            suspension.ISOLATION_IN_PLACE,
+            suspension.ISOLATION_OBJECTS_IN_PLACE,
             suspend.SUSPEND_STOPPED_PID1_PAUSE,
             suspension.SIGNAL_SENT,
         ),
     )
     assert spy.writes() == [
         ("PATCH", DEPLOY_PATH),
+        ("PATCH", HPA_PATH),
         ("POST", POLICIES),
         ("PATCH", POD_PATH),
         ("PATCH", EPHEMERAL_PATH),
     ]
     reads = [path for method, path, _ in spy.trace if method == "GET"]
-    label = spy.trace.index(("PATCH", POD_PATH, spy.calls[2][2]))
-    stopper = spy.trace.index(("PATCH", EPHEMERAL_PATH, spy.calls[3][2]))
+    label = spy.trace.index(("PATCH", POD_PATH, spy.calls[3][2]))
+    stopper = spy.trace.index(("PATCH", EPHEMERAL_PATH, spy.calls[4][2]))
     between = [path for method, path, _ in spy.trace[label:stopper] if method == "GET"]
     assert POLICY_PATH in between and POD_PATH in between  # the isolation read back
     assert POLICY_PATH in reads
-    assert spy.objects[HPA_PATH] == hpa  # not pinned until its release is admitted
+    hpa = spy.objects[HPA_PATH]
+    assert isinstance(hpa, dict)
+    behavior = hpa["spec"]["behavior"]
+    assert (
+        behavior["scaleUp"]["selectPolicy"] == behavior["scaleDown"]["selectPolicy"] == "Disabled"
+    )
+    assert suspension.reached_rung_1(outcome.ok, outcome.detail, outcome.notes)
 
 
 def test_suspend_on_a_bare_pod_pins_nothing() -> None:
@@ -251,7 +266,7 @@ def test_suspend_on_a_bare_pod_pins_nothing() -> None:
     assert outcome.detail == suspension.SUSPENDED_AND_ISOLATED
     assert outcome.notes == (
         *ISOLATED,
-        suspension.ISOLATION_IN_PLACE,
+        suspension.ISOLATION_OBJECTS_IN_PLACE,
         suspend.SUSPEND_STOPPED,
         suspension.SIGNAL_SENT,
     )
@@ -263,12 +278,102 @@ def test_a_failed_pin_is_recorded_and_does_not_stop_the_isolation(error: KubeErr
     spy = Rung1Spy(share=False, errors={DEPLOY_PATH: error})
     outcome = _suspend(spy)
     assert outcome.ok and outcome.detail == suspension.ISOLATED_NOT_SUSPENDED
-    assert outcome.notes[:3] == (
-        pins.HPA_PIN_DEFERRED,
+    assert outcome.notes[:4] == (
         pins.DEPLOYMENT_PIN_FAILED,
+        pins.HPA_PINNED,
+        pins.HPA_PRIOR_NO_BEHAVIOR,
         pins.PIN_REPLICASET_NOT_ADMITTED,
     )
     assert ("POST", POLICIES) in spy.writes() and ("PATCH", POD_PATH) in spy.writes()
+
+
+def test_a_pin_refused_for_its_own_object_does_not_stop_the_isolation() -> None:
+    """Lb9 review m2: the Deployment recreated between the scope's check and its pin (another
+    uid) refuses that pin only; the pod's scope was checked, so the pod is still isolated."""
+    spy = Rung1Spy(share=False)
+    real_get = spy.get
+    reads: list[str] = []
+
+    def get(path: str, query: Mapping[str, str] | None = None) -> dict[str, Any]:
+        found = real_get(path, query)
+        if path == DEPLOY_PATH:
+            reads.append(path)
+            if len(reads) > 1:  # the pin's own read, after the scope's check
+                found["metadata"]["uid"] = "recreated"
+        return found
+
+    spy.get = get  # type: ignore[method-assign]
+    outcome = _suspend(spy)
+    assert outcome.ok and outcome.detail == suspension.ISOLATED_NOT_SUSPENDED
+    assert outcome.notes[0] == pins.DEPLOYMENT_PIN_FAILED
+    assert ("POST", POLICIES) in spy.writes() and ("PATCH", POD_PATH) in spy.writes()
+    assert ("PATCH", DEPLOY_PATH) not in spy.writes()
+
+
+def test_a_scope_refused_at_its_check_still_stops_everything_before_any_pin() -> None:
+    spy = Rung1Spy()
+    deployment = spy.objects[DEPLOY_PATH]
+    assert isinstance(deployment, dict)
+    deployment["metadata"]["uid"] = "another"
+    outcome = _suspend(spy)
+    assert outcome == Outcome(False, "scope_mismatch")
+    assert spy.writes() == []
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (Forbidden(403, "PATCH"), pins.HPA_PIN_FAILED),
+        (TransportError("lost"), pins.HPA_PIN_FAILED),
+    ],
+)
+def test_an_hpa_not_pinned_is_never_rung_1(error: KubeError, code: str) -> None:
+    """Lb9 security I1: an HPA scales a paused Deployment. A suspension of a pod whose HPA was not
+    pinned still stops it, but says ``scale_not_pinned``: never rung 1."""
+    spy = Rung1Spy(exit_code=7, errors={HPA_PATH: error})
+    outcome = _suspend(spy)
+    assert outcome.ok and outcome.detail == suspension.SUSPENDED_AND_ISOLATED
+    assert code in outcome.notes and suspension.SCALE_NOT_PINNED in outcome.notes
+    assert not suspension.reached_rung_1(outcome.ok, outcome.detail, outcome.notes)
+    assert suspension.SIGNAL_SENT in outcome.notes
+
+
+def test_an_hpa_that_is_gone_needs_no_pin() -> None:
+    spy = Rung1Spy(exit_code=7)
+    del spy.objects[HPA_PATH]
+    outcome = _suspend(spy)
+    assert pins.HPA_PIN_NOT_APPLICABLE in outcome.notes
+    assert suspension.SCALE_NOT_PINNED not in outcome.notes
+    assert suspension.reached_rung_1(outcome.ok, outcome.detail, outcome.notes)
+
+
+@pytest.mark.parametrize(
+    ("errors", "detail"),
+    [
+        ({POLICIES: ApiError(500, "POST")}, "partial_api_error_500"),
+        ({POLICIES: TransportError("lost")}, "partial_api_unreachable"),
+    ],
+)
+def test_a_failure_after_the_pins_keeps_their_prior_values(
+    errors: Mapping[str, BaseException], detail: str
+) -> None:
+    """Lb9 review I1: an exception after the Deployment was paused keeps the pins' notes, prior
+    values included, for the release."""
+    spy = Rung1Spy()
+    spy.errors.update(errors)  # the create of the policy (ContainSpy)
+    _hpa_behavior(spy)
+    outcome = _suspend(spy)
+    assert not outcome.ok and outcome.detail == detail
+    assert outcome.notes[:5] == (
+        pins.DEPLOYMENT_PINNED,
+        pins.DEPLOYMENT_PRIOR_UNPAUSED,
+        pins.HPA_PINNED,
+        "hpa_prior_up_max_down_min",
+        pins.PIN_REPLICASET_NOT_ADMITTED,
+    )
+    deployment = spy.objects[DEPLOY_PATH]
+    assert isinstance(deployment, dict) and deployment["spec"]["paused"] is True
+    assert ("PATCH", EPHEMERAL_PATH) not in spy.writes()
 
 
 # --- what the suspension says ----------------------------------------------------------------
@@ -528,6 +633,9 @@ def test_the_suspend_vocabulary_agrees_with_the_verb() -> None:
     assert suspension.classify(suspend.SUSPEND_NOT_APPLICABLE) == suspension.NOT_APPLICABLE
     assert suspension.classify(suspension.SUSPEND_NOT_ATTEMPTED) == suspension.NOT_ATTEMPTED
     assert suspension.classify(None) == suspension.UNVERIFIED
+    assert suspension.SCALE_NOT_PINNED == "scale_not_pinned"
+    assert suspension.ISOLATION_OBJECTS_IN_PLACE == "isolation_objects_in_place"
+    assert not hasattr(suspension, "ISOLATION_IN_PLACE")  # it said more than was read back
     # The session checks what ``containment_verified`` may say without importing policy.
     from bladerunner.hunt.engine_gate import SUSPENSIONS
 
