@@ -144,7 +144,7 @@ def _namespaces(value: object, name: str) -> frozenset[str]:
 _CCHIA_KEYS: Final = frozenset(
     {
         *("socket", "container_uid", "output_dir", "entry"),
-        *("before_deadline_s", "after_deadline_s"),
+        *("before_deadline_s", "after_deadline_s", "enabled"),
     }
 )
 _CCHIA_COLLECTORS: Final = frozenset({"kubectl-rbac", "kubectl-workloads"})
@@ -155,7 +155,8 @@ class CchiaSettings:
     """The engine's ``cchia`` section (ADR-017): CCHIA's own container, by its ``socket``, the uid it
     must run as and the volume of its output (read-only here), and the deadline of each pass (the
     before-pass at most ``MAX_BEFORE_DEADLINE_S``, the after-pass at most
-    ``MAX_AFTER_DEADLINE_S``). The engine never runs CCHIA: ``entry`` is where its schemas are."""
+    ``MAX_AFTER_DEADLINE_S``). The engine never runs CCHIA: ``entry`` is where its schemas are.
+    ``enabled`` is the deployment's one switch: false is as no section, which is still checked."""
 
     socket: str
     container_uid: int
@@ -163,6 +164,7 @@ class CchiaSettings:
     entry: str
     before_deadline_s: float
     after_deadline_s: float
+    enabled: bool
 
 
 # Where the image installs CCHIA (``deploy/images/bladerunner/Dockerfile``, ``cchia.IMAGE_*``):
@@ -192,8 +194,11 @@ def _cchia(value: object, name: str) -> CchiaSettings | None:
         return None
     if type(value) is not dict or set(value) != _CCHIA_KEYS:
         raise ConfigError(f"{name} must be null or an object with {sorted(_CCHIA_KEYS)}")
+    if type(value["enabled"]) is not bool:
+        raise ConfigError(f"{name}.enabled must be true or false")
     least = MIN_PASS_DEADLINE_S
     return CchiaSettings(
+        enabled=value["enabled"],
         socket=_absolute(value["socket"], f"{name}.socket"),
         container_uid=_uid(value["container_uid"], f"{name}.container_uid"),
         output_dir=_absolute(value["output_dir"], f"{name}.output_dir"),

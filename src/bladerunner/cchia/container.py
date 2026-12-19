@@ -325,7 +325,9 @@ class Runs:
             self._empty()
             return self._unclean(SOCKET_REPLACED)
         output = top / OUTPUT
-        if done.outcome == "completed" and (output.is_symlink() or not output.is_dir()):
+        if done.outcome == "completed" and not all(
+            path.is_dir() and not path.is_symlink() for path in (top, output)
+        ):
             done = RunResult("error", None, output)  # the run put something else in its place
         if not self._empty(top if done.outcome == "completed" else None):
             return self._unclean(LEFTOVER_FILES)

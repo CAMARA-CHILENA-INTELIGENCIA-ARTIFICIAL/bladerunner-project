@@ -56,9 +56,9 @@ CONNECT_TIMEOUT_S = 2.0
 
 def cchia_assessor(section: CchiaSettings | None, token: TokenSource) -> Assessor | None:
     """The sessions' CCHIA assessor from the config's ``cchia`` section, which runs CCHIA in its own
-    container with the ``token`` of each run; None without one. An unusable schema raises
+    container with the ``token`` of each run; None without one, or with it turned off. An unusable schema raises
     ``ValueError``: the engine does not start (fail closed)."""
-    if section is None:
+    if section is None or not section.enabled:
         return None
     path, uid = Path(section.socket), section.container_uid
     return ContainerAssessor(

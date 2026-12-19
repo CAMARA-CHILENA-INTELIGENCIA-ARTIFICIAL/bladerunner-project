@@ -15,7 +15,7 @@
 
 **The container is hostile to the engine**: CCHIA reads the suspect's objects, so its container may
 do anything its uid can. Its answer has one fixed shape and a closed list of outcomes. Its output is
-opened entry by entry from the folder's own descriptor, never through a link, only regular files and
+opened entry by entry from the volume's own descriptor, never through a link, only regular files and
 folders, with plain names, at most ``MAX_DEPTH`` deep, ``MAX_OUTPUT_FILES`` entries and
 ``MAX_OUTPUT_BYTES`` bytes. Each file is read once: what is hashed, checked and redacted is that one
 copy, whatever the file does later. Anything else refuses the whole output (``output_refused``,
@@ -489,7 +489,18 @@ def _originals(output: Path, check: Callable[[], None]) -> Iterator[tuple[str, _
         finally:
             folder.close()
 
-    yield from walk(_Folder(output), "", 0)
+    # The run could write in the two folders above ``output`` too: each is opened from its own
+    # parent's descriptor, so a link in the place of any is not followed.
+    volume = _Folder(output.parents[1])
+    try:
+        run = volume.child(output.parent.name)
+        try:
+            found = run.child(output.name)
+        finally:
+            run.close()
+    finally:
+        volume.close()
+    yield from walk(found, "", 0)
 
 
 def _read(descriptor: int, limit: int, check: Callable[[], None]) -> _Original:
