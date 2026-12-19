@@ -15,7 +15,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -69,6 +69,21 @@ finish()
 """.replace("SECRET", SECRET)
 )
 SLEEP = _HEAD + "(output / 'partial.json').write_text('{}')\ntime.sleep(60)\n"
+
+
+_BOXES: list[Box] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_the_servers() -> Iterator[None]:
+    """No test leaves its server's thread running: a later test that traces every bytecode, under
+    coverage, crashes the interpreter (CPython 3.12 on Windows) while other threads run."""
+    yield
+    while _BOXES:
+        box = _BOXES.pop()
+        box.server.close()
+        box.thread.join(5)
+        assert not box.thread.is_alive()
 
 
 def _run(config: Any, output: Path, namespace: str, **kwargs: Any) -> RunResult:
@@ -127,7 +142,9 @@ class Box:
         listener = socket.create_server(("127.0.0.1", 0))
         self.port = listener.getsockname()[1]
         self.server = ControlServer(listener, self.handlers, authorize=lambda conn: True)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        _BOXES.append(self)
         self.asked: list[tuple[str, float]] = []
         self.store = EvidenceStore(tmp / "ev", make_info())
         self.info = SimpleNamespace(scope=SCOPE, session_id=make_info().session_id)
