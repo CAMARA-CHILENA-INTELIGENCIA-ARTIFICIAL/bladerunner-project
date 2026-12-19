@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, NoReturn, TypeVar
 
 from bladerunner.hunt.lifecycle import Event, State
@@ -204,6 +204,24 @@ class _Promotion:
         as ``record_contain_grant`` does, for each signed extension of a promoted session."""
         payload = self._contain_payload(answer, outcome, expires_at, scope)
         return self._run(lambda: self._contain_regrant(payload), PromotionRejected, wait=True)
+
+    def record_contain_regrants(
+        self, take: Callable[[], Sequence[tuple[str, str, int, Mapping[str, object] | None]]]
+    ) -> int:
+        """Write the regrant answers ``take`` gives (answer, outcome, expiry, scope), each as
+        ``record_contain_regrant`` does, in its order and from one step. ``take`` is called
+        inside the step, so the answers several threads queued are written in the order they were
+        queued, whichever thread's step runs first (N-8); a step that finds none writes nothing.
+        Returns how many it wrote. ``PromotionRejected`` if the session no longer takes them, and
+        ``ValueError`` for a malformed one: what ``take`` gave is then not written."""
+
+        def step() -> int:
+            payloads = [self._contain_payload(*answer) for answer in take()]
+            for payload in payloads:
+                self._contain_regrant(payload)
+            return len(payloads)
+
+        return self._run(step, PromotionRejected, wait=True)
 
     def _contain_payload(
         self, answer: str, outcome: str, expires_at: int, scope: Mapping[str, object] | None

@@ -368,8 +368,11 @@ def run(
     work: Path | None = None
     try:
         work = Path(tempfile.mkdtemp(prefix="cchia-"))
-        # Everything CCHIA may write lies under ``run`` (its working directory, ``--target`` and
-        # its temp folder), which is measured with its output (N-6); ``bin`` is the runner's.
+        # What CCHIA is given to write lies under ``run`` (its working directory, ``--target``
+        # and its temp folder), measured with its output (N-6); ``bin`` is the runner's. The
+        # parent of ``run`` is not measured, and in this mode CCHIA can write there (``..``) or
+        # anywhere its uid may (N-7, R-m2): only CCHIA's own container (e4) confines it to
+        # ``run`` and its output.
         measured = work / "run"
         measured.mkdir(0o700)
         target = measured / "target"
@@ -550,7 +553,8 @@ def _run_in(
             )
         except OSError:
             return RunResult("not_started", None, output)
-        # ``work`` holds its target and temp folder: all of it is what the run may write (N-6).
+        # ``work`` (``run``) holds its target and temp folder: what the run is given to write
+        # (N-6). Writes outside it and the output are not measured here (N-7, e4).
         limits = ([output, work], config.max_output_bytes, config.max_output_files)
         meter = _Meter(*limits)
         try:

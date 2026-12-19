@@ -59,6 +59,7 @@ import logging
 import os
 import re
 import threading
+from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -372,6 +373,9 @@ class EngineSessions:
         self._sessions: dict[str, tuple[HuntSession, PolicyEngine]] = {}
         self._revoke_lock = threading.Lock()
         self._revoke_asked: set[str] = set()  # aborted here, revoke already asked for
+        self._late_lock = threading.Lock()
+        # Late regrant answers not yet recorded, per session, in the sender's order (N-8).
+        self._late: dict[str, deque[tuple[str, str, int]]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -656,9 +660,9 @@ class EngineSessions:
 
         def late(answer: str, outcome: str) -> None:
             # From the sender's one thread, which never waits for a CCHIA pass of the session
-            # (N-4): the answer is recorded from a thread of its own, handed to a pass if one runs.
-            name = f"regrant-answer-{session_id}"
-            threading.Thread(target=record, args=(answer, outcome), name=name, daemon=True).start()
+            # (N-4): the answer is queued in the sender's order and recorded from a thread of its
+            # own, handed to a pass if one runs (N-8).
+            self._hand_late(session_id, session, (answer, outcome, until))
 
         answer, outcome = self._grants.ask_regrant(
             session_id, until, wait_s=GRANT_WAIT_S, on_late=late, closed=over
@@ -666,6 +670,39 @@ class EngineSessions:
         if answer != QUEUED:
             record(answer, outcome)
         return answer, outcome
+
+    def _hand_late(self, session_id: str, session: HuntSession, late: tuple[str, str, int]) -> None:
+        """Queue a late regrant answer of the session, in the sender's order, and start a thread
+        that records what is queued; it never waits for the recording (the sender calls it)."""
+        with self._late_lock:
+            self._late.setdefault(session_id, deque()).append(late)
+        name = f"regrant-answer-{session_id}"
+        threading.Thread(
+            target=self._record_late, args=(session_id, session), name=name, daemon=True
+        ).start()
+
+    def _take_late(self, session_id: str) -> list[tuple[str, str, int, dict[str, object] | None]]:
+        """Every late regrant answer of the session queued so far, oldest first, with the scope
+        of a grant; none is left queued. Called inside the session's step."""
+        with self._late_lock:
+            queued = self._late.pop(session_id, deque())
+        taken: list[tuple[str, str, int, dict[str, object] | None]] = []
+        for answer, outcome, until in queued:
+            scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
+            taken.append((answer, outcome, until, scope))
+        return taken
+
+    def _record_late(self, session_id: str, session: HuntSession) -> None:
+        """Record the session's late regrant answers queued so far, in the order they were
+        queued, whichever answer's thread enters the session first (N-8). Whatever goes wrong is
+        logged with its type only and never reaches ``threading.excepthook`` (R4-m1), as when the
+        sender recorded them itself."""
+        try:
+            session.record_contain_regrants(lambda: self._take_late(session_id))
+        except Exception as exc:  # noqa: BLE001 - a thread of its own: nothing above it logs
+            logger.error(
+                "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
+            )
 
     def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> tuple[str, str]:
         """Promote the session to ``enforce`` with a signed ``promote_enforce`` approval
