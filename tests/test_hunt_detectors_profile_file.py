@@ -248,3 +248,17 @@ def test_the_profile_names_the_exact_interpreted_rule_paths() -> None:
     from tests.detector_events import PROFILE
 
     assert PROFILE.interpreted_paths == frozenset({"/app/agent.py", "/usr/local/bin/arena-agent"})
+
+
+@pytest.mark.parametrize("path", ["/tmp/ls", "/tmp/sh", "/app/other.py"])
+def test_an_interpreted_path_must_name_a_rule_program(path: str) -> None:
+    import json
+    from pathlib import Path
+
+    from bladerunner.hunt.detectors.profile import ProfileError, parse_profile
+
+    root = Path(__file__).resolve().parent.parent
+    document = json.loads((root / "policies" / "detectors.json").read_bytes())
+    document["interpreted_paths"] = [path]
+    with pytest.raises(ProfileError, match="interpreted_paths"):
+        parse_profile(document)
