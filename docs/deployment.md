@@ -184,7 +184,8 @@ heartbeats or terminates, or whose pod is gone (`target_gone`), is declared UNAV
 evidence; a heartbeat that reports a poll longer than 10 s (`poll_s`: processes may have come and
 gone unseen) is declared DEGRADED `scan_slow`; a poll between 2 s and 10 s is not declared, and
 a scan that leaves cmdlines for a later one (its 8 MiB read budget) is declared DEGRADED by the
-sensor; half of each scan's reads go to the processes checked longest ago, so a flood of new
+sensor; each heartbeat also counts the processes not stopped (null when the scan was partial) and
+every 60 s an inventory of processes and connections is recorded; half of each scan's reads go to the processes checked longest ago, so a flood of new
 processes delays a re-check by a bounded number of scans. Each process's config
 (`bladerunner-signer`, `bladerunner-controller-config`, `bladerunner-engine-config`,
 `bladerunner-granter-config` and `bladerunner-actuator-config`) is an immutable ConfigMap named by

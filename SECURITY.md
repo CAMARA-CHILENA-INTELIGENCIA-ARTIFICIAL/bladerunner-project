@@ -466,7 +466,8 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     own clock (`STOPPER_WAIT_S`, 15 s) and reads its exit code: only 0, and 7 in a pod that shares
     its namespace (PID 1 is then the pause process), are `suspend_stopped*`; a container that did
     not end or start in time, or any other code, never is. "Stopped" is what the stopper saw when
-    it ended: held needs the pod sensor's counters (ADR-016 item 7, not built yet). The stopper
+    it ended: held needs the pod sensor's counters, which its heartbeats now carry (below), and the
+    verification that reads them (ADR-016 item 7, not built yet). The stopper
     runs as the agent's uid, so the agent can stop or kill it (the wait bounds that), send
     `SIGCONT` later, or force a code that is not 0 (rung 2 instead of rung 1): declared, not
     prevented. A stopper the agent stopped stays in the pod and is woken by any later `SIGCONT`
@@ -894,6 +895,33 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   same sensor and `seq`, read again from the log's replay), and a line the engine socket fails
   on every time keeps the reader on it, declared (`record_failed`, then `heartbeat_missing`). The
   `[omitted]` and `[truncated]` markers can be written by the agent itself.
+- **The count of processes not stopped, and the inventory.** Each heartbeat says what the scan
+  that began at `scan_start` counted: processes `stopped` and `not_stopped`, of any uid, every
+  thread read (a process is stopped only if all its live threads are in state `T`; a tracing stop
+  is not). A process that ended or appeared while the scan ran counts as not stopped. Left out are
+  only the sensor and PID 1, by the pid and start time they had when the sensor began, never by
+  name, and zombies with no live thread. A scan that met a cap (4096 processes, 8192 threads),
+  took over 10 s or could not read something says `complete: false` with the reason and null
+  counts, never a zero: **the agent can force that** (many threads or processes), and it then
+  blocks a "held", never earns one. Limits. (1) PID 1 is the pause process only in a pod that
+  shares its process namespace; in any other it is the agent's own first process, and a count of
+  zero there says nothing: whoever reads it must check the pod's spec. (2) `still_since` is the
+  start of the first scan with everything stopped, whose CPU times and context switches are the
+  baseline; an increase, a thread that appears or goes away, a traced process or PID 1 in an
+  unexpected state ends it and is counted (`still_breaks`, with the last code and time). A process
+  that woke, worked and stopped again between the end of the suspend container and that scan (one
+  sensor interval at most) is not seen. (3) Nothing decides on these fields yet: `verify` still
+  has no checker. The heartbeats are recorded as `(pod, heartbeat)`, and the controller refuses
+  one that lacks a field or contradicts itself (`line_rejected`). The inventory (`(pod,
+  inventory)`, every 60 s) lists at most 256 live processes (no argv) and 128 TCP connections,
+  with totals and `truncated`; connections that cannot be read are null.
+- **Evidence before the action.** The engine writes `pre_action_evidence` right before
+  `authorize`: the last inventory, its age and totals, or `no_evidence` with the reason when there
+  is none, it is older than 120 s (two intervals), its time cannot be read or its content was
+  lost. The action goes on in every case (ADR-016 item 10), so an agent that floods or ends the
+  sensor can make the event say `no_evidence`, declared; it cannot stop the containment with it.
+  The inventory comes through the controller (`origin: controller`): a compromised one can forge
+  it, as it can the heartbeats.
 - **The sensor's log stays on the node.** The kubelet keeps each container's log, the sensor's
   included, for the pod's life. The sensor omits, before it writes: the values of the
   `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,

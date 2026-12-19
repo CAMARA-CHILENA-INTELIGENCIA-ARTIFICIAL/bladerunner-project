@@ -255,6 +255,8 @@ A few pairs of source and type are registered, each with a closed `fields` schem
 | | `net` | `dst`, `port`, `proto`, `state`, `namespace` (a TCP socket the pod sensor read in `/proc/net/tcp*`: the peer, or the local address of a listening socket, and the kernel's state name) |
 | | `file` | `path`, `op`, `namespace` |
 | | `text` | `text`, `stream` |
+| | `heartbeat` | `poll_s`, `scan_start`, `complete`, `partial`, `not_stopped`, `stopped`, `pid1_start`, `sensor_pid`, `sensor_start`, `still_since`, `still_breaks`, `still_break`, `still_break_at` (what one scan of the pod sensor counted, ADR-016 item 7: the counts are null when the scan was partial) |
+| | `inventory` | `processes` (at most 256 of `pid`, `uid`, `state`, `start`, `threads`), `processes_total`, `connections` (at most 128 of `dst`, `port`, `proto`, `state`; null if unreadable), `connections_total`, `truncated` |
 | `node` (the node agent) | `net` | `dst`, `port`, `proto`, `namespace` |
 | `sensors` (the session, about its sensors) | `sensor_status` | `sensor`, `status`, `reason` |
 | | `limit_exceeded` | `sensor`, `dropped_rate`, `dropped_sensor_bytes`, `dropped_session_bytes`, `dropped_sources`, `dropped_total`, `window_seconds` |
@@ -801,7 +803,9 @@ decision outside `enforce`, a second line behind `evaluate`.
    deadlines, that no transition happened since the decision, and that the approval is still valid
    on both clocks (a signed one until its `expires_at` and `issued_mono` plus the policy's validity;
    an unsigned one for 60 seconds from both issue times). It then spends each nonce, writes
-   `approval_accepted` and takes `authorize`. Settling the approvals and authorizing are one atomic
+   `approval_accepted`, writes `pre_action_evidence` (the pod sensor's last inventory and its age,
+   or `no_evidence` when there is none or it is older than two intervals, and the action goes on:
+   ADR-016 item 10) and takes `authorize`. Settling the approvals and authorizing are one atomic
    step: the action is bound to the session's `approval_accepted` record, never to an approval
    object alone. An evidence failure here closes the session and is refused as `session_closed`.
 3. Outside the lock, the actuator of the action gets an `ActionOrder` with a one-use `Capability`

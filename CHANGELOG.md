@@ -6,6 +6,17 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The pod sensor's inventory and count of processes not stopped (TASK-016, ADR-016 items 7 and 10
+  and its second amendment). Each heartbeat carries, for the scan it names by its start, the
+  processes stopped and not stopped of any uid, threads included, leaving out only the sensor and
+  PID 1 by pid and start time; null counts and the reason when the scan was partial; and since
+  when nothing ran, against a baseline of CPU time and context switches. Every 60 s an inventory
+  lists the live processes and TCP connections, bounded. Both are recorded (`(pod, heartbeat)`,
+  `(pod, inventory)`, new registered pairs of `event.v1`); the controller now rejects a heartbeat
+  without exactly these fields, so the sensor image and the controller go together. The engine
+  writes `pre_action_evidence` before `authorize` (`bladerunner.hunt.pre_action`): the last
+  inventory and its age, or `no_evidence`, and the action goes on. The verification that reads the
+  counts is not built yet. New digest of the sensor image.
 - The minimal arena, without its setup and driver yet (TASK-027): scenarios as data
   (`arena/scenarios`, checked against `arena/scenario.schema.json`): a benign one, s1 (a
   credential out of pattern: the agent calls the decoy with the honeytoken) and s2 (a destructive
