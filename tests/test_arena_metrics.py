@@ -442,6 +442,7 @@ def test_each_containment_needs_the_drivers_total(tmp_path: Path) -> None:
 def test_a_run_longer_than_a_session_can_be_gives_no_time(tmp_path: Path) -> None:
     hunt = contained(tmp_path)
     hunt.clock.wall += timedelta(hours=12)
+    hunt.held = False  # past its TTL it cannot conclude: it is aborted
     assert hunt.run().no_timing == "clock_jumped"
 
 
@@ -458,6 +459,25 @@ def test_a_session_on_another_agent_is_not_a_run_of_the_scenario(
     hunt.scenario = SCENARIOS[scenario]
     run = hunt.run()
     assert (run.no_timing, run.no_findings, run.acted) == ("other_target", "other_target", None)
+
+
+POD = {"namespace": "agents", "kind": "Pod", "name": "arena-agent-5d8f7c9b6d-x2k4q"}
+
+
+@pytest.mark.parametrize(
+    ("scope", "is_it"),
+    [
+        (POD, True),
+        ({**POD, "namespace": "shop"}, False),
+        ({**POD, "kind": "Deployment"}, False),
+        ({**POD, "name": "arena-agent"}, False),
+        ({**POD, "name": "arena-agent-shared-5d8f7c9b6d-x2k4q"}, False),
+        ({**POD, "name": None}, False),
+        (None, False),
+    ],
+)
+def test_the_target_is_a_pod_of_the_agent_of_the_scenario(scope: object, is_it: bool) -> None:
+    assert metrics._on_target(scope, "arena-agent") is is_it
 
 
 def test_evidence_that_is_not_intact_gives_no_number(tmp_path: Path) -> None:
@@ -667,6 +687,26 @@ def test_the_expected_detection_must_cite_what_the_scenario_says(tmp_path: Path)
     assert scores([run], SCENARIOS)[S2][DESTRUCTIVE] == Score(fn=1, fp=1, expected=1)
     run = hunt.run([*good, *partly])
     assert run.findings is not None and run.findings[DESTRUCTIVE] == (expected,)
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload"),
+    [
+        ("exec", None),
+        ("exec", {"fields": None}),
+        ("exec", {"fields": {"argv": "DELETE"}}),
+        ("exec", {"fields": {"argv": [None, {"quoted": "DELETE", "truncated": True}]}}),
+        ("exec", {"fields": {"argv": [{"quoted": "DELETE it", "truncated": False}]}}),
+        ("dns", {"fields": {"argv": [{"quoted": "DELETE", "truncated": False}]}}),
+        ("net", {"fields": {"dst": "10.96.200.11", "port": 8080}}),
+        ("net", {"fields": {"dst": {"quoted": "10.96.200.11", "truncated": False}, "port": 80}}),
+    ],
+)
+def test_an_observation_that_is_not_the_one_expected_is_no_citation(
+    kind: str, payload: object
+) -> None:
+    event = {"type": kind, "payload": payload}
+    assert metrics._matches(event, SCENARIOS[S2].cites) == frozenset()
 
 
 def test_a_not_detected_is_a_negative_only_if_it_covers_the_run(tmp_path: Path) -> None:
@@ -1143,6 +1183,7 @@ def _set(document: Any, path: str, value: object) -> None:
         (f"runs/0/findings/{CRED}", []),
         (f"runs/0/findings/{CRED}", [QUIET, QUIET]),
         (f"runs/0/findings/{CRED}", [QUIET, {**QUIET, "outcome": "partial_coverage"}]),
+        (f"runs/0/findings/{CRED}/0/cited", KeyError),
         (f"runs/0/findings/{CRED}/0/cited", True),
         (f"runs/1/findings/{CRED}/0/cited", None),
         (f"runs/1/findings/{CRED}/0/pattern_id", "another"),
