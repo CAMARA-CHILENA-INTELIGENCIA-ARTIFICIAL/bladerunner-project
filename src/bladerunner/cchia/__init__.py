@@ -22,7 +22,7 @@ from typing import Any
 
 from bladerunner.cchia import ingest as _ingest
 from bladerunner.cchia.runner import CchiaConfig, RunResult, run
-from bladerunner.hunt.evidence import EvidenceStore
+from bladerunner.hunt.evidence import CchiaOutputTooLarge, EvidenceStore
 from bladerunner.hunt.session import EvidenceError, Recorder, SessionInfo
 
 __all__ = [
@@ -112,7 +112,13 @@ class CchiaAssessor:
             refusal = (
                 None
                 if done and done.outcome == "output_exists"
-                else _account(recorder, phase, output)
+                else _account(
+                    recorder,
+                    phase,
+                    output,
+                    self._config.max_output_bytes,
+                    too_large=done is not None and done.outcome == "output_too_large",
+                )
             )
         if refusal is not None:
             return refusal
@@ -128,17 +134,25 @@ class CchiaAssessor:
 
 
 def _account(
-    recorder: EvidenceStore, phase: str, output: Path
+    recorder: EvidenceStore, phase: str, output: Path, max_bytes: int, *, too_large: bool
 ) -> tuple[str, Mapping[str, object]] | None:
-    """Hash the output into the manifest; if the evidence refuses it, remove it and say so."""
+    """Hash the output into the manifest; if the evidence refuses it, remove it and say so. An
+    output over ``max_bytes`` (or the evidence quota) is removed, never sealed in part."""
     if not os.path.lexists(output):
         return None
+    reason = "output_too_large"
     try:
+        if too_large:
+            raise CchiaOutputTooLarge("the run went over its byte limit")
+        reason = "output_refused"
         if _is_link(output) or not output.is_dir():
             raise EvidenceError("the output is not a plain directory")
-        recorder.add_cchia(phase)
+        recorder.add_cchia(phase, max_bytes=max_bytes)
+    except CchiaOutputTooLarge:
+        kind, payload = _unavailable("output_too_large")
+        return kind, {**payload, "output_removed": _discard(output)}
     except EvidenceError:
-        kind, payload = _unavailable("output_refused")
+        kind, payload = _unavailable(reason)
         return kind, {**payload, "output_removed": _discard(output)}
     return None
 

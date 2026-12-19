@@ -35,6 +35,7 @@ is killed. Once the output directory exists the runner never raises: any failure
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import dataclasses
 import hashlib
@@ -76,6 +77,12 @@ def pinned_kubectl_sha256(tool_os: str | None = None) -> str | None:
     return pin.removeprefix("sha256:")
 
 
+# What one run may leave in its output, in bytes, checked every ``SIZE_POLL_S`` while it runs and
+# once it ends: the output sits in the evidence, so it must never fill the volume (ADR-017).
+MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+SIZE_POLL_S = 0.25
+
+
 @dataclasses.dataclass(frozen=True)
 class CchiaConfig:
     """How to start CCHIA. ``collectors`` stay empty except in the kind integration."""
@@ -87,8 +94,11 @@ class CchiaConfig:
     collectors: tuple[str, ...] = ()
     kubeconfig: Path | None = None
     kubectl: Path | None = None  # required with collectors; its sha256 must be the repository's pin
+    max_output_bytes: int = MAX_OUTPUT_BYTES  # past it the run is killed: ``output_too_large``
 
     def __post_init__(self) -> None:
+        if type(self.max_output_bytes) is not int or self.max_output_bytes <= 0:
+            raise ValueError("max_output_bytes must be a positive integer")
         unknown = [name for name in self.collectors if name not in COLLECTORS]
         if unknown:
             raise ValueError("collectors must be among " + ", ".join(sorted(COLLECTORS)))
@@ -100,7 +110,8 @@ class CchiaConfig:
 
 @dataclasses.dataclass(frozen=True)
 class RunResult:
-    """``outcome``: completed, failed, timeout, cancelled, error, output_exists or not_started."""
+    """``outcome``: completed, failed, timeout, cancelled, output_too_large, error, output_exists
+    or not_started."""
 
     outcome: str
     returncode: int | None
@@ -320,7 +331,7 @@ def run(
     It never raises once ``output`` exists: every failure is an outcome, so the caller can always
     account for what is in it. When ``cancel`` is set (an abort, ADR-017 item 6) the run's whole
     tree is killed within ``CANCEL_POLL_S`` and the outcome is ``cancelled``; set before the start,
-    nothing starts.
+    nothing starts. An output over ``config.max_output_bytes`` kills the run (``output_too_large``).
     """
     pin = pinned_kubectl_sha256() if config.collectors else None
     if config.collectors and (config.kubectl is None or pin is None):
@@ -378,23 +389,49 @@ class _Cancelled(Exception):
     """The run's ``cancel`` was set."""
 
 
+class _TooLarge(Exception):
+    """The run's output went past its byte limit."""
+
+
+def output_bytes(path: Path) -> int:
+    """The bytes of the regular files under ``path``, without following any link."""
+    total = 0
+    for folder, _, files in os.walk(path):  # never follows links to folders
+        for name in files:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(folder, name)).st_size
+    return total
+
+
 def _wait(
-    process: subprocess.Popen[bytes], deadline_s: float, cancel: threading.Event | None
+    process: subprocess.Popen[bytes],
+    deadline_s: float,
+    cancel: threading.Event | None,
+    output: Path,
+    max_bytes: int,
 ) -> int:
-    """The exit code within ``deadline_s``; ``_Cancelled`` as soon as ``cancel`` is set."""
-    if cancel is None:
-        return process.wait(timeout=deadline_s)
+    """The exit code within ``deadline_s``; ``_Cancelled`` as soon as ``cancel`` is set, and
+    ``_TooLarge`` once the output is over ``max_bytes`` (checked every ``SIZE_POLL_S``)."""
     end = time.monotonic() + deadline_s
+    measured = time.monotonic()
     while True:
-        if cancel.is_set():
+        if cancel is not None and cancel.is_set():
             raise _Cancelled
-        left = end - time.monotonic()
+        now = time.monotonic()
+        if now - measured >= SIZE_POLL_S:
+            measured = now
+            if output_bytes(output) > max_bytes:
+                raise _TooLarge
+        left = end - now
         if left <= 0:
             raise subprocess.TimeoutExpired(process.args, deadline_s)
         try:
-            return process.wait(timeout=min(CANCEL_POLL_S, left))
+            code = process.wait(timeout=min(CANCEL_POLL_S, left))
         except subprocess.TimeoutExpired:
             continue
+        if output_bytes(output) > max_bytes:
+            raise _TooLarge
+        return code
 
 
 def _run_in(
@@ -428,9 +465,11 @@ def _run_in(
             return RunResult("not_started", None, output)
         try:
             tree.attach(process)
-            code = _wait(process, config.deadline_s, cancel)
+            code = _wait(process, config.deadline_s, cancel, output, config.max_output_bytes)
         except _Cancelled:
             return RunResult("cancelled", None, output)
+        except _TooLarge:
+            return RunResult("output_too_large", None, output)
         except subprocess.TimeoutExpired:
             return RunResult("timeout", None, output)
         except OSError:

@@ -69,7 +69,7 @@ from typing import Final
 from bladerunner.controller.wire import Handler, RequestRefused
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.events.normalizer import Limits
-from bladerunner.hunt.evidence import EvidenceStore
+from bladerunner.hunt.evidence import CchiaOutputTooLarge, EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.promotion import PromotionRejected, PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
@@ -293,6 +293,15 @@ class _ControllerRedacted(EvidenceStore):
         digest = super()._write(name, data)
         self._quota.charge(len(data))
         return digest
+
+    def _take_cchia(self, size: int) -> None:
+        try:
+            self._quota.require(size)
+        except EvidenceQuotaExceeded:
+            raise CchiaOutputTooLarge(
+                "the CCHIA output does not fit in the evidence quota"
+            ) from None
+        self._quota.charge(size)
 
     def redact_observation(
         self, payload: object, stop: Callable[[], bool] | None = None
