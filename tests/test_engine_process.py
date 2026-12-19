@@ -165,9 +165,9 @@ def test_only_the_installed_paths_are_accepted(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.undo()  # the real closed list
     assert settings.CCHIA_INSTALLED == {
-        "python": str(cchia.IMAGE_PYTHON),
-        "entry": str(cchia.IMAGE_ENTRY),
-        "kubectl": str(cchia.IMAGE_KUBECTL),
+        "python": cchia.IMAGE_PYTHON.as_posix(),
+        "entry": cchia.IMAGE_ENTRY.as_posix(),
+        "kubectl": cchia.IMAGE_KUBECTL.as_posix(),
     }
     assert all(path.startswith("/opt/") for path in settings.CCHIA_INSTALLED.values())
 

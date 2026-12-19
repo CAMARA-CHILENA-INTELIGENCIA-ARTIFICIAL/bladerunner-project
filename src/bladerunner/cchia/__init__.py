@@ -46,9 +46,11 @@ IMAGE_KUBECTL = Path("/opt/cchia-bin/kubectl")
 
 def default_config(root: Path, *, installed: bool = False, **overrides: Any) -> CchiaConfig:
     """The venv of ``scripts/cchia_env.py`` and the pinned submodule, under ``root``; with
-    ``installed``, the image's copies instead (``IMAGE_PYTHON``, ``IMAGE_ENTRY``)."""
+    ``installed``, the image's copies instead (``IMAGE_PYTHON``, ``IMAGE_ENTRY`` and the pinned
+    ``IMAGE_KUBECTL``)."""
     if installed:
-        return CchiaConfig(python=IMAGE_PYTHON, entry=IMAGE_ENTRY, **overrides)
+        values: dict[str, Any] = {"kubectl": IMAGE_KUBECTL, **overrides}
+        return CchiaConfig(python=IMAGE_PYTHON, entry=IMAGE_ENTRY, **values)
     venv = root / ".cchia-venv"
     python = venv / "Scripts" / "python.exe" if sys.platform == "win32" else venv / "bin" / "python"
     entry = root / SUBMODULE / "scripts" / "cchia.py"

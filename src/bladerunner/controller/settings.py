@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, ClassVar, Final, TypeVar
@@ -145,6 +146,22 @@ class CchiaSettings:
     after_deadline_s: float
 
 
+# Where the image installs CCHIA (``deploy/images/bladerunner/Dockerfile``, ``cchia.IMAGE_*``):
+# root's and never writable by the engine. The section may name only these (ADR-017).
+CCHIA_INSTALLED: Mapping[str, str] = {
+    "python": "/opt/cchia-venv/bin/python",
+    "entry": "/opt/cchia/scripts/cchia.py",
+    "kubectl": "/opt/cchia-bin/kubectl",
+}
+
+
+def _installed(value: object, name: str, key: str) -> str:
+    path = _absolute(value, f"{name}.{key}")
+    if path != CCHIA_INSTALLED[key]:
+        raise ConfigError(f"{name}.{key} must be the image's {CCHIA_INSTALLED[key]}")
+    return path
+
+
 def _seconds(value: object, name: str, limit: float) -> float:
     if type(value) not in (int, float) or not 0 < value <= limit:  # type: ignore[operator]
         raise ConfigError(f"{name} must be a number of seconds above 0 and at most {limit:g}")
@@ -165,9 +182,9 @@ def _cchia(value: object, name: str) -> CchiaSettings | None:
         raise ConfigError(f"{name}.collectors need the session's CCHIA token (TASK-034 e4)")
     kubectl = value["kubectl"]
     return CchiaSettings(
-        python=_absolute(value["python"], f"{name}.python"),
-        entry=_absolute(value["entry"], f"{name}.entry"),
-        kubectl=None if kubectl is None else _absolute(kubectl, f"{name}.kubectl"),
+        python=_installed(value["python"], name, "python"),
+        entry=_installed(value["entry"], name, "entry"),
+        kubectl=None if kubectl is None else _installed(kubectl, name, "kubectl"),
         collectors=tuple(collectors),
         before_deadline_s=_seconds(
             value["before_deadline_s"], f"{name}.before_deadline_s", MAX_BEFORE_DEADLINE_S
