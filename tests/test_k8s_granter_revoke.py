@@ -383,6 +383,23 @@ def test_the_cchia_parts_left_behind_are_bounded() -> None:
     api.gate.set()
 
 
+def test_without_a_thread_for_cchias_part_the_session_has_its_rights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_thread(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    api = Api()
+    granter = _granter(api, max_cchia_parts=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", no_thread)
+        outcome = granter.perform(_envelope("grant_observe"))
+    assert outcome == GrantOutcome(True, "granted", cchia="busy")
+    assert api.names() == _of("observe")
+    assert granter._making == {}  # nothing counted for good, and its place is free again
+    assert granter.perform(_envelope("grant_observe")).cchia == "granted"
+
+
 def test_the_answer_leaves_before_the_engine_stops_waiting() -> None:
     timeout = inspect.signature(GrantSender.__init__).parameters["timeout_s"].default
     assert 0 < module.CCHIA_ANSWER_S <= timeout - 0.5

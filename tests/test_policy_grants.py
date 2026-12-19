@@ -937,6 +937,7 @@ def test_a_contain_grant_is_forgotten_at_the_revoke() -> None:
         ("api_error_500", "unknown"),
         ("api_error_503", "unknown"),
         ("malformed_answer", "unknown"),
+        ("undo_failed", "unknown"),  # revoked while it was made, and left there
         ("api_error_409", "refused"),
         ("scope_changed", "refused"),
         ("not_promoted", "refused"),
