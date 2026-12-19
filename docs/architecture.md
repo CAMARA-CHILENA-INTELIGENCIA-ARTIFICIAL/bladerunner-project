@@ -489,7 +489,7 @@ and it never makes a session "clean".
 
 - **Where it runs.** `bladerunner.cchia.runner` starts `scripts/cchia.py compile` from its own
   venv (`.cchia-venv`, built by `scripts/cchia_env.py` from `requirements-cchia.txt`, pinned by
-  hash; none of it enters BladeRunner's runtime) with `-I -X utf8`, no shell, an empty `--target`,
+  hash; none of it enters BladeRunner's runtime) with `-I -B -X utf8` (no bytecode in the skill folder), no shell, an empty `--target`,
   an empty working directory and an environment of `PATH`, `KUBECONFIG` (if given), `SYSTEMROOT` on
   Windows, `LC_ALL=C.UTF-8` on POSIX, and `TMP`, `TEMP` and `TMPDIR` pointing at a private 0o700
   folder inside the run's working directory (never a shared system folder such as

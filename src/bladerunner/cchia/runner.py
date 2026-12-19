@@ -2,8 +2,8 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 r"""Run the CCHIA Security Compiler in a subprocess, with a deadline that kills its whole tree.
 
-CCHIA runs from its own venv (``.cchia-venv``, see ``scripts/cchia_env.py``) with ``-I``, never
-through a shell, from an empty working directory, over an empty ``--target``, and with an
+CCHIA runs from its own venv (``.cchia-venv``, see ``scripts/cchia_env.py``) with ``-I`` and ``-B``
+(it never writes bytecode into its pinned skill folder), never through a shell, from an empty working directory, over an empty ``--target``, and with an
 environment that holds only ``PATH``, ``KUBECONFIG`` (if given), ``SYSTEMROOT`` on Windows,
 ``LC_ALL=C.UTF-8`` on POSIX, and ``TMP``, ``TEMP`` and ``TMPDIR`` pointing at a private 0o700
 folder of the run (UTF-8 mode comes from ``-X utf8``: ``-I`` ignores ``PYTHONUTF8``).
@@ -140,8 +140,9 @@ class RunResult:
 
 
 def build_argv(config: CchiaConfig, output: Path, target: Path, namespace: str) -> list[str]:
-    # -X utf8 is honoured under -I, which ignores every PYTHON* variable (PYTHONUTF8 included).
-    argv = [str(config.python), "-I", "-X", "utf8", str(config.entry), "compile"]
+    # -X utf8 is honoured under -I, which ignores every PYTHON* variable (PYTHONUTF8 included,
+    # and PYTHONDONTWRITEBYTECODE: hence -B, so no __pycache__ lands in the pinned skill folder).
+    argv = [str(config.python), "-I", "-B", "-X", "utf8", str(config.entry), "compile"]
     argv += ["--target", str(target), "--output", str(output)]
     for name in config.collectors:
         argv += ["--collector", name]

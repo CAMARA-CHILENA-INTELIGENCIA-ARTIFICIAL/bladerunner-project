@@ -395,7 +395,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `operator_close` (TASK-034); `bladerunner-ctl hunt close` waits up to 150 s, and the controller
   relays `session.open` with 25 s and `session.close` with 135 s. `scripts/cchia_env.py` installs
   wheels only (`--only-binary=:all:`), and the `cchia` section accepts only the image's installed
-  paths. The CCHIA after-pass of ADR-009's amendment runs on `close` too.
+  paths. CCHIA runs with `-B`, so it writes no bytecode into its pinned skill folder. The CCHIA after-pass of ADR-009's amendment runs on `close` too.
 - `bladerunner-isolation-policy` takes the namespace's contain Role as its parameter (ADR-016
   item 3 as amended) and matches only the create of a Calico policy labelled with a session, by
   anyone: the label must name the Role's session and the selector be the narrow form or the wide
