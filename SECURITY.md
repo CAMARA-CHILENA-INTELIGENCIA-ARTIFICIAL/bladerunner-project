@@ -327,7 +327,8 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     allow `--as-group=system:masters` (some managed providers restrict it); if it does not, a
     configurable break-glass group needs an ADR, not a name fixed in the YAML. What they
     write, global policies and cluster-wide tiers remain the administrator's: the isolation's
-    verification, not built yet, is what would list a policy evaluated before ours. A policy with
+    verification lists the policies of the namespace evaluated before ours (`earlier_policies`),
+    not the global ones, which the granter has no right to read. A policy with
     no order is evaluated last and admitted;
   - those two policies do not cover a user with rights on Calico policies who deletes or edits
     `br-<session>-isolate` at an order above 10, deletes the contain Role or binding (the actuator
@@ -350,7 +351,7 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     isolation: declared and detectable, not prevented. A pin retried after that answers
     `*_pin_reverted`, never `*_pin_present` (a pin is said in place only while the object holds the
     pinned value, read back from the API's answer), and the session's repeated verification
-    (ADR-016 item 7, not built yet) will report `pin_reverted`. The ReplicaSet is never pinned: the
+    (ADR-016 item 7) reports `pin_reverted`. The ReplicaSet is never pinned: the
     pod deletion cost is not admitted, and on a pod that is not Ready it would not protect it
     anyway (`pin_replicaset_not_admitted`, `pin_replicaset_ineffective_notready`);
   - each pin records the prior value in the annotation `bladerunner.io/pin-<session>` of the
@@ -398,7 +399,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     field that a later Kubernetes adds is not compared;
   - the granter's `get` on pods lets it read the literal `env` of the pods of the huntable
     namespaces (no Secret, but any value set inline); its `list` on pods and ReplicaSets, to decide
-    the isolation form, reads the same objects, filtered by label and at most 500 at a time;
+    the isolation form, reads the same objects, filtered by label and at most 500 at a time. Its
+    `get` and `list` on Calico network policies, to read a containment again, show it every
+    policy of those namespaces; it can write none;
   - anyone who may create pods or ReplicaSets in the namespace can force the narrow form: one live
     pod with the target's hash (`hash_shared`), or more than 500 ReplicaSets matching the
     Deployment's labels (`list_too_long`). This denies the wide form, never widens it, and the
@@ -467,7 +470,7 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     its namespace (PID 1 is then the pause process), are `suspend_stopped*`; a container that did
     not end or start in time, or any other code, never is. "Stopped" is what the stopper saw when
     it ended: held needs the pod sensor's counters, which its heartbeats now carry (below), and the
-    verification that reads them (ADR-016 item 7, not built yet). The stopper
+    verification that reads them (ADR-016 item 7, below). The stopper
     runs as the agent's uid, so the agent can stop or kill it (the wait bounds that), send
     `SIGCONT` later, or force a code that is not 0 (rung 2 instead of rung 1): declared, not
     prevented. A stopper the agent stopped stays in the pod and is woken by any later `SIGCONT`
@@ -493,7 +496,7 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     policy as the order's form builds it, the pod with the session's quarantine label and no
     deletion under way) and only then attaches the stopper. The read back is of API objects
     (`isolation_objects_in_place`): it does not say that Calico programmed the dataplane or that no
-    policy is evaluated before ours, which is the checker's (b11). The pod is read before any pin,
+    policy is evaluated before ours, which the checker lists. The pod is read before any pin,
     so a scope that fails its check writes nothing; a pin refused afterwards for its own object
     (recreated since the check) is that pin's failure and the pod is still isolated. If the action
     ends with an error after a pin, its answer keeps the pins' notes, prior values included, for
@@ -505,7 +508,7 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     isolation, with its reason (`containment_verified` carries `isolation`, `suspension`,
     `suspension_reason` and `next`). The session refuses any other pairing of rung and
     suspension. A pin that fails is recorded and does not stop the isolation. The read back is
-    the actuator's, through the API: whether the containment held is the checker's (b11). A
+    the actuator's, through the API: whether the containment held is the checker's. A
     stopper the agent stopped can still signal for up to `MAX_AGE_S` after its own start, which
     may come after the actuator gave up on it: so `action_finished` of a `suspend` carries
     `signal_sent`, true whenever a stopper may have run (an exit 8 and a timeout included, and
@@ -846,9 +849,45 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
 - **The contain binding outlives the action** until the session closes, is aborted or expires.
 - **An abort or the emergency-shutdown runbook does not revert containment.** A suspended or
   isolated pod stays so until a person reverts it.
-- **Containment is unverified until TASK-016.** There is no containment checker yet, so `verify`
-  records `containment_unverified` and the session stays in `verifying` until its deadline closes
-  it with `unverified_action`. Absence of a check is never "held".
+- **Held means checked by two sources that are not the actuator** (ADR-016 item 7,
+  `bladerunner.policy.checker`), with two answers, never one. The isolation's is the granter's own
+  reading of the API, on an order signed with `K_grant`: the target runs under its uid with the
+  session's label and the session's policy has the exact spec of the form decided. The
+  suspension's needs that reading and the pod sensor's **stored** heartbeats: the stopper ended as
+  a stop, no container restarted, the sensor runs in that very pod and was scanning before the
+  stop, two whole scans a second or more after it found nothing running with the same `still_since`
+  and `still_breaks`, and the last heartbeat is at most 90 s old by every clock. Whatever is
+  missing, late, partial, from another sensor or from the future is `unverified`: never held, and
+  never "clean". The isolation alone is rung 2 at most. An isolation nobody could read is
+  `containment_unverified`, and the session closes at its verifying deadline with
+  `unverified_action`. Limits:
+  - what holds is named `isolation_policy_in_place`, not "no traffic": the record always says
+    `established_connections_may_persist`, and nobody checks that Calico programmed the dataplane;
+  - the Calico policies of the namespace evaluated before ours are listed (the count, five names),
+    and do not make the isolation unverified: what they allow is for a person to read. A global
+    policy is not listed;
+  - the heartbeats come through the controller, so a compromised one can forge them and earn a
+    false rung 1; it cannot forge the isolation, which the granter reads. A compromised granter can
+    forge the isolation's reading. Either alone is enough to lie about its own half;
+  - what woke, worked and stopped again before the first reading of its threads is not seen (the gap
+    of the count, below). The same second as the stopper's end counts as before it, and a container
+    that started in the same second as the stopper counts as restarted;
+  - the sensor must have been scanning before the stop: one attached after it never verifies that
+    stop, and a sensor of a later generation (an extension) after a suspension that held makes it
+    `unverified` (`sensor_changed`), since nobody watched between the two;
+  - a suspension takes about a minute to be verified (two heartbeats, 80 s at most). A policy whose
+    `verifying` deadline is shorter closes the session before the answer.
+- **The containment is looked at again every 15 s while its session lives, and never after.** A
+  change is `containment_lost`, once per cause, with its part (`isolation`, `suspension`, `pin`) and
+  code: the policy deleted or edited, the label gone, the pod replaced (`pod_replaced_isolated`,
+  `pod_replaced_not_isolated`, `target_lost`), something that ran since the stop (`ran_*`, or
+  `container_restarted`), a pin undone (`pin_reverted`, `pinned_object_gone`). A source that goes
+  silent is `containment_rechecked` with `unverified`, not a loss. After a loss the session cannot
+  close as `containment_held`, and `containment_active` says `lost`; the ladder does not go down.
+  It is detection, up to a period and a reading late, not prevention: nothing is contained again by
+  itself, and nobody is notified yet. An `exec` by a person into a suspended pod is a loss
+  too. **Once the session closes, whichever way, nobody watches**: what was contained stays in
+  place, and a person must look at it.
 - **What the pod sensor sees, and when it is silent.** The sensor polls `/proc` every 2 s or
   more: shorter-lived processes are not seen (its AVAILABLE status says so). A scan's work is
   bounded whatever the agent runs: a process's argv is parsed and redacted once, when the
@@ -920,8 +959,8 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   stopped again between the end of the suspend container and the first reading of its threads in
   that scan (one sensor interval and the scan's own time, 10 s at most) is not seen. Nor is, once
   there is a baseline, a process that starts and ends between two scans (a short `kubectl exec`):
-  it leaves no thread to compare. (3) Nothing decides on these fields yet: `verify` still has no
-  checker. The heartbeats are recorded as `(pod, heartbeat)`, and the controller refuses
+  it leaves no thread to compare. (3) Only `verify` and the later looks decide on these fields
+  (above). The heartbeats are recorded as `(pod, heartbeat)`, and the controller refuses
   one that lacks a field or contradicts itself (`line_rejected`).
   **A heartbeat that came and was not stored** (the source's rate, which a burst of `exec` events
   spends, or its size) is declared DEGRADED `heartbeat_dropped`, and an inventory

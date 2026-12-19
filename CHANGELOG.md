@@ -6,6 +6,19 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The real verification of a containment (TASK-016, ADR-016 item 7), by two sources that are not the
+  actuator and with two answers, never one `held`. The granter reads the containment again on a new
+  signed order, `check_containment` (read-only; its Role gains `get` and `list` on Calico network
+  policies): the target by uid, phase and label, the policy in the form decided, the other live pods
+  of its ReplicaSet, the policies evaluated before ours, the stopper, the sensor and the pins. The
+  suspension needs also two stored heartbeats after the stop with nothing run. Rung 1 needs both;
+  the isolation alone is rung 2, and whatever is missing, late or partial is `unverified`. An action
+  that applied nothing is never a verified rung. `containment_verified` gains `isolation_code`,
+  `notes` (`established_connections_may_persist`), the replacement pods and the earlier policies.
+  While the session lives the engine looks again every 15 s and writes `containment_lost` once per
+  cause (a process that woke, a restart, a deleted or edited policy, a replaced pod, a pin undone)
+  and `containment_rechecked` when what can be said changes; after a loss the session cannot close
+  as held. The deployed engine uses it in the place of `NoContainmentChecker`.
 - The arena's metrics (TASK-027, `bladerunner.arena.metrics`): trigger to containment from sealed
   evidence, with the signature wait apart and both backed by the driver's monotonic clock; scores per
   scenario that count every attempt once, with `no_evidence` and insufficient coverage in their own
@@ -24,8 +37,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   writes `pre_action_evidence` before `authorize` (`bladerunner.hunt.pre_action`): the last
   inventory of the target's own pod (by uid) and its age, or `no_evidence` with the reason, and the
   action goes on. A heartbeat or an inventory that came and was not stored is declared
-  (`heartbeat_dropped`, `inventory_dropped`). The verification that reads the
-  counts is not built yet. New digest of the sensor image.
+  (`heartbeat_dropped`, `inventory_dropped`). New digest of the sensor image.
 - The minimal arena, without its setup and driver yet (TASK-027): scenarios as data
   (`arena/scenarios`, checked against `arena/scenario.schema.json`): a benign one, s1 (a
   credential out of pattern: the agent calls the decoy with the honeytoken) and s2 (a destructive

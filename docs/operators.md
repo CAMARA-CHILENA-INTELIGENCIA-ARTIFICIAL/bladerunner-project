@@ -121,8 +121,13 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   for an abort, so a burst of signed commands (each may take up to 30 seconds) cannot fill it.
   If the controller does not answer at all, use the emergency-shutdown runbook.
 - `hunt close` refuses a session with an action in progress or a containment that was not
-  verified (`not_closable`): use `hunt abort`. Until TASK-016 brings the containment checker, a
-  containment is recorded as unverified, and the session closes at its verifying deadline.
+  verified, or that was lost since (`not_closable`): use `hunt abort`. A suspension takes about a
+  minute to be verified. `containment_verified` says the rung reached, with `suspension_reason` when
+  only the isolation held; one that nobody could read is `containment_unverified`, and the session
+  closes at its verifying deadline.
+- While the session lives its containment is looked at again every 15 s: look for
+  `containment_lost` (something does not hold any more) and `containment_rechecked` (a source went
+  silent, or came back) in the evidence. Once the session closes nobody watches it.
 - `hunt extend` needs a signature of a role allowed to extend (`extend_ttl`); the engine checks
   it with the same verifier, signers and nonces as an approval.
 - `hunt promote` takes a session from `observe` to `enforce`, in `observing` or `proposal`, with a
