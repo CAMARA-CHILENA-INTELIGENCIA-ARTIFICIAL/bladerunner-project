@@ -30,7 +30,7 @@ IMAGE = re.compile(
 )
 WRITE_VERBS = {"create", "update", "patch", "delete", "deletecollection", "escalate", "bind", "*"}
 # Observe (E5) and contain (ADR-015 item 5) are each a Role per session; no session cluster role.
-SESSION_ROLE = re.compile(r"^br-hs-[0-9a-f]{16}-(observe|contain)$")
+SESSION_ROLE = re.compile(r"^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$")
 SA_PREFIX = f"system:serviceaccount:{NAMESPACE}:"
 
 
@@ -431,7 +431,7 @@ def test_the_rolebinding_shape_policy_limits_the_granter() -> None:
     for needle in [
         "object.roleRef.kind == 'Role'",
         "'br-' + variables.session + '-' + variables.mode",
-        "^br-hs-[0-9a-f]{16}-(observe|contain)$",
+        "^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$",
         "bladerunner-controller",
         "bladerunner-actuator",
         SA_PREFIX + "bladerunner-granter",
@@ -443,7 +443,7 @@ def test_the_rolebinding_shape_policy_limits_the_granter() -> None:
         assert needle in text, needle
     assert "bladerunner-session-contain" not in text  # ADR-015: only the session's own Roles
     conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
-    assert "^br-hs-[0-9a-f]{16}-(observe|contain)$" in conditions
+    assert "^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$" in conditions
 
 
 def test_only_the_granter_sets_the_label_the_sensor_attach_policy_selects() -> None:
@@ -769,7 +769,7 @@ def test_the_session_role_policy_pins_the_roles_shape_and_its_author() -> None:
         "bladerunner.io/target-pod",
         "bladerunner.io/expires-at",
         "duration('8h')",
-        "^br-hs-[0-9a-f]{16}-(observe|contain)$",
+        "^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$",
     ]:
         assert needle in text, needle
     conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
@@ -781,43 +781,70 @@ def test_the_session_role_policy_pins_the_roles_shape_and_its_author() -> None:
 # --- TASK-014 E7b: CCHIA's collectors read the scope namespace and nothing else ----------------------
 
 
-def test_the_cchia_account_only_gets_and_lists_in_the_huntable_namespaces() -> None:
+def test_no_static_cchia_role_remains() -> None:
+    """ADR-017 item 2: at rest ``bladerunner-cchia`` may do nothing. Its rights are the Role
+    ``br-<session>-cchia`` the granter makes per session; no manifest binds it to anything, and no
+    pod runs as it."""
     applied = _applied()
     (account,) = [
         d for d in _of("ServiceAccount", applied) if d["metadata"]["name"] == "bladerunner-cchia"
     ]
     assert account["metadata"]["namespace"] == "bladerunner-system"
     assert account.get("automountServiceAccountToken") is False
-    roles = [d for d in _of("Role", applied) if d["metadata"]["name"] == "bladerunner-cchia-read"]
-    assert sorted(r["metadata"]["namespace"] for r in roles) == sorted(_huntable())
-    for role in roles:
-        for rule in role["rules"]:
-            assert rule["verbs"] == ["get", "list"], rule
-            assert not {"secrets", "configmaps", "pods/log", "pods/exec"} & set(rule["resources"])
-            assert "*" not in rule["resources"] and "*" not in rule.get("apiGroups", [])
-            assert "resourceNames" not in rule
-    bindings = [
-        d for d in _of("RoleBinding", applied) if d["metadata"]["name"] == "bladerunner-cchia-read"
-    ]
-    assert sorted(b["metadata"]["namespace"] for b in bindings) == sorted(_huntable())
-    for binding in bindings:
-        assert binding["roleRef"] == {
-            "apiGroup": "rbac.authorization.k8s.io",
-            "kind": "Role",
-            "name": "bladerunner-cchia-read",
-        }
-        assert binding["subjects"] == [
-            {
-                "kind": "ServiceAccount",
-                "name": "bladerunner-cchia",
-                "namespace": "bladerunner-system",
-            }
-        ]
-    # Nothing cluster-wide: no ClusterRoleBinding names it, and no pod runs as it.
-    for doc in _of("ClusterRoleBinding", applied):
-        assert "bladerunner-cchia" not in json.dumps(doc)
+    assert "bladerunner-cchia-read" not in json.dumps(applied)
+    assert _bound_roles(SA_PREFIX + "bladerunner-cchia") == []
+    for binding in _of("RoleBinding", applied) + _of("ClusterRoleBinding", applied):
+        assert "bladerunner-cchia" not in json.dumps(binding.get("subjects", [])), binding
     for doc in _of("Deployment", applied):
         assert doc["spec"]["template"]["spec"].get("serviceAccountName") != "bladerunner-cchia"
+
+
+def _cel_list(values: list[str]) -> str:
+    return "[" + ", ".join(f"'{value}'" for value in values) + "]"
+
+
+def test_the_role_policy_admits_the_cchia_role_shape_only() -> None:
+    """The third form of ``bladerunner-session-role``: the rules ``cchia_role`` makes, each compared
+    whole and in order, and nothing more (a verb, a resource, a resourceName or a rule added is
+    refused). The other rules of the policy (author, name, labels, target pod, expiry of 8 hours at
+    most) hold for it as for the other two forms."""
+    from bladerunner.k8s.session_rbac import cchia_role
+
+    rules = cchia_role(
+        session_id="hs-0123456789abcdef", namespace="agents", target_pod="p", expires_at=1
+    )["rules"]
+    each = " && ".join(
+        f"variables.rules[{i}].apiGroups == {_cel_list(rule['apiGroups'])} && "
+        f"variables.rules[{i}].resources == {_cel_list(rule['resources'])}"
+        for i, rule in enumerate(rules)
+    )
+    cel = _cel(_policy_and_binding("bladerunner-session-role")[0])
+    assert (
+        f"variables.mode != 'cchia' || ( size(variables.rules) == {len(rules)} && "
+        "variables.rules.all(r, has(r.apiGroups) && has(r.resources) && "
+        "has(r.verbs) && r.verbs == ['get', 'list'] && "
+        f"!has(r.resourceNames) && !has(r.nonResourceURLs)) && {each})"
+    ) in cel["validations"]
+    assert (
+        "object.metadata.name.matches('^br-hs-[0-9a-f]{16}-contain$') ? 'contain' : "
+        "object.metadata.name.matches('^br-hs-[0-9a-f]{16}-cchia$') ? 'cchia' : 'observe'"
+    ) in cel["variables"]
+    # No validation that bounds a session role is skipped for cchia: only the two rule shapes are.
+    skipped = [v for v in cel["validations"] if v.startswith("variables.mode != ")]
+    assert len(skipped) == 4  # observe's rules, contain's annotations and rules, cchia's rules
+
+
+def test_the_rolebinding_policy_binds_the_cchia_role_to_the_cchia_account_only() -> None:
+    cel = _cel(_policy_and_binding("bladerunner-session-rolebinding")[0])
+    assert (
+        "variables.mode == 'observe' ? 'bladerunner-controller' : "
+        "variables.mode == 'cchia' ? 'bladerunner-cchia' : 'bladerunner-actuator'"
+    ) in cel["variables"]
+    text = " ".join(cel["validations"])
+    assert "object.roleRef.name == 'br-' + variables.session + '-' + variables.mode" in text
+    assert "object.subjects[0].name == variables.subject" in text
+    assert text.count("variables.mode in ['observe', 'contain', 'cchia']") == 2
+    assert "['observe', 'contain']" not in text
 
 
 # --- a fresh sensor per signed extension ------------------------------------------
@@ -988,7 +1015,7 @@ def test_the_session_role_policy_matches_contain_roles() -> None:
     annotation, and the same expiry rules as the observe Role."""
     policy, _ = _policy_and_binding("bladerunner-session-role")
     conditions = " ".join(c["expression"] for c in policy["spec"]["matchConditions"])
-    assert "^br-hs-[0-9a-f]{16}-(observe|contain)$" in conditions
+    assert "^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$" in conditions
     text = _expressions(policy)
     for needle in [
         "'|pods|get,patch|' + variables.pod",
