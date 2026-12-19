@@ -287,6 +287,12 @@ def test_a_failed_pin_is_recorded_and_does_not_stop_the_isolation(error: KubeErr
     assert ("POST", POLICIES) in spy.writes() and ("PATCH", POD_PATH) in spy.writes()
 
 
+def test_a_failure_with_no_pin_tried_has_no_notes() -> None:
+    spy = Rung1Spy(owned=False)
+    spy.errors[POLICIES] = ApiError(500, "POST")
+    assert _suspend(spy, scope=POD_ONLY) == Outcome(False, "partial_api_error_500")
+
+
 def test_a_pin_refused_for_its_own_object_does_not_stop_the_isolation() -> None:
     """Lb9 review m2: the Deployment recreated between the scope's check and its pin (another
     uid) refuses that pin only; the pod's scope was checked, so the pod is still isolated."""

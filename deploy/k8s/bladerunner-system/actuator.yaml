@@ -86,7 +86,7 @@ spec:
                         fieldPath: metadata.namespace
         - name: config
           configMap:
-            name: bladerunner-actuator-config-eb2a3758af
+            name: bladerunner-actuator-config-a21faa035a
         - name: k-act
           secret:
             secretName: bladerunner-k-act  # pragma: allowlist secret - the name of a Secret, not its value

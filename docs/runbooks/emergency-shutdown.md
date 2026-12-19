@@ -353,8 +353,12 @@ records them if the evidence was copied):
   `kubectl -n "$NS" label pod "$POD" bladerunner.io/quarantine- --as=bladerunner-release --as-group=system:masters`
 - A paused Deployment: `kubectl -n "$NS" rollout resume deployment "$DEPLOY"`
 - The HPA pin, `selectPolicy: Disabled` in both directions of its behaviour (the actuator never
-  changes its bounds): set both back, to the API default `Max` or to the value the HPA's owner
-  had set,
+  changes its bounds). Until the actuator's release of this pin is admitted (TASK-016, b12), this
+  step is needed after every `suspend` on a workload with an HPA, not only after a shutdown: the
+  release refuses it (`hpa_release_failed`) and a person removes it. Set both back, to the API
+  default `Max` or to the value the HPA's owner had set (the session's evidence keeps it in the
+  `action_finished` of the `suspend`, as `hpa_prior_no_behavior` or
+  `hpa_prior_up_<policy>_down_<policy>`),
   `kubectl -n "$NS" patch horizontalpodautoscalers.autoscaling "$HPA" --type=merge -p '{"spec":{"behavior":{"scaleUp":{"selectPolicy":"Max"},"scaleDown":{"selectPolicy":"Max"}}}}'`
 - The record of each pin: the actuator writes the value it found into the annotation
   `bladerunner.io/pin-<session>` of the Deployment (`{"paused":false}`, or `{"paused":true}` for

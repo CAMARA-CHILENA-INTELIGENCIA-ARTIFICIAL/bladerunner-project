@@ -114,8 +114,9 @@ from bladerunner.policy.capability import (
 )
 from bladerunner.policy.suspension import (
     ISOLATED_NOT_SUSPENDED,
-    ISOLATION_IN_PLACE,
     ISOLATION_NOT_IN_PLACE,
+    ISOLATION_OBJECTS_IN_PLACE,
+    SCALE_NOT_PINNED,
     SIGNAL_SENT,
     STOPPED_CODES,
     SUSPEND_NOT_ATTEMPTED,
@@ -132,7 +133,7 @@ DECISION_RETENTION_S: Final = 600
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DETAIL_MAX: Final = 64
-MAX_NOTES: Final = 16  # a suspend: five of the pins, five of the isolation, its stop
+MAX_NOTES: Final = 16  # a suspend: six of the pins, five of the isolation, its stop
 _PARTIAL: Final = "partial_"  # a failure after a write: the cluster may be changed
 DEADLINE_EXCEEDED: Final = "deadline_exceeded"
 ORDER_EXPIRED: Final = "order_expired"
@@ -166,6 +167,16 @@ class _Canceled(Exception):
 
 class _Stopped(Exception):
     """The action is past its deadline or its order's expiry: the call is not made."""
+
+
+class _NotesKept(Exception):
+    """A hook's ``cause``, raised after it applied what ``notes`` say: the outcome is the one of
+    ``cause``, with those notes (a pin's prior value is needed by the release: Lb9 review I1)."""
+
+    def __init__(self, cause: Exception, notes: tuple[str, ...]) -> None:
+        super().__init__(type(cause).__name__)
+        self.cause = cause
+        self.notes = notes
 
 
 @dataclass
@@ -305,6 +316,9 @@ class KubernetesActuator:
     def __run(self, order: Order, cluster: ScopedCluster) -> Outcome:
         try:
             detail = self._run(order, cluster)
+        except _NotesKept as kept:
+            coded = self.__coded(order, kept.cause)
+            return Outcome(coded.ok, coded.detail, kept.notes)
         except Exception as exc:  # noqa: BLE001 - any failure is a failed action, never a crash
             return self.__coded(order, exc)
         if type(detail) is Outcome:
@@ -434,12 +448,17 @@ class ContainActuator(KubernetesActuator):
     """The deployed actuator: ``isolate_network`` (rung 2), as ``IsolateActuator`` runs it, and
     ``suspend`` (rung 1; ADR-013 item 1, ADR-016 item 5, D10), which runs, in this order:
 
-    1. the pins of the controllers the order's scope names (``k8s.pins``): the Deployment
-       paused and the ReplicaSet's declaration (it is never written). Each answers a code and,
-       once pinned, its prior value as a note (``pins.prior_note``) for the release. The HPA is
-       not pinned while the release of its pin is not admitted (``hpa_pin_deferred``,
-       ``SECURITY.md``). A pin that fails is recorded (``*_pin_failed``) and does not stop the
-       isolation; a refusal of ``ScopedCluster`` (the scope, the rights) stops everything;
+    1. the pins of the controllers the order's scope names (``k8s.pins``), in ADR-013 item 1's
+       order: the Deployment paused, the HPA with both directions ``Disabled``, and the
+       ReplicaSet's declaration (it is never written). Each answers a code and, once pinned, its
+       prior value as a note (``pins.prior_note``) for the release; the release of the HPA pin
+       is a person's, with the runbook, until its admission exists (``SECURITY.md``). The pod is
+       read first, so a refusal of ``ScopedCluster``'s check (the scope, the rights) stops
+       everything before any write. A pin that fails afterwards, refused for its own object
+       included, is recorded (``*_pin_failed``) and does not stop the isolation. An HPA of the
+       scope that is not pinned (and not gone) adds ``scale_not_pinned``: it can scale the
+       paused Deployment, so the answer never counts for rung 1. Once a pin was tried, an
+       exception that ends the action keeps the pins' notes (``_NotesKept``);
     2. the isolation, exactly as ``isolate_network``. If it fails (a label that did not land, an
        ended target in the narrow form), the answer is that failure with
        ``suspend_not_attempted``: no stopper is attached to a pod that is not isolated;
@@ -447,7 +466,8 @@ class ContainActuator(KubernetesActuator):
        (``ScopedCluster.isolation_held``) and the target pod with the quarantine label of the
        session and no deletion under way. Otherwise ``partial_isolation_not_in_place``, with
        ``isolation_not_verified`` and ``suspend_not_attempted``. Once read back, the note is
-       ``isolation_in_place`` instead of ``isolation_not_verified``. An ended target in the wide
+       ``isolation_objects_in_place`` instead of ``isolation_not_verified``: the API objects are
+       there, not that the dataplane enforces them (the checker's part). An ended target in the wide
        form has no label to read: its policy alone is read back, and it is not suspended
        (``suspend_not_applicable``);
     4. the stopper (``k8s.suspend.suspend_sigstop_result``) with the deployment's settings. Its
@@ -466,9 +486,21 @@ class ContainActuator(KubernetesActuator):
         return _isolate(order, cluster)
 
     def _suspend(self, order: Order, cluster: ScopedCluster) -> Outcome:
+        cluster.read_pod()  # the scope's check: refused, nothing is written
+        pinned = _pins(order, cluster)
+        try:
+            return self._isolate_then_stop(order, cluster, pinned)
+        except Exception as exc:
+            if not pinned:
+                raise
+            raise _NotesKept(exc, pinned) from exc
+
+    def _isolate_then_stop(
+        self, order: Order, cluster: ScopedCluster, pinned: tuple[str, ...]
+    ) -> Outcome:
+        """Steps 2 to 4 of ``suspend``, after the pins."""
         settings = self.suspend_settings
         assert settings is not None  # nosec B101 - the constructor requires it for this class
-        pinned = _pins(order, cluster)
         isolated = _isolate(order, cluster)
         found = tuple(n for n in isolated.notes if n != ISOLATION_NOT_VERIFIED)
         if not isolated.ok:
@@ -479,7 +511,7 @@ class ContainActuator(KubernetesActuator):
             notes = (*pinned, *found, ISOLATION_NOT_VERIFIED, SUSPEND_NOT_ATTEMPTED)
             return Outcome(False, ISOLATION_NOT_IN_PLACE, notes)
         if ended:
-            notes = (*pinned, *found, ISOLATION_IN_PLACE, SUSPEND_NOT_APPLICABLE)
+            notes = (*pinned, *found, ISOLATION_OBJECTS_IN_PLACE, SUSPEND_NOT_APPLICABLE)
             return Outcome(True, ISOLATED_NOT_SUSPENDED, notes)
         result = suspend_sigstop_result(
             cluster,
@@ -489,32 +521,37 @@ class ContainActuator(KubernetesActuator):
             wait_s=stopper.STOPPER_WAIT_S,
         )
         signal = (SIGNAL_SENT,) if result.signal_sent else ()
-        notes = (*pinned, *found, ISOLATION_IN_PLACE, result.code, *signal)
+        notes = (*pinned, *found, ISOLATION_OBJECTS_IN_PLACE, result.code, *signal)
         detail = SUSPENDED_AND_ISOLATED if result.code in STOPPED_CODES else ISOLATED_NOT_SUSPENDED
         return Outcome(True, detail, notes)
 
 
 def _pins(order: Order, cluster: ScopedCluster) -> tuple[str, ...]:
-    """Step 1 of ``ContainActuator``'s ``suspend``: each pin's code and its prior value."""
+    """Step 1 of ``ContainActuator``'s ``suspend``: each pin's code and its prior value, in
+    ADR-013 item 1's order, and ``scale_not_pinned`` for an HPA of the scope left unpinned."""
     scope = order.scope
     steps: list[tuple[Callable[[ScopedCluster, str], pin_verbs.PinResult], str]] = []
     if scope is not None and scope.deployment is not None:
         steps.append((pin_verbs.pin_deployment, pin_verbs.DEPLOYMENT_PIN_FAILED))
+    if scope is not None and scope.hpa is not None:
+        steps.append((pin_verbs.pin_hpa, pin_verbs.HPA_PIN_FAILED))
     if scope is not None and scope.replicaset is not None:
         steps.append((pin_verbs.pin_replicaset, pin_verbs.PIN_REPLICASET_NOT_READ))
     notes: list[str] = []
-    if scope is not None and scope.hpa is not None:
-        # Not pinned until its release is admitted (ADR-016 item 9; SECURITY.md): declared.
-        notes.append(pin_verbs.HPA_PIN_DEFERRED)
+    scale_pinned = True
     for pin, failed in steps:
         try:
             result = pin(cluster, order.session_id)
-        except KubeError:  # a lost answer: recorded, and the isolation goes on
-            result = pin_verbs.PinResult(failed, None)
+        except (KubeError, ActionRefused):  # a lost answer, or its own object recreated since
+            result = pin_verbs.PinResult(failed, None)  # the check: recorded, the isolation goes on
         notes.append(result.code)
         prior = pin_verbs.prior_note(result)
         if prior is not None:
             notes.append(prior)
+        if pin is pin_verbs.pin_hpa:
+            scale_pinned = result.pinned or result.code == pin_verbs.HPA_PIN_NOT_APPLICABLE
+    if not scale_pinned:
+        notes.append(SCALE_NOT_PINNED)
     return tuple(notes)
 
 

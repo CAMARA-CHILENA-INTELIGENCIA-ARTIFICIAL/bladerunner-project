@@ -82,9 +82,14 @@ Exit   Meaning
        ``MAX_AGE_S``, or when it cannot tell, it sends nothing more. A signal of an earlier pass
        may have been sent. This is the stopper the suspect stopped, woken later by a resume's
        ``SIGCONT``: it must not run a stop after the release.
+11     ``stop`` only, nothing signalled: the node's ``kernel.yama.ptrace_scope`` is under 1, or it
+       cannot be read (no Yama). There a process of its UID could trace the pause process, or the
+       stopper itself before it is not dumpable, and forge its result. The deployment declares
+       a scope of at least 1 (the actuator's config); this is the node's own answer, read from
+       the pod (Lb9 security m1). ``cont`` does not check it: a resume is never refused for it.
 =====  =========================================================================================
 
-Precedence: 10 before anything is signalled in its pass; then 4 over 6 over 9 over 8 over 7. 1 is an uncaught failure of the interpreter itself and
+Precedence: 11 before any signal of a ``stop``; 10 before anything is signalled in its pass; then 4 over 6 over 9 over 8 over 7. 1 is an uncaught failure of the interpreter itself and
 137 a kill from outside (the memory limit of the pod, for instance). The caller must treat 4 and 6
 alike: a process that ends during a read can turn one into the other, so the suspect chooses which
 one it causes. Every code but 0 (and 7 under the rule below) means the suspension is not verified.
@@ -115,7 +120,8 @@ Limits:
   unverified. A stopper stopped that way stays in the pod, and any later ``SIGCONT`` of its UID
   (a resume) wakes it: its age is then past ``MAX_AGE_S``, which is under the caller's wait, and
   it exits 10 with no further signal. Not dumpable, the stopper cannot be traced by it; the pause process can be where
-  ``kernel.yama.ptrace_scope`` is 0, so the deployment must declare a scope of at least 1.
+  ``kernel.yama.ptrace_scope`` is 0, so the deployment must declare a scope of at least 1, and
+  ``stop`` reads the node's own and refuses under 1 (11).
 - The suspect can force 6 or 9 at will (trace its own child, ``vfork``, arm a timer): it can always
   turn rung 1 into rung 2. This is declared, not prevented.
 - A PID reused within one clock tick with the same start time is not seen. A ``/proc`` mounted with
@@ -167,6 +173,7 @@ EXIT_PID1 = 7
 EXIT_OTHER_UID = 8
 EXIT_ARMED = 9
 EXIT_STALE = 10
+EXIT_PTRACE_SCOPE = 11
 
 
 class _Vanished(Exception):
@@ -496,6 +503,17 @@ def _undumpable() -> bool:
         return False
 
 
+def _ptrace_scope(proc: str) -> int | None:
+    """The node's ``kernel.yama.ptrace_scope`` (the setting is not namespaced, and a restricted
+    pod reads it), or None when the file is missing, unreadable or not one of 0 to 3."""
+    try:
+        data = _read(proc + "/sys/kernel/yama/ptrace_scope")
+    except OSError:
+        return None
+    text = data.removesuffix(b"\n")
+    return int(text) if text in (b"0", b"1", b"2", b"3") else None
+
+
 def _ids() -> tuple[int, int]:
     if sys.platform == "win32":
         raise OSError("no UIDs here")
@@ -509,6 +527,10 @@ def main(argv: list[str]) -> int:
     try:
         if not _linux() or not _undumpable():
             return EXIT_REFUSED
+        if argv[0] == "stop":
+            scope = _ptrace_scope(PROC)
+            if scope is None or scope < 1:
+                return EXIT_PTRACE_SCOPE
         uid, pid = _ids()
         tick = _tick()
         return run(

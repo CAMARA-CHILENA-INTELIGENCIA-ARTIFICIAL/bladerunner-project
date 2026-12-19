@@ -862,8 +862,9 @@ decision outside `enforce`, a second line behind `evaluate`.
    `established_connections_may_persist`, `isolation_not_verified`, ...) reach the engine, which
    adds them to `action_finished` after its own. They say what was applied, never that it held:
    checking the isolation again is a later step. The same actuator (`ContainActuator`) runs
-   `suspend`, rung 1 (D10, ADR-016 item 5): the Deployment pin (the HPA's is deferred,
-   `hpa_pin_deferred`) with its prior value as a note, the same isolation, its read back
+   `suspend`, rung 1 (D10, ADR-016 item 5): the pins of the Deployment and the HPA with their
+   prior values as notes (`scale_not_pinned`, never rung 1, for an HPA it could not pin), the
+   same isolation, its read back
    (`ScopedCluster.isolation_held` and the pod's label), and only then the stopper
    (`k8s/suspend.py`), with the stopper image and the nodes' `ptrace_scope` from its config. It
    answers `suspended_and_isolated` when the stopper stopped, `isolated_not_suspended` with the

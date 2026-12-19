@@ -31,8 +31,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `br-sensor-*` container only when it runs as the sensor's uid and gid.
 - The action `suspend` of rung 1 (TASK-016 b9, ADR-016 item 5, D10): `ContainActuator`, the
   deployed actuator, runs `isolate_network` and `suspend`, which pins the Deployment (its prior
-  value as a note, `deployment_prior_*`; the HPA pin is deferred, `hpa_pin_deferred`, until its
-  release is admitted), isolates, reads the isolation back (`ScopedCluster.isolation_held` and the
+  value as a note, `deployment_prior_*`), then the HPA (`hpa_prior_*`; released by a person with
+  the runbook until b12), isolates, reads the isolation back (`ScopedCluster.isolation_held` and the
   pod's quarantine label) and only then attaches the stopper. It answers `suspended_and_isolated`
   or `isolated_not_suspended` with the suspension's code, and `partial_isolation_not_in_place`
   with no stopper; `signal_sent` follows whenever a stopper may have run, an exit 8 and a timeout
@@ -44,8 +44,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `next_step`. The actuator's config declares `stopper_image` (by digest, the one
   `bladerunner-stopper-attach` pins) and `ptrace_scope` (0 to 3), both required;
   `scripts/build_images.py --stopper --write-policy` writes the digest into both. The loader
-  refuses a policy that gives rungs 1 and 2 different authority and a `containing_s` under 42 s
-  (over the 41 s wait for `suspend`; the schema too). Notes per answer: up to 16.
+  refuses a policy that gives rungs 1 and 2 different authority (signer roles included) and a
+  `containing_s` under 50 s (the cancels of earlier orders, the 41 s wait for `suspend` and a
+  margin; the schema too). Notes per answer: up to 16. After the b9 reviews: an HPA of the scope
+  that was not pinned adds `scale_not_pinned` and the stop is never rung 1; an error after a pin
+  keeps the pins' notes; a pin refused for its own object does not stop the isolation; the read
+  back's note is `isolation_objects_in_place`; the stopper refuses a `stop` where the node's
+  `kernel.yama.ptrace_scope` is under 1 or unreadable (exit 11; new stopper image digest); the
+  `integration` row of `scripts/verify.py` gets 3600 s. ADR-016 amended (fourth amendment).
 - CCHIA inside deployed sessions (TASK-034, ADR-017): the lifecycle event `close` from
   `observing`, which runs the CCHIA after-pass; the engine's before-pass outside the registry's
   lock, bounded by the TTL; an after-pass bounded by the remaining TTL (`ttl_short`) and killed by

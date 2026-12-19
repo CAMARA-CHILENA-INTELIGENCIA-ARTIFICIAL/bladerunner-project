@@ -60,6 +60,12 @@ MAX_ANSWER_BYTES: Final = 4096
 ACTION_WAIT_S: Final = ACTION_DEADLINE_S + ACTUATOR_CLIENT_TIMEOUT_S + 1.0
 SUSPEND_WAIT_S: Final = SUSPEND_DEADLINE_S + ACTUATOR_CLIENT_TIMEOUT_S + 1.0
 CONNECT_TIMEOUT_S: Final = 5.0
+# The engine's cancel of an earlier order (``policy.engine.CancelSender``): each post gets
+# ``CANCEL_TIMEOUT_S`` for its connection and as much for its answer, and ``cancel_unanswered``
+# starts none after ``CANCEL_TIMEOUT_S``, so it returns within ``CANCEL_UNANSWERED_MAX_S``. The
+# policy loader's floor of ``containing_s`` counts it (Lb9 review I2).
+CANCEL_TIMEOUT_S: Final = 2.0
+CANCEL_UNANSWERED_MAX_S: Final = 3 * CANCEL_TIMEOUT_S
 # The order was sent, or may have been, and no usable answer came: it may have been applied.
 REMOTE_UNANSWERED: Final = "partial_remote_unanswered"
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")

@@ -1318,6 +1318,11 @@ def judge_integration(proc: Proc, junit_xml: str) -> Result:
     return replace(judge_pytest(proc, junit_xml), name="integration")
 
 
+# The kind tests' row: 1712 s of 1800 s in b9, with steps still to come (Lb9 review P6); the CI
+# job's limit (D30).
+INTEGRATION_TIMEOUT_S = 3600
+
+
 def integration_check() -> Result:
     """``pytest -m integration`` against kind-bladerunner, or NOT RUN without it."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -1333,7 +1338,7 @@ def integration_check() -> Result:
             "-p",
             "no:cacheprovider",
             f"--junitxml={junit}",
-            timeout=1800,
+            timeout=INTEGRATION_TIMEOUT_S,
             env={INTEGRATION_KUBECONFIG_ENV: str(kubeconfig)},
         )
         xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""

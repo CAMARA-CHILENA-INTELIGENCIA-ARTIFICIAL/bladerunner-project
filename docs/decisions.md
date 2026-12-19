@@ -1541,7 +1541,8 @@ Written red first:
 - **Date:** 2026-12-15
 - **Status:** accepted (2026-12-15, by delegation of the lead maintainer);
   item 8 closed on 2026-12-16, after its measurement; items 1, 3, 5, 6
-  and 7 amended on 2026-12-18 (see the two amendments at the end)
+  and 7 amended on 2026-12-18, items 6, 9 and 11 on 2026-12-19, and items 5,
+  6 and 11 again on 2026-12-19 (see the amendments at the end)
 - **Tasks:** TASK-016 (actuators of rungs 1 and 2), TASK-027 (minimal arena).
   Amends ADR-010 items 3 and 5, ADR-013 items 1, 2, 4, 5 and 6, ADR-014's
   grant table and item 3 (the UID bound through the label) and ADR-015 items 5
@@ -1935,10 +1936,11 @@ later resume woke it; it then ran a whole stop, and the agent stayed stopped
 after the release, whose exit 0 said otherwise. Before each signal the stopper
 now reads its own age (its start time against `/proc/uptime`, so time stopped
 counts) and, past 10 s or when it cannot tell, signals nothing and exits 10. Ten
-seconds is twice its passes' bound and under the actuator's 15 s wait. That
-bounds a stopper's signals to its first 10 s from its own start, not from the
-attach: one that starts late (an image slow to start, a node under load) can
-still signal for up to 10 s after the actuator gave up on it. So the actuator
+seconds is twice its passes' bound and under the actuator's 15 s wait. Its
+signals fall within 10 s of its own start, and that start can come at any time
+after the attach, after the actuator gave up on it included: nothing on the
+actuator's side bounds it (an image slow to start, a node under load; the
+action's 35 s deadline can also end the wait before its 15 s). So the actuator
 says `signal_sent` on every result after which a stopper may have run, a
 timeout included, and the release re-reads the pod before it counts a resume
 (below). A resume's exit 0 counts as
@@ -1952,7 +1954,56 @@ it gets 35 s, the ordinary 20 s and the 15 s wait, with an engine wait of 41 s
 and an order life of 50 s, in the same relation as every other action's 20 s,
 26 s and 30 s. The other actions keep theirs. A policy's `containing_s` must
 outlast that wait, or the session would abort while its actuator still works:
-the loader and the policy schema refuse one under 42 s (TASK-016, b9).
+the loader and the policy schema refuse one under 42 s (TASK-016, b9). The
+fourth amendment below raises that floor to 50 s.
+
+### Amendment (2026-12-19, fourth): the HPA pin, the values of `suspension`, and what `containing` waits for
+
+- **Status:** accepted (2026-12-19, by delegation of the lead maintainer, after
+  the reviews of TASK-016 step b9)
+- **Task:** TASK-016
+
+**Item 5: the HPA is pinned.** ADR-013 item 1 stands as written: `suspend`
+pins the Deployment, then the HPA (both directions of its behaviour
+`Disabled`), then declares the ReplicaSet, and only then isolates. Measured on
+kind without the HPA pin: a paused Deployment went from 2 to 4 replicas in
+115 s under CPU load and from 1 to 3 in 4 s when the HPA's floor rose, with new
+pods neither labelled nor suspended, while the evidence said rung 1. A pause does
+not stop the HPA. The release of the HPA pin is not admitted to the actuator
+until ADR-016 item 9's admission exists; until then a person releases it with
+the runbook (`docs/runbooks/emergency-shutdown.md`, "What stays in place").
+An HPA of the order's scope that the action could not pin (a refusal, a lost
+answer, a pin that did not read back) adds `scale_not_pinned`: the stop still
+happens, and it never counts for rung 1, only for rung 2 if the isolation held.
+Raising the HPA's `minReplicas` above the current count is not held by the pin
+(the HPA controller applies the floor before its behaviour): that needs rights
+on the HPA and is undoing the containment, as item 7 of ADR-015 declares.
+
+**Item 5: the values of `suspension`.** The evidence's `suspension` is one of
+`verified` (a stop, and the check held), `not_achievable` (a precondition of
+the stopper), `not_applicable` (the target ended), `failed` (the stopper was
+refused, or the pod could not be read: nothing attached), `not_attempted` (the
+isolation did not read back, so no stopper was attached) or `unverified`
+(anything else, a stop that the check did not hold or with `scale_not_pinned`
+included). Only `verified` is rung 1; any other with the isolation held is
+rung 2, with the suspension's code as `suspension_reason`.
+
+**Item 5: same authority, per role too.** The loader also refuses a
+`signer_roles` entry that lists exactly one of rungs 1 and 2.
+
+**Item 11: what `containing` waits for.** The containing deadline runs from the
+authorization. Before `action_finished` the engine may send the cancels of
+earlier orders left unanswered (at most 6 s: 2 s to start them, each with 2 s
+to connect and 2 s to answer), waits up to 41 s for `suspend`, and writes
+evidence around them (3 s of margin). The floor of `containing_s` is the sum,
+50 s, a named constant of the loader that the policy schema repeats; a test
+fails if a summand changes without it.
+
+**Item 6: the node's `ptrace_scope`.** The deployment's declaration is checked
+on the node: `kernel.yama.ptrace_scope` is not namespaced and a restricted pod
+reads it, so the stopper reads it before a `stop` and, under 1 or unreadable,
+signals nothing (exit 11, `suspend_not_achievable_ptrace_scope`). `cont` does
+not check it. New stopper image digest.
 
 ## ADR-017: CCHIA inside deployed sessions
 

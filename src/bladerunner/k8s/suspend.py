@@ -17,7 +17,9 @@ environment, mount or terminal, the uid and gid of that container (its own or th
 nothing written):
 
 1. the deployment declares ``kernel.yama.ptrace_scope >= 1`` on its nodes (``ptrace_scope``: in
-   M1 a setting of the deployment, not something the actuator can read; no read is made);
+   M1 a setting of the deployment, not something the actuator can read; no read is made). The
+   stopper reads the node's own from inside the pod and, under 1 or unreadable, signals nothing
+   (exit 11, ``suspend_not_achievable_ptrace_scope`` as well: Lb9 security m1);
 2. the pod is ``Running`` (an ended one, ``Failed`` or ``Succeeded``, or one the API no longer
    has, is ``suspend_not_applicable``: ADR-016, first amendment);
 3. ``shareProcessNamespace: true``: otherwise the stopper joins the agent's own namespace, where
@@ -111,6 +113,7 @@ EXIT_PID1: Final = 7
 EXIT_OTHER_UID: Final = 8
 EXIT_ARMED: Final = 9
 EXIT_STALE: Final = 10
+EXIT_PTRACE_SCOPE: Final = 11  # the node's ptrace_scope under 1 or unknown: nothing signalled
 EXIT_KILLED: Final = 137
 
 SUSPEND_STOPPED: Final = "suspend_stopped"
@@ -189,6 +192,7 @@ _STOP_CODES: Final = {
     EXIT_OTHER_UID: SUSPEND_NOT_ACHIEVABLE_OTHER_UID,
     EXIT_ARMED: SUSPEND_NOT_HELD_WAKE_ARMED,
     EXIT_STALE: SUSPEND_STOPPER_STALE,
+    EXIT_PTRACE_SCOPE: SUSPEND_NOT_ACHIEVABLE_PTRACE_SCOPE,
     EXIT_KILLED: SUSPEND_STOPPER_KILLED,
 }
 
@@ -449,8 +453,10 @@ def run_stopper(
 class SuspendSettings:
     """What the deployment declares for ``suspend`` (the actuator's configuration): the stopper
     image by digest, the one ``bladerunner-stopper-attach`` admits, and the nodes'
-    ``kernel.yama.ptrace_scope`` (0 to 3), which the actuator cannot read; from 1 the stopper's
-    ``PTRACE_SEIZE`` is confined to its own descendants (ADR-016, second amendment).
+    ``kernel.yama.ptrace_scope`` (0 to 3), which the actuator cannot read (the stopper checks the
+    node's own: exit 11); from 1 the stopper's ``PTRACE_SEIZE`` is confined to its own
+    descendants (ADR-016, second amendment). A test keeps its image check equal to the
+    actuator's config's (``controller.settings``).
     ``ValueError`` for anything else: the actuator does not start without them."""
 
     stopper_image: str

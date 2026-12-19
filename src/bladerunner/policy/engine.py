@@ -156,8 +156,14 @@ from bladerunner.policy.models import (
     Proposal,
     Rung,
 )
-from bladerunner.policy.remote import REMOTE_UNANSWERED, parse_url, post_envelope
+from bladerunner.policy.remote import (
+    CANCEL_TIMEOUT_S,
+    REMOTE_UNANSWERED,
+    parse_url,
+    post_envelope,
+)
 from bladerunner.policy.suspension import (
+    SCALE_NOT_PINNED,
     STOPPED,
     UNVERIFIED,
     VERIFIED,
@@ -723,7 +729,7 @@ class CancelSender:
         key: OrderKey,
         url: str,
         *,
-        timeout_s: float = 2.0,
+        timeout_s: float = CANCEL_TIMEOUT_S,
         poll_s: float = 0.05,
         clock: Callable[[], float] = time.time,
         post: Callable[[str, bytes, float], tuple[bool, str]] | None = None,
@@ -790,7 +796,9 @@ class CancelSender:
 
         In the caller's thread, so that the cancel leaves before the new order. No cancel is started
         after ``timeout_s``, and one already started may take twice that (its connection and its
-        answer), so about 4 s at most: the new order is signed already and its life is running. A cancel
+        answer), so three times ``timeout_s`` at most (``remote.CANCEL_UNANSWERED_MAX_S``, 6 s by
+        default, which the floor of ``containing_s`` counts): the new order is signed already and
+        its life is running. A cancel
         that gets no answer is recorded and the new action goes on; the cancels that did not fit
         are left to this sender's thread. Each is sent once."""
         now = self._clock()
@@ -1620,9 +1628,10 @@ def _reached(
     """The rung a verified action reached, what its suspension counted for and its code. Any
     action but ``suspend`` reaches its own rung and has no suspension. ``suspend`` isolates
     before it suspends (ADR-016 item 5, D10): it reaches rung 1 only when it held and its answer
-    was a stop (``suspended_and_isolated``); when it held otherwise it reached rung 2, the
-    isolation, with the reason; when it failed it is rung 1 that failed. An unverified, refused
-    or unknown suspension is never rung 1 (rule 5)."""
+    was a stop (``suspended_and_isolated``) with its HPA pinned; when it held otherwise it reached
+    rung 2, the isolation, with the reason (``scale_not_pinned`` for a stop whose HPA was not
+    pinned); when it failed it is rung 1 that failed. An unverified, refused or unknown
+    suspension is never rung 1 (rule 5)."""
     rung = Rung(proposal.rung)
     if ActionName(proposal.action) is not ActionName.SUSPEND:
         return rung, None, None
@@ -1633,6 +1642,8 @@ def _reached(
     kind = classify(code)
     if kind == STOPPED:
         kind = VERIFIED if held and reached_rung_1(ok, detail, notes) else UNVERIFIED
+        if SCALE_NOT_PINNED in notes:  # a stop whose HPA could scale the workload: the reason
+            code = SCALE_NOT_PINNED
     if held and kind != VERIFIED:
         rung = Rung(int(rung) + 1)
     return rung, kind, code

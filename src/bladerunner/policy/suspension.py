@@ -11,7 +11,8 @@ The actuator runs, in this order: the pins of the controllers the order names, t
 stopper. Its answer is
 
 * ``suspended_and_isolated``: the isolation is in place and the stopper said stopped. The only
-  answer that may count for rung 1, and only when the containment checker says it held;
+  answer that may count for rung 1, and only when the containment checker says it held and no
+  ``scale_not_pinned`` is among its notes (an HPA of the scope that was not pinned);
 * ``isolated_not_suspended``: the isolation is in place; the suspension's code says why it is
   not (not achievable, unverified, refused). Rung 2 at most;
 * ``partial_isolation_not_in_place``: the isolation did not read back; no stopper was attached
@@ -33,8 +34,13 @@ ISOLATED_NOT_SUSPENDED: Final = "isolated_not_suspended"
 ISOLATION_NOT_IN_PLACE: Final = "isolation_not_in_place"
 
 SIGNAL_SENT: Final = "signal_sent"
-ISOLATION_IN_PLACE: Final = "isolation_in_place"
+# The isolation's API objects read back (the session's policy as the order's form builds it, the
+# pod's quarantine label): not that the dataplane enforces it, which the checker says (Lb9 m3).
+ISOLATION_OBJECTS_IN_PLACE: Final = "isolation_objects_in_place"
 SUSPEND_NOT_ATTEMPTED: Final = "suspend_not_attempted"
+# An HPA in the order's scope that the action could not pin: it can scale the paused Deployment
+# during the session (a pause does not stop that), so the stop is never rung 1 (Lb9 security I1).
+SCALE_NOT_PINNED: Final = "scale_not_pinned"
 
 # The suspension's codes that are a stop (``k8s.suspend.STOPPED``) or a refusal (``FAILED``).
 STOPPED_CODES: Final = frozenset({"suspend_stopped", "suspend_stopped_pid1_pause"})
@@ -81,11 +87,13 @@ def suspension_code(notes: Sequence[str]) -> str | None:
 
 def reached_rung_1(ok: bool, detail: str, notes: Sequence[str]) -> bool:
     """Whether an answer of ``suspend`` may count for rung 1: ``suspended_and_isolated`` with a
-    stop among its notes. The containment checker decides whether it held."""
+    stop among its notes and no ``scale_not_pinned``. The containment checker decides whether it
+    held."""
     return (
         ok is True
         and detail == SUSPENDED_AND_ISOLATED
         and classify(suspension_code(notes)) == STOPPED
+        and SCALE_NOT_PINNED not in notes
     )
 
 

@@ -1122,7 +1122,13 @@ def test_retrying_a_failed_signed_skip_needs_a_new_signature(
     signed_policy(tmp_path, approval_keys)
     folder = tmp_path / "policies"
     document = json.loads((folder / "policy.json").read_text(encoding="utf-8"))
-    document["signer_roles"]["security"] = [2, 3, 4, "extend_ttl"]
+    document["signer_roles"]["security"] = [
+        1,
+        2,
+        3,
+        4,
+        "extend_ttl",
+    ]  # rungs 1 and 2 alike (Lb9 I3)
     (folder / "policy.json").write_text(json.dumps(document), encoding="utf-8")
     rig = Rig(policy=load_policy(folder), keys=approval_keys)
     record = skip_to(rig, 2)

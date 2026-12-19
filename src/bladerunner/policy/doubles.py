@@ -8,11 +8,15 @@ import threading
 
 from bladerunner.policy.actuators import ActionOrder, ActionResult, GuardedActuator
 from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
-from bladerunner.policy.suspension import ISOLATION_IN_PLACE, SIGNAL_SENT, SUSPENDED_AND_ISOLATED
+from bladerunner.policy.suspension import (
+    ISOLATION_OBJECTS_IN_PLACE,
+    SIGNAL_SENT,
+    SUSPENDED_AND_ISOLATED,
+)
 
 # What the deployed actuator answers for a suspension that held (``k8s.actuator``): the spy of
 # ``suspend`` answers it too, so that a ladder of spies reaches rung 1.
-_SUSPENDED = (ISOLATION_IN_PLACE, "suspend_stopped", SIGNAL_SENT)
+_SUSPENDED = (ISOLATION_OBJECTS_IN_PLACE, "suspend_stopped", SIGNAL_SENT)
 
 
 class SpyActuator(GuardedActuator):

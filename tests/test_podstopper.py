@@ -900,7 +900,7 @@ def test_ptrace_scope_reads_the_yama_file_and_fails_closed(
     proc = tmp_path / "proc"
     yama = proc / "sys" / "kernel" / "yama"
     yama.mkdir(parents=True)
-    (yama / "ptrace_scope").write_text(text, encoding="ascii")
+    (yama / "ptrace_scope").write_bytes(text.encode("ascii"))  # as the kernel writes it
     assert stopper._ptrace_scope(str(proc)) == scope
 
 

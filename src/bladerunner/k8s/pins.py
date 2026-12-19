@@ -63,7 +63,9 @@ neither.
 
 The release of the HPA pin is refused by ``bladerunner-actuator-writes`` until the admission of
 ADR-016 item 9 exists (the granter keeps the HPA's prior behaviour in the contain Role): it answers
-``hpa_release_failed`` and a person releases it (``SECURITY.md``, runbook).
+``hpa_release_failed`` and a person releases it (``SECURITY.md``, runbook). ``suspend`` pins the
+HPA all the same (ADR-013 item 1): a pin only a person can undo is better than an HPA scaling a
+paused Deployment during the session.
 """
 
 from __future__ import annotations
@@ -113,9 +115,6 @@ HPA_RELEASE_RECORD_MISMATCH: Final = "hpa_release_record_mismatch"
 HPA_RELEASE_UNVERIFIED: Final = "hpa_release_unverified"
 HPA_RELEASE_FAILED: Final = "hpa_release_failed"
 HPA_RELEASE_NOT_APPLICABLE: Final = "hpa_release_not_applicable"
-# Not pinned by ``suspend``: the release of an HPA pin is not admitted yet (``SECURITY.md``), so
-# the action does not write a pin that only a person could undo. Neither class.
-HPA_PIN_DEFERRED: Final = "hpa_pin_deferred"
 PIN_REPLICASET_NOT_ADMITTED: Final = "pin_replicaset_not_admitted"
 PIN_REPLICASET_INEFFECTIVE_NOTREADY: Final = "pin_replicaset_ineffective_notready"
 PIN_REPLICASET_NOT_APPLICABLE: Final = "pin_replicaset_not_applicable"

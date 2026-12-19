@@ -371,9 +371,15 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     today by `bladerunner-actuator-writes`, which admits only the pin, until the admission of
     ADR-016 item 9 (the prior behaviour kept by the granter in the contain Role) exists: the verb
     answers `hpa_release_failed` (no exception, so the rest of a release goes on), and a person
-    releases it with the runbook. `pin_hpa` is not wired to `suspend` until that admission
-    exists: `suspend` answers `hpa_pin_deferred` for an HPA in its scope, and the HPA can still
-    scale the workload during the session;
+    releases it with the runbook. `suspend` pins the HPA all the same (ADR-013 item 1; ADR-016,
+    fourth amendment): measured on kind without it, an HPA scaled the paused Deployment 2 to 4
+    and 1 to 3 during the session, with new pods neither labelled nor suspended. So, until the
+    release is admitted (b12), every `suspend` on a workload with an HPA leaves an HPA pin that a
+    person removes with the runbook ("What stays in place", the HPA pin and its record), and that
+    step is manual. An HPA of the scope the action could not pin adds `scale_not_pinned`: the stop
+    still happens, and it is never recorded as rung 1. The pin does not hold a `minReplicas`
+    raised above the current count (the HPA applies the floor before its behaviour): that needs
+    rights on the HPA, like any other undoing of the containment;
   - the actuator may remove the target's quarantine label, or change its value, while it holds
     the grant: that undoes the isolation. It is no more than the `delete` it already holds on
     `br-<session>-isolate`, and it ends at revoke or at the reaper;
@@ -452,8 +458,11 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     anything (`suspend_not_achievable_<reason>`) a pod that does not share its process namespace
     (the agent would be PID 1, which ignores `SIGSTOP` from inside), has a liveness probe or any
     exec probe, does not declare its uid and gid, runs as 0 or 61000, has a live container of
-    another uid, or when the deployment does not declare `kernel.yama.ptrace_scope >= 1` (in M1
-    a setting the actuator is given, not something it reads). It waits for the container on its
+    another uid, or when the deployment does not declare `kernel.yama.ptrace_scope >= 1` (a
+    setting the actuator is given, not something it reads). The stopper reads the node's own (the
+    setting is not namespaced, and a restricted pod reads it) and, before a `stop`, signals
+    nothing when it is under 1 or unreadable (exit 11, `suspend_not_achievable_ptrace_scope`):
+    a wrong declaration fails closed. It waits for the container on its
     own clock (`STOPPER_WAIT_S`, 15 s) and reads its exit code: only 0, and 7 in a pod that shares
     its namespace (PID 1 is then the pause process), are `suspend_stopped*`; a container that did
     not end or start in time, or any other code, never is. "Stopped" is what the stopper saw when
@@ -478,9 +487,16 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     label, which the actuator itself may set to any session: a compromised actuator can therefore
     keep adding stoppers to the pod it holds, always one live at a time and in the same shape,
     which grows that pod's spec; the bound of three per session holds the product's actuator only;
-  - the order inside rung 1 (TASK-016 b9, ADR-016 item 5, D10): `suspend` pins, isolates, reads
-    the isolation back (the session's policy as the order's form builds it, the pod with the
-    session's quarantine label and no deletion under way) and only then attaches the stopper. An
+  - the order inside rung 1 (TASK-016 b9, ADR-016 item 5, D10): `suspend` pins (the Deployment,
+    the HPA, the ReplicaSet's declaration), isolates, reads the isolation back (the session's
+    policy as the order's form builds it, the pod with the session's quarantine label and no
+    deletion under way) and only then attaches the stopper. The read back is of API objects
+    (`isolation_objects_in_place`): it does not say that Calico programmed the dataplane or that no
+    policy is evaluated before ours, which is the checker's (b11). The pod is read before any pin,
+    so a scope that fails its check writes nothing; a pin refused afterwards for its own object
+    (recreated since the check) is that pin's failure and the pod is still isolated. If the action
+    ends with an error after a pin, its answer keeps the pins' notes, prior values included, for
+    the release. An
     isolation that is not in place stops before any stopper (`partial_isolation_not_in_place`,
     `suspend_not_attempted`). The answer is `suspended_and_isolated` only when the stopper said
     stopped, and the engine records rung 1 only for that answer and a check that held; any other
@@ -496,8 +512,10 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     pod before it counts a resume. Rungs 1 and 2 have the same authority: the loader refuses a
     policy that signs, or asks two persons for, one of them and not the other, and the rule that
     no rung is empty and no action moves down keeps `suspend` at rung 1 and `isolate_network` at
-    rung 2. A policy's `containing_s` must be at least 42 s, over the engine's 41 s wait for
-    `suspend` (loader and schema), or the session would abort while its actuator still works;
+    rung 2; a signer role that lists one of rungs 1 and 2 and not the other is refused too. A
+    policy's `containing_s` must be at least 50 s (loader and schema): the cancels of earlier
+    orders (6 s at most), the engine's 41 s wait for `suspend` and 3 s of margin, or the session
+    would abort while its actuator still works and lose `signal_sent` and the pins' prior values;
   - the sensor's admission is two policies (the Lb8 fix round): `bladerunner-sensor-attach` has no
     parameter, matches the controller only, and pins the sensor's whole shape;
     `bladerunner-sensor-target` takes the observe RoleBinding as a parameter, checks the
