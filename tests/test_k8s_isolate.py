@@ -337,6 +337,10 @@ def test_the_policy_is_created_only_after_the_rights_and_scope_checks() -> None:
 def test_outcome_notes_are_bounded_codes() -> None:
     assert Outcome(True, "x", ("a_b",)).notes == ("a_b",)
     assert Outcome(True, "x").notes == ()
-    for notes in (("Bad",), ("a", "a"), tuple(f"n{i}" for i in range(9)), ["a"]):
+    from bladerunner.k8s.actuator import MAX_NOTES
+
+    assert MAX_NOTES == 16  # a suspend: the pins, the isolation and the stop (b9)
+    too_many = tuple(f"n{i}" for i in range(MAX_NOTES + 1))
+    for notes in (("Bad",), ("a", "a"), too_many, ["a"]):
         with pytest.raises(ValueError):
             Outcome(True, "x", notes)  # type: ignore[arg-type]

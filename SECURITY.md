@@ -339,8 +339,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     created unlabelled and labelled later): the isolation's verification and its release must
     identify the policy by its exact spec, and a release must fail visibly if the label is gone;
   - `isolate_network` does not pin: a rollout gives pods of a new template hash that neither form
-    covers. The pins of `suspend` (ADR-016 item 5, rung 1) cover it, and the engine does not send
-    `isolate_network` on its own yet;
+    covers. The Deployment pin of `suspend` (ADR-016 item 5, rung 1) covers it; after a rung 1
+    that held, the next step named is `isolate_network` again, which finds the isolation in
+    place;
   - the pins (`k8s/pins.py`, measured on kind, K9): a paused Deployment held a template change
     and a pinned HPA a scale-down made by the administrator, while the control Deployment lost its
     pods to each. They do not hold a change of `spec.replicas` by hand or another autoscaler;
@@ -355,8 +356,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   - each pin records the prior value in the annotation `bladerunner.io/pin-<session>` of the
     object, which anyone with rights on that object can write, before the pin too (the session id
     is in the sensor's name). The record is never trusted: a pin that writes answers the prior
-    value it read (`*_pinned`), for the session's evidence (the engine's wiring to the evidence
-    comes with `suspend`, and must keep the prior value of the first `*_pinned`); a pin that finds
+    value it read (`*_pinned`), for the session's evidence: `suspend` writes it as a note of
+    `action_finished` (`deployment_prior_paused` or `deployment_prior_unpaused`), and the release
+    must take it from the first `action_finished` that has one; a pin that finds
     the record and the object pinned answers `*_pin_present` with no prior value, since the record
     may not be the session's. A release takes the prior value from its caller, and a record that
     disagrees with it, or none while the object is still pinned, stops the release with
@@ -370,7 +372,8 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     ADR-016 item 9 (the prior behaviour kept by the granter in the contain Role) exists: the verb
     answers `hpa_release_failed` (no exception, so the rest of a release goes on), and a person
     releases it with the runbook. `pin_hpa` is not wired to `suspend` until that admission
-    exists;
+    exists: `suspend` answers `hpa_pin_deferred` for an HPA in its scope, and the HPA can still
+    scale the workload during the session;
   - the actuator may remove the target's quarantine label, or change its value, while it holds
     the grant: that undoes the isolation. It is no more than the `delete` it already holds on
     `br-<session>-isolate`, and it ends at revoke or at the reaper;
@@ -475,6 +478,26 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     label, which the actuator itself may set to any session: a compromised actuator can therefore
     keep adding stoppers to the pod it holds, always one live at a time and in the same shape,
     which grows that pod's spec; the bound of three per session holds the product's actuator only;
+  - the order inside rung 1 (TASK-016 b9, ADR-016 item 5, D10): `suspend` pins, isolates, reads
+    the isolation back (the session's policy as the order's form builds it, the pod with the
+    session's quarantine label and no deletion under way) and only then attaches the stopper. An
+    isolation that is not in place stops before any stopper (`partial_isolation_not_in_place`,
+    `suspend_not_attempted`). The answer is `suspended_and_isolated` only when the stopper said
+    stopped, and the engine records rung 1 only for that answer and a check that held; any other
+    suspension (not achievable, unverified, refused, unknown, cut) is recorded at rung 2, the
+    isolation, with its reason (`containment_verified` carries `isolation`, `suspension`,
+    `suspension_reason` and `next`). The session refuses any other pairing of rung and
+    suspension. A pin that fails is recorded and does not stop the isolation. The read back is
+    the actuator's, through the API: whether the containment held is the checker's (b11). A
+    stopper the agent stopped can still signal for up to `MAX_AGE_S` after its own start, which
+    may come after the actuator gave up on it: so `action_finished` of a `suspend` carries
+    `signal_sent`, true whenever a stopper may have run (an exit 8 and a timeout included, and
+    any answer the engine did not get whole), and the release (b12) sends `cont` and re-reads the
+    pod before it counts a resume. Rungs 1 and 2 have the same authority: the loader refuses a
+    policy that signs, or asks two persons for, one of them and not the other, and the rule that
+    no rung is empty and no action moves down keeps `suspend` at rung 1 and `isolate_network` at
+    rung 2. A policy's `containing_s` must be at least 42 s, over the engine's 41 s wait for
+    `suspend` (loader and schema), or the session would abort while its actuator still works;
   - the sensor's admission is two policies (the Lb8 fix round): `bladerunner-sensor-attach` has no
     parameter, matches the controller only, and pins the sensor's whole shape;
     `bladerunner-sensor-target` takes the observe RoleBinding as a parameter, checks the

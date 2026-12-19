@@ -38,11 +38,14 @@ not believed unless a write returned: the outcome is the refusal's.
 A hook may return an ``Outcome`` with up to ``MAX_NOTES`` distinct note codes, which the answer
 carries; a partial or ``canceled_partial`` outcome keeps them, a clean refusal has none.
 
-``IsolateActuator`` is the deployed action, ``isolate_network`` (rung 2, ADR-016 item 5): it
-creates the session's isolation policy in the order's form through ``ScopedCluster.isolate`` and
-then sets the quarantine label. Its notes say what it applied and that the isolation is not
-verified. ``QuarantineLabelActuator`` (the label alone) is kept for the tests and is not
-deployed. Suspend (rung 1) is not wired yet.
+``IsolateActuator`` is ``isolate_network`` (rung 2, ADR-016 item 5): it creates the session's
+isolation policy in the order's form through ``ScopedCluster.isolate`` and then sets the
+quarantine label. Its notes say what it applied and that the isolation is not verified.
+``ContainActuator``, the deployed one, runs that action and ``suspend`` (rung 1, D10): the pins,
+the same isolation, its read back, and only then the stopper (``k8s.suspend``), with the
+settings the deployment declares (``SuspendSettings``: the stopper image by digest, the nodes'
+``ptrace_scope``), without which it does not start. ``QuarantineLabelActuator`` (the label
+alone) is kept for the tests and is not deployed.
 
 ``make_server`` is the receiver (``k8s.receiver``): plain HTTP from the standard library,
 ``POST /v1/orders`` with the envelope as the body, inside the cluster behind a ``NetworkPolicy``
@@ -63,6 +66,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Final
 
+import bladerunner.k8s.pins as pin_verbs
+import bladerunner.k8s.suspend as stopper
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, Unprocessable
 from bladerunner.k8s.contain import (
     ActionRefused,
@@ -90,9 +95,15 @@ from bladerunner.k8s.receiver import (
     OrderServer,
     make_order_server,
 )
+from bladerunner.k8s.suspend import (
+    SUSPEND_NOT_APPLICABLE,
+    SuspendSettings,
+    suspend_sigstop_result,
+)
 from bladerunner.policy.capability import (
     CANCEL_ACTION,
     KIND_ACT,
+    SUSPEND_ACTION,
     WIDE,
     Order,
     OrderKey,
@@ -100,6 +111,15 @@ from bladerunner.policy.capability import (
     OrderTarget,
     OrderVerifier,
     action_deadline_s,
+)
+from bladerunner.policy.suspension import (
+    ISOLATED_NOT_SUSPENDED,
+    ISOLATION_IN_PLACE,
+    ISOLATION_NOT_IN_PLACE,
+    SIGNAL_SENT,
+    STOPPED_CODES,
+    SUSPEND_NOT_ATTEMPTED,
+    SUSPENDED_AND_ISOLATED,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,7 +132,7 @@ DECISION_RETENTION_S: Final = 600
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DETAIL_MAX: Final = 64
-MAX_NOTES: Final = 8
+MAX_NOTES: Final = 16  # a suspend: five of the pins, five of the isolation, its stop
 _PARTIAL: Final = "partial_"  # a failure after a write: the cluster may be changed
 DEADLINE_EXCEEDED: Final = "deadline_exceeded"
 ORDER_EXPIRED: Final = "order_expired"
@@ -166,6 +186,9 @@ class KubernetesActuator:
     """
 
     actions: ClassVar[frozenset[str]] = frozenset()
+    # Whether the actuator attaches the stopper for ``suspend``: then it does not start without
+    # the settings the deployment declares (``SuspendSettings``).
+    stops: ClassVar[bool] = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -180,10 +203,16 @@ class KubernetesActuator:
         *,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
+        suspend: SuspendSettings | None = None,
     ) -> None:
         actions = type(self).actions
         if type(actions) is not frozenset or not actions or CANCEL_ACTION in actions:
             raise ValueError("an actuator names the actions it executes, never cancel")
+        if suspend is not None and type(suspend) is not SuspendSettings:
+            raise ValueError("suspend must be SuspendSettings")
+        if type(self).stops and (SUSPEND_ACTION not in actions or suspend is None):
+            raise ValueError("an actuator that attaches the stopper needs its SuspendSettings")
+        self.__suspend = suspend
         self.__client = client
         self.__verifier = OrderVerifier(
             key,
@@ -197,6 +226,11 @@ class KubernetesActuator:
         self.__lock = threading.Lock()
         self.__decisions: dict[tuple[str, str], _Decision] = {}
         self._max_decisions = MAX_DECISIONS
+
+    @property
+    def suspend_settings(self) -> SuspendSettings | None:
+        """What the deployment declared for ``suspend``; None for an actuator without it."""
+        return self.__suspend
 
     def perform(self, envelope: bytes) -> Outcome:
         """Verify ``envelope`` and carry out its order. Never raises for what it is sent."""
@@ -370,27 +404,135 @@ class IsolateActuator(KubernetesActuator):
     actions = frozenset({ISOLATE_NETWORK})
 
     def _run(self, order: Order, cluster: ScopedCluster) -> Outcome:
-        isolation = order.isolation
-        wide = isolation is not None and isolation.form == WIDE
-        status = cluster.read_pod().get("status")
-        phase = status.get("phase") if type(status) is dict else None
-        ended = phase in ENDED_PHASES
-        if ended and not wide:
-            return Outcome(False, TARGET_ENDED)
-        made = cluster.isolate()
-        applied = [
-            ISOLATION_POLICY_APPLIED if made == "created" else ISOLATION_POLICY_ALREADY_PRESENT
-        ]
-        tail = (ESTABLISHED_CONNECTIONS_MAY_PERSIST, ISOLATION_NOT_VERIFIED)
+        return _isolate(order, cluster)
+
+
+def _isolate(order: Order, cluster: ScopedCluster) -> Outcome:
+    """``isolate_network``, as ``IsolateActuator`` describes it."""
+    isolation = order.isolation
+    wide = isolation is not None and isolation.form == WIDE
+    status = cluster.read_pod().get("status")
+    phase = status.get("phase") if type(status) is dict else None
+    ended = phase in ENDED_PHASES
+    if ended and not wide:
+        return Outcome(False, TARGET_ENDED)
+    made = cluster.isolate()
+    applied = [ISOLATION_POLICY_APPLIED if made == "created" else ISOLATION_POLICY_ALREADY_PRESENT]
+    tail = (ESTABLISHED_CONNECTIONS_MAY_PERSIST, ISOLATION_NOT_VERIFIED)
+    if ended:
+        notes = (*applied, TARGET_ENDED, LABEL_NOT_APPLICABLE, *tail)
+        return Outcome(True, ISOLATION_APPLIED, notes)
+    try:
+        _label(order, cluster)
+    except Exception:  # noqa: BLE001 - the policy is there: the action is partial
+        failed = PARTIAL_LABEL_FAILED_ISOLATED if wide else PARTIAL_LABEL_FAILED_NOT_ISOLATED
+        return Outcome(False, failed, (*applied, *tail))
+    return Outcome(True, ISOLATION_APPLIED, (*applied, QUARANTINE_LABEL_APPLIED, *tail))
+
+
+class ContainActuator(KubernetesActuator):
+    """The deployed actuator: ``isolate_network`` (rung 2), as ``IsolateActuator`` runs it, and
+    ``suspend`` (rung 1; ADR-013 item 1, ADR-016 item 5, D10), which runs, in this order:
+
+    1. the pins of the controllers the order's scope names (``k8s.pins``): the Deployment
+       paused and the ReplicaSet's declaration (it is never written). Each answers a code and,
+       once pinned, its prior value as a note (``pins.prior_note``) for the release. The HPA is
+       not pinned while the release of its pin is not admitted (``hpa_pin_deferred``,
+       ``SECURITY.md``). A pin that fails is recorded (``*_pin_failed``) and does not stop the
+       isolation; a refusal of ``ScopedCluster`` (the scope, the rights) stops everything;
+    2. the isolation, exactly as ``isolate_network``. If it fails (a label that did not land, an
+       ended target in the narrow form), the answer is that failure with
+       ``suspend_not_attempted``: no stopper is attached to a pod that is not isolated;
+    3. the isolation read back: the session's policy as the order's form builds it
+       (``ScopedCluster.isolation_held``) and the target pod with the quarantine label of the
+       session and no deletion under way. Otherwise ``partial_isolation_not_in_place``, with
+       ``isolation_not_verified`` and ``suspend_not_attempted``. Once read back, the note is
+       ``isolation_in_place`` instead of ``isolation_not_verified``. An ended target in the wide
+       form has no label to read: its policy alone is read back, and it is not suspended
+       (``suspend_not_applicable``);
+    4. the stopper (``k8s.suspend.suspend_sigstop_result``) with the deployment's settings. Its
+       code is a note, and ``signal_sent`` follows whenever a stopper may have run.
+
+    The answer is ``suspended_and_isolated`` when the stopper said stopped, and
+    ``isolated_not_suspended`` otherwise (not achievable, unverified, refused): the isolation is
+    in place either way, and the engine counts it for rung 2 (``policy.suspension``)."""
+
+    actions = frozenset({ISOLATE_NETWORK, SUSPEND_ACTION})
+    stops = True
+
+    def _run(self, order: Order, cluster: ScopedCluster) -> Outcome:
+        if order.action == SUSPEND_ACTION:
+            return self._suspend(order, cluster)
+        return _isolate(order, cluster)
+
+    def _suspend(self, order: Order, cluster: ScopedCluster) -> Outcome:
+        settings = self.suspend_settings
+        assert settings is not None  # nosec B101 - the constructor requires it for this class
+        pinned = _pins(order, cluster)
+        isolated = _isolate(order, cluster)
+        found = tuple(n for n in isolated.notes if n != ISOLATION_NOT_VERIFIED)
+        if not isolated.ok:
+            notes = (*pinned, *isolated.notes, SUSPEND_NOT_ATTEMPTED)
+            return Outcome(False, isolated.detail, notes)
+        ended = TARGET_ENDED in isolated.notes
+        if not _in_place(order, cluster, ended=ended):
+            notes = (*pinned, *found, ISOLATION_NOT_VERIFIED, SUSPEND_NOT_ATTEMPTED)
+            return Outcome(False, ISOLATION_NOT_IN_PLACE, notes)
         if ended:
-            notes = (*applied, TARGET_ENDED, LABEL_NOT_APPLICABLE, *tail)
-            return Outcome(True, ISOLATION_APPLIED, notes)
+            notes = (*pinned, *found, ISOLATION_IN_PLACE, SUSPEND_NOT_APPLICABLE)
+            return Outcome(True, ISOLATED_NOT_SUSPENDED, notes)
+        result = suspend_sigstop_result(
+            cluster,
+            order.session_id,
+            image=settings.stopper_image,
+            ptrace_scope_declared=settings.ptrace_scope_declared,
+            wait_s=stopper.STOPPER_WAIT_S,
+        )
+        signal = (SIGNAL_SENT,) if result.signal_sent else ()
+        notes = (*pinned, *found, ISOLATION_IN_PLACE, result.code, *signal)
+        detail = SUSPENDED_AND_ISOLATED if result.code in STOPPED_CODES else ISOLATED_NOT_SUSPENDED
+        return Outcome(True, detail, notes)
+
+
+def _pins(order: Order, cluster: ScopedCluster) -> tuple[str, ...]:
+    """Step 1 of ``ContainActuator``'s ``suspend``: each pin's code and its prior value."""
+    scope = order.scope
+    steps: list[tuple[Callable[[ScopedCluster, str], pin_verbs.PinResult], str]] = []
+    if scope is not None and scope.deployment is not None:
+        steps.append((pin_verbs.pin_deployment, pin_verbs.DEPLOYMENT_PIN_FAILED))
+    if scope is not None and scope.replicaset is not None:
+        steps.append((pin_verbs.pin_replicaset, pin_verbs.PIN_REPLICASET_NOT_READ))
+    notes: list[str] = []
+    if scope is not None and scope.hpa is not None:
+        # Not pinned until its release is admitted (ADR-016 item 9; SECURITY.md): declared.
+        notes.append(pin_verbs.HPA_PIN_DEFERRED)
+    for pin, failed in steps:
         try:
-            _label(order, cluster)
-        except Exception:  # noqa: BLE001 - the policy is there: the action is partial
-            failed = PARTIAL_LABEL_FAILED_ISOLATED if wide else PARTIAL_LABEL_FAILED_NOT_ISOLATED
-            return Outcome(False, failed, (*applied, *tail))
-        return Outcome(True, ISOLATION_APPLIED, (*applied, QUARANTINE_LABEL_APPLIED, *tail))
+            result = pin(cluster, order.session_id)
+        except KubeError:  # a lost answer: recorded, and the isolation goes on
+            result = pin_verbs.PinResult(failed, None)
+        notes.append(result.code)
+        prior = pin_verbs.prior_note(result)
+        if prior is not None:
+            notes.append(prior)
+    return tuple(notes)
+
+
+def _in_place(order: Order, cluster: ScopedCluster, *, ended: bool) -> bool:
+    """Step 3: the policy as the order's form builds it and, unless the target ended, the pod
+    with the session's quarantine label and no deletion under way. A failed read is False."""
+    try:
+        if not cluster.isolation_held():
+            return False
+        if ended:
+            return True
+        metadata = cluster.read_pod().get("metadata")
+    except (ActionRefused, KubeError):
+        return False
+    if type(metadata) is not dict or metadata.get("deletionTimestamp") is not None:
+        return False
+    labels = metadata.get("labels")
+    return type(labels) is dict and labels.get(QUARANTINE_LABEL) == order.session_id
 
 
 def make_server(

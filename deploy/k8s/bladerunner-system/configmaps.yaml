@@ -89,7 +89,7 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-actuator-config-23ca3a0348
+  name: bladerunner-actuator-config-eb2a3758af
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
@@ -99,5 +99,7 @@ data:
     {
       "k_act_file": "/etc/bladerunner/keys/act/k_act",
       "listen_host": "0.0.0.0",
-      "listen_port": 8080
+      "listen_port": 8080,
+      "stopper_image": "bladerunner-pod-stopper@sha256:3f5a255e91c60e637552ba29495f1c25440c1f4b790ef33245f9a2d50d52b6cc",
+      "ptrace_scope": 1
     }

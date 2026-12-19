@@ -218,7 +218,7 @@ class ScopedCluster:
 
     Its two attributes are the checked calls themselves: there is no unchecked one to reach."""
 
-    __slots__ = ("_attach_stopper", "_isolate", "_read", "_write")
+    __slots__ = ("_attach_stopper", "_isolate", "_isolation_held", "_read", "_write")
 
     def __init__(
         self,
@@ -387,7 +387,18 @@ class ScopedCluster:
                 return "present"
             return "created"
 
+        def isolation_held() -> bool:
+            wanted = isolation_policy(order.session_id, namespace, isolation)
+            check(PART_POD)  # done by then: the order's scope was checked before any write
+            proceed(False)
+            try:
+                found = client.get(f"{policies_path(namespace)}/{policy_name(order.session_id)}")
+            except NotFound:
+                return False
+            return same_policy(found, wanted)
+
         self._isolate = isolate
+        self._isolation_held = isolation_held
         self._attach_stopper = attach_stopper
         self._read = read
         self._write = write
@@ -430,3 +441,8 @@ class ScopedCluster:
         is there. Another policy under that name is ``isolation_policy_differs``, never
         overwritten. The object is built here: the hook chooses neither its name nor its spec."""
         return self._isolate()
+
+    def isolation_held(self) -> bool:
+        """Read the session's isolation policy back: True when it is there as the order's form
+        builds it, False when it is not there or is another. A failed read raises."""
+        return self._isolation_held()

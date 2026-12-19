@@ -22,7 +22,9 @@ cluster (``kind load image-archive``), which keeps the manifest digest. ``--stop
 pod stopper image (``deploy/images/pod-stopper``, TASK-016) the same way and prints its digest;
 with ``--write-policy`` it writes ``bladerunner-pod-stopper@<digest>`` into the ``stopperImage``
 variable of ``vap-stopper-attach.yaml`` (the only image a suspend container may run, ADR-016 item
-6) and nothing else, and with ``--kind-load`` it loads it only if that is the pinned digest.
+6) and into the actuator's ``stopper_image`` (``configmaps.yaml``), the image it attaches, and
+renames the ConfigMaps for their content; with ``--kind-load`` it loads it only if that is the
+pinned digest.
 Standard library only;
 anything unexpected fails closed with a non-zero exit.
 """
@@ -155,6 +157,31 @@ def with_config_image(text: str, digest: str) -> str:
         out.append(line)
     if not found:
         raise ValueError("the config names no sensor image")
+    return "".join(out)
+
+
+_STOPPER_CONFIG_LINE = re.compile(
+    r'^(?P<head>\s*"stopper_image": ")'
+    + re.escape(STOPPER_IMAGE)
+    + r'@sha256:[0-9a-f]{64}(?P<tail>".*)$'
+)
+
+
+def with_actuator_stopper_image(text: str, digest: str) -> str:
+    """``text`` (the ConfigMaps) with the actuator's ``stopper_image`` set to
+    ``STOPPER_IMAGE@digest``."""
+    if not _DIGEST.match(digest):
+        raise ValueError(f"bad digest: {digest!r}")
+    out, found = [], False
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        match = _STOPPER_CONFIG_LINE.match(body)
+        if match:
+            found = True
+            line = f"{match['head']}{STOPPER_IMAGE}@{digest}{match['tail']}{line[len(body) :]}"
+        out.append(line)
+    if not found:
+        raise ValueError("the config names no stopper image")
     return "".join(out)
 
 
@@ -291,7 +318,8 @@ def _build_stopper(archive: Path | None, write_policy: bool, cluster: str | None
             if write_policy:
                 text = STOPPER_VAP.read_bytes().decode("utf-8")
                 written = with_policy_image(text, digest, STOPPER_IMAGE)
-                STOPPER_VAP.write_text(written, encoding="utf-8", newline="")
+                config = with_actuator_stopper_image(CONFIG.read_bytes().decode("utf-8"), digest)
+                write_config_names(SYSTEM, {STOPPER_VAP.name: written, CONFIG.name: config})
             if cluster:
                 text = STOPPER_VAP.read_bytes().decode("utf-8")
                 require_pinned(digest, text, STOPPER_IMAGE)

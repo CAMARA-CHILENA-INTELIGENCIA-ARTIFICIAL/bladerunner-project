@@ -24,6 +24,7 @@ MAX_CONFIG_BYTES: Final = 64 * 1024
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _HOST: Final = re.compile(r"^[A-Za-z0-9.:-]{1,253}$")
 _SENSOR_IMAGE: Final = re.compile(r"^bladerunner-pod-sensor@sha256:[0-9a-f]{64}$")
+_STOPPER_IMAGE: Final = re.compile(r"^bladerunner-pod-stopper@sha256:[0-9a-f]{64}$")
 # The longest CCHIA passes the engine's configuration admits (ADR-017 items 4 and 5): the channel's
 # deadlines (``controller.operator``, ``controller.ctl``) are sized from them.
 MAX_BEFORE_DEADLINE_S: Final = 20.0
@@ -116,6 +117,18 @@ def _host(value: object, name: str) -> str:
 def _sensor_image(value: object, name: str) -> str:
     if type(value) is not str or not _SENSOR_IMAGE.fullmatch(value):
         raise ConfigError(f"{name} must be bladerunner-pod-sensor@sha256:<digest>")
+    return value
+
+
+def _stopper_image(value: object, name: str) -> str:
+    if type(value) is not str or not _STOPPER_IMAGE.fullmatch(value):
+        raise ConfigError(f"{name} must be bladerunner-pod-stopper@sha256:<digest>")
+    return value
+
+
+def _ptrace_scope(value: object, name: str) -> int:
+    if type(value) is not int or not 0 <= value <= 3:
+        raise ConfigError(f"{name} must be the nodes' kernel.yama.ptrace_scope, 0 to 3")
     return value
 
 
@@ -307,12 +320,21 @@ class GranterSettings(_Settings):
 
 @dataclass(frozen=True)
 class ActuatorSettings(_Settings):
+    """The actuator process. For ``suspend`` (rung 1) the deployment declares the stopper image
+    by digest, the one ``bladerunner-stopper-attach`` admits, and its nodes'
+    ``kernel.yama.ptrace_scope``, which the actuator cannot read (ADR-016 item 6): both required,
+    so an actuator without them does not start."""
+
     k_act_file: str
     listen_host: str
     listen_port: int
+    stopper_image: str
+    ptrace_scope: int
 
     _CHECKS: ClassVar[dict[str, Any]] = {
         "k_act_file": _absolute,
         "listen_host": _host,
         "listen_port": _port,
+        "stopper_image": _stopper_image,
+        "ptrace_scope": _ptrace_scope,
     }

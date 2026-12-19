@@ -18,8 +18,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `bladerunner-stopper-attach`, which `deploy/kind/up.sh` applies and checks;
   `scripts/build_images.py --stopper` now also writes the stopper digest into that policy
   (`--write-policy`) and loads it into kind (`--kind-load`). On kind: K6, K7 and K19
-  (`tests/integration/test_suspend_kind.py`). Not wired into the engine yet: the action `suspend`
-  (pins, isolation, then this verb) comes next.
+  (`tests/integration/test_suspend_kind.py`). Wired into the action `suspend` by b9 (below).
 - The suspend fix round (Lb8 reviews): the stopper refuses to signal once it is older than
   `MAX_AGE_S` (10 s, by its start time against `/proc/uptime`) or cannot tell its age, with the new
   exit code 10 (`suspend_stopper_stale`), so a stopper the suspect stopped and a resume woke no
@@ -30,6 +29,23 @@ Versioning: [Semantic Versioning](https://semver.org/).
   life (`SUSPEND_ORDER_TTL_S`, 50 s); the other actions keep 20 s, 26 s and 30 s.
   `ScopedCluster.attach_stopper` takes attempts 1 to 3 only, and precondition 7 leaves out a
   `br-sensor-*` container only when it runs as the sensor's uid and gid.
+- The action `suspend` of rung 1 (TASK-016 b9, ADR-016 item 5, D10): `ContainActuator`, the
+  deployed actuator, runs `isolate_network` and `suspend`, which pins the Deployment (its prior
+  value as a note, `deployment_prior_*`; the HPA pin is deferred, `hpa_pin_deferred`, until its
+  release is admitted), isolates, reads the isolation back (`ScopedCluster.isolation_held` and the
+  pod's quarantine label) and only then attaches the stopper. It answers `suspended_and_isolated`
+  or `isolated_not_suspended` with the suspension's code, and `partial_isolation_not_in_place`
+  with no stopper; `signal_sent` follows whenever a stopper may have run, an exit 8 and a timeout
+  included (`suspend_sigstop_result`). The engine records the rung reached
+  (`policy/suspension.py`): rung 1 only for a stop and a check that held, rung 2 for any other
+  suspension that held, with `isolation`, `suspension`, `suspension_reason` and `next` (the
+  idempotent rung 2) in `containment_verified`, and `signal_sent` in the `action_finished` of a
+  `suspend`; the session refuses any other pairing. `VerificationResult` gains `suspension` and
+  `next_step`. The actuator's config declares `stopper_image` (by digest, the one
+  `bladerunner-stopper-attach` pins) and `ptrace_scope` (0 to 3), both required;
+  `scripts/build_images.py --stopper --write-policy` writes the digest into both. The loader
+  refuses a policy that gives rungs 1 and 2 different authority and a `containing_s` under 42 s
+  (over the 41 s wait for `suspend`; the schema too). Notes per answer: up to 16.
 - CCHIA inside deployed sessions (TASK-034, ADR-017): the lifecycle event `close` from
   `observing`, which runs the CCHIA after-pass; the engine's before-pass outside the registry's
   lock, bounded by the TTL; an after-pass bounded by the remaining TTL (`ttl_short`) and killed by

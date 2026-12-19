@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """``bladerunner-actuator``: its own Deployment; the ``K_act`` receiver (``k8s.actuator``), with
-the ``isolate_network`` action (``IsolateActuator``). The only module that builds the k8s
-actuator."""
+the actions of rungs 1 and 2, ``suspend`` and ``isolate_network`` (``ContainActuator``), and the
+stopper settings its configuration declares. The only module that builds the k8s actuator."""
 
 from __future__ import annotations
 
@@ -13,8 +13,9 @@ from pathlib import Path
 from bladerunner.controller.files import load_order_key
 from bladerunner.controller.processes import ClientFactory, HttpRuntime, _main, in_cluster_client
 from bladerunner.controller.settings import ActuatorSettings
-from bladerunner.k8s.actuator import IsolateActuator
+from bladerunner.k8s.actuator import ContainActuator
 from bladerunner.k8s.actuator import make_server as actuator_server
+from bladerunner.k8s.suspend import SuspendSettings
 from bladerunner.policy.capability import ACTUATOR_CLIENT_TIMEOUT_S, OrderKey
 
 
@@ -32,7 +33,10 @@ def build_actuator(
         client = in_cluster_client(env, timeout_s=ACTUATOR_CLIENT_TIMEOUT_S)
     else:
         client = client_factory(env)
-    actuator = IsolateActuator(client, key)
+    stopper = SuspendSettings(
+        stopper_image=settings.stopper_image, ptrace_scope=settings.ptrace_scope
+    )
+    actuator = ContainActuator(client, key, suspend=stopper)
     return HttpRuntime(actuator_server(actuator, (settings.listen_host, settings.listen_port)))
 
 

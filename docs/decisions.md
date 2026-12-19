@@ -1935,8 +1935,13 @@ later resume woke it; it then ran a whole stop, and the agent stayed stopped
 after the release, whose exit 0 said otherwise. Before each signal the stopper
 now reads its own age (its start time against `/proc/uptime`, so time stopped
 counts) and, past 10 s or when it cannot tell, signals nothing and exits 10. Ten
-seconds is twice its passes' bound and under the actuator's 15 s wait, so no
-stopper the actuator has given up on can signal. A resume's exit 0 counts as
+seconds is twice its passes' bound and under the actuator's 15 s wait. That
+bounds a stopper's signals to its first 10 s from its own start, not from the
+attach: one that starts late (an image slow to start, a node under load) can
+still signal for up to 10 s after the actuator gave up on it. So the actuator
+says `signal_sent` on every result after which a stopper may have run, a
+timeout included, and the release re-reads the pod before it counts a resume
+(below). A resume's exit 0 counts as
 `resume_unverified` only once no `br-stop-*` of the pod is left that has not
 ended; until then it is `resume_stopper_live`, a step not done.
 
@@ -1945,7 +1950,9 @@ ended; until then it is `resume_stopper_live`, a step not done.
 the stopper's whole wait, which the suspect can force by stopping the stopper:
 it gets 35 s, the ordinary 20 s and the 15 s wait, with an engine wait of 41 s
 and an order life of 50 s, in the same relation as every other action's 20 s,
-26 s and 30 s. The other actions keep theirs.
+26 s and 30 s. The other actions keep theirs. A policy's `containing_s` must
+outlast that wait, or the session would abort while its actuator still works:
+the loader and the policy schema refuse one under 42 s (TASK-016, b9).
 
 ## ADR-017: CCHIA inside deployed sessions
 

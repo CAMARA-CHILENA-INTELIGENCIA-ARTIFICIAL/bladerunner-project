@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import stat
 import struct
@@ -52,6 +53,7 @@ from bladerunner.hunt.proposals import (
 )
 from bladerunner.hunt.session import LABEL, MAX_EXTENSIONS
 from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
+from bladerunner.policy.remote import SUSPEND_WAIT_S
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_REPORTED_ERRORS = 3
@@ -62,6 +64,13 @@ MAX_DECLARED_CORROBORATIONS: Mapping[Rung, int] = MappingProxyType(
     {Rung.SUSPEND: 0, Rung.ISOLATE: 0}
 )
 MUST_BE_SIGNED = frozenset({int(Rung.REVOKE), int(Rung.TERMINATE)})
+# Rung 1's action isolates before it suspends and counts for rung 2 when it does not suspend
+# (ADR-016 item 5): the two rungs need the same authority, signed or not, one person or two.
+SAME_AUTHORITY = frozenset({int(Rung.SUSPEND), int(Rung.ISOLATE)})
+# The containing deadline must outlast the engine's longest wait for an action, ``suspend``'s
+# (``policy.remote.SUSPEND_WAIT_S``): a shorter one would abort the session while its actuator
+# still works (Lb8 review R1).
+MIN_CONTAINING_S = math.ceil(SUSPEND_WAIT_S) + 1
 ROLES = ("operator", "security")
 SIGNERS_FILE = "allowed_signers"
 JSON_FILES = {
@@ -251,8 +260,9 @@ def _deadlines(document: Any, name: str) -> dict[str, timedelta]:
     table = _table(document, "deadlines", name, dict)
     if set(table) != {"containing_s", "verifying_s"}:
         raise PolicyError(f"{name}: deadlines must be containing_s and verifying_s")
+    floors = {"containing_s": MIN_CONTAINING_S, "verifying_s": 1}
     return {
-        key: timedelta(seconds=_whole(table[key], 1, MAX_DEADLINE_S, key, name))
+        key: timedelta(seconds=_whole(table[key], floors[key], MAX_DEADLINE_S, key, name))
         for key in ("containing_s", "verifying_s")
     }
 
@@ -347,6 +357,9 @@ def load_policy(directory: Path) -> Policy:
     two_person = _rungs(_get(policy_json, "two_person_rungs", name), "two_person_rungs", name)
     if not MUST_BE_TWO_PERSON <= two_person:
         raise PolicyError(f"{name}: two_person_rungs must include rung 4")
+    for key, rungs in (("signature_required_rungs", required), ("two_person_rungs", two_person)):
+        if len(rungs & SAME_AUTHORITY) == 1:
+            raise PolicyError(f"{name}: {key} must list rungs 1 and 2 both or neither")
     validity = timedelta(
         seconds=_whole(
             _get(policy_json, "approval_validity_s", name),

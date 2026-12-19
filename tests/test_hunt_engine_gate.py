@@ -651,6 +651,10 @@ def test_containment_verified_is_written_before_the_choice() -> None:
             "action": "suspend",
             "target_uid": FAKE_UID,
             "held": True,
+            "isolation": "verified",
+            "suspension": "verified",
+            "suspension_reason": "suspend_stopped",
+            "next": {"rung": 2, "action": "isolate_network"},
         }
     ]
     assert gate.session.engine_view(gate.engine.binding).highest_verified == 1
@@ -999,3 +1003,12 @@ def test_the_end_of_a_rung_1_action_records_whether_a_signal_was_sent() -> None:
     )  # fmt: skip
     finished = gate.recorder.of_type("transition")[-1]
     assert (finished["event"], finished["signal_sent"]) == ("action_finished", True)
+
+
+def test_signal_sent_must_be_a_bool() -> None:
+    gate = Gate().to(State.CONTAINING)
+    with pytest.raises(TypeError):
+        gate.session.engine_finish(
+            gate.engine.binding, gate.engine.decision, actor="engine", ok=True, detail="x",
+            signal_sent=1,  # type: ignore[arg-type]
+        )  # fmt: skip

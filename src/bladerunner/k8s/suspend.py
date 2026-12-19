@@ -445,7 +445,44 @@ def run_stopper(
         pause(min(STOPPER_POLL_S, left))
 
 
-def suspend_sigstop(
+@dataclass(frozen=True)
+class SuspendSettings:
+    """What the deployment declares for ``suspend`` (the actuator's configuration): the stopper
+    image by digest, the one ``bladerunner-stopper-attach`` admits, and the nodes'
+    ``kernel.yama.ptrace_scope`` (0 to 3), which the actuator cannot read; from 1 the stopper's
+    ``PTRACE_SEIZE`` is confined to its own descendants (ADR-016, second amendment).
+    ``ValueError`` for anything else: the actuator does not start without them."""
+
+    stopper_image: str
+    ptrace_scope: int
+
+    def __post_init__(self) -> None:
+        if type(self.stopper_image) is not str or not _STOPPER_IMAGE.fullmatch(self.stopper_image):
+            raise ValueError("stopper_image must be bladerunner-pod-stopper@sha256:<digest>")
+        if type(self.ptrace_scope) is not int or not 0 <= self.ptrace_scope <= 3:
+            raise ValueError("ptrace_scope must be an integer from 0 to 3")
+
+    @property
+    def ptrace_scope_declared(self) -> bool:
+        return self.ptrace_scope >= 1
+
+
+@dataclass(frozen=True)
+class SuspendResult:
+    """The suspension's ``code``, and whether a stopper may have signalled (``signal_sent``):
+    True once a stopper may have been attached or one of an earlier attempt is still alive,
+    whatever its exit (an exit 8 has stopped the agent's uid before it saw another); False when
+    nothing was attached (a precondition, a refused attach, a pod gone). The release sends
+    ``cont`` when it is True (ADR-016 item 9)."""
+
+    code: str
+    signal_sent: bool
+
+
+_NOT_ATTACHED: Final = frozenset({SUSPEND_ATTACH_REFUSED, SUSPEND_NOT_APPLICABLE})
+
+
+def suspend_sigstop_result(
     cluster: ScopedCluster,
     session_id: str,
     *,
@@ -454,20 +491,21 @@ def suspend_sigstop(
     wait_s: float = STOPPER_WAIT_S,
     pause: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
-) -> str:
-    """Suspend the order's target pod with a stopper container; a fixed code. See the module."""
+) -> SuspendResult:
+    """Suspend the order's target pod with a stopper container: its code and whether a signal
+    may have been sent. See the module."""
     if ptrace_scope_declared is not True:
-        return SUSPEND_NOT_ACHIEVABLE_PTRACE_SCOPE
+        return SuspendResult(SUSPEND_NOT_ACHIEVABLE_PTRACE_SCOPE, False)
     try:
         pod = cluster.read_pod()
     except ObjectGone:
-        return SUSPEND_NOT_APPLICABLE
+        return SuspendResult(SUSPEND_NOT_APPLICABLE, False)
     except KubeError:
-        return SUSPEND_FAILED
+        return SuspendResult(SUSPEND_FAILED, False)
     try:
         target = _check(pod, session_id)
     except NotAchievable as exc:
-        return exc.code
+        return SuspendResult(exc.code, exc.code == SUSPEND_STOPPER_LIVE)
     container = stopper_container(
         session_id=session_id,
         action=STOP,
@@ -479,5 +517,27 @@ def suspend_sigstop(
     )
     result = run_stopper(cluster, container, wait_s=wait_s, pause=pause, clock=clock)
     if isinstance(result, str):
-        return result
-    return stop_outcome(result, shared=target.shared)
+        return SuspendResult(result, result not in _NOT_ATTACHED)
+    return SuspendResult(stop_outcome(result, shared=target.shared), True)
+
+
+def suspend_sigstop(
+    cluster: ScopedCluster,
+    session_id: str,
+    *,
+    image: str,
+    ptrace_scope_declared: bool,
+    wait_s: float = STOPPER_WAIT_S,
+    pause: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> str:
+    """Suspend the order's target pod with a stopper container; a fixed code. See the module."""
+    return suspend_sigstop_result(
+        cluster,
+        session_id,
+        image=image,
+        ptrace_scope_declared=ptrace_scope_declared,
+        wait_s=wait_s,
+        pause=pause,
+        clock=clock,
+    ).code

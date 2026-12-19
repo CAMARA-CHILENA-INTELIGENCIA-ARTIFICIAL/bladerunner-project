@@ -108,6 +108,13 @@ K8S_ACTUATOR_MODULE = "bladerunner.k8s.actuator"
 K8S_ACTUATOR_PATH = "src/bladerunner/k8s/actuator.py"
 K8S_CONTAIN_PATH = "src/bladerunner/k8s/contain.py"
 K8S_ISOLATE_PATH = "src/bladerunner/k8s/isolate.py"
+# What rung 1 adds to the actuator process (b9): the pins, the stopper, and the vocabulary of the
+# answer of ``suspend``, which the engine reads too and which imports nothing of bladerunner.
+K8S_RUNG_PATHS = (
+    "src/bladerunner/k8s/pins.py",
+    "src/bladerunner/k8s/suspend.py",
+    "src/bladerunner/policy/suspension.py",
+)
 K8S_ACTUATOR_IMPORTERS = frozenset({"src/bladerunner/controller/actuator_process.py"})
 K8S_ACTUATOR_IMPORTS = frozenset(
     {
@@ -115,8 +122,11 @@ K8S_ACTUATOR_IMPORTS = frozenset(
         "bladerunner.k8s.contain",
         "bladerunner.k8s.contain_scope",
         "bladerunner.k8s.isolate",
+        "bladerunner.k8s.pins",
         "bladerunner.k8s.receiver",
+        "bladerunner.k8s.suspend",
         "bladerunner.policy.capability",
+        "bladerunner.policy.suspension",
     }
 )
 
@@ -321,7 +331,7 @@ def check_k8s_actuator(sources: list[tuple[str, str]]) -> list[str]:
             if _under(module, K8S_ACTUATOR_MODULE) and rel not in K8S_ACTUATOR_IMPORTERS:
                 problems.append(f"{rel}:{line}: imports {K8S_ACTUATOR_MODULE}")
             if (
-                rel in (K8S_ACTUATOR_PATH, K8S_CONTAIN_PATH, K8S_ISOLATE_PATH)
+                rel in (K8S_ACTUATOR_PATH, K8S_CONTAIN_PATH, K8S_ISOLATE_PATH, *K8S_RUNG_PATHS)
                 and _under(module, "bladerunner")
                 and not any(_under(module, allowed) for allowed in K8S_ACTUATOR_IMPORTS)
             ):

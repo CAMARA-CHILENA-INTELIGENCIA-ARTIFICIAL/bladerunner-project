@@ -923,3 +923,22 @@ def test_the_schema_says_the_same_floor(policy_dir: Path) -> None:
     schema = json.loads((policy_dir / "schema" / "policy.schema.json").read_text(encoding="utf-8"))
     floor = schema["properties"]["deadlines"]["properties"]["containing_s"]["minimum"]
     assert floor == MIN_CONTAINING_S
+
+
+@pytest.mark.parametrize(
+    "rungs",
+    [
+        {"1": ["suspend", "isolate_network"], "2": []},
+        {"2": ["suspend", "isolate_network"], "1": []},
+        {"2": [], "3": ["revoke_access", "scale_to_zero", "isolate_network"]},
+    ],
+    ids=["isolate_network-under-1", "suspend-under-2", "isolate_network-under-3"],
+)
+def test_suspend_and_isolate_network_keep_their_rungs(
+    policy_dir: Path, rungs: dict[str, list[str]]
+) -> None:
+    """ADR-016 item 5: ``suspend`` isolates first and counts for rung 2 when it does not suspend;
+    that holds only with ``suspend`` alone at rung 1 and ``isolate_network`` alone at rung 2. The
+    rules already there keep it so (a rung is never empty, an action never moves down)."""
+    edit(policy_dir, "policy.json", lambda d: d["rung_actions"].update(rungs))
+    refused(policy_dir, "policy.json")

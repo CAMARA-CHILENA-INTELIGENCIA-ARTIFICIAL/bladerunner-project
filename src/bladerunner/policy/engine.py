@@ -157,6 +157,16 @@ from bladerunner.policy.models import (
     Rung,
 )
 from bladerunner.policy.remote import REMOTE_UNANSWERED, parse_url, post_envelope
+from bladerunner.policy.suspension import (
+    STOPPED,
+    UNVERIFIED,
+    VERIFIED,
+    classify,
+    next_step,
+    reached_rung_1,
+    signal_may_have_been_sent,
+    suspension_code,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -590,7 +600,14 @@ class NoContainmentChecker:
 @dataclass(frozen=True)
 class VerificationResult:
     """What ``verify`` found and recorded (``containment_verified``, or
-    ``containment_unverified`` when there is no checker: ``checked`` is then False)."""
+    ``containment_unverified`` when there is no checker: ``checked`` is then False).
+
+    ``rung`` is the rung reached, or the one that failed: for ``suspend``, rung 1 only when its
+    suspension held, rung 2 when only its isolation did (ADR-016 item 5). ``suspension`` is what
+    the suspension counted for (``policy.suspension``; None for any other action), and
+    ``next_step`` what D10 proposes next: the idempotent rung 2 after a rung 1 that held, with no
+    new signature. The engine does not propose it itself: its caller does (``continue_hunt``,
+    then a proposal of that rung)."""
 
     decision_id: str
     rung: Rung
@@ -599,6 +616,8 @@ class VerificationResult:
     held: bool
     state: State
     checked: bool = True
+    suspension: str | None = None
+    next_step: tuple[Rung, ActionName] | None = None
 
 
 # What identifies an approval between ``decide`` and ``execute``.
@@ -617,6 +636,7 @@ class _Entry:
     approvals: frozenset[_Identity]
     used: bool = False
     order: ActionOrder | None = None  # what the checker is shown, once the action finished
+    result: ActionResult | None = None  # what the actuator answered, once recorded
     verifying: bool = False  # a verify is in progress
     verified: bool = False  # set once ``containment_verified`` is recorded
 
@@ -1258,6 +1278,12 @@ class PolicyEngine:
         if refusal is None and choice is not None and choice.form != WIDE:
             notes = (REPLACEMENT_NOT_COVERED,)
         notes += tuple(note for note in result.notes if note not in notes)  # the actuator's
+        signal: bool | None = None
+        if action is ActionName.SUSPEND:  # for the release (ADR-016 item 9)
+            unknown = refusal is None and _may_have_applied(result)
+            signal = signal_may_have_been_sent(
+                result.ok, result.detail, result.notes, unknown=unknown
+            )
         try:
             session.engine_finish(
                 binding,
@@ -1266,6 +1292,7 @@ class PolicyEngine:
                 ok=result.ok,
                 detail=result.detail,
                 notes=notes,
+                signal_sent=signal,
             )
         except (TransitionRejected, EvidenceError) as exc:
             logger.error(
@@ -1274,6 +1301,7 @@ class PolicyEngine:
                 type(exc).__name__,
             )
             return result
+        entry.result = result
         entry.order = shown  # only now can the containment be verified
         return result
 
@@ -1492,8 +1520,15 @@ class PolicyEngine:
             except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing held
                 logger.error("%s: the checker failed: %s", decision.decision_id, type(exc).__name__)
                 held = False
+            proposal = entry.proposal
+            rung, suspension, reason = _reached(proposal, entry.result, held)
+            fields: dict[str, Any] = {}
+            if suspension is not None:
+                fields = {"rung": int(rung), "suspension": suspension, "reason": reason}
             try:
-                state = session.engine_verified(binding, decision, actor=ENGINE_ACTOR, held=held)
+                state = session.engine_verified(
+                    binding, decision, actor=ENGINE_ACTOR, held=held, **fields
+                )
             except TransitionRejected as exc:
                 raise DecisionRefused("not_verifiable") from exc
             except EvidenceError as exc:  # the session closed before the result was recorded
@@ -1502,14 +1537,16 @@ class PolicyEngine:
         finally:
             with self._lock:
                 entry.verifying = False
-        proposal = entry.proposal
+        after = next_step(int(rung), held)
         return VerificationResult(
             decision.decision_id,
-            Rung(proposal.rung),
+            rung,
             ActionName(proposal.action),
             proposal.target.uid,
             held,
             state,
+            suspension=suspension,
+            next_step=None if after is None else (Rung(after[0]), ActionName(after[1])),
         )
 
     def _unverified(
@@ -1575,6 +1612,30 @@ def _requests(approvals: Sequence[ApprovalRequest]) -> tuple[ApprovalRequest, ..
     if any(type(request) is not ApprovalRequest for request in requests):
         raise TypeError("approvals must be ApprovalRequest: the signed bytes, not a result")
     return requests
+
+
+def _reached(
+    proposal: Proposal, result: ActionResult | None, held: bool
+) -> tuple[Rung, str | None, str | None]:
+    """The rung a verified action reached, what its suspension counted for and its code. Any
+    action but ``suspend`` reaches its own rung and has no suspension. ``suspend`` isolates
+    before it suspends (ADR-016 item 5, D10): it reaches rung 1 only when it held and its answer
+    was a stop (``suspended_and_isolated``); when it held otherwise it reached rung 2, the
+    isolation, with the reason; when it failed it is rung 1 that failed. An unverified, refused
+    or unknown suspension is never rung 1 (rule 5)."""
+    rung = Rung(proposal.rung)
+    if ActionName(proposal.action) is not ActionName.SUSPEND:
+        return rung, None, None
+    ok, detail, notes = (
+        (False, "", ()) if result is None else (result.ok, result.detail, result.notes)
+    )
+    code = suspension_code(notes)
+    kind = classify(code)
+    if kind == STOPPED:
+        kind = VERIFIED if held and reached_rung_1(ok, detail, notes) else UNVERIFIED
+    if held and kind != VERIFIED:
+        rung = Rung(int(rung) + 1)
+    return rung, kind, code
 
 
 def _may_have_applied(result: ActionResult) -> bool:

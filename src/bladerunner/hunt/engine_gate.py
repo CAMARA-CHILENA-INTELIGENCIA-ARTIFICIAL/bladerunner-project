@@ -45,6 +45,15 @@ REPLACEMENT_NOT_COVERED: Final = "replacement_not_covered"
 # ``engine``: an engine with no grant sender, which declares the narrow form itself.
 _ISOLATION_SOURCES: Final = frozenset({"granted", "checked", "fixed", "engine"})
 _TEMPLATE_HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")
+# The action of rung 1, which isolates before it suspends (ADR-016 item 5, D10), and what its
+# suspension may count for in ``containment_verified`` (``policy.suspension``, which this package
+# does not import; a test keeps both equal).
+_SUSPEND: Final = "suspend"
+_SUSPENSION_VERIFIED: Final = "verified"
+SUSPENSIONS: Final = frozenset(
+    {"verified", "not_achievable", "not_applicable", "failed", "not_attempted", "unverified"}
+)
+_AFTER_RUNG_1: Final = {"rung": 2, "action": "isolate_network"}
 
 
 class _EngineGate:
@@ -246,10 +255,13 @@ class _EngineGate:
         ok: bool,
         detail: str,
         notes: Sequence[str] = (),
+        signal_sent: bool | None = None,
     ) -> State:
         """Take ``action_finished`` for the authorized decision, with what the actuator reported:
         ``ok`` and ``detail`` (an identifier code), and the engine's ``notes`` on it (identifier
-        codes, such as ``replacement_not_covered``), if any."""
+        codes, such as ``replacement_not_covered``), if any. For ``suspend``, and only for it,
+        ``signal_sent`` says whether a stopper may have signalled, for the release (ADR-016
+        item 9): it is required there and refused elsewhere."""
         _session._require_text("actor", actor)
         actor = _session._recordable(actor)
         if type(ok) is not bool:
@@ -259,8 +271,10 @@ class _EngineGate:
         noted = tuple(notes)
         if any(type(n) is not str or not _session._CODE.fullmatch(n) for n in noted):
             raise ValueError("notes must be identifier codes")
+        if signal_sent is not None and type(signal_sent) is not bool:
+            raise TypeError("signal_sent must be a bool")
         return self._engine_step(
-            lambda: self._engine_finish(binding, decision, actor, ok, detail, noted)
+            lambda: self._engine_finish(binding, decision, actor, ok, detail, noted, signal_sent)
         )
 
     def engine_isolation(
@@ -282,16 +296,41 @@ class _EngineGate:
         self._engine_step(lambda: self._engine_isolation(binding, decision, actor, payload))
 
     def engine_verified(
-        self, binding: EngineBinding, decision: GatedDecision, *, actor: str, held: bool
+        self,
+        binding: EngineBinding,
+        decision: GatedDecision,
+        *,
+        actor: str,
+        held: bool,
+        rung: int | None = None,
+        suspension: str | None = None,
+        reason: str | None = None,
     ) -> State:
         """Write ``containment_verified`` for the action of ``decision``, which finished. A
         containment that held stays in ``verifying`` until ``engine_conclude`` or
-        ``engine_continue``; one that failed takes ``containment_failed`` back to ``proposal``."""
+        ``engine_continue``; one that failed takes ``containment_failed`` back to ``proposal``.
+
+        For ``suspend`` (rung 1, which isolates first: ADR-016 item 5, D10) the engine says the
+        ``rung`` it reached and what the ``suspension`` counts for (``SUSPENSIONS``), with the
+        suspension's code as ``reason``: a containment that held is rung 1 only with a
+        suspension ``verified``, and rung 2 with any other; one that failed is rung 1's, never
+        ``verified``. The record adds ``isolation``, ``suspension``, ``suspension_reason`` and
+        ``next``, the idempotent rung 2 after a rung 1 that held (D10). Any other action has no
+        suspension and no rung but its own."""
         _session._require_text("actor", actor)
         actor = _session._recordable(actor)
         if type(held) is not bool:
             raise TypeError("held must be a bool")
-        return self._engine_step(lambda: self._engine_verified(binding, decision, actor, held))
+        if rung is not None and type(rung) is not int:
+            raise ValueError("rung must be an int")
+        if suspension is not None and suspension not in SUSPENSIONS:
+            raise ValueError("unknown suspension")
+        if reason is not None and (type(reason) is not str or not _session._CODE.fullmatch(reason)):
+            raise ValueError("reason must be an identifier code")
+        reached = (rung, suspension, reason)
+        return self._engine_step(
+            lambda: self._engine_verified(binding, decision, actor, held, reached)
+        )
 
     def engine_unverified(
         self, binding: EngineBinding, decision: GatedDecision, *, actor: str
@@ -557,14 +596,19 @@ class _EngineGate:
         ok: bool,
         detail: str,
         notes: tuple[str, ...] = (),
+        signal_sent: bool | None = None,
     ) -> State:
         self._apply_ttl()
         self._check_binding(binding, actor, "action_finished")
         self._check_transition(Event.ACTION_FINISHED, actor)
         active = self._checked_active(decision, _session._AUTHORIZED, actor, "action_finished")
+        if (active.action == _SUSPEND) != (signal_sent is not None):
+            self._refuse("signal_sent is said for suspend, only", actor, "action_finished")
         extra: dict[str, object] = {"decision_id": active.decision_id, "ok": ok, "result": detail}
         if notes:
             extra["notes"] = list(notes)
+        if signal_sent is not None:
+            extra["signal_sent"] = signal_sent
         self._advance(Event.ACTION_FINISHED, actor, active.decision_id, extra=extra)
         self._apply_ttl()
         active.phase = _session._FINISHED
@@ -575,25 +619,40 @@ class _EngineGate:
         return self._reached(Event.ACTION_FINISHED)
 
     def _engine_verified(
-        self, binding: object, decision: GatedDecision, actor: str, held: bool
+        self,
+        binding: object,
+        decision: GatedDecision,
+        actor: str,
+        held: bool,
+        reached: tuple[int | None, str | None, str | None] = (None, None, None),
     ) -> State:
         self._apply_ttl()
         self._check_binding(binding, actor, "containment_verified")
         self._check_transition(Event.CONTAINMENT_FAILED, actor)  # only from verifying
         active = self._checked_active(decision, _session._FINISHED, actor, "containment_verified")
-        verified = {
+        rung, suspension, reason = reached
+        if not _reachable(active.action, active.rung, held, rung, suspension, reason):
+            self._refuse("not a rung this action reached", actor, "containment_verified")
+        verified: dict[str, object] = {
             "actor": actor,
             "decision_id": active.decision_id,
-            "rung": active.rung,
+            "rung": active.rung if rung is None else rung,
             "action": active.action,
             "target_uid": active.target_uid,
             "held": held,
         }
+        if active.action == _SUSPEND:
+            verified["isolation"] = "verified" if held else "not_held"
+            verified["suspension"] = suspension
+            verified["suspension_reason"] = reason
+            verified["next"] = dict(_AFTER_RUNG_1) if held and rung == 1 else None
         self._write(_session._SESSION, "containment_verified", verified)
         if held:
             active.phase = _session._HELD
             active.entry["status"] = "verified"
-            self._highest_verified = max(self._highest_verified, active.rung)
+            if rung is not None and rung != active.rung:
+                active.entry["verified_rung"] = rung
+            self._highest_verified = max(self._highest_verified, cast(int, verified["rung"]))
             if self._failed_rung is not None and self._failed_rung <= self._highest_verified:
                 self._failed_rung = None
             return self._position
@@ -645,6 +704,27 @@ class _EngineGate:
 
 # Last: the session module imports this one, and the methods above read its names when they run.
 from bladerunner.hunt import session as _session
+
+
+def _reachable(
+    action: str,
+    proposed: int,
+    held: bool,
+    rung: int | None,
+    suspension: str | None,
+    reason: str | None,
+) -> bool:
+    """Whether ``containment_verified`` may record ``rung`` and ``suspension`` (``reason`` its
+    code) for an action of rung ``proposed``: see ``engine_verified``."""
+    if action != _SUSPEND:
+        return suspension is None and reason is None and rung in (None, proposed)
+    if suspension is None or rung is None:
+        return False
+    if not held:
+        return rung == proposed and suspension != _SUSPENSION_VERIFIED
+    if suspension == _SUSPENSION_VERIFIED:
+        return rung == proposed
+    return rung == proposed + 1
 
 
 def _isolation_payload(isolation: Mapping[str, object], source: str) -> dict[str, object]:

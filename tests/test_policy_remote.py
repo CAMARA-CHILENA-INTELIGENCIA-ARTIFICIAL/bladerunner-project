@@ -20,6 +20,7 @@ from bladerunner.k8s.contain import ScopedCluster
 from bladerunner.policy import engine as engine_module
 from bladerunner.policy.actuators import (
     CANCELED,
+    MAX_NOTES,
     ActionOrder,
     ActionResult,
     CapabilityRefused,
@@ -302,7 +303,9 @@ class _Odd(http.server.BaseHTTPRequestHandler):
         (200, json.dumps({"ok": True, "detail": "x", "notes": ["a", "a"]}).encode()),
         (
             200,
-            json.dumps({"ok": True, "detail": "x", "notes": [f"n{i}" for i in range(9)]}).encode(),
+            json.dumps(
+                {"ok": True, "detail": "x", "notes": [f"n{i}" for i in range(MAX_NOTES + 1)]}
+            ).encode(),
         ),
         (200, json.dumps({"ok": True, "detail": "x", "other": 1}).encode()),
     ],
@@ -622,6 +625,6 @@ def test_the_actuators_notes_reach_the_result_and_action_finished() -> None:
 
 def test_an_action_result_takes_notes_as_codes() -> None:
     assert ActionResult("dc-1", ActionName.SUSPEND, True, "x").notes == ()
-    for notes in (("Bad",), ("a", "a"), tuple(f"n{i}" for i in range(9))):
+    for notes in (("Bad",), ("a", "a"), tuple(f"n{i}" for i in range(MAX_NOTES + 1))):
         with pytest.raises(ValueError):
             ActionResult("dc-1", ActionName.SUSPEND, True, "x", notes)

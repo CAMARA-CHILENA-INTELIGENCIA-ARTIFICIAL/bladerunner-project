@@ -339,10 +339,18 @@ def gated_evidence(hunt: Hunt, state: State, event: Event) -> list[tuple[str, st
             ("session", "transition", {**step, "decision_transitions": seen, "approval_seqs": []}),
         ]
     if event is Event.ACTION_FINISHED:
-        return [("session", "transition", {**step, "ok": True, "result": "done"})]
+        finished = {**step, "ok": True, "result": "done", "signal_sent": True}  # a suspend's
+        return [("session", "transition", finished)]
     held = event is not Event.CONTAINMENT_FAILED
     rung = {"decision_id": "dc-1", "rung": 1, "action": "suspend", "target_uid": target.uid}
-    verified = ("session", "containment_verified", {"actor": "alice", **rung, "held": held})
+    suspension = {  # what the action of rung 1 reached (ADR-016 item 5)
+        "isolation": "verified" if held else "not_held",
+        "suspension": "verified" if held else "unverified",
+        "suspension_reason": "suspend_stopped",
+        "next": {"rung": 2, "action": "isolate_network"} if held else None,
+    }
+    payload = {"actor": "alice", **rung, "held": held, **suspension}
+    verified = ("session", "containment_verified", payload)
     listed: list[tuple[str, str, Any]] = []
     if event is Event.CONTAINMENT_HELD:
         active = {"rungs": [{**rung, "status": "verified"}]}

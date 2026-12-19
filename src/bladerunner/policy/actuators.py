@@ -48,7 +48,7 @@ _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 # What an actuator reports for an order whose token was canceled before it started.
 CANCELED: Final = "canceled"
 # The most notes an action's result carries.
-MAX_NOTES: Final = 8
+MAX_NOTES: Final = 16  # the actuator's own (k8s.actuator.MAX_NOTES): a suspend says the most
 # What a subclass of GuardedActuator may not redefine.
 SEALED: Final = frozenset({"apply", "revert", "_guard"})
 

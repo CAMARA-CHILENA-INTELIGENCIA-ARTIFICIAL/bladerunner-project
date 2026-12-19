@@ -769,9 +769,13 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
     codes = {
         v
         for k, v in vars(pins).items()
-        if k.isupper() and type(v) is str and k not in names and not k.startswith("PART_")
+        if k.isupper()
+        and type(v) is str
+        and k not in names
+        and not k.startswith("PART_")
+        and "PRIOR" not in k  # the prior values' notes (b9): test_k8s_rung1
     }
-    assert len(codes) == 32
+    assert len(codes) == 33  # with hpa_pin_deferred (b9)
     for code in codes:
         assert re.fullmatch(r"(deployment|hpa|pin_replicaset)_[a-z]+(_[a-z]+)*", code), code
         assert Outcome(True, code).detail == code
@@ -784,6 +788,7 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
         pins.HPA_RELEASE_NOT_APPLICABLE,
         pins.HPA_PIN_ABSENT,
         pins.HPA_PIN_CHANGED,
+        pins.HPA_PIN_DEFERRED,
         pins.PIN_REPLICASET_NOT_ADMITTED,
         pins.PIN_REPLICASET_INEFFECTIVE_NOTREADY,
         pins.PIN_REPLICASET_NOT_APPLICABLE,

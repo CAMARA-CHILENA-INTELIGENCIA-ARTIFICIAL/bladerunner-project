@@ -188,10 +188,9 @@ def test_suspend_isolates_first_and_reports_isolated_when_not_achievable() -> No
         True,
         suspension.ISOLATED_NOT_SUSPENDED,
         (
+            pins.HPA_PIN_DEFERRED,
             pins.DEPLOYMENT_PINNED,
             "deployment_prior_unpaused",
-            pins.HPA_PINNED,
-            "hpa_prior_no_behavior",
             pins.PIN_REPLICASET_NOT_ADMITTED,
             *ISOLATED,
             suspension.ISOLATION_IN_PLACE,
@@ -200,7 +199,6 @@ def test_suspend_isolates_first_and_reports_isolated_when_not_achievable() -> No
     )
     assert spy.writes() == [
         ("PATCH", DEPLOY_PATH),
-        ("PATCH", HPA_PATH),
         ("POST", POLICIES),
         ("PATCH", POD_PATH),
     ]
@@ -216,15 +214,15 @@ def test_suspend_pins_isolates_and_then_suspends() -> None:
     after the isolation was read back, and its stop (7 with the pause process) is rung 1's."""
     spy = Rung1Spy(exit_code=7)
     _hpa_behavior(spy)
+    hpa = copy.deepcopy(spy.objects[HPA_PATH])
     outcome = _suspend(spy)
     assert outcome == Outcome(
         True,
         suspension.SUSPENDED_AND_ISOLATED,
         (
+            pins.HPA_PIN_DEFERRED,
             pins.DEPLOYMENT_PINNED,
             "deployment_prior_unpaused",
-            pins.HPA_PINNED,
-            "hpa_prior_up_max_down_min",
             pins.PIN_REPLICASET_NOT_ADMITTED,
             *ISOLATED,
             suspension.ISOLATION_IN_PLACE,
@@ -234,17 +232,17 @@ def test_suspend_pins_isolates_and_then_suspends() -> None:
     )
     assert spy.writes() == [
         ("PATCH", DEPLOY_PATH),
-        ("PATCH", HPA_PATH),
         ("POST", POLICIES),
         ("PATCH", POD_PATH),
         ("PATCH", EPHEMERAL_PATH),
     ]
     reads = [path for method, path, _ in spy.trace if method == "GET"]
-    label = spy.trace.index(("PATCH", POD_PATH, spy.calls[3][2]))
-    stopper = spy.trace.index(("PATCH", EPHEMERAL_PATH, spy.calls[4][2]))
+    label = spy.trace.index(("PATCH", POD_PATH, spy.calls[2][2]))
+    stopper = spy.trace.index(("PATCH", EPHEMERAL_PATH, spy.calls[3][2]))
     between = [path for method, path, _ in spy.trace[label:stopper] if method == "GET"]
     assert POLICY_PATH in between and POD_PATH in between  # the isolation read back
     assert POLICY_PATH in reads
+    assert spy.objects[HPA_PATH] == hpa  # not pinned until its release is admitted
 
 
 def test_suspend_on_a_bare_pod_pins_nothing() -> None:
@@ -260,16 +258,14 @@ def test_suspend_on_a_bare_pod_pins_nothing() -> None:
     assert spy.writes() == [("POST", POLICIES), ("PATCH", POD_PATH), ("PATCH", EPHEMERAL_PATH)]
 
 
-def test_a_failed_pin_is_recorded_and_does_not_stop_the_isolation() -> None:
-    spy = Rung1Spy(
-        share=False,
-        errors={DEPLOY_PATH: Forbidden(403, "PATCH"), HPA_PATH: TransportError("lost")},
-    )
+@pytest.mark.parametrize("error", [Forbidden(403, "PATCH"), TransportError("lost")])
+def test_a_failed_pin_is_recorded_and_does_not_stop_the_isolation(error: KubeError) -> None:
+    spy = Rung1Spy(share=False, errors={DEPLOY_PATH: error})
     outcome = _suspend(spy)
     assert outcome.ok and outcome.detail == suspension.ISOLATED_NOT_SUSPENDED
     assert outcome.notes[:3] == (
+        pins.HPA_PIN_DEFERRED,
         pins.DEPLOYMENT_PIN_FAILED,
-        pins.HPA_PIN_FAILED,
         pins.PIN_REPLICASET_NOT_ADMITTED,
     )
     assert ("POST", POLICIES) in spy.writes() and ("PATCH", POD_PATH) in spy.writes()
@@ -369,6 +365,16 @@ def test_a_label_removed_before_the_read_back_is_not_in_place() -> None:
         return found
 
     spy.get = get  # type: ignore[method-assign]
+    outcome = _suspend(spy, scope=POD_ONLY)
+    assert outcome.detail == "partial_" + suspension.ISOLATION_NOT_IN_PLACE
+    assert ("PATCH", EPHEMERAL_PATH) not in spy.writes()
+
+
+def test_a_pod_being_deleted_is_not_in_place() -> None:
+    spy = Rung1Spy(owned=False)
+    pod = spy.objects[POD_PATH]
+    assert isinstance(pod, dict)
+    pod["metadata"]["deletionTimestamp"] = "2026-12-19T00:00:00Z"
     outcome = _suspend(spy, scope=POD_ONLY)
     assert outcome.detail == "partial_" + suspension.ISOLATION_NOT_IN_PLACE
     assert ("PATCH", EPHEMERAL_PATH) not in spy.writes()
@@ -522,3 +528,7 @@ def test_the_suspend_vocabulary_agrees_with_the_verb() -> None:
     assert suspension.classify(suspend.SUSPEND_NOT_APPLICABLE) == suspension.NOT_APPLICABLE
     assert suspension.classify(suspension.SUSPEND_NOT_ATTEMPTED) == suspension.NOT_ATTEMPTED
     assert suspension.classify(None) == suspension.UNVERIFIED
+    # The session checks what ``containment_verified`` may say without importing policy.
+    from bladerunner.hunt.engine_gate import SUSPENSIONS
+
+    assert SUSPENSIONS == suspension.RECORDED

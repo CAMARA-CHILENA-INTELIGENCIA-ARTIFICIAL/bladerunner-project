@@ -113,6 +113,9 @@ HPA_RELEASE_RECORD_MISMATCH: Final = "hpa_release_record_mismatch"
 HPA_RELEASE_UNVERIFIED: Final = "hpa_release_unverified"
 HPA_RELEASE_FAILED: Final = "hpa_release_failed"
 HPA_RELEASE_NOT_APPLICABLE: Final = "hpa_release_not_applicable"
+# Not pinned by ``suspend``: the release of an HPA pin is not admitted yet (``SECURITY.md``), so
+# the action does not write a pin that only a person could undo. Neither class.
+HPA_PIN_DEFERRED: Final = "hpa_pin_deferred"
 PIN_REPLICASET_NOT_ADMITTED: Final = "pin_replicaset_not_admitted"
 PIN_REPLICASET_INEFFECTIVE_NOTREADY: Final = "pin_replicaset_ineffective_notready"
 PIN_REPLICASET_NOT_APPLICABLE: Final = "pin_replicaset_not_applicable"
@@ -234,6 +237,44 @@ def _answered(once: Callable[[], _T], own: str, gone: _T, failed: _T) -> _T:
         except ApiError:
             return failed
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+# --- the prior value as a note ---------------------------------------------------------------
+
+DEPLOYMENT_PRIOR_PAUSED: Final = "deployment_prior_paused"
+DEPLOYMENT_PRIOR_UNPAUSED: Final = "deployment_prior_unpaused"
+HPA_PRIOR_NO_BEHAVIOR: Final = "hpa_prior_no_behavior"
+_HPA_PRIOR_PREFIX: Final = "hpa_prior_up_"
+
+
+def prior_note(result: PinResult) -> str | None:
+    """The prior value of ``result`` as an identifier code, for the session's evidence (the
+    action's notes; ``prior_of`` reads it back for the release): ``deployment_prior_paused`` or
+    ``deployment_prior_unpaused``, ``hpa_prior_no_behavior`` or
+    ``hpa_prior_up_<policy>_down_<policy>`` (lower case); None when no prior value is known."""
+    prior = result.prior
+    if type(prior) is bool:
+        return DEPLOYMENT_PRIOR_PAUSED if prior else DEPLOYMENT_PRIOR_UNPAUSED
+    if prior == {}:
+        return HPA_PRIOR_NO_BEHAVIOR
+    if _is_policies(prior):
+        return f"{_HPA_PRIOR_PREFIX}{prior['scaleUp'].lower()}_down_{prior['scaleDown'].lower()}"
+    return None
+
+
+def prior_of(note: str) -> Prior:
+    """The prior value a ``prior_note`` code names, or None for any other text."""
+    if note == DEPLOYMENT_PRIOR_PAUSED:
+        return True
+    if note == DEPLOYMENT_PRIOR_UNPAUSED:
+        return False
+    if note == HPA_PRIOR_NO_BEHAVIOR:
+        return {}
+    names = {policy.lower(): policy for policy in _SELECT_POLICIES}
+    up, sep, down = note.removeprefix(_HPA_PRIOR_PREFIX).partition("_down_")
+    if not note.startswith(_HPA_PRIOR_PREFIX) or not sep or up not in names or down not in names:
+        return None
+    return {"scaleUp": names[up], "scaleDown": names[down]}
 
 
 # --- Deployment ------------------------------------------------------------------------------

@@ -861,11 +861,26 @@ decision outside `enforce`, a second line behind `evaluate`.
    none was written, `quarantine_label_applied`,
    `established_connections_may_persist`, `isolation_not_verified`, ...) reach the engine, which
    adds them to `action_finished` after its own. They say what was applied, never that it held:
-   checking the isolation again is a later step. `observe` calls no actuator.
+   checking the isolation again is a later step. The same actuator (`ContainActuator`) runs
+   `suspend`, rung 1 (D10, ADR-016 item 5): the Deployment pin (the HPA's is deferred,
+   `hpa_pin_deferred`) with its prior value as a note, the same isolation, its read back
+   (`ScopedCluster.isolation_held` and the pod's label), and only then the stopper
+   (`k8s/suspend.py`), with the stopper image and the nodes' `ptrace_scope` from its config. It
+   answers `suspended_and_isolated` when the stopper stopped, `isolated_not_suspended` with the
+   suspension's code otherwise, and `partial_isolation_not_in_place` with no stopper when the
+   read back fails; `signal_sent` follows whenever a stopper may have run. `observe` calls no
+   actuator.
 4. `action_finished` is recorded whatever the actuator did. If it raised, the result is
    `actuator_error` and the session still moves on to `verifying`, so its deadline applies. An
    order that `RemoteActuator` sent with no usable answer is `partial_remote_unanswered`: it may
    have been applied, and its entry stays `authorized`.
+5. For `suspend`, `action_finished` also carries `signal_sent` (`policy/suspension.py`): true
+   whenever a stopper may have run, for the release. `verify` records the rung reached: rung 1
+   only for `suspended_and_isolated` and a check that held, rung 2 (the isolation) for any other
+   answer that held, with `suspension` and `suspension_reason`, and rung 1 failed when the check
+   did not hold. After a rung 1 that held, `containment_verified` names `next`: rung 2,
+   `isolate_network`, idempotent and with the same authority; the engine returns it in
+   `VerificationResult.next_step` and its caller proposes it after `continue_hunt`.
 
 Nothing calls an actuator's `revert` in M1-B: it is part of the interface only, and a test fails if
 anything under `src/` calls it. A containment stays in place until a person undoes it.

@@ -36,6 +36,8 @@ from bladerunner.policy.models import ActionName, Rung
 from tests.test_policy_engine import UID, Rig
 from tests.test_policy_grants import with_scope
 
+# What the suspend spy answers after the engine's notes (``policy.doubles``).
+SPY_SUSPENDED = ("isolation_in_place", "suspend_stopped", "signal_sent")
 K_ACT = OrderKey(b"a" * 32)
 K_GRANT = OrderKey(b"g" * 32)
 POD = OrderTarget(kind="Pod", namespace="agents", name="suspect-0", uid=UID)
@@ -241,7 +243,7 @@ def test_a_wide_grant_is_checked_again_and_the_order_carries_the_wide_form() -> 
         "source": "checked",
     }
     assert _events(rig, "replacement_not_covered") == []
-    assert "notes" not in _finished(rig)
+    assert _finished(rig)["notes"] == list(SPY_SUSPENDED)  # the suspend spy's own, no more
 
 
 def test_the_check_turns_wide_into_narrow_and_says_so_before_the_action() -> None:
@@ -268,7 +270,7 @@ def test_the_check_turns_wide_into_narrow_and_says_so_before_the_action() -> Non
     ]
     (before,) = seen
     assert "replacement_not_covered" in before  # written before the actuator ran
-    assert _finished(rig)["notes"] == ["replacement_not_covered"]
+    assert _finished(rig)["notes"] == ["replacement_not_covered", *SPY_SUSPENDED]
 
 
 def test_the_actuators_notes_follow_the_engines_in_action_finished() -> None:
@@ -710,7 +712,7 @@ def test_without_a_grant_sender_the_narrow_form_is_still_declared() -> None:
     }
     (uncovered,) = _events(rig, "replacement_not_covered")
     assert uncovered == {"decision_id": "dc-1", "reason": "no_granter"}
-    assert _finished(rig)["notes"] == ["replacement_not_covered"]
+    assert _finished(rig)["notes"] == ["replacement_not_covered", *SPY_SUSPENDED]
     assert _order(rig)["isolation"] == {"form": "narrow", "hash": None}
 
 
