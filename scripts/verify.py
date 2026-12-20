@@ -1212,6 +1212,11 @@ def _secrets_checks(require_gitleaks: bool = False) -> list[Result]:
     return [_gitleaks_check(gitleaks), _detect_secrets_check(), _vendor_secrets_check(gitleaks)]
 
 
+# The whole suite with coverage: 1028 s on a workstation at the end of b11, over the 900 s of the
+# other tools, with steps still to come.
+SUITE_TIMEOUT_S = 2700
+
+
 def _pytest_and_coverage() -> list[Result]:
     with tempfile.TemporaryDirectory() as tmp:
         junit = Path(tmp) / "junit.xml"
@@ -1225,6 +1230,7 @@ def _pytest_and_coverage() -> list[Result]:
             "--cov-report=html",
             "--cov-report=xml",
             f"--junitxml={junit}",
+            timeout=SUITE_TIMEOUT_S,
         )
         xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
         results = [_with_output(judge_pytest(proc, xml_text), proc), judge_properties(xml_text)]
