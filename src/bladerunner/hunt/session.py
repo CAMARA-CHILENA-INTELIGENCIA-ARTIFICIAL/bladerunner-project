@@ -101,6 +101,7 @@ from bladerunner.hunt.gate import CancelToken, EngineBinding
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.promotion import PROMOTION_TYPES, _Promotion
 from bladerunner.hunt.redaction import Redacted, redact
+from bladerunner.hunt.release import RELEASE_TYPES, _Release
 from bladerunner.hunt.sensor_limits import SensorLimits, _SensorLimits, _SensorUse
 from bladerunner.hunt.sensor_records import _SensorRecords
 
@@ -135,6 +136,7 @@ _SESSION_TYPES = (
     *ENGINE_TYPES,
     *ASSESSMENT_TYPES,
     *PROMOTION_TYPES,
+    *RELEASE_TYPES,
 )
 
 # Source of the events that the session writes about its sensors: that one gave no data
@@ -217,13 +219,12 @@ MAX_REJECTIONS_PER_SESSION = 256
 # (``pr-<n>``) can be this text, so refused transitions never use up a proposal's count.
 _TRANSITIONS_KEY = "~transitions"
 
-# Events that only the bound policy engine can cause, each through its own method, and PROMOTE,
-# which only a signed promotion causes (``promote``). ``apply`` refuses them all.
+# What only the bound engine or a signature can cause, through its own method, never ``apply``.
 GATED_EVENTS = frozenset(
     {Event.PROPOSE, Event.PROMOTE, Event.AUTHORIZE, Event.ACTION_FINISHED, Event.CONTINUE_HUNT}
-    | {Event.CONTAINMENT_HELD, Event.CONTAINMENT_FAILED}
+    | {Event.CONTAINMENT_HELD, Event.CONTAINMENT_FAILED, Event.RELEASE}
 )
-_GATES = ("the policy engine", "a signed promotion")
+_GATES = {Event.PROMOTE: "a signed promotion", Event.RELEASE: "a signed release"}
 _EXECUTE = "execute"
 _REJECT = "reject"
 _OUTCOMES = frozenset({_EXECUTE, "propose_only", _REJECT})
@@ -382,6 +383,8 @@ class ApprovalContext:
     now_mono: float
     recorder: Recorder
     mode: Mode  # the effective mode: ``enforce`` once promoted
+    applied: tuple[str, ...] = ()  # what a release names, and the pod it was applied to
+    contained: TargetRef | None = None
 
 
 # Returns why the approval is rejected, or None. It must not write anything.
@@ -585,7 +588,13 @@ def _with_signals(normalized: Normalized) -> Normalized:
 
 
 class HuntSession(
-    _EngineGate, _ApprovalGate, _SensorLimits, _SensorRecords, _Promotion, _Assessment
+    _EngineGate,
+    _ApprovalGate,
+    _SensorLimits,
+    _SensorRecords,
+    _Promotion,
+    _Release,
+    _Assessment,
 ):
     def __init__(
         self,
@@ -917,6 +926,7 @@ class HuntSession(
         session_expires_at: datetime | None = None,
         skip_from_rung: int | None = None,
         justification_sha256: str | None = None,
+        applied: Sequence[str] | None = None,
     ) -> bytes:
         """The canonical bytes an operator signs to approve ``action`` on ``checkpoint``.
 
@@ -952,7 +962,7 @@ class HuntSession(
             "expires_at": stamp(issued + valid_for),
             "session_expires_at": None if session_expires_at is None else stamp(session_expires_at),
         }
-        return canonical(payload)
+        return canonical(payload if applied is None else {**payload, "applied": list(applied)})
 
     def record(
         self, source: str, type: str, payload: Mapping[str, object], *, sensor: str | None = None
@@ -1160,7 +1170,7 @@ class HuntSession(
     def _transition(self, event: Event, actor: str, detail: str) -> State:
         self._apply_ttl()
         if event in GATED_EVENTS:
-            reason = f"{event.value} only goes through {_GATES[event is Event.PROMOTE]}"
+            reason = f"{event.value} only goes through {_GATES.get(event, 'the policy engine')}"
             self._record_rejection("transition_rejected", reason, actor, detail)
             raise TransitionRejected(reason)
         state = self._current()

@@ -47,7 +47,7 @@ refuse any other shape, and any ``expires-at`` more than 8 hours after the objec
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Final
 
@@ -65,6 +65,7 @@ ISOLATION_ANNOTATION: Final = "bladerunner.io/isolation-policy"
 OWNER_REPLICASET_ANNOTATION: Final = "bladerunner.io/owner-replicaset"
 OWNER_DEPLOYMENT_ANNOTATION: Final = "bladerunner.io/owner-deployment"
 HPA_ANNOTATION: Final = "bladerunner.io/hpa"
+HPA_PRIOR_ANNOTATION: Final = "bladerunner.io/hpa-prior"
 TEMPLATE_HASH_ANNOTATION: Final = "bladerunner.io/pod-template-hash"
 CALICO_GROUP: Final = "crd.projectcalico.org"
 SESSION_ROLE_PREFIX: Final = "bladerunner-session-"
@@ -93,6 +94,7 @@ _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
 _SESSION_ROLE: Final = re.compile(r"^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$")
 _TEMPLATE_HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")
+_HPA_PRIOR: Final = re.compile(r"^(none|(Max|Min|Disabled)/(Max|Min|Disabled))$")
 
 
 def role_name(session_id: str, mode: str = OBSERVE) -> str:
@@ -285,12 +287,18 @@ class Owner:
 class ContainScope:
     """What a contain grant names, resolved by the granter with its own reads: the target pod,
     its controlling ReplicaSet, that ReplicaSet's Deployment and the HPA that scales it. An owner
-    is present only if its parent is."""
+    is present only if its parent is.
+
+    ``hpa_prior`` is what the HPA's behaviour was at the grant (``none``, or the ``selectPolicy`` of
+    scaleUp and scaleDown as ``<up>/<down>``): ``bladerunner-hpa-pin`` admits the pin only from it
+    and the release only back to it (ADR-016 item 9). It is None if it could not be read (the pin
+    is then refused), and no part of what is compared: the pin itself changes the HPA."""
 
     pod: Owner
     replicaset: Owner | None = None
     deployment: Owner | None = None
     hpa: Owner | None = None
+    hpa_prior: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         owners = (self.pod, self.replicaset, self.deployment, self.hpa)
@@ -302,6 +310,12 @@ class ContainScope:
             self.hpa is not None and self.deployment is None
         ):
             raise ValueError("an owner without its parent")
+        if self.hpa_prior is not None and (
+            self.hpa is None
+            or type(self.hpa_prior) is not str
+            or not _HPA_PRIOR.fullmatch(self.hpa_prior)
+        ):
+            raise ValueError("an HPA prior of another shape, or without its HPA")
 
     def answer(self, session_id: str) -> dict[str, object]:
         """The scope as the granter answers it, and the engine records it."""
@@ -367,6 +381,8 @@ def contain_role(
         rules.append(rule(group, resource, verbs, owner.name))
     if template_hash is not None:
         annotations[TEMPLATE_HASH_ANNOTATION] = template_hash
+    if scope.hpa_prior is not None:
+        annotations[HPA_PRIOR_ANNOTATION] = scope.hpa_prior
     rules.append(rule(CALICO_GROUP, "networkpolicies", ["get", "delete"], isolate))
     rules.append(rule(CALICO_GROUP, "networkpolicies", ["create"], None))
     return {
@@ -401,6 +417,7 @@ def granted_scope(role: object) -> ContainScope:
         replicaset=owner(OWNER_REPLICASET_ANNOTATION, f"{OWNER_REPLICASET_ANNOTATION}-uid"),
         deployment=owner(OWNER_DEPLOYMENT_ANNOTATION, f"{OWNER_DEPLOYMENT_ANNOTATION}-uid"),
         hpa=owner(HPA_ANNOTATION, f"{HPA_ANNOTATION}-uid"),
+        hpa_prior=annotations.get(HPA_PRIOR_ANNOTATION),
     )
 
 

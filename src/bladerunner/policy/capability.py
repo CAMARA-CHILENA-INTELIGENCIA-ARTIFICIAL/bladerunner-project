@@ -31,6 +31,9 @@ An actuator order also carries (ADR-015 item 5, ADR-016 items 2 and 9):
 * ``isolation``: ``{form, hash}``, the form of the isolation decided for it: ``narrow`` (hash null)
   or ``wide`` with the pod template hash.
 
+Only the signed release of a containment (``release_containment``, ADR-016 item 9) also carries
+``release``, and it always does: what the session's evidence says has to be undone.
+
 ``scope`` and ``isolation`` are null in a ``cancel``, which touches nothing, and in no other actuator
 order. A field that is missing, or that is not one of these, is refused (``malformed``).
 
@@ -82,6 +85,10 @@ ACTUATOR_CLIENT_TIMEOUT_S: Final = 5.0
 SUSPEND_ACTION: Final = "suspend"
 SUSPEND_DEADLINE_S: Final = 35.0
 SUSPEND_ORDER_TTL_S: Final = 50
+# The release of a containment waits for the container that resumes as long as the suspension does
+# for the one that stops: it has the same times.
+RELEASE_ACTION: Final = "release_containment"
+_LONG_ACTIONS: Final = frozenset({SUSPEND_ACTION, RELEASE_ACTION})
 MAX_ENVELOPE_BYTES: Final = 16 * 1024
 MIN_KEY_BYTES: Final = 32
 MAX_KEY_BYTES: Final = 4096
@@ -116,6 +123,8 @@ _TARGET_FIELDS: Final = frozenset({"kind", "namespace", "name", "uid"})
 _SCOPE_FIELDS: Final = frozenset({"pod", "replicaset", "deployment", "hpa"})
 _OBJECT_FIELDS: Final = frozenset({"name", "uid"})
 _ISOLATION_FIELDS: Final = frozenset({"form", "hash"})
+_RELEASE_FIELDS: Final = frozenset({"signal", "deployment", "hpa"})
+_PRIOR: Final = re.compile(r"^(deployment|hpa)_prior_[a-z_]{1,48}$")  # ``k8s.pins``
 _HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")  # a ``pod-template-hash``
 
 
@@ -288,6 +297,35 @@ def _read_isolation(value: object) -> OrderIsolation:
 
 
 @dataclass(frozen=True)
+class OrderRelease:
+    """What a release has to undo, as the session's evidence has it (``hunt.release``): whether a
+    stopper may have signalled, and the note of the value each pin changed (``k8s.pins``), None
+    when the evidence has none."""
+
+    signal: bool
+    deployment: str | None = None
+    hpa: str | None = None
+
+    def __post_init__(self) -> None:
+        ok = type(self.signal) is bool
+        for pin, note in (("deployment", self.deployment), ("hpa", self.hpa)):
+            if note is not None:
+                found = _PRIOR.fullmatch(note) if type(note) is str else None
+                ok = ok and found is not None and found.group(1) == pin
+        if not ok:
+            raise ValueError("malformed release")
+
+    def fields(self) -> dict[str, object]:
+        return {"signal": self.signal, "deployment": self.deployment, "hpa": self.hpa}
+
+
+def _read_release(value: object) -> OrderRelease:
+    if type(value) is not dict or set(value) != _RELEASE_FIELDS:
+        raise ValueError("release fields")
+    return OrderRelease(**value)
+
+
+@dataclass(frozen=True)
 class Order:
     """One order. Granter orders (``KIND_GRANT``) have no ``decision_id``; actuator orders must.
     Every actuator order but a ``cancel`` carries ``scope``, whose pod is its target, and
@@ -310,6 +348,7 @@ class Order:
     promoted: bool | None = None
     scope: OrderScope | None = None
     isolation: OrderIsolation | None = None
+    release: OrderRelease | None = None  # of a ``release_containment``, always and only
 
     def __post_init__(self) -> None:
         ok = bool(
@@ -340,6 +379,8 @@ class Order:
             ok = ok and self.scope is None
             form = OrderIsolation if self.action == CHECK_CONTAINMENT else type(None)
             ok = ok and type(self.isolation) is form
+        releases = self.kind == KIND_ACT and self.action == RELEASE_ACTION
+        ok = ok and type(self.release) is (OrderRelease if releases else type(None))
         if self.expires_at is not None:
             ok = ok and (
                 self.kind == KIND_GRANT
@@ -394,6 +435,8 @@ class Order:
         else:
             fields["scope"] = None if self.scope is None else self.scope.fields()
             fields["isolation"] = None if self.isolation is None else self.isolation.fields()
+        if self.release is not None:
+            fields["release"] = self.release.fields()
         if self.promoted is not None:
             fields["promoted"] = self.promoted
         return fields
@@ -401,12 +444,12 @@ class Order:
 
 def action_deadline_s(action: str) -> float:
     """How long the actuator process may keep making calls for ``action`` (ADR-016 item 11)."""
-    return SUSPEND_DEADLINE_S if action == SUSPEND_ACTION else ACTION_DEADLINE_S
+    return SUSPEND_DEADLINE_S if action in _LONG_ACTIONS else ACTION_DEADLINE_S
 
 
 def order_ttl_s(action: str) -> int:
     """How long an order for ``action`` lives: longer than the engine waits for its answer."""
-    return SUSPEND_ORDER_TTL_S if action == SUSPEND_ACTION else DEFAULT_ORDER_TTL_S
+    return SUSPEND_ORDER_TTL_S if action in _LONG_ACTIONS else DEFAULT_ORDER_TTL_S
 
 
 def new_order(
@@ -422,6 +465,7 @@ def new_order(
     promoted: bool | None = None,
     scope: OrderScope | None = None,
     isolation: OrderIsolation | None = None,
+    release: OrderRelease | None = None,
 ) -> Order:
     """A fresh order with a random id and nonce, valid ``ttl_s`` seconds from ``now``, which it
     carries as ``issued_at``. ``expires_at`` is the expiry of the binding a granter
@@ -443,6 +487,7 @@ def new_order(
         promoted=promoted,
         scope=scope,
         isolation=isolation,
+        release=release,
     )
 
 
@@ -457,7 +502,7 @@ def sign_order(key: OrderKey, order: Order) -> bytes:
 
 def _parse(fields: Mapping[str, object]) -> Order:
     grant = fields.get("kind") == KIND_GRANT
-    allowed: tuple[frozenset[str], ...] = (_ACT_FIELDS,)
+    allowed: tuple[frozenset[str], ...] = (_ACT_FIELDS, _ACT_FIELDS | {"release"})
     if grant:
         allowed = (_GRANT_FIELDS, _GRANT_FIELDS | {"promoted"}, _GRANT_FIELDS | {"isolation"})
     if frozenset(fields) not in allowed:
@@ -480,6 +525,7 @@ def _parse(fields: Mapping[str, object]) -> Order:
         promoted=fields.get("promoted"),  # type: ignore[arg-type]
         scope=None if scope is None else read_scope(scope),
         isolation=None if isolation is None else _read_isolation(isolation),
+        release=_read_release(fields["release"]) if "release" in fields else None,
     )
 
 

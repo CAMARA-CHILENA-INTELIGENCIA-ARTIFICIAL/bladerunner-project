@@ -25,7 +25,8 @@ nothing, and the engine checks every argument and verifies every signature itsel
 * ``session.abort`` and ``session.close``: relayed, then the session's ingest and sensor are
   closed, also when the engine no longer has the session (``no_session``); a close the engine
   refuses keeps them.
-* ``session.extend`` and ``proposals.submit_approval`` carry signatures, which the engine checks
+* ``session.extend``, ``session.promote``, ``session.release`` and ``proposals.submit_approval`` carry
+  signatures, which the engine checks
   with ``ssh-keygen``: they get ``SIGNED_DEADLINE_S`` instead of the protocol's 5 s. An accepted
   extension moves the expiry the sensor is read to, after the engine's answer; the next sensor is
   attached only when the current one ends (one per pod, ``controller.sensors``). If the sensors
@@ -88,10 +89,16 @@ _PLAIN: Final = (
     "session.status",
     "session.extension_request",
     "session.promotion_request",
+    "session.release_request",
     "proposals.list",
     "proposals.show",
 )
-_SIGNED: Final = ("session.extend", "session.promote", "proposals.submit_approval")
+_SIGNED: Final = (
+    "session.extend",
+    "session.promote",
+    "session.release",
+    "proposals.submit_approval",
+)
 _CLOSING: Final = ("session.abort", "session.close")
 OPERATOR_COMMANDS: Final = ("session.open", *_PLAIN, *_SIGNED, *_CLOSING)
 

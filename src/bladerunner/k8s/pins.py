@@ -38,15 +38,17 @@ Deployment whose ``paused`` is not a boolean is ``deployment_pin_failed``.
 
 **The release** takes the prior value from its caller (the session's evidence), never from the
 record. The record is on an object that others with rights on it may annotate, so it is only
-checked: a record that disagrees with the caller's value, or none while the object is still
-pinned, stops the release (``*_release_record_mismatch``), and nothing is written. Otherwise one
-patch tests the record and the pinned value, restores the prior value and removes the record; the
-release is ``*_released`` only once the answer holds the prior value (``*_release_unverified``
-otherwise). Without a record and with the object not pinned it writes nothing (``*_pin_absent``:
-never pinned, or released already), so it can be repeated. If the value is no longer the pinned
-one, someone changed it since: the release leaves it as it is, removes its own record after a test
-of the value it read, and says so (``*_pin_changed``). A Deployment paused before the pin stays
-paused.
+compared: one that disagrees, or none while the object is still pinned, is declared
+(``*_record_differs``) and the evidence rules. One patch tests the record and the pinned value,
+restores the prior value and removes the record; the release is ``*_released`` only once the answer
+holds the prior value (``*_release_unverified`` otherwise). A Deployment paused before the pin
+stays paused (``deployment_left_paused``), and an HPA whose scaling was disabled before it stays so
+(``hpa_left_disabled``). With no record and the object not pinned nothing is written
+(``*_pin_absent``: never pinned, or released already), so it can be repeated. If the value is no
+longer the pinned one, someone changed it since: the release leaves it as it is, removes its own
+record after a test of the value it read, and says so (``*_pin_changed``). With no prior value in
+the evidence (``None``: the pin's answer was lost) and the session's record on a pinned object,
+nothing is written: ``*_release_prior_unknown``, and a person decides.
 
 **What the API answers is a code**, never an exception: a 404 of the verb's own object (the
 Deployment or the HPA it pins or releases; the pod, for the ReplicaSet's declaration) is
@@ -55,17 +57,16 @@ Deployment or the HPA it pins or releases; the pod, for the ReplicaSet's declara
 does not fail its check for a pod or an HPA that is gone, so the Deployment is pinned without
 its HPA and released after its pod was replaced, anchored on its uid (ADR-016 item 9). A 409 or
 422 (a tested value changed since the read) gets one more read and patch and then ``*_failed``,
-any other refusal is ``*_failed`` at once. A refusal of ``ScopedCluster`` itself (an object of
+any other refusal is ``*_failed`` at once, but for a 403 of the HPA's pin, ``hpa_pin_refused``: the
+admission admits it only from the value the granter read into the contain Role. A release whose
+answer was lost is looked at once more, and is ``*_release_unverified`` if that does not say. A refusal of ``ScopedCluster`` itself (an object of
 another uid, a scope that does not match) still raises ``ActionRefused``. The codes
 fall in ``PINNED``, ``PIN_FAILURES``, ``RELEASED`` and ``RELEASE_FAILURES``; the rest
 (``not_applicable``, ``pin_absent``, ``pin_changed`` and the ReplicaSet's declarations) are
 neither.
 
-The release of the HPA pin is refused by ``bladerunner-actuator-writes`` until the admission of
-ADR-016 item 9 exists (the granter keeps the HPA's prior behaviour in the contain Role): it answers
-``hpa_release_failed`` and a person releases it (``SECURITY.md``, runbook). ``suspend`` pins the
-HPA all the same (ADR-013 item 1): a pin only a person can undo is better than an HPA scaling a
-paused Deployment during the session.
+The admission of the HPA's writes is ``bladerunner-hpa-pin`` (which values, by the contain Role the
+granter wrote) with ``bladerunner-actuator-writes`` (which fields).
 """
 
 from __future__ import annotations
@@ -75,7 +76,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Final, TypeGuard, TypeVar
 
-from bladerunner.k8s.client import ApiError, Conflict, Unprocessable
+from bladerunner.k8s.client import ApiError, Conflict, Forbidden, KubeError, Unprocessable
 from bladerunner.k8s.contain import (
     PART_DEPLOYMENT,
     PART_HPA,
@@ -83,6 +84,7 @@ from bladerunner.k8s.contain import (
     ObjectGone,
     Ops,
     ScopedCluster,
+    refused_by_api,
 )
 
 PIN_ANNOTATION_PREFIX: Final = "bladerunner.io/pin-"
@@ -97,7 +99,9 @@ DEPLOYMENT_PIN_NOT_APPLICABLE: Final = "deployment_pin_not_applicable"
 DEPLOYMENT_RELEASED: Final = "deployment_released"
 DEPLOYMENT_PIN_ABSENT: Final = "deployment_pin_absent"
 DEPLOYMENT_PIN_CHANGED: Final = "deployment_pin_changed"
-DEPLOYMENT_RELEASE_RECORD_MISMATCH: Final = "deployment_release_record_mismatch"
+DEPLOYMENT_LEFT_PAUSED: Final = "deployment_left_paused"
+DEPLOYMENT_RECORD_DIFFERS: Final = "deployment_record_differs"
+DEPLOYMENT_RELEASE_PRIOR_UNKNOWN: Final = "deployment_release_prior_unknown"
 DEPLOYMENT_RELEASE_UNVERIFIED: Final = "deployment_release_unverified"
 DEPLOYMENT_RELEASE_FAILED: Final = "deployment_release_failed"
 DEPLOYMENT_RELEASE_NOT_APPLICABLE: Final = "deployment_release_not_applicable"
@@ -107,11 +111,14 @@ HPA_PIN_REVERTED: Final = "hpa_pin_reverted"
 HPA_PIN_UNREADABLE: Final = "hpa_pin_unreadable"
 HPA_PIN_UNVERIFIED: Final = "hpa_pin_unverified"
 HPA_PIN_FAILED: Final = "hpa_pin_failed"
+HPA_PIN_REFUSED: Final = "hpa_pin_refused"  # by the admission: not the value that was granted
 HPA_PIN_NOT_APPLICABLE: Final = "hpa_pin_not_applicable"
 HPA_RELEASED: Final = "hpa_released"
 HPA_PIN_ABSENT: Final = "hpa_pin_absent"
 HPA_PIN_CHANGED: Final = "hpa_pin_changed"
-HPA_RELEASE_RECORD_MISMATCH: Final = "hpa_release_record_mismatch"
+HPA_LEFT_DISABLED: Final = "hpa_left_disabled"
+HPA_RECORD_DIFFERS: Final = "hpa_record_differs"
+HPA_RELEASE_PRIOR_UNKNOWN: Final = "hpa_release_prior_unknown"
 HPA_RELEASE_UNVERIFIED: Final = "hpa_release_unverified"
 HPA_RELEASE_FAILED: Final = "hpa_release_failed"
 HPA_RELEASE_NOT_APPLICABLE: Final = "hpa_release_not_applicable"
@@ -131,15 +138,18 @@ PIN_FAILURES: Final = frozenset(
         HPA_PIN_UNREADABLE,
         HPA_PIN_UNVERIFIED,
         HPA_PIN_FAILED,
+        HPA_PIN_REFUSED,
     }
 )
-RELEASED: Final = frozenset({DEPLOYMENT_RELEASED, HPA_RELEASED})
+RELEASED: Final = frozenset(
+    {DEPLOYMENT_RELEASED, DEPLOYMENT_LEFT_PAUSED, HPA_RELEASED, HPA_LEFT_DISABLED}
+)
 RELEASE_FAILURES: Final = frozenset(
     {
-        DEPLOYMENT_RELEASE_RECORD_MISMATCH,
+        DEPLOYMENT_RELEASE_PRIOR_UNKNOWN,
         DEPLOYMENT_RELEASE_UNVERIFIED,
         DEPLOYMENT_RELEASE_FAILED,
-        HPA_RELEASE_RECORD_MISMATCH,
+        HPA_RELEASE_PRIOR_UNKNOWN,
         HPA_RELEASE_UNVERIFIED,
         HPA_RELEASE_FAILED,
     }
@@ -223,7 +233,9 @@ def _parse(text: str) -> dict[str, Any] | None:
     return value if type(value) is dict else None
 
 
-def _answered(once: Callable[[], _T], own: str, gone: _T, failed: _T) -> _T:
+def _answered(
+    once: Callable[[], _T], own: str, gone: _T, failed: _T, forbidden: _T | None = None
+) -> _T:
     """``once``, again after a 409 or 422; what the API answers is a code (see the module)."""
     for retry in (False, True):
         try:
@@ -233,9 +245,45 @@ def _answered(once: Callable[[], _T], own: str, gone: _T, failed: _T) -> _T:
         except (Conflict, Unprocessable):
             if retry:
                 return failed
+        except Forbidden:
+            return failed if forbidden is None else forbidden
         except ApiError:
             return failed
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _undone(
+    once: Callable[[Callable[[], None]], str],
+    own: str,
+    gone: str,
+    failed: str,
+    unverified: str,
+) -> str:
+    """``once`` of a release, told to call its argument right before it writes; again after a
+    409, a 422 or an answer that was lost. A write that may have applied is never ``failed``."""
+    sent = maybe = False
+
+    def sending() -> None:
+        nonlocal sent
+        sent = True
+
+    for _ in range(2):
+        sent = False
+        try:
+            return once(sending)
+        except ObjectGone as exc:
+            return gone if exc.part == own else failed
+        except (Conflict, Unprocessable):
+            pass
+        except KubeError as exc:
+            if refused_by_api(exc):
+                break
+            maybe = maybe or sent
+    return unverified if maybe else failed
+
+
+def _unnoted(code: str) -> None:
+    del code
 
 
 # --- the prior value as a note ---------------------------------------------------------------
@@ -331,40 +379,61 @@ def pin_deployment(cluster: ScopedCluster, session_id: str) -> PinResult:
     )
 
 
-def release_deployment(cluster: ScopedCluster, session_id: str, prior: bool) -> str:
-    """Restore ``prior`` (the value the pin answered, from the session's evidence) and remove
-    the record. See the module."""
-    if type(prior) is not bool:
-        raise ValueError("the prior value of a Deployment pin is a boolean")
+def release_deployment(
+    cluster: ScopedCluster,
+    session_id: str,
+    prior: bool | None,
+    note: Callable[[str], None] = _unnoted,
+) -> str:
+    """Restore ``prior`` (the value the pin answered, from the session's evidence, or None if it
+    has none) and remove the record; ``note`` is told if the record differed. See the module."""
+    if prior is not None and type(prior) is not bool:
+        raise ValueError("the prior value of a Deployment pin is a boolean, or None")
     key = pin_key(session_id)
 
-    def once() -> str:
+    def once(sending: Callable[[], None]) -> str:
         found = cluster.read_deployment()
         record = _record(found, key)
-        current = _paused(found)
-        if record is None:
-            pinned = current is True and not prior
-            return DEPLOYMENT_RELEASE_RECORD_MISMATCH if pinned else DEPLOYMENT_PIN_ABSENT
-        if _deployment_prior(record) is not prior:
-            return DEPLOYMENT_RELEASE_RECORD_MISMATCH
-        own: Ops = [{"op": "test", "path": _pointer(key), "value": record}]
-        drop: Ops = [{"op": "remove", "path": _pointer(key)}]
-        if current is not True:
+        pinned = _paused(found) is True
+        if record is None and (not pinned or prior is not False):
+            return DEPLOYMENT_PIN_ABSENT
+        if prior is None and pinned:
+            return DEPLOYMENT_RELEASE_PRIOR_UNKNOWN
+        if prior is not None and (record is None or _deployment_prior(record) is not prior):
+            note(DEPLOYMENT_RECORD_DIFFERS)
+        own, drop = _dropped(key, record)
+        if not pinned:
             held = _dict(found.get("spec")).get("paused")
+            sending()
             cluster.patch_deployment(
                 [*own, {"op": "test", "path": "/spec/paused", "value": held}, *drop]
             )
             return DEPLOYMENT_PIN_CHANGED
         restore: Ops = [{"op": "test", "path": "/spec/paused", "value": True}]
         if not prior:
-            restore.append({"op": "replace", "path": "/spec/paused", "value": prior})
+            restore.append({"op": "replace", "path": "/spec/paused", "value": False})
+        sending()
         answer = cluster.patch_deployment([*own, *restore, *drop])
-        if _paused(answer) is prior and _record(answer, key) is None:
-            return DEPLOYMENT_RELEASED
-        return DEPLOYMENT_RELEASE_UNVERIFIED
+        if _paused(answer) is not prior or _record(answer, key) is not None:
+            return DEPLOYMENT_RELEASE_UNVERIFIED
+        return DEPLOYMENT_LEFT_PAUSED if prior else DEPLOYMENT_RELEASED
 
-    return _answered(
-        once, PART_DEPLOYMENT, DEPLOYMENT_RELEASE_NOT_APPLICABLE, DEPLOYMENT_RELEASE_FAILED
+    return _undone(
+        once,
+        PART_DEPLOYMENT,
+        DEPLOYMENT_RELEASE_NOT_APPLICABLE,
+        DEPLOYMENT_RELEASE_FAILED,
+        DEPLOYMENT_RELEASE_UNVERIFIED,
+    )
+
+
+def _dropped(key: str, record: str | None) -> tuple[Ops, Ops]:
+    """The test of the session's record as read, and its removal: nothing when there is none."""
+    if record is None:
+        return [], []
+    return (
+        [{"op": "test", "path": _pointer(key), "value": record}],
+        [{"op": "remove", "path": _pointer(key)}],
     )
 
 
@@ -460,30 +529,42 @@ def pin_hpa(cluster: ScopedCluster, session_id: str) -> PinResult:
         return PinResult(HPA_PINNED if held else HPA_PIN_UNVERIFIED, recorded)
 
     return _answered(
-        once, PART_HPA, PinResult(HPA_PIN_NOT_APPLICABLE, None), PinResult(HPA_PIN_FAILED, None)
+        once,
+        PART_HPA,
+        PinResult(HPA_PIN_NOT_APPLICABLE, None),
+        PinResult(HPA_PIN_FAILED, None),
+        PinResult(HPA_PIN_REFUSED, None),
     )
 
 
-def release_hpa(cluster: ScopedCluster, session_id: str, prior: dict[str, str]) -> str:
+def release_hpa(
+    cluster: ScopedCluster,
+    session_id: str,
+    prior: dict[str, str] | None,
+    note: Callable[[str], None] = _unnoted,
+) -> str:
     """Restore ``prior`` (the policies the pin answered, from the session's evidence; ``{}``
-    removes the behaviour the HPA did not have) and remove the record. See the module: the
-    admission of this write is not there yet."""
-    if prior != {} and not _is_policies(prior):
-        raise ValueError("the prior value of an HPA pin is {} or a selectPolicy per direction")
+    removes the behaviour the HPA did not have; None if the evidence has none) and remove the
+    record; ``note`` is told if the record differed. See the module."""
+    if prior is not None and prior != {} and not _is_policies(prior):
+        raise ValueError(
+            "the prior value of an HPA pin is {}, a selectPolicy per direction or None"
+        )
     key = pin_key(session_id)
 
-    def once() -> str:
+    def once(sending: Callable[[], None]) -> str:
         found = cluster.read_hpa()
         record = _record(found, key)
         pinned = _hpa_pinned(found)
-        if record is None:
-            stuck = pinned and prior != _BOTH_DISABLED
-            return HPA_RELEASE_RECORD_MISMATCH if stuck else HPA_PIN_ABSENT
-        if _hpa_prior(record) != prior:
-            return HPA_RELEASE_RECORD_MISMATCH
-        own: Ops = [{"op": "test", "path": _pointer(key), "value": record}]
-        drop: Ops = [{"op": "remove", "path": _pointer(key)}]
+        if record is None and (not pinned or prior is None or prior == _BOTH_DISABLED):
+            return HPA_PIN_ABSENT
+        if prior is None and pinned:
+            return HPA_RELEASE_PRIOR_UNKNOWN
+        if prior is not None and (record is None or _hpa_prior(record) != prior):
+            note(HPA_RECORD_DIFFERS)
+        own, drop = _dropped(key, record)
         if not pinned:
+            sending()
             cluster.patch_hpa([*own, *_held(_dict(found.get("spec"))), *drop])
             return HPA_PIN_CHANGED
         tested: Ops = [{"op": "test", "path": _select(d), "value": DISABLED} for d in _DIRECTIONS]
@@ -493,16 +574,19 @@ def release_hpa(cluster: ScopedCluster, session_id: str, prior: dict[str, str]) 
             ]
         else:
             restore = [{"op": "remove", "path": "/spec/behavior"}]
+        sending()
         answer = cluster.patch_hpa([*own, *tested, *restore, *drop])
         spec = _dict(answer.get("spec"))
         restored = (
             _policies(_dict(spec.get("behavior"))) == prior if prior else "behavior" not in spec
         )
-        if restored and _record(answer, key) is None:
-            return HPA_RELEASED
-        return HPA_RELEASE_UNVERIFIED
+        if not restored or _record(answer, key) is not None:
+            return HPA_RELEASE_UNVERIFIED
+        return HPA_LEFT_DISABLED if prior == _BOTH_DISABLED else HPA_RELEASED
 
-    return _answered(once, PART_HPA, HPA_RELEASE_NOT_APPLICABLE, HPA_RELEASE_FAILED)
+    return _undone(
+        once, PART_HPA, HPA_RELEASE_NOT_APPLICABLE, HPA_RELEASE_FAILED, HPA_RELEASE_UNVERIFIED
+    )
 
 
 # --- ReplicaSet ------------------------------------------------------------------------------

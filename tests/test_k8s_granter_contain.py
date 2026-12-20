@@ -11,6 +11,7 @@ actuator, and answers the scope it resolved. ``regrant`` makes each Role fresh i
 
 from __future__ import annotations
 
+import dataclasses
 import http.client
 import json
 import threading
@@ -24,6 +25,7 @@ from bladerunner.k8s.session_rbac import (
     ContainScope,
     Owner,
     contain_role,
+    granted_scope,
     session_binding,
     session_role,
     stamp,
@@ -154,7 +156,8 @@ def test_grant_contain_resolves_the_owner_chain_itself() -> None:
     gets = [p for m, p, _ in spy.calls if m == "GET"]
     assert gets == [ROLES, POD_PATH, RS_PATH, DEPLOY_PATH, HPAS, RS_PATH]
     posts = [(p, b) for m, p, b in spy.calls if m == "POST"]
-    assert posts == [(ROLES, _role()), (BINDINGS, _binding())]
+    scope = dataclasses.replace(FULL, hpa_prior="none")  # an HPA with no behaviour
+    assert posts == [(ROLES, _role(scope)), (BINDINGS, _binding())]
 
 
 def test_a_bare_pod_gets_the_pod_and_the_isolation_policy_only() -> None:
@@ -591,7 +594,9 @@ def test_a_wide_grant_writes_the_hash_into_the_role_and_answers_the_form() -> No
     outcome = _granter(spy).perform(_envelope("grant_contain"))
     assert outcome == GrantOutcome(True, "granted", FULL.answer(SESSION), WIDE)
     posts = [(p, b) for m, p, b in spy.calls if m == "POST"]
-    assert posts == [(ROLES, _wide_role()), (BINDINGS, _binding())]
+    role = _wide_role()
+    role["metadata"]["annotations"][PRIOR_KEY] = "none"
+    assert posts == [(ROLES, role), (BINDINGS, _binding())]
 
 
 def test_a_narrow_grant_writes_no_hash_and_answers_the_reason() -> None:
@@ -832,3 +837,99 @@ def test_the_receiver_answers_the_isolation_of_a_contain_grant() -> None:
         "scope": FULL.answer(SESSION),
         "isolation": WIDE,
     }
+
+
+# --- the HPA's prior behaviour (ADR-016 item 9) ---------------------------------------------------
+
+PRIOR_KEY = "bladerunner.io/hpa-prior"
+
+
+def _scaled(behaviour: object) -> dict[str, object]:
+    hpa = _hpa("agent-hpa", HPA_UID)
+    if behaviour is not None:
+        hpa["spec"]["behavior"] = behaviour
+    return _chain(**{HPAS: {"items": [hpa]}})
+
+
+def _made(spy: SpyClient) -> dict[str, Any]:
+    return next(body for method, path, body in spy.calls if (method, path) == ("POST", ROLES))
+
+
+@pytest.mark.parametrize(
+    ("behaviour", "prior"),
+    [
+        (None, "none"),
+        ({"scaleUp": {"selectPolicy": "Max"}, "scaleDown": {"selectPolicy": "Min"}}, "Max/Min"),
+        (
+            {"scaleUp": {"selectPolicy": "Disabled"}, "scaleDown": {"selectPolicy": "Disabled"}},
+            "Disabled/Disabled",
+        ),
+    ],
+)
+def test_a_contain_grant_keeps_what_the_hpa_had_before(behaviour: object, prior: str) -> None:
+    spy = SpyClient(_scaled(behaviour))
+    assert _granter(spy).perform(_envelope("grant_contain")).ok
+    assert _made(spy)["metadata"]["annotations"][PRIOR_KEY] == prior
+
+
+@pytest.mark.parametrize(
+    "behaviour",
+    [
+        {"scaleUp": {"selectPolicy": "Max"}},
+        {"scaleUp": {"selectPolicy": "x"}, "scaleDown": {"selectPolicy": "Max"}},
+        {"scaleUp": {"selectPolicy": ["Max"]}, "scaleDown": {"selectPolicy": "Max"}},
+        "Max",
+    ],
+)
+def test_a_behaviour_nobody_can_read_leaves_no_prior_so_the_pin_is_not_admitted(
+    behaviour: object,
+) -> None:
+    spy = SpyClient(_scaled(behaviour))
+    assert _granter(spy).perform(_envelope("grant_contain")).ok
+    assert PRIOR_KEY not in _made(spy)["metadata"]["annotations"]
+
+
+def test_a_grant_without_an_hpa_keeps_no_prior() -> None:
+    spy = SpyClient(_chain(**{HPAS: {"items": []}}))
+    assert _granter(spy).perform(_envelope("grant_contain")).ok
+    assert PRIOR_KEY not in _made(spy)["metadata"]["annotations"]
+
+
+def test_a_regrant_keeps_the_prior_of_the_role_and_not_the_pinned_value() -> None:
+    """By then the HPA is pinned: read again, the release would return to Disabled."""
+    disabled = {"selectPolicy": "Disabled"}
+    answers = _both() | _scaled({"scaleUp": disabled, "scaleDown": disabled})
+    role = _role(dataclasses.replace(FULL, hpa_prior="Max/Min"))
+    answers[f"GET {ROLES}/br-{SESSION}-contain"] = role
+    spy = SpyClient(answers)
+    assert _granter(spy).perform(_envelope("regrant", promoted=True)).ok
+    made = [b for m, path, b in spy.calls if (m, path) == ("POST", ROLES)]
+    priors = [b["metadata"]["annotations"].get(PRIOR_KEY) for b in made]
+    assert "Max/Min" in priors and "Disabled/Disabled" not in priors
+
+
+def test_the_prior_is_no_part_of_the_scope_that_is_compared_nor_answered() -> None:
+    assert dataclasses.replace(FULL, hpa_prior="Max/Min") == FULL
+    assert dataclasses.replace(FULL, hpa_prior="none").answer(SESSION) == FULL.answer(SESSION)
+    for bad in ("max/min", "Max", "Max/Min/Max", "", 3):
+        with pytest.raises(ValueError, match="prior"):
+            dataclasses.replace(FULL, hpa_prior=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="prior"):
+        ContainScope(pod=FULL.pod, hpa_prior="none")
+
+
+def test_a_role_with_a_prior_of_another_shape_grants_no_scope() -> None:
+    role = _role(FULL)
+    role["metadata"]["annotations"][PRIOR_KEY] = "Sideways/Max"
+    with pytest.raises(ValueError, match="prior"):
+        granted_scope(role)
+
+
+def test_a_retried_grant_keeps_the_prior_of_the_role_that_is_there() -> None:
+    """The HPA changed, or was pinned, since the first answer was lost."""
+    answers = _scaled({"scaleUp": {"selectPolicy": "Min"}, "scaleDown": {"selectPolicy": "Min"}})
+    answers[f"POST {ROLES}"] = Conflict(409, "POST")
+    role = _role(dataclasses.replace(FULL, hpa_prior="Max/Min"))
+    answers[f"GET {ROLES}/br-{SESSION}-contain"] = role
+    spy = SpyClient(answers)
+    assert _granter(spy).perform(_envelope("grant_contain")).ok

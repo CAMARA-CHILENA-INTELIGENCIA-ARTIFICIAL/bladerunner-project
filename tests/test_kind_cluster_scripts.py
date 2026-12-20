@@ -358,6 +358,7 @@ def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
         "bladerunner-isolation-shape",  # ADR-016 item 3
         "bladerunner-actuator-writes",
         "bladerunner-stopper-attach",  # ADR-016 item 6
+        "bladerunner-hpa-pin",  # ADR-016 item 9
     ):
         assert name in text, name
     assert "validationActions" in text and "Deny" in text
@@ -402,6 +403,22 @@ def test_up_checks_the_isolation_bindings_and_the_contain_role_parameter() -> No
     text = "\n".join(lines)
     assert "{.spec.paramRef.parameterNotFoundAction}" in text
     assert '{"bladerunner.io/mode":"contain"}' in text
+
+
+def test_up_checks_the_hpa_pin_binding_and_the_prior_of_a_contain_role() -> None:
+    """ADR-016 item 9: the binding selects the contain Roles and allows a namespace without one
+    (the actuator has no right there; a Deny would refuse everyone else's HPA update), it is not
+    narrowed, and a contain Role made before holds no prior of another shape."""
+    lines = _up_lines()
+    loops = [line for line in lines if line.lstrip().startswith("for vapb in")]
+    scoped = next(line for line in loops if "actuator-writes" in line)
+    assert "bladerunner-hpa-pin" in scoped
+    text = "\n".join(lines)
+    assert text.count("validatingadmissionpolicybinding bladerunner-hpa-pin") == 2
+    assert "the hpa-pin binding selects" in text
+    assert "the hpa-pin binding does not allow" in text
+    assert "hpa-prior" in text
+    assert "^(none|(Max|Min|Disabled)/(Max|Min|Disabled))$" in text
 
 
 def test_up_checks_the_quarantine_and_precedence_bindings_cover_the_huntable_namespaces() -> None:
@@ -511,7 +528,7 @@ def _find(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]:
 
 def test_the_admission_check_accepts_what_the_api_server_holds_after_the_apply() -> None:
     docs = _rendered_admission()
-    assert len(docs) == 22  # eleven policies, eleven bindings
+    assert len(docs) == 24  # twelve policies, twelve bindings
     assert _admission().spec_errors(docs, _as_served(docs)) == []
 
 
@@ -605,6 +622,7 @@ def test_the_admission_check_refuses_any_change_to_a_binding(name: str, change: 
         "bladerunner-calico-precedence",
         "bladerunner-reserved-exec",
         "bladerunner-stopper-attach",
+        "bladerunner-hpa-pin",
     ],
 )
 @pytest.mark.parametrize(

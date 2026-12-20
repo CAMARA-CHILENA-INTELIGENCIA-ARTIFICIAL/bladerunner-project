@@ -93,6 +93,9 @@ bladerunner approve promote.json --key ~/.ssh/carol_ed25519
 cat promote.json promote.json.sig | ctl hunt promote SESSION --actor carol --signed
 ctl hunt status [SESSION]
 ctl hunt abort SESSION --actor alice     # stops everything now; it does not revert a containment
+ctl hunt release SESSION --actor carol --request > release.json         # undo a containment: signed
+bladerunner approve release.json --key ~/.ssh/carol_ed25519
+cat release.json release.json.sig | ctl hunt release SESSION --actor carol --signed
 ctl hunt close SESSION --actor alice     # an idle session, or one whose containment held
 ctl hunt extend SESSION --seconds 600 --actor carol --request > extend.json
 bladerunner approve extend.json --key ~/.ssh/carol_ed25519
@@ -204,6 +207,22 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   marked as promoted. On the local kind cluster the key `deploy/kind/up.sh` makes under
   `.tools/` signs for `kind-operator@operator`; it is a test key and a real deployment never
   lists it.
+- `hunt release` undoes what the session contained, with a signature of a role allowed to
+  (`release_containment`: `operator` and `security` in the default policy; no other right implies
+  it). The bytes name the contained pod by its UID, the decisions applied, a checkpoint and the
+  session's expiry. A signature that expired, was used, or is of another session or containment is
+  refused (`release_rejected`; the reason is in the evidence), and every new attempt, also after a
+  partial one, needs a new signature. It works in `observing` and `proposal`, so a containment
+  that held leaves the session hunting; `nothing_applied` means there is nothing to undo.
+  The actuator resumes the agent, deletes the isolation policy, removes the quarantine label and
+  puts the Deployment and the HPA back to the values in the evidence, in that order, and stops at
+  the first step whose effect it does not see. A Deployment paused before the session stays
+  paused. If the pod was replaced, the steps that need it are `*_not_applicable`.
+  `hunt status` shows it under `release`: `released`, or `partial` with the steps done and the
+  code that stopped it (what to do with each is in the
+  [runbook](runbooks/emergency-shutdown.md)). `resume_unverified` means the signal was sent and
+  nobody has seen the agent run yet: the sensor says so later, in `release_rechecked`. A release
+  with a dead sensor is not blocked, and stays `resume_unverified`.
 - There is no `decide` or `execute` command: the engine decides, and acts only on what a person
   signed.
 

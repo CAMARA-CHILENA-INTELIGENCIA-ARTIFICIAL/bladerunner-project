@@ -19,7 +19,9 @@
 #   crd.projectcalico.org networkpolicies (pinned by bladerunner-isolation-shape and
 #   bladerunner-isolation-policy). The annotation bladerunner.io/pod-template-hash (the wide
 #   isolation form, ADR-016 item 2), if present, is on a contain Role with a Deployment and has the
-#   shape of a hash. An owner whose
+#   shape of a hash. bladerunner.io/hpa-prior (what its HPA's behaviour was at the grant, the
+#   parameter of bladerunner-hpa-pin), if present, is on a contain Role with an HPA and has the
+#   shape of one. An owner whose
 #   annotation is absent has no rule (a Deployment needs its ReplicaSet, an HPA its Deployment).
 #   Each rule is read as "group|resource|verbs|names" and the list must equal the expected one;
 # - cchia: hold exactly, in this order, four rules of get and list (no watch, no write) on what
@@ -174,6 +176,12 @@ spec:
       message: >-
         only a contain role with a Deployment holds a pod-template-hash, of 1 to 63 lowercase
         letters and digits
+    - expression: >-
+        !('bladerunner.io/hpa-prior' in variables.annotations) || (
+        variables.mode == 'contain' && variables.hpa != '' &&
+        variables.annotations['bladerunner.io/hpa-prior'].matches('^(none|(Max|Min|Disabled)/(Max|Min|Disabled))$'))
+      message: >-
+        only a contain role with an HPA holds its prior selectPolicy: none, or <up>/<down>
     - expression: >-
         'bladerunner.io/expires-at' in variables.annotations &&
         variables.annotations['bladerunner.io/expires-at'].matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') &&

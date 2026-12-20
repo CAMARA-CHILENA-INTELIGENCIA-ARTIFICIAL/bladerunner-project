@@ -360,11 +360,10 @@ records them if the evidence was copied):
   `kubectl -n "$NS" label pod "$POD" bladerunner.io/quarantine- --as=bladerunner-release --as-group=system:masters`
 - A paused Deployment: `kubectl -n "$NS" rollout resume deployment "$DEPLOY"`
 - The HPA pin, `selectPolicy: Disabled` in both directions of its behaviour (the actuator never
-  changes its bounds). Until the actuator's release of this pin is admitted (TASK-016, b12), this
-  step is needed after every `suspend` on a workload with an HPA, not only after a shutdown: the
-  release refuses it (`hpa_release_failed`) and a person removes it. Set both back, to the API
-  default `Max` or to the value the HPA's owner had set (the session's evidence keeps it in the
-  `action_finished` of the `suspend`, as `hpa_prior_no_behavior` or
+  changes its bounds). `hunt release` puts it back; this step is for after a shutdown, or for a
+  release that could not (`hpa_release_failed`, `hpa_release_prior_unknown`). Set both back, to the
+  API default `Max` or to the value the HPA's owner had set (the session's evidence keeps it in the
+  first `action_finished` of a `suspend` that has one, as `hpa_prior_no_behavior` or
   `hpa_prior_up_<policy>_down_<policy>`),
   `kubectl -n "$NS" patch horizontalpodautoscalers.autoscaling "$HPA" --type=merge -p '{"spec":{"behavior":{"scaleUp":{"selectPolicy":"Max"},"scaleDown":{"selectPolicy":"Max"}}}}'`
 - The record of each pin: the actuator writes the value it found into the annotation
@@ -410,6 +409,27 @@ records them if the evidence was copied):
   trusted, delete the pod instead (above). A `br-stop-*` that never started (for example still
   waiting for its image) may start later and stop the agent again: check that every `br-stop-*` of
   the pod has terminated, and delete the pod if one has not.
+
+### When `hunt release` ends partial
+
+`hunt status` shows the steps done and the code of the one that stopped it. Nothing after that step
+was touched. Remove the cause and ask for a new signature (`docs/operators.md`); a step already done
+is not done twice. These need a person:
+
+- `release_cont_budget_exhausted`: the session already used its three resume containers and the
+  agent may still be stopped. Resume it from its own container as above ("Processes left
+  stopped"), read its state from the node, and undo the rest of the list by hand, the isolation
+  policy last: a new signature ends in the same code, since an ephemeral container is never removed
+  from a pod. Where the agent cannot be trusted, delete the pod instead: the next signed release
+  then answers `resume_not_applicable` and does the rest.
+- `deployment_release_prior_unknown`, `hpa_release_prior_unknown`: the object is pinned and the
+  evidence has no prior value, because the answer of that action was lost. The record on the object
+  (above) is only a hint. Ask the workload's owner, and restore the value by hand.
+- `isolation_policy_differs`, `quarantine_label_changed`: someone changed the session's policy or
+  put another value in the label. The release does not delete what it does not recognize. Find out
+  who did it, then remove it by hand with the commands above.
+- A release refused for its scope (the HPA now scales something else, or the pod has another
+  owner): undo it by hand.
 
 ## After the shutdown
 

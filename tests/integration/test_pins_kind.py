@@ -14,9 +14,9 @@ Two Deployments of two replicas, each with an HPA (CPU, ``minReplicas: 2``), in 
 pinned by the actuator under a contain Role made from the granter's reads, the other the control.
 Then, as the cluster's administrator, a template change (what ``kubectl rollout restart`` writes)
 and ``minReplicas: 1``, which makes each HPA scale down once metrics-server reports (up.sh
-installs it). The control loses its pods; the pinned one keeps both, by uid. The HPA pin's
-release is refused by ``bladerunner-actuator-writes``, which admits only the pin until the
-admission of ADR-016 item 9 exists: measured, and answered as a failure code."""
+installs it). The control loses its pods; the pinned one keeps both, by uid. The HPA is pinned only
+from the value the granter read into the contain Role and returns only to it
+(``bladerunner-hpa-pin``, ADR-016 item 9)."""
 
 from __future__ import annotations
 
@@ -358,24 +358,43 @@ def test_the_deployment_release_restores_it_once(cluster: Cluster, pinned: Pinne
     assert again == pins.DEPLOYMENT_PIN_ABSENT
 
 
-def test_the_release_of_the_hpa_pin_is_not_admitted_yet(cluster: Cluster, pinned: Pinned) -> None:
-    """``bladerunner-actuator-writes`` admits the HPA pin and nothing else that moves its
-    behaviour: the release waits for the admission of ADR-016 item 9 (the prior behaviour kept
-    by the granter in the contain Role). Until then a person releases it (runbook). The verb
-    answers a code, so the rest of a release goes on (security review M1)."""
-    assert pinned.codes["hpa"] == pins.PinResult(pins.HPA_PINNED, MAX)
-    assert pins.release_hpa(pinned.scoped, pinned.session_id, MAX) == pins.HPA_RELEASE_FAILED
-    hpa = cluster.get("hpa", pinned.workload.name, "-n", AGENTS)
-    assert hpa["spec"]["behavior"]["scaleDown"]["selectPolicy"] == "Disabled"
-    assert pins.pin_key(pinned.session_id) in hpa["metadata"]["annotations"]
-    # The 422 is the admission policy's, not a failed test of the patch: the same restore as a
-    # server dry run names the policy.
-    restore = {"spec": {"behavior": {"scaleUp": {"selectPolicy": "Max"}}}}
+def _hpa_as_the_actuator(cluster: Cluster, name: str, spec: dict[str, Any]) -> str:
+    """The error of a server dry run of ``spec`` merged into the HPA as the actuator."""
     done = cluster.kubectl(
-        "patch", "hpa", pinned.workload.name, "-n", AGENTS, "--type=merge",
-        "-p", json.dumps(restore), f"--as={ACTUATOR}", "--dry-run=server", check=False,
+        "patch", "hpa", name, "-n", AGENTS, "--type=merge",
+        "-p", json.dumps({"spec": spec}), f"--as={ACTUATOR}", "--dry-run=server", check=False,
     )  # fmt: skip
-    assert done.returncode != 0 and "bladerunner-actuator-writes" in done.stderr, done.stderr
+    return "" if done.returncode == 0 else done.stderr
+
+
+def _both(up: str, down: str) -> dict[str, Any]:
+    return {"behavior": {"scaleUp": {"selectPolicy": up}, "scaleDown": {"selectPolicy": down}}}
+
+
+def test_the_hpa_returns_to_what_it_was_and_to_nothing_else(
+    cluster: Cluster, pinned: Pinned
+) -> None:
+    """ADR-016 item 9: the actuator may take the pin back to the value the granter wrote into the
+    contain Role, and to no other, and changes no other field with it."""
+    assert pinned.codes["hpa"] == pins.PinResult(pins.HPA_PINNED, MAX)
+    name = pinned.workload.name
+    for up, down in (("Min", "Max"), ("Max", "Min"), ("Disabled", "Max")):
+        error = _hpa_as_the_actuator(cluster, name, _both(up, down))
+        assert "bladerunner-hpa-pin" in error, (up, down, error)
+    wider = _both("Max", "Max")
+    wider["behavior"]["scaleUp"]["stabilizationWindowSeconds"] = 5
+    assert "bladerunner-actuator-writes" in _hpa_as_the_actuator(cluster, name, wider)
+    assert "bladerunner" in _hpa_as_the_actuator(cluster, name, {"behavior": None})
+    # A value the evidence would not give: the admission answers, and the verb says it failed.
+    other = {"scaleDown": "Min", "scaleUp": "Max"}
+    assert pins.release_hpa(pinned.scoped, pinned.session_id, other) == pins.HPA_RELEASE_FAILED
+    assert pins.release_hpa(pinned.scoped, pinned.session_id, MAX) == pins.HPA_RELEASED
+    hpa = cluster.get("hpa", name, "-n", AGENTS)
+    behavior = hpa["spec"]["behavior"]
+    assert behavior["scaleUp"]["selectPolicy"] == behavior["scaleDown"]["selectPolicy"] == "Max"
+    assert behavior["scaleDown"]["stabilizationWindowSeconds"] == 0  # the owner's, kept
+    assert pins.pin_key(pinned.session_id) not in hpa["metadata"].get("annotations", {})
+    assert pins.release_hpa(pinned.scoped, pinned.session_id, MAX) == pins.HPA_PIN_ABSENT
 
 
 @dataclass
@@ -414,7 +433,35 @@ def test_an_hpa_with_no_behaviour_is_pinned_with_both_directions_disabled(
     )
     assert behavior["scaleUp"].get("policies") and behavior["scaleDown"].get("policies")
     assert hpa["metadata"]["annotations"][pins.pin_key(bare.session_id)] == '{"behavior":null}'
-    assert pins.release_hpa(bare.scoped, bare.session_id, {}) == pins.HPA_RELEASE_FAILED
+    assert pins.release_hpa(bare.scoped, bare.session_id, {}) == pins.HPA_RELEASED
+    hpa = cluster.get("hpa", bare.workload.name, "-n", AGENTS)
+    assert "behavior" not in hpa["spec"]
+
+
+def test_an_hpa_that_changed_since_the_grant_is_not_pinned(cluster: Cluster, bare: Bare) -> None:
+    """ADR-016 item 9: what the granter read is the only value the release could restore, so an
+    HPA that moved since is left as its owner set it, and the code says who refused."""
+    moved = json.dumps({"spec": _both("Min", "Max")})
+    name = bare.workload.name
+    cluster.kubectl("patch", "hpa", name, "-n", AGENTS, "--type=merge", "-p", moved)
+    assert pins.pin_hpa(bare.scoped, bare.session_id) == pins.PinResult(pins.HPA_PIN_REFUSED, None)
+    hpa = cluster.get("hpa", name, "-n", AGENTS)
+    assert hpa["spec"]["behavior"]["scaleUp"]["selectPolicy"] == "Min"
+    assert pins.pin_key(bare.session_id) not in hpa["metadata"].get("annotations", {})
+
+
+def test_a_namespace_with_no_session_keeps_its_hpas_free(cluster: Cluster) -> None:
+    """The API looks for the policy's parameter before its match conditions: with no contain Role
+    the binding must allow, or nobody could change an HPA of the namespace."""
+    roles = cluster.get("roles", "-n", AGENTS, "-l", "bladerunner.io/mode=contain")["items"]
+    assert roles == []
+    name = f"it-pin-n-{secrets.token_hex(3)}"
+    try:
+        assert cluster.create(_hpa(name)).returncode == 0
+        raised = json.dumps({"spec": {"maxReplicas": 5}})
+        cluster.kubectl("patch", "hpa", name, "-n", AGENTS, "--type=merge", "-p", raised)
+    finally:
+        cluster.kubectl("delete", "hpa", name, "-n", AGENTS, "--ignore-not-found")
 
 
 def test_a_pin_undone_by_the_owner_is_read_back_as_reverted(cluster: Cluster, bare: Bare) -> None:
@@ -471,7 +518,7 @@ def test_the_deployment_is_released_after_the_target_pod_was_replaced(
 ) -> None:
     """ADR-016 item 9: the release names what was applied, so it works after the pod was
     replaced, anchored on the Deployment's uid; the steps that need the pod are not applicable.
-    The HPA's release answers its own refusal (admission, as above), not the pod's 404."""
+    The HPA's release does not depend on the pod either."""
     assert pinned.codes["deployment"] == pins.PinResult(pins.DEPLOYMENT_PINNED, False)
     pod, name = pinned.grant.pod, pinned.workload.name
     cluster.kubectl("delete", "pod", pod, "-n", AGENTS, "--wait=true")
@@ -483,7 +530,7 @@ def test_the_deployment_is_released_after_the_target_pod_was_replaced(
     deployment = cluster.get("deployment", name, "-n", AGENTS)
     assert deployment["spec"].get("paused", False) is False
     assert pins.pin_key(pinned.session_id) not in deployment["metadata"].get("annotations", {})
-    assert pins.release_hpa(release, pinned.session_id, MAX) == pins.HPA_RELEASE_FAILED
+    assert pins.release_hpa(release, pinned.session_id, MAX) == pins.HPA_RELEASED
     assert pins.pin_replicaset(release, pinned.session_id) == pins.PinResult(
         pins.PIN_REPLICASET_NOT_APPLICABLE, None
     )

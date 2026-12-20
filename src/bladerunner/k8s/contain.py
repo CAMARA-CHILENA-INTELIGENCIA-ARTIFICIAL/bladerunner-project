@@ -45,6 +45,12 @@ ephemeral containers (``attach_stopper``, ``k8s.suspend``), with the same test o
 7. A 404 is ``ObjectGone``, which names the object of the scope that answered it (``PART_POD``,
    ``PART_REPLICASET``, ``PART_DEPLOYMENT`` or ``PART_HPA``): the one a hook asked for, or another
    one that the check read.
+8. **An order of release** (ADR-016 item 9) undoes what was applied, so the check does not need
+   the scope as it was: an object that is gone or was replaced (another uid) is ``ObjectGone``,
+   whichever it is, and a pod or a ReplicaSet that its owner let go of is still the one the order
+   names. A link to another owner is ``scope_mismatch`` all the same. Only such an order deletes
+   the session's isolation policy (``release_isolation``) or attaches a ``cont``, and it attaches
+   no ``stop``.
 
 A call already sent when the deadline passes is not cut: each step of it (the connection, the TLS
 handshake, each read) may wait for the client's own timeout (``ACTUATOR_CLIENT_TIMEOUT_S``).
@@ -57,7 +63,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Protocol
 
-from bladerunner.k8s.client import ApiError, Conflict, NotFound
+from bladerunner.k8s.client import ApiError, Conflict, KubeError, NotFound
 from bladerunner.k8s.contain_scope import (
     MALFORMED,
     TARGET_RECREATED,
@@ -126,6 +132,13 @@ class ContainClient(Protocol):
 
     def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]: ...
 
+    def delete(self, path: str, *, uid: str | None = None) -> dict[str, Any]: ...
+
+
+def refused_by_api(exc: Exception) -> bool:
+    """Whether ``exc`` says that a write did not apply (rule 5 of the module)."""
+    return isinstance(exc, ApiError) and 400 <= exc.status < 500 and exc.status != 408
+
 
 def _dict(value: object) -> dict[str, Any]:
     return value if type(value) is dict else {}
@@ -169,9 +182,12 @@ def _check_rights(client: ContainClient, namespace: str, pod: str) -> None:
     raise ActionRefused(RIGHTS_UNKNOWN)
 
 
-def _check_controller(found: object, kind: str, named: OrderObject | None) -> None:
-    """The ``apps`` ``kind`` that controls ``found`` is ``named``, or neither exists."""
+def _check_controller(found: object, kind: str, named: OrderObject | None, *, let_go: bool) -> None:
+    """The ``apps`` ``kind`` that controls ``found`` is ``named``, or neither exists. With
+    ``let_go`` (a release) ``found`` may have no controller any more."""
     controller = controller_of(found)
+    if controller is None and let_go:
+        return
     actual = None
     if controller is not None:
         api, found_kind, name, uid = controller
@@ -190,22 +206,28 @@ def _present(read: Callable[[str], dict[str, Any]], part: str) -> dict[str, Any]
 
 
 def _check_scope(
-    read: Callable[[str], dict[str, Any]], scope: OrderScope, isolation: OrderIsolation
+    read: Callable[[str], dict[str, Any]],
+    scope: OrderScope,
+    isolation: OrderIsolation,
+    *,
+    release: bool,
 ) -> None:
     pod = _present(read, PART_POD)
     if pod is not None:
-        _check_controller(pod, "ReplicaSet", scope.replicaset)
+        _check_controller(pod, "ReplicaSet", scope.replicaset, let_go=release)
     if scope.replicaset is None:
         return
-    replicaset = read(PART_REPLICASET)
-    _check_controller(replicaset, "Deployment", scope.deployment)
-    if isolation.form == WIDE:
+    owner = _present if release else lambda read, part: read(part)
+    replicaset = owner(read, PART_REPLICASET)
+    if replicaset is not None:
+        _check_controller(replicaset, "Deployment", scope.deployment, let_go=release)
+    if isolation.form == WIDE and replicaset is not None:
         labels = metadata_of(replicaset).get("labels")
         if type(labels) is not dict or labels.get(TEMPLATE_HASH_LABEL) != isolation.hash:
             raise ActionRefused(SCOPE_MISMATCH)
     if scope.deployment is None:
         return
-    read(PART_DEPLOYMENT)
+    owner(read, PART_DEPLOYMENT)
     if scope.hpa is None:
         return
     hpa = _present(read, PART_HPA)
@@ -218,7 +240,14 @@ class ScopedCluster:
 
     Its two attributes are the checked calls themselves: there is no unchecked one to reach."""
 
-    __slots__ = ("_attach_stopper", "_isolate", "_isolation_held", "_read", "_write")
+    __slots__ = (
+        "_attach_stopper",
+        "_isolate",
+        "_isolation_held",
+        "_read",
+        "_release_isolation",
+        "_write",
+    )
 
     def __init__(
         self,
@@ -243,6 +272,7 @@ class ScopedCluster:
             objects[PART_DEPLOYMENT] = (apps_path(namespace, "deployments", name), scope.deployment)
         if scope.hpa is not None:
             objects[PART_HPA] = (f"{hpas_path(namespace)}/{scope.hpa.name}", scope.hpa)
+        release = order.release is not None
         checked = False
         failure: Exception | None = None  # of the checks: final
 
@@ -255,6 +285,8 @@ class ScopedCluster:
                 raise ObjectGone(part, "GET") from None
             metadata = metadata_of(found)
             if (metadata.get("name"), metadata.get("uid")) != (named.name, named.uid):
+                if release and metadata.get("name") == named.name:
+                    raise ObjectGone(part, "GET")  # replaced: what was applied went with it
                 raise ActionRefused(TARGET_RECREATED if part == PART_POD else SCOPE_MISMATCH)
             return found
 
@@ -269,7 +301,7 @@ class ScopedCluster:
             try:
                 proceed(False)
                 _check_rights(client, namespace, scope.pod.name)
-                _check_scope(fetch, scope, isolation)
+                _check_scope(fetch, scope, isolation, release=release)
             except ScopeRefused:  # an answer that is not shaped as the object
                 failure = ActionRefused(MALFORMED)
             except Exception as exc:  # noqa: BLE001 - whatever it was, nothing is written
@@ -297,7 +329,7 @@ class ScopedCluster:
             try:
                 result = call()
             except ApiError as exc:
-                if not 400 <= exc.status < 500 or exc.status == 408:
+                if not refused_by_api(exc):
                     landed()
                 elif conflict_refused or not isinstance(exc, Conflict):
                     refused(exc)  # the API refused it: this write changed nothing
@@ -325,7 +357,8 @@ class ScopedCluster:
 
         # Attempts 1 to 3: suspend.MAX_ATTEMPTS, and the policy's bound (which this module, imported
         # by suspend, cannot import).
-        stopper = re.compile(r"^br-(stop|cont)-" + re.escape(order.session_id) + r"-[1-3]$")
+        verbs = "cont" if release else "stop"
+        stopper = re.compile(rf"^br-{verbs}-" + re.escape(order.session_id) + r"-[1-3]$")
 
         def attach_stopper(container: dict[str, Any]) -> dict[str, Any]:
             name = container.get("name") if type(container) is dict else None
@@ -397,7 +430,47 @@ class ScopedCluster:
                 return False
             return same_policy(found, wanted)
 
+        def release_isolation() -> str:
+            wanted = isolation_policy(order.session_id, namespace, isolation)
+            path = f"{policies_path(namespace)}/{policy_name(order.session_id)}"
+            try:
+                if not release:
+                    raise ActionRefused(NOT_IN_SCOPE)
+                check(PART_POD)
+            except ActionRefused as exc:
+                refused(exc)
+                raise
+            proceed(False)
+            try:
+                found = client.get(path)
+            except NotFound:
+                return "absent"
+            uid = _dict(found.get("metadata")).get("uid")
+            if not same_policy(found, wanted) or type(uid) is not str or not uid:
+                return "differs"
+
+            def delete() -> dict[str, Any]:
+                try:
+                    return client.delete(path, uid=uid)
+                except NotFound:  # someone else's delete came first
+                    return {}
+
+            try:
+                sent(delete)
+            except KubeError as exc:
+                if refused_by_api(exc):
+                    raise
+            proceed(False)
+            try:
+                client.get(path)
+            except NotFound:
+                return "released"
+            except KubeError:
+                pass
+            return "unverified"
+
         self._isolate = isolate
+        self._release_isolation = release_isolation
         self._isolation_held = isolation_held
         self._attach_stopper = attach_stopper
         self._read = read
@@ -430,8 +503,8 @@ class ScopedCluster:
     def attach_stopper(self, container: dict[str, Any]) -> dict[str, Any]:
         """Add ``container`` to the target pod's ephemeral containers (``k8s.suspend``): one JSON
         patch of ``pods/ephemeralcontainers`` after a read and a test of the pod's uid. Only a
-        stopper of the order's session, ``br-stop-<session>-<n>`` or ``br-cont-<session>-<n>``,
-        else ``not_in_scope`` with nothing written; ``bladerunner-stopper-attach`` admits only the
+        stopper of the order's session, ``br-stop-<session>-<n>``, or ``br-cont-<session>-<n>`` in
+        a release, else ``not_in_scope`` with nothing written; ``bladerunner-stopper-attach`` admits only the
         rest of its shape."""
         return self._attach_stopper(container)
 
@@ -446,3 +519,10 @@ class ScopedCluster:
         """Read the session's isolation policy back: True when it is there as the order's form
         builds it, False when it is not there or is another. A failed read raises."""
         return self._isolation_held()
+
+    def release_isolation(self) -> str:
+        """Delete the session's isolation policy, in a release only (``not_in_scope`` otherwise):
+        ``absent`` if it is not there, ``differs`` (and left) if another is under its name,
+        ``released`` once a read after the delete, by the uid read before it, says it is gone, and
+        ``unverified`` if none does. A failed first read, or a refused delete, raises."""
+        return self._release_isolation()

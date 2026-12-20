@@ -363,25 +363,33 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     must take it from the first `action_finished` that has one; a pin that finds
     the record and the object pinned answers `*_pin_present` with no prior value, since the record
     may not be the session's. A release takes the prior value from its caller, and a record that
-    disagrees with it, or none while the object is still pinned, stops the release with
-    `*_release_record_mismatch` and nothing written. A record written before the pin, with the
+    disagrees with it, or none while the object is still pinned, does not stop it: the evidence
+    rules, and the note `*_record_differs` says so. A record written before the pin, with the
     object not pinned, is answered `*_pin_reverted`, never as a pin in place; one of another
     shape, longer than any pin writes or nested deep, is a code (`*_pin_unreadable`,
-    `*_release_record_mismatch`), never an exception. A 404 is `*_not_applicable` only for the
+    `*_record_differs`), never an exception. A 404 is `*_not_applicable` only for the
     verb's own object, and a pod or an HPA that is gone does not stop the Deployment's pin or its
-    release, which is anchored on the Deployment's uid (ADR-016 item 9). The release of the HPA pin is refused
-    today by `bladerunner-actuator-writes`, which admits only the pin, until the admission of
-    ADR-016 item 9 (the prior behaviour kept by the granter in the contain Role) exists: the verb
-    answers `hpa_release_failed` (no exception, so the rest of a release goes on), and a person
-    releases it with the runbook. `suspend` pins the HPA all the same (ADR-013 item 1; ADR-016,
-    fourth amendment): measured on kind without it, an HPA scaled the paused Deployment 2 to 4
-    and 1 to 3 during the session, with new pods neither labelled nor suspended. So, until the
-    release is admitted (b12), every `suspend` on a workload with an HPA leaves an HPA pin that a
-    person removes with the runbook ("What stays in place", the HPA pin and its record), and that
-    step is manual. An HPA of the scope the action could not pin adds `scale_not_pinned`: the stop
+    release, which is anchored on the Deployment's uid (ADR-016 item 9). The HPA's pin is
+    admitted only from the `selectPolicy` values the granter read and wrote into the contain Role,
+    and its release only back to them (`bladerunner-hpa-pin`, measured on kind): a compromised
+    actuator cannot leave an HPA with a policy its owner never set. An HPA changed after the grant
+    is not pinned (`hpa_pin_refused`). While two contain Roles live in a namespace both must
+    agree, so one left by another session refuses the HPA's release until the reaper removes it;
+    it fails closed. Why the HPA is pinned at all (ADR-013 item 1): measured on kind without it, an
+    HPA scaled the paused Deployment 2 to 4 and 1 to 3 during the session, with new pods neither
+    labelled nor suspended. An HPA of the scope the action could not pin adds `scale_not_pinned`: the stop
     still happens, and it is never recorded as rung 1. The pin does not hold a `minReplicas`
     raised above the current count (the HPA applies the floor before its behaviour): that needs
     rights on the HPA, like any other undoing of the containment;
+  - the signed release (ADR-016 item 9): only a signature of a role with `release_containment`
+    starts one. The controller relays it and holds neither `K_act` nor a right on any of the
+    objects, so compromised it can withhold a release or repeat the bytes, which are refused, but
+    not release (measured on kind). What stays open: a containment left in `verifying` without a
+    verdict is not released by signature (abort and runbook); a resume is counted from the exit code
+    of the resume container, started after every stopper ended, and confirmed only by the sensor
+    (`resume_unverified` until then); a stopper that starts after the release is detected and
+    declared, not prevented; a changed label or policy, or an HPA that now scales something else,
+    stops the release until a person looks;
   - the actuator may remove the target's quarantine label, or change its value, while it holds
     the grant: that undoes the isolation. It is no more than the `delete` it already holds on
     `br-<session>-isolate`, and it ends at revoke or at the reaper;
@@ -513,7 +521,7 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     stopper the agent stopped can still signal for up to `MAX_AGE_S` after its own start, which
     may come after the actuator gave up on it: so `action_finished` of a `suspend` carries
     `signal_sent`, true whenever a stopper may have run (an exit 8 and a timeout included, and
-    any answer the engine did not get whole), and the release (b12) sends `cont` and re-reads the
+    any answer the engine did not get whole), and the release sends `cont` and re-reads the
     pod before it counts a resume. Rungs 1 and 2 have the same authority: the loader refuses a
     policy that signs, or asks two persons for, one of them and not the other, and the rule that
     no rung is empty and no action moves down keeps `suspend` at rung 1 and `isolate_network` at

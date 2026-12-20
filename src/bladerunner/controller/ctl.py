@@ -11,8 +11,9 @@ controller relays each command to the engine, which checks it and verifies every
 (``controller.operator``, ``engine.operator``). Commands:
 
 * ``status``; ``hunt start`` (always ``observe``, ADR-015), ``hunt status [SESSION]``,
-  ``hunt abort``, ``hunt close``, ``hunt extend`` and ``hunt promote`` (to ``enforce``): for both,
-  ``--request`` prints the bytes to sign and ``--signed`` reads them back with their signatures;
+  ``hunt abort``, ``hunt close``, ``hunt extend``, ``hunt promote`` (to ``enforce``) and
+  ``hunt release`` (of the containment, ADR-016 item 9; ``hunt status`` says how it stands): for
+  these three, ``--request`` prints the bytes to sign and ``--signed`` reads them back with their signatures;
 * ``proposals list``, ``proposals show`` (``--request`` prints the bytes to sign) and
   ``proposals submit-approval``.
 
@@ -99,12 +100,16 @@ def _parser() -> argparse.ArgumentParser:
     how = extend.add_mutually_exclusive_group(required=True)
     how.add_argument("--request", action="store_true", help="print the bytes to sign")
     how.add_argument("--signed", action="store_true", help="read them signed from stdin")
-    promote = hunt.add_parser("promote", help="promote a session to enforce, with a signature")
-    promote.add_argument("session")
-    promote.add_argument("--actor", required=True)
-    how = promote.add_mutually_exclusive_group(required=True)
-    how.add_argument("--request", action="store_true", help="print the bytes to sign")
-    how.add_argument("--signed", action="store_true", help="read them signed from stdin")
+    for name, text in (
+        ("promote", "promote a session to enforce, with a signature"),
+        ("release", "release what a session contains, with a signature"),
+    ):
+        signed = hunt.add_parser(name, help=text)
+        signed.add_argument("session")
+        signed.add_argument("--actor", required=True)
+        how = signed.add_mutually_exclusive_group(required=True)
+        how.add_argument("--request", action="store_true", help="print the bytes to sign")
+        how.add_argument("--signed", action="store_true", help="read them signed from stdin")
 
     proposals = top.add_parser("proposals", help="the engine's proposals")
     verbs = proposals.add_subparsers(dest="command", required=True)
@@ -162,6 +167,11 @@ def _request(args: argparse.Namespace, stdin: BinaryIO) -> tuple[str, dict[str, 
             if args.request:
                 return "session.promotion_request", promotion, DEADLINE_S
             return "session.promote", {**promotion, **_signed(stdin)}, SIGNED_DEADLINE_S
+        if command == "release":
+            release = {"session_id": args.session, "actor": args.actor}
+            if args.request:
+                return "session.release_request", release, DEADLINE_S
+            return "session.release", {**release, **_signed(stdin)}, SIGNED_DEADLINE_S
         extension = {"session_id": args.session, "actor": args.actor, "extra_s": args.seconds}
         if args.request:
             return "session.extension_request", extension, DEADLINE_S

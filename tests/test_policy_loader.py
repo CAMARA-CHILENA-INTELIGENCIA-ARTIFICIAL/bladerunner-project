@@ -86,8 +86,12 @@ def test_the_shipped_policy_loads(policy_dir: Path) -> None:
     assert policy.rung_actions[Rung.SUSPEND] == (ActionName.SUSPEND,)
     assert policy.rung_actions[Rung.REVOKE] == (ActionName.REVOKE_ACCESS, ActionName.SCALE_TO_ZERO)
     assert Rung.OBSERVE not in policy.rung_actions
-    assert policy.signer_roles["operator"] == frozenset({3, "extend_ttl", "promote_enforce"})
-    assert policy.signer_roles["security"] == frozenset({3, 4, "extend_ttl", "promote_enforce"})
+    assert policy.signer_roles["operator"] == frozenset(
+        {3, "extend_ttl", "promote_enforce", "release_containment"}
+    )
+    assert policy.signer_roles["security"] == frozenset(
+        {3, 4, "extend_ttl", "promote_enforce", "release_containment"}
+    )
     assert policy.signature_required_rungs == frozenset({3, 4})
     assert policy.two_person_rungs == frozenset({4})
     assert policy.approval_validity == timedelta(seconds=600)
@@ -895,6 +899,18 @@ def test_promote_enforce_is_a_signer_right(policy_dir: Path) -> None:
     policy = load_policy(policy_dir)
     assert "promote_enforce" not in policy.signer_roles["operator"]
     assert "promote_enforce" in policy.signer_roles["security"]
+
+
+def test_release_containment_is_a_signer_right_of_its_own(policy_dir: Path) -> None:
+    # ADR-016 item 9: not an effect of a rung or of the right to promote.
+    edit(
+        policy_dir,
+        "policy.json",
+        lambda d: d["signer_roles"].update({"operator": [1, 2, 3, 4, "promote_enforce"]}),
+    )
+    policy = load_policy(policy_dir)
+    assert "release_containment" not in policy.signer_roles["operator"]
+    assert "release_containment" in policy.signer_roles["security"]
 
 
 # ---- rungs 1 and 2 (ADR-016 item 5) and the time an action may take --------------------------

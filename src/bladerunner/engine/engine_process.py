@@ -50,13 +50,14 @@ from bladerunner.engine.resolver import RemoteTargetResolver
 from bladerunner.engine.sessions import EngineFactory, EngineParts, EngineSessions, engine_handlers
 from bladerunner.hunt.promotion import PromotionVerifier
 from bladerunner.hunt.proposals import TargetResolver
+from bladerunner.hunt.release import ReleaseVerifier
 from bladerunner.hunt.session import Assessor, ExtensionVerifier, HuntSession
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.checker import GranterChecker
 from bladerunner.policy.engine import CancelSender, PolicyEngine
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy, load_policy
-from bladerunner.policy.remote import RemoteActuator
+from bladerunner.policy.remote import RemoteActuator, RemoteReleaser
 
 KeyLoader = Callable[[Path], OrderKey]
 
@@ -124,6 +125,7 @@ def production_engines(
             order_key=k_act,
             cancel_sender=parts.cancel_sender,
             grant_sender=parts.grant_sender,
+            releaser=RemoteReleaser(actuator_url),
         )
 
     return make
@@ -149,6 +151,18 @@ def production_promotions(
 
     def make(session: HuntSession) -> PromotionVerifier:
         return session_verifier(policy, nonces, resolver).promotion_verifier(session)
+
+    return make
+
+
+def production_releases(
+    policy: Policy, nonces: NonceStore, resolver: TargetResolver
+) -> Callable[[HuntSession], ReleaseVerifier]:
+    """What checks a session's signed release of its containment (ADR-016 item 9): the same
+    verifier, signers and nonces as its approvals (``ApprovalVerifier.release_verifier``)."""
+
+    def make(session: HuntSession) -> ReleaseVerifier:
+        return session_verifier(policy, nonces, resolver).release_verifier(session)
 
     return make
 
@@ -222,6 +236,7 @@ def build_engine(
         engine_factory=production_engines(policy, k_act, settings.actuator_url, nonces),
         extension_verifiers=production_extensions(policy, nonces, resolver),
         promotion_verifiers=production_promotions(policy, nonces, resolver),
+        release_verifiers=production_releases(policy, nonces, resolver),
         signer_config=str(signer.config_path),
         assessor=cchia_assessor(settings.cchia if cchia else None, grants.ask_cchia_token),
         cchia_off=not cchia,

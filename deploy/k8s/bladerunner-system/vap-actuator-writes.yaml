@@ -15,7 +15,9 @@
 #   directions of the behaviour; every other behaviour field stays as it was or, on an HPA that
 #   had no behaviour, is exactly what the API fills in (autoscaling/v2 defaults, measured on
 #   Kubernetes 1.37), with no tolerance. A change of those defaults refuses the pin, never
-#   widens it. The scale target, the metrics, the labels, owner references and finalizers are
+#   widens it. The release (ADR-016 item 9) changes selectPolicy back, every other field as it
+#   was, or removes a behaviour that is exactly those defaults. From and to which values is
+#   bladerunner-hpa-pin's. The scale target, the metrics, the labels, owner references and finalizers are
 #   unchanged.
 # A Flux reconcile annotation is not admitted: TASK-016 adds it only if its measurement shows it
 # holds the containment. It does not see pods/ephemeralcontainers (a subresource): the suspend
@@ -131,6 +133,43 @@ spec:
         (has(oldObject.spec.behavior) ?
           (variables.scaleUpKept && variables.scaleDownKept) :
           (variables.scaleUpDefault && variables.scaleDownDefault))
+    # The release of a pin: both directions were Disabled, and either every other behaviour field is
+    # kept, or the whole behaviour goes, which only what the API filled in for a pin may. To which
+    # values is bladerunner-hpa-pin's.
+    - name: scaleUpWasDefault
+      expression: >-
+        has(oldObject.spec.behavior.scaleUp.stabilizationWindowSeconds) &&
+        oldObject.spec.behavior.scaleUp.stabilizationWindowSeconds == 0 &&
+        !has(oldObject.spec.behavior.scaleUp.tolerance) &&
+        has(oldObject.spec.behavior.scaleUp.policies) &&
+        size(oldObject.spec.behavior.scaleUp.policies) == 2 &&
+        oldObject.spec.behavior.scaleUp.policies[0].type == 'Pods' &&
+        oldObject.spec.behavior.scaleUp.policies[0].value == 4 &&
+        oldObject.spec.behavior.scaleUp.policies[0].periodSeconds == 15 &&
+        oldObject.spec.behavior.scaleUp.policies[1].type == 'Percent' &&
+        oldObject.spec.behavior.scaleUp.policies[1].value == 100 &&
+        oldObject.spec.behavior.scaleUp.policies[1].periodSeconds == 15
+    - name: scaleDownWasDefault
+      expression: >-
+        !has(oldObject.spec.behavior.scaleDown.stabilizationWindowSeconds) &&
+        !has(oldObject.spec.behavior.scaleDown.tolerance) &&
+        has(oldObject.spec.behavior.scaleDown.policies) &&
+        size(oldObject.spec.behavior.scaleDown.policies) == 1 &&
+        oldObject.spec.behavior.scaleDown.policies[0].type == 'Percent' &&
+        oldObject.spec.behavior.scaleDown.policies[0].value == 100 &&
+        oldObject.spec.behavior.scaleDown.policies[0].periodSeconds == 15
+    - name: hpaRelease
+      expression: >-
+        has(oldObject.spec.behavior) &&
+        has(oldObject.spec.behavior.scaleUp) && has(oldObject.spec.behavior.scaleDown) &&
+        has(oldObject.spec.behavior.scaleUp.selectPolicy) &&
+        oldObject.spec.behavior.scaleUp.selectPolicy == 'Disabled' &&
+        has(oldObject.spec.behavior.scaleDown.selectPolicy) &&
+        oldObject.spec.behavior.scaleDown.selectPolicy == 'Disabled' &&
+        (has(object.spec.behavior) ?
+          (has(object.spec.behavior.scaleUp) && has(object.spec.behavior.scaleDown) &&
+           variables.scaleUpKept && variables.scaleDownKept) :
+          (variables.scaleUpWasDefault && variables.scaleDownWasDefault))
   validations:
     - expression: >-
         variables.labels.all(k, k == variables.freeLabel ||
@@ -182,10 +221,10 @@ spec:
         object.spec.maxReplicas == oldObject.spec.maxReplicas &&
         ((has(object.spec.behavior) == has(oldObject.spec.behavior) &&
           (!has(object.spec.behavior) || object.spec.behavior == oldObject.spec.behavior)) ||
-         variables.hpaPin))
+         variables.hpaPin || variables.hpaRelease))
       message: >-
-        the actuator changes nothing in an HPA's spec but the pin: selectPolicy Disabled in both
-        directions of the behaviour, every other field as it was
+        the actuator changes nothing in an HPA's spec but the pin and its release: selectPolicy in
+        both directions of the behaviour, every other field as it was
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

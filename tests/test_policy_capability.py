@@ -24,6 +24,7 @@ from bladerunner.policy.capability import (
     OrderKey,
     OrderObject,
     OrderRefused,
+    OrderRelease,
     OrderScope,
     OrderTarget,
     OrderVerifier,
@@ -582,3 +583,71 @@ def test_a_regrant_of_a_contained_session_carries_promoted() -> None:
     for action in ("grant_observe", "revoke"):
         with pytest.raises(ValueError):
             new_order(**grant, action=action, target=target, now=1000, promoted=True)
+
+
+# --- the release (ADR-016 item 9) -------------------------------------------------------------
+
+RELEASE = OrderRelease(True, "deployment_prior_unpaused", "hpa_prior_up_max_down_min")
+
+
+def _releasing() -> OrderVerifier:
+    return OrderVerifier(
+        K_ACT,
+        kind=KIND_ACT,
+        actions=frozenset({"release_containment", "suspend", "cancel"}),
+        clock=Clock(),
+    )
+
+
+def test_a_release_order_carries_what_the_evidence_says_was_applied() -> None:
+    order = _order(action="release_containment", release=RELEASE)
+    envelope = sign_order(K_ACT, order)
+    assert json.loads(envelope)["order"]["release"] == {
+        "signal": True,
+        "deployment": "deployment_prior_unpaused",
+        "hpa": "hpa_prior_up_max_down_min",
+    }
+    assert _releasing().verify(envelope) == order
+
+
+def test_only_a_release_carries_one_and_it_always_does() -> None:
+    with pytest.raises(ValueError, match="malformed order"):
+        _order(action="release_containment")
+    with pytest.raises(ValueError, match="malformed order"):
+        _order(action="suspend", release=RELEASE)
+    with pytest.raises(ValueError, match="malformed order"):
+        _order(action="cancel", release=RELEASE)
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        (1, None, None),
+        (True, "hpa_prior_no_behavior", None),
+        (True, None, "deployment_prior_paused"),
+        (True, "deployment_prior_Paused", None),
+        (True, False, None),
+        (True, None, "hpa_prior_" + "x" * 64),
+    ],
+)
+def test_a_malformed_release_is_refused(parts: tuple[object, ...]) -> None:
+    with pytest.raises(ValueError, match="malformed release"):
+        OrderRelease(*parts)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", [None, {}, {"signal": True}, "release", {"signal": True, "x": 1}])
+def test_a_release_order_of_another_shape_is_refused(value: object) -> None:
+    from bladerunner.hunt.canonical import canonical
+
+    fields = json.loads(sign_order(K_ACT, _order(action="release_containment", release=RELEASE)))
+    fields["order"]["release"] = value
+    fields["mac"] = K_ACT._mac(canonical(fields["order"]))
+    assert _refused(_releasing(), json.dumps(fields).encode()) == "malformed"
+
+
+def test_a_release_has_the_time_of_a_suspend() -> None:
+    """Its resume waits for a container as long as the stop does."""
+    from bladerunner.policy import capability as c
+
+    assert c.action_deadline_s("release_containment") == c.SUSPEND_DEADLINE_S
+    assert c.order_ttl_s("release_containment") == c.SUSPEND_ORDER_TTL_S

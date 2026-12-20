@@ -216,9 +216,17 @@ def test_close_refuses_a_containment_not_verified_and_abort_still_stops_it(
         rig.close()
 
 
+def _stays_in_verifying(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The session cannot go on hunting after its containment held (D43): it is concluded."""
+    from bladerunner.policy.engine import DecisionRefused, PolicyEngine
+
+    monkeypatch.setattr(PolicyEngine, "continue_hunt", _boom(DecisionRefused("not_held")))
+
+
 def test_close_concludes_a_containment_that_held(
-    tmp_path: Path, approval_keys: dict[str, Path]
+    tmp_path: Path, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _stays_in_verifying(monkeypatch)
     rig = OperatorRig(tmp_path, approval_keys, checker=FakeContainmentChecker())
     try:
         session_id = rig.start()
@@ -629,6 +637,7 @@ def test_a_conclude_refused_mid_close_is_not_closable(
 ) -> None:
     from bladerunner.policy.engine import DecisionRefused
 
+    _stays_in_verifying(monkeypatch)
     rig = OperatorRig(tmp_path, approval_keys, checker=FakeContainmentChecker())
     try:
         session_id = rig.start()
@@ -970,6 +979,7 @@ def test_a_conclude_past_its_wait_answers_close_deadline(
     """R3-m4: the conclude branch of ``hunt close`` maps ``CloseDeadline`` too."""
     from bladerunner.hunt.session import CloseDeadline
 
+    _stays_in_verifying(monkeypatch)
     rig = OperatorRig(tmp_path, approval_keys, checker=FakeContainmentChecker())
     try:
         session_id = rig.start()

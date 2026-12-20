@@ -1733,3 +1733,99 @@ def test_the_actuator_config_names_the_stopper_the_policy_admits_and_ptrace_scop
     assert config["stopper_image"].startswith("bladerunner-pod-stopper@sha256:")
     assert f"'{config['stopper_image']}'" in vap
     assert config["ptrace_scope"] == 1  # measured on the kind node (Lb8 report)
+
+
+# --- the pin of an HPA and its release (ADR-016 item 9) -------------------------------------------
+
+
+def test_the_hpa_pin_vap_takes_its_values_from_the_contain_role() -> None:
+    """The pin only from, and the release only to, what the granter wrote into the Role."""
+    policy, binding = _policy_and_binding("bladerunner-hpa-pin")
+    spec = policy["spec"]
+    assert spec["failurePolicy"] == "Fail"
+    assert spec["paramKind"] == {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role"}
+    assert spec["matchConstraints"] == {
+        "resourceRules": [
+            {
+                "apiGroups": ["autoscaling"],
+                "apiVersions": ["v2"],
+                "operations": ["UPDATE"],
+                "resources": ["horizontalpodautoscalers"],
+            }
+        ]
+    }
+    cel = _cel(policy)
+    assert cel["matchConditions"] == [f"request.userInfo.username == '{ACTUATOR_USER}'"]
+    selects = [
+        f"!has({o}.spec.behavior) ? 'none' : "
+        + " + '/' + ".join(
+            f"(has({o}.spec.behavior.{d}) && has({o}.spec.behavior.{d}.selectPolicy) ? "
+            f"{o}.spec.behavior.{d}.selectPolicy : '')"
+            for d in ("scaleUp", "scaleDown")
+        )
+        for o in ("oldObject", "object")
+    ]
+    annotated = "has(params.metadata.annotations) && '{0}' in params.metadata.annotations ? "
+    annotated += "params.metadata.annotations['{0}'] : ''"
+    assert cel["variables"] == [
+        *selects,
+        annotated.format("bladerunner.io/hpa"),
+        annotated.format("bladerunner.io/hpa-prior"),
+    ]
+    allowed = (
+        "variables.before == variables.after || (variables.prior != '' && "
+        "variables.hpa == object.metadata.name && "
+        "((variables.before == variables.prior && variables.after == 'Disabled/Disabled') || "
+        "(variables.before == 'Disabled/Disabled' && variables.after == variables.prior)))"
+    )
+    assert cel["validations"] == [allowed]
+    # 403, so that the actuator can tell this refusal from a value that changed under its patch.
+    assert [v["reason"] for v in spec["validations"]] == ["Forbidden"]
+    assert binding["spec"] == {
+        "policyName": "bladerunner-hpa-pin",
+        "validationActions": ["Deny"],
+        "paramRef": {
+            "selector": {"matchLabels": {"bladerunner.io/mode": "contain"}},
+            # A namespace with no session: anyone else's update must not be refused. The actuator
+            # has no right there (its rights are that Role).
+            "parameterNotFoundAction": "Allow",
+        },
+    }
+    assert _kustomized("vap-hpa-pin.yaml")
+
+
+def test_the_actuator_writes_vap_admits_the_return_of_a_pin_and_nothing_else_of_it() -> None:
+    policy, _ = _policy_and_binding("bladerunner-actuator-writes")
+    variables = {v["name"]: " ".join(v["expression"].split()) for v in policy["spec"]["variables"]}
+    release = variables["hpaRelease"]
+    assert release.startswith(
+        "has(oldObject.spec.behavior) && has(oldObject.spec.behavior.scaleUp) && "
+        "has(oldObject.spec.behavior.scaleDown) && "
+        "has(oldObject.spec.behavior.scaleUp.selectPolicy) && "
+        "oldObject.spec.behavior.scaleUp.selectPolicy == 'Disabled' && "
+        "has(oldObject.spec.behavior.scaleDown.selectPolicy) && "
+        "oldObject.spec.behavior.scaleDown.selectPolicy == 'Disabled' && "
+    )
+    assert release.endswith(
+        "(has(object.spec.behavior) ? (has(object.spec.behavior.scaleUp) && "
+        "has(object.spec.behavior.scaleDown) && variables.scaleUpKept && "
+        "variables.scaleDownKept) : (variables.scaleUpWasDefault && "
+        "variables.scaleDownWasDefault))"
+    )
+    for direction in ("scaleUp", "scaleDown"):
+        was = variables[f"{direction}WasDefault"]
+        assert was == variables[f"{direction}Default"].replace("object.", "oldObject.")
+    hpa = [
+        v["expression"] for v in policy["spec"]["validations"] if "maxReplicas" in v["expression"]
+    ]
+    assert "variables.hpaPin || variables.hpaRelease" in " ".join(hpa[0].split())
+
+
+def test_the_session_role_vap_bounds_the_hpa_prior() -> None:
+    policy, _ = _policy_and_binding("bladerunner-session-role")
+    assert (
+        "!('bladerunner.io/hpa-prior' in variables.annotations) || ( "
+        "variables.mode == 'contain' && variables.hpa != '' && "
+        "variables.annotations['bladerunner.io/hpa-prior'].matches("
+        "'^(none|(Max|Min|Disabled)/(Max|Min|Disabled))$'))"
+    ) in _cel(policy)["validations"]

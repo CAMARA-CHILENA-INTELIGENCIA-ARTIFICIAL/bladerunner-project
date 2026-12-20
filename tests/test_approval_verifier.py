@@ -57,6 +57,7 @@ ORDER = [
     "wrong_target",
     "wrong_session_expiry",
     "already_promoted",
+    "wrong_containment",
     "corroborations_mismatch",
     "target_unresolved",
     "target_recreated",
