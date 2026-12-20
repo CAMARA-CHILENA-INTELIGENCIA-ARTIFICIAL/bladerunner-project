@@ -7,7 +7,9 @@
 # 165 MB. While it is there Flux is an administrator of the cluster and widens the roles admin, edit
 # and view, so nothing else should be running there.
 # down removes all of it, with the workloads that Flux applied from br-flux, and fails unless the
-# cluster is as up found it. After an interrupted run, run down: it can be run again.
+# cluster is as up found it. It can be run again. It does not remove what the product left on a
+# contained target: if the check's process died, run `python -m tests.integration.flux_kind`, which
+# removes that and then calls down.
 source "$(dirname "$0")/lib.sh"
 [ "$#" -eq 1 ] && [[ "$1" == up || "$1" == down ]] || die "usage: flux.sh up|down"
 verb="$1"

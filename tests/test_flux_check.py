@@ -18,11 +18,12 @@ import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 
 from tests.integration import flux_kind
+from tests.integration.cluster import Cluster
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "kind" / "flux_manifests.py"
@@ -148,3 +149,70 @@ def test_no_group_takes_the_check_with_flux(marker: str) -> None:
         )  # fmt: skip
         assert named.returncode == 0, named.stdout
         assert "flux_kind.py" in named.stdout
+
+
+class _Left:
+    """The cluster as a run that died left it, with a session and a pod of another test."""
+
+    def __init__(self, fails: str = "") -> None:
+        self.calls: list[tuple[str, ...]] = []
+        self._fails = fails
+
+    def get(self, *args: str) -> dict[str, Any]:
+        def one(name: str, labels: dict[str, str], notes: dict[str, str]) -> dict[str, Any]:
+            return {"metadata": {"name": name, "labels": labels, "annotations": notes}}
+
+        target, session = "bladerunner.io/target-pod", "bladerunner.io/session"
+        workload = one("it-flux-1", {}, {"bladerunner.io/pin-hs-pinned": "{}"})
+        pods = [
+            one("it-flux-1-x", {"bladerunner.io/quarantine": "hs-marked"}, {}),
+            one("it-rk-peer-1", {"it-flux-peer": "1"}, {}),
+            one("it-rk-peer-2", {}, {}),
+            one("other-1", {"bladerunner.io/quarantine": "hs-other"}, {}),
+        ]
+        rights = [
+            one("br-1", {session: "hs-bound"}, {target: "it-flux-1-x"}),
+            one("br-2", {session: "hs-other"}, {target: "other-1"}),
+        ]
+        found = {
+            "customresourcedefinitions": [one(flux_kind.KUSTOMIZATION, {}, {})],
+            "rolebindings,roles": rights,
+            "pods": pods,
+            "pods,deployments,hpa": [*pods, workload, one("other", {}, {})],
+        }
+        return {"items": found.get(args[0], [workload, one("other", {}, {})])}
+
+    def kubectl(self, *args: str, **_: object) -> None:
+        self.calls.append(args)
+        assert not self._fails or self._fails not in args, "refused"
+
+
+def _down(left: _Left) -> None:
+    def down(verb: str, _limit: float) -> None:
+        left.calls.append(("flux.sh", verb))
+
+    flux_kind.take_down(cast("Cluster", left), down)
+
+
+def test_what_a_dead_run_left_of_the_product_goes_before_flux_and_nothing_of_another() -> None:
+    left = _Left()
+    _down(left)
+    assert left.calls[0][:3] == ("delete", flux_kind.KUSTOMIZATION, "--all")
+    assert left.calls[-1] == ("flux.sh", "down")
+    said = [" ".join(call) for call in left.calls]
+    for session in ("hs-bound", "hs-marked", "hs-pinned"):
+        for kind in ("rolebinding", "role", "networkpolicies.crd.projectcalico.org"):
+            assert any(line.startswith(f"delete {kind} ") and session in line for line in said), (
+                kind
+            )
+    for kind in ("hpa", "deployment"):
+        assert any(line.startswith(f"delete {kind} it-flux-1 ") for line in said)
+    assert any(line.startswith("delete pod it-flux-1-x it-rk-peer-1 -n") for line in said)
+    assert not any("other" in line or "it-rk-peer-2" in line for line in said)
+
+
+def test_flux_goes_even_if_the_rest_cannot_be_removed() -> None:
+    left = _Left(fails="rolebinding")
+    with pytest.raises(AssertionError, match="refused"):
+        _down(left)
+    assert left.calls[-1] == ("flux.sh", "down")

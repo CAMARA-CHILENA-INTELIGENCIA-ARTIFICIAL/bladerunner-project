@@ -33,8 +33,9 @@ the engine sealed, not by what is printed here: part of that could be text of th
 - **Flux is not in this cluster.** Step 4 shows that the Deployment and its HPA do not undo the
   containment. That Flux does not either was measured apart, once, with Flux v2.10.1 at an interval
   of 30 s: with the annotation that the containment writes every pin stayed, 40 of 40, and without
-  it Flux put back the HPA wherever Git declares its `behavior`, 10 of 10
-  ([`docs/decisions.md`](../docs/decisions.md), ADR-016 item 8).
+  it Flux put back the HPA wherever Git declares its `behavior`, 10 of 10. The Deployment's `paused`
+  that the product writes was not put back even without the annotation, 0 of 20: that pin does not
+  stay because of it ([`docs/decisions.md`](../docs/decisions.md), ADR-016 item 8).
 - **CCHIA is off**, as it is by default. Nothing here needs it.
 - **No person signs.** The script signs by itself with the key of kind's test operator, which no
   real deployment lists. With a person the wait is the person's.

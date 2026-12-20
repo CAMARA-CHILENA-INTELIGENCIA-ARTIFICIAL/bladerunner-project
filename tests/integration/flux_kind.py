@@ -18,7 +18,13 @@ granter and actuator and their admission. Both tests contain in the same way:
 
 The source declares the HPA's ``behavior`` and not ``paused``. Flux gives back what the source
 declares, and the Deployment's ``paused`` written by the actuator was not given back in the earlier
-measurement even without the annotation: here it is recorded and not asserted.
+measurement even without the annotation (0 of 20): here it is recorded and not asserted, and that it
+stays in the first test is not the annotation's doing.
+
+A test that fails cleans after itself. If the process dies (a kill, a closed terminal), a contained
+target, its session's rights and Flux may stay: this removes them, and a new run starts with the same.
+
+    python -m tests.integration.flux_kind
 
 What was seen is written to ``.tools/flux/<time>.json``, or to ``BLADERUNNER_FLUX_OUT``."""
 
@@ -33,9 +39,10 @@ import os
 import secrets
 import subprocess  # nosec B404 - runs the repository's own script
 import tarfile
+import tempfile
 import time
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,8 +51,11 @@ from typing import Any
 import pytest
 
 from bladerunner.hunt.session import HuntSession
-from tests.integration.cluster import AGENTS, Cluster
-from tests.integration.contain import states_on_node, until
+from bladerunner.k8s.isolate import QUARANTINE_LABEL, SESSION_LABEL
+from bladerunner.k8s.pins import PIN_ANNOTATION_PREFIX
+from bladerunner.k8s.session_rbac import TARGET_POD_ANNOTATION
+from tests.integration.cluster import AGENTS, Cluster, isolated_kubeconfig, tool
+from tests.integration.contain import remove_session, states_on_node, until
 from tests.integration.test_release_kind import Desk, _contain, _policy_there, desk
 from tests.integration.test_rungs_kind import (
     PROBE,
@@ -69,6 +79,8 @@ RECONCILE = "kustomize.toolkit.fluxcd.io/reconcile"
 REVISION = "example.org/revision"
 KINDS = ("deployment", "hpa")
 RECONCILIATIONS = 3
+PREFIX = "it-flux-"  # of every target
+PEER = "it-flux-peer"  # the label put on the pod that the target probes
 UP_S, DOWN_S = 1200, 900
 
 
@@ -137,6 +149,66 @@ def _flux(verb: str, limit: float) -> None:
         cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=limit, check=False,
     )  # fmt: skip
     assert done.returncode == 0, f"flux.sh {verb}: {done.stdout[-2000:]}{done.stderr[-2000:]}"
+
+
+def _sessions(cluster: Cluster) -> set[str]:
+    """The sessions on this check's targets: by their rights, by the mark on the pod and by the
+    records of their pins, since an expired right is gone before what it wrote."""
+    found: set[str] = set()
+    for one in cluster.get("rolebindings,roles", "-n", AGENTS, "-l", SESSION_LABEL)["items"]:
+        metadata = one["metadata"]
+        if metadata.get("annotations", {}).get(TARGET_POD_ANNOTATION, "").startswith(PREFIX):
+            found.add(metadata["labels"][SESSION_LABEL])
+    for one in cluster.get("pods,deployments,hpa", "-n", AGENTS)["items"]:
+        metadata = one["metadata"]
+        if metadata["name"].startswith(PREFIX):
+            found.add(metadata.get("labels", {}).get(QUARANTINE_LABEL, ""))
+            found |= {
+                key.removeprefix(PIN_ANNOTATION_PREFIX)
+                for key in metadata.get("annotations", {})
+                if key.startswith(PIN_ANNOTATION_PREFIX)
+            }
+    return found - {""}
+
+
+def _clean(cluster: Cluster) -> None:
+    """The targets, their sessions and their peers. Nothing of another test."""
+    crds = cluster.get("customresourcedefinitions")["items"]
+    if KUSTOMIZATION in {one["metadata"]["name"] for one in crds}:
+        # First, or Flux would make the workloads again.
+        cluster.kubectl("delete", KUSTOMIZATION, "--all", "-n", NAMESPACE, "--timeout=120s")
+    for session_id in sorted(_sessions(cluster)):
+        remove_session(cluster, session_id)
+    for kind in ("hpa", "deployment"):
+        for one in cluster.get(kind, "-n", AGENTS)["items"]:
+            if one["metadata"]["name"].startswith(PREFIX):
+                cluster.kubectl(
+                    "delete", kind, one["metadata"]["name"], "-n", AGENTS, "--ignore-not-found"
+                )
+    pods = [
+        one["metadata"]["name"]
+        for one in cluster.get("pods", "-n", AGENTS)["items"]
+        if one["metadata"]["name"].startswith(PREFIX) or PEER in one["metadata"].get("labels", {})
+    ]
+    if pods:  # a stopped process does not end when it is asked to
+        cluster.kubectl(
+            "delete",
+            "pod",
+            *pods,
+            "-n",
+            AGENTS,
+            "--grace-period=0",
+            "--force",
+            "--ignore-not-found",
+        )
+
+
+def take_down(cluster: Cluster, down: Callable[[str, float], None] = _flux) -> None:
+    """What this check left of the product, then Flux, which goes even if the first fails."""
+    try:
+        _clean(cluster)
+    finally:
+        down("down", DOWN_S)
 
 
 @dataclass
@@ -234,7 +306,7 @@ def _images(cluster: Cluster) -> list[str]:
 def flux(cluster: Cluster) -> Iterator[Flux]:
     """Flux for this file, and the record of the run. What it installs goes with it."""
     started = datetime.now(timezone.utc)
-    _flux("down", DOWN_S)  # what an interrupted run left
+    take_down(cluster)  # what an interrupted run left
     try:
         _flux("up", UP_S)
         found = Flux(cluster)
@@ -255,7 +327,7 @@ def flux(cluster: Cluster) -> Iterator[Flux]:
         path.write_text(json.dumps(found.seen, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"evidence: {path}")
     finally:
-        _flux("down", DOWN_S)
+        take_down(cluster)
 
 
 # --- the target ----------------------------------------------------------------------------------------
@@ -313,7 +385,7 @@ HELD = {
 
 @pytest.fixture
 def target(cluster: Cluster, flux: Flux, desk: Desk, scene: Scene) -> Iterator[Target]:
-    name = f"it-flux-{secrets.token_hex(3)}"
+    name = f"{PREFIX}{secrets.token_hex(3)}"
     workload = _deployment(
         name, cluster.image(), scene.peer_ip, replicas=1, evict=False, share=True, script=PROBE
     )
@@ -323,6 +395,7 @@ def target(cluster: Cluster, flux: Flux, desk: Desk, scene: Scene) -> Iterator[T
     }  # declared, so that Flux gives it back
     objects = [workload, hpa]
     scene.names.append(name)
+    cluster.kubectl("label", "pod", scene.peer, "-n", AGENTS, f"{PEER}=1")
     try:
         digest = flux.publish(name, objects, "1")
         flux.manage(name)
@@ -369,7 +442,7 @@ def test_flux_keeps_the_containment_and_takes_the_object_back_after_the_signed_r
     assert specs == target.before
 
 
-def test_without_the_annotation_flux_undoes_the_containment(
+def test_without_the_annotation_flux_undoes_the_hpa_pin(
     cluster: Cluster, flux: Flux, target: Target
 ) -> None:
     """The control. Only the annotation goes: until Flux reconciles, every pin is still there."""
@@ -384,3 +457,11 @@ def test_without_the_annotation_flux_undoes_the_containment(
     state = _state(cluster, target)
     seen.append({"after": "reconciliation", **state})
     assert state["select_policy"] == ["Max", "Max"], state
+
+
+if __name__ == "__main__":
+    _kubectl = tool("kubectl")
+    assert _kubectl, "kubectl is required"
+    with tempfile.TemporaryDirectory() as _scratch:
+        take_down(Cluster(isolated_kubeconfig(), _kubectl, Path(_scratch)))
+    print("nothing of the check with Flux is left")
