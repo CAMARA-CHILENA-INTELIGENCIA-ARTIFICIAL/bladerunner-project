@@ -297,9 +297,8 @@ def attach_patch(
         target_container=target_container,
         generation=generation,
     )
-    metadata = pod.get("metadata")
-    uid = metadata.get("uid") if isinstance(metadata, Mapping) else None
-    if not isinstance(uid, str) or not uid:
+    uid = pod_uid(pod)
+    if uid is None:
         raise AttachRefused(REFUSED_NO_UID)
     spec = pod.get("spec")
     if not isinstance(spec, Mapping):
@@ -368,10 +367,12 @@ def attach(
     pause: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     generation: int = 0,
+    expected_uid: str | None = None,
 ) -> Attached:
     """Attach the session's sensor to ``pod`` and return the target container's name and the uid
     the patch tested (the API attaches to that pod or to none), or ``AttachRefused`` with a fixed
-    code. See the module."""
+    code. A pod that is not ``expected_uid`` (the one the hunt began with) is not the target
+    (``target_not_found``). See the module."""
     if not wait_s > 0:
         raise ValueError("wait_s must be positive")
     try:
@@ -380,6 +381,8 @@ def attach(
         raise AttachRefused(REFUSED_NOT_FOUND) from None
     except KubeError:
         raise AttachRefused(REFUSED_FAILED) from None
+    if expected_uid is not None and pod_uid(found) != expected_uid:
+        raise AttachRefused(REFUSED_NOT_FOUND)  # made again under the same name
     target = target_container(found)
     if target is None:
         raise AttachRefused(REFUSED_NO_TARGET)
@@ -422,12 +425,32 @@ def _was_applied(client: _PodApi, namespace: str, pod: str, name: str, uid: str)
         found = client.get(pod_path(namespace, pod))
     except KubeError:
         raise AttachRefused(REFUSED_UNCONFIRMED) from None
-    metadata = found.get("metadata")
-    if not isinstance(metadata, Mapping) or metadata.get("uid") != uid:
-        return False  # made again under the same name: not the pod the patch tested
-    spec = found.get("spec")
+    return pod_uid(found) == uid and _holds(found, name)
+
+
+def pod_uid(pod: Mapping[str, Any]) -> str | None:
+    """The uid the API gives the pod, or None. A pod made again under the same name has another."""
+    metadata = pod.get("metadata")
+    uid = metadata.get("uid") if isinstance(metadata, Mapping) else None
+    return uid if isinstance(uid, str) and uid else None
+
+
+def _holds(pod: Mapping[str, Any], name: str) -> bool:
+    spec = pod.get("spec")
     earlier = _containers(spec, "ephemeralContainers") if isinstance(spec, Mapping) else []
     return any(c.get("name") == name for c in earlier)
+
+
+def holds_sensor(
+    pod: Mapping[str, Any], uid: str | None, session_id: str, generation: int = 0
+) -> bool:
+    """Whether ``pod`` is the one the attach patch tested (``uid``) and holds the session's sensor
+    as an **ephemeral** container: a normal one with its name is the workload's. ``ValueError``
+    when either uid is not known."""
+    found = pod_uid(pod)
+    if found is None or uid is None:
+        raise ValueError("the pod's uid is not known")
+    return found == uid and _holds(pod, sensor_name(session_id, generation))
 
 
 def _states(pod: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:

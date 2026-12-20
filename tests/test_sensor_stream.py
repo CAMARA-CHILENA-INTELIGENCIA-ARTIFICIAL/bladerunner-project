@@ -740,7 +740,9 @@ def _reader(client: _Connections, stream: SensorStream) -> list[float]:
         pauses.append(seconds)
         return stream.closed
 
-    sensor_stream.read_sensor(client, "agents", "agent-0", stream, pause=pause)
+    sensor_stream.read_sensor(
+        client, "agents", "agent-0", stream, confirm=lambda: None, pause=pause
+    )
     return pauses
 
 
@@ -980,7 +982,9 @@ def test_a_connection_held_open_without_heartbeats_is_unavailable(line: Any) -> 
         SESSION, spy.record, spy.status, clock=time.monotonic, heartbeat_timeout_s=0.3
     )
     reader = threading.Thread(
-        target=sensor_stream.read_sensor, args=(_Held(stream, line), "agents", "agent-0", stream)
+        target=sensor_stream.read_sensor,
+        args=(_Held(stream, line), "agents", "agent-0", stream),
+        kwargs={"confirm": lambda: None},
     )
     timer = threading.Thread(target=sensor_stream.keep_checking, args=(stream, 0.05))
     reader.start()
@@ -1048,7 +1052,13 @@ def test_after_the_sensor_terminated_the_log_is_read_no_more() -> None:
         return True
 
     pauses = sensor_stream.read_sensor(
-        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=terminated
+        client,
+        "agents",
+        "agent-0",
+        stream,
+        confirm=lambda: None,
+        pause=lambda s: False,
+        terminated=terminated,
     )
     assert pauses is None
     assert len(client.asked) == 1 and asked == [1]
@@ -1064,7 +1074,13 @@ def test_a_failed_read_of_a_terminated_sensor_is_drained_once() -> None:
         [_line(1), _line(2), _line(3)],  # the whole log, once more: the lines the failure cut
     )
     sensor_stream.read_sensor(
-        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=lambda: True
+        client,
+        "agents",
+        "agent-0",
+        stream,
+        confirm=lambda: None,
+        pause=lambda s: False,
+        terminated=lambda: True,
     )
     assert len(client.asked) == 2
     assert stream.counts["recorded"] == 3 and stream.counts["duplicates"] == 1
@@ -1080,7 +1096,13 @@ def test_a_sensor_whose_state_cannot_be_read_is_read_again() -> None:
         raise TransportError("GET failed: TimeoutError")
 
     sensor_stream.read_sensor(
-        client, "agents", "agent-0", stream, pause=lambda s: stream.closed, terminated=unknown
+        client,
+        "agents",
+        "agent-0",
+        stream,
+        confirm=lambda: None,
+        pause=lambda s: stream.closed,
+        terminated=unknown,
     )
     assert len(client.asked) == 3
     assert spy.statuses == []
@@ -1122,7 +1144,13 @@ def test_a_stream_reads_the_log_of_its_own_generation() -> None:
     assert stream.generation == 2
     client = _Connections([_line(1)])
     sensor_stream.read_sensor(
-        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=lambda: True
+        client,
+        "agents",
+        "agent-0",
+        stream,
+        confirm=lambda: None,
+        pause=lambda s: False,
+        terminated=lambda: True,
     )
     assert client.asked[0][1] == {"container": f"br-sensor-{SESSION}-2", "follow": "true"}
 
@@ -1150,7 +1178,13 @@ def test_a_sensor_whose_pod_is_gone_is_declared_with_that_code() -> None:
     stream = _stream(spy)
     client = _Connections([_line(1)])
     sensor_stream.read_sensor(
-        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=lambda: "target_gone"
+        client,
+        "agents",
+        "agent-0",
+        stream,
+        confirm=lambda: None,
+        pause=lambda s: False,
+        terminated=lambda: "target_gone",
     )
     assert spy.statuses == [(SESSION, "UNAVAILABLE", "target_gone")]
     assert len(client.asked) == 1

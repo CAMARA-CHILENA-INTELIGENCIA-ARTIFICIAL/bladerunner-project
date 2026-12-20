@@ -143,6 +143,10 @@ def test_the_jobs_read_the_sessions_sensor_and_check_it(monkeypatch: pytest.Monk
     monkeypatch.setattr(sensors_module, "keep_checking", check)
     terminated_pod = {
         **POD,
+        "spec": {
+            **POD["spec"],
+            "ephemeralContainers": [{"name": f"br-sensor-{SID}", "image": IMAGE}],
+        },
         "status": {
             **POD["status"],
             "ephemeralContainerStatuses": [
@@ -150,9 +154,10 @@ def test_the_jobs_read_the_sessions_sensor_and_check_it(monkeypatch: pytest.Monk
             ],
         },
     }
-    api = Api(terminated_pod)
+    api = Api()
     sensors, _, _, spawned = _sensors(api, check_period_s=2.5)
     sensors.attach(OPENED)
+    api.pod = terminated_pod
     sensors.start(SID)
     for _, job in spawned.jobs:
         job()
@@ -368,18 +373,17 @@ def test_a_signed_extension_moves_the_expiry_and_attaches_nothing() -> None:
 def test_each_sensors_stream_knows_the_pod_it_was_attached_to(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TASK-016 b10: the uid the attach patch tested. A pod made again under the same name, which
-    a later sensor joins, never changes what the earlier stream says."""
+    """TASK-016 b10: the uid the attach patch tested, for the first sensor and for the one that
+    follows it. A pod made again is read by neither (``test_sensor_log_identity``)."""
     sensors, api, _, spawned, readers = _extended(monkeypatch)
     first, uid = sensors.stream(SID), POD["metadata"]["uid"]
     assert first.pod_uid == uid
-    again = _ended(0)
-    again["metadata"] = {**again["metadata"], "uid": "1f2e3d4c-0000-4000-8000-000000000002"}
-    api.pod = again
+    api.pod = _ended(0)
     assert readers.asked[0]() is True
     _run(spawned, f"sensor-extend-{SID}-1")
-    assert sensors.stream(SID).pod_uid == "1f2e3d4c-0000-4000-8000-000000000002"
-    assert first.pod_uid == uid
+    second = sensors.stream(SID)
+    assert second is not first
+    assert second.pod_uid == first.pod_uid == uid
 
 
 def test_the_next_sensor_follows_the_current_ones_end_in_an_extended_live_session(

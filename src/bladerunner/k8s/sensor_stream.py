@@ -71,6 +71,15 @@ but for one last read if the connection failed, so a finished log is never downl
 over until the session ends. ``terminated()`` may also name the code itself: ``target_gone`` when
 the pod no longer exists.
 
+**Whose log** (security review C-I1): ``pods/log`` names a pod and a container, never a uid, and
+does not say that the container is ephemeral, so whoever can make pods could make the target again
+with a normal container that has the sensor's name. ``confirm()`` says whether the pod is still the
+one the attach patch tested and holds the sensor as an ephemeral container. It is asked before
+each connection, again once the log is open and before its first line is taken (a pod that still has
+its uid then had it when the log was opened), and at most every ``CHECK_PERIOD_S`` while the
+connection gives lines. Another pod ends the reading with the code ``confirm()`` names; one that
+cannot be read gives no lines, as a connection that failed.
+
 A record the engine socket loses (an ``OSError`` such as a refused or reset connection, or a wire
 error) is declared DEGRADED (``record_failed``) and the line is not taken: the connection ends and
 the next one, which gives the log again from its start, reads it again; nothing is lost in
@@ -84,13 +93,14 @@ lifetime (4 h), and its output after the close is ignored.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import math
 import re
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Final, Protocol
 
 from bladerunner.controller.wire import RequestRefused, WireError
@@ -555,6 +565,43 @@ class SensorStream:
             )
 
 
+class _NotOurs(Exception):
+    """The pod is not the sensor's; ``code`` says why."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class _Unconfirmed(OSError):
+    """The pod could not be read: whose log it is, is not known."""
+
+
+def _confirm(confirm: Callable[[], str | None]) -> None:
+    """Return only if the pod is the sensor's."""
+    try:
+        code = confirm()
+    except Exception as exc:  # noqa: BLE001 - not known, which is not "ours"
+        raise _Unconfirmed(type(exc).__name__) from None
+    if code is not None:
+        raise _NotOurs(code)
+
+
+def _own_lines(
+    opened: Callable[[], Iterable[bytes | None]],
+    confirm: Callable[[], str | None],
+    clock: Callable[[], float],
+) -> Iterator[bytes | None]:
+    """The lines of the log ``opened`` gives, while ``confirm`` says it is the sensor's."""
+    _confirm(confirm)
+    confirmed_at: float | None = None
+    for line in opened():  # the first line: the log is open
+        if confirmed_at is None or clock() - confirmed_at >= CHECK_PERIOD_S:
+            _confirm(confirm)
+            confirmed_at = clock()
+        yield line
+
+
 def follow(lines: Iterable[bytes | None], stream: SensorStream) -> str:
     """Feed ``lines`` (``KubeClient.stream_lines`` of ``log_path`` and ``log_query``) to
     ``stream`` and say how the connection ended: ``closed`` (the session's end), ``ended`` (the
@@ -617,12 +664,17 @@ def read_sensor(
     pod: str,
     stream: SensorStream,
     *,
+    confirm: Callable[[], str | None],
+    clock: Callable[[], float] = time.monotonic,
     pause: Callable[[float], bool] | None = None,
     terminated: Callable[[], bool | str] | None = None,
 ) -> None:
     """Follow the log of the stream's session's sensor container in ``pod`` until the session
     closes, reconnecting as the module says. ``pause(seconds)`` waits between connections and
     says whether the stream closed meanwhile (``SensorStream.wait`` by default).
+
+    ``confirm()`` says whether the log is the sensor's: None, or the code of what took its place.
+    It raises when that cannot be read, and then no line is taken.
 
     ``terminated()`` says whether the sensor container stopped; it is asked when a connection
     ends or fails. A stopped sensor is declared (``SensorStream.terminated``) and its log is not
@@ -634,10 +686,14 @@ def read_sensor(
     while not stream.closed:
         before = stream.last_seq
         stream.reconnected()
-        lines = client.stream_lines(
-            path, query, MAX_LINE_BYTES, read_timeout_s=STREAM_READ_TIMEOUT_S
+        opened = functools.partial(
+            client.stream_lines, path, query, MAX_LINE_BYTES, read_timeout_s=STREAM_READ_TIMEOUT_S
         )
-        ended = follow(lines, stream)
+        try:
+            ended = follow(_own_lines(opened, confirm, clock), stream)
+        except _NotOurs as other:  # nothing more of this name is the sensor's
+            stream.terminated(stopped if draining else other.code)
+            return
         if ended == "closed":
             return
         code = None if draining else _has_terminated(terminated)

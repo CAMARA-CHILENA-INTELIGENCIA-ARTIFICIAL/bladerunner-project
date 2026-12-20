@@ -31,6 +31,7 @@ from tests.test_controller_sensors import (
     _sensors,
 )
 
+LIVE = {**OPENED, "expires_at": LATER}  # no expiry in a test
 UID = POD["metadata"]["uid"]
 OTHER_UID = "99999999-0000-4000-8000-000000000009"
 GONE = (SID, "UNAVAILABLE", "target_gone")
@@ -101,7 +102,7 @@ def _read(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> Ingest:
     times."""
     _unpaused(monkeypatch)
     sensors, _, ingest, spawned = _sensors(cluster)  # type: ignore[arg-type]
-    sensors.attach(OPENED)
+    sensors.attach(LIVE)
     sensors.start(SID)
     _run(spawned, f"sensor-read-{SID}")
     return ingest
@@ -217,7 +218,7 @@ def test_a_pod_that_comes_back_readable_is_read_on(monkeypatch: pytest.MonkeyPat
         return waited(self, seconds)
 
     monkeypatch.setattr(SensorStream, "wait", wait)
-    sensors.attach(OPENED)
+    sensors.attach(LIVE)
     sensors.start(SID)
     _run(spawned, f"sensor-read-{SID}")
     assert _said(ingest) == ["real"]
@@ -279,7 +280,7 @@ def _handed_over(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> tuple[Any
     """An extended session whose first sensor ended, and whose next is to be attached."""
     _unpaused(monkeypatch)
     sensors, _, ingest, spawned = _sensors(cluster)  # type: ignore[arg-type]
-    sensors.attach(OPENED)
+    sensors.attach(LIVE)
     sensors.start(SID)
     sensors.extend(SID, LATER)
     _run(spawned, f"sensor-read-{SID}")

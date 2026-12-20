@@ -37,7 +37,9 @@ The lifecycle hooks of the operator's commands (``controller.operator``) drive i
 Each record names the sensor container it was read from (the controller's name, never the
 line's), so a hand-over's two records of one event can be told apart. Each reader asks the pod
 for its own sensor's state when its log ends: a terminated sensor is
-``sensor_terminated``, a pod that no longer exists ``target_gone``. The sensor runs for its fixed
+``sensor_terminated``, a pod that no longer exists ``target_gone``. So is a pod made again under
+the same name: no line of it is taken (the pod must have the uid the attach patch tested and hold
+the sensor as an ephemeral container, C-I1), and no sensor of the session joins it. The sensor runs for its fixed
 lifetime (it takes no argument, ADR-014 and TASK-014 E1): what it prints after the session ended
 is never read.
 """
@@ -257,11 +259,22 @@ class PodSensors:
         generation = stream.generation
         since = self._monotonic()
 
+        def ours(pod: Mapping[str, Any]) -> bool:
+            return ephemeral.holds_sensor(pod, stream.pod_uid, session_id, generation)
+
+        def confirm() -> str | None:
+            try:
+                return None if ours(self._client.get(path)) else TARGET_GONE
+            except NotFound:
+                return TARGET_GONE
+
         def terminated() -> bool | str:
             try:
                 pod = self._client.get(path)
             except NotFound:
                 return TARGET_GONE  # the pod is gone: so is its sensor, for good
+            if not ours(pod):
+                return TARGET_GONE  # another pod's state says nothing of this sensor
             code = ephemeral.sensor_exit_code(pod, session_id, generation)
             if code is None:
                 started = ephemeral.sensor_started(pod, session_id, generation)
@@ -272,7 +285,14 @@ class PodSensors:
             return True  # declared by the reader, unless the next sensor took over
 
         def read() -> None:
-            read_sensor(self._client, sensor.namespace, sensor.pod, stream, terminated=terminated)
+            read_sensor(
+                self._client,
+                sensor.namespace,
+                sensor.pod,
+                stream,
+                confirm=confirm,
+                terminated=terminated,
+            )
 
         self._spawn(f"sensor-read-{self._name(session_id, generation)}", read)
 
@@ -362,12 +382,14 @@ class PodSensors:
                 image=self._image,
                 wait_s=self._wait_s,
                 generation=generation,
+                expected_uid=sensor.pod_uid,
             )
         except Exception as exc:  # noqa: BLE001 - a signed extension is never rolled back
             code = exc.code if isinstance(exc, AttachRefused) else type(exc).__name__
             logger.error("%s: the next sensor was not attached: %s", session_id, code)
             stream.retry_only()  # no sensor to hear from: only its status is kept sent
-            stream.ended(NOT_ATTACHED_ON_EXTENSION)
+            gone = code == ephemeral.REFUSED_NOT_FOUND
+            stream.ended(TARGET_GONE if gone else NOT_ATTACHED_ON_EXTENSION)
             self._check(session_id, stream)
             return
         with self._lock:
