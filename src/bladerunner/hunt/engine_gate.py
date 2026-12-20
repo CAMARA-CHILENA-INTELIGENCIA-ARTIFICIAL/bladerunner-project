@@ -9,9 +9,9 @@ when they run, so they see exactly what the rest of the session sees.
 
 from __future__ import annotations
 
+import copy
 import hmac
 import re
-import copy
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, NoReturn, TypeVar, cast
 
