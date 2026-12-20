@@ -141,8 +141,8 @@ def test_a_link_found_in_cchia_is_never_followed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path, digest = sealed(tmp_path)
-    real = evidence._is_link
-    monkeypatch.setattr(evidence, "_is_link", lambda p: p.name == "e.json" or real(p))
+    real = evidence.is_link
+    monkeypatch.setattr(evidence, "is_link", lambda p: p.name == "e.json" or real(p))
     problems = verify_evidence(path, expected_manifest_sha256=digest)
     assert any("e.json': unexpected" in p for p in problems)
 

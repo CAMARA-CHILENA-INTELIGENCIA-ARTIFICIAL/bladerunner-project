@@ -140,7 +140,7 @@
     (`_evaluate_again`) is counted against `MAX_RELAYED_CHECKPOINTS`, the cap on unsigned relayed
     commands, so a controller that spent that cap makes the re-evaluation fail (logged only). It
     must have its own budget.
-  - Before TASK-027 runs hostile agents: refuse a pod whose runtime identity
+  - **Done** (2026-12-20, D25 and D26; limits in `SECURITY.md`). Before TASK-027 runs hostile agents: refuse a pod whose runtime identity
     (`status.containerStatuses[*].user.linux`) holds uid or gid 61000 (an image's `/etc/group`
     can merge gid 61000); charge the sensor's limits in the evidence quota's 4 KiB blocks (one
     agent can spend about half the shared quota in about 35 minutes); revoke the orphan session

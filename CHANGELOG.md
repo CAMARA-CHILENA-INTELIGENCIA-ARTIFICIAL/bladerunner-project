@@ -6,6 +6,27 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Before hostile agents run (TASK-026, D25 and D26). The controller refuses a pod that runs with uid,
+  gid or group 61000, as the kubelet reports it (`target_runs_as_sensor_uid`), or whose identity is not
+  known (`target_identity_unknown`, a pod that has yet to run included), and looks again once the
+  sensor is attached. The sensors' limits are charged in the evidence's 4 KiB blocks, with part of the
+  pod sensor's 50 MB, and a rate of their own, kept for heartbeats and inventories. An engine that
+  starts revokes the sessions a dead one left open, lists them in `status` (`orphans`,
+  `orphans_total`) and ends their evidence with `engine_restarted`, unsealed (ADR-009 amendment). The
+  evidence and each inventory name the uid of the pod the sensor was attached to.
+- The sensor's log is read only from the pod the attach patch tested and from its ephemeral container:
+  a pod made again with a normal container of that name is `target_gone`, and no line of it is recorded.
+  A target that is restarting when an extended session changes its sensor is waited for (DEGRADED
+  `extension_sensor_delayed`) before the loss is declared. One that ends its process when it sees the
+  sensor no longer looks like a hunt that attached nothing: at the open the answer and the evidence are
+  `sensor_left_attached`, and at the hand-over the sensor already in the pod is confirmed and used,
+  with no second patch.
+- A suspect cannot take the heartbeats from its hunt. Only those at the sensor's rhythm are charged to
+  their reserve (16 MB in all with the inventories'), one that was dropped leaves the suspension
+  `unverified` until the next, and the controller sheds the `exec` and `net` lines of a flood over the
+  session's rate (DEGRADED `events_shed`), so that they do not come late.
+- The kind tests that end the engine are a group of their own (`engine_death`) and a row of the gate,
+  `engine death`, with `--require-integration` and `--integration-only`: `NOT RUN` does not pass.
 - The signed release of a containment (TASK-016, ADR-016 item 9): `hunt release`, with a signature
   of a role that has the new right `release_containment`, checked by the engine; the controller
   only relays it. The actuator sends `cont`, deletes the isolation policy, removes the label and

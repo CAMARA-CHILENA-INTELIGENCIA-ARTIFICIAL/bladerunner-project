@@ -2,9 +2,9 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """The pod sensor's last heartbeats, as the session stored them (ADR-016 item 7).
 
-The bound engine judges a suspension from them, and only from those that were stored: a heartbeat
-that was dropped is not one, and nobody infers anything from a gap that no status declared. The
-session keeps the last ``MAX_BEATS`` in a tuple that each new one replaces, so a reader needs no
+The bound engine judges a suspension from them, and only from those that were stored. One that the
+session's limits dropped could say that something woke, so until the same sensor's next one is
+stored its last heartbeat is one that nobody can read (``with_lost``): ``unverified``. The session keeps the last ``MAX_BEATS`` in a tuple that each new one replaces, so a reader needs no
 lock.
 
 A heartbeat reaches the engine through the controller: a compromised one can forge it, as it can
@@ -83,6 +83,17 @@ def read_beat(stored: object, accepted: Mapping[str, object], now_mono: float) -
         accepted_at=datetime.fromisoformat(at).timestamp() if type(at) is str else None,
         readable=readable,
         **(fields if readable else {}),
+    )
+
+
+def with_lost(beats: tuple[Beat, ...], lost: Mapping[str | None, float]) -> tuple[Beat, ...]:
+    """``beats`` and, for each sensor whose last heartbeat was dropped (``lost``: when, by the
+    monotonic clock), one that says nothing in its place."""
+    last = {beat.sensor: beat.stored_mono for beat in beats}
+    return beats + tuple(
+        Beat(sensor=sensor, stored_mono=at, accepted_at=None, readable=False)
+        for sensor, at in lost.items()
+        if at >= last.get(sensor, at)
     )
 
 

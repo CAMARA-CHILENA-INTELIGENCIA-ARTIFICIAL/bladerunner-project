@@ -369,6 +369,24 @@ Nothing in `EvidenceStore` exposes the chain head at event N, and
 - Evidence without `cchia/` has exactly the manifest it had before, so
   M1-A and M1-B evidence still verifies intact. The manifest version stays 1.
 
+### Amendment (2026-12-20, TASK-026): `engine_restarted`, written by another process
+
+- **What it is.** When the engine process dies with sessions open, nobody can go on with them: their
+  key, state and nonces were in its memory. The next engine process appends one last event to the
+  evidence of each, source `session`, type `engine_restarted`, with `revoke` (`asked` or
+  `scope_unreadable`) and `containment: not_watched`. It is the only event that a process other than
+  the session's writes, and it is written only when that process is known to be dead: the evidence
+  still has one writer at a time.
+- **It is not a seal.** No `manifest.json` is written: an interrupted session never looks like one that
+  closed. The event joins the chain, so it shows that what precedes it is intact, never that the
+  session was complete. `evidence verify` still says that the session is not sealed.
+- **It does not count in the metrics.** The arena reads sealed evidence only, so an interrupted
+  attempt stays `no_evidence`, with this event or without it.
+- **It never damages the evidence.** It is written whole outside the session's folder and placed under
+  its name at once, never over a file. If the chain is not intact, the session is sealed or the write
+  fails, nothing is added and `status` says `not_recorded`. A second restart adds no second event.
+- No sensor can record this type.
+
 ## ADR-010: Containment rungs within one session
 
 - **Date:** 2026-12-05

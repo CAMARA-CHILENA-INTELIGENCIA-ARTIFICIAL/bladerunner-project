@@ -843,17 +843,46 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   an effective `runAsUser` and `runAsGroup` that are set and not 61000 (the uid not 0),
   `runAsNonRoot: true`, is not privileged and adds no capability; anything else is refused with
   `target_uid_unsafe`, and the admission policy refuses a sensor in a namespace that does not
-  enforce restricted. The residual: the controller checks what the pod declares, not what runs; a
+  enforce restricted. The residual: a
   process that switches to uid 61000 after start needs `setuid`, which restricted forbids
   (`allowPrivilegeEscalation: false`, every capability dropped), so it is not expected, but the
-  controller does not prove it. A supplementary group is not visible in the pod spec either:
+  controller does not prove it. A supplementary group is not visible in the pod spec:
   with the default `supplementalGroupsPolicy: Merge`, an agent image whose `/etc/group` lists its
   user in group 61000 runs with gid 61000 among its groups (seen on kind in an adversarial review).
   No control over the sensor was gained that way (signals, ptrace, `/proc/<sensor>/fd` and
-  `process_vm_writev` need the sensor's uid); refusing a pod whose runtime identity
-  (`status.containerStatuses[*].user.linux`) holds 61000 is carried to TASK-027, before it runs hostile agents. The
+  `process_vm_writev` need the sensor's uid). Since TASK-026 the controller also reads who each
+  container runs as (`user.linux`, as the kubelet reports it in the pod's status): uid, gid or group
+  61000 is refused (`target_runs_as_sensor_uid`), and so is a container that does not say it or has yet
+  to run (`target_identity_unknown`); only an ephemeral sensor of an earlier hunt is exempt, never a
+  normal or init container with its name and image. It looks again once the sensor is attached, and
+  an image changed meanwhile is refused. That refusal comes after the patch, and an ephemeral
+  container is never removed: **the sensor stays in the pod**, for 4 hours at most, and is never read. The
+  suspect chooses it: an agent that sees the sensor appear and ends its process for more than 30 s
+  (one that keeps ending is enough) makes the open fail, and if its pod shares its process namespace
+  the sensor lives on and the pod takes no other hunt until it ends (`sensor_running`). The evidence
+  and the answer say it (`sensor_left_attached`), never as a hunt that attached nothing;
+  `docs/operators.md` says what to do. At a hand-over the same exit costs only the time it lasts, up
+  to 6 minutes: the sensor already there is confirmed and read, with no other patch. **What is left
+  of the identity:** whoever can edit the pod can change a
+  container's image **later**, in the same pod; the uid and gid stay (the spec fixes them), but the new
+  image's `/etc/group` can add group 61000. Nobody looks again then. The group alone names no
+  sensor (that needs its uid) nor opens its `/proc` (it is not dumpable). The check also trusts the pod's
+  `status`, which the namespace's `edit` role must not write. The
   policy's own rules are also tested on kind with the namespace's enforcement in place;
   `procMount: Unmasked` is refused first by the API's own validation.
+- **The sensor's log is read by name, so whose it is gets checked.** `pods/log` names a pod and a
+  container, never a uid, and does not say that the container is ephemeral. Whoever can write pods in
+  the namespace could delete the target, make another with its name and a normal container
+  `br-sensor-<session>`, and print lines as the sensor (found in a security review). The controller
+  reads the pod before each connection, again once the log is open and before its first line is taken,
+  and every 5 s while lines come: it must have the uid the attach patch tested and hold the sensor as
+  an ephemeral container. Otherwise no line is recorded, heartbeats and inventories included, and the
+  sensor's loss is declared (UNAVAILABLE `target_gone`); while the pod cannot be read nothing is
+  recorded either (`stream_unavailable`). No sensor of an extended session joins a pod made again: the
+  hunt is of one pod.
+- **The pod uid is the controller's word.** The uid in `sensors_ready` and in each inventory is what
+  the controller says. The engine checks its form, not its truth: a compromised controller can write
+  any uid, as it can forge heartbeats.
 - **One sensor per pod, from the pod's memory.** An ephemeral container has no resources of its
   own: the sensor runs in the target pod's cgroup and draws on its memory limit. Measured on
   kind (2026-12-13, the benign agent, 64 MiB limit): the sensor process's resident set is about
@@ -872,7 +901,13 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   extension only moves the read deadline; the next sensor is attached when the current one
   terminates, the session was extended and is still live, and fewer than 4 sensors followed
   (DEGRADED `handover_gap_<n>`; UNAVAILABLE `extension_sensor_not_attached` if that attach
-  fails). A pod with no memory headroom may be
+  fails). The suspect chooses when its container restarts: one that is between two runs at that moment
+  is waited for, at most 6 minutes in all, declared DEGRADED `extension_sensor_delayed`, whether it
+  ended before the next sensor was attached or on seeing it (that sensor is then used, never a second
+  one); one that is still not running then leaves the session without a sensor, declared
+  (`extension_sensor_not_attached`, or `sensor_left_attached` if the sensor is in the pod). At the
+  open a target that is not running is refused at once, and one that ends on seeing the sensor is
+  waited for within the 30 s of the attach. A pod with no memory headroom may be
   OOM-killed by the sensor: a declared risk. A compromised controller is bounded to one sensor
   per pod by the same policy.
 - **The evidence has a quota.** The evidence volume is a 1 GiB `emptyDir`. The engine keeps one
@@ -887,11 +922,25 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   (`event_too_large`), and the unsigned `session.extension_request` and `proposals.show` write at
   most 128 checkpoints per session (`checkpoint_limit`). A spent quota refuses new sessions and
   events until the evidence is copied out and the pod restarted (an availability limit). The
-  quota is shared by every session, and the observed agent can spend it: the sensor's limits
-  (50 events a second, 50 MB a sensor) count normalized bytes, while the quota counts a 4 KiB
-  block for each stored event (about 800 bytes), so one agent that churns sockets can spend about
-  half the quota (about 400 MiB) in about 35 minutes, and two such hunts the rest (seen in an
-  adversarial review; charging the sensor's limits in blocks is carried to TASK-027, before it runs hostile agents). Every
+  quota is shared by every session, and the observed agent can spend part of it: the sensor's limits
+  (50 events a second, 50 MB a sensor) are charged in the same 4 KiB blocks, so one agent spends at
+  most 50 MB, about a sixteenth (before TASK-026 they counted bytes, and one could spend half in
+  35 minutes). **The other side: a noisy agent blinds its own hunt sooner.** Of the 50 MB, 34 MB are for
+  its `exec` and `net` events, about 8 300 of them: at 50 a second they are gone in a little under 3
+  minutes (it took about 21 before). From then on none is stored in that session, and no extension
+  gives them back. It is declared (DEGRADED `limit_exceeded`, then a count a minute), so a window after
+  it is `no_evidence`, never clean. The other 16 MB are kept for inventories (11.9 MB) and heartbeats
+  (4.1 MB), which have their own rate too, so a containment can still be verified. Past 4 hours of an
+  extended session, an agent that keeps its inventories as large as they can be can spend their part.
+  The heartbeats' lasts the 8 hours: it takes one every 29 s. The sensor also sends one at once when
+  something stops or starts, which an agent can make happen at every scan; those are charged to the
+  events' part, and dropped once it is spent. Until the next one is stored the suspension is then
+  `unverified`, never still. The controller reads the sensor's log in order, so it sheds the `exec`
+  and `net` lines over 75 a second (300 at once), which the session would drop (DEGRADED `events_shed`):
+  a flood does not make the heartbeats late, and the counts of `limit_exceeded` are then of what
+  reached the session, not of all that ran. **The 768 MiB are shared and reserve nothing for the
+  heartbeats**: about 16 sessions that spend their 50 MB leave every other one without them
+  (`evidence_quota`, declared). Every
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.
 - **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
   request not sent whole within 2 s and serve at most 16 at once. With all of them busy, a new
@@ -914,11 +963,14 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   is the granter's reaper: it deletes a session binding at its `expires-at` (the session's TTL,
   at most 4 hours, longer with signed extensions) or 8 hours after its creation, checking every
   15 s, and works with the controller down. The window between a lost revoke and the reaper is
-  not small. An engine that restarts empty (its pod deleted mid-session) holds no session: the
-  old session's binding and Role stay until their expiry, the new controller pod can still read
-  the old target's log through them, and every new open in that namespace is refused
-  (`attach_invalid`, two observe bindings) until the reaper deletes them. Revoking the orphans
-  at the engine's start is carried to TASK-027, before it runs hostile agents.
+  not small. An engine process that restarts finds the sessions the dead one left open, unsealed
+  on the evidence volume, and asks for the revoke of each before it answers anything (TASK-026, D26),
+  until the granter acknowledges it or 8 hours pass from the session's opening. One whose
+  `session.json` cannot be read, or whose folder is a link (never followed), is left to the reaper and
+  listed so in `status` (`scope_unreadable`). If the whole **pod** is made again, its evidence volume
+  goes with it and the new engine knows of no session: the old binding and Role stay until their
+  expiry, the new controller pod can still read the old target's log through them, and every new open
+  in that namespace is refused (`attach_invalid`, two observe bindings) until the reaper deletes them.
 - **The contain binding outlives the action** until the session closes, is aborted or expires.
 - **An abort or the emergency-shutdown runbook does not revert containment.** A suspended or
   isolated pod stays so until a person reverts it.
@@ -1005,8 +1057,12 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   itself, and nobody is notified yet. An `exec` by a person into a suspended pod is a loss
   too. **Once the session closes, whichever way, nobody watches**: what was contained stays in
   place, and a person must look at it. **The same happens when the engine restarts**: its sessions
-  are gone, what they contained stays in place with nobody looking, and no event says so, since
-  there is nowhere to leave one yet.
+  are gone and what they contained stays in place with nobody looking. The next engine says so in
+  `status` (`orphans`) and, if the evidence is intact, in a last event of the session,
+  `engine_restarted` (`containment: not_watched`). That evidence is never sealed: the chain shows that
+  nothing before that event changed, and no manifest says that nothing is missing after it. The event
+  is written whole beside the evidence and placed at once, so a full disk or another death leaves the
+  evidence as it was (`event: not_recorded`). If the pod is made again, nothing says it.
 - **What the pod sensor sees, and when it is silent.** The sensor polls `/proc` every 2 s or
   more: shorter-lived processes are not seen (its AVAILABLE status says so). A scan's work is
   bounded whatever the agent runs: a process's argv is parsed and redacted once, when the

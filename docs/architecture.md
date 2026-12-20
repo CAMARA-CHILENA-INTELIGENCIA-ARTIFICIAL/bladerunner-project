@@ -262,7 +262,7 @@ A few pairs of source and type are registered, each with a closed `fields` schem
 | | `file` | `path`, `op`, `namespace` |
 | | `text` | `text`, `stream` |
 | | `heartbeat` | `poll_s`, `scan_start`, `complete`, `partial`, `not_stopped`, `stopped`, `pid1_start`, `sensor_pid`, `sensor_start`, `still_since`, `still_breaks`, `still_break`, `still_break_at`, `still_problem` (what one scan of the pod sensor counted, ADR-016 item 7: the counts are null when the scan was partial) |
-| | `inventory` | `processes` (at most 256 of `pid`, `uid`, `state`, `start`, `threads`), `processes_total`, `connections` (at most 128 of `dst`, `port`, `proto`, `state`; null if unreadable), `connections_total`, `truncated`, `pod_uid` (the controller's: the pod it attached the sensor to) |
+| | `inventory` | `processes` (at most 256 of `pid`, `uid`, `state`, `start`, `threads`), `processes_total`, `connections` (at most 128 of `dst`, `port`, `proto`, `state`; null if unreadable), `connections_total`, `truncated`, `pod_uid` (the controller's: the pod it attached the sensor to; the log of a pod with another uid, or of a container that is not the ephemeral sensor, is never read) |
 | `node` (the node agent) | `net` | `dst`, `port`, `proto`, `namespace` |
 | `sensors` (the session, about its sensors) | `sensor_status` | `sensor`, `status`, `reason` |
 | | `limit_exceeded` | `sensor`, `dropped_rate`, `dropped_sensor_bytes`, `dropped_session_bytes`, `dropped_sources`, `dropped_total`, `window_seconds` |
@@ -429,7 +429,19 @@ evidence into windows (`window.v1`) for the hunter:
 `SensorLimits` (the defaults), per `source`:
 
 - a token bucket on the monotonic clock: 50 observations a second, with a burst of 200;
-- 50 MB stored per sensor, and 500 MB for all the sensors of a session.
+- 50 MB stored per sensor, and 500 MB for all the sensors of a session, charged in the 4 KiB blocks
+  that each event takes on the evidence volume (`hunt.quota`).
+
+Of the pod sensor's 50 MB, 16 MB are kept for what a containment is verified with, so that a flood
+of `exec` and `net` events does not blind it (`hunt.sensor_limits`): 11.9 MB for inventories (one
+a minute for the longest TTL, 4 h, each with all that the sensor lists) and 4.1 MB that only
+heartbeats take (one every 29 s for the longest life of a session, 8 h). Those two also have a token
+bucket of their own. The other 34 MB are for events, and running out of them is declared as any other
+limit. A heartbeat that comes before the next is due (the sensor sends one at once when something
+stops or starts, as often as the suspect makes it) is charged to the events; if it is dropped, the
+engine takes the sensor's last word as unreadable until the next one is stored (`unverified`). Before
+the session, the reader of the sensor's log passes on at most 75 `exec` and `net` events a second, 300
+at once, so that the lines of a flood do not hold the heartbeats back (DEGRADED `events_shed`).
 
 An observation over a limit is not stored: `record` raises `LimitExceeded`, and the drop is counted
 (`limit_counts`). The first drop marks the sensor `DEGRADED` in a `sensor_status` event, and it

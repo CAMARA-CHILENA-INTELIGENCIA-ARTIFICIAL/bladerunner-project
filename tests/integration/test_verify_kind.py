@@ -95,7 +95,7 @@ def _sensed(cluster: Cluster, found: Hunt, session: HuntSession) -> Iterator[Non
         "expires_at": session.expires_at.isoformat(),
     }
     try:
-        assert sensors.attach(opened) == "probe"
+        assert sensors.attach(opened).target_container == "probe"
         sensors.start(session_id)
         until(lambda: bool(_of(found, session_id, "heartbeat")), 90, "the first heartbeat")
         yield

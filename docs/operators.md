@@ -135,6 +135,25 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `containment_lost` (something does not hold any more) and `containment_rechecked` (a source went
   silent, or came back) in the evidence. Once the session closes, or the engine restarts, nobody
   watches it.
+- After an engine restart, look at `orphans` in `bladerunner-ctl hunt status`: the sessions it found
+  open. Their rights are revoked, what they contained is still contained and unwatched, and their
+  evidence ends in `engine_restarted`, unsealed. Look at each target and decide by hand.
+- `extension_sensor_delayed` after `hunt extend`: the target's container was restarting when the next
+  sensor was due, or ended when it came. It is tried again for 6 minutes; then
+  `extension_sensor_not_attached`, or `sensor_left_attached`, says that the session goes on without a
+  sensor: nothing it sees from there is "clean".
+- `sensor_left_attached` as the answer of `hunt start`: the sensor is in the pod, and the controller
+  could not confirm in 30 s who runs beside it, so nobody reads it and the session was aborted. The
+  controller's log says why (`target_identity_unknown`: a container that keeps ending, or whose image
+  changed; `target_runs_as_sensor_uid`: one that now has the sensor's uid or group). **An agent that
+  ends its process when it sees the sensor gets this result: treat it as a sign.** Another `hunt start` on that pod is
+  refused (`sensor_running`) until the sensor ends, 4 hours at most. To hunt sooner, the pod must be
+  made again, which loses what it holds: first take what you need from it, and if the agent is
+  suspected isolate it by hand (a network policy on its label), then delete the pod and start the hunt
+  on the one that takes its place. `attach_unconfirmed` is the same with a sensor that may not be
+  there: look at the pod's `ephemeralContainers`.
+- `events_shed`: the target starts processes or connections faster than the hunt takes them. The
+  heartbeats and inventories still come; the missing events are not "nothing happened".
 - A loss does not lower the ladder. Before you sign the next rung, read `containment` in the answer
   of `proposals show`: each entry has its `status` and, if any, what was `lost` and what is in
   `doubt`.
@@ -150,8 +169,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
 - M1 hunts **one session per namespace at a time**. A `hunt start` in a namespace that already has
   one, also on another pod, is refused with `attach_invalid`: nothing is attached, the new session
   is aborted on the record and the open one goes on. Close or abort that one first. The same refusal
-  can follow an engine that restarted with a session open, until the granter's reaper deletes
-  what is left of it.
+  can follow an engine that restarted with a session open, until its revoke is acknowledged
+  (`revoke: revoked` in `orphans`); if the whole pod was made again, until the granter's reaper
+  deletes what is left of it.
 - Nothing checks while a session lives that `bladerunner-reserved-exec`, which keeps everybody out
   of the sensor's container, is still in place. Before a hunt, and after any change to the admission
   policies or to the huntable namespaces, run:

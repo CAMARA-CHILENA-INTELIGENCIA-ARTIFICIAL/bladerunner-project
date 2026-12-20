@@ -1212,6 +1212,11 @@ def _secrets_checks(require_gitleaks: bool = False) -> list[Result]:
     return [_gitleaks_check(gitleaks), _detect_secrets_check(), _vendor_secrets_check(gitleaks)]
 
 
+# The whole suite with coverage: 1028 s on a workstation at the end of b11, over the 900 s of the
+# other tools, with steps still to come.
+SUITE_TIMEOUT_S = 2700
+
+
 def _pytest_and_coverage() -> list[Result]:
     with tempfile.TemporaryDirectory() as tmp:
         junit = Path(tmp) / "junit.xml"
@@ -1225,6 +1230,7 @@ def _pytest_and_coverage() -> list[Result]:
             "--cov-report=html",
             "--cov-report=xml",
             f"--junitxml={junit}",
+            timeout=SUITE_TIMEOUT_S,
         )
         xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
         results = [_with_output(judge_pytest(proc, xml_text), proc), judge_properties(xml_text)]
@@ -1313,36 +1319,48 @@ def integration_kubeconfig(folder: Path) -> tuple[Path | None, str]:
     return path, ""
 
 
-def judge_integration(proc: Proc, junit_xml: str) -> Result:
-    """The integration tests are judged as pytest is: 0 executed (exit 5 included) is NOT RUN."""
-    return replace(judge_pytest(proc, junit_xml), name="integration")
+def judge_integration(proc: Proc, junit_xml: str, name: str = "integration") -> Result:
+    """The kind tests are judged as pytest is: 0 executed (exit 5 included) is NOT RUN."""
+    return replace(judge_pytest(proc, junit_xml), name=name)
 
 
 # The kind tests' row: 1712 s of 1800 s in b9, with steps still to come (Lb9 review P6); the CI
 # job's limit (D30).
 INTEGRATION_TIMEOUT_S = 3600
+# Seven deaths of the engine, each with a longer back-off of the kubelet (up to 5 minutes).
+ENGINE_DEATH_TIMEOUT_S = 2400
 
 
 def integration_check() -> Result:
     """``pytest -m integration`` against kind-bladerunner, or NOT RUN without it."""
+    return _kind_tests("integration", "integration", INTEGRATION_TIMEOUT_S)
+
+
+def engine_death_check() -> Result:
+    """The kind tests that end the engine (``-m engine_death``), one after the other and after the
+    rest: a row of their own, and the gate does not pass without it."""
+    return _kind_tests("engine death", "engine_death", ENGINE_DEATH_TIMEOUT_S)
+
+
+def _kind_tests(name: str, marker: str, timeout: float) -> Result:
     with tempfile.TemporaryDirectory() as tmp:
         kubeconfig, why = integration_kubeconfig(Path(tmp))
         if kubeconfig is None:
-            return _not_run("integration", why)
+            return _not_run(name, why)
         junit = Path(tmp) / "junit.xml"
         proc = run_module(
             "pytest",
             "-m",
-            "integration",
+            marker,
             "-q",
             "-p",
             "no:cacheprovider",
             f"--junitxml={junit}",
-            timeout=INTEGRATION_TIMEOUT_S,
+            timeout=timeout,
             env={INTEGRATION_KUBECONFIG_ENV: str(kubeconfig)},
         )
         xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
-    return _with_output(judge_integration(proc, xml_text), proc)
+    return _with_output(judge_integration(proc, xml_text, name), proc)
 
 
 def _ascii(text: str) -> str:
@@ -1386,13 +1404,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--require-integration",
         action="store_true",
-        help="run the integration tests against kind-bladerunner; NOT RUN without it",
+        help="run the kind tests against kind-bladerunner (two rows); NOT RUN without it",
     )
     parser.add_argument(
         "--integration-only",
         action="store_true",
         help=(
-            "run only the integration check, judged as the gate judges it, then the cluster demo"
+            "run only the two rows of kind tests, judged as the gate judges them, then the cluster demo"
             " (the CI job)"
         ),
     )
@@ -1400,6 +1418,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.integration_only:
         _step("integration")
         results = [integration_check()]
+        _step("engine death")
+        results.append(engine_death_check())
         # Last: the demo's runbook scales the control plane down and up again.
         _step("cluster demo")
         results.append(cluster_demo_check())
@@ -1434,6 +1454,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.require_integration:
         _step("integration")
         results.append(integration_check())
+        _step("engine death")
+        results.append(engine_death_check())
     return _finish(results, args.report)
 
 

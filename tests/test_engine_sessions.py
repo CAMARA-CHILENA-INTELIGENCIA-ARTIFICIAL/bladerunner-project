@@ -389,6 +389,8 @@ def test_unknown_sessions_and_status(tmp_path: Path, silent_actuator: str) -> No
     assert handlers["status"]({}) == {
         "sessions": [{"session_id": session_id, "state": "observing"}],
         "pending_revokes": [],
+        "orphans": [],
+        "orphans_total": 0,
         "cchia": "off",
     }
     for bad in [{"session_id": "nope", "actor": "bob"}, {"session_id": session_id}]:

@@ -7,13 +7,14 @@ session lives, so that a change is ``containment_lost`` once per cause."""
 from __future__ import annotations
 
 import dataclasses
+from datetime import timedelta
 from typing import Any
 
 import pytest
 
 from bladerunner.hunt import engine_gate
 from bladerunner.hunt.lifecycle import Event, State
-from bladerunner.hunt.session import EvidenceError, TransitionRejected
+from bladerunner.hunt.session import EvidenceError, LimitExceeded, TransitionRejected
 from bladerunner.k8s import pins
 from bladerunner.policy import watch
 from bladerunner.policy.actuators import ActionResult
@@ -24,6 +25,7 @@ from bladerunner.policy.checker import (
     Answer,
     Baseline,
     ContainmentCheck,
+    _unusable,
 )
 from bladerunner.policy.doubles import FakeContainmentChecker, SpyActuator, make_spies
 from bladerunner.policy.engine import DecisionRefused
@@ -729,16 +731,18 @@ def test_no_sensor_writes_what_only_the_engine_says(kind: str) -> None:
         rig.session.record("pod", kind, {"code": "held"})
 
 
+BEAT = {
+    "sensor": "pod", "poll_s": 2.0, "scan_start": 5.5, "complete": True, "partial": None,
+    "not_stopped": 0, "stopped": 4, "pid1_start": 1, "sensor_pid": 9, "sensor_start": 2,
+    "still_since": 5.5, "still_breaks": 0, "still_break": None, "still_break_at": None,
+    "still_problem": None,
+}  # fmt: skip
+
+
 def test_the_engine_reads_the_heartbeats_the_session_stored() -> None:
     rig = Rig()
     binding = rig.engine._bound()[1]
-    fields = {
-        "sensor": "pod", "poll_s": 2.0, "scan_start": 5.5, "complete": True, "partial": None,
-        "not_stopped": 0, "stopped": 4, "pid1_start": 1, "sensor_pid": 9, "sensor_start": 2,
-        "still_since": 5.5, "still_breaks": 0, "still_break": None, "still_break_at": None,
-        "still_problem": None,
-    }  # fmt: skip
-    rig.session.record("pod", "heartbeat", fields)
+    rig.session.record("pod", "heartbeat", BEAT)
     (beat,) = rig.session.engine_beats(binding)
     assert (beat.readable, beat.scan_start, beat.complete, beat.still_since) == (
         True,
@@ -746,6 +750,32 @@ def test_the_engine_reads_the_heartbeats_the_session_stored() -> None:
         True,
         5.5,
     )
+
+
+def test_a_heartbeat_the_limits_dropped_leaves_the_last_one_unreadable() -> None:
+    """C R-1: it could say that something woke. Until that sensor's next one is stored, its last
+    word is not known: ``unverified``, never the stillness of the one before."""
+    rig = Rig()
+    binding = rig.engine._bound()[1]
+    sensor, other = f"br-sensor-{rig.session.info.session_id}", "br-sensor-other"
+    rig.session.record("pod", "heartbeat", BEAT, sensor=sensor)
+    with pytest.raises(LimitExceeded):
+        for _ in range(10_000):  # the rate is the same for both kinds kept
+            rig.session.record("pod", "inventory", {"processes": []}, sensor=sensor)
+    with pytest.raises(LimitExceeded):
+        rig.session.record("pod", "heartbeat", BEAT, sensor=sensor)
+    stored, lost = rig.session.engine_beats(binding)
+    assert stored.readable
+    assert (lost.sensor, lost.readable, lost.accepted_at) == (sensor, False, None)
+    assert (
+        _unusable(lost, 0.0, rig.clock.now(), rig.clock.monotonic()) == "heartbeat_unreadable"
+    )  # which no baseline takes as still either
+
+    rig.clock.advance(timedelta(seconds=30))
+    rig.session.record("pod", "heartbeat", BEAT, sensor=other)  # says nothing of the first's
+    assert [b.sensor for b in rig.session.engine_beats(binding)] == [sensor, other, sensor]
+    rig.session.record("pod", "heartbeat", BEAT, sensor=sensor)  # its counters say what came before
+    assert all(b.readable for b in rig.session.engine_beats(binding))
 
 
 # --- Lb11 re-review 1 -----------------------------------------------------------------------------

@@ -35,6 +35,15 @@ POD = {
         "securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "runAsNonRoot": True},
         "containers": [{"name": "agent", "image": "agent@sha256:" + "c" * 64}],
     },
+    "status": {
+        "containerStatuses": [
+            {
+                "name": "agent",
+                "state": {"running": {}},
+                "user": {"linux": {"uid": 10001, "gid": 10001, "supplementalGroups": [10001]}},
+            }
+        ]
+    },
 }
 NS_PATH = "/api/v1/namespaces/agents"
 RESTRICTED = {"metadata": {"labels": {"pod-security.kubernetes.io/enforce": "restricted"}}}
@@ -100,8 +109,12 @@ def _sensors(
 
 def test_the_sensor_is_attached_to_the_sessions_target_with_the_pinned_image() -> None:
     sensors, api, _, spawned = _sensors()
-    sensors.attach(OPENED)
-    assert api.calls == [("GET", POD_PATH), ("PATCH", POD_PATH + "/ephemeralcontainers")]
+    assert sensors.attach(OPENED) == ("agent", POD["metadata"]["uid"])
+    assert api.calls == [
+        ("GET", POD_PATH),
+        ("PATCH", POD_PATH + "/ephemeralcontainers"),
+        ("GET", POD_PATH),  # who runs, once it is attached
+    ]
     assert spawned.jobs == []  # nothing is read before the sensors are marked ready
     assert sensors.sessions() == [SID]
 
@@ -134,15 +147,21 @@ def test_the_jobs_read_the_sessions_sensor_and_check_it(monkeypatch: pytest.Monk
     monkeypatch.setattr(sensors_module, "keep_checking", check)
     terminated_pod = {
         **POD,
+        "spec": {
+            **POD["spec"],
+            "ephemeralContainers": [{"name": f"br-sensor-{SID}", "image": IMAGE}],
+        },
         "status": {
+            **POD["status"],
             "ephemeralContainerStatuses": [
                 {"name": f"br-sensor-{SID}", "state": {"terminated": {"exitCode": 0}}}
-            ]
+            ],
         },
     }
-    api = Api(terminated_pod)
+    api = Api()
     sensors, _, _, spawned = _sensors(api, check_period_s=2.5)
     sensors.attach(OPENED)
+    api.pod = terminated_pod
     sensors.start(SID)
     for _, job in spawned.jobs:
         job()
@@ -307,10 +326,11 @@ def _ended(last: int, exit_code: int = 0) -> dict[str, Any]:
             "ephemeralContainers": [{"name": name, "image": IMAGE} for name in names],
         },
         "status": {
+            **POD["status"],
             "ephemeralContainerStatuses": [
                 {"name": name, "state": {"terminated": {"exitCode": 0 if n < last else exit_code}}}
                 for n, name in enumerate(names)
-            ]
+            ],
         },
     }
 
@@ -357,18 +377,17 @@ def test_a_signed_extension_moves_the_expiry_and_attaches_nothing() -> None:
 def test_each_sensors_stream_knows_the_pod_it_was_attached_to(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TASK-016 b10: the uid the attach patch tested. A pod made again under the same name, which
-    a later sensor joins, never changes what the earlier stream says."""
+    """TASK-016 b10: the uid the attach patch tested, for the first sensor and for the one that
+    follows it. A pod made again is read by neither (``test_sensor_log_identity``)."""
     sensors, api, _, spawned, readers = _extended(monkeypatch)
     first, uid = sensors.stream(SID), POD["metadata"]["uid"]
     assert first.pod_uid == uid
-    again = _ended(0)
-    again["metadata"] = {**again["metadata"], "uid": "1f2e3d4c-0000-4000-8000-000000000002"}
-    api.pod = again
+    api.pod = _ended(0)
     assert readers.asked[0]() is True
     _run(spawned, f"sensor-extend-{SID}-1")
-    assert sensors.stream(SID).pod_uid == "1f2e3d4c-0000-4000-8000-000000000002"
-    assert first.pod_uid == uid
+    second = sensors.stream(SID)
+    assert second is not first
+    assert second.pod_uid == first.pod_uid == uid
 
 
 def test_the_next_sensor_follows_the_current_ones_end_in_an_extended_live_session(
@@ -478,6 +497,198 @@ def test_a_successor_that_cannot_be_attached_is_declared(monkeypatch: pytest.Mon
     assert f"sensor-read-{SID}-1" not in _names(spawned)
 
 
+def _restarting(last: int = 0) -> dict[str, Any]:
+    """The sensors ended while the target's container is between two of its runs."""
+    pod = _ended(last)
+    waiting = {"name": "agent", "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+    return {**pod, "status": {**pod["status"], "containerStatuses": [waiting]}}
+
+
+def _waits(monkeypatch: pytest.MonkeyPatch, turn: Callable[[int], None]) -> list[float]:
+    waits: list[float] = []
+
+    def wait(self: sensor_stream.SensorStream, seconds: float) -> bool:
+        waits.append(seconds)
+        turn(len(waits))
+        return self.closed
+
+    monkeypatch.setattr(sensor_stream.SensorStream, "wait", wait)
+    return waits
+
+
+def test_a_successor_waits_for_a_container_that_restarts_at_the_hand_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C M-3: the suspect chooses when its container restarts. One between two runs when the sensor
+    changes delays the next sensor, declared, and does not leave the session without one."""
+    sensors, api, ingest, spawned, readers = _extended(monkeypatch)
+    api.pod = _restarting()
+    assert readers.asked[0]() is True
+
+    def turn(n: int) -> None:
+        if n == 3:
+            api.pod = _ended(0)
+
+    waits = _waits(monkeypatch, turn)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert waits == [1.0, 2.0, 4.0]
+    assert _patched(api) == [f"br-sensor-{SID}", f"br-sensor-{SID}-1"]
+    assert sensors.stream(SID).generation == 1
+    assert ingest.statuses == [
+        (SID, "DEGRADED", "handover_gap_1"),
+        (SID, "DEGRADED", "extension_sensor_delayed"),
+    ]
+
+
+def test_a_successor_that_waits_in_vain_is_declared(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, api, ingest, spawned, readers = _extended(monkeypatch)
+    api.pod = _restarting()
+    assert readers.asked[0]() is True
+    waits = _waits(monkeypatch, lambda n: None)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert sum(waits) == sensors_module.SUCCESSOR_WAIT_S
+    assert waits[:-1] == sorted(waits[:-1]) and max(waits) <= sensors_module.SUCCESSOR_MAX_DELAY_S
+    assert ingest.statuses[-1] == (SID, "UNAVAILABLE", "extension_sensor_not_attached")
+
+
+def test_a_successor_is_not_waited_for_once_the_session_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sensors, api, ingest, spawned, readers = _extended(monkeypatch)
+    api.pod = _restarting()
+    assert readers.asked[0]() is True
+    waits = _waits(monkeypatch, lambda n: sensors.stop(SID))
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert waits == [1.0]
+    assert _patched(api) == [f"br-sensor-{SID}"]
+    assert (SID, "UNAVAILABLE", "extension_sensor_not_attached") not in ingest.statuses
+
+
+class Exits(Patches):
+    """The target's container ends as soon as the next sensor is in the pod, and stays between two
+    runs (the attack of C-I2): the API then refuses a second container of that name, as it does."""
+
+    def patch(self, path: str, ops: Any) -> dict[str, Any]:
+        if _patched(self):
+            names = [c["name"] for c in self.pod["spec"].get("ephemeralContainers", [])]
+            value = ops[1]["value"]
+            new = (value[0] if isinstance(value, list) else value)["name"]
+            assert new not in names, "the same sensor is never patched twice"
+            answer = super().patch(path, ops)
+            self.pod = _placed(new, self.pod, _restarting())
+            return answer
+        return super().patch(path, ops)
+
+
+def _placed(name: str, pod: Any, state: Any) -> dict[str, Any]:
+    """``pod`` with the sensor ``name`` running beside a target in the state of ``state``."""
+    earlier = pod["spec"].get("ephemeralContainers", [])
+    statuses = pod["status"].get("ephemeralContainerStatuses", [])
+    return {
+        **pod,
+        "spec": {**pod["spec"], "ephemeralContainers": [*earlier, {"name": name, "image": IMAGE}]},
+        "status": {
+            "containerStatuses": state["status"]["containerStatuses"],
+            "ephemeralContainerStatuses": [*statuses, {"name": name, "state": {"running": {}}}],
+        },
+    }
+
+
+def _left_at_the_hand_over(
+    monkeypatch: pytest.MonkeyPatch, turn: Callable[[int, Patches], None]
+) -> tuple[PodSensors, Patches, Ingest, Spawned, list[float]]:
+    sensors, api, ingest, spawned, readers = _extended(monkeypatch, Exits())
+    sensors._wait_s = 0.001  # the attach's own wait, on the real clock
+    api.pod = _ended(0)
+    assert readers.asked[0]() is True
+    waits = _waits(monkeypatch, lambda n: turn(n, api))
+    _run(spawned, f"sensor-extend-{SID}-1")
+    return sensors, api, ingest, spawned, waits
+
+
+def test_a_sensor_placed_as_the_agent_exits_is_confirmed_later_and_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Security review C-I2: the suspect ends its process when it sees the next sensor. Who runs is
+    asked again, with no other patch, and the sensor that is already there is named and read."""
+
+    def turn(n: int, api: Patches) -> None:
+        if n == 3:
+            api.pod = {
+                **api.pod,
+                "status": {
+                    **api.pod["status"],
+                    "containerStatuses": POD["status"]["containerStatuses"],
+                },
+            }
+
+    sensors, api, ingest, spawned, waits = _left_at_the_hand_over(monkeypatch, turn)
+    assert waits == [1.0, 2.0, 4.0]
+    assert _patched(api) == [f"br-sensor-{SID}", f"br-sensor-{SID}-1"]
+    stream = sensors.stream(SID)
+    assert (stream.generation, stream.pod_uid) == (1, POD["metadata"]["uid"])
+    assert ingest.attached == [(SID, f"br-sensor-{SID}-1", "agent")]
+    assert f"sensor-read-{SID}-1" in _names(spawned)
+    assert ingest.statuses == [
+        (SID, "DEGRADED", "handover_gap_1"),
+        (SID, "DEGRADED", "extension_sensor_delayed"),
+    ]
+
+
+def test_a_sensor_placed_and_never_confirmed_is_declared_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, api, ingest, spawned, waits = _left_at_the_hand_over(monkeypatch, lambda n, api: None)
+    assert sum(waits) == sensors_module.SUCCESSOR_WAIT_S
+    assert _patched(api) == [f"br-sensor-{SID}", f"br-sensor-{SID}-1"]
+    assert ingest.statuses[-1] == (SID, "UNAVAILABLE", "sensor_left_attached")
+    assert (SID, "UNAVAILABLE", "extension_sensor_not_attached") not in ingest.statuses
+    assert f"sensor-read-{SID}-1" not in _names(spawned)
+
+
+def test_a_sensor_placed_beside_another_image_is_never_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def turn(n: int, api: Patches) -> None:
+        containers = [{**POD["spec"]["containers"][0], "image": "evil@sha256:" + "e" * 64}]
+        api.pod = {
+            "metadata": POD["metadata"],
+            "spec": {**api.pod["spec"], "containers": containers},
+            "status": {**api.pod["status"], **POD["status"]},
+        }
+
+    _, _, ingest, spawned, waits = _left_at_the_hand_over(monkeypatch, turn)
+    assert waits == [1.0]
+    assert ingest.statuses[-1] == (SID, "UNAVAILABLE", "sensor_left_attached")
+    assert f"sensor-read-{SID}-1" not in _names(spawned)
+
+
+def test_a_next_sensor_whose_patch_was_never_confirmed_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, api, ingest, spawned, readers = _extended(monkeypatch)
+    api.pod = _ended(0)
+    assert readers.asked[0]() is True
+    _waits(monkeypatch, lambda n: None)
+    attached = ephemeral.Attached("agent", POD["metadata"]["uid"])
+
+    def lost(*args: Any, **kwargs: Any) -> Any:
+        raise ephemeral.SensorLeft("attach_unconfirmed", "attach_unconfirmed", attached, [], True)
+
+    monkeypatch.setattr(ephemeral, "attach", lost)
+    monkeypatch.setattr(ephemeral, "confirm", lost)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert ingest.statuses[-1] == (SID, "UNAVAILABLE", "sensor_unconfirmed")
+
+
+def test_an_open_does_not_wait_for_a_container_that_restarts() -> None:
+    sensors, api, _, _ = _sensors(Patches({**_restarting(), "spec": POD["spec"]}))
+    with pytest.raises(AttachRefused) as refused:
+        sensors.attach(OPENED)
+    assert refused.value.code == ephemeral.REFUSED_IDENTITY_UNKNOWN
+    assert [method for method, _ in api.calls] == ["GET"]
+
+
 def test_the_last_sensor_has_no_successor(monkeypatch: pytest.MonkeyPatch) -> None:
     sensors, api, ingest, spawned, readers = _extended(monkeypatch)
     for n in range(ephemeral.MAX_GENERATION):
@@ -500,14 +711,18 @@ def test_a_pod_that_is_gone_is_target_gone(monkeypatch: pytest.MonkeyPatch) -> N
     """The reader stops at a deleted pod instead of reading it every 30 s."""
 
     class Gone(Patches):
+        gone = False
+
         def get(self, path: str, query: Any = None) -> dict[str, Any]:
-            if self.ops:
+            if self.gone:
                 raise NotFound(404, "GET")
             return super().get(path, query)
 
     readers = Readers(monkeypatch)
-    sensors, _, _, spawned = _sensors(Gone())
+    api = Gone()
+    sensors, _, _, spawned = _sensors(api)
     sensors.attach(OPENED)
+    api.gone = True
     sensors.start(SID)
     _run(spawned, f"sensor-read-{SID}")
     assert readers.asked[0]() == "target_gone"

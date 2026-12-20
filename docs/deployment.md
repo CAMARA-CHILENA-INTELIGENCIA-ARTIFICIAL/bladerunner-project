@@ -117,7 +117,15 @@ and a refused one ends contain at its old expiry) and `revoke` when the session 
 aborted or expires. A
 revoke the granter does not acknowledge is retried with backoff (0.5 s up to 15 s) until it is,
 or until the binding's expiry; the engine's `status` shows those still pending
-(`pending_revokes`). Every binding carries its `bladerunner.io/expires-at`, and the granter's
+(`pending_revokes`). An engine that starts and finds sessions an earlier one left unsealed asks for
+the revoke of each before it answers anything, and `status` lists them: `orphans` (the newest 32)
+and `orphans_total`. Each says its `revoke` (`asked` until it ends as `revoked`, `nothing_granted`
+or `binding_expired`; `scope_unreadable` if its `session.json` does not say what to revoke, or its
+folder is a link) and its `event`: the citation of the `engine_restarted` written to its evidence,
+`pending`, or `not_recorded` when that could not be written. An orphan's evidence is **not sealed**
+and never will be: `evidence verify` says so. Orphans stay in the list, and are revoked again, at
+every start while their folders are on the volume; nothing retires them. Their containment is still
+in place and nobody watches it. Every binding carries its `bladerunner.io/expires-at`, and the granter's
 reaper deletes each session binding past that time, or 8 hours after its creation, every 15 s,
 even when the controller is down. A `NetworkPolicy` admits only the controller pod to the granter and the
 actuator. Each process reads one JSON file (`--config`) and fails closed on anything missing.
@@ -143,8 +151,12 @@ non-root `runAsUser` and a `runAsGroup` other than 61000, with `runAsNonRoot: tr
 privilege and no added capability; a pod holds one sensor at a time. An attach that is refused
 rolls the session back: the engine aborts it and a hunt never runs without its sensor. The
 refusals: `target_not_found` (no such pod, or another uid), `target_has_no_uid`,
-`target_container_missing`, `sensor_already_attached`, `target_runs_as_sensor_uid` (uid or gid
-61000 declared), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
+`target_container_missing`, `sensor_already_attached`, `target_runs_as_sensor_uid` (uid, gid or
+group 61000, declared or reported by the kubelet in `user.linux`), `target_identity_unknown` (a
+container's `user.linux` is not reported, the pod has yet to run or a container is between two
+runs: start the hunt again once every container runs), `sensor_left_attached` (the same, another
+image or the sensor's identity, found once the sensor was attached: it stays in the pod;
+`docs/operators.md`), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
 is undeclared, root, privileged or capable, or a non-sensor ephemeral container's is, or
 `supplementalGroups` or `fsGroup` hold 61000), `sensor_running`, `sensor_waiting` or
 `sensor_starting` (an earlier sensor of the pod has not terminated, in that state: a closed
@@ -295,7 +307,8 @@ integration tests as `BLADERUNNER_IT_KUBECONFIG`. `bash deploy/kind/down.sh` del
 only. The integration tests run against it with `pytest -m integration` (deselected by default)
 or `python scripts/verify.py --require-integration`, which is NOT RUN without the cluster;
 `python scripts/verify.py --integration-only` runs that check and the cluster demo (a `demo`
-row) alone, as the CI job does. The tests that need CCHIA on are run apart (`docs/testing.md`). The gate and the
+row) alone, as the CI job does. The tests that end the engine (`pytest -m engine_death`) are a row of
+their own in both, after the others. The tests that need CCHIA on are run apart (`docs/testing.md`). The gate and the
 tests use kind and kubectl only if their sha256 is the pin of this OS in
 `spikes/containment/pins.json`. Each new huntable namespace needs its own controller, granter and
 CCHIA Role and RoleBinding.
