@@ -150,7 +150,12 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   policy asks for it); or `signature_required_after_release`: once you release, each new containment in that session
   needs a signature. `proposals list` shows what was detected from what happened since; `proposals show --request`,
   `bladerunner approve` and `proposals submit-approval` contain it again, once per signature.
-  A containment that failed is not tried again: look at the proposal.
+  `signature_required_after_failure`: the engine could not contain the open proposal (it tried 5
+  times in some 10 s, or the action was done and did not hold) and will not try it again by itself.
+  Read why in `outcomes`, then sign the proposal the same way; if the status shows something
+  applied, you may release it instead. A signed try that is refused can be signed again. An answer
+  with `outcome: execute` and `not_executing: run_by_policy` means that the engine is running it
+  itself and your signature was not used.
 - **Before you sign a promotion**, read what `hunt promote --request` says on stderr: the proposal that
   is open and whether promoting runs it at once. One that comes before the promotion runs too.
 - After an engine restart, look at `orphans` in `bladerunner-ctl hunt status`: the sessions it found

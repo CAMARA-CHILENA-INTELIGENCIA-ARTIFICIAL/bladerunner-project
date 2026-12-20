@@ -193,10 +193,13 @@ Versioning: [Semantic Versioning](https://semver.org/).
   proposal, with its verification; never in `observe` nor without the contain grant
   (`automatic_not_started` says why). `hunt status` gains `automatic`. A signed release, complete or
   not, makes them need a signature for the rest of the session, one per containment
-  (`signature_required_after_release`, ADR-016 amendment), and the default policy lets `operator` and
+  (`signature_required_after_release`, ADR-016 amendment). A proposal that the engine could not
+  contain by itself needs one too (`signature_required_after_failure`), so a passing failure never
+  leaves a session with no way to contain. The default policy lets `operator` and
   `security` sign them. `hunt promote --request` says which proposal promoting would run at once. The
   engine's checkpoint after a promotion is
-  no longer charged to the controller's 128.
+  no longer charged to the controller's 128. `submit-approval` says why a decision to execute is not
+  executed (`not_executing`).
 - The engine runs the detectors on each session (TASK-026, ADR-012 amendment). Their verdicts are
   events of the reserved source `detectors`, which only their runner's capability writes; a
   corroboration that cites one must say the same (`detector_verdict_mismatch`) and is recorded

@@ -229,6 +229,7 @@ EXECUTE_NOTICE = "execute_notice"
 # A person released a containment of this session: rungs 1 and 2 need a signature in it from then on
 # (ADR-016, amendment of 2026-12-20).
 SIGNATURE_AFTER_RELEASE = "signature_required_after_release"
+SIGNATURE_AFTER_FAILURE = "signature_required_after_failure"
 
 REJECT_REASONS = frozenset(
     {
@@ -334,6 +335,7 @@ class SessionView:
     justifications: frozenset[str]
     detector_verdicts: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     automatic_stopped: bool = False  # a signed release was accepted in the session
+    automatic_over: bool = False  # the engine is done trying the proposal by itself
 
     def __post_init__(self) -> None:
         checks: tuple[tuple[bool, str], ...] = (
@@ -357,6 +359,7 @@ class SessionView:
             ),
             (_verdict_events(self.detector_verdicts), "detector_verdicts"),
             (type(self.automatic_stopped) is bool, "automatic_stopped"),
+            (type(self.automatic_over) is bool, "automatic_over"),
         )
         for ok, name in checks:
             _require(ok, f"session view: {name} is malformed")
@@ -549,10 +552,13 @@ def evaluate(
     # The module's floors hold even for a Policy built by hand, which load_policy did not check.
     signed_rungs = policy.signature_required_rungs | MUST_BE_SIGNED
     # After a signed release the engine does not undo by itself what a person signed: another
-    # signature does.
-    stopped = session.automatic_stopped and requested <= Rung.ISOLATE
+    # signature does. And a proposal it already ran, or could not run, is tried again by nobody
+    # but a person: one that it would not try and nobody could sign would have no way out.
+    by_policy = requested <= Rung.ISOLATE
+    stopped = session.automatic_stopped and by_policy
+    over = session.automatic_over and by_policy
     requires_signature = (
-        stopped or int(requested) in signed_rungs or not ladder.reachable(requested)
+        stopped or over or int(requested) in signed_rungs or not ladder.reachable(requested)
     )
     reasons: list[str] = []
     # Step 6.
@@ -580,6 +586,8 @@ def evaluate(
     if requires_signature and not matching:
         if stopped:
             reasons.append(SIGNATURE_AFTER_RELEASE)
+        elif over:
+            reasons.append(SIGNATURE_AFTER_FAILURE)
         reasons.append(SIGNATURE_MISSING)
     if int(requested) in policy.two_person_rungs | MUST_BE_TWO_PERSON:
         principals = {principal for a in matching for principal in a.principals}
@@ -1180,6 +1188,7 @@ class PolicyEngine(_ReleaseTurn):
                 justifications=view.justifications,
                 detector_verdicts=view.detector_verdicts,
                 automatic_stopped=view.automatic_stopped,
+                automatic_over=view.automatic_over,
             )
             decision = evaluate(
                 proposal, ladder, seen, self._policy, checked, view.now_wall, view.now_mono
@@ -1214,6 +1223,13 @@ class PolicyEngine(_ReleaseTurn):
         session, binding = self._bound()
         self._checked(decision)
         session.engine_not_started(binding, decision, actor=ENGINE_ACTOR, reason=reason)
+
+    def automatic_over(self, proposal_id: str, reason: str) -> None:
+        """The policy does not try ``proposal_id`` any more, for ``reason``: from now on a decision
+        on it needs a signature (``SIGNATURE_AFTER_FAILURE``). One that it authorized needs no
+        call: the session marks it then."""
+        session, binding = self._bound()
+        session.engine_automatic_over(binding, proposal_id, actor=ENGINE_ACTOR, reason=reason)
 
     def execute(
         self,

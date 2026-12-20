@@ -525,6 +525,34 @@ def test_when_the_actuator_failed_with_nothing_written_a_signature_contains(make
     _once_by_signature(it, 1)
 
 
+def test_an_order_with_no_answer_is_never_repeated_by_itself_and_can_be_released(
+    make: Make,
+) -> None:
+    """It may have been applied: the policy does not try it blindly, and a person has both ways
+    out, to release what may be there and to sign it again."""
+    checker = FakeContainmentChecker(held=False)
+    it = make(checker=checker)
+    spy = it.rig.spies[ActionName.SUSPEND]
+    real = spy._apply
+
+    def silent(order: ActionOrder) -> ActionResult:
+        spy.calls.append(("apply", order))
+        return ActionResult(
+            order.decision_id, ActionName.SUSPEND, False, "partial_remote_unanswered", ()
+        )
+
+    spy._apply = silent
+    it.detected()
+    it.promote()
+    spy._apply, checker.held = real, True
+    for _ in range(3):
+        it.turn()
+    assert it.suspended == 1
+    assert it.hunt.session.applied != ()  # so a signed release can undo it
+    assert ask(it.rig, it.id)["request"]
+    _once_by_signature(it, 1)
+
+
 def test_when_the_containment_did_not_hold_a_signature_contains(make: Make) -> None:
     checker = FakeContainmentChecker(held=False)
     it = make(checker=checker)

@@ -829,7 +829,10 @@ written since its last turn, one batch at a time, checking the chain, and runs b
   (execute, verify, `continue_hunt`) on its own thread. Each proposal is taken once, so a promotion
   and a turn that come together start one action. With no contain grant nothing is tried. A refusal
   with nothing authorized is written (`automatic_not_started`) and decided again at the next turn, at
-  most 5 times. After a signed release the decision needs a signature (`signature_required_after_release`).
+  most 5 times. When those run out, or the action was authorized and did not hold, the session marks the
+  proposal (`automatic_over`) and a decision on it needs a signature (`signature_required_after_failure`),
+  which `proposals.submit_approval` runs by the same path. After a signed release every decision
+  of rungs 1 and 2 needs one (`signature_required_after_release`).
 - **The notice of an action** has its place (`Operations(notice=...)`): it is called when the action is
   authorized, before the actuator, and when it was verified. Nothing is wired to it yet.
 - **When it fails** the hunt goes on. The evidence says so (`detectors_failed`, with a fixed code)

@@ -100,6 +100,7 @@ from bladerunner.hunt.session import (
 )
 from bladerunner.policy.engine import (
     CONTAIN_GRANT_UNKNOWN,
+    SIGNATURE_AFTER_FAILURE,
     SIGNATURE_AFTER_RELEASE,
     DecisionRefused,
     EngineError,
@@ -128,6 +129,8 @@ PROMOTE_ENFORCE: Final = "promote_enforce"
 RELEASE_CONTAINMENT: Final = "release_containment"
 
 MAX_AUTOMATIC_TRIES: Final = 5  # of one proposal, while nothing was authorized
+RUN_BY_POLICY: Final = "run_by_policy"
+NOT_DECIDED: Final = "not_decided"
 
 Runner = Callable[[Callable[[], None]], None]
 # ``(session_id, "authorized" | "verified", decision, action)``: an action was authorized and its
@@ -357,7 +360,8 @@ class Operations:
             return SIGNATURE_AFTER_RELEASE
         if int(Rung.SUSPEND) in self._sessions.policy.signature_required_rungs:
             return "signature_required"  # rungs 1 and 2 are listed both or neither
-        return self._sessions.contain_refusal(session.info.session_id) or "on"
+        refusal = self._sessions.contain_refusal(session.info.session_id)
+        return refusal or (SIGNATURE_AFTER_FAILURE if session.automatic_over else "on")
 
     def status(self, args: Mapping[str, object]) -> object:
         _keys(args, "session_id")
@@ -638,7 +642,10 @@ class Operations:
                 self._act(session_id, engine, decision, approvals)
 
             self._run(act)
-        return {**summary, "executing": executing}
+        answer = {**summary, "executing": executing}
+        if decision.outcome is Outcome.EXECUTE and not executing:
+            answer["not_executing"] = RUN_BY_POLICY  # the engine does: the signature was not used
+        return answer
 
     # --- by policy, with no signature (ADR-007) ---
 
@@ -648,7 +655,9 @@ class Operations:
 
         Each proposal is taken once: a promotion and a turn of the detectors that come together
         start one action. It is given back, ``MAX_AUTOMATIC_TRIES`` times, only when nothing was
-        authorized; then it is decided again, so a release or an abort that came first counts."""
+        authorized; then it is decided again, so a release or an abort that came first counts.
+        When the tries run out, and when the action was authorized and did not hold, the proposal
+        needs a signature (``submit_approval``): there is always somebody who can contain."""
         session, engine = self._sessions.session(session_id), self._sessions.engine(session_id)
         proposal = None if session is None else session.current_proposal
         if session is None or engine is None or proposal is None:
@@ -663,11 +672,12 @@ class Operations:
         try:
             decision = engine.decide(proposal_id)
         except SessionBusy:  # its CCHIA pass runs: not a try
-            self._give_back(session_id, proposal_id, tried=False)
+            with self._lock:
+                taken.discard(proposal_id)
             return
         except Exception as exc:  # noqa: BLE001 - the detectors' turns and the promotion go on
             logger.error("%s: %s not decided: %s", session_id, proposal_id, type(exc).__name__)
-            self._give_back(session_id, proposal_id)
+            self._give_back(session_id, engine, proposal_id, NOT_DECIDED)
             return
         self._outcome(session_id, proposal_id, decision=_decision(decision), action=None)
         if decision.outcome is not Outcome.EXECUTE or decision.requires_signature:
@@ -679,7 +689,9 @@ class Operations:
             )
             self._not_started(session_id, engine, decision, refusal)
             if refusal == CONTAIN_GRANT_UNKNOWN:
-                self._give_back(session_id, proposal_id)
+                self._give_back(session_id, engine, proposal_id, refusal)
+            else:
+                self._over(session_id, engine, proposal_id, refusal)
             return
         self._outcome(session_id, proposal_id, action={"status": "running"})
         self._run(lambda: self._by_policy(session_id, engine, decision))
@@ -688,13 +700,28 @@ class Operations:
         refused = self._act(session_id, engine, decision, [])
         if refused is not None:
             self._not_started(session_id, engine, decision, refused)
-            self._give_back(session_id, decision.proposal_id)
+            self._give_back(session_id, engine, decision.proposal_id, refused)
 
-    def _give_back(self, session_id: str, proposal_id: str, *, tried: bool = True) -> None:
+    def _give_back(
+        self, session_id: str, engine: PolicyEngine, proposal_id: str, reason: str
+    ) -> None:
+        """One try less, with nothing authorized; after the last one a person must sign."""
         with self._lock:
             tries = self._tries.setdefault(session_id, {})
-            tries[proposal_id] = tries.get(proposal_id, 0) + tried
-            self._taken.setdefault(session_id, set()).discard(proposal_id)
+            tries[proposal_id] = tries.get(proposal_id, 0) + 1
+            last = tries[proposal_id] >= MAX_AUTOMATIC_TRIES
+            if not last:
+                self._taken.setdefault(session_id, set()).discard(proposal_id)
+        if last:
+            self._over(session_id, engine, proposal_id, reason)
+
+    @staticmethod
+    def _over(session_id: str, engine: PolicyEngine, proposal_id: str, reason: str) -> None:
+        logger.error("%s: %s needs a signature: %s", session_id, proposal_id, reason)
+        try:
+            engine.automatic_over(proposal_id, reason)
+        except Exception as exc:  # noqa: BLE001 - it closed or moved on meanwhile
+            logger.warning("%s: not written: %s", session_id, type(exc).__name__)
 
     @staticmethod
     def _not_started(

@@ -607,10 +607,13 @@ and never decide, promote or execute.
   So whoever can make a detector say `detected` can have the pod of a promoted session isolated and
   suspended: a compromised controller, which hands the engine the observations, or the suspect
   itself. Both rungs can be released. Nothing runs in `observe`, nor without the contain grant.
-- **Once per proposal.** An action that was authorized and whose containment failed is not tried
-  again by the engine: the proposal stays open and a person must look at it. One that was refused
-  with nothing authorized is tried at most 5 times, and each reason is in the evidence
-  (`automatic_not_started`).
+- **Once per proposal, then a person.** The engine runs a proposal by itself once. One that was
+  refused with nothing authorized (an API that does not answer) is tried at most 5 times, some 10 s
+  in all, and each reason is in the evidence (`automatic_not_started`). When the tries run out
+  (`automatic_over`), or the action was authorized and did not hold, that proposal needs a
+  signature (`signature_required_after_failure`): the engine never repeats by itself an order that
+  may have been applied, and a person always can, or can release what may be there. Until somebody
+  signs, the suspect runs. The next proposal is automatic again.
 - **After a signed release rungs 1 and 2 need a signature in that session** (ADR-016, amendment of
   2026-12-20), one for each containment. A suspect that was released and attacks again is detected
   and proposed, and runs until a person signs. Only what was recorded after the release is proposed;
@@ -618,7 +621,10 @@ and never decide, promote or execute.
   `hunt status` (`detections`).
 - **A promotion may contain at once.** What is signed names the session, not a proposal: the one that
   is open then runs, and so does one that came between the request and the promotion.
-  `hunt promote --request` says on stderr what is open.
+  `hunt promote --request` says on stderr what is open. That is the controller's word, outside the
+  bytes that are signed: a compromised one can show another proposal, or say that none is open. What
+  does not depend on it is that promoting lets rungs 1 and 2 run at once, which `bladerunner
+  approve` prints where the key is. Sign as if a proposal were open.
 - **The pod's labels come from the controller.** They choose the pattern the detectors compare with:
   a controller that sends others can make them say `no_evidence` (`unknown` workload) or use
   another workload's pattern. `detectors_target` keeps in the evidence the labels that were used.

@@ -2089,6 +2089,14 @@ signature is one containment: it does not make the rungs automatic again.
 `release_started` and `hunt status` say so in `automatic`. A release that is
 refused changes nothing.
 
+**The same when the policy could not contain (item 10).** The engine runs a
+proposal by itself once. When its tries to start it run out with nothing
+authorized, or the action was authorized and did not hold or had no answer, that
+proposal needs a signature (`signature_required_after_failure`). Repeating it
+alone could apply twice what may be there; leaving it would let a passing failure
+close every way to contain, as another proposal cannot open meanwhile. It holds
+for that proposal: the next one is automatic.
+
 **Policy.** The default `signer_roles` give `operator` and `security` the right
 to rungs 1 and 2, one person. The thresholds and the ceiling on declared verdicts
 of those rungs do not change (ADR-012).

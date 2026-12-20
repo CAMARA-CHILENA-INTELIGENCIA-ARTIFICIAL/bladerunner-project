@@ -90,6 +90,7 @@ ENGINE_TYPES: Final = (
     "containment_lost",
     "containment_rechecked",
     "automatic_not_started",
+    "automatic_over",
 )
 
 
@@ -104,6 +105,9 @@ class _EngineGate:
 
     # The suspensions whose own last look could not verify them (``engine_rechecked``).
     _unsettled: frozenset[str] = frozenset()
+
+    # The last proposal that the policy ran, or is done trying to run, with no signature.
+    _automatic_over: str | None = None
 
     if TYPE_CHECKING:  # what the session defines
         _lock: threading.RLock
@@ -334,6 +338,29 @@ class _EngineGate:
             if self._current() is State.CLOSED:
                 self._refuse("the session is closed", actor, "not_started")
             self._write(_session._SESSION, "automatic_not_started", payload)
+
+        self._run(write, _session.TransitionRejected)
+
+    def engine_automatic_over(
+        self, binding: EngineBinding, proposal_id: str, *, actor: str, reason: str
+    ) -> None:
+        """Write ``automatic_over``: the policy does not try the open proposal any more, for
+        ``reason`` (an identifier code). A decision on it needs a signature from then on."""
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        if type(reason) is not str or not _session._CODE.fullmatch(reason):
+            raise ValueError("reason must be an identifier code")
+
+        def write() -> None:
+            self._apply_ttl()
+            self._check_binding(binding, actor, "automatic_over")
+            if self._current() is not State.PROPOSAL or self._proposal is None:
+                self._refuse("no proposal is open", actor, "automatic_over")
+            if self._proposal.proposal_id != proposal_id:
+                self._refuse("another proposal is open", actor, "automatic_over")
+            payload = {"actor": actor, "proposal_id": proposal_id, "reason": reason}
+            self._write(_session._SESSION, "automatic_over", payload)
+            self._automatic_over = proposal_id
 
         self._run(write, _session.TransitionRejected)
 
@@ -605,7 +632,19 @@ class _EngineGate:
             now_mono=self._clock.monotonic(),
             detector_verdicts=self._verdicts,
             automatic_stopped=self._released_at > 0,
+            automatic_over=self._is_over(),
         )
+
+    def _is_over(self) -> bool:
+        proposal = self._proposal
+        return proposal is not None and proposal.proposal_id == self._automatic_over
+
+    @property
+    def automatic_over(self) -> bool:
+        """Whether the open proposal waits for a signature because the policy ran it and it did
+        not hold, or could not run it."""
+        with self._lock:
+            return self._current() is State.PROPOSAL and self._is_over()
 
     def _engine_record(self, binding: object, actor: str, payload: dict[str, object]) -> None:
         self._apply_ttl()
@@ -753,6 +792,8 @@ class _EngineGate:
         )
         self._write(_session._SESSION, PRE_ACTION_EVIDENCE, held)
         self._advance(Event.AUTHORIZE, actor, decision_id, extra=extra)
+        if not settlements:  # the policy runs a proposal once: if it fails, a person signs
+            self._automatic_over = proposal.proposal_id
         self._apply_ttl()
         reached = self._reached(Event.AUTHORIZE)
         entry: dict[str, object] = {
