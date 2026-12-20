@@ -133,14 +133,15 @@ def test_apply_refuses_every_gated_event_and_records_why(event: Event) -> None:
     with pytest.raises(TransitionRejected):
         gate.session.apply(event, actor="mallory")
     assert gate.session.state is origin
-    gate_name = "a signed promotion" if event is Event.PROMOTE else "the policy engine"
+    signed = {Event.PROMOTE: "a signed promotion", Event.RELEASE: "a signed release"}
+    gate_name = signed.get(event, "the policy engine")
     assert gate.rejections()[-1] == f"{event.value} only goes through {gate_name}"
 
 
 def test_the_gated_events_are_the_ones_of_the_plan() -> None:
     assert {event.value for event in GATED_EVENTS} == {
         "propose", "authorize", "action_finished", "containment_held", "containment_failed",
-        "continue_hunt", "promote",
+        "continue_hunt", "promote", "release",
     }  # fmt: skip
 
 
