@@ -151,8 +151,9 @@ refusals: `target_not_found` (no such pod, or another uid), `target_has_no_uid`,
 `target_container_missing`, `sensor_already_attached`, `target_runs_as_sensor_uid` (uid, gid or
 group 61000, declared or reported by the kubelet in `user.linux`), `target_identity_unknown` (a
 container's `user.linux` is not reported, the pod has yet to run or a container is between two
-runs, or an image of the pod changed while the sensor was attached: start the hunt again once every
-container runs), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
+runs: start the hunt again once every container runs), `sensor_left_attached` (the same, another
+image or the sensor's identity, found once the sensor was attached: it stays in the pod;
+`docs/operators.md`), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
 is undeclared, root, privileged or capable, or a non-sensor ephemeral container's is, or
 `supplementalGroups` or `fsGroup` hold 61000), `sensor_running`, `sensor_waiting` or
 `sensor_starting` (an earlier sensor of the pod has not terminated, in that state: a closed
@@ -303,7 +304,8 @@ integration tests as `BLADERUNNER_IT_KUBECONFIG`. `bash deploy/kind/down.sh` del
 only. The integration tests run against it with `pytest -m integration` (deselected by default)
 or `python scripts/verify.py --require-integration`, which is NOT RUN without the cluster;
 `python scripts/verify.py --integration-only` runs that check and the cluster demo (a `demo`
-row) alone, as the CI job does. The tests that need CCHIA on are run apart (`docs/testing.md`). The gate and the
+row) alone, as the CI job does. The tests that end the engine (`pytest -m engine_death`) are a row of
+their own in both, after the others. The tests that need CCHIA on are run apart (`docs/testing.md`). The gate and the
 tests use kind and kubectl only if their sha256 is the pin of this OS in
 `spikes/containment/pins.json`. Each new huntable namespace needs its own controller, granter and
 CCHIA Role and RoleBinding.

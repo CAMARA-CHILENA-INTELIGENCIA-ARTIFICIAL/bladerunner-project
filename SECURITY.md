@@ -829,7 +829,15 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   61000 is refused (`target_runs_as_sensor_uid`), and so is a container that does not say it or has yet
   to run (`target_identity_unknown`); only an ephemeral sensor of an earlier hunt is exempt, never a
   normal or init container with its name and image. It looks again once the sensor is attached, and
-  an image changed meanwhile is refused. **What is left:** whoever can edit the pod can change a
+  an image changed meanwhile is refused. That refusal comes after the patch, and an ephemeral
+  container is never removed: **the sensor stays in the pod**, for 4 hours at most, and is never read. The
+  suspect chooses it: an agent that sees the sensor appear and ends its process for more than 30 s
+  (one that keeps ending is enough) makes the open fail, and if its pod shares its process namespace
+  the sensor lives on and the pod takes no other hunt until it ends (`sensor_running`). The evidence
+  and the answer say it (`sensor_left_attached`), never as a hunt that attached nothing;
+  `docs/operators.md` says what to do. At a hand-over the same exit costs only the time it lasts, up
+  to 6 minutes: the sensor already there is confirmed and read, with no other patch. **What is left
+  of the identity:** whoever can edit the pod can change a
   container's image **later**, in the same pod; the uid and gid stay (the spec fixes them), but the new
   image's `/etc/group` can add group 61000. Nobody looks again then. The group alone names no
   sensor (that needs its uid) nor opens its `/proc` (it is not dumpable). The check also trusts the pod's
@@ -868,9 +876,12 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   terminates, the session was extended and is still live, and fewer than 4 sensors followed
   (DEGRADED `handover_gap_<n>`; UNAVAILABLE `extension_sensor_not_attached` if that attach
   fails). The suspect chooses when its container restarts: one that is between two runs at that moment
-  is waited for, at most 6 minutes in all, declared DEGRADED `extension_sensor_delayed`; one that is
-  still not running then leaves the session without a sensor, declared. At the open there is no
-  wait: it is refused. A pod with no memory headroom may be
+  is waited for, at most 6 minutes in all, declared DEGRADED `extension_sensor_delayed`, whether it
+  ended before the next sensor was attached or on seeing it (that sensor is then used, never a second
+  one); one that is still not running then leaves the session without a sensor, declared
+  (`extension_sensor_not_attached`, or `sensor_left_attached` if the sensor is in the pod). At the
+  open a target that is not running is refused at once, and one that ends on seeing the sensor is
+  waited for within the 30 s of the attach. A pod with no memory headroom may be
   OOM-killed by the sensor: a declared risk. A compromised controller is bounded to one sensor
   per pod by the same policy.
 - **The evidence has a quota.** The evidence volume is a 1 GiB `emptyDir`. The engine keeps one
@@ -888,14 +899,22 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   quota is shared by every session, and the observed agent can spend part of it: the sensor's limits
   (50 events a second, 50 MB a sensor) are charged in the same 4 KiB blocks, so one agent spends at
   most 50 MB, about a sixteenth (before TASK-026 they counted bytes, and one could spend half in
-  35 minutes). **The other side: a noisy agent blinds its own hunt sooner.** Of the 50 MB, 28 MB are for
-  its `exec` and `net` events, about 6 800 of them: at 50 a second they are gone in a little over 2
+  35 minutes). **The other side: a noisy agent blinds its own hunt sooner.** Of the 50 MB, 34 MB are for
+  its `exec` and `net` events, about 8 300 of them: at 50 a second they are gone in a little under 3
   minutes (it took about 21 before). From then on none is stored in that session, and no extension
   gives them back. It is declared (DEGRADED `limit_exceeded`, then a count a minute), so a window after
-  it is `no_evidence`, never clean. The other 22 MB are kept for inventories (18 MB) and heartbeats
-  (4 MB), which have their own rate too, so a containment can still be verified. Past 4 hours of an
-  extended session, an agent that keeps its inventories as large as they can be can spend their part;
-  the heartbeats' lasts the 8 hours. Every
+  it is `no_evidence`, never clean. The other 16 MB are kept for inventories (11.9 MB) and heartbeats
+  (4.1 MB), which have their own rate too, so a containment can still be verified. Past 4 hours of an
+  extended session, an agent that keeps its inventories as large as they can be can spend their part.
+  The heartbeats' lasts the 8 hours: it takes one every 29 s. The sensor also sends one at once when
+  something stops or starts, which an agent can make happen at every scan; those are charged to the
+  events' part, and dropped once it is spent. Until the next one is stored the suspension is then
+  `unverified`, never still. The controller reads the sensor's log in order, so it sheds the `exec`
+  and `net` lines over 75 a second (300 at once), which the session would drop (DEGRADED `events_shed`):
+  a flood does not make the heartbeats late, and the counts of `limit_exceeded` are then of what
+  reached the session, not of all that ran. **The 768 MiB are shared and reserve nothing for the
+  heartbeats**: about 16 sessions that spend their 50 MB leave every other one without them
+  (`evidence_quota`, declared). Every
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.
 - **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
   request not sent whole within 2 s and serve at most 16 at once. With all of them busy, a new
