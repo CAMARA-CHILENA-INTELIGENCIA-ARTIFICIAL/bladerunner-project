@@ -954,12 +954,14 @@ def test_a_call_that_starts_late_in_a_step_ends_with_the_step(make: Make, drive:
     """The bindings are there for 50 of its 60 seconds, and then one call hangs: it gets what is
     left of the step, not its own 30 seconds."""
     cluster = make()
-    run, given, start = cluster.run, [], cluster.monotonic()
+    run, given = cluster.run, []
+    start: list[float] = []  # of the step: its first look
 
     def hang(*args: str, **options: Any) -> Any:
         if "rolebindings" not in args:
             return run(*args, **options)
-        if cluster.monotonic() - start < 50:
+        start.append(cluster.monotonic())
+        if start[-1] - start[0] < 50:
             cluster._pass(0.25)
             return DRIVER.Done(0, b"rolebinding/another", "")
         given.append(options["timeout"])

@@ -221,10 +221,24 @@ def build_engine(
     signer = start_signer(Path(settings.signer_config))  # before any verifier: fail closed
     policy = load_policy(Path(settings.policy_dir))
     policy = replace(policy, detectors=policy.detectors.in_cluster(env or {}))
-    if not policy.detectors.knows_apiserver:
+    detectors = policy.detectors
+    unsaid = [
+        *(
+            ["apiserver_endpoints does not name this cluster's API server"]
+            if detectors.of_another_cluster or not detectors.apiserver_endpoints
+            else []
+        ),
+        *(
+            ["apiserver_direct_endpoints is absent: declare its addresses, or [] if there are none"]
+            if detectors.apiserver_direct_endpoints is None
+            else []
+        ),
+    ]
+    if unsaid:
         logger.warning(
-            "detectors.json: apiserver_endpoints does not name this cluster's API server: what a"
-            " workload that does not use it connects to is no evidence"
+            "detectors.json: %s; what a workload that does not use the API server connects to is no"
+            " evidence (docs/deployment.md)",
+            "; ".join(unsaid),
         )
     k_act = load_key(Path(settings.k_act_file))
     k_grant = load_key(Path(settings.k_grant_file))

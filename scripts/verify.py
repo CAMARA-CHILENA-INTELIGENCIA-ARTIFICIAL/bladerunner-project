@@ -1107,6 +1107,7 @@ def judge_arena_demo(proc: Proc, folder: Path) -> Result:
     if proc.returncode != 0:
         return Result(name, Status.FAIL, f"the arena demo failed (exit {proc.returncode})")
     files = [f"{key}.{kind}" for key in _ARENA_SESSIONS for kind in ("tar", "sha256")]
+    files.append("detectors.json")  # ``arena_demo_check`` puts it, not the demo
     lost = [file for file in files if not (folder / file).is_file()]
     if lost:
         return _not_run(name, f"exit 0, but the arena demo left no {', '.join(lost)}")
@@ -1135,17 +1136,20 @@ def _arena_problem(archive: Path, sha_file: Path, scenario_id: str) -> str:
         load_scenarios,
         measure_run,
     )
-    from bladerunner.arena.sealed import sealed_verdicts
+    from bladerunner.arena.sealed import mounted_profile, sealed_verdicts
     from bladerunner.cli import EvidenceArchiveError, unpack_evidence
     from bladerunner.hunt.detectors.base import Target
-    from bladerunner.hunt.detectors.profile import parse_profile
     from bladerunner.hunt.evidence import verify_evidence
 
     sha = sha_file.read_text(encoding="ascii", errors="replace").strip()
     if re.fullmatch(r"[0-9a-f]{64}", sha) is None:
         return "no sha256 of its manifest"
     scenario = load_scenarios(ROOT / "arena")[scenario_id]
-    profile = parse_profile(_json((ROOT / "arena" / "detectors.json").read_text("utf-8")))
+    try:
+        ours = (ROOT / "arena" / "detectors.json").read_bytes()
+        profile = mounted_profile((archive.parent / "detectors.json").read_bytes(), ours)
+    except ValueError as exc:
+        return str(exc)
     with tempfile.TemporaryDirectory() as tmp:
         try:
             session = unpack_evidence(archive, Path(tmp) / "evidence")
@@ -1189,11 +1193,26 @@ def _session_steps(session: Path) -> list[str]:
     return steps
 
 
+def _mounted_detectors(kubeconfig: Path) -> bytes | None:
+    """The detector profile in the cluster's policy, which has the addresses of its API server; None
+    if it cannot be read."""
+    kubectl = _cluster_tool("kubectl")
+    if kubectl is None:
+        return None
+    where = ["-n", "bladerunner-system", "get", "configmap", "bladerunner-policy", "-o", "json"]
+    proc = _run([kubectl, "--kubeconfig", str(kubeconfig), *where], 60)
+    try:
+        return str(json.loads(proc.stdout)["data"]["detectors.json"]).encode("utf-8")
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def arena_demo_check() -> Result:
     """The arena's demo on kind-bladerunner (it mounts the arena and takes it down), or NOT RUN
     without the cluster. Its evidence goes to a new folder, so none is an earlier run's."""
     with tempfile.TemporaryDirectory() as tmp:
         kubeconfig, why = integration_kubeconfig(Path(tmp))
+        mounted = None if kubeconfig is None else _mounted_detectors(kubeconfig)
     if kubeconfig is None:
         return _not_run("demo", f"the arena demo: {why}")
     script = ROOT / "scripts" / "cluster_demo.py"
@@ -1203,6 +1222,8 @@ def arena_demo_check() -> Result:
             ARENA_DEMO_TIMEOUT_S,
             env={"ARENA_EVIDENCE": Path(tmp).as_posix()},
         )
+        if mounted is not None:
+            (Path(tmp) / "detectors.json").write_bytes(mounted)
         judged = judge_arena_demo(proc, Path(tmp))
     return _with_output(judged, proc)
 

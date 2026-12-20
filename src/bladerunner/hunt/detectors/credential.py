@@ -87,7 +87,7 @@ def find(
     findings = Findings(DETECTOR, VERSION, RULES)
     if missing is not None:
         findings.gap(missing, ordered[0])
-    if not profile.credential_paths:
+    if not profile.knows_the_token:
         findings.gap("no_credential_paths", ordered[0])
     if workload is not None and not workload.uses_apiserver and not profile.knows_apiserver:
         findings.gap("no_apiserver_profile", ordered[0])
@@ -128,7 +128,7 @@ def _net(
                 findings.hit("honeytoken_endpoint", honeytoken.id, event)
     if workload is None or workload.uses_apiserver:
         return
-    if any(endpoint.matches(dst, port) for endpoint in profile.apiserver_endpoints):
+    if any(endpoint.matches(dst, port) for endpoint in profile.apiserver):
         findings.hit("apiserver_unexpected", workload.id, event)
 
 

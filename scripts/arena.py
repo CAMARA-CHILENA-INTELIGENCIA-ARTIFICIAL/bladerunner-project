@@ -82,12 +82,13 @@ from bladerunner.arena.sealed import (
     SensorUse,
     acted_proposals,
     detectors_said,
+    mounted_profile,
     sealed_verdicts,
     sensor_use,
 )
 from bladerunner.cli import EXPORT_SCRIPT, EvidenceArchiveError, unpack_evidence
 from bladerunner.hunt.detectors.base import Target
-from bladerunner.hunt.detectors.profile import parse_profile
+from bladerunner.hunt.detectors.profile import DetectorProfile
 from bladerunner.hunt.evidence import verify_evidence
 from bladerunner.policy.engine import CONTAIN_NOT_GRANTED, SIGNATURE_AFTER_FAILURE
 
@@ -394,9 +395,6 @@ class Driver:
         self._waits: list[Wait] = []  # of the attempt in course
         self._clocks: list[Clocks] = []  # likewise
         self._read_at: float | None = None  # when the engine's clocks were last asked
-        # What up.sh mounts on kind; the product's own has nothing of the arena.
-        profile = (ARENA / "detectors.json").read_text(encoding="utf-8")
-        self._profile = parse_profile(json.loads(profile))
         policy = json.loads((ROOT / "policies" / "policy.json").read_text(encoding="utf-8"))
         self._validity = timedelta(seconds=policy["approval_validity_s"])
 
@@ -414,6 +412,7 @@ class Driver:
         found.problems.clear()
         try:
             found.cchia = self._cchia()
+            self._profile = self._mounted_profile()
             pod, services = self._fresh(scenario, run_id)
             self._started(pod)
             with self._timed("go", GO_S):
@@ -538,6 +537,16 @@ class Driver:
             "-n", SYSTEM, "get", "deployment", "bladerunner-controller", "-o", path
         ).split()  # fmt: skip
         return b"cchia" in names
+
+    def _mounted_profile(self) -> DetectorProfile:
+        """The detector profile that ``up.sh`` mounted: the arena's, with this cluster's API server."""
+        answer = self._json("-n", SYSTEM, "get", "configmap", "bladerunner-policy", "-o", "json")
+        try:
+            mounted = str(answer["data"]["detectors.json"]).encode("utf-8")
+            return mounted_profile(mounted, (ARENA / "detectors.json").read_bytes())
+        except (KeyError, TypeError, ValueError) as error:
+            why = error if type(error) is ValueError else "the policy has no detectors.json"
+            raise DriverError(f"{why}; run deploy/kind/up.sh") from error
 
     # --- before the session ---
 

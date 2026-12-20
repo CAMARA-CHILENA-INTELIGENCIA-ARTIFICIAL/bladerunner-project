@@ -241,6 +241,24 @@ kubectl -n bladerunner-system create secret generic bladerunner-k-act --from-fil
 kubectl -n bladerunner-system create secret generic bladerunner-k-grant --from-file=k_grant=<key file>
 ```
 
+Before step 3, declare in `policies/detectors.json` how a pod reaches this cluster's API server. Until
+then detector 1 has no evidence (`no_apiserver_profile`) for a workload that does not use it, and the
+engine says so in its log. Two fields, each a list of `{"dst": <IP address>, "port": <number>}`:
+
+```bash
+# apiserver_endpoints: the `kubernetes` Service.
+kubectl -n default get service kubernetes -o jsonpath='{.spec.clusterIP} {.spec.ports[0].port}{"\n"}'
+# apiserver_direct_endpoints: what is behind it. One line for each slice: its addresses, then its port.
+kubectl -n default get endpointslices -l kubernetes.io/service-name=kubernetes \
+  -o jsonpath='{range .items[*]}{.endpoints[*].addresses[*]} {.ports[*].port}{"\n"}{end}'
+```
+
+Add to the second the other addresses that lead there: a load balancer's (`kubectl cluster-info`) and
+the other ones of each control plane node. `"apiserver_direct_endpoints": []` says that a pod cannot
+reach the API server without its Service; leaving the field out says nothing, and is `no_evidence`. Ask
+again when the control plane changes. `deploy/kind/up.sh` does it for the kind cluster each time it runs.
+`credential_paths` must keep `/var/run/secrets/kubernetes.io/serviceaccount` as a `prefix`.
+
 The manifests reference the image by the digest of a local build; every build has a new digest,
 which the cluster script of the integration tests writes into the manifests.
 The image (about 309 MB) also carries CCHIA for TASK-034 (ADR-017): the submodule's skill folder at

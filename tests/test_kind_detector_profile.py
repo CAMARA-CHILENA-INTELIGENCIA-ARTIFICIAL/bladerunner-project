@@ -30,7 +30,10 @@ def _slice(*addresses: str, port: int = 6443, **changes: Any) -> dict[str, Any]:
 def _render(answer: object) -> subprocess.CompletedProcess[bytes]:
     data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
     return subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), str(ARENA_PROFILE)], input=data, capture_output=True
+        [sys.executable, "-I", str(SCRIPT), str(ARENA_PROFILE)],
+        input=data,
+        capture_output=True,
+        check=False,
     )
 
 

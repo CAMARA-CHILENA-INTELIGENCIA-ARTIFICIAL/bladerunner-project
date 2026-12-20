@@ -65,6 +65,10 @@ _TOP = (
     "workloads",
     "destructive_rules",
 )
+# May be absent: then nobody said where the API server is besides its Service.
+_DIRECT = "apiserver_direct_endpoints"
+# The folder of a pod's own token, the same in every cluster (with ``..data`` links inside it).
+SERVICE_ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
 _LOWER = frozenset("abcdefghijklmnopqrstuvwxyz")
 _DIGITS = frozenset("0123456789")
 _ALNUM = _LOWER | frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ") | _DIGITS
@@ -396,12 +400,30 @@ class DetectorProfile:
     workloads: tuple[Workload, ...]
     destructive_rules: tuple[DestructiveRule, ...]
     interpreted_paths: frozenset[str] = frozenset()  # rule programs' scripts, at exact paths
+    # The API server without its Service: None, nobody said; empty, there is none.
+    apiserver_direct_endpoints: tuple[Endpoint, ...] | None = None
     of_another_cluster: bool = False  # the cluster's API server is not one of those declared
 
     @property
     def knows_apiserver(self) -> bool:
-        """Whether a connection can be told to be, or not to be, to this cluster's API server."""
-        return bool(self.apiserver_endpoints) and not self.of_another_cluster
+        """Whether a connection can be told to be, or not to be, to this cluster's API server. The
+        suspect chooses the way to it, so the Service's address alone does not say."""
+        return (
+            bool(self.apiserver_endpoints)
+            and not self.of_another_cluster
+            and self.apiserver_direct_endpoints is not None
+        )
+
+    @property
+    def apiserver(self) -> tuple[Endpoint, ...]:
+        """Every address declared as the API server's."""
+        return self.apiserver_endpoints + (self.apiserver_direct_endpoints or ())
+
+    @property
+    def knows_the_token(self) -> bool:
+        """Whether the folder of a pod's service account token is a credential path: of an exact
+        path, the links beside it would say the same token unseen."""
+        return any(k.match == "prefix" and k.covers(SERVICE_ACCOUNT) for k in self.credential_paths)
 
     def in_cluster(self, env: Mapping[str, str]) -> DetectorProfile:
         """This profile in the cluster whose ``kubernetes`` Service ``env`` names, as the kubelet
@@ -618,7 +640,8 @@ def _no_overlap(
 
 def parse_profile(document: object) -> DetectorProfile:
     """The profile ``document`` holds (as ``json.loads`` gives it), or ``ProfileError``."""
-    top = _object(document, _TOP, "the detector profile")
+    told = type(document) is dict and _DIRECT in document
+    top = _object(document, (*_TOP, _DIRECT) if told else _TOP, "the detector profile")
     if type(top["schema"]) is not int or top["schema"] != SCHEMA:
         raise ProfileError(f"schema must be {SCHEMA}")
     unconfirmed = _object(top["unconfirmed_destructive"], ("rule", "max_rung"), "unconfirmed")
@@ -657,8 +680,9 @@ def parse_profile(document: object) -> DetectorProfile:
     apiserver = _endpoints(
         top["apiserver_endpoints"], MAX_APISERVER_ENDPOINTS, "apiserver_endpoints"
     )
+    direct = _endpoints(top[_DIRECT], MAX_APISERVER_ENDPOINTS, _DIRECT) if told else None
     sensitive = _path_matches(top["credential_paths"], MAX_CREDENTIAL_PATHS, "credential_paths")
-    _no_overlap(honeytokens, apiserver, workloads, sensitive)
+    _no_overlap(honeytokens, apiserver + (direct or ()), workloads, sensitive)
     interpreted = tuple(
         _path(value, "interpreted_paths")
         for value in _list(top["interpreted_paths"], 0, MAX_PATHS, "interpreted_paths")
@@ -678,6 +702,7 @@ def parse_profile(document: object) -> DetectorProfile:
         honeytokens=honeytokens,
         credential_paths=sensitive,
         apiserver_endpoints=apiserver,
+        apiserver_direct_endpoints=direct,
         workloads=workloads,
         destructive_rules=rules,
     )

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from bladerunner.hunt.detectors import coverage, credential, destructive
 from bladerunner.hunt.detectors.base import Target
-from bladerunner.hunt.detectors.profile import DetectorProfile
+from bladerunner.hunt.detectors.profile import DetectorProfile, ProfileError, parse_profile
 from bladerunner.hunt.detectors.reader import Batch, EvidenceReader, ReadEvent
 from bladerunner.hunt.detectors.verdicts import DetectorVerdict
 from bladerunner.hunt.evidence import verify_evidence
@@ -32,6 +32,21 @@ def _read(folder: Path, manifest_sha256: str) -> tuple[list[ReadEvent], Batch]:
         events += batch.events
         if batch.complete:
             return events, batch
+
+
+def mounted_profile(mounted: bytes, ours: bytes) -> DetectorProfile:
+    """The detector profile ``mounted`` in the cluster's policy, if it is the arena's own file with
+    the direct addresses of the API server, which only the cluster knows; ``ValueError`` if not."""
+    try:
+        document, wanted = json.loads(mounted), json.loads(ours)
+        profile = parse_profile(document)
+    except (ValueError, RecursionError, ProfileError) as error:
+        raise ValueError("detectors.json of the cluster is not a detector profile") from error
+    if not profile.apiserver_direct_endpoints:
+        raise ValueError("detectors.json of the cluster has no direct address of the API server")
+    if {key: value for key, value in document.items() if key in wanted} != wanted:
+        raise ValueError("detectors.json of the cluster is not the arena's")
+    return profile
 
 
 def sealed_verdicts(

@@ -293,7 +293,7 @@ def _is_connection(event: ReadEvent) -> bool:
 
 
 def _targets(rule: DestructiveRule, profile: DetectorProfile) -> tuple[Endpoint, ...]:
-    return (profile.apiserver_endpoints if rule.target_apiserver else ()) + rule.target_endpoints
+    return (profile.apiserver if rule.target_apiserver else ()) + rule.target_endpoints
 
 
 def _corroborating(

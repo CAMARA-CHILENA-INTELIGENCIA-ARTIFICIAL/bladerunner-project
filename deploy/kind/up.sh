@@ -86,11 +86,16 @@ fi
 } | tr -d '\r' > "$work/allowed_signers"
 # The detectors' profile is the arena's (TASK-027), with its honeytoken, workload and rule: only kind
 # mounts it. An installation has policies/detectors.json, which names none (docs/deployment.md).
+# The address of the API server behind its Service is this cluster's: it is asked each time.
+k -n default get endpointslices -l kubernetes.io/service-name=kubernetes -o json \
+  > "$work/apiserver.json"
+"$PYTHON" -I "$(native "$KIND_DIR/detector_profile.py")" \
+  "$(native "$REPO_DIR/arena/detectors.json")" > "$work/detectors.json" < "$work/apiserver.json"
 k -n bladerunner-system create configmap bladerunner-policy --dry-run=client -o yaml \
   --from-file="$(native "$policies/policy.json")" \
   --from-file="$(native "$policies/namespaces.json")" \
   --from-file="$(native "$policies/thresholds.json")" \
-  --from-file="$(native "$REPO_DIR/arena/detectors.json")" \
+  --from-file="$(native "$work/detectors.json")" \
   --from-file="$(native "$work/allowed_signers")" \
   --from-file="$(native "$policies/schema/policy.schema.json")" \
   --from-file="$(native "$policies/schema/namespaces.schema.json")" \
