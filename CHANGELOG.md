@@ -6,6 +6,18 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Before hostile agents run (TASK-026, D25 and D26). The controller refuses a pod that runs with uid,
+  gid or group 61000, as the kubelet reports it (`target_runs_as_sensor_uid`), or whose identity is not
+  known (`target_identity_unknown`, a pod that has yet to run included), and looks again once the
+  sensor is attached. The sensors' limits are charged in the evidence's 4 KiB blocks, with part of the
+  pod sensor's 50 MB, and a rate of their own, kept for heartbeats and inventories. An engine that
+  starts revokes the sessions a dead one left open, lists them in `status` (`orphans`,
+  `orphans_total`) and ends their evidence with `engine_restarted`, unsealed (ADR-009 amendment). The
+  evidence and each inventory name the uid of the pod the sensor was attached to.
+- The sensor's log is read only from the pod the attach patch tested and from its ephemeral container:
+  a pod made again with a normal container of that name is `target_gone`, and no line of it is recorded.
+  A target that is restarting when an extended session changes its sensor is waited for (DEGRADED
+  `extension_sensor_delayed`) before the loss is declared.
 - The real verification of a containment (TASK-016, ADR-016 item 7), by two sources that are not the
   actuator and with two answers, never one `held`. The granter reads the containment again on a new
   signed order, `check_containment` (read-only; its Role gains `get` and `list` on Calico network

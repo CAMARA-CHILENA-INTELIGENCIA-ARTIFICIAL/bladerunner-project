@@ -131,6 +131,12 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `containment_lost` (something does not hold any more) and `containment_rechecked` (a source went
   silent, or came back) in the evidence. Once the session closes, or the engine restarts, nobody
   watches it.
+- After an engine restart, look at `orphans` in `bladerunner-ctl hunt status`: the sessions it found
+  open. Their rights are revoked, what they contained is still contained and unwatched, and their
+  evidence ends in `engine_restarted`, unsealed. Look at each target and decide by hand.
+- `extension_sensor_delayed` after `hunt extend`: the target's container was restarting when the next
+  sensor was due. It is tried again for 6 minutes; then `extension_sensor_not_attached` says that the
+  session goes on without a sensor: nothing it sees from there is "clean".
 - A loss does not lower the ladder. Before you sign the next rung, read `containment` in the answer
   of `proposals show`: each entry has its `status` and, if any, what was `lost` and what is in
   `doubt`.
@@ -146,8 +152,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
 - M1 hunts **one session per namespace at a time**. A `hunt start` in a namespace that already has
   one, also on another pod, is refused with `attach_invalid`: nothing is attached, the new session
   is aborted on the record and the open one goes on. Close or abort that one first. The same refusal
-  can follow an engine that restarted with a session open, until the granter's reaper deletes
-  what is left of it.
+  can follow an engine that restarted with a session open, until its revoke is acknowledged
+  (`revoke: revoked` in `orphans`); if the whole pod was made again, until the granter's reaper
+  deletes what is left of it.
 - Nothing checks while a session lives that `bladerunner-reserved-exec`, which keeps everybody out
   of the sensor's container, is still in place. Before a hunt, and after any change to the admission
   policies or to the huntable namespaces, run:
