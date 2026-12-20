@@ -35,6 +35,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   evidence either (`apiserver_port_elsewhere`).
 - The arena's scenario 2 expects `no_evidence` of detector 1 when all it could not read is what our own
   stopper ran (`own_stopper`), never counted as a negative. The schema of a baseline is 3 (TASK-027).
+- An optional check on kind with a real Flux (`tests/integration/flux_kind.py`, not in the gate): the
+  containment stays through its reconciliations, and in the control, without the annotation, Flux
+  undoes the HPA's pin where Git declares `behavior`.
 - The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
   `scripts/verify.py --arena-only`. The `integration` CI job has 200 min.
 - Flux does not undo a containment (TASK-016, ADR-016 item 8). On a Deployment or an HPA with both
