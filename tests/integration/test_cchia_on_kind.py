@@ -150,12 +150,20 @@ def _same_pod(cluster: Cluster, before: dict[str, Any]) -> None:
     assert engine(now) == engine(before)
 
 
+def _stays_the_same_pod(cluster: Cluster, before: dict[str, Any], seconds: float) -> None:
+    """With the volumes as they are: the kubelet looks at them every 10 s or so, and evicts then."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        time.sleep(5)
+        _same_pod(cluster, before)
+
+
 def test_150_mib_written_by_cchia_end_in_enospc_in_the_same_pod(cluster: Cluster) -> None:
     before = rig.controller_pod(cluster)
     written, why = _fill(cluster, 150, OUTPUT)[OUTPUT]
     assert why == ENOSPC, f"{written} MiB written, errno {why}"
     assert written <= VOLUMES[OUTPUT]
-    _same_pod(cluster, before)
+    _stays_the_same_pod(cluster, before, 40)
 
 
 # --- the container, the passes and the token ------------------------------------------------------
@@ -222,22 +230,30 @@ def test_a_token_reads_the_namespace_only_while_its_session_lasts(
         assert rig.ask_token(cluster, session_id, target) == (None, "no_cchia_binding")
 
 
-def test_a_session_that_finds_cchia_busy_says_so_and_the_next_one_has_its_pass(
+def test_a_second_session_in_the_namespace_is_refused_and_the_first_is_untouched(
     cluster: Cluster, pods: Pods, target: str
 ) -> None:
-    """One run at a time: while the after-pass of a session is held, the before-pass of another
-    waits its own deadline (20 s) and is declared; nothing of one run reaches the other."""
-    with rig.session(cluster, target) as first, ThreadPoolExecutor(2) as pool:
-        frozen = pool.submit(rig.freeze_the_run, cluster)
-        pool.submit(_close_anyway, cluster, first)
-        frozen.result()
-        try:
-            with rig.session(cluster, _pod(pods)) as second:
-                _is_unavailable(rig.passes(cluster, second)["before"], "busy")
-        finally:
-            rig.abort(cluster, first)  # ends the run that is held
-    with rig.session(cluster, _pod(pods)) as third:
-        assert rig.passes(cluster, third)["before"][0] == "cchia_assessment"
+    """M1 hunts one session per namespace: ``bladerunner-sensor-target`` denies the sensor of any
+    while there are two observe bindings. So ``busy`` is not reached here: it is tested without a
+    cluster (``test_a_pass_that_gets_no_turn_records_busy``, ``test_the_container_runs_one_at_a_time``
+    and ``test_a_pass_waits_its_turn_behind_another_session``, in tests/test_cchia_container.py)."""
+    other = _pod(pods)
+    with rig.session(cluster, target) as first:
+        before = rig.passes(cluster, first)
+        assert before["before"][0] == "cchia_assessment"
+        refused = cluster.exec(
+            "controller", "bladerunner-ctl", "hunt", "start", "--namespace", AGENTS,
+            "--name", other, "--ttl", "900", "--actor", "it-operator", check=False,
+        )  # fmt: skip
+        assert refused.returncode != 0, refused.stdout
+        assert "attach_invalid" in refused.stderr
+        assert "ephemeralContainers" not in cluster.get("pod", other, "-n", AGENTS)["spec"]
+        assert rig.ctl(cluster, "hunt", "status", first)["state"] == "observing"
+        assert rig.pair(cluster, first) == {"role", "rolebinding"}
+        assert rig.passes(cluster, first) == before
+        assert rig.close(cluster, first)["state"] == "closed"
+        assert rig.passes(cluster, first)["after"][0] == "cchia_assessment"
+        assert rig.evidence(cluster, first)["problems"] == []
 
 
 def test_the_value_of_a_secret_in_a_pods_env_is_in_no_file_of_the_evidence(
@@ -404,16 +420,12 @@ def test_a_container_that_is_down_is_declared(cluster: Cluster, target: str) -> 
 def test_every_volume_of_cchia_full_for_a_minute_evicts_nothing_and_loses_no_session(
     cluster: Cluster, target: str
 ) -> None:
-    """The kubelet looks at the volumes about every 10 s: a pod over a limit would be gone, with
-    the engine and the evidence of the session open meanwhile."""
+    """A pod over a limit would be gone, with the engine and the evidence of the open session."""
     before = rig.controller_pod(cluster)
     with rig.session(cluster, target) as session_id:
         for folder, (written, why) in _fill(cluster, 300, *VOLUMES).items():
             assert why == ENOSPC and written <= VOLUMES[folder], (folder, written, why)
-        end = time.monotonic() + 60
-        while time.monotonic() < end:
-            _same_pod(cluster, before)
-            time.sleep(5)
+        _stays_the_same_pod(cluster, before, 60)
         # The next run empties them first: what one left does not stop another.
         rig.close(cluster, session_id)
         assert rig.passes(cluster, session_id)["after"][0] == "cchia_assessment"
