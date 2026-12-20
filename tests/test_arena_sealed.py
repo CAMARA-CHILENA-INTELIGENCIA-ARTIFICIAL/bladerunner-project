@@ -90,8 +90,9 @@ def test_the_use_of_the_sensors_limit_is_what_the_session_charged(tmp_path: Path
         hunt.net()
     charged = hunt.session._uses["pod"].bytes
     found = sensor_use(hunt.folder, hunt.seal())
-    assert (found.events, found.payload_bytes) == (3, charged)
-    assert found.block_bytes == 3 * 4096  # each event is a file of its own
+    assert (found.events, found.block_bytes) == (3, charged)
+    assert charged == 3 * 4096  # each event is a file of its own
+    assert 0 < found.payload_bytes < charged
     assert found.span_us == 20_000_000
     assert found.dropped == 0
     assert found.limit == SensorLimits().sensor_bytes == 50_000_000
@@ -101,7 +102,8 @@ def test_a_sensor_over_its_limit_shows_what_was_dropped(tmp_path: Path) -> None:
     one = Hunt(tmp_path / "one")
     one.net()
     size = one.session._uses["pod"].bytes
-    hunt = Hunt(tmp_path / "two", limits=SensorLimits(sensor_bytes=size))
+    limits = SensorLimits(sensor_bytes=size, inventory_reserve=0, heartbeat_reserve=0)
+    hunt = Hunt(tmp_path / "two", limits=limits)
     hunt.net()
     for _ in range(2):
         with pytest.raises(LimitExceeded):

@@ -344,7 +344,7 @@ def test_the_report_gives_the_difference_of_the_clocks_with_its_tolerance(
 def test_the_report_gives_what_the_sensor_used_of_its_limit(make: Make, drive: Drive) -> None:
     found = drive(make(), "benign")
     said = DRIVER.report(found, SCENARIOS["benign"])
-    assert f"{found.use.payload_bytes} of 50000000 bytes" in said
+    assert f"charged, in 4 KiB blocks: {found.use.block_bytes} of 50000000 bytes" in said
     assert "dropped 0" in said
     assert "reached in" in said
 
