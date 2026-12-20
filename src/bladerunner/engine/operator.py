@@ -105,6 +105,7 @@ from bladerunner.hunt.session import (
     SessionBusy,
     TransitionRejected,
 )
+from bladerunner.log_lines import LINES
 from bladerunner.policy.engine import (
     BELOW_THRESHOLD,
     CONTAIN_GRANT_UNKNOWN,
@@ -116,7 +117,6 @@ from bladerunner.policy.engine import (
     NoOpenProposal,
     PolicyEngine,
 )
-from bladerunner.policy.log_lines import LINES
 from bladerunner.policy.models import Decision, Outcome, Rung
 from bladerunner.policy.notices import CHANNEL_FAILED
 from bladerunner.policy.release_turn import NOT_STARTED

@@ -127,6 +127,7 @@ class Watch:
         self._said = _said(check, suspended)
         self._changes = 0
         self.doubted: frozenset[str] | None = None  # what the session was last told; None: nothing
+        self.silent_anew = False  # it follows one with no room left: that is to be said again
         self.doubts_told: dict[str, str] = {}  # why, by part, as the operator was last told
 
     def follow(self, earlier: Watch) -> None:
@@ -142,6 +143,7 @@ class Watch:
         self.pins = {**earlier.pins, **self.pins}
         self._flux = {**earlier._flux, **self._flux}
         self._changes = earlier._changes
+        self.silent_anew = self._changes >= MAX_CHANGES
 
     def released(self, lifted: frozenset[str], pins: Sequence[str], *, gitops: bool) -> None:
         """Stop watching the parts that a release undid, or may have: ``lifted``, and ``pins``.
@@ -200,7 +202,8 @@ class Watch:
     def changed(self, check: ContainmentCheck, losses: Sequence[Loss] = ()) -> bool:
         """Whether ``check`` says something else than what was last written, with room to write
         it, besides ``losses``, which were just written with the reading's facts. An isolation
-        that holds again may be lost again."""
+        that holds again may be lost again, but not once there is no room: nothing would bound
+        how often that is written, so it stays lost."""
         if self._changes >= MAX_CHANGES:
             return False
         if check.isolation.state == HELD:

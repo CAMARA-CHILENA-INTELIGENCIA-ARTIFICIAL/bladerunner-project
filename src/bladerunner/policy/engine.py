@@ -1831,6 +1831,9 @@ class PolicyEngine(_ReleaseTurn, _Notices):
         if session.engine_stopped() or not self._undisturbed(watch):
             return
         losses = watch.losses(check)
+        if watch.silent_anew:  # an earlier containment used all the room
+            watch.silent_anew = False
+            self._notify_silence(watch.isolation.decision_id, doubts)
         for loss in losses:
             self._tell(session, binding, watch, loss, check)
         says: dict[str, object] | None = None

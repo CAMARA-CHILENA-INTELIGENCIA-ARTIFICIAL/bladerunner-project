@@ -70,7 +70,8 @@ ABORT_OR_WAIT: Final = "abort_or_wait_for_the_deadline"
 CLOSE: Final = "close"
 RELEASE_LATER: Final = "release_when_the_incident_is_over"
 HUNT_AGAIN: Final = "hunt_again"
-RUNBOOK: Final = "undo_by_the_runbook"
+RUNBOOK: Final = "undo_by_the_runbook"  # only to end a release that a person signed already
+RUNBOOK_LATER: Final = "undo_by_the_runbook_when_the_incident_is_over"
 TODO: Final = (
     LOOK,
     EARLIER_POLICIES,
@@ -81,6 +82,7 @@ TODO: Final = (
     RELEASE_LATER,
     HUNT_AGAIN,
     RUNBOOK,
+    RUNBOOK_LATER,
 )
 
 

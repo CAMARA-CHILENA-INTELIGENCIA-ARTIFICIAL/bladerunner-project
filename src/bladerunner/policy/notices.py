@@ -12,7 +12,8 @@ the engine's log, to the session's evidence and to ``hunt status`` (``hunt.notic
 * ``containment_lost`` and ``containment_in_doubt``: what held and does not any more, and what
   cannot be verified now, an earlier policy of the namespace (``earlier_policy_present``) included;
 * ``doubts_not_told``: there is no room for more changes of what cannot be verified
-  (``watch.MAX_CHANGES``), so no later doubt of that containment is told. Its losses are;
+  (``watch.MAX_CHANGES``), so no later doubt of that containment is told, nor a loss that was told
+  already and comes back; a new one is. Told again for each containment that follows;
 * ``release_ended``: whole, ``partial`` or ``unknown``, with its steps;
 * ``sensor_left``: a sensor stays in the pod with nobody reading it;
 * ``detectors_failed``: the detectors may have missed something, so maybe nothing is proposed;
@@ -26,7 +27,7 @@ and wakes the agent, and a suspect can cause a loss or a doubt: the answer to th
 Each thing in ``todo`` can be done in the state the session is in, and does what it says.
 
 A notice is told after the fact is in the evidence, or instead of nothing. Its line of the log is
-written by another thread (``policy.log_lines``): an action never waits for the log. It decides nothing and
+written by another thread (``log_lines``): an action never waits for the log. It decides nothing and
 raises nothing: one that fails is ``operator_notice_failed``, or a line of the log if that cannot
 be written either. What the cluster's tenants named is quoted as data.
 
@@ -42,10 +43,10 @@ from typing import TYPE_CHECKING, Any, Final
 
 from bladerunner.hunt import notices as said
 from bladerunner.hunt.lifecycle import State
+from bladerunner.log_lines import LINES
 from bladerunner.policy.checker import EARLIER_POLICY, ContainmentCheck
 from bladerunner.policy.grants import GRANTED
 from bladerunner.policy.isolation import WIDE
-from bladerunner.policy.log_lines import LINES
 from bladerunner.policy.watch import Loss
 
 if TYPE_CHECKING:
@@ -201,12 +202,12 @@ class _Notices:
         session, _ = self._bound()
         state = session.state
         if state is State.CLOSED:
-            return [said.LOOK, said.RUNBOOK]
+            return [said.LOOK, said.RUNBOOK_LATER]
         if held and state is State.VERIFYING:
             return [said.CLOSE]
         right = self._has_right()
         if held:
-            return [said.RELEASE_LATER if right else said.RUNBOOK]
+            return [said.RELEASE_LATER] if right else [said.LOOK, said.RUNBOOK_LATER]
         todo = [said.LOOK]
         if EARLIER_POLICY in codes:
             todo.append(said.EARLIER_POLICIES)

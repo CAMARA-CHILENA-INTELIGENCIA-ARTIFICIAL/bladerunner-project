@@ -121,6 +121,7 @@ from bladerunner.hunt.session import (
     SessionBusy,
     SessionInfo,
 )
+from bladerunner.log_lines import LINES
 from bladerunner.policy.capability import OrderTarget
 from bladerunner.policy.engine import (
     CONTAIN_GRANT_UNKNOWN,
@@ -1170,6 +1171,7 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
             "orphans": orphans,
             "orphans_total": total,
             "cchia": "on" if sessions.assessed else "off",  # off: no session is assessed (ADR-017)
+            "log_lines_dropped": LINES.dropped,  # since the engine started: the log was too slow
         }
 
     def sensor_status(args: Mapping[str, object]) -> object:
