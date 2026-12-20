@@ -80,6 +80,11 @@ class Hunt:
         return sum(1 for s, kind, _ in self.recorder.events if s == source and kind == "exec")
 
 
+def small(**limits: int) -> SensorLimits:
+    """Limits under the pod sensor's reserve, which they leave out."""
+    return SensorLimits(**limits, inventory_reserve=0, heartbeat_reserve=0)
+
+
 def report(
     sensor: str = "pod",
     *,
@@ -116,12 +121,20 @@ def test_default_limits_are_the_design_values() -> None:
     limits = SensorLimits()
     assert (limits.rate, limits.burst) == (50, 200)
     assert (limits.sensor_bytes, limits.session_bytes) == (50_000_000, 500_000_000)
+    assert (limits.inventory_reserve, limits.heartbeat_reserve) == (18_000_000, 4_000_000)
 
 
 @pytest.mark.parametrize("name", ["rate", "burst", "sensor_bytes", "session_bytes"])
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "10", None])
 def test_limits_must_be_positive_integers(name: str, value: object) -> None:
     with pytest.raises(ValueError, match=name):
+        SensorLimits(**{name: value})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("name", ["inventory_reserve", "heartbeat_reserve"])
+@pytest.mark.parametrize("value", [-1, True, 1.5, "10", None, 50_000_000])
+def test_a_reserve_is_part_of_the_sensors_bytes(name: str, value: object) -> None:
+    with pytest.raises(ValueError, match="reserve"):
         SensorLimits(**{name: value})  # type: ignore[arg-type]
 
 
@@ -227,7 +240,7 @@ def test_one_report_per_sensor_and_minute_and_the_rest_waits() -> None:
 
 def test_a_drop_a_minute_after_the_last_report_is_reported() -> None:
     one = size_of_one()
-    hunt = Hunt(limits=SensorLimits(sensor_bytes=one))
+    hunt = Hunt(limits=small(sensor_bytes=one))
     hunt.record()
     hunt.drop()
     hunt.later(30)
@@ -241,7 +254,7 @@ def test_a_drop_a_minute_after_the_last_report_is_reported() -> None:
 
 
 def test_counts_not_yet_reported_are_written_before_the_session_closes() -> None:
-    hunt = Hunt(limits=SensorLimits(sensor_bytes=size_of_one()))
+    hunt = Hunt(limits=small(sensor_bytes=size_of_one()))
     hunt.record()
     hunt.drop()
     hunt.later(10)
@@ -274,7 +287,7 @@ def test_a_closed_session_refuses_before_counting() -> None:
 
 
 def test_the_session_writes_about_sensors_without_their_bucket() -> None:
-    hunt = Hunt(limits=SensorLimits(rate=1, burst=1, sensor_bytes=1, session_bytes=1))
+    hunt = Hunt(limits=small(rate=1, burst=1, sensor_bytes=1, session_bytes=1))
     for _ in range(5):
         hunt.session.record_unavailable("pod", "timeout")
     assert len(hunt.statuses()) == 5
@@ -288,7 +301,7 @@ def test_sensor_limits_charge_4_kib_blocks() -> None:
     """A small event takes a whole block of the evidence volume, and is charged one: a sensor
     cannot spend more of the shared quota than its limit says."""
     assert size_of_one() == BLOCK_BYTES == 4096
-    hunt = Hunt(limits=SensorLimits(sensor_bytes=3 * BLOCK_BYTES - 1))
+    hunt = Hunt(limits=small(sensor_bytes=3 * BLOCK_BYTES - 1))
     hunt.record()
     hunt.record()
     hunt.drop()  # two blocks and a byte less than one more
@@ -297,6 +310,94 @@ def test_sensor_limits_charge_4_kib_blocks() -> None:
     shared.record("pod-a")
     shared.record("pod-b")
     shared.drop("pod-a")
+
+
+# --- the pod sensor's reserve (security review C-m3) ----------------------------------------------
+
+
+def _flood(hunt: Hunt, kind: str, payload: dict[str, Any]) -> int:
+    """Record until the bytes run out, within the rate; return how many were stored."""
+    stored = 0
+    while True:
+        hunt.later(1)
+        try:
+            for _ in range(hunt.session._limits.rate):
+                hunt.session.record("pod", kind, payload)
+                stored += 1
+        except LimitExceeded:
+            return stored
+
+
+def test_a_flood_of_events_leaves_room_for_the_heartbeats_and_inventories() -> None:
+    """A containment is verified with them: an agent that starts processes without end must not
+    take them from the hunt. The flood is declared as before."""
+    blocks = SensorLimits(
+        sensor_bytes=10 * BLOCK_BYTES,
+        inventory_reserve=3 * BLOCK_BYTES,
+        heartbeat_reserve=2 * BLOCK_BYTES,
+    )
+    hunt = Hunt(limits=blocks)
+    assert _flood(hunt, "exec", {"pid": 1}) == 5
+    assert hunt.statuses() == [{"sensor": "pod", "status": "DEGRADED", "reason": "limit_exceeded"}]
+    assert hunt.session.limit_counts("pod")["sensor_bytes"] == 1
+    assert _flood(hunt, "inventory", {"processes": []}) == 3
+    assert _flood(hunt, "heartbeat", {"stopped": 1}) == 2
+    assert hunt.session._uses["pod"].bytes == blocks.sensor_bytes  # the total is what it was
+
+
+def test_the_reserve_is_the_pod_sensors_only() -> None:
+    limits = SensorLimits(
+        sensor_bytes=4 * BLOCK_BYTES, inventory_reserve=2 * BLOCK_BYTES, heartbeat_reserve=0
+    )
+    hunt = Hunt(limits=limits)
+    for n in range(4):
+        hunt.record("falco", n)
+    hunt.drop("falco")
+
+
+def test_a_flood_does_not_take_the_rate_of_the_heartbeats() -> None:
+    """Bytes to spare are no use if each heartbeat finds the bucket empty."""
+    hunt = Hunt(limits=SensorLimits(rate=1, burst=2))
+    hunt.record()
+    hunt.record()
+    hunt.drop()
+    hunt.session.record("pod", "heartbeat", {"stopped": 1})
+    hunt.session.record("pod", "inventory", {"processes": []})
+    with pytest.raises(LimitExceeded):  # they have a rate too: a forged stream is bounded
+        hunt.session.record("pod", "heartbeat", {"stopped": 1})
+    hunt.drop()
+
+
+def test_the_reserve_holds_what_the_longest_ttl_can_take() -> None:
+    """The inventories of a whole ``MAX_TTL``, each as large as the sensor can print, and the
+    heartbeats of a whole ``MAX_LIFETIME``."""
+    from bladerunner.hunt.session import MAX_LIFETIME, MAX_TTL
+    from bladerunner.podsensor import sensor
+
+    limits = SensorLimits()
+    inventories = MAX_TTL.total_seconds() / sensor.INVENTORY_S
+    heartbeats = MAX_LIFETIME.total_seconds() / sensor.HEARTBEAT_S
+    assert inventories * stored_bytes(sensor.MAX_LINE_BYTES) <= limits.inventory_reserve
+    assert heartbeats * BLOCK_BYTES <= limits.heartbeat_reserve
+
+
+def test_no_envelope_is_larger_than_what_is_charged_for_it(tmp_path: Path) -> None:
+    clock = ManualClock(START, 1000.0)
+    session = HuntSession(
+        SCOPE,
+        TTL,
+        opened_by="alice",
+        open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
+        clock=clock,
+        policy=TEST_POLICY,
+    )
+    name = "br-sensor-hs-0123456789abcdef-4"
+    session.record("s" * 32, "t" * 63, {"pid": 1}, sensor=name)
+    path = max((tmp_path / session.info.session_id / "events").iterdir())
+    event = json.loads(path.read_bytes())
+    payload = len(json.dumps(event["payload"], separators=(",", ":")))
+    # what can still grow: five numbers, which have at most 20 digits more, and two states
+    assert path.stat().st_size - payload + 5 * 20 + 2 * 20 <= EVENT_ENVELOPE_BYTES
 
 
 @pytest.mark.parametrize(
@@ -322,7 +423,7 @@ def test_a_sensors_events_take_no_more_disk_than_its_limit(tmp_path: Path) -> No
         opened_by="alice",
         open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
         clock=clock,
-        limits=SensorLimits(sensor_bytes=limit),
+        limits=small(sensor_bytes=limit),
         policy=TEST_POLICY,
     )
     for n in range(20):
@@ -338,7 +439,7 @@ def test_a_sensors_events_take_no_more_disk_than_its_limit(tmp_path: Path) -> No
 
 def test_a_sensor_stores_up_to_its_bytes_exactly() -> None:
     one = size_of_one()
-    hunt = Hunt(limits=SensorLimits(sensor_bytes=2 * one))
+    hunt = Hunt(limits=small(sensor_bytes=2 * one))
     hunt.record()
     hunt.record()
     hunt.drop()
@@ -351,7 +452,7 @@ def test_a_sensor_stores_up_to_its_bytes_exactly() -> None:
 
 def test_an_event_bigger_than_the_room_left_is_not_stored() -> None:
     one = size_of_one()
-    hunt = Hunt(limits=SensorLimits(sensor_bytes=2 * one))
+    hunt = Hunt(limits=small(sensor_bytes=2 * one))
     hunt.record()
     with pytest.raises(LimitExceeded):
         hunt.session.record("pod", "exec", {"pid": 1, "argv": ["x" * 500] * 10})  # two blocks
@@ -396,9 +497,7 @@ def test_a_drop_after_the_evidence_failed_is_counted_and_not_written() -> None:
             with pytest.raises(EvidenceError):
                 hunt.session.apply(Event.PREPARE, actor="alice")
 
-    hunt = Hunt(
-        limits=SensorLimits(sensor_bytes=one + 10), on_normalized=break_evidence_on_the_second
-    )
+    hunt = Hunt(limits=small(sensor_bytes=one + 10), on_normalized=break_evidence_on_the_second)
     hunt.record()
     written = len(hunt.recorder.events)
     with pytest.raises(LimitExceeded):
@@ -410,7 +509,7 @@ def test_a_drop_after_the_evidence_failed_is_counted_and_not_written() -> None:
 
 def test_concurrent_records_never_go_over_the_bytes() -> None:
     one = size_of_one()
-    hunt = Hunt(limits=SensorLimits(sensor_bytes=10 * one))
+    hunt = Hunt(limits=small(sensor_bytes=10 * one))
     threads, each = 8, 5
     barrier = threading.Barrier(threads)
     outcomes: list[str] = []
@@ -594,7 +693,7 @@ def test_rotating_source_names_write_a_bounded_number_of_files(tmp_path: Path) -
 
 
 def test_a_checkpoint_writes_the_pending_reports_before_it_reads_the_head() -> None:
-    hunt = Hunt(limits=SensorLimits(sensor_bytes=size_of_one()))
+    hunt = Hunt(limits=small(sensor_bytes=size_of_one()))
     hunt.record()
     hunt.drop()
     hunt.later(10)
