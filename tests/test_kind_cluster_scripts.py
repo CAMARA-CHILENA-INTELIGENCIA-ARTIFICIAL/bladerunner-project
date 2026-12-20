@@ -309,6 +309,26 @@ def test_up_prunes_the_controller_configs_of_earlier_contents() -> None:
     assert set(loop.group(1).split()) == set(build_images.CONFIGS)
 
 
+def test_up_takes_back_the_granters_token_right_when_cchia_is_off(tmp_path: Path) -> None:
+    """An apply prunes nothing: going from on to off must delete what the component added, and the
+    static CCHIA Role of an older deployment goes either way (ADR-017 amendment 2)."""
+    text = "\n".join(_up_lines())
+    apply_at = text.index('-f "$(native "$work/bladerunner-system.yaml")"')
+    start = text.index('if [[ "${CCHIA:-off}" == off ]]; then')
+    end = text.index("\nfi", start) + len("\nfi")
+    assert apply_at < start < text.index("rollout restart")
+    token = "delete role,rolebinding bladerunner-granter-cchia-token --ignore-not-found"
+    for value, deleted in (("", True), ("off", True), ("on", False)):
+        script = f'k() {{ echo "$*"; }}\nCCHIA="{value}"\n{text[start:end]}\n'
+        done = subprocess.run(
+            [_bash(), "-euo", "pipefail", "-c", script], capture_output=True, text=True, check=True
+        )
+        assert done.stdout.strip() == (f"-n bladerunner-system {token}" if deleted else "")
+    read = "delete role,rolebinding bladerunner-cchia-read --ignore-not-found"
+    assert text.index(read) > apply_at
+    assert "^(observe|contain|cchia)$" in text  # a session open with CCHIA on stops no up.sh
+
+
 def test_up_fails_unless_the_three_admission_policy_bindings_deny() -> None:
     """With a policy binding missing, the granter can bind itself
     anything and the controller can attach anything. After applying the manifests, up.sh reads
