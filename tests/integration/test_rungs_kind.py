@@ -465,6 +465,7 @@ class Hunt:
         )
         decision = engine.decide(engine.propose(proposal).proposal_id)
         result = engine.execute(decision)
+        self.decision = decision
         return result, engine.verify(decision)
 
     def events(self, session_id: str) -> list[dict[str, Any]]:

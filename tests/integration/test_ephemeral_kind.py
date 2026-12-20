@@ -37,6 +37,7 @@ from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.loader import Policy, load_policy
 from tests.integration.cluster import AGENTS, ROOT, SYSTEM, Cluster, fresh_benign_agent
 from tests.integration.conftest import Pods
+from tests.integration.contain import exec_on_node
 from tests.integration.test_session_rolebinding_kind import Engine
 from tests.test_engine_sessions import FINGERPRINT
 
@@ -225,11 +226,10 @@ def _abort(cluster: Cluster, session_id: str) -> None:
 
 
 def _signal(cluster: Cluster, name: str, session_id: str, signal: int) -> str:
-    """Send ``signal`` to the pod's sensor; the sensor's pid. The exec must end with 0."""
-    done = cluster.kubectl(
-        "exec", "-n", AGENTS, name, "-c", ephemeral.sensor_name(session_id), "--",
-        SENSOR_PYTHON, "-I", "-c", _SIGNAL, str(signal),
-    )  # fmt: skip
+    """Send ``signal`` to the pod's sensor; the sensor's pid. The exec must end with 0. From the
+    node: no ``kubectl exec`` reaches our containers (``bladerunner-reserved-exec``)."""
+    sensor = ephemeral.sensor_name(session_id)
+    done = exec_on_node(cluster, name, sensor, SENSOR_PYTHON, "-I", "-c", _SIGNAL, str(signal))
     pid = done.stdout.strip()
     assert pid.isdigit(), f"the sensor process was not found: {done.stdout!r}"
     return pid
@@ -257,17 +257,18 @@ def _sensor_running(cluster: Cluster, pods: Pods, prefix: str) -> tuple[str, str
 
 def test_an_exec_in_the_sensor_container_dies_with_the_sensor(cluster: Cluster, pods: Pods) -> None:
     """The sensor is the main process of its ephemeral container: when it dies, the runtime kills
-    every other process of that container with SIGKILL, a ``kubectl exec`` in it included. An exec
-    that outlives the sensor by 2 s therefore ends with 137 and says nothing. This is why the
+    every other process of that container with SIGKILL, an exec in it included. An exec that
+    outlives the sensor by 2 s therefore ends with 137 and says nothing. This is why the
     tests signal the sensor from a process that is no longer the exec's (``_SIGNAL``)."""
     name, session_id = _sensor_running(cluster, pods, "it-exec")
     try:
-        done = cluster.kubectl(
-            "exec", "-n", AGENTS, name, "-c", ephemeral.sensor_name(session_id), "--",
+        done = exec_on_node(
+            cluster, name, ephemeral.sensor_name(session_id),
             SENSOR_PYTHON, "-I", "-c", _KILL_THEN_WAIT, str(SIGKILL),
             check=False,
         )  # fmt: skip
-        assert done.returncode == 137, (done.returncode, done.stdout, done.stderr)
+        assert done.returncode != 0, (done.returncode, done.stdout, done.stderr)
+        assert "137" in done.stderr, (done.returncode, done.stdout, done.stderr)
         assert "outlived" not in done.stdout
     finally:
         _abort(cluster, session_id)
@@ -529,8 +530,8 @@ _NO_SUCH = ("executable file not found", "no such file or directory")
 
 
 def test_the_running_sensor_has_no_shell(cluster: Cluster, pods: Pods) -> None:
-    """``kubectl exec`` of any shell in the attached sensor container fails because there is
-    none; an exec of the image's own interpreter works, so it is not the exec that is refused."""
+    """An exec of any shell in the attached sensor container, from the node, fails because there
+    is none; one of the image's own interpreter works, so it is not the exec that is refused."""
     name = f"it-e4-shell-{secrets.token_hex(3)}"
     pods.create(name)
     _until(lambda: _running(pods, name), 120, "the agent pod to run")
@@ -544,15 +545,12 @@ def test_the_running_sensor_has_no_shell(cluster: Cluster, pods: Pods) -> None:
             90,
             "the sensor to run",
         )
-        works = cluster.kubectl(
-            "exec", "-n", AGENTS, name, "-c", sensor, "--",
-            SENSOR_PYTHON, "-I", "-c", "print('exec works')",
-        )  # fmt: skip
+        works = exec_on_node(
+            cluster, name, sensor, SENSOR_PYTHON, "-I", "-c", "print('exec works')"
+        )
         assert works.stdout.strip() == "exec works"
         for shell in SHELLS:
-            done = cluster.kubectl(
-                "exec", "-n", AGENTS, name, "-c", sensor, "--", shell, "-c", "true", check=False
-            )  # fmt: skip
+            done = exec_on_node(cluster, name, sensor, shell, "-c", "true", check=False)
             said = (done.stdout + done.stderr).lower()
             assert done.returncode != 0, shell
             assert any(reason in said for reason in _NO_SUCH), (shell, said)

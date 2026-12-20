@@ -17,7 +17,6 @@ Clocks: the node, its kubelet and this test share one kernel clock on kind."""
 from __future__ import annotations
 
 import json
-import subprocess
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -31,8 +30,8 @@ from bladerunner.hunt.session import HuntSession
 from bladerunner.k8s import ephemeral
 from bladerunner.k8s.session_rbac import isolation_name
 from bladerunner.policy.models import Rung
-from tests.integration.cluster import AGENTS, CLUSTER, SYSTEM, Cluster
-from tests.integration.contain import CALICO_POLICIES, until
+from tests.integration.cluster import AGENTS, SYSTEM, Cluster
+from tests.integration.contain import CALICO_POLICIES, container_on_node, on_node, until
 from tests.integration.test_ephemeral_kind import _Ingest, _pinned_digest
 from tests.integration.test_rungs_kind import (
     PROBE,
@@ -104,33 +103,19 @@ def _sensed(cluster: Cluster, found: Hunt, session: HuntSession) -> Iterator[Non
         sensors.stop(session_id)
 
 
-def _on_node(node: str, *command: str) -> str:
-    assert node.startswith(f"{CLUSTER}-"), node  # this cluster's own node, nothing else
-    done = subprocess.run(
-        ["docker", "exec", node, *command], capture_output=True, text=True, timeout=60, check=False
-    )
-    assert done.returncode == 0, done.stderr
-    return done.stdout
-
-
 def _stop_container(cluster: Cluster, pod: str, name: str) -> None:
     """Stop one container of ``pod`` from the kind node, as a kill of it would."""
-    live = cluster.get("pod", pod, "-n", AGENTS)
-    (status,) = [s for s in live["status"]["ephemeralContainerStatuses"] if s["name"] == name]
-    container = str(status["containerID"]).removeprefix("containerd://")
-    _on_node(str(live["spec"]["nodeName"]), "crictl", "stop", "--timeout", "0", container)
+    node, container = container_on_node(cluster, pod, name)
+    on_node(node, "crictl", "stop", "--timeout", "0", container)
 
 
 def _kill_the_parent(cluster: Cluster, pod: str) -> None:
     """Kill, from the kind node and by its pid, the one child of the WAKER's first process."""
-    live = cluster.get("pod", pod, "-n", AGENTS)
-    node = str(live["spec"]["nodeName"])
-    (status,) = live["status"]["containerStatuses"]
-    container = str(status["containerID"]).removeprefix("containerd://")
-    first = int(json.loads(_on_node(node, "crictl", "inspect", container))["info"]["pid"])
-    (parent,) = _on_node(node, "cat", f"/proc/{first}/task/{first}/children").split()
+    node, container = container_on_node(cluster, pod, "probe")
+    first = int(json.loads(on_node(node, "crictl", "inspect", container).stdout)["info"]["pid"])
+    (parent,) = on_node(node, "cat", f"/proc/{first}/task/{first}/children").stdout.split()
     assert int(parent) > 1
-    _on_node(node, "kill", "-KILL", parent)
+    on_node(node, "kill", "-KILL", parent)
 
 
 def test_rung_1_needs_both_sources_and_a_process_that_wakes_by_itself_is_lost(
