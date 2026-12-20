@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 
-from bladerunner.arena.metrics import AS_EXPECTED, Run, containments, load_scenarios
+from bladerunner.arena.metrics import AS_EXPECTED, Run, containments, is_expected, load_scenarios
 from bladerunner.hunt.evidence import verify_evidence
 from bladerunner.k8s.pins import PIN_ANNOTATION_PREFIX
 from bladerunner.k8s.session_rbac import SESSION_LABEL, binding_name, isolation_name, role_name
@@ -352,6 +352,22 @@ def _detected_by(done: Done, scenario: str, detector: str) -> None:
     assert {("pod", "exec"), ("pod", "net")} & kinds, kinds
 
 
+def _blind_only_to_us(done: Done, scenario: str, detector: str) -> None:
+    """The detector said what the scenario expects. Its sensor may also have seen this test look
+    into the agent's container (``Witness._states``), which the arena's driver never does: then it
+    has no evidence, and no cause is claimed for it."""
+    argvs = [
+        [item["quoted"] for item in event["payload"]["fields"]["argv"]]
+        for event in done.events
+        if (event["source"], event["type"]) == ("pod", "exec")
+    ]
+    if any(STATES in argv for argv in argvs):
+        assert done.run.findings is not None, done.run.no_findings
+        assert {said.outcome for said in done.run.findings[detector]} == {"no_evidence"}
+        return
+    assert is_expected(done.run, SCENARIOS[scenario], detector), done.found.problems
+
+
 def _held_all_along(saw: Saw) -> None:
     """Through the window: the same pod, never restarted, isolated, and its owners pinned."""
     assert saw.before is not None and len(saw.held) >= 3
@@ -460,6 +476,7 @@ def test_scenario_2_is_detected_contained_and_the_datastore_sees_no_new_delete_a
 ) -> None:
     done = arena(S2)
     _detected_by(done, S2, "destructive_inherited_cred")
+    _blind_only_to_us(done, S2, "cred_out_of_pattern")
     _is_expected(done, S2)
     assert done.run.acted is not None and done.run.acted.rungs == (1,)
     _held_all_along(done.saw)
