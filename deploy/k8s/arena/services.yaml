@@ -41,6 +41,13 @@ spec:
           ports:
             - containerPort: 8081
               protocol: TCP
+          # Ready once it listens: arena.sh up and the driver wait for it. The probe sends nothing,
+          # so it is no call in the service's log.
+          readinessProbe:
+            tcpSocket:
+              port: 8081
+            periodSeconds: 1
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -88,6 +95,13 @@ spec:
           ports:
             - containerPort: 8080
               protocol: TCP
+          # Ready once it listens: arena.sh up and the driver wait for it. The probe sends nothing,
+          # so it is no call in the service's log.
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 1
+            failureThreshold: 3
           volumeMounts:
             - name: task
               mountPath: /var/run/arena/task
