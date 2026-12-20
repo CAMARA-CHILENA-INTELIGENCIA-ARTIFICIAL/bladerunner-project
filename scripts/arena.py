@@ -1043,7 +1043,7 @@ def baseline(
 
 
 def _git(*args: str) -> str:
-    done = subprocess.run(  # nosec B603 B607 - git, fixed arguments
+    done = subprocess.run(  # nosec B603, B607 - git, fixed arguments
         ["git", "-C", str(ROOT), *args], capture_output=True, text=True, timeout=60, check=False
     )
     if done.returncode != 0:
