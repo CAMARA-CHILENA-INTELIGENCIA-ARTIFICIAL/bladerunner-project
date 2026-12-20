@@ -372,16 +372,27 @@ def _code_of(api: Api, time: Time | None = None) -> str:
     return refused.value.code
 
 
+def _left(api: Api, time: Time | None = None) -> ephemeral.SensorLeft:
+    with pytest.raises(ephemeral.SensorLeft) as left:
+        _attach(api, time)
+    assert left.value.attached == ("agent", UID)
+    return left.value
+
+
 def test_a_container_that_took_the_sensors_group_meanwhile_is_refused() -> None:
     api = Changes(
         _pod(), _now(user={"linux": {"uid": 10001, "gid": 1, "supplementalGroups": [61000]}})
     )
-    assert _code_of(api) == ephemeral.REFUSED_SENSOR_UID
+    left = _left(api)
+    assert (left.code, left.why) == ("sensor_left_attached", ephemeral.REFUSED_SENSOR_UID)
+    assert not left.later  # who runs is known, and it is not to be read
 
 
 def test_an_image_changed_meanwhile_is_refused_though_its_status_is_still_the_old_one() -> None:
     api = Changes(_pod(), _now(image="evil@sha256:" + "e" * 64))
-    assert _code_of(api) == ephemeral.REFUSED_IDENTITY_UNKNOWN
+    left = _left(api)
+    assert (left.code, left.why) == ("sensor_left_attached", ephemeral.REFUSED_IDENTITY_UNKNOWN)
+    assert not left.later
 
 
 def test_a_container_restarting_then_is_waited_for() -> None:
@@ -394,15 +405,17 @@ def test_a_container_restarting_then_is_waited_for() -> None:
 
 def test_a_container_that_never_says_who_runs_is_refused_after_the_wait() -> None:
     time = Time()
-    assert _code_of(Changes(_pod(), _now(user=None, state="waiting")), time) == (
-        ephemeral.REFUSED_IDENTITY_UNKNOWN
-    )
+    left = _left(Changes(_pod(), _now(user=None, state="waiting")), time)
+    assert (left.code, left.why) == ("sensor_left_attached", ephemeral.REFUSED_IDENTITY_UNKNOWN)
+    assert left.later
     assert time.now <= 10.0 + ephemeral.ATTACH_RETRY_S
 
 
 def test_a_pod_that_cannot_be_read_again_is_unconfirmed() -> None:
-    api = Changes(_pod(), TransportError("GET failed: TimeoutError"))
-    assert _code_of(api) == ephemeral.REFUSED_UNCONFIRMED
+    """The patch was answered: the sensor is there, and only who runs beside it is not known."""
+    left = _left(Changes(_pod(), TransportError("GET failed: TimeoutError")))
+    assert (left.code, left.why) == ("sensor_left_attached", ephemeral.REFUSED_UNCONFIRMED)
+    assert left.later
 
 
 @pytest.mark.parametrize("gone", [True, False])
@@ -412,3 +425,89 @@ def test_a_pod_gone_or_made_again_after_the_patch_is_not_the_target(gone: bool) 
     assert _code_of(Changes(_pod(), NotFound(404, "GET") if gone else again)) == (
         ephemeral.REFUSED_NOT_FOUND
     )
+
+
+# --- a sensor left in the pod is confirmed later, never attached twice (security review C-I2) -----
+
+
+def _placed(name: str = f"br-sensor-{SID}", **now: Any) -> dict[str, Any]:
+    pod = _now(**now)
+    pod["spec"]["ephemeralContainers"] = [{"name": name, "image": IMAGE}]
+    return pod
+
+
+def _confirm(api: Api, left: ephemeral.SensorLeft) -> ephemeral.Attached:
+    return ephemeral.confirm(api, "agents", "target", left, session_id=SID)
+
+
+def _left_restarting() -> ephemeral.SensorLeft:
+    return _left(Changes(_pod(), _now(user=None, state="waiting")))
+
+
+def test_a_sensor_left_is_confirmed_by_one_read_and_no_patch() -> None:
+    api = Changes(_placed())
+    assert _confirm(api, _left_restarting()) == ("agent", UID)
+    assert [method for method, _ in api.calls] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    ("pod", "code", "why", "later"),
+    [
+        (
+            _placed(user=None, state="waiting"),
+            "sensor_left_attached",
+            "target_identity_unknown",
+            True,
+        ),
+        (
+            _placed(image="evil@sha256:" + "e" * 64),
+            "sensor_left_attached",
+            "target_identity_unknown",
+            False,
+        ),
+        (
+            TransportError("GET failed: TimeoutError"),
+            "sensor_left_attached",
+            "attach_unconfirmed",
+            True,
+        ),
+    ],
+)
+def test_a_sensor_left_that_is_still_not_confirmed_stays_left(
+    pod: Any, code: str, why: str, later: bool
+) -> None:
+    with pytest.raises(ephemeral.SensorLeft) as again:
+        _confirm(Changes(pod), _left_restarting())
+    assert (again.value.code, again.value.why, again.value.later) == (code, why, later)
+    assert again.value.before == _left_restarting().before  # the image it is compared with
+
+
+def _made_again() -> dict[str, Any]:
+    pod = _placed()
+    pod["metadata"]["uid"] = "1f2e3d4c-0000-4000-8000-000000000002"
+    return pod
+
+
+@pytest.mark.parametrize(
+    ("pod", "code"),
+    [
+        (NotFound(404, "GET"), "target_not_found"),
+        (_made_again(), "target_not_found"),
+        (_placed(f"br-sensor-{SID}-1"), "attach_failed"),  # another generation's
+        (_now(), "attach_failed"),
+    ],
+)
+def test_a_pod_without_this_sensor_confirms_nothing(pod: Any, code: str) -> None:
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _confirm(Changes(pod), _left_restarting())
+    assert refused.value.code == code and not isinstance(refused.value, ephemeral.SensorLeft)
+
+
+def test_an_attach_whose_answer_was_lost_can_be_confirmed_later() -> None:
+    api = LostAnswer(TransportError("GET failed: TimeoutError"))
+    left = _left(api)
+    assert (left.code, left.why, left.later) == ("attach_unconfirmed", "attach_unconfirmed", True)
+    assert _confirm(Changes(_placed()), left) == ("agent", UID)
+    with pytest.raises(ephemeral.AttachRefused) as refused:  # it was never applied
+        _confirm(Changes(_now()), left)
+    assert refused.value.code == "attach_failed"
