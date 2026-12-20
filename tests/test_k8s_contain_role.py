@@ -168,6 +168,7 @@ def test_the_scope_answers_names_and_uids() -> None:
         "deployment": {"name": DEPLOY.name, "uid": DEPLOY.uid},
         "hpa": {"name": HPA.name, "uid": HPA.uid},
         "isolation_policy": f"br-{SESSION}-isolate",
+        "gitops": {"deployment": "no_sign_of_flux", "hpa": "no_sign_of_flux"},
     }
     assert ContainScope(pod=POD).answer(SESSION)["deployment"] is None
 

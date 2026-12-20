@@ -182,7 +182,10 @@ def read_containment_answer(answer: object) -> tuple[bool, str, Reading | None]:
     return answer["ok"], answer["detail"], reading
 
 
-_SCOPE_KEYS: Final = frozenset({"pod", "replicaset", "deployment", "hpa", "isolation_policy"})
+_SCOPE_KEYS: Final = frozenset(
+    {"pod", "replicaset", "deployment", "hpa", "isolation_policy", "gitops"}
+)
+_GITOPS: Final = frozenset({"gitops_object_held", "no_sign_of_flux"})  # k8s.gitops
 _OBJECT_NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _OBJECT_UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
 _ISOLATION: Final = re.compile(r"^br-hs-[0-9a-f]{16}-isolate$")
@@ -208,7 +211,8 @@ def read_grant_answer(
 ) -> tuple[bool, str, dict[str, object] | None, dict[str, object] | None, str | None]:
     """``(ok, detail, scope, isolation, cchia)`` of a granter's answer, or ``ValueError``. Only a grant
     that was made carries a scope (ADR-015 item 5): the target pod, its ReplicaSet, Deployment and
-    HPA (each a name and a uid, or None) and the session's isolation policy. Only an ok carries
+    HPA (each a name and a uid, or None), the session's isolation policy and whether an action would
+    hold the Deployment and the HPA against Flux (ADR-016 item 8). Only an ok carries
     the form of the isolation (ADR-016 item 2): ``wide`` with the hash, or ``narrow`` with the
     reason (``policy.isolation.IsolationChoice``). ``cchia`` is the code of how CCHIA's own rights
     went (ADR-017 item 2), with an ok or without it."""
@@ -240,6 +244,14 @@ def read_grant_answer(
     for key in ("replicaset", "deployment", "hpa"):
         read[key] = _named(scope[key], optional=True)
     read["isolation_policy"] = policy
+    flux = scope["gitops"]
+    if (
+        type(flux) is not dict
+        or set(flux) != {key for key in ("deployment", "hpa") if read[key] is not None}
+        or any(type(code) is not str or code not in _GITOPS for code in flux.values())
+    ):
+        raise ValueError("what the scope says of Flux is malformed")
+    read["gitops"] = dict(flux)
     return True, answer["detail"], read, isolation, cchia
 
 

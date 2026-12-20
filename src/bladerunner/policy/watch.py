@@ -15,6 +15,10 @@ again (``look``: one reading, judged now) and this module says what has to be wr
   evidence, and the last one says it is the last; losses do not count. What a look could not
   verify (``doubts``) reaches the session all the same: it cannot close as contained on it.
 
+Once more besides: whether the pins of the objects that Flux manages still hold, at the first
+reading after the policy's ``gitops_reverify_s``, when Flux has usually reconciled them
+(ADR-016 item 8).
+
 A suspension that was lost is never held again by a later look: its baseline is gone. Only another
 action that is verified is. What a signed release undid (``released``) is not watched any more, and
 neither its loss nor its return is news; what a partial one left in place still is. The parts are cited by the decision that verified each."""
@@ -24,6 +28,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Final
 
 from bladerunner.policy.checker import (
@@ -35,7 +40,7 @@ from bladerunner.policy.checker import (
     Baseline,
     ContainmentCheck,
 )
-from bladerunner.policy.containment import GONE, OPEN
+from bladerunner.policy.containment import GONE, OPEN, PINNED
 
 ISOLATION: Final = "isolation"
 SUSPENSION: Final = "suspension"
@@ -46,6 +51,9 @@ PINNED_OBJECT_GONE: Final = "pinned_object_gone"
 MAX_CHANGES: Final = 200
 # k8s.pins.PINNED, the notes of a pin in place; a test keeps both equal.
 _PIN_NOTE: Final = re.compile(r"^(deployment|hpa)_(pinned|pin_present)\Z")
+
+# What a pin says of the Flux annotation (k8s.gitops): whichever it is, Flux manages the object.
+_FLUX_NOTE: Final = re.compile(r"^(deployment|hpa)_gitops_(held|already_held|not_held)\Z")
 
 
 @dataclass(frozen=True)
@@ -70,7 +78,11 @@ class Loss:
 
 def pins_of(notes: Sequence[str]) -> frozenset[str]:
     """The objects the actuator said it left pinned."""
-    found = (_PIN_NOTE.match(note) for note in notes if type(note) is str)
+    return _named(_PIN_NOTE, notes)
+
+
+def _named(pattern: re.Pattern[str], notes: Sequence[str]) -> frozenset[str]:
+    found = (pattern.match(note) for note in notes if type(note) is str)
     return frozenset(match.group(1) for match in found if match is not None)
 
 
@@ -95,13 +107,20 @@ class Watch:
     """What is watched, and what was already written. One thread at a time uses it."""
 
     def __init__(
-        self, cited: Cited, check: ContainmentCheck, notes: Sequence[str], suspended: bool
+        self,
+        cited: Cited,
+        check: ContainmentCheck,
+        notes: Sequence[str],
+        suspended: bool,
+        now: float = 0.0,
     ) -> None:
         self.isolation = cited
         self.isolated = True  # until a release undid the isolation
         self.suspension: Cited | None = cited if suspended else None
         self.baseline: Baseline | None = check.baseline if suspended else None
         self.pins: dict[str, Cited] = dict.fromkeys(pins_of(notes), cited)
+        # The pins of what Flux manages, and since when: looked at once more, later.
+        self._flux = dict.fromkeys(pins_of(notes) & _named(_FLUX_NOTE, notes), now)
         self._written: set[tuple[str, str, str | None]] = set()
         self._said = _said(check, suspended)
         self._changes = 0
@@ -118,6 +137,7 @@ class Watch:
             cause for cause in earlier._written if cause[0] == PIN and cause[2] not in self.pins
         }
         self.pins = {**earlier.pins, **self.pins}
+        self._flux = {**earlier._flux, **self._flux}
         self._changes = earlier._changes
 
     def released(self, lifted: frozenset[str], pins: Sequence[str]) -> None:
@@ -128,6 +148,7 @@ class Watch:
             self.suspension = self.baseline = None
             self._said = replace(self._said, suspension=None)
         self.pins = {name: cited for name, cited in self.pins.items() if name not in pins}
+        self._flux = {}  # the release takes the annotation away before any pin
 
     @property
     def anything(self) -> bool:
@@ -181,6 +202,28 @@ class Watch:
             or (now.suspension != self._said.suspension and SUSPENSION not in told)
             or (self.isolated and now.facts != self._said.facts and not losses)
         )
+
+    def flux(
+        self, check: ContainmentCheck, now: float, after: timedelta
+    ) -> dict[str, object] | None:
+        """Whether the pins of what Flux manages hold, once ``after`` passed since the last of
+        them; None before that, with nothing to say, or while a pin could not be read."""
+        if not self._flux or check.reading is None:
+            return None
+        waited = now - max(self._flux.values())
+        read = {"deployment": check.reading.deployment_pin, "hpa": check.reading.hpa_pin}
+        states = {name: read[name] for name in sorted(self._flux)}
+        if waited < after.total_seconds() or not set(states.values()) <= {PINNED, OPEN, GONE}:
+            return None
+        return {
+            "after_s": int(waited),
+            "held": [name for name, state in states.items() if state == PINNED],
+            "not_held": [name for name, state in states.items() if state != PINNED],
+        }
+
+    def flux_said(self) -> None:
+        """What ``flux`` answered is in the evidence: it is not said again."""
+        self._flux = {}
 
     @property
     def last_change(self) -> bool:

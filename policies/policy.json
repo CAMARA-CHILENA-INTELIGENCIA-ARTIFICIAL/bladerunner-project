@@ -15,5 +15,6 @@
   "two_person_rungs": [4],
   "approval_validity_s": 600,
   "deadlines": {"containing_s": 600, "verifying_s": 600},
-  "max_ttl_extensions": 4
+  "max_ttl_extensions": 4,
+  "gitops_reverify_s": 120
 }

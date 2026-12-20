@@ -23,6 +23,7 @@ SCOPE: dict[str, Any] = {
     "deployment": {"name": "agent", "uid": "2b5e7f9a-1111"},
     "hpa": None,
     "isolation_policy": f"br-{S1}-isolate",
+    "gitops": {"deployment": "gitops_object_held"},
 }
 
 
@@ -92,6 +93,7 @@ def _with(**changes: object) -> dict[str, Any]:
         "x",
         _with(extra=1),
         {k: v for k, v in SCOPE.items() if k != "hpa"},
+        {k: v for k, v in SCOPE.items() if k != "gitops"},
         _with(pod=None),
         _with(pod={"name": "Bad Name", "uid": "1"}),
         _with(pod={"name": "agent-0", "uid": "1", "more": "x"}),

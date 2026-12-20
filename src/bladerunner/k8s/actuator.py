@@ -583,6 +583,8 @@ def _pins(order: Order, cluster: ScopedCluster) -> tuple[str, ...]:
             notes.append(prior)
         if result.scale is not None:
             notes.append(result.scale)
+        if result.gitops is not None:
+            notes.append(result.gitops)
         if pin is pin_verbs.pin_hpa:
             scale_pinned = result.pinned or result.code == pin_verbs.HPA_PIN_NOT_APPLICABLE
     if not scale_pinned:

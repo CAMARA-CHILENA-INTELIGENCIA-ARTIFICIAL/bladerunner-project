@@ -18,7 +18,8 @@ verifier runs outside it, and the release is taken under the lock again only if 
   never gives a prior value. A pin whose prior value nobody recorded has none, and the plan says
   which of them may be there all the same (``uncertain``): a suspension whose answer was lost, or
   does not say what that pin did. While one is, an object found already held is no prior value: it
-  may be our own pin.
+  may be our own pin. The same answers say on which objects the Flux annotation is ours (``gitops``):
+  one that was there before is never removed.
 * **A close that cuts a release** (an abort, the TTL) writes ``release_partial`` with ``known:
   false`` before ``containment_active``: any of it may be undone, so nothing is listed as verified.
 * ``engine_released`` writes how it ended. ``containment_released`` only if every one of
@@ -65,7 +66,7 @@ RELEASE_TYPES: Final = (
     "release_rechecked",
 )
 # In this order: the agent resumes while it is still isolated, and one step opens the network.
-RELEASE_STEPS: Final = ("resume", "policy", "label", "deployment", "hpa")
+RELEASE_STEPS: Final = ("resume", "policy", "label", "gitops", "deployment", "hpa")
 # Why a release was refused, besides the codes the engine gives and the verifier's own.
 SESSION_CLOSED: Final = "session_closed"
 NOT_RELEASABLE: Final = "not_releasable"  # detail: the state
@@ -83,6 +84,7 @@ RELEASE_PARTIAL: Final = "release_partial"
 
 _PINS: Final = ("deployment", "hpa")
 _PRIOR: Final = re.compile(r"(deployment|hpa)_prior_[a-z_]{1,48}")
+_GITOPS: Final = re.compile(r"(deployment|hpa)_gitops_held")  # ours: ``k8s.gitops``
 _SCALE: Final = re.compile(r"(deployment)_replicas_\d+|(hpa)_bounds_\d+_\d+")
 _HELD_BEFORE: Final = re.compile(
     r"deployment_prior_paused|hpa_prior_\w*_disabled\w*"
@@ -107,6 +109,7 @@ class ReleasePlan:
     deployment: str | None  # the note of the prior value, None when none is known
     hpa: str | None
     uncertain: tuple[str, ...] = ()  # pins that may be in place though no answer says so
+    gitops: tuple[str, ...] = ()  # the objects whose Flux annotation is ours
 
 
 class _Release:
@@ -119,6 +122,7 @@ class _Release:
     _signal: bool = False
     _priors: Mapping[str, str] = {}
     _uncertain: frozenset[str] = frozenset()
+    _gitops: frozenset[str] = frozenset()
     _scales: Mapping[str, str] = {}  # the replicas and the bounds the first pins found
     _contained: TargetRef | None = None  # what the first action of the containment was applied to
 
@@ -313,6 +317,7 @@ class _Release:
             found.setdefault(prior.group(1), note)
         self._priors = found
         self._scales = {**_scales(notes), **self._scales}
+        self._gitops |= {m.group(1) for m in map(_GITOPS.fullmatch, notes) if m is not None}
         if signal is not None:  # a suspension, the only action that pins
             for pin in _PINS:
                 if not any(f"{pin}_{code}" in notes for code in _NOT_PINNED):
@@ -368,6 +373,7 @@ class _Release:
             self._priors.get("deployment"),
             self._priors.get("hpa"),
             tuple(pin for pin in _PINS if pin in self._uncertain),
+            tuple(pin for pin in _PINS if pin in self._gitops),
         )
         head = json.loads(approval.payload)["evidence"]  # canonical and checked by the verifier
         started = {
@@ -381,6 +387,7 @@ class _Release:
             "signal": plan.signal,
             "priors": {pin: self._priors.get(pin) for pin in _PINS},
             "uncertain": list(plan.uncertain),
+            "gitops": list(plan.gitops),
             "scales": dict(self._scales),
         }
         self._advance(Event.RELEASE, actor, release_id, extra={"release_id": release_id})
@@ -434,6 +441,8 @@ class _Release:
             self._priors = {p: note for p, note in self._priors.items() if p not in finished}
             self._scales = {p: note for p, note in self._scales.items() if p not in finished}
             self._uncertain -= set(finished)
+            if "gitops" in finished:
+                self._gitops = frozenset()
         if complete:
             untouched = [e for e in self._containment if e["decision_id"] not in self._touched]
             self._containment, self._touched = untouched, frozenset()

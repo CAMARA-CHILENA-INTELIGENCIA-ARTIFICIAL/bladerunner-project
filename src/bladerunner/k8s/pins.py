@@ -61,6 +61,12 @@ had that direction so.
 (``PinResult.scale``) and the release tells ``note`` what it finds, so the evidence says if someone
 changed it meanwhile.
 
+**The Flux annotation** (``k8s.gitops``, ADR-016 item 8) goes in the pin's own patch, on an object
+with Flux's labels that has none: ``PinResult.gitops`` says whether it is ours. ``release_gitops``
+removes it from both objects before any pin is undone, only where the evidence says it is ours and
+it still has our value. One that may be ours or its owner's (``uncertain``, on an object with
+Flux's labels) is ``gitops_release_prior_unknown``, not done. Flux is not waited for.
+
 **What the API answers is a code**, never an exception: a 404 of the verb's own object (the
 Deployment or the HPA it pins or releases; the pod, for the ReplicaSet's declaration) is
 ``*_not_applicable``, and a 404 of any other object of the scope, which the check of
@@ -87,6 +93,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final, TypeGuard, TypeVar
 
+from bladerunner.k8s import gitops
 from bladerunner.k8s.client import ApiError, Conflict, Forbidden, KubeError, Unprocessable
 from bladerunner.k8s.contain import (
     PART_DEPLOYMENT,
@@ -188,11 +195,13 @@ class PinResult:
     """A pin's code and the prior value it recorded: a boolean for the Deployment, the
     ``selectPolicy`` of each direction for the HPA (``{}`` when it had no behaviour), ``None``
     when no prior value is known. ``scale`` is the code of the replicas or bounds a pin that wrote
-    found, for the evidence."""
+    found, for the evidence; ``gitops``, what it says of the Flux annotation, on an object with the
+    labels of Flux."""
 
     code: str
     prior: Prior
     scale: str | None = field(default=None, compare=False)
+    gitops: str | None = field(default=None, compare=False)
 
     @property
     def pinned(self) -> bool:
@@ -300,6 +309,11 @@ def _undone(
     return unverified if maybe else failed
 
 
+def _gitops(pin: str, before: dict[str, Any], after: dict[str, Any]) -> str | None:
+    code = gitops.held_code(before, after)
+    return None if code is None else f"{pin}_{code}"
+
+
 def _unnoted(code: str) -> None:
     del code
 
@@ -384,11 +398,12 @@ def pin_deployment(cluster: ScopedCluster, session_id: str) -> PinResult:
                 },
                 {"op": "add", "path": "/spec/paused", "value": True},
                 *_record_ops(found, key, value),
+                *gitops.hold_ops(found),
             ]
         )
         held = _paused(answer) is True and _record(answer, key) == value
         code = DEPLOYMENT_PINNED if held else DEPLOYMENT_PIN_UNVERIFIED
-        return PinResult(code, current, _replicas(found))
+        return PinResult(code, current, _replicas(found), _gitops("deployment", found, answer))
 
     return _answered(
         once,
@@ -583,9 +598,10 @@ def pin_hpa(cluster: ScopedCluster, session_id: str) -> PinResult:
                 {"op": "replace", "path": _select(d), "value": DISABLED} for d in _DIRECTIONS
             ]
             ops = [*tests, *pins]
-        answer = cluster.patch_hpa([*ops, *_record_ops(found, key, value)])
+        answer = cluster.patch_hpa([*ops, *_record_ops(found, key, value), *gitops.hold_ops(found)])
         held = _hpa_pinned(answer) and _record(answer, key) == value
-        return PinResult(HPA_PINNED if held else HPA_PIN_UNVERIFIED, recorded, _bounds(found))
+        code = HPA_PINNED if held else HPA_PIN_UNVERIFIED
+        return PinResult(code, recorded, _bounds(found), _gitops("hpa", found, answer))
 
     return _answered(
         once,
@@ -658,6 +674,50 @@ def release_hpa(
 
     return _undone(
         once, PART_HPA, HPA_RELEASE_NOT_APPLICABLE, HPA_RELEASE_FAILED, HPA_RELEASE_UNVERIFIED
+    )
+
+
+# --- the Flux annotation ---------------------------------------------------------------------
+
+GITOPS_RELEASED: Final = "gitops_released"
+GITOPS_ABSENT: Final = "gitops_absent"
+GITOPS_CHANGED: Final = "gitops_changed"  # another value than ours, left as it is
+GITOPS_NOT_NEEDED: Final = "gitops_not_needed"  # none of ours
+GITOPS_NOT_APPLICABLE: Final = "gitops_release_not_applicable"  # the object is gone
+GITOPS_PRIOR_UNKNOWN: Final = "gitops_release_prior_unknown"
+GITOPS_UNVERIFIED: Final = "gitops_release_unverified"
+GITOPS_FAILED: Final = "gitops_release_failed"
+
+
+def release_gitops(cluster: ScopedCluster, pin: str, *, ours: bool, uncertain: bool = False) -> str:
+    """Remove the Flux annotation from the object of ``pin`` (``deployment`` or ``hpa``) if it is
+    ``ours`` by the evidence; ``uncertain``: the pin may have been applied with no answer. See the
+    module."""
+    if not ours and not uncertain:
+        return GITOPS_NOT_NEEDED
+    of_deployment = pin == "deployment"
+    read = cluster.read_deployment if of_deployment else cluster.read_hpa
+    patch = cluster.patch_deployment if of_deployment else cluster.patch_hpa
+
+    def once(sending: Callable[[], None]) -> str:
+        found = read()
+        value = gitops.annotation(found)
+        if value is None:
+            return GITOPS_ABSENT
+        if value != gitops.DISABLED:
+            return GITOPS_CHANGED
+        if not ours:
+            return GITOPS_PRIOR_UNKNOWN if gitops.flux_managed(found) else GITOPS_NOT_NEEDED
+        sending()
+        answer = patch(gitops.release_ops())
+        return GITOPS_RELEASED if gitops.annotation(answer) is None else GITOPS_UNVERIFIED
+
+    return _undone(
+        once,
+        PART_DEPLOYMENT if of_deployment else PART_HPA,
+        GITOPS_NOT_APPLICABLE,
+        GITOPS_FAILED,
+        GITOPS_UNVERIFIED,
     )
 
 

@@ -58,6 +58,7 @@ WHOLE = (
     "resume_unverified",
     "isolation_policy_released",
     "quarantine_label_released",
+    "gitops_not_needed",
     "deployment_replicas_1",
     "deployment_released",
     "hpa_released",
@@ -261,6 +262,7 @@ def test_releasing_again_writes_nothing() -> None:
         ("resume_not_needed", True),
         ("isolation_policy_absent", True),
         ("quarantine_label_absent", True),
+        ("gitops_not_needed", True),
         ("deployment_pin_absent", True),
         ("hpa_pin_absent", True),
     ]
@@ -283,6 +285,7 @@ def test_release_after_a_partial_apply_converges() -> None:
         "resume_not_needed",
         "isolation_policy_released",
         "quarantine_label_absent",
+        "gitops_not_needed",
         "deployment_pin_absent",
         "hpa_pin_absent",
     ]
@@ -305,7 +308,7 @@ def test_both_pins_are_tried_even_if_the_first_fails() -> None:
     spy.queued[DEPLOY_PATH] = [Forbidden(403, "PATCH")]
     outcome = released(spy)
     assert not outcome.ok
-    assert steps(outcome)[3:] == [("deployment_release_failed", False), ("hpa_released", True)]
+    assert steps(outcome)[4:] == [("deployment_release_failed", False), ("hpa_released", True)]
 
 
 # --- the resume -----------------------------------------------------------------------------------
@@ -547,6 +550,7 @@ def test_a_replaced_pod_has_nothing_to_resume_and_the_rest_is_released(how: str)
         "resume_not_applicable",
         "isolation_policy_released",
         "quarantine_label_not_applicable",
+        "gitops_not_needed",
         "deployment_released",
         "hpa_released",
     ]
@@ -777,7 +781,7 @@ def test_a_pin_whose_prior_value_nobody_recorded_is_left_to_a_person() -> None:
     spy = Cluster()
     outcome = released(spy, OrderRelease(True))
     assert not outcome.ok
-    assert steps(outcome)[3:] == [
+    assert steps(outcome)[4:] == [
         ("deployment_release_prior_unknown", False),
         ("hpa_release_prior_unknown", False),
     ]
@@ -793,7 +797,7 @@ def test_a_pin_nobody_answered_for_is_never_taken_for_absent(gone: Sequence[str]
         del spy.metadata(path)["annotations"][KEY]
     outcome = released(spy, OrderRelease(True, uncertain=("deployment", "hpa")))
     assert not outcome.ok
-    assert steps(outcome)[3:] == [
+    assert steps(outcome)[4:] == [
         ("deployment_release_prior_unknown", False),
         ("hpa_release_prior_unknown", False),
     ]
@@ -808,7 +812,7 @@ def test_a_pin_nobody_answered_for_is_done_once_a_person_undid_it() -> None:
     del spy.spec(HPA_PATH)["behavior"]
     outcome = released(spy, OrderRelease(True, uncertain=("deployment", "hpa")))
     assert outcome.ok
-    assert steps(outcome)[3:] == [("deployment_pin_absent", True), ("hpa_pin_absent", True)]
+    assert steps(outcome)[4:] == [("deployment_pin_absent", True), ("hpa_pin_absent", True)]
 
 
 def test_what_the_session_never_pinned_is_left_held_and_said() -> None:
@@ -818,7 +822,7 @@ def test_what_the_session_never_pinned_is_left_held_and_said() -> None:
         del spy.metadata(path)["annotations"][KEY]
     outcome = released(spy, OrderRelease(True))
     assert outcome.ok
-    assert steps(outcome)[3:] == [("deployment_pin_absent", True), ("hpa_pin_absent", True)]
+    assert steps(outcome)[4:] == [("deployment_pin_absent", True), ("hpa_pin_absent", True)]
     assert {"deployment_still_paused", "hpa_still_disabled"} <= set(outcome.notes)
     assert spy.spec(DEPLOY_PATH)["paused"] is True
 
@@ -842,7 +846,7 @@ def test_with_no_record_what_was_held_before_the_session_is_left_so_and_said() -
     both = "hpa_prior_up_disabled_down_disabled"
     outcome = released(spy, OrderRelease(True, "deployment_prior_paused", both))
     assert outcome.ok
-    assert steps(outcome)[3:] == [("deployment_left_paused", True), ("hpa_left_disabled", True)]
+    assert steps(outcome)[4:] == [("deployment_left_paused", True), ("hpa_left_disabled", True)]
     assert spy.spec(DEPLOY_PATH)["paused"] is True
 
 
@@ -872,9 +876,11 @@ def test_every_code_the_release_gives_is_in_the_vocabulary() -> None:
     names = {"STEPS", "CODES", "RELEASED", "NOT_COMPLETE", "RESUME_SENT", "LABEL_RESTORED"}
     codes = {
         value for name, value in vars(vocabulary).items() if name.isupper() and name not in names
-        and type(value) is str and not name.startswith("PIN_")
+        and type(value) is str and not name.startswith(("PIN_", "GITOPS_"))
     }  # fmt: skip
     assert codes <= set(vocabulary.CODES)
+    gitops = {value for name, value in vars(pins).items() if name.startswith("GITOPS_")}
+    assert gitops == set(vocabulary.GITOPS_CODES)
     for code in pins.RELEASED | pins.RELEASE_FAILURES:
         assert code in vocabulary.CODES
         assert vocabulary.CODES[code].done is (code in pins.RELEASED)

@@ -120,6 +120,7 @@ class Policy:
     approval_validity: timedelta
     deadlines: Mapping[str, timedelta]
     max_ttl_extensions: int
+    gitops_reverify: timedelta  # ADR-016 item 8: when the pins Flux could undo are looked at again
     huntable: frozenset[str]
     thresholds: Mapping[Rung, int]
     signers: AllowedSigners
@@ -411,6 +412,11 @@ def load_policy(directory: Path) -> Policy:
             MAX_EXTENSIONS,
             "max_ttl_extensions",
             name,
+        ),
+        gitops_reverify=timedelta(
+            seconds=_whole(
+                _get(policy_json, "gitops_reverify_s", name), 30, 3600, "gitops_reverify_s", name
+            )
         ),
         huntable=_huntable(namespaces, "namespaces.json"),
         thresholds=MappingProxyType(_thresholds(thresholds, "thresholds.json")),

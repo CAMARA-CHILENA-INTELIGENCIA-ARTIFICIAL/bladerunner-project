@@ -240,7 +240,7 @@ class _ReleaseTurn:
                 RELEASE_ACTION,
                 plan.target,
                 choice,
-                OrderRelease(plan.signal, plan.deployment, plan.hpa, plan.uncertain),
+                OrderRelease(plan.signal, plan.deployment, plan.hpa, plan.uncertain, plan.gitops),
             )
         except (ValueError, PermissionError) as exc:
             logger.error("%s: no order for the release: %s", plan.release_id, type(exc).__name__)

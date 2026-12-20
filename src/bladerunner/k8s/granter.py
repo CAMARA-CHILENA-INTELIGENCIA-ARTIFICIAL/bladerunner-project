@@ -816,7 +816,7 @@ class Granter:
             raise ScopeRefused(SCOPE_CHANGED) from None
         if now != granted:
             raise ScopeRefused(SCOPE_CHANGED)
-        return granted, held
+        return replace(granted, gitops=now.gitops), held
 
     def _contain_role(
         self,

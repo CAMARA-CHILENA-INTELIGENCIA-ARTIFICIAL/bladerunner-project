@@ -41,6 +41,7 @@ ALL = (
     "resume_unverified",
     "isolation_policy_released",
     "quarantine_label_released",
+    "gitops_not_needed",
     "deployment_released",
     "hpa_released",
 )
@@ -157,7 +158,7 @@ def test_the_codes_of_a_release_are_of_its_steps_and_parts() -> None:
         "isolation_policy_release_failed",
         "isolation_policy_release_unverified",
         "quarantine_label_release_failed",
-        *(f"{pin}_{code}" for pin in ("deployment", "hpa") for code in pins),
+        *(f"{pin}_{code}" for pin in ("gitops", "deployment", "hpa") for code in pins),
     }
 
 
@@ -209,6 +210,7 @@ def test_the_order_carries_what_the_evidence_says_was_there_before() -> None:
         "deployment": "deployment_prior_unpaused",
         "hpa": "hpa_prior_up_max_down_min",
         "uncertain": [],
+        "gitops": [],
     }
     assert order["exp"] - order["issued_at"] == capability.SUSPEND_ORDER_TTL_S
     (written,) = held.written("containment_released")
@@ -601,6 +603,7 @@ def test_the_order_names_the_pins_nobody_answered_for() -> None:
         "deployment": None,
         "hpa": None,
         "uncertain": ["deployment", "hpa"],
+        "gitops": [],
     }
 
 
@@ -640,7 +643,7 @@ def test_a_pin_nobody_could_read_is_unknown_not_gone() -> None:
 def test_a_pin_that_comes_after_the_release_found_it_free_is_said() -> None:
     """N-2: the suspension had no answer, the release found nothing, and then it arrived."""
     absent = ("isolation_policy_absent", "quarantine_label_absent")
-    pins = ("deployment_pin_absent", "hpa_pin_absent")
+    pins = ("gitops_absent", "deployment_pin_absent", "hpa_pin_absent")
     held = Held(Releaser(notes=("resume_not_needed", *absent, *pins)), notes=STOPPED)
     assert held.release().complete
     pinned = dataclasses.replace(READING, deployment_pin="pinned", hpa_pin="pinned")
@@ -664,7 +667,7 @@ def test_a_policy_that_comes_after_the_release_found_none_is_said() -> None:
 
 
 def test_what_was_absent_and_certain_is_not_said_to_be_left() -> None:
-    held = Held(Releaser(notes=(*ALL[:4], "deployment_pin_absent", "hpa_pin_absent")))
+    held = Held(Releaser(notes=(*ALL[:5], "deployment_pin_absent", "hpa_pin_absent")))
     assert held.release().complete
     assert GONE.reading is not None
     pinned = dataclasses.replace(GONE.reading, deployment_pin="pinned", hpa_pin="pinned")
@@ -795,7 +798,7 @@ def test_what_is_in_place_again_after_the_release_is_said() -> None:
 
 def test_what_was_there_before_the_session_is_not_said_to_be_left() -> None:
     """A Deployment that was paused already stays paused."""
-    notes = (*ALL[:4], "deployment_left_paused", "hpa_left_disabled")
+    notes = (*ALL[:5], "deployment_left_paused", "hpa_left_disabled")
     held = Held(Releaser(notes=notes))
     assert held.release().complete
     assert GONE.reading is not None

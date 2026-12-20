@@ -875,7 +875,7 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
         if k.isupper()
         and type(v) is str
         and k not in names
-        and not k.startswith("PART_")
+        and not k.startswith(("PART_", "GITOPS_"))  # the Flux annotation's: test_gitops
         and (
             "PRIOR" not in k or k.endswith("_PRIOR_UNKNOWN")
         )  # the prior values' notes (b9): test_k8s_rung1

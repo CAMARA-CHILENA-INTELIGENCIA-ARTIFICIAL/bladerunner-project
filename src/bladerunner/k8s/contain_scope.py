@@ -17,6 +17,9 @@ name another Deployment.
    rule, so no HPA pin (fails closed). What its behaviour was is kept (``hpa_prior``): the
    admission lets the actuator pin from that value, and release back to it, only.
 
+Which of the Deployment and the HPA carry Flux's labels is kept too (``gitops``): the grant says,
+before any action, that a suspension would freeze them (``k8s.gitops``).
+
 An answer that is not shaped as expected is ``malformed_answer``. An API error propagates
 (``ApiError``, ``KubeError``) and the granter codes it.
 """
@@ -27,6 +30,7 @@ import re
 from collections.abc import Mapping
 from typing import Any, Final, Protocol
 
+from bladerunner.k8s.gitops import flux_managed
 from bladerunner.k8s.session_rbac import ContainScope, Owner
 
 TARGET_RECREATED: Final = "target_recreated"
@@ -148,17 +152,21 @@ def hpa_prior(hpa: object) -> str | None:
     return "/".join(policies)
 
 
-def _hpa(client: ReadClient, namespace: str, deployment: str) -> tuple[Owner | None, str | None]:
+def _hpa(
+    client: ReadClient, namespace: str, deployment: str
+) -> tuple[Owner | None, str | None, bool]:
     found = client.get(hpas_path(namespace))
     items = found.get("items") if type(found) is dict else None
     if type(items) is not list:
         raise ScopeRefused(MALFORMED)
     matching = [
-        (_owner(item), hpa_prior(item)) for item in items if scales_deployment(item, deployment)
+        (_owner(item), hpa_prior(item), flux_managed(item))
+        for item in items
+        if scales_deployment(item, deployment)
     ]
     if len(matching) > 1:
         raise ScopeRefused(AMBIGUOUS_HPA)
-    return matching[0] if matching else (None, None)
+    return matching[0] if matching else (None, None, False)
 
 
 def resolve_scope(client: ReadClient, namespace: str, pod: str, uid: str) -> ContainScope:
@@ -176,11 +184,13 @@ def resolve_scope(client: ReadClient, namespace: str, pod: str, uid: str) -> Con
     deployment = _apps_owner(client, namespace, replicaset[1], "Deployment", "deployments")
     if deployment is None:
         return ContainScope(pod=target, replicaset=replicaset[0])
-    hpa, prior = _hpa(client, namespace, deployment[0].name)
+    hpa, prior, hpa_flux = _hpa(client, namespace, deployment[0].name)
+    flux = (("deployment", flux_managed(deployment[1])), ("hpa", hpa_flux))
     return ContainScope(
         pod=target,
         replicaset=replicaset[0],
         deployment=deployment[0],
         hpa=hpa,
         hpa_prior=prior,
+        gitops=tuple(name for name, managed in flux if managed),
     )

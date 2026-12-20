@@ -1487,7 +1487,8 @@ class PolicyEngine(_ReleaseTurn):
             if granted is None:
                 scope = OrderScope(pod=OrderObject(target.name, target.uid))
             else:
-                scope = read_scope({k: v for k, v in granted.items() if k != "isolation_policy"})
+                said = ("isolation_policy", "gitops")  # for the evidence, no part of the order
+                scope = read_scope({k: v for k, v in granted.items() if k not in said})
             order = new_order(
                 kind=KIND_ACT,
                 session_id=binding.session_id,
@@ -1657,7 +1658,8 @@ class PolicyEngine(_ReleaseTurn):
             decision_id, int(rung), ActionName(proposal.action).value, proposal.target.uid
         )
         notes = () if result is None else result.notes
-        watch = Watch(cited, check, notes, suspended=rung is Rung.SUSPEND)
+        now = self._clock.monotonic()
+        watch = Watch(cited, check, notes, suspended=rung is Rung.SUSPEND, now=now)
         with self._lock:
             if self._watch is not None:
                 watch.follow(self._watch)
@@ -1731,7 +1733,9 @@ class PolicyEngine(_ReleaseTurn):
         for loss in losses:
             self._tell(session, binding, watch, loss, check)
         says: dict[str, object] | None = None
-        if watch.changed(check, losses):
+        changed = watch.changed(check, losses)
+        flux = watch.flux(check, self._clock.monotonic(), self._policy.gitops_reverify)
+        if changed or flux is not None:
             suspension = check.suspension
             says = {
                 "isolation": check.isolation.state if watch.isolated else RELEASED,
@@ -1740,8 +1744,10 @@ class PolicyEngine(_ReleaseTurn):
                 "lost": watch.lost,
                 **_found(check),
             }
-            if watch.last_change:
+            if changed and watch.last_change:
                 says["last_change"] = True
+            if flux is not None:
+                says["gitops"] = flux
         if says is not None or doubts != watch.doubted:
             session.engine_rechecked(
                 binding,
@@ -1752,8 +1758,10 @@ class PolicyEngine(_ReleaseTurn):
                 suspension_of=None if watch.suspension is None else watch.suspension.decision_id,
             )
             watch.doubted = doubts
-        if losses or says is not None:
-            watch.said(check, counted=says is not None)
+        if flux is not None:
+            watch.flux_said()
+        if losses or changed:
+            watch.said(check, counted=changed)
 
     def _tell(
         self,

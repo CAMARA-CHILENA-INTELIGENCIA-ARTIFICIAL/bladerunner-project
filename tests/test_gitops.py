@@ -37,8 +37,8 @@ from tests.test_k8s_rung_pins import (
     _spy,
     _uid_test,
 )
-from tests.test_policy_containment_engine import READING, rig_at_rung_1
-from tests.test_policy_loader import policy_dir as policy_dir
+from tests.test_policy_containment_engine import READING, STOPPED, rig_at_rung_1
+from tests.test_policy_loader import policy_dir  # noqa: F401 - the fixture
 
 FLUX = "kustomize.toolkit.fluxcd.io"
 RECONCILE = f"{FLUX}/reconcile"
@@ -200,6 +200,7 @@ def test_an_annotation_that_stays_stops_the_release_before_the_pins(
     outcome = run_release(spy, OrderRelease(True, *PRIORS, gitops=BOTH))
     assert not outcome.ok and {code, f"hpa_{code}"} <= set(outcome.notes), outcome
     assert spy.spec(DEPLOY_PATH)["paused"] is True
+    spy.queued = {}
     again = run_release(spy, OrderRelease(False, *PRIORS, gitops=BOTH))
     assert again.ok, again
 
@@ -269,8 +270,7 @@ def test_an_owner_that_is_not_there_is_not_said_anything_of() -> None:
 
 
 def test_a_regrant_reads_the_labels_again() -> None:
-    spy = chain.SpyClient(_flux_chain(BOTH))
-    spy.answers[f"{chain.ROLES}/br-{chain.SESSION}-contain"] = chain._role()
+    spy = chain.SpyClient({**chain._both(), **_flux_chain(BOTH)})
     outcome = chain._granter(spy).perform(chain._envelope("regrant"))
     assert outcome.ok and outcome.scope is not None, outcome
     assert outcome.scope["gitops"] == dict.fromkeys(BOTH, "gitops_object_held")
@@ -303,7 +303,7 @@ def _look(rig: Any, check: ContainmentCheck, after_s: float = 0.0) -> list[dict[
 
 
 def test_the_pins_of_an_object_flux_manages_are_said_to_hold_once_its_interval_passed() -> None:
-    rig = rig_at_rung_1(notes=("deployment_pinned", "hpa_pinned", *HELD, "signal_sent"))
+    rig = rig_at_rung_1(notes=("deployment_pinned", "hpa_pinned", *HELD, *STOPPED))
     assert _look(rig, _pinned_check(), 60) == []
     (said,) = _look(rig, _pinned_check(), 61)
     assert said["gitops"] == {"after_s": 121, "held": ["deployment", "hpa"], "not_held": []}
@@ -311,25 +311,25 @@ def test_the_pins_of_an_object_flux_manages_are_said_to_hold_once_its_interval_p
 
 
 def test_a_pin_that_flux_reverted_is_said_not_to_hold() -> None:
-    rig = rig_at_rung_1(notes=("deployment_pinned", "hpa_pinned", *HELD, "signal_sent"))
+    rig = rig_at_rung_1(notes=("deployment_pinned", "hpa_pinned", *HELD, *STOPPED))
     (said,) = _look(rig, _pinned_check(hpa="open"), 121)
     assert (said["gitops"]["held"], said["gitops"]["not_held"]) == (["deployment"], ["hpa"])
     assert [e["object"] for e in rig.recorder.of_type("containment_lost")] == ["hpa"]
 
 
 def test_a_look_that_reads_nothing_waits_for_the_next() -> None:
-    rig = rig_at_rung_1(notes=("deployment_pinned", HELD[0], "signal_sent"))
+    rig = rig_at_rung_1(notes=("deployment_pinned", HELD[0], *STOPPED))
     blind = ContainmentCheck(Answer("unverified", "api_unreachable"))
     assert _look(rig, blind, 121) == []
     assert len(_look(rig, _pinned_check(), 15)) == 1
 
 
 def test_without_a_sign_of_flux_nothing_is_said_again() -> None:
-    rig = rig_at_rung_1(notes=("deployment_pinned", "hpa_pinned", "signal_sent"))
+    rig = rig_at_rung_1(notes=("deployment_pinned", "hpa_pinned", *STOPPED))
     assert _look(rig, _pinned_check(), 300) == []
 
 
-def test_the_policy_says_how_long_to_wait(policy_dir: Path) -> None:
+def test_the_policy_says_how_long_to_wait(policy_dir: Path) -> None:  # noqa: F811
     assert load_policy(policy_dir).gitops_reverify == timedelta(seconds=120)
     path = policy_dir / "policy.json"
     found = json.loads(path.read_text(encoding="utf-8"))

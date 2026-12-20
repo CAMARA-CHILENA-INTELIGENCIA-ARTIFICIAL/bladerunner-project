@@ -6,7 +6,8 @@ Pure vocabulary, shared by the actuator (``k8s.release``), which writes it, and 
 (``policy.release_turn``), which reads it; it imports nothing of Bladerunner.
 
 The release runs ``STEPS`` in that order and stops at the first one that was not done, so the
-network never opens on an agent that was not resumed; both pins are tried. Each step leaves one of
+network never opens on an agent that was not resumed; both pins are tried. ``gitops`` is the Flux
+annotation of both pinned objects (``k8s.pins``), removed before any pin is undone. Each step leaves one of
 ``CODES`` among the notes of the answer. A step is ``done`` when its effect was seen, or when there
 was nothing to undo. ``lifts`` are the parts of the containment that do not hold any more, or may
 not, because of it: a call whose effect nobody saw lifts its part without being done.
@@ -21,7 +22,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
-STEPS: Final = ("resume", "policy", "label", "deployment", "hpa")  # ``hunt.release.RELEASE_STEPS``
+# ``hunt.release.RELEASE_STEPS``
+STEPS: Final = ("resume", "policy", "label", "gitops", "deployment", "hpa")
 
 RELEASED: Final = "containment_released"
 NOT_COMPLETE: Final = "release_not_complete"
@@ -47,6 +49,22 @@ LABEL_ABSENT: Final = "quarantine_label_absent"
 LABEL_CHANGED: Final = "quarantine_label_changed"  # someone else's value, left as it is
 LABEL_NOT_APPLICABLE: Final = "quarantine_label_not_applicable"
 LABEL_FAILED: Final = "quarantine_label_release_failed"
+
+# The Flux annotation of both objects, as one step: the code that weighs most, in this order.
+GITOPS_CODES: Final = (
+    "gitops_release_failed",
+    "gitops_release_unverified",
+    "gitops_release_prior_unknown",
+    "gitops_released",
+    "gitops_changed",  # another value than ours, left as it is
+    "gitops_absent",
+    "gitops_release_not_applicable",  # the object is gone
+    "gitops_not_needed",  # none of ours
+)
+GITOPS_NOT_DONE: Final = frozenset(GITOPS_CODES[:3])
+# Flux is not waited for: our client may stay the owner of a field it restored, and a later
+# removal of that field in Git then has no effect.
+GITOPS_FIELDS_OWNED: Final = "gitops_fields_may_stay_owned"
 
 # With the pin before them: ``deployment`` or ``hpa``.
 PIN_RELEASED: Final = "released"
@@ -106,6 +124,7 @@ CODES: Final[dict[str, StepCode]] = {
     LABEL_CHANGED: StepCode("label", True, _ISOLATION),
     LABEL_NOT_APPLICABLE: StepCode("label", True, _ISOLATION),
     LABEL_FAILED: StepCode("label", False),
+    **{code: StepCode("gitops", code not in GITOPS_NOT_DONE) for code in GITOPS_CODES},
     **_pin_codes("deployment"),
     DEPLOYMENT_LEFT_PAUSED: StepCode("deployment", True, _PIN),
     **_pin_codes("hpa"),

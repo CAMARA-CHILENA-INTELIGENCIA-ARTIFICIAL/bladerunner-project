@@ -123,7 +123,7 @@ _TARGET_FIELDS: Final = frozenset({"kind", "namespace", "name", "uid"})
 _SCOPE_FIELDS: Final = frozenset({"pod", "replicaset", "deployment", "hpa"})
 _OBJECT_FIELDS: Final = frozenset({"name", "uid"})
 _ISOLATION_FIELDS: Final = frozenset({"form", "hash"})
-_RELEASE_FIELDS: Final = frozenset({"signal", "deployment", "hpa", "uncertain"})
+_RELEASE_FIELDS: Final = frozenset({"signal", "deployment", "hpa", "uncertain", "gitops"})
 _PINS: Final = ("deployment", "hpa")
 _PRIOR: Final = re.compile(r"^(deployment|hpa)_prior_[a-z_]{1,48}$")  # ``k8s.pins``
 _HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")  # a ``pod-template-hash``
@@ -302,16 +302,20 @@ class OrderRelease:
     """What a release has to undo, as the session's evidence has it (``hunt.release``): whether a
     stopper may have signalled, and the note of the value each pin changed (``k8s.pins``), None
     when the evidence has none. ``uncertain`` are the pins, in this order, that may have been
-    applied with no answer that says so and no prior value: held, they are not "never pinned"."""
+    applied with no answer that says so and no prior value: held, they are not "never pinned".
+    ``gitops`` are the pinned objects whose Flux annotation is the session's."""
 
     signal: bool
     deployment: str | None = None
     hpa: str | None = None
     uncertain: tuple[str, ...] = ()
+    gitops: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        ok = type(self.signal) is bool and type(self.uncertain) is tuple
-        ok = ok and self.uncertain == tuple(pin for pin in _PINS if pin in self.uncertain)
+        ok = type(self.signal) is bool
+        for listed in (self.uncertain, self.gitops):
+            ok = ok and type(listed) is tuple
+            ok = ok and listed == tuple(pin for pin in _PINS if pin in listed)
         for pin, note in (("deployment", self.deployment), ("hpa", self.hpa)):
             if note is not None:
                 found = _PRIOR.fullmatch(note) if type(note) is str else None
@@ -325,15 +329,17 @@ class OrderRelease:
             "deployment": self.deployment,
             "hpa": self.hpa,
             "uncertain": list(self.uncertain),
+            "gitops": list(self.gitops),
         }
 
 
 def _read_release(value: object) -> OrderRelease:
     if type(value) is not dict or set(value) != _RELEASE_FIELDS:
         raise ValueError("release fields")
-    if type(value["uncertain"]) is not list:
+    lists = {key: value[key] for key in ("uncertain", "gitops")}
+    if any(type(listed) is not list for listed in lists.values()):
         raise ValueError("release fields")
-    return OrderRelease(**{**value, "uncertain": tuple(value["uncertain"])})
+    return OrderRelease(**{**value, **{key: tuple(listed) for key, listed in lists.items()}})
 
 
 @dataclass(frozen=True)

@@ -22,7 +22,10 @@ release that is repeated writes only what is left.
 2. **Policy.** Deleted by the uid read, only if it is the one the session made, and gone when a
    read after it says so.
 3. **Label.** Removed only while it names the session.
-4. **Pins.** ``k8s.pins``, with the prior values of the order, which come from the evidence, and
+4. **Flux.** The annotation that held the pins (``k8s.gitops``), removed from both objects where
+   the evidence says it is the session's, before any pin is undone. With it still there, or with
+   nobody knowing whose it is, the pins are not touched.
+5. **Pins.** ``k8s.pins``, with the prior values of the order, which come from the evidence, and
    the pins it may have with no answer (``uncertain``): held and with no record, those are not done.
 
 A pod that is gone or was replaced (another uid) has nothing to resume nor a label: both steps are
@@ -85,6 +88,8 @@ def release_steps(
     if not done(resume.run(signal=what.signal)):
         return False
     if not done(_policy(cluster)) or not done(_label(cluster, order.session_id)):
+        return False
+    if not done(_gitops(cluster, order, note)):
         return False
     deployment = f"deployment_{codes.PIN_NOT_IN_SCOPE}"
     if order.scope.deployment is not None:
@@ -333,6 +338,26 @@ def _label(cluster: ScopedCluster, session_id: str) -> str:
             if _quarantine(answer) is None:
                 return codes.LABEL_RELEASED
     return codes.LABEL_FAILED
+
+
+def _gitops(cluster: ScopedCluster, order: Order, note: Callable[[str], None]) -> str:
+    """The Flux annotation of both objects of the scope: the code that weighs most, and which
+    object was not done."""
+    what, scope = order.release, order.scope
+    assert what is not None and scope is not None  # nosec B101 - the order's shape
+    found = [codes.GITOPS_CODES[-1]]
+    for pin, owner in (("deployment", scope.deployment), ("hpa", scope.hpa)):
+        if owner is None:
+            continue
+        code = pin_verbs.release_gitops(
+            cluster, pin, ours=pin in what.gitops, uncertain=pin in what.uncertain
+        )
+        if code in codes.GITOPS_NOT_DONE:
+            note(f"{pin}_{code}")
+        found.append(code)
+    if what.gitops:
+        note(codes.GITOPS_FIELDS_OWNED)
+    return min(found, key=codes.GITOPS_CODES.index)
 
 
 def _quarantine(pod: dict[str, Any]) -> object:
