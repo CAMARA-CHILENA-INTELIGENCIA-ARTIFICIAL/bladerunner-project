@@ -384,11 +384,7 @@ def test_the_granter_binds_no_cluster_role() -> None:
     ``-rolebinding`` admission policies. It binds no cluster role, and reads what a contain grant
     names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs, and, to decide the form
     of the isolation (ADR-016 items 1 and 2), ``list`` pods and ReplicaSets, never more."""
-    pairs = [
-        (binding, role)
-        for binding, role in _bound_roles(SA_PREFIX + "bladerunner-granter")
-        if role["metadata"]["namespace"] != NAMESPACE  # the token: the test below
-    ]
+    pairs = [(binding, role) for binding, role in _bound_roles(SA_PREFIX + "bladerunner-granter")]
     assert {binding["metadata"]["namespace"] for binding, _ in pairs} == set(_huntable())
     for binding, role in pairs:
         assert binding["kind"] == "RoleBinding" and role["kind"] == "Role"
@@ -413,15 +409,21 @@ def test_the_granter_binds_no_cluster_role() -> None:
 def test_the_granter_may_only_create_the_cchia_token() -> None:
     """ADR-017 item 1: in its own namespace the granter creates tokens of ``bladerunner-cchia``, no
     other account's (its own, the controller's or the actuator's would be an escalation). Nothing
-    else there: the token is bound to no pod, so it reads none (amendment 1)."""
-    (pair,) = [
-        (binding, role)
-        for binding, role in _bound_roles(SA_PREFIX + "bladerunner-granter")
-        if role["metadata"]["namespace"] == NAMESPACE
-    ]
-    binding, role = pair
-    assert binding["kind"] == "RoleBinding" and binding["metadata"]["namespace"] == NAMESPACE
-    assert role["kind"] == "Role"
+    else there: the token is bound to no pod, so it reads none (amendment 1). Only the ``cchia``
+    component gives it: as shipped, with CCHIA off, nobody creates a token."""
+    text = (SYSTEM / "cchia" / "rbac-granter-token.yaml").read_text(encoding="utf-8")
+    role, binding = yaml.safe_load_all(text)
+    assert (role["kind"], binding["kind"]) == ("Role", "RoleBinding")
+    for found in (role, binding):
+        assert found["metadata"]["name"] == "bladerunner-granter-cchia-token"
+        assert found["metadata"]["namespace"] == NAMESPACE
+    assert binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": role["metadata"]["name"],
+    }
+    assert _subjects_of(binding) == {SA_PREFIX + "bladerunner-granter"}
+    assert len(binding["subjects"]) == 1
     assert _rules_of(role) == [
         {
             "apiGroups": [""],
@@ -431,8 +433,7 @@ def test_the_granter_may_only_create_the_cchia_token() -> None:
         }
     ]
     for other in _of("Role") + _of("ClusterRole"):  # nobody else makes a token
-        if other["metadata"] != role["metadata"]:
-            assert "serviceaccounts/token" not in json.dumps(other), other["metadata"]["name"]
+        assert "serviceaccounts/token" not in json.dumps(other), other["metadata"]["name"]
 
 
 # --- the session roles ----------------------------------------------------------------------------
@@ -1587,6 +1588,7 @@ def test_one_line_of_the_kustomization_turns_cchia_on() -> None:
     component = yaml.safe_load((SYSTEM / "cchia/kustomization.yaml").read_text(encoding="utf-8"))
     assert component["kind"] == "Component"
     assert sorted(p["path"] for p in component["patches"]) == ["controller.yaml", "granter.yaml"]
+    assert component["resources"] == ["rbac-granter-token.yaml"]
     on = [{"name": "BLADERUNNER_CCHIA", "value": "on"}]
     spec = _pod_with_cchia("bladerunner-controller")
     assert {c["name"]: c.get("env") for c in spec["containers"]} == {
@@ -1633,7 +1635,10 @@ def test_kustomize_renders_both_ways(tmp_path: Path) -> None:
             check=False,
         )
         assert done.returncode == 0, done.stderr
-        rendered = [d for d in yaml.safe_load_all(done.stdout) if d["kind"] == "Deployment"]
+        everything = list(yaml.safe_load_all(done.stdout))
+        tokens = [d["kind"] for d in everything if "cchia-token" in d["metadata"]["name"]]
+        assert sorted(tokens) == (["Role", "RoleBinding"] if components else [])
+        rendered = [d for d in everything if d["kind"] == "Deployment"]
         pods = {d["metadata"]["name"]: d["spec"]["template"]["spec"] for d in rendered}
         for name, expected in (
             (n, (_pod_with_cchia if components else _pod)(n))
