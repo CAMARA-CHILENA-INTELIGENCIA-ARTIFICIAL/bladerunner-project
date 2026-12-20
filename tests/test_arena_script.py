@@ -289,7 +289,7 @@ def test_down_again_after_a_failure_says_the_wide_isolation_it_cannot_place(
         checkout, "down", FAKE_FAIL="delete pod", FAKE_HASHES="5d8f7c\n", FAKE_POLICIES=left
     )
     assert first.code != 0
-    again = _run(checkout, "down", FAKE_POLICIES=left, FAKE_LIVE="|77aa\n\n")
+    again = _run(checkout, "down", FAKE_POLICIES=left, FAKE_LIVE="|77aa\n|5d8f\n\n")
     assert again.code != 0
     assert f"br-{WIDE}-isolate" in again.output
     assert "the arena is down" not in again.output
