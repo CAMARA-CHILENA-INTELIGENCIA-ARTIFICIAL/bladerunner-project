@@ -35,11 +35,13 @@
         kind tests K10 and K11 in `tests/integration/test_release_kind.py`).
   - [ ] Pre-action evidence (process snapshot, active connections) is
         captured first.
-  - [ ] GitOps reconcilers are paused and verification confirms the
-        containment held.
+  - [x] GitOps reconcilers are paused and verification confirms the
+        containment held: Flux, by an annotation on the pinned object (ADR-016 item 8;
+        `tests/integration/test_gitops_kind.py`, without Flux). Helm, Argo CD and others are
+        `not_achievable`: a person pauses them.
   - [ ] The suspend mechanism is the one chosen by the TASK-025 ADR.
-  - [ ] Every action has a maximum time: one that hangs cannot keep a session
-        open.
+  - [x] Every action has a maximum time: one that hangs cannot keep a session
+        open (K16, `tests/integration/test_hung_action_kind.py`).
   - [ ] In `observe`, both remain proposals.
   - [ ] Integration test on kind or k3d with Calico.
   - [ ] An ADR decides, before rung 2 is deployed, how isolation follows a contained pod that
