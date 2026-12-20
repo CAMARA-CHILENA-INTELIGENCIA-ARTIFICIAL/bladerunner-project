@@ -6,9 +6,10 @@
 # deploy/k8s/arena with that digest. The credentials are new at every up: random FAKE- values that
 # go from a temporary folder to their Secrets and nowhere else (never an argument, an output or a
 # file of the repository), so every arena pod starts again after them.
-# down deletes its Secrets and then what carries the arena's label; it fails if the pods are not gone
-# in 120 s, and can be run again. What a session left on the cluster
-# is not the arena's: release it first (docs/operators.md) or follow the runbook.
+# down deletes its Secrets, then its Deployments and pods, and only when the pods are gone their
+# network policies, with the isolation that a session left on them (an interrupted run leaves it,
+# and the wide form would isolate later pods of the same template). It fails if the pods are not gone
+# in time, and can be run again. Nothing of a session on another pod is touched.
 source "$(dirname "$0")/lib.sh"
 [ "$#" -eq 1 ] && [[ "$1" == up || "$1" == down ]] || die "usage: arena.sh up|down"
 verb="$1"
@@ -23,8 +24,28 @@ DEPLOYMENTS=(deploy/arena-agent deploy/arena-agent-shared deploy/arena-decoy dep
 
 if [ "$verb" = down ]; then
   k -n agents delete secret "${SECRETS[@]}" --ignore-not-found
-  k -n agents delete deployment,service,horizontalpodautoscaler,networkpolicy,serviceaccount \
-    -l bladerunner.io/arena=m1 --ignore-not-found --cascade=foreground --wait=true --timeout=120s
+  # Whom a session isolated, read while the arena's pods and ReplicaSets are there to say it.
+  ISOLATION=networkpolicies.crd.projectcalico.org
+  marks="$(k -n agents get pods -l bladerunner.io/arena=m1 -o jsonpath='{range .items[*]}{.metadata.labels.bladerunner\.io/quarantine}{"\n"}{end}' | tr -d '\r')"
+  hashes="$(k -n agents get replicasets -l bladerunner.io/arena=m1 -o jsonpath='{range .items[*]}{.metadata.labels.pod-template-hash}{"\n"}{end}' | tr -d '\r')"
+  policies="$(k -n agents get "$ISOLATION" -l bladerunner.io/session -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.spec.selector}{"\n"}{end}' | tr -d '\r')"
+  left=()
+  while IFS='|' read -r name selector; do
+    [[ "$name" =~ ^br-(hs-[0-9a-f]{16})-isolate$ ]] || continue
+    session="${BASH_REMATCH[1]}" ours=no
+    for mark in $marks; do [ "$mark" != "$session" ] || ours=yes; done
+    for hash in $hashes; do [[ "$selector" != *"pod-template-hash == '$hash'"* ]] || ours=yes; done
+    [ "$ours" = no ] || left+=("$name")
+  done <<< "$policies"
+  k -n agents delete deployment,horizontalpodautoscaler -l bladerunner.io/arena=m1 \
+    --ignore-not-found --cascade=foreground --wait=true --timeout=120s
+  k -n agents delete pod -l bladerunner.io/arena=m1 --ignore-not-found --wait=true --timeout=60s
+  for name in ${left[@]+"${left[@]}"}; do
+    echo "a session left $name on the arena's pods: deleted with them"
+    k -n agents delete "$ISOLATION" "$name" --ignore-not-found
+  done
+  k -n agents delete service,networkpolicy,serviceaccount -l bladerunner.io/arena=m1 \
+    --ignore-not-found --wait=true --timeout=60s
   rm -f "$KEPT_ARENA"
   echo "the arena is down (context $CONTEXT)"
   exit 0

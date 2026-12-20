@@ -46,7 +46,7 @@ PYTHON = "/usr/bin/python3.13"  # of the arena's image
 SETTLE_S = 10  # a call that was open when the network closed may still be logged
 UNSIGNED = "expected the signed request, then one signature or more"
 WINDOW_S = 45  # three periods of the HPA's controller
-ARENA_UP_S, ARENA_DOWN_S = 900, 180
+ARENA_UP_S, ARENA_DOWN_S = 900, 300
 
 # Whether each "host:port" of the arguments takes a connection.
 CONNECT = """
@@ -269,6 +269,20 @@ def _arena(verb: str, limit: float) -> None:
     assert done.returncode == 0, done.stderr[-2000:]
 
 
+def _left_by(out: Path) -> list[str]:
+    """The sessions that may have left something, by the record of each attempt under ``out``: one
+    that was interrupted or killed is never returned, and its record does not say it left nothing."""
+    found = []
+    for path in sorted(out.glob("*/**/*.json")):
+        try:
+            record = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and "left" in record and record["left"] is not False:
+            found += [record["session_id"]] if record.get("session_id") else []
+    return found
+
+
 def _unmount(cluster: Cluster, left: list[str]) -> None:
     """Delete the isolation that these sessions may have left, and take the arena down whatever
     happens to that: ``kubectl`` raises when it gives no answer."""
@@ -307,8 +321,7 @@ def arena(
         _arena("up", ARENA_UP_S)
         yield run
     finally:
-        attempts = [done.found for done in made.values()]
-        _unmount(cluster, [one.session_id for one in attempts if one.left and one.session_id])
+        _unmount(cluster, _left_by(out))
 
 
 def _is_expected(done: Done, scenario: str) -> None:
