@@ -15,13 +15,14 @@ import json
 import os
 import socket
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 import tomllib
 
+from bladerunner import log_lines
 from bladerunner.approval import sshsig
 from bladerunner.controller import processes
 from bladerunner.controller.actuator_process import build_actuator
@@ -63,6 +64,16 @@ UID = "0b5e7f9a-1111-4222-8333-944455556666"
 POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
 # What the actuator process needs for ``suspend``: the stopper by digest and the nodes' ptrace_scope.
 SUSPEND = {"stopper_image": "bladerunner-pod-stopper@sha256:" + "a" * 64, "ptrace_scope": 1}
+
+
+@pytest.fixture(autouse=True)
+def the_log_is_given_back(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A process keeps its log until it ends (``log_lines.install``); this one goes on."""
+    undo: list[Callable[[], None]] = []
+    monkeypatch.setattr(processes, "install", lambda: undo.append(log_lines.install()))
+    yield
+    for one in reversed(undo):
+        one()
 
 
 @pytest.fixture(autouse=True)

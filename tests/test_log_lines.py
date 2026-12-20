@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -81,6 +81,56 @@ def test_the_writer_comes_back_though_the_queue_filled_without_it(
     assert lines.put(logging.ERROR, "again") is True
     assert lines.drain(10)
     assert sink.lines[0] == "0" and sink.lines[-1] == "again"
+
+
+class Leaves:
+    """An object in a cycle: the collector finds it, at any line of whoever is running."""
+
+    def __init__(self, said: Callable[[], object]) -> None:
+        self.me, self.said = self, said
+
+    def __del__(self) -> None:
+        self.said()
+
+
+@pytest.mark.parametrize("through", ["put", "stderr"])
+def test_a_finalizer_that_writes_inside_a_write_does_not_stop_it(through: str) -> None:
+    """L-m1: the collector may run in the middle of ``put``, and what it finalizes may write: the
+    interpreter itself does, for a finalizer that fails. It is the same thread, so a lock that is
+    not its own again would never be let go."""
+    code = f"""
+import gc, sys
+from bladerunner.log_lines import LINES, installed
+from tests.test_log_lines import Leaves
+gc.set_threshold(1)
+said = []
+with installed(lambda level, line: said.append(line)):
+    for n in range(3000):
+        Leaves(lambda: LINES.put(40, "inside") if {through == "put"} else 1 / 0)
+        LINES.put(40, "outside") if {through == "put"} else print("outside", file=sys.stderr)
+        if n % 100 == 99:
+            assert LINES.drain(10)
+assert any("inside" in line or "ZeroDivisionError" in line for line in said)
+assert said.count("outside") > 2000, said.count("outside")
+"""
+    done = subprocess.run(  # nosec B603 - this interpreter
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_burst_is_kept_whole_and_what_waits_has_a_bound() -> None:
+    """L-m2: 600 lines at once lost 343 with a log that worked."""
+    sink = Sink(stuck=True)
+    lines = LogLines(write=sink)
+    assert all(lines.put(logging.WARNING, f"line {n} " + "x" * 300) for n in range(2000))
+    kept = sum(lines.put(logging.WARNING, "x" * 10**6) for _ in range(2000))
+    assert 0 < kept * log_lines.MAX_LINE <= 4 * 1024 * 1024  # characters, however long the lines
+    assert lines.dropped == 2000 - kept
+    sink.go.set()
+    assert lines.drain(30)
+    assert lines.put(logging.WARNING, "x" * 10**6)  # the room came back
+    assert lines.drain(10)
 
 
 def test_a_line_has_a_length() -> None:
@@ -264,6 +314,34 @@ def test_a_process_whose_log_is_stuck_ends_all_the_same() -> None:
     finally:
         process.kill()
         process.communicate()
+
+
+def test_a_thread_that_goes_on_writing_does_not_keep_a_process_whose_log_is_stuck() -> None:
+    """b16 m-9: the log is not given back to the standard error, where that thread would take the
+    lock of the stream that the interpreter flushes at its end."""
+    code = ENDS.replace(
+        "    def start(self):\n",
+        """    def go_on(self):
+        while True:
+            logging.getLogger("bladerunner.y").warning("y" * 2000)
+            print("y" * 2000, file=sys.stderr)
+    def start(self):
+        import threading
+        threading.Thread(target=self.go_on, daemon=True).start()
+""",
+    )
+    running = [
+        subprocess.Popen(  # nosec B603 - this interpreter
+            [sys.executable, "-c", code], stderr=subprocess.PIPE
+        )
+        for _ in range(4)
+    ]
+    try:
+        assert [process.wait(30) for process in running] == [0] * 4
+    finally:
+        for process in running:
+            process.kill()
+            process.communicate()
 
 
 def test_the_last_lines_of_a_process_are_written() -> None:

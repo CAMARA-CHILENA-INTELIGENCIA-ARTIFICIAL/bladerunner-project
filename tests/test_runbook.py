@@ -827,6 +827,13 @@ HELD_TO_A_SHAPE = {
 }
 
 
+# Of a go-template: what prints nothing, what prints escaped, a constant, and the names of a pod
+# and of its containers.
+ACTION_THAT_IS_SAFE = re.compile(
+    r"(?:if|range|with) |(?:else|end)$|\$\w+ :=|printf \\?\"%\+(?:\.\d+)?q|\"|\$pod\.name(?:space)?$|\.name$"
+)
+
+
 def _read_raw(code: str) -> set[str]:
     """The fields that a jsonpath, or a go-template with no ``%+q``, prints as they are."""
     found = set()
@@ -835,6 +842,9 @@ def _read_raw(code: str) -> set[str]:
             re.sub(r"^\.items\[(?:\*|\?\(@(.*)\))\]", lambda m: m[1] or "", field)
             for field in re.findall(r"\{(?:range )?(\.[^}]*)\}", template)
         }
+    for action in re.findall(r"\{\{-?\s*(.*?)\s*-?\}\}", code):
+        if not ACTION_THAT_IS_SAFE.match(action):
+            found.add(action)
     return found - {""}
 
 
@@ -843,6 +853,10 @@ def test_only_what_the_api_holds_to_a_shape_is_read_with_a_jsonpath() -> None:
     assert _read_raw(script()) <= HELD_TO_A_SHAPE
     forged = "get x -o jsonpath='{range .items[*]}{.metadata.name}{.spec.targetNamespace}{end}'"
     assert _read_raw(forged) - HELD_TO_A_SHAPE == {".spec.targetNamespace"}
+    escaped = '{{with .targetNamespace}} {{printf "%+q" .}}'
+    assert script().count(escaped) == 1
+    for raw in ("{{with .targetNamespace}} {{.}}", '{{with .targetNamespace}} {{printf "%s" .}}'):
+        assert not _read_raw(script().replace(escaped, raw)) <= HELD_TO_A_SHAPE, raw
 
 
 def test_every_kubectl_of_the_blocks_has_its_words_escaped() -> None:
@@ -985,6 +999,20 @@ def test_a_role_held_by_a_finalizer_is_said_with_what_lets_it_go(tmp_path: Path)
     assert "validatingadmissionpolicybinding bladerunner-session-role" in done.stderr
     assert "keeps coming back" not in done.stderr
     assert "NOT complete" in done.stderr and done.returncode != 0
+
+
+def test_a_cluster_wide_binding_held_by_a_finalizer_is_said_with_a_command_that_works(
+    tmp_path: Path,
+) -> None:
+    """M-m1: it is in no namespace, and no admission policy of ours looks at it."""
+    held = """echo '- "br-wide" "bladerunner-session-observe" deleting'; exit 0"""
+    case = '*"get clusterrolebindings"*'
+    done, _ = _run_fake(tmp_path, _answering(_clean(), {case: held}))
+    assert "clusterrolebinding br-wide is deleted, but a finalizer holds it" in done.stderr
+    assert "to let it go: kubectl patch clusterrolebinding br-wide --type=merge" in done.stderr
+    assert "-n - " not in done.stderr
+    assert "bladerunner-session-clusterrolebinding" not in done.stderr
+    assert done.returncode != 0
 
 
 def test_a_binding_held_by_a_finalizer_is_said_with_what_lets_it_go(tmp_path: Path) -> None:
