@@ -22,7 +22,7 @@ already detected something. The sealed evidence is still the whole account: thes
 engine knew while it hunted, each up to its own ``to_seq``.
 
 **What it proposes.** Every detection not proposed yet, in one proposal of ``suspend``, when the
-session is ``observing`` and nothing is applied to the pod. The target carries the uid that
+session is ``observing`` and nothing is applied to the pod, or a person released some of it. The target carries the uid that
 ``sensors_ready`` named: the engine refuses it if the pod is another by now. An answer that says
 no is final; with no answer it asks again, ``MAX_ASKS`` times.
 
@@ -282,7 +282,8 @@ class DetectorRunner:
         if (
             not self._waiting
             or self._session.state is not State.OBSERVING
-            or self._session.applied  # contained already: rung 1 is behind it
+            # Contained already: rung 1 is behind it. Not so once a person released any of it.
+            or (self._session.applied and not self._session.automatic_stopped)
         ):
             return
         observed = dict.fromkeys(ref for found in self._waiting for ref in found.observed)

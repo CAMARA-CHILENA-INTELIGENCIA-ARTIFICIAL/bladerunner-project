@@ -89,6 +89,7 @@ ENGINE_TYPES: Final = (
     "containment_active",
     "containment_lost",
     "containment_rechecked",
+    "automatic_not_started",
 )
 
 
@@ -119,6 +120,7 @@ class _EngineGate:
         _decisions: int
         _executable: dict[str, str]
         _releasing: str | None
+        _automatic_stopped: bool
         _spent_decisions: set[str]
 
         @property
@@ -309,6 +311,31 @@ class _EngineGate:
             if self._current() is State.CLOSED:
                 raise _session.TransitionRejected("the session was closed during the authorization")
             return reached
+
+    def engine_not_started(
+        self, binding: EngineBinding, decision: GatedDecision, *, actor: str, reason: str
+    ) -> None:
+        """Write ``automatic_not_started``: the engine did not start, or was refused, the execution
+        by policy of ``decision``, for ``reason`` (an identifier code). It moves nothing."""
+        _session._require_text("actor", actor)
+        actor = _session._recordable(actor)
+        if type(reason) is not str or not _session._CODE.fullmatch(reason):
+            raise ValueError("reason must be an identifier code")
+        payload: dict[str, object] = {
+            "actor": actor,
+            "proposal_id": decision.proposal_id,
+            "decision_id": decision.decision_id,
+            "reason": reason,
+        }
+
+        def write() -> None:
+            self._apply_ttl()
+            self._check_binding(binding, actor, "not_started")
+            if self._current() is State.CLOSED:
+                self._refuse("the session is closed", actor, "not_started")
+            self._write(_session._SESSION, "automatic_not_started", payload)
+
+        self._run(write, _session.TransitionRejected)
 
     def engine_finish(
         self,
@@ -577,6 +604,7 @@ class _EngineGate:
             now_wall=self._clock.now(),
             now_mono=self._clock.monotonic(),
             detector_verdicts=self._verdicts,
+            automatic_stopped=self._automatic_stopped,
         )
 
     def _engine_record(self, binding: object, actor: str, payload: dict[str, object]) -> None:

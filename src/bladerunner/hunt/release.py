@@ -22,6 +22,8 @@ verifier runs outside it, and the release is taken under the lock again only if 
   usable answer says ``known: false``: some of it may be undone. Either way nothing that was, or may
   have been, undone is still said to be verified, and the verified rung is 0 as soon as the
   isolation or the suspension may be gone. Each new attempt needs a new signature.
+* **It stops the automatic rungs of the session** (``automatic_stopped``) from the moment it is
+  accepted, complete or not: rungs 1 and 2 need a signature for each containment from then on.
 * ``engine_release_checked`` writes what is seen after it (``release_rechecked``).
 
 A refusal writes ``release_rejected`` with its code, within the caps of the no-proposal key and of
@@ -104,6 +106,7 @@ class _Release:
     _release: dict[str, object] | None = None  # how the last one ended, for the operator
     _touched: frozenset[str] = frozenset()  # the decisions that were, or may have been, applied
     _signal: bool = False
+    _automatic_stopped = False  # a signed release was accepted: never False again
     _priors: Mapping[str, str] = {}
     _contained: TargetRef | None = None  # what the first action of the containment was applied to
 
@@ -166,6 +169,12 @@ class _Release:
         a release names."""
         with self._lock:
             return tuple(str(entry["decision_id"]) for entry in self._in_place())
+
+    @property
+    def automatic_stopped(self) -> bool:
+        """Whether a signed release was accepted in this session, complete or not: rungs 1 and 2
+        need a signature from then on (``policy.engine``)."""
+        return self._automatic_stopped
 
     @property
     def contained(self) -> TargetRef | None:
@@ -356,10 +365,12 @@ class _Release:
             "target_uid": contained.uid,
             "signal": plan.signal,
             "priors": {pin: self._priors.get(pin) for pin in _PINS},
+            "automatic": "signature_required",  # rungs 1 and 2, in this session, from now on
         }
         self._advance(Event.RELEASE, actor, release_id, extra={"release_id": release_id})
         self._decisions += 1
         self._releasing = release_id
+        self._automatic_stopped = True
         self._write(_session._SESSION, "release_started", started)
         self._release = {"release_id": release_id, "state": STARTED, "steps": []}
         for entry in self._in_place():

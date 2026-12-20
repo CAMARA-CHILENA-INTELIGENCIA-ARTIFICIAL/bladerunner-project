@@ -271,6 +271,8 @@ def approve(
     typer.echo(f"valid:    {payload.issued_at} -> {payload.expires_at}")
     if payload.session_expires_at is not None:
         typer.echo(f"session expires: {payload.session_expires_at}")
+    if payload.action == "promote_enforce":
+        typer.echo("note:     once promoted, rungs 1 and 2 run with no other signature, also now")
     if not whole:
         raise _fail(
             f"the verdicts do not fit in {MAX_VERDICT_LINES} lines of {MAX_VERDICT_CHARS}"

@@ -53,7 +53,8 @@ container, which sends the engine each observation already normalized and redact
   more: what was contained stays in place, unwatched (SECURITY.md).
 * ``detect``, every ``DETECT_PERIOD_S``, gives each open session's detectors a turn
   (``engine.detection``, TASK-026), each on its own thread too. They write verdicts and propose
-  rung 1; a detection is written from the headroom (at most ``MAX_DETECTED`` a session), an
+  rung 1, and what they propose in an ``enforce`` session is decided after the turn
+  (``settle_with``); a detection is written from the headroom (at most ``MAX_DETECTED`` a session), an
   answer that found nothing only within the quota.
 * **Orphans** (D26): the sessions an earlier engine process left open, found unsealed under the
   evidence folder when this one starts (``hs-*`` without ``manifest.json``). Nobody holds their
@@ -122,13 +123,15 @@ from bladerunner.hunt.session import (
 )
 from bladerunner.policy.capability import OrderTarget
 from bladerunner.policy.engine import (
+    CONTAIN_GRANT_UNKNOWN,
+    CONTAIN_NOT_GRANTED,
     ENGINE_ACTOR,
     GRANT_WAIT_S,
     CancelSender,
     EngineError,
     PolicyEngine,
 )
-from bladerunner.policy.grants import GRANTED, QUEUED, GrantSender
+from bladerunner.policy.grants import GRANTED, QUEUED, UNKNOWN, GrantSender
 from bladerunner.policy.isolation import CONTAIN_IN_NAMESPACE
 from bladerunner.policy.loader import Policy
 
@@ -449,7 +452,11 @@ class EngineSessions:
         self._orphans: list[_Orphan] = []
         self._orphan_thread: threading.Thread | None = None
         self._looks: dict[str, threading.Thread] = {}  # the last look at each session
-        self._detection = Detection(policy.detectors, evidence_root, self._quota.fits)
+        self._detection = Detection(
+            policy.detectors, evidence_root, self._quota.fits, then=self._settled
+        )
+        self._answered: set[str] = set()  # promoted, with the contain grant answered on the record
+        self._settle: Callable[[str], None] | None = None  # who carries a decision out
         self._detect_thread: threading.Thread | None = None
 
     @property
@@ -477,6 +484,7 @@ class EngineSessions:
             self._extended.pop(session_id, None)
             self._sensor_statuses.pop(session_id, None)
             self._detection.forget(session_id)
+            self._answered.discard(session_id)
             with self._late_lock:  # answers a failed step left queued go with the session
                 self._late.pop(session_id, None)
             with self._revoke_lock:
@@ -835,7 +843,8 @@ class EngineSessions:
 
         Then, once (ADR-015 item 4): ask the granter for the contain binding, marked promoted, and
         record its answer and the scope it resolved (``contain_grant``); and evaluate an open proposal again, on a new
-        checkpoint. Neither is ever done for a session that is not in ``enforce``."""
+        checkpoint, which starts a rung 1 or 2 that needs no signature (ADR-007; it does not wait for
+        it). Neither is ever done for a session that is not in ``enforce``."""
         session = self._session(session_id)
         engine = self.engine(session_id)
         if session is None or engine is None:
@@ -861,18 +870,41 @@ class EngineSessions:
         return answer, outcome
 
     def _evaluate_again(self, session_id: str, session: HuntSession, engine: PolicyEngine) -> None:
-        """The open proposal, if any, decided again after the promotion, on a new checkpoint."""
-        proposal = session.current_proposal
-        if proposal is None:
-            return
+        """The open proposal, if any, decided again after the promotion, on a new checkpoint. One
+        per promotion, so it is never charged to the controller's (``MAX_RELAYED_CHECKPOINTS``)."""
         try:
-            self.allow_checkpoint(session_id)
-            session.checkpoint(actor=ENGINE_ACTOR, proposal_id=proposal.proposal_id)
-            engine.decide(proposal.proposal_id)
+            proposal = session.current_proposal
+            if proposal is not None:
+                session.checkpoint(actor=ENGINE_ACTOR, proposal_id=proposal.proposal_id)
+                if self._settle is None:
+                    engine.decide(proposal.proposal_id)
         except Exception as exc:  # noqa: BLE001 - the promotion stands; the reason is logged
             logger.error(
                 "%s: the open proposal was not evaluated again: %s", session_id, type(exc).__name__
             )
+        with self._lock:  # from here on a turn of the detectors may settle a proposal too
+            if session_id in self._sessions:  # not one that closed meanwhile
+                self._answered.add(session_id)
+        self._settled(session_id)
+
+    def settle_with(self, settle: Callable[[str], None]) -> None:
+        """``settle(session_id)`` decides the open proposal of a promoted session and starts what
+        needs no signature (``engine.operator``). Called after a promotion and after each turn of
+        the detectors, from several threads; it must not raise nor wait for an action."""
+        self._settle = settle
+
+    def _settled(self, session_id: str) -> None:
+        with self._lock:
+            answered = session_id in self._answered
+        if answered and self._settle is not None:
+            self._settle(session_id)
+
+    def contain_refusal(self, session_id: str) -> str | None:
+        """Why no action may run for want of the contain grant, or None."""
+        answer = self._grants.contain_answer(session_id)
+        if answer == GRANTED:
+            return None
+        return CONTAIN_GRANT_UNKNOWN if answer == UNKNOWN else CONTAIN_NOT_GRANTED
 
     def sweep(self) -> None:
         """Forget the sessions that are closed, and ask for their revoke."""

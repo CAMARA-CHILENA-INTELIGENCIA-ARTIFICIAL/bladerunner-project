@@ -5,7 +5,8 @@
 A session gets its runner (``hunt.detectors.runner``) when the controller says which sensor
 watches it (``session.sensors_ready``). The runner is handed ``proposer``: a function that opens a
 proposal of rung 1 with the session's engine, the one thing of the engine it can reach. Deciding,
-promoting and executing stay with the engine and with who signs (ADR-012, ADR-015).
+promoting and executing stay with the engine and with who signs (ADR-012, ADR-015): after the
+turn, outside the runner, the engine settles what is open (``then``).
 
 Each session's turn runs on a thread of its own, one at a time, as the looks at a containment do:
 one that is slow delays no other session, no abort and no sweep.
@@ -70,9 +71,15 @@ class Detection:
     """The runners, by session. Thread safe."""
 
     def __init__(
-        self, profile: DetectorProfile, evidence_root: Path, fits: Callable[[int], bool]
+        self,
+        profile: DetectorProfile,
+        evidence_root: Path,
+        fits: Callable[[int], bool],
+        then: Callable[[str], None] = lambda session_id: None,
     ) -> None:
-        """``fits``: whether the evidence quota has room for that many bytes."""
+        """``fits``: whether the evidence quota has room for that many bytes. ``then``: what the
+        engine does with a session after each turn, on the turn's thread; no runner sees it."""
+        self._then = then
         self._profile, self._root, self._fits = profile, evidence_root, fits
         self._lock = threading.Lock()
         self._runners: dict[str, DetectorRunner | None] = {}  # None: it could not be made
@@ -129,10 +136,17 @@ class Detection:
                 if runner is None or (last is not None and last.is_alive()):
                     continue
                 turn = threading.Thread(
-                    target=runner.turn, name=f"detect-{session_id}", daemon=True
+                    target=self._one,
+                    args=(session_id, runner),
+                    name=f"detect-{session_id}",
+                    daemon=True,
                 )
                 self._turns[session_id] = turn
                 turn.start()
+
+    def _one(self, session_id: str, runner: DetectorRunner) -> None:
+        runner.turn()  # never raises
+        self._then(session_id)
 
     def join(self, timeout_s: float) -> None:
         """Wait for the turns that run, at most ``timeout_s`` in all."""

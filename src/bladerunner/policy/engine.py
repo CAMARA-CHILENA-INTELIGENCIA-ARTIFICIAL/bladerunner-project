@@ -22,7 +22,8 @@ give the same decision. It runs these steps, in this order:
 9. corroboration for rungs 3 and 4, a matching approval (one that also signs the proposal's
    verdicts, ``corroborations_sha256``) wherever a signature is required, and two distinct
    people for the rungs the policy names and always for rung 4;
-10. rungs 1 and 2 execute with a notice.
+10. rungs 1 and 2 execute with a notice, unless a signed release was accepted in the session:
+    from then on they need a signature in it too (``SIGNATURE_AFTER_RELEASE``), one for each containment.
 
 A failure in steps 1 to 5, or a signed skip with an empty or unstored justification, rejects the
 proposal. Anything else that falls short only proposes. ``execute`` needs every step to pass at
@@ -225,6 +226,9 @@ SIGNATURE_MISSING = "signature_missing"
 SECOND_SIGNER_MISSING = "second_signer_missing"
 # The notice that comes with an unsigned execution at rungs 1 and 2.
 EXECUTE_NOTICE = "execute_notice"
+# A person released a containment of this session: rungs 1 and 2 need a signature in it from then on
+# (ADR-016, amendment of 2026-12-20).
+SIGNATURE_AFTER_RELEASE = "signature_required_after_release"
 
 REJECT_REASONS = frozenset(
     {
@@ -329,6 +333,7 @@ class SessionView:
     evidence_ids: frozenset[str]
     justifications: frozenset[str]
     detector_verdicts: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    automatic_stopped: bool = False  # a signed release was accepted in the session
 
     def __post_init__(self) -> None:
         checks: tuple[tuple[bool, str], ...] = (
@@ -351,6 +356,7 @@ class SessionView:
                 "justifications",
             ),
             (_verdict_events(self.detector_verdicts), "detector_verdicts"),
+            (type(self.automatic_stopped) is bool, "automatic_stopped"),
         )
         for ok, name in checks:
             _require(ok, f"session view: {name} is malformed")
@@ -542,7 +548,12 @@ def evaluate(
     next_rung = ladder.next_rung
     # The module's floors hold even for a Policy built by hand, which load_policy did not check.
     signed_rungs = policy.signature_required_rungs | MUST_BE_SIGNED
-    requires_signature = int(requested) in signed_rungs or not ladder.reachable(requested)
+    # After a signed release the engine does not undo by itself what a person signed: another
+    # signature does.
+    stopped = session.automatic_stopped and requested <= Rung.ISOLATE
+    requires_signature = (
+        stopped or int(requested) in signed_rungs or not ladder.reachable(requested)
+    )
     reasons: list[str] = []
     # Step 6.
     if session.mode is Mode.OBSERVE:
@@ -567,6 +578,8 @@ def evaluate(
     if requested >= Rung.REVOKE and not detectors:
         reasons.append(CORROBORATION_MISSING)
     if requires_signature and not matching:
+        if stopped:
+            reasons.append(SIGNATURE_AFTER_RELEASE)
         reasons.append(SIGNATURE_MISSING)
     if int(requested) in policy.two_person_rungs | MUST_BE_TWO_PERSON:
         principals = {principal for a in matching for principal in a.principals}
@@ -1166,6 +1179,7 @@ class PolicyEngine(_ReleaseTurn):
                 evidence_ids=view.evidence_ids,
                 justifications=view.justifications,
                 detector_verdicts=view.detector_verdicts,
+                automatic_stopped=view.automatic_stopped,
             )
             decision = evaluate(
                 proposal, ladder, seen, self._policy, checked, view.now_wall, view.now_mono
@@ -1194,8 +1208,19 @@ class PolicyEngine(_ReleaseTurn):
             raise DecisionRefused("unknown_decision")
         return entry
 
+    def not_started(self, decision: Decision, reason: str) -> None:
+        """Write that an execution of ``decision`` by policy was not started, or was refused with
+        nothing authorized, and why (``automatic_not_started``): nobody else is told."""
+        session, binding = self._bound()
+        self._checked(decision)
+        session.engine_not_started(binding, decision, actor=ENGINE_ACTOR, reason=reason)
+
     def execute(
-        self, decision: Decision, approvals: Sequence[ApprovalRequest] = ()
+        self,
+        decision: Decision,
+        approvals: Sequence[ApprovalRequest] = (),
+        *,
+        on_authorized: Callable[[], None] | None = None,
     ) -> ActionResult:
         """Carry out ``decision``: the only call to an actuator.
 
@@ -1228,6 +1253,10 @@ class PolicyEngine(_ReleaseTurn):
         the action, so the actuator must apply its change with the UID as a precondition: the
         Kubernetes actuator of M1-C has to send it (``metadata.uid``) and let the cluster refuse a
         change to another object.
+
+        ``on_authorized`` is called once, when the action is authorized and before its actuator is
+        called, outside the session's lock. The actuator waits for it, so it must answer at once;
+        if it raises, that is logged and the action goes on.
         """
         session, binding = self._bound()
         entry = self._checked(decision)
@@ -1262,7 +1291,7 @@ class PolicyEngine(_ReleaseTurn):
         held: list[float] = []  # an unanswered action keeps the turn until its order expires
         try:
             return self._execute_in_turn(
-                session, binding, decision, entry, action, actuator, prepared, held
+                session, binding, decision, entry, action, actuator, prepared, held, on_authorized
             )
         finally:
             if grants is not None:
@@ -1278,6 +1307,7 @@ class PolicyEngine(_ReleaseTurn):
         actuator: Actuator,
         prepared: tuple[PreparedApproval, ...],
         held: list[float],
+        on_authorized: Callable[[], None] | None,
     ) -> ActionResult:
         """``execute`` from the signing of the order on, with the session's turn taken."""
         isolation = self._isolation(binding.session_id, action)
@@ -1307,6 +1337,11 @@ class PolicyEngine(_ReleaseTurn):
             raise DecisionRefused("not_authorized") from exc
         except EvidenceError as exc:  # the session closed: no actuator is called
             raise DecisionRefused(SESSION_CLOSED) from exc
+        if on_authorized is not None:
+            try:
+                on_authorized()
+            except Exception as exc:  # noqa: BLE001 - whoever is told never stops an action
+                logger.error("an authorized action was not told: %s", type(exc).__name__)
         target = entry.proposal.target
         shown = ActionOrder(decision.decision_id, target, None)  # what the checker will see
         try:
