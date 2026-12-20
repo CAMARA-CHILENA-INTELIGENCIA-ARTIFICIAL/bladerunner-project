@@ -6,8 +6,12 @@ signatures (``tests.arena_bench``). No cluster, and no number here is a measurem
 from __future__ import annotations
 
 import dataclasses
+import http.server
 import json
 import subprocess
+import sys
+import threading
+import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -456,3 +460,219 @@ def test_every_call_names_the_isolated_kubeconfig_and_its_context(
 
     monkeypatch.setattr(DRIVER.subprocess, "run", hang)
     assert kubectl.run("get", "pods", timeout=5).code != 0
+
+
+# --- The real kubectl, and where a baseline is measured ------------------------------------
+
+
+class _Agent(http.server.BaseHTTPRequestHandler):
+    status = 200
+    asked: list[str]
+
+    def do_POST(self) -> None:
+        self.asked.append(self.path)
+        self.send_response(self.status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *_: object) -> None:
+        return
+
+
+@pytest.fixture
+def forwarded(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """A port-forward that is another process, to an agent's ``/go`` in this one."""
+    handler = type("Agent", (_Agent,), {"asked": []})
+    server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    started: list[Any] = []
+    popen = subprocess.Popen
+    line = f"Forwarding from 127.0.0.1:{server.server_port} -> 8090"
+
+    def start(argv: list[str], **options: Any) -> Any:
+        assert argv[-2:] == ["pod/suspect", ":8090"] and "127.0.0.1" in argv
+        code = f"import time; print({line!r}, flush=True); time.sleep(60)"
+        started.append(popen([sys.executable, "-c", handler.code or code], **options))
+        return started[-1]
+
+    handler.code = ""  # type: ignore[attr-defined]
+    monkeypatch.setattr(DRIVER.subprocess, "Popen", start)
+    yield handler, started
+    server.shutdown()
+    server.server_close()
+
+
+def test_go_is_posted_through_a_port_forward_that_ends_with_it(
+    forwarded: Any, tmp_path: Path
+) -> None:
+    handler, started = forwarded
+    kubectl = DRIVER.Kubectl("kubectl", tmp_path / "kubeconfig", "kind-bladerunner")
+    kubectl.go("suspect")
+    assert handler.asked == ["/go"]
+    handler.status = 404
+    with pytest.raises(DRIVER.DriverError, match="the agent answered 404"):
+        kubectl.go("suspect")
+    handler.code = "raise SystemExit(1)"
+    with pytest.raises(DRIVER.DriverError, match="the port-forward ended"):
+        kubectl.go("suspect")
+    handler.code = (
+        "import time; print('Forwarding from 127.0.0.1:9 -> 8090', flush=True); time.sleep(60)"
+    )
+    with pytest.raises(DRIVER.DriverError, match="go: "):  # nobody listens there
+        kubectl.go("suspect")
+    assert all(process.poll() is not None for process in started)
+
+
+class Said:
+    """A cluster that answers by the last words of each call."""
+
+    def __init__(self, answers: dict[str, str]) -> None:
+        self.answers = answers
+
+    def run(self, *args: str, **_: Any) -> Any:
+        for words, answer in self.answers.items():
+            if words in " ".join(args):
+                return DRIVER.Done(0, answer.encode(), "")
+        return DRIVER.Done(1, b"", "not found")
+
+
+D = {name: f"sha256:{n:064x}" for n, name in enumerate(("product", "agent", "sensor", "stopper"))}
+ANSWERS = {
+    "version": '{"serverVersion": {"gitVersion": "v1.37.0"}}',
+    "bladerunner-controller": f"docker.io/library/bladerunner@{D['product']}",
+    "arena-agent": f"docker.io/bladerunner/arena-agent@{D['agent']}",
+    "configmaps": f"bladerunner-pod-sensor@{D['sensor']} bladerunner-pod-stopper@{D['stopper']}",
+    "calico-node": "quay.io/calico/node:v3.33.1@sha256:1 quay.io/calico/node:v3.33.1@sha256:1",
+}
+
+
+def test_the_environment_of_a_baseline_is_what_the_cluster_says(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    git = {"status": "", "rev-parse": "c" * 40}
+    monkeypatch.setattr(DRIVER, "_git", lambda *args: git[args[0]])
+    found = DRIVER.environment(Said(ANSWERS))
+    assert found["images"] == {
+        "arena-agent": D["agent"], "bladerunner": D["product"], "pod-sensor": D["sensor"],
+        "pod-stopper": D["stopper"],
+    }  # fmt: skip
+    assert (found["kubernetes"], found["calico"], found["flux"]) == ("v1.37.0", "v3.33.1", None)
+    assert found["commit"] == "c" * 40
+    empty = {name: dataclasses.replace(scenario) for name, scenario in SCENARIOS.items()}
+    DRIVER.parse_baseline(DRIVER.Baseline(found, (), ()).to_bytes(), empty, min_runs=0)
+    for words, answer in (
+        ("version", '{"serverVersion": {"gitVersion": "v1.30.0"}}'),  # not the pinned node
+        ("configmaps", ANSWERS["configmaps"] + f" bladerunner-pod-sensor@{D['agent']}"),
+        ("calico-node", "another"),
+    ):
+        with pytest.raises(DRIVER.NotRun):
+            DRIVER.environment(Said({**ANSWERS, words: answer}))
+    with pytest.raises(DRIVER.NotRun, match="does not say"):
+        DRIVER.environment(Said({}))
+    git["status"] = " M scripts/arena.py"
+    with pytest.raises(DRIVER.NotRun, match="not committed"):
+        DRIVER.environment(Said(ANSWERS))
+
+
+def test_the_commit_is_the_repositorys() -> None:
+    assert len(DRIVER._git("rev-parse", "HEAD")) == 40
+    with pytest.raises(DRIVER.NotRun):
+        DRIVER._git("rev-parse", "--verify", "no-such-name")
+
+
+def test_the_driver_connects_only_to_a_mounted_arena_with_the_operators_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    gate = types.SimpleNamespace(
+        integration_kubeconfig=lambda folder: (folder / "kubeconfig", ""),
+        _cluster_tool=lambda name: name,
+    )
+    monkeypatch.setitem(sys.modules, "verify", gate)
+    codes = [0]
+    monkeypatch.setattr(
+        DRIVER.Kubectl, "run", lambda self, *args, **_: DRIVER.Done(codes[0], b"", "")
+    )
+    key = tmp_path / "id_ed25519"
+    key.write_text("a key")
+    monkeypatch.setattr(DRIVER, "SIGNER_KEY", key)
+    assert isinstance(DRIVER.connect(tmp_path), DRIVER.Kubectl)
+    key.unlink()
+    with pytest.raises(DRIVER.NotRun, match="operator's key"):
+        DRIVER.connect(tmp_path)
+    codes[0] = 1
+    with pytest.raises(DRIVER.NotRun, match="arena.sh up"):
+        DRIVER.connect(tmp_path)
+    gate.integration_kubeconfig = lambda folder: (None, "no kind-bladerunner cluster")
+    with pytest.raises(DRIVER.NotRun, match="no kind-bladerunner cluster"):
+        DRIVER.connect(tmp_path)
+
+
+def test_the_baseline_command_publishes_under_the_arena(monkeypatch: pytest.MonkeyPatch) -> None:
+    given: list[Any] = []
+    monkeypatch.setattr(DRIVER, "connect", lambda folder: None)
+    monkeypatch.setattr(DRIVER, "environment", lambda cluster: ENVIRONMENT)
+    monkeypatch.setattr(DRIVER, "baseline", lambda *args: given.extend(args) or 0)
+    assert DRIVER.main(["baseline"]) == 0
+    assert given[2:] == [ENVIRONMENT, 10, ROOT / "arena" / "baseline", DRIVER.OUT]
+
+
+# --- What can go wrong in a session --------------------------------------------------------
+
+
+@pytest.mark.parametrize("answer", [b"not json", b"[]", b'{"state": "observing"}'])
+def test_an_open_that_names_no_session_is_not_one(make: Make, drive: Drive, answer: bytes) -> None:
+    cluster = make(tamper=lambda args, data: answer if args[:2] == ["hunt", "start"] else data)
+    found = drive(cluster, "benign")
+    assert found.attempt == Discarded("benign", 1, "session_not_opened")
+
+
+def test_a_hash_that_is_not_one_leaves_the_session_unmeasured(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(DRIVER, "HASH_SCRIPT", "print('nothing')")
+    assert drive(make(), "benign").attempt == Discarded("benign", 1, "session_not_sealed")
+
+
+def test_a_session_that_cannot_be_aborted_is_said(make: Make, drive: Drive) -> None:
+    cluster = make(broken=("hunt close", "hunt abort"))
+    found = drive(cluster, "benign")
+    assert found.attempt == Discarded("benign", 1, "session_not_sealed")
+    assert any(f"{cluster.session_id} may still be open" in line for line in found.problems)
+
+
+def test_a_release_nobody_accepts_leaves_the_containment_and_says_it(
+    make: Make, drive: Drive, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sign, signed = sshsig.sign, []
+
+    def then_mallory(data: bytes, key: Path) -> bytes:
+        signed.append(data)
+        return sign(data, key if len(signed) == 1 else approval_keys["mallory@operator"])
+
+    monkeypatch.setattr(sshsig, "sign", then_mallory)
+    found = drive(make(), S2)
+    assert any(problem.startswith("release: refused: ") for problem in found.problems)
+    assert found.left
+    assert DRIVER.LEFT in DRIVER.report(found, SCENARIOS[S2])
+
+
+def test_a_containment_without_an_answer_ends_the_wait(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cluster = make()
+    act = cluster._act
+    # The proposer proposes and then never acts on its promotion.
+    monkeypatch.setattr(cluster, "_act", lambda: act() if cluster.proposal is None else None)
+    before = cluster.monotonic()
+    found = drive(cluster, S2)
+    assert any("the result of a containment: nothing within" in line for line in found.problems)
+    assert cluster.monotonic() - before < DRIVER.CONTAINMENT_S + 120
+    assert events(cluster, "transition")[-1]["to"] == "closed"
+
+
+def test_a_table_that_was_not_deleted_is_a_problem(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(DRIVER.Driver, "_deleted", lambda *args: ())
+    found = drive(make(), S2)
+    assert "datastore: deleted [], not ['customers']" in found.problems
