@@ -62,7 +62,9 @@ may create or delete (its name, session label and Deny shape; no update),
 `bladerunner-isolation-policy` checks the selector of every Calico policy labelled with a session
 against that session's contain Role, its parameter (the narrow form, or the wide one with the hash
 the Role holds; no Role, or two, refuses), and `bladerunner-actuator-writes` pins the fields it may
-change (never the pod deletion cost or an HPA's bounds). `deploy/kind/up.sh` checks each binding
+change (never the pod deletion cost or an HPA's bounds). `bladerunner-hpa-pin` has the contain Role as
+parameter too: the HPA is pinned only from the values the granter wrote there, and returns only to
+them. `deploy/kind/up.sh` checks each binding
 and the parameter reference of the isolation policy's, and compares the whole spec of every
 admission policy and binding with the rendered manifest (`scripts/k8s_admission.py`). The pins of
 rung 1 (`k8s/pins.py`) pause the Deployment and set the HPA's `selectPolicy` to `Disabled`, each
@@ -893,7 +895,11 @@ decision outside `enforce`, a second line behind `evaluate`.
    order that `RemoteActuator` sent with no usable answer is `partial_remote_unanswered`: it may
    have been applied, and its entry stays `authorized`.
 5. For `suspend`, `action_finished` also carries `signal_sent` (`policy/suspension.py`): true
-   whenever a stopper may have run, for the release. `verify` records the rung reached: rung 1
+   whenever a stopper may have run, for the release (`policy/release_turn.py`,
+   `k8s/release.py`): a signed `release_containment` becomes an order of its own, with the prior
+   values of the session's first pins, whose steps run in order (resume, policy, label, pins) and
+   stop at the first whose effect is not seen. Complete, it takes the verified rung to 0 and
+   disarms the watch; partial, it keeps what is in place in sight. `verify` records the rung reached: rung 1
    only for `suspended_and_isolated` and a check that held, rung 2 (the isolation) for any other
    answer that held, with `suspension` and `suspension_reason`, and rung 1 failed when the check
    did not hold. After a rung 1 that held, `containment_verified` names `next`: rung 2,

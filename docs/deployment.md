@@ -86,6 +86,9 @@ administrator's `kubectl debug` there), the only Calico policy the actuator may 
 (`bladerunner-isolation-policy`: the session's deny-all on its quarantine label) and the fields
 the actuator may change on the pod, the Deployment and the HPA (`bladerunner-actuator-writes`; the actuator may not write the pod deletion cost or an HPA's
 `minReplicas` and `maxReplicas`, and an HPA is pinned through its `behavior` only).
+`bladerunner-hpa-pin`, with the contain Role as its parameter, lets the actuator pin an HPA only from
+the `selectPolicy` values the granter read and wrote into that Role (`bladerunner.io/hpa-prior`), and
+take the pin back only to them.
 `bladerunner-reserved-exec` refuses everybody an exec in or an attach to a `br-*` container of a
 huntable namespace: `kubectl exec` into the sensor or the stopper is denied, administrators
 included, and the agent's own containers are not affected. The contain

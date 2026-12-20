@@ -31,7 +31,8 @@
 - **Description:** reversible containment: suspend the agent's processes
   and isolate the pod with a `NetworkPolicy`.
 - **Acceptance criteria:**
-  - [ ] Both actions have an idempotent revert.
+  - [x] Both actions have an idempotent revert: the signed release (`hunt release`, ADR-016 item 9;
+        kind tests K10 and K11 in `tests/integration/test_release_kind.py`).
   - [ ] Pre-action evidence (process snapshot, active connections) is
         captured first.
   - [ ] GitOps reconcilers are paused and verification confirms the
