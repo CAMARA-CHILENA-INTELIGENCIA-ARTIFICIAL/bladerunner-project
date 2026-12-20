@@ -19,8 +19,8 @@
 # - pods and replicasets (list): to decide the form of a session's isolation (ADR-016 items 1
 #   and 2), each list filtered by label and bounded to 500 items; one that does not fit gives the
 #   narrow form. It could already read any of these pods by name.
-# - In its own namespace (the second Role below, ADR-017 item 1): create on the token of
-#   bladerunner-cchia only.
+# - In its own namespace: nothing as shipped. The component cchia/ adds create on the token of
+#   bladerunner-cchia only (cchia/rbac-granter-token.yaml, ADR-017 item 1).
 # - No cluster role: the namespace-wide bladerunner-session-contain is gone.
 # Declared (SECURITY.md): it can delete other rolebindings and roles of these namespaces, a
 # denial of service, not an escalation.
@@ -62,35 +62,6 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: bladerunner-granter
-subjects:
-  - kind: ServiceAccount
-    name: bladerunner-granter
-    namespace: bladerunner-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: bladerunner-granter-cchia-token
-  namespace: bladerunner-system
-  labels:
-    app.kubernetes.io/part-of: bladerunner
-rules:
-  - apiGroups: [""]
-    resources: ["serviceaccounts/token"]
-    verbs: ["create"]
-    resourceNames: ["bladerunner-cchia"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: bladerunner-granter-cchia-token
-  namespace: bladerunner-system
-  labels:
-    app.kubernetes.io/part-of: bladerunner
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: bladerunner-granter-cchia-token
 subjects:
   - kind: ServiceAccount
     name: bladerunner-granter

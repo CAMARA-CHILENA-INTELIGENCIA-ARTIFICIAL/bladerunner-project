@@ -3,6 +3,8 @@
 # controller pod's network, so a compromised CCHIA can make a containment fail while it runs.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
+resources:
+  - rbac-granter-token.yaml
 patches:
   - path: controller.yaml
   - path: granter.yaml

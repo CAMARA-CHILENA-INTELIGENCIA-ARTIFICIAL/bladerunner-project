@@ -1,0 +1,31 @@
+# The granter asks for the tokens of bladerunner-cchia, and of no other account (ADR-017 item 1).
+# Only with CCHIA on: applying the manifests without the component does not prune these two objects,
+# so they are deleted by hand (docs/deployment.md) or by deploy/kind/up.sh.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bladerunner-granter-cchia-token
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    verbs: ["create"]
+    resourceNames: ["bladerunner-cchia"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bladerunner-granter-cchia-token
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bladerunner-granter-cchia-token
+subjects:
+  - kind: ServiceAccount
+    name: bladerunner-granter
+    namespace: bladerunner-system
