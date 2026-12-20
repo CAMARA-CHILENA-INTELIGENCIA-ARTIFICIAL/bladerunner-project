@@ -1140,10 +1140,10 @@ def test_the_failures_of_the_detectors_have_room_after_each_release(
     it.detected()
     it.promote()
     it.detected()
-    assert len(it.events("detectors_failed")) == 1
+    assert len(it.events("detectors_capped")) == 1
     _release(it)
     it.detected()
-    assert len(it.events("detectors_failed")) == 2
+    assert len(it.events("detectors_capped")) == 2
 
 
 class _ToTheHunt(io.TextIOBase):
@@ -1279,3 +1279,21 @@ def test_the_cap_reached_in_a_released_session_is_told_once_per_release(
         it.hunt.beat()
         it.turn()
     assert told == [(it.id, "repeat_cap_reached")]
+
+
+def test_a_use_from_before_the_release_said_after_it_does_not_put_off_the_next_one(
+    make: Make,
+) -> None:
+    """What a turn reads late is said, and the same attack after the release is still proposed at
+    once, not five minutes later."""
+    it = make()
+    it.detected()
+    it.promote()
+    it.destructive()  # before the release, looked at after it
+    _release(it)
+    it.turn()
+    assert len(it.rig.events(it.id, "verdict", "detectors")) == 2
+    assert len(it.events("proposal_opened")) == 1
+    it.destructive()
+    it.turn()
+    assert len(it.events("proposal_opened")) == 2
