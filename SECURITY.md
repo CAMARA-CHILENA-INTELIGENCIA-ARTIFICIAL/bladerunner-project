@@ -636,10 +636,17 @@ and never decide, promote or execute.
   release gives that room again, so what goes on after it can be proposed and signed. `also_seen` keeps
   the uses from before a release that no verdict says. The sealed evidence, judged whole, has none of
   these bounds.
-- **A connection is said once, not counted.** The pod sensor says each destination, port and state the
-  first time it sees them in a run: hundreds of connections to one service are one `net` event, and so
-  is a destination used again later, also after a release. The number of connections is not in the evidence, they do not
-  reach the sensor's cap of 64 new ones a scan, and a repeated use may show no new event.
+- **Uses of a destination that are not seen.** The pod sensor looks every 2 s and says a destination,
+  port and state, not how many connections there are. It says it again when another connection to
+  it appears, at most once every 60 s, so the same attack after a signed release is seen and
+  proposed. What has no event: a connection that opens and closes between two scans and leaves no
+  closed socket listed; and one that comes within 60 s of the last report of the same
+  destination, port and state and is gone before they end. One still open then is said at that
+  point, so what is said right after a release may have been opened just before it. The whole run
+  has a bound for these repetitions: 64, and 16 a minute more (3 904 in 4 h, at most half of the
+  events that the session has room for), after the new connections in the cap of 64 a scan, the one
+  said longest ago first. Past it they wait while they are open, which is written once in the sensor's
+  report (`repeat cap reached`) and is no gap: each destination had been said before.
 - **One proposal at a time.** While a proposal is open, what is detected is written and waits.
   Nothing closes a proposal by itself: an `observe` session stays in `proposal` until a person
   promotes, aborts or closes it.
@@ -1173,6 +1180,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   64 new TCP connections, after its `exec` events, declared DEGRADED `net cap reached`; the rest
   wait ahead of newer ones, oldest first, so a connection that stays open is reported within
   ⌈backlog/64⌉ scans, and one that closes before its turn is not reported (the cap was declared).
+  Connections to a destination already reported take what is left of the 64.
   A socket flood cannot hide an `exec` within one scan (the source's rate limit is still shared by
   `exec` and `net`). Each heartbeat carries
   `poll_s`, the longest time between the starts of two scans since the last one; past 10 s the

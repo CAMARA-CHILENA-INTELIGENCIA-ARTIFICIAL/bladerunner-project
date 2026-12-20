@@ -44,6 +44,15 @@ parses at most ``MAX_SCAN_ARGV_BYTES`` of new argv, past which each new process 
 connections, after its ``exec`` events; past it the rest wait ahead of newer ones, oldest first,
 declared DEGRADED (``net cap reached``): a connection still open is reported within
 ``ceil(backlog / MAX_NETS_PER_SCAN)`` scans, and one that closes before its turn is not reported.
+
+A connection is reported by its destination, port and state, once while it stays open. One more to
+the same place (the last was gone, or its socket is another) is reported again, ``MIN_REPEAT_S``
+after the last report at the earliest, by the monotonic clock, if it is still open then. These
+repetitions take what the new ones leave of a scan's cap, the one reported longest ago first, and
+have a bound of their own for the run: ``REPEATS_AT_ONCE`` and ``REPEATS_A_MINUTE`` more, 3 904 in
+4 h, half of the events the session has room for (``hunt.sensor_limits``). That some wait for it is
+written once (``repeat cap reached``), with no loss of cover: each was reported before.
+
 Each heartbeat carries ``poll_s``, the longest time
 between the starts of two scans since the last one: the window in which a process could come and
 go unseen. A poll longer than ``SCAN_SLOW_S`` sends the heartbeat at once, and the reader declares
@@ -120,6 +129,9 @@ MAX_SCAN_READ_BYTES = 8 * 1024 * 1024  # of cmdlines read in full for their hash
 MIN_ARGV_BYTES = 1024  # of a new process's cmdline once the scan's budget is spent
 RECHECK_SHARE = 0.5  # of the read budget kept for the processes already checked
 MAX_NETS_PER_SCAN = 64  # new connections reported in one scan; the rest wait, oldest first
+MIN_REPEAT_S = 60.0  # between two reports of one destination, port and state
+REPEATS_AT_ONCE = 64  # reports of connections seen again that a run has at its start,
+REPEATS_A_MINUTE = 16  # and those it gains, up to the same number
 MAX_SEEN = 65536
 INVENTORY_S = 60.0
 MAX_INVENTORY_PROCS = 256
@@ -555,10 +567,11 @@ def _address(hex_addr: str) -> str:
     return str(ipaddress.IPv6Address(words))
 
 
-def _connections(proc: Path) -> tuple[list[dict[str, Any]], bool]:
-    """The TCP sockets, and whether all of them could be read (a kernel without IPv6 has no
-    ``tcp6``: that is all there is)."""
-    found: list[dict[str, Any]] = []
+def _connections(proc: Path) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
+    """The TCP sockets, each with what tells it from another to the same place (its local address
+    and inode), and whether all of them could be read (a kernel without IPv6 has no ``tcp6``: that
+    is all there is)."""
+    found: list[tuple[str, dict[str, Any]]] = []
     whole = True
     for name in ("tcp", "tcp6"):
         try:
@@ -571,9 +584,8 @@ def _connections(proc: Path) -> tuple[list[dict[str, Any]], bool]:
             try:
                 local, remote, state = fields[1], fields[2], _TCP_STATES.get(fields[3], "OTHER")
                 addr, port = (local if state == "LISTEN" else remote).split(":")
-                found.append(
-                    {"dst": _address(addr), "port": int(port, 16), "proto": "tcp", "state": state}
-                )
+                net = {"dst": _address(addr), "port": int(port, 16), "proto": "tcp", "state": state}
+                found.append((f"{local} {''.join(fields[9:10])}", net))
             except (IndexError, ValueError):
                 continue
     return found, whole
@@ -856,6 +868,80 @@ class _Seen:
         return True
 
 
+class _NetReport(NamedTuple):
+    """What a scan says of the connections."""
+
+    say: list[dict[str, Any]]  # at most ``MAX_NETS_PER_SCAN``, the new ones first
+    left: int  # new ones the cap left for the next scan
+    waiting: int  # used again, and due, but with no room in this scan or in the run
+
+
+class _Nets:
+    """The connections a run has reported, and which of those open now are to be reported.
+
+    Everything kept is at most ``MAX_SEEN`` keys or sockets, or what one scan listed."""
+
+    def __init__(self) -> None:
+        self._said: dict[Any, float] = {}  # when each key was last reported, oldest first
+        self._open: set[int] = set()  # the sockets of the last scan
+        self._new: dict[Any, dict[str, Any]] = {}  # not reported yet: the cap left them
+        self._again: set[Any] = set()  # reported, and used again since
+        self._room = float(REPEATS_AT_ONCE)
+        self._counted: float | None = None  # when ``_room`` was brought up to date
+        self.forgot = False
+
+    def scan(
+        self, sockets: list[tuple[str, dict[str, Any]]], whole: bool, now: float
+    ) -> _NetReport:
+        """``whole``: whether all the sockets could be read; if not, none is taken as closed."""
+        listed: dict[Any, dict[str, Any]] = {}
+        seen: set[int] = set()
+        for socket, data in sockets:
+            key = tuple(sorted(data.items()))
+            listed.setdefault(key, data)
+            mark = hash((socket, key))
+            if mark not in self._open and key in self._said:
+                self._again.add(key)
+            if len(seen) < MAX_SEEN:  # past it they count as new at each scan: no use is hidden
+                seen.add(mark)
+        if whole:
+            self._open = seen
+        # One that closes before its turn is not reported (the caps are declared).
+        self._new = {key: data for key, data in self._new.items() if key in listed}
+        for key, data in listed.items():
+            if key not in self._said:
+                self._new.setdefault(key, data)
+        say = list(self._new.items())[:MAX_NETS_PER_SCAN]
+        for key, _ in say:
+            del self._new[key]
+        again = self._due(listed, now)
+        most = min(MAX_NETS_PER_SCAN - len(say), int(self._room))
+        self._room -= len(again[:most])
+        self._again.difference_update(again[:most])
+        say += [(key, listed[key]) for key in again[:most]]
+        for key, _ in say:
+            self._say(key, now)
+        return _NetReport([data for _, data in say], len(self._new), len(again) - len(again[:most]))
+
+    def _due(self, listed: dict[Any, dict[str, Any]], now: float) -> list[Any]:
+        """The connections used again that may be reported now, the one reported longest ago
+        first: reusing others does not put one off."""
+        if self._counted is not None:
+            gained = (now - self._counted) * REPEATS_A_MINUTE / 60
+            self._room = min(float(REPEATS_AT_ONCE), self._room + gained)
+        self._counted = now
+        self._again = {key for key in self._again if key in listed and key in self._said}
+        due = [key for key in self._again if now - self._said[key] >= MIN_REPEAT_S]
+        return sorted(due, key=self._said.__getitem__)
+
+    def _say(self, key: Any, now: float) -> None:
+        self._said.pop(key, None)
+        while len(self._said) >= MAX_SEEN:
+            del self._said[next(iter(self._said))]
+            self.forgot = True
+        self._said[key] = now
+
+
 def _own_pid(proc: Path) -> str:
     """This process's pid in ``proc``, or "" if it cannot be told."""
     try:
@@ -920,12 +1006,12 @@ def _loop(
     sleep: Callable[[float], None],
     end: float,
 ) -> int:
-    procs, nets = _Seen(), _Seen()
+    procs, nets = _Seen(), _Nets()
     declared_forgetting = False
     capped = False  # declared when the cap is reached, again only after it was left
     deferring = False  # the same for the read budget
     net_capped = False  # the same for the net cap
-    pending: dict[Any, dict[str, Any]] = {}  # new connections the cap left, oldest first
+    repeats_capped = False  # written once
     checked: dict[int, int] = {}
     scan = 0
     own_pid = int(own) if own.isascii() and own.isdigit() else None
@@ -965,26 +1051,20 @@ def _loop(
         capped = listed > MAX_PROCS_PER_SCAN
         for data in found:
             emitter.emit("pod", "exec", data)
-        # The connections the cap left wait ahead of newer ones, oldest first, while they stay
-        # open: one that closes before its turn is not reported (the cap was declared).
-        now_open: dict[Any, dict[str, Any]] = {}
         sockets, whole = _connections(proc)
-        for data in sockets:
-            key = tuple(sorted(data.items()))
-            if key not in nets:
-                now_open.setdefault(key, data)
-        pending = {key: data for key, data in pending.items() if key in now_open}
-        for key, data in now_open.items():
-            pending.setdefault(key, data)
-        left = len(pending) - MAX_NETS_PER_SCAN
-        if left > 0 and not net_capped:
+        report = nets.scan(sockets, whole, start)
+        if report.left and not net_capped:
             emitter.status(
-                "DEGRADED", f"net cap reached: {left} connections left for the next scan"
+                "DEGRADED", f"net cap reached: {report.left} connections left for the next scan"
             )
-        net_capped = left > 0
-        for key, data in list(pending.items())[:MAX_NETS_PER_SCAN]:  # after the exec events
-            del pending[key]
-            nets.add(key)
+        net_capped = report.left > 0
+        if report.waiting and not repeats_capped:
+            emitter.status(
+                "AVAILABLE",
+                f"repeat cap reached: {report.waiting} connections seen again wait for a later scan",
+            )
+            repeats_capped = True
+        for data in report.say:  # after the exec events
             emitter.emit("pod", "net", data)
         if (procs.forgot or nets.forgot) and not declared_forgetting:
             emitter.status(
@@ -992,7 +1072,8 @@ def _loop(
             )
             declared_forgetting = True
         if last_inventory is None or start - last_inventory >= INVENTORY_S:
-            emitter.emit("pod", "inventory", _inventory(proc, census, own_pid, sockets, whole))
+            open_now = [data for _, data in sockets]
+            emitter.emit("pod", "inventory", _inventory(proc, census, own_pid, open_now, whole))
             last_inventory = start
         now = mono()
         if now >= end:

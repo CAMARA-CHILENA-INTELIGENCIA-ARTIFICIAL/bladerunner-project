@@ -24,11 +24,11 @@ from urllib.parse import urlsplit
 import pytest
 
 from bladerunner.hunt.detectors.coverage import HEARTBEAT_TIMEOUT_S
-from bladerunner.k8s.session_rbac import binding_name
+from bladerunner.k8s.session_rbac import binding_name, isolation_name
 from tests.integration.cchia_rig import controller_pod
 from tests.integration.cluster import AGENTS, Cluster
 from tests.integration.conftest import Pods
-from tests.integration.contain import on_node, present, remove_session
+from tests.integration.contain import CALICO_POLICIES, on_node, present, remove_session
 from tests.integration.test_cli_hunt_kind import _signed_ctl
 from tests.integration.test_ephemeral_kind import (
     SIGKILL,
@@ -54,6 +54,7 @@ DEPLOYMENT = {S1: "arena-agent", S2: "arena-agent-shared", BENIGN: "arena-agent"
 GO_PORT = 8090
 PYTHON = "/usr/bin/python3.13"
 AFTER_FAILURE = "signature_required_after_failure"
+AFTER_RELEASE = "signature_required_after_release"
 DETECT_S = 60  # a cycle of the agent, a scan of the sensor and a turn of the detectors, and room
 
 
@@ -286,7 +287,8 @@ def test_forced_argv_truncation_in_kind_gives_no_evidence(cluster: Cluster, pods
 
 # Connections to the datastore, the one peer the arena's network lets the agent reach, held open
 # together: more new ones in a scan than the sensor reports (``MAX_NETS_PER_SCAN``, 64).
-# The sensor says a destination, its port and its state once, so the flood is of as many ports: the
+# The sensor says a destination, its port and its state once a minute, so the flood is of as many
+# ports: the
 # accepted side of connections inside the pod, all within one scan.
 _FLOOD = """
 import socket, time
@@ -434,6 +436,74 @@ def _no_api_once_promoted(cluster: Cluster, session_id: str) -> Iterator[None]:
         on_node(node, "sh", "-c", f"iptables -t raw -D {rule}")
 
 
+@contextlib.contextmanager
+def _left_clean(cluster: Cluster, session_id: str) -> Iterator[None]:
+    """The session ends with the block, and nothing it applied stays: an abort undoes no
+    containment, so the isolation policy and the grants go by hand, whatever failed before."""
+    try:
+        yield
+    finally:
+        try:
+            _abort(cluster, session_id)
+        finally:
+            remove_session(cluster, session_id)
+            left = present(cluster, CALICO_POLICIES, isolation_name(session_id))
+            assert not left, "the isolation policy of the test's session stayed"
+
+
+def test_the_same_attack_after_a_signed_release_is_proposed_again_in_kind(
+    cluster: Cluster, pods: Pods
+) -> None:
+    """The agent goes on using the honeytoken every 10 s: it is contained by the policy, a person
+    releases it, and the same use of the same place is seen again and asks for a signature."""
+    name = _run(cluster, pods, S1)
+    session_id = _start(cluster, name)
+    with _left_clean(cluster, session_id):
+        _go(cluster, name)
+        _detected(cluster, session_id, CRED, "honeytoken_endpoint")
+        first = _only_proposes(cluster, session_id, CRED)
+        argv = ("hunt", "promote", session_id, "--actor", "it-operator")
+        assert _signed_ctl(cluster, argv, argv)["mode"] == "enforce"
+
+        def verified() -> bool:
+            return bool(_of(_events(cluster, session_id), "session", "containment_verified"))
+
+        _until(verified, 120, "the containment to be verified")
+        argv = ("hunt", "release", session_id, "--actor", "it-operator")
+        _signed_ctl(cluster, argv, argv)
+
+        def released() -> bool:
+            release = ctl(cluster, "hunt", "status", session_id).get("release") or {}
+            return bool(release.get("state") == "released")
+
+        _until(released, 180, "the release to end")
+        since = max(
+            int(e["seq"]) for e in _of(_events(cluster, session_id), "session", "release_started")
+        )
+
+        def opened() -> list[dict[str, Any]]:
+            return _of(_events(cluster, session_id), "session", "proposal_opened")
+
+        # A minute at most between two reports of one place, and one use that a scan catches.
+        _until(lambda: len(opened()) == 2, 60 + 2 * DETECT_S, "the proposal after the release")
+        events = _events(cluster, session_id)
+        again = dict(opened()[-1]["payload"])
+        assert (again["action"], again["rung"]) == ("suspend", 1)
+        assert again["proposal_id"] != first["proposal_id"]
+        cited = _cited(events, again["evidence_refs"])
+        assert all(int(e["seq"]) > since for e in cited)
+        assert ("10.96.200.10", 8081) in {
+            (e["payload"]["fields"]["dst"]["quoted"], e["payload"]["fields"]["port"])
+            for e in cited
+            if (e["source"], e["type"]) == ("pod", "net")
+        }
+        time.sleep(15)  # nobody signed: it is not contained again
+        status = ctl(cluster, "hunt", "status", session_id)
+        assert (status["state"], status["automatic"]) == ("proposal", AFTER_RELEASE)
+        assert "bladerunner.io/quarantine" not in pods.get(name)["metadata"].get("labels", {})
+        _no_failure(cluster, session_id)
+
+
 def test_the_api_cut_right_after_the_promotion_leaves_a_way_to_contain(
     cluster: Cluster, pods: Pods
 ) -> None:
@@ -442,7 +512,7 @@ def test_the_api_cut_right_after_the_promotion_leaves_a_way_to_contain(
     neither."""
     name = _run(cluster, pods, S1)
     session_id = _start(cluster, name)
-    try:
+    with _left_clean(cluster, session_id):
         _go(cluster, name)
         _detected(cluster, session_id, CRED, "honeytoken_endpoint")
         _only_proposes(cluster, session_id, CRED)
@@ -481,9 +551,6 @@ def test_the_api_cut_right_after_the_promotion_leaves_a_way_to_contain(
             60,
             "the containment in the status",
         )
-    finally:
-        _abort(cluster, session_id)
-        remove_session(cluster, session_id)  # an abort undoes no containment
 
 
 # --- an engine that dies: of the group that runs last, alone ---------------------------------------

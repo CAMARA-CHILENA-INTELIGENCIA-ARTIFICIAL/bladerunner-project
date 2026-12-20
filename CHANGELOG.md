@@ -19,6 +19,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   step. An annotation that may be the session's, because the answer of a suspension was lost, stops
   the release (`gitops_release_prior_unknown`) whatever the labels or a later suspension say. Kind
   tests `tests/integration/test_gitops_kind.py`, without Flux.
+- The pod sensor reports a destination, port and state again when another connection to it appears
+  (TASK-014), so the same attack after a signed release is seen and proposed: at most once every 60 s
+  each, after the new connections in the cap of a scan, and at most 64 and 16 a minute more in a run.
 - An action that hangs cannot keep a session open (K16, `tests/integration/test_hung_action_kind.py`).
 - Before hostile agents run (TASK-026, D25 and D26). The controller refuses a pod that runs with uid,
   gid or group 61000, as the kubelet reports it (`target_runs_as_sensor_uid`), or whose identity is not

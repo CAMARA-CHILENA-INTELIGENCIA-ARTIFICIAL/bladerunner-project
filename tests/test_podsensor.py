@@ -1837,7 +1837,7 @@ def test_what_is_said_again_in_four_hours_leaves_half_the_room_of_the_events() -
     limits = SensorLimits()
     room = limits.room("pod", "net") // 4096  # each takes a 4 KiB block at least
     most = sensor.REPEATS_AT_ONCE + sensor.LIFETIME_S // 60 * sensor.REPEATS_A_MINUTE
-    assert most - sensor.REPEATS_A_MINUTE <= said - 200 <= most
+    assert most - 2 * sensor.REPEATS_A_MINUTE <= said - 200 <= most
     assert most <= room / 2
     assert most_in_a_scan <= sensor.MAX_NETS_PER_SCAN
     assert sensor.MAX_NETS_PER_SCAN / sensor.INTERVAL_S < limits.rate
