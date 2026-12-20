@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from bladerunner.controller.wire import RequestRefused
-from bladerunner.engine import operator
+from bladerunner.engine import detection, operator
 from bladerunner.hunt import detector_records
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.detectors import runner
@@ -1031,3 +1031,55 @@ def test_a_connection_before_the_release_confirms_no_command_after_it(make: Make
     it.turn()  # one that came after does
     said = it.rig.events(it.id, "verdict", "detectors")[-1]["fields"]
     assert said["rule"] == "destructive_cli"
+
+
+def test_a_refusal_with_the_detectors_hung_ends_in_a_signature(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-1: the tries do not wait for a turn that never ends."""
+    it = make()
+    it.detected()
+    sessions, now = it.rig.sessions, [1000.0]
+    monkeypatch.setattr(sessions._detection, "_now", lambda: now[0])
+    hung, entered = threading.Event(), threading.Event()
+
+    def stuck() -> None:
+        entered.set()
+        hung.wait(60)
+
+    monkeypatch.setattr(sessions.detector(it.id), "turn", stuck)
+    sessions.detect()
+    assert entered.wait(10)
+    try:
+        with monkeypatch.context() as patched:
+            _raises(PolicyEngine, "execute", DecisionRefused("regrant_in_progress"))(it, patched)
+            it.promote()
+            now[0] += detection.LATE_S + 1
+            for _ in range(operator.MAX_AUTOMATIC_TRIES + 1):
+                sessions.detect()
+                sessions._detection.join_late(10)
+        assert it.status()["automatic"] == FAILED
+        assert [e["code"] for e in it.events("detectors_failed")] == ["turn_late"]
+        assert it.suspended == 0
+        assert _approve(it)["executing"] is True
+        assert it.suspended == 1
+    finally:
+        hung.set()
+
+
+def test_a_verdict_after_a_release_cites_no_use_from_before_it(make: Make) -> None:
+    it = make()
+    it.detected()
+    it.promote()
+    it.hunt.say("net", HONEY)  # looked at only after the release
+    _release(it)
+    it.detected()
+    said = it.rig.events(it.id, "verdict", "detectors")[-1]["fields"]
+    released = it.hunt.session.released_at
+    nets = {
+        int(one.stem)
+        for one in (it.hunt.folder / "events").iterdir()
+        if json.loads(one.read_bytes()).get("type") == "net"
+    }
+    cited = nets & {int(ref["ref"].rpartition("/")[2]) for ref in said["evidence_refs"]}
+    assert cited and all(seq > released for seq in cited)

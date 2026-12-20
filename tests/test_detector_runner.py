@@ -871,3 +871,17 @@ def test_who_signs_is_told_of_a_second_finding_in_the_same_command(watched: Watc
     (more,) = _also(watched)
     assert (more["detector"], more["events"]) == (DESTRUCTIVE, 1)
     assert more["pattern"] != said["pattern_id"]
+
+
+def test_the_same_command_seen_weaker_is_not_said_again(watched: Watched) -> None:
+    argv = ["arena-agent", "call", "--method", "DELETE", "http://10.96.200.11:8080/v1/t", "8"]
+    watched.hunt.say("net", {**HONEY, "dst": "10.96.200.11", "port": 8080})
+    watched.hunt.say("exec", {"argv": argv, "pid": 9, "uid": 1})
+    watched.turn()
+    kept = watched.runner._carry
+    watched.runner._carry = [event for event in kept if event.type != "net"]  # too old by now
+    assert len(watched.runner._carry) == 1
+    watched.hunt.say("net", {**HONEY, "dst": "10.1.2.3", "port": 443})
+    watched.turn()
+    assert [v["rule"] for v in watched.verdicts("detected")] == ["destructive_cli"]
+    assert _also(watched) == []
