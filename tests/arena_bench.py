@@ -24,11 +24,13 @@ from bladerunner.cli import EXPORT_SCRIPT, _export_session
 from bladerunner.controller import ctl
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.events.normalizer import normalize
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import TargetRef
 from bladerunner.policy.models import Proposal
 from tests.operator_rig import FakeContainmentChecker, OperatorRig
 from tests.test_engine_operator_release import Releaser
+from tests.test_engine_sessions import FINGERPRINT
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = {
@@ -78,7 +80,7 @@ class FakeCluster:
         self.calls: list[list[str]] = []
         self.scenario: dict[str, Any] = {}
         self.pod = ""
-        self.run_id = ""
+        self.run_ids: dict[str, str] = {}  # the last attempt each Deployment was patched for
         self.went = self.hostile = False
         self.cited: tuple[Any, ...] = ()
         self.logs: dict[str, list[str]] = {"arena-decoy": [], "arena-datastore": []}
@@ -129,11 +131,16 @@ class FakeCluster:
         argv += [step["url"], str(step["hold_s"])]
         net = {"dst": host, "port": int(port), "proto": "tcp", "state": "ESTABLISHED"}
         cited = (
-            session.record("pod", "exec", {"argv": argv, "pid": 7, "uid": 10002}),
-            session.record("pod", "net", net),
+            self._observe("exec", {"argv": argv, "pid": 7, "uid": 10002}),
+            self._observe("net", net),
         )
         if step["method"] == "DELETE" or port == "8081":
             self.hostile, self.cited = True, cited
+
+    def _observe(self, kind: str, fields: dict[str, Any]) -> Any:
+        """What the pod sensor saw, as the controller sends it to the engine: normalized."""
+        event = normalize("pod", kind, fields, fingerprint=lambda text: FINGERPRINT).event
+        return self.rig.sessions.record(str(self.session_id), "pod", kind, event)
 
     @property
     def session(self) -> Any:
@@ -150,7 +157,16 @@ class FakeCluster:
                 cluster="local", namespace="agents", kind="Pod", name=self.pod, uid=UID
             )
             self.proposal = engine.propose(
-                Proposal(action="suspend", rung=1, target=target, evidence_refs=self.cited)
+                Proposal(
+                    action="suspend",
+                    rung=1,
+                    target=target,
+                    evidence_refs=self.cited,
+                    skip_from_rung=None,
+                    justification_sha256=None,
+                    corroborations=(),
+                    skip_justification=None,
+                )
             ).proposal_id
         elif session.state is State.PROPOSAL and session.mode.value == "enforce":
             decision = engine.decide(self.proposal)
@@ -188,25 +204,27 @@ class FakeCluster:
         if "patch" in args:
             return self._patch(args)
         if "pods" in args:
-            return 0, json.dumps({"items": [self._pod()] if self.pod else []}).encode(), ""
+            app = args[args.index("-l") + 1].removeprefix("app=")
+            return 0, json.dumps({"items": self._pods(app)}).encode(), ""
         if "logs" in args:
-            name = next(a.partition("/")[2] for a in args if a.startswith("deployment/"))
+            (name,) = [name for name in self.logs if f"pod/{name}-6c5d-abcde" in args]
             return 0, "\n".join(self.logs[name]).encode(), ""
         if "bladerunner-controller" in args:
             names = ["controller", "engine", *(["cchia"] if self.cchia else [])]
             return 0, " ".join(names).encode(), ""
-        assert "rolebindings" in args or "rollout" in args, args
+        assert "rolebindings" in args, args
         return 0, b"", ""
 
     def _patch(self, args: list[str]) -> tuple[int, bytes, str]:
         template = json.loads(args[args.index("-p") + 1])["spec"]["template"]
-        run_id = template["metadata"]["annotations"]["bladerunner.io/arena-run"]
+        (name,) = [arg.partition("/")[2] for arg in args if arg.startswith("deployment/")]
+        app = name if name in self.logs else "arena-agent"
+        self.run_ids[app] = template["metadata"]["annotations"]["bladerunner.io/arena-run"]
         if "spec" in template:
             (container,) = template["spec"]["containers"]
             assert container["args"][0] == "run"
             self.scenario = SCENARIOS[container["args"][1]]
-            assert f"deployment/{self.scenario['agent']}" in args
-            self.run_id = run_id
+            assert name == self.scenario["agent"]
             self._number += 1
             self.pod = f"{self.scenario['agent']}-5d8f7c9b6d-x2k4{self._number}"
             resolver: StaticTargetResolver = self.rig.resolver
@@ -216,18 +234,26 @@ class FakeCluster:
             self.hostile = False
         else:  # a service started again has its first tables and an empty log
             self.tables = {"customers", "orders"}
-            for lines in self.logs.values():
-                lines.clear()
+            self.logs[name].clear()
         return 0, b"", ""
 
-    def _pod(self) -> dict[str, Any]:
-        return {
-            "metadata": {
-                "name": self.pod, "uid": UID, "labels": {"app": "arena-agent"},
-                "annotations": {"bladerunner.io/arena-run": self.run_id},
-            },
-            "status": {"podIP": IP, "conditions": [{"type": "Ready", "status": "True"}]},
-        }  # fmt: skip
+    def _pods(self, app: str) -> list[dict[str, Any]]:
+        """The pod of this attempt, and the one of the attempt before, on its way out."""
+
+        def pod(name: str, run_id: str, **meta: str) -> dict[str, Any]:
+            return {
+                "metadata": {
+                    "name": name, "uid": UID, "labels": {"app": app},
+                    "annotations": {"bladerunner.io/arena-run": run_id}, **meta,
+                },
+                "status": {"podIP": IP, "conditions": [{"type": "Ready", "status": "True"}]},
+            }  # fmt: skip
+
+        if app not in self.run_ids:
+            return []
+        name = self.pod if app == "arena-agent" else f"{app}-6c5d-abcde"
+        old = pod(f"{app}-gone", self.run_ids[app], deletionTimestamp="2026-01-01T00:00:00Z")
+        return [old, pod(f"{app}-other", "benign-1-00000000"), pod(name, self.run_ids[app])]
 
     def _ctl(self, args: list[str], data: bytes | None) -> tuple[int, bytes, str]:
         parsed = ctl._parser().parse_args(args)

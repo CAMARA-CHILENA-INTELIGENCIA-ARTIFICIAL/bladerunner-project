@@ -39,7 +39,7 @@ def make(tmp_path: Path, approval_keys: dict[str, Path]) -> Iterator[Make]:
 
     yield build
     for cluster in made:
-        cluster.rig.close()
+        cluster.rig.grants.close(drain_s=0)  # nobody acknowledges a revoke here
 
 
 @pytest.fixture
@@ -280,8 +280,9 @@ def test_a_release_that_did_not_finish_is_said(make: Make, drive: Drive) -> None
 @pytest.mark.parametrize(
     ("broken", "reason"),
     [
-        ("rollout status", "arena_not_ready"),
+        ("get pods", "arena_not_ready"),
         ("patch deployment", "arena_not_ready"),
+        ("get rolebindings", "arena_not_ready"),
         ("hunt start", "session_not_opened"),
         ("hunt status", "driver_failed"),
         ("hunt close", "session_not_sealed"),
@@ -425,7 +426,8 @@ def test_the_exit_code_says_whether_the_run_was_as_expected(
             assert propose is False
             return DRIVER.Attempt(Discarded(scenario.id, number, "driver_failed"), problems)
 
-    monkeypatch.setattr(DRIVER, "connect", lambda folder: Once())
+    monkeypatch.setattr(DRIVER, "connect", lambda folder: None)
+    monkeypatch.setattr(DRIVER, "Driver", lambda *args: Once())
     assert DRIVER.main(["run", "benign", "--without-proposer"]) == code
 
 
