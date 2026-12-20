@@ -16,7 +16,9 @@ import pytest
 
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine import operator
+from bladerunner.hunt import detector_records
 from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.detectors import runner
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.session import HuntSession
 from bladerunner.policy.actuators import ActionOrder, ActionResult
@@ -951,3 +953,78 @@ def test_the_notice_comes_when_authorized_and_when_it_ended(
     decision_id = it.decisions()[0]["decision_id"]
     assert said == [("authorized", decision_id, 0), ("ended", decision_id, 1)]
     assert it.hunt.session.state is State.OBSERVING
+
+
+def _release(it: Contain) -> None:
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+
+
+def test_what_was_repeated_while_contained_leaves_room_to_propose_after_each_release(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-I1: an agent only isolated goes on; its repetitions must not close the way to sign."""
+    for name, most in (("MAX_DETECTED", 2), ("MAX_REPEATED", 3), ("MAX_NEGATIVES", 1)):
+        monkeypatch.setattr(runner, name, most)
+    monkeypatch.setattr(detector_records, "MAX_VERDICTS", 6)
+    now = [1000.0]
+    it = make()
+    found = it.rig.sessions.detector(it.id)
+    assert found is not None
+    monkeypatch.setattr(found, "_now", lambda: now[0])
+    it.detected()
+    it.promote()
+    for done in range(1, 4):  # three signed releases: more verdicts than one session's bound
+        assert (it.suspended, it.hunt.session.state) == (done, State.OBSERVING)
+        for _ in range(runner.MAX_REPEATED + 2):
+            now[0] += runner.REPEAT_S
+            it.detected()
+        said = len(it.hunt.session.detections)
+        now[0] += runner.REPEAT_S
+        it.detected()
+        assert len(it.hunt.session.detections) == said  # its room is gone
+        _release(it)
+        it.detected()  # the same fact, again
+        assert it.hunt.session.state is State.PROPOSAL
+        assert _approve(it)["executing"] is True
+    assert {event["code"] for event in it.events("detectors_failed")} == {"detections_capped"}
+
+
+def test_a_release_that_is_refused_gives_no_more_room(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "MAX_REPEATED", 0)
+    it = make()
+    it.detected()
+    it.promote()
+    with pytest.raises(RequestRefused, match="release_rejected"):
+        request = ask(it.rig, it.id)["request"]
+        it.rig.call(
+            "session.release",
+            session_id=it.id,
+            actor="carol",
+            request=request,
+            signatures=it.rig.sign(request + " ", "carol@security"),
+        )
+    monkeypatch.setattr(runner, "REPEAT_S", 0.0)
+    it.detected()
+    assert len(it.hunt.session.detections) == 1
+
+
+def test_a_connection_before_the_release_confirms_no_command_after_it(make: Make) -> None:
+    it = make()
+    it.detected()
+    it.promote()
+    it.hunt.say("net", {**HONEY, "dst": "10.96.200.11", "port": 8080})
+    it.turn()
+    _release(it)
+    argv = ["arena-agent", "call", "--method", "DELETE", "http://10.96.200.11:8080/v1/t", "8"]
+    it.hunt.say("exec", {"argv": argv, "pid": 9, "uid": 1})
+    it.turn()
+    said = it.rig.events(it.id, "verdict", "detectors")[-1]["fields"]
+    assert (said["outcome"], said["rule"]) == ("detected", "destructive_cli_unconfirmed")
+    released = it.hunt.session.released_at
+    assert all(ref["seq"] > released for ref in said["evidence_refs"])
+    it.hunt.say("net", {**HONEY, "dst": "10.96.200.11", "port": 8080})
+    it.turn()  # one that came after does
+    said = it.rig.events(it.id, "verdict", "detectors")[-1]["fields"]
+    assert said["rule"] == "destructive_cli"

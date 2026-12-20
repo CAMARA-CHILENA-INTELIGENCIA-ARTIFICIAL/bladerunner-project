@@ -832,3 +832,42 @@ def test_each_scenario_of_the_arena_gives_what_it_expects(watched: Watched, name
         assert (opened, watched.hunt.session.state) == ([], State.OBSERVING)
     else:
         assert [p["rung"] for p in opened] == [expected["proposal"]["rung"]]
+
+
+def _also(watched: Watched) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = watched.rig.call("session.status", session_id=watched.id)[
+        "also_seen"
+    ]
+    return found
+
+
+def test_who_signs_is_told_what_goes_on_behind_an_open_proposal(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-m2: a second use of a finding already said has no verdict while a proposal is open."""
+    later = _later(watched, monkeypatch)
+    watched.honey()
+    watched.turn()
+    assert _also(watched) == []
+    for _ in range(2):
+        watched.honey()
+        watched.turn()
+        watched.turn()  # looked at again, counted once
+    (more,) = _also(watched)
+    assert (more["detector"], more["events"]) == (watched.verdicts("detected")[0]["detector"], 2)
+    assert more["last"] > watched.proposals()[-1]["evidence_refs"][0]
+    _reject(watched)
+    later()
+    watched.honey()
+    watched.turn()  # said now, with the ones that waited
+    assert _also(watched) == []
+
+
+def test_who_signs_is_told_of_a_second_finding_in_the_same_command(watched: Watched) -> None:
+    argv = ["sh", "-c", "kubectl delete pod x; arena-agent call --method DELETE http://t/v1"]
+    watched.hunt.say("exec", {"argv": argv, "pid": 9, "uid": 1})
+    watched.turn()
+    (said,) = watched.verdicts("detected")
+    (more,) = _also(watched)
+    assert (more["detector"], more["events"]) == (DESTRUCTIVE, 1)
+    assert more["pattern"] != said["pattern_id"]
