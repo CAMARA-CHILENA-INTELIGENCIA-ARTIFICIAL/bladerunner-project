@@ -23,6 +23,7 @@ SCOPE: dict[str, Any] = {
     "deployment": {"name": "agent", "uid": "2b5e7f9a-1111"},
     "hpa": None,
     "isolation_policy": f"br-{S1}-isolate",
+    "gitops": {"deployment": "gitops_object_held"},
 }
 
 
@@ -92,6 +93,7 @@ def _with(**changes: object) -> dict[str, Any]:
         "x",
         _with(extra=1),
         {k: v for k, v in SCOPE.items() if k != "hpa"},
+        {k: v for k, v in SCOPE.items() if k != "gitops"},
         _with(pod=None),
         _with(pod={"name": "Bad Name", "uid": "1"}),
         _with(pod={"name": "agent-0", "uid": "1", "more": "x"}),
@@ -257,6 +259,20 @@ def _contained(granter: Granter, wall: list[float]) -> GrantSender:
     sender.start()
     assert sender.ask_contain(S1, UNTIL, wait_s=5) == ("granted", "granted")
     return sender
+
+
+def test_a_regrant_that_reads_other_flux_labels_keeps_what_the_grant_declared() -> None:
+    """Labels come and go on a healthy session: it is the same scope, and the suspension is held to
+    what was declared before it."""
+    other = {**SCOPE, "gitops": {"deployment": "no_sign_of_flux"}}
+    assert other != SCOPE
+    sender = _contained(RegrantGranter(scope=other), [NOW])
+    try:
+        before = sender.contain_scope(S1)
+        assert sender.ask_regrant(S1, UNTIL + 900, wait_s=5) == ("granted", "regranted")
+        assert sender.contain_scope(S1) == before == SCOPE
+    finally:
+        sender.close()
 
 
 def test_a_granted_regrant_keeps_contain_until_the_new_expiry() -> None:

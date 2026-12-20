@@ -12,14 +12,14 @@ of one source, so a suspect that starts processes without end would leave the hu
 its own suspension. Part of ``sensor_bytes`` is kept from the first kind, and the second has a
 token bucket of its own, with the same rate:
 
-* ``inventory_reserve``, 11.9 MB: one inventory a minute for the longest TTL (``MAX_TTL``, 4 h:
-  240), each with all that the sensor lists (256 processes and 128 connections, 12 blocks):
-  11.8 MB;
+* ``inventory_reserve``, 13.9 MB: one inventory a minute for the longest TTL (``MAX_TTL``, 4 h:
+  240), each with all that the sensor lists (256 processes and 128 connections, 12 blocks), and the
+  499 heartbeats of those 4 h, which one counter holds with them: 13.84 MB;
 * ``heartbeat_reserve``, 4.1 MB, which inventories do not take either: a heartbeat every 29 s
   (``HEARTBEAT_EVERY_S``) for the longest life of an extended session (``MAX_LIFETIME``, 8 h: 993)
   and ``HEARTBEATS_AT_ONCE`` more, one block each: 4.08 MB.
 
-The other 34 MB are for events, at least 8 300 of them. In a session extended past ``MAX_TTL`` the
+The other 32 MB are for events, at least 7 800 of them. In a session extended past ``MAX_TTL`` the
 inventories last only if they are smaller than the largest, which a suspect can prevent; the
 heartbeats last. The sensor's total is still ``sensor_bytes``.
 
@@ -69,7 +69,7 @@ class SensorLimits:
     burst: int = 200
     sensor_bytes: int = 50_000_000
     session_bytes: int = 500_000_000
-    inventory_reserve: int = 11_900_000
+    inventory_reserve: int = 13_900_000
     heartbeat_reserve: int = 4_100_000
 
     def __post_init__(self) -> None:

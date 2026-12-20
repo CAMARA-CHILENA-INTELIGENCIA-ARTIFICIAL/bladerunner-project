@@ -123,6 +123,7 @@ K8S_ACTUATOR_IMPORTS = frozenset(
         "bladerunner.k8s.client",
         "bladerunner.k8s.contain",
         "bladerunner.k8s.contain_scope",
+        "bladerunner.k8s.gitops",
         "bladerunner.k8s.isolate",
         "bladerunner.k8s.pins",
         "bladerunner.k8s.receiver",

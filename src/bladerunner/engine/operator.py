@@ -85,7 +85,13 @@ from bladerunner.engine.sessions import (
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.promotion import PromotionRejected
 from bladerunner.hunt.proposals import PROPOSAL_ID, ApprovalRequest, TargetRef
-from bladerunner.hunt.release import RELEASE_IN_PROGRESS, STARTED, ReleasePlan, ReleaseRejected
+from bladerunner.hunt.release import (
+    NOT_RELEASABLE,
+    RELEASE_IN_PROGRESS,
+    STARTED,
+    ReleasePlan,
+    ReleaseRejected,
+)
 from bladerunner.hunt.session import (
     MAX_EXTENSION,
     MAX_TTL,
@@ -108,6 +114,7 @@ from bladerunner.policy.engine import (
     PolicyEngine,
 )
 from bladerunner.policy.models import Decision, Outcome, Rung
+from bladerunner.policy.release_turn import NOT_STARTED
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +175,11 @@ def _seconds(args: Mapping[str, object], name: str, most: timedelta) -> timedelt
     if type(value) is not int or not 0 < value <= most.total_seconds():
         raise RequestRefused("bad_request")
     return timedelta(seconds=value)
+
+
+def _releasing(session: HuntSession) -> bool:
+    release = session.release
+    return release is not None and release["state"] == STARTED
 
 
 def _approval(args: Mapping[str, object]) -> ApprovalRequest:
@@ -378,9 +390,20 @@ class Operations:
             # A close waits for its observations or runs its after-pass (R3-m1): busy, as during
             # a direct close's pass. Never the abort below, which would cancel that pass.
             raise SessionBusy("the session's close runs its CCHIA pass")
-        release = session.release
-        if release is not None and release["state"] == STARTED:
+        if _releasing(session):
             raise RequestRefused(RELEASE_IN_PROGRESS)  # its steps would end on no record
+        # A close is taken for "it held": one that does not is released, or aborted.
+        if any(entry["status"] == "lost" for entry in session.containment):
+            raise RequestRefused("containment_lost")
+        if any(entry.get("doubt") for entry in session.containment):
+            raise RequestRefused("containment_in_doubt")
+        # The answer says how each one stands.
+        closed = self._close(session_id, session, engine, actor)
+        return {**closed, "containment": session.containment}
+
+    def _close(
+        self, session_id: str, session: HuntSession, engine: PolicyEngine, actor: str
+    ) -> dict[str, object]:
         state = session.state
         if state is State.VERIFYING:
             with self._lock:
@@ -401,7 +424,7 @@ class Operations:
             return self._close_observing(session, actor)
         return self._abort(session_id, actor)
 
-    def _close_observing(self, session: HuntSession, actor: str) -> object:
+    def _close_observing(self, session: HuntSession, actor: str) -> dict[str, object]:
         """The lifecycle's ``close`` (ADR-017): the after-pass runs, then the seal and the revoke.
         A session that left observing meanwhile (an abort, its TTL) is closed all the same."""
         try:
@@ -510,6 +533,11 @@ class Operations:
         target, applied = session.contained, session.applied
         if target is None or not applied:
             raise RequestRefused("nothing_applied")
+        # Not given to sign where the release would be refused once signed.
+        if session.state not in (State.OBSERVING, State.PROPOSAL):
+            raise RequestRefused(NOT_RELEASABLE)
+        if _releasing(session):
+            raise RequestRefused(RELEASE_IN_PROGRESS)
         data = self._bytes_to_sign(
             session,
             actor,
@@ -530,7 +558,12 @@ class Operations:
             plan = engine.authorize_release(approval, actor=actor)
         except ReleaseRejected:  # why is on the record: the socket is told no more
             raise RequestRefused("release_rejected") from None
-        self._run(lambda: self._carry(session_id, engine, plan))
+        try:
+            self._run(lambda: self._carry(session_id, engine, plan))
+        except Exception as exc:  # noqa: BLE001 - no thread: nothing will ever carry it
+            logger.error("%s: the release did not start: %s", session_id, type(exc).__name__)
+            engine.abandon_release(plan)
+            raise RequestRefused(NOT_STARTED) from None
         return {"release_id": plan.release_id, "status": "running"}
 
     @staticmethod

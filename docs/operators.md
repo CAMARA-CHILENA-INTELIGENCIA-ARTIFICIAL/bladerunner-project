@@ -124,8 +124,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   for an abort, so a burst of signed commands (each may take up to 30 seconds) cannot fill it.
   If the controller does not answer at all, use the emergency-shutdown runbook.
 - `hunt close` refuses a session with an action in progress or a containment that was not
-  verified, that was lost since, or that the last look could not verify whole (`not_closable`): wait
-  for the next look if a source was silent, or use `hunt abort`. A suspension takes about a minute
+  verified (`not_closable`), that was lost since (`containment_lost`), or that the last look could
+  not verify whole (`containment_in_doubt`): wait for the next look if a source was silent, release
+  it, or use `hunt abort`. An accepted close answers how each containment stands (`containment`). A suspension takes about a minute
   to be verified. `containment_verified` says the rung reached, with `suspension_reason` when
   only the isolation held; one that nobody could read is `containment_unverified`, and the session
   closes at its verifying deadline.
@@ -153,7 +154,7 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `signature_required_after_failure`: the engine could not contain the open proposal (it tried 5
   times in some 10 s, or the action was done and did not hold) and will not try it again by itself.
   Read why in `outcomes`, then sign the proposal the same way; if the status shows something
-  applied, you may release it instead. A signed try that is refused, or that did not start (`thread_not_started`), can be signed again.
+  applied, you may release it instead, unless the session is in `verifying` (below: abort it). A signed try that is refused, or that did not start (`thread_not_started`), can be signed again.
   `action_not_settled` in the evidence is an action that broke half way: read `outcomes` and look at
   the pod. An answer
   with `outcome: execute` and `not_executing: run_by_policy` means that the engine is running it
@@ -170,8 +171,10 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
 - `sensor_left_attached` as the answer of `hunt start`: the sensor is in the pod, and the controller
   could not confirm in 30 s who runs beside it, so nobody reads it and the session was aborted. The
   controller's log says why (`target_identity_unknown`: a container that keeps ending, or whose image
-  changed; `target_runs_as_sensor_uid`: one that now has the sensor's uid or group). **An agent that
-  ends its process when it sees the sensor gets this result: treat it as a sign.** Another `hunt start` on that pod is
+  changed; `target_runs_as_sensor_uid`: one that now has the sensor's uid or group). **A pod that
+  changed while the sensor was attached is a sign: treat it as one.** An agent that only ends its
+  process when it sees the sensor does not stop the hunt where the kubelet goes on saying who ran
+  (measured on v1.37): look for its restarts instead. Another `hunt start` on that pod is
   refused (`sensor_running`) until the sensor ends, 4 hours at most. To hunt sooner, the pod must be
   made again, which loses what it holds: first take what you need from it, and if the agent is
   suspected isolate it by hand (a network policy on its label), then delete the pod and start the hunt
@@ -244,6 +247,32 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   puts the Deployment and the HPA back to the values in the evidence, in that order, and stops at
   the first step whose effect it does not see. A Deployment paused before the session stays
   paused. If the pod was replaced, the steps that need it are `*_not_applicable`.
+  Where the record of a pin was deleted the evidence's value is restored all the same, with
+  `*_record_missing`: that may remove a pause the owner put there since on purpose. A pin whose
+  answer was lost, on an object still held, is never taken for absent: the release is partial.
+  On a Deployment or an HPA that a Flux Kustomization applies, the suspension also sets
+  `kustomize.toolkit.fluxcd.io/reconcile: disabled`, which freezes the whole object: no new image and
+  no deletion reach it, and its Kustomization still reports Ready. `contain_grant` says it before
+  any action (`gitops_object_held`; `no_sign_of_flux` means only that the labels are not there), and
+  `gitops_reverify_s` of `policies/policy.json` (120 s; set it above Flux's interval) after a pin the
+  evidence says once whether the pins held (`gitops` in `containment_rechecked`: `held`, `not_held`, or
+  `unverified` for a pin that could not be read then). A session that closes, or whose release reached
+  the annotation, before that says nothing of it. Only what `contain_grant` declared is annotated: an
+  object whose labels came or went later is pinned with `*_gitops_not_held`, and Flux may undo that pin.
+  The release removes the
+  annotation first, unless it was there before, and says of each object where somebody had changed or
+  removed it (`*_gitops_changed`, left as it is; `*_gitops_absent`). An owner who sets the same
+  `disabled` on an object during the containment loses it with the release, if ours was removed
+  meanwhile: the value does not say whose it is, so set it again afterwards. The release does not wait
+  for Flux: Bladerunner may stay
+  the owner of a field it restored (`gitops_fields_may_stay_owned`), and removing that field from
+  Git then has no effect. An object dropped from Git meanwhile stays with nothing managing it.
+  For Helm, Argo CD or another controller nothing is set: pause it yourself before the suspension.
+  A containment in `verifying` gives no bytes to sign (`not_releasable`). It stays there with no
+  verdict while an earlier Calico policy lives in the namespace (`earlier_policy_present`), or after
+  a single reading that failed: the verification is not repeated in M1. Its way out is the abort and
+  the runbook. A release that could not start (`release_not_started`) spent its signature: sign
+  again.
   `hunt status` shows it under `release`: `released`, or `partial` with the steps done and the
   code that stopped it (what to do with each is in the
   [runbook](runbooks/emergency-shutdown.md)). `resume_unverified` means the signal was sent and

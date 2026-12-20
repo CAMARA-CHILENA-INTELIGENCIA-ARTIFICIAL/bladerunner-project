@@ -437,8 +437,6 @@ class PodSensors:
                         sensor.namespace,
                         sensor.pod,
                         placed,
-                        session_id=session_id,
-                        generation=stream.generation,
                     )
                 return ephemeral.attach(
                     self._client,

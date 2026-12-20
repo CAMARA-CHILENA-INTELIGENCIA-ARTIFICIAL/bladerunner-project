@@ -238,10 +238,11 @@ def _check_scope(
 class ScopedCluster:
     """What a hook gets instead of a client. See the module.
 
-    Its two attributes are the checked calls themselves: there is no unchecked one to reach."""
+    Its attributes are the checked calls themselves, and what the order says of Flux: there is no unchecked one to reach."""
 
     __slots__ = (
         "_attach_stopper",
+        "_declared",
         "_isolate",
         "_isolation_held",
         "_read",
@@ -260,6 +261,7 @@ class ScopedCluster:
         scope, isolation = order.scope, order.isolation
         if scope is None or isolation is None:
             raise ValueError("the order names no scope")
+        self._declared = scope.gitops
         namespace = order.target.namespace
         objects: dict[str, tuple[str, OrderObject]] = {
             PART_POD: (pod_path(namespace, scope.pod.name), scope.pod)
@@ -475,6 +477,10 @@ class ScopedCluster:
         self._attach_stopper = attach_stopper
         self._read = read
         self._write = write
+
+    def declared_flux(self, pin: str) -> bool:
+        """Whether the grant declared, before the action, that Flux manages the object of ``pin``."""
+        return pin in self._declared
 
     def read_pod(self) -> dict[str, Any]:
         return self._read(PART_POD)

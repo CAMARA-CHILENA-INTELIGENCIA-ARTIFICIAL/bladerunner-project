@@ -120,10 +120,13 @@ _ACT_FIELDS: Final = _ORDER_FIELDS | {"scope", "isolation"}
 CHECK_CONTAINMENT: Final = "check_containment"
 _PROMOTED_ACTIONS: Final = frozenset({"grant_contain", "regrant"})
 _TARGET_FIELDS: Final = frozenset({"kind", "namespace", "name", "uid"})
-_SCOPE_FIELDS: Final = frozenset({"pod", "replicaset", "deployment", "hpa"})
+_SCOPE_FIELDS: Final = frozenset({"pod", "replicaset", "deployment", "hpa", "gitops"})
 _OBJECT_FIELDS: Final = frozenset({"name", "uid"})
 _ISOLATION_FIELDS: Final = frozenset({"form", "hash"})
-_RELEASE_FIELDS: Final = frozenset({"signal", "deployment", "hpa"})
+_RELEASE_FIELDS: Final = frozenset(
+    {"signal", "deployment", "hpa", "uncertain", "gitops", "gitops_uncertain"}
+)
+_PINS: Final = ("deployment", "hpa")
 _PRIOR: Final = re.compile(r"^(deployment|hpa)_prior_[a-z_]{1,48}$")  # ``k8s.pins``
 _HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")  # a ``pod-template-hash``
 
@@ -228,12 +231,14 @@ class OrderObject:
 @dataclass(frozen=True)
 class OrderScope:
     """The objects an actuator order may touch: the target pod and the owners the contain grant
-    names. An owner is present only if its parent is."""
+    names. An owner is present only if its parent is. ``gitops`` are the pinned ones that the grant
+    declared, before any action, as managed by Flux: a suspension freezes no other."""
 
     pod: OrderObject
     replicaset: OrderObject | None = None
     deployment: OrderObject | None = None
     hpa: OrderObject | None = None
+    gitops: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         owners = (self.replicaset, self.deployment, self.hpa)
@@ -245,6 +250,11 @@ class OrderScope:
             self.hpa is not None and self.deployment is None
         ):
             raise ValueError("an owner without its parent")
+        there = [pin for pin in _PINS if getattr(self, pin) is not None]
+        if type(self.gitops) is not tuple or self.gitops != tuple(
+            pin for pin in there if pin in self.gitops
+        ):
+            raise ValueError("the objects Flux manages are not owners of the scope")
 
     def fields(self) -> dict[str, object]:
         def part(owner: OrderObject | None) -> dict[str, object] | None:
@@ -255,19 +265,25 @@ class OrderScope:
             "replicaset": part(self.replicaset),
             "deployment": part(self.deployment),
             "hpa": part(self.hpa),
+            "gitops": list(self.gitops),
         }
 
 
 def read_scope(value: object) -> OrderScope:
-    """The scope in ``value``, exactly its four parts, or ``ValueError``."""
+    """The scope in ``value``, exactly its four parts and ``gitops``, or ``ValueError``."""
     if type(value) is not dict or set(value) != _SCOPE_FIELDS:
         raise ValueError("scope fields")
     parts: dict[str, OrderObject | None] = {}
+    flux = value["gitops"]
+    if type(flux) is not list:
+        raise ValueError("the objects Flux manages are not a list")
     for key, part in value.items():
+        if key == "gitops":
+            continue
         if part is not None and (type(part) is not dict or set(part) != _OBJECT_FIELDS):
             raise ValueError("the fields of an object of the scope")
         parts[key] = None if part is None else OrderObject(**part)
-    return OrderScope(**parts)  # type: ignore[arg-type]
+    return OrderScope(**parts, gitops=tuple(flux))  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)
@@ -300,14 +316,23 @@ def _read_isolation(value: object) -> OrderIsolation:
 class OrderRelease:
     """What a release has to undo, as the session's evidence has it (``hunt.release``): whether a
     stopper may have signalled, and the note of the value each pin changed (``k8s.pins``), None
-    when the evidence has none."""
+    when the evidence has none. ``uncertain`` are the pins, in this order, that may have been
+    applied with no answer that says so and no prior value: held, they are not "never pinned".
+    ``gitops`` are the pinned objects whose Flux annotation is the session's, and
+    ``gitops_uncertain`` those where it may be, for the same lost answer."""
 
     signal: bool
     deployment: str | None = None
     hpa: str | None = None
+    uncertain: tuple[str, ...] = ()
+    gitops: tuple[str, ...] = ()
+    gitops_uncertain: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         ok = type(self.signal) is bool
+        for listed in (self.uncertain, self.gitops, self.gitops_uncertain):
+            ok = ok and type(listed) is tuple
+            ok = ok and listed == tuple(pin for pin in _PINS if pin in listed)
         for pin, note in (("deployment", self.deployment), ("hpa", self.hpa)):
             if note is not None:
                 found = _PRIOR.fullmatch(note) if type(note) is str else None
@@ -316,13 +341,23 @@ class OrderRelease:
             raise ValueError("malformed release")
 
     def fields(self) -> dict[str, object]:
-        return {"signal": self.signal, "deployment": self.deployment, "hpa": self.hpa}
+        return {
+            "signal": self.signal,
+            "deployment": self.deployment,
+            "hpa": self.hpa,
+            "uncertain": list(self.uncertain),
+            "gitops": list(self.gitops),
+            "gitops_uncertain": list(self.gitops_uncertain),
+        }
 
 
 def _read_release(value: object) -> OrderRelease:
     if type(value) is not dict or set(value) != _RELEASE_FIELDS:
         raise ValueError("release fields")
-    return OrderRelease(**value)
+    lists = {key: value[key] for key in ("uncertain", "gitops", "gitops_uncertain")}
+    if any(type(listed) is not list for listed in lists.values()):
+        raise ValueError("release fields")
+    return OrderRelease(**{**value, **{key: tuple(listed) for key, listed in lists.items()}})
 
 
 @dataclass(frozen=True)

@@ -51,6 +51,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Final
 
+from bladerunner.k8s.gitops import NO_SIGN, OBJECT_HELD
+
 OBSERVE: Final = "observe"
 CONTAIN: Final = "contain"
 CCHIA: Final = "cchia"
@@ -292,13 +294,18 @@ class ContainScope:
     ``hpa_prior`` is what the HPA's behaviour was at the grant (``none``, or the ``selectPolicy`` of
     scaleUp and scaleDown as ``<up>/<down>``): ``bladerunner-hpa-pin`` admits the pin only from it
     and the release only back to it (ADR-016 item 9). It is None if it could not be read (the pin
-    is then refused), and no part of what is compared: the pin itself changes the HPA."""
+    is then refused), and no part of what is compared: the pin itself changes the HPA.
+
+    ``gitops`` are those of ``deployment`` and ``hpa`` that carried Flux's labels when they were
+    read: a suspension freezes them whole (``k8s.gitops``). The Role does not hold it, and it is
+    no part of what is compared either."""
 
     pod: Owner
     replicaset: Owner | None = None
     deployment: Owner | None = None
     hpa: Owner | None = None
     hpa_prior: str | None = field(default=None, compare=False)
+    gitops: tuple[str, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         owners = (self.pod, self.replicaset, self.deployment, self.hpa)
@@ -316,6 +323,12 @@ class ContainScope:
             or not _HPA_PRIOR.fullmatch(self.hpa_prior)
         ):
             raise ValueError("an HPA prior of another shape, or without its HPA")
+        if not set(self.gitops) <= set(self._pinnable()):
+            raise ValueError("a sign of Flux on an object that is not of the scope")
+
+    def _pinnable(self) -> tuple[str, ...]:
+        pinnable = (("deployment", self.deployment), ("hpa", self.hpa))
+        return tuple(name for name, owner in pinnable if owner is not None)
 
     def answer(self, session_id: str) -> dict[str, object]:
         """The scope as the granter answers it, and the engine records it."""
@@ -329,6 +342,9 @@ class ContainScope:
             "deployment": part(self.deployment),
             "hpa": part(self.hpa),
             "isolation_policy": isolation_name(session_id),
+            "gitops": {
+                name: OBJECT_HELD if name in self.gitops else NO_SIGN for name in self._pinnable()
+            },
         }
 
 

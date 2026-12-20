@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine import operator
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.lifecycle import State
@@ -451,6 +452,42 @@ def test_after_a_partial_release_a_signature_contains_again(make: Make) -> None:
     assert it.suspended == 2
 
 
+def test_the_flux_annotation_of_a_signed_containment_is_released_as_the_automatic_ones(
+    make: Make,
+) -> None:
+    """ADR-016 item 8 with item 9: each containment, by policy or by signature, says what it froze
+    and the release that follows undoes it; the release between them left nothing of the first."""
+    none = ("gitops_not_needed",)
+    whole = tuple(note for note in DONE[2] if note not in none)
+    flux = (True, "containment_released", (*whole, "gitops_released"))
+    it = make(releaser=Releaser(flux))
+    pinned = (
+        "deployment_prior_running", "deployment_gitops_held", "hpa_pin_not_applicable",
+    )  # fmt: skip
+
+    def suspended(order: ActionOrder) -> ActionResult:
+        it.rig.spies[ActionName.SUSPEND].calls.append(("apply", order))
+        return ActionResult(order.decision_id, ActionName.SUSPEND, True, "applied", pinned)
+
+    it.rig.spies[ActionName.SUSPEND]._apply = suspended  # type: ignore[method-assign]
+    it.detected()
+    it.promote()
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    it.destructive()
+    it.turn()
+    assert it.status()["automatic"] == SIGN
+    assert _approve(it)["executing"] is True
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    first, second = it.events("release_started")
+    for started in (first, second):
+        assert started["gitops"] == ["deployment"]
+        assert started["uncertain"] == started["gitops_uncertain"] == []
+        assert started["priors"]["deployment"] == "deployment_prior_running"
+        assert started["automatic"] == "signature_required"
+    assert len(it.events("containment_released")) == 2
+    assert it.hunt.session.applied == ()
+
+
 def test_before_a_release_a_signature_starts_nothing_a_second_time(make: Make) -> None:
     jobs = Jobs()
     it = make(run=jobs)
@@ -663,18 +700,18 @@ ENDS: dict[str, tuple[Broken, str, str, str]] = {
         _answers("partial_remote_unanswered"), "containment_verified", "finished", "signature",
     ),
     "did not hold": (_not_held, "containment_verified", "finished", "signature"),
-    "nobody could check it": (_not_checked, "containment_unverified", "finished", "release"),
+    "nobody could check it": (_not_checked, "containment_unverified", "finished", "abort"),
     "its end was not recorded": (
         _raises(HuntSession, "engine_finish", RuntimeError()),
         "action_not_settled", "error", "deadline",
     ),
     "its check broke": (
         _raises(PolicyEngine, "verify", RuntimeError()),
-        "action_not_settled", "finished", "release",
+        "action_not_settled", "finished", "abort",
     ),
     "the hunt did not go on": (
         _raises(PolicyEngine, "continue_hunt", RuntimeError()),
-        "action_not_settled", "finished", "release",
+        "action_not_settled", "finished", "close",
     ),
 }  # fmt: skip
 
@@ -715,8 +752,20 @@ def test_every_end_that_is_no_containment_is_written_shown_and_has_a_way_out(
         (left,) = it.events("containment_active")[-1]["rungs"]
         assert left["status"] == "authorized"  # it may have been applied
         return
-    assert it.hunt.session.applied != ()  # what may be there can be undone
-    assert ask(it.rig, it.id)["request"]
+    assert it.hunt.session.state is State.VERIFYING  # nothing is signed there (TASK-036)
+    with pytest.raises(RequestRefused, match="not_releasable"):
+        ask(it.rig, it.id)
+    it.rig.call(f"session.{way}", session_id=it.id, actor="carol")
+    assert it.hunt.session.state is State.CLOSED
+    (left,) = it.events("containment_active")[-1]["rungs"]
+    assert (
+        left["status"]
+        == {
+            "nobody could check it": "unverified",
+            "its check broke": "applied",
+            "the hunt did not go on": "verified",
+        }[end]
+    )
 
 
 @pytest.mark.parametrize("end", [name for name in ENDS if ENDS[name][1] == "automatic_not_started"])
@@ -865,7 +914,6 @@ def test_a_partial_release_stops_the_automatic_rungs_too(make: Make) -> None:
 
 
 def test_a_release_that_was_refused_stops_nothing(make: Make) -> None:
-    from bladerunner.controller.wire import RequestRefused
 
     it = make()
     it.detected()

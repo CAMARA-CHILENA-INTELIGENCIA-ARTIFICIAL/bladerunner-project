@@ -466,6 +466,20 @@
 
 ### M3 — Phase 3: validation and release
 
+### [TASK-036] Repeat the verification of a containment within its deadline
+- **Type:** feature
+- **Milestone:** M2
+- **Priority:** medium
+- **Effort:** S
+- **Depends on:** TASK-016
+- **Description:** the engine can verify a containment again, but the product does it once: a
+  single failed reading leaves the session in `verifying` until its deadline aborts it, and a
+  containment there cannot be released by signature (D14).
+- **Acceptance criteria:**
+  - [ ] A verification with no verdict for a reading that failed is repeated until the deadline.
+  - [ ] An ADR decides whether a person may release by signature from `verifying`.
+- **Documents to update:** `CHANGELOG.md`, `SECURITY.md`, `docs/operators.md`.
+
 ### [TASK-033] Phase 3: auditor package, Spanish documentation and release
 - **Type:** docs
 - **Milestone:** M3 (Phase 3 — validation and release)

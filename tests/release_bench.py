@@ -24,6 +24,7 @@ CODES = {
     "resume": "resume_unverified",
     "policy": "isolation_policy_released",
     "label": "quarantine_label_released",
+    "gitops": "gitops_released",
     "deployment": "deployment_released",
     "hpa": "hpa_released",
 }

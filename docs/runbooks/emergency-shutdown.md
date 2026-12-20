@@ -377,9 +377,23 @@ records them if the evidence was copied):
   earlier session's pin): that is the oldest. Restore those values, then remove the records:
   `kubectl -n "$NS" annotate deployment "$DEPLOY" "bladerunner.io/pin-$SESSION"-` and the same
   for `horizontalpodautoscalers.autoscaling "$HPA"`
-- A Flux annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the Deployment or the
-  HPA, if the actuator set one:
-  `kubectl -n "$NS" annotate deployment "$DEPLOY" kustomize.toolkit.fluxcd.io/reconcile-`
+- The Flux annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the Deployment and the
+  HPA, if the actuator set it: the `action_finished` of a `suspend` then has `deployment_gitops_held`
+  or `hpa_gitops_held`. With `*_gitops_already_held` it was the owner's: leave it, unless an earlier
+  suspension of the same session has no answer (`partial_remote_unanswered`): it may then be ours,
+  found by the second. `*_gitops_held_by_another_session` means that the object also had a record
+  `bladerunner.io/pin-*` of another session, most likely one that closed with no release: no release
+  of this session removes it. Look for `*_gitops_held` in the evidence of the session that the record
+  names; if it is there, or if nobody can say, treat it as that session's and remove it with its pin.
+  A record can be forged or deleted by whoever edits the object: with none, ask the owner. Wherever it is in doubt the release says so (`gitops_release_prior_unknown`,
+  below). Remove it before
+  the pins above, or Flux keeps the object frozen, with no new image and no deletion, while its
+  Kustomization reports Ready:
+  `kubectl -n "$NS" annotate deployment "$DEPLOY" kustomize.toolkit.fluxcd.io/reconcile-` and the
+  same for `horizontalpodautoscalers.autoscaling "$HPA"`. If the object was dropped from Git, or its
+  Kustomization deleted, meanwhile, it stays with nothing managing it: decide what to do with it.
+  A pin made by hand with `kubectl patch` on an object that Flux manages is reverted at its next
+  interval unless the annotation is there
 - Processes left stopped by a suspend (the agent's processes in state `T`): after the shutdown no
   session exists to send the signed resume. Resume them from inside the agent's own container,
   which runs as their uid, with `kubectl -n "$NS" exec "$POD" -c "$CONTAINER" -- kill -CONT -1` (or
@@ -424,12 +438,60 @@ is not done twice. These need a person:
   then answers `resume_not_applicable` and does the rest.
 - `deployment_release_prior_unknown`, `hpa_release_prior_unknown`: the object is pinned and the
   evidence has no prior value, because the answer of that action was lost. The record on the object
-  (above) is only a hint. Ask the workload's owner, and restore the value by hand.
-- `isolation_policy_differs`, `quarantine_label_changed`: someone changed the session's policy or
-  put another value in the label. The release does not delete what it does not recognize. Find out
-  who did it, then remove it by hand with the commands above.
+  (above) is only a hint, and it may have been deleted. Look at `spec.paused` of the Deployment and
+  at both `selectPolicy` of the HPA, ask the workload's owner what they were, and restore them by
+  hand with the commands above. Then sign a new release: it finds the object free and ends complete.
+  If the owner wants the Deployment paused, or a direction of the HPA `Disabled`, set it again after
+  that release: one direction held is enough for `hpa_release_prior_unknown`.
+- `gitops_release_prior_unknown`: the object has `kustomize.toolkit.fluxcd.io/reconcile: disabled`,
+  and the answer that would say whose it is was lost. No release ends while it is there, not even with
+  the pins free, and the pins wait for it. Ask the workload's owner. If it is not theirs, remove it
+  with the command above and sign a new release. If it is theirs, remove it all the same, sign the
+  release, and set it again once it is complete; Flux reconciles the object meanwhile, so agree on
+  the moment with the owner.
+- `isolation_policy_differs`: someone changed the session's policy. The release does not delete
+  what it does not recognize. Find out who did it, then delete it by hand with the command above.
+- `contain_not_granted` (in `release_rejected`, with the session still open): the pod was replaced
+  and the contain Role was not renewed at an extension (`scope_changed`), so it ended at its first
+  expiry. Sign the release before that time; after it, undo the rest by hand.
 - A release refused for its scope (the HPA now scales something else, or the pod has another
   owner): undo it by hand.
+
+A complete release may still need a person:
+
+- `deployment_record_missing`, `hpa_record_missing`: the session's record was gone and the evidence's
+  value was restored. If the owner had undone the pin and then paused the Deployment on purpose, the
+  release removed that pause: ask.
+- `deployment_still_paused`, `hpa_still_disabled`: held, and not by this session. It was left so.
+- `hpa_partly_disabled`: one direction of the HPA is still `Disabled` and the other is not: someone
+  changed it since the pin. It was left so, and may be half of our pin: compare with the prior value.
+- `deployment_replicas_changed`, `hpa_bounds_changed`: someone changed the scale during the
+  containment. It was left as it is; the notes have the value found, and `scales` in
+  `release_started` the one the pin found.
+- `release_rechecked` with `stopper: late`: a stopper started after the release and the agent may be
+  stopped again. Nothing is applied any more, so `hunt release` answers `nothing_applied`: resume
+  the agent as above ("Processes left stopped"), or delete the pod.
+- `release_rechecked` with something in `in_place` after a complete release: it was put there again,
+  or an action whose answer was lost arrived late. A new release is refused too
+  (`nothing_applied`): abort the session and undo what it names by hand. `hpa_unread` means that
+  nobody could read the HPA: look at it.
+
+### A containment with no verdict
+
+A session that stays in `verifying` cannot be released by signature (`not_releasable`): abort it, or
+let its deadline do it, and undo the list above by hand, the isolation policy last. The prior values
+are in the evidence. Copy the session's folder before the controller pod restarts, and take the
+first value of each object after the last `containment_released`, if there is one:
+
+```bash
+pod="$(kubectl -n bladerunner-system get pod -l app.kubernetes.io/name=bladerunner-controller -o name)"
+kubectl cp -n bladerunner-system -c engine "${pod#pod/}:/var/lib/bladerunner/evidence/$SESSION" "$SESSION"
+grep -oE '(deployment|hpa)_prior_[a-z_]+|containment_released' "$SESSION"/events/*.json
+```
+
+No line for an object that is held means that the pin's answer was lost: ask its owner, as for
+`*_release_prior_unknown`. A session cut during a release (`release_partial` with `known: false` and
+`session_closed`) may have undone any of it: look at each object of the list.
 
 ## After the shutdown
 

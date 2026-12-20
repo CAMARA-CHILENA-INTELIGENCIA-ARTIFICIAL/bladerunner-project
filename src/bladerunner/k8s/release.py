@@ -22,7 +22,11 @@ release that is repeated writes only what is left.
 2. **Policy.** Deleted by the uid read, only if it is the one the session made, and gone when a
    read after it says so.
 3. **Label.** Removed only while it names the session.
-4. **Pins.** ``k8s.pins``, with the prior values of the order, which come from the evidence.
+4. **Flux.** The annotation that held the pins (``k8s.gitops``), removed from both objects where
+   the evidence says it is the session's, before any pin is undone. With it still there, or with
+   nobody knowing whose it is, the pins are not touched.
+5. **Pins.** ``k8s.pins``, with the prior values of the order, which come from the evidence, and
+   the pins it may have with no answer (``uncertain``): held and with no record, those are not done.
 
 A pod that is gone or was replaced (another uid) has nothing to resume nor a label: both steps are
 ``not_applicable`` and the rest goes on.
@@ -85,17 +89,23 @@ def release_steps(
         return False
     if not done(_policy(cluster)) or not done(_label(cluster, order.session_id)):
         return False
+    if not done(_gitops(cluster, order, note)):
+        return False
     deployment = f"deployment_{codes.PIN_NOT_IN_SCOPE}"
     if order.scope.deployment is not None:
         paused = None if what.deployment is None else pin_verbs.prior_of(what.deployment)
         prior = paused if type(paused) is bool else None
-        deployment = pin_verbs.release_deployment(cluster, order.session_id, prior, note)
+        deployment = pin_verbs.release_deployment(
+            cluster, order.session_id, prior, note, uncertain="deployment" in what.uncertain
+        )
     whole = done(deployment)
     hpa = f"hpa_{codes.PIN_NOT_IN_SCOPE}"
     if order.scope.hpa is not None:
         policies = None if what.hpa is None else pin_verbs.prior_of(what.hpa)
         before = policies if type(policies) is dict else None
-        hpa = pin_verbs.release_hpa(cluster, order.session_id, before, note)
+        hpa = pin_verbs.release_hpa(
+            cluster, order.session_id, before, note, uncertain="hpa" in what.uncertain
+        )
     return done(hpa) and whole
 
 
@@ -328,6 +338,27 @@ def _label(cluster: ScopedCluster, session_id: str) -> str:
             if _quarantine(answer) is None:
                 return codes.LABEL_RELEASED
     return codes.LABEL_FAILED
+
+
+def _gitops(cluster: ScopedCluster, order: Order, note: Callable[[str], None]) -> str:
+    """The Flux annotation of both objects of the scope: the code that weighs most, and which
+    object was not done or had no annotation of ours left."""
+    what, scope = order.release, order.scope
+    assert what is not None and scope is not None  # nosec B101 - the order's shape
+    found = [codes.GITOPS_CODES[-1]]
+    for pin, owner in (("deployment", scope.deployment), ("hpa", scope.hpa)):
+        if owner is None:
+            continue
+        # Only what the grant declared was ever annotated, so nothing is in doubt elsewhere. That is
+        # fixed by the first grant of the session: its labels now say nothing (G-I1).
+        doubt = pin in what.gitops_uncertain and pin in scope.gitops
+        code = pin_verbs.release_gitops(cluster, pin, ours=pin in what.gitops, uncertain=doubt)
+        if code in codes.GITOPS_NOT_DONE or code in codes.GITOPS_LEFT:
+            note(f"{pin}_{code}")
+        found.append(code)
+    if what.gitops:
+        note(codes.GITOPS_FIELDS_OWNED)
+    return min(found, key=codes.GITOPS_CODES.index)
 
 
 def _quarantine(pod: dict[str, Any]) -> object:

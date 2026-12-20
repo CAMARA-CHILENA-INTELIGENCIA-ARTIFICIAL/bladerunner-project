@@ -1241,7 +1241,7 @@ def test_the_actuator_writes_policy_is_bound_fail_closed() -> None:
     pod change only the quarantine label and BladeRunner annotations; of a Deployment only
     ``spec.paused`` and BladeRunner annotations; of an HPA only the pin (both directions of the
     behaviour ``Disabled``, every other behaviour field as it was or the API's default) and
-    BladeRunner annotations. No Flux annotation yet (TASK-016, only if its measurement holds)."""
+    BladeRunner annotations. The Flux annotation has its own test below."""
     policy, binding = _policy_and_binding("bladerunner-actuator-writes")
     rules = policy["spec"]["matchConstraints"]["resourceRules"]
     matched = {(g, r) for rule in rules for g in rule["apiGroups"] for r in rule["resources"]}
@@ -1277,9 +1277,36 @@ def test_the_actuator_writes_policy_is_bound_fail_closed() -> None:
     # The actuator may not write the deletion cost: with it and a scale-down, the ReplicaSet
     # would remove the quarantined pod and keep an unquarantined one.
     assert "pod-deletion-cost" not in text
-    assert "fluxcd" not in text
     assert binding["spec"]["policyName"] == "bladerunner-actuator-writes"
     assert _kustomized("vap-actuator-writes.yaml")
+
+
+def test_the_actuator_writes_vap_admits_the_flux_annotation_with_a_pin_and_its_return() -> None:
+    """ADR-016 item 8: one key and one value, on a pinned Deployment or HPA with both labels of Flux;
+    removed only while it has that value. What each term does is measured on kind
+    (tests/integration/test_gitops_kind.py)."""
+    policy, _ = _policy_and_binding("bladerunner-actuator-writes")
+    found = {v["name"]: " ".join(v["expression"].split()) for v in policy["spec"]["variables"]}
+    key = "kustomize.toolkit.fluxcd.io/"
+    assert found["flux"] == f"'{key}reconcile'"
+    assert found["fluxHold"] == (
+        "!(variables.flux in variables.oldAnnotations) && "
+        f"['{key}name', '{key}namespace'].all(k, "
+        "k in variables.labels && variables.labels[k] != '') && "
+        "((variables.kind == 'deployments' && has(object.spec.paused) && object.spec.paused) || "
+        "(variables.kind == 'horizontalpodautoscalers' && variables.hpaPin))"
+    )
+    annotations = _cel(policy)["validations"][1]
+    assert annotations == (
+        "variables.annotations.all(k, k.startsWith('bladerunner.io/') || "
+        "(k in variables.oldAnnotations && "
+        "variables.oldAnnotations[k] == variables.annotations[k]) || "
+        "(k == variables.flux && variables.annotations[k] == 'disabled' && variables.fluxHold)) && "
+        "variables.oldAnnotations.all(k, k.startsWith('bladerunner.io/') || "
+        "k in variables.annotations || "
+        "(k == variables.flux && variables.oldAnnotations[k] == 'disabled' && "
+        "variables.kind != 'pods'))"
+    )
 
 
 def test_the_actuator_holds_no_right_at_rest() -> None:

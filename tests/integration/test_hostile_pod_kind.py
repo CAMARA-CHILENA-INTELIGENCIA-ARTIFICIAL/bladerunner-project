@@ -12,7 +12,8 @@ D25 and D26, K1 to K5 and K8; K6 and K7 end the engine: ``test_engine_death_kind
 * K4: the namespace's ``edit`` role cannot write that ``status``.
 * K5: a flood spends the events' part of the sensor's bytes, not the heartbeats', which are on time
   while it lasts; a suspension is verified in the middle of one.
-* K8: the target ends its process when it sees the sensor, at the open and at the hand-over.
+* K8: the target ends its process when it sees the sensor, at the open and at the hand-over; its
+  image changes, or the patch's answer is lost, while the sensor is attached.
 
 K2 and K3 build an image on the host with ``docker`` and load it with ``kind``.
 """
@@ -36,13 +37,13 @@ from bladerunner.controller.sensors import PodSensors
 from bladerunner.hunt.evidence import timeline
 from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.k8s import ephemeral
+from bladerunner.k8s.client import TransportError
 from bladerunner.k8s.session_rbac import binding_name
 from bladerunner.policy.models import Rung
 from tests.integration.cluster import AGENTS, CLUSTER, SYSTEM, Cluster, agent_pod, tool
 from tests.integration.conftest import Pods
 from tests.integration.contain import present, remove_session
 from tests.integration.test_ephemeral_kind import (
-    EVIDENCE,
     SIGKILL,
     _abort,
     _declared,
@@ -535,44 +536,138 @@ def _exiting(cluster: Cluster, name: str, when: str, away_s: int) -> dict[str, A
     return pod
 
 
-def _evidence_folders(cluster: Cluster) -> set[str]:
-    listed = cluster.exec("engine", "ls", EVIDENCE).stdout.split()
-    return {name for name in listed if name.startswith("hs-")}
+class _SlowAnswer:
+    """The controller's client, for an attach with something between its patch and what it looks at
+    next. ``meanwhile`` runs once, when the API took a patch of the target; with ``lost_s`` the
+    patch's answer is then lost, and so is each read of the target for those seconds."""
+
+    def __init__(
+        self, client: Any, pod: str, meanwhile: Callable[[], None] | None = None, lost_s: float = 0
+    ) -> None:
+        self._client, self._meanwhile, self._lost_s = client, meanwhile, lost_s
+        self._pod = ephemeral.pod_path(AGENTS, pod)
+        self._until = 0.0
+        self.slow = threading.Event()  # set: the next patch is the one
+        self.patches = 0
+
+    def patch(self, path: str, ops: list[dict[str, object]]) -> Any:
+        done = self._client.patch(path, ops)
+        self.patches += 1
+        if not self.slow.is_set():
+            return done
+        self.slow.clear()
+        if self._meanwhile is not None:
+            self._meanwhile()
+        if self._lost_s:
+            self._until = time.monotonic() + self._lost_s
+            raise TransportError("PATCH: the answer was lost")
+        return done
+
+    def get(self, path: str, query: Mapping[str, str] | None = None) -> Any:
+        if path == self._pod and time.monotonic() < self._until:
+            raise TransportError("GET: no answer")
+        return self._client.get(path, query)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
 
 
-def test_an_open_whose_target_exits_on_seeing_the_sensor_says_the_sensor_is_left(
+def _opened(session: Any) -> dict[str, Any]:
+    return {
+        "session_id": session.info.session_id,
+        "scope": session.info.scope.model_dump(),
+        "expires_at": session.expires_at.isoformat(),
+    }
+
+
+def test_a_target_that_exits_on_seeing_the_sensor_does_not_end_the_hunt(
     cluster: Cluster, pods: Pods
 ) -> None:
-    """The container runs for an instant each time it is started, and the controller can look right
-    then and open the hunt: that is not this case, and another pod is tried."""
-    for _ in range(4):
-        name = f"it-k8-{secrets.token_hex(3)}"
-        made = cluster.create(_exiting(cluster, name, "now", 3600))
-        assert made.returncode == 0, made.stderr
-        try:
-            _until(lambda name=name: _running(pods, name), 120, "the agent to run")  # type: ignore[misc]
-            before = _evidence_folders(cluster)
-            done = ctl(
-                cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
-                "--ttl", "900", "--actor", "it-operator", check=False,
-            )  # fmt: skip
-            if done.returncode == 0:
-                _abort(cluster, str(json.loads(done.stdout)["session_id"]))
-                continue
-            assert "refused: sensor_left_attached" in done.stderr, done.stderr
-            (session_id,) = _evidence_folders(cluster) - before
-            assert _declared(cluster, session_id, "UNAVAILABLE", "sensor_left_attached")
-            sensor = ephemeral.sensor_name(session_id)
-            assert _sensor_states(pods.get(name)) == {sensor: "running"}
-            again = _refused(cluster, name)  # what it costs: docs/operators.md says what to do
-            assert "refused: sensor_running" in again, again
-            return
-        finally:
-            pods.delete(name)
-    pytest.fail("the controller always looked while the target ran")
+    """The sensor starts after the controller looked at who runs, so the exit it causes comes later;
+    and this kubelet goes on saying who ran, in every state of the container that ended."""
+    name = f"it-k8-{secrets.token_hex(3)}"
+    made = cluster.create(_exiting(cluster, name, "now", 3600))
+    assert made.returncode == 0, made.stderr
+    session_id = ""
+    states: set[str] = set()
+
+    def ended_twice() -> bool:
+        (status,) = pods.get(name)["status"]["containerStatuses"]
+        states.update(status["state"])
+        assert status["user"]["linux"]["uid"] == 10010, status
+        return bool(status["restartCount"] >= 2)
+
+    try:
+        _until(lambda: _running(pods, name), 120, "the agent to run")
+        session_id = _start(cluster, name)
+        _until(ended_twice, 120, "the agent to end, and end again")
+        assert "terminated" in states, states
+        since = time.time()
+
+        def seen(kind: str) -> bool:
+            found = _events(cluster, session_id)
+            return any(e["type"] == kind and _accepted(e) > since for e in found)
+
+        _until(lambda: seen("heartbeat") and seen("inventory"), 120, "the sensor to go on")
+        assert _sensor_states(pods.get(name)) == {ephemeral.sensor_name(session_id): "running"}
+        assert not _declared(cluster, session_id, "UNAVAILABLE", "sensor_left_attached")
+    finally:
+        if session_id:
+            _abort(cluster, session_id)
+        pods.delete(name)
 
 
-def test_a_hand_over_whose_target_exits_on_seeing_the_sensor_uses_it_once_it_is_back(
+def test_a_sensor_whose_target_changed_its_image_meanwhile_is_left_and_not_read(
+    cluster: Cluster,
+    pods: Pods,
+    tmp_path: Path,
+    policy: Any,
+    granter_url: str,
+    k_grant: Any,
+    group_image: str,
+) -> None:
+    """The namespace's editor changes the image between the patch and the look: what will run is not
+    what was looked at. The attach says that the sensor is in the pod, and the next hunt finds it."""
+    name = f"it-k8-image-{secrets.token_hex(3)}"
+    pods.run(name)
+    found = Engine(cluster, policy, granter_url, k_grant, tmp_path / "ev")
+    session_id = ""
+
+    def change() -> None:
+        cluster.kubectl("set", "image", f"pod/{name}", f"agent={group_image}", "-n", AGENTS)
+
+    try:
+        session = found.open(name, timedelta(minutes=5))
+        session_id = session.info.session_id
+        _until(lambda: _bound(cluster, session_id, "observe"), 30, "the observe binding")
+        client = _SlowAnswer(cluster.client("bladerunner-controller", SYSTEM), name, change)
+        client.slow.set()
+        sensors = PodSensors(
+            client,  # type: ignore[arg-type]
+            _Ingest(found.sessions),  # type: ignore[arg-type]
+            "bladerunner-pod-sensor@" + _pinned_digest(),
+        )
+        with pytest.raises(ephemeral.SensorLeft) as left:
+            sensors.attach(_opened(session))
+        assert (left.value.code, left.value.why) == (
+            "sensor_left_attached",
+            "target_identity_unknown",
+        )
+        with pytest.raises(KeyError):
+            sensors.stream(session_id)  # nobody reads it
+        sensor = ephemeral.sensor_name(session_id)
+        _until(
+            lambda: _sensor_states(pods.get(name)).get(sensor) == "running", 60, "the left sensor"
+        )
+    finally:
+        found.stop()
+        if session_id:
+            remove_session(cluster, session_id)
+    again = _refused(cluster, name)  # docs/operators.md says what to do
+    assert "refused: target_runs_as_sensor_uid" in again or "refused: sensor_running" in again
+
+
+def test_a_hand_over_whose_patch_lost_its_answer_uses_that_sensor_and_no_other(
     cluster: Cluster,
     pods: Pods,
     tmp_path: Path,
@@ -580,6 +675,9 @@ def test_a_hand_over_whose_target_exits_on_seeing_the_sensor_uses_it_once_it_is_
     granter_url: str,
     k_grant: Any,
 ) -> None:
+    """The API took the patch and nobody could say so, and the target ends on seeing that sensor:
+    once the pod can be read, the container that was sent is recognized as the API gives it back
+    (with its defaults) and read, with no other patch."""
     name = f"it-k8-ext-{secrets.token_hex(3)}"
     made = cluster.create(_exiting(cluster, name, "later", 45))
     assert made.returncode == 0, made.stderr
@@ -592,19 +690,14 @@ def test_a_hand_over_whose_target_exits_on_seeing_the_sensor_uses_it_once_it_is_
         session_id = session.info.session_id
         folder = tmp_path / "ev" / session_id
         _until(lambda: _bound(cluster, session_id, "observe"), 30, "the observe binding")
+        client = _SlowAnswer(cluster.client("bladerunner-controller", SYSTEM), name, lost_s=20)
         sensors = PodSensors(
-            cluster.client("bladerunner-controller", SYSTEM),
+            client,  # type: ignore[arg-type]
             _Ingest(found.sessions),  # type: ignore[arg-type]
             "bladerunner-pod-sensor@" + _pinned_digest(),
             wait_s=2.0,  # the attach's own wait; the hand-over's is the one under test
         )
-        sensors.attach(
-            {
-                "session_id": session_id,
-                "scope": session.info.scope.model_dump(),
-                "expires_at": session.expires_at.isoformat(),
-            }
-        )
+        sensors.attach(_opened(session))
         sensors.start(session_id)
         first, second = (ephemeral.sensor_name(session_id, n) for n in (0, 1))
         _until(lambda: _sensor_states(pods.get(name)).get(first) == "running", 90, "the sensor")
@@ -616,13 +709,14 @@ def test_a_hand_over_whose_target_exits_on_seeing_the_sensor_uses_it_once_it_is_
             "exec", "-n", AGENTS, name, "-c", "agent", "--",
             "python", "-c", "open('/scratch/go', 'w').close()",
         )  # fmt: skip
+        before, _ = client.patches, client.slow.set()
         _signal(cluster, name, session_id, SIGKILL)
 
         def said() -> str:
             return json.dumps(timeline(folder, source="sensors"))
 
         _until(lambda: "extension_sensor_delayed" in said(), 120, "the wait to be declared")
-        _until(lambda: sensors.stream(session_id).generation == 1, 400, "the sensor to be used")
+        _until(lambda: sensors.stream(session_id).generation == 1, 120, "the sensor to be used")
         _until(
             lambda: any(
                 e["type"] == "inventory" and second in json.dumps(e) for e in timeline(folder)
@@ -630,7 +724,10 @@ def test_a_hand_over_whose_target_exits_on_seeing_the_sensor_uses_it_once_it_is_
             90,
             "the second sensor to be read",
         )
-        assert set(_sensor_states(pods.get(name))) == {first, second}  # patched once
+        assert client.patches == before + 1
+        assert set(_sensor_states(pods.get(name))) == {first, second}
+        (agent,) = pods.get(name)["status"]["containerStatuses"]
+        assert agent["restartCount"] >= 1, "the target never ended on seeing it"
         assert "extension_sensor_not_attached" not in said()
         assert "sensor_left_attached" not in said()
     finally:

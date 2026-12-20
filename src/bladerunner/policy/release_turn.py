@@ -21,11 +21,20 @@ Then, for ``FOLLOW_S`` at most, ``recheck`` also looks at what was released and 
 ``release_rechecked`` when what it says changes, ``MAX_FOLLOWS`` times at most: whether the sensor saw
 the pod run again (``seen``; ``not_seen`` for a whole scan that still finds it stopped; otherwise
 ``unverified``, which is never read as resumed), whether a stopper came late and stopped it again,
-and what is in place again."""
+and what is in place again (``hpa_unread`` for an HPA that could not be read). That includes a policy
+and a label the release found absent, and the pins nobody answered for: the action that had no
+answer may have come late.
+
+A release whose answer is not whole is looked at with no ``FOLLOW_S``, up to ``MAX_FOLLOWS`` changes
+while the session lives: any of the four parts
+may still be in place, so ``in_place`` names those that are, None until something was read, and a
+part that goes later is seen there. None of them is said to be lost: the release may have undone
+it."""
 
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Protocol
@@ -41,10 +50,20 @@ from bladerunner.policy.capability import (
     OrderRelease,
 )
 from bladerunner.policy.checker import CLOCK_SKEW_S, ContainmentCheck, ContainmentQuestion
-from bladerunner.policy.containment import LIVE, MISSING, NO_STOPPER, PINNED, RUNNING, Reading
+from bladerunner.policy.containment import (
+    LIVE,
+    MISSING,
+    NO_STOPPER,
+    PINNED,
+    RUNNING,
+    UNREAD,
+    Reading,
+)
 from bladerunner.policy.release import (
+    LABEL_ABSENT,
     LABEL_RELEASED,
     NOT_COMPLETE,
+    POLICY_ABSENT,
     POLICY_RELEASED,
     RESUME_NOT_APPLICABLE,
     StepsRead,
@@ -67,6 +86,7 @@ logger = logging.getLogger(__name__)
 
 NO_RELEASER: Final = "no_releaser"
 ORDER_UNSIGNABLE: Final = "order_unsignable"
+NOT_STARTED: Final = "release_not_started"
 FOLLOW_S: Final = 600.0
 MAX_FOLLOWS: Final = 10
 # The only failed answer whose notes are the whole of what was done.
@@ -108,6 +128,7 @@ class After:
     ended_mono: float
     released: frozenset[str]  # of ``policy``, ``label``, ``deployment`` and ``hpa``
     resumes: bool  # there was something to resume
+    known: bool = True  # False: ``released`` is what may be in place, for nobody knows
     last: dict[str, object] = field(default_factory=dict)
     written: int = 0
 
@@ -197,6 +218,18 @@ class _ReleaseTurn:
             if self._grant_sender is not None:
                 self._grant_sender.end_action(binding.session_id, until=until)
 
+    def abandon_release(self, plan: ReleasePlan) -> ReleaseResult:
+        """End a release that nothing carried (its thread did not start) as not done: its
+        signature is spent, and another may be signed."""
+        session, binding = self._bound()
+        try:
+            return self._settle_release(session, binding, plan, None, False, NOT_STARTED, ())
+        finally:
+            with self._lock:
+                self._acting -= 1
+            if self._grant_sender is not None:
+                self._grant_sender.end_action(binding.session_id)
+
     def _release_order(
         self, binding: EngineBinding, plan: ReleasePlan, choice: IsolationChoice | None
     ) -> tuple[bytes, int] | None:
@@ -207,7 +240,14 @@ class _ReleaseTurn:
                 RELEASE_ACTION,
                 plan.target,
                 choice,
-                OrderRelease(plan.signal, plan.deployment, plan.hpa),
+                OrderRelease(
+                    plan.signal,
+                    plan.deployment,
+                    plan.hpa,
+                    plan.uncertain,
+                    plan.gitops,
+                    plan.gitops_uncertain,
+                ),
             )
         except (ValueError, PermissionError) as exc:
             logger.error("%s: no order for the release: %s", plan.release_id, type(exc).__name__)
@@ -265,14 +305,19 @@ class _ReleaseTurn:
             )
         except (TransitionRejected, EvidenceError) as exc:  # closed meanwhile
             logger.error(
-                "%s: the end of the release could not be recorded: %s",
+                "%s: the end of the release could not be recorded: %s; it answered %s %s",
                 plan.release_id,
                 type(exc).__name__,
+                detail,
+                [step["code"] for step in read.steps],
             )
             return ReleaseResult(plan.release_id, False, detail, recorded=False)
         self._disarm(read, known=known, complete=complete)
+        # What was found absent may come after: an action nobody answered for.
         released = {POLICY_RELEASED: "policy", LABEL_RELEASED: "label"}
+        released |= {POLICY_ABSENT: "policy", LABEL_ABSENT: "label"}
         released |= {f"{pin}_released": pin for pin in ("deployment", "hpa")}
+        released |= {f"{pin}_pin_absent": pin for pin in plan.uncertain}
         codes = [str(step["code"]) for step in read.steps]
         self._after = After(
             plan.release_id,
@@ -280,8 +325,11 @@ class _ReleaseTurn:
             OrderIsolation(NARROW) if choice is None else choice.order(),
             self._clock.now().timestamp(),
             self._clock.monotonic(),
-            frozenset(released[code] for code in codes if code in released),
+            frozenset(released[code] for code in codes if code in released)
+            if known
+            else frozenset(released.values()),
             RESUME_NOT_APPLICABLE not in codes,
+            known,
         )
         return ReleaseResult(plan.release_id, complete, detail)
 
@@ -297,7 +345,7 @@ class _ReleaseTurn:
                 self._watch = None
                 return
             pins = [pin for pin in ("deployment", "hpa") if read.lifts_pin(pin)]
-            watch.released(read.lifted, pins)
+            watch.released(read.lifted, pins, gitops=read.code("gitops") is not None)
             if not watch.anything:
                 self._watch = None
 
@@ -329,12 +377,14 @@ class _ReleaseTurn:
             logger.error("%s: the checker failed: %s", after.release_id, type(exc).__name__)
             reading = None
         says = _says(after, reading, question)
-        over = self._clock.monotonic() - after.ended_mono >= FOLLOW_S
+        over = self._clock.monotonic() - after.ended_mono >= FOLLOW_S and after.known
         with self._lock:
             if self._after is not after or self._acting:
                 return  # another release, or an action, came meanwhile
-        news = says != (after.last or _NO_NEWS)
-        if (news and reading is not None) or (over and not after.written):
+        news = says != (after.last or (_NO_NEWS if after.known else {}))
+        if (news and (reading is not None or not (after.known or after.last))) or (
+            over and not after.written
+        ):
             session.engine_release_checked(
                 binding, after.release_id, actor=engine.ENGINE_ACTOR, says=says
             )
@@ -367,11 +417,12 @@ def _says(
         "deployment": reading.deployment_pin == PINNED,
         "hpa": reading.hpa_pin == PINNED,
     }
+    unread = ["hpa_unread"] if reading.hpa_pin == UNREAD and "hpa" in after.released else []
     return {
         "resume": resume,
         "stopper": LATE if late else NONE,
         "in_place": sorted(
-            part for part, there in found.items() if there and part in after.released
+            [*(part for part, there in found.items() if there and part in after.released), *unread]
         ),
         "target": reading.target,
     }
@@ -383,13 +434,16 @@ def _resumed(after: After, reading: Reading | None, question: ContainmentQuestio
         return SEEN
     if not after.resumes or (reading is not None and reading.target != RUNNING):
         return NOT_APPLICABLE
-    beats = [b for b in question.beats() if b.readable]
+    stored = question.beats()
+    beats = [b for b in stored if b.readable]
     since = after.ended_wall + 1.0
     if any(b.still_problem is not None and b.scan_start >= since for b in beats):
         return SEEN
     # A node's clock ahead of ours must not make a scan from before the release say "stopped".
     whole = [b for b in beats if b.complete and b.scan_start >= after.ended_wall + CLOCK_SKEW_S]
-    return NOT_SEEN if whole else UNVERIFIED
+    # One that nobody can read, as a dropped one, may be the one that saw it run.
+    blind = max((b.stored_mono for b in stored if not b.readable), default=-math.inf)
+    return NOT_SEEN if any(b.stored_mono > blind for b in whole) else UNVERIFIED
 
 
 # Last: the engine module imports this one.

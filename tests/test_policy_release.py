@@ -19,10 +19,11 @@ from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.release import RELEASE_STEPS, ReleaseRejected
 from bladerunner.policy import capability, release, release_turn, remote
-from bladerunner.policy.capability import OrderKey
+from bladerunner.policy.capability import WIDE, OrderKey
 from bladerunner.policy.checker import HELD, NOT_HELD, Answer, ContainmentCheck
 from bladerunner.policy.doubles import make_spies
 from bladerunner.policy.engine import CancelSender, PolicyEngine
+from bladerunner.policy.isolation import IsolationChoice
 from bladerunner.policy.models import ActionName, Rung
 from bladerunner.policy.remote import REMOTE_UNANSWERED, NotSent, RemoteReleaser
 from tests.test_policy_containment_engine import BASELINE, IN_PLACE, READING, STILL
@@ -41,6 +42,7 @@ ALL = (
     "resume_unverified",
     "isolation_policy_released",
     "quarantine_label_released",
+    "gitops_not_needed",
     "deployment_released",
     "hpa_released",
 )
@@ -158,7 +160,7 @@ def test_the_codes_of_a_release_are_of_its_steps_and_parts() -> None:
         "isolation_policy_release_failed",
         "isolation_policy_release_unverified",
         "quarantine_label_release_failed",
-        *(f"{pin}_{code}" for pin in ("deployment", "hpa") for code in pins),
+        *(f"{pin}_{code}" for pin in ("gitops", "deployment", "hpa") for code in pins),
     }
 
 
@@ -209,6 +211,9 @@ def test_the_order_carries_what_the_evidence_says_was_there_before() -> None:
         "signal": True,
         "deployment": "deployment_prior_unpaused",
         "hpa": "hpa_prior_up_max_down_min",
+        "uncertain": [],
+        "gitops": [],
+        "gitops_uncertain": [],
     }
     assert order["exp"] - order["issued_at"] == capability.SUSPEND_ORDER_TTL_S
     (written,) = held.written("containment_released")
@@ -421,7 +426,8 @@ def test_an_answer_that_is_not_whole_is_never_a_release(
     (written,) = held.written("release_partial")
     assert written["known"] is False
     assert held.session.applied == ("dc-1",)
-    assert held.engine._watch is None  # any of it may be undone: nothing is said to be in place
+    assert held.engine._watch is None  # any of it may be undone: none of it can be said lost
+    assert held.engine.watching  # but it is looked at, for as long as the session lives
     release_state = held.session.release
     assert release_state is not None
     assert release_state["state"] == "unknown"
@@ -534,7 +540,146 @@ def test_an_answered_release_is_not_watched_any_more() -> None:
     assert sender.watched() == 0
 
 
+def test_an_earlier_action_with_no_answer_is_canceled_before_the_release() -> None:
+    """M-4: the pins of a suspension that still runs would come after their release."""
+    order: list[str] = []
+
+    class Sender(CancelSender):
+        def cancel_unanswered(self, session_id: str) -> Any:
+            order.append(f"cancel {session_id}")
+            return super().cancel_unanswered(session_id)
+
+    held = Held()
+    held.engine._cancel_sender = Sender(
+        KEY, "http://actuator:8443", post=lambda *a: (True, "canceled_late")
+    )
+    held.releaser.act = lambda: order.append("release")
+    held.release()
+    assert order == [f"cancel {held.session.info.session_id}", "release"]
+
+
+def test_a_retry_after_a_partial_release_names_the_same_form() -> None:
+    """M-4: with another form the actuator would find ``isolation_policy_differs``, for ever."""
+    notes = ("resume_sent", "resume_unverified", "isolation_policy_release_failed")
+    held = Held(Releaser(False, "partial_release_not_complete", notes))
+
+    class Owned(Grants):
+        def contain_scope(self, session_id: str) -> dict[str, object] | None:
+            found = super().contain_scope(session_id)
+            assert found is not None
+            names = {"replicaset": "suspect-7c9d8f6b5d", "deployment": "suspect"}
+            return found | {kind: {"name": name, "uid": UID} for kind, name in names.items()}
+
+    held.engine._grant_sender = Owned()  # type: ignore[assignment]
+    held.engine._fixed = IsolationChoice(WIDE, "7c9d8f6b5d", None)
+    held.release()
+    held.releaser.answer = (True, "containment_released", ("resume_not_needed", *ALL[2:]))
+    held.release()
+    first, second = held.releaser.orders
+    assert first["isolation"] == second["isolation"]
+    assert second["isolation"]["form"] == WIDE
+    assert held.engine._fixed is None
+
+
+def test_a_release_that_never_started_ends_as_not_done() -> None:
+    """M-3: its thread could not start, and the signature is spent: another may be signed."""
+    held, grants = Held(), Grants()
+    held.engine._grant_sender = grants  # type: ignore[assignment]
+    plan = held.engine.authorize_release(held.request(), actor="carol")
+    held.engine.abandon_release(plan)
+    (written,) = held.written("release_partial")
+    assert (written["detail"], written["known"], written["steps"]) == (
+        "release_not_started",
+        True,
+        [],
+    )
+    assert (held.releaser.orders, held.engine._acting, len(grants.ended)) == ([], 0, 1)
+    assert held.session._highest_verified == 1
+    assert held.release().complete
+
+
+def test_the_order_names_the_pins_nobody_answered_for() -> None:
+    held = Held(notes=STOPPED)
+    held.release()
+    assert held.releaser.orders[0]["release"] == {
+        "signal": True,
+        "deployment": None,
+        "hpa": None,
+        "uncertain": ["deployment", "hpa"],
+        "gitops": [],
+        "gitops_uncertain": ["deployment", "hpa"],
+    }
+
+
 # --- what is seen afterwards ----------------------------------------------------------------------
+
+
+def test_after_an_unanswered_release_what_may_be_in_place_is_still_looked_at() -> None:
+    """M-2: unknown until something is read, then the four parts, for as long as it lasts."""
+    held = Held(Releaser(False, REMOTE_UNANSWERED, ()))
+    held.release()
+    held.checker.now = ContainmentCheck(Answer("unverified", "api_unreachable"))
+    held.engine.recheck()
+    assert held.written("release_rechecked")[-1]["in_place"] is None
+    pinned = dataclasses.replace(READING, deployment_pin="pinned", hpa_pin="pinned")
+    held.checker.now = ContainmentCheck(IN_PLACE, None, pinned)
+    held.engine.recheck()
+    everything = ["deployment", "hpa", "label", "policy"]
+    assert held.written("release_rechecked")[-1]["in_place"] == everything
+    _after(held, 2 * release_turn.FOLLOW_S)
+    held.engine.recheck()
+    held.checker.now = GONE
+    held.engine.recheck()
+    assert held.written("release_rechecked")[-1]["in_place"] == []
+
+
+def test_a_pin_nobody_could_read_is_unknown_not_gone() -> None:
+    held = Held(Releaser(False, REMOTE_UNANSWERED, ()))
+    held.release()
+    assert GONE.reading is not None
+    unread = dataclasses.replace(GONE.reading, hpa_pin="unread")
+    held.checker.now = dataclasses.replace(GONE, reading=unread)
+    held.engine.recheck()
+    said = held.written("release_rechecked")[-1]["in_place"]
+    assert said == ["hpa_unread"]
+
+
+def test_a_pin_that_comes_after_the_release_found_it_free_is_said() -> None:
+    """N-2: the suspension had no answer, the release found nothing, and then it arrived."""
+    absent = ("isolation_policy_absent", "quarantine_label_absent")
+    pins = ("gitops_absent", "deployment_pin_absent", "hpa_pin_absent")
+    held = Held(Releaser(notes=("resume_not_needed", *absent, *pins)), notes=STOPPED)
+    assert held.release().complete
+    pinned = dataclasses.replace(READING, deployment_pin="pinned", hpa_pin="pinned")
+    held.checker.now = ContainmentCheck(IN_PLACE, None, pinned)
+    held.engine.recheck()
+    everything = ["deployment", "hpa", "label", "policy"]
+    assert held.written("release_rechecked")[-1]["in_place"] == everything
+
+
+def test_a_policy_that_comes_after_the_release_found_none_is_said() -> None:
+    """R2-m1: an isolation nobody answered for leaves no uncertain pin, and may come late too."""
+    absent = ("isolation_policy_absent", "quarantine_label_absent")
+    held = Held(Releaser(notes=(*ALL[:2], *absent, *ALL[4:])))
+    assert held.release().complete
+    assert held.releaser.orders[0]["release"]["uncertain"] == []
+    assert GONE.reading is not None
+    late = dataclasses.replace(GONE.reading, policy=READING.policy, labelled=True)
+    held.checker.now = dataclasses.replace(GONE, reading=late)
+    held.engine.recheck()
+    assert held.written("release_rechecked")[-1]["in_place"] == ["label", "policy"]
+
+
+def test_what_was_absent_and_certain_is_not_said_to_be_left() -> None:
+    held = Held(Releaser(notes=(*ALL[:5], "deployment_pin_absent", "hpa_pin_absent")))
+    assert held.release().complete
+    assert GONE.reading is not None
+    pinned = dataclasses.replace(GONE.reading, deployment_pin="pinned", hpa_pin="pinned")
+    held.checker.now = dataclasses.replace(GONE, reading=pinned)
+    _after(held)
+    held.beats(held.beat(-1.0, "cpu_time"))
+    held.engine.recheck()
+    assert held.written("release_rechecked")[-1]["in_place"] == []
 
 
 def _after(held: Held, seconds: float = 30.0) -> None:
@@ -559,6 +704,26 @@ def test_the_resume_is_seen_only_by_the_sensor() -> None:
     release_state = held.session.release
     assert release_state is not None
     assert release_state["seen"]["resume"] == "seen"
+
+
+@pytest.mark.parametrize(("after_s", "says"), [(1.0, "unverified"), (-1.0, "not_seen")])
+def test_a_lost_heartbeat_may_be_the_one_that_saw_it_run(after_s: float, says: str) -> None:
+    """C-m5: after a still scan the next heartbeat was dropped: nobody knows what it saw. One
+    lost before that scan says nothing of it."""
+    held = Held()
+    held.release()
+    held.checker.now = GONE
+    _after(held, 300.0)
+    still = held.beat(-1.0, None)
+    held.beats(still)
+    held.session._beats_lost = {still.sensor: still.stored_mono + after_s}
+    held.engine.recheck()
+    held.checker.now = dataclasses.replace(
+        GONE,
+        reading=dataclasses.replace(GONE.reading, resumed=False),  # type: ignore[type-var]
+    )  # something to write, whatever the resume says
+    held.engine.recheck()
+    assert held.written("release_rechecked")[-1]["resume"] == says
 
 
 def test_a_heartbeat_from_before_the_release_shows_no_resume() -> None:
@@ -637,7 +802,7 @@ def test_what_is_in_place_again_after_the_release_is_said() -> None:
 
 def test_what_was_there_before_the_session_is_not_said_to_be_left() -> None:
     """A Deployment that was paused already stays paused."""
-    notes = (*ALL[:4], "deployment_left_paused", "hpa_left_disabled")
+    notes = (*ALL[:5], "deployment_left_paused", "hpa_left_disabled")
     held = Held(Releaser(notes=notes))
     assert held.release().complete
     assert GONE.reading is not None

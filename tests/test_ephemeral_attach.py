@@ -245,9 +245,20 @@ def test_an_extensions_sensor_is_attached_and_its_state_read_by_its_own_name() -
     assert ephemeral.sensor_terminated(pod, SID, 2) is False
 
 
-def _with_sensor(name: str) -> dict[str, Any]:
+def _sensor(name: str, **changes: Any) -> dict[str, Any]:
+    """The sensor's container as the API gives it back: what was sent and the API's defaults."""
+    sent = ephemeral.sensor_container(session_id=SID, image=IMAGE, target_container="agent")
+    defaults = {
+        "resources": {},
+        "terminationMessagePath": "/dev/termination-log",
+        "terminationMessagePolicy": "File",
+    }
+    return {**sent, **defaults, "name": name, **changes}
+
+
+def _with_sensor(name: str, **changes: Any) -> dict[str, Any]:
     pod = _pod()
-    pod["spec"]["ephemeralContainers"] = [{"name": name, "image": IMAGE}]
+    pod["spec"]["ephemeralContainers"] = [_sensor(name, **changes)]
     return pod
 
 
@@ -433,12 +444,12 @@ def test_a_pod_gone_or_made_again_after_the_patch_is_not_the_target(gone: bool) 
 
 def _placed(name: str = f"br-sensor-{SID}", **now: Any) -> dict[str, Any]:
     pod = _now(**now)
-    pod["spec"]["ephemeralContainers"] = [{"name": name, "image": IMAGE}]
+    pod["spec"]["ephemeralContainers"] = [_sensor(name)]
     return pod
 
 
 def _confirm(api: Api, left: ephemeral.SensorLeft) -> ephemeral.Attached:
-    return ephemeral.confirm(api, "agents", "target", left, session_id=SID)
+    return ephemeral.confirm(api, "agents", "target", left)
 
 
 def _left_restarting() -> ephemeral.SensorLeft:
@@ -502,6 +513,37 @@ def test_a_pod_without_this_sensor_confirms_nothing(pod: Any, code: str) -> None
     with pytest.raises(ephemeral.AttachRefused) as refused:
         _confirm(Changes(pod), _left_restarting())
     assert refused.value.code == code and not isinstance(refused.value, ephemeral.SensorLeft)
+
+
+# What a container of the sensor's name can differ in from the one that was sent.
+OTHER_FORMS: list[dict[str, Any]] = [
+    {"image": "evil/forge:1"},
+    {"image": "bladerunner-pod-sensor@sha256:" + "e" * 64},
+    {"targetContainerName": "side"},
+    {"targetContainerName": None},
+    {"command": ["python"]},
+    {"args": ["-c", "print(1)"]},
+    {"env": [{"name": "A", "value": "b"}]},
+    {"tty": True},
+    {"securityContext": {"runAsUser": 10001}},
+]
+
+
+@pytest.mark.parametrize("changes", OTHER_FORMS)
+def test_a_container_with_the_sensors_name_and_another_form_is_not_the_sensor(
+    changes: dict[str, Any],
+) -> None:
+    """Security review C-m4: whoever can patch ephemeral containers could put its own in the place
+    of a patch that never came, and its heartbeats would be the sensor's."""
+    name = f"br-sensor-{SID}"
+    with pytest.raises(ephemeral.AttachRefused) as at_once:
+        _attach(LostAnswer(_with_sensor(name, **changes)))
+    left = _left(LostAnswer(TransportError("GET failed: TimeoutError")))
+    with pytest.raises(ephemeral.AttachRefused) as later:
+        _confirm(Changes(_with_sensor(name, **changes)), left)
+    for refused in (at_once, later):
+        assert refused.value.code == "attach_failed"
+        assert not isinstance(refused.value, ephemeral.SensorLeft)
 
 
 def test_an_attach_whose_answer_was_lost_can_be_confirmed_later() -> None:

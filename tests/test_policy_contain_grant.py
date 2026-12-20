@@ -101,7 +101,8 @@ def test_the_order_carries_the_scope_the_granter_answered_and_the_narrow_form() 
     def with_owners(url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
         ok, detail, scope = post(url, envelope, timeout_s)
         assert isinstance(scope, dict)
-        return ok, detail, {**scope, **owners}
+        flux = {"deployment": "gitops_object_held", "hpa": "no_sign_of_flux"}
+        return ok, detail, {**scope, **owners, "gitops": flux}
 
     sender._post = with_owners
     sender.start()
@@ -112,7 +113,11 @@ def test_the_order_carries_the_scope_the_granter_answered_and_the_narrow_form() 
     finally:
         sender.close()
     (order,) = _orders_sent(rig)
-    assert order["scope"] == {"pod": {"name": POD.name, "uid": POD.uid}, **owners}
+    assert order["scope"] == {
+        "pod": {"name": POD.name, "uid": POD.uid},
+        **owners,
+        "gitops": ["deployment"],  # only what the grant declared: the actuator freezes no other
+    }
     assert order["isolation"] == {"form": "narrow", "hash": None}
     assert before <= order["issued_at"] <= int(rig.clock.now().timestamp())
 
@@ -139,6 +144,7 @@ def test_without_a_grant_sender_the_order_names_the_target_pod_only() -> None:
         "replicaset": None,
         "deployment": None,
         "hpa": None,
+        "gitops": [],
     }
 
 

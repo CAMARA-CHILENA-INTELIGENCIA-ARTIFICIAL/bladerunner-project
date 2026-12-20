@@ -531,7 +531,7 @@ def test_an_attach_not_confirmed_is_recorded_before_the_roll_back() -> None:
 
 def _sensor_left() -> SensorLeft:
     attached = Attached("agent", POD_UID)
-    return SensorLeft("sensor_left_attached", "target_identity_unknown", attached, [], True)
+    return SensorLeft("sensor_left_attached", "target_identity_unknown", attached, [], {}, True)
 
 
 def test_an_open_whose_target_exits_after_the_patch_records_the_sensor_it_leaves(

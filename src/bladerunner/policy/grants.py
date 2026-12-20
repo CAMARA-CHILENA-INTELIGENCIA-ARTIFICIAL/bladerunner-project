@@ -108,7 +108,7 @@ import re
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -992,8 +992,11 @@ class GrantSender:
         ):
             raise ValueError("the scope is not this grant's")
         with self._lock:
-            if action == REGRANT and self._scopes.get(session_id) != scope:
-                raise ValueError("a regrant answered another scope")
+            if action == REGRANT:
+                kept = self._scopes.get(session_id)
+                if kept is None or _objects(kept) != _objects(scope):
+                    raise ValueError("a regrant answered another scope")
+                scope = kept  # with what the grant said of Flux, before any action
             if session_id not in self._revoked:
                 self._scopes[session_id] = dict(scope)
 
@@ -1054,3 +1057,8 @@ def _over(closed: Callable[[], bool]) -> bool:
         return bool(closed())
     except Exception:  # noqa: BLE001 - fail closed: a regrant never leaves on a doubt
         return True
+
+
+def _objects(scope: Mapping[str, object]) -> dict[str, object]:
+    """What a scope names: all of it but what it says of Flux, whose labels may change."""
+    return {key: value for key, value in scope.items() if key != "gitops"}

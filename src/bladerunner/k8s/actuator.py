@@ -137,7 +137,9 @@ DECISION_RETENTION_S: Final = 600
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DETAIL_MAX: Final = 64
-MAX_NOTES: Final = 16  # a suspend: six of the pins, five of the isolation, its stop; a release: 9
+MAX_NOTES: Final = (
+    24  # a suspend says the most: 10 of the pins with Flux, 5 of the isolation, 3 of its stop
+)
 _PARTIAL: Final = "partial_"  # a failure after a write: the cluster may be changed
 DEADLINE_EXCEEDED: Final = "deadline_exceeded"
 ORDER_EXPIRED: Final = "order_expired"
@@ -579,6 +581,10 @@ def _pins(order: Order, cluster: ScopedCluster) -> tuple[str, ...]:
         prior = pin_verbs.prior_note(result)
         if prior is not None:
             notes.append(prior)
+        if result.scale is not None:
+            notes.append(result.scale)
+        if result.gitops is not None:
+            notes.append(result.gitops)
         if pin is pin_verbs.pin_hpa:
             scale_pinned = result.pinned or result.code == pin_verbs.HPA_PIN_NOT_APPLICABLE
     if not scale_pinned:
