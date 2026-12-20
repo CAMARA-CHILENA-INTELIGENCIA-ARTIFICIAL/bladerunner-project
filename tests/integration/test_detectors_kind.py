@@ -28,7 +28,7 @@ from bladerunner.k8s.session_rbac import binding_name
 from tests.integration.cchia_rig import controller_pod
 from tests.integration.cluster import AGENTS, Cluster
 from tests.integration.conftest import Pods
-from tests.integration.contain import on_node, present
+from tests.integration.contain import on_node, present, remove_session
 from tests.integration.test_cli_hunt_kind import _signed_ctl
 from tests.integration.test_ephemeral_kind import (
     SIGKILL,
@@ -483,6 +483,7 @@ def test_the_api_cut_right_after_the_promotion_leaves_a_way_to_contain(
         )
     finally:
         _abort(cluster, session_id)
+        remove_session(cluster, session_id)  # an abort undoes no containment
 
 
 # --- an engine that dies: of the group that runs last, alone ---------------------------------------
