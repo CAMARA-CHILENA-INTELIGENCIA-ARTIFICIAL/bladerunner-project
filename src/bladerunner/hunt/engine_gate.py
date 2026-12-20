@@ -120,7 +120,7 @@ class _EngineGate:
         _decisions: int
         _executable: dict[str, str]
         _releasing: str | None
-        _automatic_stopped: bool
+        _released_at: int
         _spent_decisions: set[str]
 
         @property
@@ -604,7 +604,7 @@ class _EngineGate:
             now_wall=self._clock.now(),
             now_mono=self._clock.monotonic(),
             detector_verdicts=self._verdicts,
-            automatic_stopped=self._automatic_stopped,
+            automatic_stopped=self._released_at > 0,
         )
 
     def _engine_record(self, binding: object, actor: str, payload: dict[str, object]) -> None:

@@ -282,7 +282,7 @@ def test_a_resolver_that_fails_is_asked_again_a_bounded_number_of_times(
 def test_a_contained_pod_is_not_proposed_again(
     watched: Watched, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(type(watched.hunt.session), "applied", property(lambda self: ("dc-1",)))
+    monkeypatch.setattr(type(watched.hunt.session), "in_place", property(lambda self: True))
     watched.honey()
     watched.turn()
     assert len(watched.verdicts("detected")) == 1

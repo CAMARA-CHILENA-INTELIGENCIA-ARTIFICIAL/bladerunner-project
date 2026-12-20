@@ -345,6 +345,7 @@ class Operations:
             "release": session.release,
             "outcomes": outcomes,
             "detectors": self._sessions.detectors_state(info.session_id),
+            "detections": [{"event": at, "detector": name} for at, name in session.detections],
             "automatic": self._automatic(session),
         }
 

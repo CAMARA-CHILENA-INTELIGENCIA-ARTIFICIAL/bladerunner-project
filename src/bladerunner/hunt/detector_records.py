@@ -31,10 +31,11 @@ if TYPE_CHECKING:
 
 DETECTORS: Final = "detectors"
 VERDICT: Final = "verdict"
+_DETECTED: Final = "detected"
 # What the session says of its detectors, under its own source.
 DETECTOR_TYPES: Final = ("detectors_target", "detectors_failed")
-# A verdict has at most 64 citations: 12 KiB of the volume at most, under 1 MiB a session.
-MAX_VERDICTS: Final = 64
+# A verdict has at most 64 citations: 12 KiB of the volume at most, little over 1 MiB a session.
+MAX_VERDICTS: Final = 96  # the runner's three bounds of 32
 MAX_FAILURES: Final = 8
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,62}", re.ASCII)
 _TOKEN: Final = object()
@@ -141,6 +142,11 @@ class _DetectorRecords:
         with self._lock:
             found: str = self._run(store, _session.EvidenceError)
             return found
+
+    @property
+    def detections(self) -> tuple[tuple[str, str], ...]:
+        """The citation and the detector of each ``detected`` verdict, in their order."""
+        return tuple((at, name) for at, (name, said) in self._verdicts.items() if said == _DETECTED)
 
     def detectors_head(self, binding: DetectorBinding) -> tuple[int, str]:
         """The number and hash of the last event stored: up to where the runner may read."""

@@ -106,7 +106,7 @@ class _Release:
     _release: dict[str, object] | None = None  # how the last one ended, for the operator
     _touched: frozenset[str] = frozenset()  # the decisions that were, or may have been, applied
     _signal: bool = False
-    _automatic_stopped = False  # a signed release was accepted: never False again
+    _released_at = 0  # the event that says the last signed release was accepted
     _priors: Mapping[str, str] = {}
     _contained: TargetRef | None = None  # what the first action of the containment was applied to
 
@@ -121,6 +121,7 @@ class _Release:
         _highest_verified: int
         _failed_rung: int | None
         _unsettled: frozenset[str]
+        _recorder: _session.Recorder
 
         @property
         def mode(self) -> Mode: ...
@@ -174,7 +175,19 @@ class _Release:
     def automatic_stopped(self) -> bool:
         """Whether a signed release was accepted in this session, complete or not: rungs 1 and 2
         need a signature from then on (``policy.engine``)."""
-        return self._automatic_stopped
+        return self._released_at > 0
+
+    @property
+    def released_at(self) -> int:
+        """The number of the event that says the last signed release was accepted; 0 without any.
+        What was observed before it is what that person released."""
+        return self._released_at
+
+    @property
+    def in_place(self) -> bool:
+        """Whether a containment is applied that no release undid any part of."""
+        with self._lock:
+            return any(entry["status"] != RELEASE_PARTIAL for entry in self._in_place())
 
     @property
     def contained(self) -> TargetRef | None:
@@ -370,8 +383,8 @@ class _Release:
         self._advance(Event.RELEASE, actor, release_id, extra={"release_id": release_id})
         self._decisions += 1
         self._releasing = release_id
-        self._automatic_stopped = True
         self._write(_session._SESSION, "release_started", started)
+        self._released_at = self._recorder.chain_head()[0]
         self._release = {"release_id": release_id, "state": STARTED, "steps": []}
         for entry in self._in_place():
             entry["release"] = STARTED
