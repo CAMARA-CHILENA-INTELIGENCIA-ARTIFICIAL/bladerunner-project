@@ -232,7 +232,7 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   evidence says once whether the pins held (`gitops` in `containment_rechecked`: `held`, `not_held`, or
   `unverified` for a pin that could not be read then). A session that closes, or whose release reached
   the annotation, before that says nothing of it. Only what `contain_grant` declared is annotated: an
-  object whose labels came later is pinned with `*_gitops_not_held`, and Flux may undo that pin.
+  object whose labels came or went later is pinned with `*_gitops_not_held`, and Flux may undo that pin.
   The release removes the
   annotation first, unless it was there before, and says of each object where somebody had changed or
   removed it (`*_gitops_changed`, left as it is; `*_gitops_absent`). An owner who sets the same

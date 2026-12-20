@@ -28,7 +28,10 @@ NO_SIGN: Final = "no_sign_of_flux"
 # What a pin says of the annotation, after ``deployment_`` or ``hpa_``.
 HELD: Final = "gitops_held"  # ours: the release removes it
 ALREADY_HELD: Final = "gitops_already_held"  # it was there: kept, and not removed
-NOT_HELD: Final = "gitops_not_held"  # with another value, kept: Flux may undo the pin
+# It was there, beside the record of another session's pin: that session's, for all we know.
+OTHER_SESSION: Final = "gitops_held_by_another_session"  # kept, and not removed
+# With another value, kept, or not written, for want of the labels or of the grant's word.
+NOT_HELD: Final = "gitops_not_held"  # Flux may undo the pin
 
 
 def _member(found: object, key: str) -> dict[str, Any]:
@@ -60,13 +63,17 @@ def hold_ops(found: object, *, declared: bool) -> list[dict[str, object]]:
     ]
 
 
-def held_code(before: object, after: object) -> str | None:
-    """What a pin says of the annotation: the object as read, and as the patch answered it."""
-    if not flux_managed(before):
+def held_code(before: object, after: object, *, declared: bool, another: bool) -> str | None:
+    """What a pin says of the annotation: the object as read, and as the patch answered it; None
+    without a sign of Flux, then or when the grant ``declared`` it. ``another``: the object has the
+    record of another session's pin."""
+    if not declared and not flux_managed(before):
         return None
     if annotation(after) != DISABLED:
         return NOT_HELD
-    return HELD if annotation(before) is None else ALREADY_HELD
+    if annotation(before) is None:
+        return HELD
+    return OTHER_SESSION if another else ALREADY_HELD
 
 
 def release_ops() -> list[dict[str, object]]:

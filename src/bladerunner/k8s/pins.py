@@ -311,8 +311,12 @@ def _undone(
     return unverified if maybe else failed
 
 
-def _gitops(pin: str, before: dict[str, Any], after: dict[str, Any]) -> str | None:
-    code = held_code(before, after)
+def _gitops(
+    cluster: ScopedCluster, pin: str, key: str, before: dict[str, Any], after: dict[str, Any]
+) -> str | None:
+    there = _dict(_dict(before.get("metadata")).get("annotations"))
+    records = [k for k in there if k.startswith(PIN_ANNOTATION_PREFIX) and k != key]
+    code = held_code(before, after, declared=cluster.declared_flux(pin), another=bool(records))
     return None if code is None else f"{pin}_{code}"
 
 
@@ -405,7 +409,9 @@ def pin_deployment(cluster: ScopedCluster, session_id: str) -> PinResult:
         )
         held = _paused(answer) is True and _record(answer, key) == value
         code = DEPLOYMENT_PINNED if held else DEPLOYMENT_PIN_UNVERIFIED
-        return PinResult(code, current, _replicas(found), _gitops("deployment", found, answer))
+        return PinResult(
+            code, current, _replicas(found), _gitops(cluster, "deployment", key, found, answer)
+        )
 
     return _answered(
         once,
@@ -604,7 +610,9 @@ def pin_hpa(cluster: ScopedCluster, session_id: str) -> PinResult:
         answer = cluster.patch_hpa([*ops, *_record_ops(found, key, value), *hold])
         held = _hpa_pinned(answer) and _record(answer, key) == value
         code = HPA_PINNED if held else HPA_PIN_UNVERIFIED
-        return PinResult(code, recorded, _bounds(found), _gitops("hpa", found, answer))
+        return PinResult(
+            code, recorded, _bounds(found), _gitops(cluster, "hpa", key, found, answer)
+        )
 
     return _answered(
         once,

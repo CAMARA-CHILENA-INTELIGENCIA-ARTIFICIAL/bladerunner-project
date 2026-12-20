@@ -381,7 +381,11 @@ records them if the evidence was copied):
   HPA, if the actuator set it: the `action_finished` of a `suspend` then has `deployment_gitops_held`
   or `hpa_gitops_held`. With `*_gitops_already_held` it was the owner's: leave it, unless an earlier
   suspension of the same session has no answer (`partial_remote_unanswered`): it may then be ours,
-  found by the second. Wherever it is in doubt the release says so (`gitops_release_prior_unknown`,
+  found by the second. `*_gitops_held_by_another_session` means that the object also had a record
+  `bladerunner.io/pin-*` of another session, most likely one that closed with no release: no release
+  of this session removes it. Look for `*_gitops_held` in the evidence of the session that the record
+  names; if it is there, or if nobody can say, treat it as that session's and remove it with its pin.
+  A record can be forged or deleted by whoever edits the object: with none, ask the owner. Wherever it is in doubt the release says so (`gitops_release_prior_unknown`,
   below). Remove it before
   the pins above, or Flux keeps the object frozen, with no new image and no deletion, while its
   Kustomization reports Ready:

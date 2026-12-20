@@ -53,7 +53,9 @@ MAX_CHANGES: Final = 200
 _PIN_NOTE: Final = re.compile(r"^(deployment|hpa)_(pinned|pin_present)\Z")
 
 # What a pin says of the Flux annotation (k8s.gitops): whichever it is, Flux manages the object.
-_FLUX_NOTE: Final = re.compile(r"^(deployment|hpa)_gitops_(held|already_held|not_held)\Z")
+_FLUX_NOTE: Final = re.compile(
+    r"^(deployment|hpa)_gitops_(held|already_held|held_by_another_session|not_held)\Z"
+)
 
 
 @dataclass(frozen=True)

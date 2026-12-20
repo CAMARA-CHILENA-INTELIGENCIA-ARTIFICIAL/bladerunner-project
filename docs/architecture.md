@@ -900,7 +900,8 @@ decision outside `enforce`, a second line behind `evaluate`.
    `suspend`, rung 1 (D10, ADR-016 item 5): the pins of the Deployment and the HPA with their
    prior values as notes (`scale_not_pinned`, never rung 1, for an HPA it could not pin; on an
    object of Flux's, `*_gitops_held`, or `*_gitops_already_held` or `*_gitops_not_held` for an
-   annotation that was there, the latter also for labels the grant had not declared), the
+   annotation that was there, the latter also for labels that came or went after the grant, or
+   `*_gitops_held_by_another_session` beside another session's record), the
    same isolation, its read back
    (`ScopedCluster.isolation_held` and the pod's label), and only then the stopper
    (`k8s/suspend.py`), with the stopper image and the nodes' `ptrace_scope` from its config. It
