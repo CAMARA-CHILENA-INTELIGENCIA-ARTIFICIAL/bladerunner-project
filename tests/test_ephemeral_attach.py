@@ -448,7 +448,7 @@ def _placed(name: str = f"br-sensor-{SID}", **now: Any) -> dict[str, Any]:
 
 
 def _confirm(api: Api, left: ephemeral.SensorLeft) -> ephemeral.Attached:
-    return ephemeral.confirm(api, "agents", "target", left, session_id=SID)
+    return ephemeral.confirm(api, "agents", "target", left)
 
 
 def _left_restarting() -> ephemeral.SensorLeft:

@@ -844,7 +844,9 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   the sensor lives on and the pod takes no other hunt until it ends (`sensor_running`). The evidence
   and the answer say it (`sensor_left_attached`), never as a hunt that attached nothing;
   `docs/operators.md` says what to do. At a hand-over the same exit costs only the time it lasts, up
-  to 6 minutes: the sensor already there is confirmed and read, with no other patch. **What is left
+  to 6 minutes: the sensor already there is confirmed and read, with no other patch. It is recognized by all that was
+  sent (image by digest, target, no command), not by its name: another container in its place is
+  `attach_failed`. **What is left
   of the identity:** whoever can edit the pod can change a
   container's image **later**, in the same pod; the uid and gid stay (the spec fixes them), but the new
   image's `/etc/group` can add group 61000. Nobody looks again then. The group alone names no
