@@ -9,7 +9,9 @@
 # down deletes its Secrets, then its Deployments and pods, and only when the pods are gone their
 # network policies, with the isolation that a session left on them (an interrupted run leaves it,
 # and the wide form would isolate later pods of the same template). It fails if the pods are not gone
-# in time, and can be run again. Nothing of a session on another pod is touched.
+# in time, and can be run again: then nothing shows whose an isolation that stayed was, so it is
+# named, never deleted, and one that would isolate later pods is a failure. Nothing of a session on
+# another pod is touched.
 source "$(dirname "$0")/lib.sh"
 [ "$#" -eq 1 ] && [[ "$1" == up || "$1" == down ]] || die "usage: arena.sh up|down"
 verb="$1"
@@ -47,6 +49,22 @@ if [ "$verb" = down ]; then
   k -n agents delete service,networkpolicy,serviceaccount -l bladerunner.io/arena=m1 \
     --ignore-not-found --wait=true --timeout=60s
   rm -f "$KEPT_ARENA"
+  # What is still there and holds no pod: not known to be the arena's, so it is only said.
+  live="$(k -n agents get pods -o jsonpath='{range .items[*]}{.metadata.labels.bladerunner\.io/quarantine}{"|"}{.metadata.labels.pod-template-hash}{"\n"}{end}' | tr -d '\r')"
+  policies="$(k -n agents get "$ISOLATION" -l bladerunner.io/session -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.spec.selector}{"\n"}{end}' | tr -d '\r')"
+  wide=()
+  while IFS='|' read -r name selector; do
+    [[ "$name" =~ ^br-(hs-[0-9a-f]{16})-isolate$ ]] || continue
+    session="${BASH_REMATCH[1]}" held=no
+    while IFS='|' read -r mark hash; do
+      if [ "$mark" = "$session" ]; then held=yes; fi
+      if [ -n "$hash" ] && [[ "$selector" == *"pod-template-hash == '$hash'"* ]]; then held=yes; fi
+    done <<< "$live"
+    [ "$held" = no ] || continue
+    echo "$name is still in agents and holds no pod"
+    [[ "$selector" != *pod-template-hash* ]] || wide+=("$name")
+  done <<< "$policies"
+  [ "${#wide[@]}" -eq 0 ] || die "it would isolate later pods of its template. If no session needs it: kubectl --context $CONTEXT -n agents delete $ISOLATION ${wide[*]}"
   echo "the arena is down (context $CONTEXT)"
   exit 0
 fi
