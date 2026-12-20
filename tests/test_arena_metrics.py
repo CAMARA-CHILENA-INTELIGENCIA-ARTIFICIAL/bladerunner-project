@@ -904,6 +904,17 @@ def test_a_file_cannot_say_misled_without_a_false_alarm(tmp_path: Path) -> None:
 SHARED = "of these times, of a proposal that another detector made too"
 
 
+def test_a_file_cannot_excuse_a_run_whose_containment_has_no_author(tmp_path: Path) -> None:
+    hunt = _attacked_again(tmp_path)
+    _close_by_the_operator(hunt.wait(1))
+    document = json.loads(Baseline(ENVIRONMENT, (hunt.run(detected(hunt)),), ()).to_bytes())
+    assert document["runs"][0]["acted"]["excused"] is True
+    parse_baseline(json.dumps(document).encode(), SCENARIOS, min_runs=0)
+    document["runs"][0]["acted"]["unattributed"] = True
+    with pytest.raises(BaselineError, match="not what a session can do"):
+        parse_baseline(json.dumps(document).encode(), SCENARIOS, min_runs=0)
+
+
 @pytest.mark.parametrize("by", [(DESTRUCTIVE,), (CRED, DESTRUCTIVE)])
 def test_a_containment_that_the_right_detector_asked_for_is_as_expected(
     tmp_path: Path, by: tuple[str, ...]
