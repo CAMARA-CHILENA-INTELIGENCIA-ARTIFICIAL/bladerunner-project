@@ -658,12 +658,15 @@ and never decide, promote or execute.
   never recorded it cannot be released by signature (`not_releasable`): abort the session, or let
   its deadline close it; `containment_active` lists what may be applied, and the runbook undoes it. That pod may be contained and nobody watches it: look at it by hand.
 - **The operator is told, and it changes nothing** (D41). Each action of rungs 1 and 2 that starts or
-  ends, each loss or doubt, the end of a release and a sensor left in the pod are an
-  `operator_notice` with what is left to do. It is written after the fact it tells, or just before the
+  ends, each loss or doubt, the end of a release, a sensor left in the pod, detectors that fail and a
+  proposal that no signature can run are an `operator_notice` with what is left to do: to look at the
+  pod, before anything else. It never proposes a release for a loss or a doubt, which the suspect can
+  cause to get its network back. It is written after the fact it tells, or just before the
   actuator, by the engine alone, with fixed codes; the names of other policies go in it as bounded,
   quoted data, so that nobody in the namespace can write its text. A notice that fails is
   `operator_notice_failed`, and the action goes on. Limits: at most 256 a session are written (the
-  status still shows the last one); it reaches nobody outside the cluster (TASK-032), so an operator who
+  last one says so, and the status still shows the last one told); after 200 changes of a containment
+  its doubts are not told any more, its losses are, and a notice says so (`doubts_not_told`); it reaches nobody outside the cluster (TASK-032), so an operator who
   looks at neither the log nor the status knows nothing; `hunt status` and what `--request` says
   come through the controller, and one that is compromised can hide them: the engine's log and the
   sealed evidence do not depend on it. `sensor_left` is the controller's word, told once of each kind.

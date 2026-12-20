@@ -172,21 +172,30 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
 - **The engine tells you what happened** (`notice` in `hunt status`, `operator_notice` in the evidence, and
   a line `operator notice` in the engine container's log). It does so when an action of rungs 1 or 2 is
   `authorized` and when it `ended`, when a proposal waits for your signature (`signature_needed`), when
-  what held is lost or in doubt (`containment_lost`, `containment_in_doubt`), when a release ended and
-  when a sensor stays in the pod (`sensor_left`). `contained: false` in an `ended` means that nobody
+  what held is lost or in doubt (`containment_lost`, `containment_in_doubt`), when a release ended, when
+  a sensor stays in the pod (`sensor_left`), when the detectors fail (`detectors_failed`: they may have
+  missed something, so do not wait for a proposal) and when no signature can run the open proposal
+  (`target_changed`: its pod is gone or was replaced; `proposal_not_run`: the policy does not let it). `contained: false` in an `ended` means that nobody
   can say that the pod is contained. `todo` is what is left for you:
 
   | `todo` | Do |
   |---|---|
-  | `look_at_the_pod` | look at it by hand: it may be contained or not, and the agent may be running |
+  | `look_at_the_pod` | always first: look at it by hand. It may be contained or not, and the agent may be running |
   | `sign_the_proposal` | `proposals show --request`, sign, `proposals submit-approval` |
-  | `release` | something is, or may be, applied: `hunt release`, if you do not want it there |
+  | `release` | only after a release that was not whole: sign another `hunt release` to end it |
   | `abort_or_wait_for_the_deadline` | nothing can be signed or released now: `hunt abort`, or let the deadline close the session; then look at `containment_active` |
   | `close` | it held: `hunt close` ends the session as contained |
   | `look_at_the_earlier_policies` | a policy evaluated before ours may let traffic through: read `earlier_policies` |
   | `release_when_the_incident_is_over` | it held, and nothing is urgent |
+  | `hunt_again` | this session cannot contain it: `hunt abort`, then `hunt start` on the pod that runs now (after `below_threshold`, change the policy first) |
 
-  `hunt status` shows only the last notice; `containment` and `release` next to it are the whole state.
+  **A loss or a doubt is no reason to release.** `hunt release` gives the network back and wakes the
+  agent, and whoever is contained, or may create policies in the namespace, can cause either. Look at
+  the pod first, and release only once the incident is over.
+  `hunt status` shows only the last notice, with the loss that still stands (`still_lost`) if another
+  notice came after it; `containment` and `release` next to it are the whole state. After some 200
+  changes of one containment, `doubts_not_told` says that no later doubt of it is told: follow
+  `containment`. The last of the 256 notices that the evidence takes has `last_written`.
   Nothing reaches you outside the cluster yet (TASK-032): follow the log, or ask for the status.
   `operator_notice_failed` means that one did not get through; the action went on all the same.
 - `--request` (a promotion, a release or a proposal) prints on stderr what does not hold for sure

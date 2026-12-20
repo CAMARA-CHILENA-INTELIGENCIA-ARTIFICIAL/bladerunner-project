@@ -355,8 +355,9 @@ fi
 ## What stays in place
 
 The shutdown removes rights, never containment. What a promoted session applied to the agent's
-objects stays until a person removes it, one object at a time, after deciding that the agent may
-run again. Each pass of step 3, and of step 4 after the wait, prints what each contain Role named before deleting it, and step 5 prints it
+objects stays until a person removes it, one object at a time, after looking at the pod and deciding
+that the agent may run again. A containment that was lost or is in doubt is no reason to remove it:
+whoever is contained can cause that. Each pass of step 3, and of step 4 after the wait, prints what each contain Role named before deleting it, and step 5 prints it
 again with the containment it finds, each item with the command that undoes it. `NS` is the
 agent's namespace, `SESSION` the session id, and `POD`, `DEPLOY` and `HPA` the objects the
 session's contain grant named (as step 3 printed them, and as its `contain_grant` evidence event

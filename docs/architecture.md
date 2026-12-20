@@ -844,9 +844,11 @@ written since its last turn, one batch at a time, checking the chain, and runs b
 - **The operator's notice** (`policy/notices.py`, `hunt/notices.py`, D41). The engine tells when an action is
   authorized, before the actuator (`authorized`), and once when it ended, well or not (`ended`: `ok`,
   `verification`, `code`, `contained`); when a proposal waits for a person (`signature_needed`); each loss
-  and doubt of `recheck`; the end of a release; and a sensor left in the pod. One call writes the log, the
+  and doubt of `recheck`; the end of a release; a sensor left in the pod; detectors that fail; and a
+  proposal that no signature can run. One call writes the log, the
   `operator_notice` event and `notice` of `session.status`. Its `todo` comes from the state the session is
-  in, so it names only ways that the session takes. It raises nothing. `Operations(notice=...)` is the hook
+  in, so it names only ways that the session takes, the pod to look at first; `release` only after a
+  release that was not whole. It raises nothing. `Operations(notice=...)` is the hook
   of a channel outside the cluster (TASK-032): nothing is wired to it yet, and one that fails leaves
   `operator_notice_failed` (`channel_failed`).
 - **When it fails** the hunt goes on. The evidence says so (`detectors_failed`, with a fixed code)

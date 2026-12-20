@@ -13,8 +13,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - The operator's notice (TASK-016, D41): `operator_notice` in the evidence, a line of the engine's log
   and `notice` in `hunt status`, for each action of rungs 1 and 2 that is authorized and that ended,
   contained or not, a proposal that waits for a signature, a loss or a doubt of what held
-  (`earlier_policy_present` included), the end of a release and a sensor left in the pod, with what is
-  left `todo`. One that fails is `operator_notice_failed` and stops nothing. `--request` says on stderr
+  (`earlier_policy_present` included), the end of a release, a sensor left in the pod, detectors that
+  fail and a proposal that no signature can run, with what is left `todo`: to look at the pod first, and
+  a release only after one that was not whole. One that fails is `operator_notice_failed` and stops nothing. `--request` says on stderr
   what does not hold before anybody signs. No channel outside the cluster yet (TASK-032).
 - The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
   `scripts/verify.py --arena-only`. The `integration` CI job has 200 min.
