@@ -74,6 +74,7 @@ GAPS = frozenset(
         "no_heartbeat_proof",
         "heartbeat_invalid",
         "scan_incomplete",
+        "repeat_cap_reached",
         "no_workload_profile",
         "target_uid_changed",
         "target_identity_unknown",

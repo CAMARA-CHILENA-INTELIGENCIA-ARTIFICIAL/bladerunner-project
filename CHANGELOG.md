@@ -22,6 +22,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - The pod sensor reports a destination, port and state again when another connection to it appears
   (TASK-014), so the same attack after a signed release is seen and proposed: at most once every 60 s
   each, after the new connections in the cap of a scan, and at most 64 and 16 a minute more in a run.
+  That bound, once reached, is in `limits_reached` of `hunt status`, and after a release a detector
+  that found nothing says `no_evidence` (`repeat_cap_reached`).
+- The pod sensor sends its first heartbeat at its first scan, not 30 s later: a suspension made right
+  after the attach had none from before it and was `unverified`.
 - An action that hangs cannot keep a session open (K16, `tests/integration/test_hung_action_kind.py`).
 - Before hostile agents run (TASK-026, D25 and D26). The controller refuses a pod that runs with uid,
   gid or group 61000, as the kubelet reports it (`target_runs_as_sensor_uid`), or whose identity is not

@@ -645,8 +645,16 @@ and never decide, promote or execute.
   point, so what is said right after a release may have been opened just before it. The whole run
   has a bound for these repetitions: 64, and 16 a minute more (3 904 in 4 h, at most half of the
   events that the session has room for), after the new connections in the cap of 64 a scan, the one
-  said longest ago first. Past it they wait while they are open, which is written once in the sensor's
-  report (`repeat cap reached`) and is no gap: each destination had been said before.
+  said longest ago first. Past it they wait while they are open, so an attack repeated after a
+  release may have no event. The sensor's report says it once (`repeat cap reached`) and `hunt status`
+  shows it (`limits_reached`). In a session that was released it is a gap (`repeat_cap_reached`): a
+  detector that found nothing says `no_evidence`. With no release it is none: each destination had
+  been said before.
+- **Our own stopper is not told apart.** After a suspension the detector of credentials gives
+  `no_evidence` (`argv_incomplete`) if it had detected nothing: the stopper runs in the pod's process
+  namespace, and the detector cannot read what a script does. Nothing that the sensor reads of a
+  process (argv, uid, name) proves that it is ours, since the suspect can copy all of it, so none is
+  left out.
 - **One proposal at a time.** While a proposal is open, what is detected is written and waits.
   Nothing closes a proposal by itself: an `observe` session stays in `proposal` until a person
   promotes, aborts or closes it.

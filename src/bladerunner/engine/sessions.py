@@ -1032,6 +1032,9 @@ class EngineSessions:
     def also_seen(self, session_id: str) -> list[dict[str, object]]:
         return self._detection.also_seen(session_id)
 
+    def limits_reached(self, session_id: str) -> list[str]:
+        return self._detection.limits_reached(session_id)
+
     def open_ids(self) -> frozenset[str]:
         with self._lock:
             return frozenset(self._open_ones())

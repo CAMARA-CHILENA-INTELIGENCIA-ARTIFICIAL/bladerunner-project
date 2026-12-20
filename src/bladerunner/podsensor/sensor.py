@@ -51,9 +51,10 @@ after the last report at the earliest, by the monotonic clock, if it is still op
 repetitions take what the new ones leave of a scan's cap, the one reported longest ago first, and
 have a bound of their own for the run: ``REPEATS_AT_ONCE`` and ``REPEATS_A_MINUTE`` more, 3 904 in
 4 h, half of the events the session has room for (``hunt.sensor_limits``). That some wait for it is
-written once (``repeat cap reached``), with no loss of cover: each was reported before.
+written once (``repeat cap reached``, which the detectors read: ``hunt.detectors.coverage``).
 
-Each heartbeat carries ``poll_s``, the longest time
+The first scan sends a heartbeat, so that an action taken right after has one from before it, and
+then there is one every ``HEARTBEAT_S``. Each carries ``poll_s``, the longest time
 between the starts of two scans since the last one: the window in which a process could come and
 go unseen. A poll longer than ``SCAN_SLOW_S`` sends the heartbeat at once, and the reader declares
 it (DEGRADED ``scan_slow``).
@@ -1023,7 +1024,7 @@ def _loop(
     )
     still = _Stillness()
     last_inventory: float | None = None
-    last_beat = mono()
+    last_beat: float | None = None  # none yet: the first scan sends one
     last_start: float | None = None
     longest = 0.0  # the longest poll since the last heartbeat
     while True:
@@ -1079,7 +1080,8 @@ def _loop(
         if now >= end:
             emitter.status("UNAVAILABLE", "until reached")
             return EXIT_OK
-        if now - last_beat >= HEARTBEAT_S or longest > SCAN_SLOW_S or turned:
+        due = last_beat is None or now - last_beat >= HEARTBEAT_S
+        if due or longest > SCAN_SLOW_S or turned:
             complete = partial is None
             beat = {
                 "sensor": "pod",

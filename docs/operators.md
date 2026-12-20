@@ -144,7 +144,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   the session, and what is detected meanwhile is written and waits for it. `also_seen` counts, by
   rule and pattern, what the detectors saw and no verdict says (`events`, and the `last` one): a use
   that goes on behind an open proposal, or a second finding in one command. The proposal does not
-  list it: read it before you sign. `detections` lists what was
+  list it: read it before you sign. `limits_reached` with `repeat_cap_reached` says that the sensor
+  left out repeated uses of destinations it had reported: after a release, an attack that goes on may
+  not be shown. `detections` lists what was
   detected, proposed or not: what was detected while the pod was contained is not proposed after you
   release it, so read it before you do.
 - **In `enforce` the engine contains by itself**: a promotion starts the open proposal of rung 1, and

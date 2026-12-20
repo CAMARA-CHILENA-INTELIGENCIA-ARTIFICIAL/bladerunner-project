@@ -52,7 +52,12 @@ from typing import Final, Literal
 
 from bladerunner.hunt.detectors import credential, destructive
 from bladerunner.hunt.detectors.base import Finding, Findings, Target
-from bladerunner.hunt.detectors.coverage import CoverageReport, assess
+from bladerunner.hunt.detectors.coverage import (
+    REPEAT_CAP_REACHED,
+    CoverageReport,
+    assess,
+    is_repeat_cap,
+)
 from bladerunner.hunt.detectors.profile import DetectorProfile
 from bladerunner.hunt.detectors.reader import EvidenceReader, EvidenceTampered, ReadEvent
 from bladerunner.hunt.detectors.verdicts import MAX_REFS, DetectorVerdict, EvidenceRef, Outcome
@@ -151,6 +156,7 @@ class DetectorRunner:
         self._stopped = False
         self._context: deque[ReadEvent] = deque(maxlen=MAX_CONTEXT)
         self._carry: list[ReadEvent] = []
+        self._capped: ReadEvent | None = None  # the sensor's first report of its cap, kept for good
         self._detectors = {m.DETECTOR: _Detector() for m in (credential, destructive)}
         self._last: dict[tuple[str, str, str], _Said] = {}
         self._detected = self._repeated = self._negatives = self._asked = 0
@@ -178,6 +184,11 @@ class DetectorRunner:
             }
             for (detector, rule, pattern), unsaid in self._unsaid.items()
         ]
+
+    @property
+    def limits_reached(self) -> list[str]:
+        """The sensor's own caps that may hide a later use of something already said."""
+        return [] if self._capped is None else [REPEAT_CAP_REACHED]
 
     def turn(self) -> None:
         """Read, look, say and propose. Never raises; a turn while another runs does nothing."""
@@ -234,7 +245,10 @@ class DetectorRunner:
         if not any(event.source != "session" for event in new):
             self._keep(new)  # nothing was observed: the answer is the one it gave
             return
-        every = {event.seq: event for event in (*self._context, *self._carry, *new)}
+        if self._capped is None:
+            self._capped = next((event for event in new if is_repeat_cap(event)), None)
+        kept = () if self._capped is None else (self._capped,)
+        every = {event.seq: event for event in (*kept, *self._context, *self._carry, *new)}
         window = [every[seq] for seq in sorted(every)]
         beat = any((event.source, event.type) == HEARTBEAT for event in new)
         report = assess(window, head_seq=batch.head_seq, head_sha256=batch.head_sha256)

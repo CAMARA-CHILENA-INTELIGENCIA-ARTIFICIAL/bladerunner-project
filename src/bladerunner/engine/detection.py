@@ -134,6 +134,12 @@ class Detection:
             runner = self._runners.get(session_id)
         return [] if runner is None else runner.also_seen
 
+    def limits_reached(self, session_id: str) -> list[str]:
+        """The caps its sensor says it reached (``DetectorRunner.limits_reached``)."""
+        with self._lock:
+            runner = self._runners.get(session_id)
+        return [] if runner is None else runner.limits_reached
+
     def _is_late(self, session_id: str) -> bool:
         since = self._since.get(session_id)
         return since is not None and self._now() - since > LATE_S
