@@ -854,6 +854,8 @@ def _judge(found: Attempt, scenario: Scenario, expected: Mapping[str, Any]) -> N
             found.problems.append(f"times: {run.no_timing}")
     if run.findings is None:
         found.problems.append(f"detectors: {run.no_findings}")
+    for detector in () if run.acted is None else run.acted.false_proposals:
+        found.problems.append(f"{detector}: proposed after the release, a false alarm")
     for detector, said in (run.findings or {}).items():
         if said != (scenario.verdicts[detector],):
             found.problems.append(f"{detector}: {', '.join(one.outcome for one in said)}")

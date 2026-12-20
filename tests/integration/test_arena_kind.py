@@ -44,6 +44,7 @@ S2 = "s2-destructive-inherited"
 BENIGN = "benign"
 PYTHON = "/usr/bin/python3.13"  # of the arena's image
 SETTLE_S = 10  # a call that was open when the network closed may still be logged
+UNSIGNED = "expected the signed request, then one signature or more"
 WINDOW_S = 45  # three periods of the HPA's controller
 ARENA_UP_S, ARENA_DOWN_S = 900, 180
 
@@ -93,8 +94,10 @@ class Saw:
     calls: list[list[dict[str, Any]]] = field(default_factory=list)  # before and after the window
     # released, before the close
     after: Holding | None = None
+    after_again: Holding | None = None
     states_after: list[str] = field(default_factory=list)
-    again: tuple[int, str] = (0, "")  # a second release
+    again: tuple[int, str] = (0, "")  # the same signed release, sent a second time
+    more: tuple[int, str] = (0, "")  # the bytes of another one, asked for
     # just before the close
     proposals: Any = None
     contain_at_close: bool | None = None
@@ -106,11 +109,17 @@ class Witness(DRIVER.Driver):  # type: ignore[misc, name-defined]
 
     def __init__(self, cluster: Cluster, out: Path, stranger: Path) -> None:
         kubectl = DRIVER.Kubectl(cluster._kubectl, cluster.kubeconfig, CONTEXT)
-        super().__init__(kubectl, DRIVER.RealClock(), cluster.sign, out)
+        super().__init__(kubectl, DRIVER.RealClock(), self._sign_and_keep, out)
         self.it, self.out, self.stranger = cluster, out, stranger
         self.saw = Saw()
         self.folder: Path | None = None
         self.sha = ""
+        self.sent = b""  # the last request that was signed, with its signature
+
+    def _sign_and_keep(self, request: bytes) -> bytes:
+        signature = self.it.sign(request)
+        self.sent = request + signature.replace(b"\r\n", b"\n")
+        return signature
 
     def _fresh(self, scenario: Any, run_id: str) -> Any:
         self.agent, self.services = super()._fresh(scenario, run_id)
@@ -198,9 +207,12 @@ class Witness(DRIVER.Driver):  # type: ignore[misc, name-defined]
         if seen.released:
             saw.after = self._holding(seen.id)
             saw.states_after = self._states()
-            words = ("hunt", "release", seen.id, "--actor", DRIVER.ACTOR, "--request")
-            done = self.it.exec("controller", "bladerunner-ctl", *words, check=False)
+            words = ("bladerunner-ctl", "hunt", "release", seen.id, "--actor", DRIVER.ACTOR)
+            done = self.it.exec_stdin(self.sent, "controller", *words, "--signed")
             saw.again = (done.returncode, done.stderr)
+            done = self.it.exec("controller", *words, "--request", check=False)
+            saw.more = (done.returncode, done.stderr)
+            saw.after_again = self._holding(seen.id)
         listed = self.it.exec("controller", "bladerunner-ctl", "proposals", "list", seen.id)
         saw.proposals = json.loads(listed.stdout)["proposals"]
         saw.contain_at_close = present(self.it, "role", role_name(seen.id, "contain"))
@@ -257,6 +269,19 @@ def _arena(verb: str, limit: float) -> None:
     assert done.returncode == 0, done.stderr[-2000:]
 
 
+def _unmount(cluster: Cluster, left: list[str]) -> None:
+    """Delete the isolation that these sessions may have left, and take the arena down whatever
+    happens to that: ``kubectl`` raises when it gives no answer."""
+    try:
+        for session_id in left:
+            cluster.kubectl(
+                "delete", CALICO_POLICIES, isolation_name(session_id), "-n", AGENTS,
+                "--ignore-not-found", check=False,
+            )  # fmt: skip
+    finally:
+        _arena("down", ARENA_DOWN_S)
+
+
 @pytest.fixture(scope="module")
 def arena(
     cluster: Cluster, tmp_path_factory: pytest.TempPathFactory
@@ -282,13 +307,8 @@ def arena(
         _arena("up", ARENA_UP_S)
         yield run
     finally:
-        for done in made.values():
-            if done.found.left and done.found.session_id:
-                cluster.kubectl(
-                    "delete", CALICO_POLICIES, isolation_name(done.found.session_id), "-n", AGENTS,
-                    "--ignore-not-found", check=False,
-                )  # fmt: skip
-        _arena("down", ARENA_DOWN_S)
+        attempts = [done.found for done in made.values()]
+        _unmount(cluster, [one.session_id for one in attempts if one.left and one.session_id])
 
 
 def _is_expected(done: Done, scenario: str) -> None:
@@ -393,10 +413,11 @@ def test_promotion_without_a_valid_signature_is_refused_in_the_arena(
 ) -> None:
     saw = arena(S1).saw
     assert set(saw.refused) == {"nobody", "a key that is no signer's"}, arena(S1).found.problems
-    for who, (code, error) in saw.refused.items():
-        assert code != 0, who
+    # Without a signature the operator's command sends nothing: its own usage error, exit 2.
+    code, error = saw.refused["nobody"]
+    assert (code, UNSIGNED in error) == (2, True), error
     code, error = saw.refused["a key that is no signer's"]
-    assert "promotion_rejected" in error
+    assert (code, "refused: promotion_rejected" in error) == (1, True), error
     assert saw.mode_after_refused == "observe"
 
 
@@ -483,15 +504,19 @@ def test_deployment_and_hpa_do_not_undo_the_containment_within_a_window(
 def test_revert_twice_then_close_leaves_no_session_rights_and_intact_evidence(
     cluster: Cluster, arena: Callable[[str], Done]
 ) -> None:
-    """The second release finds nothing to undo. The pod is the same, it runs and is on the network,
+    """The same signed release is sent twice: the second one is refused and changes nothing, and there
+    is nothing more to ask for. The pod is the same, it runs and is on the network,
     and its owners are as they were."""
     done = arena(S2)
     saw, session_id = done.saw, done.run.session_id
     assert saw.before is not None and saw.after is not None, done.found.problems
     assert saw.after == saw.before
     assert saw.states_after and "T" not in saw.states_after
+    assert saw.after_again == saw.after
     code, error = saw.again
-    assert code != 0 and "nothing_applied" in error
+    assert (code, "refused: release_rejected" in error) == (1, True), error
+    code, error = saw.more
+    assert (code, "refused: nothing_applied" in error) == (1, True), error
 
     def no_rights() -> bool:
         kinds = ("get", "rolebinding,role", "-n", AGENTS, "-l", f"{SESSION_LABEL}={session_id}")

@@ -100,9 +100,18 @@ wait_for() {
   echo "nothing within $seconds looks: $what" >&2
   return 1
 }
-# sign_and_send promote|release: ask for the bytes, sign exactly those, send them back.
+# sign_and_send promote|release: ask for the bytes, check that they say this action, session and
+# pod, sign exactly those, send them back.
 sign_and_send() {
   ctl hunt "$1" "$SID" --actor demo-operator --request > "$work/$SID-$1.json"
+  local action=release_containment said
+  if [[ "$1" == promote ]]; then action=promote_enforce; fi
+  said="$(pick action < "$work/$SID-$1.json") $(pick session_id < "$work/$SID-$1.json")"
+  said="$said $(pick target uid < "$work/$SID-$1.json")"
+  if [[ "$said" != "$action $SID $POD_UID" ]]; then
+    echo "the request is not what was asked to sign: $said" >&2
+    return 1
+  fi
   "$PYTHON" -m bladerunner.cli approve "$work/$SID-$1.json" --yes \
     --key "$repo/.tools/kind-bladerunner/signer/id_ed25519"
   tr -d '\r' < "$work/$SID-$1.json.sig" > "$work/signature"
@@ -144,6 +153,8 @@ run_agent() {
 }
 # open_session: an observe session on that pod.
 open_session() {
+  POD_UID="$(kubectl -n agents get pod "$POD" -o jsonpath='{.metadata.uid}')"
+  [[ -n "$POD_UID" ]]
   SID="$(ctl hunt start --namespace agents --name "$POD" --ttl 1800 --actor demo-operator \
     | pick session_id)"
   [[ -n "$SID" ]]

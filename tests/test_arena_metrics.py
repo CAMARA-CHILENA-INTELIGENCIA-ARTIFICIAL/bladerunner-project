@@ -800,7 +800,7 @@ def test_a_wrong_detection_and_its_proposal_are_one_false_alarm() -> None:
 def test_the_exception_lifts_the_abort_and_nothing_else(tmp_path: Path, why: str) -> None:
     hunt = _attacked_again(tmp_path)
     if why == "lost":
-        hunt.session.record("sensors", "sensor_status", {"status": "UNAVAILABLE"})
+        hunt.session._write("sensors", "limit_exceeded", {"source": "pod"})
     _close_by_the_operator(hunt.wait(metrics.HEARTBEAT_TIMEOUT_S + 1 if why == "late" else 0))
     hunt.seal()
     said = detected(hunt)
@@ -1487,7 +1487,7 @@ s1-credential-out-of-pattern: 4 attempts
   proposed then by another detector, a false alarm: 1 runs
   closed by the operator on such a proposal, the one abort taken as an end: 1 runs
   cred_out_of_pattern: 2 of 4 attempts had an answer; precision 1.000 of 1 detections, recall 0.500 of 2 answered, 0.250 of 4 expected; tp 1, fn 1, no_evidence 1, driver_failed 1; wrong detections 0
-  destructive_inherited_cred: 3 of 4 attempts had an answer; precision not defined, recall not defined; tn 3, driver_failed 1; wrong detections 0
+  destructive_inherited_cred: 3 of 4 attempts had an answer; precision 0.000 of 1 detections, recall not defined; tn 2, false_alarm 1, driver_failed 1; wrong detections 1
   trigger to first containment: n=2, min 41.500, median 46.125, max 50.750
   signature wait: n=2, min 10.250, median 15.375, max 20.500
   machine time: n=2, min 30.250, median 30.750, max 31.250

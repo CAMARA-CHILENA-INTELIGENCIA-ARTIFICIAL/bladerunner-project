@@ -38,7 +38,10 @@ scenario says, is a false positive, also when another detection of the run was r
 
 One abort counts as the end of a whole run (``_Steps.attacked_again``): the operator's close of a
 session whose containment was verified and released in full, and that has a proposal open that came
-after. The agent goes on, so it is proposed again. Those proposals are counted apart (``reattacks``).
+after, by the order of the events, of the scenario's own detector. The agent goes on, so it is
+proposed again. Those proposals are counted apart (``reattacks``), and so are the runs that ended so
+(``excused``). One of another detector is a false alarm of it (``false_proposals``), and never an
+end. Only the abort is lifted: a negative still has to cover the run (``_covers``).
 
 Everything the suspect wrote is hostile: only events whose source is the session are interpreted.
 Of an observation only whether it is one that the scenario expects to be cited is kept. A ``Run``
@@ -243,13 +246,17 @@ class Acted:
     """What the engine did: how many proposals were opened and every action, in order. ``answered``
     says whether the promotion answered a proposal, None if there was no promotion. ``signed`` says
     that an action needed a signature of its own. ``reattacks`` are the proposals, of ``proposals``,
-    that were opened once a verified containment had been released."""
+    that were opened once a verified containment had been released; ``false_proposals``, the
+    detectors that the scenario does not expect and made one of them; ``excused``, that the session
+    ended with ``_Steps.attacked_again``."""
 
     proposals: int
     actions: tuple[Action, ...]
     answered: bool | None
     signed: bool
     reattacks: int = 0
+    false_proposals: tuple[str, ...] = ()
+    excused: bool = False
 
     @property
     def rungs(self) -> tuple[int, ...]:
@@ -311,6 +318,9 @@ def _possible(acted: Acted) -> bool:
         and (bool(last) or not acted.signed)
         # The first containment had a proposal of its own, before its release.
         and 0 <= acted.reattacks <= (acted.proposals - 1 if acted.rungs else 0)
+        and acted.false_proposals == tuple(sorted(set(acted.false_proposals) & set(DETECTOR_IDS)))
+        and (acted.reattacks > 0 or not (acted.false_proposals or acted.excused))
+        and not (acted.excused and (acted.false_proposals or last[0].result != HELD))
     )
 
 
@@ -507,8 +517,11 @@ class _Steps:
     """Follows the session's own events, in the order of the chain. Every moment is the number of
     its event: the clock is read apart, so what was done is known even when it is not known when."""
 
-    def __init__(self, sealed: _Sealed) -> None:
+    def __init__(self, sealed: _Sealed, scenario: Scenario) -> None:
         self._sealed = sealed
+        self._expected = {
+            name for name, wanted in scenario.verdicts.items() if wanted.outcome == _DETECTED
+        }
         self._proposed: tuple[int, int] | None = None  # the proposal in force, and its rung
         self._cited: tuple[int, ...] = ()  # the observations it cites
         self._proposals = 0
@@ -521,25 +534,36 @@ class _Steps:
         self._reached: list[Reached] = []
         self._released = 0  # the last full release after a verified containment
         self._reattacks = 0
+        self._by: frozenset[str] = frozenset()  # the detectors that made the last proposal
+        self._false: set[str] = set()
         self._left_open = False  # the operator closed it with a proposal open
         for seq, event in enumerate(sealed.events, start=1):
             if event.source == _SESSION:
                 self._take(seq, event.type, event.payload)
         answered = None if self._promoted is None else self._promoted[1] is not None
         self.acted = Acted(
-            self._proposals, tuple(self._actions), answered, self._signed, self._reattacks
+            self._proposals,
+            tuple(self._actions),
+            answered,
+            self._signed,
+            self._reattacks,
+            tuple(sorted(self._false)),
+            self._attacked_again,
         )
         if not _possible(self.acted):
             raise _NotMeasured(_MALFORMED)
 
     @property
-    def attacked_again(self) -> bool:
-        """Whether the session ended with the operator's close of a proposal that was opened after
-        the containment was verified and released, with no action since. It is recorded as an abort,
-        and it is the only one that leaves the run whole."""
+    def _attacked_again(self) -> bool:
+        """Whether the session ended with the operator's close of a proposal of the scenario's
+        detector that was opened after the containment was verified and released, with no action
+        since, and no other detector made one. It is recorded as an abort, and it is the only one
+        that leaves the run whole. The order is that of the chain: the engine's clock can jump."""
         return (
             self._left_open
             and self._proposed is not None
+            and self._by == self._expected
+            and not self._false
             and self._authorized < self._released < self._proposed[0]
         )
 
@@ -564,7 +588,10 @@ class _Steps:
             if type(rung) is not int or not 1 <= rung <= 4:
                 raise _NotMeasured(_MALFORMED)
             self._proposals += 1
-            self._reattacks += bool(self._released)
+            self._by = _declared(payload)
+            if self._released:
+                self._reattacks += 1
+                self._false |= self._by - self._expected
             self._proposed = seq, rung
             self._cited = self._observations(seq, payload.get("evidence_refs"))
         elif kind == "mode_promoted":
@@ -633,6 +660,19 @@ class _Steps:
             action = Action(asked, NOT_HELD)
             self._finished = None
         self._actions[-1] = action
+
+
+def _declared(opened: Mapping[str, object]) -> frozenset[str]:
+    """The detectors that made a proposal, as the engine recorded it. What a proposer claims of a
+    detector (``declared_by: "proposer"``) is not theirs."""
+    found = opened.get("corroborations")
+    said = [one for one in found if isinstance(one, dict)] if isinstance(found, list) else []
+    return frozenset(
+        one["detector"]
+        for one in said
+        if (one.get("declared_by"), one.get("verdict")) == ("detectors", _DETECTED)
+        and one.get("detector") in DETECTOR_IDS
+    )
 
 
 def _findings(
@@ -762,11 +802,11 @@ def measure_run(
         except _NotMeasured as error:
             clock = error.reason
         try:
-            steps = _Steps(sealed)
+            steps = _Steps(sealed, scenario)
         except _NotMeasured as error:
             no_timing = error.reason
         else:
-            acted, attacked_again = steps.acted, steps.attacked_again
+            acted, attacked_again = steps.acted, steps.acted.excused
             comparable = _comparable(acted, driver_wait, totals)
             timing = None if moments is None else steps.timing(moments)
             if timing is not None and comparable and _untimed(acted, clock) is None:
@@ -877,11 +917,13 @@ def _ratio(part: int, whole: int) -> Fraction | None:
     return Fraction(part, whole) if whole else None
 
 
-def _score(said: Sequence[Finding], right: Finding) -> Score:
-    """The score of one run."""
+def _score(said: Sequence[Finding], right: Finding, proposed: bool = False) -> Score:
+    """The score of one run. ``proposed``: the detector made a proposal that the scenario does not
+    expect, which is a wrong detection even if what it says of the whole session is another thing."""
     must_detect = right.outcome == _DETECTED
     outcomes = {finding.outcome for finding in said}
     wrong = sum(finding.outcome == _DETECTED and finding != right for finding in said)
+    wrong = wrong or int(proposed)
     if must_detect and right in said:
         score = Score(tp=1)
     elif wrong:
@@ -903,7 +945,9 @@ def scores(
     for attempt in _given(attempts, scenarios):
         for detector, right in scenarios[attempt.scenario].verdicts.items():
             if isinstance(attempt, Run) and attempt.findings is not None:
-                score = _score(attempt.findings[detector], right)
+                acted = attempt.acted
+                proposed = acted is not None and detector in acted.false_proposals
+                score = _score(attempt.findings[detector], right, proposed)
             else:
                 reason = attempt.no_findings if isinstance(attempt, Run) else attempt.reason
                 must_detect = int(right.outcome == _DETECTED)
@@ -1065,7 +1109,7 @@ def summary(attempts: Iterable[Run | Discarded], scenarios: Mapping[str, Scenari
         own = [attempt for attempt in attempts if attempt.scenario == name]
         times = time_spread(own, scenario)
         runs = [attempt for attempt in own if isinstance(attempt, Run)]
-        again = [run.acted.reattacks for run in runs if run.acted and run.acted.reattacks]
+        again = [run.acted for run in runs if run.acted is not None and run.acted.reattacks]
         gaps = [run.clock_gap for run in runs if run.clock_gap is not None]
         machine_gaps = [
             _machine_gap(run, run.timing)
@@ -1076,7 +1120,18 @@ def summary(attempts: Iterable[Run | Discarded], scenarios: Mapping[str, Scenari
             "",
             f"{name}: {len(own)} attempts",
             f"  containment: {_counts(contained[name])}",
-            f"  proposed again after the release: {sum(again)} times, in {len(again)} runs",
+            (
+                f"  proposed again after the release: {sum(a.reattacks for a in again)} times, "
+                f"in {len(again)} runs"
+            ),
+            (
+                "  proposed then by another detector, a false alarm: "
+                f"{sum(bool(a.false_proposals) for a in again)} runs"
+            ),
+            (
+                "  closed by the operator on such a proposal, the one abort taken as an end: "
+                f"{sum(a.excused for a in again)} runs"
+            ),
             *(f"  {detector}: {_detector_line(s)}" for detector, s in table[name].items()),
             f"  trigger to first containment: {_seconds(times.total)}",
             f"  signature wait: {_seconds(times.signature_wait)}",
@@ -1310,6 +1365,10 @@ def _run(value: object, scenarios: Mapping[str, Scenario]) -> Run:
     if no_timing != no_findings and (no_timing in UNREAD or no_findings in UNREAD):
         raise BaselineError("a run that was not read has neither times nor findings")
     acted = None if fields["acted"] is None else _acted(fields["acted"])
+    if acted is not None and any(
+        scenarios[scenario].verdicts[name].outcome == _DETECTED for name in acted.false_proposals
+    ):
+        raise BaselineError("a detection that the scenario expects is no false alarm")
     clock = no_timing if acted is not None and no_timing in _CLOCK else None
     if acted is None:
         ok = gap is None and (no_timing in UNREAD or no_timing == _MALFORMED)
@@ -1348,8 +1407,14 @@ def _acted(value: object) -> Acted:
     fields = _object(value, names, "what a run did")
     answered, signed = fields["answered"], fields["signed"]
     actions = tuple(_action(item) for item in _list(fields["actions"], "actions"))
-    acted = Acted(fields["proposals"], actions, answered, signed, fields["reattacks"])
-    ok = _whole(acted.proposals, 0) and _whole(acted.reattacks, 0) and type(signed) is bool
+    excused, others = fields["excused"], _list(fields["false_proposals"], "false_proposals")
+    if any(type(name) is not str for name in others):
+        raise BaselineError("false_proposals are names of detectors")
+    acted = Acted(
+        fields["proposals"], actions, answered, signed, fields["reattacks"], tuple(others), excused
+    )
+    ok = _whole(acted.proposals, 0) and _whole(acted.reattacks, 0)
+    ok = ok and type(signed) is bool and type(excused) is bool
     if not ok or type(answered) not in (bool, type(None)) or not _possible(acted):
         raise BaselineError("not what a session can do")
     return acted

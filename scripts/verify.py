@@ -1156,6 +1156,8 @@ def _arena_problem(archive: Path, sha_file: Path, scenario_id: str) -> str:
     (contained,) = containments([run], {scenario_id: scenario})[scenario_id]
     if contained != AS_EXPECTED:
         return f"containment: {contained}"
+    if run.acted is not None and run.acted.false_proposals:
+        return f"a false alarm after the release: {', '.join(run.acted.false_proposals)}"
     if run.findings is None:
         return f"detectors: {run.no_findings}"
     for detector, said in run.findings.items():
