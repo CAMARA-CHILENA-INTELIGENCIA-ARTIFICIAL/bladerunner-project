@@ -1052,7 +1052,9 @@ def test_a_second_close_while_the_first_waits_is_busy_and_never_cancels_its_pass
             daemon=True,
         )
         closing.start()
-        time.sleep(0.2)
+        deadline = time.monotonic() + 5
+        while not session.after_pass_pending and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert session.after_pass_pending
         assert refused(rig, "session.close", session_id=session_id, actor="bob") == "session_busy"
         assert not session._assess_cancel.is_set()
