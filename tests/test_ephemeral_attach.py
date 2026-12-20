@@ -27,6 +27,9 @@ RESTRICTED = {
 }
 
 
+RUNTIME = {"linux": {"uid": 10001, "gid": 10001, "supplementalGroups": [10001]}}
+
+
 def _pod(**spec: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "runAsNonRoot": True},
@@ -36,7 +39,13 @@ def _pod(**spec: Any) -> dict[str, Any]:
         ],
     }
     base.update(spec)
-    return {"metadata": {"name": "agent-0", "uid": UID}, "spec": base}
+    running = {"state": {"running": {}}, "user": RUNTIME}  # as the kubelet reports who runs
+    names = [c["name"] for c in base["containers"] if isinstance(c, dict)]
+    return {
+        "metadata": {"name": "agent-0", "uid": UID},
+        "spec": base,
+        "status": {"containerStatuses": [{"name": name, **running} for name in names]},
+    }
 
 
 class Api:
@@ -150,6 +159,16 @@ def test_every_other_failure_is_a_fixed_code(pod: Any, patch: Any, code: str) ->
     with pytest.raises(ephemeral.AttachRefused) as refused:
         _attach(api)
     assert refused.value.code == code
+
+
+def test_a_pod_whose_runtime_identity_is_refused_is_never_patched() -> None:
+    pod = _pod()
+    del pod["status"]["containerStatuses"][1]["user"]
+    api = Api(pod)
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(api)
+    assert refused.value.code == "target_identity_unknown"
+    assert [m for m, _, _ in api.calls] == ["GET"]
 
 
 def test_a_pod_the_patch_refuses_is_never_patched() -> None:

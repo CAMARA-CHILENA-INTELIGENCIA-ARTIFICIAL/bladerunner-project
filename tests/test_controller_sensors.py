@@ -35,6 +35,15 @@ POD = {
         "securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "runAsNonRoot": True},
         "containers": [{"name": "agent", "image": "agent@sha256:" + "c" * 64}],
     },
+    "status": {
+        "containerStatuses": [
+            {
+                "name": "agent",
+                "state": {"running": {}},
+                "user": {"linux": {"uid": 10001, "gid": 10001, "supplementalGroups": [10001]}},
+            }
+        ]
+    },
 }
 NS_PATH = "/api/v1/namespaces/agents"
 RESTRICTED = {"metadata": {"labels": {"pod-security.kubernetes.io/enforce": "restricted"}}}
@@ -307,10 +316,11 @@ def _ended(last: int, exit_code: int = 0) -> dict[str, Any]:
             "ephemeralContainers": [{"name": name, "image": IMAGE} for name in names],
         },
         "status": {
+            **POD["status"],
             "ephemeralContainerStatuses": [
                 {"name": name, "state": {"terminated": {"exitCode": 0 if n < last else exit_code}}}
                 for n, name in enumerate(names)
-            ]
+            ],
         },
     }
 
