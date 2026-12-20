@@ -630,11 +630,11 @@ def test_a_pin_nobody_could_read_is_unknown_not_gone() -> None:
     held = Held(Releaser(False, REMOTE_UNANSWERED, ()))
     held.release()
     assert GONE.reading is not None
-    unread = dataclasses.replace(GONE.reading, deployment_pin="unread", hpa_pin="unread")
+    unread = dataclasses.replace(GONE.reading, hpa_pin="unread")
     held.checker.now = dataclasses.replace(GONE, reading=unread)
     held.engine.recheck()
     said = held.written("release_rechecked")[-1]["in_place"]
-    assert said == ["deployment_unread", "hpa_unread"]
+    assert said == ["hpa_unread"]
 
 
 def test_a_pin_that_comes_after_the_release_found_it_free_is_said() -> None:

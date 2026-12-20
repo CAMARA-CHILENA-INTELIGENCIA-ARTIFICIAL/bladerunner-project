@@ -21,8 +21,9 @@ Then, for ``FOLLOW_S`` at most, ``recheck`` also looks at what was released and 
 ``release_rechecked`` when what it says changes, ``MAX_FOLLOWS`` times at most: whether the sensor saw
 the pod run again (``seen``; ``not_seen`` for a whole scan that still finds it stopped; otherwise
 ``unverified``, which is never read as resumed), whether a stopper came late and stopped it again,
-and what is in place again (``<pin>_unread`` for a pin that could not be read). When the suspension
-had no answer, that includes what the release found absent: it may have come late.
+and what is in place again (``hpa_unread`` for an HPA that could not be read). That includes a policy
+and a label the release found absent, and the pins nobody answered for: the action that had no
+answer may have come late.
 
 A release whose answer is not whole is looked at with no ``FOLLOW_S``, up to ``MAX_FOLLOWS`` changes
 while the session lives: any of the four parts
@@ -33,6 +34,7 @@ it."""
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Protocol
@@ -304,11 +306,11 @@ class _ReleaseTurn:
             )
             return ReleaseResult(plan.release_id, False, detail, recorded=False)
         self._disarm(read, known=known, complete=complete)
+        # What was found absent may come after: an action nobody answered for.
         released = {POLICY_RELEASED: "policy", LABEL_RELEASED: "label"}
+        released |= {POLICY_ABSENT: "policy", LABEL_ABSENT: "label"}
         released |= {f"{pin}_released": pin for pin in ("deployment", "hpa")}
-        if plan.uncertain:  # what nobody answered for may come after it was found absent
-            released |= {POLICY_ABSENT: "policy", LABEL_ABSENT: "label"}
-            released |= {f"{pin}_pin_absent": pin for pin in plan.uncertain}
+        released |= {f"{pin}_pin_absent": pin for pin in plan.uncertain}
         codes = [str(step["code"]) for step in read.steps]
         self._after = After(
             plan.release_id,
@@ -408,8 +410,7 @@ def _says(
         "deployment": reading.deployment_pin == PINNED,
         "hpa": reading.hpa_pin == PINNED,
     }
-    read = {"deployment": reading.deployment_pin, "hpa": reading.hpa_pin}
-    unread = [f"{pin}_unread" for pin in after.released if read.get(pin) == UNREAD]
+    unread = ["hpa_unread"] if reading.hpa_pin == UNREAD and "hpa" in after.released else []
     return {
         "resume": resume,
         "stopper": LATE if late else NONE,
@@ -426,13 +427,16 @@ def _resumed(after: After, reading: Reading | None, question: ContainmentQuestio
         return SEEN
     if not after.resumes or (reading is not None and reading.target != RUNNING):
         return NOT_APPLICABLE
-    beats = [b for b in question.beats() if b.readable]
+    stored = question.beats()
+    beats = [b for b in stored if b.readable]
     since = after.ended_wall + 1.0
     if any(b.still_problem is not None and b.scan_start >= since for b in beats):
         return SEEN
     # A node's clock ahead of ours must not make a scan from before the release say "stopped".
     whole = [b for b in beats if b.complete and b.scan_start >= after.ended_wall + CLOCK_SKEW_S]
-    return NOT_SEEN if whole else UNVERIFIED
+    # One that nobody can read, as a dropped one, may be the one that saw it run.
+    blind = max((b.stored_mono for b in stored if not b.readable), default=-math.inf)
+    return NOT_SEEN if any(b.stored_mono > blind for b in whole) else UNVERIFIED
 
 
 # Last: the engine module imports this one.

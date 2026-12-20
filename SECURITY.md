@@ -368,7 +368,7 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     answer was lost has no prior value: if its object is held, with or without a record, the release
     is partial (`*_release_prior_unknown`). An HPA with one direction still `Disabled` counts as
     held, or is left so with the note `hpa_partly_disabled`; the watch after a release names the HPA
-    in `in_place` only with both directions held (`hpa_unread`, `deployment_unread`: not known). A record written before the pin, with the
+    in `in_place` only with both directions held (`hpa_unread`: not known). A record written before the pin, with the
     object not pinned, is answered `*_pin_reverted`, never as a pin in place; one of another
     shape, longer than any pin writes or nested deep, is a code (`*_pin_unreadable`,
     `*_record_differs`), never an exception. A 404 is `*_not_applicable` only for the
@@ -396,8 +396,8 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     the three attempts of the session: the network stays closed and the runbook ends it; a pod
     replaced before an extension leaves the contain Role with its first expiry (`scope_changed`),
     and from then on the release is refused (`contain_not_granted`); after a complete release a late
-    stopper cannot be undone by signature (`nothing_applied`, runbook), nor can a suspension with no
-    answer whose writes reach the API after the release found nothing: `release_rechecked` says what
+    stopper cannot be undone by signature (`nothing_applied`, runbook), nor can a suspension or an
+    isolation with no answer whose writes reach the API after the release found nothing: `release_rechecked` says what
     is in place for ten minutes at most, and the way out is the abort and the runbook; an abort or the TTL during a
     release leaves its end unknown: the close says so, and what the actuator answers later is only
     in the engine's log; that the HPA returns only to its prior values rests on nobody else giving
