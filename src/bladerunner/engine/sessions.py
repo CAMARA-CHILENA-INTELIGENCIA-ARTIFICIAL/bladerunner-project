@@ -79,6 +79,7 @@ from bladerunner.hunt.evidence import CchiaOutputTooLarge, EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.promotion import PromotionRejected, PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
+from bladerunner.hunt.quota import BLOCK_BYTES, EVENT_ENVELOPE_BYTES, blocks
 from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.hunt.session import (
@@ -149,9 +150,7 @@ MAX_EVENT_BYTES: Final = Limits().event  # 256 KiB, as the normalizer bounds wha
 EVIDENCE_VOLUME_BYTES: Final = 1024 * 1024 * 1024
 EVIDENCE_HEADROOM_BYTES: Final = 256 * 1024 * 1024  # transitions, seals, nonces, sensor statuses
 EVIDENCE_QUOTA_BYTES: Final = EVIDENCE_VOLUME_BYTES - EVIDENCE_HEADROOM_BYTES
-BLOCK_BYTES: Final = 4096  # what one file or folder takes at least
 OPEN_RESERVE_BYTES: Final = 64 * 1024  # an open: its folders, session.json, first transitions
-EVENT_ENVELOPE_BYTES: Final = 2048  # what the evidence adds to an event's payload
 CHECKPOINT_RESERVE_BYTES: Final = 16 * 1024
 MAX_RELAYED_CHECKPOINTS: Final = 128  # per session, by an unsigned relayed command
 
@@ -168,10 +167,6 @@ class EngineParts:
 
 
 EngineFactory = Callable[[EngineParts], PolicyEngine]
-
-
-def _blocks(size: int) -> int:
-    return max(1, -(-size // BLOCK_BYTES)) * BLOCK_BYTES
 
 
 class EvidenceQuotaExceeded(Exception):
@@ -209,7 +204,7 @@ class EvidenceQuota:
             used += BLOCK_BYTES * len(folders)
             for name in files:
                 try:
-                    used += _blocks(os.lstat(os.path.join(folder, name)).st_size)
+                    used += blocks(os.lstat(os.path.join(folder, name)).st_size)
                 except OSError:
                     used += BLOCK_BYTES
         return cls(limit, used)
@@ -222,13 +217,13 @@ class EvidenceQuota:
     def require(self, size: int) -> None:
         """``EvidenceQuotaExceeded`` unless ``size`` more bytes fit."""
         with self._lock:
-            if self._used + _blocks(size) > self._limit:
+            if self._used + blocks(size) > self._limit:
                 raise EvidenceQuotaExceeded(f"the evidence quota of {self._limit} bytes is spent")
 
     def charge(self, size: int) -> None:
         """Count bytes written: never refused, so what ends a session is always written."""
         with self._lock:
-            self._used += _blocks(size)
+            self._used += blocks(size)
 
 
 def _is_controller_event(source: str, kind: str, event: object) -> bool:

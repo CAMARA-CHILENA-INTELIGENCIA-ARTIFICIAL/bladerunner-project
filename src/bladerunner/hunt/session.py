@@ -99,6 +99,7 @@ from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.gate import CancelToken, EngineBinding
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
 from bladerunner.hunt.promotion import PROMOTION_TYPES, _Promotion
+from bladerunner.hunt.quota import stored_bytes
 from bladerunner.hunt.redaction import Redacted, redact
 from bladerunner.hunt.sensor_records import _SensorRecords
 
@@ -252,7 +253,8 @@ class SensorLimits:
 
     ``rate`` events a second and ``burst`` at once per sensor; ``sensor_bytes`` stored per sensor
     and ``session_bytes`` for all of them. What is measured is the normalized event that is stored
-    (its compact JSON form with ASCII escapes), before redaction.
+    (its compact JSON form with ASCII escapes), before redaction, and what is charged is the
+    4 KiB blocks it takes on the evidence volume (``hunt.quota``).
     """
 
     rate: int = 50
@@ -1409,7 +1411,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
             notes = cast("list[str]", event["limits_hit"])
             signals = signals[:room]
             event = {**event, "signals": signals, "limits_hit": [*notes, _SENSOR_SIGNALS_OMITTED]}
-        size = _size(event)
+        size = stored_bytes(_size(event))
         now = self._clock.monotonic()
         if use.bytes + size > self._limits.sensor_bytes:
             self._observing.pop(ticket)
