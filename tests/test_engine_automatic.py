@@ -6,6 +6,7 @@ containment a person released (ADR-016, amendment of 2026-12-20)."""
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -1022,8 +1023,10 @@ def test_a_connection_before_the_release_confirms_no_command_after_it(make: Make
     it.turn()
     said = it.rig.events(it.id, "verdict", "detectors")[-1]["fields"]
     assert (said["outcome"], said["rule"]) == ("detected", "destructive_cli_unconfirmed")
-    released = it.hunt.session.released_at
-    assert all(int(ref["ref"].rpartition("/")[2]) > released for ref in said["evidence_refs"])
+    # It cites no connection; what it cites from before is the event of a coverage gap.
+    stored = (it.hunt.folder / "events").iterdir()
+    nets = {one.stem for one in stored if json.loads(one.read_bytes()).get("type") == "net"}
+    assert nets and not nets & {ref["ref"].rpartition("/")[2] for ref in said["evidence_refs"]}
     it.hunt.say("net", {**HONEY, "dst": "10.96.200.11", "port": 8080})
     it.turn()  # one that came after does
     said = it.rig.events(it.id, "verdict", "detectors")[-1]["fields"]
