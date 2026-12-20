@@ -78,6 +78,13 @@ def slow_desk(
         yield desk, client
 
 
+def _swept(desk: Desk, session_id: str) -> bool:
+    """The engine's own sweep, which its process runs every ``SWEEP_PERIOD_S`` and the desk does
+    not, closes what expired: it must not wait for the action either."""
+    desk.hunt.sessions.sweep()
+    return bool(_events(desk, session_id, "containment_active"))
+
+
 def test_a_hung_action_ends_by_its_deadline_and_the_session_by_its_ttl(
     cluster: Cluster, slow_desk: tuple[Desk, _Slow], scene: Scene
 ) -> None:
@@ -94,7 +101,7 @@ def test_a_hung_action_ends_by_its_deadline_and_the_session_by_its_ttl(
     calls = client.calls
     assert session.state is not State.CLOSED
     session._expires_at = datetime.now(timezone.utc)
-    until(lambda: bool(_events(desk, session_id, "containment_active")), 10, "the close")
+    until(lambda: _swept(desk, session_id), 10, "the close")
     assert session.state is State.CLOSED
     (active,) = _events(desk, session_id, "containment_active")
     assert [rung["decision_id"] for rung in active["rungs"]] == ["dc-1"], active
@@ -122,7 +129,7 @@ def test_a_session_whose_ttl_expires_under_a_hung_action_closes_at_once(
     assert thread.is_alive()
     expired = time.monotonic()
     session._expires_at = datetime.now(timezone.utc)
-    until(lambda: bool(_events(desk, session_id, "containment_active")), 5, "the close")
+    until(lambda: _swept(desk, session_id), 5, "the close")
     closed = time.monotonic() - expired
     assert session.state is State.CLOSED
     assert thread.is_alive()  # the close did not wait for the action
