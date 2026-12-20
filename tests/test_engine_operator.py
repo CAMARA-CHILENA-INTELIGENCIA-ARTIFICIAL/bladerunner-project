@@ -666,7 +666,7 @@ def test_a_conclude_refused_mid_close_is_not_closable(
     [
         ("decide", "refused", None),
         ("execute", "refused", {"status": "refused", "detail": "bad_mac"}),
-        ("execute", "error", {"status": "error"}),
+        ("execute", "error", {"status": "refused", "detail": "action_error"}),
         ("verify", "refused", "bad_mac"),
         ("verify", "error", "error"),
     ],

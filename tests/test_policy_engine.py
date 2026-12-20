@@ -79,6 +79,11 @@ def signed_policy(
     return load_policy(folder)
 
 
+def signed_rig(tmp_path: Path, keys: dict[str, Path], **options: Any) -> Rig:
+    """A rig whose policy knows the test signers."""
+    return Rig(policy=signed_policy(tmp_path, keys), keys=keys, **options)
+
+
 class Rig:
     """A session in ``observing`` with one stored observation, and an engine bound to it."""
 
@@ -136,6 +141,15 @@ class Rig:
         self.session.apply(Event.PREPARE, actor="alice")
         self.session.apply(Event.SENSORS_READY, actor="alice")
         self.seen = self.session.record("netflow", "observation", {"bytes_out": 10_000_000})
+
+    def run_signed(self) -> Any:
+        """Execute the open proposal with a signature: after a failure it is the only way."""
+        record = self.session.current_proposal
+        assert record is not None
+        approval = self.approval(record, "carol@security")
+        decision = self.engine.decide(record.proposal_id, [approval])
+        assert self.engine.execute(decision, [approval]).decision_id == decision.decision_id
+        return decision
 
     def proposal(self, rung: int = 1, **changes: Any) -> Proposal:
         fields: dict[str, Any] = {
@@ -1100,17 +1114,19 @@ def test_verify_of_a_closed_session_is_refused() -> None:
         rig.engine.verify(decision)
 
 
-def test_a_failed_containment_retries_the_same_rung_unsigned() -> None:
-    rig = Rig()
+def test_a_failed_containment_is_tried_again_at_the_same_rung_with_a_signature(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    rig = signed_rig(tmp_path, approval_keys)
     decision = executed(rig)
     rig.checker.held = False
     rig.engine.verify(decision)
     assert rig.session.state is State.PROPOSAL
-    retry = rig.engine.decide(decision.proposal_id)
-    assert retry.outcome is Outcome.EXECUTE
+    alone = rig.engine.decide(decision.proposal_id)
+    assert alone.outcome is Outcome.PROPOSE_ONLY
+    assert alone.reasons == ("signature_required_after_failure", "signature_missing")
     rig.checker.held = True
-    rig.engine.execute(retry)
-    assert rig.engine.verify(retry).held
+    assert rig.engine.verify(rig.run_signed()).held
 
 
 def test_retrying_a_failed_signed_skip_needs_a_new_signature(
@@ -1153,10 +1169,12 @@ def test_retrying_a_failed_signed_skip_needs_a_new_signature(
     assert len(rig.calls()) == 2
 
 
-def test_continue_hunt_only_after_a_containment_that_held() -> None:
+def test_continue_hunt_only_after_a_containment_that_held(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
     from bladerunner.policy.engine import DecisionRefused
 
-    rig = Rig()
+    rig = signed_rig(tmp_path, approval_keys)
     decision = executed(rig)
     with pytest.raises(DecisionRefused, match="not_held"):
         rig.engine.continue_hunt(decision)
@@ -1165,8 +1183,7 @@ def test_continue_hunt_only_after_a_containment_that_held() -> None:
     with pytest.raises(DecisionRefused, match="not_held"):
         rig.engine.continue_hunt(decision)
     rig.checker.held = True
-    retry = rig.engine.decide(decision.proposal_id)
-    rig.engine.execute(retry)
+    retry = rig.run_signed()
     rig.engine.verify(retry)
     assert rig.engine.continue_hunt(retry) is State.OBSERVING
     with pytest.raises(DecisionRefused, match="not_held"):

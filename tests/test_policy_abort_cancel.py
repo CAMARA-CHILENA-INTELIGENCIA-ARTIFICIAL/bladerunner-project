@@ -9,6 +9,7 @@ import json
 import threading
 import time
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,7 +26,7 @@ from bladerunner.policy.capability import (
 from bladerunner.policy.engine import CancelSender, PolicyEngine
 from bladerunner.policy.models import ActionName
 from bladerunner.policy.remote import REMOTE_UNANSWERED
-from tests.test_policy_engine import UID, Rig
+from tests.test_policy_engine import UID, Rig, signed_policy
 
 K_ACT = OrderKey(b"a" * 32)
 URL = "http://actuator.bladerunner-system:8080"
@@ -46,8 +47,8 @@ class Posts:
         return self.answer
 
 
-def _rig(posts: Posts) -> tuple[Rig, CancelSender]:
-    rig = Rig(order_key=K_ACT)
+def _rig(posts: Posts, **options: Any) -> tuple[Rig, CancelSender]:
+    rig = Rig(order_key=K_ACT, **options)
     sender = CancelSender(
         K_ACT, URL, clock=lambda: rig.clock.now().timestamp(), post=posts, timeout_s=1.5
     )
@@ -340,6 +341,12 @@ def test_a_conclusion_after_an_unanswered_action_sends_one_cancel() -> None:
 # --- a new action of a session with an unanswered one ----------------------------------------
 
 
+@pytest.fixture
+def signed(tmp_path: Path, approval_keys: dict[str, Path]) -> dict[str, Any]:
+    """The options of a rig whose policy knows the test signers."""
+    return {"policy": signed_policy(tmp_path, approval_keys), "keys": approval_keys}
+
+
 def _act_again(rig: Rig, first: Any, posts: Posts) -> list[int]:
     """Fail the verification of ``first`` and execute another decision of the session. Returns
     how many cancels had been sent when its actuator was called."""
@@ -353,13 +360,13 @@ def _act_again(rig: Rig, first: Any, posts: Posts) -> list[int]:
         return ActionResult(order.decision_id, ActionName.SUSPEND, True, "done")
 
     spy._apply = answered  # type: ignore[method-assign]
-    assert rig.engine.execute(rig.engine.decide(first.proposal_id)).ok
+    rig.run_signed()
     return before
 
 
-def test_a_new_action_first_cancels_the_unanswered_one_once() -> None:
+def test_a_new_action_first_cancels_the_unanswered_one_once(signed: dict[str, Any]) -> None:
     posts = Posts()
-    rig, sender = _rig(posts)
+    rig, sender = _rig(posts, **signed)
     first = _unanswered(rig)
     assert _act_again(rig, first, posts) == [1]  # sent before the new order left
     order = json.loads(posts.sent[0][1])["order"]
@@ -370,9 +377,9 @@ def test_a_new_action_first_cancels_the_unanswered_one_once() -> None:
     assert sender.watched() == 0
 
 
-def test_a_new_action_goes_on_if_that_cancel_gets_no_answer() -> None:
+def test_a_new_action_goes_on_if_that_cancel_gets_no_answer(signed: dict[str, Any]) -> None:
     posts = Posts()
-    rig, sender = _rig(posts)
+    rig, sender = _rig(posts, **signed)
 
     def lost(url: str, envelope: bytes, timeout_s: float) -> tuple[bool, str]:
         posts.sent.append((url, envelope, timeout_s))
