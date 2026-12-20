@@ -9,9 +9,13 @@ is the eighth call, well inside it. Two ways out:
 
 * left alone, it ends by its own deadline (``partial_deadline_exceeded``: the pins were written),
   with an answer the engine still waits for, and the session then closes by its TTL;
-* with the TTL expiring while it hangs, its first pin already written, the session closes at once,
-  without waiting for it, and the actuator stops at its next call instead of going on to its
-  deadline: what it wrote stays, and it isolates and stops nothing."""
+* with the TTL expiring while it hangs, its first pin already written, the engine's sweep does not
+  wait for it: the order is canceled at once, the actuator stops at its next call instead of going on
+  to its deadline, and the session closes when that answer comes. What it wrote stays, and it
+  isolates and stops nothing.
+
+A TTL never closes a session in the middle of an action, nor in ``verifying``, whose deadlines
+(``containing_s``, ``verifying_s``) abort it when nobody answers (``tests/test_hunt_session.py``)."""
 
 from __future__ import annotations
 
@@ -99,7 +103,10 @@ def test_a_hung_action_ends_by_its_deadline_and_the_session_by_its_ttl(
     assert {"deployment_pinned", "deployment_prior_unpaused"} <= set(result.notes), result.notes
     assert SUSPEND_DEADLINE_S - SLOW_S < took < SUSPEND_WAIT_S, took
     calls = client.calls
-    assert session.state is not State.CLOSED
+    engine = desk.hunt.sessions.engine(session_id)
+    assert engine is not None
+    engine.continue_hunt(desk.hunt.decision)  # it isolated: the session is not closed by it
+    assert session.state is State.OBSERVING
     session._expires_at = datetime.now(timezone.utc)
     until(lambda: _swept(desk, session_id), 10, "the close")
     assert session.state is State.CLOSED
@@ -109,7 +116,7 @@ def test_a_hung_action_ends_by_its_deadline_and_the_session_by_its_ttl(
     assert cluster.get("deployment", name, "-n", AGENTS)["spec"]["paused"] is True
 
 
-def test_a_session_whose_ttl_expires_under_a_hung_action_closes_at_once(
+def test_a_session_whose_ttl_expires_under_a_hung_action_closes_when_it_is_cut(
     cluster: Cluster, slow_desk: tuple[Desk, _Slow], scene: Scene
 ) -> None:
     desk, client = slow_desk
@@ -127,19 +134,19 @@ def test_a_session_whose_ttl_expires_under_a_hung_action_closes_at_once(
     thread.start()
     assert client.wrote.wait(SUSPEND_DEADLINE_S), client.calls
     assert thread.is_alive()
-    expired = time.monotonic()
+    calls, expired = client.calls, time.monotonic()
     session._expires_at = datetime.now(timezone.utc)
-    until(lambda: _swept(desk, session_id), 5, "the close")
+    desk.hunt.sessions.sweep()
+    swept = time.monotonic() - expired
+    assert swept < SLOW_S and thread.is_alive()  # it did not wait for the action
+    until(lambda: _swept(desk, session_id), SUSPEND_DEADLINE_S, "the close")
     closed = time.monotonic() - expired
-    assert session.state is State.CLOSED
-    assert thread.is_alive()  # the close did not wait for the action
     thread.join(SUSPEND_DEADLINE_S)
-    ended = time.monotonic() - expired
-    print(f"K16: closed {closed:.1f} s after the TTL, the action ended at {ended:.1f} s, {errors}")
+    print(f"K16: swept in {swept:.2f} s, closed {closed:.1f} s after the TTL, {errors}")
     assert not thread.is_alive()
-    calls = client.calls
+    assert session.state is State.CLOSED
     time.sleep(2 * SLOW_S)
-    assert client.calls == calls  # the cancel reached the actuator: it made no other call
+    assert client.calls <= calls + 1  # the cancel reached the actuator: at most the call in flight
     assert not _policy_there(cluster, session_id)
     assert cluster.get("deployment", name, "-n", AGENTS)["spec"]["paused"] is True
     assert "behavior" not in cluster.get("hpa", name, "-n", AGENTS)["spec"]
