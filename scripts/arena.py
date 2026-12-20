@@ -863,8 +863,9 @@ def _limit_lines(use: SensorUse) -> list[str]:
 
     return [
         f"pod sensor: {use.events} events in {_seconds(use.span_us)}, dropped {use.dropped}",
-        f"  charged today: {use.payload_bytes} of {use.limit} bytes, {reached(use.payload_bytes)}",
-        f"  in 4 KiB blocks: {use.block_bytes} bytes, {reached(use.block_bytes)}",
+        f"  charged, in 4 KiB blocks: {use.block_bytes} of {use.limit} bytes, "
+        f"{reached(use.block_bytes)} (the part kept for inventories and heartbeats included)",
+        f"  the events themselves: {use.payload_bytes} bytes",
     ]
 
 

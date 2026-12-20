@@ -71,10 +71,11 @@ def acted_proposals(folder: Path, manifest_sha256: str) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class SensorUse:
-    """What the pod sensor used of ``limit``, its bytes per session. ``payload_bytes`` is what the
-    session charges: the normalized events, without their envelope. A redacted event is counted as
-    it was stored, which may differ. ``block_bytes`` is what the same events take in whole blocks
-    of a file each. ``span_us`` goes from the first to the last of them."""
+    """What the pod sensor used of ``limit``, its bytes per session. ``block_bytes`` is what the
+    session charges (``hunt.quota``): whole blocks of a file for each event. A redacted event is
+    counted as it was stored, which may differ. ``payload_bytes`` is the normalized events alone.
+    ``limit`` includes the parts kept for inventories and heartbeats, so an ordinary event is
+    dropped before all of it is used. ``span_us`` goes from the first to the last of them."""
 
     events: int
     payload_bytes: int
