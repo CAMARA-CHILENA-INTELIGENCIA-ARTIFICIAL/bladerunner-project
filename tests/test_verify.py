@@ -1832,7 +1832,8 @@ def test_integration_tests_are_deselected_by_default() -> None:
     config = tomllib.loads((v.ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     pytest_config = config["tool"]["pytest"]["ini_options"]
     assert any(m.startswith("integration:") for m in pytest_config["markers"])
-    assert pytest_config["addopts"] == ["-m", "not integration"]
+    deselected = "not integration and not cchia_on and not cchia_turn_off"
+    assert pytest_config["addopts"] == ["-m", deselected]
 
 
 def test_the_cluster_tools_are_the_pinned_ones_from_the_variable_tools_or_path(
