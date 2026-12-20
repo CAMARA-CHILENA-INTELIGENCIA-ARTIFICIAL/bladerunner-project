@@ -664,12 +664,14 @@ and never decide, promote or execute.
   cause to get its network back. It is written after the fact it tells, or just before the
   actuator, by the engine alone, with fixed codes; the names of other policies go in it as bounded,
   quoted data, so that nobody in the namespace can write its text. A notice that fails is
-  `operator_notice_failed`, and the action goes on. Limits: at most 256 a session are written (the
+  `operator_notice_failed`, and the action goes on; no action waits for the log, whose lines another
+  thread writes from a bounded queue: a log that does not answer loses lines, and the evidence says so
+  (`not_logged`) while it has room. Other lines of the engine's log are still written by whoever says them. Limits: at most 256 a session are written (the
   last one says so, and the status still shows the last one told); after 200 changes of a containment
   its doubts are not told any more, its losses are, and a notice says so (`doubts_not_told`); it reaches nobody outside the cluster (TASK-032), so an operator who
   looks at neither the log nor the status knows nothing; `hunt status` and what `--request` says
   come through the controller, and one that is compromised can hide them: the engine's log and the
-  sealed evidence do not depend on it. `sensor_left` is the controller's word, told once of each kind.
+  sealed evidence do not depend on it. `sensor_left` is the controller's word, told once for each sensor and code, 16 at most.
   A disk that takes no event closes the session, at a notice as at any other write.
 - **After a signed release rungs 1 and 2 need a signature in that session** (ADR-016, amendment of
   2026-12-20), one for each containment. A suspect that was released and attacks again is detected

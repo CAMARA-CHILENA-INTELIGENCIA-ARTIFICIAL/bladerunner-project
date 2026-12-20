@@ -156,8 +156,8 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `bladerunner approve` and `proposals submit-approval` contain it again, once per signature.
   `signature_required_after_failure`: the engine could not contain the open proposal (it tried 5
   times in some 10 s, or the action was done and did not hold) and will not try it again by itself.
-  Read why in `outcomes`, then sign the proposal the same way; if the status shows something
-  applied, you may release it instead, unless the session is in `verifying`, where nothing is signed: if the
+  Read why in `outcomes`, then sign the proposal the same way; look at the pod first. If the status shows something
+  applied, you may release it once the incident is over, unless the session is in `verifying`, where nothing is signed: if the
   outcome says `verification: held`, `hunt close` ends it as contained; if not, abort it (below). A signed try that is refused, or that did not start (`thread_not_started`), can be signed again.
   If your policy asks for more corroborations of rung 1 or 2 than a proposal brings (the one delivered
   asks for none), the decision is `propose_only` with `below_threshold`: neither the engine nor a
@@ -175,7 +175,7 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   what held is lost or in doubt (`containment_lost`, `containment_in_doubt`), when a release ended, when
   a sensor stays in the pod (`sensor_left`), when the detectors fail (`detectors_failed`: they may have
   missed something, so do not wait for a proposal) and when no signature can run the open proposal
-  (`target_changed`: its pod is gone or was replaced; `proposal_not_run`: the policy does not let it). `contained: false` in an `ended` means that nobody
+  (`target_changed`: its pod is gone or was replaced; `proposal_not_run`: the policy does not let it, or there is no contain grant). `contained: false` in an `ended` means that nobody
   can say that the pod is contained. `todo` is what is left for you:
 
   | `todo` | Do |
@@ -187,17 +187,21 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   | `close` | it held: `hunt close` ends the session as contained |
   | `look_at_the_earlier_policies` | a policy evaluated before ours may let traffic through: read `earlier_policies` |
   | `release_when_the_incident_is_over` | it held, and nothing is urgent |
-  | `hunt_again` | this session cannot contain it: `hunt abort`, then `hunt start` on the pod that runs now (after `below_threshold`, change the policy first) |
+  | `hunt_again` | this session cannot contain it: `hunt abort`, then `hunt start` on the pod that runs now (after `below_threshold`, change the policy first). Signing runs nothing and spends the signature |
+  | `undo_by_the_runbook` | the session closed, or its contain grant ended: it can undo nothing. Read `containment_active`, and [what stays in place](runbooks/emergency-shutdown.md#what-stays-in-place) |
 
   **A loss or a doubt is no reason to release.** `hunt release` gives the network back and wakes the
   agent, and whoever is contained, or may create policies in the namespace, can cause either. Look at
   the pod first, and release only once the incident is over.
-  `hunt status` shows only the last notice, with the loss that still stands (`still_lost`) if another
-  notice came after it; `containment` and `release` next to it are the whole state. After some 200
+  `hunt status` shows only the last notice, with the loss and the doubt that still stand (`still_lost`,
+  `still_in_doubt`) if another notice came after them; `containment` and `release` next to it are the whole state. After some 200
   changes of one containment, `doubts_not_told` says that no later doubt of it is told: follow
   `containment`. The last of the 256 notices that the evidence takes has `last_written`.
   Nothing reaches you outside the cluster yet (TASK-032): follow the log, or ask for the status.
-  `operator_notice_failed` means that one did not get through; the action went on all the same.
+  `operator_notice_failed` means that one did not get through: `not_written`, `channel_failed`, or
+  `not_logged` if the log is too slow (the evidence has it). The notice of an action whose session closed
+  meanwhile is only in the log. A close by the deadline or the TTL is not told by a notice: look at
+  `containment_active`.
 - `--request` (a promotion, a release or a proposal) prints on stderr what does not hold for sure
   and the last notice. Read it before you sign.
 - After an engine restart, look at `orphans` in `bladerunner-ctl hunt status`: the sessions it found
