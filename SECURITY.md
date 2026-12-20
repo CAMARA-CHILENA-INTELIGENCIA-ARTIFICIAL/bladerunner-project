@@ -580,14 +580,24 @@ and never decide, promote or execute.
   or `off`.
 - **Who can forge a detection.** The detectors read what the controller recorded. A compromised
   controller can invent the events, and the pod's labels, that make them detect something or find
-  no pattern. A detection only proposes; what acts needs a session a person promoted with a
-  signature (ADR-015).
+  no pattern. In `observe` a detection only proposes. In a session that a person promoted with a
+  signature (ADR-015) it contains the pod of that session, and no other.
+- **Who can forge a `not_detected`.** The same compromised controller: it can keep events back and
+  invent the heartbeats that prove the stretch, and nothing in the evidence tells. Only a
+  heartbeat is checked against the sensor that the session named; the other observations are not
+  bound to the sensor that made them, so a line of an earlier one counts as the current one's.
+  The pod itself can do neither: the session gives the sensor its name, and what the sensor says of
+  itself only takes proof away. A heartbeat whose scan began more than 90 s from its acceptance
+  proves nothing, so a node whose clock is that far off gives `no_evidence`.
 - **What the suspect can do to the runner.** It can flood it: the sensor's limits bound what is
-  stored and the runner's own bounds its memory and the work of a turn, so it falls behind, and a
-  loss is a gap. Within 10 s of more than 256 commands and connections, a destructive command may
+  stored and the runner's own bounds its memory and what a turn reads, so it falls behind, and a
+  loss is a gap. It can write argv as costly as the sensor's limits let it: the cost is linear in
+  their length. A turn over 60 s is said (`turn_late`, state `failed`). Within 10 s of more than 256 commands and connections, a destructive command may
   be joined to no connection and is then `destructive_cli_unconfirmed`, still detected. It can
   spend the 32 answers that found nothing, or the session's evidence quota: later ones are not
-  written, while detections have their own room. The sealed evidence, judged whole, has none of
+  written, while detections have their own room: 32 findings (a rule and its pattern) and 32
+  repetitions, which never take the room of the first. Past either, detections are neither
+  written nor proposed, and that is said (`detections_capped`, state `failed`). The sealed evidence, judged whole, has none of
   these bounds.
 - **One proposal at a time.** While a proposal is open, what is detected is written and waits.
   Nothing closes a proposal by itself: an `observe` session stays in `proposal` until a person
@@ -603,7 +613,9 @@ and never decide, promote or execute.
   (`automatic_not_started`).
 - **After a signed release rungs 1 and 2 need a signature in that session** (ADR-016, amendment of
   2026-12-20), one for each containment. A suspect that was released and attacks again is detected
-  and proposed, and runs until a person signs.
+  and proposed, and runs until a person signs. Only what was recorded after the release is proposed;
+  what was detected before it, also while the pod was contained, is in the evidence and in
+  `hunt status` (`detections`).
 - **A promotion may contain at once.** What is signed names the session, not a proposal: the one that
   is open then runs, and so does one that came between the request and the promotion.
   `hunt promote --request` says on stderr what is open.

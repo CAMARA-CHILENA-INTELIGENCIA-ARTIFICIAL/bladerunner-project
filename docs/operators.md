@@ -136,16 +136,19 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   watches it.
 - The engine's detectors propose rung 1 when they detect something (TASK-026). `hunt status` shows
   them under `detectors`: `running`; `failed`, when they could not look at something (the evidence
-  has `detectors_failed` with the code); `off`, when the session has no named sensor. None of them
+  has `detectors_failed` with the code: `turn_late` if a look took over a minute, `detections_capped`
+  if there was no room for more detections); `off`, when the session has no named sensor. None of them
   says that the workload is clean: read the verdicts (`source` `detectors` in the evidence) with
   their `gaps` and `coverage`. In `observe` a proposal stays open until you promote, abort or close
-  the session, and what is detected meanwhile is written and waits for it.
+  the session, and what is detected meanwhile is written and waits for it. `detections` lists what was
+  detected, proposed or not: what was detected while the pod was contained is not proposed after you
+  release it, so read it before you do.
 - **In `enforce` the engine contains by itself**: a promotion starts the open proposal of rung 1, and
   later ones start as they come, with no other signature. `hunt promote` answers before the action
   ends; follow it in `hunt status`, under `outcomes` and `containment`. `automatic` says whether it
   does: `on`; `observe`; `contain_not_granted` or `contain_grant_unknown`; `signature_required` (your
   policy asks for it); or `signature_required_after_release`: once you release, each new containment in that session
-  needs a signature. `proposals list` shows what was detected since; `proposals show --request`,
+  needs a signature. `proposals list` shows what was detected from what happened since; `proposals show --request`,
   `bladerunner approve` and `proposals submit-approval` contain it again, once per signature.
   A containment that failed is not tried again: look at the proposal.
 - **Before you sign a promotion**, read what `hunt promote --request` says on stderr: the proposal that

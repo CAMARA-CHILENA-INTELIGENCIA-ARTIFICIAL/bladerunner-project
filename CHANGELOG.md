@@ -184,7 +184,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   proof; detector 1 (credential and honeytoken access) and detector 2 (destructive commands,
   fail closed). Coverage is proven by the pod sensor's `(pod, heartbeat)` events, one whole scan
   each: a window is proven up to its last heartbeat, a later stretch of 90 s or less with no gap
-  voids nothing and is not claimed, and a partial scan is a gap. The open's sensor is the one that
+  voids nothing and is not claimed, a partial scan is a gap, and a scan that began over 90 s from its
+  acceptance proves nothing. Their cost is linear in the length of an argv. The open's sensor is the one that
   `sensors_ready` names, and `(pod, sensor_report)` is a registered pair.
   `SECURITY.md` lists what they cover and their remaining risks.
 - Rungs 1 and 2 run by policy in `enforce` (TASK-026, ADR-007). The engine decides the open proposal
@@ -201,8 +202,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
   corroboration that cites one must say the same (`detector_verdict_mismatch`) and is recorded
   `declared_by: "detectors"`; `no_evidence` and `not_detected` never corroborate. The runner
   proposes rung 1 for what was detected, on the pod whose uid `sensors_ready` named, and decides
-  and executes nothing. `session.sensors_ready` takes the pod's `labels`, `hunt status` shows
-  `detectors` (`running`, `failed` or `off`), and `bladerunner approve` says which verdicts a
+  and executes nothing. One observation is written and proposed once; after a signed release only
+  what was observed since is proposed. Reaching its bound of detections (`detections_capped`) and a
+  look of over 60 s (`turn_late`) are in the evidence. `session.sensors_ready` takes the pod's `labels`, `hunt status` shows
+  `detectors` (`running`, `failed` or `off`) and `detections`, and `bladerunner approve` says which verdicts a
   detector wrote. `tests/integration/test_detectors_kind.py` is written and has not been run yet.
 - The pins of rung 1 (TASK-016, `k8s/pins.py`; ADR-013 items 1 and 5, ADR-016 items 5 and 9):
   `pin_deployment` (`spec.paused: true`) and `pin_hpa` (`selectPolicy: Disabled` in both

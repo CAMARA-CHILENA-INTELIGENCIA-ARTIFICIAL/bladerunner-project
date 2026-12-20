@@ -807,15 +807,18 @@ proposal. Anything else that falls short only proposes. The rungs are 0 `observe
 When the controller marks the sensor ready (`session.sensors_ready`, with the uid and the labels of
 the pod its patch tested) the session gets its detector runner (`engine.detection`,
 `hunt.detectors.runner`; TASK-026). Every 2 s, on a thread of its own, it reads the evidence
-written since its last turn, checking the chain, and runs both detectors on it.
+written since its last turn, one batch at a time, checking the chain, and runs both detectors on it.
 
 - **It writes** what they say as `(detectors, verdict)` events, and what it looked at
   (`detectors_target`: the pod's uid and labels). `detected` is written once per detector, rule and
-  pattern, and again only when it is seen again five minutes later with no proposal open.
-  `no_evidence` and `not_detected` are written when the answer changes, up to the last heartbeat
-  that proves it. At most 64 a session, 32 of them kept for detections.
+  pattern, at most 32 times. It is written again only for what was observed since, with no proposal
+  open, five minutes later (at once if a release came between), at most 32 more: the same
+  observation is never said twice, however long the hunt goes on. `hunt status` lists them
+  (`detections`). `no_evidence` and `not_detected` are written when the answer changes, up to the last heartbeat
+  that proves it, at most 32 times. That is 96 verdicts a session (`MAX_VERDICTS`).
 - **It proposes** rung 1 (`suspend`) for what was detected, when the session is `observing` and
-  nothing is applied to the pod. The proposal cites the observations and the detector's event, so
+  no containment is in place. After a signed release only what was observed since is proposed, even
+  if the release was not complete. With no answer it asks 5 times at most (`not_proposed`). The proposal cites the observations and the detector's event, so
   the evidence says `declared_by: "detectors"`, and it names the uid of `sensors_ready`: if the pod
   is another by now the engine rejects it (`target_uid_mismatch`) and it is not asked again.
 - **It can do nothing else.** It is handed a function that proposes, not the engine. It decides,
@@ -831,8 +834,12 @@ written since its last turn, checking the chain, and runs both detectors on it.
   authorized, before the actuator, and when it was verified. Nothing is wired to it yet.
 - **When it fails** the hunt goes on. The evidence says so (`detectors_failed`, with a fixed code)
   and so does `hunt status` (`detectors`: `running`, `failed`, or `off` with no sensor). A detector
-  that could not look at something never says `not_detected` after that.
-- **Its work is bounded:** one batch of at most 1 024 events or 4 MiB a turn, and between turns only
+  that could not look at something never says `not_detected` after that. A turn that takes over
+  60 s is a failure too (`turn_late`), and so is reaching the bound of detections
+  (`detections_capped`).
+- **Its work is bounded:** it reads and looks at one batch of at most 1 024 events or 4 MiB a turn,
+  however many wait, and every thirtieth turn it reads again all it had read, to see that nobody
+  changed it. Between turns it keeps only
   the heartbeats, the sensors' statuses and the commands and connections of the last 10 s (256 at
   most). What a dropped event showed is kept as a gap.
 

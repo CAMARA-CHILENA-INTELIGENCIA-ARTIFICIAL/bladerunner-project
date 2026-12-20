@@ -599,7 +599,7 @@ detectors that would produce real verdicts arrive with TASK-026 (M1-D).
 4. **The binding of section 5 is built.** Detectors write `verdict` events under the reserved
    source `detectors`. The normalizer refuses that source from sensors and the controller,
    `HuntSession.record` refuses it, and only the engine's detector runner holds the capability
-   that writes it. A verdict in a proposal that cites such an event is recorded with
+   that writes it. A verdict in a proposal that cites such an event, and nothing else, is recorded with
    `declared_by: "detectors"`; the engine checks that the event exists, comes from `detectors`,
    and names the same detector and outcome, and that its own citations exist. Only a bound
    `detected` verdict corroborates. Any other verdict stays `declared_by: "proposer"`. The signed
@@ -2074,11 +2074,15 @@ for is detected again seconds after a person signed its release, and the engine
 would undo what that person signed. Stopping rungs 1 and 2 for good left no way
 out in M1: another session on the same pod is refused while the sensor of the
 first one lives (`sensor_running`, up to 4 h), and rungs 3 and 4 have no actuator.
+What was detected while the pod was contained is what that person released: to
+propose it again would add no fact.
 
 **Decision (item 9).** From the moment a signed `release_containment` is
 accepted, whether it ends complete, partial, not started or with no answer, rungs
 1 and 2 need a signature in that session, which ADR-007 already allows. What is
-detected is still written and proposed. The decision is `propose_only`, with
+detected is still written, and what was observed after the release is proposed;
+what was detected before it is not, and stays in the evidence and in `hunt
+status`. The decision is `propose_only`, with
 `signature_required_after_release` and `signature_missing`, and a signed approval
 runs it by the same path and with the same checks as rungs 3 and 4. One
 signature is one containment: it does not make the rungs automatic again.
