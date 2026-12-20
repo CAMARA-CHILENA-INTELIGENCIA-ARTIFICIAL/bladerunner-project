@@ -156,7 +156,8 @@ def test_grant_contain_resolves_the_owner_chain_itself() -> None:
     gets = [p for m, p, _ in spy.calls if m == "GET"]
     assert gets == [ROLES, POD_PATH, RS_PATH, DEPLOY_PATH, HPAS, RS_PATH]
     posts = [(p, b) for m, p, b in spy.calls if m == "POST"]
-    assert posts == [(ROLES, _role()), (BINDINGS, _binding())]
+    scope = dataclasses.replace(FULL, hpa_prior="none")  # an HPA with no behaviour
+    assert posts == [(ROLES, _role(scope)), (BINDINGS, _binding())]
 
 
 def test_a_bare_pod_gets_the_pod_and_the_isolation_policy_only() -> None:
@@ -593,7 +594,9 @@ def test_a_wide_grant_writes_the_hash_into_the_role_and_answers_the_form() -> No
     outcome = _granter(spy).perform(_envelope("grant_contain"))
     assert outcome == GrantOutcome(True, "granted", FULL.answer(SESSION), WIDE)
     posts = [(p, b) for m, p, b in spy.calls if m == "POST"]
-    assert posts == [(ROLES, _wide_role()), (BINDINGS, _binding())]
+    role = _wide_role()
+    role["metadata"]["annotations"][PRIOR_KEY] = "none"
+    assert posts == [(ROLES, role), (BINDINGS, _binding())]
 
 
 def test_a_narrow_grant_writes_no_hash_and_answers_the_reason() -> None:

@@ -44,7 +44,8 @@ quarantine label. Its notes say what it applied and that the isolation is not ve
 ``ContainActuator``, the deployed one, runs that action and ``suspend`` (rung 1, D10): the pins,
 the same isolation, its read back, and only then the stopper (``k8s.suspend``), with the
 settings the deployment declares (``SuspendSettings``: the stopper image by digest, the nodes'
-``ptrace_scope``), without which it does not start. ``QuarantineLabelActuator`` (the label
+``ptrace_scope``), without which it does not start; and ``release_containment`` (ADR-016 item 9,
+``k8s.release``), which undoes them in its own order. ``QuarantineLabelActuator`` (the label
 alone) is kept for the tests and is not deployed.
 
 ``make_server`` is the receiver (``k8s.receiver``): plain HTTP from the standard library,
@@ -67,6 +68,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Final
 
 import bladerunner.k8s.pins as pin_verbs
+import bladerunner.k8s.release as release_verbs
 import bladerunner.k8s.suspend as stopper
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, Unprocessable
 from bladerunner.k8s.contain import (
@@ -103,6 +105,7 @@ from bladerunner.k8s.suspend import (
 from bladerunner.policy.capability import (
     CANCEL_ACTION,
     KIND_ACT,
+    RELEASE_ACTION,
     SUSPEND_ACTION,
     WIDE,
     Order,
@@ -112,6 +115,7 @@ from bladerunner.policy.capability import (
     OrderVerifier,
     action_deadline_s,
 )
+from bladerunner.policy.release import NOT_COMPLETE, RELEASED
 from bladerunner.policy.suspension import (
     ISOLATED_NOT_SUSPENDED,
     ISOLATION_NOT_IN_PLACE,
@@ -133,7 +137,7 @@ DECISION_RETENTION_S: Final = 600
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DETAIL_MAX: Final = 64
-MAX_NOTES: Final = 16  # a suspend: six of the pins, five of the isolation, its stop
+MAX_NOTES: Final = 16  # a suspend: six of the pins, five of the isolation, its stop; a release: 9
 _PARTIAL: Final = "partial_"  # a failure after a write: the cluster may be changed
 DEADLINE_EXCEEDED: Final = "deadline_exceeded"
 ORDER_EXPIRED: Final = "order_expired"
@@ -451,8 +455,7 @@ class ContainActuator(KubernetesActuator):
     1. the pins of the controllers the order's scope names (``k8s.pins``), in ADR-013 item 1's
        order: the Deployment paused, the HPA with both directions ``Disabled``, and the
        ReplicaSet's declaration (it is never written). Each answers a code and, once pinned, its
-       prior value as a note (``pins.prior_note``) for the release; the release of the HPA pin
-       is a person's, with the runbook, until its admission exists (``SECURITY.md``). The pod is
+       prior value as a note (``pins.prior_note``) for the release. The pod is
        read first, so a refusal of ``ScopedCluster``'s check (the scope, the rights) stops
        everything before any write. A pin that fails afterwards, refused for its own object
        included, is recorded (``*_pin_failed``) and does not stop the isolation. An HPA of the
@@ -475,15 +478,43 @@ class ContainActuator(KubernetesActuator):
 
     The answer is ``suspended_and_isolated`` when the stopper said stopped, and
     ``isolated_not_suspended`` otherwise (not achievable, unverified, refused): the isolation is
-    in place either way, and the engine counts it for rung 2 (``policy.suspension``)."""
+    in place either way, and the engine counts it for rung 2 (``policy.suspension``).
 
-    actions = frozenset({ISOLATE_NETWORK, SUSPEND_ACTION})
+    ``release_containment`` runs the steps of ``k8s.release``. It answers ``containment_released``
+    only if every one was done, else ``release_not_complete``; the notes have the code of each step
+    that was tried, also when the action was cut."""
+
+    actions = frozenset({ISOLATE_NETWORK, SUSPEND_ACTION, RELEASE_ACTION})
     stops = True
+    release_clock: Callable[[], float] = staticmethod(time.monotonic)
+    release_pause: Callable[[float], None] = staticmethod(time.sleep)
 
     def _run(self, order: Order, cluster: ScopedCluster) -> Outcome:
         if order.action == SUSPEND_ACTION:
             return self._suspend(order, cluster)
+        if order.action == RELEASE_ACTION:
+            return self._release(order, cluster)
         return _isolate(order, cluster)
+
+    def _release(self, order: Order, cluster: ScopedCluster) -> Outcome:
+        settings = self.suspend_settings
+        assert settings is not None  # nosec B101 - the constructor requires it for this class
+        notes: list[str] = []
+        try:
+            whole = release_verbs.release_steps(
+                cluster,
+                order,
+                notes,
+                image=settings.stopper_image,
+                wait_s=stopper.STOPPER_WAIT_S,
+                pause=self.release_pause,
+                clock=self.release_clock,
+            )
+        except Exception as exc:
+            if not notes:
+                raise
+            raise _NotesKept(exc, tuple(notes)) from exc
+        return Outcome(whole, RELEASED if whole else NOT_COMPLETE, tuple(notes))
 
     def _suspend(self, order: Order, cluster: ScopedCluster) -> Outcome:
         cluster.read_pod()  # the scope's check: refused, nothing is written

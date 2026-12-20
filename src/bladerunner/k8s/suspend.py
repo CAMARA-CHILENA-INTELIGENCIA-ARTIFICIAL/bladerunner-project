@@ -337,6 +337,40 @@ def _sensor(container: Mapping[str, Any], pod_context: Mapping[str, Any]) -> boo
     return type(name) is str and name.startswith(SENSOR_PREFIX) and identity == (SENSOR_ID,) * 2
 
 
+# --- what the release reads (``k8s.release``) -------------------------------------------------
+
+
+def has_ended(state: Mapping[str, Any]) -> bool:
+    """Whether a container with that state ended; one with no status yet did not."""
+    return _ended(state)
+
+
+def signalled_nothing(state: Mapping[str, Any]) -> bool:
+    """Whether a stopper that ended says that it was too old to signal (exit 10)."""
+    return _dict(state.get("terminated")).get("exitCode") == EXIT_STALE
+
+
+def ephemeral_states(pod: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The state of each ephemeral container the pod's spec names, ``{}`` with no status yet."""
+    states = _states(pod)
+    named = _list(_dict(pod.get("spec")).get("ephemeralContainers"))
+    return {c["name"]: states.get(c["name"], {}) for c in named if type(c.get("name")) is str}
+
+
+def resume_target(pod: Mapping[str, Any]) -> tuple[str, int, int] | None:
+    """The container a ``cont`` joins, with the uid and gid it runs as (the agent's, as the
+    ``stop``), or None if the pod gives none a stopper may run as."""
+    spec = _dict(pod.get("spec"))
+    containers = _list(spec.get("containers"))
+    name = containers[0].get("name") if containers else None
+    if type(name) is not str or not _LABEL.fullmatch(name):
+        return None
+    uid, gid = _identity(containers[0], _dict(spec.get("securityContext")))
+    if any(type(i) is not int or i <= 0 or i in PROTECTED_IDS for i in (uid, gid)):
+        return None
+    return name, uid, gid
+
+
 @dataclass(frozen=True)
 class _Target:
     container: str

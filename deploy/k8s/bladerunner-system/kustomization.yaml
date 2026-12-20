@@ -17,6 +17,7 @@ resources:
   - vap-isolation-policy.yaml
   - vap-isolation-shape.yaml
   - vap-actuator-writes.yaml
+  - vap-hpa-pin.yaml
   - vap-quarantine-label.yaml
   - vap-calico-precedence.yaml
   - vap-reserved-exec.yaml

@@ -167,13 +167,14 @@ fi
 # nothing narrower than every request.
 for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach \
   bladerunner-sensor-target bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes \
-  bladerunner-quarantine-label bladerunner-calico-precedence bladerunner-reserved-exec bladerunner-stopper-attach; do
+  bladerunner-quarantine-label bladerunner-calico-precedence bladerunner-reserved-exec bladerunner-stopper-attach \
+  bladerunner-hpa-pin; do
   actions="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.validationActions}' | tr -d '\r')"
   [[ "$actions" == *Deny* ]] || die "the admission policy binding $vapb is missing or does not deny"
   bound="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.policyName}' | tr -d '\r')"
   [[ "$bound" == "$vapb" ]] || die "the admission policy binding $vapb binds '$bound', not $vapb"
 done
-for vapb in bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes bladerunner-stopper-attach bladerunner-sensor-attach bladerunner-sensor-target; do
+for vapb in bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes bladerunner-hpa-pin bladerunner-stopper-attach bladerunner-sensor-attach bladerunner-sensor-target; do
   scoped="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.matchResources}' | tr -d '\r')"
   [[ -z "$scoped" || "$scoped" == "{}" ]] || die "the admission policy binding $vapb is narrowed: $scoped"
 done
@@ -195,6 +196,15 @@ selector="$(k get validatingadmissionpolicybinding bladerunner-isolation-policy 
 missing="$(k get validatingadmissionpolicybinding bladerunner-isolation-policy \
   -o jsonpath='{.spec.paramRef.parameterNotFoundAction}' | tr -d '\r ')"
 [[ "$missing" == Deny ]] || die "the isolation-policy binding does not deny without a contain Role"
+# ADR-016 item 9: the HPA pin's parameter is the same Role, and a namespace without one is allowed
+# (the actuator has no right there; a Deny would refuse everyone else's update of an HPA).
+selector="$(k get validatingadmissionpolicybinding bladerunner-hpa-pin \
+  -o jsonpath='{.spec.paramRef.selector.matchLabels}' | tr -d '\r ')"
+[[ "$selector" == '{"bladerunner.io/mode":"contain"}' ]] ||
+  die "the hpa-pin binding selects '$selector', not bladerunner.io/mode=contain"
+missing="$(k get validatingadmissionpolicybinding bladerunner-hpa-pin \
+  -o jsonpath='{.spec.paramRef.parameterNotFoundAction}' | tr -d '\r ')"
+[[ "$missing" == Allow ]] || die "the hpa-pin binding does not allow a namespace without a contain Role"
 # ADR-016, third amendment: the quarantine label and Calico precedence bindings select exactly the
 # huntable namespaces of policies/namespaces.json, no fewer: their whole matchResources is that
 # namespace selector, with no object selector and no excluded rules.
@@ -214,14 +224,18 @@ k get validatingadmissionpolicies,validatingadmissionpolicybindings -o json > "$
   "$(native "$work/admission.json")" || die "an admission policy or binding is not the rendered one"
 # A Role with a bladerunner.io/mode label made before bladerunner-session-role matched such Roles
 # would block contain grants (or carry a hash of any shape into bladerunner-isolation-policy): every
-# one must be a session's own, br-<session>-<mode>, with a hash only on a contain Role.
-while IFS=' ' read -r ns name mode session hash; do
+# one must be a session's own, br-<session>-<mode>, with a hash, and an HPA's prior selectPolicy
+# (bladerunner-hpa-pin), only on a contain Role. The fields are split on '|': either may be empty.
+hpa_prior='^(none|(Max|Min|Disabled)/(Max|Min|Disabled))$'
+while IFS='|' read -r ns name mode session hash prior; do
   [ -n "$name" ] || continue
   [[ "$session" =~ ^hs-[0-9a-f]{16}$ && "$mode" =~ ^(observe|contain|cchia)$ &&
     "$name" == "br-$session-$mode" ]] || die "Role $ns/$name has the mode label but is not a session's"
   [[ -z "$hash" || ( "$mode" == contain && "$hash" =~ ^[a-z0-9]{1,63}$ ) ]] ||
     die "Role $ns/$name carries a template hash of another shape: $hash"
-done < <(k get roles --all-namespaces -l bladerunner.io/mode -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.metadata.labels.bladerunner\.io/mode}{" "}{.metadata.labels.bladerunner\.io/session}{" "}{.metadata.annotations.bladerunner\.io/pod-template-hash}{"\n"}{end}' | tr -d '\r')
+  [[ -z "$prior" || ( "$mode" == contain && "$prior" =~ $hpa_prior ) ]] ||
+    die "Role $ns/$name carries a bladerunner.io/hpa-prior of another shape: $prior"
+done < <(k get roles --all-namespaces -l bladerunner.io/mode -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.metadata.name}{"|"}{.metadata.labels.bladerunner\.io/mode}{"|"}{.metadata.labels.bladerunner\.io/session}{"|"}{.metadata.annotations.bladerunner\.io/pod-template-hash}{"|"}{.metadata.annotations.bladerunner\.io/hpa-prior}{"\n"}{end}' | tr -d '\r')
 # E5 and ADR-015 item 5: the observe and contain ClusterRoles of earlier deployments are gone (a
 # session's own Roles replaced them); a server-side apply never prunes them.
 k delete clusterrole bladerunner-session-observe --ignore-not-found

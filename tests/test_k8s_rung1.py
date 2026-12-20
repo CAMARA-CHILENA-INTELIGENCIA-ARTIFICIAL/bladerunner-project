@@ -329,7 +329,7 @@ def test_a_scope_refused_at_its_check_still_stops_everything_before_any_pin() ->
 @pytest.mark.parametrize(
     ("error", "code"),
     [
-        (Forbidden(403, "PATCH"), pins.HPA_PIN_FAILED),
+        (Forbidden(403, "PATCH"), pins.HPA_PIN_REFUSED),
         (TransportError("lost"), pins.HPA_PIN_FAILED),
     ],
 )
@@ -512,8 +512,8 @@ def test_a_scope_that_fails_its_check_writes_nothing() -> None:
 # --- the actuator and its settings -----------------------------------------------------------
 
 
-def test_the_contain_actuator_runs_both_rung_actions() -> None:
-    assert ContainActuator.actions == frozenset({ISOLATE_NETWORK, SUSPEND_ACTION})
+def test_the_contain_actuator_runs_both_rung_actions_and_their_release() -> None:
+    assert ContainActuator.actions == {ISOLATE_NETWORK, SUSPEND_ACTION, "release_containment"}
     spy = Rung1Spy(owned=False)
     isolated = _actuator(spy).perform(_envelope(ISOLATE_NETWORK, POD_ONLY, now=NOW))
     assert isolated.ok and ISOLATION_NOT_VERIFIED in isolated.notes

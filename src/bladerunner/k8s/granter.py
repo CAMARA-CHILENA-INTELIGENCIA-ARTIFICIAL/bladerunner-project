@@ -144,6 +144,7 @@ from bladerunner.k8s.receiver import (
 from bladerunner.k8s.session_rbac import (
     CCHIA,
     CONTAIN,
+    HPA_PRIOR_ANNOTATION,
     MODE_LABEL,
     OBSERVE,
     SESSION_LABEL,
@@ -582,13 +583,15 @@ class Granter:
         try:
             self._client.create(roles_path(namespace), role)
         except Conflict:
-            # A retried grant: the Role it would make but for the hash, whose form it answers.
+            # A retried grant: the Role it would make but for the hash, whose form it answers, and
+            # for what the HPA was at the first one: it may be pinned by now.
             found = self._client.get(f"{roles_path(namespace)}/{role['metadata']['name']}")
             try:
                 existing = granted_hash(found)
+                granted_scope(found)  # its prior has the shape of one
             except ValueError:
                 return GrantOutcome(False, ROLE_MISMATCH)
-            if not _matches(found, role, ignore=TEMPLATE_HASH_ANNOTATION):
+            if not _matches(found, role, ignore=(TEMPLATE_HASH_ANNOTATION, HPA_PRIOR_ANNOTATION)):
                 return GrantOutcome(False, ROLE_MISMATCH)
             choice = _allowed(existing, choice)
         detail = "granted"
@@ -943,7 +946,7 @@ def _outcome(carry: Callable[[], GrantOutcome]) -> GrantOutcome:
         return GrantOutcome(False, "api_unreachable")
 
 
-def _matches(found: object, expected: dict[str, Any], *, ignore: str | None = None) -> bool:
+def _matches(found: object, expected: dict[str, Any], *, ignore: tuple[str, ...] = ()) -> bool:
     """Whether ``found`` is ``expected``: its labels, annotations (but ``ignore``), rules,
     roleRef and subjects, every one."""
     metadata = found.get("metadata") if type(found) is dict else None
@@ -952,9 +955,9 @@ def _matches(found: object, expected: dict[str, Any], *, ignore: str | None = No
     want = expected["metadata"]
     annotations = metadata.get("annotations")
     wanted = want.get("annotations")
-    if ignore is not None and type(annotations) is dict and type(wanted) is dict:
-        annotations = {k: v for k, v in annotations.items() if k != ignore}
-        wanted = {k: v for k, v in wanted.items() if k != ignore}
+    if type(annotations) is dict and type(wanted) is dict:
+        annotations = {k: v for k, v in annotations.items() if k not in ignore}
+        wanted = {k: v for k, v in wanted.items() if k not in ignore}
     return (
         metadata.get("labels") == want.get("labels")
         and annotations == wanted

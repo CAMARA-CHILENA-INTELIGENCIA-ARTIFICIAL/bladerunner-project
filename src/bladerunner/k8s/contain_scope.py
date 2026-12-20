@@ -14,7 +14,8 @@ name another Deployment.
 4. ``LIST`` the HPAs of the namespace (``autoscaling/v2``): the one whose ``scaleTargetRef`` is that
    Deployment. None: no HPA rule; more than one: ``ambiguous_hpa``. An HPA that targets the
    ReplicaSet, or the Deployment through another group than ``apps``, is not found: no HPA
-   rule, so no HPA pin (fails closed).
+   rule, so no HPA pin (fails closed). What its behaviour was is kept (``hpa_prior``): the
+   admission lets the actuator pin from that value, and release back to it, only.
 
 An answer that is not shaped as expected is ``malformed_answer``. An API error propagates
 (``ApiError``, ``KubeError``) and the granter codes it.
@@ -35,6 +36,7 @@ MALFORMED: Final = "malformed_answer"
 REFUSALS: Final = frozenset({TARGET_RECREATED, OWNER_RECREATED, AMBIGUOUS_HPA, MALFORMED})
 
 _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+_SELECT_POLICIES: Final = frozenset({"Max", "Min", "Disabled"})
 _UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
 
 
@@ -128,15 +130,35 @@ def scales_deployment(hpa: object, deployment: str) -> bool:
     return ref.get("kind") == "Deployment" and ref.get("name") == deployment and group == "apps"
 
 
-def _hpa(client: ReadClient, namespace: str, deployment: str) -> Owner | None:
+def hpa_prior(hpa: object) -> str | None:
+    """``none`` for an HPA with no behaviour, ``<up>/<down>`` (the ``selectPolicy`` of each
+    direction), or None for one that does not read so: its pin is then refused."""
+    spec = hpa.get("spec") if type(hpa) is dict else None
+    behaviour = spec.get("behavior") if type(spec) is dict else None
+    if behaviour is None:
+        return "none"
+    if type(behaviour) is not dict:
+        return None
+    policies: list[Any] = [
+        side.get("selectPolicy") if type(side) is dict else None
+        for side in (behaviour.get("scaleUp"), behaviour.get("scaleDown"))
+    ]
+    if any(type(policy) is not str or policy not in _SELECT_POLICIES for policy in policies):
+        return None
+    return "/".join(policies)
+
+
+def _hpa(client: ReadClient, namespace: str, deployment: str) -> tuple[Owner | None, str | None]:
     found = client.get(hpas_path(namespace))
     items = found.get("items") if type(found) is dict else None
     if type(items) is not list:
         raise ScopeRefused(MALFORMED)
-    matching = [_owner(item) for item in items if scales_deployment(item, deployment)]
+    matching = [
+        (_owner(item), hpa_prior(item)) for item in items if scales_deployment(item, deployment)
+    ]
     if len(matching) > 1:
         raise ScopeRefused(AMBIGUOUS_HPA)
-    return matching[0] if matching else None
+    return matching[0] if matching else (None, None)
 
 
 def resolve_scope(client: ReadClient, namespace: str, pod: str, uid: str) -> ContainScope:
@@ -154,9 +176,11 @@ def resolve_scope(client: ReadClient, namespace: str, pod: str, uid: str) -> Con
     deployment = _apps_owner(client, namespace, replicaset[1], "Deployment", "deployments")
     if deployment is None:
         return ContainScope(pod=target, replicaset=replicaset[0])
+    hpa, prior = _hpa(client, namespace, deployment[0].name)
     return ContainScope(
         pod=target,
         replicaset=replicaset[0],
         deployment=deployment[0],
-        hpa=_hpa(client, namespace, deployment[0].name),
+        hpa=hpa,
+        hpa_prior=prior,
     )

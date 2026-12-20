@@ -139,6 +139,7 @@ class Cluster(PatchingSpy):
         if self.queued.get(path):
             raise self.queued[path].pop(0)
         added: Any = ops[1]["value"]
+        added = added[0] if type(added) is list else added  # the first one makes the list
         self.spec(POD_PATH).setdefault("ephemeralContainers", []).append(added)
         self.resumed = added["name"]
         return {}
@@ -433,6 +434,62 @@ def test_a_resume_whose_answer_was_lost_may_have_been_sent() -> None:
     assert outcome.notes == ("resume_sent", "resume_not_done")
 
 
+def _queued(spy: Cluster, after: int, *errors: BaseException | None) -> None:
+    """Once the resume is attached, the reads of the pod from the ``after``-th on answer these."""
+    seen: list[int] = []
+    rest = list(errors)
+
+    def before(method: str, path: str) -> None:
+        if (method, path) == ("GET", POD_PATH) and spy.resumed is not None:
+            seen.append(1)
+            if len(seen) >= after and rest:
+                error = rest.pop(0)
+                if error is not None:
+                    raise error
+
+    spy.before = before
+
+
+def test_a_pod_that_goes_while_it_is_resumed_has_nothing_left_to_resume() -> None:
+    for after in (1, 2):
+        spy = Cluster()
+        _queued(spy, after, NotFound(404, "GET"))
+        outcome = released(spy)
+        assert outcome.ok
+        assert outcome.notes[:2] == ("resume_sent", "resume_not_applicable")
+    spy = Cluster()
+    spy.queued[EPHEMERAL_PATH] = [NotFound(404, "PATCH")]
+    assert released(spy).notes[0] == "resume_not_applicable"  # nothing was sent
+
+
+def test_a_pod_that_cannot_be_read_after_its_resume_is_not_resumed() -> None:
+    spy = Cluster()
+    _queued(spy, 2, KubeError("lost"))
+    outcome = released(spy)
+    assert outcome.notes == ("resume_sent", "resume_stopper_live")
+    assert POLICY_PATH in spy.objects
+
+
+def test_a_pod_that_ends_while_an_earlier_resume_is_waited_for() -> None:
+    spy = Cluster()
+    spy.spec(POD_PATH)["ephemeralContainers"].append({"name": CONT})
+    spy.resumed, spy.resumes = CONT, [*[RUNNING] * 3, ended(0, "11:00:00", "11:00:01")]
+
+    def before(method: str, path: str) -> None:
+        if len(spy.resumes) == 1:
+            spy.objects[POD_PATH]["status"]["phase"] = "Succeeded"  # type: ignore[index]
+
+    spy.before = before
+    assert released(spy).notes[:2] == ("resume_sent", "resume_not_applicable")
+
+
+@pytest.mark.parametrize("started", ["yesterday", "2027-01-15T11:00:00", 7])
+def test_a_time_that_cannot_be_compared_is_no_proof_of_a_resume(started: object) -> None:
+    spy = Cluster()
+    spy.resumes = [{"terminated": {"exitCode": 0, "startedAt": started}}]
+    assert released(spy).notes == ("resume_sent", "resume_not_done")
+
+
 def test_a_label_someone_removed_is_put_back_for_the_resume() -> None:
     """``bladerunner-stopper-attach`` admits a resume only on a pod with the session's label."""
     spy = Cluster()
@@ -662,6 +719,24 @@ def test_a_label_that_changes_meanwhile_is_read_again() -> None:
     spy = Cluster()
     spy.queued[POD_PATH] = [KubeError("lost")]
     assert "quarantine_label_released" in released(spy).notes
+
+
+def test_a_label_that_is_still_in_the_answer_is_not_released() -> None:
+    class Deaf(Cluster):
+        def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
+            if path == POD_PATH:
+                self.calls.append(("PATCH", path, ops))
+                return copy.deepcopy(self.objects[path])  # type: ignore[return-value]
+            return super().patch(path, ops)
+
+    assert released(Deaf()).notes[-1] == "quarantine_label_release_failed"
+
+
+def test_a_pod_that_goes_before_its_label_is_restored() -> None:
+    spy = Cluster()
+    del spy.metadata(POD_PATH)["labels"][LABEL]
+    spy.queued[POD_PATH] = [NotFound(404, "PATCH")]
+    assert released(spy).notes[0] == "resume_not_applicable"
 
 
 def test_a_label_that_cannot_be_removed_stops_the_release() -> None:
