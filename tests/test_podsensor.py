@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import io
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from bladerunner.hunt.sensor_limits import SensorLimits
 from bladerunner.podsensor import sensor
 
 SOURCE = Path(sensor.__file__)
@@ -1691,3 +1693,190 @@ def test_the_documented_bounds_follow_from_the_constants() -> None:
     reads = sensor.MAX_SCAN_READ_BYTES // sensor.MAX_CMDLINE_BYTES
     assert int(reads * sensor.RECHECK_SHARE) == 64
     assert sensor.MAX_NETS_PER_SCAN == 64
+
+
+# --- a destination used again --------------------------------------------------------------------
+
+
+def _row(dst: int = 10, port: int = 8081, state: str = "01", local: int = 0xC350) -> str:
+    """One TCP socket to 10.0.0.``dst``; its local port tells it from another to the same."""
+    return (
+        f"   0: 0100007F:{local:04X} {dst:02X}00000A:{port:04X} {state} "
+        "00000000:00000000 00:00000000 00000000  1000        0 0"
+    )
+
+
+def _scans(
+    tmp_path: Path, table: Callable[[int], list[str] | None], scans: int
+) -> list[dict[str, Any]]:
+    """The events of ``scans`` scans; ``table(n)`` are the sockets open at the n-th, None if they
+    cannot be read. The wall clock goes back one second a scan, so nothing may be measured with it,
+    and what is written tells its scan: ``1000 - ts``."""
+    proc = _proc(tmp_path)
+    tcp = proc / "net" / "tcp"
+    now, out, done = [0.0], io.StringIO(), [0]
+
+    def show() -> None:
+        rows = table(done[0])
+        if rows is None:
+            tcp.unlink(missing_ok=True)
+        else:
+            tcp.write_text("  sl  local_address rem_address   st\n" + "\n".join(rows) + "\n")
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        done[0] += 1
+        show()
+
+    show()
+    sensor.run(
+        proc=proc,
+        out=out,
+        clock=lambda: 1000.0 - done[0],
+        mono=lambda: now[0],
+        sleep=sleep,
+        until=1000.0 + (scans - 1) * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    assert done[0] == scans - 1
+    return _lines(out)  # type: ignore[return-value]
+
+
+def _said(events: list[dict[str, Any]], host: int = 10) -> list[int]:
+    """The scans that reported a connection to 10.0.0.``host``."""
+    nets = [e for e in events if e["kind"] == "net"]
+    return [int(1000 - e["ts"]) for e in nets if e["data"]["dst"] == f"10.0.0.{host}"]
+
+
+_MINUTE = 30  # scans: the least between two reports of one destination, port and state
+
+
+def test_a_connection_that_stays_open_is_said_once_and_one_that_comes_back_again(
+    tmp_path: Path,
+) -> None:
+    def table(scan: int) -> list[str]:
+        back = [] if 3 <= scan < 40 else [_row(10)]
+        return [*back, _row(11)]
+
+    events = _scans(tmp_path, table, 200)
+    assert _said(events, 10) == [0, 40]
+    assert _said(events, 11) == [0]
+
+
+def test_a_connection_that_comes_back_and_goes_within_the_minute_is_not_said(
+    tmp_path: Path,
+) -> None:
+    """What SECURITY.md declares: the same destination, port and state within 60 s of its report."""
+    events = _scans(tmp_path, lambda scan: [_row()] if scan in (0, 10, 11) else [], 100)
+    assert _said(events) == [0]
+
+
+def test_a_connection_that_came_back_within_the_minute_is_said_when_it_ends_if_still_open(
+    tmp_path: Path,
+) -> None:
+    """Else a suspect would hide a lasting connection behind one it closed just before."""
+    events = _scans(tmp_path, lambda scan: [] if scan == 5 else [_row()], 200)
+    assert _said(events) == [0, _MINUTE]
+
+
+def test_a_connection_that_comes_and_goes_is_said_once_a_minute_at_most(tmp_path: Path) -> None:
+    events = _scans(tmp_path, lambda scan: [_row()] if scan % 2 == 0 else [], 5 * _MINUTE)
+    assert _said(events) == [0, 30, 60, 90, 120]
+
+
+def test_another_connection_to_the_same_place_is_a_new_use_though_the_last_one_is_still_seen(
+    tmp_path: Path,
+) -> None:
+    """A closed socket is listed for a minute (``TIME_WAIT``): an agent that repeats its call every
+    few seconds never leaves a scan without one, and what it does is not one lasting connection."""
+
+    def table(scan: int) -> list[str]:
+        return [_row(state="06", local=40000 + n) for n in range(scan // 5 + 1)][-6:]
+
+    assert _said(_scans(tmp_path, table, 3 * _MINUTE)) == [0, 30, 60]
+
+
+def test_sockets_that_could_not_be_read_are_not_closed_ones(tmp_path: Path) -> None:
+    events = _scans(tmp_path, lambda scan: None if 40 <= scan < 45 else [_row()], 100)
+    assert _said(events) == [0]
+
+
+def test_what_is_seen_again_waits_behind_what_is_new(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cap of a scan is spent on new connections first: those used again take what is left."""
+    monkeypatch.setattr(sensor, "MAX_NETS_PER_SCAN", 3)
+
+    def table(scan: int) -> list[str]:
+        if scan < 2:
+            return [_row(1), _row(2)]
+        if scan < 50:
+            return []
+        fresh = [_row(100 + n) for n in range(3 * min(scan - 49, 2))]  # three more, twice
+        return [_row(1), _row(2), *fresh]
+
+    events = _scans(tmp_path, table, 60)
+    assert [_said(events, 100 + n) for n in range(6)] == [[50]] * 3 + [[51]] * 3
+    assert _said(events, 1) == _said(events, 2) == [0, 52]
+
+
+def _socket(host: int, seen: int) -> tuple[str, dict[str, Any]]:
+    """As ``sensor._connections`` gives one: what tells it from another, and what is said."""
+    return str(seen), {"dst": f"10.0.0.{host}", "port": 443, "proto": "tcp", "state": "X"}
+
+
+def test_what_is_said_again_in_four_hours_leaves_half_the_room_of_the_events() -> None:
+    """A suspect that reuses 200 destinations without end: 48 000 reports at one a minute each, and
+    the session has room for some 7 800 events of the pod. The whole run bounds them."""
+    nets, said, most_in_a_scan = sensor._Nets(), 0, 0
+    for scan in range(int(sensor.LIFETIME_S / sensor.INTERVAL_S)):
+        sockets = [_socket(host, scan) for host in range(200)]
+        found = nets.scan(sockets, True, scan * sensor.INTERVAL_S)
+        said += len(found.say)
+        most_in_a_scan = max(most_in_a_scan, len(found.say))
+    limits = SensorLimits()
+    room = limits.room("pod", "net") // 4096  # each takes a 4 KiB block at least
+    most = sensor.REPEATS_AT_ONCE + sensor.LIFETIME_S // 60 * sensor.REPEATS_A_MINUTE
+    assert most - sensor.REPEATS_A_MINUTE <= said - 200 <= most
+    assert most <= room / 2
+    assert most_in_a_scan <= sensor.MAX_NETS_PER_SCAN
+    assert sensor.MAX_NETS_PER_SCAN / sensor.INTERVAL_S < limits.rate
+
+
+def test_that_some_wait_to_be_said_again_is_written_once_and_is_no_gap(tmp_path: Path) -> None:
+    """Each was said before, so no ``not_detected`` rests on what waits."""
+    events = _scans(
+        tmp_path, lambda scan: [_row(n) for n in range(1, 201) if scan % 2 == 0], 3 * _MINUTE
+    )
+    (said,) = [s for s in _statuses(events) if "repeat cap" in str(s["reason"])]
+    assert said["status"] == "AVAILABLE"
+
+
+def test_who_waited_longest_is_said_first_when_many_come_back(tmp_path: Path) -> None:
+    """Reusing other destinations does not hide one: theirs were said later than its own."""
+
+    def table(scan: int) -> list[str]:
+        noise = [_row(n) for n in range(11, 211) if scan % 2 == 0]
+        return ([_row(10)] if scan == 0 or 1000 <= scan < 1004 else []) + noise
+
+    first, again = _said(_scans(tmp_path, table, 1100))
+    # Sixteen a minute: a turn every 4 s.
+    assert first == 0 and 1000 <= again < 1004
+
+
+def test_the_memory_of_the_connections_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sensor, "MAX_SEEN", 50)
+    nets = sensor._Nets()
+    for scan in range(100):
+        now = scan * sensor.INTERVAL_S
+        sockets = [
+            (
+                f"{scan}-{n}",
+                {"dst": f"10.0.{scan % 7}.{n}", "port": 1, "proto": "tcp", "state": "X"},
+            )
+            for n in range(90)
+        ]
+        nets.scan(sockets, True, now)
+        assert len(nets._said) <= 50 and len(nets._open) <= 50 and len(nets._again) <= 50
+        assert len(nets._new) <= len(sockets)
+    assert nets.forgot

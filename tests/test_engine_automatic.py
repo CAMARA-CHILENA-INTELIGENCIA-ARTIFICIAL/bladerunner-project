@@ -6,8 +6,10 @@ containment a person released (ADR-016, amendment of 2026-12-20)."""
 
 from __future__ import annotations
 
+import io
 import json
 import threading
+import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +24,7 @@ from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.detectors import runner
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.session import HuntSession
+from bladerunner.podsensor import sensor
 from bladerunner.policy.actuators import ActionOrder, ActionResult
 from bladerunner.policy.checker import UNVERIFIED, Answer, ContainmentCheck
 from bladerunner.policy.engine import DecisionRefused, PolicyEngine
@@ -1137,3 +1140,79 @@ def test_the_failures_of_the_detectors_have_room_after_each_release(
     _release(it)
     it.detected()
     assert len(it.events("detectors_failed")) == 2
+
+
+class _ToTheHunt(io.TextIOBase):
+    """The sensor's standard output, read by the controller's stream as the kubelet gives it."""
+
+    def __init__(self, hunt: Hunt) -> None:
+        self._hunt = hunt
+
+    def write(self, text: str) -> int:
+        self._hunt.stream.feed(text.rstrip("\n").encode("ascii"))
+        return len(text)
+
+
+def test_the_same_attack_after_a_signed_release_is_seen_and_asks_for_a_signature(
+    make: Make, tmp_path: Path
+) -> None:
+    """From the sensor's loop to the proposal: the honeytoken is used over and over, its pod is
+    contained, a person releases it, and the same use is seen again. A call every 10 s leaves a
+    socket in ``TIME_WAIT`` in every scan; nothing new is ever said while one proposal waits."""
+    it = make()
+    proc = tmp_path / "proc"
+    (proc / "net").mkdir(parents=True)
+    (proc / "self").mkdir()
+    now, scan = [0.0], [0]
+    calls: list[int] = []  # the scan of each call; its socket is seen for 30 more
+    proposals: list[int] = []
+
+    def show() -> None:
+        rows = "".join(
+            f"   0: 0100007F:{40000 + at:04X} 0AC8600A:1F91 06 00000000:00000000 "
+            "00:00000000 00000000     0        0 0\n"
+            for at in calls
+            if scan[0] - at < 30
+        )
+        (proc / "net" / "tcp").write_text("header\n" + rows, encoding="ascii")
+
+    def sleep(seconds: float) -> None:
+        it.turn()
+        now[0] += seconds
+        scan[0] += 1
+        if scan[0] == 150:
+            said = it.rig.events(it.id, "verdict", "detectors")  # five minutes of calls
+            assert [v["fields"]["outcome"] for v in said].count("detected") == 1
+            assert len(it.events("proposal_opened")) == 1
+            it.promote()
+            assert it.suspended == 1
+        elif scan[0] == 160:
+            _release(it)
+            assert it.hunt.session.release["state"] == "released"  # type: ignore[index]
+        if scan[0] % 5 == 0 and not 150 <= scan[0] < 160:  # suspended, it calls nobody
+            calls.append(scan[0])
+        show()
+        proposals.append(len(it.events("proposal_opened")))
+
+    show()
+    sensor.run(
+        proc=proc,
+        out=_ToTheHunt(it.hunt),  # type: ignore[arg-type]
+        clock=time.time,
+        mono=lambda: now[0],
+        sleep=sleep,
+        until=time.time() + 400 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    assert proposals[158] == 1  # nothing new before the release
+    assert proposals[160 + 31] == 2  # within a minute of it
+    assert proposals[-1] == 2  # and one only, with the attack still going on
+    last = it.decisions()[-1]
+    assert (last["outcome"], last["requires_signature"]) == ("propose_only", True)
+    assert SIGN in last["reasons"]
+    assert it.suspended == 1
+    refs = it.events("proposal_opened")[-1]["evidence_refs"]
+    released = it.hunt.session.released_at
+    assert refs and all(int(ref.removeprefix("events/")) > released for ref in refs)
+    assert _approve(it)["executing"] is True
+    assert it.suspended == 2
