@@ -1781,6 +1781,61 @@ def test_integration_runs_the_marked_tests_against_the_isolated_kubeconfig(
     assert not Path(env["BLADERUNNER_IT_KUBECONFIG"]).exists()  # removed with its folder
 
 
+@pytest.mark.usefixtures("cluster_tools")
+def test_the_tests_that_end_the_engine_are_a_row_of_their_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """K6 and K7: one after the other, and never among the other kind tests."""
+    monkeypatch.setattr(v, "_run", _cluster_runner(seen=[]))
+    calls: list[tuple[tuple[str, ...], float]] = []
+    ran = junit(3)
+
+    def fake_pytest(module: str, *args: str, timeout: float = 0, env: dict[str, str]) -> object:
+        calls.append((args, timeout))
+        report = next(a.split("=", 1)[1] for a in args if a.startswith("--junitxml="))
+        Path(report).write_text(ran, encoding="utf-8")
+        return proc(0)
+
+    monkeypatch.setattr(v, "run_module", fake_pytest)
+    result = v.engine_death_check()
+    assert (result.name, result.status) == ("engine death", Status.PASS)
+    ((args, timeout),) = calls
+    assert args[:2] == ("-m", "engine_death") and timeout == v.ENGINE_DEATH_TIMEOUT_S
+    assert not [a for a in args if a == "-n" or "xdist" in a]
+    ran = junit(3, skipped=3)
+    assert v.engine_death_check().status is Status.NOT_RUN
+
+
+def test_the_engine_death_row_is_not_run_without_the_cluster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: None)
+    monkeypatch.setattr(v, "run_module", _no_pytest)
+    result = v.engine_death_check()
+    assert (result.name, result.status) == ("engine death", Status.NOT_RUN)
+
+
+@pytest.mark.parametrize("option", ["--require-integration", "--integration-only"])
+@pytest.mark.parametrize(
+    ("status", "expected"), [(Status.PASS, 0), (Status.NOT_RUN, 1), (Status.FAIL, 1)]
+)
+def test_the_gate_does_not_pass_without_the_engine_death_row(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+    status: Status,
+    expected: int,
+) -> None:
+    _stub_gate(monkeypatch)
+    passed = v.Result("integration", Status.PASS, "3 passed")
+    monkeypatch.setattr(v, "integration_check", lambda: passed)
+    monkeypatch.setattr(v, "cluster_demo_check", lambda: v.Result("demo", Status.PASS, "cluster"))
+    monkeypatch.setattr(v, "engine_death_check", lambda: v.Result("engine death", status, "x"))
+    assert v.main([option]) == expected
+    out = capsys.readouterr().out
+    assert re.search(rf"^engine death\s+{status.value}", out, re.MULTILINE)
+
+
 @pytest.mark.parametrize(
     ("code", "report", "expected"),
     [
@@ -1805,6 +1860,7 @@ def _stub_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(v, "gate_tools_check", lambda: v.Result("gate tools", Status.PASS, "ok"))
     monkeypatch.setattr(v, "_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
     monkeypatch.setattr(v, "cluster_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "engine_death_check", lambda: v.Result("engine death", Status.PASS, "3"))
     monkeypatch.setattr(v, "_bandit_check", lambda: v.Result("bandit", Status.PASS, "ok"))
     monkeypatch.setattr(
         v, "suppressions_check", lambda: v.Result("suppressions", Status.PASS, "ok")
@@ -1844,7 +1900,8 @@ def test_integration_tests_are_deselected_by_default() -> None:
     config = tomllib.loads((v.ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     pytest_config = config["tool"]["pytest"]["ini_options"]
     assert any(m.startswith("integration:") for m in pytest_config["markers"])
-    deselected = "not integration and not cchia_on and not cchia_turn_off"
+    assert any(m.startswith("engine_death:") for m in pytest_config["markers"])
+    deselected = "not integration and not engine_death and not cchia_on and not cchia_turn_off"
     assert pytest_config["addopts"] == ["-m", deselected]
 
 
@@ -1919,14 +1976,16 @@ def test_integration_only_runs_the_cluster_demo_row(
     passed = v.Result("integration", Status.PASS, "3 passed")
     monkeypatch.setattr(v, "integration_check", integration(passed))
     monkeypatch.setattr(v, "cluster_demo_check", demo(v.Result("demo", Status.PASS, "cluster")))
+    died = v.Result("engine death", Status.PASS, "3 passed")
+    monkeypatch.setattr(v, "engine_death_check", lambda: order.append("engine death") or died)
     assert v.main(["--integration-only"]) == 0
-    assert order == ["integration", "demo"]
+    assert order == ["integration", "engine death", "demo"]
     rows = [
         line.split()[0]
         for line in capsys.readouterr().out.splitlines()
-        if line[:5] in ("integ", "demo ")
+        if line[:5] in ("integ", "engin", "demo ")
     ]
-    assert rows == ["integration", "demo"]
+    assert rows == ["integration", "engine", "demo"]
     monkeypatch.setattr(v, "cluster_demo_check", demo(v._not_run("demo", "no cluster")))
     assert v.main(["--integration-only"]) == 1
     monkeypatch.setattr(v, "cluster_demo_check", demo(v.Result("demo", Status.PASS, "cluster")))
