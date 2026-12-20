@@ -751,6 +751,17 @@ def test_after_a_signed_release_rungs_1_and_2_need_a_signature(rung: int) -> Non
     assert (signed.outcome, signed.requires_signature) == (Outcome.EXECUTE, True)
 
 
+@pytest.mark.parametrize("rung", [1, 2])
+def test_what_the_policy_is_done_running_needs_a_signature(rung: int) -> None:
+    asked, ladder = proposal(rung=rung), LadderState(rung - 1, None)
+    over = session(automatic_over=True)
+    decision = evaluate(asked, ladder, over, POLICY, (), NOW, MONO)
+    assert (decision.outcome, decision.requires_signature) == (Outcome.PROPOSE_ONLY, True)
+    assert decision.reasons == ("signature_required_after_failure", "signature_missing")
+    signed = evaluate(asked, ladder, over, POLICY, (approval(asked, "carol@security"),), NOW, MONO)
+    assert (signed.outcome, signed.requires_signature) == (Outcome.EXECUTE, True)
+
+
 def test_a_release_changes_nothing_of_what_was_already_signed() -> None:
     asked = skipping(3)
     stopped = session(automatic_stopped=True)

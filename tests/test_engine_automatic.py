@@ -445,6 +445,137 @@ def test_before_a_release_a_signature_starts_nothing_a_second_time(make: Make) -
     assert it.suspended == 1
 
 
+# --- when the engine is done trying: a signature contains -------------------------------------
+
+FAILED = "signature_required_after_failure"
+
+
+def _once_by_signature(it: Contain, before: int) -> None:
+    """The open proposal asks for a signature, one runs it once, and the next is automatic."""
+    session = it.hunt.session
+    assert session.state is State.PROPOSAL
+    assert it.status()["automatic"] == FAILED
+    for _ in range(3):
+        it.turn()
+    assert it.suspended == before  # never by itself again
+    answer = _approve(it)
+    assert (answer["outcome"], answer["executing"]) == ("execute", True)
+    assert it.suspended == before + 1
+    assert session.state is State.OBSERVING
+    assert it.status()["automatic"] == "on"
+
+
+def test_when_the_tries_run_out_a_signature_contains(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The API did not answer for some seconds right after the promotion."""
+    it = make()
+    it.detected()
+    real, down = it.rig.resolver.current_uid, [True]
+
+    def unstable(target: Any) -> str | None:
+        if down[0] and it.hunt.session.mode.value == "enforce":
+            raise OSError("the API did not answer")
+        return real(target)
+
+    monkeypatch.setattr(it.rig.resolver, "current_uid", unstable)
+    it.promote()
+    for _ in range(operator.MAX_AUTOMATIC_TRIES - 2):
+        it.turn()
+    assert it.status()["automatic"] == "on"  # it still tries
+    assert it.events("automatic_over") == []
+    for _ in range(4):
+        it.turn()
+    assert [e["reason"] for e in it.events("automatic_over")] == ["target_unresolved"]
+    down[0] = False
+    _once_by_signature(it, 0)
+
+
+def test_when_the_proposal_cannot_be_decided_a_signature_contains(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    it = make()
+    it.detected()
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError
+
+    with monkeypatch.context() as patched:
+        patched.setattr(PolicyEngine, "decide", broken)
+        it.promote()
+        for _ in range(operator.MAX_AUTOMATIC_TRIES):
+            it.turn()
+    assert [e["reason"] for e in it.events("automatic_over")] == ["not_decided"]
+    _once_by_signature(it, 0)
+
+
+def test_when_the_actuator_failed_with_nothing_written_a_signature_contains(make: Make) -> None:
+    it = make()
+    spy = it.rig.spies[ActionName.SUSPEND]
+    real = spy._apply
+
+    def unreachable(order: ActionOrder) -> ActionResult:
+        spy.calls.append(("apply", order))
+        return ActionResult(order.decision_id, ActionName.SUSPEND, False, "api_unreachable", ())
+
+    spy._apply = unreachable
+    it.detected()
+    it.promote()
+    spy._apply = real
+    _once_by_signature(it, 1)
+
+
+def test_when_the_containment_did_not_hold_a_signature_contains(make: Make) -> None:
+    checker = FakeContainmentChecker(held=False)
+    it = make(checker=checker)
+    it.detected()
+    it.promote()
+    checker.held = True
+    _once_by_signature(it, 1)
+
+
+def test_a_signed_try_that_is_refused_can_be_signed_again(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    it = make(checker=(checker := FakeContainmentChecker(held=False)))
+    it.detected()
+    it.promote()
+    checker.held = True
+    with monkeypatch.context() as patched:
+
+        def refuse(self: PolicyEngine, *args: Any, **kwargs: Any) -> ActionResult:
+            raise DecisionRefused("regrant_in_progress")
+
+        patched.setattr(PolicyEngine, "execute", refuse)
+        assert _approve(it)["executing"] is True
+    assert it.suspended == 1
+    _once_by_signature(it, 1)
+
+
+def test_an_execute_that_does_not_execute_says_why(make: Make) -> None:
+    jobs = Jobs()
+    it = make(run=jobs)
+    it.detected()
+    it.promote()
+    answer = _approve(it)
+    assert (answer["outcome"], answer["executing"]) == ("execute", False)
+    assert answer["not_executing"] == "run_by_policy"
+    jobs.run()
+    assert it.suspended == 1
+
+
+def test_without_the_contain_grant_a_signature_is_the_way_and_its_answer_says_it(
+    make: Make,
+) -> None:
+    it = make(granted=lambda action: (False, "no"))
+    it.detected()
+    it.promote()
+    it.turn()
+    assert it.status()["automatic"] == "contain_not_granted"
+    assert [e["reason"] for e in it.events("automatic_over")] == ["contain_not_granted"]
+    assert _approve(it)["executing"] is True  # it is tried, and the outcome says how it went
+
+
 def test_who_signs_a_promotion_sees_what_it_would_contain(make: Make) -> None:
     it = make()
     ask_promotion = {"session_id": it.id, "actor": "carol"}
