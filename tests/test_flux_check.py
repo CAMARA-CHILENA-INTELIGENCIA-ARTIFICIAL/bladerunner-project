@@ -18,6 +18,7 @@ import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -45,7 +46,7 @@ def test_every_image_is_rendered_by_the_digest_of_the_pins() -> None:
         if pin.startswith(("ghcr.io/fluxcd/", "registry:"))
     }
     assert len(wanted) == 3
-    assert set(re.findall(r"^\s*(?:- )?image: (\S+)", done.stdout, re.M)) == wanted
+    assert set(re.findall(r"^\s*(?:- )?image: (\S+)", done.stdout, re.MULTILINE)) == wanted
     assert f"name: {flux_kind.NAMESPACE}\n" in done.stdout and "spike-registry" not in done.stdout
 
 
@@ -76,7 +77,7 @@ def test_the_artifact_holds_the_objects_and_is_the_same_each_time() -> None:
 
 
 class _Registry(BaseHTTPRequestHandler):
-    stored: dict[str, bytes] = {}
+    stored: ClassVar[dict[str, bytes]] = {}
     status = 201
 
     def log_message(self, *args: object) -> None:
