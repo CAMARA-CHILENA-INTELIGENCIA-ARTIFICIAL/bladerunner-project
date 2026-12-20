@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""The local cluster demo of phase M1-C (F1): run ``examples/cluster_session_demo.md``.
+"""The demos on the local cluster: run ``examples/cluster_session_demo.md`` (six steps), or with
+``--doc examples/arena_demo.md`` the arena's (TASK-027, seven steps).
 
-The document holds a setup block and the six steps of the phase opening, each a block of bash
+A document holds a setup block and its steps, each a block of bash
 between ``<!-- demo:setup -->`` or ``<!-- demo:step N -->`` and ``<!-- demo:end -->``. This
 script runs them as written, in order, in one bash (Git Bash on Windows, bash on Linux and WSL)
 with ``set -euo pipefail``, and prints each step's commands and then their output. It stops at
 the first command that fails and exits non-zero (fail closed): after a failure it aborts the
-demo's session if one was opened and scales the control plane back up if the runbook ran.
+demo's session if one was opened and scales the control plane back up if the runbook ran. After
+the arena's it also deletes the session's isolation policy and takes the arena down.
 
 Exit codes: 0 every step passed; 1 a step failed; 3 NOT RUN (``--require-cluster`` and no
 reachable ``kind-bladerunner``, or no bash). The gate (``scripts/verify.py
@@ -15,6 +17,8 @@ reachable ``kind-bladerunner``, or no bash). The gate (``scripts/verify.py
 
 Options:
 
+* ``--doc FILE``: which document, one of those two and no other: its blocks run as the cluster's
+  administrator.
 * ``--deploy``: run ``bash deploy/kind/up.sh`` first (rebuild and redeploy an existing cluster).
 * ``--recreate``: delete ``kind-bladerunner`` (``bash deploy/kind/down.sh``) and create it again
   from scratch. Nothing is ever deleted without it.
@@ -37,19 +41,46 @@ import tempfile
 import threading
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "examples" / "cluster_session_demo.md"
 STEPS = ("1", "2", "3", "4", "5", "6")
-PASSED = "cluster demo: PASS (6 steps)"
 FAILED = 1
 NOT_RUN = 3
 TIMEOUT_S = 1800  # the whole demo; each kubectl wait has its own, shorter timeout
 STEP_TIMEOUT_S = 900.0  # one step (the setup's redeploy is the longest): a hung one is killed
+CALICO_POLICIES = "networkpolicies.crd.projectcalico.org"
 DEPLOYMENTS = ("bladerunner-controller", "bladerunner-granter", "bladerunner-actuator")
+
+
+@dataclass(frozen=True)
+class Document:
+    """A demo: its steps, and those in which its session may be open. ``arena``: it mounts the
+    arena, and a failure may leave a containment, which an abort does not undo."""
+
+    path: Path
+    name: str
+    steps: tuple[str, ...]
+    in_session: tuple[str, ...]
+    arena: bool = False
+
+    @property
+    def passed(self) -> str:
+        return f"{self.name}: PASS ({len(self.steps)} steps)"
+
+
+CLUSTER = Document(DOC, "cluster demo", STEPS, ("3", "4", "5"))
+ARENA = Document(
+    ROOT / "examples" / "arena_demo.md",
+    "arena demo",
+    ("1", "2", "3", "4", "5", "6", "7"),
+    ("2", "3", "4", "5", "6"),
+    arena=True,
+)
+PASSED = CLUSTER.passed
 
 _REGION = re.compile(r"<!-- demo:(setup|step (\d+)) -->(.*?)<!-- demo:end -->", re.DOTALL)
 _FENCE = re.compile(r"```bash\n(.*?)```", re.DOTALL)
@@ -110,13 +141,14 @@ def _defined(code: str) -> set[str]:
     return names
 
 
-def check(found: Sequence[Block]) -> list[str]:
-    """What keeps the document from running as written: blocks that are not the setup and the
-    six steps in order, or a command problem (``command_problems``)."""
+def check(found: Sequence[Block], document: Document = CLUSTER) -> list[str]:
+    """What keeps the document from running as written: blocks that are not the setup and its
+    steps in order, or a command problem (``command_problems``)."""
     labels = [b.label for b in found]
     problems = []
-    if labels != ["setup", *STEPS]:
-        problems.append(f"the blocks are {labels}, not setup and steps 1 to 6 in order")
+    if labels != ["setup", *document.steps]:
+        last = document.steps[-1]
+        problems.append(f"the blocks are {labels}, not setup and steps 1 to {last} in order")
     return problems + command_problems(found)
 
 
@@ -136,7 +168,7 @@ def command_problems(found: Sequence[Block]) -> list[str]:
     return problems
 
 
-def compose(found: Sequence[Block]) -> str:
+def compose(found: Sequence[Block], document: Document = CLUSTER) -> str:
     """One bash script: each block after a banner and its own commands, as written."""
     parts = ["set -euo pipefail"]
     for block in found:
@@ -150,7 +182,7 @@ def compose(found: Sequence[Block]) -> str:
             "echo '--- output'",
             block.code.rstrip("\n"),
         ]
-    parts.append(f"printf '\\n%s\\n' {shlex.quote(PASSED)}")
+    parts.append(f"printf '\\n%s\\n' {shlex.quote(document.passed)}")
     return "\n".join(parts) + "\n"
 
 
@@ -190,6 +222,8 @@ def run(script: str, *, bash: str, out: Writer, cwd: Path = ROOT) -> tuple[int, 
         proc = subprocess.Popen(  # nosec B603 - bash on the demo's own blocks, fixed argv
             [bash, path.as_posix()],
             cwd=cwd,
+            # The blocks and deploy/kind take this interpreter, which has bladerunner.
+            env={"PYTHON": sys.executable, **os.environ},
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -268,18 +302,28 @@ def _kill_tree(pid: int) -> None:
 
 
 def session_of(output: str) -> str | None:
-    """The session the demo opened (step 3 prints ``session: hs-...``), if any."""
+    """The last session the demo opened (its step prints ``session: hs-...``), if any."""
     found = _SESSION.findall(output)
     return found[-1] if found else None
 
 
-def cleanup(setup: Block, session_id: str | None, last: str | None) -> str:
-    """After a failure: the bash that aborts the demo's session (if step 3 opened one) and, if the
-    runbook ran (step 6), scales the control plane back up. Empty when there is nothing to do."""
+def cleanup(
+    setup: Block, session_id: str | None, last: str | None, document: Document = CLUSTER
+) -> str:
+    """After a failure: the bash that aborts the demo's session (if a step opened one) and, if the
+    runbook ran (the last step), scales the control plane back up. The arena is taken down, with
+    what its session may have contained. Empty when there is nothing to do."""
     commands = []
-    if session_id is not None and last in ("3", "4", "5"):
+    if session_id is not None and last in document.in_session:
         commands.append(f"ctl hunt abort {session_id} --actor demo-operator || true")
-    if last == "6":
+        if document.arena:  # its name is k8s.session_rbac.isolation_name's
+            commands.append(
+                f"kubectl -n agents delete {CALICO_POLICIES} br-{session_id}-isolate"
+                " --ignore-not-found || true"
+            )
+    if document.arena and last in document.steps:
+        commands.append("bash deploy/kind/arena.sh down || true")
+    if last == document.steps[-1]:
         for name in DEPLOYMENTS:
             commands.append(
                 f"kubectl -n bladerunner-system scale deployment {name} --replicas=1 || true"
@@ -340,7 +384,10 @@ def _prelude(args: argparse.Namespace) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the local cluster demo (M1-C, F1).")
+    parser = argparse.ArgumentParser(description="Run a demo on the local cluster.")
+    parser.add_argument(
+        "--doc", type=Path, help="the demo to run (default: examples/cluster_session_demo.md)"
+    )
     parser.add_argument("--deploy", action="store_true", help="run deploy/kind/up.sh first")
     parser.add_argument(
         "--recreate", action="store_true", help="delete kind-bladerunner and create it again"
@@ -354,18 +401,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.recreate and args.require_cluster:
         parser.error("--recreate deletes the cluster: it does not go with --require-cluster")
+    document = replace(CLUSTER, path=DOC)
+    if args.doc is not None:
+        asked = (ROOT / args.doc).resolve()
+        known = [one for one in (document, ARENA) if one.path.resolve() == asked]
+        if not known:
+            parser.error("--doc is examples/cluster_session_demo.md or examples/arena_demo.md")
+        document = known[0]
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     saved = args.output.open("w", encoding="utf-8", newline="\n") if args.output else None
     out: Writer = _Tee(sys.stdout, saved) if saved else sys.stdout
     try:
-        return _demo(args, out)
+        return _demo(args, document, out)
     finally:
         if saved:
             saved.close()
 
 
-def _demo(args: argparse.Namespace, out: Writer) -> int:
+def _demo(args: argparse.Namespace, document: Document, out: Writer) -> int:
     bash = find_bash()
     if bash is None:
         _say(out, "NOT RUN: bash is not installed (Git Bash on Windows)")
@@ -375,22 +429,22 @@ def _demo(args: argparse.Namespace, out: Writer) -> int:
         if problem:
             _say(out, f"NOT RUN: {problem}")
             return NOT_RUN
-    found = blocks(DOC.read_text(encoding="utf-8"))
-    problems = check(found)
+    found = blocks(document.path.read_text(encoding="utf-8"))
+    problems = check(found, document)
     if problems:
         _say(out, "the demo document does not run as written:\n" + "\n".join(problems))
         return FAILED
     prelude = _prelude(args)
     if prelude:
         found = [found[0], Block("prelude", "the options' commands", prelude), *found[1:]]
-    _say(out, f"cluster demo: {DOC.as_posix()}")
+    _say(out, f"{document.name}: {document.path.as_posix()}")
     buffer = _Capture(out)
-    code, last = run(compose(found), bash=bash, out=buffer)
+    code, last = run(compose(found, document), bash=bash, out=buffer)
     if code == 0:
         return 0
     where = f"step {last}" if last and last.isdigit() else str(last)
-    _say(out, f"\ncluster demo: FAILED at {where}")
-    undo = cleanup(found[0], session_of(buffer.text()), last)
+    _say(out, f"\n{document.name}: FAILED at {where}")
+    undo = cleanup(found[0], session_of(buffer.text()), last, document)
     if undo:
         _say(out, "--- cleaning up after the failure")
         run(undo, bash=bash, out=out)
