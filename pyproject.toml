@@ -77,10 +77,11 @@ markers = [
     "e2e: test end-to-end (lento, lanza subprocesos)",
     "docker: builds a real image; skipped when Docker is not available",
     "integration: needs the kind-bladerunner cluster (deploy/kind/up.sh); run with -m integration",
+    "engine_death: kind tests that end the engine, a row of the gate of their own; run with -m engine_death, after the others",
     "cchia_on: kind tests that need CCHIA turned on (CCHIA=on bash deploy/kind/up.sh); not in the gate",
     "cchia_turn_off: the kind test that turns CCHIA off again (changes the deployment); not in the gate",
 ]
-addopts = ["-m", "not integration and not cchia_on and not cchia_turn_off"]
+addopts = ["-m", "not integration and not engine_death and not cchia_on and not cchia_turn_off"]
 
 [[tool.mypy.overrides]]
 module = [
