@@ -12,26 +12,35 @@ heartbeats as the session stored them (``hunt.heartbeats``). Each is
   either of the other two: absence of data is no evidence, not "clean".
 
 ``judge_isolation``: the target runs under its uid with the session's label, and the session's
-policy is the order's. What held is named ``isolation_policy_in_place``: the policy is there, not
-"no traffic" (``ESTABLISHED``). A target that is gone or does not run is ``pod_replaced_isolated``,
-``pod_replaced_not_isolated`` or ``target_lost``, never held.
+policy is the order's, and no policy of the namespace evaluated before it may let traffic through
+(``earlier_policy_present``: ``unverified``, since nobody reads what it lets through). What held is
+named ``isolation_policy_in_place``: the policy is there, not "no traffic" (``ESTABLISHED``). A
+target that is gone or does not run is ``pod_replaced_isolated``, ``pod_replaced_not_isolated`` or
+``target_lost``, never held. The other pods of its ReplicaSet do not count while it lives.
 
 ``judge_suspension``: the pod shares its process namespace; the session's last stopper ended as a
 stop, at a known time, and no resume came after; no container restarted since; and the sensor that
-runs in that very pod, which was scanning before the stop, has ``CONFIRMING_BEATS`` whole scans
-that began a second or more after it (the kubelet's times are whole seconds, rounded down), all
-with nothing running and the same ``still_since`` and ``still_breaks``, and the last heartbeat is
-one of them and is not older than ``BEAT_FRESH_S``. A ``still_since`` from before the stop counts
-only if a stored heartbeat from before it shows the same ``still_since`` and ``still_breaks``, or
-if it is the baseline of a check that held: otherwise nobody knows whether something ran between.
-Something that ran is ``not_held``, also when the rest is missing: a whole scan after the stop that
-found the pod not still (its ``still_problem``), or a ``still_breaks`` that grew, which a partial
-scan shows too. The codes are ``ran_<the sensor's code>`` and ``ran_and_stopped_again``.
+runs in that very pod, which was scanning before the stop, has ``CONFIRMING_BEATS`` different
+whole scans (a heartbeat stored twice is one) that began a second or more after it (the kubelet's
+times are whole seconds, rounded down), all with nothing running and the same ``still_since`` and
+``still_breaks``, and the last heartbeat is one of them and is not older than ``BEAT_FRESH_S``. A
+``still_since`` from before the stop counts only if a stored heartbeat from before it shows the same
+``still_since`` and ``still_breaks``: otherwise nobody knows whether something ran between. One from
+after it counts only if ``still_breaks`` did not grow since the last heartbeat from before: in that
+second nobody can say whether the break came after the stop (``break_order_unknown``, until another
+stop).
+
+Something that ran is ``not_held``: a whole scan after the stop that found the pod not still (its
+``still_problem``), or a ``still_breaks`` that grew, which a partial scan shows too. From a check
+that held on (its ``Baseline``), that is judged on the heartbeats alone, also without a reading of
+the granter or with another stopper that did not end well. A stopper of ours that comes later is
+something that ran, too: the stillness that held is over, and only its own verification says that
+there is another. The codes are ``ran_<the sensor's code>`` and ``ran_and_stopped_again``.
 
 ``GranterChecker`` asks until it can answer or its time is over (``SUSPENSION_WAIT_S``: two
 heartbeats, 30 s apart, after the stop, and the slack of a scan and a log read), on the caller's
 thread and with no lock: an abort, the TTL and the other sessions go on. Each turn reads again, so
-what it answers is never older than its last turn."""
+what it answers is never older than its last turn, and one reading that fails is asked again."""
 
 from __future__ import annotations
 
@@ -53,6 +62,7 @@ from bladerunner.policy.containment import (
     NO_STOPPER,
     OPEN,
     RUNNING,
+    UNREAD,
     Reading,
 )
 from bladerunner.policy.suspension import SCALE_NOT_PINNED
@@ -71,6 +81,8 @@ TARGET_LOST: Final = "target_lost"
 LABEL_MISSING: Final = "quarantine_label_missing"
 POLICY_MISSING: Final = "isolation_policy_missing"
 POLICY_DIFFERS: Final = "isolation_policy_differs"
+EARLIER_POLICY: Final = "earlier_policy_present"
+EARLIER_UNREAD: Final = "earlier_policies_unread"
 APPLIED_NOTHING: Final = "action_applied_nothing"
 NO_CHECK: Final = "no_check_for_this_action"
 # The suspension.
@@ -78,6 +90,7 @@ NOTHING_RAN: Final = "nothing_ran_since"
 RAN: Final = "ran_"  # and the sensor's code
 RAN_AGAIN: Final = "ran_and_stopped_again"
 CONTAINER_RESTARTED: Final = "container_restarted"
+RESTART_UNKNOWN: Final = "container_start_unknown"
 TARGET_NOT_RUNNING: Final = "target_not_running"
 NOT_SHARED: Final = "process_namespace_not_shared"
 STOPPER_NOT_FOUND: Final = "stopper_not_found"
@@ -94,6 +107,8 @@ BEAT_EARLY: Final = "no_scan_since_the_stop"
 SCAN_PARTIAL: Final = "scan_partial"
 SENSOR_LATE: Final = "sensor_started_after_the_stop"
 BASELINE_UNKNOWN: Final = "baseline_unknown"
+BREAK_ORDER: Final = "break_order_unknown"
+SCALE_PIN_UNREAD: Final = "scale_pin_unread"
 SENSOR_CHANGED: Final = "sensor_changed"
 NOT_CONFIRMED: Final = "one_heartbeat_only"
 # A checker that did not answer.
@@ -118,13 +133,14 @@ _FINAL: Final = frozenset(
         NO_SENSOR,
         SENSOR_LATE,
         BASELINE_UNKNOWN,
+        BREAK_ORDER,
         SENSOR_CHANGED,
         SCALE_NOT_PINNED,
     }
 )
 
 SUSPENSION_WAIT_S: Final = 80.0
-ISOLATION_WAIT_S: Final = 20.0  # for a granter that does not answer, or for the replacement pod
+REPLACEMENT_WAIT_S: Final = 20.0  # for the pod that replaces the target, from when it went
 POLL_S: Final = 2.0
 READ_TIMEOUT_S: Final = 5.0
 
@@ -200,15 +216,19 @@ def judge_isolation(reading: Reading | None, code: str) -> Answer:
     if reading is None:
         return Answer(UNVERIFIED, code)
     if reading.target != RUNNING:
-        if not reading.others:
-            return Answer(NOT_HELD, TARGET_LOST)
-        covered = reading.others_open == 0
-        return Answer(NOT_HELD, POD_REPLACED_ISOLATED if covered else POD_REPLACED_NOT_ISOLATED)
+        if reading.others_open:
+            return Answer(NOT_HELD, POD_REPLACED_NOT_ISOLATED)
+        covered = reading.others > 0 and reading.others_known
+        return Answer(NOT_HELD, POD_REPLACED_ISOLATED if covered else TARGET_LOST)
     if reading.policy != IN_PLACE:
         missing = reading.policy == MISSING
         return Answer(NOT_HELD, POLICY_MISSING if missing else POLICY_DIFFERS)
     if not reading.labelled:
         return Answer(NOT_HELD, LABEL_MISSING)
+    if not reading.earlier_known:
+        return Answer(UNVERIFIED, EARLIER_UNREAD)
+    if reading.earlier_open:
+        return Answer(UNVERIFIED, EARLIER_POLICY)
     return Answer(HELD, ISOLATION_POLICY_IN_PLACE)
 
 
@@ -221,6 +241,10 @@ def judge_suspension(
 ) -> tuple[Answer, Baseline | None]:
     """The suspension, and its baseline if it held. ``baseline``: that of an earlier check that
     held, which a later one goes on from. See the module."""
+    if baseline is not None:
+        ran = _ran_since(beats, baseline)
+        if ran is not None:
+            return Answer(NOT_HELD, ran), None
     if reading is None:
         return Answer(UNVERIFIED, NOT_CHECKED), None
     doubt = _unjudgeable(reading)
@@ -229,9 +253,10 @@ def judge_suspension(
     after = float(reading.stopper_finished) + 1.0
     if reading.restarted:
         return Answer(NOT_HELD, CONTAINER_RESTARTED), None
-    ran = _ran(beats, after, baseline)
-    if ran is not None:
-        return Answer(NOT_HELD, ran), None
+    if baseline is None:
+        ran = _ran(beats, after)
+        if ran is not None:
+            return Answer(NOT_HELD, ran), None
     found = _still(reading, beats, after, now_wall, now_mono, baseline)
     if isinstance(found, str):
         return Answer(UNVERIFIED, found), None
@@ -251,11 +276,19 @@ def _unjudgeable(reading: Reading) -> str | None:
     return None if reading.stopper_exit in _STOP_EXITS else STOPPER_DID_NOT_STOP
 
 
-def _ran(beats: Sequence[Beat], after: float, baseline: Baseline | None) -> str | None:
+def _ran_since(beats: Sequence[Beat], baseline: Baseline) -> str | None:
+    """What a heartbeat says ran since the stillness of ``baseline``, if any does: its own sensor's
+    counter grew, whatever the clocks say, or a scan from after it began found something running."""
+    for beat in beats:
+        own = beat.sensor == baseline.sensor
+        if beat.readable and own and beat.still_breaks > baseline.still_breaks:
+            return RAN_AGAIN if beat.still_problem is None else RAN + beat.still_problem
+    return _ran([b for b in beats if b.scan_start > baseline.still_since], 0.0)
+
+
+def _ran(beats: Sequence[Beat], after: float) -> str | None:
     """What a heartbeat says ran after the stop, if any does. Each sensor's counter is its own."""
     breaks: dict[str | None, int] = {}
-    if baseline is not None:
-        breaks[baseline.sensor] = baseline.still_breaks
     for beat in beats:
         if not beat.readable or beat.scan_start < after:
             continue
@@ -279,6 +312,10 @@ def _still(
         return RESUMED
     if reading.hpa_pin == OPEN:
         return SCALE_NOT_PINNED
+    if reading.hpa_pin == UNREAD:
+        return SCALE_PIN_UNREAD
+    if reading.restart_unknown:
+        return RESTART_UNKNOWN
     if reading.sensor is None:
         return NO_SENSOR
     if baseline is not None and baseline.sensor != reading.sensor:
@@ -298,9 +335,11 @@ def _still(
             return SENSOR_LATE
         if since < after and not any(beat in same for beat in before):
             return BASELINE_UNKNOWN
+        if breaks > max(before, key=lambda beat: beat.scan_start).still_breaks:
+            return BREAK_ORDER
     elif (since, breaks) != (baseline.still_since, baseline.still_breaks):
         return BASELINE_UNKNOWN
-    if sum(beat.scan_start >= after for beat in same) < CONFIRMING_BEATS:
+    if len({beat.scan_start for beat in same if beat.scan_start >= after}) < CONFIRMING_BEATS:
         return NOT_CONFIRMED
     return Baseline(reading.sensor, since, breaks)
 
@@ -330,7 +369,7 @@ class GranterChecker:
         clock: Clock,
         *,
         suspension_wait_s: float = SUSPENSION_WAIT_S,
-        isolation_wait_s: float = ISOLATION_WAIT_S,
+        replacement_wait_s: float = REPLACEMENT_WAIT_S,
         poll_s: float = POLL_S,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -338,7 +377,7 @@ class GranterChecker:
             raise TypeError("reader must have read_containment")
         self._reader = reader
         self._clock = clock
-        self._isolation_wait_s = isolation_wait_s
+        self._replacement_wait_s = replacement_wait_s
         self._suspension_wait_s = suspension_wait_s
         self._poll_s = poll_s
         self._sleep = sleep
@@ -347,23 +386,33 @@ class GranterChecker:
         """Ask until both answers are final or the time is over; what is unknown then is
         ``unverified``."""
         began = self._clock.monotonic()
+        lost_at: float | None = None  # since when the isolation does not hold
         while True:
             found = self.look(question)
-            waited = self._clock.monotonic() - began
-            if not self._worth_waiting(found, waited) or question.stopped():
+            now = self._clock.monotonic()
+            if found.isolation.state != NOT_HELD:
+                lost_at = None
+            elif lost_at is None:
+                lost_at = now
+            over = now - began >= self._suspension_wait_s or question.stopped()
+            if over or not self._worth_waiting(found, now - (now if lost_at is None else lost_at)):
                 return found
             self._sleep(self._poll_s)
 
-    def _worth_waiting(self, found: ContainmentCheck, waited: float) -> bool:
+    def _worth_waiting(self, found: ContainmentCheck, lost_for: float) -> bool:
+        """Whether another turn may answer what this one did not: a reading that failed, the pod
+        that replaces the target, or the next heartbeat."""
         isolation, suspension = found.isolation, found.suspension
-        if isolation.code == NO_CHECK:
-            return False
-        if isolation.state != HELD:
+        if isolation.state == UNVERIFIED:
+            return isolation.code not in (NO_CHECK, EARLIER_POLICY)
+        if isolation.state == NOT_HELD:
             coming = isolation.code in (TARGET_LOST, POD_REPLACED_NOT_ISOLATED)
-            return waited < self._isolation_wait_s and (isolation.state == UNVERIFIED or coming)
-        if suspension is None or suspension.state != UNVERIFIED or suspension.code in _FINAL:
-            return False
-        return waited < self._suspension_wait_s
+            return coming and lost_for < self._replacement_wait_s
+        return (
+            suspension is not None
+            and suspension.state == UNVERIFIED
+            and suspension.code not in _FINAL
+        )
 
     def look(
         self, question: ContainmentQuestion, baseline: Baseline | None = None

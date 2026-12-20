@@ -260,6 +260,7 @@ class Operations:
             "expires_at": session.expires_at.isoformat(),
             "policy_version": info.policy_version,
             "proposal_id": None if proposal is None else proposal.proposal_id,
+            "containment": session.containment,
             "outcomes": outcomes,
         }
 
@@ -441,6 +442,9 @@ class Operations:
         )
         return {
             "proposal": record.model_dump(mode="json"),
+            # A loss does not lower the ladder: whoever signs the next rung is shown it, and the
+            # checkpoint they sign comes after it in the evidence.
+            "containment": session.containment,
             "checkpoint_seq": checkpoint.seq,
             "request": data.decode("ascii"),
         }

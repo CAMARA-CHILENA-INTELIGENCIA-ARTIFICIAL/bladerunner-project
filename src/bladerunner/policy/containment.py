@@ -31,6 +31,7 @@ LIVE: Final = "live"
 # A pin of an object of the scope (GONE if it is no longer there under its uid).
 PINNED: Final = "pinned"
 OPEN: Final = "open"
+UNREAD: Final = "unread"  # the list that would say it did not fit
 
 MAX_NAMES: Final = 5  # names answered of each list; the counts are whole
 _MAX_COUNT: Final = 10_000
@@ -41,7 +42,7 @@ _SENSOR: Final = re.compile(r"^br-sensor-hs-[0-9a-f]{16}(-[1-9])?$")
 _TARGETS: Final = frozenset({RUNNING, ENDED, NOT_RUNNING, RECREATED, GONE})
 _POLICIES: Final = frozenset({IN_PLACE, MISSING, DIFFERS})
 _STOPPERS: Final = frozenset({NO_STOPPER, LIVE, ENDED})
-_PINS: Final = frozenset({PINNED, OPEN, GONE})
+_PINS: Final = frozenset({PINNED, OPEN, GONE, UNREAD})
 
 
 def _whole(value: object, most: int) -> bool:
@@ -62,7 +63,8 @@ def _known(value: object, values: frozenset[str]) -> bool:
 
 @dataclass(frozen=True)
 class Reading:
-    """What one ``check_containment`` found. ``ValueError`` for a field of another shape."""
+    """What one ``check_containment`` found. ``ValueError`` for a field of another shape. A fact
+    that could not be known does not take the others away: it has its own flag."""
 
     target: str
     labelled: bool  # the pod carries this session's quarantine label
@@ -70,21 +72,27 @@ class Reading:
     others: int  # the other live pods of the target's ReplicaSet (and one recreated under its name)
     others_open: int  # those the session's policy does not cover
     other_pods: tuple[str, ...]
+    others_known: bool  # False: the ReplicaSet is gone or its pods do not fit in a list
     earlier: int  # Calico policies of the namespace evaluated before ours
-    earlier_policies: tuple[str, ...]
+    earlier_policies: tuple[str, ...]  # those that may let traffic through first
+    earlier_open: int  # those that may apply to the pod and have a rule that does not only deny
+    earlier_known: bool  # False: the policies do not fit in a list, and none is counted
     shared: bool  # shareProcessNamespace: without it the sensor's count says nothing
     sensor: str | None  # the session's last running sensor container in that pod
     stopper: str
     stopper_exit: int | None  # None: no exit code could be read
     stopper_finished: int | None  # the kubelet's whole seconds, rounded down; None: not read
     resumed: bool  # a resume container may have run after the last stopper started
-    restarts: int
-    restarted: bool  # a container of the pod is not the one that ran when the stopper started
+    restarted: bool  # a container of the pod started after the stopper did
+    restart_unknown: bool  # one is not known to have run, or to have ended, before it
     deployment_pin: str | None  # None: no such object in the scope
     hpa_pin: str | None
 
     def __post_init__(self) -> None:
-        flags = (self.labelled, self.shared, self.resumed, self.restarted)
+        flags = (
+            *(self.labelled, self.shared, self.resumed, self.restarted, self.restart_unknown),
+            *(self.others_known, self.earlier_known),
+        )
         ended = self.stopper == ENDED
         ok = (
             _known(self.target, _TARGETS)
@@ -98,7 +106,8 @@ class Reading:
             and _names(self.other_pods, self.others)
             and _whole(self.earlier, _MAX_COUNT)
             and _names(self.earlier_policies, self.earlier)
-            and _whole(self.restarts, _MAX_COUNT)
+            and _whole(self.earlier_open, self.earlier)
+            and (self.earlier_known or self.earlier == 0)
             and (
                 self.sensor is None
                 or (type(self.sensor) is str and _SENSOR.fullmatch(self.sensor) is not None)

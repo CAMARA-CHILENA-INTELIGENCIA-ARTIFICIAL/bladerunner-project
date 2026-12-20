@@ -1544,7 +1544,8 @@ class PolicyEngine:
         An isolation nobody could say anything of, a checker that raised or answered something else
         and a ``NoContainmentChecker``, which is not asked, are ``containment_unverified``: the
         session stays in ``verifying`` (no rung is reached or failed, and it cannot be
-        concluded), and its verifying deadline closes it with ``unverified_action``. An action that
+        concluded), and its verifying deadline closes it with ``unverified_action``. Until then it
+        may be verified again, unless there is no checker at all. An action that
         applied nothing did not contain anything: it is not held, with no question.
         """
         session, binding = self._bound()
@@ -1708,14 +1709,14 @@ class PolicyEngine:
             check = ContainmentCheck(Answer(ANSWER_UNVERIFIED, CHECKER_ERROR))
         if question.suspension and check.suspension is None:
             check = replace(check, suspension=Answer(ANSWER_UNVERIFIED, NOT_CHECKED))
+        doubts = watch.doubts(check)
         if session.engine_stopped() or not self._undisturbed(watch):
             return
         losses = watch.losses(check)
         for loss in losses:
             self._tell(session, binding, watch, loss, check)
-        if losses:
-            watch.said(check, counted=False)
-        elif watch.changed(check):
+        says: dict[str, object] | None = None
+        if watch.changed(check, losses):
             suspension = check.suspension
             says = {
                 "isolation": check.isolation.state,
@@ -1724,10 +1725,19 @@ class PolicyEngine:
                 "lost": watch.lost,
                 **_found(check),
             }
+            if watch.last_change:
+                says["last_change"] = True
+        if says is not None or doubts != watch.doubted:
             session.engine_rechecked(
-                binding, watch.isolation.decision_id, actor=ENGINE_ACTOR, says=says
+                binding,
+                watch.isolation.decision_id,
+                actor=ENGINE_ACTOR,
+                doubts=doubts,
+                says=says,
             )
-            watch.said(check, counted=True)
+            watch.doubted = doubts
+        if losses or says is not None:
+            watch.said(check, counted=says is not None)
 
     def _tell(
         self,
@@ -1774,7 +1784,7 @@ class PolicyEngine:
                 raise DecisionRefused("not_verifiable") from exc
             except EvidenceError as exc:
                 raise DecisionRefused(SESSION_CLOSED) from exc
-            entry.verified = True  # recorded: never asked again
+            entry.verified = check is None  # with no checker there is nothing to ask again
         finally:
             with self._lock:
                 entry.verifying = False
@@ -1854,8 +1864,11 @@ def _found(check: ContainmentCheck) -> dict[str, object]:
             "others": reading.others,
             "others_open": reading.others_open,
             "other_pods": list(reading.other_pods),
+            "others_known": reading.others_known,
             "earlier": reading.earlier,
             "earlier_policies": list(reading.earlier_policies),
+            "earlier_open": reading.earlier_open,
+            "earlier_known": reading.earlier_known,
         }
     return found
 

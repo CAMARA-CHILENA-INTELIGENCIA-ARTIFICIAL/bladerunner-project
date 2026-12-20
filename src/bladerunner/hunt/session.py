@@ -846,6 +846,13 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
         return self._expires_at
 
     @property
+    def containment(self) -> list[dict[str, object]]:
+        """What the session authorized and how far each got, as ``containment_active`` would list
+        it now, with every loss and doubt of the later looks. A copy."""
+        with self._lock:
+            return [copy.deepcopy(entry) for entry in self._containment]
+
+    @property
     def current_proposal(self) -> ProposalRecord | None:
         """The proposal opened with ``open_proposal`` that has not been rejected, if any.
 

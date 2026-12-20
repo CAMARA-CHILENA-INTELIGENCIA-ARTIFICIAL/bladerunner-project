@@ -79,6 +79,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -86,7 +87,7 @@ from typing import Any, Final, Protocol
 
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, NotFound
 from bladerunner.k8s.contain_scope import ScopeRefused, resolve_scope
-from bladerunner.k8s.containment_read import ListTooLong, read_containment
+from bladerunner.k8s.containment_read import read_containment
 from bladerunner.k8s.isolation_form import decide_form
 from bladerunner.k8s.reaper import MAX_LIFETIME
 from bladerunner.k8s.receiver import (
@@ -160,6 +161,11 @@ ROLE_LIST_LIMIT: Final = 500
 NO_CONTAIN_ROLE: Final = "no_contain_role"
 CHECKED: Final = "checked"
 READ: Final = "read"
+# ``check_containment`` orders served at once. The engine waits 5 s for each and asks again, while an
+# API that hangs keeps the thread: past these, one is refused and the other handlers stay free for
+# the grants (Lb11 review M-5).
+MAX_READINGS: Final = 4
+READINGS_BUSY: Final = "readings_busy"
 # Orders that grant nothing and carry no binding expiry.
 _NO_EXPIRY: Final = frozenset({REVOKE, CHECK_ISOLATION, CHECK_CONTAINMENT})
 DONE: Final = frozenset({"granted", ALREADY_GRANTED, "regranted", "revoked"})
@@ -219,6 +225,7 @@ class Granter:
         self._client = client
         self._namespaces = namespaces
         self._clock = clock
+        self._readings = threading.BoundedSemaphore(MAX_READINGS)
         self._verifier = OrderVerifier(key, kind=KIND_GRANT, actions=GRANT_ACTIONS, clock=clock)
 
     def perform(self, envelope: bytes) -> GrantOutcome:
@@ -247,11 +254,16 @@ class Granter:
             if order.action == CHECK_ISOLATION:
                 return self._check_isolation(order)
             if order.action == CHECK_CONTAINMENT:
-                return self._check_containment(order)
+                if not self._readings.acquire(blocking=False):
+                    return GrantOutcome(False, READINGS_BUSY)
+                try:
+                    return self._check_containment(order)
+                finally:
+                    self._readings.release()
             detail = self._carry_out(order, expires_at)
         except _Malformed:
             return GrantOutcome(False, "malformed_answer")
-        except (ScopeRefused, ListTooLong) as exc:
+        except ScopeRefused as exc:
             return GrantOutcome(False, exc.reason)
         except ApiError as exc:
             return GrantOutcome(False, f"api_error_{exc.status}")

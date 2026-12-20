@@ -58,8 +58,11 @@ def _readable(fields: Mapping[str, Any]) -> bool:
         return count is None and since is None and problem is None
     if complete is not True or not _count(count):
         return False
-    # A whole scan found the pod still, since some time, or says why not.
-    return _time(since) if problem is None else since is None and type(problem) is str
+    # A whole scan found the pod still, since some time and with nothing left to stop, or says why
+    # not.
+    if problem is None:
+        return _time(since) and count == 0
+    return since is None and type(problem) is str
 
 
 def read_beat(stored: object, accepted: Mapping[str, object], now_mono: float) -> Beat:

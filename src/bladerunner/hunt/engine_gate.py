@@ -51,6 +51,9 @@ _UNVERIFIED = "unverified"
 # The phase of an action whose containment held and was lost while it was the one in force: the
 # session may go on hunting, but never close with the containment in place.
 _LOST = "lost"
+# The phase of one whose last look could not verify everything its rung says: neither held nor lost.
+# The next look may take it back; until then the session does not close as contained.
+_DOUBTED = "doubted"
 # What the narrow form does not cover (ADR-016 item 4); its event type is in ``ISOLATION_TYPES``.
 REPLACEMENT_NOT_COVERED: Final = "replacement_not_covered"
 # ``engine``: an engine with no grant sender, which declares the narrow form itself.
@@ -71,7 +74,7 @@ NO_CHECKER: Final = "no_containment_checker"
 # evaluated before the session's.
 FOUND: Final = frozenset(
     {"isolation_code", "notes", "others", "others_open", "other_pods"}
-    | {"earlier", "earlier_policies"}
+    | {"others_known", "earlier", "earlier_policies", "earlier_open", "earlier_known"}
 )
 # The parts of a containment that can be lost: ``policy.watch``, which a test keeps equal.
 LOST_PARTS: Final = frozenset({"isolation", "suspension", "pin"})
@@ -393,7 +396,8 @@ class _EngineGate:
         """Write ``containment_unverified`` for the action of ``decision``, which finished, when
         nobody could say whether it holds: there is no containment checker, or it did not get its
         isolation read (``reason``). The session stays in ``verifying``: nothing is reached
-        or failed, and its verifying deadline closes it with ``unverified_action``."""
+        or failed, and its verifying deadline closes it with ``unverified_action``. A later
+        verification of the same action may still say one or the other."""
         _session._require_text("actor", actor)
         actor = _session._recordable(actor)
         if type(reason) is not str or not _session._CODE.fullmatch(reason):
@@ -440,15 +444,30 @@ class _EngineGate:
         return self._engine_step(lambda: self._engine_lost(binding, decision_id, actor, lost))
 
     def engine_rechecked(
-        self, binding: EngineBinding, decision_id: str, *, actor: str, says: Mapping[str, object]
+        self,
+        binding: EngineBinding,
+        decision_id: str,
+        *,
+        actor: str,
+        doubts: frozenset[str],
+        says: Mapping[str, object] | None,
     ) -> State:
-        """Write ``containment_rechecked``: what a later look at the containment of
-        ``decision_id`` can say now (``says``, plain JSON), which is not what was last written. It
-        moves nothing, and it is no second verification of the decision."""
+        """Take what a later look at the containment of ``decision_id`` could not verify
+        (``doubts``, of ``LOST_PARTS``): what rests on those parts is ``unverified`` in
+        ``containment_active``, with them as its ``doubt``, and the session cannot conclude on it,
+        until a look without that doubt. ``says`` (plain JSON) is written as
+        ``containment_rechecked``; None when nothing changed since the last one written. It is no
+        second verification of the decision, and the state and the ladder do not move."""
         _session._require_text("actor", actor)
         actor = _session._recordable(actor)
-        plain = cast("dict[str, object]", _session._plain_json(dict(says), "says"))
-        return self._engine_step(lambda: self._engine_rechecked(binding, decision_id, actor, plain))
+        if not doubts <= LOST_PARTS:
+            raise ValueError("unknown part of a containment")
+        plain = None
+        if says is not None:
+            plain = cast("dict[str, object]", _session._plain_json(dict(says), "says"))
+        return self._engine_step(
+            lambda: self._engine_rechecked(binding, decision_id, actor, doubts, plain)
+        )
 
     def engine_conclude(
         self, binding: EngineBinding, decision: GatedDecision, *, actor: str
@@ -705,14 +724,14 @@ class _EngineGate:
             active.entry["status"] = "canceled"
 
     def _checked_active(
-        self, decision: object, phase: str, actor: str, step: str
+        self, decision: object, phases: str | tuple[str, ...], actor: str, step: str
     ) -> _session._Active:
         """The authorized decision, presented again, at the step it has reached."""
         fields = self._verified_fields(decision, actor, step)
         active = self._active
         if active is None or fields["decision_id"] != active.decision_id:
             self._refuse("the decision is not the one in force", actor, step)
-        if active.phase != phase:
+        if active.phase not in ((phases,) if isinstance(phases, str) else phases):
             self._refuse(f"{step} is not the next step of {active.decision_id}", actor, step)
         return active
 
@@ -774,7 +793,9 @@ class _EngineGate:
         self._apply_ttl()
         self._check_binding(binding, actor, "containment_verified")
         self._check_transition(Event.CONTAINMENT_FAILED, actor)  # only from verifying
-        active = self._checked_active(decision, _session._FINISHED, actor, "containment_verified")
+        active = self._checked_active(
+            decision, (_session._FINISHED, _UNVERIFIED), actor, "containment_verified"
+        )
         rung, suspension, reason = reached
         if not _reachable(active.action, active.rung, held, rung, suspension, reason):
             self._refuse("not a rung this action reached", actor, "containment_verified")
@@ -822,7 +843,9 @@ class _EngineGate:
         self._apply_ttl()
         self._check_binding(binding, actor, "containment_unverified")
         self._check_transition(Event.CONTAINMENT_FAILED, actor)  # only from verifying
-        active = self._checked_active(decision, _session._FINISHED, actor, "containment_unverified")
+        active = self._checked_active(
+            decision, (_session._FINISHED, _UNVERIFIED), actor, "containment_unverified"
+        )
         unverified = {
             "actor": actor,
             "decision_id": active.decision_id,
@@ -852,22 +875,47 @@ class _EngineGate:
         self._verified_entry(binding, decision_id, actor, "containment_lost")
         payload = {"actor": actor, "decision_id": decision_id, **lost}
         self._write(_session._SESSION, "containment_lost", payload)
+        code = cast(str, lost["code"])
         for entry in self._containment:
-            if entry["status"] != "verified" or not _depends(entry, cast(str, lost["part"])):
-                continue
-            entry["status"] = _LOST
-            active = self._active
-            if active is not None and active.decision_id == entry["decision_id"]:
-                active.phase = _LOST
+            depends = _looked_at(entry) and _depends(entry, cast(str, lost["part"]))
+            if depends or entry["decision_id"] == decision_id:
+                known = cast("list[str]", entry.setdefault("lost", []))
+                if code not in known:
+                    known.append(code)
+            if depends:
+                entry.pop("doubt", None)
+                entry["status"] = _LOST
+                self._phase_of(entry, _LOST)
         return self._position
 
     def _engine_rechecked(
-        self, binding: object, decision_id: str, actor: str, says: dict[str, object]
+        self,
+        binding: object,
+        decision_id: str,
+        actor: str,
+        doubts: frozenset[str],
+        says: dict[str, object] | None,
     ) -> State:
         self._verified_entry(binding, decision_id, actor, "containment_rechecked")
-        payload = {**says, "actor": actor, "decision_id": decision_id}
-        self._write(_session._SESSION, "containment_rechecked", payload)
+        if says is not None:
+            payload = {**says, "actor": actor, "decision_id": decision_id}
+            self._write(_session._SESSION, "containment_rechecked", payload)
+        for entry in self._containment:
+            if not _looked_at(entry):
+                continue
+            parts = sorted(part for part in doubts if _depends(entry, part))
+            entry.pop("doubt", None)
+            if parts:
+                entry["doubt"] = parts
+            entry["status"] = "unverified" if parts else "verified"
+            self._phase_of(entry, _DOUBTED if parts else _session._HELD)
         return self._position
+
+    def _phase_of(self, entry: Mapping[str, object], phase: str) -> None:
+        """The phase of ``entry``'s action, if it is the one in force."""
+        active = self._active
+        if active is not None and active.decision_id == entry["decision_id"]:
+            active.phase = phase
 
     def _engine_after_held(
         self, binding: object, decision: GatedDecision, actor: str, event: Event
@@ -875,12 +923,12 @@ class _EngineGate:
         self._apply_ttl()
         self._check_binding(binding, actor, event.value)
         self._check_transition(event, actor)
-        phase = _session._HELD
-        if event is Event.CONTINUE_HUNT and self._active is not None:
-            # What was lost is answered by another action, so the hunt may go on; it never
-            # closes as a containment that held.
-            phase = _LOST if self._active.phase == _LOST else phase
-        active = self._checked_active(decision, phase, actor, event.value)
+        phases: tuple[str, ...] = (_session._HELD,)
+        if event is Event.CONTINUE_HUNT:
+            # What was lost, or is in doubt, is answered by another action, so the hunt may go on;
+            # it never closes as a containment that held.
+            phases = (_session._HELD, _LOST, _DOUBTED)
+        active = self._checked_active(decision, phases, actor, event.value)
         self._active = None
         self._advance(event, actor, active.decision_id, extra={"decision_id": active.decision_id})
         self._apply_ttl()
@@ -916,6 +964,12 @@ def _reachable(
     if suspension == _SUSPENSION_VERIFIED:
         return rung == proposed
     return rung == proposed + 1
+
+
+def _looked_at(entry: Mapping[str, object]) -> bool:
+    """Whether an entry of ``containment_active`` was verified and not lost since: a later look
+    still says something of it. One that nobody ever verified has no ``doubt``."""
+    return entry["status"] == "verified" or "doubt" in entry
 
 
 def _depends(entry: Mapping[str, object], part: str) -> bool:

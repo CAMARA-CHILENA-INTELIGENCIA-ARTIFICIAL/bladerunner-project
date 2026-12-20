@@ -14,26 +14,29 @@ session's contain Role was granted on and the form the order carries:
 * the other live pods of the target's ReplicaSet, by owner uid, and which of them that policy
   covers: by the session's label, or by the template hash in the wide form. A pod recreated under
   the target's name counts as one of them;
-* the Calico policies of the namespace evaluated before ours: a lower order, the same order and an
-  earlier name, or any tier that is not the default one;
+* the Calico policies of the namespace evaluated before ours (a lower order, the same order and an
+  earlier name, an order that cannot be read, or any tier that is not the default one), and which of
+  them may let traffic through (ADR-016, amendment of 2026-12-19): one with any rule that is not
+  plainly ``Deny`` or ``Log``, unless its selector asks, with an equality, for another value of a
+  label that the target and its replicas have. Anything else about a selector counts as applying;
 * whether the Deployment and the HPA of the scope still hold their pins.
 
-Whatever cannot be read whole raises: an API error, an answer of another shape (``ValueError`` or
-``ScopeRefused``), a list that does not fit (``ListTooLong``), a ReplicaSet that is gone
-(``ScopeRefused``, ``scope_changed``). The granter answers the code and no reading, and the engine
-holds the containment unverified."""
+A ReplicaSet that is gone and a list that does not fit leave their own fact unknown
+(``others_known``, ``earlier_known``, ``unread``) and the others stand: whoever deletes a ReplicaSet
+or fills a list does not hide what the pod, its label and the policy say. An API error or an answer
+of another shape (``ValueError``) raises: the granter answers the code and no reading, and the
+engine holds the containment unverified."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
 from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.k8s.client import NotFound
 from bladerunner.k8s.contain_scope import (
     ReadClient,
-    ScopeRefused,
     apps_path,
     controller_of,
     hpas_path,
@@ -68,22 +71,21 @@ from bladerunner.policy.containment import (
     PINNED,
     RECREATED,
     RUNNING,
+    UNREAD,
     Reading,
 )
-from bladerunner.policy.isolation import LIST_TOO_LONG
 
-SCOPE_CHANGED: Final = "scope_changed"
 SENSOR_ID: Final = 61000  # k8s.suspend's, which a test keeps equal
 _DISABLED: Final = "Disabled"
-_MAX_RESTARTS: Final = 10_000
+_CLOSES: Final = frozenset({"Deny", "Log"})  # the rule actions that let nothing through
+# One clause of a Calico selector: a label equal to a quoted value.
+_EQUALS: Final = re.compile(r"""^\s*([A-Za-z0-9._/-]+)\s*==\s*(?:'([^'"&|]*)'|"([^'"&|]*)")\s*$""")
 _STOP: Final = "br-stop-"
 _CONT: Final = "br-cont-"
 
 
 class ListTooLong(Exception):
     """A list that does not fit says nothing whole."""
-
-    reason = LIST_TOO_LONG
 
 
 def read_containment(
@@ -98,12 +100,13 @@ def read_containment(
     target = _target(pod, scope.pod)
     ours = pod if target in (RUNNING, ENDED, NOT_RUNNING) else None
     policy = _policy(client, namespace, session_id, isolation)
-    others = _others(client, namespace, scope)
+    others, others_known = _others(client, namespace, scope)
     if target == RECREATED and pod is not None and _phase(pod) not in ENDED_PHASES:
         uid = metadata_of(pod).get("uid")
         others = [pod, *(p for p in others if metadata_of(p).get("uid") != uid)]
     open_ones = [p for p in others if policy != IN_PLACE or not _covers(p, session_id, isolation)]
-    earlier = _earlier(client, namespace, session_id)
+    labels = [_labels(p) for p in ([] if ours is None else [ours]) + others]
+    earlier, earlier_open, earlier_known = _earlier(client, namespace, session_id, labels)
     return Reading(
         target=target,
         labelled=ours is not None and _labels(ours).get(QUARANTINE_LABEL) == session_id,
@@ -111,8 +114,11 @@ def read_containment(
         others=len(others),
         others_open=len(open_ones),
         other_pods=tuple(_name(p) for p in others[:MAX_NAMES]),
+        others_known=others_known,
         earlier=len(earlier),
         earlier_policies=tuple(earlier[:MAX_NAMES]),
+        earlier_open=earlier_open,
+        earlier_known=earlier_known,
         shared=_dict((ours or {}).get("spec")).get("shareProcessNamespace") is True,
         deployment_pin=_deployment_pin(client, namespace, scope.deployment),
         hpa_pin=_hpa_pin(client, namespace, scope.hpa),
@@ -187,19 +193,22 @@ def _policy(client: ReadClient, namespace: str, session_id: str, isolation: Orde
     return IN_PLACE if same_policy(found, wanted) else DIFFERS
 
 
-def _others(client: ReadClient, namespace: str, scope: ContainScope) -> list[dict[str, Any]]:
-    """The live pods, but for the target, that the target's ReplicaSet owns."""
+def _others(
+    client: ReadClient, namespace: str, scope: ContainScope
+) -> tuple[list[dict[str, Any]], bool]:
+    """The live pods, but for the target, that the target's ReplicaSet owns, and whether they are
+    known: without its ReplicaSet, or in a list that does not fit, they are not."""
     owner = scope.replicaset
     if owner is None:
-        return []
+        return [], True
     replicaset = _found(client, apps_path(namespace, "replicasets", owner.name))
     if replicaset is None:
-        raise ScopeRefused(SCOPE_CHANGED)
+        return [], False
     uid = metadata_of(replicaset).get("uid")
     if type(uid) is not str:
         raise ValueError("a ReplicaSet")
     if uid != owner.uid:
-        raise ScopeRefused(SCOPE_CHANGED)
+        return [], False
     labels = _dict(_dict(replicaset.get("spec")).get("selector")).get("matchLabels")
     if type(labels) is not dict or not labels:
         raise ValueError("a selector")
@@ -209,15 +218,19 @@ def _others(client: ReadClient, namespace: str, scope: ContainScope) -> list[dic
         "labelSelector": ",".join(f"{k}={v}" for k, v in labels.items()),
         "fieldSelector": LIVE_ONLY,
     }
+    try:
+        pods = _list(client, f"/api/v1/namespaces/{namespace}/pods", query)
+    except ListTooLong:
+        return [], False
     found = []
-    for pod in _list(client, f"/api/v1/namespaces/{namespace}/pods", query):
+    for pod in pods:
         controller = controller_of(pod)
         if controller is None or controller[1] != "ReplicaSet" or controller[3] != owner.uid:
             continue
         if metadata_of(pod).get("uid") == scope.pod.uid or _phase(pod) in ENDED_PHASES:
             continue
         found.append(pod)
-    return found
+    return found, True
 
 
 def _covers(pod: dict[str, Any], session_id: str, isolation: OrderIsolation) -> bool:
@@ -227,21 +240,61 @@ def _covers(pod: dict[str, Any], session_id: str, isolation: OrderIsolation) -> 
     return isolation.form == WIDE and labels.get(TEMPLATE_HASH_LABEL) == isolation.hash
 
 
-def _earlier(client: ReadClient, namespace: str, session_id: str) -> list[str]:
-    """The names of the Calico policies of the namespace evaluated before the session's."""
+def _earlier(
+    client: ReadClient, namespace: str, session_id: str, pods: Sequence[Mapping[str, Any]]
+) -> tuple[list[str], int, bool]:
+    """The names of the Calico policies of the namespace evaluated before the session's, first
+    those that may let traffic of ``pods`` (their labels) through; how many those are; and whether
+    the list fitted."""
     ours = policy_name(session_id)
-    found = []
-    for item in _list(client, policies_path(namespace)):
+    try:
+        items = _list(client, policies_path(namespace))
+    except ListTooLong:
+        return [], 0, False
+    opens: list[str] = []
+    closes: list[str] = []
+    for item in items:
         name, spec = _name(item), _dict(item.get("spec"))
-        if name == ours:
+        if name == ours or not _before(spec, name, ours):
             continue
-        order = spec.get("order")  # none: the last of its tier
-        if order is not None and type(order) not in (int, float):
-            raise ValueError("an order")
-        before = order is not None and (order, name) < (POLICY_ORDER, ours)
-        if before or spec.get("tier", DEFAULT_TIER) != DEFAULT_TIER:
-            found.append(name)
-    return sorted(found)
+        (opens if _permits(spec) and _may_apply(spec, pods) else closes).append(name)
+    return [*sorted(opens), *sorted(closes)], len(opens), True
+
+
+def _before(spec: Mapping[str, Any], name: str, ours: str) -> bool:
+    if spec.get("tier", DEFAULT_TIER) != DEFAULT_TIER:
+        return True
+    order = spec.get("order")  # none: the last of its tier
+    if order is None:
+        return False
+    return type(order) not in (int, float) or (order, name) < (POLICY_ORDER, ours)
+
+
+def _permits(spec: Mapping[str, Any]) -> bool:
+    """Whether a rule of a policy may let something through: any that is not plainly a ``Deny``
+    or a ``Log``."""
+    for direction in ("ingress", "egress"):
+        rules = spec.get(direction)
+        if rules is None:
+            continue
+        if type(rules) is not list:
+            return True
+        if any(type(rule) is not dict or rule.get("action") not in _CLOSES for rule in rules):
+            return True
+    return False
+
+
+def _may_apply(spec: Mapping[str, Any], pods: Sequence[Mapping[str, Any]]) -> bool:
+    """False only when the selector, a conjunction of equalities, asks for another value of a
+    label that each of ``pods`` has. A label a pod lacks proves nothing: Calico adds its own."""
+    selector = spec.get("selector")
+    if type(selector) is not str:
+        return True
+    clauses = [_EQUALS.match(part) for part in selector.split("&&")]
+    wanted = [(c.group(1), c.group(2) or c.group(3) or "") for c in clauses if c is not None]
+    if len(wanted) != len(clauses):
+        return True
+    return not pods or any(all(p.get(k, v) == v for k, v in wanted) for p in pods)
 
 
 # --- the suspension ------------------------------------------------------------------------------
@@ -288,8 +341,7 @@ def _suspension(pod: Mapping[str, Any], session_id: str) -> dict[str, Any]:
         "stopper_exit": exit_code,
         "stopper_finished": finished,
         "resumed": bool(stops) and any(_after(end, started) for end in conts.values()),
-        "restarts": _restarts(pod),
-        "restarted": bool(stops) and _restarted(pod, started),
+        **_restarts(pod, started if stops else None, bool(stops)),
     }
 
 
@@ -304,25 +356,30 @@ def _after(end: Mapping[str, Any], started: int | None) -> bool:
     return ended is None or started is None or ended >= started
 
 
-def _restarts(pod: Mapping[str, Any]) -> int:
-    total = 0
-    for status in _items(_dict(pod.get("status")).get("containerStatuses")):
-        count = status.get("restartCount")
-        if type(count) is not int or not 0 <= count <= _MAX_RESTARTS:
-            raise ValueError("a restart count")
-        total += count
-    return min(total, _MAX_RESTARTS)
-
-
-def _restarted(pod: Mapping[str, Any], stopper_started: int | None) -> bool:
-    """Whether a container of the pod is not known to have run since before the stopper started:
-    both times are whole seconds, so the same second is a doubt, and a doubt is a restart."""
-    states = _states(pod, "containerStatuses")
-    names = {c.get("name") for c in _items(_dict(pod.get("spec")).get("containers"))}
-    if stopper_started is None or not names or set(states) != names:
-        return True
-    starts = [parse_stamp(_dict(s.get("running")).get("startedAt")) for s in states.values()]
-    return any(start is None or start >= stopper_started for start in starts)
+def _restarts(pod: Mapping[str, Any], stopper_started: int | None, asked: bool) -> dict[str, bool]:
+    """Whether a container of the pod, or one of its init containers (a native sidecar goes on
+    running), started after the stopper did; and whether one is not known to have run, or to have
+    ended, before it. The times are whole seconds, so the same second is a doubt. A doubt is not a
+    restart: nothing is said to be lost on it."""
+    restarted = unknown = False
+    for spec, status in (
+        ("containers", "containerStatuses"),
+        ("initContainers", "initContainerStatuses"),
+    ):
+        states = _states(pod, status)
+        for container in _items(_dict(pod.get("spec")).get(spec)) if asked else []:
+            name = container.get("name")
+            state = states.get(name, {}) if type(name) is str else {}
+            started = parse_stamp(_dict(state.get("running")).get("startedAt"))
+            ended = parse_stamp(_dict(state.get("terminated")).get("finishedAt"))
+            last = started if "running" in state else ended
+            if stopper_started is None or last is None:
+                unknown = True
+            elif started is not None and started > stopper_started:
+                restarted = True
+            elif last >= stopper_started:
+                unknown = True
+    return {"restarted": restarted, "restart_unknown": unknown}
 
 
 def _sensor(
@@ -362,7 +419,11 @@ def _deployment_pin(client: ReadClient, namespace: str, owner: Owner | None) -> 
 def _hpa_pin(client: ReadClient, namespace: str, owner: Owner | None) -> str | None:
     if owner is None:
         return None
-    for item in _list(client, hpas_path(namespace)):
+    try:
+        hpas = _list(client, hpas_path(namespace))
+    except ListTooLong:
+        return UNREAD
+    for item in hpas:
         metadata = metadata_of(item)
         if (metadata.get("name"), metadata.get("uid")) == (owner.name, owner.uid):
             behavior = _dict(_dict(item.get("spec")).get("behavior"))

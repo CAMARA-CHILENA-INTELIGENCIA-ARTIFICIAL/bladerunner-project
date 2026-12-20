@@ -52,6 +52,7 @@ from bladerunner.hunt.proposals import (
     PolicyRef,
 )
 from bladerunner.hunt.session import LABEL, MAX_EXTENSIONS
+from bladerunner.policy.checker import POLL_S, READ_TIMEOUT_S, SUSPENSION_WAIT_S
 from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
 from bladerunner.policy.remote import (
     CANCEL_UNANSWERED_MAX_S,
@@ -83,6 +84,11 @@ CONTAINING_MARGIN_S = 3.0
 MIN_CONTAINING_S = math.ceil(
     CANCEL_UNANSWERED_MAX_S + CONNECT_TIMEOUT_S + SUSPEND_WAIT_S + CONTAINING_MARGIN_S
 )
+# The verifying deadline must outlast one ``verify``: the checker's whole wait, the turn it may be in
+# when that ends and its last reading, and a margin for the evidence. A shorter one would close a
+# session whose containment holds (Lb11 review M-3). The policy schema says the same number.
+VERIFYING_MARGIN_S = 3.0
+MIN_VERIFYING_S = math.ceil(SUSPENSION_WAIT_S + POLL_S + READ_TIMEOUT_S + VERIFYING_MARGIN_S)
 ROLES = ("operator", "security")
 SIGNERS_FILE = "allowed_signers"
 JSON_FILES = {
@@ -276,7 +282,7 @@ def _deadlines(document: Any, name: str) -> dict[str, timedelta]:
     table = _table(document, "deadlines", name, dict)
     if set(table) != {"containing_s", "verifying_s"}:
         raise PolicyError(f"{name}: deadlines must be containing_s and verifying_s")
-    floors = {"containing_s": MIN_CONTAINING_S, "verifying_s": 1}
+    floors = {"containing_s": MIN_CONTAINING_S, "verifying_s": MIN_VERIFYING_S}
     return {
         key: timedelta(seconds=_whole(table[key], floors[key], MAX_DEADLINE_S, key, name))
         for key in ("containing_s", "verifying_s")
