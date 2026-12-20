@@ -290,10 +290,11 @@ def test_the_pod_uid_survives_the_redaction() -> None:
 
 
 def _flood(rig: Rig) -> None:
-    """Spend the source's rate, then send an inventory that the limit drops."""
+    """Spend the rate kept for heartbeats and inventories, as only a forged stream can, then send an
+    inventory that the limit drops."""
     with pytest.raises(LimitExceeded):
         for _ in range(10_000):
-            rig.session.record("pod", "exec", {"pid": 1})
+            rig.session.record("pod", "heartbeat", {})
     with pytest.raises(LimitExceeded):
         rig.session.record("pod", "inventory", INVENTORY)
 
@@ -302,6 +303,16 @@ def test_an_inventory_dropped_by_the_limit_is_not_one_that_never_came() -> None:
     rig = Rig()
     _flood(rig)
     assert _act(rig)["reason"] == "inventory_dropped"
+
+
+def test_a_flood_of_execs_does_not_drop_the_inventory() -> None:
+    """Security review C-m3: the suspect's own activity does not take the inventory's room."""
+    rig = Rig()
+    with pytest.raises(LimitExceeded):
+        for _ in range(10_000):
+            rig.session.record("pod", "exec", {"pid": 1})
+    rig.session.record("pod", "inventory", INVENTORY)
+    assert _act(rig)["reason"] is None
 
 
 def test_a_dropped_exec_says_nothing_of_the_inventory() -> None:
