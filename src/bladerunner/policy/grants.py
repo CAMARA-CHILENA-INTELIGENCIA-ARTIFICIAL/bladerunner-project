@@ -591,6 +591,16 @@ class GrantSender:
             self._revokes.setdefault(session_id, _Revoke())
         self._wake.set()
 
+    def revoke_orphan(self, session_id: str, target: OrderTarget, expires_at: int | None) -> None:
+        """Revoke a session that an earlier engine process granted and this one never held (D26).
+        A revoke acts on the session's label in ``target``'s namespace and reads no uid. It is
+        tried again until acknowledged, or until ``expires_at``, when its rights have ended."""
+        with self._lock:
+            self._targets[session_id] = target
+            if expires_at is not None:
+                self._expiry[session_id] = expires_at
+        self.revoke(session_id)
+
     def pending_revokes(self) -> list[str]:
         """The sessions whose revoke the granter has not acknowledged yet."""
         with self._lock:

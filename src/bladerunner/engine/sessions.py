@@ -51,6 +51,16 @@ container, which sends the engine each observation already normalized and redact
   its own thread for it, one at a time, and nothing waits for it: a granter that does not answer
   delays neither an abort, the sweep nor another session. Once a session closes nobody looks any
   more: what was contained stays in place, unwatched (SECURITY.md).
+* **Orphans** (D26): the sessions an earlier engine process left open, found unsealed under the
+  evidence folder when this one starts (``hs-*`` without ``manifest.json``). Nobody holds their
+  rights nor watches what they contained. ``revoke_orphans`` asks for the revoke of each before
+  the process answers anything, by the namespace in its ``session.json``, asking no resolver: its
+  pod may be gone. ``declare_orphans`` then chains an ``engine_restarted`` event to each one's
+  evidence (``hunt.evidence.declare_restart``), never a seal. ``status`` lists them
+  (``orphans``, at most ``MAX_ORPHANS_SHOWN``, and ``orphans_total``) with what was done: a
+  session whose scope cannot be read (``scope_unreadable``: the granter's reaper ends its rights)
+  or whose evidence is not intact (``not_recorded``) says so. No containment is released: a
+  person must look at it. A pod made again loses the evidence volume, and with it this list.
 * ``engine_handlers`` answers the controller on the engine socket: ``session.record``,
   ``session.sensor_status`` (a sensor's DEGRADED or UNAVAILABLE, named by its generation, with a
   fixed code of the controller's stream reader, TASK-014 E4) and ``session.abort``, each argument checked as
@@ -68,14 +78,19 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
 
 from bladerunner.controller.wire import Handler, RequestRefused
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.events.normalizer import Limits
-from bladerunner.hunt.evidence import CchiaOutputTooLarge, EvidenceStore
+from bladerunner.hunt.evidence import (
+    CchiaOutputTooLarge,
+    EvidenceStore,
+    declare_restart,
+    read_event,
+)
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.promotion import PromotionRejected, PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
@@ -83,6 +98,8 @@ from bladerunner.hunt.quota import BLOCK_BYTES, EVENT_ENVELOPE_BYTES, blocks
 from bladerunner.hunt.redaction import Redacted
 from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.hunt.session import (
+    MAX_LIFETIME,
+    SESSION_ID,
     Assessor,
     EvidenceError,
     ExtensionVerifier,
@@ -113,6 +130,7 @@ SWEEP_PERIOD_S: Final = 1.0
 # woke: a loss is in the evidence within a period and a reading of the granter (at most 5 s for
 # each wait) of being seen. Each look is a dozen small reads of the API by the granter.
 RECHECK_PERIOD_S: Final = 15.0
+MAX_ORPHANS_SHOWN: Final = 32  # in ``status``; every one is revoked and declared
 _ANY_UID: Final = "0"  # the resolver ignores a target's uid
 NOT_NORMALIZED: Final = "not_normalized_by_the_controller"
 _EVENT_KEYS: Final = frozenset({"v", "source", "type", "fields", "signals", "limits_hit"})
@@ -314,6 +332,29 @@ class _ControllerRedacted(EvidenceStore):
         return Redacted(payload)
 
 
+@dataclass
+class _Orphan:
+    """An unsealed session of an earlier engine process, and what was done about it."""
+
+    session_id: str
+    target: OrderTarget | None  # None: its ``session.json`` does not say it
+    event: str = "pending"  # its ``engine_restarted``'s citation, or ``not_recorded``
+
+    @property
+    def revoke(self) -> str:
+        return "scope_unreadable" if self.target is None else "asked"
+
+    def shown(self) -> dict[str, str | None]:
+        target = self.target
+        return {
+            "session_id": self.session_id,
+            "namespace": None if target is None else target.namespace,
+            "name": None if target is None else target.name,
+            "revoke": self.revoke,
+            "event": self.event,
+        }
+
+
 class TooManySessions(EngineError):
     """``MAX_SESSIONS`` (or the process's ``max_sessions``) sessions are open already."""
 
@@ -388,6 +429,8 @@ class EngineSessions:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._recheck_thread: threading.Thread | None = None
+        self._orphans: list[_Orphan] = []
+        self._orphan_thread: threading.Thread | None = None
         self._looks: dict[str, threading.Thread] = {}  # the last look at each session
 
     @property
@@ -814,6 +857,81 @@ class EngineSessions:
         with self._lock:
             self._open_ones()
 
+    def revoke_orphans(self) -> list[str]:
+        """Ask for the revoke of every unsealed session on disk that is not this process's, and
+        return their ids. Raises ``OSError`` if the evidence folder cannot be listed: not knowing
+        is never "none". See the module."""
+        try:
+            with os.scandir(self._root) as entries:
+                found = sorted(
+                    entry.name
+                    for entry in entries
+                    if SESSION_ID.fullmatch(entry.name)
+                    and entry.is_dir()
+                    and not os.path.lexists(os.path.join(entry.path, "manifest.json"))
+                )
+        except FileNotFoundError:
+            found = []  # no session ever wrote here
+        with self._lock:
+            found = [session_id for session_id in found if session_id not in self._sessions]
+        orphans = []
+        for session_id in found:
+            target, ended = self._orphan_scope(session_id)
+            orphans.append(_Orphan(session_id, target))
+            logger.error(
+                "%s: left open by an engine that died: its revoke is %s, and nobody watches what"
+                " it contained",
+                session_id,
+                orphans[-1].revoke,
+            )
+            if target is not None:
+                self._grants.revoke_orphan(session_id, target, ended)
+        with self._lock:
+            self._orphans = orphans
+        return found
+
+    def _orphan_scope(self, session_id: str) -> tuple[OrderTarget | None, int | None]:
+        """What the ``session.json`` of an orphan says to revoke, and when its rights end at the
+        latest; None for what it does not say."""
+        try:
+            _, info = read_event(self._root / session_id, 0)
+            scope = info["scope"]
+            if info["session_id"] != session_id or not isinstance(scope, dict):
+                return None, None
+            if scope["cluster"] != self._cluster:
+                return None, None
+            target = OrderTarget(
+                kind=scope["kind"], namespace=scope["namespace"], name=scope["name"], uid=_ANY_UID
+            )
+        except (OSError, KeyError, ValueError):
+            return None, None
+        try:
+            created = datetime.fromisoformat(str(info.get("created_at")))
+            return target, int((created + MAX_LIFETIME).timestamp())
+        except (ValueError, OverflowError, OSError):
+            return target, None  # tried until the granter acknowledges it
+
+    def declare_orphans(self) -> None:
+        """Say in the evidence of each orphan that its engine died (``engine_restarted``)."""
+        with self._lock:
+            orphans = list(self._orphans)
+        for orphan in orphans:
+            payload = {"revoke": orphan.revoke, "containment": "not_watched"}
+            written = declare_restart(self._root / orphan.session_id, payload, clock=self._clock)
+            if written is None:
+                logger.error("%s: its evidence could not say so", orphan.session_id)
+                orphan.event = "not_recorded"
+                continue
+            orphan.event, size = written
+            if size:
+                self._quota.charge(size)  # never refused, as what ends a session
+
+    def orphans(self) -> tuple[list[dict[str, str | None]], int]:
+        """The first ``MAX_ORPHANS_SHOWN`` orphans found at the start, and how many there are."""
+        with self._lock:
+            orphans = self._orphans
+            return [orphan.shown() for orphan in orphans[:MAX_ORPHANS_SHOWN]], len(orphans)
+
     def recheck(self) -> None:
         """Look again at the containment of each open session that has one, each on its own
         thread; one whose last look did not end is left for the next time. Waits for none."""
@@ -836,7 +954,7 @@ class EngineSessions:
         self, period_s: float = SWEEP_PERIOD_S, *, recheck_s: float = RECHECK_PERIOD_S
     ) -> None:
         """Sweep every ``period_s`` and look at the containments again every ``recheck_s``, each in
-        a daemon thread, until ``close``."""
+        a daemon thread, until ``close``; and declare the orphans found, once."""
         if not (period_s > 0 and recheck_s > 0):
             raise ValueError("period_s and recheck_s must be positive")
         if self._thread is not None:
@@ -849,6 +967,11 @@ class EngineSessions:
         )
         self._thread.start()
         self._recheck_thread.start()
+        if self._orphans:  # reading their whole chain takes a while: nothing waits for it
+            self._orphan_thread = threading.Thread(
+                target=self.declare_orphans, name="orphan-declare", daemon=True
+            )
+            self._orphan_thread.start()
 
     def _loop(self, period_s: float, turn: Callable[[], None]) -> None:
         while not self._stop.wait(period_s):
@@ -861,7 +984,7 @@ class EngineSessions:
     def close(self) -> None:
         """Stop the sweep and the watch."""
         self._stop.set()
-        for thread in (self._thread, self._recheck_thread):
+        for thread in (self._thread, self._recheck_thread, self._orphan_thread):
             if thread is not None:
                 thread.join(5)
 
@@ -924,9 +1047,12 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
         return {"state": state.value}
 
     def status(args: Mapping[str, object]) -> object:
+        orphans, total = sessions.orphans()
         return {
             "sessions": sessions.summary(),
             "pending_revokes": sessions.pending_revokes(),
+            "orphans": orphans,
+            "orphans_total": total,
             "cchia": "on" if sessions.assessed else "off",  # off: no session is assessed (ADR-017)
         }
 

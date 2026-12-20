@@ -18,7 +18,8 @@ says ``cchia: "off"``.
 A containment is checked by two sources that are not the actuator (``policy.checker``, ADR-016 item
 7): the granter's own reading, asked with ``K_grant``, and the pod sensor's heartbeats as the
 session stored them. Without either, it is unverified, never held. It is looked at again while the
-session lives (``EngineSessions.recheck``). It serves the engine socket, answered only to ``controller_uid``.
+session lives (``EngineSessions.recheck``). Before it answers anything it asks for the revoke of
+the sessions an earlier engine left unsealed on disk (``EngineSessions.revoke_orphans``, D26). It serves the engine socket, answered only to ``controller_uid``.
 """
 
 from __future__ import annotations
@@ -166,6 +167,7 @@ class EngineRuntime:
     _socket: SocketService | None = field(default=None, init=False)
 
     def start(self) -> None:
+        self.sessions.revoke_orphans()  # first: an open could not tell its session from theirs
         self._socket = SocketService(
             self.settings.engine_socket,
             ENGINE_SOCKET_MODE,

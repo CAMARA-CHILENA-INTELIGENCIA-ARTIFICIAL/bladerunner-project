@@ -61,6 +61,7 @@ _MANIFEST = "manifest.json"
 _PARTIAL_MANIFEST = "manifest.partial"
 _EVENTS = "events"
 _CCHIA = "cchia"
+ENGINE_RESTARTED = "engine_restarted"  # the session's engine died and another one found it
 CCHIA_PHASES = ("before", "after")
 # A hostile CCHIA output cannot make verification walk without end.
 _MAX_CCHIA_FILES = 10_000
@@ -339,12 +340,58 @@ class EvidenceStore:
 
     def _write(self, name: str, data: bytes) -> str:
         try:
-            with open(self._path / name, "xb") as file:
-                file.write(data)
+            _write_new(self._path / name, data)
         except OSError as exc:
             raise EvidenceError(f"cannot write {name}") from exc
         self._head = self._hashes[name] = hashlib.sha256(data).hexdigest()
         return self._head
+
+
+def declare_restart(
+    path: Path, payload: Mapping[str, object], *, clock: Clock | None = None
+) -> tuple[str, int] | None:
+    """Chain an ``engine_restarted`` event to the evidence at ``path``, whose writer died with the
+    session open, and return its citation and the bytes written (0 if its last event already is
+    one). Only for a process that knows the writer is gone: a session has one writer at a time.
+
+    It seals nothing: an interrupted session never looks like one that closed. None, and nothing
+    written, if the session is sealed, its chain is not intact (the writer died in a write, or the
+    evidence was changed) or the disk fails. ``payload`` is the caller's fixed codes, stored as
+    given: nothing here redacts it.
+    """
+    path = Path(os.path.abspath(path))
+    last: dict[str, object] = {}
+
+    def keep(_: int, event: dict[str, object]) -> None:
+        last.clear()
+        last.update(event)
+
+    try:
+        if os.path.lexists(path / _MANIFEST):
+            return None
+        seq, _ = chain_head(path)
+        head = verify_prefix(path, seq, visit=keep)
+        if head is None:
+            return None
+        if (last.get("source"), last.get("type")) == ("session", ENGINE_RESTARTED):
+            return f"{_EVENTS}/{seq:06d}", 0
+        citation = f"{_EVENTS}/{seq + 1:06d}"
+        data = _encode(
+            {
+                "v": _VERSION,
+                "seq": seq + 1,
+                "session_id": path.name,
+                "recorded_at": (clock or SystemClock()).now().astimezone(timezone.utc).isoformat(),
+                "prev_hash": head,
+                "source": "session",
+                "type": ENGINE_RESTARTED,
+                "payload": dict(payload),
+            }
+        )
+        _write_new(path / f"{citation}.json", data)
+    except (EvidenceError, OSError):
+        return None
+    return citation, len(data)
 
 
 def verify_evidence(
@@ -582,6 +629,11 @@ def _manifest(session_id: str, head: str, hashes: dict[str, str]) -> dict[str, o
 def _encode(content: object) -> bytes:
     text = json.dumps(content, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return text.encode("ascii")
+
+
+def _write_new(path: Path, data: bytes) -> None:
+    with open(path, "xb") as file:  # never over a file that is there
+        file.write(data)
 
 
 def _read(path: Path) -> tuple[str, dict[str, object]]:

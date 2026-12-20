@@ -130,6 +130,7 @@ _SESSION_TYPES = (
     "approval_accepted",
     "approval_rejected",
     "approval_rejections_suppressed",
+    "engine_restarted",  # ``evidence.declare_restart``, once the session's process is gone
     *ENGINE_TYPES,
     *ASSESSMENT_TYPES,
     *PROMOTION_TYPES,

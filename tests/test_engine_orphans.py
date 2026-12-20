@@ -22,7 +22,7 @@ from bladerunner.hunt.evidence import declare_restart, verify_evidence, verify_p
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.policy.grants import GrantSender
 from tests.operator_rig import K_GRANT, OperatorRig
-from tests.test_engine_process import _forget_the_signer as _forget_the_signer  # autouse
+from tests.test_engine_process import _forget_the_signer  # noqa: F401 - autouse
 from tests.test_policy_grants import NOW as GRANTER_NOW
 from tests.test_policy_grants import URL, Granter, _sender
 
