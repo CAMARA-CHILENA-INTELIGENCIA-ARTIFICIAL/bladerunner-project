@@ -626,6 +626,42 @@ def test_after_an_unanswered_release_what_may_be_in_place_is_still_looked_at() -
     assert held.written("release_rechecked")[-1]["in_place"] == []
 
 
+def test_a_pin_nobody_could_read_is_unknown_not_gone() -> None:
+    held = Held(Releaser(False, REMOTE_UNANSWERED, ()))
+    held.release()
+    assert GONE.reading is not None
+    unread = dataclasses.replace(GONE.reading, deployment_pin="unread", hpa_pin="unread")
+    held.checker.now = dataclasses.replace(GONE, reading=unread)
+    held.engine.recheck()
+    said = held.written("release_rechecked")[-1]["in_place"]
+    assert said == ["deployment_unread", "hpa_unread"]
+
+
+def test_a_pin_that_comes_after_the_release_found_it_free_is_said() -> None:
+    """N-2: the suspension had no answer, the release found nothing, and then it arrived."""
+    absent = ("isolation_policy_absent", "quarantine_label_absent")
+    pins = ("deployment_pin_absent", "hpa_pin_absent")
+    held = Held(Releaser(notes=("resume_not_needed", *absent, *pins)), notes=STOPPED)
+    assert held.release().complete
+    pinned = dataclasses.replace(READING, deployment_pin="pinned", hpa_pin="pinned")
+    held.checker.now = ContainmentCheck(IN_PLACE, None, pinned)
+    held.engine.recheck()
+    everything = ["deployment", "hpa", "label", "policy"]
+    assert held.written("release_rechecked")[-1]["in_place"] == everything
+
+
+def test_what_was_absent_and_certain_is_not_said_to_be_left() -> None:
+    held = Held(Releaser(notes=(*ALL[:4], "deployment_pin_absent", "hpa_pin_absent")))
+    assert held.release().complete
+    assert GONE.reading is not None
+    pinned = dataclasses.replace(GONE.reading, deployment_pin="pinned", hpa_pin="pinned")
+    held.checker.now = dataclasses.replace(GONE, reading=pinned)
+    _after(held)
+    held.beats(held.beat(-1.0, "cpu_time"))
+    held.engine.recheck()
+    assert held.written("release_rechecked")[-1]["in_place"] == []
+
+
 def _after(held: Held, seconds: float = 30.0) -> None:
     held.rig.clock.advance(timedelta(seconds=seconds))
 

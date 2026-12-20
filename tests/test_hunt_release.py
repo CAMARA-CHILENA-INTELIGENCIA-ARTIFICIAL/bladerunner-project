@@ -404,3 +404,29 @@ def test_a_scale_that_changed_during_the_containment_is_said(
     assert written["notes"] == [*found, "deployment_replicas_changed"]
     (started,) = bench.events("release_started")
     assert started["scales"] == {"deployment": "deployment_replicas_2", "hpa": "hpa_bounds_2_5"}
+
+
+SCALED = (*PINNED, "deployment_replicas_2", "hpa_bounds_2_5")
+
+
+@pytest.mark.parametrize("scales", [PINNED, SCALED])
+def test_a_scale_nobody_read_is_not_said_to_have_changed(
+    tmp_path: Path, approval_keys: Keys, scales: tuple[str, ...]
+) -> None:
+    """N-1: a release that stopped at the resume read no pin, and one with no HPA has no bounds."""
+    bench = Contained(tmp_path, approval_keys, notes=scales)
+    cut = [{"step": "resume", "code": "resume_not_done", "done": False}]
+    bench.finish(released(bench), cut, detail="partial_release_not_complete")
+    assert bench.events("release_partial")[-1]["notes"] == []
+    found = ("deployment_replicas_2",)
+    bench.finish(released(bench), done(*RELEASE_STEPS), detail="containment_released", notes=found)
+    assert bench.events("containment_released")[-1]["notes"] == [*found]
+
+
+def test_an_answer_that_is_not_whole_says_no_change_of_scale(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Contained(tmp_path, approval_keys, notes=SCALED)
+    found = ("deployment_replicas_50", "hpa_bounds_9_99")
+    bench.finish(released(bench), done(*RELEASE_STEPS), known=False, notes=found)
+    assert bench.events("release_partial")[-1]["notes"] == [*found]
