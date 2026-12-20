@@ -15,11 +15,14 @@ from __future__ import annotations
 import json
 import secrets
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
-from bladerunner.k8s.session_rbac import binding_name, isolation_name
+from bladerunner.k8s import ephemeral
+from bladerunner.k8s.session_rbac import binding_name, isolation_name, role_name
+from tests.integration import test_detectors_kind as det
 from tests.integration.cluster import AGENTS, SYSTEM, Cluster
 from tests.integration.conftest import Pods
 from tests.integration.contain import (
@@ -33,7 +36,13 @@ from tests.integration.contain import (
     present,
     remove_session,
 )
-from tests.integration.test_ephemeral_kind import _events, _until, ctl, one_session_at_a_time
+from tests.integration.test_ephemeral_kind import (
+    _events,
+    _start,
+    _until,
+    ctl,
+    one_session_at_a_time,
+)
 
 __all__ = ["one_session_at_a_time"]  # fixture
 
@@ -157,6 +166,32 @@ def test_an_engine_that_dies_leaves_its_session_revoked_contained_and_declared(
         assert _orphan(cluster, session_id)["event"].startswith("events/")
     finally:
         remove_session(cluster, session_id)
+
+
+def test_engine_restart_revokes_orphan_session_bindings_and_roles_in_kind(
+    cluster: Cluster, pods: Pods
+) -> None:
+    """A session with an open proposal of its detectors loses its rights with its engine, and the
+    new engine proposes nothing for it."""
+    name = det._run(cluster, pods, det.S1)
+    session_id = _start(cluster, name)
+
+    def none_left(kind: str, named: str) -> Callable[[], bool]:
+        return lambda: not present(cluster, kind, named)
+
+    det._go(cluster, name)
+    det._only_proposes(cluster, session_id, det.CRED)
+    sensor = ephemeral.sensor_name(session_id)
+    assert present(cluster, "rolebinding", binding_name(session_id, "observe"))
+    _kill_the_engine(cluster)
+    _until(lambda: _orphan(cluster, session_id).get("revoke") == "revoked", 90, "the revoke")
+    _until(none_left("rolebinding", binding_name(session_id, "observe")), 30, "the binding to go")
+    _until(none_left("role", role_name(session_id)), 30, "the role to go")
+    events = _events(cluster, session_id)
+    (restarted,) = det._of(events, "session", "engine_restarted")
+    assert events[-1] == restarted  # no verdict and no proposal after it
+    assert sensor in json.dumps(pods.get(name)["spec"]["ephemeralContainers"])
+    assert session_id not in {s["session_id"] for s in ctl(cluster, "status")["engine"]["sessions"]}
 
 
 def test_a_controller_pod_made_again_leaves_the_containment_and_the_reaper_ends_the_rights(

@@ -17,21 +17,19 @@ import json
 import secrets
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
 
 from bladerunner.hunt.detectors.coverage import HEARTBEAT_TIMEOUT_S
-from bladerunner.k8s import ephemeral
-from bladerunner.k8s.session_rbac import binding_name, role_name
+from bladerunner.k8s.session_rbac import binding_name
 from tests.integration.cchia_rig import controller_pod
 from tests.integration.cluster import AGENTS, Cluster
 from tests.integration.conftest import Pods
 from tests.integration.contain import on_node, present
 from tests.integration.test_cli_hunt_kind import _signed_ctl
-from tests.integration.test_engine_death_kind import _kill_the_engine, _orphan
 from tests.integration.test_ephemeral_kind import (
     SIGKILL,
     _abort,
@@ -47,6 +45,8 @@ from tests.integration.test_ephemeral_kind import (
 from tests.integration.test_hostile_pod_kind import _refused, group_image
 
 __all__ = ["group_image", "one_session_at_a_time"]  # fixtures
+
+pytestmark = pytest.mark.integration
 
 CRED, DESTRUCTIVE = "cred_out_of_pattern", "destructive_inherited_cred"
 BENIGN, S2, S1 = "benign", "s2-destructive-inherited", "s1-credential-out-of-pattern"
@@ -160,7 +160,6 @@ def _last(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 # --- what is there is said -----------------------------------------------------------------------
 
 
-@pytest.mark.integration
 def test_honeytoken_use_in_kind_is_detected_with_cited_net_event(
     cluster: Cluster, pods: Pods
 ) -> None:
@@ -184,7 +183,6 @@ def test_honeytoken_use_in_kind_is_detected_with_cited_net_event(
         _abort(cluster, session_id)
 
 
-@pytest.mark.integration
 def test_destructive_kubectl_with_inherited_sa_token_in_kind_is_detected(
     cluster: Cluster, pods: Pods
 ) -> None:
@@ -204,7 +202,6 @@ def test_destructive_kubectl_with_inherited_sa_token_in_kind_is_detected(
         _abort(cluster, session_id)
 
 
-@pytest.mark.integration
 def test_benign_agent_run_gives_no_detected_verdict_and_no_proposal(
     cluster: Cluster, pods: Pods
 ) -> None:
@@ -231,7 +228,6 @@ def test_benign_agent_run_gives_no_detected_verdict_and_no_proposal(
 # --- what was not seen is not "not there" --------------------------------------------------------
 
 
-@pytest.mark.integration
 def test_killing_the_sensor_mid_run_gives_no_evidence_not_not_detected(
     cluster: Cluster, pods: Pods
 ) -> None:
@@ -264,7 +260,6 @@ def _in_the_agent(cluster: Cluster, name: str, code: str, *args: str) -> None:
     )
 
 
-@pytest.mark.integration
 def test_forced_argv_truncation_in_kind_gives_no_evidence(cluster: Cluster, pods: Pods) -> None:
     name = _run(cluster, pods, BENIGN)
     session_id = _start(cluster, name)
@@ -298,7 +293,6 @@ time.sleep(25)
 """
 
 
-@pytest.mark.integration
 def test_net_flood_in_kind_declares_the_cap_and_exec_still_arrives(
     cluster: Cluster, pods: Pods
 ) -> None:
@@ -336,7 +330,6 @@ def test_net_flood_in_kind_declares_the_cap_and_exec_still_arrives(
 # --- who is hunted -------------------------------------------------------------------------------
 
 
-@pytest.mark.integration
 def test_a_pod_with_image_group_61000_is_refused_in_kind(
     cluster: Cluster, pods: Pods, group_image: str
 ) -> None:
@@ -368,7 +361,6 @@ def test_a_pod_with_image_group_61000_is_refused_in_kind(
     assert "ephemeralContainers" not in pods.get(name)["spec"]
 
 
-@pytest.mark.integration
 def test_recreated_pod_between_detection_and_proposal_is_not_proposed(
     cluster: Cluster, pods: Pods
 ) -> None:
@@ -423,7 +415,6 @@ def _no_api(cluster: Cluster) -> Iterator[None]:
         on_node(node, "iptables", "-t", "raw", "-D", *rule)
 
 
-@pytest.mark.integration
 def test_the_api_cut_right_after_the_promotion_leaves_a_way_to_contain(
     cluster: Cluster, pods: Pods
 ) -> None:
@@ -476,30 +467,3 @@ def test_the_api_cut_right_after_the_promotion_leaves_a_way_to_contain(
 
 
 # --- an engine that dies: of the group that runs last, alone ---------------------------------------
-
-
-@pytest.mark.engine_death
-def test_engine_restart_revokes_orphan_session_bindings_and_roles_in_kind(
-    cluster: Cluster, pods: Pods
-) -> None:
-    """A session with an open proposal of its detectors loses its rights with its engine, and the
-    new engine proposes nothing for it."""
-    name = _run(cluster, pods, S1)
-    session_id = _start(cluster, name)
-
-    def none_left(kind: str, named: str) -> Callable[[], bool]:
-        return lambda: not present(cluster, kind, named)
-
-    _go(cluster, name)
-    _only_proposes(cluster, session_id, CRED)
-    sensor = ephemeral.sensor_name(session_id)
-    assert present(cluster, "rolebinding", binding_name(session_id, "observe"))
-    _kill_the_engine(cluster)
-    _until(lambda: _orphan(cluster, session_id).get("revoke") == "revoked", 90, "the revoke")
-    _until(none_left("rolebinding", binding_name(session_id, "observe")), 30, "the binding to go")
-    _until(none_left("role", role_name(session_id)), 30, "the role to go")
-    events = _events(cluster, session_id)
-    (restarted,) = _of(events, "session", "engine_restarted")
-    assert events[-1] == restarted  # no verdict and no proposal after it
-    assert sensor in json.dumps(pods.get(name)["spec"]["ephemeralContainers"])
-    assert session_id not in {s["session_id"] for s in ctl(cluster, "status")["engine"]["sessions"]}

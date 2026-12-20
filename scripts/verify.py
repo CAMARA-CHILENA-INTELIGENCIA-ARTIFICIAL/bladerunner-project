@@ -1455,7 +1455,7 @@ def judge_integration(proc: Proc, junit_xml: str, name: str = "integration") -> 
 # The CI job's limit (.github/workflows/ci.yml) adds this, the engine's deaths and both demos:
 # 4800 + 2400 + 1800 + 2100 = 11100 s, and 900 s for the cluster and the tools: 200 minutes.
 INTEGRATION_TIMEOUT_S = 4800
-# Seven deaths of the engine, each with a longer back-off of the kubelet (up to 5 minutes).
+# Eight deaths of the engine, each with a longer back-off of the kubelet (up to 5 minutes).
 ENGINE_DEATH_TIMEOUT_S = 2400
 
 
